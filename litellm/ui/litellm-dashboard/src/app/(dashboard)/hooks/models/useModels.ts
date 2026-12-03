@@ -1,4 +1,4 @@
-import { queryOptions, useQuery, useInfiniteQuery, useQueryClient, UseQueryResult } from "@tanstack/react-query";
+import { hashKey, useQuery, useInfiniteQuery, useQueryClient, UseQueryResult } from "@tanstack/react-query";
 import { useMemo } from "react";
 import { createQueryKeys } from "../common/queryKeysFactory";
 import { modelInfoCall, modelHubCall, modelAvailableCall } from "@/components/networking";
@@ -212,98 +212,19 @@ export const autoRouterListKey = (userId: string | null, userRole: string | null
     },
   });
 
-/** Longer than the proxy's default 30 s DB reload, so workers have normally caught up by then. */
-export const CONFIRMED_AUTO_ROUTER_TTL_MS = 60_000;
-
-interface ConfirmedAutoRouter {
-  readonly deployment: AutoRouterDeployment;
-  readonly expiresAt: number;
-}
-
-const confirmedAutoRoutersKey = (userId: string | null, userRole: string | null) =>
-  [...modelKeys.all, "confirmedAutoRouters", { ...(userId && { userId }), ...(userRole && { userRole }) }] as const;
-
-const deploymentId = (deployment: AutoRouterDeployment): string | null => deployment.model_info?.id ?? null;
-
-const liveConfirmed = (
-  entries: readonly ConfirmedAutoRouter[] | undefined,
-  now: number,
-  except: string | null = null,
-) => (entries ?? []).filter((entry) => entry.expiresAt > now && deploymentId(entry.deployment) !== except);
-
-/**
- * Each proxy worker serves /v2/model/info from its own router, and a worker that did not take a
- * create lists the new row only after its next DB reload. Until a router this client created
- * expires, a refetch answered by a not-yet-reloaded worker keeps the latest copy any worker sent.
- */
-const reconcileConfirmed = (
-  entries: readonly ConfirmedAutoRouter[] | undefined,
-  fetched: AutoRouterDeployment[],
-  now: number,
-): ConfirmedAutoRouter[] => {
-  const fetchedById = new Map(fetched.map((deployment) => [deploymentId(deployment), deployment]));
-  return liveConfirmed(entries, now).map((entry) => ({
-    ...entry,
-    deployment: fetchedById.get(deploymentId(entry.deployment)) ?? entry.deployment,
-  }));
-};
-
-export const autoRouterListQueryOptions = (
-  accessToken: string | null,
-  userId: string | null,
-  userRole: string | null,
-) =>
-  queryOptions({
-    queryKey: autoRouterListKey(userId, userRole),
-    queryFn: async ({ signal, client }): Promise<AutoRouterDeployment[]> => {
-      const fetched = await fetchAllModelDeployments(accessToken!, userId!, userRole!);
-      const confirmedKey = confirmedAutoRoutersKey(userId, userRole);
-      const previous = client.getQueryData<ConfirmedAutoRouter[]>(confirmedKey);
-      if (previous === undefined || signal.aborted) return fetched;
-      const confirmed = reconcileConfirmed(previous, fetched, Date.now());
-      client.setQueryData(confirmedKey, confirmed);
-      const listed = new Set(fetched.map(deploymentId));
-      const missing = confirmed.filter((entry) => !listed.has(deploymentId(entry.deployment)));
-      return [...fetched, ...missing.map((entry) => entry.deployment)];
-    },
-  });
+export const AUTO_ROUTER_LIST_STALE_MS = 60_000;
 
 const useDeployments = <TSelected>(
   select: (deployments: AutoRouterDeployment[]) => TSelected,
 ): UseQueryResult<TSelected, Error> => {
   const { accessToken, userId, userRole } = useAuthorized();
-  return useQuery({
-    ...autoRouterListQueryOptions(accessToken, userId, userRole),
+  return useQuery<AutoRouterDeployment[], Error, TSelected>({
+    queryKey: autoRouterListKey(userId, userRole),
+    queryFn: async () => await fetchAllModelDeployments(accessToken!, userId!, userRole!),
     enabled: Boolean(accessToken && userId && userRole),
     select,
+    staleTime: AUTO_ROUTER_LIST_STALE_MS,
   });
-};
-
-export const useAutoRouterListCache = () => {
-  const queryClient = useQueryClient();
-  const { userId, userRole } = useAuthorized();
-  const listKey = autoRouterListKey(userId, userRole);
-  const confirmedKey = confirmedAutoRoutersKey(userId, userRole);
-
-  return {
-    confirmCreated: (deployment: AutoRouterDeployment) => {
-      const id = deploymentId(deployment);
-      const now = Date.now();
-      queryClient.setQueryData<ConfirmedAutoRouter[]>(confirmedKey, (previous) => [
-        ...liveConfirmed(previous, now, id),
-        { deployment, expiresAt: now + CONFIRMED_AUTO_ROUTER_TTL_MS },
-      ]);
-      queryClient.setQueryData<AutoRouterDeployment[]>(listKey, (previous) => [
-        ...(previous ?? []).filter((row) => deploymentId(row) !== id),
-        deployment,
-      ]);
-    },
-    forget: (id: string) => {
-      queryClient.setQueryData<ConfirmedAutoRouter[]>(confirmedKey, (previous) =>
-        liveConfirmed(previous, Date.now(), id),
-      );
-    },
-  };
 };
 
 export const useAutoRouterModelGroups = (): ReadonlySet<string> =>
@@ -325,6 +246,28 @@ export const useInvalidateAutoRouters = (): (() => Promise<void>) => {
   const queryClient = useQueryClient();
   return async () => {
     await queryClient.invalidateQueries({ queryKey: modelKeys.lists() });
+  };
+};
+
+export const useShowCreatedAutoRouter = (): ((created: AutoRouterDeployment) => Promise<void>) => {
+  const queryClient = useQueryClient();
+  const { userId, userRole } = useAuthorized();
+  return async (created) => {
+    const listKey = autoRouterListKey(userId, userRole);
+    if (queryClient.getQueryData(listKey) === undefined) {
+      await queryClient.invalidateQueries({ queryKey: modelKeys.lists() });
+      return;
+    }
+    await queryClient.cancelQueries({ queryKey: listKey, exact: true });
+    queryClient.setQueryData<AutoRouterDeployment[]>(listKey, (previous) => [
+      ...(previous ?? []).filter((row) => row.model_info?.id !== created.model_info?.id),
+      created,
+    ]);
+    const listHash = hashKey(listKey);
+    await queryClient.invalidateQueries({
+      queryKey: modelKeys.lists(),
+      predicate: (query) => query.queryHash !== listHash,
+    });
   };
 };
 

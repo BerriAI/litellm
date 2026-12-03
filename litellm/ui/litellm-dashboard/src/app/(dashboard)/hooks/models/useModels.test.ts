@@ -1,15 +1,16 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { act, renderHook, waitFor } from "@testing-library/react";
 import React, { ReactNode } from "react";
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { beforeEach, describe, expect, it, onTestFinished, vi } from "vitest";
 import {
+  AUTO_ROUTER_LIST_STALE_MS,
   isAutoRouterDeployment,
   selectAutoRouterModelGroups,
   selectPlainChatModelGroups,
   useAllProxyModels,
-  useAutoRouterListCache,
   useAutoRouterModelGroups,
   useAutoRouters,
+  useShowCreatedAutoRouter,
   useInfiniteModelInfo,
   useModelHub,
   useModelAccessGroupNames,
@@ -1186,14 +1187,6 @@ describe("selectPlainChatModelGroups", () => {
   });
 });
 
-const deploymentsPage = (data: AutoRouterDeployment[]): PaginatedModelInfoResponse => ({
-  data,
-  total_count: data.length,
-  current_page: 1,
-  total_pages: 1,
-  size: 1000,
-});
-
 describe("useAutoRouterModelGroups", () => {
   let queryClient: QueryClient;
 
@@ -1345,6 +1338,54 @@ describe("useAutoRouterModelGroups", () => {
     expect(result.current.size).toBe(0);
   });
 
+  it("refetches the whole auto-router list after a create when the list never loaded", async () => {
+    const existing: AutoRouterDeployment = {
+      model_name: "existing-router",
+      litellm_params: { model: "auto_router/complexity_router" },
+      model_info: { id: "existing-1", db_model: true },
+    };
+    const created: AutoRouterDeployment = {
+      model_name: "created-router",
+      litellm_params: { model: "auto_router/complexity_router" },
+      model_info: { id: "created-1", db_model: true },
+    };
+    vi.mocked(modelInfoCall).mockRejectedValueOnce(new Error("list unavailable"));
+    const { result } = renderHook(() => ({ list: useAutoRouters(), showCreated: useShowCreatedAutoRouter() }), {
+      wrapper,
+    });
+    await waitFor(() => expect(result.current.list.isError).toBe(true));
+
+    vi.mocked(modelInfoCall).mockResolvedValueOnce({
+      data: [existing, created],
+      total_count: 2,
+      current_page: 1,
+      total_pages: 1,
+      size: 1000,
+    });
+    await act(() => result.current.showCreated(created));
+
+    await waitFor(() => expect(result.current.list.data).toEqual([existing, created]));
+    expect(modelInfoCall).toHaveBeenCalledTimes(2);
+  });
+
+  it("serves a remount from the cached auto-router list until it is a minute old", async () => {
+    vi.mocked(modelInfoCall).mockResolvedValue(mockPaginatedModelInfoResponse);
+    const loadedAt = Date.parse("2026-08-02T00:00:00Z");
+    const now = vi.spyOn(Date, "now").mockReturnValue(loadedAt);
+    onTestFinished(() => now.mockRestore());
+    const first = renderHook(() => useAutoRouters(), { wrapper });
+    await waitFor(() => expect(first.result.current.isSuccess).toBe(true));
+    first.unmount();
+
+    now.mockReturnValue(loadedAt + AUTO_ROUTER_LIST_STALE_MS - 1);
+    renderHook(() => useAutoRouters(), { wrapper }).unmount();
+    expect(modelInfoCall).toHaveBeenCalledTimes(1);
+
+    now.mockReturnValue(loadedAt + AUTO_ROUTER_LIST_STALE_MS + 1);
+    renderHook(() => useAutoRouters(), { wrapper });
+    await waitFor(() => expect(modelInfoCall).toHaveBeenCalledTimes(2));
+  });
+
   // The Auto-Routers tab and the models table read the same /v2/model/info data. Six call
   // sites across the app invalidate ["models","list"] after a write; if the auto-router query
   // sits in its own namespace, an edit through ModelInfoView leaves the tab stale until a full
@@ -1363,86 +1404,5 @@ describe("useAutoRouterModelGroups", () => {
 
       expect(keys.some((key) => JSON.stringify(key).includes("autoRouters"))).toBe(true);
     });
-  });
-
-  it("does not let a cancelled read replace a newer copy of a router this client created", async () => {
-    const created: AutoRouterDeployment = {
-      model_name: "old-name",
-      litellm_params: { model: "auto_router/complexity_router" },
-      model_info: { id: "fresh-1", db_model: true },
-    };
-    const renamed = { ...created, model_name: "renamed" };
-    vi.mocked(modelInfoCall).mockResolvedValueOnce(deploymentsPage([]));
-    const { result } = renderHook(() => ({ list: useAutoRouters(), cache: useAutoRouterListCache() }), { wrapper });
-    await waitFor(() => expect(result.current.list.data).toEqual([]));
-    act(() => result.current.cache.confirmCreated(created));
-
-    const [listQuery] = queryClient.getQueryCache().findAll({ queryKey: ["models", "list"] });
-    const readList = listQuery.options.queryFn;
-    if (typeof readList !== "function") throw new Error("the auto-router list query has no queryFn");
-    const olderResponse = Promise.withResolvers<PaginatedModelInfoResponse>();
-    vi.mocked(modelInfoCall).mockReturnValueOnce(olderResponse.promise);
-    const cancellation = new AbortController();
-    const olderRead = readList({
-      client: queryClient,
-      queryKey: listQuery.queryKey,
-      signal: cancellation.signal,
-      meta: undefined,
-    });
-
-    vi.mocked(modelInfoCall).mockResolvedValueOnce(deploymentsPage([renamed]));
-    await act(() => queryClient.invalidateQueries({ queryKey: ["models", "list"] }));
-    cancellation.abort();
-    olderResponse.resolve(deploymentsPage([created]));
-    await olderRead;
-
-    const otherRouter = { ...created, model_name: "other-router", model_info: { id: "other-1" } };
-    vi.mocked(modelInfoCall).mockResolvedValueOnce(deploymentsPage([otherRouter]));
-    await act(() => queryClient.invalidateQueries({ queryKey: ["models", "list"] }));
-
-    await waitFor(() =>
-      expect(result.current.list.data?.map((deployment) => deployment.model_name)).toEqual(["other-router", "renamed"]),
-    );
-  });
-
-  it("stops adding a router's create-time copy once the router is edited or deleted", async () => {
-    const kept: AutoRouterDeployment = {
-      model_name: "kept-router",
-      litellm_params: { model: "auto_router/complexity_router" },
-      model_info: { id: "kept-1", db_model: true },
-    };
-    const created = { ...kept, model_name: "just-created", model_info: { id: "fresh-1", db_model: true } };
-    vi.mocked(modelInfoCall).mockResolvedValue(deploymentsPage([kept]));
-    const { result } = renderHook(() => ({ list: useAutoRouters(), cache: useAutoRouterListCache() }), { wrapper });
-    await waitFor(() => expect(result.current.list.data).toEqual([kept]));
-
-    act(() => result.current.cache.confirmCreated(created));
-    act(() => result.current.cache.forget("fresh-1"));
-    await waitFor(() => expect(result.current.list.data).toEqual([kept, created]));
-
-    await act(() => queryClient.invalidateQueries({ queryKey: ["models", "list"] }));
-
-    await waitFor(() => expect(result.current.list.data).toEqual([kept]));
-  });
-
-  it("keeps a router one user just created out of another user's list", async () => {
-    const created: AutoRouterDeployment = {
-      model_name: "fresh-router",
-      litellm_params: { model: "auto_router/complexity_router" },
-      model_info: { id: "fresh-1", db_model: true },
-    };
-    vi.mocked(modelInfoCall).mockResolvedValue(deploymentsPage([]));
-    const creator = renderHook(() => useAutoRouterListCache(), { wrapper });
-    act(() => creator.result.current.confirmCreated(created));
-
-    mockUseAuthorized.mockReturnValue({ ...mockUseAuthorized(), userId: "other-user-id" });
-    const other = renderHook(() => useAutoRouters(), { wrapper });
-    await waitFor(() => expect(other.result.current.data).toEqual([]));
-
-    mockUseAuthorized.mockReturnValue({ ...mockUseAuthorized(), userId: "test-user-id" });
-    const own = renderHook(() => useAutoRouters(), { wrapper });
-    await waitFor(() => expect(own.result.current.isSuccess).toBe(true));
-    await act(() => queryClient.refetchQueries({ queryKey: ["models", "list"], type: "active" }));
-    await waitFor(() => expect(own.result.current.data).toEqual([created]));
   });
 });

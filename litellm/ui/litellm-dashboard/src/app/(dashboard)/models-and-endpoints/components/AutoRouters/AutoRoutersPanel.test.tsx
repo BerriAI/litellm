@@ -1,8 +1,8 @@
 import userEvent from "@testing-library/user-event";
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 
-import { type AutoRouterDeployment, CONFIRMED_AUTO_ROUTER_TTL_MS } from "@/app/(dashboard)/hooks/models/useModels";
-import { act, fireEvent, renderWithProviders, screen, testQueryClient, waitFor, within } from "@/../tests/test-utils";
+import { type AutoRouterDeployment, autoRouterListKey, useModelsInfo } from "@/app/(dashboard)/hooks/models/useModels";
+import { act, renderWithProviders, screen, testQueryClient, waitFor, within } from "@/../tests/test-utils";
 
 import { AutoRoutersPanel } from "./AutoRoutersPanel";
 
@@ -197,8 +197,9 @@ describe("AutoRoutersPanel", () => {
     expect(openModel).toHaveBeenCalledWith("auto-2");
   });
 
-  it("opens the create form in a dialog and refetches the list after a create", async () => {
+  it("opens the create form in a dialog and refetches the list after a create the server gave no id for", async () => {
     const user = userEvent.setup();
+    createResult.created = null;
     renderPanel();
 
     await screen.findByText("tri-tier-router");
@@ -327,77 +328,57 @@ describe("AutoRoutersPanel", () => {
     expect(routerNamesInOrder()[0]).toBe("router-12-newest");
   });
 
-  // With two or more proxy workers, a list refetch can be answered by a worker that has not
-  // loaded a router this client just created. The created router must stay listed regardless.
-  describe("after a create on a multi-worker proxy", () => {
-    afterEach(() => {
-      vi.useRealTimers();
-      vi.restoreAllMocks();
-    });
+  describe("after a confirmed create", () => {
+    const listKey = autoRouterListKey("user-1", "Admin");
 
-    const createRouter = async (user: ReturnType<typeof userEvent.setup>, created: AutoRouterDeployment | null) => {
-      createResult.created = created;
+    const createRouter = async (user: ReturnType<typeof userEvent.setup>) => {
       await user.click(screen.getByRole("button", { name: "Add Auto Router" }));
-      await user.click(await vi.waitFor(() => screen.getByRole("button", { name: "Submit auto router" })));
+      await user.click(await screen.findByRole("button", { name: "Submit auto router" }));
     };
 
-    const refetchFromStaleWorker = () => act(() => testQueryClient.invalidateQueries({ queryKey: ["models", "list"] }));
+    const refetchList = () => act(() => testQueryClient.invalidateQueries({ queryKey: listKey }));
 
-    const rowsNamed = (name: string) => screen.queryAllByRole("button", { name });
-
-    const STALE_READ_MARKER = {
-      model_name: "listed-only-by-this-read",
-      litellm_params: { model: "auto_router/complexity_router" },
-      model_info: { id: "marker-1", db_model: true },
-    };
-
-    const awaitStaleRead = async () => {
-      modelInfoCall.mockResolvedValueOnce(pageOf([...DEPLOYMENTS, STALE_READ_MARKER]));
-      await refetchFromStaleWorker();
-      await screen.findByRole("button", { name: STALE_READ_MARKER.model_name });
-    };
-
-    it("lists the new router at once and keeps it when stale workers answer the refetches", async () => {
+    it("shows the new router at once without requesting the list again", async () => {
       const user = userEvent.setup();
       renderPanel();
       await screen.findByText("tri-tier-router");
-      const staleRefetch = Promise.withResolvers<ReturnType<typeof pageOf>>();
-      modelInfoCall.mockReturnValueOnce(staleRefetch.promise);
+      const callsBeforeCreate = modelInfoCall.mock.calls.length;
 
-      await createRouter(user, CREATED_ROUTER);
+      await createRouter(user);
+
       expect(await screen.findByRole("button", { name: "new-heuristic-router" })).toBeInTheDocument();
-
-      await act(async () => staleRefetch.resolve(pageOf(DEPLOYMENTS)));
-      await awaitStaleRead();
-
-      expect(rowsNamed("new-heuristic-router")).toHaveLength(1);
-      expect(routerNamesInOrder()[0]).toBe("new-heuristic-router");
+      expect(testQueryClient.isFetching({ queryKey: listKey })).toBe(0);
+      expect(modelInfoCall).toHaveBeenCalledTimes(callsBeforeCreate);
     });
 
-    it("shows a router created before the first list read returns, then keeps it with that read", async () => {
-      const user = userEvent.setup();
-      const initialRead = Promise.withResolvers<ReturnType<typeof pageOf>>();
-      const readAfterCreate = Promise.withResolvers<ReturnType<typeof pageOf>>();
-      modelInfoCall.mockReturnValueOnce(initialRead.promise).mockReturnValueOnce(readAfterCreate.promise);
-      renderPanel();
-
-      await createRouter(user, CREATED_ROUTER);
-      expect(await screen.findByRole("button", { name: "new-heuristic-router" })).toBeInTheDocument();
-
-      await act(async () => {
-        initialRead.resolve(pageOf(DEPLOYMENTS));
-        readAfterCreate.resolve(pageOf(DEPLOYMENTS));
-      });
-
-      expect(await screen.findByRole("button", { name: "tri-tier-router" })).toBeInTheDocument();
-      expect(rowsNamed("new-heuristic-router")).toHaveLength(1);
-    });
-
-    it("shows the server's copy once a worker lists the router, without a duplicate row", async () => {
+    it("keeps the new router when a list request started before the create answers late", async () => {
       const user = userEvent.setup();
       renderPanel();
       await screen.findByText("tri-tier-router");
-      await createRouter(user, CREATED_ROUTER);
+      const lateRead = Promise.withResolvers<ReturnType<typeof pageOf>>();
+      modelInfoCall.mockReturnValueOnce(lateRead.promise);
+      try {
+        act(() => void testQueryClient.invalidateQueries({ queryKey: listKey }));
+        await waitFor(() => expect(testQueryClient.isFetching({ queryKey: listKey })).toBe(1));
+
+        await createRouter(user);
+        await screen.findByRole("button", { name: "new-heuristic-router" });
+        expect(testQueryClient.isFetching({ queryKey: listKey })).toBe(0);
+        await act(async () => lateRead.resolve(pageOf(DEPLOYMENTS)));
+
+        expect(screen.getByRole("button", { name: "new-heuristic-router" })).toBeInTheDocument();
+        expect(testQueryClient.getQueryState(listKey)?.fetchStatus).toBe("idle");
+      } finally {
+        lateRead.resolve(pageOf(DEPLOYMENTS));
+        await act(() => lateRead.promise);
+      }
+    });
+
+    it("shows the server's copy, once, when a later read lists the router", async () => {
+      const user = userEvent.setup();
+      renderPanel();
+      await screen.findByText("tri-tier-router");
+      await createRouter(user);
       await screen.findByRole("button", { name: "new-heuristic-router" });
 
       const serverCopy = {
@@ -408,103 +389,75 @@ describe("AutoRoutersPanel", () => {
         },
       };
       modelInfoCall.mockResolvedValue(pageOf([...DEPLOYMENTS, serverCopy]));
-      await refetchFromStaleWorker();
+      await refetchList();
 
-      const typeOfNewRouter = () =>
-        within(screen.getByRole("row", { name: /new-heuristic-router/ })).queryByText("LLM Classifier");
-      await waitFor(() => expect(typeOfNewRouter()).toBeInTheDocument());
-      expect(rowsNamed("new-heuristic-router")).toHaveLength(1);
+      const newRouterRow = () => screen.getByRole("row", { name: /new-heuristic-router/ });
+      await waitFor(() => expect(within(newRouterRow()).queryByText("LLM Classifier")).toBeInTheDocument());
+      expect(screen.getAllByRole("button", { name: "new-heuristic-router" })).toHaveLength(1);
     });
 
-    it("keeps the latest server copy for stale workers, only until the confirmation expires", async () => {
-      const createdAt = Date.parse("2026-08-02T00:00:00Z");
-      const now = vi.spyOn(Date, "now").mockReturnValue(createdAt);
+    it("drops the new router when a later read does not list it", async () => {
       const user = userEvent.setup();
       renderPanel();
       await screen.findByText("tri-tier-router");
-      await createRouter(user, CREATED_ROUTER);
+      await createRouter(user);
       await screen.findByRole("button", { name: "new-heuristic-router" });
 
-      const renamed = { ...CREATED_ROUTER, model_name: "renamed-router" };
-      now.mockReturnValue(createdAt + CONFIRMED_AUTO_ROUTER_TTL_MS / 2);
-      modelInfoCall.mockResolvedValueOnce(pageOf([...DEPLOYMENTS, renamed]));
-      await refetchFromStaleWorker();
-      expect(await screen.findByRole("button", { name: "renamed-router" })).toBeInTheDocument();
+      await refetchList();
 
-      now.mockReturnValue(createdAt + CONFIRMED_AUTO_ROUTER_TTL_MS - 1);
-      await awaitStaleRead();
-      expect(rowsNamed("renamed-router")).toHaveLength(1);
-      expect(rowsNamed("new-heuristic-router")).toHaveLength(0);
-
-      now.mockReturnValue(createdAt + CONFIRMED_AUTO_ROUTER_TTL_MS);
-      await refetchFromStaleWorker();
-      await waitFor(() => expect(rowsNamed(STALE_READ_MARKER.model_name)).toHaveLength(0));
-      expect(rowsNamed("renamed-router")).toHaveLength(0);
+      await waitFor(() =>
+        expect(screen.queryByRole("button", { name: "new-heuristic-router" })).not.toBeInTheDocument(),
+      );
+      expect(screen.getByRole("button", { name: "tri-tier-router" })).toBeInTheDocument();
     });
 
-    it("does not bring back a router deleted from the table", async () => {
+    it("does not add a second row when the list already holds the created router", async () => {
       const user = userEvent.setup();
-      renderPanel();
-      await screen.findByText("tri-tier-router");
-      await createRouter(user, CREATED_ROUTER);
-      await screen.findByRole("button", { name: "new-heuristic-router" });
-
-      await user.click(screen.getByTestId("auto-router-actions-auto-new"));
-      await user.click(await screen.findByTestId("auto-router-action-delete"));
-      await user.click(await screen.findByRole("button", { name: /^delete$/i }));
-      await waitFor(() => expect(modelDeleteCall).toHaveBeenCalledWith("token", "auto-new"));
-      await awaitStaleRead();
-
-      expect(rowsNamed("new-heuristic-router")).toHaveLength(0);
-    });
-
-    it("keeps every router from several quick creates", async () => {
-      const user = userEvent.setup();
-      renderPanel();
-      await screen.findByText("tri-tier-router");
-
-      await createRouter(user, CREATED_ROUTER);
-      await createRouter(user, {
+      const listedCopy = {
         ...CREATED_ROUTER,
-        model_name: "second-new-router",
-        model_info: { ...CREATED_ROUTER.model_info, id: "auto-new-2" },
-      });
-      await awaitStaleRead();
+        litellm_params: {
+          ...CREATED_ROUTER.litellm_params,
+          complexity_router_config: { tiers: {}, classifier_type: "llm" },
+        },
+      };
+      modelInfoCall.mockResolvedValue(pageOf([...DEPLOYMENTS, listedCopy]));
+      renderPanel();
+      await screen.findByRole("button", { name: "new-heuristic-router" });
 
-      expect(rowsNamed("new-heuristic-router")).toHaveLength(1);
-      expect(rowsNamed("second-new-router")).toHaveLength(1);
+      await createRouter(user);
+
+      const newRouterRow = () => screen.getByRole("row", { name: /new-heuristic-router/ });
+      await waitFor(() => expect(within(newRouterRow()).queryByText("Heuristic")).toBeInTheDocument());
+      expect(screen.getAllByRole("button", { name: "new-heuristic-router" })).toHaveLength(1);
     });
 
-    it("only refetches when the create response carried no model id", async () => {
+    it("still refreshes the other model lists", async () => {
+      const DeployedModels = () => {
+        const { data } = useModelsInfo();
+        return <span>deployed models: {data?.total_count ?? "loading"}</span>;
+      };
       const user = userEvent.setup();
-      renderPanel();
+      renderWithProviders(
+        <>
+          <AutoRoutersPanel
+            accessToken="token"
+            userRole="Admin"
+            userID="u-admin"
+            isViewOnly={false}
+            teams={null}
+            createScope="unscoped-ok"
+          />
+          <DeployedModels />
+        </>,
+      );
+      await screen.findByText(`deployed models: ${DEPLOYMENTS.length}`);
       await screen.findByText("tri-tier-router");
-      const callsBeforeCreate = modelInfoCall.mock.calls.length;
+      modelInfoCall.mockResolvedValue(pageOf(DEPLOYMENTS.slice(1)));
 
-      await createRouter(user, null);
+      await createRouter(user);
 
-      await waitFor(() => expect(modelInfoCall).toHaveBeenCalledTimes(callsBeforeCreate + 1));
-      expect(rowsNamed("new-heuristic-router")).toHaveLength(0);
-    });
-
-    it("does not keep requesting the list after a create", async () => {
-      const user = userEvent.setup();
-      renderPanel();
-      await screen.findByText("tri-tier-router");
-      await user.click(screen.getByRole("button", { name: "Add Auto Router" }));
-      const submit = await screen.findByRole("button", { name: "Submit auto router" });
-      const callsBeforeCreate = modelInfoCall.mock.calls.length;
-
-      vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "setInterval", "clearInterval"] });
-      fireEvent.click(submit);
-      await vi.waitFor(() => expect(modelInfoCall).toHaveBeenCalledTimes(callsBeforeCreate + 1));
-      await vi.waitFor(() => expect(testQueryClient.isFetching()).toBe(0));
-      await vi.waitFor(() => expect(screen.getByRole("button", { name: "new-heuristic-router" })).toBeInTheDocument());
-      const callsOnceSettled = modelInfoCall.mock.calls.length;
-
-      await act(() => vi.advanceTimersByTimeAsync(CONFIRMED_AUTO_ROUTER_TTL_MS * 2));
-
-      expect(modelInfoCall).toHaveBeenCalledTimes(callsOnceSettled);
+      expect(await screen.findByText(`deployed models: ${DEPLOYMENTS.length - 1}`)).toBeInTheDocument();
+      expect(screen.getByRole("button", { name: "new-heuristic-router" })).toBeInTheDocument();
     });
   });
 });

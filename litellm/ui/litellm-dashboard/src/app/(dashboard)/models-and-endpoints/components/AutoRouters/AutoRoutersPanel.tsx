@@ -6,9 +6,9 @@ import { useTranslation } from "react-i18next";
 
 import {
   type AutoRouterDeployment,
-  useAutoRouterListCache,
   useAutoRouters,
   useInvalidateAutoRouters,
+  useShowCreatedAutoRouter,
 } from "@/app/(dashboard)/hooks/models/useModels";
 import { useModelDetailRouting } from "@/app/(dashboard)/models-and-endpoints/detailNavigation";
 import AddAutoRouterTab from "@/components/add_model/add_auto_router_tab";
@@ -45,7 +45,7 @@ export function AutoRoutersPanel({
   const canCreate = createScope !== "forbidden";
   const { data: deployments, isLoading } = useAutoRouters();
   const invalidateAutoRouters = useInvalidateAutoRouters();
-  const autoRouterListCache = useAutoRouterListCache();
+  const showCreatedAutoRouter = useShowCreatedAutoRouter();
   // Clicking a router opens the same ?model= drill-in the Deployed Models table uses, so an auto
   // router gets the full ModelInfoView: Model Settings, Edit Settings, Edit Auto Router and
   // Delete. A separate detail view here would be a worse copy of it.
@@ -61,8 +61,7 @@ export function AutoRoutersPanel({
 
   const handleCreated = (created: AutoRouterDeployment | null) => {
     setIsCreating(false);
-    if (created) autoRouterListCache.confirmCreated(created);
-    void invalidateAutoRouters();
+    void (created ? showCreatedAutoRouter(created) : invalidateAutoRouters());
   };
 
   const handleConfirmDelete = async () => {
@@ -72,7 +71,6 @@ export function AutoRoutersPanel({
       await modelDeleteCall(accessToken, deletingRouter.id);
       toast.success(t("modelsAndEndpoints.autoRoutersPanel.deleted", { name: deletingRouter.name }));
       setDeletingRouter(null);
-      autoRouterListCache.forget(deletingRouter.id);
       await invalidateAutoRouters();
     } catch (error) {
       toast.fromError(t("modelsAndEndpoints.autoRoutersPanel.deleteFailed", { error: String(error) }));
