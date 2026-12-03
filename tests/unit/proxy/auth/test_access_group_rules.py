@@ -15,6 +15,7 @@ from litellm.redis.stores.auth_cache import AuthObject
 @dataclass(frozen=True)
 class _Database:
     db: object
+    writer_db: object | None = None
 
 
 @pytest.mark.parametrize(
@@ -81,9 +82,31 @@ async def test_missing_group_and_no_database_grant_nothing() -> None:
         == ()
     )
     assert await access_group_ids_for_identity(UserAPIKeyAuth(user_id="subject"), rules=rules, cache=cache) == ()
-    assert await access_group_ids_for_identity(
-        UserAPIKeyAuth(user_id="subject"), rules=rules, prisma_client=_Database(object())
-    ) == ()
+    assert (
+        await access_group_ids_for_identity(
+            UserAPIKeyAuth(user_id="subject"), rules=rules, prisma_client=_Database(object())
+        )
+        == ()
+    )
+
+
+@pytest.mark.asyncio
+async def test_strict_resolution_uses_writer_instead_of_warm_name_and_row_caches() -> None:
+    rule = AccessGroupRule(attribute="user_id", equals="subject", access_group="original")
+    group = LiteLLM_AccessGroupTable(access_group_id="group-id", access_group_name="original")
+    cache = UserApiKeyCache()
+    cache.set_cache(AuthObject.access_group_rule_name("original"), group, model_type=LiteLLM_AccessGroupTable)
+    cache.set_cache(AuthObject.access_group("group-id"), group, model_type=LiteLLM_AccessGroupTable)
+    writer = MagicMock()
+    writer.find_unique = AsyncMock(return_value=None)
+    database = _Database(object(), MagicMock(litellm_accessgrouptable=writer))
+    identity = UserAPIKeyAuth(user_id="subject")
+    identity.requires_fresh_policy = True
+    assert await access_group_ids_for_identity(identity, rules=(rule,), cache=cache, prisma_client=database) == ()
+    writer.find_unique.assert_awaited_once_with(where={"access_group_name": "original"})
+    writer.find_unique.side_effect = RuntimeError("writer unavailable")
+    with pytest.raises(RuntimeError, match="writer unavailable"):
+        await access_group_ids_for_identity(identity, rules=(rule,), cache=cache, prisma_client=database)
 
 
 @pytest.mark.asyncio

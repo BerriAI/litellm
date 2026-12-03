@@ -20,7 +20,7 @@ from litellm.proxy.auth.connected_app_oauth import (
     resource_error,
 )
 from litellm.proxy.auth.connected_app_proofs import InvalidProof
-from litellm.proxy.db.connected_app_model_policy import ConnectedModelPolicy, read_model_policy
+from litellm.proxy.db.connected_app_model_policy import read_registry_generation
 from litellm.proxy.db.connected_app_model_policy import registry_generation as combine_registry_generation
 from litellm.proxy.db.connected_app_tokens import (
     InvalidGrant,
@@ -113,16 +113,17 @@ class ConnectedDecision:
     authorization_revision: int
     validated_at: str
     admission_expires_at: str
-    model_policy: ConnectedModelPolicy | None
     local_deadline: float
     skill_names: frozenset[str] = frozenset()
+    database_generation: str | None = None
 
     @property
     def registry_generation(self) -> str:
         digest: Final = self.record.get("approved_config_digest")
-        if self.model_policy is None or not isinstance(digest, str) or not digest:
+        generation: Final = self.database_generation
+        if generation is None or not isinstance(digest, str) or not digest:
             raise ConnectedAppPolicyUnavailable("No approved connected registry generation")
-        return combine_registry_generation(self.model_policy.registry_generation, digest)
+        return combine_registry_generation(generation, digest)
 
     def require_unexpired(self, now: float) -> None:
         if now >= self.local_deadline:
@@ -138,6 +139,8 @@ class ConnectedDecision:
                 validated_at=self.validated_at,
                 admission_expires_at=self.admission_expires_at,
             )
+            if self.database_generation is not None and await read_registry_generation(tx) != self.database_generation:
+                raise ConnectedAppPolicyUnavailable("Connected model registry is stale")
         self.require_unexpired(monotonic())
 
 
@@ -303,12 +306,8 @@ async def admit_connected_request(
         if record["issuer"] != issuer or record["resource"] != issuer:
             raise InvalidGrant("Issuer or resource does not match")
         scopes: Final = approved_scopes(record["scopes"])
-        model_policy: Final = (
-            await read_model_policy(
-                tx,
-                user_id=str(record["user_id"]),
-                team_id=str(record["team_id"]) if record["team_id"] is not None else None,
-            )
+        database_generation: Final = (
+            await read_registry_generation(tx)
             if route in CONNECTED_MODEL_ROUTES and route.required_scope in scopes
             else None
         )
@@ -333,9 +332,9 @@ async def admit_connected_request(
         revision,
         validated_at,
         deadline,
-        model_policy,
         local_deadline,
         skill_names,
+        database_generation,
     )
     decision.require_unexpired(monotonic())
     state: Final = request.state

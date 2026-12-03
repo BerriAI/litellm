@@ -485,6 +485,7 @@ from litellm.proxy.analytics_endpoints.analytics_endpoints import (
 from litellm.proxy.anthropic_endpoints.answered_status import is_provider_overload
 from litellm.proxy.auth.auth_checks import (
     ROLE_BASED_PERMISSIONS_ADAPTER,
+    DelegatedModelPermissions,
     ExperimentalUIJWTToken,
     can_agent_call_model,
     can_key_call_resolved_model,
@@ -12865,6 +12866,16 @@ async def _deployment_hidden_by_listing_callbacks(deployment: Deployment, user_a
 
 
 async def request_caller_aliases(user_api_key_dict: UserAPIKeyAuth, listed_team_id: str | None = None) -> CallerAliases:
+    if user_api_key_dict.is_delegated:
+        return replace(
+            caller_alias_maps(
+                user_api_key_dict.aliases,
+                user_api_key_dict.team_model_aliases,
+                user_api_key_dict.team_id,
+                listed_team_id,
+            ),
+            registry=llm_router.registry().aliases() if llm_router is not None else None,  # pyright: ignore[reportUnknownMemberType]  # the shared alias resolver validates the registry map
+        )
     router_settings: Final = await proxy_config.get_hierarchical_router_settings(
         user_api_key_dict, prisma_client, proxy_logging_obj
     )
@@ -12923,6 +12934,7 @@ async def _key_model_listing(
     include_metadata: bool = False,
     fallback_type: str | None = None,
     offered_model_names: Sequence[str] = (),
+    delegated_permissions: DelegatedModelPermissions | None = None,
 ) -> _KeyModelListing:
     from litellm.proxy.utils import get_available_models_for_user
 
@@ -12938,6 +12950,8 @@ async def _key_model_listing(
         only_model_access_groups=only_model_access_groups,
         return_wildcard_routes=include_wildcard_routes,
         user_api_key_cache=user_api_key_cache,
+        delegated_permissions=delegated_permissions,
+        caller_aliases=caller_aliases,
     )
     names: Final = (*available, *(name for name in offered_model_names if name not in available))
     excluded: Final = hidden_names | undiscoverable_model_names(
@@ -12953,7 +12967,7 @@ async def _key_model_listing(
         TeamModelNameTranslator.build_internal_to_public_map(llm_router, general_settings_view()),
     )
     listed_entries: Final = tuple(entry for entry in translated_entries if entry[0] not in verdict.hidden)
-    entries: Final = tuple(
+    alias_entries: Final = tuple(
         entry
         for entry in alias_listing_entries(
             listed_entries,
@@ -12964,6 +12978,14 @@ async def _key_model_listing(
         )
         if entry[0] not in verdict.hid
     )
+    if delegated_permissions is not None:
+        from litellm.proxy.auth.connected_app_models import filter_connected_model_entries
+
+        entries = await filter_connected_model_entries(
+            alias_entries, caller_aliases, user_api_key_dict, delegated_permissions, llm_router
+        )
+    else:
+        entries = alias_entries
     return _KeyModelListing(
         rows=tuple(
             _listed_model_info(
@@ -13067,7 +13089,7 @@ async def model_list(
     if getattr(getattr(request, "state", None), "connected_app_decision", None) is not None:
         from litellm.proxy.auth.connected_app_models import connected_models_list
 
-        return await connected_models_list(request, llm_router)
+        return await connected_models_list(request, llm_router, user_api_key_dict)
 
     settings: Final = cast(dict[str, object], general_settings)  # any-ok: legacy settings
     include_wildcard_routes: Final = (

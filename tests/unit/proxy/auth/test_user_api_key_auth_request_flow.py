@@ -5,7 +5,7 @@ import logging
 import os
 import time
 from collections.abc import Awaitable, Callable, Iterator, Mapping, Sequence
-from contextlib import contextmanager, nullcontext
+from contextlib import asynccontextmanager, contextmanager, nullcontext
 from datetime import datetime, timedelta, timezone
 from functools import partial
 from io import BytesIO
@@ -19,7 +19,7 @@ import httpx
 import jwt
 import orjson
 import pytest
-from cryptography.hazmat.primitives.asymmetric import rsa
+from cryptography.hazmat.primitives.asymmetric import ec, rsa
 from starlette.routing import Route
 
 from litellm.redis.stores.connection import connect
@@ -5687,7 +5687,6 @@ async def test_strict_model_budget_checks_propagate_spend_store_failure(entity: 
             )
         else:
             await _check_end_user_model_budget("customer", caps, limiter, ["gpt-4o"], "team", strict=True)
-
     with pytest.raises(RuntimeError, match="Model spend store unavailable"):
         await check_budget()
 
@@ -5705,6 +5704,7 @@ async def test_strict_centralized_checks_enforce_user_model_budget_from_writer(
     cache.set_cache(key=AuthObject.user("strict-user"), value=LiteLLM_UserTable(user_id="strict-user"))
     spend_cache = DualCache()
     if not redis_available:
+
         async def redis_get(*_args: object, raise_on_error: bool = False, **_kwargs: object) -> None:
             if raise_on_error:
                 raise RuntimeError("Model spend store unavailable")
@@ -5937,12 +5937,303 @@ async def test_delegated_finalizer_denies_missing_team_group_even_with_direct_mo
     assert rust_auth_stores.access_group.lookups == [("removed-group", True)]
 
 
+@pytest.fixture
+def connected_model_entry(monkeypatch: pytest.MonkeyPatch, rust_auth_stores: RustAuthStores):
+    from litellm.proxy import proxy_server
+    from litellm.proxy.auth import connected_app_oauth
+    from litellm.proxy.auth.connected_app_proofs import sha256_b64
+    from litellm.proxy.db.connected_app_model_policy import registry_generation
+
+    issuer = "https://gateway.example"
+    sender = ec.generate_private_key(ec.SECP256R1())
+    jwk = jwt.algorithms.ECAlgorithm.to_jwk(sender.public_key(), as_dict=True)
+    thumbprint = sha256_b64(json.dumps(jwk, sort_keys=True, separators=(",", ":")).encode())
+    instant = "2026-01-01T00:00:00+00:00"
+    now = int(datetime.fromisoformat(instant).timestamp())
+    team = {"team_id": "selected", "models": ["first", "second", "denied"]}
+    user = {"user_id": "delegate", "models": ["first", "second"]}
+    alias = {"shortcut": "first"}
+    claims = []
+    current = {"revision": 1, "generation": "registry"}
+
+    class Primary:
+        @asynccontextmanager
+        async def tx(self):
+            yield self
+
+        async def query_first(self, sql, *args):
+            if "durable_primary" in sql:
+                return {"durable_primary": True}
+            if "AS seconds" in sql:
+                return {"seconds": now}
+            if " AS fresh" in sql:
+                return {"fresh": args[1] == current["revision"]}
+            if " AS generation" in sql:
+                return {"generation": current["generation"]}
+            if "ConnectedAppAccessToken" in sql:
+                return {
+                    "issuer": issuer,
+                    "resource": issuer,
+                    "dpop_jkt": thumbprint,
+                    "gateway_id": "gateway",
+                    "authorization_revision": current["revision"],
+                    "validated_at": instant,
+                    "admission_expires_at": instant,
+                    "approved_config_digest": "startup",
+                    "user_id": user["user_id"],
+                    "team_id": team["team_id"],
+                    "scopes": ["models:read", "models:invoke"],
+                }
+            raise AssertionError(sql)
+
+        async def execute_raw(self, sql, *args):
+            if "ReplayClaim" in sql:
+                claims.append(args[3])
+            else:
+                assert "ISOLATION LEVEL REPEATABLE READ" in sql
+            return 1
+
+    database = prisma_with_empty_config()
+    database.writer_db = Primary()
+    router = litellm.Router(
+        model_list=[
+            {
+                "model_name": name,
+                "litellm_params": {"model": "openai/gpt-4o"},
+                "model_info": {"id": name, "blocked": name == "blocked"},
+            }
+            for name in (*team["models"], "blocked")
+        ]
+    )
+    config = proxy_server.ProxyConfig()
+    config.connected_loaded_registry = (
+        router,
+        router.registry().version,
+        config._connected_credential_digest(),
+        registry_generation("registry", "startup"),
+    )
+    cache = UserApiKeyCache()
+    for name, value in {
+        **_proxy_attrs_for_centralized_checks(),
+        "prisma_client": database,
+        "llm_router": router,
+        "proxy_config": config,
+        "user_api_key_cache": cache,
+        "proxy_logging_obj": proxy_utils.ProxyLogging(user_api_key_cache=cache),
+        "general_settings": {"enable_connected_apps": True},
+    }.items():
+        monkeypatch.setattr(proxy_server, name, value)
+    monkeypatch.setenv("PROXY_BASE_URL", issuer)
+    monkeypatch.setattr(connected_app_oauth, "RELEASE_GATES_PASSED", True)
+
+    def publish():
+        rust_auth_stores.team.writer = {
+            team["team_id"]: {
+                **team,
+                "litellm_model_table": {"model_aliases": dict(alias), "created_by": "owner", "updated_by": "owner"},
+            }
+        }
+        rust_auth_stores.user.writer = {user["user_id"]: dict(user)}
+
+    def request(model=None):
+        method, path = ("GET", "/v1/models") if model is None else ("POST", "/v1/chat/completions")
+        token = "llmca_at_" + "A" * 43
+        proof = jwt.encode(
+            {
+                "htm": method,
+                "htu": issuer + path,
+                "iat": now,
+                "jti": str(len(claims)),
+                "ath": sha256_b64(token.encode()),
+            },
+            sender,
+            algorithm="ES256",
+            headers={"typ": "dpop+jwt", "jwk": jwk},
+        )
+
+        async def receive():
+            return {"type": "http.request", "body": json.dumps({"model": model, "messages": []}).encode()}
+
+        return Request(
+            {
+                "type": "http",
+                "method": method,
+                "path": path,
+                "query_string": b"",
+                "headers": [
+                    (b"authorization", f"DPoP {token}".encode()),
+                    (b"dpop", proof.encode()),
+                    (b"content-type", b"application/json"),
+                ],
+            },
+            receive,
+        )
+
+    publish()
+    yield SimpleNamespace(
+        request=request, publish=publish, user=user, team=team, alias=alias, claims=claims, current=current
+    )
+    router.retire()
+
+
 @pytest.mark.asyncio
-async def test_delegated_finalizer_does_not_apply_model_credential_guard_to_mcp(
+async def test_connected_listing_and_call_follow_fresh_user_permissions_and_team_aliases(connected_model_entry):
+    from litellm.proxy import proxy_server
+    from litellm.proxy.auth.connected_app_admission import ConnectedAdmissionError
+
+    entry = connected_model_entry
+
+    async def listed():
+        request = entry.request()
+        auth = await user_api_key_auth(request)
+        listing = await proxy_server.model_list(request, auth)
+        assert auth.budget_reservation is None
+        return {row["id"] for row in listing["data"]}
+
+    assert await listed() == {"first", "second", "shortcut"}
+    cached_team = await proxy_server.user_api_key_cache.async_get_cache(
+        key=AuthObject.team("selected"), model_type=LiteLLM_TeamTableCachedObj
+    )
+    assert cached_team.litellm_model_table.model_aliases == {"shortcut": "first"}
+    entry.user["models"] = ["second"]
+    entry.publish()
+    assert await listed() == {"second"}
+    with pytest.raises(ConnectedAdmissionError, match="gateway_permission_denied"):
+        await user_api_key_auth(entry.request("shortcut"))
+
+    entry.alias["shortcut"] = "second"
+    entry.user.update(rpm_limit=9, tpm_limit=90)
+    entry.publish()
+    assert await listed() == {"second", "shortcut"}
+    allowed = entry.request("shortcut")
+    auth = await user_api_key_auth(allowed)
+    assert allowed.state.connected_model == "second"
+    assert (auth.user_rpm_limit, auth.user_tpm_limit) == (9, 90)
+
+    entry.alias["shortcut"] = "denied"
+    entry.publish()
+    assert await listed() == {"second"}
+    with pytest.raises(ConnectedAdmissionError, match="gateway_permission_denied"):
+        await user_api_key_auth(entry.request("shortcut"))
+
+
+@pytest.mark.asyncio
+async def test_connected_listing_and_call_apply_member_and_deployment_ceilings(
+    connected_model_entry, rust_auth_stores: RustAuthStores
+):
+    from litellm.proxy import proxy_server
+    from litellm.proxy.auth.connected_app_admission import ConnectedAdmissionError
+
+    entry = connected_model_entry
+    entry.team.update(models=["first", "second", "blocked"], rpm_limit=12, tpm_limit=120)
+    entry.user["models"] = ["first", "second", "blocked"]
+    entry.publish()
+    rust_auth_stores.team_membership.writer = {
+        ("delegate", "selected"): LiteLLM_TeamMembership(
+            user_id="delegate",
+            team_id="selected",
+            budget_id="member-budget",
+            litellm_budget_table=LiteLLM_BudgetTable(
+                budget_id="member-budget", allowed_models=["first", "blocked"], rpm_limit=4, tpm_limit=40
+            ),
+        )
+    }
+    request = entry.request()
+    auth = await user_api_key_auth(request)
+    listing = await proxy_server.model_list(request, auth)
+    assert {row["id"] for row in listing["data"]} == {"first", "shortcut"}
+    assert (auth.team_rpm_limit, auth.team_tpm_limit) == (12, 120)
+    assert (auth.team_member_rpm_limit, auth.team_member_tpm_limit) == (4, 40)
+    allowed = await user_api_key_auth(entry.request("first"))
+    assert (allowed.team_member_rpm_limit, allowed.team_member_tpm_limit) == (4, 40)
+    for denied in ("second", "blocked"):
+        with pytest.raises(ConnectedAdmissionError, match="gateway_permission_denied"):
+            await user_api_key_auth(entry.request(denied))
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("changed", ["revision", "generation"])
+async def test_connected_dispatch_rejects_stale_policy_without_reclaiming_or_reserving(
+    connected_model_entry, monkeypatch: pytest.MonkeyPatch, changed: str
+):
+    from litellm.proxy import proxy_server
+    from litellm.proxy.auth.connected_app_admission import ConnectedAdmissionError
+    from litellm.proxy.auth.connected_app_models import dispatch_connected_model
+    from litellm.proxy.spend_tracking import budget_reservation
+
+    entry = connected_model_entry
+    entry.user["max_budget"] = 10.0
+    entry.publish()
+    reservation = {"reserved_cost": 1.0}
+    hold = AsyncMock(return_value=reservation)
+    monkeypatch.setattr(budget_reservation, "_native_budget_plan", hold)
+    request = entry.request("first")
+    auth = await user_api_key_auth(request)
+    assert auth.budget_reservation is reservation
+    assert len(entry.claims) == hold.await_count == 1
+
+    entry.current[changed] = 2 if changed == "revision" else "new-generation"
+    with pytest.raises(ConnectedAdmissionError, match="gateway_policy_unavailable"):
+        await dispatch_connected_model(request, {"model": "first"}, "acompletion", proxy_server.llm_router, auth)
+    assert len(entry.claims) == hold.await_count == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("model", [None, "first"])
+async def test_connected_model_entry_denies_dangling_team_group_even_with_direct_access(connected_model_entry, model):
+    from litellm.proxy.auth.connected_app_admission import ConnectedAdmissionError
+
+    entry = connected_model_entry
+    entry.team["access_group_ids"] = ["removed-group"]
+    entry.publish()
+    with pytest.raises(ConnectedAdmissionError, match="gateway_policy_unavailable"):
+        await user_api_key_auth(entry.request(model))
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("change", ["renamed", "removed"])
+async def test_connected_entry_does_not_inherit_cached_access_group_rule(
+    connected_model_entry, rust_auth_stores: RustAuthStores, change: str
+):
+    from litellm.proxy import proxy_server
+    from litellm.proxy._types import LiteLLM_AccessGroupTable
+    from litellm.proxy.auth.access_group_rules import access_group_ids_for_identity
+    from litellm.proxy.auth.connected_app_admission import ConnectedAdmissionError
+
+    entry = connected_model_entry
+    entry.team["models"] = ["first"]
+    entry.publish()
+    group = LiteLLM_AccessGroupTable(
+        access_group_id="rule-id", access_group_name="original", access_model_names=["second"]
+    )
+    cache = proxy_server.user_api_key_cache
+    cache.set_cache(AuthObject.access_group_rule_name("original"), group, model_type=LiteLLM_AccessGroupTable)
+    cache.set_cache(AuthObject.access_group("rule-id"), group, model_type=LiteLLM_AccessGroupTable)
+    proxy_server.general_settings["access_group_rules"] = [
+        {"attribute": "user_id", "equals": "delegate", "access_group": "original"}
+    ]
+    ordinary = UserAPIKeyAuth(user_id="delegate")
+    assert await access_group_ids_for_identity(ordinary) == ("rule-id",)
+
+    rust_auth_stores.access_group.writer = (
+        {"rule-id": {**group.model_dump(), "access_group_name": "renamed"}} if change == "renamed" else {}
+    )
+    request = entry.request()
+    auth = await user_api_key_auth(request)
+    assert not auth.access_group_ids
+    listed = await proxy_server.model_list(request, auth)
+    assert {row["id"] for row in listed["data"]} == {"first", "shortcut"}
+    with pytest.raises(ConnectedAdmissionError, match="gateway_permission_denied"):
+        await user_api_key_auth(entry.request("second"))
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("route", ["/mcp-rest/tools/list", "/skill-hub/skills", "/v1/agents"])
+async def test_delegated_finalizer_does_not_apply_model_credential_guard_to_resources(
     monkeypatch: pytest.MonkeyPatch,
     rust_auth_stores: RustAuthStores,
+    route: str,
 ) -> None:
-    route = "/mcp-rest/tools/list"
     auth = UserAPIKeyAuth(user_id="delegate", team_id="selected", request_route=route)
     auth.requires_fresh_policy = True
     auth.is_delegated = True

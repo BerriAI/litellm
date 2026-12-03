@@ -1336,6 +1336,7 @@ async def common_checks(
     strict_policy: bool = False,
     team_membership: LiteLLM_TeamMembership | None = None,
     team_membership_loaded: bool = False,
+    delegated_model_permissions: "DelegatedModelPermissions | None" = None,
 ) -> bool:
     """
     Common checks across jwt + key-based auth.
@@ -1491,7 +1492,9 @@ async def common_checks(
         raise Exception(f"Team={team_object.team_id} is blocked. Update via `/team/unblock` if you're an admin.")
 
     # 2. If team can call model (or key's access_group_ids grant it)
-    if _model and team_object:
+    if _model and delegated_model_permissions is not None:
+        await delegated_model_permissions.check(_model, llm_router)
+    if _model and team_object and delegated_model_permissions is None:
         if delegated_model_scope and SpecialModelNames.no_default_models.value in team_object.models:
             raise _delegated_default_model_denial(_model)
         with tracer.trace("litellm.proxy.auth.common_checks.can_team_access_model"):
@@ -1518,7 +1521,7 @@ async def common_checks(
                     raise
 
     # 2.2. If team member has per-member model scope, enforce it
-    if _model and team_object and valid_token and valid_token.user_id:
+    if _model and team_object and valid_token and valid_token.user_id and delegated_model_permissions is None:
         with tracer.trace("litellm.proxy.auth.common_checks.check_team_member_model_access"):
             await check_team_member_model_access(
                 model=_model,
@@ -1638,7 +1641,7 @@ async def common_checks(
         proxy_logging_obj=proxy_logging_obj,
     )
 
-    if _model and user_object is not None:
+    if _model and user_object is not None and delegated_model_permissions is None:
         if team_object is not None and delegated_model_scope:
             can_object_call_model(
                 model=_model,
@@ -1659,7 +1662,7 @@ async def common_checks(
                     key_model_aliases=key_model_aliases_for_auth_check(valid_token),
                 )
 
-    if _model and delegated_model_scope:
+    if _model and delegated_model_scope and delegated_model_permissions is None:
         _check_delegated_model_permissions(_model, llm_router, user_object, team_object, org_object)
 
     if end_user_object is not None and end_user_object.models:
@@ -1925,6 +1928,40 @@ async def common_checks(
 
 def _default_internal_user_params() -> Mapping[str, object]:
     return litellm.default_internal_user_params or {}
+
+
+@dataclass(frozen=True, slots=True)
+class DelegatedModelPermissions:
+    user: LiteLLM_UserTable | None
+    team: LiteLLM_TeamTable | None
+    organization: LiteLLM_OrganizationTable | None
+    membership: LiteLLM_TeamMembership | None
+    access_groups: tuple[LiteLLM_AccessGroupTable, ...]
+
+    async def check(self, model: str | list[str], router: Router | None) -> None:
+        team: Final = self.team
+        if team is not None:
+            if SpecialModelNames.no_default_models.value in team.models:
+                raise _delegated_default_model_denial(model)
+            await can_team_access_model(model, team, router, access_groups=self.access_groups)
+            _check_loaded_team_member_model_access(
+                model, team, router, self.membership, delegated=True, key_model_aliases=None
+            )
+            if self.user is not None:
+                can_object_call_model(
+                    model=model,
+                    llm_router=router,
+                    models=[
+                        name
+                        for name in self.user.models  # pyright: ignore[reportUnknownMemberType]  # persisted user model names are a legacy untyped list
+                        if isinstance(name, str) and name != SpecialModelNames.no_default_models.value
+                    ],
+                    team_id=team.team_id,
+                    object_type="user",
+                )
+        else:
+            await can_user_call_model(model, router, self.user)
+        _check_delegated_model_permissions(model, router, self.user, team, self.organization)
 
 
 def _check_delegated_model_permissions(
@@ -6155,6 +6192,7 @@ async def can_team_access_model(
     prisma_client: DatabaseClient | None = None,
     *,
     check_db_only: bool = False,
+    access_groups: tuple[LiteLLM_AccessGroupTable, ...] | None = None,
 ) -> Literal[True]:
     """
     Returns True if the team can access a specific model.
@@ -6176,10 +6214,20 @@ async def can_team_access_model(
         # Fallback: check team's access_group_ids
         team_access_group_ids: Final = (team_object.access_group_ids or []) if team_object else []
         if team_access_group_ids:
-            models_from_groups: Final = await get_models_from_access_groups(
-                access_group_ids=team_access_group_ids,
-                prisma_client=prisma_client,
-                check_db_only=check_db_only,
+            models_from_groups: Final = (
+                list(
+                    chain.from_iterable(
+                        group.access_model_names
+                        for group in access_groups
+                        if group.access_group_id in team_access_group_ids
+                    )
+                )
+                if access_groups is not None
+                else await get_models_from_access_groups(
+                    access_group_ids=team_access_group_ids,
+                    prisma_client=prisma_client,
+                    check_db_only=check_db_only,
+                )
             )
             if models_from_groups:
                 return can_object_call_model(
@@ -7867,8 +7915,25 @@ async def check_team_member_model_access(
             user_api_key_cache=user_api_key_cache,
             proxy_logging_obj=proxy_logging_obj,
         )
-    loaded_membership = team_membership
+    _check_loaded_team_member_model_access(
+        model,
+        team_object,
+        llm_router,
+        team_membership,
+        delegated=valid_token.is_delegated,
+        key_model_aliases=key_model_aliases,
+    )
 
+
+def _check_loaded_team_member_model_access(
+    model: str | list[str],
+    team_object: LiteLLM_TeamTable,
+    llm_router: RegistryReader | None,
+    loaded_membership: LiteLLM_TeamMembership | None,
+    *,
+    delegated: bool,
+    key_model_aliases: Mapping[str, str] | None,
+) -> None:
     if (
         loaded_membership is None
         or loaded_membership.litellm_budget_table is None
@@ -7877,7 +7942,7 @@ async def check_team_member_model_access(
         return  # no per-member restriction — inherit team-level check
 
     member_allowed_models: Final[list[str]] = loaded_membership.litellm_budget_table.allowed_models
-    if valid_token.is_delegated and SpecialModelNames.no_default_models.value in member_allowed_models:
+    if delegated and SpecialModelNames.no_default_models.value in member_allowed_models:
         raise _delegated_default_model_denial(model)
     try:
         can_object_call_model(
@@ -7890,7 +7955,7 @@ async def check_team_member_model_access(
         )
     except ProxyException:
         internal_message: Final = (
-            f"Team member not allowed to access model. User={valid_token.user_id}, Team={team_object.team_id}, "
+            f"Team member not allowed to access model. User={loaded_membership.user_id}, Team={team_object.team_id}, "
             f"Model={model}. Allowed member models = {member_allowed_models}"
         )
         raise ModelAccessDeniedProxyException(

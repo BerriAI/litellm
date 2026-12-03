@@ -46,6 +46,7 @@ from litellm.integrations.otel.runtime import (
 from litellm.litellm_core_utils.core_helpers import as_str_mapping, attribute_or_none
 from litellm.litellm_core_utils.dd_tracing import tracer
 from litellm.litellm_core_utils.routing_common_utils import resolve_model_group_alias
+from litellm.models.access_group import LiteLLM_AccessGroupTable
 from litellm.models.end_user import LiteLLM_EndUserTable
 from litellm.models.organization import LiteLLM_OrganizationTable
 from litellm.models.team import LiteLLM_TeamRebuiltFromToken
@@ -57,6 +58,7 @@ from litellm.proxy.auth.access_group_rules import access_group_ids_for_identity
 from litellm.proxy.auth.app_auth import resolve_app_hierarchy
 from litellm.proxy.auth.auth_checks import (  # noqa: F401  # legacy module exports
     AccessGroupNotFoundError,
+    DelegatedModelPermissions,
     TeamNotFoundError,
     _cache_key_object,  # pyright: ignore[reportPrivateUsage,reportUnusedImport]  # backwards-compatible package export
     _can_object_call_model,  # pyright: ignore[reportPrivateUsage,reportUnusedImport]  # backwards-compatible package export
@@ -248,7 +250,6 @@ if TYPE_CHECKING:
     from opentelemetry.trace import Span as _Span
 
     from litellm.proxy.auth.host.python import PythonAuthHost
-    from litellm.proxy.db.connected_app_model_policy import ConnectedModelPolicy
     from litellm.rust_bridge._rust import RustAuthOutcome, RustAuthSettings
 
 try:
@@ -679,6 +680,17 @@ async def normalize_model_for_auth(
     request: Request | None,
     route: str,
 ) -> None:
+    if valid_token.is_delegated:
+        from litellm.proxy.auth.connected_app_models import require_connected_model_name
+        from litellm.proxy.common_utils.model_listing_utils import dispatched_model
+        from litellm.proxy.proxy_server import request_caller_aliases
+
+        requested: Final = request_data.get("model")
+        if isinstance(requested, str):
+            require_connected_model_name(requested)
+            target: Final = dispatched_model(requested, await request_caller_aliases(valid_token))
+            request_data["model"] = target  # rebind-ok: dispatch uses the same normalized model as authorization
+        return
     await _normalize_claude_model(request_data, valid_token, request, route)
     await _resolve_router_settings_model_group_alias(request_data, valid_token, request, route)
     _resolve_codex_native_chatgpt_model(request_data, valid_token, request, route)
@@ -2849,7 +2861,7 @@ async def run_centralized_common_checks(
     *,
     force_virtual_key_checks: bool = False,
     sub_call: bool = False,
-) -> None:
+) -> DelegatedModelPermissions | None:
     """Run ``common_checks`` once at the ``user_api_key_auth`` wrapper
     boundary, regardless of which ``user_api_key_auth_builder`` path
     returned. This is the single invariant enforcement point for key
@@ -3131,8 +3143,9 @@ async def run_centralized_common_checks(
         if delegated_membership_loaded and team_object is not None and user_api_key_auth_obj.user_id is not None
         else None
     )
+    access_groups: tuple[LiteLLM_AccessGroupTable, ...] = ()
     if strict:
-        user_object = await _load_strict_principal_permissions(
+        user_object, access_groups = await _load_strict_principal_permissions(
             user_api_key_auth_obj, team_object, user_object, prisma_client, user_api_key_cache
         )
         if user_api_key_auth_obj.is_delegated and team_object is not None:
@@ -3157,6 +3170,8 @@ async def run_centralized_common_checks(
                     grants, object_permission=team_object.object_permission
                 )
     if user_object is not None:
+        if delegated_model_path:
+            user_api_key_auth_obj.apply_delegated_user_rate_limits(user_object.rpm_limit, user_object.tpm_limit)
         if strict:
             user_api_key_auth_obj.apply_user_model_max_budget(user_object.model_max_budget)
         user_api_key_auth_obj.apply_user_semantic_cache_params(
@@ -3182,6 +3197,16 @@ async def run_centralized_common_checks(
         proxy_logging_obj=proxy_logging_obj,
         strict=strict,
     )
+    delegated_permissions: Final = (
+        DelegatedModelPermissions(user_object, team_object, org_object, delegated_membership, access_groups)
+        if strict and delegated_model_path
+        else None
+    )
+    if delegated_permissions is not None:
+        await normalize_model_for_auth(request_data, user_api_key_auth_obj, request, route)
+        from litellm.proxy.auth.connected_app_models import bind_connected_deployment_ceiling
+
+        bind_connected_deployment_ceiling(request, request_data, user_api_key_auth_obj, llm_router)
     if user_api_key_auth_obj.is_delegated and org_object is not None and RouteChecks.runs_inference_checks(route):
         org_budget: Final = org_object.litellm_budget_table
         if org_budget is not None and org_budget.model_max_budget and not RouteChecks.is_unbilled_route(route):
@@ -3315,6 +3340,7 @@ async def run_centralized_common_checks(
             strict_policy=strict,
             team_membership=delegated_membership,
             team_membership_loaded=delegated_membership_loaded,
+            delegated_model_permissions=delegated_permissions,
         )
         if not skip_budget_checks:
             models: Final = get_model_names_for_budget_checks(
@@ -3415,6 +3441,7 @@ async def run_centralized_common_checks(
         )
     finally:
         release_spend_counter_batch()
+    return delegated_permissions
 
 
 _run_centralized_common_checks: Final = run_centralized_common_checks
@@ -3435,7 +3462,7 @@ async def _load_strict_principal_permissions(
     user: LiteLLM_UserTable | None,
     prisma_client: PrismaClient | None,
     cache: UserApiKeyCache,
-) -> LiteLLM_UserTable | None:
+) -> tuple[LiteLLM_UserTable | None, tuple[LiteLLM_AccessGroupTable, ...]]:
     if prisma_client is None:
         raise HTTPException(status_code=503, detail="Principal policy is unavailable")
     if auth.object_permission_id is not None:
@@ -3443,7 +3470,7 @@ async def _load_strict_principal_permissions(
             await get_object_permission(auth.object_permission_id, prisma_client, cache, check_db_only=True)
         )
     try:
-        await get_access_group_tables(
+        access_groups: Final = await get_access_group_tables(
             tuple(dict.fromkeys([*(auth.access_group_ids or ()), *((team.access_group_ids or ()) if team else ())])),
             prisma_client=prisma_client,
             user_api_key_cache=cache,
@@ -3455,9 +3482,9 @@ async def _load_strict_principal_permissions(
             raise HTTPException(status_code=503, detail="Referenced access group policy is unavailable") from exc
         raise
     if user is None or user.object_permission_id is None:
-        return user
+        return user, access_groups
     permission: Final = await get_object_permission(user.object_permission_id, prisma_client, cache, check_db_only=True)
-    return user.model_copy(update={"object_permission": permission})
+    return user.model_copy(update={"object_permission": permission}), access_groups
 
 
 async def _noop_none() -> None:
@@ -3525,7 +3552,6 @@ async def reserve_budget_after_common_checks(
     end_user_id: str | None = None,
     end_user_object: LiteLLM_EndUserTable | None = None,
     request: Request | None = None,
-    connected_policy: "ConnectedModelPolicy | None" = None,
     team_membership: LiteLLM_TeamMembership | None = None,
     team_membership_loaded: bool = False,
 ) -> None:
@@ -3566,7 +3592,6 @@ async def reserve_budget_after_common_checks(
             raw_body=await read_raw_json_body(request=request),
             path_params=reservation_path_params,
             request=request,
-            connected_policy=connected_policy,
             team_membership=team_membership,
             team_membership_loaded=team_membership_loaded,
         )
@@ -3639,7 +3664,8 @@ async def _authorize_authenticated_request(
     """
     ## ENSURE DISABLE ROUTE WORKS ACROSS ALL USER AUTH FLOWS ##
     RouteChecks.should_call_route(route=route, valid_token=user_api_key_auth_obj, request=request)
-    await normalize_model_for_auth(request_data, user_api_key_auth_obj, request, route)
+    if not user_api_key_auth_obj.is_delegated:
+        await normalize_model_for_auth(request_data, user_api_key_auth_obj, request, route)
 
     from litellm.proxy.auth.auth_checks import dashboard_model_billing_auth
     from litellm.proxy.proxy_server import llm_router as billing_router

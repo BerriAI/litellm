@@ -87,6 +87,7 @@ from litellm.litellm_core_utils.bug_report import (
 from litellm.llms.gemini.empty_image_response import ImageRefusalError, UnservedImageError, is_answer_without_an_image
 from litellm.proxy._types import (
     CommonProxyErrors,
+    ModelAccessDeniedProxyException,
     ProxyErrorTypes,
     ProxyException,
     SpendLogsMetadata,
@@ -97,6 +98,7 @@ from litellm.proxy.auth.password_policy import MIN_ALLOWED_LENGTH
 from litellm.proxy.bug_report_config import build_proxy_bug_report
 from litellm.proxy.common_utils.fips import fips_mode_active
 from litellm.proxy.common_utils.hook_cache import HookCache
+from litellm.proxy.common_utils.model_listing_utils import CallerAliases, dispatched_model
 from litellm.proxy.common_utils.openai_error_payload import (
     attribute_of,
     error_status_code,
@@ -407,6 +409,7 @@ if TYPE_CHECKING:
     from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
     from litellm.llms.base_llm.guardrail_translation.base_translation import BaseTranslation
     from litellm.models.team import LiteLLM_TeamTableCachedObj
+    from litellm.proxy.auth.auth_checks import DelegatedModelPermissions
     from litellm.proxy.db.autorouter_session_rollup import AutoRouterTurnTransaction, UnwrittenTurns
     from litellm.proxy.db.baseline_accounting import BaselineAccountingRecord
     from litellm.proxy.db.model_usage_rollup import ModelUsageTransaction
@@ -10956,6 +10959,8 @@ async def get_available_models_for_user(
     return_wildcard_routes: bool = False,
     user_api_key_cache: Optional["UserApiKeyCache"] = None,
     resolve_agent_ceiling: CeilingResolver = resolve_agent_access_group_ceiling,
+    delegated_permissions: "DelegatedModelPermissions | None" = None,
+    caller_aliases: CallerAliases | None = None,
 ) -> list[str]:
     """
     Get the list of models available to a user based on their API key and team permissions.
@@ -10985,6 +10990,36 @@ async def get_available_models_for_user(
         get_team_models,
         run_model_listing,
     )
+
+    if delegated_permissions is not None and llm_router is not None:
+        registry: Final = llm_router.registry()
+        names: Final = registry.names(team_id=user_api_key_dict.team_id)
+
+        async def permitted(name: str) -> bool:
+            try:
+                await delegated_permissions.check(
+                    dispatched_model(name, caller_aliases) if caller_aliases is not None else name, llm_router
+                )
+            except ModelAccessDeniedProxyException:
+                return False
+            return True
+
+        allowed: Final = [name for name in names if await permitted(name)]
+        return await run_model_listing(
+            partial(
+                get_complete_model_list,
+                key_models=(),
+                team_models=(),
+                proxy_model_list=allowed,
+                user_model=None,
+                infer_model_from_keys=False,
+                return_wildcard_routes=False,
+                llm_router=llm_router,
+                model_access_groups=registry.access_groups(),
+                team_id=user_api_key_dict.team_id,
+                expand_wildcard_routes=False,
+            )
+        )
 
     # Get proxy model list and access groups
     if llm_router is None:

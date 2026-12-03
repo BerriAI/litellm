@@ -10,7 +10,7 @@ from datetime import datetime, timedelta, timezone
 from functools import lru_cache, partial
 from itertools import accumulate, chain, product
 from types import MappingProxyType
-from typing import TYPE_CHECKING, Final, Literal, NoReturn, SupportsFloat, SupportsIndex, SupportsInt, TypeAlias
+from typing import Final, Literal, NoReturn, SupportsFloat, SupportsIndex, SupportsInt, TypeAlias
 
 from fastapi import HTTPException, Request, status
 from pydantic import ConfigDict, TypeAdapter
@@ -102,9 +102,6 @@ from litellm.types.proxy.model_access_group_budget import ModelAccessGroupBudget
 from litellm.types.router import DeploymentPricing, DeploymentTypedDict, ModelGroupInfo
 from litellm.types.utils import CallTypes, LlmProviders
 from litellm.utils import ProviderConfigManager
-
-if TYPE_CHECKING:
-    from litellm.proxy.db.connected_app_model_policy import ConnectedModelPolicy
 
 
 @dataclass
@@ -284,7 +281,6 @@ async def reserve_budget_for_request(
     raw_body: bytes | None = None,
     path_params: Mapping[str, object] | None = None,
     request: Request | None = None,
-    connected_policy: ConnectedModelPolicy | None = None,
     team_membership: LiteLLM_TeamMembership | None = None,
     team_membership_loaded: bool = False,
 ) -> dict[str, object] | None:
@@ -316,7 +312,6 @@ async def reserve_budget_for_request(
         end_user_id=end_user_id,
         end_user_object=end_user_object,
         apply_user_budget_to_team_keys=apply_user_budget_to_team_keys,
-        connected_policy=connected_policy,
         strict_policy=valid_token.requires_fresh_policy,
         team_membership=team_membership,
         team_membership_loaded=team_membership_loaded,
@@ -706,14 +701,10 @@ async def _get_budget_counters(
     end_user_id: str | None = None,
     end_user_object: object = None,
     apply_user_budget_to_team_keys: bool = False,
-    connected_policy: ConnectedModelPolicy | None = None,
     strict_policy: bool = False,
     team_membership: LiteLLM_TeamMembership | None = None,
     team_membership_loaded: bool = False,
 ) -> list[_BudgetCounter]:
-    if connected_policy is not None:
-        return list(_connected_budget_counters(connected_policy))
-
     counters: Final[list[_BudgetCounter]] = []
 
     if valid_token.customer_hierarchy is not None:
@@ -856,38 +847,6 @@ async def _get_budget_counters(
         counters.append(project_counter)
 
     return counters
-
-
-def _connected_budget_counters(policy: ConnectedModelPolicy) -> Sequence[_BudgetCounter]:
-    user_id, team_id, org_id = policy.user_id, policy.team_id, policy.organization_id
-    now: Final = datetime.now(timezone.utc)
-    scopes: Final = (
-        ("User", user_id, user_counter(user_id), policy.user),
-        ("Team", team_id, team_counter(team_id), policy.team) if team_id is not None else None,
-        ("TeamMember", f"{user_id}:{team_id}", team_member_counter(user_id, team_id), policy.member)
-        if team_id is not None
-        else None,
-        ("Organization", org_id, org_counter(org_id), policy.organization) if org_id is not None else None,
-    )
-    caps: Final = list[_BudgetCounter]()
-    for scope in scopes:
-        if scope is None:
-            continue
-        entity_type, entity_id, key, limits = scope
-        if limits is not None and (cap := limits.effective_max_budget(now)) is not None and cap > 0:
-            caps.append(_BudgetCounter(key, cap, limits.spend, entity_type, entity_id))
-    caps.extend(
-        _get_budget_limit_counters(
-            partial(user_window_counter, user_id), "User", user_id, policy.user.budget_limits, 0.0
-        )
-    )
-    if team_id is not None and policy.team is not None:
-        caps.extend(
-            _get_budget_limit_counters(
-                partial(team_window_counter, team_id), "Team", team_id, policy.team.budget_limits, policy.team.spend
-            )
-        )
-    return caps
 
 
 async def _get_end_user_budget_counter(

@@ -1240,24 +1240,6 @@ class _PROXY_VirtualKeyModelMaxBudgetLimiter(RouterBudgetLimiting):
             )
         return True
 
-    async def require_primary_model_budget(
-        self,
-        entity_type: Litellm_EntityType,
-        entity_id: str,
-        team_id: str | None,
-        model_max_budget: Mapping[str, object],
-        model: str,
-    ) -> None:
-        await self._is_entity_within_model_budget(
-            entity_type=entity_type,
-            entity_id=entity_id,
-            team_id=team_id,
-            model_max_budget=model_max_budget,
-            model=model,
-            exceeded_message=f"Connected model budget exceeded for {model}",
-            strict=True,
-        )
-
     @staticmethod
     def _validate_primary_model_budgets(model_max_budget: Mapping[str, object]) -> None:
         for value in model_max_budget.values():

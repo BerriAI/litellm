@@ -22,7 +22,7 @@ def _request(method, path, *headers, root_path=""):
 
 
 def test_connected_decision_rejects_dispatch_at_local_deadline():
-    decision = ConnectedDecision({}, "gateway", 1, "2026-01-01T00:00:00Z", "2026-01-01T00:10:00Z", None, 25.0)
+    decision = ConnectedDecision({}, "gateway", 1, "2026-01-01T00:00:00Z", "2026-01-01T00:10:00Z", 25.0)
     decision.require_unexpired(24.99)
     with pytest.raises(ConnectedAppPolicyUnavailable, match="decision is stale"):
         decision.require_unexpired(25.0)

@@ -31,7 +31,6 @@ from litellm.proxy._types import (
 from litellm.proxy.common_utils.timezone_utils import BudgetResetSettings, get_budget_window_reset_fields
 from litellm.proxy.common_utils.user_api_key_cache import UserApiKeyCache
 from litellm.proxy.auth.user_api_key_auth import reserve_budget_after_common_checks
-from litellm.proxy.db.connected_app_model_policy import ConnectedLimits, ConnectedModelPolicy
 from litellm.proxy.spend_tracking import budget_reservation
 from litellm.proxy.spend_tracking.budget_reservation import (
     DEFAULT_MAX_OUTPUT_TOKENS_FALLBACK,
@@ -294,47 +293,6 @@ async def test_user_reservation_includes_each_window_only_when_user_budget_appli
         {user_counter("u"), user_window_counter("u", "1h"), user_window_counter("u", "30d")} if expected else set()
     )
 
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize(
-    "member",
-    [
-        None,
-        ConnectedLimits(max_budget=5, spend=3, budget_duration="1d", rollover_max_budget=8, rollover_credit=2),
-    ],
-)
-async def test_connected_reservation_uses_only_primary_context_limits(member: ConnectedLimits | None) -> None:
-    cache: Final = UserApiKeyCache()
-    policy: Final = ConnectedModelPolicy(
-        user_id="u",
-        team_id="t",
-        organization_id="o",
-        user=ConnectedLimits(max_budget=8, spend=2),
-        team=ConnectedLimits(max_budget=12, spend=5),
-        member=member,
-        organization=ConnectedLimits(max_budget=15, spend=6),
-        aliases={},
-        registry_generation="revision",
-    )
-    counters: Final = await _get_budget_counters(
-        request_body={},
-        valid_token=UserAPIKeyAuth(user_id="u", team_id="t", org_id="o"),
-        team_object=LiteLLM_TeamTable(team_id="t", max_budget=99),
-        user_object=LiteLLM_UserTable(user_id="u", max_budget=99),
-        prisma_client=None,
-        user_api_key_cache=cache,
-        proxy_logging_obj=ProxyLogging(user_api_key_cache=DualCache()),
-        connected_policy=policy,
-    )
-    assert {
-        counter.entity_type: (counter.entity_id, counter.max_budget, counter.fallback_spend) for counter in counters
-    } == {
-        "User": ("u", 8, 2),
-        "Team": ("t", 12, 5),
-        "Organization": ("o", 15, 6),
-        **({"TeamMember": ("u:t", 7, 3)} if member is not None else {}),
-    }
-    assert all(counter.source_cache_key is None for counter in counters)
 
 
 async def _reserve(route: str) -> dict | None:

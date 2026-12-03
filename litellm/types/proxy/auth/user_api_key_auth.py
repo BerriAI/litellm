@@ -307,6 +307,10 @@ class UserAPIKeyAuth(LiteLLM_VerificationTokenView):  # the expected response ob
         if self.is_delegated:
             self.user_role = LitellmUserRoles.INTERNAL_USER
 
+    def apply_delegated_user_rate_limits(self, rpm_limit: int | None, tpm_limit: int | None) -> None:
+        self.user_rpm_limit = rpm_limit
+        self.user_tpm_limit = tpm_limit
+
     def apply_delegated_team_grants(
         self, grants: "TeamGrants", *, object_permission: LiteLLM_ObjectPermissionTable | None
     ) -> None:

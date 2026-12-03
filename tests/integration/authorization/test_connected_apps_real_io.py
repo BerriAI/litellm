@@ -1,5 +1,8 @@
 import asyncio
 import json
+import os
+import subprocess
+import sys
 from collections.abc import AsyncIterator, Iterator
 from datetime import datetime, timedelta, timezone
 from hashlib import sha256
@@ -13,11 +16,12 @@ import psycopg
 import pytest
 import pytest_asyncio
 from cryptography.hazmat.primitives.asymmetric import ec
+from starlette.requests import Request
 
 from litellm.proxy.auth.auth_checks import OrganizationNotFoundError, get_org_object_for_request
 from litellm.proxy.auth.connected_app_proofs import sha256_b64
 from litellm.proxy.common_utils.user_api_key_cache import UserApiKeyCache
-from litellm.proxy.db.connected_app_model_policy import read_model_policy, read_registry_rows, registry_generation
+from litellm.proxy.db.connected_app_model_policy import read_registry_rows, registry_generation
 from litellm.proxy.db.connected_app_tokens import (
     InvalidGrant,
     authenticate_client,
@@ -35,7 +39,10 @@ from litellm.proxy.db.connected_apps import (
     ConnectedAppRepository,
     PublicKey,
 )
+from litellm.proxy.spend_tracking.budget_reservation import release_budget_reservation
 from litellm.proxy.utils import PrismaClient
+from litellm.redis.stores.connection import connect
+from litellm.redis.stores.spend_counters import SpendCounterStore, user_counter
 from litellm.repositories.database import Database
 from tests.integration._support.database import scratch_database
 
@@ -119,9 +126,7 @@ async def test_strict_organization_bridge_routes_around_distinct_stale_reader() 
         db = await Database.open(prisma, writer, reader, writer_connections=2, reader_connections=2)
         try:
             ordinary = await get_org_object_for_request("org", prisma, UserApiKeyCache(), None, None)
-            strict = await get_org_object_for_request(
-                "org", prisma, UserApiKeyCache(), None, None, check_db_only=True
-            )
+            strict = await get_org_object_for_request("org", prisma, UserApiKeyCache(), None, None, check_db_only=True)
             assert ordinary is not None and ordinary.organization_alias == "stale reader"
             assert strict is not None and strict.organization_alias == "writer"
         finally:
@@ -205,7 +210,6 @@ async def test_connected_agent_scopes_survive_nullable_grant_arrays(
             0,
             now.isoformat(),
             (now + timedelta(seconds=25)).isoformat(),
-            None,
             monotonic() + 25,
         )
         assert tuple(agent.agent_id for agent in await connected_agents(decision)) == ("shared",)
@@ -272,15 +276,13 @@ def test_policy_revisions_commit_with_changes_and_ignore_spend(database: str) ->
 
 
 @pytest.mark.asyncio
-async def test_connected_primary_model_policy_reads_selected_team_and_optional_limits(
+async def test_connected_registry_generation_tracks_primary_rows(
     database: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     from prisma import Prisma
 
     import litellm
     from litellm.proxy import proxy_server
-    from litellm.proxy.auth.connected_app_models import connected_model_auth
-    from litellm.proxy.litellm_pre_call_utils import add_guardrails_from_auth_metadata
     from litellm.proxy.proxy_server import ProxyConfig
     from litellm.router_api import ChangeSet
 
@@ -316,20 +318,7 @@ async def test_connected_primary_model_policy_reads_selected_team_and_optional_l
     async with Prisma(datasource={"url": database}) as db:
         repository = ConnectedAppRepository(cast(PrismaClient, Writer(db)))
         async with repository.transaction(issuance=True) as tx:
-            original = await read_model_policy(tx, user_id="u", team_id="t")
             registry_before = await read_registry_rows(tx)
-        assert (original.user_id, original.team_id, original.member) == ("u", "t", None)
-        assert original.aliases == {"alias": "allowed-model"}
-        assert original.access_group_models == ("group-model",)
-        assert original.object_permission_models == (("allowed-model",),)
-        data = {"metadata": {}}
-        auth = connected_model_auth(original, "/v1/chat/completions")
-        assert auth.team_metadata == {"guardrails": ["team_guardrail"]}
-        assert original.user.metadata == {"cache_params": {"enabled": False}}
-        assert auth.user_semantic_cache_params is not None
-        assert auth.user_semantic_cache_params.enabled is False
-        add_guardrails_from_auth_metadata(auth, data, "metadata")
-        assert data == {"metadata": {"guardrails": ["team_guardrail"]}}
         with psycopg.connect(database) as conn:
             conn.execute(
                 """INSERT INTO "LiteLLM_BudgetTable" VALUES ('member-budget', 25.0, ARRAY['allowed-model'], 6);
@@ -340,11 +329,8 @@ async def test_connected_primary_model_policy_reads_selected_team_and_optional_l
                    INSERT INTO "LiteLLM_Config" VALUES ('router_settings', '{"num_retries": 0}');"""
             )
         async with repository.transaction(issuance=True) as tx:
-            changed = await read_model_policy(tx, user_id="u", team_id="t")
             registry_after = await read_registry_rows(tx)
         assert registry_before.models == registry_before.credentials == ()
-        assert registry_before.database_generation == original.registry_generation
-        assert registry_after.database_generation == changed.registry_generation
         assert tuple(model.model_id for model in registry_after.models) == ("deployment",)
         assert tuple(credential["credential_name"] for credential in registry_after.credentials) == ("provider",)
         assert registry_after.router_settings == {"num_retries": 0}
@@ -355,7 +341,7 @@ async def test_connected_primary_model_policy_reads_selected_team_and_optional_l
         try:
             await proxy_config.reconcile_connected_registry(cast(PrismaClient, Writer(db)), router, load_models=True)
             assert proxy_config.loaded_connected_generation(router) == registry_generation(
-                changed.registry_generation, "startup-digest"
+                registry_after.database_generation, "startup-digest"
             )
             assert router.registry().deployment("deployment") is not None
             assert [credential.credential_name for credential in litellm.credential_list] == ["provider"]
@@ -363,27 +349,183 @@ async def test_connected_primary_model_policy_reads_selected_team_and_optional_l
             assert proxy_config.loaded_connected_generation(router) is None
         finally:
             router.retire()
-        assert changed.member is not None
-        assert (changed.member.models, changed.member.rpm_limit, changed.member.max_budget, changed.member.spend) == (
-            ("allowed-model",),
-            6,
-            25.0,
-            3.0,
+        assert registry_after.database_generation != registry_before.database_generation
+
+
+@pytest.mark.asyncio
+async def test_connected_entry_uses_primary_policy_and_rechecks_revision(monkeypatch: pytest.MonkeyPatch) -> None:
+    import litellm
+    from litellm.proxy import proxy_server
+    from litellm.proxy.auth import connected_app_oauth
+    from litellm.proxy.auth.connected_app_admission import ConnectedAdmissionError
+    from litellm.proxy.auth.connected_app_models import dispatch_connected_model
+    from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
+
+    issuer = "https://gw.example"
+    sender = ec.generate_private_key(ec.SECP256R1())
+    jwk = jwt.algorithms.ECAlgorithm.to_jwk(sender.public_key(), as_dict=True)
+    dpop = PublicKey(sha256_b64(json.dumps(jwk, sort_keys=True, separators=(",", ":")).encode()), json.dumps(jwk))
+    token = new_secret("llmca_at_")
+    scopes = ["models:read", "models:invoke"]
+
+    def request(method: str, path: str) -> Request:
+        proof = jwt.encode(
+            {
+                "htm": method,
+                "htu": issuer + path,
+                "iat": int(datetime.now(timezone.utc).timestamp()),
+                "jti": str(uuid4()),
+                "ath": sha256_b64(token.encode()),
+            },
+            sender,
+            algorithm="ES256",
+            headers={"typ": "dpop+jwt", "jwk": jwk},
         )
-        assert changed.registry_generation != original.registry_generation
-        with psycopg.connect(database) as conn:
-            conn.execute("""UPDATE "LiteLLM_TeamTable" SET access_group_ids = ARRAY['missing-group']""")
-        with pytest.raises(ConnectedAppPolicyUnavailable, match="Incomplete primary connected model policy"):
-            async with repository.transaction(issuance=True) as tx:
-                await read_model_policy(tx, user_id="u", team_id="t")
-        with psycopg.connect(database) as conn:
+
+        async def receive():
+            return {"type": "http.request", "body": b'{"model":"alias","messages":[]}'}
+
+        return Request(
+            {
+                "type": "http",
+                "method": method,
+                "path": path,
+                "query_string": b"",
+                "headers": [
+                    (b"authorization", f"DPoP {token}".encode()),
+                    (b"dpop", proof.encode()),
+                    (b"content-type", b"application/json"),
+                ],
+            },
+            receive,
+        )
+
+    with scratch_database("connected_shared_entry") as dsn:
+        schema = Path(litellm.__file__).parent / "proxy" / "schema.prisma"
+        subprocess.run(
+            [sys.executable, "-I", "-m", "prisma", "db", "push", "--skip-generate", "--schema", str(schema)],
+            env={**os.environ, "DATABASE_URL": dsn},
+            check=True,
+            capture_output=True,
+            timeout=90,
+        )
+        with psycopg.connect(dsn) as conn:
+            conn.execute(_MIGRATION.read_text(), prepare=False)
             conn.execute(
-                """UPDATE "LiteLLM_TeamTable"
-                   SET access_group_ids = ARRAY['group'], object_permission_id = 'missing-permission'"""
+                (_MIGRATION.parent.parent / "20261204000000_connected_app_policy_revisions/migration.sql").read_text(),
+                prepare=False,
             )
-        with pytest.raises(ConnectedAppPolicyUnavailable, match="Incomplete primary connected model policy"):
+            conn.execute(
+                """INSERT INTO "LiteLLM_UserTable" (user_id, teams, models, rpm_limit, tpm_limit, max_budget)
+                   VALUES ('u', ARRAY['t'], ARRAY['served'], 9, 90, 10.0);
+                   INSERT INTO "LiteLLM_ModelTable" (id, aliases, created_by, updated_by, updated_at)
+                   VALUES (1, '{"alias":"served"}', 'owner', 'owner', now());
+                   INSERT INTO "LiteLLM_TeamTable" (team_id, members_with_roles, models, model_id, updated_at, metadata)
+                   VALUES ('t', '[{"user_id":"u","role":"user"}]', ARRAY['served'], 1, now(),
+                           '{"guardrails":["team_guardrail"]}');"""
+            )
+        with monkeypatch.context() as db_env:
+            db_env.setenv("DATABASE_URL", dsn)
+            db_env.delenv("DATABASE_URL_READ_REPLICA", raising=False)
+            prisma = PrismaClient(database_url=dsn, proxy_logging_obj=proxy_server.proxy_logging_obj)
+            await prisma.connect()
+        db = await Database.open(prisma, dsn, None, writer_connections=2, reader_connections=0)
+        router = litellm.Router(
+            model_list=[
+                {"model_name": "served", "litellm_params": {"model": "openai/gpt-4o"}, "model_info": {"id": "served"}}
+            ]
+        )
+        cache = UserApiKeyCache()
+        counters = SpendCounterStore(connect(None).spend_counters())
+        config = proxy_server.ProxyConfig()
+        monkeypatch.setenv("PROXY_BASE_URL", issuer)
+        monkeypatch.setattr(connected_app_oauth, "RELEASE_GATES_PASSED", True)
+        monkeypatch.setattr(proxy_server, "general_settings", {"enable_connected_apps": True})
+        monkeypatch.setattr(proxy_server, "prisma_client", prisma)
+        monkeypatch.setattr(proxy_server, "llm_router", router)
+        monkeypatch.setattr(proxy_server, "proxy_config", config)
+        monkeypatch.setattr(proxy_server, "user_api_key_cache", cache)
+        monkeypatch.setattr(proxy_server, "spend_counter_store", counters)
+        try:
+            repository = ConnectedAppRepository(prisma)
+            assert await repository.register(
+                client_id=_CLIENT,
+                installation_id=str(uuid4()),
+                redirect_uri="https://app.example/callback",
+                scopes=scopes,
+                team_ids=["t"],
+                allow_personal=False,
+                client_auth=PublicKey("assertion", "{}"),
+                dpop=dpop,
+                actor_id="owner",
+            )
             async with repository.transaction(issuance=True) as tx:
-                await read_model_policy(tx, user_id="u", team_id="t")
+                await tx.execute_raw('UPDATE "LiteLLM_ConnectedAppGateway" SET approved_config_digest = $1', "startup")
+                identity = await repository.lock_identity(tx, _CLIENT, "u", "t")
+                grant = str(uuid4())
+                await tx.execute_raw(
+                    """INSERT INTO "LiteLLM_ConnectedAppGrant"
+                       (grant_id, refresh_hash, client_id, subject_id, team_incarnation_id, scopes, issuer, resource,
+                        dpop_jkt, security_epoch, expires_at, idle_expires_at)
+                       VALUES ($1::text::uuid, decode($2, 'hex'), $3, $4::text::uuid, $5::text::uuid,
+                               ARRAY['models:read','models:invoke'], $6, $6, $7, $8::bigint,
+                               now() + interval '1 hour', now() + interval '1 hour')""",
+                    grant,
+                    sha256(b"refresh").hexdigest(),
+                    _CLIENT,
+                    identity.subject_id,
+                    identity.team_incarnation_id,
+                    issuer,
+                    dpop.jkt,
+                    identity.security_epoch,
+                )
+                await tx.execute_raw(
+                    """INSERT INTO "LiteLLM_ConnectedAppAccessToken" (token_hash, grant_id, expires_at)
+                       VALUES (decode($1, 'hex'), $2::text::uuid, now() + interval '1 hour')""",
+                    credential_digest("llmca_at_", token),
+                    grant,
+                )
+                registry = await read_registry_rows(tx)
+            config.connected_loaded_registry = (
+                router,
+                router.registry().version,
+                config._connected_credential_digest(),
+                registry_generation(registry.database_generation, "startup"),
+            )
+
+            listing_request = request("GET", "/v1/models")
+            listing_auth = await user_api_key_auth(listing_request)
+            listing = await proxy_server.model_list(listing_request, listing_auth)
+            assert {row["id"] for row in listing["data"]} == {"alias", "served"}
+            assert listing_auth.budget_reservation is None
+            assert (await counters.read(user_counter("u")))[0] in (None, 0.0)
+            with psycopg.connect(dsn) as conn:
+                assert conn.execute('SELECT count(*) FROM "LiteLLM_ConnectedAppReplayClaim"').fetchone() == (1,)
+
+            inference = request("POST", "/v1/chat/completions")
+            auth = await user_api_key_auth(inference)
+            assert (auth.user_rpm_limit, auth.user_tpm_limit) == (9, 90)
+            assert auth.team_metadata == {"guardrails": ["team_guardrail"]}
+            assert inference.state.connected_model == "served"
+            reservation = auth.budget_reservation
+            assert reservation is not None
+            try:
+                held = reservation["reserved_cost"]
+                assert held > 0
+                assert ((await counters.read(user_counter("u")))[0]) == pytest.approx(held)
+                with psycopg.connect(dsn) as conn:
+                    assert conn.execute('SELECT count(*) FROM "LiteLLM_ConnectedAppReplayClaim"').fetchone() == (2,)
+                    conn.execute("""UPDATE "LiteLLM_UserTable" SET models = ARRAY['other'] WHERE user_id = 'u'""")
+                with pytest.raises(ConnectedAdmissionError, match="gateway_policy_unavailable"):
+                    await dispatch_connected_model(inference, {"model": "served"}, "acompletion", router, auth)
+                assert ((await counters.read(user_counter("u")))[0]) == pytest.approx(held)
+                with psycopg.connect(dsn) as conn:
+                    assert conn.execute('SELECT count(*) FROM "LiteLLM_ConnectedAppReplayClaim"').fetchone() == (2,)
+            finally:
+                await release_budget_reservation(reservation)
+        finally:
+            router.retire()
+            await db.aclose()
 
 
 @pytest.mark.asyncio
