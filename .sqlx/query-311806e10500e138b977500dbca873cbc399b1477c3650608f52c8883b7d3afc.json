@@ -1,0 +1,32 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT requested_group_id AS \"requested!\", served_group_id AS \"served!\",\n                      routing_decision AS \"decision!\"\n               FROM spend_events WHERE kind = 'usage' AND origin = 'user'",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "requested!",
+        "type_info": "Uuid"
+      },
+      {
+        "ordinal": 1,
+        "name": "served!",
+        "type_info": "Uuid"
+      },
+      {
+        "ordinal": 2,
+        "name": "decision!",
+        "type_info": "Jsonb"
+      }
+    ],
+    "parameters": {
+      "Left": []
+    },
+    "nullable": [
+      true,
+      true,
+      true
+    ]
+  },
+  "hash": "311806e10500e138b977500dbca873cbc399b1477c3650608f52c8883b7d3afc"
+}

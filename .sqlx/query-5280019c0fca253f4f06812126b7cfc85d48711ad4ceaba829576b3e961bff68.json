@@ -1,0 +1,18 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO shadow_eval_jobs\n               (id, group_id, target_type, target_id, router_group_ids, direction, judge_model,\n                shadow_percentage, max_turns, max_budget, ends_at)\n             VALUES ($1, $1, 'team', $2, ARRAY[$3]::uuid[], 'forward', 'judge', 50, $4, 10,\n                     now() + $5::bigint * interval '1 second')",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid",
+        "Uuid",
+        "Int4",
+        "Int8"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "5280019c0fca253f4f06812126b7cfc85d48711ad4ceaba829576b3e961bff68"
+}
