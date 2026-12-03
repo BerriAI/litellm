@@ -5,7 +5,7 @@ from collections.abc import Mapping
 from typing import TYPE_CHECKING, Final, Literal, cast
 
 from httpx import Headers, Response
-from pydantic import TypeAdapter, ValidationError
+from pydantic import BaseModel, ConfigDict, Field, Json, TypeAdapter, ValidationError
 
 from litellm.exceptions import ModelNotMappedError
 from litellm.litellm_core_utils.aws_partition import get_aws_dns_suffix, is_bedrock_arn
@@ -13,8 +13,13 @@ from litellm.litellm_core_utils.cloud_storage_security import (
     BEDROCK_MANAGED_S3_BATCH_PREFIX,
     BEDROCK_MANAGED_S3_OUTPUT_PREFIX,
 )
+from litellm.litellm_core_utils.hidden_params import set_hidden_param
 from litellm.litellm_core_utils.safe_json_dumps import safe_dumps
-from litellm.llms.base_llm.batches.transformation import BaseBatchesConfig
+from litellm.llms.base_llm.batches.transformation import (
+    BATCH_OUTPUT_URI_HIDDEN_PARAM,
+    SENT_BATCH_REQUEST_PARAM,
+    BaseBatchesConfig,
+)
 from litellm.llms.base_llm.chat.transformation import BaseLLMException
 from litellm.types.llms.bedrock import (
     BedrockCreateBatchRequest,
@@ -53,6 +58,44 @@ _S3_BATCH_FILE_UUID_SUFFIX_PATTERN: Final = re.compile(
 )
 
 _BEDROCK_TAGS_ADAPTER: Final[TypeAdapter[list[BedrockTag]]] = TypeAdapter(list[BedrockTag])
+
+
+class _SentS3OutputDataConfig(BaseModel):
+    model_config = ConfigDict(frozen=True)
+
+    s3_uri: str = Field(alias="s3Uri")
+
+
+class _SentOutputDataConfig(BaseModel):
+    model_config = ConfigDict(frozen=True)
+
+    s3_output_data_config: _SentS3OutputDataConfig = Field(alias="s3OutputDataConfig")
+
+
+class _SentCreateBatchBody(BaseModel):
+    model_config = ConfigDict(frozen=True)
+
+    output_data_config: _SentOutputDataConfig = Field(alias="outputDataConfig")
+
+
+class _SentCreateBatchRequest(BaseModel):
+    model_config = ConfigDict(frozen=True)
+
+    data: Json[_SentCreateBatchBody]
+
+
+class _CreateBatchResponseParams(BaseModel):
+    model_config = ConfigDict(frozen=True)
+
+    sent_batch_request: _SentCreateBatchRequest = Field(alias=SENT_BATCH_REQUEST_PARAM)
+
+
+def _sent_output_s3_uri(litellm_params: Mapping[str, object]) -> str | None:
+    try:
+        params: Final = _CreateBatchResponseParams.model_validate(litellm_params)
+    except ValidationError:
+        return None
+    return params.sent_batch_request.data.output_data_config.s3_output_data_config.s3_uri
 
 
 def _build_s3_input_config(s3_uri: str, s3_bucket_owner: str | None) -> BedrockS3InputDataConfig:
@@ -370,7 +413,7 @@ class BedrockBatchesConfig(BaseAWSLLM, BaseBatchesConfig):
         original_request: Final = litellm_params.get("original_batch_request", {})
 
         # Create LiteLLM batch object
-        return LiteLLMBatch(
+        batch: Final = LiteLLMBatch(
             id=job_arn,  # Use ARN as the batch ID
             object="batch",
             endpoint=original_request.get("endpoint", "/v1/chat/completions"),
@@ -392,6 +435,10 @@ class BedrockBatchesConfig(BaseAWSLLM, BaseBatchesConfig):
             request_counts=None,
             metadata=self._get_openai_compatible_batch_metadata(original_request.get("metadata", {})),
         )
+        sent_output_s3_uri: Final = _sent_output_s3_uri(litellm_params)
+        if sent_output_s3_uri is not None:
+            set_hidden_param(batch, BATCH_OUTPUT_URI_HIDDEN_PARAM, sent_output_s3_uri)
+        return batch
 
     @staticmethod
     def _get_openai_compatible_batch_metadata(metadata: object) -> dict[str, str]:

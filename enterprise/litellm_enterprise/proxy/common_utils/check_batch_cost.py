@@ -565,6 +565,7 @@ class CheckBatchCost:
     def _resolve_batch_output_read(
         self, job: "ManagedObjectRow", unmanaged_model: _UnmanagedBatchModel, deployment_id: str
     ) -> tuple[str, str]:
+        from litellm.llms.base_llm.batches.transformation import BATCH_OUTPUT_URI_HIDDEN_PARAM
         from litellm.llms.bedrock.batches.transformation import bedrock_batch_output_s3_prefix
         from litellm.llms.bedrock.files.transformation import resolve_managed_s3_object
         from litellm.llms.vertex_ai.files.transformation import VertexAIFilesConfig
@@ -572,6 +573,9 @@ class CheckBatchCost:
         file_access: Final = self._deployment_file_access(deployment_id)
         if unmanaged_model.llm_provider == "vertex_ai":
             return VertexAIFilesConfig().parse_gcs_uri(unmanaged_model.input_file_id, file_access)
+        stored_output_uri: Final = self._stored_text_field(job, BATCH_OUTPUT_URI_HIDDEN_PARAM)
+        if stored_output_uri is not None:
+            return resolve_managed_s3_object(stored_output_uri, file_access)
         create_params: Final[Mapping[str, object]] = (
             file_access if self._get_stored_model_id(job) == deployment_id else MappingProxyType({})
         )
@@ -748,9 +752,13 @@ class CheckBatchCost:
         """The deployment that created the batch, written into file_object by the managed
         files hook at create time. Older rows have no such key and fall back to matching
         the bare model name against the router."""
+        return cls._stored_text_field(job, "model_id")
+
+    @classmethod
+    def _stored_text_field(cls, job: "ManagedObjectRow", field: str) -> Optional[str]:
         parsed_file_object: Final = cls._parse_file_object(job)
-        model_id: Final = parsed_file_object.get("model_id") if parsed_file_object else None
-        return model_id if isinstance(model_id, str) and model_id else None
+        value: Final = parsed_file_object.get(field) if parsed_file_object else None
+        return value if isinstance(value, str) and value else None
 
     async def _track_completed_batch_cost(
         self,

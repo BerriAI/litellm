@@ -616,6 +616,58 @@ def test_create_response_default_endpoint_when_no_original_request(config):
     assert out.completion_window == "24h"
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("is_async", (False, True), ids=("sync", "async"))
+async def test_create_batch_keeps_the_output_location_it_sent_out_of_the_user_response(config, monkeypatch, is_async):
+    from litellm.litellm_core_utils.hidden_params import HIDDEN_PARAMS_ATTR
+    from litellm.llms.base_llm.batches.transformation import BATCH_OUTPUT_URI_HIDDEN_PARAM
+    from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler, HTTPHandler
+    from litellm.llms.custom_httpx.llm_http_handler import BaseLLMHTTPHandler
+
+    monkeypatch.setenv("AWS_S3_OUTPUT_BUCKET_NAME", "env-out")
+    monkeypatch.delenv("AWS_S3_BUCKET_OWNER", raising=False)
+    monkeypatch.delenv("AWS_S3_ENCRYPTION_KEY_ID", raising=False)
+    client: Final = MagicMock(spec=AsyncHTTPHandler if is_async else HTTPHandler)
+    client.post.return_value = httpx.Response(
+        status_code=200,
+        json={"jobArn": ARN, "status": "Submitted"},
+        request=httpx.Request("POST", "https://bedrock.us-west-2.amazonaws.com/model-invocation-job"),
+    )
+
+    created = BaseLLMHTTPHandler().create_batch(
+        create_batch_data={
+            "input_file_id": "s3://in-bucket/litellm-bedrock-files-m.jsonl",
+            "endpoint": "/v1/chat/completions",
+            "completion_window": "24h",
+            "metadata": {"user": "alice"},
+        },
+        litellm_params={
+            "s3_output_bucket_name": "request-out",
+            "aws_batch_role_arn": "arn:aws:iam::1:role/r",
+            "aws_access_key_id": "AKIAEXAMPLE",
+            "aws_secret_access_key": "secret",
+            "aws_region_name": "us-west-2",
+        },
+        provider_config=config,
+        headers={},
+        api_base=None,
+        api_key=None,
+        logging_obj=MagicMock(),
+        _is_async=is_async,
+        client=client,
+        model="m",
+    )
+    batch = await created if is_async else created
+
+    sent_output_uri: Final = json.loads(client.post.call_args.kwargs["data"])["outputDataConfig"][
+        "s3OutputDataConfig"
+    ]["s3Uri"]
+    assert sent_output_uri.startswith("s3://request-out/litellm-batch-outputs/")
+    assert getattr(batch, HIDDEN_PARAMS_ATTR)[BATCH_OUTPUT_URI_HIDDEN_PARAM] == sent_output_uri
+    assert batch.metadata == {"user": "alice"}
+    assert "request-out" not in batch.model_dump_json()
+
+
 def test_create_response_raises_on_unparseable_body(config):
     bad = httpx.Response(status_code=200, text="not-json")
     with pytest.raises(ValueError, match="Failed to parse Bedrock batch response"):

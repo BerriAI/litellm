@@ -45,6 +45,7 @@ if TYPE_CHECKING:
 FILE_LIST_CONTINUATION_CHUNK_SIZE: Final = 500
 
 BATCH_CREATE_HIDDEN_PARAM: Final = "batch_create"
+_STORED_BATCH_ADAPTER: Final = TypeAdapter(dict[str, object])
 LITELLM_EXECUTED_BATCH_ID_PREFIX: Final = "litellm_batch_"
 
 
@@ -1453,6 +1454,16 @@ async def ensure_batch_response_managed_file_ids(
             )
 
 
+def batch_response_from_stored_file_object(file_object: object) -> "LiteLLMBatch":
+    from litellm.llms.base_llm.batches.transformation import BATCH_OUTPUT_URI_HIDDEN_PARAM
+    from litellm.types.utils import LiteLLMBatch
+
+    stored: Final = _STORED_BATCH_ADAPTER.validate_python(file_object)
+    return LiteLLMBatch.model_validate(
+        {key: value for key, value in stored.items() if key != BATCH_OUTPUT_URI_HIDDEN_PARAM}
+    )
+
+
 async def get_batch_from_database(
     batch_id: str,
     unified_batch_id: str | Literal[False],
@@ -1477,8 +1488,6 @@ async def get_batch_from_database(
     """
     import json
 
-    from litellm.types.utils import LiteLLMBatch
-
     if managed_files_obj is None or not unified_batch_id:
         return None, None
 
@@ -1498,7 +1507,7 @@ async def get_batch_from_database(
             "Mapping[str, object] | str", db_batch_object.file_object
         )
         batch_data: Final = json.loads(file_object) if isinstance(file_object, str) else file_object
-        response: Final = LiteLLMBatch.model_validate(batch_data)
+        response: Final = batch_response_from_stored_file_object(batch_data)
         response.id = batch_id
 
         # The stored batch object may have raw provider file IDs. Register any missing

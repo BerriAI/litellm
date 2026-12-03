@@ -1,3 +1,4 @@
+import json
 from collections.abc import Mapping
 from datetime import datetime, timedelta, timezone
 from types import MappingProxyType
@@ -9,6 +10,7 @@ from litellm_enterprise.proxy.hooks.managed_files import _PROXY_LiteLLMManagedFi
 
 from litellm import Router
 from litellm.constants import MANAGED_OBJECT_STALENESS_CUTOFF_DAYS
+from litellm.llms.base_llm.batches.transformation import BATCH_OUTPUT_URI_HIDDEN_PARAM
 from litellm.caching.caching import DualCache
 from litellm.proxy.openai_files_endpoints.common_utils import (
     apply_unified_file_ids,
@@ -407,6 +409,48 @@ async def test_the_cost_poller_owns_a_bedrock_batch_only_when_it_can_read_where_
         deployed_model=_BEDROCK_MODEL,
         deployment_params=deployment_params,
     )
+
+    assert await batch_cost_poller_owns_unmanaged_batch("8823717160934178816", prisma_client) is poller_owns_it
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("stored_output_uri", "output_bucket_env", "poller_owns_it"),
+    (
+        ("s3://request-out/litellm-batch-outputs/job-1/", None, False),
+        ("s3://bucket-x/litellm-batch-outputs/job-1/", "request-out", True),
+        (None, None, True),
+        (None, "request-out", False),
+    ),
+    ids=(
+        "stored_output_in_a_bucket_the_deployment_does_not_read",
+        "stored_output_in_the_deployment_bucket_whatever_the_env_says",
+        "no_stored_output_predicts_it_next_to_the_input",
+        "no_stored_output_predicts_it_in_the_env_output_bucket",
+    ),
+)
+async def test_the_cost_poller_judges_a_bedrock_batch_by_the_output_location_its_create_stored(
+    monkeypatch, stored_output_uri, output_bucket_env, poller_owns_it
+):
+    from litellm.proxy.openai_files_endpoints.common_utils import batch_cost_poller_owns_unmanaged_batch
+
+    monkeypatch.setenv("AWS_S3_BUCKET_NAME", "bucket-x")
+    if output_bucket_env is None:
+        monkeypatch.delenv("AWS_S3_OUTPUT_BUCKET_NAME", raising=False)
+    else:
+        monkeypatch.setenv("AWS_S3_OUTPUT_BUCKET_NAME", output_bucket_env)
+    prisma_client, table = _unmanaged_batch_poller_setup(
+        monkeypatch,
+        track_unmanaged_batch_cost=True,
+        input_file_id=_BEDROCK_BATCH_INPUT_IN_THE_ENV_BUCKET,
+        batch_processed=False,
+        deployed_model=_BEDROCK_MODEL,
+        deployment_params={"s3_bucket_name": "bucket-x", "s3_output_bucket_name": "deploy-out"},
+    )
+    if stored_output_uri is not None:
+        table.row.file_object = json.dumps(
+            {**json.loads(table.row.file_object), BATCH_OUTPUT_URI_HIDDEN_PARAM: stored_output_uri}
+        )
 
     assert await batch_cost_poller_owns_unmanaged_batch("8823717160934178816", prisma_client) is poller_owns_it
 
@@ -817,6 +861,39 @@ def _managed_object_prisma(db_batch_object: MagicMock | None) -> MagicMock:
     prisma_client.db.litellm_managedobjecttable.find_first = AsyncMock(return_value=db_batch_object)
     prisma_client.db.litellm_managedobjecttable.update = AsyncMock()
     return prisma_client
+
+
+@pytest.mark.asyncio
+async def test_a_batch_read_from_the_database_hides_the_output_location_its_create_stored():
+    from litellm.proxy.openai_files_endpoints.common_utils import get_batch_from_database
+
+    stored_row: Final = MagicMock(
+        unified_object_id="batch_test123",
+        status="completed",
+        file_object={
+            "id": "batch_test123",
+            "object": "batch",
+            "status": "completed",
+            "endpoint": "/v1/chat/completions",
+            "input_file_id": "file-test123",
+            "completion_window": "24h",
+            "created_at": 1234567890,
+            BATCH_OUTPUT_URI_HIDDEN_PARAM: "s3://request-out/litellm-batch-outputs/job-1/",
+        },
+    )
+    prisma_client: Final = _managed_object_prisma(stored_row)
+
+    _, response_batch = await get_batch_from_database(
+        batch_id="batch_test123",
+        unified_batch_id="litellm_proxy:test_unified_batch",
+        managed_files_obj=_managed_files_hook(prisma_client),
+        prisma_client=prisma_client,
+        verbose_proxy_logger=MagicMock(),
+    )
+
+    assert response_batch is not None
+    assert response_batch.input_file_id == "file-test123"
+    assert BATCH_OUTPUT_URI_HIDDEN_PARAM not in response_batch.model_dump()
 
 
 @pytest.mark.asyncio

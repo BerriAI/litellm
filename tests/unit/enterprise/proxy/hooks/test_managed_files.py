@@ -4007,6 +4007,37 @@ async def test_list_batches_from_managed_objects_table():
 
 
 @pytest.mark.asyncio
+async def test_list_batches_hides_the_output_location_a_create_stored():
+    from litellm.llms.base_llm.batches.transformation import BATCH_OUTPUT_URI_HIDDEN_PARAM
+    from litellm.proxy._types import UserAPIKeyAuth
+
+    prisma_client = AsyncMock()
+    batch_record = MagicMock()
+    batch_record.unified_object_id = "arn:aws:bedrock:us-west-2:123456789012:model-invocation-job/abc1234567"
+    batch_record.file_object = json.dumps(
+        {
+            "id": "arn:aws:bedrock:us-west-2:123456789012:model-invocation-job/abc1234567",
+            "object": "batch",
+            "endpoint": "/v1/chat/completions",
+            "completion_window": "24h",
+            "status": "in_progress",
+            "created_at": 1234567890,
+            "input_file_id": "file-input-1",
+            BATCH_OUTPUT_URI_HIDDEN_PARAM: "s3://request-out/litellm-batch-outputs/job-1/",
+        }
+    )
+    prisma_client.db.litellm_managedobjecttable.find_many.return_value = [batch_record]
+
+    result = await PROXY_LiteLLMManagedFiles(DualCache(), prisma_client=prisma_client).list_user_batches(
+        user_api_key_dict=UserAPIKeyAuth(user_id="test-user"),
+        limit=10,
+    )
+
+    assert [batch.id for batch in result["data"]] == [batch_record.unified_object_id]
+    assert BATCH_OUTPUT_URI_HIDDEN_PARAM not in result["data"][0].model_dump()
+
+
+@pytest.mark.asyncio
 async def test_list_batches_from_managed_objects_table_empty_list():
     from litellm.proxy._types import UserAPIKeyAuth
 
