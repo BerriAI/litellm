@@ -457,6 +457,7 @@ class _RetryLedger:
         self.pending = frozenset(delivery_ids)
         self.parked: frozenset[str] = frozenset()
         self.backed_off: frozenset[str] = frozenset()
+        self.retaken: tuple[str, ...] = ()
         self.attempts: Mapping[str, int] = MappingProxyType({delivery_id: 1 for delivery_id in delivery_ids})
 
     def _due(self, delivery_id: str) -> bool:
@@ -477,6 +478,7 @@ class _RetryLedger:
             )
         if query.startswith("SELECT delivery_id, attempts FROM"):
             retaken: Final = str(args[0])
+            self.retaken = (*self.retaken, retaken)
             if retaken in self.lost:
                 raise ConnectionError("database connection lost while retaking a retry")
             current: Final = self._due(retaken) and self.attempts[retaken] == args[1]
@@ -538,6 +540,7 @@ async def test_a_failed_batch_of_retries_applies_the_others_and_fails_only_the_d
 
     assert result.committed == (("r1",), ("r3",))
     assert (result.applied, result.failed, result.parked) == (2, 1, ("r2",) if parks else ())
+    assert ledger.retaken == ("r1", "r2", "r3"), "a delivery retaken and then failed does not stop the pass"
     assert ledger.attempts == {"r1": 1, "r2": 2, "r3": 1}
     assert ledger.pending == (frozenset() if parks else {"r2"})
 
@@ -615,22 +618,37 @@ async def test_retries_left_when_the_one_at_a_time_pass_runs_out_of_time_stay_un
 
 
 @pytest.mark.asyncio
-async def test_a_retry_another_worker_changed_after_the_batch_failed_is_left_to_that_worker() -> None:
+@pytest.mark.parametrize(
+    ("taken", "committed"), [("r1", ()), ("r2", (("r1",),))], ids=["first-taken", "middle-taken"]
+)
+async def test_a_retry_pass_stops_at_a_delivery_another_worker_took_and_a_later_flush_batches_the_rest(
+    taken: str, committed: tuple[tuple[str, ...], ...]
+) -> None:
     ledger: Final = _RetryLedger("r1", "r2", "r3")
     repository: Final = AccountingDeliveryRepository(_database_over(ledger), clock=lambda: 0.0)
+    batch_failed: Final = asyncio.Event()
 
     async def apply(transaction: LedgerTransaction, deliveries: tuple[DeliveryProjection, ...]) -> tuple[str, ...]:
-        if len(deliveries) > 1:
-            ledger.attempts = MappingProxyType({**ledger.attempts, "r3": 2})
-            raise RuntimeError("the batch failed while another worker retried r3")
-        return tuple(str(delivery.row["request_id"]) for delivery in deliveries)
+        delivery_ids: Final = tuple(str(delivery.row["request_id"]) for delivery in deliveries)
+        if len(delivery_ids) > 1 and not batch_failed.is_set():
+            batch_failed.set()
+            ledger.attempts = MappingProxyType({**ledger.attempts, taken: 2})
+            raise RuntimeError(f"the batch failed while another worker retried {taken}")
+        return delivery_ids
 
-    result: Final = await repository.apply_pending(apply, retry_only=True, retry_batch_size=3)
+    first: Final = await repository.apply_pending(apply, retry_only=True, retry_batch_size=3)
 
-    assert result.committed == (("r1",), ("r2",))
-    assert (result.applied, result.failed) == (2, 0)
-    assert ledger.attempts == {"r1": 1, "r2": 1, "r3": 2}
-    assert ledger.pending == {"r3"}
+    assert first.committed == committed
+    assert (first.applied, first.failed, first.error) == (len(committed), 0, "ClaimLost")
+    assert ledger.retaken == (*(ids[0] for ids in committed), taken), "no delivery is retaken after one was taken"
+    assert ledger.attempts == {"r1": 1, "r2": 1, "r3": 1, taken: 2}
+
+    remaining: Final = tuple(delivery_id for delivery_id in ("r1", "r2", "r3") if (delivery_id,) not in committed)
+    second: Final = await repository.apply_pending(apply, retry_only=True, retry_batch_size=3)
+
+    assert second.committed == (remaining,), "the untouched retries apply together on the next flush"
+    assert ledger.pending == frozenset()
+    assert ledger.attempts == {"r1": 1, "r2": 1, "r3": 1, taken: 2}
 
 
 class _RetryBacklog:

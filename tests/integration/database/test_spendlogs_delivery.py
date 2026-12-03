@@ -930,3 +930,53 @@ async def test_a_retry_pass_cancelled_partway_keeps_finished_retries_and_leaves_
         ("r3", "pending", 1, None),
     ], "the retry already applied stays applied once and the cancelled and untried ones keep their attempts"
     assert delivery_database.execute("SELECT spend FROM totals").fetchone() == (0.5,)
+
+
+@pytest.mark.asyncio
+async def test_a_retry_pass_stops_at_a_delivery_another_transaction_holds_and_a_later_flush_batches_the_rest(
+    delivery_database: psycopg.Connection[tuple[object, ...]], delivery_client: Prisma
+) -> None:
+    _retried(delivery_database, ("r1", "r2", "r3"))
+    batches: Final[asyncio.Queue[tuple[str, ...]]] = asyncio.Queue()
+    batch_failed: Final = asyncio.Event()
+    url: Final = urlunsplit(urlsplit(os.environ["DATABASE_URL"])._replace(path=f"/{delivery_database.info.dbname}"))
+    repository: Final = AccountingDeliveryRepository(delivery_client, clock=lambda: 0.0)
+
+    with psycopg.connect(url) as competitor:
+        competitor.execute("SET LOCAL lock_timeout = '5s'")
+
+        async def apply(transaction: LedgerTransaction, deliveries: tuple[DeliveryProjection, ...]) -> None:
+            delivery_ids: Final = tuple(str(item.row["request_id"]) for item in deliveries)
+            await batches.put(delivery_ids)
+            if not batch_failed.is_set():
+                batch_failed.set()
+                raise RuntimeError("the batch failed")
+            if delivery_ids == ("r1",):
+                competitor.execute(
+                    """SELECT delivery_id FROM "LiteLLM_SpendLogDelivery" WHERE delivery_id = 'r2' FOR UPDATE"""
+                )
+            spend: Final = sum(float(str(item.row["spend"])) for item in deliveries)
+            await transaction.execute_raw("UPDATE totals SET spend = spend + $1::float8", spend)
+
+        try:
+            first: Final = await repository.apply_pending(apply, retry_only=True, retry_batch_size=3)
+        finally:
+            competitor.rollback()
+
+    assert (first.applied, first.failed, first.error) == (1, 0, "ClaimLost")
+    assert [batches.get_nowait() for _ in range(2)] == [("r1", "r2", "r3"), ("r1",)]
+    assert batches.empty(), "nothing is retaken after another transaction held r2"
+    assert delivery_database.execute(
+        """SELECT delivery_id, state::text, attempts, last_error FROM "LiteLLM_SpendLogDelivery"
+        ORDER BY delivery_id"""
+    ).fetchall() == [("r1", "applied", 1, None), ("r2", "pending", 1, None), ("r3", "pending", 1, None)]
+
+    second: Final = await repository.apply_pending(apply, retry_only=True, retry_batch_size=3)
+
+    assert (second.applied, second.failed) == (2, 0)
+    assert batches.get_nowait() == ("r2", "r3")
+    assert batches.empty(), "the untouched retries apply together on the next flush"
+    assert delivery_database.execute("SELECT spend FROM totals").fetchone() == (1.5,)
+    assert delivery_database.execute(
+        """SELECT state::text, attempts, COUNT(*) FROM "LiteLLM_SpendLogDelivery" GROUP BY 1, 2"""
+    ).fetchall() == [("applied", 1, 3)]

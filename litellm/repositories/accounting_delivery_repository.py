@@ -156,6 +156,7 @@ FOR UPDATE SKIP LOCKED"""
 _CONTENDED_GROUP_LIMIT: Final = 2
 _SPLIT_SECONDS: Final = 5.0
 _SPLIT_LIMIT_REACHED: Final = "SplitLimitReached"
+_CLAIM_LOST: Final = "ClaimLost"
 
 _Claim = TypeAliasType("_Claim", tuple[_Delivery, DeliveryProjection])
 _Claimer = TypeAliasType(
@@ -213,6 +214,12 @@ def _lock_groups(claimed: tuple[_Claim, ...], lock_group: LockGroup) -> tuple[tu
     return tuple(
         tuple(claim for key, claim in keyed if key == group) for group in dict.fromkeys(key for key, _ in keyed)
     )
+
+
+def _claim_lost(result: DeliveryBatchResult[object]) -> bool:
+    """A single retake that claimed its delivery reports it applied, failed or deferred, so reporting none of them
+    means another worker had already taken, applied or rescheduled it."""
+    return not (result.applied or result.failed or result.deferred)
 
 
 def _combined(results: tuple[DeliveryBatchResult[_Applied], ...]) -> DeliveryBatchResult[_Applied]:
@@ -346,17 +353,28 @@ class AccountingDeliveryRepository:
     ) -> DeliveryBatchResult[_Applied]:
         """Retries a failed batch of retries one delivery at a time, so each delivery succeeds, backs off or parks on
         its own outcome exactly as a single claimed retry would. An unavailable database retries only the first
-        delivery. Deliveries left untried, including those left when time runs out, stay untouched."""
+        delivery. The pass stops when time runs out or a snapshot claim is no longer available. Deliveries left
+        untried stay untouched."""
         alone: Final = claimed[:1] if _is_unavailable(error) and not _is_contention(error) else claimed
-        deadline: Final = self._clock() + _SPLIT_SECONDS
-        tried: Final = tuple(
-            [await self._apply_one(claim, apply, max_attempts) for claim in alone if self._clock() < deadline]
-        )
+        tried: Final = tuple([result async for result in self._retry_singly(alone, apply, max_attempts)])
+        lost: Final = bool(tried) and _claim_lost(tried[-1])
         untried: Final[DeliveryBatchResult[Never]] = DeliveryBatchResult(
             deferred=len(claimed) - len(tried),
-            error=_SPLIT_LIMIT_REACHED if len(tried) < len(alone) else type(error).__name__,
+            error=_CLAIM_LOST if lost else _SPLIT_LIMIT_REACHED if len(tried) < len(alone) else type(error).__name__,
         )
         return _combined((*tried, untried))
+
+    async def _retry_singly(
+        self, alone: tuple[_Claim, ...], apply: _Apply[_Applied], max_attempts: int
+    ) -> AsyncIterator[DeliveryBatchResult[_Applied]]:
+        deadline: Final = self._clock() + _SPLIT_SECONDS
+        for claim in alone:
+            if self._clock() >= deadline:
+                return
+            result = await self._apply_one(claim, apply, max_attempts)
+            yield result
+            if _claim_lost(result):
+                return
 
     async def _apply_one(
         self, claim: _Claim, apply: _Apply[_Applied], max_attempts: int
