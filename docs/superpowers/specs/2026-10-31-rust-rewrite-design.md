@@ -2205,6 +2205,13 @@ PG outbox 只传播已提交事实，不负责财务结算：业务事务只写�
 
 本矩阵由计划 Task 41 的 `mcp_interop::matrix_cell_*` 与 `mcp_interop::invalid_cells_are_rejected_explicitly` 验证；这些用例已写在未合并分支 `feature/mcp-interop-tests` 的提交 `22fde9a734`（UNMERGED），该分支上针对无效单元格的生产修复仍在进行，所以矩阵目前是设计与协议规则，不是已验收结论。
 
+**实现期回写（P7 装配，E-ASM-1、E-ASM-10、E-ASM-11、E-ASM-40a、E-ASM-40c、E-ASM-W1）** **[设计方决定]**：
+- **E-ASM-1 接缝**：`api-http` 与应用层之间只有一个接缝 `app::mcp::session::McpFlows`（带授权的认证、四个列表、`call_tool`），由 `McpGateway` 在 `ApiAuthentication`、`McpAuthorizer`、`CatalogLists`、`ToolInvoker`、`ToolSearch` 之上唯一实现；rmcp 的 `ServerHandler`（`api_http::mcp::GatewayHandler`）从请求上下文的 `http::request::Parts` 读取当次调用者，所以授权每个请求重算，授权变更立即作用于已打开的会话。`SessionOrigin` 移到 `domain::mcp::session`（infra-mcp 重新导出），因为 api-http 要构造它而不得依赖 infra。
+- **E-ASM-40a 数据面装配**：`crates/server/src/mcp_gateway.rs` 分两步构建（`credentials()` 在身份侧之前，`gateway()` 在推理之后、只在 `data-plane` 与 `all` 角色、且在存在准入的 `backlog` 分支内）；`ToolCallPipeline` 与推理管道共用同一个 `AdmissionService` 实例；`LateDirectory` 在身份侧建成后由 `McpCredentials::attach` 填充，续期器与 SAML 校验读取的是活的 provider 目录；生产 `IdTokenVerifier` 只有 `infra_mcp::oauth::JwksIdTokenVerifier` 一份（精确 issuer、audience、过期、nbf、nonce 校验）。跨实例凭证失效走一个经典 pub/sub 频道（载荷 `<user>:<server>`，接收方清按用户变量缓存并 `McpUpstreamTokens::forget`）。
+- **E-ASM-40c 限制（均失败关闭）**：用户 OAuth 出站是 `OAuthHttp` 加 `UrlPolicy::public_only()` 与 `Egress::Direct`，内网授权服务器即使对全局 server 也被拒；授权码客户端的认证方式由凭证种类决定（secret 为 `client_secret_basic`，key 为 `private_key_jwt`，none 为 `none`），`client_secret_post` 不可选，因为 `mcp_oauth_clients` 不存方法；`CredentialUsers` 取活跃用户的 `users.home_org_id`，无归属组织的用户没有组织密钥，也就没有按用户凭证。
+- **E-ASM-W1 管理面装配**：`mcp_gateway::admin` 为需要的路由（草稿、导入、测试、健康、pin、规格、按用户凭证、目录）另建一套凭证栈（宏 `user_stack!`，与 `gateway` 共用）；`mcp_wiring::admin_routes` 挂载会话（带 `InstanceRevoker`）、server、toolset、network、设置分区、访问组、授权、权限、工具价格与工具注册；公共 registry 在 drain 层之后并入数据面路由；任一栈写入的凭证都在实例频道上通告，两个跟随者都丢缓存。`ServerCredentialResolver` 按 `Caller`（网关主体或管理员）解析，不再按 `McpPrincipal`。`admin/mcp_stdio.rs` 未挂载，等待 sandbox 客户端（Task 36）。
+- **E-ASM-10、E-ASM-11 的结论**：数据面路由的挂载曾被缺失的生产实现挡住（`CredentialUsers`、`UserOAuth`、`CredentialInvalidation`、`AssertionRenewer`、`IdJagDirectory`、`RuntimeGate`、`ServerSecrets` 装配等），E-ASM-40a 已在代码中补齐；`[oauth]` 段与 OAuth 路由、`[sandbox_client]` 段与生产 `StdioInputs`（stdio server 保持不可用）、`mcp_settings` 的工具搜索展示设置（网关使用 `ToolSearchPresentation::default()`）在该包内未装配，按各自任务落地。
+
 #### 8.10.4 数据模型
 
 **`mcp_servers`**：
@@ -2342,6 +2349,15 @@ adr_008 的 10 项 P7 后续测试（真实 Redis 单点与集群重跑 S1–S8�
 
 **会话管理 API**（替代旧 `GET/DELETE /v1/mcp/sessions`）：`GET /admin/v1/mcp-sessions`（`platform_admin`、`platform_viewer`；`org_admin` 只看本组织）返回会话 id 前缀（8 字符）、client name/version、user、key alias、team、client IP、空闲秒数、在途数，以及按 client、按 user 的分组计数；`DELETE /admin/v1/mcp-sessions?session_id_prefix=&user_id=` 至少带一个选择条件，标记墓碑、发布 `revoke` 关闭各实例上的流与上游会话，返回被终止的会话列表。旧响应中的 `worker_pid` 改为 `instance_id` 列表，因为新系统是多实例聚合视图。
 
+**实现期回写（P7 装配，E-ASM-2、3、6、7、8、40b、D1、D2）** **[设计方决定]**：
+- **E-ASM-2 Host 与 Origin**：只有一份实现（`HostOriginPolicy`），在认证之前对所有 MCP 路由运行（含 legacy SSE 与 REST），rmcp 自带的检查在两个服务里都关闭。两个名单都是允许名单，空名单什么都不放行；存在时，`Host` 头与请求目标的 authority 都必须被允许。有状态服务接受 ownership layer（服务端选的任意 `tower::Layer`），无状态服务从不触碰会话存储；`initialize` 一律走有状态路径，客户端提供的 `Mcp-Session-Id` 在分派前删除。`x-mcp-toolset-id`、`x-mcp-toolset`、`x-mcp-scope` 从每个请求中删除，toolset 作用域只来自路由。
+- **E-ASM-3 legacy SSE 会话表**：每实例一张表（`LegacySessions`，每个 owner 最多 100 个；owner 不符等同于不存在，均为 404）。会话的服务在持有流的实例上运行，所以落到别处的消息由 E-ASM-7 的中继转交。
+- **E-ASM-7 跨实例转交**：`ports::mcp::LegacyRelay`（`infra_mcp::RedisLegacyRelay` 实现）在会话记录里记下持有 legacy SSE 流的实例（`transport = legacy_sse`），把落到别处的消息经实例频道以 `InstanceMsg::LegacyMessage`（只含会话 id 与消息体）转交。接收实例先认证并授权，持有者以打开流时的身份运行，不跨实例传递凭证（§8.10.5），所以流打开之后被撤销的授权在接收实例与下一次连接处生效；他人的会话与未知 id 一样是 `NotHeld`。
+- **E-ASM-D2 legacy 加固**：转交到持有者的消息携带 `LegacySender { owner, principal_ref, generation }`（owner 指纹含路由作用域），由接收实例解析；`RedisLegacyRelay::forward` 在其与会话记录（owner、主体、权限 generation）不等时拒绝，持有者（`LegacySessions::deliver_forwarded`）再对自己持有的流核对一次，不符则结束会话。持有者没有发送者的凭证，无法重新解析主体，所以"接收方解析的 generation 等于流的 generation"就是等价判据，权限变更因此会结束 legacy 流（客户端重连）。`/mcp/sse/messages` 的本地路径也检查存储记录（`LegacyRelay::keep_alive`），被终止的会话在持有者上也停止工作。`ports::mcp::SessionRevoker`（`infra_mcp::InstanceRevoker`）向记录所指的持有者发布 `Revoke { epoch: u64::MAX }`，`SessionAdminService::with_revoker` 在写墓碑之前调用（记录指明持有者，墓碑之后记录即消失）。
+- **E-ASM-8 会话管理**：`McpSessionStore::list_identified_by_org` 只向管理面（`app::mcp::sessions::SessionAdminService`）返回完整 session id，`/admin/v1/mcp-sessions` 的响应只带 8 字符前缀。`DELETE` 需要选择器：至少 8 字符的前缀；前缀匹配多于一个会话（409，一个都不结束）或扫描无法完成则拒绝。终止就是存储墓碑，其他实例的流在下一次 epoch 检查时关闭；审计是 `mcp_session_terminated` 事件，不写 `audit_log` 行（这条路径上没有 repository）。
+- **E-ASM-6 与 E-ASM-D1 续传（MRTR continuation）**：`app::mcp::continuation::ContinuationSealer` 密封与打开 continuation（`SubkeyPurpose::McpContinuation` 下的 AES-256-GCM，密钥环第一把密封、每一把都能打开，所以退役的 kid 只在离开密钥环时才失效；token 上限 64 KiB；绑定主体、操作、目标的摘要；`expires_at` 在首次签发时固定）。`McpGateway` 把上游 `input_required` 结果里的 `requestState` 换成密封 token，上游自己的 state 不到达客户端；带 `requestState` 的 `tools/call` 除非 token 对本调用者、本调用、本路由可打开，否则返回 `-32602`。`ToolCallRequest.resume: Option<ToolResume>`（`ports::mcp::ToolResume { request_state, input_responses }`）与 `UpstreamClient::call_tool(name, arguments, resume, cancel)` 把恢复状态送到上游（streamable HTTP 与 stdio 连接器相同）；无 token、伪造或他人 token、过期、对虚拟工具（search、call、proxy）的续传都是 `ToolReply::InvalidContinuation`（JSON-RPC `-32602`，REST 400），不进入管道；再一轮 `input_required` 以 `ContinuationState::resumed` 重新密封，首次签发的有效期保持不变。目标摘要绑定作用域与工具名，不绑定 server 配置版本（管道不暴露它）。网关自己回答 sampling 属于 Task 23。
+- **E-ASM-40b 排空**：SIGTERM 时，在就绪标记下线之后、HTTP 监听停止之前，`Lifecycle::shutdown` 取消 `McpGatewayRuntime.drain`（日志 `mcp_drain_started`）：rmcp 结束它持有的流（客户端带最后的 event id 在别的实例恢复，`retry` 由 `sse_retry` 配置），`refuse_new_streams` 层对 GET 回 503 与 `Retry-After`；在途 POST 在 `shutdown_grace` 内经 HTTP 优雅停机完成。
+
 #### 8.10.6 聚合、命名与目录
 
 **名称编码**（domain 纯函数，带全组合测试）：对外名称 = `{prefix}{sep}{name}`，`prefix` 默认取 server 的 `alias`，否则 `name`；全局开关 `use_short_prefix` 打开时取 `short_prefix`。分隔符在引导配置中配置（默认 `-`，旧 `MCP_TOOL_PREFIX_SEPARATOR`）。解码按已注册前缀做最长匹配（前缀本身可以含分隔符，`R/gateway-mcp/src/native.rs::resolve_name`），不按第一个分隔符切分。作用域只含一个 server 时，裸名也可解析。名称冲突（两个可见 server 的同名前缀）在写配置时拒绝。资源名加前缀、URI 不变，读取资源必须能唯一确定 server。
@@ -2412,6 +2428,8 @@ adr_008 的 10 项 P7 后续测试（真实 Redis 单点与集群重跑 S1–S8�
 - **E-P7T18-5 可见集合**：组织私有 server 只对本组织（`owner_org` 必须等于 principal 的 org，错放的行也排除）；全局 server 需 `visibility = all_keys` 或覆盖该 principal 的 org、team、project 授权；只取 `active`；`internal_only` 按 `ctx.client_ip` 与 `mcp.internal_cidrs`。toolset 同理，`Effective.toolsets` 在授权后恒为 `Some(授权集合 ∩ 各层白名单)`。数据面不按平台角色放大。
 - **E-P7T18-6 true_passthrough**：从聚合、proxy、toolset 作用域移除，只能经 `Server` 作用域访问；无网关凭证的调用经 `McpAuthorizer::passthrough` 只允许全局、active、网络可见的该类 server，按客户端 IP 限流（`limit_by`）。组织级客户端白名单覆盖暂无配置来源，留给 Task 40 的引导配置。
 
+**实现期回写（P7 装配，E-ASM-P2）** **[设计方决定]**：toolset 路由在 toolset 对主体不可见时回答 `UnknownScope`（线上为 404）：全局 toolset 需要在任一层覆盖该主体的授权，组织 toolset 是所属组织自己的资源（与其 server 一样），key 与 team 的权限行只能收窄。"或管理员"一句不在数据面实现：平台管理员经 `/admin/v1/mcp-toolsets` 读写未授权的 toolset，数据面调用者是 key 主体、没有角色查询；为角色放宽该路由会把每个全局 toolset 向管理员的 key 打开，所以在有裁定要求之前保持关闭。
+
 #### 8.10.8 工具调用管道
 
 适用于 MCP `tools/call`、`/mcp-rest/tools/call`、虚拟工具 `mcp_tool_call`/proxy `call`、LLM tool bridge。`prompts/get`、`resources/read` 走同一管道但无计费步骤。
@@ -2444,6 +2462,8 @@ adr_008 的 10 项 P7 后续测试（真实 Redis 单点与集群重跑 S1–S8�
 - **E-P7T20-4 工具身份**：operation 的资源是 `mcp_tools.id`，由 `McpCatalogRepo::tool_id` 读取并在进程内缓存（身份不变），所以 PG 不可用时已预热的无价格工具照常，有价格工具得到 503。
 - **E-P7T20-5 无价格工具的 usage**：无 operation 的调用在 `settle` 释放限流后经 `ToolUsageEmitter` 写零费用事件，写失败只记 ERROR，不影响调用结果。`end_user` 归属暂缺（票据不暴露）。
 - **E-P7T20-6 改写后的复验**：pre 钩子改写参数后重新检查 `allowed_params` 与固定 schema 的 `required` 和 `additionalProperties:false`（工作区没有 JSON Schema 校验库，完整校验待裁定）。
+
+**实现期回写（P7 装配，E-ASM-P1、E-ASM-P3）** **[设计方决定]**：工具策略在调用管道与目录列表两处强制。① `ToolCallPipeline` 持有 `ToolPolicySource`（端口 `ports::mcp_catalog`，`PgMcpCatalogRepo` 以一个查询实现），在工具解析之后、准入与任何上游调用之前检查，覆盖每条会调用工具的路径（JSON-RPC、REST、bridge 循环、工具搜索 `call`）；有效策略为调用者 key 的覆盖，其次其 team 的覆盖，其次工具自身策略，没有策略行的工具放行。`deny` 返回 403 `tool_denied`；`require_approval` 返回 403 `approval_required`（直接 MCP 调用没有审批通道，客户端先审批再调用，bridge 循环已把这类调用交给客户端）；策略不可读返回 503 `policy_unavailable`，失败关闭，不准入、不发送。构造函数参数是必填的，不存在没有策略源的管道。计费口径：MCP 工具按调用计价，无价工具按设计免费（§8.10.16，零价即无价），所以"计量单位无价则准入拒绝"在 MCP 上没有对象；已有准入仍拒绝无法界定的计价调用（`Unboundable`）。② `CatalogService::list_tools` 隐藏对调用者有效策略为 `deny` 的工具（`ToolPolicySource::denied`，对该作用域的 server 一次查询，key 大于 team 大于工具自身的同一优先级），`CatalogService::new` 要求策略源，所以工具搜索列表与 bridge 经目录读取时同样隐藏；`require_approval` 工具仍列出；策略不可读使列表以 `CatalogError::PolicyUnavailable` 失败（JSON-RPC 为内部错误），绝不展示完整列表。
 
 #### 8.10.9 上游传输与认证
 
@@ -2617,6 +2637,11 @@ adr_008 的 10 项 P7 后续测试（真实 Redis 单点与集群重跑 S1–S8�
 
 **多实例**：旧系统中跨实例会失败或不一致的状态（BYOK 授权码字典、无 Redis 时的单次使用标记、进程内元数据缓存、临时 DCR client 缓存、client_credentials/OBO/ID-JAG token 缓存、SSO assertion 缓存、JWKS 缓存）全部改为 Redis（加密）或 PG；不存在只在进程内成立的 OAuth 状态。所有一次性记录用 `GETDEL`/Lua 原子消费。
 
+**实现期回写（P7 OAuth，E-OAUTH-1 至 3）** **[设计方决定]**：
+- **E-OAUTH-1 ID token 校验器**：不在 `infra-identity` 新增 `IdTokenVerifierImpl`；`infra_mcp::oauth::JwksIdTokenVerifier` 已实现 `ports::oauth::IdTokenVerifier`，是 `AuthorizationCodeClient` 的生产实现，第二份实现会破坏单一实现规则。
+- **E-OAUTH-2 bridge 信封在 MCP 准入处**：上游槽位里的信封，或单独位于网关槽位的信封，由 `GatewayAdmission` 打开（`BridgeEnvelopes::open`，kind access）。单独出现时它选出自己的用户（`AuthMethod::BridgeEnvelope { server }`，作用域 `mcp`，team 取该用户唯一的 membership；属于多个 team 的用户必须在信封旁另带网关凭证，已登记为欠账），且只对该 server 有效。`mcp::session::bind_envelope` 要求信封的用户就是主体的用户、路由恰好指名信封的 server，把 `Authorization` 头换成内层 token 并设置 `upstream_credential`；不符为 403。被改动、过期、refresh 类、与另一个上游凭证并存的信封是 401，且永不转发。
+- **E-OAUTH-3 网关 access token 在数据面准入处**：`oauth::grants::GatewayAdmission` 在普通认证链之前判定网关 access token：EdDSA、key id、issuer、过期、audience 对路由；**每个请求都读取 grant**（已撤销、超过 refresh 寿命、用户、team、audience 或更宽 scope 不符都拒绝）；grant 的 scope（`mcp` 或 `litellm:mcp` 覆盖所有路由，`mcp:byok:{server}` 只覆盖该 server）。grant 选出它所带的 key，或用户与 team；`ApiAuthentication::authenticate_granted_mcp` 再应用 key 的状态、作用域、限额、路由与 CIDR。key 被撤销或过期、用户被禁用、grant 被撤销，在下一个请求即结束访问（令牌只表达身份，见 ADR-049）。
+
 #### 8.10.13 stdio MCP 与 sandbox-runner 服务边界
 
 **[决定] 网关进程不执行 stdio**。stdio MCP server 与 §8.23 的 harness/sandbox 工作负载统一由 sandbox-runner 执行（正式 ADR：服务边界 `adr_048`，凭证 owner 与 origin 绑定及 stdio 仅平台注册 `adr_047`）。
@@ -2685,6 +2710,13 @@ adr_008 的 10 项 P7 后续测试（真实 Redis 单点与集群重跑 S1–S8�
 - **发现目录**：旧 `mcp_registry.json`（精选的第三方 MCP server 清单，含分类）作为编译期内嵌资源，`GET /admin/v1/mcp-catalog/discover?query=&category=` 返回筛选结果与分类列表；内容随版本发布更新。
 - **按用户状态**：`/admin/v1/me/mcp-credentials`（列出本人在各 server 的 BYOK/OAuth 凭证状态，不返回明文）、`PUT/DELETE /admin/v1/me/mcp-servers/{id}/credential`（BYOK）、`DELETE .../oauth-credential`、`GET .../oauth-credential/status`、`GET/PUT/DELETE .../variables`、`GET /admin/v1/me/mcp-variables/status`（各 server 缺失变量）。管理员撤销他人凭证用 `DELETE /admin/v1/mcp-servers/{id}/user-credentials/{user_id}`；`GET /admin/v1/mcp-servers/{id}/user-credentials` 列出已存凭证的用户（仅元数据）。所有凭证写入后精确驱逐缓存并撤销对应 Redis token 缓存。
 - **其他**：`GET /admin/v1/mcp-tools`（主体可见的全部工具，含来源 server）、`GET /admin/v1/mcp-access-groups`、`GET /admin/v1/network/client-ip`（返回网关解析出的客户端 IP 与是否命中 `internal_cidrs`）。
+
+**实现期回写（P7 装配，E-ASM-9、A1、A2、B1、C1）** **[设计方决定]**：
+- **E-ASM-9 管理 API 范围**：`/admin/v1/mcp-servers`（建、列、读、带 `If-Match` 替换可变部分、删）、`/admin/v1/mcp-server-submissions`（提交、批准、拒绝）、`/admin/v1/mcp-toolsets`（建、列、读、带 `If-Match` 替换工具、删）建在 `PgMcpServerRepo` 与 `PgMcpToolsetRepo` 上：审计与 revision 递增与每次写在同一事务，认证串用 `UpstreamAuth::from_json` 解析（含秘密名的键被拒），静态头值不回显，不可读的行与不存在等同。
+- **E-ASM-A1 内网 URL 与探测**：内网 URL 规则沿用 `validate_server`：组织 server 不得指名内网字面量或 `localhost`，全局 server 可以，`platform_admin` 就是显式的覆盖（没有单独开关）。客户端提供的定义或草稿以 `CredentialSource::None` 与客户端自带的静态头探测；已保存的 server 以管理员凭证探测（`ProbeCredentials`，由 `ServerCredentialResolver` 经 `Caller::administrator` 实现：无入站头、无下游凭证、无身份提供方，所以 token-exchange 与 id-jag server 解析为 `AuthRequired`，pin 回答 409）。探测失败只给分类（`destination_refused`、`timeout`、`unreachable`、`upstream_error`、`auth_required`、`internal`），不透出上游文本；stdio 与 openapi server 为 `not_testable`（422）。
+- **E-ASM-A2 草稿与导入**：草稿以 `SubkeyPurpose::McpDraft` 下的 AES-256-GCM 密封，draft id 与创建者 id 作 AAD，存于 `lgw:mcp:draft:{d:<id>}`，TTL 300 秒，创建者以外一律 404。`POST /mcp-server-drafts/{id}/save` 在一个事务内建 server、插入草稿的 `mcp_oauth_clients` 行并设置 `oauth_client_id`；草稿的 token 只对组织 server 成为创建者自己的凭证（`mcp_user_credentials.org_id` 非空），全局 server 只保留客户端注册。导入是单事务全有或全无（201 已提交，否则 422，逐项 `created`/`failed`/`not_applied`），没有幂等键（重放报告 `name_taken`）。按需健康检查按存储的 `checked_at` 限速（`health_min_interval`）；按用户凭证的 server 记 `unknown` 且从不连接；stdio 健康只是 runner 可达性。OpenAPI 规格下载经 `DocumentFetcher`（作用域 `Org(owner)` 仅公网，或 `Platform`），限大小、不跟随重定向、不带网关凭证；`mcp_openapi_specs` 增加 `owner_org` 与 `UNIQUE NULLS NOT DISTINCT (owner_org, name)`。旧的 `/server/oauth/session|authorize|register|token` 与 `/server/register` 未做，登记为欠账。
+- **E-ASM-B1 价格、授权与权限**：MCP 工具价格存于配置快照：价格写入递增所属作用域的 `config_revision`（即操作冻结的版本），不碰 `price_override_versions`。授予全局资源只有 `platform_admin`，组织资源只能在该组织内（422 `out_of_scope`），master key 不能建授权；`fetch_grants` 把访问组授权展开为每个成员 server 一条 server 授权；读不到某行的调用者得到 404。权限主体为 org、team、project、key、user、end_user、agent；空白名单表示继承；收窄对每条已有的上层行检查；key 的行跟随 `Write(Keys)`，user 的行只有平台，其余跟随主体所属组织的 `Write(McpPermissions)`。工具策略需要该工具所属组织的 `Write(Tools)` 或 `Write(McpServers)`，覆盖另外允许该 key 或 team 的 `Write(Keys)`。`/admin/v1/mcp-tools` 只显示调用者 `Read(McpServers)` 的 server 的工具。工具花费汇总 `spend_rollups`（`org_team`、`month`、`mcp_tool`）；工具日志在 P10 之前是空页。
+- **E-ASM-C1 会话管理员、用户凭证与设置**：会话管理员按会话 owner 当前的角色经 `owner_reach` 判定（无用户的会话视为 `OrgOnly`）：读可触及同时在别处有角色的 owner，结束会话需要 `OrgOnly`，所选会话中只要有一个不属于操作者，就一个都不结束（403）。用户凭证同一规则：用户只管理自己的凭证，只针对全局或本组织的活跃 server；读触及 `AlsoOtherOrgs`，撤销需要 `OrgOnly`；组织 server 上别的组织的凭证行等同不存在（404）；全局 server 上只有平台管理员能撤销。写入会丢缓存与 Redis token 缓存并发出带 `audit_id` 的 tracing 事件；不写 `audit_log` 行（凭证存储没有审计端口，欠账）。设置分区 `tool_search`、`client_allowlist`、`public_catalog` 与语义过滤共用 `mcp_settings` 文档及其版本；组织覆盖只能收窄；`public_catalog` 只有平台可写；文档未设置时引导配置 `mcp.allowed_clients` 即平台允许名单；不可读的设置是错误，绝不是开放名单，公共目录保持关闭。`/registry.json` 与 `/public/mcp_hub` 仅在 `mcp.public_registry.enabled` 与平台设置都开启时回答（否则 404），条目为 `gateway/{name}`，remote 为 `{public_base_url}/{name}/mcp` 加聚合 `/mcp`，永不出现上游 URL 或凭证；按地址的限速器在满时拒绝新地址。内置目录是编译进去的 JSON（11 个公共 MCP server，3 个 OpenAPI 规格）。偏离：计划让 org_admin 写设置并读目录，Task 6 的表只给平台角色，按后者执行。
 
 #### 8.10.16 计费
 
@@ -2944,6 +2976,18 @@ key 创建、rotate、claim 必须带 `Idempotency-Key`，记录只保存请求�
 **设置类资源的存储 [设计方决定]**：`settings/{namespace}` 与 `ui-settings` 存入单表 `settings`（namespace 为主键，JSONB 值，`version`）。每个 namespace 的结构在 domain 中定义并校验（不接受未知字段）。会影响请求处理的 namespace（`pricing`、`routing-defaults`、`websearch-interception`）写入时递增 `config_revision`（§8.12），进入配置快照。认证相关的平台设置在 `platform_settings`（§8.21.3），MCP 设置在 `mcp-settings`（§8.10.23），不进入本表。
 
 **明确不提供运行时编辑的旧能力 [设计方决定]**：旧 `/config/update`、`/config/field/*`、`/config/yaml`、`/config/list` 直接改写 YAML 或 DB 中的 `general_settings`。新系统中，这些字段要么已有类型化资源（上表），要么属于引导配置（监听地址、PG/Redis 连接、secret 后端、KEK、OTel 端点，§8.12），只能通过部署变更。旧 `/cache/settings`、`/coordination_redis/settings`、`/config_overrides/{hashicorp_vault,cyberark}` 修改的是基础设施连接，按 §8.12 的启动顺序，它们在连接 PG 之前就要初始化，所以只提供只读状态与连接测试（`system/dependencies`、`system/secret-backends`）。附录 A.2 的这些条目按"由引导配置取代"验收。
+
+#### 8.11.10 P10 管理面已验收任务的实现期回写（计划 Task 47）
+
+本节只记录改变设计语义的裁定；各行的验收状态以附录 A.2 为准，任务与用例以 P10 ledger 为准。均 **[设计方决定]**。
+
+1. **授权矩阵对齐（Task 3，用户裁定"授予只取设计 §8.11 授予之处并逐条引用"）**：`team_admin` 对 `service_accounts` 的 `Write` 在 `authorize` 中拒绝，唯一入口是 `authorize_service_account_write(subject, granted_role, at)`：所有人受角色上限，`team_admin` 只能在自己 team 内、以不高于 `TeamAdmin` 的 team 级角色创建（用例 `domain::authz_matrix::team_admin_creates_service_accounts_only_inside_own_team_and_not_above_its_own_role`）。`team_admin` 与 `member`（自己）读 `request_logs`，`team_admin` 读 `analytics`；`org_admin` 对 `health`、`pricing`、`routing`、`passthrough` 取 `P；O`（只对组织目标，全局行 `org = None` 不可达，`cost-adjustments` 与 `routing-defaults` 必须以全局 `Target` 授权），`org_admin` 可 `request_logs:erase` 与 `health:run`；tenant-defaults 的权限名是 `settings`。`viewer` 比"范围内 viewer 一律可读"更窄（沿用 P2 行为）。请求日志正文只有 platform_admin 的裁定见 §8.11.8 的 `request-logs` 行。
+2. **`UpdateOrgProfile` 只含名称（Task 8，用户裁定，失败关闭）**：新增 `Action::UpdateOrgProfile`（`organizations:update_profile`），授予 `org_admin`（本组织）与 `platform_admin`，`OrgPatch.name` 是唯一的 profile 字段；`allowed_models`、三个 `end_user_*` 字段、search-tools 的 `deny_by_default` 开关与组织的限额策略仍是 `Write(Organizations)`（只有 platform_admin）。`TenancyAdmin::update_org` 按 patch 选动作：名称旁带任何其他字段即要求 `Write`。
+3. **租户用例边界（Task 8）**：`team_admin` 不能改 team 字段，只能管成员（设计 §8.11.2 把 teams 写入给 P 与 O；计划用例名 `team_admin_updates_own_team_but_not_org_fields` 改为 `team_admin_cannot_update_team_fields_only_members`）。`capabilities`（OD-17）不实现：设计 §8.12 `[inference].capabilities` 写明在 RBAC 按 key 与 team 提供能力之前，全局配置键是唯一来源，一个没有读者的列就是设计禁止的 dead config。`joinable`（OD-18）已实现：`teams.joinable`，只列出调用者已有成员关系的组织里"可加入、未删除、非系统、未封禁"的 team，`join` 在一个事务内锁 team（`FOR KEY SHARE`）并复核，角色固定 `member`，写审计并 bump 组织 revision，已是成员时返回既有成员关系，其余一律 `Forbidden`（缺失的 team 同样），仅限 console 会话，key、External、master key 一律拒绝。`VisibleScope` 带 project 层：project admin 可读自己的 project，key 与 project 列表在 SQL 内施加 project 集合，teams 与 members 对 project admin 为空。
+4. **幂等记录（Task 5、13、13b）**：`bulk-update` 经 `IdempotencyLedger`（`begin`、`complete`、`abandon`）认领记录：同键同体回放逐项应答，异体 422，运行中 409 `idempotency_in_progress`；逐项仍按各自 `version` CAS，1 至 100 项各在自己的事务内。`BillingRepo::adjust_budget` 增加 `idem: Option<&IdempotencyKey>` 并返回 `AdjustOutcome::{Applied, Replayed}`，认领与完成在账本自己的事务内（认领在账户锁之前，完成在审计行之后，回滚不留记录）；`BillingError::IdempotencyMismatch` 在准入中视为调用方缺陷。`budget-balances` 支持 `scope=me` 与 `resource_kind`（`-` 表示属主自身预算）。
+5. **安全发现与修复（Task 8、13b）**：`visible_scope` 自有对象放宽（`SelfOnly(user)`）已改为 `Own { user, teams }`，只含授权允许自有对象访问的 team（`domain::visible_scope::own_object_scope_is_limited_to_the_teams_whose_grants_allow_it`）；`budget-balances?scope=me` 授权绕过已修：console 会话只读自己的成员关系与所有 key 账户，且需要对应 grant 的 `spend:read`，API key 只读自己谱系根账户并需要 `admin:read`，External 与 master key 一律拒绝（`app::admin::budget_scope`）。
+6. **设置（Task 33）**：品牌类写入（主题、横幅、导航、页面访问、logo、favicon）经 `Gate::check_write(UiCustomization)`，恢复默认与收窄不需许可，`AdminFailure::LicenseRequired`（403 `license_required`，`details.feature_id`）；`routing-defaults`、`request-logging`（§8.26.4 的 `body_mode`、`body_retention_days` 1 至 30、`max_body_bytes`、`redaction`、`store_upstream_request`、`success_sample_rate`）、`websearch-interception`（设计未给字段，取旧设置的 `enabled`、`enabled_providers`、`search_tool_name`）均为 `deny_unknown_fields` 的类型化形状；保留上限由 `[retention].body_retention_cap_days`（默认 30，至少 1）配置；logo 与 favicon 只收位图（魔数嗅探，≤ 512 KiB），公共路由带 `nosniff`、`default-src 'none'; sandbox`、ETag 与 304；`GET /ui/v1/config` 固定键集（`brand`、`default_language`、`login`、`bootstrap`、`public_catalog`、`features`、`data_plane_base_url`），`no-cache`，不含任何秘密。
+7. **控制台工程（Task 34 至 36）**：TypeScript 取 5.9.3 而非 7.0.2（`openapi-typescript` 7.13.0 的 peer 要求 `typescript ^5`）；vitest 5.1.0 不再把 JSON 报告写到 stdout，harness 以 `--outputFile.json` 读文件。
 
 ### 8.12 配置与热更新
 
@@ -6734,7 +6778,7 @@ Lens 远程适配是否实现见附录 A.4"Lens 远程适配"一行（待用户�
   - 无匹配时取 tag 为 `default` 的 deployment；没有 default 时，只有某个 deployment 设置了 `allow_fail_open` 才放开，否则报错 `no_deployments_with_tag_routing`。fail-open 池只遵守继承来的（可信）约束。
   - 不带 tag 的请求：有 `default` 时取 default 组，否则取全部。
   - 可选 `tag_routing_prefix`：只有带前缀的 tag，加上 key、team、project 的 `inherited_tags`，参与路由。
-- 新设计：§8.3 ④ 中的 `tags` 过滤器按上述语义逐条移植（domain 纯函数，配表驱动测试）。与 §6.1"tag 可信性"的衔接 **[设计方决定]**：
+- 新设计：tag routing 函数（`router::tag_routing`，§8.3 候选流程 ④ 之前、已授权候选之上）按上述语义逐条移植（纯函数，配表驱动测试）；它是**唯一**的 tags 过滤，domain `select` 的步骤 ④ 只做协议、region、context_window，`SelectionInput` 不再携带请求 tag，也没有 `FilterReason::TagMismatch`（实现期回写，P3，提交 `7f541a0a28`，用户裁定：SSOT，不在两处重复同一过滤）。与 §6.1"tag 可信性"的衔接 **[设计方决定]**：
   - 去掉前缀符号（`!`、`&`）后，tag 名仍须在 key/team 的 `allowed_tags` 内，否则返回 400。
   - `!tag`（排除）只缩小候选集，不需要授权。为了不改变对等语义，`!` 前缀的 tag 免于 `allowed_tags` 检查，且不参与 tag 预算计费。
   - 继承的 tag 等于 §6.1 的 `default_tags`（key/team/project）。
@@ -8748,13 +8792,13 @@ P11 已写入的正式 ADR（2026-12-02 补写）：`adr_043`（单一加密 pro
 | GET | `/project/list` | `E/proxy/management_endpoints/project_endpoints.py` | ENT | 已验收（用例 `http_identity::admin_legacy_management_routes::organization_and_project_routes_answer_alike_for_community_lapsed_and_licensed_gateways`） |
 | POST | `/project/new` | `E/proxy/management_endpoints/project_endpoints.py` | ENT | 已验收（用例 `http_identity::admin_legacy_management_routes::organization_and_project_routes_answer_alike_for_community_lapsed_and_licensed_gateways`） |
 | POST | `/project/update` | `E/proxy/management_endpoints/project_endpoints.py` | ENT | 已验收（用例 `http_identity::admin_legacy_management_routes::organization_and_project_routes_answer_alike_for_community_lapsed_and_licensed_gateways`） |
-| GET | `/team/available` | `P/management_endpoints/team_endpoints.py` |  | 已验收（用例 `http_identity::admin_tenancy::teams_list_filters_by_organization_inside_the_callers_visible_scope`，用例在未合入分支 feature/console-routes，合入后生效；新路径 `GET`） |
+| GET | `/team/available` | `P/management_endpoints/team_endpoints.py` |  | 已验收（用例 `http_identity::admin_tenancy::teams_list_filters_by_organization_inside_the_callers_visible_scope`；新路径 `GET`） |
 | POST | `/team/block` | `P/management_endpoints/team_endpoints.py` |  | 已验收（用例 `http_identity::admin_tenancy::teams_crud_block_and_cascade_conflict_lists_the_blocker`；新路径 `POST`） |
 | POST | `/team/bulk_member_add` | `P/management_endpoints/team_endpoints.py` |  | 已验收（用例 `http_identity::admin_legacy_management_routes::team_routes_answer_alike_for_community_lapsed_and_licensed_gateways`） |
 | POST | `/team/delete` | `P/management_endpoints/team_endpoints.py` |  | 已验收（用例 `http_identity::admin_tenancy::teams_crud_block_and_cascade_conflict_lists_the_blocker`；新路径 `DELETE`） |
-| GET | `/team/filter/ui` | `P/management_endpoints/team_endpoints.py` |  | 已验收（用例 `http_identity::admin_tenancy::teams_list_filters_by_organization_inside_the_callers_visible_scope`，用例在未合入分支 feature/console-routes，合入后生效；新路径 `GET`） |
+| GET | `/team/filter/ui` | `P/management_endpoints/team_endpoints.py` |  | 已验收（用例 `http_identity::admin_tenancy::teams_list_filters_by_organization_inside_the_callers_visible_scope`；新路径 `GET`） |
 | GET | `/team/info` | `P/management_endpoints/team_endpoints.py` |  | 已验收（用例 `http_identity::admin_legacy_management_routes::team_routes_answer_alike_for_community_lapsed_and_licensed_gateways`） |
-| GET | `/team/list` | `P/management_endpoints/team_endpoints.py` |  | 已验收（用例 `http_identity::admin_tenancy::teams_list_filters_by_organization_inside_the_callers_visible_scope`，用例在未合入分支 feature/console-routes，合入后生效；新路径 `GET`） |
+| GET | `/team/list` | `P/management_endpoints/team_endpoints.py` |  | 已验收（用例 `http_identity::admin_tenancy::teams_list_filters_by_organization_inside_the_callers_visible_scope`；新路径 `GET`） |
 | POST | `/team/member_add` | `P/management_endpoints/team_endpoints.py` | ENT | 已验收（用例 `http_identity::admin_legacy_management_routes::team_routes_answer_alike_for_community_lapsed_and_licensed_gateways`） |
 | POST | `/team/member_delete` | `P/management_endpoints/team_endpoints.py` |  | 已验收（用例 `http_identity::admin_tenancy::projects_members_and_limit_policy_versions`；新路径 `DELETE`） |
 | POST | `/team/member_update` | `P/management_endpoints/team_endpoints.py` | ENT | 已验收（用例 `http_identity::admin_legacy_management_routes::team_routes_answer_alike_for_community_lapsed_and_licensed_gateways`） |
@@ -8781,7 +8825,7 @@ P11 已写入的正式 ADR（2026-12-02 补写）：`adr_043`（单一加密 pro
 | POST | `/user/new` | `P/management_endpoints/internal_user_endpoints.py` | ENT | 已验收（用例 `http_identity::admin_legacy_management_routes::user_routes_answer_alike_for_community_lapsed_and_licensed_gateways`） |
 | POST | `/user/update` | `P/management_endpoints/internal_user_endpoints.py` |  | 已验收（用例 `http_identity::admin_legacy_management_routes::user_routes_answer_alike_for_community_lapsed_and_licensed_gateways`） |
 | PATCH | `/v2/organization/{organization_id}` | `P/management_endpoints/organization_endpoints.py` | ENT | 已验收（用例 `http_identity::admin_legacy_management_routes::organization_and_project_routes_answer_alike_for_community_lapsed_and_licensed_gateways`） |
-| GET | `/v2/team/list` | `P/management_endpoints/team_endpoints.py` |  | 已验收（用例 `http_identity::admin_tenancy::teams_list_filters_by_organization_inside_the_callers_visible_scope`，用例在未合入分支 feature/console-routes，合入后生效；新路径 `GET`） |
+| GET | `/v2/team/list` | `P/management_endpoints/team_endpoints.py` |  | 已验收（用例 `http_identity::admin_tenancy::teams_list_filters_by_organization_inside_the_callers_visible_scope`；新路径 `GET`） |
 | GET | `/v2/user/info` | `P/management_endpoints/internal_user_endpoints.py` |  | 已验收（用例 `http_identity::admin_legacy_management_routes::user_routes_answer_alike_for_community_lapsed_and_licensed_gateways`） |
 
 #### Models / Credentials / Access groups（45 条，Rust 归属：app::admin::models）
@@ -9210,12 +9254,12 @@ P11 已写入的正式 ADR（2026-12-02 补写）：`adr_043`（单一加密 pro
 | GET | `/health/history` | `P/health_endpoints/_health_endpoints.py` |  | 已验收（用例 `http_identity::admin_health::history_pages_newest_first_filters_by_source_and_refuses_bad_parameters`） |
 | GET | `/health/latest` | `P/health_endpoints/_health_endpoints.py` |  | 已验收（用例 `http_identity::admin_health::latest_lists_one_row_per_deployment_and_an_org_admin_sees_only_own_org`） |
 | GET | `/health/license` | `P/health_endpoints/_health_endpoints.py` | ENT | 已验收（P6，Task 29、31，D36：新路径 `GET /admin/v1/license`，platform_viewer 可读，返回 state、生效授权、features、limits、usage、`t_eval`、宽限截止时间与回拨标记，不保留旧路径别名；用例 `http_identity::admin_license::*`，授权导入、吊销、状态机与 limits 的用例层验收见 §8.17.14 的 `app::license::*`） |
-| GET | `/health/liveliness` | `P/health_endpoints/_health_endpoints.py` |  | 实现中（用例 `server::probe_and_unserved_routes::probe_routes_answer_get_and_options_and_the_legacy_names_do_not_exist`；P1，Task 25 已落地路由与用例，Task 26 装配后验收；新路径 `/health/live`、`/health/ready`，不保留旧路径别名） |
-| OPTIONS | `/health/liveliness` | `P/health_endpoints/_health_endpoints.py` |  | 实现中（用例 `server::probe_and_unserved_routes::probe_routes_answer_get_and_options_and_the_legacy_names_do_not_exist`；P1，Task 25 已落地路由与用例，Task 26 装配后验收；新路径 `/health/live`、`/health/ready`，不保留旧路径别名） |
-| GET | `/health/liveness` | `P/health_endpoints/_health_endpoints.py` |  | 实现中（用例 `server::probe_and_unserved_routes::probe_routes_answer_get_and_options_and_the_legacy_names_do_not_exist`；P1，Task 25 已落地路由与用例，Task 26 装配后验收；新路径 `/health/live`、`/health/ready`，不保留旧路径别名） |
-| OPTIONS | `/health/liveness` | `P/health_endpoints/_health_endpoints.py` |  | 实现中（用例 `server::probe_and_unserved_routes::probe_routes_answer_get_and_options_and_the_legacy_names_do_not_exist`；P1，Task 25 已落地路由与用例，Task 26 装配后验收；新路径 `/health/live`、`/health/ready`，不保留旧路径别名） |
-| GET | `/health/readiness` | `P/health_endpoints/_health_endpoints.py` |  | 实现中（用例 `server::probe_and_unserved_routes::probe_routes_answer_get_and_options_and_the_legacy_names_do_not_exist`；P1，Task 25 已落地路由与用例，Task 26 装配后验收；新路径 `/health/live`、`/health/ready`，不保留旧路径别名） |
-| OPTIONS | `/health/readiness` | `P/health_endpoints/_health_endpoints.py` |  | 实现中（用例 `server::probe_and_unserved_routes::probe_routes_answer_get_and_options_and_the_legacy_names_do_not_exist`；P1，Task 25 已落地路由与用例，Task 26 装配后验收；新路径 `/health/live`、`/health/ready`，不保留旧路径别名） |
+| GET | `/health/liveliness` | `P/health_endpoints/_health_endpoints.py` |  | 已验收（用例 `server::probe_and_unserved_routes::probe_routes_answer_get_and_options_and_the_legacy_names_do_not_exist`；P1，Task 25 落地路由，Task 26 在服务端装配，用例启动真实服务端；新路径 `/health/live`、`/health/ready`，不保留旧路径别名） |
+| OPTIONS | `/health/liveliness` | `P/health_endpoints/_health_endpoints.py` |  | 已验收（用例 `server::probe_and_unserved_routes::probe_routes_answer_get_and_options_and_the_legacy_names_do_not_exist`；P1，Task 25 落地路由，Task 26 在服务端装配，用例启动真实服务端；新路径 `/health/live`、`/health/ready`，不保留旧路径别名） |
+| GET | `/health/liveness` | `P/health_endpoints/_health_endpoints.py` |  | 已验收（用例 `server::probe_and_unserved_routes::probe_routes_answer_get_and_options_and_the_legacy_names_do_not_exist`；P1，Task 25 落地路由，Task 26 在服务端装配，用例启动真实服务端；新路径 `/health/live`、`/health/ready`，不保留旧路径别名） |
+| OPTIONS | `/health/liveness` | `P/health_endpoints/_health_endpoints.py` |  | 已验收（用例 `server::probe_and_unserved_routes::probe_routes_answer_get_and_options_and_the_legacy_names_do_not_exist`；P1，Task 25 落地路由，Task 26 在服务端装配，用例启动真实服务端；新路径 `/health/live`、`/health/ready`，不保留旧路径别名） |
+| GET | `/health/readiness` | `P/health_endpoints/_health_endpoints.py` |  | 已验收（用例 `server::probe_and_unserved_routes::probe_routes_answer_get_and_options_and_the_legacy_names_do_not_exist`；P1，Task 25 落地路由，Task 26 在服务端装配，用例启动真实服务端；新路径 `/health/live`、`/health/ready`，不保留旧路径别名） |
+| OPTIONS | `/health/readiness` | `P/health_endpoints/_health_endpoints.py` |  | 已验收（用例 `server::probe_and_unserved_routes::probe_routes_answer_get_and_options_and_the_legacy_names_do_not_exist`；P1，Task 25 落地路由，Task 26 在服务端装配，用例启动真实服务端；新路径 `/health/live`、`/health/ready`，不保留旧路径别名） |
 | GET | `/health/readiness/details` | `P/health_endpoints/_health_endpoints.py` |  | 已验收（用例 `http_identity::admin_system_dependencies::dependencies_list_status_without_probing_and_the_test_route_probes`） |
 | GET | `/health/services` | `P/health_endpoints/_health_endpoints.py` |  | 已验收（用例 `server::probe_and_unserved_routes::probe_routes_answer_get_and_options_and_the_legacy_names_do_not_exist`；P8，Task 18：新系统不提供旧路径，由 `POST /admin/v1/integrations/{id}/test` 取代，`/health/services` 返回 404） |
 | GET | `/health/shared-status` | `P/health_endpoints/_health_endpoints.py` |  | 已验收（用例 `api_http::ops::shared_status_reports_redis`；P3，D34：返回 `{shared_health_enabled, redis_available, cooling_deployments}`，访问控制同 `/health/backlog`） |
@@ -9940,7 +9984,7 @@ UI 能力表共 32 项，第一列为节内唯一的 key。
 |---|---|---|---|---|
 | 逐请求日志（含被拒绝的请求）、正文保留、会话视图 | logs、chat/logs、lens | `/spend/logs/ui*`、`LiteLLM_SpendLogs`、`LiteLLM_ErrorLogs` | §8.26 | 未开始 |
 | 错误分析与网关活动 | usage（errors、endpoints tab） | `/gateway/errors/activity`、`/gateway/daily/activity`、`LiteLLM_DailyGateway*` | 已补（§8.26.5） | 未开始 |
-| 健康历史、最新健康状态、部署告警 | models-and-endpoints | `/health/history`、`/health/latest`、`/health/deployment_warnings*`、`LiteLLM_HealthCheckTable` | 已补（§8.26.6） | 实现中（用例 `http_identity::admin_health::latest_lists_one_row_per_deployment_and_an_org_admin_sees_only_own_org` 覆盖部分行为） |
+| 健康历史、最新健康状态、部署告警 | models-and-endpoints | `/health/history`、`/health/latest`、`/health/deployment_warnings*`、`LiteLLM_HealthCheckTable` | 已补（§8.26.6） | 已验收（用例 `http_identity::admin_health::latest_lists_one_row_per_deployment_and_an_org_admin_sees_only_own_org`、`http_identity::admin_health::history_pages_newest_first_filters_by_source_and_refuses_bad_parameters`、`http_identity::admin_ops::warnings_can_be_acknowledged_and_org_admins_reach_nothing`） |
 | 模型洞察 | model-insights | `/model-insights` | 已补 | 未开始 |
 | user-agent DAU/WAU/MAU 与按用户分析 | usage | `/tag/{dau,wau,mau,summary}`、`/tag/user-agent/per-user-analytics` | 已补（`client_kind` 维度） | 未开始 |
 | prompt caching 分析、cache leakage key | cost-optimization | `/cost_optimization/prompt_caching/requests`、`…/cache_leakage_keys` | 已补（`usage_summary`） | 未开始 |
