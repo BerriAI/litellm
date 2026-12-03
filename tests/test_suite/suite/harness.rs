@@ -38,16 +38,27 @@ fn empty_test_db_is_created_reachable_and_dropped() {
         .unwrap();
     assert_eq!(String::from_utf8(out.stdout).unwrap().trim(), name);
     drop(db);
+    // The drop runs on a background worker, so the database disappears shortly after.
     let admin = TestEnv::get().unwrap().pg_admin_url.to_string();
-    let out = std::process::Command::new("psql")
-        .args([
-            "-Atc",
-            &format!("select count(*) from pg_database where datname = '{name}'"),
-            &admin,
-        ])
-        .output()
-        .unwrap();
-    assert_eq!(String::from_utf8(out.stdout).unwrap().trim(), "0");
+    let remaining = || {
+        let out = std::process::Command::new("psql")
+            .args([
+                "-Atc",
+                &format!("select count(*) from pg_database where datname = '{name}'"),
+                &admin,
+            ])
+            .output()
+            .unwrap();
+        String::from_utf8(out.stdout).unwrap().trim().to_owned()
+    };
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    while remaining() != "0" {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "{name} still exists 30s after the drop"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
 }
 
 #[tokio::test(flavor = "multi_thread")]

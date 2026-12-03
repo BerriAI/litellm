@@ -52,10 +52,14 @@ test in `local` mode and fail it in `release`/`record` mode.
   the tag is the first 8 hex digits of the SHA-256 of the canonical workspace path).
   `xtask::db::assert_owned_name` refuses every other name; no other database is ever read,
   modified or dropped.
-- Each `TestDb` is dropped (`dropdb --if-exists --force`) when it goes out of scope.
-- `TestDb::fresh(case)` clones a database from the template (`..._tpl`) that holds
-  `scripts/schema.sql`; the first call in a process rebuilds the template. `TestDb::empty(case)`
-  creates an empty database. `TestDb::pool()` returns a pool of at most two connections.
+- Each `TestDb` is handed to a background drop queue when it goes out of scope (four workers end
+  the role's own sessions, then `dropdb --if-exists`), so a test never waits for the checkpoint
+  `DROP DATABASE` forces. The queue does not outlive the process: the first `TestDb` of a process
+  queues every case database of its workspace whose ULID is more than one hour old.
+- `TestDb::fresh(case)` takes a clone of the template (`..._tpl`) that holds `scripts/schema.sql`
+  from up to four clones two background workers keep ready, or clones on the test thread when none
+  is ready; the first call in a process rebuilds the template. `TestDb::empty(case)` creates an
+  empty database. `TestDb::pool()` returns a pool of at most two connections.
 - The template rebuild lock is a `Mutex` inside one process. Run the suite as a single process
   (`cargo test`, not nextest, which starts one process per test and races on the template).
 - `cargo run --profile release-fast -p xtask -- db-reset <dev|tpl>` drops and recreates the dev or
@@ -76,7 +80,7 @@ not a pass.
 
 ## PostgreSQL connection budget
 
-The shared server needs `max_connections = 200` (Homebrew `postgresql.conf`, restart required);
+The shared server needs `max_connections = 300` (Homebrew `postgresql.conf`, restart required);
 other projects use it too. Rules:
 
 - `TestDb::pool()` uses `max_connections = 2`.
@@ -89,8 +93,9 @@ other projects use it too. Rules:
   `app::catalog_refresh::*`, `infra_postgres::jobs::*`, `infra_postgres::billing::concurrency::*`,
   `app::billing::{recovery,crash}::*`, `app::jobs_p2::*`, `app::admission::e2e::*`, `bench*`, and
   every case that starts child processes (a `litellm-server`, a drill probe, the sandbox runner
-  harness, `node`/`npm` or vitest). All other PG tests run in parallel: at the default thread
-  count (one per CPU) and about 8 to 10 connections per test they stay inside the 200 budget.
+  harness, `node`/`npm` or vitest). All other PG tests run in parallel. Measured at 11 threads
+  (2026-12-03): one test database holds up to 22 connections and `api_http::*` alone peaks at 175,
+  so the budget is threads × 22 plus headroom, which 300 covers on an 11-CPU machine.
 - On `too many clients`, rerun with `RUST_TEST_THREADS=4`.
 
 ## Server subprocess tests

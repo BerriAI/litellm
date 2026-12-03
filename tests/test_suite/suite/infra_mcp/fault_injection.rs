@@ -715,7 +715,7 @@ async fn sigkill_with_a_priced_call_in_flight_settles_once() {
             Instant::now() < deadline,
             "the operation of the killed owner was never settled: {rows:?}"
         );
-        tokio::time::sleep(Duration::from_secs(3)).await;
+        tokio::time::sleep(Duration::from_millis(500)).await;
     };
     assert_eq!(
         rows.len(),

@@ -134,10 +134,32 @@ pub fn drop(target: &DbTarget) -> Result<(), XtaskError> {
     run(cmd, "dropdb")
 }
 
-fn run(mut cmd: Command, program: &'static str) -> Result<(), XtaskError> {
+/// Names of the owned per-test case databases (`litellm_rust_<tag>_t_<ulid>`) of the workspace
+/// tagged `tag`, read from `pg_database` through the maintenance database at `admin_url`.
+pub fn list_case_databases(admin_url: &Url, tag: &str) -> Result<Vec<String>, XtaskError> {
+    let mut cmd = Command::new("psql");
+    cmd.args(["-X", "-q", "-A", "-t", "-v", "ON_ERROR_STOP=1", "-c"])
+        .arg("SELECT datname FROM pg_database WHERE datname LIKE 'litellm\\_rust\\_%'")
+        .arg(admin_url.as_str());
+    let listed = output(cmd, "psql")?;
+    let prefix = format!("{PREFIX}{tag}_t_");
+    Ok(listed
+        .lines()
+        .map(str::trim)
+        .filter(|name| name.starts_with(&prefix) && is_case_name(name))
+        .map(str::to_owned)
+        .collect())
+}
+
+fn run(cmd: Command, program: &'static str) -> Result<(), XtaskError> {
+    output(cmd, program).map(|_| ())
+}
+
+/// Runs `cmd` and returns its stdout, or its exit status and stderr when it fails.
+fn output(mut cmd: Command, program: &'static str) -> Result<String, XtaskError> {
     let out = cmd.output()?;
     if out.status.success() {
-        return Ok(());
+        return Ok(String::from_utf8_lossy(&out.stdout).into_owned());
     }
     Err(XtaskError::Command {
         program,
