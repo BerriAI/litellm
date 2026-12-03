@@ -1,4 +1,5 @@
 import json
+from collections.abc import Iterable, Iterator, Mapping
 from typing import Final
 
 import httpx
@@ -8,6 +9,7 @@ import litellm
 from litellm.llms.anthropic_google_cloud.chat.transformation import AnthropicGoogleCloudConfig
 from litellm.llms.vertex_ai.vertex_llm_base import VertexBase
 from litellm.types.llms.vertex_ai import VertexPartnerProvider
+from litellm.types.utils import ChatCompletionDeltaToolCall
 from tests.unit.llms.anthropic_google_cloud.gateway import (
     MESSAGES_URL,
     PROJECT,
@@ -36,6 +38,7 @@ def first_party_key_in_env(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.delenv("ANTHROPIC_GOOGLE_CLOUD_WORKSPACE_ID", raising=False)
     monkeypatch.delenv("ANTHROPIC_GOOGLE_CLOUD_PROJECT", raising=False)
     monkeypatch.delenv("GOOGLE_CLOUD_PROJECT", raising=False)
+    monkeypatch.delenv("ANTHROPIC_GOOGLE_CLOUD_BASE_URL", raising=False)
 
 
 async def _complete(gateway: Gateway, run_async: bool, stream: bool) -> str:
@@ -100,6 +103,45 @@ async def test_a_tool_call_round_trips_through_the_route() -> None:
     assert [tool["name"] for tool in sent.body["tools"]] == ["get_weather"]
     assert tool_call.function.name == "get_weather"
     assert json.loads(tool_call.function.arguments) == {"city": "Paris"}
+
+
+def _tool_call_deltas(chunks: Iterable[litellm.ModelResponseStream]) -> Iterator[ChatCompletionDeltaToolCall]:
+    for chunk in chunks:
+        yield from chunk.choices[0].delta.tool_calls or ()
+
+
+async def _streamed_tool_names(gateway: Gateway, run_async: bool, request: Mapping[str, object]) -> list[str]:
+    chunks: Final = (
+        [chunk async for chunk in await litellm.acompletion(**request, client=gateway.async_client())]
+        if run_async
+        else list(litellm.completion(**request, client=gateway.sync_client()))
+    )
+    return [call.function.name for call in _tool_call_deltas(chunks) if call.function.name]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("run_async", [False, True], ids=["completion", "acompletion"])
+async def test_a_streamed_tool_call_names_the_tool_the_caller_sent(run_async: bool) -> None:
+    gateway: Final = Gateway(stream_calls_the_first_tool=True)
+    tool_name: Final = "weather.get/current"
+
+    names: Final = await _streamed_tool_names(
+        gateway,
+        run_async,
+        {
+            "model": MODEL,
+            "messages": HELLO,
+            "tools": [{**WEATHER_TOOL, "function": {**WEATHER_TOOL["function"], "name": tool_name}}],
+            "stream": True,
+            "api_key": GOOGLE_TOKEN,
+            "vertex_project": PROJECT,
+            "workspace_id": WORKSPACE,
+        },
+    )
+
+    (sent,) = gateway.sent
+    assert sent.body["tools"][0]["name"] != tool_name
+    assert names == [tool_name]
 
 
 def test_api_base_replaces_the_invoke_base_and_needs_no_workspace() -> None:
@@ -208,3 +250,34 @@ def test_vertex_ai_claude_keeps_its_aiplatform_route() -> None:
 
     assert provider == "vertex_ai"
     assert httpx.URL(url).host == "us-east5-aiplatform.googleapis.com"
+
+
+def _speed_reaches_google(model: str) -> bool:
+    gateway: Final = Gateway()
+    litellm.completion(
+        model=f"anthropic_google_cloud/{model}",
+        messages=HELLO,
+        speed="fast",
+        drop_params=True,
+        api_key=GOOGLE_TOKEN,
+        vertex_project=PROJECT,
+        workspace_id=WORKSPACE,
+        client=gateway.sync_client(),
+    )
+    (sent,) = gateway.sent
+    return "speed" in sent.body
+
+
+def test_speed_reaches_google_only_where_the_route_row_offers_fast_mode(local_model_cost_map: None) -> None:
+    route_rows: Final = {
+        name.removeprefix("anthropic_google_cloud/"): row
+        for name, row in litellm.model_cost.items()
+        if name.startswith("anthropic_google_cloud/")
+    }
+    first_party_fast: Final = tuple(
+        model for model in route_rows if litellm.model_cost.get(model, {}).get("supports_speed") is True
+    )
+
+    assert {model: _speed_reaches_google(model) for model in first_party_fast} == {
+        model: route_rows[model].get("supports_speed") is True for model in first_party_fast
+    }

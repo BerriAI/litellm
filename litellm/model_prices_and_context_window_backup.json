@@ -81224,8 +81224,8 @@
             "fast": 2.0
         },
         "supports_output_config": true,
-        "supports_speed": true,
-        "supports_fast_mode": true,
+        "supports_speed": false,
+        "supports_fast_mode": false,
         "prompt_cache_min_tokens": 512,
         "source": "https://platform.claude.com/docs/en/build-with-claude/claude-models-on-google-cloud/anthropic-managed"
     },

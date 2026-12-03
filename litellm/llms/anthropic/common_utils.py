@@ -963,10 +963,19 @@ class AnthropicModelInfo(BaseLLMModelInfo):
         return value if isinstance(value, bool) else None
 
     @staticmethod
+    def _host_model_map_key(model: str, custom_llm_provider: str | None) -> str:
+        if custom_llm_provider in (None, "anthropic") or model.startswith(f"{custom_llm_provider}/"):
+            return model
+        return f"{custom_llm_provider}/{model}"
+
+    @staticmethod
     def supports_fast_mode(model: str, custom_llm_provider: str) -> bool:
         return (
             custom_llm_provider in FIRST_PARTY_ANTHROPIC_API_PROVIDERS
-            and AnthropicModelInfo._get_exact_model_capability(model, "supports_fast_mode") is True
+            and AnthropicModelInfo._get_exact_model_capability(
+                AnthropicModelInfo._host_model_map_key(model, custom_llm_provider), "supports_fast_mode"
+            )
+            is True
         )
 
     @staticmethod

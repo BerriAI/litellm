@@ -38,6 +38,10 @@ def _first_str(sources: tuple[Mapping[str, object], ...], key: str) -> str | Non
     return next((value for source in sources if isinstance(value := source.get(key), str) and value), None)
 
 
+def _configured_api_base(api_base: str | None) -> str | None:
+    return api_base or get_secret_str("ANTHROPIC_GOOGLE_CLOUD_BASE_URL")
+
+
 def _credentials_of(value: object) -> VERTEX_CREDENTIALS_TYPES | None:
     if isinstance(value, str):
         return value or None
@@ -66,9 +70,7 @@ class GoogleCloudDeployment:
                 (creds for source in sources if (creds := _credentials_of(source.get("vertex_credentials")))),
                 None,
             ),
-            project=_first_str(sources, "vertex_project")
-            or get_secret_str("ANTHROPIC_GOOGLE_CLOUD_PROJECT")
-            or get_secret_str("GOOGLE_CLOUD_PROJECT"),
+            project=_first_str(sources, "vertex_project") or get_secret_str("ANTHROPIC_GOOGLE_CLOUD_PROJECT"),
             workspace_id=_first_str(sources, "workspace_id") or get_secret_str("ANTHROPIC_GOOGLE_CLOUD_WORKSPACE_ID"),
         )
 
@@ -106,8 +108,8 @@ class AnthropicGoogleCloudAuth:
         return (await self.token_source.get_access_token_async(deployment.credentials, deployment.project))[0]
 
     def api_base(self, api_base: str | None, deployment: GoogleCloudDeployment, model: str) -> str:
-        if api_base:
-            return api_base
+        if configured := _configured_api_base(api_base):
+            return configured
         deployment.required_workspace_id(model)
         project: Final = (
             deployment.project or self.token_source.get_access_token(deployment.credentials, deployment.project)[1]
@@ -115,8 +117,8 @@ class AnthropicGoogleCloudAuth:
         return deployment.invoke_base(project, model)
 
     async def aapi_base(self, api_base: str | None, deployment: GoogleCloudDeployment, model: str) -> str:
-        if api_base:
-            return api_base
+        if configured := _configured_api_base(api_base):
+            return configured
         deployment.required_workspace_id(model)
         project: Final = (
             deployment.project

@@ -12,7 +12,12 @@ from tests.unit.llms.anthropic_google_cloud.gateway import GoogleTokens
 URL_TEMPLATE: Final = (
     "https://claude.googleapis.com/v1/projects/{project}/locations/global/workspaces/{workspace}/invoke/v1/messages"
 )
-ENV_NAMES: Final = ("ANTHROPIC_GOOGLE_CLOUD_PROJECT", "GOOGLE_CLOUD_PROJECT", "ANTHROPIC_GOOGLE_CLOUD_WORKSPACE_ID")
+ENV_NAMES: Final = (
+    "ANTHROPIC_GOOGLE_CLOUD_PROJECT",
+    "GOOGLE_CLOUD_PROJECT",
+    "ANTHROPIC_GOOGLE_CLOUD_WORKSPACE_ID",
+    "ANTHROPIC_GOOGLE_CLOUD_BASE_URL",
+)
 
 
 def _url(monkeypatch: pytest.MonkeyPatch, params: Mapping[str, object], env: Mapping[str, str]) -> str:
@@ -38,10 +43,10 @@ def _url(monkeypatch: pytest.MonkeyPatch, params: Mapping[str, object], env: Map
             {"ANTHROPIC_GOOGLE_CLOUD_PROJECT": "claude-env-project", "GOOGLE_CLOUD_PROJECT": "gcloud-env-project"},
             "claude-env-project",
         ),
-        ({}, {"GOOGLE_CLOUD_PROJECT": "gcloud-env-project"}, "gcloud-env-project"),
+        ({}, {"GOOGLE_CLOUD_PROJECT": "gcloud-env-project"}, "creds-project"),
         ({}, {}, "creds-project"),
     ],
-    ids=["vertex_project", "claude-env", "gcloud-env", "credentials"],
+    ids=["vertex_project", "claude-env", "host-gcloud-env-leaves-the-credentials-project", "credentials"],
 )
 def test_the_project_comes_from_the_first_place_that_sets_it(
     monkeypatch: pytest.MonkeyPatch, params: Mapping[str, object], env: Mapping[str, str], project: str
@@ -85,3 +90,23 @@ def test_a_nested_credentials_dict_reaches_google_auth_whole() -> None:
 
     assert isinstance(loaded, VertexCredentialsJson)
     assert loaded.value == workload_identity_config
+
+
+def test_the_base_url_env_replaces_the_invoke_base_and_needs_no_workspace(monkeypatch: pytest.MonkeyPatch) -> None:
+    url: Final = _url(monkeypatch, {}, {"ANTHROPIC_GOOGLE_CLOUD_BASE_URL": "https://claude-proxy.internal.example/invoke"})
+
+    assert url == "https://claude-proxy.internal.example/invoke/v1/messages"
+
+
+def test_api_base_wins_over_the_base_url_env(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("ANTHROPIC_GOOGLE_CLOUD_BASE_URL", "https://from-env.example/invoke")
+
+    url: Final = AnthropicGoogleCloudConfig(token_source=GoogleTokens()).get_complete_url(
+        api_base="https://from-param.example/invoke",
+        api_key=None,
+        model="claude-opus-5-5",
+        optional_params={},
+        litellm_params={},
+    )
+
+    assert url == "https://from-param.example/invoke/v1/messages"
