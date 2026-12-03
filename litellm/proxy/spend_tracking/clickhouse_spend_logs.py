@@ -15,7 +15,9 @@ from fastapi import status
 from pydantic import TypeAdapter, ValidationError
 
 from litellm._logging import verbose_proxy_logger
+from litellm.constants import REDACTED_BY_LITELM_STRING
 from litellm.integrations.clickhouse.clickhouse_batch_logger import clickhouse_storage_from_env
+from litellm.litellm_core_utils.secret_redaction import redact_tokens
 from litellm.proxy._types import ProxyException
 from litellm.rust_bridge.clickhouse import (
     SessionFilter,
@@ -29,6 +31,7 @@ from litellm.rust_bridge.clickhouse import (
 )
 
 SETTING: Final = "read_spend_logs_from_clickhouse"
+_TOKEN_MASKING_SETTING: Final = "redact_tokens_in_spend_logs"
 _EPOCH: Final = datetime.fromtimestamp(0, tz=timezone.utc)
 _JSON_OBJECT: Final = TypeAdapter(dict[str, object])
 _JSON: Final = TypeAdapter(object)
@@ -137,6 +140,10 @@ def quoted_literals(sql: str) -> tuple[str, ...]:
 
 def enabled(general_settings: Mapping[str, object]) -> bool:
     return general_settings.get(SETTING) is True
+
+
+def masks_tokens(general_settings: Mapping[str, object]) -> bool:
+    return general_settings.get(_TOKEN_MASKING_SETTING) is True
 
 
 def _bad_request(param: str, message: str) -> ProxyException:
@@ -420,19 +427,21 @@ def session_page_response(
     }
 
 
-def _decoded(value: object) -> object:
+def _decoded(value: object, *, mask_tokens: bool) -> object:
     if not isinstance(value, str):
         return value
+    stored: Final = redact_tokens(value, REDACTED_BY_LITELM_STRING) if mask_tokens else value
     try:
-        return _JSON.validate_json(value)
+        return _JSON.validate_json(stored)
     except ValidationError:
-        return value
+        return stored
 
 
-def payload_response(row: Mapping[str, object]) -> Mapping[str, object] | None:
-    """None when the row stored neither a prompt nor a response, so the caller can look elsewhere."""
-    messages: Final = _decoded(row.get("messages"))
-    response: Final = _decoded(row.get("response"))
+def payload_response(row: Mapping[str, object], *, mask_tokens: bool) -> Mapping[str, object] | None:
+    """None when the row stored neither a prompt nor a response, so the caller can look elsewhere.
+    ``mask_tokens`` masks every token-shaped secret in both, as spend logs stored in Postgres are masked."""
+    messages: Final = _decoded(row.get("messages"), mask_tokens=mask_tokens)
+    response: Final = _decoded(row.get("response"), mask_tokens=mask_tokens)
     if messages in _NO_PAYLOAD and response in _NO_PAYLOAD:
         return None
     return {"messages": messages, "response": response, "proxy_server_request": None}
@@ -787,6 +796,7 @@ async def spend_log_payload(
     start: datetime | None,
     end: datetime | None,
     *,
+    mask_tokens: bool,
     storage: SpendLogReader | None = None,
     now: datetime | None = None,
 ) -> Mapping[str, object] | None:
@@ -799,4 +809,4 @@ async def spend_log_payload(
     except _STORAGE_ERRORS as error:
         verbose_proxy_logger.exception("Could not read the spend log payload from ClickHouse: %s", error)
         return None
-    return payload_response(rows[0]) if rows else None
+    return payload_response(rows[0], mask_tokens=mask_tokens) if rows else None

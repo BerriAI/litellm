@@ -3485,7 +3485,9 @@ async def ui_view_request_response_for_request_id(
         )
 
     if _reads_spend_logs_from_clickhouse(user_api_key_dict, route=f"/spend/logs/ui/{request_id}"):
-        clickhouse_payload: Final = await clickhouse_spend_logs.spend_log_payload(request_id, window.start, window.end)
+        clickhouse_payload: Final = await clickhouse_spend_logs.spend_log_payload(
+            request_id, window.start, window.end, mask_tokens=_masks_tokens_in_spend_logs()
+        )
         if clickhouse_payload is not None:
             return clickhouse_payload
 
@@ -5044,6 +5046,12 @@ def _reads_spend_logs_from_clickhouse(user_api_key_dict: UserAPIKeyAuth, *, rout
         and is_admin_view_safe(user_api_key_dict=user_api_key_dict)
         and not _reads_spend_logs_as_key(user_api_key_dict, route=route)
     )
+
+
+def _masks_tokens_in_spend_logs() -> bool:
+    from litellm.proxy.proxy_server import general_settings_view  # noqa: PLC0415  # proxy_server imports this module
+
+    return clickhouse_spend_logs.masks_tokens(general_settings_view())
 
 
 @dataclass(frozen=True, slots=True)
