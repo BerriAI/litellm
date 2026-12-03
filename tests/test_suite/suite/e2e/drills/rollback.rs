@@ -240,16 +240,22 @@ async fn config_rollback_through_catalog_version_rollback_restores_the_previous_
 
     let kind = r#"{"doc_kind":"price_catalog"}"#;
     let headers = admin_headers(&bearer);
-    let (status, body) = http(
-        &server,
-        "POST",
-        &format!("/admin/v1/catalog-versions/{second}/activate"),
-        &headers,
-        kind,
-    )
-    .await;
-    assert_eq!(status, 200, "{body}");
+    // Storing the changed document made it the active version already (its activation time is that of
+    // its creation), so activating it again writes no audit row: the activation under test is the
+    // switch from the stored version back to the first and forward to the second again.
     assert_eq!(active_catalog_version(&server, &bearer).await, second);
+    for version in [&first, &second] {
+        let (status, body) = http(
+            &server,
+            "POST",
+            &format!("/admin/v1/catalog-versions/{version}/activate"),
+            &headers,
+            kind,
+        )
+        .await;
+        assert_eq!(status, 200, "{body}");
+        assert_eq!(active_catalog_version(&server, &bearer).await, *version);
+    }
 
     let headers = [
         ("Authorization", bearer.as_str()),

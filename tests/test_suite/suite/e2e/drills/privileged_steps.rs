@@ -45,7 +45,19 @@ async fn master_call(
     extra: &[(&str, &str)],
     body: &Value,
 ) -> (u16, Value) {
-    let auth = format!("Bearer {MASTER}");
+    call_as(server, MASTER, method, path, extra, body).await
+}
+
+/// One management call with the bearer `token`.
+async fn call_as(
+    server: &litellm_test_suite::server::ServerProcess,
+    token: &str,
+    method: &str,
+    path: &str,
+    extra: &[(&str, &str)],
+    body: &Value,
+) -> (u16, Value) {
+    let auth = format!("Bearer {token}");
     let mut headers = vec![
         ("Authorization", auth.as_str()),
         ("Content-Type", "application/json"),
@@ -185,12 +197,30 @@ async fn rehearsal_privileged_steps_leave_audit_rows() {
         "the uncertain operation is listed: {}",
         listed.1
     );
+    // Resolving an operation is a platform or billing administrator's act (design 8.7.1): the
+    // break-glass master key holds neither role, so the administrator's own key makes the call.
+    let (status, admin_key) = master_call(
+        &server,
+        "POST",
+        "/admin/v1/keys",
+        &[("Idempotency-Key", "rehearsal-admin-key-1")],
+        &json!({
+            "team_id": team["id"],
+            "name": "rehearsal-admin-key",
+            "scopes": ["admin:write"],
+            "owner": {"user_id": admin["user_id"]},
+        }),
+    )
+    .await;
+    assert_eq!(status, 201, "{admin_key}");
+    let admin_secret = admin_key["secret"].as_str().unwrap().to_owned();
     let resolved = audited(
         &pool,
         "billing.resolve",
         200,
-        master_call(
+        call_as(
             &server,
+            &admin_secret,
             "POST",
             &format!("/admin/v1/billing-operations/{uncertain}/resolve"),
             &[("Idempotency-Key", "rehearsal-resolve-1")],
