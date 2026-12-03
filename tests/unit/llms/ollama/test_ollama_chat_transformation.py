@@ -1232,6 +1232,36 @@ class TestOllamaToolCallTransformation:
             (message["tool_call_id"], message["content"]) for message in result["messages"] if message["role"] == "tool"
         ] == [("call_abc123", "a.rs"), *((call_id, "b.rs") for call_id in split_call_ids)]
 
+    def test_replayed_tool_result_whose_id_is_not_a_string_is_forwarded_unchanged(self):
+        messages: Final = cast(
+            list[AllMessageValues],
+            [
+                *self._replayed_history('{"path": "a.rs"}')[:2],
+                {"role": "tool", "tool_call_id": ["call_abc123"], "content": "fn main() {}"},
+            ],
+        )
+
+        result: Final = OllamaChatConfig().transform_request(
+            model="qwen3:8b", messages=messages, optional_params={}, litellm_params={}, headers={}
+        )
+
+        assert [message.get("tool_call_id") for message in result["messages"]] == [None, None, ["call_abc123"]]
+
+    def test_replayed_glued_tool_call_whose_id_is_not_a_string_answers_400(self):
+        glued_call: Final = {
+            "id": ["call_abc123"],
+            "type": "function",
+            "function": {"name": "read_file", "arguments": '{"path": "a.rs"}{"path": "b.rs"}'},
+        }
+        messages: Final = cast(
+            list[AllMessageValues], [{"role": "assistant", "content": "", "tool_calls": [glued_call]}]
+        )
+
+        with pytest.raises(litellm.BadRequestError) as exc_info:
+            litellm.completion(model="ollama_chat/qwen3:8b", messages=messages, api_base="http://127.0.0.1:9")
+
+        assert exc_info.value.status_code == 400
+
     @pytest.mark.parametrize(
         "arguments",
         [

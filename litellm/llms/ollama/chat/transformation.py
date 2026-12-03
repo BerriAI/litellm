@@ -109,7 +109,7 @@ def _salvaged_tool_calls(
     if not isinstance(raw_arguments, str):
         return ()
     objects: Final = salvage_concatenated_tool_arguments(raw_arguments)
-    call_ids: Final = (tool_id, *split_ids.get(tool_id, ())) if tool_id else (tool_id,)
+    call_ids: Final = (tool_id, *split_ids.get(tool_id, ())) if isinstance(tool_id, str) and tool_id else (tool_id,)
     if len(objects) > len(call_ids):
         return ()
     return tuple(
@@ -150,7 +150,7 @@ def _tool_result_copies(
     message: OllamaChatCompletionMessage, split_ids: Mapping[str, tuple[str, ...]]
 ) -> tuple[OllamaChatCompletionMessage, ...]:
     tool_call_id: Final = message.get("tool_call_id")
-    if tool_call_id is None:
+    if not isinstance(tool_call_id, str):
         return ()
     return tuple({**message, "tool_call_id": split_id} for split_id in split_ids.get(tool_call_id, ()))
 
