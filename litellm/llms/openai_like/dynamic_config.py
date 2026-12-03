@@ -405,6 +405,9 @@ def create_responses_config_class(provider: SimpleProviderConfig) -> "type[OpenA
         def starts_background_runs(self, model: str, api_base: str | None) -> bool:
             return provider.special_handling_for(model).get("starts_background_runs") is True
 
+        def stores_responses(self) -> bool:
+            return not provider.special_handling.get("force_store_false")
+
         def _reads_prompt_cache_breakpoints(
             self, model: str, litellm_params: GenericLiteLLMParams, prompt_cache_options: object
         ) -> bool:
@@ -450,7 +453,7 @@ def create_responses_config_class(provider: SimpleProviderConfig) -> "type[OpenA
             litellm_params: GenericLiteLLMParams,
             headers: dict,
         ) -> dict:
-            if provider.special_handling.get("force_store_false"):
+            if not self.stores_responses():
                 response_api_optional_request_params["store"] = False
             return super().transform_responses_api_request(
                 model=model,

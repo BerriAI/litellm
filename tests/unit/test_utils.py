@@ -960,6 +960,7 @@ def test_aaamodel_prices_and_context_window_json_is_valid():
                 "cache_read_input_token_cost_above_200k_tokens": {"type": "number"},
                 "cache_read_input_token_cost_above_200k_tokens_batches": {"type": "number"},
                 "cache_read_input_token_cost_above_256k_tokens": {"type": "number"},
+                "cache_read_input_token_cost_above_262144_tokens": {"type": "number"},
                 "cache_read_input_token_cost_above_272k_tokens": {"type": "number"},
                 "cache_read_input_token_cost_above_272k_tokens_flex": {"type": "number"},
                 "cache_read_input_token_cost_above_272k_tokens_ultrafast": {"type": "number"},
@@ -1320,11 +1321,18 @@ def test_aaamodel_prices_and_context_window_json_is_valid():
                             },
                         },
                         "weekday_timezone": {"type": "string"},
+                        "priced_at": {"type": "string", "enum": ["completion", "request_start"]},
                         "input_cost_per_token": {"type": "number"},
                         "output_cost_per_token": {"type": "number"},
                         "output_cost_per_reasoning_token": {"type": "number"},
                         "cache_read_input_token_cost": {"type": "number"},
                         "cache_creation_input_token_cost": {"type": "number"},
+                    },
+                    "patternProperties": {
+                        "^(input_cost_per_token|output_cost_per_token|output_cost_per_reasoning_token"
+                        "|cache_read_input_token_cost|cache_creation_input_token_cost)_above_\\d+k?_tokens$": {
+                            "type": "number"
+                        },
                     },
                     "additionalProperties": False,
                 },

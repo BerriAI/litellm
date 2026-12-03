@@ -1938,6 +1938,40 @@ async def test_a_gateway_mcp_entry_that_allows_no_converted_tool_sends_none_and_
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("model", "chained_on"),
+    (
+        ("openai/gpt-5.6", _ROUND_ONE_BODY["id"]),
+        ("nodecode/nodecode-cyber-v1", None),
+        ("parasail/wire-model", None),
+    ),
+    ids=("provider that stores responses", "nodecode", "parasail"),
+)
+async def test_the_mcp_follow_up_chains_on_the_first_round_only_where_the_provider_stores_it(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch, model: str, chained_on: str | None
+) -> None:
+    route: Final = _serve_rounds(respx_mock, monkeypatch, (_ROUND_ONE_BODY, _ROUND_TWO_BODY))
+    _served_by_a_recording_mcp_server(
+        monkeypatch, AsyncMock(return_value=CallToolResult(content=[TextContent(type="text", text="PING")]))
+    )
+
+    with _echo_tool_listed():
+        response: Final = await litellm.aresponses(
+            model=model,
+            input="Call echo with PING",
+            tools=[dict(_ECHO_MCP_TOOL)],
+            api_key="sk-mcp-rounds",
+            api_base="https://mcp-rounds.example.com/v1",
+        )
+
+    follow_up: Final = json.loads(route.calls[1].request.content)
+    assert isinstance(response, ResponsesAPIResponse)
+    assert response.status == "completed"
+    assert follow_up.get("previous_response_id") == chained_on
+    assert "function_call_output" in _output_types(follow_up["input"])
+
+
+@pytest.mark.asyncio
 async def test_an_mcp_tool_the_choice_lists_still_runs(respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch):
     _serve_rounds(respx_mock, monkeypatch, (_ROUND_ONE_BODY, _ROUND_TWO_BODY))
     call_tool: Final = AsyncMock(return_value=CallToolResult(content=[TextContent(type="text", text="PING")]))

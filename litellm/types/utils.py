@@ -296,10 +296,12 @@ class OffPeakPricing(TypedDict, total=False):
     hours_utc: ReadOnly[str | Sequence[str]]
     windows: ReadOnly[Sequence[OffPeakWindow]]
     weekday_timezone: ReadOnly[str]
+    priced_at: ReadOnly[Literal["completion", "request_start"]]
     input_cost_per_token: ReadOnly[float]
     output_cost_per_token: ReadOnly[float]
     output_cost_per_reasoning_token: ReadOnly[float]
     cache_read_input_token_cost: ReadOnly[float]
+    cache_read_input_token_cost_above_262144_tokens: ReadOnly[float]
     cache_creation_input_token_cost: ReadOnly[float]
 
 
@@ -338,6 +340,7 @@ class ModelInfoBase(ProviderSpecificModelInfo, total=False):
     cache_read_input_token_cost_above_200k_tokens: float | None
     cache_read_input_token_cost_above_100k_tokens: ReadOnly[float | None]
     cache_read_input_token_cost_above_200k_tokens_priority: float | None
+    cache_read_input_token_cost_above_262144_tokens: ReadOnly[float | None]
     cache_read_input_token_cost_above_272k_tokens: float | None
     cache_read_input_token_cost_above_272k_tokens_priority: float | None
     cache_read_input_token_cost_above_272k_tokens_flex: float | None

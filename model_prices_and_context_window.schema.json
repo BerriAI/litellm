@@ -647,6 +647,14 @@
               "type": "string",
               "description": "IANA zone the weekdays of each window are read on; defaults to UTC."
             },
+            "priced_at": {
+              "type": "string",
+              "enum": [
+                "completion",
+                "request_start"
+              ],
+              "description": "Whether a request is priced by when it completes (the default) or by when it starts."
+            },
             "input_cost_per_token": {
               "type": "number",
               "minimum": 0
@@ -666,6 +674,13 @@
             "cache_creation_input_token_cost": {
               "type": "number",
               "minimum": 0
+            }
+          },
+          "patternProperties": {
+            "^(input_cost_per_token|output_cost_per_token|output_cost_per_reasoning_token|cache_read_input_token_cost|cache_creation_input_token_cost)_above_\\d+k?_tokens$": {
+              "type": "number",
+              "minimum": 0,
+              "description": "Off-peak rate applied once the prompt exceeds the token threshold in the field name."
             }
           },
           "anyOf": [

@@ -12734,24 +12734,40 @@ async def test_an_image_served_after_a_billed_failure_sums_the_tokens_of_both_at
 
 
 _OFF_PEAK_OPENS: Final = datetime.datetime(2026, 12, 2, 23, 0, tzinfo=datetime.timezone.utc)
+_PEAK_COST: Final = 100 * 0.01 + 10 * 0.02
+_OFF_PEAK_COST: Final = 100 * 0.001 + 10 * 0.002
+_ENTERS_THE_WINDOW: Final = (_OFF_PEAK_OPENS - datetime.timedelta(seconds=1), _OFF_PEAK_OPENS)
+_LEAVES_THE_WINDOW: Final = (
+    _OFF_PEAK_OPENS + datetime.timedelta(minutes=30),
+    _OFF_PEAK_OPENS + datetime.timedelta(minutes=90),
+)
 
 
 @pytest.mark.parametrize(
-    ("started", "finished", "expected_cost"),
+    ("clock", "call", "expected_cost"),
     (
-        (_OFF_PEAK_OPENS - datetime.timedelta(seconds=1), _OFF_PEAK_OPENS, 100 * 0.01 + 10 * 0.02),
-        (
-            _OFF_PEAK_OPENS + datetime.timedelta(minutes=30),
-            _OFF_PEAK_OPENS + datetime.timedelta(minutes=90),
-            100 * 0.001 + 10 * 0.002,
-        ),
+        ({}, _ENTERS_THE_WINDOW, _OFF_PEAK_COST),
+        ({}, _LEAVES_THE_WINDOW, _PEAK_COST),
+        ({"priced_at": "completion"}, _ENTERS_THE_WINDOW, _OFF_PEAK_COST),
+        ({"priced_at": "request_start"}, _ENTERS_THE_WINDOW, _PEAK_COST),
+        ({"priced_at": "request_start"}, _LEAVES_THE_WINDOW, _OFF_PEAK_COST),
     ),
-    ids=("finished in the window", "finished after the window"),
+    ids=(
+        "default clock, finished in the window",
+        "default clock, finished after the window",
+        "completion clock, finished in the window",
+        "start clock, finished in the window",
+        "start clock, finished after the window",
+    ),
 )
-def test_response_cost_uses_the_price_in_force_when_the_call_started(
-    monkeypatch: pytest.MonkeyPatch, started: datetime.datetime, finished: datetime.datetime, expected_cost: float
+def test_response_cost_uses_the_price_in_force_on_the_row_clock(
+    monkeypatch: pytest.MonkeyPatch,
+    clock: dict[str, str],
+    call: tuple[datetime.datetime, datetime.datetime],
+    expected_cost: float,
 ) -> None:
-    model: Final = "off-peak-start-time-test"
+    model: Final = "off-peak-clock-test"
+    started, finished = call
     monkeypatch.setitem(
         litellm.model_cost,
         model,
@@ -12764,6 +12780,7 @@ def test_response_cost_uses_the_price_in_force_when_the_call_started(
                 "hours_utc": "23:00-00:00",
                 "input_cost_per_token": 0.001,
                 "output_cost_per_token": 0.002,
+                **clock,
             },
         },
     )
@@ -12773,8 +12790,8 @@ def test_response_cost_uses_the_price_in_force_when_the_call_started(
         stream=False,
         call_type="completion",
         start_time=started.astimezone().replace(tzinfo=None),
-        litellm_call_id="off-peak-start-time",
-        function_id="off-peak-start-time",
+        litellm_call_id="off-peak-clock",
+        function_id="off-peak-clock",
     )
     logger.update_environment_variables(model=model, optional_params={}, custom_llm_provider="openai", litellm_params={})
     response: Final = litellm.ModelResponse(

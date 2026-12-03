@@ -1,3 +1,4 @@
+from datetime import datetime, timezone
 from typing import Final, Literal
 
 import pytest
@@ -273,6 +274,46 @@ def test_caching_savings_agree_with_biller_on_the_request_pricing_basis(
         assert result.autorouter == 0.0
     if reads + writes_5m + writes_1h == 0:
         assert expected == 0.0
+
+
+def test_caching_savings_on_a_request_start_row_are_priced_when_the_call_started() -> None:
+    started: Final = datetime(2026, 12, 3, 22, 59, tzinfo=timezone.utc)
+    finished: Final = datetime(2026, 12, 3, 23, 30, tzinfo=timezone.utc)
+    pricing: Final = litellm.get_model_info(model="nodecode-cyber-v1", custom_llm_provider="nodecode")
+    usage: Final = Usage(
+        prompt_tokens=300_000,
+        completion_tokens=100,
+        total_tokens=300_100,
+        prompt_tokens_details={"cached_tokens": 200_000, "text_tokens": 100_000},
+    )
+    uncached: Final = Usage(
+        prompt_tokens=300_000,
+        completion_tokens=100,
+        total_tokens=300_100,
+        prompt_tokens_details={"text_tokens": 300_000, "cached_tokens": 0},
+    )
+    costs: Final = tuple(
+        sum(
+            generic_cost_per_token(
+                model="nodecode-cyber-v1",
+                usage=arm,
+                custom_llm_provider="nodecode",
+                model_info=pricing,
+                current_time=started,
+            )
+        )
+        for arm in (uncached, usage)
+    )
+    result: Final = compute_savings_spend(
+        model="nodecode-cyber-v1",
+        custom_llm_provider="nodecode",
+        compression_saved_tokens=0,
+        gateway_injected_cache=False,
+        usage_object=usage.model_dump(),
+        billed_at=finished.isoformat(),
+        started_at=started.isoformat(),
+    )
+    assert result.prompt_caching == pytest.approx(costs[0] - costs[1])
 
 
 def test_negative_ttl_counts_do_not_become_cache_write_credits() -> None:

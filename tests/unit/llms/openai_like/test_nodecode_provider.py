@@ -1,5 +1,5 @@
 import json
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Final
 
@@ -12,6 +12,7 @@ import litellm
 from litellm._internal_context import pinned_billing_time
 from litellm.caching.llm_caching_handler import LLMClientCache
 from litellm.litellm_core_utils.get_llm_provider_logic import get_llm_provider
+from litellm.litellm_core_utils.litellm_logging import Logging as LitellmLogging
 from litellm.proxy.public_endpoints import router as public_router
 from litellm.types.utils import ModelResponse, PromptTokensDetailsWrapper, Usage
 
@@ -66,6 +67,51 @@ def _cost(model: str, moment: datetime, prompt_tokens: int) -> float:
             ),
             model=model,
             custom_llm_provider="nodecode",
+        )
+
+
+def _cached_rate(moment: datetime, prompt_tokens: int) -> float:
+    with pinned_billing_time(moment):
+        cost: Final = litellm.completion_cost(
+            completion_response=ModelResponse(
+                model=_MODEL,
+                usage=Usage(
+                    prompt_tokens=prompt_tokens,
+                    completion_tokens=0,
+                    total_tokens=prompt_tokens,
+                    prompt_tokens_details=PromptTokensDetailsWrapper(cached_tokens=prompt_tokens),
+                ),
+            ),
+            model=_MODEL,
+            custom_llm_provider="nodecode",
+        )
+    return cost / prompt_tokens
+
+
+def _logged_cost(model: str, started: datetime, finished: datetime) -> float | None:
+    logger: Final = LitellmLogging(
+        model=model,
+        messages=[],
+        stream=False,
+        call_type="completion",
+        start_time=started.astimezone().replace(tzinfo=None),
+        litellm_call_id="nodecode-call-start",
+        function_id="nodecode-call-start",
+    )
+    logger.update_environment_variables(
+        model=model, optional_params={}, custom_llm_provider="nodecode", litellm_params={}
+    )
+    with pinned_billing_time(finished):
+        return logger.response_cost_calculator(
+            ModelResponse(
+                model=model,
+                usage=Usage(
+                    prompt_tokens=_SHORT_PROMPT,
+                    completion_tokens=_COMPLETION,
+                    total_tokens=_SHORT_PROMPT + _COMPLETION,
+                    prompt_tokens_details=PromptTokensDetailsWrapper(cached_tokens=_CACHED),
+                ),
+            )
         )
 
 
@@ -222,6 +268,43 @@ def test_nodecode_cyber_bills_cached_input_over_262144_prompt_tokens_at_the_long
 
     assert row[f"cache_read_input_token_cost_above_{_LONG_PROMPT_FLOOR}_tokens"] > row["cache_read_input_token_cost"]
     assert _cost(_MODEL, moment, prompt_tokens) == pytest.approx(_expected_cost(row, prompt_tokens, cache_read_key))
+
+
+@pytest.mark.parametrize(
+    ("weekday", "weekend"),
+    tuple(zip(_WEEKDAY_MOMENTS.values(), _WEEKEND_MOMENTS.values(), strict=True)),
+    ids=tuple(f"{weekday} and {weekend}" for weekday, weekend in zip(_WEEKDAY_MOMENTS, _WEEKEND_MOMENTS, strict=True)),
+)
+def test_nodecode_cyber_long_prompt_cached_input_costs_four_times_more_and_half_as_much_on_weekends(
+    weekday: datetime, weekend: datetime
+):
+    weekday_short: Final = _cached_rate(weekday, _LONG_PROMPT_FLOOR)
+    weekday_long: Final = _cached_rate(weekday, _LONG_PROMPT_FLOOR + 1)
+    weekend_short: Final = _cached_rate(weekend, _LONG_PROMPT_FLOOR)
+    weekend_long: Final = _cached_rate(weekend, _LONG_PROMPT_FLOOR + 1)
+
+    assert weekday_short == pytest.approx(litellm.model_cost[_MODEL]["cache_read_input_token_cost"])
+    assert weekday_long == pytest.approx(4 * weekday_short)
+    assert weekend_short == pytest.approx(weekday_short / 2)
+    assert weekend_long == pytest.approx(weekday_long / 2)
+
+
+# Nodecode prices a call by when it starts. Read on 2026-12-02 from https://nodecode.ai/docs/pricing
+@pytest.mark.parametrize("model", NODECODE_MODELS)
+@pytest.mark.parametrize(
+    ("started", "finished", "off_peak"),
+    (
+        (_WEEKDAY_MOMENTS["thu 23:59 cet"], _WEEKEND_MOMENTS["fri 00:00 cet"] + timedelta(minutes=30), False),
+        (_WEEKEND_MOMENTS["sun 23:59 cet"], _WEEKDAY_MOMENTS["mon 00:00 cet"] + timedelta(minutes=30), True),
+    ),
+    ids=("started before the weekend", "started before monday"),
+)
+def test_nodecode_prices_a_call_by_when_it_started(model: str, started: datetime, finished: datetime, off_peak: bool):
+    row: Final = litellm.model_cost[model]
+
+    assert _logged_cost(model, started, finished) == pytest.approx(
+        _expected_cost(row["off_peak_pricing"] if off_peak else row, _SHORT_PROMPT)
+    )
 
 
 @pytest.mark.usefixtures("local_model_cost_map")
