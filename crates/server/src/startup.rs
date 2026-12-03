@@ -1975,6 +1975,12 @@ fn inference(parts: InferenceParts<'_>) -> Result<Inference, StartupError> {
         billing: &billing,
         runner: code_runner,
     })?;
+    let baseline_counter = Arc::new(
+        litellm_app::router::smart::baseline_recorder::ProviderCounter::new(
+            Arc::clone(&registry),
+            Arc::clone(&credentials) as Arc<dyn CredentialResolver>,
+        ),
+    );
     let services = Arc::new(PipelineServices {
         auth: api,
         admission,
@@ -2030,6 +2036,7 @@ fn inference(parts: InferenceParts<'_>) -> Result<Inference, StartupError> {
             snapshot: snapshot.clone(),
             sealer: Arc::clone(&team_sealer) as Arc<dyn litellm_ports::blob::ChunkSealer>,
             adaptive,
+            baseline_counter,
         }),
     });
     p8.models().connect(&services);

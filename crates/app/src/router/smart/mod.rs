@@ -3,6 +3,7 @@
 pub mod adaptive;
 pub mod admin;
 pub mod affinity;
+pub mod baseline_recorder;
 pub mod complexity;
 pub mod embeddings_job;
 pub mod feedback;
