@@ -301,6 +301,10 @@ class UserAPIKeyAuth(LiteLLM_VerificationTokenView):  # the expected response ob
     def apply_object_permission(self, permission: LiteLLM_ObjectPermissionTable | None) -> None:
         self.object_permission = permission
 
+    def apply_delegated_role_ceiling(self) -> None:
+        if self.is_delegated:
+            self.user_role = LitellmUserRoles.INTERNAL_USER
+
     @model_validator(mode="before")
     @classmethod
     def check_api_key(cls, values: object) -> object:

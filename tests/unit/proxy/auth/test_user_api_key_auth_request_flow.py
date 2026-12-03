@@ -5733,6 +5733,54 @@ async def test_strict_centralized_checks_enforce_user_model_budget_from_writer(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("scope", ["organization", "organization permission", "team permission", "user permission"])
+async def test_delegated_model_checks_intersect_organization_and_object_permissions(
+    scope: str, monkeypatch: pytest.MonkeyPatch, rust_auth_stores: RustAuthStores
+) -> None:
+    auth = UserAPIKeyAuth(user_id="delegate", team_id="selected")
+    auth.requires_fresh_policy = True
+    auth.is_delegated = True
+    rust_auth_stores.user.writer = {
+        "delegate": {
+            "user_id": "delegate",
+            "user_role": "proxy_admin",
+            "object_permission_id": "restricted" if scope == "user permission" else None,
+        }
+    }
+    rust_auth_stores.team.writer = {
+        "selected": {
+            "team_id": "selected",
+            "organization_id": "org",
+            "object_permission_id": "restricted" if scope == "team permission" else None,
+        }
+    }
+    rust_auth_stores.organization.rows["org"] = LiteLLM_OrganizationTable(
+        organization_id="org",
+        budget_id="budget",
+        created_by="creator",
+        updated_by="creator",
+        models=["allowed"] if scope == "organization" else [],
+        object_permission_id="restricted" if scope == "organization permission" else None,
+        litellm_budget_table=LiteLLM_BudgetTable(budget_id="budget"),
+    )
+    rust_auth_stores.object_permission.writer["restricted"] = LiteLLM_ObjectPermissionTable(
+        object_permission_id="restricted", models=["allowed"]
+    )
+    for name, value in {
+        **_proxy_attrs_for_centralized_checks(),
+        "prisma_client": prisma_with_empty_config(),
+    }.items():
+        monkeypatch.setattr(litellm.proxy.proxy_server, name, value)
+
+    await run_centralized_common_checks(auth, _chat_request(), {"model": "allowed"}, "/chat/completions")
+    with pytest.raises(ProxyException) as denied:
+        await run_centralized_common_checks(auth, _chat_request(), {"model": "denied"}, "/chat/completions")
+    assert denied.value.code == "403"
+    assert auth.user_role == LitellmUserRoles.INTERNAL_USER
+    assert all(writer for _, writer in rust_auth_stores.object_permission.lookups)
+
+
+@pytest.mark.asyncio
 async def test_centralized_common_checks_tolerates_db_errors_when_fetching_context():
     """DB-outage scenario: the fallback UserAPIKeyAuth is issued when the
     DB is down, then the gate tries to fetch team/user/etc. Those fetches

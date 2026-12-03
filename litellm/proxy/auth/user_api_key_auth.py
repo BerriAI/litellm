@@ -47,6 +47,7 @@ from litellm.litellm_core_utils.core_helpers import as_str_mapping, attribute_or
 from litellm.litellm_core_utils.dd_tracing import tracer
 from litellm.litellm_core_utils.routing_common_utils import resolve_model_group_alias
 from litellm.models.end_user import LiteLLM_EndUserTable
+from litellm.models.organization import LiteLLM_OrganizationTable
 from litellm.models.team import LiteLLM_TeamRebuiltFromToken
 from litellm.proxy._types import *
 from litellm.proxy.agent_endpoints.auth.agent_caller import agent_caller_from_headers
@@ -2691,7 +2692,7 @@ async def _inherit_org_identity(
     proxy_logging_obj: ProxyLogging | None,
     *,
     strict: bool = False,
-) -> None:
+) -> LiteLLM_OrganizationTable | None:
     if user_api_key_auth_obj.org_id is None and team_object is not None and team_object.organization_id is not None:
         user_api_key_auth_obj.org_id = team_object.organization_id
     already_populated: Final = any(
@@ -2705,11 +2706,11 @@ async def _inherit_org_identity(
         )
     )
     if user_api_key_auth_obj.org_id is None:
-        return
+        return None
     if strict and prisma_client is None:
         raise HTTPException(status_code=503, detail="Organization policy is unavailable")
     if (already_populated and not strict) or prisma_client is None:
-        return
+        return None
     org_object: Final = await get_org_object_for_request(
         org_id=user_api_key_auth_obj.org_id,
         prisma_client=prisma_client,
@@ -2719,15 +2720,15 @@ async def _inherit_org_identity(
         check_db_only=strict,
     )
     if org_object is None:
-        return
+        return None
     user_api_key_auth_obj.organization_alias = org_object.organization_alias
     user_api_key_auth_obj.organization_metadata = org_object.metadata
     budget: Final = org_object.litellm_budget_table
-    if budget is None:
-        return
-    user_api_key_auth_obj.organization_max_budget = budget.max_budget
-    user_api_key_auth_obj.organization_tpm_limit = budget.tpm_limit
-    user_api_key_auth_obj.organization_rpm_limit = budget.rpm_limit
+    if budget is not None:
+        user_api_key_auth_obj.organization_max_budget = budget.max_budget
+        user_api_key_auth_obj.organization_tpm_limit = budget.tpm_limit
+        user_api_key_auth_obj.organization_rpm_limit = budget.rpm_limit
+    return org_object
 
 
 def is_no_auth_dev_mode(master_key: str | None, general_settings: Mapping[str, object]) -> bool:
@@ -3090,6 +3091,15 @@ async def run_centralized_common_checks(
         user_object = await _load_strict_principal_permissions(
             user_api_key_auth_obj, team_object, user_object, prisma_client, user_api_key_cache
         )
+        if (
+            user_api_key_auth_obj.is_delegated
+            and team_object is not None
+            and team_object.object_permission_id is not None
+        ):
+            team_permission: Final = await get_object_permission(
+                team_object.object_permission_id, prisma_client, user_api_key_cache, check_db_only=True
+            )
+            team_object = team_object.model_copy(update={"object_permission": team_permission})
     if user_object is not None:
         if strict:
             user_api_key_auth_obj.apply_user_model_max_budget(user_object.model_max_budget)
@@ -3107,7 +3117,7 @@ async def run_centralized_common_checks(
         user_object=user_object,
     )
 
-    await _inherit_org_identity(
+    org_object: Final = await _inherit_org_identity(
         user_api_key_auth_obj=user_api_key_auth_obj,
         team_object=team_object,
         prisma_client=prisma_client,
@@ -3129,9 +3139,8 @@ async def run_centralized_common_checks(
     # username/password login) keeps the row's personal budget (max_budget,
     # and user_email for budget alerts) so common_checks enforces it; every
     # other field keeps its default.
-    if user_api_key_auth_obj.is_delegated:
-        user_api_key_auth_obj.user_role = LitellmUserRoles.INTERNAL_USER
-    elif user_api_key_auth_obj.user_role == LitellmUserRoles.PROXY_ADMIN:
+    user_api_key_auth_obj.apply_delegated_role_ceiling()
+    if user_api_key_auth_obj.user_role == LitellmUserRoles.PROXY_ADMIN:
         budget_row: Final = (
             user_object
             if isinstance(user_object, LiteLLM_UserTable) and user_api_key_auth_obj.user_id != litellm_proxy_admin_name
@@ -3238,6 +3247,7 @@ async def run_centralized_common_checks(
             valid_token=user_api_key_auth_obj,
             skip_budget_checks=skip_budget_checks,
             project_object=project_object,
+            org_object=org_object,
             strict_policy=strict,
         )
         if not skip_budget_checks:

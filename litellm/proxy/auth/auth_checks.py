@@ -1332,6 +1332,7 @@ async def common_checks(
     skip_budget_checks: bool | None = None,
     project_object: LiteLLM_ProjectTableCachedObj | None = None,
     *,
+    org_object: LiteLLM_OrganizationTable | None = None,
     strict_policy: bool = False,
 ) -> bool:
     """
@@ -1420,7 +1421,7 @@ async def common_checks(
         if valid_token.user_id is not None and user_object is None:
             raise HTTPException(status_code=403, detail="Opaque inference cannot verify the key owner's policies")
         org_id: Final = valid_token.org_id or (team_object.organization_id if team_object is not None else None)
-        org_object: Final = (
+        opaque_org: Final = (
             await get_org_object(
                 org_id=org_id,
                 prisma_client=prisma_client,
@@ -1431,7 +1432,7 @@ async def common_checks(
             else None
         )
         missing_project: Final = valid_token.project_id is not None and project_object is None
-        missing_org: Final = org_id is not None and org_object is None
+        missing_org: Final = org_id is not None and opaque_org is None
         if missing_project or missing_org:
             raise HTTPException(status_code=403, detail="Opaque inference cannot verify inherited policies")
         for source in (
@@ -1441,7 +1442,7 @@ async def common_checks(
             project_object,
             end_user_object,
             loaded_team_membership,
-            org_object,
+            opaque_org,
         ):
             if source is not None:
                 check_opaque_inference_controls(source.model_dump())
@@ -1652,6 +1653,9 @@ async def common_checks(
                     user_object=user_object,
                     key_model_aliases=key_model_aliases_for_auth_check(valid_token),
                 )
+
+    if _model and delegated_model_scope:
+        _check_delegated_model_permissions(_model, llm_router, user_object, team_object, org_object)
 
     if end_user_object is not None and end_user_object.models:
         with tracer.trace("litellm.proxy.auth.common_checks.can_customer_call_model"):
@@ -1915,6 +1919,38 @@ async def common_checks(
 
 def _default_internal_user_params() -> Mapping[str, object]:
     return litellm.default_internal_user_params or {}
+
+
+def _check_delegated_model_permissions(
+    model: str | list[str],
+    llm_router: Router | None,
+    user: LiteLLM_UserTable | None,
+    team: LiteLLM_TeamTable | None,
+    org: LiteLLM_OrganizationTable | None,
+) -> None:
+    for models in (
+        org.models if org is not None else None,
+        org.object_permission.models if org is not None and org.object_permission is not None else None,
+        team.object_permission.models if team is not None and team.object_permission is not None else None,
+        user.object_permission.models if user is not None and user.object_permission is not None else None,
+    ):
+        if not models:
+            continue
+        if SpecialModelNames.no_default_models.value in models:
+            raise ModelAccessDeniedProxyException(
+                message=model_access_denied_client_message(model=model),
+                internal_message="Delegated model scope does not allow default models",
+                type=ProxyErrorTypes.key_model_access_denied,
+                param="model",
+                code=status.HTTP_403_FORBIDDEN,
+            )
+        can_object_call_model(
+            model=model,
+            llm_router=llm_router,
+            models=models,
+            team_id=team.team_id if team is not None else None,
+            object_type="key",
+        )
 
 
 def _default_role_for_unset_user_role() -> LitellmUserRoles:
