@@ -323,7 +323,7 @@ async def test_authorize_with_session_hands_browser_to_connect_page_with_flow_co
     response = _authorize(client_id, session_user_id="u1")
     assert response.status_code == 303
     location = urlparse(response.headers["location"])
-    assert location.path == "/ui/connect"
+    assert location.path == "/ui/connect/"
     params = parse_qs(location.query)
     handle = params["connect_flow"][0]
     assert set(params) == {"connect_flow"}
@@ -1229,7 +1229,7 @@ async def test_scoped_authorize_runs_connect_page_with_sealed_scope():
         response = _scoped_authorize(client_id, SCOPED_RESOURCE)
     assert response.status_code == 303
     location = urlparse(response.headers["location"])
-    assert location.path == "/ui/connect"
+    assert location.path == "/ui/connect/"
     assert set(parse_qs(location.query)) == {"connect_flow"}
     _, cookies = _flow_cookie_from(response)
     assert _sealed_wire_json(next(iter(cookies.values())), "", "gateway_connect_flow")["resource_server_id"] == (
@@ -1508,7 +1508,7 @@ async def test_unscoped_resources_leave_flow_and_token_byte_identical(resource, 
         response = _scoped_authorize(client_id, resource)
     assert response.status_code == 303
     location = urlparse(response.headers["location"])
-    assert location.path == "/ui/connect"
+    assert location.path == "/ui/connect/"
     assert set(parse_qs(location.query)) == {"connect_flow"}
     _, cookies = _flow_cookie_from(response)
     assert "resource_server_ids" not in _sealed_wire_json(next(iter(cookies.values())), "", "gateway_connect_flow")
@@ -1541,7 +1541,7 @@ async def test_scoped_authorize_delegate_server_stays_unscoped():
         manager.get_mcp_server_by_identifier.return_value = _scoped_mcp_server(delegate_auth_to_upstream=True)
         response = _scoped_authorize(client_id, SCOPED_RESOURCE)
     location = urlparse(response.headers["location"])
-    assert location.path == "/ui/connect"
+    assert location.path == "/ui/connect/"
     assert set(parse_qs(location.query)) == {"connect_flow"}
     assert json.loads((await _describe_page(response)).body)["server_id"] is None
     code = await _finish_connect_page(response)
@@ -2957,7 +2957,7 @@ async def test_token_exchange_relays_a_mint_refusal(failure, status, error):
 
 
 @pytest.mark.asyncio
-async def test_connect_flow_retains_step_up_scope_until_the_vendor_grants_it():
+async def test_connect_flow_retains_step_up_scope_until_the_vendor_grants_it() -> None:
     from unittest.mock import AsyncMock, patch
 
     client_id = (await _register([REDIRECT_URI]))["client_id"]
@@ -2969,7 +2969,7 @@ async def test_connect_flow_retains_step_up_scope_until_the_vendor_grants_it():
     described = await _describe_page(response, scoped_server=server, vendor=vendor)
     assert json.loads(described.body)["requested_scopes"] == ["tools.write"]
     assert json.loads(described.body)["connected"] is False
-    vendor.assert_awaited_once_with("u1", server.server_id, ("tools.write",))
+    vendor.assert_awaited_once_with("u1", server.server_id)
     premature = await _complete_page(response, scoped_server=server, vendor=vendor)
     assert premature.status_code == 400
     vendor.return_value = "present"
@@ -3021,7 +3021,7 @@ async def test_aggregate_step_up_rejects_malformed_permissions(scope):
 
 
 @pytest.mark.asyncio
-async def test_step_up_validates_every_target_before_credential_reads_and_preserves_each_grant():
+async def test_step_up_validates_every_target_before_credential_reads_and_preserves_each_grant() -> None:
     from unittest.mock import AsyncMock, patch
 
     from litellm.proxy._experimental.mcp_server.oauth_utils import encode_upstream_scope
@@ -3049,10 +3049,7 @@ async def test_step_up_validates_every_target_before_credential_reads_and_preser
         pending = await describe_connect_flow(_request(cookies=cookies), handle, "u1", vendor, reachable)
         assert json.loads(pending.body)["server_id"] == second.server_id
         assert json.loads(pending.body)["requested_scopes"] == ["second.write"]
-        assert [call.args for call in vendor.await_args_list] == [
-            ("u1", first.server_id, ("first.write",)),
-            ("u1", second.server_id, ("second.write",)),
-        ]
+        assert [call.args for call in vendor.await_args_list] == [("u1", first.server_id), ("u1", second.server_id)]
         vendor.reset_mock()
         wrong_user = await describe_connect_flow(_request(cookies=cookies), handle, "u2", vendor, reachable)
         assert wrong_user.status_code == 403

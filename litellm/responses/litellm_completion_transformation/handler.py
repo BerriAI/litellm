@@ -4,9 +4,11 @@ Handler for transforming responses api requests to litellm.completion requests
 
 import sys
 from collections.abc import Coroutine, Mapping
+from types import MappingProxyType
 from typing import Final
 
 from pydantic import TypeAdapter
+from typing_extensions import ReadOnly, TypedDict
 
 import litellm
 from litellm.exceptions import UnknownPreviousResponseError, UnresolvablePreviousResponseError
@@ -14,6 +16,7 @@ from litellm.litellm_core_utils.allowed_tools_tool_choice import unenforced_allo
 from litellm.litellm_core_utils.core_helpers import attribute_or_none
 from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
 from litellm.responses.additional_tools import hoist_additional_tools
+from litellm.responses.bridge_check import str_keyed_mapping
 from litellm.responses.litellm_completion_transformation.error_param import error_param_named_as_a_responses_field
 from litellm.responses.litellm_completion_transformation.mcp_calls import requested_mcp_tool_uses
 from litellm.responses.litellm_completion_transformation.streaming_iterator import (
@@ -34,6 +37,16 @@ from litellm.types.llms.openai import (
 from litellm.types.utils import ModelResponse
 
 _REQUEST_KWARGS_ADAPTER: Final = TypeAdapter(dict[str, object])
+_NO_REQUEST_KWARGS: Final[Mapping[str, object]] = MappingProxyType({})
+
+
+class _ExplicitTransformArgs(TypedDict):
+    model: ReadOnly[str]
+    input: ReadOnly[str | ResponseInputParam]
+    responses_api_request: ReadOnly[ResponsesAPIOptionalRequestParams]
+    custom_llm_provider: ReadOnly[str | None]
+    stream: ReadOnly[bool | None]
+    extra_headers: ReadOnly[Mapping[str, object] | None]
 
 
 def _with_the_tool_choice_sent(
@@ -128,7 +141,7 @@ class LiteLLMCompletionTransformationHandler:
         _is_async: bool = False,
         stream: bool | None = None,
         extra_headers: Mapping[str, object] | None = None,
-        **kwargs,
+        request_kwargs: Mapping[str, object] = _NO_REQUEST_KWARGS,
     ) -> (
         ResponsesAPIResponse
         | BaseResponsesAPIStreamingIterator
@@ -145,20 +158,20 @@ class LiteLLMCompletionTransformationHandler:
         bridged_request: Final[ResponsesAPIOptionalRequestParams] = (
             {**responses_api_request, "tools": list(hoisted.tools)} if hoisted.hoisted else responses_api_request
         )
+        explicit: Final[_ExplicitTransformArgs] = {
+            "model": model,
+            "input": bridged_input,
+            "responses_api_request": bridged_request,
+            "custom_llm_provider": custom_llm_provider,
+            "stream": stream,
+            "extra_headers": extra_headers,
+        }
         litellm_completion_request: Final = _REQUEST_KWARGS_ADAPTER.validate_python(
             LiteLLMCompletionResponsesConfig.transform_responses_api_request_to_chat_completion_request(
-                model=model,
-                input=bridged_input,
-                responses_api_request=bridged_request,
-                custom_llm_provider=custom_llm_provider,
-                stream=stream,
-                extra_headers=extra_headers,
-                **kwargs,
+                **explicit, **{key: value for key, value in request_kwargs.items() if key not in explicit}
             )
         )
-        echoed_request: Final = _with_the_tool_choice_sent(
-            bridged_request, custom_llm_provider, _REQUEST_KWARGS_ADAPTER.validate_python(kwargs)
-        )
+        echoed_request: Final = _with_the_tool_choice_sent(bridged_request, custom_llm_provider, request_kwargs)
 
         if _is_async:
             return self.async_response_api_handler(
@@ -167,7 +180,7 @@ class LiteLLMCompletionTransformationHandler:
                 request_input=bridged_input,
                 responses_api_request=echoed_request,
                 previous_response_id=previous_response_id,
-                **kwargs,
+                request_kwargs=request_kwargs,
             )
 
         if previous_response_id and not holds_an_earlier_reply(bridged_input):
@@ -175,12 +188,12 @@ class LiteLLMCompletionTransformationHandler:
                 previous_response_client_ids or (previous_response_id,), model, custom_llm_provider
             )
         completion_args: Final = {}
-        completion_args.update(kwargs)
+        completion_args.update(request_kwargs)
         completion_args.update(litellm_completion_request)
         completion_args["_skip_responses_api_bridge"] = True
 
-        _log_full_tool_names(_REQUEST_KWARGS_ADAPTER.validate_python(kwargs), echoed_request)
-        with error_param_named_as_a_responses_field(_REQUEST_KWARGS_ADAPTER.validate_python(kwargs), bridged_request):
+        _log_full_tool_names(request_kwargs, echoed_request)
+        with error_param_named_as_a_responses_field(request_kwargs, bridged_request):
             litellm_completion_response: Final[ModelResponse | litellm.CustomStreamWrapper] = litellm.completion(
                 **completion_args,
             )
@@ -207,7 +220,7 @@ class LiteLLMCompletionTransformationHandler:
                 request_input=bridged_input,
                 responses_api_request=echoed_request,
                 custom_llm_provider=custom_llm_provider,
-                litellm_metadata=kwargs.get("litellm_metadata", {}),
+                litellm_metadata=str_keyed_mapping(request_kwargs.get("litellm_metadata")),
                 requested_mcp_calls=requested_mcp_calls,
             )
         raise ValueError(f"Unexpected response type: {type(litellm_completion_response)}")
@@ -221,7 +234,7 @@ class LiteLLMCompletionTransformationHandler:
         request_input: str | ResponseInputParam,
         responses_api_request: ResponsesAPIOptionalRequestParams,
         previous_response_id: str | None,
-        **kwargs,
+        request_kwargs: Mapping[str, object] = _NO_REQUEST_KWARGS,
     ) -> ResponsesAPIResponse | BaseResponsesAPIStreamingIterator:
         request_fields: Final = _REQUEST_KWARGS_ADAPTER.validate_python(litellm_completion_request)
         completion_request: Final[Mapping[str, object]] = (
@@ -230,7 +243,7 @@ class LiteLLMCompletionTransformationHandler:
                     previous_response_id=previous_response_id,
                     litellm_completion_request=dict(request_fields),
                     instructions=responses_api_request.get("instructions"),
-                    request_kwargs=_REQUEST_KWARGS_ADAPTER.validate_python(kwargs),
+                    request_kwargs=request_kwargs,
                     previous_response_client_ids=previous_response_client_ids,
                     request_input=request_input,
                 )
@@ -240,14 +253,12 @@ class LiteLLMCompletionTransformationHandler:
         )
 
         acompletion_args: Final = {}
-        acompletion_args.update(kwargs)
+        acompletion_args.update(request_kwargs)
         acompletion_args.update(completion_request)
         acompletion_args["_skip_responses_api_bridge"] = True
 
-        _log_full_tool_names(_REQUEST_KWARGS_ADAPTER.validate_python(kwargs), responses_api_request)
-        with error_param_named_as_a_responses_field(
-            _REQUEST_KWARGS_ADAPTER.validate_python(kwargs), responses_api_request
-        ):
+        _log_full_tool_names(request_kwargs, responses_api_request)
+        with error_param_named_as_a_responses_field(request_kwargs, responses_api_request):
             litellm_completion_response: Final[ModelResponse | litellm.CustomStreamWrapper] = await litellm.acompletion(
                 **acompletion_args,
             )
@@ -271,7 +282,7 @@ class LiteLLMCompletionTransformationHandler:
                 request_input=request_input,
                 responses_api_request=responses_api_request,
                 custom_llm_provider=litellm_completion_request.get("custom_llm_provider"),
-                litellm_metadata=kwargs.get("litellm_metadata", {}),
+                litellm_metadata=str_keyed_mapping(request_kwargs.get("litellm_metadata")),
                 requested_mcp_calls=requested_mcp_calls,
             )
         raise ValueError(f"Unexpected response type: {type(litellm_completion_response)}")

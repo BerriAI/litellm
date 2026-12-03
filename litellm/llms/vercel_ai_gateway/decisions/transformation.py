@@ -119,6 +119,8 @@ class VercelAIGatewayDecisionsConfig(OpenAIDecisionsConfig):
 
     inlines_remote_images = True
     supports_json_input = False
+    supports_prompt_cache = False
+    supports_developer_and_system_messages = False
 
     def resolve_api_key(self, api_key: str | None) -> str | None:
         return api_key

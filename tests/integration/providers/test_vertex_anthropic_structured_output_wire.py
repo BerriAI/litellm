@@ -1491,7 +1491,10 @@ def test_open_object_schema_keeps_native_output_on_a_native_model(
         assert _structured(sent.body), sent.body
         assert _tool_names(sent.body) == expected_tools, sent.body
         assert "tool_choice" not in sent.body, sent.body
-        assert ("thinking" in sent.body) is ("thinking" in extra), sent.body
+        if extra.get("reasoning_effort") == "none":
+            assert sent.body.get("thinking") == {"type": "disabled"}, sent.body
+        else:
+            assert ("thinking" in sent.body) is ("thinking" in extra), sent.body
 
 
 def _thinking_then_json_tool(request: Request) -> Reply:
