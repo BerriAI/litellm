@@ -4,6 +4,8 @@ import json
 import time
 from collections.abc import Callable, Iterator, Sequence
 from datetime import datetime
+from email.parser import BytesParser
+from email.policy import HTTP
 from typing import Final
 from unittest.mock import AsyncMock
 
@@ -12,7 +14,7 @@ import jwt
 import pytest
 import respx
 from cryptography.hazmat.primitives.asymmetric import rsa
-from fastapi import Request
+from fastapi import FastAPI, Request, Response
 from fastapi.testclient import TestClient
 from jwt.algorithms import RSAAlgorithm
 
@@ -25,10 +27,10 @@ from litellm.proxy import proxy_server
 from litellm.proxy._types import LiteLLM_JWTAuth, LiteLLM_TeamTableCachedObj, LitellmUserRoles, UserAPIKeyAuth
 from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
 from litellm.proxy.common_utils.codex_model_catalog import bundled_codex_models
-from litellm.proxy.common_utils.user_api_key_cache import UserApiKeyCache
 from litellm.proxy.pass_through_endpoints.codex_passthrough_endpoints import (
     _ACCOUNT_SLUGS_FETCHES_PER_CALLER,
     codex_shared_cache,
+    relay_chatgpt_webview,
 )
 from litellm.proxy.utils import hash_token
 from litellm.redis.stores.auth_cache import AuthObject
@@ -137,13 +139,139 @@ def test_provider_errors_do_not_fall_back(client: TestClient, respx_mock: respx.
     assert upstream.call_count == 1
 
 
-@pytest.mark.parametrize("method,path", [("POST", "models"), ("GET", "responses"), ("GET", "deviceauth")])
-def test_only_native_inference_routes_are_forwarded(
+@pytest.mark.parametrize("method,path", [("POST", "models"), ("GET", "responses")])
+def test_native_inference_rejects_wrong_methods_without_forwarding(
     client: TestClient, respx_mock: respx.MockRouter, method: str, path: str
 ) -> None:
     response: Final = client.request(method, f"/backend-api/codex/{path}", headers=_HEADERS)
     assert response.status_code in (405, 422)
     assert not respx_mock.calls
+
+
+@pytest.mark.parametrize(
+    "method,path",
+    [
+        ("POST", "/backend-api/transcribe"),
+        ("POST", "/backend-api/wham/realtime/calls"),
+        ("GET", "/backend-api/settings/voices"),
+        ("GET", "/backend-api/codex/deviceauth"),
+    ],
+)
+def test_webview_rejects_without_a_binding_even_with_a_gateway_key(
+    client: TestClient, respx_mock: respx.MockRouter, method: str, path: str
+) -> None:
+    response: Final = client.request(method, path, headers=_HEADERS)
+    assert response.status_code == 401, response.text
+    assert not respx_mock.calls
+
+
+_WEBVIEW_USER: Final = "desktop-user"
+_WEBVIEW_KEY: Final = hash_token("sk-webview-owner")
+
+
+@pytest.fixture
+def webview_app() -> FastAPI:
+    app: Final = FastAPI()
+    user: Final = UserAPIKeyAuth(api_key=_WEBVIEW_KEY, token=_WEBVIEW_KEY, user_id=_WEBVIEW_USER)
+
+    async def relay(path: str, request: Request) -> Response:
+        return await relay_chatgpt_webview(request, user, f"/backend-api/{path}")
+
+    app.add_api_route("/backend-api/{path:path}", relay, methods=["GET", "POST"])
+    return app
+
+
+@pytest.fixture
+def webview_relay(httpx_transport: None, webview_app: FastAPI) -> Iterator[TestClient]:
+    with TestClient(webview_app) as caller:
+        yield caller
+
+
+def test_webview_voice_call_forwards_query_body_and_only_chatgpt_headers(
+    webview_relay: TestClient, respx_mock: respx.MockRouter
+) -> None:
+    path: Final = "/backend-api/wham/realtime/calls"
+    query: Final = "?intent=quicksilver&architecture=avas&tag=one&tag=two"
+    body: Final = {"sdp": "v=0", "session": {"model": "voice-model"}}
+    desktop_headers: Final = {
+        "openai-alpha": "quicksilver=v2",
+        "chatgpt-account-id": "account-a",
+        "originator": "codex_desktop",
+        "session-id": "session-a",
+        "thread-id": "thread-a",
+        "voice-session-id": "voice-a",
+        "x-codex-turn-metadata": '{"turn_id":"turn-a"}',
+    }
+    answer: Final = {"sdp": "answer"}
+    upstream: Final = respx_mock.post(f"https://chatgpt.com{path}{query}").mock(
+        return_value=httpx.Response(201, json=answer)
+    )
+    response: Final = webview_relay.post(
+        f"{path}{query}",
+        json=body,
+        headers={**_HEADERS, **desktop_headers, "x-pass-authorization": "Bearer injected", "cookie": "proxy=secret"},
+    )
+
+    assert response.status_code == 201, response.text
+    assert response.json() == answer
+    request: Final = upstream.calls.last.request
+    assert request.url.query == query.removeprefix("?").encode()
+    assert json.loads(request.content) == body
+    assert {name: request.headers.get(name) for name in desktop_headers} == desktop_headers
+    assert request.headers["authorization"] == f"Bearer {_TOKEN}"
+    assert {"cookie", "x-litellm-api-key", "x-pass-authorization"}.isdisjoint(request.headers)
+
+
+def test_webview_dictation_forwards_webm_and_language(webview_relay: TestClient, respx_mock: respx.MockRouter) -> None:
+    path: Final = "/backend-api/transcribe"
+    audio: Final = b"\x1a\x45\xdf\xa3\x00"
+    transcript: Final = {"text": "Add a dictation test."}
+    upstream: Final = respx_mock.post(f"https://chatgpt.com{path}").mock(
+        return_value=httpx.Response(200, json=transcript)
+    )
+    response: Final = webview_relay.post(
+        path, headers=_HEADERS, files={"file": ("codex.webm", audio, "audio/webm;codecs=opus")}, data={"language": "en"}
+    )
+
+    assert response.status_code == 200, response.text
+    assert response.json() == transcript
+    request: Final = upstream.calls.last.request
+    envelope: Final = f"content-type: {request.headers['content-type']}\r\n\r\n".encode() + request.content
+    multipart: Final = BytesParser(policy=HTTP).parsebytes(envelope)
+    assert sorted(
+        (part.get_param("name", header="content-disposition"), part.get_filename(), part.get_payload(decode=True))
+        for part in multipart.iter_parts()
+    ) == [("file", "codex.webm", audio), ("language", None, b"en")]
+
+
+def test_webview_does_not_follow_an_upstream_redirect(webview_relay: TestClient, respx_mock: respx.MockRouter) -> None:
+    path: Final = "/backend-api/wham/accounts/check"
+    location: Final = "https://elsewhere.example/settings"
+    respx_mock.get(f"https://chatgpt.com{path}").mock(return_value=httpx.Response(307, headers={"location": location}))
+    redirected: Final = respx_mock.get(location).mock(return_value=httpx.Response(200))
+
+    response: Final = webview_relay.get(path, headers=_HEADERS, follow_redirects=False)
+    assert response.status_code == 307, response.text
+    assert response.headers["location"] == location
+    assert not redirected.called
+
+
+@pytest.mark.parametrize("content_type", ["application/octet-stream", "application/x-protobuf"])
+def test_webview_catchall_preserves_opaque_request_bytes(
+    webview_relay: TestClient, respx_mock: respx.MockRouter, content_type: str
+) -> None:
+    path: Final = "/backend-api/plugins/upload"
+    body: Final = b"\x00\xff\x80\r\n"
+    upstream: Final = respx_mock.post(f"https://chatgpt.com{path}").mock(
+        return_value=httpx.Response(200, json={"stored": True})
+    )
+
+    response: Final = webview_relay.post(path, content=body, headers={**_HEADERS, "content-type": content_type})
+    assert response.status_code == 200, response.text
+    assert response.json() == {"stored": True}
+    request: Final = upstream.calls.last.request
+    assert request.headers["content-type"] == content_type
+    assert request.content == body
 
 
 class UsageRecorder(CustomLogger):
@@ -155,6 +283,27 @@ class UsageRecorder(CustomLogger):
         self, kwargs: dict[str, object], response_obj: object, start_time: datetime, end_time: datetime
     ) -> None:
         await self.events.put(kwargs)
+
+
+@pytest.mark.asyncio
+async def test_webview_success_logging_uses_the_resolved_virtual_key(
+    monkeypatch: pytest.MonkeyPatch, httpx_transport: None, respx_mock: respx.MockRouter, webview_app: FastAPI
+) -> None:
+    recorder: Final = UsageRecorder()
+    monkeypatch.setattr(litellm, "_async_success_callback", [recorder])
+    path: Final = "/backend-api/settings/voices"
+    voices: Final = {"voices": [{"id": "voice-a"}]}
+    respx_mock.get(f"https://chatgpt.com{path}").mock(return_value=httpx.Response(200, json=voices))
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=webview_app), base_url="http://test") as caller:
+        response: Final = await caller.get(path, headers={"authorization": f"Bearer {_TOKEN}"})
+        assert response.status_code == 200, response.text
+        assert response.json() == voices
+        logged: Final = await asyncio.wait_for(recorder.events.get(), timeout=5)
+    payload: Final = logged["standard_logging_object"]
+    assert isinstance(payload, dict)
+    assert payload["litellm_call_id"] == response.headers["x-litellm-call-id"]
+    assert payload["metadata"]["user_api_key_hash"] == _WEBVIEW_KEY
+    assert payload["metadata"]["user_api_key_user_id"] == _WEBVIEW_USER
 
 
 @pytest.mark.asyncio

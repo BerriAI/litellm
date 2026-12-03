@@ -7,6 +7,7 @@ from collections.abc import Iterator, Mapping
 from dataclasses import dataclass
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Annotated, Final, Literal, Protocol
+from urllib.parse import quote
 
 import httpx
 from fastapi import APIRouter, Depends, HTTPException, Request, Response
@@ -27,6 +28,7 @@ from litellm.llms.custom_httpx.http_handler import (
 from litellm.proxy._types import LitellmUserRoles, UserAPIKeyAuth
 from litellm.proxy.auth import jwt as proxy_jwt
 from litellm.proxy.auth.auth_checks import check_model_access_helper, check_tools_allowlist
+from litellm.proxy.auth.auth_utils import get_request_route
 from litellm.proxy.auth.chatgpt_bearer_auth import bind_chatgpt_bearer, chatgpt_bearer
 from litellm.proxy.auth.core import proxy_settings
 from litellm.proxy.auth.route_checks import RouteChecks
@@ -60,6 +62,11 @@ if TYPE_CHECKING:
 
 router: Final = APIRouter()
 _CHATGPT_PROVIDER: Final = "chatgpt"
+_BACKEND_API: Final = "/backend-api/"
+_NATIVE_MODELS: Final = f"{_BACKEND_API}codex/models"
+_NATIVE_RESPONSES: Final = f"{_BACKEND_API}codex/responses"
+_WEBVIEW_METHODS: Final = ("GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS")
+_CHATGPT_ORIGIN: Final = httpx.URL(CHATGPT_API_BASE).copy_with(path="/")
 _CHATGPT_CREDENTIAL_HEADERS: Final = frozenset({b"authorization", b"chatgpt-account-id"})
 _MERGED_CATALOG_DROPPED_HEADERS: Final = frozenset({"etag", "content-length", "content-type"})
 _ETAG_HEADER: Final = "etag"
@@ -108,6 +115,9 @@ _HEADERS: Final = frozenset(
         "x-codex-turn-metadata",
         "x-codex-turn-state",
     }
+)
+_WEBVIEW_HEADERS: Final = _HEADERS | frozenset(
+    {"openai-alpha", "voice-session-id", "if-none-match", "if-modified-since", "range"}
 )
 
 
@@ -729,9 +739,11 @@ async def _responses(
     return upstream
 
 
-@router.get("/backend-api/codex/{endpoint}", tags=["ChatGPT Pass-through", "pass-through"], response_model=None)
+@router.get(_NATIVE_MODELS, tags=["ChatGPT Pass-through", "pass-through"], response_model=None)
+@router.post(_NATIVE_MODELS, include_in_schema=False, response_model=None)
+@router.get(_NATIVE_RESPONSES, include_in_schema=False, response_model=None)
 @router.post(
-    "/backend-api/codex/{endpoint}",
+    _NATIVE_RESPONSES,
     tags=["ChatGPT Pass-through", "pass-through"],
     response_model=None,
     openapi_extra={
@@ -751,7 +763,6 @@ async def _responses(
     },
 )
 async def codex_passthrough_route(
-    endpoint: Literal["models", "responses"],
     request: Request,
     fastapi_response: Response,
     user_api_key_dict: Annotated[UserAPIKeyAuth, Depends(user_api_key_auth)],
@@ -759,7 +770,8 @@ async def codex_passthrough_route(
 ) -> object:
     """Forward a client's ChatGPT subscription with separate LiteLLM authentication, listing and serving the
     key's other chat models through LiteLLM."""
-    expected_method: Final = "GET" if endpoint == "models" else "POST"
+    is_catalog: Final = get_request_route(request) == _NATIVE_MODELS
+    expected_method: Final = "GET" if is_catalog else "POST"
     if request.method != expected_method:
         raise HTTPException(status_code=405, detail="Method not allowed", headers={"Allow": expected_method})
 
@@ -776,6 +788,69 @@ async def codex_passthrough_route(
     headers: Final = _forwarded_headers(request)
     caller: Final = _models_etag_caller(user_api_key_dict, gateway_token)
     access: Final = _litellm_responses_access(user_api_key_dict, request)
-    if endpoint == "models":
+    if is_catalog:
         return await _catalog(request, user_api_key_dict, access, caller, headers, cache, gateway_token)
     return await _responses(request, fastapi_response, user_api_key_dict, access, caller, headers, cache, gateway_token)
+
+
+async def resolve_chatgpt_webview_key(request: Request) -> UserAPIKeyAuth:
+    native_method: Final = {_NATIVE_MODELS: "GET", _NATIVE_RESPONSES: "POST"}.get(get_request_route(request))
+    if native_method is not None:
+        raise HTTPException(status_code=405, detail="Method not allowed", headers={"Allow": native_method})
+    if not chatgpt_bearer(request):
+        raise HTTPException(status_code=401, detail="A ChatGPT bearer token is required")
+    # TODO(LIT-11433): Resolve the bearer to its bound virtual key.
+    raise HTTPException(status_code=401, detail="Unbound ChatGPT bearer token")
+
+
+@router.post(f"{_BACKEND_API}transcribe", tags=["ChatGPT Pass-through", "pass-through"], response_model=None)
+@router.post(f"{_BACKEND_API}wham/realtime/calls", tags=["ChatGPT Pass-through", "pass-through"], response_model=None)
+@router.get(f"{_BACKEND_API}settings/voices", tags=["ChatGPT Pass-through", "pass-through"], response_model=None)
+async def chatgpt_webview_passthrough(
+    request: Request,
+    user: Annotated[UserAPIKeyAuth, Depends(resolve_chatgpt_webview_key)],
+) -> Response:
+    return await relay_chatgpt_webview(request, user, get_request_route(request))
+
+
+@router.api_route(
+    f"{_BACKEND_API}{{path:path}}",
+    methods=list(_WEBVIEW_METHODS),
+    tags=["ChatGPT Pass-through", "pass-through"],
+    response_model=None,
+)
+async def chatgpt_webview_fallback(
+    path: str,
+    request: Request,
+    user: Annotated[UserAPIKeyAuth, Depends(resolve_chatgpt_webview_key)],
+) -> Response:
+    return await relay_chatgpt_webview(request, user, f"{_BACKEND_API}{path}")
+
+
+async def relay_chatgpt_webview(request: Request, user: UserAPIKeyAuth, path: str) -> Response:
+    if not path.startswith(_BACKEND_API) or "\\" in path or any(part in (".", "..") for part in path.split("/")):
+        raise HTTPException(status_code=400, detail="Invalid ChatGPT backend path")
+
+    raw_query: Final[object] = request.scope.get("query_string")
+    query: Final = b"?" + raw_query if isinstance(raw_query, bytes) and raw_query else b""
+    target: Final = _CHATGPT_ORIGIN.copy_with(
+        raw_path=quote(path, safe="/").encode("ascii") + query,
+    )
+    media_type: Final = request.headers.get("content-type", "").partition(";")[0].strip().lower()
+    structured_body: Final = media_type in ("application/json", "multipart/form-data") or media_type.endswith("+json")
+    opaque_body: Final = None if structured_body else (await request.body() or None)
+    allowed_headers: Final = _WEBVIEW_HEADERS | frozenset(("content-encoding",)) if opaque_body else _WEBVIEW_HEADERS
+    headers: Final = MappingProxyType(
+        {name: value for name, value in request.headers.items() if name in allowed_headers}
+    )
+    return await pass_through_request(
+        request=request,
+        target=str(target),
+        custom_headers=dict(headers),
+        user_api_key_dict=user,
+        custom_llm_provider=_CHATGPT_PROVIDER,
+        upstream_headers_filter=lambda _: headers,
+        keep_target_query=True,
+        follow_redirects=False,
+        opaque_request_body=opaque_body,
+    )

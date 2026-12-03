@@ -1407,8 +1407,8 @@ def _v2_requires_inference_controls(callback: object) -> bool:
     )
 
 
-def _check_opaque_content(raw_response: bool) -> None:
-    if not raw_response:
+def _check_opaque_content(opaque: bool) -> None:
+    if not opaque:
         return
     from litellm.proxy.policy_engine.policy_registry import get_policy_registry
     from litellm.proxy.utils import ProxyLogging
@@ -1650,6 +1650,8 @@ async def pass_through_request(
     response_owner: AsyncExitStack | None = None,
     *,
     preserve_trace_context: bool = False,
+    follow_redirects: bool = True,
+    opaque_request_body: bytes | None = None,
 ):
     """
     Pass through endpoint handler, makes the httpx request for pass-through endpoints and ensures logging hooks are called
@@ -1678,6 +1680,8 @@ async def pass_through_request(
         raw_response: Relay opaque response bytes without parsing, buffering or following redirects
         response_owner: Request-scoped owner that closes the upstream even if streaming never starts
         preserve_trace_context: Relay the caller trace context without injecting the proxy span
+        follow_redirects: Allow the upstream HTTP client to follow redirects
+        opaque_request_body: Send exact bytes without parsing when no content controls require inspection
     """
     from litellm.exceptions import ModifyResponseException
     from litellm.litellm_core_utils.litellm_logging import Logging
@@ -1724,13 +1728,15 @@ async def pass_through_request(
             str(url), custom_llm_provider
         )
 
-        state_raw_body: Final = _raw_pass_through_body(request)
+        raw_body: Final = _raw_pass_through_body(request) if opaque_request_body is None else opaque_request_body
 
         # Skip body parsing for multipart requests - make_multipart_http_request will handle it
         # But if custom_body is provided (e.g., JSON parsed despite multipart content-type), use it
         is_multipart: Final = HttpPassThroughEndpointHelpers.is_multipart(request) and not custom_body
 
-        if custom_body:
+        if opaque_request_body is not None:
+            _parsed_body = {}
+        elif custom_body:
             _parsed_body = dict(custom_body)
         elif is_multipart:
             # Don't parse multipart body here - it will be handled by make_multipart_http_request
@@ -1759,6 +1765,8 @@ async def pass_through_request(
             user_api_key_dict=user_api_key_dict,
             passthrough_guardrails_config=guardrails_config,
         )
+        if opaque_request_body is not None and guardrails_to_run:
+            raise HTTPException(status_code=403, detail="Opaque passthrough cannot inspect content for guardrails")
 
         # Add guardrails to metadata if any should run
         if guardrails_to_run and len(guardrails_to_run) > 0:
@@ -1811,7 +1819,7 @@ async def pass_through_request(
         typed_body: Final[Mapping[str, object]] = cast(Mapping[str, object], _parsed_body)  # cast-ok: json
         _parsed_body = guardrail_request_data_with_streaming(typed_body, is_streaming=is_streaming_pass_through)
 
-        _check_opaque_content(raw_response)
+        _check_opaque_content(raw_response or opaque_request_body is not None)
 
         ### CALL HOOKS ### - modify incoming data / reject request before calling the model
         _parsed_body = await proxy_logging_obj.pre_call_hook(
@@ -1845,7 +1853,7 @@ async def pass_through_request(
         resolved_timeout: Final = resolve_pass_through_request_timeout(timeout)
         async_client_obj: Final = get_async_httpx_client(
             llm_provider=httpxSpecialProvider.PassThroughEndpoint,
-            params={"timeout": resolved_timeout},
+            params={"timeout": resolved_timeout, **({} if follow_redirects else {"follow_redirects": False})},
         )
         async_client: Final = async_client_obj.client
         passthrough_logging_payload: Final = PassthroughStandardLoggingPayload(
@@ -2080,9 +2088,9 @@ async def pass_through_request(
                         url,
                         params=requested_query_params,
                         headers=outbound_headers,
-                        content=state_raw_body,
+                        content=raw_body,
                     )
-                    if state_raw_body is not None
+                    if raw_body is not None
                     else async_client.build_request(
                         request.method,
                         url,
@@ -2177,7 +2185,7 @@ async def pass_through_request(
             requested_query_params=requested_query_params,
             _parsed_body=forwarded_json_body,
             forward_multipart=is_multipart,
-            raw_body=state_raw_body,
+            raw_body=raw_body,
             raw_response=raw_response,
         )
         fallback_plan: Final[object] = getattr(getattr(request, "state", None), PASSTHROUGH_FALLBACK_STATE, None)

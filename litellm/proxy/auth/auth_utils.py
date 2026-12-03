@@ -2871,8 +2871,11 @@ def request_dispatched_to_pass_through_endpoint(request: Request | None) -> bool
 
 
 def request_dispatched_to_provider_pass_through(request: Request) -> bool:
-    """Built-in provider pass-through handlers (``/anthropic/{endpoint:path}``, ...) bind ``endpoint``."""
-    return "endpoint" in request.path_params
+    """Built-in provider pass-through handlers bind ``endpoint`` or use exact Codex route templates."""
+    return "endpoint" in request.path_params or get_request_route_template(request) in (
+        "/backend-api/codex/models",
+        "/backend-api/codex/responses",
+    )
 
 
 def get_model_from_request(

@@ -9754,25 +9754,10 @@
       }
     },
     "paths": {
-      "/backend-api/codex/{endpoint}": {
+      "/backend-api/codex/models": {
         "get": {
           "description": "Forward a client's ChatGPT subscription with separate LiteLLM authentication, listing and serving the\nkey's other chat models through LiteLLM.",
-          "operationId": "codex_passthrough_route_backend_api_codex__endpoint__get",
-          "parameters": [
-            {
-              "in": "path",
-              "name": "endpoint",
-              "required": true,
-              "schema": {
-                "enum": [
-                  "models",
-                  "responses"
-                ],
-                "title": "Endpoint",
-                "type": "string"
-              }
-            }
-          ],
+          "operationId": "codex_passthrough_route_backend_api_codex_models_get",
           "responses": {
             "200": {
               "content": {
@@ -9781,16 +9766,6 @@
                 }
               },
               "description": "Successful Response"
-            },
-            "422": {
-              "content": {
-                "application/json": {
-                  "schema": {
-                    "$ref": "#/components/schemas/HTTPValidationError"
-                  }
-                }
-              },
-              "description": "Validation Error"
             }
           },
           "security": [
@@ -9802,25 +9777,12 @@
           "tags": [
             "codex_passthrough"
           ]
-        },
+        }
+      },
+      "/backend-api/codex/responses": {
         "post": {
           "description": "Forward a client's ChatGPT subscription with separate LiteLLM authentication, listing and serving the\nkey's other chat models through LiteLLM.",
-          "operationId": "codex_passthrough_route_backend_api_codex__endpoint__post",
-          "parameters": [
-            {
-              "in": "path",
-              "name": "endpoint",
-              "required": true,
-              "schema": {
-                "enum": [
-                  "models",
-                  "responses"
-                ],
-                "title": "Endpoint",
-                "type": "string"
-              }
-            }
-          ],
+          "operationId": "codex_passthrough_route_backend_api_codex_responses_post",
           "requestBody": {
             "content": {
               "application/json": {
@@ -9848,6 +9810,98 @@
                 }
               },
               "description": "Codex response, the model catalog with the key's LiteLLM models, or server-sent events"
+            }
+          },
+          "security": [
+            {
+              "APIKeyHeader": []
+            }
+          ],
+          "summary": "Codex Passthrough Route",
+          "tags": [
+            "codex_passthrough"
+          ]
+        }
+      },
+      "/backend-api/settings/voices": {
+        "get": {
+          "operationId": "chatgpt_webview_passthrough_backend_api_settings_voices_get",
+          "responses": {
+            "200": {
+              "content": {
+                "application/json": {
+                  "schema": {}
+                }
+              },
+              "description": "Successful Response"
+            }
+          },
+          "summary": "Chatgpt Webview Passthrough",
+          "tags": [
+            "codex_passthrough"
+          ]
+        }
+      },
+      "/backend-api/transcribe": {
+        "post": {
+          "operationId": "chatgpt_webview_passthrough_backend_api_transcribe_post",
+          "responses": {
+            "200": {
+              "content": {
+                "application/json": {
+                  "schema": {}
+                }
+              },
+              "description": "Successful Response"
+            }
+          },
+          "summary": "Chatgpt Webview Passthrough",
+          "tags": [
+            "codex_passthrough"
+          ]
+        }
+      },
+      "/backend-api/wham/realtime/calls": {
+        "post": {
+          "operationId": "chatgpt_webview_passthrough_backend_api_wham_realtime_calls_post",
+          "responses": {
+            "200": {
+              "content": {
+                "application/json": {
+                  "schema": {}
+                }
+              },
+              "description": "Successful Response"
+            }
+          },
+          "summary": "Chatgpt Webview Passthrough",
+          "tags": [
+            "codex_passthrough"
+          ]
+        }
+      },
+      "/backend-api/{path}": {
+        "delete": {
+          "operationId": "chatgpt_webview_fallback_backend_api__path__delete",
+          "parameters": [
+            {
+              "in": "path",
+              "name": "path",
+              "required": true,
+              "schema": {
+                "title": "Path",
+                "type": "string"
+              }
+            }
+          ],
+          "responses": {
+            "200": {
+              "content": {
+                "application/json": {
+                  "schema": {}
+                }
+              },
+              "description": "Successful Response"
             },
             "422": {
               "content": {
@@ -9860,12 +9914,235 @@
               "description": "Validation Error"
             }
           },
-          "security": [
+          "summary": "Chatgpt Webview Fallback",
+          "tags": [
+            "codex_passthrough"
+          ]
+        },
+        "get": {
+          "operationId": "chatgpt_webview_fallback_backend_api__path__get",
+          "parameters": [
             {
-              "APIKeyHeader": []
+              "in": "path",
+              "name": "path",
+              "required": true,
+              "schema": {
+                "title": "Path",
+                "type": "string"
+              }
             }
           ],
-          "summary": "Codex Passthrough Route",
+          "responses": {
+            "200": {
+              "content": {
+                "application/json": {
+                  "schema": {}
+                }
+              },
+              "description": "Successful Response"
+            },
+            "422": {
+              "content": {
+                "application/json": {
+                  "schema": {
+                    "$ref": "#/components/schemas/HTTPValidationError"
+                  }
+                }
+              },
+              "description": "Validation Error"
+            }
+          },
+          "summary": "Chatgpt Webview Fallback",
+          "tags": [
+            "codex_passthrough"
+          ]
+        },
+        "head": {
+          "operationId": "chatgpt_webview_fallback_backend_api__path__head",
+          "parameters": [
+            {
+              "in": "path",
+              "name": "path",
+              "required": true,
+              "schema": {
+                "title": "Path",
+                "type": "string"
+              }
+            }
+          ],
+          "responses": {
+            "200": {
+              "content": {
+                "application/json": {
+                  "schema": {}
+                }
+              },
+              "description": "Successful Response"
+            },
+            "422": {
+              "content": {
+                "application/json": {
+                  "schema": {
+                    "$ref": "#/components/schemas/HTTPValidationError"
+                  }
+                }
+              },
+              "description": "Validation Error"
+            }
+          },
+          "summary": "Chatgpt Webview Fallback",
+          "tags": [
+            "codex_passthrough"
+          ]
+        },
+        "options": {
+          "operationId": "chatgpt_webview_fallback_backend_api__path__options",
+          "parameters": [
+            {
+              "in": "path",
+              "name": "path",
+              "required": true,
+              "schema": {
+                "title": "Path",
+                "type": "string"
+              }
+            }
+          ],
+          "responses": {
+            "200": {
+              "content": {
+                "application/json": {
+                  "schema": {}
+                }
+              },
+              "description": "Successful Response"
+            },
+            "422": {
+              "content": {
+                "application/json": {
+                  "schema": {
+                    "$ref": "#/components/schemas/HTTPValidationError"
+                  }
+                }
+              },
+              "description": "Validation Error"
+            }
+          },
+          "summary": "Chatgpt Webview Fallback",
+          "tags": [
+            "codex_passthrough"
+          ]
+        },
+        "patch": {
+          "operationId": "chatgpt_webview_fallback_backend_api__path__patch",
+          "parameters": [
+            {
+              "in": "path",
+              "name": "path",
+              "required": true,
+              "schema": {
+                "title": "Path",
+                "type": "string"
+              }
+            }
+          ],
+          "responses": {
+            "200": {
+              "content": {
+                "application/json": {
+                  "schema": {}
+                }
+              },
+              "description": "Successful Response"
+            },
+            "422": {
+              "content": {
+                "application/json": {
+                  "schema": {
+                    "$ref": "#/components/schemas/HTTPValidationError"
+                  }
+                }
+              },
+              "description": "Validation Error"
+            }
+          },
+          "summary": "Chatgpt Webview Fallback",
+          "tags": [
+            "codex_passthrough"
+          ]
+        },
+        "post": {
+          "operationId": "chatgpt_webview_fallback_backend_api__path__post",
+          "parameters": [
+            {
+              "in": "path",
+              "name": "path",
+              "required": true,
+              "schema": {
+                "title": "Path",
+                "type": "string"
+              }
+            }
+          ],
+          "responses": {
+            "200": {
+              "content": {
+                "application/json": {
+                  "schema": {}
+                }
+              },
+              "description": "Successful Response"
+            },
+            "422": {
+              "content": {
+                "application/json": {
+                  "schema": {
+                    "$ref": "#/components/schemas/HTTPValidationError"
+                  }
+                }
+              },
+              "description": "Validation Error"
+            }
+          },
+          "summary": "Chatgpt Webview Fallback",
+          "tags": [
+            "codex_passthrough"
+          ]
+        },
+        "put": {
+          "operationId": "chatgpt_webview_fallback_backend_api__path__put",
+          "parameters": [
+            {
+              "in": "path",
+              "name": "path",
+              "required": true,
+              "schema": {
+                "title": "Path",
+                "type": "string"
+              }
+            }
+          ],
+          "responses": {
+            "200": {
+              "content": {
+                "application/json": {
+                  "schema": {}
+                }
+              },
+              "description": "Successful Response"
+            },
+            "422": {
+              "content": {
+                "application/json": {
+                  "schema": {
+                    "$ref": "#/components/schemas/HTTPValidationError"
+                  }
+                }
+              },
+              "description": "Validation Error"
+            }
+          },
+          "summary": "Chatgpt Webview Fallback",
           "tags": [
             "codex_passthrough"
           ]
