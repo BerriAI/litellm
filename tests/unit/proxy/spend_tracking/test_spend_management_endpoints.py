@@ -1176,6 +1176,7 @@ async def test_ui_view_spend_logs_search_with_user_filter_is_not_narrowed_to_the
         ("session-filter", set()),
         ("demo", set()),
         ("no-such-session", set()),
+        ("", {"req1", "req2", "req3", "req4"}),
     ],
 )
 async def test_ui_view_spend_logs_with_session_id(client, monkeypatch, session_id_query, expected_request_ids):
@@ -1225,7 +1226,6 @@ async def test_ui_view_spend_logs_with_session_id(client, monkeypatch, session_i
     data = response.json()
     assert data["total"] == len(expected_request_ids)
     assert {log["request_id"] for log in data["data"]} == expected_request_ids
-    assert all(session_id_query == log["session_id"] for log in data["data"])
 
 
 # Mock spend logs with distinct values for sorting tests.
