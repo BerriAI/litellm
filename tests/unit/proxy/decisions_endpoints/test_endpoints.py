@@ -1827,9 +1827,9 @@ def test_swagger_documents_the_request_format_and_response_of_each_decisions_rou
 def test_swagger_documents_the_multipart_form_only_on_the_system_one_routes(
     decisions_openapi: dict[str, object], path: str
 ) -> None:
-    content = decisions_openapi["paths"][path]["post"]["requestBody"]["content"]
-    form = content["multipart/form-data"]
-    request_part = form["schema"]["properties"]["request"]
+    content: Final = decisions_openapi["paths"][path]["post"]["requestBody"]["content"]
+    form: Final = content["multipart/form-data"]
+    request_part: Final = form["schema"]["properties"]["request"]
 
     assert form["schema"]["required"] == ["request"]
     jsonschema.validate(_IMAGE_REQUEST, request_part)
