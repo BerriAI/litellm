@@ -3,7 +3,21 @@
 //! narrow them, what a grant adds, how `auth_required` refuses, and that an unreadable setting or
 //! an unknown reader serves nothing.
 
+use std::net::SocketAddr;
+use std::sync::Arc;
 use std::time::Duration;
+
+use axum::Router;
+use axum::body::{Body, to_bytes};
+use axum::extract::ConnectInfo;
+use axum::http::{Request, StatusCode, header};
+use litellm_api_http::claude_code::{self, MarketplaceApi};
+use litellm_api_http::client_ip::TrustedProxies;
+use litellm_api_http::mcp::public::{IpLimiter, PublicRateLimit};
+use litellm_api_http::session::{CookieConfig, PublicEdge};
+use litellm_app::auth::{ApiCredentials, AuthError, Credentials, Principal, RequestContext};
+use litellm_app::identity::api_auth::{ApiAuthentication, McpAuthenticated};
+use litellm_app::integrations::Actor;
 
 use litellm_app::platform::claude_code_marketplace::{
     HubSettingsSwitch, KeySource, Marketplace, MarketplaceError, MarketplaceFlows, SkillHubError,
@@ -19,13 +33,15 @@ use litellm_ports::platform::{
 };
 use litellm_ports::tenancy::{AuditActorKind, AuditEntry};
 use litellm_test_suite::pg::{TestDb, test_pool_sizes};
+use litellm_test_suite::recording_server::RecordingServer;
 use litellm_test_suite::tenant::{FixtureIds, TenantFixture};
 use litellm_util::secret::SecretValue;
 use serde_json::json;
 use sqlx::PgPool;
+use tower::ServiceExt;
 use ulid::Ulid;
 
-use crate::support::bounded;
+use crate::support::{bounded, capture_traces};
 
 struct Env {
     _db: TestDb,
@@ -84,6 +100,31 @@ impl Env {
     }
 
     async fn plugin(&self, owner: Option<Ulid>, name: &str, enabled: bool) -> ClaudeCodePlugin {
+        self.plugin_with(
+            owner,
+            name,
+            json!({"source": {"source": "github", "repo": "o/r"}}),
+            enabled,
+        )
+        .await
+    }
+
+    async fn plugin_from(
+        &self,
+        owner: Option<Ulid>,
+        name: &str,
+        manifest: serde_json::Value,
+    ) -> ClaudeCodePlugin {
+        self.plugin_with(owner, name, manifest, true).await
+    }
+
+    async fn plugin_with(
+        &self,
+        owner: Option<Ulid>,
+        name: &str,
+        manifest: serde_json::Value,
+        enabled: bool,
+    ) -> ClaudeCodePlugin {
         let audit = AuditEntry {
             id: EventId::new(Ulid::new()),
             actor_kind: AuditActorKind::System,
@@ -98,7 +139,7 @@ impl Env {
                 &ClaudeCodePluginSpec {
                     plugin_version: Some("1.0.0".to_owned()),
                     description: None,
-                    manifest: json!({"source": {"source": "github", "repo": "o/r"}}),
+                    manifest,
                     enabled,
                 },
             )
@@ -470,6 +511,175 @@ async fn a_disabled_plugin_in_a_granted_access_group_is_visible_and_another_orga
         env.group_grant(Some(env_two), &second_off, &env.theirs)
             .await;
         assert_eq!(names(seen(&env.theirs).await.unwrap()), vec!["second-off"]);
+        env.close().await;
+    })
+    .await;
+}
+
+/// Rejects every credential: a key in the URL of these requests never authenticates, so the
+/// replies and logs under test are those of the refusal path.
+struct NoKeyIsKnown;
+
+impl ApiAuthentication for NoKeyIsKnown {
+    async fn authenticate_inference(
+        &self,
+        _creds: Option<&Credentials>,
+        _ctx: &RequestContext,
+    ) -> Result<Arc<Principal>, AuthError> {
+        Err(AuthError::Unauthenticated)
+    }
+
+    async fn authenticate_admin(
+        &self,
+        _creds: Option<&Credentials>,
+        _ctx: &RequestContext,
+    ) -> Result<Actor, AuthError> {
+        Err(AuthError::Unauthenticated)
+    }
+
+    async fn authenticate_mcp(
+        &self,
+        _: &ApiCredentials,
+        _: &RequestContext,
+    ) -> Result<McpAuthenticated, AuthError> {
+        Err(AuthError::Unauthenticated)
+    }
+}
+
+impl Env {
+    fn router(&self) -> Router {
+        claude_code::router(MarketplaceApi {
+            auth: Arc::new(NoKeyIsKnown),
+            service: Arc::new(self.catalog()),
+            trusted_proxies: TrustedProxies {
+                cidrs: Vec::new(),
+                xff_hops: 1,
+            },
+            identity_header_names: Vec::new(),
+            webhook_header_names: Vec::new(),
+            limiter: Arc::new(IpLimiter::new(
+                PublicRateLimit {
+                    requests: 1000,
+                    window: Duration::from_secs(60),
+                },
+                16,
+            )),
+            edge: PublicEdge {
+                trusted_proxies: TrustedProxies {
+                    cidrs: Vec::new(),
+                    xff_hops: 1,
+                },
+                cookies: CookieConfig {
+                    secure: false,
+                    domain: None,
+                },
+            },
+        })
+    }
+
+    async fn get(&self, uri: &str) -> (StatusCode, String, String) {
+        let mut request = Request::builder().method("GET").uri(uri);
+        request = request.header(header::USER_AGENT, "marketplace-test");
+        let mut request = request.body(Body::empty()).unwrap();
+        request
+            .extensions_mut()
+            .insert(ConnectInfo(SocketAddr::from(([127, 0, 0, 1], 40_000))));
+        let response = self.router().oneshot(request).await.unwrap();
+        let status = response.status();
+        let headers = format!("{:?}", response.headers());
+        let bytes = to_bytes(response.into_body(), 1 << 20).await.unwrap();
+        (
+            status,
+            headers,
+            String::from_utf8_lossy(&bytes).into_owned(),
+        )
+    }
+}
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn key_in_the_query_string_is_redacted_from_logs_and_metric_labels() {
+    bounded(async {
+        let (logs, _guard) = capture_traces();
+        let env = env("marketplace_query_key").await;
+        env.plugin(None, "global-on", true).await;
+        let secret = "sk-query-key-0123456789abcdef0123456789abcdef";
+
+        let (refused, headers, body) = env
+            .get(&format!("/claude-code/marketplace.json?key={secret}"))
+            .await;
+        assert_eq!(refused, StatusCode::UNAUTHORIZED, "{body}");
+        let (anonymous, anonymous_headers, anonymous_body) =
+            env.get("/claude-code/marketplace.json?key=").await;
+        assert_eq!(anonymous, StatusCode::OK, "{anonymous_body}");
+
+        let seen = logs.text();
+        for (place, text) in [
+            ("the logs and spans", seen.as_str()),
+            ("the refusal headers", headers.as_str()),
+            ("the refusal body", body.as_str()),
+            ("the listing headers", anonymous_headers.as_str()),
+            ("the listing body", anonymous_body.as_str()),
+        ] {
+            assert!(!text.contains(secret), "the key is in {place}: {text}");
+            assert!(
+                !text.contains("key="),
+                "the query string is in {place}: {text}"
+            );
+        }
+        env.close().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn gateway_never_fetches_plugin_sources() {
+    bounded(async {
+        let sources = RecordingServer::start().await.unwrap();
+        let base = sources.base_url();
+        let env = env("marketplace_no_fetch").await;
+        for (name, source) in [
+            (
+                "from-url",
+                json!({"source": "url", "url": format!("{base}/plugin.git")}),
+            ),
+            (
+                "from-subdir",
+                json!({"source": "git-subdir", "url": format!("{base}/mono.git"), "path": "p"}),
+            ),
+        ] {
+            env.plugin_from(None, name, json!({ "source": source }))
+                .await;
+            env.plugin_from(
+                Some(env.mine.org),
+                &format!("mine-{name}"),
+                json!({ "source": source }),
+            )
+            .await;
+        }
+
+        let (status, _, listing) = env.get("/claude-code/marketplace.json").await;
+        assert_eq!(status, StatusCode::OK, "{listing}");
+        for name in ["from-url", "from-subdir"] {
+            assert!(listing.contains(name), "{name} is listed: {listing}");
+        }
+        assert!(
+            listing.contains(&base),
+            "the source reference is passed on as stored: {listing}"
+        );
+        let keyed = env
+            .catalog()
+            .keyed(env.reader(&env.mine), KeySource::Header)
+            .await
+            .unwrap();
+        assert_eq!(keyed.len(), 4);
+
+        assert_eq!(
+            sources.requests().len(),
+            0,
+            "the gateway fetched a plugin source"
+        );
         env.close().await;
     })
     .await;

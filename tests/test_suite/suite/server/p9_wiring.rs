@@ -1227,6 +1227,13 @@ async fn a_key_in_the_marketplace_url_leaves_no_trace_in_the_request_log_the_log
         assert_eq!(bodies, 0);
         // neither the logs nor the span fields of the process
         assert!(!live.server().output_text().contains(secret.as_str()));
+        // nor a label of any metric family
+        let (scraped, metrics) = live.server().get_metrics("/metrics", &[]).await.unwrap();
+        assert_eq!(scraped, 200, "{metrics}");
+        assert!(
+            !metrics.contains(secret.as_str()),
+            "a metric label holds a key secret"
+        );
     }
 }
 
