@@ -60,7 +60,7 @@ const A3_10: [(u8, Backing); 22] = [
 
 /// Every `JobName` of the code base with the words of the design row that owns it (a part of the
 /// first cell of a section 8.16 table row, or the section that defines it).
-const OWNERSHIP: [(&str, &str); 53] = [
+const OWNERSHIP: [(&str, &str); 54] = [
     ("partition_maintenance", "分区预创建"),
     ("partition_maintenance", "分区清理"),
     ("billing_archive", "billing 归档"),
@@ -114,17 +114,17 @@ const OWNERSHIP: [(&str, &str); 53] = [
     ("prompt_external_sync", "外部配置同步"),
     ("provider_spec_review", "provider spec 复核"),
     ("platform_retention", "平台数据保留"),
+    ("shadow_eval_close", "shadow eval 收尾"),
 ];
 
 /// Rows of the section 8.16 table that no `JobName` realises: loops of every instance, work done on
 /// demand and tasks that are not implemented yet. Each is an open item for its phase, not a job.
-const NOT_A_SCHEDULED_JOB: [&str; 6] = [
+const NOT_A_SCHEDULED_JOB: [&str; 5] = [
     "billing 恢复",
     "集成投递",
     "异步作业轮询",
     "托管资源补偿",
     "Anthropic beta header",
-    "shadow eval 收尾",
 ];
 
 fn design() -> String {

@@ -231,8 +231,9 @@ pub struct NewAttempt {
     pub judge_cost: Decimal,
     pub shadow_cost: Decimal,
     pub real_cost: Option<Decimal>,
-    pub real_classifier_cost: Decimal,
-    pub shadow_classifier_cost: Decimal,
+    /// `None`: the classifier did not report a cost (never booked as zero).
+    pub real_classifier_cost: Option<Decimal>,
+    pub shadow_classifier_cost: Option<Decimal>,
     pub real_cache_hit: bool,
     pub error: Option<String>,
 }

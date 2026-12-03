@@ -12,7 +12,8 @@ use std::time::{Duration, Instant};
 use bytes::Bytes;
 use futures_util::future::BoxFuture;
 use litellm_app::admission::{
-    AdmissionFailure, AdmissionShape, CallPlan, JobBudget, SessionLimits, SettleError, SettleRetry, Ticket,
+    AdmissionFailure, AdmissionShape, CallPlan, JobBudget, SessionLimits, SettleError, SettleRetry,
+    Ticket,
 };
 use litellm_app::auth::{Credentials, Principal, RequestContext};
 use litellm_app::cache::semantic::{
@@ -693,11 +694,51 @@ impl litellm_app::router::smart::hook::SmartRouting for SwitchSmart {
     }
 }
 
+/// The shadow staging a case plugs into the rig: none until a case sets one.
+pub(in crate::app) struct SwitchShadow {
+    inner: Mutex<Arc<dyn litellm_app::router::smart::shadow_stage::ShadowStaging>>,
+}
+impl Default for SwitchShadow {
+    fn default() -> SwitchShadow {
+        SwitchShadow {
+            inner: Mutex::new(Arc::new(
+                litellm_app::router::smart::shadow_stage::NoShadowStaging,
+            )),
+        }
+    }
+}
+impl SwitchShadow {
+    pub(in crate::app) fn set(
+        &self,
+        shadow: Arc<dyn litellm_app::router::smart::shadow_stage::ShadowStaging>,
+    ) {
+        *self.inner.lock().unwrap_or_else(PoisonError::into_inner) = shadow;
+    }
+
+    fn current(&self) -> Arc<dyn litellm_app::router::smart::shadow_stage::ShadowStaging> {
+        Arc::clone(&self.inner.lock().unwrap_or_else(PoisonError::into_inner))
+    }
+}
+impl litellm_app::router::smart::shadow_stage::ShadowStaging for SwitchShadow {
+    fn wants(&self, principal: &litellm_app::auth::Principal) -> bool {
+        self.current().wants(principal)
+    }
+
+    fn stage<'a>(
+        &'a self,
+        turn: litellm_app::router::smart::shadow_stage::ShadowTurn,
+    ) -> futures_util::future::BoxFuture<'a, ()> {
+        let inner = self.current();
+        Box::pin(async move { inner.stage(turn).await })
+    }
+}
+
 pub(crate) struct Rig {
     pub(crate) stack: Stack,
     pub(in crate::app) pipe: Pipe,
     pub(in crate::app) svc: Arc<PipelineServices<Api>>,
     pub(in crate::app) smart: Arc<SwitchSmart>,
+    pub(in crate::app) shadow: Arc<SwitchShadow>,
     pub(in crate::app) attached: Arc<super::attached::ScriptedAttached>,
     pub(in crate::app) event_controls: Arc<EventControlSlot>,
     pub(in crate::app) content: Arc<ContentSlot>,
@@ -1310,6 +1351,7 @@ impl Rig {
             litellm_app::jobs::async_jobs::JobsConfig::default(),
         ));
         let smart = Arc::new(SwitchSmart::default());
+        let shadow = Arc::new(SwitchShadow::default());
         let svc = PipelineServices {
             auth: ApiAuthenticator::new(stack.running.authenticator()),
             admission,
@@ -1375,11 +1417,14 @@ impl Rig {
                 ),
             )),
             smart: Arc::clone(&smart) as Arc<dyn litellm_app::router::smart::hook::SmartRouting>,
+            shadow: Arc::clone(&shadow)
+                as Arc<dyn litellm_app::router::smart::shadow_stage::ShadowStaging>,
         };
         let svc = Arc::new(svc);
         Rig {
             pipe: CallPipeline::new(Arc::clone(&svc)),
             smart,
+            shadow,
             attached,
             event_controls,
             content,

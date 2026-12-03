@@ -3653,6 +3653,12 @@ pub(crate) struct SmartRoutingSection {
     /// use (design §8.24.3, §8.24.4: 24 hours).
     #[serde(deserialize_with = "de_duration")]
     pub(crate) session_state_ttl: Duration,
+    /// How many shadow evaluation replays one instance runs at once; the rest are shed (design
+    /// §8.24.7: 16).
+    pub(crate) shadow_eval_concurrency: u32,
+    /// How long one call of a shadow evaluation replay (an arm or the judge) may take.
+    #[serde(deserialize_with = "de_duration")]
+    pub(crate) shadow_eval_call_timeout: Duration,
 }
 
 impl Default for SmartRoutingSection {
@@ -3662,6 +3668,8 @@ impl Default for SmartRoutingSection {
             embeddings_pending_recheck: Duration::from_secs(15),
             adaptive_cells_refresh: Duration::from_secs(10),
             session_state_ttl: Duration::from_secs(24 * 3600),
+            shadow_eval_concurrency: 16,
+            shadow_eval_call_timeout: Duration::from_secs(60),
         }
     }
 }
@@ -3691,6 +3699,18 @@ impl SmartRoutingSection {
             self.session_state_ttl.as_secs(),
             60,
             30 * 86_400,
+        )?;
+        within(
+            "smart_routing.shadow_eval_concurrency",
+            u64::from(self.shadow_eval_concurrency),
+            1,
+            256,
+        )?;
+        within(
+            "smart_routing.shadow_eval_call_timeout",
+            self.shadow_eval_call_timeout.as_secs(),
+            1,
+            600,
         )
     }
 }
