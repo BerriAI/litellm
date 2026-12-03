@@ -1,6 +1,8 @@
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from enum import Enum
+from time import monotonic
+from types import MappingProxyType
 from typing import Final
 from urllib.parse import urlsplit
 
@@ -37,6 +39,7 @@ _ROUTES: Final = {(method, path): route for route in ConnectedRoute for method, 
 _ALTERNATE_HEADERS: Final = SpecialHeaders.litellm_credential_header_names() - {"authorization"}
 _PROTOCOL_PATHS: Final = frozenset({"/connected_apps/pairing/verify", "/token", "/revoke"})
 _RESERVED_RESPONSE_HEADERS: Final = frozenset({b"x-litellm-connected-app-admission", b"dpop-nonce"})
+_MAX_DECISION_SECONDS: Final = 25
 
 
 class ConnectedScopeDenied(ValueError):
@@ -53,8 +56,14 @@ class ConnectedDecision:
     validated_at: str
     admission_expires_at: str
     model_policy: ConnectedModelPolicy | None
+    local_deadline: float
+
+    def require_unexpired(self, now: float) -> None:
+        if now >= self.local_deadline:
+            raise ConnectedAppPolicyUnavailable("Connected application authorization decision is stale")
 
     async def verify_current(self) -> None:
+        self.require_unexpired(monotonic())
         async with repository().transaction() as tx:
             await check_access_revision(
                 tx,
@@ -63,6 +72,7 @@ class ConnectedDecision:
                 validated_at=self.validated_at,
                 admission_expires_at=self.admission_expires_at,
             )
+        self.require_unexpired(monotonic())
 
 
 def connected_route(request: Request) -> ConnectedRoute | None:
@@ -138,6 +148,7 @@ class ConnectedAppBoundary:
 async def admit_connected_request(
     request: Request, route: ConnectedRoute, custom_header: str | None
 ) -> ConnectedDecision:
+    local_deadline: Final = monotonic() + _MAX_DECISION_SECONDS
     if connected_route(request) is not route:
         raise InvalidGrant("Connected credential is not accepted on this route")
     authorization = request.headers.getlist("authorization")
@@ -182,4 +193,15 @@ async def admit_connected_request(
         or not isinstance(deadline, str)
     ):
         raise ConnectedAppPolicyUnavailable("No authoritative authorization decision timestamp or revision")
-    return ConnectedDecision(record, gateway_id, revision, validated_at, deadline, model_policy)
+    decision: Final = ConnectedDecision(
+        MappingProxyType({**record, "scopes": tuple(record["scopes"])}),
+        gateway_id,
+        revision,
+        validated_at,
+        deadline,
+        model_policy,
+        local_deadline,
+    )
+    decision.require_unexpired(monotonic())
+    request.state.connected_app_decision = decision
+    return decision

@@ -6,6 +6,7 @@ from starlette.types import Receive, Scope, Send
 
 from litellm.proxy.auth.connected_app_admission import (
     ConnectedAppBoundary,
+    ConnectedDecision,
     ConnectedRoute,
     admit_connected_request,
     connected_route,
@@ -13,10 +14,18 @@ from litellm.proxy.auth.connected_app_admission import (
 )
 from litellm.proxy.auth.connected_app_oauth import resource_error
 from litellm.proxy.db.connected_app_tokens import InvalidGrant
+from litellm.proxy.db.connected_apps import ConnectedAppPolicyUnavailable
 
 
 def _request(method, path, *headers, root_path=""):
     return Request({"type": "http", "method": method, "path": path, "headers": headers, "root_path": root_path})
+
+
+def test_connected_decision_rejects_dispatch_at_local_deadline():
+    decision = ConnectedDecision({}, "gateway", 1, "2026-01-01T00:00:00Z", "2026-01-01T00:10:00Z", None, 25.0)
+    decision.require_unexpired(24.99)
+    with pytest.raises(ConnectedAppPolicyUnavailable, match="decision is stale"):
+        decision.require_unexpired(25.0)
 
 
 @pytest.mark.parametrize(
