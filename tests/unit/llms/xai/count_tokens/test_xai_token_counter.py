@@ -3,10 +3,11 @@ import logging
 import time
 import tracemalloc
 from collections.abc import AsyncIterator, Callable, Mapping
-from typing import Final
+from typing import Final, Literal
 
 import httpx
 import pytest
+from pydantic import JsonValue
 
 from litellm._logging import verbose_logger
 from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler
@@ -110,6 +111,65 @@ async def test_anthropic_request_renders_tools_and_system_ahead_of_the_turns() -
     tool_turn, system_turn, user_turn, trailer = xai.texts[0].split("<|separator|>\n\n")
     assert json.loads(tool_turn.removeprefix("System: "))[0]["function"]["name"] == "quote"
     assert (system_turn, user_turn, trailer) == ("System: Be terse.", "Human: price?", "")
+
+
+WEATHER_SCHEMA: Final = {"type": "object", "properties": {"city": {"type": "string"}}, "required": ["city"]}
+
+
+@pytest.mark.parametrize(
+    ("messages_format", "chat_params", "output_format"),
+    [
+        (
+            "openai",
+            {"response_format": {"type": "json_schema", "json_schema": {"name": "w", "schema": WEATHER_SCHEMA}}},
+            None,
+        ),
+        ("anthropic", {}, {"type": "json_schema", "schema": WEATHER_SCHEMA}),
+    ],
+)
+@pytest.mark.asyncio
+async def test_a_json_schema_output_is_counted_with_its_schema_and_instruction(
+    messages_format: Literal["openai", "anthropic"],
+    chat_params: Mapping[str, JsonValue],
+    output_format: JsonValue,
+) -> None:
+    xai: Final = _XAI(_tokens(9))
+
+    result: Final = await _counter(xai).count_tokens(
+        model_to_use="grok-4.7",
+        messages=HI,
+        contents=None,
+        deployment=XAI_DEPLOYMENT,
+        messages_format=messages_format,
+        output_format=output_format,
+        chat_params=chat_params,
+    )
+
+    assert xai.texts == (
+        'Human: hi<|separator|>\n\n{"type":"object","properties":{"city":{"type":"string"}},"required":["city"]}',
+    )
+    assert result is not None and result.total_tokens > 9
+
+
+@pytest.mark.parametrize(
+    ("response_format", "adds_tokens"), [({"type": "json_object"}, True), ({"type": "text"}, False)]
+)
+@pytest.mark.asyncio
+async def test_json_mode_without_a_schema_adds_only_its_instruction(
+    response_format: Mapping[str, JsonValue], adds_tokens: bool
+) -> None:
+    xai: Final = _XAI(_tokens(9))
+
+    result: Final = await _counter(xai).count_tokens(
+        model_to_use="grok-4.7",
+        messages=HI,
+        contents=None,
+        deployment=XAI_DEPLOYMENT,
+        chat_params={"response_format": response_format},
+    )
+
+    assert xai.texts == ("Human: hi<|separator|>\n\n",)
+    assert result is not None and (result.total_tokens > 9) is adds_tokens
 
 
 @pytest.mark.parametrize(

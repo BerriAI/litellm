@@ -3,10 +3,10 @@ import json
 from collections.abc import AsyncIterator, Iterable, Mapping, Sequence
 from itertools import groupby
 from types import MappingProxyType
-from typing import ClassVar, Final, Literal
+from typing import ClassVar, Final, Literal, TypeAlias
 
 import httpx
-from pydantic import BaseModel, ConfigDict, JsonValue, TypeAdapter, ValidationError
+from pydantic import BaseModel, ConfigDict, Field, JsonValue, TypeAdapter, ValidationError
 
 import litellm
 from litellm._logging import verbose_logger
@@ -33,6 +33,8 @@ _SEPARATOR: Final = "<|separator|>\n\n"
 _TOKEN_ID_KEY: Final = b'"token_id":'
 _TOKENIZE_TIMEOUT_SECONDS: Final = 30.0
 _ROLE_LABELS: Final = MappingProxyType({"system": "System", "developer": "System", "assistant": "Assistant"})
+_JSON_SCHEMA_INSTRUCTION_TOKENS: Final = 21
+_JSON_OBJECT_INSTRUCTION_TOKENS: Final = 20
 
 
 class _Strict(BaseModel):
@@ -71,12 +73,33 @@ class _Message(_Strict):
         return "\n".join(filter(None, (content.strip(), *calls)))
 
 
+class _SchemaHolder(_Strict):
+    schema_body: Mapping[str, JsonValue] = Field(alias="schema")
+
+
+class _ChatJsonSchemaFormat(_Strict):
+    type: Literal["json_schema"]
+    json_schema: _SchemaHolder
+
+
+class _MessagesJsonSchemaFormat(_SchemaHolder):
+    type: Literal["json_schema"]
+
+
+class _JsonObjectFormat(_Strict):
+    type: Literal["json_object"]
+
+
 class _TranslatedRequest(_Strict):
     messages: tuple[Mapping[str, object], ...]
     tools: tuple[Mapping[str, object], ...] | None = None
 
 
 _MESSAGES: Final = TypeAdapter(tuple[_Message, ...], config=ConfigDict(hide_input_in_errors=True))
+_StructuredOutput: TypeAlias = _ChatJsonSchemaFormat | _MessagesJsonSchemaFormat | _JsonObjectFormat
+_STRUCTURED_OUTPUT: Final[TypeAdapter[_StructuredOutput]] = TypeAdapter(
+    _StructuredOutput, config=ConfigDict(hide_input_in_errors=True)
+)
 _LITELLM_PARAMS: Final = TypeAdapter(Mapping[str, object], config=ConfigDict(hide_input_in_errors=True))
 
 
@@ -104,6 +127,18 @@ def rendered_grok_prompt(
         return None
     turns: Final = (_turn(label, grouped) for label, grouped in groupby(parsed, key=lambda message: message.label))
     return _tool_text(tools, tool_section) + "".join(turns)
+
+
+def _structured_output(requested: JsonValue) -> tuple[str, int]:
+    try:
+        parsed: Final = _STRUCTURED_OUTPUT.validate_python(requested)
+    except ValidationError:
+        return "", 0
+    match parsed:
+        case _JsonObjectFormat():
+            return "", _JSON_OBJECT_INSTRUCTION_TOKENS
+        case _ChatJsonSchemaFormat(json_schema=holder) | (_MessagesJsonSchemaFormat() as holder):
+            return json.dumps(holder.schema_body, separators=(",", ":")), _JSON_SCHEMA_INSTRUCTION_TOKENS
 
 
 def _openai_shape(
@@ -211,9 +246,12 @@ class XAITokenCounter(BaseTokenCounter):
             return None
         model: Final = model_to_use.removeprefix(f"{LlmProviders.XAI.value}/")
         shaped: Final = _openai_shape(model, messages, tools, system, messages_format)
-        text: Final = None if shaped is None else rendered_grok_prompt(*shaped, chat_template_tool_section(model))
-        if not text:
+        prompt: Final = None if shaped is None else rendered_grok_prompt(*shaped, chat_template_tool_section(model))
+        if not prompt:
             return None
+        schema_text, instruction_tokens = _structured_output(
+            output_format if output_format is not None else chat_params.get("response_format")
+        )
         litellm_params: Final = _LITELLM_PARAMS.validate_python((deployment or {}).get("litellm_params") or {})
         xai_deployment: Final = _is_xai_deployment(litellm_params)
         credentials: Final[Mapping[str, object]] = litellm_params if xai_deployment else {}
@@ -234,7 +272,7 @@ class XAITokenCounter(BaseTokenCounter):
             response: Final = await client.post(  # pyright: ignore[reportUnknownMemberType]  # post takes bare dicts
                 url=join_api_base(api_base, "tokenize-text"),
                 headers={"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"},
-                json={"text": text, "model": model},
+                json={"text": prompt + schema_text, "model": model},
                 timeout=_TOKENIZE_TIMEOUT_SECONDS,
                 stream=True,
             )
@@ -249,7 +287,7 @@ class XAITokenCounter(BaseTokenCounter):
         if token_count == 0:
             return self._error(request_model, model, 502, "xAI tokenize-text answered without token ids")
         return TokenCountResponse(
-            total_tokens=token_count,
+            total_tokens=token_count + instruction_tokens,
             request_model=request_model,
             model_used=model,
             tokenizer_type=TOKENIZER_TYPE,

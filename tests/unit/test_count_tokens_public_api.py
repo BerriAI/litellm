@@ -215,6 +215,20 @@ def test_acount_tokens_adds_the_cost_map_framing_to_an_xai_count(httpx_transport
     assert (result.total_tokens, result.tokenizer_type) == (5 + framing, "xai_api")
 
 
+def test_acount_tokens_adds_the_cost_map_framing_to_the_local_estimate_when_xai_fails(httpx_transport_clients):
+    messages = [{"role": "user", "content": "hi"}]
+    with respx.mock(assert_all_called=True) as router:
+        router.post("https://api.x.ai/v1/tokenize-text").mock(
+            return_value=httpx.Response(401, json={"error": "Incorrect API key provided"})
+        )
+        result = asyncio.run(litellm.acount_tokens(model="xai/grok-4.7", messages=messages, api_key="bad"))
+
+    framing = litellm.get_model_info("xai/grok-4.7")["token_count_framing"]
+    assert isinstance(framing, int) and framing > 0
+    assert result.tokenizer_type == "local_tokenizer"
+    assert result.total_tokens == litellm.token_counter(model="xai/grok-4.7", messages=messages) + framing
+
+
 def test_acount_tokens_estimates_an_xai_model_without_known_framing_locally(httpx_transport_clients):
     with respx.mock(assert_all_called=False) as router:
         route = router.post("https://api.x.ai/v1/tokenize-text").mock(
