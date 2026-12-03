@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 use litellm_cost::adjust::{CostConfig, Discounts, MarginRule, Margins};
 use litellm_cost::candidates::{AdjustFacts, Call, CallIdentity, Named, price_call};
-use litellm_cost::price::{InputUnit, Meter};
+use litellm_cost::price::{Channel, InputUnit, Meter};
 use litellm_cost::query::CallKind;
 use litellm_cost::receipt::{PriceOutcome, Receipt, Unpriced};
 use rstest::rstest;
@@ -21,7 +21,14 @@ fn catalog() -> Vec<(&'static str, Value)> {
     vec![
         (
             LATEST,
-            json!({"litellm_provider": "mistral", "mode": "ocr", "ocr_cost_per_page": 0.004, "annotation_cost_per_page": 0.005}),
+            json!({
+                "litellm_provider": "mistral",
+                "mode": "ocr",
+                "ocr_cost_per_page": 0.004,
+                "annotation_cost_per_page": 0.005,
+                "ocr_cost_per_page_batches": 0.002,
+                "annotation_cost_per_page_batches": 0.0025,
+            }),
         ),
         (
             "mistral/mistral-ocr-2512",
@@ -36,6 +43,10 @@ fn catalog() -> Vec<(&'static str, Value)> {
             json!({"litellm_provider": "azure_ai", "mode": "chat", "input_cost_per_token": 1e-6}),
         ),
         (
+            "mistral/mistral-ocr-batch-only",
+            json!({"litellm_provider": "mistral", "mode": "ocr", "ocr_cost_per_page_batches": 0.001}),
+        ),
+        (
             "reducto/parse-v3",
             json!({"litellm_provider": "reducto", "mode": "ocr", "ocr_cost_per_credit": 0.015}),
         ),
@@ -48,6 +59,7 @@ struct Ocr {
     response: Option<&'static str>,
     base_model: Option<&'static str>,
     custom_pricing: bool,
+    channel: Channel,
 }
 
 fn ocr(provider: &'static str, request: &'static str) -> Ocr {
@@ -57,6 +69,14 @@ fn ocr(provider: &'static str, request: &'static str) -> Ocr {
         response: None,
         base_model: None,
         custom_pricing: false,
+        channel: Channel::Online,
+    }
+}
+
+fn batch(provider: &'static str, request: &'static str) -> Ocr {
+    Ocr {
+        channel: Channel::Batch,
+        ..ocr(provider, request)
     }
 }
 
@@ -82,6 +102,7 @@ fn price(
             pages,
             annotation_pages,
             credits,
+            channel: named.channel,
         },
         service_tier: None,
         data_residency: None,
@@ -208,6 +229,31 @@ fn an_ocr_call_on_a_model_only_a_capability_rule_knows_bills_the_rule_rate() {
 }
 
 #[rstest]
+fn an_ocr_batch_line_on_a_model_only_a_capability_rule_knows_uses_its_online_rate() {
+    let rule: FallbackRule = serde_json::from_value(json!({
+        "name": "priced-ocr-family",
+        "pattern": "^mistral-ocr-family-",
+        "model_info": {"mode": "ocr", "ocr_cost_per_page": 0.006},
+    }))
+    .expect("the rule parses");
+    let with_rule = PricingContext {
+        rules: CapabilityRules::new(&[rule]),
+        ..plain()
+    };
+
+    assert_eq!(
+        priced(price(
+            &with_rule,
+            batch("mistral", "mistral/mistral-ocr-family-7"),
+            (Some(2), 0, None),
+            None
+        ))
+        .total,
+        2.0 * 0.006
+    );
+}
+
+#[rstest]
 fn an_online_ocr_call_does_not_use_a_deployment_batch_rate_as_the_catalog_online_rate() {
     let named = Ocr {
         custom_pricing: true,
@@ -316,4 +362,68 @@ fn the_provider_discount_applies_to_an_ocr_call() {
 
     assert_eq!(receipt.original(), 10.0 * 0.004);
     assert_eq!(receipt.total, 10.0 * 0.004 * 0.5);
+}
+
+#[rstest]
+#[case::pages_at_the_batch_rate(batch("mistral", LATEST), (Some(3), 0, None), None, 3.0 * 0.002)]
+#[case::annotation_pages_at_the_batch_rate(batch("mistral", LATEST), (Some(2), 1, None), None, 2.0 * 0.002 + 0.0025)]
+#[case::the_online_rate_when_no_batch_price(
+    batch("azure_ai", "azure_ai/doc-intelligence/prebuilt-read"),
+    (Some(2), 0, None),
+    None,
+    2.0 * 0.0015
+)]
+#[case::the_call_price_owns_pages_on_either_channel(
+    batch("mistral", LATEST),
+    (Some(2), 1, None),
+    Some(json!({"ocr_cost_per_page": 0.05})),
+    2.0 * 0.05 + 0.0025
+)]
+#[case::no_page_count_bills_the_annotations_alone(batch("mistral", LATEST), (None, 1, None), None, 0.0025)]
+#[case::a_row_priced_for_batches_alone(
+    batch("mistral", "mistral/mistral-ocr-batch-only"),
+    (Some(4), 0, None),
+    None,
+    4.0 * 0.001
+)]
+fn a_batch_line_reads_the_batch_price_then_the_online_one_of_the_same_row(
+    #[case] named: Ocr,
+    #[case] used: (Option<u64>, u64, Option<f64>),
+    #[case] per_call: Option<Value>,
+    #[case] expected: f64,
+) {
+    let named = Ocr {
+        custom_pricing: per_call.is_some(),
+        ..named
+    };
+    assert_eq!(
+        priced(price(&plain(), named, used, per_call)).total,
+        expected
+    );
+}
+
+#[rstest]
+fn a_call_skips_a_row_priced_for_batches_alone() {
+    let named = Ocr {
+        base_model: Some("mistral/mistral-ocr-batch-only"),
+        ..ocr("mistral", LATEST)
+    };
+    assert_eq!(
+        priced(price(&plain(), named, (Some(1), 0, None), None)).total,
+        0.004
+    );
+}
+
+#[rstest]
+#[case::no_page_count(batch("mistral", "mistral/unknown-ocr"), (None, 0, None), &[])]
+#[case::pages_no_row_prices(batch("mistral", "mistral/unknown-ocr"), (Some(3), 0, None), &[Meter::Input(InputUnit::OcrPage)])]
+fn a_batch_line_with_nothing_to_bill_costs_nothing(
+    #[case] named: Ocr,
+    #[case] used: (Option<u64>, u64, Option<f64>),
+    #[case] defaulted: &[Meter],
+) {
+    let receipt = priced(price(&plain(), named, used, None));
+
+    assert_eq!(receipt.total, 0.0);
+    assert_eq!(receipt.defaulted_to_zero, defaulted);
 }

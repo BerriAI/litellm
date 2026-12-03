@@ -39,9 +39,14 @@ pub struct When {
     pub band: Band,
 }
 
-/// The route whose price list a call reads, from the `_batches` and `_decisions` suffixes. Not part of `When`,
-/// since a missing batch price is half the online rate and a missing decisions price is the full online rate
+/// The route whose price list a call reads, from the `_batches` and `_decisions` suffixes. Not part of `When`, since
+/// what a missing channel price falls back to is each kind's rule: an OCR batch line reads the online rate
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[cfg_attr(
+    feature = "serde",
+    derive(serde::Deserialize),
+    serde(rename_all = "snake_case")
+)]
 pub enum Channel {
     #[default]
     Online,

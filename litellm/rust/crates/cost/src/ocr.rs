@@ -1,10 +1,5 @@
 //! The `ocr` kind: an OCR call billed by the pages it processed and annotated, or by the credits its provider charged,
 //! a port of `ocr_cost` and, for a line of a batch output file, `ocr_batch_cost` (`cost_calculator.py`). Each rate comes
-//! from the first row of the `Layered` source that prices it on the call's channel or online, at the first of those the
-//! row lists. So a call's own price overrides the catalog row one rate at a time, and a batch line reads its row's
-//! `_batches` price, else that row's online one, never another row's. A rate the call needs and no row prices bills
-//! 0.0 and is listed in `defaulted_to_zero`, as Python returns 0.0 with a warning, except a page price with no page
-//! count, where Python raises
 //! from one row: a per-call row over its catalog row, or whichever one exists. A batch line reads the row's `_batches`
 //! price, then its online one. A rate the call needs and no row prices bills 0.0 and is listed in `defaulted_to_zero`,
 //! as Python returns 0.0 with a warning, except a page price with no page count, where Python raises
@@ -71,13 +66,13 @@ pub(crate) fn price<S: RowSource>(source: &S, header: &Header, used: &OcrUsed) -
             .find_map(|channel| rate_in(prices, meter.clone(), *channel))?;
         Some((at.clone(), rate))
     };
-    let credit = rate(CREDIT);
-    let page = rate(PAGE);
-    let annotation = rate(ANNOTATION_PAGE).or_else(|| page.clone());
     let pages = match used.channel {
         Channel::Online => used.pages,
         Channel::Batch | Channel::Decisions => Some(used.pages.unwrap_or(0)),
     };
+    let credit = rate(CREDIT);
+    let page = rate(PAGE);
+    let annotation = rate(ANNOTATION_PAGE).or_else(|| page.clone());
     let billed = match (used.credits, credit) {
         (Some(credits), Some((at, rate))) => {
             Billed::lines(at, [(CREDIT, Quantity::Units(credits), rate)])
@@ -152,7 +147,7 @@ pub(crate) fn price<S: RowSource>(source: &S, header: &Header, used: &OcrUsed) -
     apply_adjustments(source, header, candidate, receipt).into()
 }
 
-/// The online price of `meter` at the base band, the plain key Python reads
+/// The price of `meter` on `channel` at the base band, the plain or `_batches` key Python reads
 fn rate_in(prices: &Prices, meter: Meter, channel: Channel) -> Option<UnitPrice> {
     prices.get(&Price {
         meter,
@@ -188,7 +183,7 @@ impl Billed {
         }
     }
 
-    /// Nothing billed for `meter`, which the call used but no row prices
+    /// Nothing billed, since no row prices `meter`. It is listed as defaulted unless the call reported none of it
     fn zero(meter: Meter, used: Option<u64>) -> Self {
         Self {
             row: None,
