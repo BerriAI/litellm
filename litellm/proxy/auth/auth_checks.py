@@ -1794,16 +1794,6 @@ async def common_checks(
                     proxy_logging_obj=proxy_logging_obj,
                     valid_token=valid_token,
                 ),
-                _organization_project_tag_model_budget_check(
-                    model=_model,
-                    request_body=request_body,
-                    valid_token=valid_token,
-                    team_object=team_object,
-                    project_object=project_object,
-                    prisma_client=prisma_client,
-                    user_api_key_cache=user_api_key_cache,
-                    proxy_logging_obj=proxy_logging_obj,
-                ),
                 _model_access_group_max_budget_check(
                     matched_model_access_groups=matched_model_access_groups,
                     prisma_client=prisma_client,
@@ -1834,6 +1824,16 @@ async def common_checks(
         budget_error: Final = next((r for r in budget_results if isinstance(r, BaseException)), None)
         if budget_error is not None:
             raise budget_error
+        await _organization_project_tag_model_budget_check(
+            model=_model,
+            request_body=request_body,
+            valid_token=valid_token,
+            team_object=team_object,
+            project_object=project_object,
+            prisma_client=prisma_client,
+            user_api_key_cache=user_api_key_cache,
+            proxy_logging_obj=proxy_logging_obj,
+        )
 
     _enforce_user_param_check(general_settings, request, request_body, route)
     _global_proxy_budget_check(global_proxy_spend, skip_all_budget_checks, route)
