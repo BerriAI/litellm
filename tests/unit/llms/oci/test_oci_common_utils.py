@@ -5,6 +5,7 @@ Covers schema utilities, signing helpers, and credential resolution paths
 that require no real OCI credentials or network calls.
 """
 
+import json
 import sys
 import types
 from types import MappingProxyType
@@ -741,6 +742,30 @@ def test_enrich_description_range_max_only():
 def test_enrich_description_pattern():
     result = enrich_cohere_param_description("An ID", {"pattern": "^[a-z]+$"})
     assert "Pattern: ^[a-z]+$" in result
+
+
+def test_enrich_description_carries_array_item_schema():
+    items: Final = {
+        "type": "object",
+        "properties": {"content": {"type": "string"}, "status": {"type": "string", "enum": ["pending", "done"]}},
+        "required": ["content", "status"],
+    }
+    result: Final = enrich_cohere_param_description("The todo list", {"type": "array", "items": items})
+    assert result.startswith("The todo list")
+    assert json.loads(result.split("Item schema: ", 1)[1]) == items
+
+
+def test_enrich_description_skips_item_schema_for_plain_item_types():
+    result: Final = enrich_cohere_param_description("Extension names", {"type": "array", "items": {"type": "string"}})
+    assert result == "Extension names"
+
+
+def test_enrich_description_carries_object_fields():
+    properties: Final = {"city": {"type": "string"}, "days": {"type": "integer"}}
+    result: Final = enrich_cohere_param_description(
+        "Forecast query", {"type": "object", "properties": properties, "required": ["city"]}
+    )
+    assert json.loads(result.split("Fields: ", 1)[1]) == {"properties": properties, "required": ["city"]}
 
 
 def test_enrich_description_all_constraints():

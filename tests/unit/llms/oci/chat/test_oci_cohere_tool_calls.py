@@ -120,7 +120,7 @@ class TestOCICohereToolCalls:
         assert expression_param.isRequired == True
 
     def test_cohere_array_parameters_carry_their_item_type(self):
-        """OCI answered a bare ``List`` parameter type with a 500 and accepted ``List[str]`` (checked 2026-12-02)."""
+        """OCI answered a bare ``List`` parameter type with a 500 and accepted ``List[str]`` and ``List[List[int]]`` (checked 2026-12-02)."""
         tools: Final = [
             {
                 "type": "function",
@@ -142,7 +142,7 @@ class TestOCICohereToolCalls:
         params: Final = adapt_tool_definitions_to_cohere_standard(tools)[0].parameterDefinitions
 
         assert params["extensions"].type == "List[str]"
-        assert params["grid"].type == "List[list]"
+        assert params["grid"].type == "List[List[int]]"
         assert params["anything"].type == "List[Dict]"
 
     def test_cohere_request_with_tools(self):
@@ -540,7 +540,7 @@ class TestOCICohereToolCalls:
         assert [msg["role"] for msg in chat_request["chatHistory"]] == ["CHATBOT", "TOOL", "CHATBOT"]
         assert chat_request["chatHistory"][-1]["message"] == "It is 22C in Tokyo."
 
-    def test_cohere_user_message_right_after_tool_result_sends_single_step_tool_results(self):
+    def test_cohere_user_message_right_after_tool_result_follows_a_placeholder_assistant_turn(self):
         config: Final = OCIChatConfig()
         messages: Final = [
             {"role": "user", "content": "How is support ticket priority decided?"},
@@ -568,14 +568,17 @@ class TestOCICohereToolCalls:
         )["chatRequest"]
 
         assert chat_request["message"] == "Which priority is a full outage?"
-        assert chat_request["isForceSingleStep"] is True
-        assert [msg["role"] for msg in chat_request["chatHistory"]] == ["USER", "CHATBOT"]
-        assert chat_request["toolResults"] == [
+        assert chat_request.get("isForceSingleStep") is None
+        assert chat_request.get("toolResults") is None
+        assert [msg["role"] for msg in chat_request["chatHistory"]] == ["USER", "CHATBOT", "TOOL", "CHATBOT"]
+        assert chat_request["chatHistory"][2]["toolResults"] == [
             {
                 "call": {"name": "lookup_policy", "parameters": {"topic": "ticket priority"}},
                 "outputs": [{"output": "P1 for an outage, P2 for degraded service."}],
             }
         ]
+        assert chat_request["chatHistory"][-1]["message"]
+        assert chat_request["chatHistory"][-1].get("toolCalls") is None
 
     def test_cohere_citation_parses_document_ids_wire_alias(self):
         """OCI writes citation ids as ``documentIds``; the response model must
