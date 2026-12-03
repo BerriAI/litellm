@@ -156,8 +156,8 @@ pub(super) async fn execute(
     context: &CallContext<'_, impl Interceptors<Error>>,
 ) -> Result<MessagesCallResponse, Error> {
     let caller_keyed = caller_keyed(route).is_some();
-    let pricing_identity = call.call_config.settings.pricing.clone();
-    let inject_stream_cost = call.call_config.settings.inject_stream_cost;
+    let pricing_identity = call.shaping.settings.pricing.clone();
+    let inject_stream_cost = call.shaping.settings.inject_stream_cost;
     let request = provider_call(
         CallerCredentials {
             auth: &route.auth,

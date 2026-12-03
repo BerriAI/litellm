@@ -44,7 +44,7 @@ pub use transport::{
     Delivered, Transport, TransportRequest, TransportResponse, UnencodableHeader, UnsendableUrl,
 };
 pub use types::{
-    MessagesBody, MessagesCall, MessagesCallConfig, MessagesCallResponse, MessagesSettings,
+    MessagesBody, MessagesCall, MessagesCallResponse, MessagesSettings, MessagesShaping,
     VertexShaping, litellm_params, messages_body,
 };
 pub use usage::{Unpriced, detect_unpriced};
@@ -219,13 +219,13 @@ impl MessagesRoute {
             if let Some(host_responder) = self
                 .host_responder
                 .as_deref()
-                .filter(|_| call.call_config.settings.intercepted)
+                .filter(|_| call.shaping.settings.intercepted)
                 && host_responder.intercept(requested_stream).await?
             {
                 return handler::deliver_response(self, config, model, requested_stream, &context)
                     .await;
             }
-            if let Some(mock) = call.call_config.settings.mock_response {
+            if let Some(mock) = call.shaping.settings.mock_response {
                 return Ok(handler::respond_with_mock(
                     self,
                     config,
@@ -239,7 +239,7 @@ impl MessagesRoute {
             if let Some(host_responder) = self
                 .host_responder
                 .as_deref()
-                .filter(|_| call.call_config.settings.mcp_gateway)
+                .filter(|_| call.shaping.settings.mcp_gateway)
             {
                 let stream = call.body.params.streams();
                 return handler::respond_through_host(

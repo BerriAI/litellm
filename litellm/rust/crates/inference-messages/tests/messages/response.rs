@@ -345,9 +345,9 @@ async fn a_provider_slower_than_the_timeout_fails_the_call(call: MessagesCall) {
 
 fn with_settings(call: MessagesCall, settings: MessagesSettings) -> MessagesCall {
     MessagesCall {
-        call_config: MessagesCallConfig {
+        shaping: MessagesShaping {
             settings,
-            ..call.call_config
+            ..call.shaping
         },
         ..call
     }

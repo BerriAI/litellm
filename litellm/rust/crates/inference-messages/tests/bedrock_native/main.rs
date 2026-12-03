@@ -2,7 +2,7 @@ use std::{sync::Arc, time::Duration};
 
 use futures_util::TryStreamExt;
 use litellm_inference_messages::{
-    Error, MessagesBody, MessagesCall, MessagesCallConfig, MessagesCallResponse,
+    Error, MessagesBody, MessagesCall, MessagesCallResponse, MessagesShaping,
 };
 use litellm_inference_testing::{RecordingSecrets, no_secrets};
 use litellm_llms_types::formats::messages::{MessagesRequest, MessagesResponse};
@@ -27,7 +27,7 @@ fn call() -> MessagesCall {
         extra_headers: None,
         provider_specific_header: None,
         timeout: Some(Duration::from_secs(5)),
-        call_config: MessagesCallConfig::default(),
+        shaping: MessagesShaping::default(),
     }
 }
 
