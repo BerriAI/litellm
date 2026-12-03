@@ -943,18 +943,21 @@ class Deployment(LiteLLMBaseModel):
         model_info: ModelInfo | dict | None = None,
         **params: object,
     ) -> None:
-        if model_info is None:
-            model_info = ModelInfo()
-        elif isinstance(model_info, dict):
-            model_info = ModelInfo(**model_info)
+        own_model_info: Final = (
+            ModelInfo()
+            if model_info is None
+            else ModelInfo(**model_info)
+            if isinstance(model_info, dict)
+            else model_info.model_copy()
+        )
 
         for key in SPECIAL_MODEL_INFO_PARAMS:  # ensures custom pricing info is consistently in 'model_info'
             field = getattr(litellm_params, key, None)
             if field is not None:
-                setattr(model_info, key, field)
+                setattr(own_model_info, key, field)
 
         super().__init__(
-            model_info=model_info,
+            model_info=own_model_info,
             model_name=model_name,
             litellm_params=litellm_params,
             **params,
