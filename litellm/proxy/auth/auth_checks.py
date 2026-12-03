@@ -1489,6 +1489,8 @@ async def common_checks(
 
     # 2. If team can call model (or key's access_group_ids grant it)
     if _model and team_object:
+        if delegated_model_scope and SpecialModelNames.no_default_models.value in team_object.models:
+            raise _delegated_default_model_denial(_model)
         with tracer.trace("litellm.proxy.auth.common_checks.can_team_access_model"):
             try:
                 await can_team_access_model(
@@ -1937,13 +1939,7 @@ def _check_delegated_model_permissions(
         if not models:
             continue
         if SpecialModelNames.no_default_models.value in models:
-            raise ModelAccessDeniedProxyException(
-                message=model_access_denied_client_message(model=model),
-                internal_message="Delegated model scope does not allow default models",
-                type=ProxyErrorTypes.key_model_access_denied,
-                param="model",
-                code=status.HTTP_403_FORBIDDEN,
-            )
+            raise _delegated_default_model_denial(model)
         can_object_call_model(
             model=model,
             llm_router=llm_router,
@@ -1951,6 +1947,16 @@ def _check_delegated_model_permissions(
             team_id=team.team_id if team is not None else None,
             object_type="key",
         )
+
+
+def _delegated_default_model_denial(model: str | list[str]) -> ModelAccessDeniedProxyException:
+    return ModelAccessDeniedProxyException(
+        message=model_access_denied_client_message(model=model),
+        internal_message="Delegated model scope does not allow default models",
+        type=ProxyErrorTypes.key_model_access_denied,
+        param="model",
+        code=status.HTTP_403_FORBIDDEN,
+    )
 
 
 def _default_role_for_unset_user_role() -> LitellmUserRoles:
@@ -7864,6 +7870,8 @@ async def check_team_member_model_access(
         return  # no per-member restriction — inherit team-level check
 
     member_allowed_models: Final[list[str]] = loaded_membership.litellm_budget_table.allowed_models
+    if valid_token.is_delegated and SpecialModelNames.no_default_models.value in member_allowed_models:
+        raise _delegated_default_model_denial(model)
     try:
         can_object_call_model(
             model=model,

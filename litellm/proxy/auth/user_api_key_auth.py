@@ -170,6 +170,7 @@ from litellm.proxy.auth.oauth2_proxy_hook import handle_oauth2_proxy_request
 from litellm.proxy.auth.resolvers import CredentialRef, Principal
 from litellm.proxy.auth.resolvers.store import IdentityStore
 from litellm.proxy.auth.route_checks import RouteChecks
+from litellm.proxy.auth.team_grants import team_grants
 from litellm.proxy.auth.trusted_proxy_utils import get_trusted_proxy_cidrs
 from litellm.proxy.common_utils.cache_coordinator import EventDrivenCacheCoordinator
 from litellm.proxy.common_utils.http_parsing_utils import (  # noqa: F401  # legacy module exports
@@ -3091,15 +3092,21 @@ async def run_centralized_common_checks(
         user_object = await _load_strict_principal_permissions(
             user_api_key_auth_obj, team_object, user_object, prisma_client, user_api_key_cache
         )
-        if (
-            user_api_key_auth_obj.is_delegated
-            and team_object is not None
-            and team_object.object_permission_id is not None
-        ):
-            team_permission: Final = await get_object_permission(
-                team_object.object_permission_id, prisma_client, user_api_key_cache, check_db_only=True
-            )
-            team_object = team_object.model_copy(update={"object_permission": team_permission})
+        if user_api_key_auth_obj.is_delegated and team_object is not None:
+            try:
+                grants: Final = team_grants(team_object, None, user_api_key_auth_obj.user_id, strict=True)
+            except ValueError as exc:
+                raise HTTPException(status_code=503, detail="Invalid delegated team policy") from exc
+            metadata: Final = grants.get("team_metadata")
+            if metadata and metadata.get("model_config"):
+                raise HTTPException(
+                    status_code=503, detail="Team credential overrides are not supported for delegated models"
+                )
+            if team_object.object_permission_id is not None:
+                team_permission: Final = await get_object_permission(
+                    team_object.object_permission_id, prisma_client, user_api_key_cache, check_db_only=True
+                )
+                team_object = team_object.model_copy(update={"object_permission": team_permission})
     if user_object is not None:
         if strict:
             user_api_key_auth_obj.apply_user_model_max_budget(user_object.model_max_budget)
@@ -3126,6 +3133,12 @@ async def run_centralized_common_checks(
         proxy_logging_obj=proxy_logging_obj,
         strict=strict,
     )
+    if user_api_key_auth_obj.is_delegated and org_object is not None and RouteChecks.runs_inference_checks(route):
+        org_budget: Final = org_object.litellm_budget_table
+        if org_budget is not None and org_budget.model_max_budget:
+            raise HTTPException(
+                status_code=503, detail="Organization per-model budgets are not supported for delegated models"
+            )
 
     # common_checks identifies admin via user_object, not the token
     # (non_proxy_admin_allowed_routes_check). JWT admin shortcut and

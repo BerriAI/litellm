@@ -5733,7 +5733,9 @@ async def test_strict_centralized_checks_enforce_user_model_budget_from_writer(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("scope", ["organization", "organization permission", "team permission", "user permission"])
+@pytest.mark.parametrize(
+    "scope", ["organization", "organization permission", "team permission", "user permission", "team member"]
+)
 async def test_delegated_model_checks_intersect_organization_and_object_permissions(
     scope: str, monkeypatch: pytest.MonkeyPatch, rust_auth_stores: RustAuthStores
 ) -> None:
@@ -5766,6 +5768,15 @@ async def test_delegated_model_checks_intersect_organization_and_object_permissi
     rust_auth_stores.object_permission.writer["restricted"] = LiteLLM_ObjectPermissionTable(
         object_permission_id="restricted", models=["allowed"]
     )
+    if scope == "team member":
+        rust_auth_stores.team_membership.writer = {
+            ("delegate", "selected"): LiteLLM_TeamMembership(
+                user_id="delegate",
+                team_id="selected",
+                budget_id="member-budget",
+                litellm_budget_table=LiteLLM_BudgetTable(budget_id="member-budget", allowed_models=["allowed"]),
+            ),
+        }
     for name, value in {
         **_proxy_attrs_for_centralized_checks(),
         "prisma_client": prisma_with_empty_config(),
@@ -5778,6 +5789,58 @@ async def test_delegated_model_checks_intersect_organization_and_object_permissi
     assert denied.value.code == "403"
     assert auth.user_role == LitellmUserRoles.INTERNAL_USER
     assert all(writer for _, writer in rust_auth_stores.object_permission.lookups)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("team_policy", "org_model_budget", "detail"),
+    [
+        ({"model_id": 1}, None, "Invalid delegated team policy"),
+        (
+            {"litellm_model_table": {"model_aliases": "invalid", "created_by": "owner", "updated_by": "owner"}},
+            None,
+            "Invalid delegated team policy",
+        ),
+        (
+            {"metadata": {"model_config": {"model": "override"}}},
+            None,
+            "Team credential overrides are not supported for delegated models",
+        ),
+        (
+            {},
+            {"allowed": {"max_budget": 1.0}},
+            "Organization per-model budgets are not supported for delegated models",
+        ),
+    ],
+)
+async def test_delegated_finalizer_denies_unsupported_policy(
+    team_policy: dict[str, object],
+    org_model_budget: dict[str, object] | None,
+    detail: str,
+    monkeypatch: pytest.MonkeyPatch,
+    rust_auth_stores: RustAuthStores,
+) -> None:
+    auth = UserAPIKeyAuth(user_id="delegate", team_id="selected")
+    auth.requires_fresh_policy = True
+    auth.is_delegated = True
+    rust_auth_stores.user.writer = {"delegate": {"user_id": "delegate"}}
+    rust_auth_stores.team.writer = {"selected": {"team_id": "selected", "organization_id": "org", **team_policy}}
+    rust_auth_stores.organization.rows["org"] = LiteLLM_OrganizationTable(
+        organization_id="org",
+        budget_id="budget",
+        created_by="creator",
+        updated_by="creator",
+        litellm_budget_table=LiteLLM_BudgetTable(budget_id="budget", model_max_budget=org_model_budget),
+    )
+    for name, value in {
+        **_proxy_attrs_for_centralized_checks(),
+        "prisma_client": prisma_with_empty_config(),
+    }.items():
+        monkeypatch.setattr(litellm.proxy.proxy_server, name, value)
+
+    with pytest.raises(HTTPException) as denied:
+        await run_centralized_common_checks(auth, _chat_request(), {"model": "allowed"}, "/chat/completions")
+    assert (denied.value.status_code, denied.value.detail) == (503, detail)
 
 
 @pytest.mark.asyncio
