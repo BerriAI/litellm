@@ -1284,4 +1284,43 @@ mod tests {
             )
         );
     }
+
+    #[rstest]
+    #[case::model_with_support(true, Some(json!([{"type": "dangerous_tool_use"}])), json!(["dangerous-tool-use-2026-09-03"]))]
+    #[case::model_without_support(false, None, Value::Null)]
+    fn a_body_dangerous_tool_use_beta_leaves_with_the_safeguards_it_drops(
+        #[case] supports_safeguards: bool,
+        #[case] safeguards: Option<Value>,
+        #[case] body_betas: Value,
+    ) {
+        let capabilities = with_bedrock(
+            MessagesModelCapabilities::default(),
+            BedrockCapabilities {
+                supports_safeguards,
+                ..BedrockCapabilities::default()
+            },
+        );
+        let (wire, _) = transformed_with(
+            hello(
+                "anthropic.claude-opus-4-1-20250805-v1:0",
+                json!({
+                    "safeguards": [{"type": "dangerous_tool_use"}],
+                    "anthropic_beta": ["dangerous-tool-use-2026-09-03"],
+                }),
+            ),
+            &MessagesTransformContext {
+                drops_rejected_safeguards: true,
+                ..context(capabilities, false)
+            },
+            vec![],
+        )
+        .unwrap();
+        assert_eq!(
+            (
+                wire.get("safeguards").cloned(),
+                wire.get("anthropic_beta").cloned().unwrap_or(Value::Null),
+            ),
+            (safeguards, body_betas)
+        );
+    }
 }

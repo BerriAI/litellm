@@ -75,6 +75,7 @@ else:
 _MODEL_INFO: Final[TypeAdapter[Mapping[str, object] | None]] = TypeAdapter(Mapping[str, object] | None)
 _MESSAGE_LIST: Final[TypeAdapter[tuple[object, ...]]] = TypeAdapter(tuple[object, ...])
 _OPTIONAL_PARAMS: Final = TypeAdapter(dict[str, object])
+_BODY_BETAS: Final[TypeAdapter[tuple[object, ...]]] = TypeAdapter(tuple[object, ...])
 
 
 def _safeguards_drop_params(drop_params: object, safeguards: object) -> object:
@@ -835,6 +836,7 @@ class AmazonAnthropicClaudeMessagesConfig(
         ensure_bedrock_anthropic_messages_tool_names(anthropic_messages_request)
 
         # 6. AUTO-INJECT beta headers based on features used
+        safeguards_dropped: Final = SAFEGUARDS in params and SAFEGUARDS not in upstream_params
         filtered_betas: Final = self._get_bedrock_invoke_anthropic_beta_headers(
             model=model,
             messages=messages,
@@ -843,11 +845,25 @@ class AmazonAnthropicClaudeMessagesConfig(
             anthropic_messages_request=anthropic_messages_request,
             injected_thinking_for_clear_thinking=injected_thinking_for_clear_thinking,
             litellm_params=litellm_params,
-            safeguards_dropped=SAFEGUARDS in params and SAFEGUARDS not in upstream_params,
+            safeguards_dropped=safeguards_dropped,
         )
 
+        body_betas: Final = anthropic_messages_request.get("anthropic_beta")
+        drops_dangerous_tool_use_beta: Final = upstream_params.get(SAFEGUARDS) is None and (
+            safeguards_dropped or self.drops_dangerous_tool_use_beta_without_safeguards()
+        )
         if filtered_betas:
             anthropic_messages_request["anthropic_beta"] = filtered_betas
+        elif isinstance(body_betas, list) and drops_dangerous_tool_use_beta:
+            kept_body_betas: Final = [
+                beta
+                for beta in _BODY_BETAS.validate_python(body_betas)
+                if beta != ANTHROPIC_BETA_HEADER_VALUES.DANGEROUS_TOOL_USE_2026_09_03.value
+            ]
+            if kept_body_betas:
+                anthropic_messages_request["anthropic_beta"] = kept_body_betas
+            else:
+                del anthropic_messages_request["anthropic_beta"]
 
         if "compaction" in anthropic_messages_request and not (
             isinstance(anthropic_messages_request["compaction"], dict) and "compact-2026-09-04" in filtered_betas
