@@ -788,6 +788,15 @@ fn default_classifier_timeout_ms() -> u32 {
     3000
 }
 
+/// The default output ceiling of the tier classifier's call, which names one label.
+const DEFAULT_CLASSIFIER_MAX_TOKENS: u32 = 256;
+/// The largest output ceiling a profile may give the tier classifier.
+const MAX_CLASSIFIER_MAX_TOKENS: u32 = 4096;
+
+fn default_classifier_max_tokens() -> u32 {
+    DEFAULT_CLASSIFIER_MAX_TOKENS
+}
+
 fn default_true() -> bool {
     true
 }
@@ -800,6 +809,9 @@ fn default_cooldown_seconds() -> f64 {
 #[serde(deny_unknown_fields)]
 pub struct ClassifierLlmCfg {
     pub model: String,
+    /// Output ceiling of the tier classifier call (user ruling 2026-12-03, replaces a constant).
+    #[serde(default = "default_classifier_max_tokens")]
+    pub max_tokens: u32,
     #[serde(default)]
     pub vision: ClassifierVisionCfg,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -831,6 +843,9 @@ impl ClassifierLlmCfg {
         }
         if self.timeout_ms == 0 {
             push(issues, format!("{at}.timeout_ms"), IssueCode::OutOfRange);
+        }
+        if !(1..=MAX_CLASSIFIER_MAX_TOKENS).contains(&self.max_tokens) {
+            push(issues, format!("{at}.max_tokens"), IssueCode::OutOfRange);
         }
         if !(self.circuit_breaker_cooldown_seconds.is_finite()
             && self.circuit_breaker_cooldown_seconds > 0.0)

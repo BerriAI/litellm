@@ -55,6 +55,8 @@ pub enum ClassifierFailure {
     Error,
     /// The request was cancelled while the classifier ran.
     Cancelled,
+    /// The call was refused admission (a budget).
+    BudgetDenied,
     /// The breaker is open: the call was not made.
     BreakerOpen,
 }
@@ -63,7 +65,10 @@ impl ClassifierFailure {
     pub fn reason(self) -> ClassifierFailureReason {
         match self {
             ClassifierFailure::Timeout => ClassifierFailureReason::Timeout,
-            _ => ClassifierFailureReason::ClassifierError,
+            ClassifierFailure::Error => ClassifierFailureReason::ClassifierError,
+            ClassifierFailure::Cancelled => ClassifierFailureReason::Cancelled,
+            ClassifierFailure::BudgetDenied => ClassifierFailureReason::BudgetDenied,
+            ClassifierFailure::BreakerOpen => ClassifierFailureReason::BreakerOpen,
         }
     }
 }
@@ -73,9 +78,8 @@ impl From<SubCallError> for ClassifierFailure {
         match error {
             SubCallError::Timeout => ClassifierFailure::Timeout,
             SubCallError::Cancelled => ClassifierFailure::Cancelled,
-            SubCallError::BudgetDenied(_)
-            | SubCallError::Upstream(_)
-            | SubCallError::Internal(_) => ClassifierFailure::Error,
+            SubCallError::BudgetDenied(_) => ClassifierFailure::BudgetDenied,
+            SubCallError::Upstream(_) | SubCallError::Internal(_) => ClassifierFailure::Error,
         }
     }
 }

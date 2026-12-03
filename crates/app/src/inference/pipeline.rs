@@ -1701,6 +1701,7 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
                 classifier_cost: None,
                 savings_baseline_model: None,
                 savings_baseline_deployment_id: None,
+                classifier_failure: None,
             },
             params: litellm_domain::smart_routing::tiers::TierParams::default(),
             affinity_ttl: None,

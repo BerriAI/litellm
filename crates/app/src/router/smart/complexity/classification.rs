@@ -14,7 +14,7 @@ use litellm_domain::smart_routing::complexity::fuse;
 use litellm_domain::smart_routing::complexity::heuristic_v1::{self, HeuristicCfg};
 use litellm_domain::smart_routing::complexity::post::{Ladder, contains_image, reminder_markers};
 use litellm_domain::smart_routing::complexity::{rubric, tier_predictor};
-use litellm_domain::smart_routing::decision::Cause;
+use litellm_domain::smart_routing::decision::{Cause, ClassifierFailureReason};
 use litellm_domain::smart_routing::profile::{
     ClassifierFallback, ClassifierLlmCfg, ClassifierType, ComplexityCfg, LocalHeuristic,
 };
@@ -27,10 +27,6 @@ use super::classifier::{
 use crate::router::smart::hook::{SmartCtx, SmartError};
 use std::time::Duration;
 
-/// The output ceiling of the tier classifier's call, which names one label. The profile has no
-/// field for it; capability and llm_v2 carry their own `max_output_tokens`.
-const TIER_LABEL_MAX_TOKENS: u32 = 256;
-
 /// What the classifier decided. `tier` is `None` when the profile's fallback is its default
 /// target: no tier was decided and the strategy goes to the default.
 #[derive(Debug, Clone, PartialEq)]
@@ -39,6 +35,7 @@ pub struct Classified {
     pub cause: Cause,
     pub classifier_model: Option<String>,
     pub classifier_cost: Option<Money>,
+    pub failure: Option<ClassifierFailureReason>,
 }
 
 impl Classified {
@@ -48,6 +45,7 @@ impl Classified {
             cause,
             classifier_model: None,
             classifier_cost: None,
+            failure: None,
         }
     }
 }
@@ -214,6 +212,7 @@ async fn fallback_after(
                     cause: Cause::DefaultModelFallback,
                     classifier_model: Some(llm.model.clone()),
                     classifier_cost: None,
+                    failure: Some(failure.reason()),
                 }),
                 ClassifierFallback::Heuristic => {
                     let version2 = local_v2_fallback.unwrap_or(false);
@@ -223,6 +222,7 @@ async fn fallback_after(
                         cause: Cause::ClassifierFallback,
                         classifier_model: Some(llm.model.clone()),
                         classifier_cost: None,
+                        failure: Some(failure.reason()),
                     })
                 }
             }
@@ -320,7 +320,7 @@ async fn llm_tier(
         conversation,
         rubric::system_prompt(cfg, llm),
         rubric::response_format(&labels),
-        TIER_LABEL_MAX_TOKENS,
+        llm.max_tokens,
     );
     let reply = ask(cx, llm, classifiers, &request).await?;
     let answer = serde_json::from_str::<Value>(capability::extract_json(&reply.text))
@@ -333,6 +333,7 @@ async fn llm_tier(
         cause: Cause::LlmClassifier,
         classifier_model: Some(llm.model.clone()),
         classifier_cost: reply.cost,
+        failure: None,
     })
 }
 
@@ -373,6 +374,7 @@ async fn capability_tier(
                 cause: Cause::CapabilityClassifier,
                 classifier_model: Some(llm.model.clone()),
                 classifier_cost: cost,
+                failure: None,
             }
         }
         Err(failure) => {
@@ -386,6 +388,7 @@ async fn capability_tier(
                 cause: Cause::CapabilityClassifierFallback,
                 classifier_model: Some(llm.model.clone()),
                 classifier_cost: None,
+                failure: Some(failure.reason()),
             }
         }
     })
@@ -437,6 +440,7 @@ async fn fuse_tier(
                 cause: Cause::LlmV2Classifier,
                 classifier_model: Some(llm.model.clone()),
                 classifier_cost: cost,
+                failure: None,
             }
         }
         Err(failure) => {
@@ -450,6 +454,7 @@ async fn fuse_tier(
                 cause: Cause::LlmV2Fallback,
                 classifier_model: Some(llm.model.clone()),
                 classifier_cost: None,
+                failure: Some(failure.reason()),
             }
         }
     })
