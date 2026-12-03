@@ -153,6 +153,20 @@ def _apply_scheduled_pricing(table: Mapping[str, object]) -> None:
             drop_cached_prices()
 
 
+class ScheduleCheckedCache(Generic[P, R]):
+    """An ``lru_cache`` outside the table version that applies due ``scheduled_pricing`` before it answers."""
+
+    __slots__ = ("cache_clear", "cached")
+
+    def __init__(self, cached: Callable[P, R], cache_clear: Callable[[], None]) -> None:
+        self.cached: Final = cached
+        self.cache_clear: Final = cache_clear
+
+    def __call__(self, *args: P.args, **kwargs: P.kwargs) -> R:  # kwargs-ok: forwards a ParamSpec unchanged
+        _ = model_cost_version()
+        return self.cached(*args, **kwargs)
+
+
 def publish(table: dict[str, object]) -> None:
     """Makes ``table`` the live ``litellm.model_cost``."""
     import litellm
