@@ -143,12 +143,12 @@ def _user_api_key_auth_from_request(request_data: Mapping[str, object]) -> "User
     from litellm.types.proxy.auth.user_api_key_auth import UserAPIKeyAuth
 
     buckets: Final = tuple(
-        bucket for name in ("metadata", "litellm_metadata") if (bucket := as_str_mapping(request_data.get(name)))
+        bucket for name in ("litellm_metadata", "metadata") if (bucket := as_str_mapping(request_data.get(name)))
     )
 
     def stamped_str(field: str) -> str | None:
-        value: Final = next((bucket[field] for bucket in buckets if field in bucket), None)
-        return value if isinstance(value, str) else None
+        values: Final = (bucket.get(field) for bucket in buckets)
+        return next((value for value in values if isinstance(value, str)), None)
 
     return UserAPIKeyAuth(
         user_id=stamped_str("user_api_key_user_id"),

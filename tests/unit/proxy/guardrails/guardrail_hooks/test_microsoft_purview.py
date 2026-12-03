@@ -487,6 +487,59 @@ class TestPostCallHook:
             assert "First completion" in combined
             assert "Second completion body" in combined
 
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("blocked_value", ("4532-6677-8521-3500", "DE89370400440532013000"))
+    async def test_per_model_post_call_blocks_generate_content_reply_for_the_key_user(self, blocked_value: str):
+        from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler
+        from litellm.types.google_genai.main import GenerateContentResponse
+        from litellm.types.guardrails import GuardrailEventHooks
+        from litellm.types.utils import CallTypes
+
+        def graph(request: httpx.Request) -> httpx.Response:
+            if request.url.host == "login.microsoftonline.com":
+                return httpx.Response(200, json={"access_token": "graph-token", "expires_in": 3600})
+            if not request.url.path.endswith("/processContent"):
+                return httpx.Response(200, json={"value": []}, headers={"ETag": "scope-etag"})
+            entry: Final = json.loads(request.content)["contentToProcess"]["contentEntries"][0]
+            block: Final = {"@odata.type": "#microsoft.graph.restrictAccessAction", "restrictionAction": "block"}
+            is_key_user: Final = "/users/user-123/" in request.url.path
+            actions: Final = [block] if is_key_user and blocked_value in entry["content"]["data"] else []
+            return httpx.Response(200, json={"protectionScopeState": "unchanged", "policyActions": actions})
+
+        guardrail: Final = _make_guardrail(event_hook=GuardrailEventHooks.post_call)
+        guardrail.async_handler = AsyncHTTPHandler(transport=httpx.MockTransport(graph))
+        request_data: Final = {
+            "guardrails": ["test-purview"],
+            "metadata": {
+                "user_api_key_user_id": "user-123",
+                "user_api_key_request_route": "/v1beta/models/gemini-purview:generateContent",
+            },
+            "litellm_metadata": {"model_group": "gemini-purview"},
+        }
+        response: Final = GenerateContentResponse.model_validate(
+            {
+                "candidates": [
+                    {
+                        "content": {
+                            "role": "model",
+                            "parts": [
+                                {"text": "Card on file: 4532-6677-8521-3500"},
+                                {"functionCall": {"name": "charge", "args": {"iban": "DE89370400440532013000"}}},
+                            ],
+                        }
+                    }
+                ]
+            }
+        )
+
+        with pytest.raises(HTTPException) as exc_info:
+            await guardrail.async_post_call_success_deployment_hook(
+                request_data=request_data, response=response, call_type=CallTypes.agenerate_content
+            )
+
+        assert exc_info.value.status_code == 400
+        assert exc_info.value.detail["error"] == "Microsoft Purview DLP: Content blocked by policy"
+
 
 class TestTextCompletionHooks:
     @pytest.mark.asyncio

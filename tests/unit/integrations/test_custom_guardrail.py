@@ -3412,17 +3412,30 @@ class TestCustomGuardrailPostCallSuccessDeploymentHook:
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize(
-        "router_metadata",
+        ("proxy_metadata", "router_metadata"),
         (
-            pytest.param({"model_group": "gemini-cf-only"}, id="router-metadata"),
             pytest.param(
-                {"model_group": "gemini-cf-only", "user_api_key_request_route": "/v1/embeddings"},
+                {"user_api_key_request_route": "/v1beta/models/gemini-cf-only:generateContent"},
+                {"model_group": "gemini-cf-only"},
+                id="proxy-stamps-route-in-metadata",
+            ),
+            pytest.param(
+                {"user_api_key_request_route": "/v1/embeddings"},
+                {
+                    "model_group": "gemini-cf-only",
+                    "user_api_key_request_route": "/v1beta/models/gemini-cf-only:generateContent",
+                },
                 id="sdk-caller-sets-route-in-both-dicts",
+            ),
+            pytest.param(
+                {"user_api_key_request_route": "/v1beta/models/gemini-cf-only:generateContent"},
+                {"model_group": "gemini-cf-only", "user_api_key_request_route": None},
+                id="router-metadata-route-is-none",
             ),
         ),
     )
-    async def test_per_model_filter_blocks_generate_content_scanned_by_the_proxy_stamped_route(
-        self, router_metadata: dict[str, object]
+    async def test_per_model_filter_blocks_generate_content_scanned_by_the_stamped_route(
+        self, proxy_metadata: dict[str, object], router_metadata: dict[str, object]
     ) -> None:
         from fastapi import HTTPException
 
@@ -3439,7 +3452,7 @@ class TestCustomGuardrailPostCallSuccessDeploymentHook:
         )
         request_data: Final = {
             "guardrails": ["per-model-filter"],
-            "metadata": {"user_api_key_request_route": "/v1beta/models/gemini-cf-only:generateContent"},
+            "metadata": proxy_metadata,
             "litellm_metadata": router_metadata,
         }
         response: Final = GenerateContentResponse.model_validate(
