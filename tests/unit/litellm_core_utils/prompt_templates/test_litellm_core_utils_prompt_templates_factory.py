@@ -358,6 +358,17 @@ def _ollama_tool_turn(*results: object) -> list[dict]:
             "clear skies",
             id="empty-text-part-adds-no-blank-line",
         ),
+        pytest.param(
+            (
+                [
+                    {"type": "text", "text": "Matches:"},
+                    {"type": "tool_reference", "tool_name": "get_weather"},
+                    {"type": "tool_reference"},
+                ],
+            ),
+            "Matches:\nLoaded tool get_weather.",
+            id="tool-search-result-names-each-loaded-tool",
+        ),
     ],
 )
 def test_ollama_pt_separates_merged_tool_results_with_a_newline(results: tuple[object, ...], forwarded: str):

@@ -288,6 +288,8 @@ def _ollama_content_part(model: str, message: AllMessageValues, part: object, ms
                 msg_i,
                 "has an image_url part with no image_url; image_url must be a URL string or an object with a url",
             )
+        case {"type": "tool_reference"}:
+            return tool_reference_text(part) or "", ""
         case Mapping():
             return "", ""
         case _:

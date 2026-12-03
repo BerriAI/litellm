@@ -17,6 +17,7 @@ from litellm.litellm_core_utils.prompt_templates.common_utils import (
     TOOL_RESULT_MEDIA_BOUNDARY,
     TOOL_RESULT_MEDIA_PLACEHOLDER,
     add_system_prompt_to_messages,
+    convert_content_list_to_str,
     defs_unpacked,
     get_content_from_model_response,
     get_semantic_cache_prompt_from_messages,
@@ -817,6 +818,37 @@ def test_nameless_tool_references_leave_an_empty_tool_result():
     result = tool_reference_parts_as_text_in_tool_messages(messages)
 
     assert result[1] == {"role": "tool", "tool_call_id": "call_1", "content": ""}
+
+
+@pytest.mark.parametrize(
+    ("content", "flattened"),
+    [
+        pytest.param(
+            [
+                {"type": "text", "text": "Matches:"},
+                {"type": "tool_reference", "tool_name": "get_weather"},
+                {"type": "tool_reference", "tool_name": "get_forecast"},
+            ],
+            "Matches:\nLoaded tool get_weather.\nLoaded tool get_forecast.",
+            id="text-then-references",
+        ),
+        pytest.param(
+            [
+                {"type": "tool_reference", "tool_name": "WebFetch"},
+                {"type": "text", "text": "loaded", "cache_control": {"type": "ephemeral"}},
+            ],
+            "Loaded tool WebFetch.\nloaded",
+            id="reference-then-cached-text",
+        ),
+        pytest.param(
+            [{"type": "tool_reference", "tool_name": ""}, {"type": "tool_reference"}],
+            "",
+            id="nameless-references",
+        ),
+    ],
+)
+def test_a_tool_result_flattened_to_text_names_each_loaded_tool(content: list[object], flattened: str):
+    assert convert_content_list_to_str(cast(AllMessageValues, _tool_msg(content))) == flattened
 
 
 def test_tool_messages_without_references_pass_through():
