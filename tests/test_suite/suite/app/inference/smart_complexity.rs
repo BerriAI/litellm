@@ -175,3 +175,49 @@ async fn a_decision_records_the_savings_baseline_of_the_hardest_tier() {
     })
     .await;
 }
+
+#[tokio::test]
+async fn a_smart_routed_request_total_equals_the_sum_of_its_events_and_counts_one_request() {
+    bounded(async {
+        let rig = open(
+            "inf_complexity_aggregate",
+            json!({"tiers": {
+                "SIMPLE": "cheap", "MEDIUM": "cheap", "COMPLEX": "cheap", "REASONING": "cheap"
+            }}),
+            &[("cheap", true)],
+        )
+        .await;
+
+        rig.call(hello(), &[]).await.unwrap();
+
+        let pool = &rig.stack.fx.h.pool;
+        let event_cost = sqlx::query_scalar!(
+            r#"SELECT coalesce(sum(cost), 0) AS "cost!" FROM spend_events WHERE kind = 'usage'"#
+        )
+        .fetch_one(pool)
+        .await
+        .unwrap();
+        let rolled_up = sqlx::query_scalar!(
+            r#"SELECT coalesce(sum(cost), 0) AS "cost!" FROM spend_rollups
+               WHERE scope_type = 'team' AND period_type = 'month'"#
+        )
+        .fetch_one(pool)
+        .await
+        .unwrap();
+        assert_eq!(
+            rolled_up, event_cost,
+            "the team total is the sum of its events"
+        );
+        assert!(!event_cost.is_zero(), "the routed group is priced");
+        let requests = sqlx::query_scalar!(
+            r#"SELECT coalesce(sum(requests), 0)::bigint AS "n!" FROM spend_rollups
+               WHERE scope_type = 'team' AND period_type = 'month'"#
+        )
+        .fetch_one(pool)
+        .await
+        .unwrap();
+        assert_eq!(requests, 1);
+        rig.close().await;
+    })
+    .await;
+}
