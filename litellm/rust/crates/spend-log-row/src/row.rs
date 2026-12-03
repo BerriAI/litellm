@@ -352,7 +352,6 @@ impl Attribution<'_> {
             .map_or(&NONE, |payload| payload.hidden_param(field))
     }
 
-    /// `payload[field][key]` when it is text, else `""`.
     fn nested_text(&self, field: &str, key: &str) -> String {
         as_str(get_or_none(self.payload_get(field), key))
             .unwrap_or_default()
