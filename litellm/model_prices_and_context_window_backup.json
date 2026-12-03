@@ -4435,8 +4435,8 @@
         "prompt_cache_min_tokens": 1024
     },
     "azure_ai/claude-sonnet-4-5": {
-        "deprecation_date": "2026-11-30",
-        "deprecation_source": "https://learn.microsoft.com/en-us/azure/foundry/concepts/model-lifecycle-retirement",
+        "deprecation_date": "2026-12-01",
+        "deprecation_source": "https://management.azure.com/subscriptions/{subscriptionId}/providers/Microsoft.CognitiveServices/locations/eastus/models?api-version=2024-10-01",
         "successor_model": "azure_ai/claude-sonnet-5-5",
         "cache_creation_input_token_cost": 3.75e-06,
         "cache_creation_input_token_cost_above_1hr": 6e-06,
@@ -80944,7 +80944,8 @@
         "max_input_tokens": 65536,
         "mode": "evaluation",
         "output_cost_per_token": 0.0,
-        "source": "https://docs.typesafe.ai/models"
+        "source": "https://docs.typesafe.ai/models",
+        "supports_vision": true
     },
     "typesafe/jev-1.14.0": {
         "input_cost_per_token": 4.2e-08,
@@ -80953,7 +80954,8 @@
         "mode": "evaluation",
         "output_cost_per_token": 0.0,
         "source": "https://docs.typesafe.ai/models",
-        "supports_box_questions": true
+        "supports_box_questions": true,
+        "supports_vision": true
     },
     "typesafe/jev-latest": {
         "input_cost_per_token": 4.2e-08,
@@ -80962,7 +80964,8 @@
         "mode": "evaluation",
         "output_cost_per_token": 0.0,
         "source": "https://docs.typesafe.ai/models",
-        "supports_box_questions": true
+        "supports_box_questions": true,
+        "supports_vision": true
     },
     "typesafe/jev-preview": {
         "input_cost_per_token": 4.2e-08,
@@ -80971,7 +80974,8 @@
         "mode": "evaluation",
         "output_cost_per_token": 0.0,
         "source": "https://docs.typesafe.ai/models",
-        "supports_box_questions": true
+        "supports_box_questions": true,
+        "supports_vision": true
     },
     "eu_jev/eu-jeff-1.0.0": {
         "input_cost_per_token": 4.15e-08,
