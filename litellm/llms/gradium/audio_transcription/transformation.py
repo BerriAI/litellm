@@ -1,7 +1,7 @@
 import json
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterator, Mapping, Sequence
 from dataclasses import dataclass
-from itertools import accumulate, chain
+from itertools import accumulate, chain, takewhile
 from math import ceil
 from types import MappingProxyType
 from typing import Annotated, ClassVar, Final, Literal, TypeAlias
@@ -126,13 +126,24 @@ class _Segment(BaseModel):
     text: str
 
 
+@dataclass(frozen=True, slots=True)
+class _Chunk:
+    start: float
+    end: float
+    text: str
+    stream_id: int
+
+
+_SENTENCE_ENDINGS: Final = (".", "?", "!", "\u2026", "\u3002", "\uff1f", "\uff01")
+
+
 def _with_stop(later_stops: Mapping[int, float], message: _Message) -> Mapping[int, float]:
     if not isinstance(message, _EndText):
         return later_stops
     return MappingProxyType({**later_stops, message.stream_id: message.stop_s})
 
 
-def _segments(messages: Sequence[_Message]) -> tuple[_Segment, ...]:
+def _chunks(messages: Sequence[_Message]) -> tuple[_Chunk, ...]:
     stops_after: Final = tuple(accumulate(reversed(messages), _with_stop, initial=_NO_STOPS))
     texts: Final = tuple(
         (index, message)
@@ -140,31 +151,130 @@ def _segments(messages: Sequence[_Message]) -> tuple[_Segment, ...]:
         if isinstance(message, _Text) and message.text.strip()
     )
     return tuple(
-        _Segment(
-            id=segment_id,
+        _Chunk(
             start=text.start_s,
             end=stops_after[len(messages) - 1 - index].get(text.stream_id, text.start_s),
             text=text.text.strip(),
+            stream_id=text.stream_id,
         )
-        for segment_id, (index, text) in enumerate(texts)
+        for index, text in texts
     )
 
 
-def _segment_words(segment: _Segment) -> tuple[Mapping[str, object], ...]:
-    return tuple({"word": word, "start": segment.start, "end": segment.end} for word in segment.text.split())
+def _opens_segment(chunks: Sequence[_Chunk], index: int) -> bool:
+    if index == 0:
+        return True
+    previous: Final = chunks[index - 1]
+    return previous.text.endswith(_SENTENCE_ENDINGS) or previous.stream_id != chunks[index].stream_id
 
 
-def _words(segments: Sequence[_Segment]) -> tuple[Mapping[str, object], ...]:
-    return tuple(chain.from_iterable(_segment_words(segment) for segment in segments))
+def _segment(segment_id: int, chunks: Sequence[_Chunk]) -> _Segment:
+    return _Segment(
+        id=segment_id,
+        start=chunks[0].start,
+        end=chunks[-1].end,
+        text=" ".join(chunk.text for chunk in chunks),
+    )
 
 
-def _processed_seconds(messages: Sequence[_Message]) -> int | None:
+def _segments(chunks: Sequence[_Chunk]) -> tuple[_Segment, ...]:
+    starts: Final = tuple(index for index in range(len(chunks)) if _opens_segment(chunks, index))
+    return tuple(
+        _segment(segment_id, chunks[start:end])
+        for segment_id, (start, end) in enumerate(zip(starts, (*starts[1:], len(chunks)), strict=True))
+    )
+
+
+def _chunk_words(chunk: _Chunk) -> tuple[Mapping[str, object], ...]:
+    return tuple({"word": word, "start": chunk.start, "end": chunk.end} for word in chunk.text.split())
+
+
+def _words(chunks: Sequence[_Chunk]) -> tuple[Mapping[str, object], ...]:
+    return tuple(chain.from_iterable(_chunk_words(chunk) for chunk in chunks))
+
+
+def _processed_audio(messages: Sequence[_Message]) -> bool:
+    return any(
+        isinstance(message, _Text) or (isinstance(message, _Step) and bool(message.total_duration_s))
+        for message in messages
+    )
+
+
+_FRAME_MS: Final = 80
+_FRAMES_METERED_AFTER_LAST_STEP: Final = 3
+
+
+def _metered_seconds(messages: Sequence[_Message]) -> int | None:
     durations: Final = tuple(
         message.total_duration_s
         for message in messages
         if isinstance(message, _Step) and message.total_duration_s is not None
     )
-    return ceil(max(durations)) if durations else None
+    if not durations:
+        return None
+    frames: Final = round(max(durations) * 1000 / _FRAME_MS) + _FRAMES_METERED_AFTER_LAST_STEP
+    return ceil(frames * _FRAME_MS / 1000)
+
+
+_RIFF_HEADER_BYTES: Final = 12
+_RIFF_CHUNK_HEADER_BYTES: Final = 8
+_RIFF_MAX_CHUNKS_BEFORE_FMT: Final = 32
+_WAV_PCM_16_BIT: Final = (1, 16)
+_OGG_PAGE_HEADER_BYTES: Final = 27
+_OPUS_HEAD: Final = b"OpusHead"
+
+
+def _riff_chunk_size(audio: bytes, offset: int) -> int:
+    return int.from_bytes(audio[offset + 4 : offset + _RIFF_CHUNK_HEADER_BYTES], "little")
+
+
+def _next_riff_chunk(audio: bytes, offset: int) -> int:
+    size: Final = _riff_chunk_size(audio, offset)
+    return offset + _RIFF_CHUNK_HEADER_BYTES + size + size % 2
+
+
+def _riff_chunk_offsets(audio: bytes) -> Iterator[int]:
+    return takewhile(
+        lambda offset: offset + _RIFF_CHUNK_HEADER_BYTES <= len(audio),
+        accumulate(
+            range(_RIFF_MAX_CHUNKS_BEFORE_FMT),
+            lambda offset, _: _next_riff_chunk(audio, offset),
+            initial=_RIFF_HEADER_BYTES,
+        ),
+    )
+
+
+def _riff_chunk(audio: bytes, chunk_id: bytes) -> bytes | None:
+    offset: Final = next(
+        (offset for offset in _riff_chunk_offsets(audio) if audio[offset : offset + 4] == chunk_id), None
+    )
+    if offset is None:
+        return None
+    body_start: Final = offset + _RIFF_CHUNK_HEADER_BYTES
+    return audio[body_start : body_start + _riff_chunk_size(audio, offset)]
+
+
+def _wav_sample_format(audio: bytes) -> tuple[int, int] | None:
+    fmt: Final = _riff_chunk(audio, b"fmt ")
+    if fmt is None or len(fmt) < 16:
+        return None
+    return int.from_bytes(fmt[:2], "little"), int.from_bytes(fmt[14:16], "little")
+
+
+def _ogg_holds_opus(audio: bytes) -> bool:
+    if len(audio) < _OGG_PAGE_HEADER_BYTES:
+        return False
+    first_packet: Final = _OGG_PAGE_HEADER_BYTES + audio[_OGG_PAGE_HEADER_BYTES - 1]
+    return audio[first_packet : first_packet + len(_OPUS_HEAD)] == _OPUS_HEAD
+
+
+def _undecodable_audio(audio: bytes) -> str | None:
+    sniffed: Final = _sniffed_format(audio)
+    if sniffed == _WAV and _wav_sample_format(audio) != _WAV_PCM_16_BIT:
+        return "WAV files only with 16-bit PCM samples"
+    if sniffed == _OPUS and not _ogg_holds_opus(audio):
+        return "Ogg files only with Opus audio"
+    return None
 
 
 def _sniffed_format(audio: bytes) -> str | None:
@@ -365,6 +475,13 @@ class GradiumAudioTranscriptionConfig(BaseAudioTranscriptionConfig):
                 model=model,
                 llm_provider="gradium",
             )
+        undecodable: Final = _undecodable_audio(audio.file_content) if input_format in (_WAV, _OPUS) else None
+        if undecodable is not None:
+            raise litellm.BadRequestError(
+                message=f"Gradium speech-to-text reads {undecodable}, so it cannot read {audio.filename!r}.",
+                model=model,
+                llm_provider="gradium",
+            )
         return AudioTranscriptionRequestData(
             data=audio.file_content, content_type=_INPUT_FORMATS[input_format].content_type
         )
@@ -390,11 +507,14 @@ class GradiumAudioTranscriptionConfig(BaseAudioTranscriptionConfig):
                 status_code=400,
                 headers=raw_response.headers,
             )
-        failure: Final = next((message for message in messages if isinstance(message, _Error)), None)
+        failure: Final = next(
+            ((index, message) for index, message in enumerate(messages) if isinstance(message, _Error)), None
+        )
         if failure is not None:
+            failure_index, failure_message = failure
             raise GradiumException(
-                message=failure.message,
-                status_code=400 if failure is messages[0] else 502,
+                message=failure_message.message,
+                status_code=502 if _processed_audio(messages[:failure_index]) else 400,
                 headers=raw_response.headers,
             )
         if not any(isinstance(message, _EndOfStream) for message in messages):
@@ -404,15 +524,16 @@ class GradiumAudioTranscriptionConfig(BaseAudioTranscriptionConfig):
                 headers=raw_response.headers,
             )
 
-        segments: Final = _segments(messages)
+        chunks: Final = _chunks(messages)
+        segments: Final = _segments(chunks)
         audio_seconds: Final = self._raw_audio_seconds(raw_response.request) or calculate_request_duration(
             raw_response.request.content
         )
-        billed_seconds: Final = _processed_seconds(messages) or audio_seconds
+        billed_seconds: Final = _metered_seconds(messages) or audio_seconds
         return TranscriptionResponse(
             text=" ".join(segment.text for segment in segments),
             segments=tuple(segment.model_dump() for segment in segments),
-            words=_words(segments),
+            words=_words(chunks),
             duration=audio_seconds,
             usage=(
                 TranscriptionUsageDurationObject(type="duration", seconds=billed_seconds)
