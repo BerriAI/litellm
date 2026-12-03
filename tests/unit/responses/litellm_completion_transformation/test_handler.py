@@ -25,6 +25,7 @@ from unittest.mock import patch
 import httpx
 import pytest
 import respx
+from pydantic import TypeAdapter
 
 import litellm
 from litellm.constants import RESPONSES_SESSION_LOOKUP_MAX_ATTEMPTS
@@ -1283,3 +1284,27 @@ def test_per_chunk_hooks_of_a_sync_bridged_stream_see_the_full_name_of_a_namespa
     assert events
     assert recorder.saw_tool_call.wait(timeout=60), "no stream chunk with a tool call reached the per-chunk hooks"
     assert set(recorder.names) == {qualified_member_name(_LONG_NAMESPACE, _LONG_MEMBER)}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("asynchronous", [False, True], ids=["sync", "async"])
+async def test_a_heartbeat_on_a_follow_up_carrying_its_history_reaches_the_provider_as_user_text(asynchronous: bool):
+    provider: Final = _RecordingAnthropicHandler(_ANTHROPIC_MESSAGE_PAYLOAD)
+    heartbeat: Final = "<heartbeat>Check my open PRs.</heartbeat>"
+
+    with patch("litellm.proxy.proxy_server.prisma_client", None):
+        response = await _bridged_follow_up(
+            asynchronous,
+            provider,
+            follow_up_input=[
+                {"role": "user", "content": "Watch my PRs."},
+                {"role": "assistant", "content": "Noted."},
+                {"type": "function_call_output", "call_id": None, "output": heartbeat},
+            ],
+        )
+
+    assert isinstance(response, ResponsesAPIResponse)
+    assert provider.request_body is not None, "the follow-up never reached the provider"
+    sent: Final = TypeAdapter(list[dict[str, object]]).validate_python(provider.request_body["messages"])
+    assert sent[-1]["role"] == "user" and heartbeat in json.dumps(sent[-1])
+    assert "tool_result" not in json.dumps(sent), "a heartbeat with no call id reached Anthropic as a tool result"
