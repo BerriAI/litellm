@@ -6734,7 +6734,7 @@ Lens 远程适配是否实现见附录 A.4"Lens 远程适配"一行（待用户�
   - 无匹配时取 tag 为 `default` 的 deployment；没有 default 时，只有某个 deployment 设置了 `allow_fail_open` 才放开，否则报错 `no_deployments_with_tag_routing`。fail-open 池只遵守继承来的（可信）约束。
   - 不带 tag 的请求：有 `default` 时取 default 组，否则取全部。
   - 可选 `tag_routing_prefix`：只有带前缀的 tag，加上 key、team、project 的 `inherited_tags`，参与路由。
-- 新设计：§8.3 ④ 中的 `tags` 过滤器按上述语义逐条移植（domain 纯函数，配表驱动测试）。与 §6.1"tag 可信性"的衔接 **[设计方决定]**：
+- 新设计：tag routing 函数（`router::tag_routing`，§8.3 候选流程 ④ 之前、已授权候选之上）按上述语义逐条移植（纯函数，配表驱动测试）；它是**唯一**的 tags 过滤，domain `select` 的步骤 ④ 只做协议、region、context_window，`SelectionInput` 不再携带请求 tag，也没有 `FilterReason::TagMismatch`（实现期回写，P3，提交 `7f541a0a28`，用户裁定：SSOT，不在两处重复同一过滤）。与 §6.1"tag 可信性"的衔接 **[设计方决定]**：
   - 去掉前缀符号（`!`、`&`）后，tag 名仍须在 key/team 的 `allowed_tags` 内，否则返回 400。
   - `!tag`（排除）只缩小候选集，不需要授权。为了不改变对等语义，`!` 前缀的 tag 免于 `allowed_tags` 检查，且不参与 tag 预算计费。
   - 继承的 tag 等于 §6.1 的 `default_tags`（key/team/project）。
