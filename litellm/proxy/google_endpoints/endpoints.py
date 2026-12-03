@@ -1,15 +1,13 @@
 from collections.abc import Mapping
 from itertools import chain
 from types import MappingProxyType
-from typing import Annotated, Final, Protocol
+from typing import Annotated, Final
 
 from fastapi import APIRouter, Depends, HTTPException, Request, Response
 from fastapi.responses import JSONResponse, ORJSONResponse
 from pydantic import BaseModel, BeforeValidator, ConfigDict, Field, JsonValue, TypeAdapter, ValidationError
 
-from litellm.litellm_core_utils.core_helpers import finite_cost
 from litellm.litellm_core_utils.json_validation_rule import normalize_json_schema_types
-from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
 from litellm.proxy._types import *
 from litellm.proxy._types import ProxyException, TokenCountRequest
 from litellm.proxy.auth.auth_utils import MODEL_ROUTING_HEADER_NAME
@@ -27,7 +25,6 @@ from litellm.proxy.common_utils.http_parsing_utils import (  # noqa: F401  # leg
 from litellm.proxy.common_utils.openai_error_payload import LITELLM_CALL_ID_HEADER
 from litellm.proxy.common_utils.token_count_log import answered_with_litellm_call_id, rejected_token_count
 from litellm.proxy.common_utils.token_count_settings import count_source_fields
-from litellm.types.interactions import InteractionsAPIResponse
 from litellm.types.llms.vertex_ai import TokenCountDetailsResponse
 
 _DECODED_JSON: Final = TypeAdapter(object)
@@ -667,7 +664,7 @@ async def get_interaction(
 
     processor: Final = ProxyBaseLLMRequestProcessing(data=data)
     try:
-        response: Final = await processor.base_process_llm_request(
+        return await processor.base_process_llm_request(
             request=request,
             fastapi_response=fastapi_response,
             user_api_key_dict=user_api_key_dict,
@@ -692,24 +689,6 @@ async def get_interaction(
             proxy_logging_obj=proxy_logging_obj,
             version=version,
         )
-    return _with_completed_interaction_cost(response, processor)
-
-
-class _ProcessedRequest(Protocol):
-    @property
-    def data(self) -> Mapping[str, object]: ...
-
-
-def _with_completed_interaction_cost(response: object, processed: _ProcessedRequest) -> object:
-    if not isinstance(response, InteractionsAPIResponse) or response.status != "completed" or not response.usage:
-        return response
-    logging_obj: Final = processed.data.get("litellm_logging_obj")
-    if not isinstance(logging_obj, LiteLLMLoggingObj):
-        return response
-    cost: Final = finite_cost(logging_obj.response_cost_calculator(result=response))
-    if cost is None or (cost == 0 and not logging_obj.is_usage_explicitly_free(response)):
-        return response
-    return response.model_copy(update={"usage": {**response.usage, "cost": cost}})
 
 
 @router.delete(

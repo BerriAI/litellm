@@ -265,6 +265,7 @@ _DEEP_RESEARCH_AGENT: Final = "deep-research-preview-04-2026"
 _VERTEX_PRICED_GROUP: Final = "vertex-priced"
 _VERTEX_FREE_GROUP: Final = "vertex-free"
 _VERTEX_UNPRICED_GROUP: Final = "vertex-unpriced"
+_VERTEX_INPUT_ONLY_GROUP: Final = "vertex-input-only"
 _SPLIT_GROUP: Final = "vertex-split"
 _SHARED_GROUP: Final = "vertex-shared"
 _LITERAL_STAR_ACCESS_GROUP: Final = "vertex-sha*"
@@ -353,6 +354,11 @@ def interactions_proxy(
                 pricing=MappingProxyType({"input_cost_per_token": 0.0, "output_cost_per_token": 0.0}),
             ),
             _vertex_deployment(_VERTEX_UNPRICED_GROUP, "vertex_ai/litellm-unpriced-interactions-model"),
+            _vertex_deployment(
+                _VERTEX_INPUT_ONLY_GROUP,
+                "vertex_ai/litellm-unpriced-interactions-model",
+                pricing=MappingProxyType({"input_cost_per_token": 0.000001}),
+            ),
             _vertex_deployment(_SPLIT_GROUP, "vertex_ai/gemini-4-argon", "east-project", "split-east", order=1),
             _vertex_deployment(_SPLIT_GROUP, "vertex_ai/gemini-4-argon", "west-project", "split-west", order=2),
             _vertex_deployment(
@@ -493,6 +499,7 @@ def test_interaction_by_id_naming_a_model_the_key_cannot_call_is_refused_before_
     assert not respx_mock.calls
 
 
+_ZERO_TOKEN_USAGE: Final = MappingProxyType({"total_input_tokens": 0, "total_output_tokens": 0, "total_tokens": 0})
 _COMPLETED_USAGE: Final = MappingProxyType(
     {
         "total_input_tokens": 1000,
@@ -546,23 +553,57 @@ def test_completed_interaction_read_returns_the_billed_price_in_usage_cost(
     assert body["steps"] == [{"type": "model_output", "content": [{"type": "text", "text": "Done."}]}]
 
 
-def test_completed_interaction_read_on_a_free_deployment_reports_a_zero_cost(
+@pytest.mark.parametrize(
+    ("group", "usage"),
+    (
+        (_VERTEX_FREE_GROUP, _COMPLETED_USAGE),
+        (_VERTEX_PRICED_GROUP, _ZERO_TOKEN_USAGE),
+        (_VERTEX_GROUP, _ZERO_TOKEN_USAGE),
+    ),
+    ids=("free_rates", "zero_tokens_at_deployment_rates", "zero_tokens_at_catalog_rates"),
+)
+def test_completed_interaction_read_at_a_known_zero_price_reports_a_zero_cost(
+    interactions_proxy: TestClient, respx_mock: respx.MockRouter, group: str, usage: Mapping[str, JsonValue]
+) -> None:
+    _upstream_interaction(respx_mock, "completed", usage)
+
+    response: Final = interactions_proxy.get(f"/v1beta/interactions/{_INTERACTION_ID}", params={"model": group})
+
+    assert response.status_code == 200, response.text
+    assert response.json()["usage"] == {**usage, "cost": 0}
+
+
+def test_completed_interaction_create_body_keeps_the_provider_usage(
     interactions_proxy: TestClient, respx_mock: respx.MockRouter
 ) -> None:
-    _upstream_interaction(respx_mock, "completed", _COMPLETED_USAGE)
+    respx_mock.post(_VERTEX_COLLECTION_URL).mock(
+        return_value=httpx.Response(
+            200,
+            json={
+                "id": _INTERACTION_ID,
+                "object": "interaction",
+                "status": "completed",
+                "usage": dict(_COMPLETED_USAGE),
+            },
+        )
+    )
 
-    response: Final = interactions_proxy.get(
-        f"/v1beta/interactions/{_INTERACTION_ID}", params={"model": _VERTEX_FREE_GROUP}
+    response: Final = interactions_proxy.post(
+        "/v1beta/interactions", json={"model": _VERTEX_PRICED_GROUP, "input": "Summarize the report."}
     )
 
     assert response.status_code == 200, response.text
-    assert response.json()["usage"] == {**_COMPLETED_USAGE, "cost": 0}
+    assert float(response.headers["x-litellm-response-cost"]) > 0
+    assert response.json()["usage"] == dict(_COMPLETED_USAGE)
 
 
 @pytest.mark.parametrize(
     ("group", "status", "usage"),
     (
         (_VERTEX_UNPRICED_GROUP, "completed", _COMPLETED_USAGE),
+        (_VERTEX_UNPRICED_GROUP, "completed", _ZERO_TOKEN_USAGE),
+        (_VERTEX_INPUT_ONLY_GROUP, "completed", _ZERO_TOKEN_USAGE),
+        (_VERTEX_GROUP, "completed", MappingProxyType({"total_tokens": 0})),
         (_VERTEX_GROUP, "completed", None),
         (_VERTEX_GROUP, "completed", MappingProxyType({})),
         (_VERTEX_GROUP, "in_progress", None),
@@ -572,6 +613,9 @@ def test_completed_interaction_read_on_a_free_deployment_reports_a_zero_cost(
     ),
     ids=(
         "unpriced_model",
+        "zero_tokens_on_unpriced_model",
+        "zero_tokens_on_partially_priced_deployment",
+        "zero_total_without_reported_input_or_output",
         "completed_without_usage",
         "completed_with_empty_usage",
         "in_progress",
