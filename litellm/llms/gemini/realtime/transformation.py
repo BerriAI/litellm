@@ -537,11 +537,8 @@ class GeminiRealtimeConfig(BaseRealtimeConfig):
 
     @classmethod
     def _declared_reasoning_levels(cls, model: str) -> tuple[str, ...] | None:
-        stripped: Final = model.split("/", 1)[-1]
-        keys: Final = (model, stripped, *(f"{prefix}/{stripped}" for prefix in cls._cost_map_provider_prefixes()))
-        return next(
-            (levels for key in keys if (levels := declared_reasoning_efforts_for_map_key(key)) is not None), None
-        )
+        own_provider: Final = cls._cost_map_provider_prefixes()[0]
+        return declared_reasoning_efforts_for_map_key(f"{own_provider}/{model.split('/', 1)[-1]}")
 
     @classmethod
     def _finalize_gemini_live_setup(cls, model: str, setup: dict[str, object], reasoning: object) -> dict[str, object]:

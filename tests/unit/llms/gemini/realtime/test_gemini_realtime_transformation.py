@@ -2469,6 +2469,38 @@ def test_gemini_session_closed_while_a_thinking_turn_is_in_progress_bills_that_t
     assert config.unbilled_response_on_session_close("gemini-2.5-flash-native-audio") is None
 
 
+def test_gemini_barge_in_during_a_thinking_answer_bills_each_turn_once() -> None:
+    next_turn_usage: Final = {
+        **_ANSWER_TURN_USAGE,
+        "promptTokenCount": 326,
+        "promptTokensDetails": [{"modality": "TEXT", "tokenCount": 178}, {"modality": "AUDIO", "tokenCount": 43}],
+        "responseTokensDetails": [{"modality": "AUDIO", "tokenCount": 27}],
+        "thoughtsTokenCount": 217,
+    }
+    events: Final = [
+        event
+        for frame_events in _events_per_frame(
+            GeminiRealtimeConfig(),
+            [
+                _spoken_turn("Let me think about that for a moment."),
+                _GENERATION_COMPLETE,
+                _HOLDING_TURN_END,
+                _spoken_turn("The ball costs"),
+                {"serverContent": {"interrupted": True}},
+                _ANSWER_TURN_END,
+                _spoken_turn("Four."),
+                _GENERATION_COMPLETE,
+                {**_ANSWER_TURN_END, "usageMetadata": next_turn_usage},
+            ],
+        )
+        for event in frame_events
+    ]
+
+    billed: Final = [_billed_tokens(done) for done in _of_type(events, "response.done")]
+    totals: Final = tuple(sum(row[i] or 0 for row in billed) for i in range(5))
+    assert totals == (143 + 290 + 326, 75 + 147 + 178, 53 + 43, 53 + 54 + 27, 391 + 32 + 217)
+
+
 _WEATHER_TOOL_CALL: Final = {
     "toolCall": {"functionCalls": [{"name": "get_weather", "args": {"city": "Paris"}, "id": "call_weather"}]}
 }

@@ -834,3 +834,25 @@ def test_vertex_session_update_sends_a_declared_reasoning_effort_as_the_thinking
     )
 
     assert json.loads(messages[0])["setup"]["generationConfig"]["thinkingConfig"] == {"thinkingLevel": "HIGH"}
+
+
+def test_vertex_session_ignores_thinking_levels_listed_only_for_google_ai_studio() -> None:
+    litellm.register_model(
+        {
+            f"gemini/{_SYNTHETIC_LIVE_MODEL}": {
+                "litellm_provider": "gemini",
+                "mode": "realtime",
+                "reasoning_effort_levels": ["low", "high"],
+            },
+            f"vertex_ai/{_SYNTHETIC_LIVE_MODEL}": {"litellm_provider": "vertex_ai", "mode": "realtime"},
+        }
+    )
+    cfg: Final = _vertex_config()
+
+    messages: Final = cfg.transform_realtime_request(
+        json.dumps({"type": "session.update", "session": {"reasoning": {"effort": "high"}}}),
+        _SYNTHETIC_LIVE_MODEL,
+        session_configuration_request=None,
+    )
+
+    assert "thinkingConfig" not in json.loads(messages[0])["setup"]["generationConfig"]
