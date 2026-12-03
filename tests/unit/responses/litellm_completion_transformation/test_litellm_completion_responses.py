@@ -9407,7 +9407,66 @@ def test_responses_bridge_media_input_for_github_copilot_starts_no_device_login(
     assert request["messages"][0]["content"][0]["file"] == {"file_data": "data:application/pdf;base64,JVBERg=="}
 
 
-def test_responses_bridge_input_file_keeps_the_nested_slice_and_the_outer_video_metadata() -> None:
+@pytest.mark.parametrize(
+    ("model", "custom_llm_provider", "keeps_slices"),
+    [
+        ("gemini-4-argon", "gemini", True),
+        ("mistral-small-latest", "mistral", False),
+        ("gpt-6-luna", "openai", False),
+    ],
+)
+def test_responses_bridge_replays_stored_slices_only_to_gemini_models(
+    model: str, custom_llm_provider: str, keeps_slices: bool
+) -> None:
+    stored_media: Final = [
+        {
+            "type": "image_url",
+            "image_url": {"url": "data:image/png;base64,cG5n", "audio_metadata": {"start_offset": "60s"}},
+        },
+        {"type": "file", "file": {"file_id": "file-abc", "document_metadata": {"start_page": 2, "end_page": 3}}},
+        {
+            "type": "input_audio",
+            "input_audio": {"data": "c291bmQ=", "format": "wav", "audio_metadata": {"start_offset": "60s"}},
+        },
+    ]
+
+    async def session_lookup(previous_response_id: str) -> ChatCompletionSession:
+        return ChatCompletionSession(
+            messages=[{"role": "user", "content": stored_media}, {"role": "assistant", "content": "Red."}],
+            litellm_session_id=None,
+        )
+
+    request_input: Final = cast(ResponseInputParam, [{"role": "user", "content": "Say it in capitals."}])
+    chat_request: Final = LiteLLMCompletionResponsesConfig.transform_responses_api_request_to_chat_completion_request(
+        model=model,
+        input=request_input,
+        responses_api_request={"previous_response_id": "resp_stored"},
+        custom_llm_provider=custom_llm_provider,
+    )
+    request: Final = asyncio.run(
+        LiteLLMCompletionResponsesConfig.async_responses_api_session_handler(
+            previous_response_id="resp_stored",
+            litellm_completion_request=chat_request,
+            instructions=None,
+            session_lookup=session_lookup,
+            request_input=request_input,
+        )
+    )
+
+    image_part, file_part, audio_part = request["messages"][0]["content"]
+    assert (image_part["image_url"]["url"], file_part["file"]["file_id"], audio_part["input_audio"]["data"]) == (
+        "data:image/png;base64,cG5n",
+        "file-abc",
+        "c291bmQ=",
+    )
+    assert (
+        "audio_metadata" in image_part["image_url"],
+        "document_metadata" in file_part["file"],
+        "audio_metadata" in audio_part["input_audio"],
+    ) == (keeps_slices,) * 3
+
+
+def test_responses_bridge_input_file_slices_beside_the_file_data_win_over_the_nested_ones() -> None:
     request: Final = LiteLLMCompletionResponsesConfig.transform_responses_api_request_to_chat_completion_request(
         model="gemini-4-argon",
         input=cast(
@@ -9434,7 +9493,7 @@ def test_responses_bridge_input_file_keeps_the_nested_slice_and_the_outer_video_
         custom_llm_provider="gemini",
     )
     file: Final = request["messages"][0]["content"][0]["file"]
-    assert (file["audio_metadata"], file["video_metadata"]) == ({"start_offset": "60s"}, {"start_offset": "2s"})
+    assert (file["audio_metadata"], file["video_metadata"]) == ({"start_offset": "10s"}, {"start_offset": "2s"})
 
 
 @pytest.mark.parametrize(

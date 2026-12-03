@@ -444,11 +444,7 @@ def _responses_image_part(item: Mapping[str, object]) -> _ResponsesImagePart:
 def _responses_file_part(item: Mapping[str, object]) -> _ResponsesFilePart:
     nested: Final = _validate_responses_media(_STR_KEY_DICT_ADAPTER, item["file"]) if "file" in item else {}
     fields: Final = _without_malformed_slices(
-        {
-            **nested,
-            **{key: value for key, value in item.items() if key != "file" and value is not None},
-            **{key: value for key, value in nested.items() if key in GEMINI_FILE_INSPECTION_KEYS},
-        }
+        {**nested, **{key: value for key, value in item.items() if key != "file" and value is not None}}
     )
     file_id: Final = fields.get("file_id") or fields.get("file_url")
     media_format: Final = fields.get("format") or fields.get("mime_type") or fields.get("content_type")
@@ -1299,6 +1295,10 @@ def _without_gemini_slices(message: _MessageT) -> _MessageT:
     )
 
 
+def _history_for_slices(history: Sequence[SessionMessage], reads_gemini_slices: bool) -> Sequence[SessionMessage]:
+    return history if reads_gemini_slices else tuple(map(_without_gemini_slices, history))
+
+
 def _without_tool_block_marks(message: _MessageT) -> _MessageT:
     fields: Final = _message_fields(message)
     if fields is None:
@@ -2052,7 +2052,10 @@ class LiteLLMCompletionResponsesConfig:
             raise _redacted_history_error(previous_response_client_ids or (previous_response_id,), model, provider)
         _messages: Final = litellm_completion_request.get("messages") or []
         route: Final = CompletionRoute(model=model, custom_llm_provider=provider)
-        session_history: Final = chat_completion_session.get("messages") or []
+        session_history: Final = _history_for_slices(
+            chat_completion_session.get("messages") or [],
+            _chat_config_reads_gemini_slices(_resolved_chat_config(model, provider)),
+        )
         if previous_response_id and not session_history and not input_stands_alone:
             raise previous_response_not_found(previous_response_client_ids or (previous_response_id,), model, provider)
         stored_messages: Final = LiteLLMCompletionResponsesConfig._with_compaction_blocks_the_route_takes(
