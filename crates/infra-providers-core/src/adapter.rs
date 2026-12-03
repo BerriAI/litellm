@@ -280,7 +280,10 @@ impl CompatAdapter {
             policy,
             flags,
         )
-        .map_err(|_| refused(UpstreamErrorClass::BadRequest))?;
+        .map_err(|err| {
+            tracing::debug!(parameter = %err.name, "compat_unsupported_parameter_refused");
+            refused(UpstreamErrorClass::BadRequest)
+        })?;
         req.gateway_fields(&spec.spec().protocols);
         let mode = spec
             .spec()
