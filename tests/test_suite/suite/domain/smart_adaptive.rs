@@ -12,6 +12,7 @@ use litellm_domain::smart_routing::adaptive::signals::{
     Signals, Turn, compiled_pattern_counts, detect_response_signals, detect_user_feedback,
     increments, push_tool_calls, signature,
 };
+use litellm_domain::smart_routing::adaptive::turn::{ReplyFacts, reply_of, tool_results_of};
 use litellm_domain::smart_routing::adaptive::{FeedbackContext, attribute};
 use litellm_domain::smart_routing::profile::AdaptiveWeights;
 use serde_json::{Value, json};
@@ -464,4 +465,74 @@ fn without_a_previous_turn_only_a_failed_tool_is_credited_to_the_current_model()
     assert_eq!(result.combined.satisfaction, 0);
     assert_eq!(result.next.turn_count, 1);
     assert!(!result.next.clean_credit_awarded);
+}
+
+#[test]
+fn tool_results_are_read_from_the_newest_turn_of_each_text_endpoint() {
+    let chat = json!({"messages": [
+        {"role": "tool", "content": "old result"},
+        {"role": "assistant", "content": "calling"},
+        {"role": "tool", "content": "boom", "is_error": true},
+        {"role": "user", "content": "again"},
+    ]});
+    let results = tool_results_of(&chat);
+    assert_eq!(results.len(), 1, "the result before the last assistant item is not new");
+    assert_eq!(results[0]["content"], "boom");
+    assert_eq!(results[0]["is_error"], true);
+
+    let messages = json!({"messages": [
+        {"role": "assistant", "content": [{"type": "tool_use", "name": "run"}]},
+        {"role": "user", "content": [
+            {"type": "tool_result", "tool_use_id": "t", "is_error": true, "content": "bad"},
+            {"type": "text", "text": "try again"},
+        ]},
+    ]});
+    let results = tool_results_of(&messages);
+    assert_eq!(results.len(), 1);
+    assert_eq!(results[0]["is_error"], true);
+
+    let responses = json!({"input": [
+        {"type": "function_call", "name": "run", "arguments": "{}"},
+        {"type": "function_call_output", "output": "bad", "is_error": true},
+    ]});
+    let results = tool_results_of(&responses);
+    assert_eq!(results.len(), 1);
+    assert_eq!(results[0]["content"], "bad");
+
+    assert!(tool_results_of(&json!({"input": "just text"})).is_empty());
+    assert!(tool_results_of(&json!({})).is_empty());
+}
+
+#[test]
+fn a_reply_yields_its_text_and_tool_calls_for_each_text_endpoint() {
+    let chat = json!({"choices": [{"message": {
+        "content": "hello",
+        "tool_calls": [{"function": {"name": "run", "arguments": "{\"a\":1}"}}],
+    }}]});
+    let reply = reply_of(&chat);
+    assert_eq!(reply.assistant_content.as_deref(), Some("hello"));
+    assert_eq!(signature(&reply.tool_calls[0]), "run({\"a\":1})");
+
+    let messages = json!({"content": [
+        {"type": "text", "text": "hi"},
+        {"type": "tool_use", "name": "run", "input": {"b": 2, "a": 1}},
+    ]});
+    let reply = reply_of(&messages);
+    assert_eq!(reply.assistant_content.as_deref(), Some("hi"));
+    assert_eq!(signature(&reply.tool_calls[0]), "run(a=1,b=2)");
+
+    let responses = json!({"output": [
+        {"type": "message", "content": [{"type": "output_text", "text": "done"}]},
+        {"type": "function_call", "name": "run", "arguments": "{}"},
+    ]});
+    let reply = reply_of(&responses);
+    assert_eq!(reply.assistant_content.as_deref(), Some("done"));
+    assert_eq!(reply.tool_calls.len(), 1);
+
+    assert_eq!(reply_of(&json!({"id": "x"})), ReplyFacts::default());
+    assert_eq!(
+        reply_of(&json!({"choices": [{"message": {"content": ""}}]})).assistant_content,
+        None,
+        "an empty reply is no text"
+    );
 }
