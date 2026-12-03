@@ -6776,7 +6776,7 @@ def _declare_levels(monkeypatch: pytest.MonkeyPatch, route: str, levels: Sequenc
 
 def _mapped_thinking(
     config_cls: Literal["vertex", "studio"],
-    reasoning_effort: str | Mapping[str, str],
+    reasoning_effort: str | Mapping[str, str | None],
     *,
     drop_params: bool,
     model: str = _LEVELS_MODEL,
@@ -6828,11 +6828,15 @@ def test_global_drop_params_removes_an_undeclared_thinking_level(monkeypatch: py
 
 @pytest.mark.parametrize(
     ("reasoning_effort", "thoughts_default", "expected_thoughts"),
-    [("low", False, False), ({"effort": "low", "summary": "auto"}, False, True)],
-    ids=["default_off", "summary_requested"],
+    [
+        ("low", False, False),
+        ({"effort": "low", "summary": "auto"}, False, True),
+        ({"effort": "low", "summary": None}, True, False),
+    ],
+    ids=["default_off", "summary_requested", "summary_declined"],
 )
 def test_removing_a_thinking_level_keeps_the_mapped_include_thoughts(
-    reasoning_effort: str | Mapping[str, str],
+    reasoning_effort: str | Mapping[str, str | None],
     thoughts_default: bool,
     expected_thoughts: bool,
     monkeypatch: pytest.MonkeyPatch,
@@ -11693,7 +11697,7 @@ def test_gemini_context_caching_with_ttl():
         },
     ]
 
-    cached_messages, non_cached_messages = separate_cached_messages(messages_mixed)
+    cached_messages, non_cached_messages = separate_cached_messages(messages_mixed, lambda _: True)
     assert len(cached_messages) > 0
     assert len(non_cached_messages) > 0
 
@@ -11750,7 +11754,7 @@ def test_gemini_context_caching_separate_messages():
             ],
         },
     ]
-    cached_messages, non_cached_messages = separate_cached_messages(messages)
+    cached_messages, non_cached_messages = separate_cached_messages(messages, lambda _: True)
     print(cached_messages)
     print(non_cached_messages)
     assert len(cached_messages) > 0, "Cached messages should be present"
@@ -13462,7 +13466,13 @@ def test_litellm_api_base(monkeypatch, provider, route):
         mock_response.headers = {"Content-Type": "application/json"}
         mock_response.json.return_value = {
             "candidates": [
-                {"content": {"parts": [{"text": "test response"}], "role": "model"}, "finishReason": "STOP"}
+                {
+                    "content": {
+                        "parts": [{"text": "test response"}, {"inlineData": {"mimeType": "image/png", "data": "dGVzdA=="}}],
+                        "role": "model",
+                    },
+                    "finishReason": "STOP",
+                }
             ],
             "usageMetadata": {"promptTokenCount": 1, "candidatesTokenCount": 1, "totalTokenCount": 2},
             "embedding": {"values": [0.1, 0.2]},

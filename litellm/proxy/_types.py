@@ -9,6 +9,7 @@ from typing import TYPE_CHECKING, Annotated, Any, Final, Literal, NamedTuple, Ty
 import httpx
 from pydantic import (
     AfterValidator,
+    AliasChoices,
     BaseModel,
     BeforeValidator,
     ConfigDict,
@@ -663,12 +664,13 @@ class LiteLLMRoutes(enum.Enum):
         KeyManagementRoutes.KEY_UNBLOCK.value,
         KeyManagementRoutes.KEY_BULK_UPDATE.value,
         KeyManagementRoutes.TEAM_KEY_BULK_UPDATE.value,
+        KeyManagementRoutes.TEAM_KEY_BULK_GENERATE.value,
         KeyManagementRoutes.TEAM_DAILY_ACTIVITY.value,
         KeyManagementRoutes.TEAM_DAILY_ACTIVITY_AGGREGATED.value,
-        "/team/daily/activity/aggregated/keys",
-        "/team/daily/activity/aggregated/search",
-        "/team/daily/activity/aggregated/model_top_keys",
-        "/team/daily/activity/export",
+        KeyManagementRoutes.TEAM_DAILY_ACTIVITY_AGGREGATED_KEYS.value,
+        KeyManagementRoutes.TEAM_DAILY_ACTIVITY_AGGREGATED_SEARCH.value,
+        KeyManagementRoutes.TEAM_DAILY_ACTIVITY_AGGREGATED_MODEL_TOP_KEYS.value,
+        KeyManagementRoutes.TEAM_DAILY_ACTIVITY_EXPORT.value,
         KeyManagementRoutes.SPEND_LOGS.value,
         KeyManagementRoutes.SPEND_LOGS_V2.value,
         KeyManagementRoutes.KEY_RESET_SPEND.value,
@@ -939,6 +941,8 @@ class LiteLLMRoutes(enum.Enum):
         "/management/v1/teams/{team_id}/members/bulk_delete",
         "/management/v1/teams/{team_id}/members/bulk_update",
         "/team/member_update",
+        "/team/{team_id}/ai_tool_budgets",
+        "/team/{team_id}/member/{user_id}/ai_tool_budgets",
         "/team/{team_id}/member/{user_id}/reset_spend",
         "/team/{team_id}/member/{user_id}/reset_budget",
         "/team/permissions_list",
@@ -2413,6 +2417,11 @@ class PassThroughGenericEndpoint(LiteLLMPydanticObjectBase):
         default=None,
         description="Upstream request timeout in seconds for this pass-through endpoint. If unset, uses general_settings.pass_through_request_timeout (default 600).",
     )
+    preserve_trace_context: bool = Field(
+        default=False,
+        description="Forward caller traceparent and tracestate even when forward_headers is disabled, "
+        "without injecting LiteLLM trace context on this HTTP endpoint.",
+    )
     auth: bool = Field(
         default=True,
         description="Whether authentication is required for the pass-through endpoint. Defaults to True so a pass-through silently created without an explicit value still requires a valid LiteLLM API key — set to False only if the endpoint is meant to be a public forwarder (e.g. an unauthenticated webhook target).",
@@ -2651,6 +2660,14 @@ class ConfigGeneralSettings(LiteLLMPydanticObjectBase):
     use_spend_logs_ledger: bool = Field(
         True,
         description="Apply request accounting from stored SpendLogs deliveries. Set to false to roll back to the previous in-memory and Redis spend queues.",
+    )
+    disable_spend_logs: bool = Field(
+        False,
+        description="Do not persist request details to SpendLogs. Spend accounting remains enabled.",
+    )
+    disable_error_logs: bool = Field(
+        False,
+        description="Do not persist request details for failed requests. Spend accounting remains enabled.",
     )
 
     meter_webrtc_calls: bool = Field(
@@ -3277,6 +3294,10 @@ class ConfigGeneralSettings(LiteLLMPydanticObjectBase):
         None,
         description="If True, models and config are stored in and loaded from the database. Default is False.",
     )
+    customer_budget_response_headers: bool | None = Field(
+        None,
+        description="If True, responses carry x-litellm-app-customer-org-* and x-litellm-app-customer-member-* headers with the spend, max budget, remaining budget and reset time the calling app holds for the request's customer organization and member, one set per budget window. A key not pinned to one customer organization reads the budget of whichever organization it names.",
+    )
     forward_client_headers_to_llm_api: bool | None = Field(
         None,
         description="If True, forwards client headers (e.g. Authorization) to the LLM API. Required for Claude Code with Max subscription.",
@@ -3813,6 +3834,11 @@ class TokenCountRequest(LiteLLMPydanticObjectBase):
     parallel_tool_calls: JsonValue = None
     response_format: JsonValue = None
     web_search_options: JsonValue = None
+    system_instruction: JsonValue = Field(
+        default=None,
+        validation_alias=AliasChoices("systemInstruction", "system_instruction"),
+        description="Google systemInstruction, counted with contents",
+    )
 
 
 from litellm.types.integrations.slack_alerting import CallInfo as CallInfo  # noqa: E402, PLC0414  # public re-export
@@ -3893,6 +3919,7 @@ class AllCallbacks(LiteLLMPydanticObjectBase):
             "OTEL_ENDPOINT",
             "OTEL_TRACES_ENDPOINT",
             "OTEL_HEADERS",
+            "LITELLM_OTEL_EMIT_BACKGROUND_SERVICE_SPANS",
         ],
     )
 
@@ -5675,6 +5702,7 @@ class DBSpendUpdateTransactions(TypedDict):
     key_list_transactions: dict[str, float] | None
     team_list_transactions: dict[str, float] | None
     team_member_list_transactions: dict[str, float] | None
+    ai_tool_list_transactions: ReadOnly[NotRequired[dict[str, float] | None]]  # mutable-ok: aggregated like siblings
     org_list_transactions: dict[str, float] | None
     org_member_list_transactions: ReadOnly[dict[str, float] | None]
     project_list_transactions: ReadOnly[dict[str, float] | None]

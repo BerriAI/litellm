@@ -5,6 +5,8 @@ before the routing decision is made, narrowing the candidate deployment pool.
 Discussion: https://github.com/BerriAI/litellm/discussions/32168
 """
 
+from typing import Final
+
 import pytest
 
 from litellm import Router
@@ -204,6 +206,26 @@ async def test_prompt_management_model_still_runs_the_plugin_pipeline():
             messages=[{"role": "user", "content": "hi"}],
             litellm_call_id="lit-7039",
         )
+
+
+@pytest.mark.asyncio
+async def test_router_does_not_classify_lens_as_a_prompt_management_prefix() -> None:
+    router: Final = Router(
+        model_list=[
+            {
+                "model_name": "local-model",
+                "litellm_params": {"model": "lens/local-model", "custom_llm_provider": "openai"},
+            }
+        ],
+        num_retries=0,
+    )
+
+    response: Final = await router.acompletion(
+        model="local-model",
+        messages=[{"role": "user", "content": "hello"}],
+        mock_response="routed without a prompt ID",
+    )
+    assert response.choices[0].message.content == "routed without a prompt ID"
 
 
 @pytest.mark.asyncio
