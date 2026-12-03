@@ -354,7 +354,7 @@ def test_a_wildcard_deployment_outside_the_callers_groups_never_serves_a_litellm
                 _outcome(candidate, wire, model, caller, 4)
                 for model, caller in ((unmatched, key), (matched, key), (matched, candidate.key))
             )
-        assert observed == (({200}, {"Bearer group-a"}), ({403}, set()), ({200}, {"Bearer wildcard"}))
+        assert observed == (({200}, {"Bearer group-a"}), ({200}, {"Bearer group-a"}), ({200}, {"Bearer wildcard"}))
 
 
 @pytest.mark.timeout(2 * graceful_stop_seconds() + 120)

@@ -6072,6 +6072,21 @@ async fn a_caller_that_may_use_no_resolved_deployment_is_refused_without_retry_f
     assert_eq!(router.host.retries(), 0);
 }
 
+#[rstest]
+#[tokio::test]
+async fn a_caller_that_may_not_use_the_matching_wildcard_is_served_by_the_litellm_model_it_may_use(
+    #[values(0, 1, 2, 3, 4, 5, 6, 7)] _draw: u8,
+) {
+    let router = access_checked(&["g1"]);
+
+    let served = router
+        .call(Op::from("acompletion"), authorizing("openai/shared", false))
+        .await
+        .map(|response| response.deployment_id);
+
+    assert_eq!(served.as_deref().ok(), Some("g1"), "{served:?}");
+}
+
 #[tokio::test]
 async fn a_fallback_to_another_name_is_not_narrowed_by_the_access_check() {
     let config = serde_json::from_value(json!({

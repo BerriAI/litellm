@@ -449,10 +449,37 @@ impl<H: RouterHost> Call<'_, H> {
         }
         let scope = StrategyScope::Default;
         let ctx = self.context(snapshot, op, request, &resolution.group, name, scope);
-        let mut all = if inputs.fallback_hop && name != request.model {
-            shared
+        let kept = if inputs.fallback_hop && name != request.model {
+            Ok(shared)
         } else {
-            self.authorized(&ctx, shared).await?
+            self.authorized(&ctx, shared).await
+        };
+        // A wildcard deployment the caller may not use: the name may still be the litellm model of
+        // deployments the caller may use, which the wildcard route resolved ahead of.
+        let (resolution, mut all) = match kept {
+            Err(Error::NoAccessibleDeployment { .. })
+                if resolution.kind == ResolveKind::Wildcard =>
+            {
+                let by_litellm_model = resolve_request(
+                    registry,
+                    name,
+                    true,
+                    caller,
+                    default_target,
+                    snapshot.settings.dynamic.default_ref(),
+                    self.health().timestamp(),
+                )?
+                .ok_or_else(|| Error::NoAccessibleDeployment {
+                    model: name.to_owned(),
+                })?;
+                let usable = filter_team_based(by_litellm_model.deployments.clone(), request)?;
+                let (shared, _) = crate::ptu::filter_shared(usable, team_id);
+                let scope = StrategyScope::Default;
+                let ctx = self.context(snapshot, op, request, &by_litellm_model.group, name, scope);
+                let kept = self.authorized(&ctx, shared).await?;
+                (by_litellm_model, kept)
+            }
+            kept => (resolution, kept?),
         };
         let skip_batch_only = skips_batch_only(request, &all);
         let listed =
