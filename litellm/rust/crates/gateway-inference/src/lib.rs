@@ -6,6 +6,7 @@
 
 mod caching;
 mod checked;
+pub mod client_headers;
 mod error;
 mod group_usage;
 mod headers;
@@ -42,6 +43,7 @@ use litellm_llms::base_llm::ocr::{handler::OcrClient, settings::OcrSettings};
 use litellm_model_catalog::CostMap;
 use litellm_secrets::source::SecretSource;
 
+pub use caching::ResponseCaching;
 pub use checked::{BodyCheck, Checked};
 pub use error::{BodyError, Ended, Error};
 pub use group_usage::{GroupLimits, group_limits};
@@ -57,7 +59,7 @@ pub use routing_cache::RoutingCache;
 
 pub struct Gateway<H> {
     host: H,
-    cache: Option<Arc<dyn litellm_cache_response::ResponseCacheService>>,
+    cache: Option<ResponseCaching>,
     routing: Arc<RoutingCache>,
     /// The cost map every request reads. It starts as the bundled one.
     cost_map: Arc<ArcSwap<CostMap>>,
@@ -78,6 +80,9 @@ pub struct Gateway<H> {
     /// `MAX_BASE64_LENGTH_FOR_LOGGING`, the longest base64 payload a call logs whole, 0 for no
     /// limit.
     max_base64_length_for_logging: usize,
+    /// `general_settings.forward_client_headers_to_llm_api is True`, which sends the client
+    /// headers [`client_headers::forwarded`] keeps on to the provider.
+    forward_client_headers_to_llm_api: bool,
 }
 
 impl<H: Host> Gateway<H> {
@@ -90,6 +95,30 @@ impl<H: Host> Gateway<H> {
             use_x_forwarded_for,
             ..self
         }
+    }
+
+    pub fn with_forward_client_headers_to_llm_api(self, forward: bool) -> Self {
+        Self {
+            forward_client_headers_to_llm_api: forward,
+            ..self
+        }
+    }
+
+    /// The client headers a call sends on to every provider it tries, read of the headers as the
+    /// client sent them.
+    fn forwarded_client_headers(
+        &self,
+        parts: &axum::http::request::Parts,
+    ) -> Option<serde_json::Map<String, serde_json::Value>> {
+        self.forward_client_headers_to_llm_api
+            .then(|| {
+                client_headers::forwarded(
+                    &record::as_sent(&parts.headers, &parts.extensions)
+                        .map(|(name, value)| (name.clone(), value.clone()))
+                        .collect(),
+                )
+            })
+            .flatten()
     }
 
     /// `configured` being the `MAX_BASE64_LENGTH_FOR_LOGGING` the environment sets, its default
@@ -114,7 +143,7 @@ impl<H: Host> Gateway<H> {
         }
     }
 
-    pub fn with_cache(self, cache: Arc<dyn litellm_cache_response::ResponseCacheService>) -> Self {
+    pub fn with_cache(self, cache: ResponseCaching) -> Self {
         Self {
             cache: Some(cache),
             ..self
@@ -202,6 +231,7 @@ impl<H: Host> Gateway<H> {
             body_check: BodyCheck::new(&litellm_config::GeneralSettings::default()),
             use_x_forwarded_for: false,
             max_base64_length_for_logging: litellm_standard_logging::MAX_BASE64_LENGTH_FOR_LOGGING,
+            forward_client_headers_to_llm_api: false,
         })
     }
 }

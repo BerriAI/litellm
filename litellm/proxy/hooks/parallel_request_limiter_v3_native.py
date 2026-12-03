@@ -42,12 +42,9 @@ from litellm.proxy.hooks.batch_enqueued_tokens import (
     BatchEnqueuedTokenReservation,
     BatchEnqueuedTokenScope,
     BatchEnqueuedTokenStore,
+    batch_enqueued_token_limits_apply,
     batch_response_view,
     canonical_provider_batch_id,
-    project_has_model_batch_enqueued_token_limits,
-    project_limits_every_model,
-    resolve_batch_enqueued_token_scopes,
-    resolve_project_model_batch_enqueued_token_scopes,
 )
 from litellm.proxy.hooks.parallel_request_limiter_v3 import (
     ITPM_DESCRIPTOR_KEYS,
@@ -694,7 +691,6 @@ async def _lookups(
     data: Mapping[str, object],
     ctx: CallContext[object],
 ) -> tuple[Mapping[str, object], PTUTeamCeiling | None]:
-    from litellm.litellm_core_utils.model_latest_aliases import expand_model_latest_alias
     from litellm.proxy.auth.auth_utils import (
         _get_deployment_default_limit,  # pyright: ignore[reportPrivateUsage]  # the key's per-model default comes from the router's deployments
     )
@@ -702,6 +698,7 @@ async def _lookups(
     from litellm.proxy.hooks.parallel_request_limiter_v3 import (
         dynamic_rate_limiter_covers,
         model_has_recent_failures,
+        rate_limit_candidates,
         registry_agent,
     )
 
@@ -710,7 +707,7 @@ async def _lookups(
     auth: Final = _auth(data)
     team_id: Final = None if auth is None else auth.team_id
     model: Final = ctx.call.target.model if ctx.call is not None else ""
-    candidates: Final = expand_model_latest_alias(model)
+    candidates: Final = rate_limit_candidates(limiter, model)
     named: Final = tuple(candidate for candidate in candidates if candidate)
     groups: Final = {candidate: limiter.model_group_resolver(candidate) for candidate in named}
     resolved: Final = tuple(dict.fromkeys(group or candidate for candidate, group in groups.items()))
@@ -818,19 +815,15 @@ async def _prepared_batch(
 ) -> Mapping[str, object] | Abort | None:
     from starlette.exceptions import HTTPException
 
-    from litellm.proxy.hooks.batch_rate_limiter import (
-        _rows_were_rewritten_on_upload,  # pyright: ignore[reportPrivateUsage]  # the batch limiter's own upload check
-    )
-
     try:
         input_file_id: Final = data.get("input_file_id")
         if not input_file_id:
             return None
-        key_and_team_scopes: Final = resolve_batch_enqueued_token_scopes(auth)
+        enqueued_limits: Final = batch._batch_enqueued_token_limits(auth)  # pyright: ignore[reportPrivateUsage]  # the batch limiter's own enqueued-token limits
         should_skip, descriptors = await batch._should_skip_batch_input_file_processing(  # pyright: ignore[reportPrivateUsage, reportUnknownMemberType]  # the batch limiter's own skip decision over the untyped body
             data=data,
             user_api_key_dict=auth,
-            has_enqueued_scopes=bool(key_and_team_scopes) or project_has_model_batch_enqueued_token_limits(auth),
+            has_enqueued_scopes=batch_enqueued_token_limits_apply(auth, enqueued_limits),
         )
         if should_skip:
             return None
@@ -844,36 +837,8 @@ async def _prepared_batch(
         )
         data["_batch_token_count"] = usage.total_tokens  # rebind-ok: the batch limiter reads the counts here
         data["_batch_request_count"] = usage.request_count  # rebind-ok: the batch limiter reads the counts here
-        routing_model: Final = batch._get_batch_routing_model(data)  # pyright: ignore[reportPrivateUsage, reportUnknownMemberType]  # the batch limiter's own routing model over the untyped body
-        row_tokens_by_model: Final[Mapping[str, int]] = MappingProxyType(
-            {
-                row_model: model_usage.get("total_tokens", 0)
-                for (*_, row_model), model_usage in usage.per_model_usage.items()
-            }
-            if not (isinstance(input_file_id, str) and _rows_were_rewritten_on_upload(input_file_id))
-            else {}
-        )
-        enqueued_scopes: Final = (
-            *key_and_team_scopes,
-            *resolve_project_model_batch_enqueued_token_scopes(
-                auth,
-                row_tokens_by_model=row_tokens_by_model,
-                routing_model=routing_model,
-                batch_tokens=usage.total_tokens,
-                model_group_of=batch._model_group_of,  # pyright: ignore[reportPrivateUsage]  # the batch limiter's own model grouping
-            ),
-        )
-        project_covers_batch: Final = (
-            bool(enqueued_scopes)
-            and not key_and_team_scopes
-            and routing_model is not None
-            and project_limits_every_model(
-                auth,
-                (routing_model, *row_tokens_by_model),
-                batch._model_group_of,  # pyright: ignore[reportPrivateUsage]  # the batch limiter's own model grouping
-            )
-        )
-        uncharged: Final = bool(enqueued_scopes and key_and_team_scopes)
+        plan: Final = batch._batch_enqueued_token_plan(auth, data, usage, enqueued_limits)  # pyright: ignore[reportPrivateUsage]  # the batch limiter's own enqueued-token plan
+        uncharged: Final = bool(plan.scopes) and plan.lifts_all
         built: Final = (
             descriptors
             if descriptors is not None or uncharged
@@ -885,7 +850,7 @@ async def _prepared_batch(
             else tuple(
                 descriptor
                 for descriptor in built or ()
-                if not project_covers_batch or descriptor["key"].endswith(BATCH_TPD_DESCRIPTOR_SUFFIX)
+                if not plan.project_covers_batch or descriptor["key"].endswith(BATCH_TPD_DESCRIPTOR_SUFFIX)
             )
         )
         io_charges: Final = (
@@ -897,7 +862,7 @@ async def _prepared_batch(
                     *await batch._create_project_io_descriptors_for_models(  # pyright: ignore[reportPrivateUsage]  # the batch limiter's own descriptors
                         user_api_key_dict=auth,
                         per_model_usage=usage.per_model_usage,
-                        include_project_io_limits=not project_covers_batch,
+                        include_project_io_limits=not plan.project_covers_batch,
                     ),
                     strict=True,
                 )
@@ -920,10 +885,10 @@ async def _prepared_batch(
             {"models": list(models), "usage": dict(model_usage)}
             for models, model_usage in usage.per_model_usage.items()
         ],
-        "enqueued_scopes": [dataclasses.asdict(scope) for scope in enqueued_scopes],
-        "counters_after_reservation": bool(enqueued_scopes)
-        and not key_and_team_scopes
-        and (bool(charged or io_charges) or not project_covers_batch),
+        "enqueued_scopes": [dataclasses.asdict(scope) for scope in plan.scopes],
+        "counters_after_reservation": bool(plan.scopes)
+        and not plan.lifts_all
+        and (bool(charged or io_charges) or not plan.project_covers_batch),
     }
 
 

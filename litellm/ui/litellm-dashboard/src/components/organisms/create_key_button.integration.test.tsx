@@ -224,8 +224,16 @@ const openModal = async (props: Partial<React.ComponentProps<typeof CreateKey>> 
 const userSearchInput = (): Promise<HTMLElement> =>
   screen.findByPlaceholderText("Type email or user ID to search for users");
 
+const BUDGET_AND_RATE_LIMIT_SECTIONS = ["Budget Settings", "Advanced Budget Settings", "Rate Limit Settings"];
+
 const openSection = async (name: RegExp) => {
-  await userEvent.click(await screen.findByRole("button", { name }));
+  const trigger = await screen.findByRole("button", { name });
+  await userEvent.click(trigger);
+  if (!name.test("Optional Settings") || trigger.getAttribute("aria-expanded") !== "true") return;
+  for (const nested of BUDGET_AND_RATE_LIMIT_SECTIONS) {
+    const nestedTrigger = await screen.findByRole("button", { name: nested });
+    if (nestedTrigger.getAttribute("aria-expanded") !== "true") await userEvent.click(nestedTrigger);
+  }
 };
 
 const nameTheKey = async (alias = "contract-key") => {
@@ -377,6 +385,42 @@ describe("CreateKey", () => {
       await submit();
 
       expect(await createdPayload()).toStrictEqual(OPTIONAL_OPEN_PAYLOAD);
+    });
+
+    it("opens the budget and rate limit sections by default, keeps advanced budget minimized, and minimizes each on its own", async () => {
+      await openModal();
+      await userEvent.click(await screen.findByRole("button", { name: /Optional Settings/i }));
+
+      const budgetTrigger = await screen.findByRole("button", { name: "Budget Settings" });
+      expect(screen.getByLabelText(/Max Budget \(USD\)/)).toBeVisible();
+      expect(screen.getByLabelText(/Reset Budget/)).toBeVisible();
+      expect(screen.getByLabelText(/Tokens per minute Limit/)).toBeVisible();
+      expect(screen.getByLabelText(/Requests per minute Limit/)).toBeVisible();
+      expect(screen.getByText("Budget Fallbacks")).not.toBeVisible();
+
+      await userEvent.click(screen.getByRole("button", { name: "Advanced Budget Settings" }));
+      expect(screen.getByText("Budget Fallbacks")).toBeVisible();
+
+      await userEvent.click(budgetTrigger);
+      expect(screen.getByLabelText(/Max Budget \(USD\)/)).not.toBeVisible();
+      expect(screen.getByText("Budget Fallbacks")).not.toBeVisible();
+      expect(screen.getByLabelText(/Tokens per minute Limit/)).toBeVisible();
+
+      await userEvent.click(screen.getByRole("button", { name: "Rate Limit Settings" }));
+      expect(screen.getByLabelText(/Tokens per minute Limit/)).not.toBeVisible();
+    });
+
+    it("still sends a budget and a rate limit typed into sections the user minimized again", async () => {
+      await openModal();
+      await nameTheKey();
+      await openSection(/Optional Settings/i);
+      fireEvent.change(screen.getByLabelText(/Max Budget \(USD\)/), { target: { value: "150.75" } });
+      fireEvent.change(screen.getByLabelText(/Tokens per minute Limit/), { target: { value: "1000" } });
+      await userEvent.click(screen.getByRole("button", { name: "Budget Settings" }));
+      await userEvent.click(screen.getByRole("button", { name: "Rate Limit Settings" }));
+      await submit();
+
+      expect(await createdPayload()).toMatchObject({ max_budget: "150.75", tpm_limit: "1000" });
     });
 
     it("sends the full mounted field set when every section is open", async () => {
@@ -779,6 +823,20 @@ describe("CreateKey", () => {
       await submit();
 
       expect(await screen.findAllByText("Duplicate threshold")).toHaveLength(2);
+      expect(vi.mocked(keyCreateCall)).not.toHaveBeenCalled();
+    });
+
+    it("reopens the minimized budget sections to show a duplicate budget alert threshold", async () => {
+      await openModal();
+      await nameTheKey();
+      await openSection(/Optional Settings/i);
+      await addBudgetAlertRow("80", "a@example.com");
+      await addBudgetAlertRow("80", "b@example.com");
+      await userEvent.click(screen.getByRole("button", { name: "Budget Settings" }));
+      await submit();
+
+      const errors = await screen.findAllByText("Duplicate threshold");
+      await waitFor(() => expect(errors[0]).toBeVisible());
       expect(vi.mocked(keyCreateCall)).not.toHaveBeenCalled();
     });
 
