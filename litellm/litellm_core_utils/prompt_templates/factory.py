@@ -6649,11 +6649,11 @@ def add_cache_point_tool_block(
 ) -> BedrockToolBlock | None:
     from litellm.llms.bedrock.common_utils import (
         bedrock_cache_point_ttl_supported,
-        bedrock_model_accepts_cache_points,
+        bedrock_model_accepts_tool_cache_points,
     )
 
     cache_control: Final = tool.get("cache_control", None)
-    if cache_control is not None and bedrock_model_accepts_cache_points(model, deployment_model, model_info):
+    if cache_control is not None and bedrock_model_accepts_tool_cache_points(model, deployment_model, model_info):
         cache_point: Final = cache_control.get("type", "ephemeral")
         if cache_point == "ephemeral":
             cache_point_block: Final[CachePointBlock] = {"type": "default"}

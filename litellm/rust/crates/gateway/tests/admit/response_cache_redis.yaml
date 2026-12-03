@@ -1,0 +1,32 @@
+# A Redis response cache is served natively from the cache_params Redis, whichever call types it
+# caches, since the native route caches Messages only when supported_call_types names them.
+config:
+  model_list:
+    - model_name: claude
+      litellm_params:
+        model: anthropic/claude-haiku-5-5
+        api_key: provider-key
+  litellm_settings:
+    cache: true
+    cache_params:
+      type: redis
+      host: localhost
+      port: 6379
+      password: redis-key
+      namespace: responses
+      ttl: 600
+      supported_call_types: []
+  general_settings:
+    master_key: gateway-key
+
+requests:
+  - name: plain
+    headers: {authorization: Bearer gateway-key}
+    body: {model: claude, max_tokens: 16, messages: []}
+    expect: rust
+
+  - name: per-request cache controls
+    headers: {authorization: Bearer gateway-key}
+    body: {model: claude, max_tokens: 16, messages: [], cache: {no-cache: true}}
+    expect: python
+    reason: body
