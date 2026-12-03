@@ -2125,9 +2125,15 @@ def resolve_effective_team_member_budget(
             return membership.effective_budget_with_rollover(now)
         return member_budget.effective_max_budget(now)
     temp_increase: Final = member_budget.active_temp_budget_increase(now) if member_budget is not None else 0.0
-    if team_default_budget is None or team_default_budget.max_budget is None or team_default_budget.max_budget <= 0:
-        return temp_increase if temp_increase > 0 else None
-    return team_default_budget.max_budget + temp_increase
+    default_cap: Final = team_default_budget.max_budget if team_default_budget is not None else None
+    if default_cap is not None and default_cap > 0:
+        return default_cap + temp_increase
+    if temp_increase > 0:
+        return temp_increase
+    lapsed_grant_under_zero_default: Final = (
+        default_cap is not None and member_budget is not None and member_budget.temp_budget_increase is not None
+    )
+    return 0.0 if lapsed_grant_under_zero_default else None
 
 
 async def resolve_default_end_user_budget(
