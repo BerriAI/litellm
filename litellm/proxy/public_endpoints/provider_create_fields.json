@@ -3820,6 +3820,34 @@
     "default_model_placeholder": "wally/glm-5.3-flash"
   },
   {
+    "provider": "MEGABRAIN",
+    "provider_display_name": "MegaBrain",
+    "litellm_provider": "megabrain",
+    "credential_fields": [
+      {
+        "key": "api_base",
+        "label": "API Base",
+        "placeholder": "https://getmegabrain.com/api/gateway/v1",
+        "tooltip": null,
+        "required": false,
+        "field_type": "text",
+        "options": null,
+        "default_value": null
+      },
+      {
+        "key": "api_key",
+        "label": "API Key",
+        "placeholder": null,
+        "tooltip": null,
+        "required": true,
+        "field_type": "password",
+        "options": null,
+        "default_value": null
+      }
+    ],
+    "default_model_placeholder": "megabrain/anthropic/claude-sonnet-5.5"
+  },
+  {
     "provider": "HUAWEI_MAAS",
     "provider_display_name": "Huawei Cloud MaaS",
     "litellm_provider": "huawei_maas",
