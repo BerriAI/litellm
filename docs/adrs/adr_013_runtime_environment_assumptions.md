@@ -24,7 +24,7 @@ Status: Accepted
 
 **退出码（D30，Task 26 已落地）。** 0 正常；1 其他错误；2 用法或配置无效；3 `schema_meta` 不一致；4 启动依赖失败（PG 不可达、KEK 加载失败或缺失），运维可据此区分。失败的步骤记 ERROR `startup_failed { step, error_kind }`，映射由子进程测试逐项覆盖：`config_invalid`（键、类型、取值格式、跨字段规则、明文连接 URL 语法）→ 2；`secrets_config_invalid`（`Resolver::new` 拒绝的后端配置）→ 2；`secret_url_invalid`（`secret://` 解析出的 PG/Redis URL 不合语法，`secrets_kek` 步骤）→ 2；`seed_invalid`、`seed_conflict` → 2；`schema_mismatch`、`schema_missing` → 3；`postgres_unreachable`、`postgres_error`、`secret_resolve_failed`、`kek_load_failed`、`kek_not_loaded`、`seed_stale_kek` → 4。配置错误只给键路径与错误类别，从不回显取值（TOML 类型错误会引用取值，统一经 `util::error::value_free_de_message` 去值），`check-config`、启动日志与热加载 WARN `config_reload_failed` 同一口径；Redis URL 不合语法是配置错误，不会表现为永久 `Down`
 
-**测试环境（D1、D2、PF15）。** 本机无 Docker，测试使用共享 PG16 中按工作树标签命名的独立库与 Redis 键前缀；PG 与 Redis 不可达即测试失败，云凭证、远程网络、Redis Cluster、Vault/CyberArk 是 live 依赖，`local` 模式记录跳过，`release`/`record` 模式失败。共享 PG 的连接预算由 `max_connections = 200`（本机 Homebrew PG16 的 `postgresql.conf`）与 `test_pool_sizes()` 控制；`pg_heavy` 串行组只保留计划列出的组与启动子进程（`litellm-server`、drill probe、sandbox runner、`node`/vitest）的用例，其余 PG 用例按默认线程数并行
+**测试环境（D1、D2、PF15）。** 本机无 Docker，测试使用共享 PG16 中按工作树标签命名的独立库与 Redis 键前缀；PG 与 Redis 不可达即测试失败，云凭证、远程网络、Redis Cluster、Vault/CyberArk 是 live 依赖，`local` 模式记录跳过，`release`/`record` 模式失败。共享 PG 的连接预算由 `max_connections = 300`（本机 Homebrew PG16 的 `postgresql.conf`；11 线程实测单库最多 22 条连接，`api_http::*` 峰值 175）与 `test_pool_sizes()` 控制；`pg_heavy` 串行组只保留计划列出的组与启动子进程（`litellm-server`、drill probe、sandbox runner、`node`/vitest）的用例，其余 PG 用例按默认线程数并行
 
 ## Alternatives Considered
 
