@@ -1060,7 +1060,10 @@ impl<H: RouterHost> Call<'_, H> {
             refuse_uncertain: level.refuses_uncertain(),
             ..SelectInputs::default()
         };
-        let counting = counting();
+        let counting = SelectInputs {
+            fallback_hop: at.level > 0,
+            ..counting()
+        };
         let first_budget = request.num_retries.unwrap_or(snapshot.settings.num_retries);
         self.host.observe(&RouterEvent::RetriesOpened {
             scope: at.scope,
@@ -1670,9 +1673,12 @@ impl<H: RouterHost> Call<'_, H> {
             // A custom strategy's pick is served as is, for the requested name.
             PreRouted::Bound { .. } => unreachable!("mapped to a model above"),
             PreRouted::Deployment(deployment) => {
-                let deployment = self
-                    .authorized_pick(snapshot, op, request, &target.group, deployment)
-                    .await?;
+                let deployment = if at.level > 0 && target.group != request.model {
+                    deployment
+                } else {
+                    self.authorized_pick(snapshot, op, request, &target.group, deployment)
+                        .await?
+                };
                 let candidates = Candidates {
                     name: target.group.clone(),
                     model_group: target.group.clone(),

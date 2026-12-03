@@ -325,8 +325,9 @@ impl<H: RouterHost> Call<'_, H> {
     }
 
     /// The deployments of `candidates` the host lets the caller use, for a request that asks
-    /// (`authorize_candidates`): every pick runs it on what its name resolved to, even nothing,
-    /// and a caller the host restricts and leaves with none is refused.
+    /// (`authorize_candidates`): every pick for the requested name runs it on what the name
+    /// resolved to, even nothing, and a caller the host restricts and leaves with none is refused.
+    /// A fallback hop to another name is the fallback access check's to allow.
     pub(crate) async fn authorized(
         &self,
         ctx: &RoutingContext<'_>,
@@ -448,7 +449,11 @@ impl<H: RouterHost> Call<'_, H> {
         }
         let scope = StrategyScope::Default;
         let ctx = self.context(snapshot, op, request, &resolution.group, name, scope);
-        let mut all = self.authorized(&ctx, shared).await?;
+        let mut all = if inputs.fallback_hop && name != request.model {
+            shared
+        } else {
+            self.authorized(&ctx, shared).await?
+        };
         let skip_batch_only = skips_batch_only(request, &all);
         let listed =
             request.pass_through == Some(PassThrough::Listed) && !resolution.kind.is_single();

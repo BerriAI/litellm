@@ -6073,6 +6073,33 @@ async fn a_caller_that_may_use_no_resolved_deployment_is_refused_without_retry_f
 }
 
 #[tokio::test]
+async fn a_fallback_to_another_name_is_not_narrowed_by_the_access_check() {
+    let config = serde_json::from_value(json!({
+        "model_list": [
+            {"model_name": "granted", "litellm_params": {"model": "openai/shared"}, "model_info": {"id": "g1"}},
+            {"model_name": "backup", "litellm_params": {"model": "anthropic/c"}, "model_info": {"id": "b1"}},
+        ]
+    }))
+    .unwrap();
+    let host = Arc::new(ScriptedHost {
+        accessible_ids: Some(&["g1"]),
+        first_failure: Mutex::new(Some(server_error())),
+        ..ScriptedHost::default()
+    });
+    let fallbacks = json!({"num_retries": 0, "fallbacks": [{"openai/shared": ["backup"]}]});
+    let router = router(config, fallbacks, host);
+
+    let served = router
+        .call(Op::from("acompletion"), authorizing("openai/shared", false))
+        .await
+        .map(|response| response.deployment_id);
+
+    assert_eq!(served.as_deref().ok(), Some("b1"), "{served:?}");
+    let asked = router.host.access_checks.lock().concat();
+    assert!(asked.iter().all(|id| id == "g1"), "{asked:?}");
+}
+
+#[tokio::test]
 async fn a_request_that_does_not_ask_never_reaches_the_access_check() {
     let router = access_checked(&[]);
 
