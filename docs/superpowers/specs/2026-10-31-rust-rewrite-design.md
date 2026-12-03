@@ -8071,19 +8071,19 @@ P11 已写入的正式 ADR（2026-12-02 补写）：`adr_043`（单一加密 pro
 
 | 方法 | 旧路径 | 来源 | 企业 | 状态 |
 |---|---|---|---|---|
-| POST | `[/v1]/chat/completions` | `P/proxy_server.py` |  | 实现中（P3，D15：只提供 `/v1/chat/completions`，无 `/v1` 前缀的旧别名不保留；路由与协议错误映射已落地，经真实 provider 的端到端随 Part B 验收） |
-| POST | `[/v1]/completions` | `P/proxy_server.py` |  | 实现中（P3，D15：只提供 `/v1/completions`，无 `/v1` 前缀的旧别名不保留；经真实 provider 的端到端随 Part B 验收） |
-| POST | `[/v1]/embeddings` | `P/proxy_server.py` |  | 实现中（P3，D15 例外 E-T25-1：除提供 `/v1/embeddings` 外，另提供无 `/v1` 的 `/embeddings`，对应 api_base 不带 `/v1` 的 SDK 用法，这是唯一的无 `/v1` 别名；经真实 provider 的端到端随 Part B 验收） |
-| POST | `/engines/{model:path}/chat/completions` | `P/proxy_server.py` |  | 实现中（P3，D15：SDK 形态别名，模型取自路径，请求体中的 `model` 与路径不同则 400；经真实 provider 的端到端随 Part B 验收） |
-| POST | `/engines/{model:path}/completions` | `P/proxy_server.py` |  | 实现中（P3，D15：SDK 形态别名，模型取自路径，请求体中的 `model` 与路径不同则 400；经真实 provider 的端到端随 Part B 验收） |
-| POST | `/engines/{model:path}/embeddings` | `P/proxy_server.py` |  | 实现中（P3，D15：SDK 形态别名，模型取自路径，请求体中的 `model` 与路径不同则 400；经真实 provider 的端到端随 Part B 验收） |
-| POST | `[/v1]/moderations` | `P/proxy_server.py` |  | 未开始 |
-| POST | `/openai/deployments/{model:path}/chat/completions` | `P/proxy_server.py` |  | 实现中（P3，D15：SDK 形态别名，模型取自路径，请求体中的 `model` 与路径不同则 400；经真实 provider 的端到端随 Part B 验收） |
-| POST | `/openai/deployments/{model:path}/completions` | `P/proxy_server.py` |  | 实现中（P3，D15：SDK 形态别名，模型取自路径，请求体中的 `model` 与路径不同则 400；经真实 provider 的端到端随 Part B 验收） |
-| POST | `/openai/deployments/{model:path}/embeddings` | `P/proxy_server.py` |  | 实现中（P3，D15：SDK 形态别名，模型取自路径，请求体中的 `model` 与路径不同则 400；经真实 provider 的端到端随 Part B 验收） |
+| POST | `[/v1]/chat/completions` | `P/proxy_server.py` |  | 实现中（用例 `api_http::inference::request_id_generated_and_client_id_recorded`；P3，D15：只提供 `/v1/chat/completions`，无 `/v1` 前缀的旧别名不保留；路由与协议错误映射已落地，经真实 provider 的端到端随 Part B 验收） |
+| POST | `[/v1]/completions` | `P/proxy_server.py` |  | 实现中（用例 `api_http::inference::completions_are_served_on_every_path_and_the_alias_path_names_the_model`；P3，D15：只提供 `/v1/completions`，无 `/v1` 前缀的旧别名不保留；经真实 provider 的端到端随 Part B 验收） |
+| POST | `[/v1]/embeddings` | `P/proxy_server.py` |  | 实现中（用例 `api_http::inference::embeddings_and_count_tokens_routes_answer`；P3，D15 例外 E-T25-1：除提供 `/v1/embeddings` 外，另提供无 `/v1` 的 `/embeddings`，对应 api_base 不带 `/v1` 的 SDK 用法，这是唯一的无 `/v1` 别名；经真实 provider 的端到端随 Part B 验收） |
+| POST | `/engines/{model:path}/chat/completions` | `P/proxy_server.py` |  | 实现中（用例 `api_http::inference::alias_model_from_path_conflict_400`；P3，D15：SDK 形态别名，模型取自路径，请求体中的 `model` 与路径不同则 400；经真实 provider 的端到端随 Part B 验收） |
+| POST | `/engines/{model:path}/completions` | `P/proxy_server.py` |  | 实现中（用例 `api_http::inference::completions_are_served_on_every_path_and_the_alias_path_names_the_model`；P3，D15：SDK 形态别名，模型取自路径，请求体中的 `model` 与路径不同则 400；经真实 provider 的端到端随 Part B 验收） |
+| POST | `/engines/{model:path}/embeddings` | `P/proxy_server.py` |  | 实现中（用例 `api_http::inference::embeddings_and_count_tokens_routes_answer`；P3，D15：SDK 形态别名，模型取自路径，请求体中的 `model` 与路径不同则 400；经真实 provider 的端到端随 Part B 验收） |
+| POST | `[/v1]/moderations` | `P/proxy_server.py` |  | 已验收（用例 `api_http::media_routes::json_routes_serve_each_family_under_every_path`） |
+| POST | `/openai/deployments/{model:path}/chat/completions` | `P/proxy_server.py` |  | 实现中（用例 `api_http::inference::alias_model_from_path_conflict_400`；P3，D15：SDK 形态别名，模型取自路径，请求体中的 `model` 与路径不同则 400；经真实 provider 的端到端随 Part B 验收） |
+| POST | `/openai/deployments/{model:path}/completions` | `P/proxy_server.py` |  | 实现中（用例 `api_http::inference::completions_are_served_on_every_path_and_the_alias_path_names_the_model`；P3，D15：SDK 形态别名，模型取自路径，请求体中的 `model` 与路径不同则 400；经真实 provider 的端到端随 Part B 验收） |
+| POST | `/openai/deployments/{model:path}/embeddings` | `P/proxy_server.py` |  | 实现中（用例 `api_http::inference::embeddings_and_count_tokens_routes_answer`；P3，D15：SDK 形态别名，模型取自路径，请求体中的 `model` 与路径不同则 400；经真实 provider 的端到端随 Part B 验收） |
 | POST | `/queue/chat/completions` | `P/proxy_server.py` |  | 不适用（P3，D15：由 `/v1/chat/completions` 加 `litellm.priority` 取代，排队在 P9，§8.24.8） |
-| POST | `[/v1]/rerank` | `P/rerank_endpoints/endpoints.py` |  | 未开始 |
-| POST | `/v2/rerank` | `P/rerank_endpoints/endpoints.py` |  | 未开始 |
+| POST | `[/v1]/rerank` | `P/rerank_endpoints/endpoints.py` |  | 已验收（用例 `api_http::media_routes::json_routes_serve_each_family_under_every_path`） |
+| POST | `/v2/rerank` | `P/rerank_endpoints/endpoints.py` |  | 已验收（用例 `api_http::media_routes::json_routes_serve_each_family_under_every_path`） |
 
 #### Responses / Realtime / Live（29 条，Rust 归属：app::inference::{responses,realtime}）
 
@@ -8123,9 +8123,9 @@ P11 已写入的正式 ADR（2026-12-02 补写）：`adr_043`（单一加密 pro
 
 | 方法 | 旧路径 | 来源 | 企业 | 状态 |
 |---|---|---|---|---|
-| POST | `/api/event_logging/batch` | `P/anthropic_endpoints/endpoints.py` |  | 实现中（P3，D15：路由已落地，无鉴权，限流与读取时限见 §8.23.13 的实现期回写） |
-| POST | `/v1/messages` | `P/anthropic_endpoints/endpoints.py` |  | 实现中（P3：路由与 Anthropic 错误形态已落地，经真实 provider 的端到端随 Part B 验收） |
-| POST | `/v1/messages/count_tokens` | `P/anthropic_endpoints/endpoints.py` |  | 实现中（P3：anthropic、bedrock、vertex 原生计数，其余经 `Tokenizer` 估算并带 `x-litellm-token-count: estimated`，§7.2；经真实 provider 的端到端随 Part B 验收） |
+| POST | `/api/event_logging/batch` | `P/anthropic_endpoints/endpoints.py` |  | 已验收（用例 `api_http::inference::event_logging_is_unauthenticated_and_bounded`；P3，D15：路由已落地，无鉴权，限流与读取时限见 §8.23.13 的实现期回写） |
+| POST | `/v1/messages` | `P/anthropic_endpoints/endpoints.py` |  | 实现中（用例 `api_http::inference::messages_route_answers_in_the_anthropic_shape_and_refuses_in_it`；P3：路由与 Anthropic 错误形态已落地，经真实 provider 的端到端随 Part B 验收） |
+| POST | `/v1/messages/count_tokens` | `P/anthropic_endpoints/endpoints.py` |  | 实现中（用例 `api_http::inference::embeddings_and_count_tokens_routes_answer`；P3：anthropic、bedrock、vertex 原生计数，其余经 `Tokenizer` 估算并带 `x-litellm-token-count: estimated`，§7.2；经真实 provider 的端到端随 Part B 验收） |
 
 #### Google 原生（generateContent / countTokens / Interactions / 托管 agents）（19 条，Rust 归属：app::inference::{gemini_native,interactions}）
 
@@ -8143,48 +8143,48 @@ P11 已写入的正式 ADR（2026-12-02 补写）：`adr_043`（单一加密 pro
 | DELETE | `/v1beta/agents/{name}` | `P/google_endpoints/agents_endpoints.py` |  | 未开始 |
 | GET | `/v1beta/agents/{name}` | `P/google_endpoints/agents_endpoints.py` |  | 未开始 |
 | GET | `/v1beta/agents/{name}/versions` | `P/google_endpoints/agents_endpoints.py` |  | 未开始 |
-| POST | `/v1beta/interactions` | `P/google_endpoints/endpoints.py` |  | 未开始 |
-| DELETE | `/v1beta/interactions/{interaction_id}` | `P/google_endpoints/endpoints.py` |  | 未开始 |
-| GET | `/v1beta/interactions/{interaction_id}` | `P/google_endpoints/endpoints.py` |  | 未开始 |
-| POST | `/v1beta/interactions/{interaction_id}/cancel` | `P/google_endpoints/endpoints.py` |  | 未开始 |
-| POST | `/v1beta/models/{model_name:path}:countTokens` | `P/google_endpoints/endpoints.py` |  | 未开始 |
+| POST | `/v1beta/interactions` | `P/google_endpoints/endpoints.py` |  | 已验收（用例 `server::p4_wiring::interaction_and_run_routes_authenticate_refuse_bad_bodies_and_hide_unknown_ids`） |
+| DELETE | `/v1beta/interactions/{interaction_id}` | `P/google_endpoints/endpoints.py` |  | 已验收（用例 `server::p4_wiring::interaction_and_run_routes_authenticate_refuse_bad_bodies_and_hide_unknown_ids`） |
+| GET | `/v1beta/interactions/{interaction_id}` | `P/google_endpoints/endpoints.py` |  | 已验收（用例 `server::p4_wiring::interaction_and_run_routes_authenticate_refuse_bad_bodies_and_hide_unknown_ids`） |
+| POST | `/v1beta/interactions/{interaction_id}/cancel` | `P/google_endpoints/endpoints.py` |  | 已验收（用例 `server::p4_wiring::interaction_and_run_routes_authenticate_refuse_bad_bodies_and_hide_unknown_ids`） |
+| POST | `/v1beta/models/{model_name:path}:countTokens` | `P/google_endpoints/endpoints.py` |  | 已验收（用例 `api_http::gemini_routes::count_tokens_and_utils_routes_need_a_key_and_answer_in_their_shapes`） |
 | POST | `/v1beta/models/{model_name:path}:generateContent` | `P/google_endpoints/endpoints.py` |  | 已验收（用例 `api_http::gemini_routes::generate_content_route_takes_model_from_the_path_and_key_from_goog_header`） |
-| POST | `/v1beta/models/{model_name:path}:streamGenerateContent` | `P/google_endpoints/endpoints.py` |  | 未开始 |
+| POST | `/v1beta/models/{model_name:path}:streamGenerateContent` | `P/google_endpoints/endpoints.py` |  | 已验收（用例 `api_http::gemini_routes::stream_alt_sse_and_json_array_both_commit_correctly`） |
 
 #### Images / Audio / Video / OCR（16 条，Rust 归属：app::inference::{images,audio,video,ocr}）
 
 | 方法 | 旧路径 | 来源 | 企业 | 状态 |
 |---|---|---|---|---|
 | POST | `[/v1]/audio/speech` | `P/proxy_server.py` |  | 已验收（用例 `api_http::media_routes::speech_route_answers_with_the_audio_bytes_and_their_media_type`） |
-| POST | `[/v1]/audio/transcriptions` | `P/proxy_server.py` |  | 未开始 |
-| POST | `[/v1]/images/edits` | `P/image_endpoints/endpoints.py` |  | 未开始 |
-| POST | `[/v1]/images/generations` | `P/image_endpoints/endpoints.py` |  | 未开始 |
-| POST | `[/v1]/ocr` | `P/ocr_endpoints/endpoints.py` |  | 未开始 |
-| POST | `/openai/deployments/{model:path}/images/edits` | `P/image_endpoints/endpoints.py` |  | 未开始 |
-| POST | `/openai/deployments/{model:path}/images/generations` | `P/image_endpoints/endpoints.py` |  | 未开始 |
-| GET | `[/v1]/videos` | `P/video_endpoints/endpoints.py` |  | 未开始 |
-| POST | `[/v1]/videos` | `P/video_endpoints/endpoints.py` |  | 未开始 |
+| POST | `[/v1]/audio/transcriptions` | `P/proxy_server.py` |  | 已验收（用例 `api_http::media_routes::multipart_routes_authenticate_before_the_upload_is_read`） |
+| POST | `[/v1]/images/edits` | `P/image_endpoints/endpoints.py` |  | 已验收（用例 `api_http::media_routes::multipart_routes_authenticate_before_the_upload_is_read`） |
+| POST | `[/v1]/images/generations` | `P/image_endpoints/endpoints.py` |  | 已验收（用例 `api_http::media_routes::json_routes_serve_each_family_under_every_path`） |
+| POST | `[/v1]/ocr` | `P/ocr_endpoints/endpoints.py` |  | 已验收（用例 `api_http::media_routes::ocr_route_takes_an_inline_document_and_refuses_a_stored_file`） |
+| POST | `/openai/deployments/{model:path}/images/edits` | `P/image_endpoints/endpoints.py` |  | 已验收（用例 `api_http::media_routes::deployment_image_edit_and_variation_routes_take_the_model_from_the_path`） |
+| POST | `/openai/deployments/{model:path}/images/generations` | `P/image_endpoints/endpoints.py` |  | 已验收（用例 `api_http::media_routes::json_routes_serve_each_family_under_every_path`） |
+| GET | `[/v1]/videos` | `P/video_endpoints/endpoints.py` |  | 已验收（用例 `server::p4_wiring::job_routes_authenticate_list_refuse_bad_bodies_and_answer_unknown_ids_alike`） |
+| POST | `[/v1]/videos` | `P/video_endpoints/endpoints.py` |  | 已验收（用例 `server::p4_wiring::job_routes_authenticate_list_refuse_bad_bodies_and_answer_unknown_ids_alike`） |
 | POST | `[/v1]/videos/characters` | `P/video_endpoints/endpoints.py` |  | 未开始 |
 | GET | `[/v1]/videos/characters/{character_id}` | `P/video_endpoints/endpoints.py` |  | 未开始 |
-| POST | `[/v1]/videos/edits` | `P/video_endpoints/endpoints.py` |  | 未开始 |
-| POST | `[/v1]/videos/extensions` | `P/video_endpoints/endpoints.py` |  | 未开始 |
-| GET | `[/v1]/videos/{video_id}` | `P/video_endpoints/endpoints.py` |  | 未开始 |
-| GET | `[/v1]/videos/{video_id}/content` | `P/video_endpoints/endpoints.py` |  | 未开始 |
-| POST | `[/v1]/videos/{video_id}/remix` | `P/video_endpoints/endpoints.py` |  | 未开始 |
+| POST | `[/v1]/videos/edits` | `P/video_endpoints/endpoints.py` |  | 已验收（用例 `server::p4_wiring::job_routes_authenticate_list_refuse_bad_bodies_and_answer_unknown_ids_alike`） |
+| POST | `[/v1]/videos/extensions` | `P/video_endpoints/endpoints.py` |  | 已验收（用例 `server::p4_wiring::job_routes_authenticate_list_refuse_bad_bodies_and_answer_unknown_ids_alike`） |
+| GET | `[/v1]/videos/{video_id}` | `P/video_endpoints/endpoints.py` |  | 已验收（用例 `server::p4_wiring::job_routes_authenticate_list_refuse_bad_bodies_and_answer_unknown_ids_alike`） |
+| GET | `[/v1]/videos/{video_id}/content` | `P/video_endpoints/endpoints.py` |  | 已验收（用例 `server::p4_wiring::job_routes_authenticate_list_refuse_bad_bodies_and_answer_unknown_ids_alike`） |
+| POST | `[/v1]/videos/{video_id}/remix` | `P/video_endpoints/endpoints.py` |  | 已验收（用例 `server::p4_wiring::job_routes_authenticate_list_refuse_bad_bodies_and_answer_unknown_ids_alike`） |
 
 #### Files / Batches / Fine-tuning（22 条，Rust 归属：app::inference::{files,batches,fine_tuning}）
 
 | 方法 | 旧路径 | 来源 | 企业 | 状态 |
 |---|---|---|---|---|
-| GET | `[/v1]/batches` | `P/batches_endpoints/endpoints.py` |  | 未开始 |
-| POST | `[/v1]/batches` | `P/batches_endpoints/endpoints.py` |  | 未开始 |
-| GET | `[/v1]/batches/{batch_id:path}` | `P/batches_endpoints/endpoints.py` |  | 未开始 |
-| POST | `[/v1]/batches/{batch_id:path}/cancel` | `P/batches_endpoints/endpoints.py` |  | 未开始 |
+| GET | `[/v1]/batches` | `P/batches_endpoints/endpoints.py` |  | 已验收（用例 `server::p4_wiring::job_routes_authenticate_list_refuse_bad_bodies_and_answer_unknown_ids_alike`） |
+| POST | `[/v1]/batches` | `P/batches_endpoints/endpoints.py` |  | 已验收（用例 `server::p4_wiring::job_routes_authenticate_list_refuse_bad_bodies_and_answer_unknown_ids_alike`） |
+| GET | `[/v1]/batches/{batch_id:path}` | `P/batches_endpoints/endpoints.py` |  | 已验收（用例 `server::p4_wiring::job_routes_authenticate_list_refuse_bad_bodies_and_answer_unknown_ids_alike`） |
+| POST | `[/v1]/batches/{batch_id:path}/cancel` | `P/batches_endpoints/endpoints.py` |  | 已验收（用例 `server::p4_wiring::job_routes_authenticate_list_refuse_bad_bodies_and_answer_unknown_ids_alike`） |
 | GET | `[/v1]/files` | `P/openai_files_endpoints/files_endpoints.py` |  | 已验收（用例 `api_http::files_routes::a_file_is_invisible_to_another_team_over_http`） |
-| POST | `[/v1]/files` | `P/openai_files_endpoints/files_endpoints.py` |  | 未开始 |
+| POST | `[/v1]/files` | `P/openai_files_endpoints/files_endpoints.py` |  | 已验收（用例 `api_http::files_routes::an_upload_over_http_is_stored_listed_read_back_and_deleted`） |
 | DELETE | `[/v1]/files/{file_id:path}` | `P/openai_files_endpoints/files_endpoints.py` |  | 已验收（用例 `api_http::files_routes::a_file_is_invisible_to_another_team_over_http`） |
 | GET | `[/v1]/files/{file_id:path}` | `P/openai_files_endpoints/files_endpoints.py` |  | 已验收（用例 `api_http::files_routes::a_file_is_invisible_to_another_team_over_http`） |
-| GET | `[/v1]/files/{file_id:path}/content` | `P/openai_files_endpoints/files_endpoints.py` |  | 未开始 |
+| GET | `[/v1]/files/{file_id:path}/content` | `P/openai_files_endpoints/files_endpoints.py` |  | 已验收（用例 `api_http::files_routes::an_upload_over_http_is_stored_listed_read_back_and_deleted`） |
 | GET | `[/v1]/fine_tuning/jobs` | `P/fine_tuning_endpoints/endpoints.py` | ENT | 未开始 |
 | POST | `[/v1]/fine_tuning/jobs` | `P/fine_tuning_endpoints/endpoints.py` | ENT | 未开始 |
 | GET | `[/v1]/fine_tuning/jobs/{fine_tuning_job_id:path}` | `P/fine_tuning_endpoints/endpoints.py` | ENT | 未开始 |
@@ -8193,45 +8193,45 @@ P11 已写入的正式 ADR（2026-12-02 补写）：`adr_043`（单一加密 pro
 | POST | `/{provider}/v1/batches` | `P/batches_endpoints/endpoints.py` |  | 未开始 |
 | GET | `/{provider}/v1/batches/{batch_id:path}` | `P/batches_endpoints/endpoints.py` |  | 未开始 |
 | POST | `/{provider}/v1/batches/{batch_id:path}/cancel` | `P/batches_endpoints/endpoints.py` |  | 未开始 |
-| GET | `/{provider}/v1/files` | `P/openai_files_endpoints/files_endpoints.py` |  | 未开始 |
-| POST | `/{provider}/v1/files` | `P/openai_files_endpoints/files_endpoints.py` |  | 未开始 |
-| DELETE | `/{provider}/v1/files/{file_id:path}` | `P/openai_files_endpoints/files_endpoints.py` |  | 未开始 |
-| GET | `/{provider}/v1/files/{file_id:path}` | `P/openai_files_endpoints/files_endpoints.py` |  | 未开始 |
-| GET | `/{provider}/v1/files/{file_id:path}/content` | `P/openai_files_endpoints/files_endpoints.py` |  | 未开始 |
+| GET | `/{provider}/v1/files` | `P/openai_files_endpoints/files_endpoints.py` |  | 已验收（用例 `api_http::files_routes::an_upload_over_http_is_stored_listed_read_back_and_deleted`） |
+| POST | `/{provider}/v1/files` | `P/openai_files_endpoints/files_endpoints.py` |  | 已验收（用例 `api_http::files_routes::an_upload_over_http_is_stored_listed_read_back_and_deleted`） |
+| DELETE | `/{provider}/v1/files/{file_id:path}` | `P/openai_files_endpoints/files_endpoints.py` |  | 已验收（用例 `api_http::files_routes::an_upload_over_http_is_stored_listed_read_back_and_deleted`） |
+| GET | `/{provider}/v1/files/{file_id:path}` | `P/openai_files_endpoints/files_endpoints.py` |  | 已验收（用例 `api_http::files_routes::an_upload_over_http_is_stored_listed_read_back_and_deleted`） |
+| GET | `/{provider}/v1/files/{file_id:path}/content` | `P/openai_files_endpoints/files_endpoints.py` |  | 已验收（用例 `api_http::files_routes::an_upload_over_http_is_stored_listed_read_back_and_deleted`） |
 
 #### Vector stores / RAG / Search（31 条，Rust 归属：app::inference::{vector_stores,rag,search}）
 
 | 方法 | 旧路径 | 来源 | 企业 | 状态 |
 |---|---|---|---|---|
-| GET | `/v1/indexes` | `P/vector_store_endpoints/endpoints.py` |  | 未开始 |
-| POST | `/v1/indexes` | `P/vector_store_endpoints/endpoints.py` |  | 未开始 |
+| GET | `/v1/indexes` | `P/vector_store_endpoints/endpoints.py` |  | 已验收（用例 `api_http::resources_routes::every_vector_store_route_authenticates_first_and_answers_a_foreign_id_with_one_404`） |
+| POST | `/v1/indexes` | `P/vector_store_endpoints/endpoints.py` |  | 已验收（用例 `api_http::resources_routes::every_vector_store_route_authenticates_first_and_answers_a_foreign_id_with_one_404`） |
 | POST | `[/v1]/rag/ingest` | `P/rag_endpoints/endpoints.py` |  | 未开始 |
-| POST | `[/v1]/rag/query` | `P/rag_endpoints/endpoints.py` |  | 未开始 |
+| POST | `[/v1]/rag/query` | `P/rag_endpoints/endpoints.py` |  | 实现中（用例 `api_http::rag_routes::a_query_without_a_key_is_401_on_both_paths` 覆盖部分行为） |
 | POST | `[/v1]/search` | `P/search_endpoints/endpoints.py` |  | 已验收（用例 `api_http::search_routes::every_route_authenticates_and_the_path_names_the_tool`） |
 | GET | `[/v1]/search/tools` | `P/search_endpoints/endpoints.py` |  | 已验收（用例 `api_http::search_routes::every_route_authenticates_and_the_path_names_the_tool`） |
 | POST | `[/v1]/search/{search_tool_name}` | `P/search_endpoints/endpoints.py` |  | 已验收（用例 `api_http::search_routes::every_route_authenticates_and_the_path_names_the_tool`） |
-| POST | `/search_tools` | `P/search_endpoints/search_tool_management.py` |  | 未开始 |
-| GET | `/search_tools/list` | `P/search_endpoints/search_tool_management.py` |  | 未开始 |
-| POST | `/search_tools/test_connection` | `P/search_endpoints/search_tool_management.py` |  | 未开始 |
-| GET | `/search_tools/ui/available_providers` | `P/search_endpoints/search_tool_management.py` |  | 未开始 |
-| DELETE | `/search_tools/{search_tool_id}` | `P/search_endpoints/search_tool_management.py` |  | 未开始 |
-| GET | `/search_tools/{search_tool_id}` | `P/search_endpoints/search_tool_management.py` |  | 未开始 |
-| PUT | `/search_tools/{search_tool_id}` | `P/search_endpoints/search_tool_management.py` |  | 未开始 |
+| POST | `/search_tools` | `P/search_endpoints/search_tool_management.py` |  | 已验收（用例 `http_identity::admin_search_tools::tools_are_created_granted_updated_and_shown_without_a_credential`） |
+| GET | `/search_tools/list` | `P/search_endpoints/search_tool_management.py` |  | 已验收（用例 `http_identity::admin_search_tools::tools_are_created_granted_updated_and_shown_without_a_credential`） |
+| POST | `/search_tools/test_connection` | `P/search_endpoints/search_tool_management.py` |  | 已验收（用例 `http_identity::admin_search_tools::test_connection_reports_the_failed_check_or_the_ready_provider`） |
+| GET | `/search_tools/ui/available_providers` | `P/search_endpoints/search_tool_management.py` |  | 已验收（用例 `http_identity::admin_search_tools::refusals_are_mapped_and_the_provider_list_names_the_served_providers`） |
+| DELETE | `/search_tools/{search_tool_id}` | `P/search_endpoints/search_tool_management.py` |  | 已验收（用例 `http_identity::admin_search_tools::tools_are_created_granted_updated_and_shown_without_a_credential`） |
+| GET | `/search_tools/{search_tool_id}` | `P/search_endpoints/search_tool_management.py` |  | 已验收（用例 `http_identity::admin_search_tools::tools_are_created_granted_updated_and_shown_without_a_credential`） |
+| PUT | `/search_tools/{search_tool_id}` | `P/search_endpoints/search_tool_management.py` |  | 已验收（用例 `http_identity::admin_search_tools::tools_are_created_granted_updated_and_shown_without_a_credential`） |
 | POST | `/vector_store/delete` | `P/vector_store_endpoints/management_endpoints.py` |  | 未开始 |
 | POST | `/vector_store/info` | `P/vector_store_endpoints/management_endpoints.py` |  | 未开始 |
 | GET | `[/v1]/vector_store/list` | `P/vector_store_endpoints/management_endpoints.py` |  | 未开始 |
 | POST | `/vector_store/new` | `P/vector_store_endpoints/management_endpoints.py` |  | 未开始 |
 | POST | `/vector_store/update` | `P/vector_store_endpoints/management_endpoints.py` |  | 未开始 |
-| GET | `[/v1]/vector_stores` | `P/vector_store_endpoints/endpoints.py` |  | 未开始 |
-| POST | `[/v1]/vector_stores` | `P/vector_store_endpoints/endpoints.py` |  | 未开始 |
-| POST | `[/v1]/vector_stores/{vector_store_id:path}/search` | `P/vector_store_endpoints/endpoints.py` |  | 未开始 |
-| DELETE | `[/v1]/vector_stores/{vector_store_id}` | `P/vector_store_endpoints/endpoints.py` |  | 未开始 |
-| GET | `[/v1]/vector_stores/{vector_store_id}` | `P/vector_store_endpoints/endpoints.py` |  | 未开始 |
-| POST | `[/v1]/vector_stores/{vector_store_id}` | `P/vector_store_endpoints/endpoints.py` |  | 未开始 |
-| GET | `[/v1]/vector_stores/{vector_store_id}/files` | `P/vector_store_files_endpoints/endpoints.py` |  | 未开始 |
-| POST | `[/v1]/vector_stores/{vector_store_id}/files` | `P/vector_store_files_endpoints/endpoints.py` |  | 未开始 |
-| DELETE | `[/v1]/vector_stores/{vector_store_id}/files/{file_id}` | `P/vector_store_files_endpoints/endpoints.py` |  | 未开始 |
-| GET | `[/v1]/vector_stores/{vector_store_id}/files/{file_id}` | `P/vector_store_files_endpoints/endpoints.py` |  | 未开始 |
+| GET | `[/v1]/vector_stores` | `P/vector_store_endpoints/endpoints.py` |  | 已验收（用例 `api_http::resources_routes::every_vector_store_route_authenticates_first_and_answers_a_foreign_id_with_one_404`） |
+| POST | `[/v1]/vector_stores` | `P/vector_store_endpoints/endpoints.py` |  | 已验收（用例 `api_http::resources_routes::every_vector_store_route_authenticates_first_and_answers_a_foreign_id_with_one_404`） |
+| POST | `[/v1]/vector_stores/{vector_store_id:path}/search` | `P/vector_store_endpoints/endpoints.py` |  | 已验收（用例 `api_http::resources_routes::every_vector_store_route_authenticates_first_and_answers_a_foreign_id_with_one_404`） |
+| DELETE | `[/v1]/vector_stores/{vector_store_id}` | `P/vector_store_endpoints/endpoints.py` |  | 已验收（用例 `api_http::resources_routes::every_vector_store_route_authenticates_first_and_answers_a_foreign_id_with_one_404`） |
+| GET | `[/v1]/vector_stores/{vector_store_id}` | `P/vector_store_endpoints/endpoints.py` |  | 已验收（用例 `api_http::resources_routes::every_vector_store_route_authenticates_first_and_answers_a_foreign_id_with_one_404`） |
+| POST | `[/v1]/vector_stores/{vector_store_id}` | `P/vector_store_endpoints/endpoints.py` |  | 已验收（用例 `api_http::resources_routes::every_vector_store_route_authenticates_first_and_answers_a_foreign_id_with_one_404`） |
+| GET | `[/v1]/vector_stores/{vector_store_id}/files` | `P/vector_store_files_endpoints/endpoints.py` |  | 已验收（用例 `api_http::resources_routes::every_vector_store_route_authenticates_first_and_answers_a_foreign_id_with_one_404`） |
+| POST | `[/v1]/vector_stores/{vector_store_id}/files` | `P/vector_store_files_endpoints/endpoints.py` |  | 已验收（用例 `api_http::resources_routes::every_vector_store_route_authenticates_first_and_answers_a_foreign_id_with_one_404`） |
+| DELETE | `[/v1]/vector_stores/{vector_store_id}/files/{file_id}` | `P/vector_store_files_endpoints/endpoints.py` |  | 已验收（用例 `api_http::resources_routes::every_vector_store_route_authenticates_first_and_answers_a_foreign_id_with_one_404`） |
+| GET | `[/v1]/vector_stores/{vector_store_id}/files/{file_id}` | `P/vector_store_files_endpoints/endpoints.py` |  | 已验收（用例 `api_http::resources_routes::every_vector_store_route_authenticates_first_and_answers_a_foreign_id_with_one_404`） |
 | POST | `[/v1]/vector_stores/{vector_store_id}/files/{file_id}` | `P/vector_store_files_endpoints/endpoints.py` |  | 未开始 |
 | GET | `[/v1]/vector_stores/{vector_store_id}/files/{file_id}/content` | `P/vector_store_files_endpoints/endpoints.py` |  | 未开始 |
 
@@ -8239,36 +8239,36 @@ P11 已写入的正式 ADR（2026-12-02 补写）：`adr_043`（单一加密 pro
 
 | 方法 | 旧路径 | 来源 | 企业 | 状态 |
 |---|---|---|---|---|
-| GET | `[/v1]/assistants` | `P/proxy_server.py` |  | 未开始 |
-| POST | `[/v1]/assistants` | `P/proxy_server.py` |  | 未开始 |
-| DELETE | `[/v1]/assistants/{assistant_id:path}` | `P/proxy_server.py` |  | 未开始 |
-| GET | `[/v1]/containers` | `P/container_endpoints/endpoints.py` |  | 未开始 |
-| POST | `[/v1]/containers` | `P/container_endpoints/endpoints.py` |  | 未开始 |
-| DELETE | `[/v1]/containers/{container_id}` | `P/container_endpoints/endpoints.py` |  | 未开始 |
-| GET | `[/v1]/containers/{container_id}` | `P/container_endpoints/endpoints.py` |  | 未开始 |
-| GET | `/v1/evals` | `P/openai_evals_endpoints/endpoints.py` |  | 未开始 |
-| POST | `/v1/evals` | `P/openai_evals_endpoints/endpoints.py` |  | 未开始 |
-| DELETE | `/v1/evals/{eval_id}` | `P/openai_evals_endpoints/endpoints.py` |  | 未开始 |
-| GET | `/v1/evals/{eval_id}` | `P/openai_evals_endpoints/endpoints.py` |  | 未开始 |
-| POST | `/v1/evals/{eval_id}` | `P/openai_evals_endpoints/endpoints.py` |  | 未开始 |
+| GET | `[/v1]/assistants` | `P/proxy_server.py` |  | 已验收（用例 `api_http::resources_routes::collection_routes_authenticate_first_list_what_the_caller_owns_and_refuse_a_malformed_body`） |
+| POST | `[/v1]/assistants` | `P/proxy_server.py` |  | 实现中（用例 `api_http::resources_routes::collection_routes_authenticate_first_list_what_the_caller_owns_and_refuse_a_malformed_body` 覆盖部分行为） |
+| DELETE | `[/v1]/assistants/{assistant_id:path}` | `P/proxy_server.py` |  | 已验收（用例 `api_http::resources_routes::legacy_per_provider_alias_routes_resolve_to_same_handler`） |
+| GET | `[/v1]/containers` | `P/container_endpoints/endpoints.py` |  | 已验收（用例 `api_http::resources_routes::collection_routes_authenticate_first_list_what_the_caller_owns_and_refuse_a_malformed_body`） |
+| POST | `[/v1]/containers` | `P/container_endpoints/endpoints.py` |  | 实现中（用例 `api_http::resources_routes::collection_routes_authenticate_first_list_what_the_caller_owns_and_refuse_a_malformed_body` 覆盖部分行为） |
+| DELETE | `[/v1]/containers/{container_id}` | `P/container_endpoints/endpoints.py` |  | 已验收（用例 `api_http::resources_routes::legacy_per_provider_alias_routes_resolve_to_same_handler`） |
+| GET | `[/v1]/containers/{container_id}` | `P/container_endpoints/endpoints.py` |  | 已验收（用例 `api_http::resources_routes::legacy_per_provider_alias_routes_resolve_to_same_handler`） |
+| GET | `/v1/evals` | `P/openai_evals_endpoints/endpoints.py` |  | 已验收（用例 `api_http::resources_routes::collection_routes_authenticate_first_list_what_the_caller_owns_and_refuse_a_malformed_body`） |
+| POST | `/v1/evals` | `P/openai_evals_endpoints/endpoints.py` |  | 实现中（用例 `api_http::resources_routes::collection_routes_authenticate_first_list_what_the_caller_owns_and_refuse_a_malformed_body` 覆盖部分行为） |
+| DELETE | `/v1/evals/{eval_id}` | `P/openai_evals_endpoints/endpoints.py` |  | 已验收（用例 `api_http::resources_routes::legacy_per_provider_alias_routes_resolve_to_same_handler`） |
+| GET | `/v1/evals/{eval_id}` | `P/openai_evals_endpoints/endpoints.py` |  | 已验收（用例 `api_http::resources_routes::legacy_per_provider_alias_routes_resolve_to_same_handler`） |
+| POST | `/v1/evals/{eval_id}` | `P/openai_evals_endpoints/endpoints.py` |  | 已验收（用例 `api_http::resources_routes::collection_routes_authenticate_first_list_what_the_caller_owns_and_refuse_a_malformed_body`） |
 | POST | `/v1/evals/{eval_id}/cancel` | `P/openai_evals_endpoints/endpoints.py` |  | 未开始 |
-| GET | `/v1/evals/{eval_id}/runs` | `P/openai_evals_endpoints/endpoints.py` |  | 未开始 |
-| POST | `/v1/evals/{eval_id}/runs` | `P/openai_evals_endpoints/endpoints.py` |  | 未开始 |
-| DELETE | `/v1/evals/{eval_id}/runs/{run_id}` | `P/openai_evals_endpoints/endpoints.py` |  | 未开始 |
-| GET | `/v1/evals/{eval_id}/runs/{run_id}` | `P/openai_evals_endpoints/endpoints.py` |  | 未开始 |
+| GET | `/v1/evals/{eval_id}/runs` | `P/openai_evals_endpoints/endpoints.py` |  | 已验收（用例 `api_http::resources_routes::legacy_per_provider_alias_routes_resolve_to_same_handler`） |
+| POST | `/v1/evals/{eval_id}/runs` | `P/openai_evals_endpoints/endpoints.py` |  | 已验收（用例 `api_http::resources_routes::collection_routes_authenticate_first_list_what_the_caller_owns_and_refuse_a_malformed_body`） |
+| DELETE | `/v1/evals/{eval_id}/runs/{run_id}` | `P/openai_evals_endpoints/endpoints.py` |  | 已验收（用例 `api_http::resources_routes::legacy_per_provider_alias_routes_resolve_to_same_handler`） |
+| GET | `/v1/evals/{eval_id}/runs/{run_id}` | `P/openai_evals_endpoints/endpoints.py` |  | 已验收（用例 `api_http::resources_routes::legacy_per_provider_alias_routes_resolve_to_same_handler`） |
 | POST | `/v1/evals/{eval_id}/runs/{run_id}` | `P/openai_evals_endpoints/endpoints.py` |  | 未开始 |
-| POST | `[/v1]/threads` | `P/proxy_server.py` |  | 未开始 |
-| GET | `[/v1]/threads/{thread_id}` | `P/proxy_server.py` |  | 未开始 |
-| GET | `[/v1]/threads/{thread_id}/messages` | `P/proxy_server.py` |  | 未开始 |
-| POST | `[/v1]/threads/{thread_id}/messages` | `P/proxy_server.py` |  | 未开始 |
-| POST | `[/v1]/threads/{thread_id}/runs` | `P/proxy_server.py` |  | 未开始 |
+| POST | `[/v1]/threads` | `P/proxy_server.py` |  | 实现中（用例 `api_http::resources_routes::collection_routes_authenticate_first_list_what_the_caller_owns_and_refuse_a_malformed_body` 覆盖部分行为） |
+| GET | `[/v1]/threads/{thread_id}` | `P/proxy_server.py` |  | 已验收（用例 `api_http::resources_routes::legacy_per_provider_alias_routes_resolve_to_same_handler`） |
+| GET | `[/v1]/threads/{thread_id}/messages` | `P/proxy_server.py` |  | 已验收（用例 `api_http::resources_routes::legacy_per_provider_alias_routes_resolve_to_same_handler`） |
+| POST | `[/v1]/threads/{thread_id}/messages` | `P/proxy_server.py` |  | 已验收（用例 `api_http::resources_routes::collection_routes_authenticate_first_list_what_the_caller_owns_and_refuse_a_malformed_body`） |
+| POST | `[/v1]/threads/{thread_id}/runs` | `P/proxy_server.py` |  | 实现中（用例 `server::p4_wiring::interaction_and_run_routes_authenticate_refuse_bad_bodies_and_hide_unknown_ids` 覆盖部分行为） |
 
 #### Skills（API 与发现）（7 条，Rust 归属：app::platform::skills）
 
 | 方法 | 旧路径 | 来源 | 企业 | 状态 |
 |---|---|---|---|---|
-| GET | `/.well-known/agent-skills/index.json` | `P/discovery_endpoints/agent_skills_endpoints.py` |  | 未开始 |
-| GET | `/.well-known/skills/index.json` | `P/discovery_endpoints/agent_skills_endpoints.py` |  | 未开始 |
+| GET | `/.well-known/agent-skills/index.json` | `P/discovery_endpoints/agent_skills_endpoints.py` |  | 已验收（用例 `server::p4_wiring::local_skill_routes_and_public_discovery_are_served`） |
+| GET | `/.well-known/skills/index.json` | `P/discovery_endpoints/agent_skills_endpoints.py` |  | 已验收（用例 `server::p4_wiring::local_skill_routes_and_public_discovery_are_served`） |
 | GET | `/v1/skills` | `P/anthropic_endpoints/skills_endpoints.py` |  | 已验收（用例 `api_http::skills_routes::anthropic_provider_requests_are_not_handled_locally`、`api_http::skills_routes::upload_errors_are_the_documented_statuses`、`api_http::skills_routes::the_local_selector_serves_the_gateway_and_every_other_request_falls_through`） |
 | POST | `/v1/skills` | `P/anthropic_endpoints/skills_endpoints.py` |  | 已验收（用例 `api_http::skills_routes::upload_errors_are_the_documented_statuses`、`api_http::skills_routes::the_local_selector_serves_the_gateway_and_every_other_request_falls_through`） |
 | DELETE | `/v1/skills/{skill_id}` | `P/anthropic_endpoints/skills_endpoints.py` |  | 已验收（用例 `api_http::skills_routes::the_local_selector_serves_the_gateway_and_every_other_request_falls_through`） |
@@ -8288,48 +8288,48 @@ P11 已写入的正式 ADR（2026-12-02 补写）：`adr_043`（单一加密 pro
 
 | 方法 | 旧路径 | 来源 | 企业 | 状态 |
 |---|---|---|---|---|
-| GET/POST/PUT/DELETE/PATCH | `/anthropic/{endpoint:path}` | `P/pass_through_endpoints/llm_passthrough_endpoints.py` |  | 未开始 |
-| GET/POST/PUT/DELETE/PATCH | `/assemblyai/{endpoint:path}` | `P/pass_through_endpoints/llm_passthrough_endpoints.py` |  | 未开始 |
+| GET/POST/PUT/DELETE/PATCH | `/anthropic/{endpoint:path}` | `P/pass_through_endpoints/llm_passthrough_endpoints.py` |  | 已验收（用例 `api_http::passthrough_routes::builtin_provider_routes_serve_the_group_the_request_names_after_authentication`） |
+| GET/POST/PUT/DELETE/PATCH | `/assemblyai/{endpoint:path}` | `P/pass_through_endpoints/llm_passthrough_endpoints.py` |  | 已验收（用例 `api_http::passthrough_routes::builtin_provider_routes_without_a_readable_model_are_refused_before_any_upstream_call`） |
 | GET/POST/PUT/DELETE/PATCH | `/azure/{endpoint:path}` | `P/pass_through_endpoints/llm_passthrough_endpoints.py` |  | 未开始 |
 | GET/POST/PUT/DELETE/PATCH | `/azure_ai/{endpoint:path}` | `P/pass_through_endpoints/llm_passthrough_endpoints.py` |  | 未开始 |
-| GET/POST/PUT/DELETE/PATCH | `/azure_speech/{endpoint:path}` | `P/pass_through_endpoints/llm_passthrough_endpoints.py` |  | 未开始 |
+| GET/POST/PUT/DELETE/PATCH | `/azure_speech/{endpoint:path}` | `P/pass_through_endpoints/llm_passthrough_endpoints.py` |  | 已验收（用例 `api_http::passthrough_routes::builtin_provider_routes_without_a_readable_model_are_refused_before_any_upstream_call`） |
 | GET | `/backend-api/codex/{endpoint}` | `P/pass_through_endpoints/codex_passthrough_endpoints.py` |  | 未开始 |
 | POST | `/backend-api/codex/{endpoint}` | `P/pass_through_endpoints/codex_passthrough_endpoints.py` |  | 未开始 |
 | GET/POST/PUT/DELETE/PATCH | `/bedrock/{endpoint:path}` | `P/pass_through_endpoints/llm_passthrough_endpoints.py` |  | 未开始 |
-| POST | `/bespoke/v1/systemone` | `P/pass_through_endpoints/llm_passthrough_endpoints.py` |  | 未开始 |
-| GET/POST/PUT/DELETE/PATCH | `/cohere/{endpoint:path}` | `P/pass_through_endpoints/llm_passthrough_endpoints.py` |  | 未开始 |
+| POST | `/bespoke/v1/systemone` | `P/pass_through_endpoints/llm_passthrough_endpoints.py` |  | 已验收（用例 `api_http::passthrough_routes::builtin_provider_routes_serve_the_group_the_request_names_after_authentication`） |
+| GET/POST/PUT/DELETE/PATCH | `/cohere/{endpoint:path}` | `P/pass_through_endpoints/llm_passthrough_endpoints.py` |  | 已验收（用例 `api_http::passthrough_routes::builtin_provider_routes_serve_the_group_the_request_names_after_authentication`） |
 | POST | `/comprehendmedical` | `P/pass_through_endpoints/llm_passthrough_endpoints.py` |  | 未开始 |
-| POST | `/comprehendmedical/{operation}` | `P/pass_through_endpoints/llm_passthrough_endpoints.py` |  | 未开始 |
+| POST | `/comprehendmedical/{operation}` | `P/pass_through_endpoints/llm_passthrough_endpoints.py` |  | 已验收（用例 `api_http::passthrough_routes::builtin_provider_routes_without_a_readable_model_are_refused_before_any_upstream_call`） |
 | DELETE | `/config/pass_through_endpoint` | `P/pass_through_endpoints/pass_through_endpoints.py` |  | 已验收（用例 `http_identity::admin_passthrough::endpoint_reads_and_writes_do_not_reveal_other_organizations`；新路径 `DELETE`） |
 | GET | `/config/pass_through_endpoint` | `P/pass_through_endpoints/pass_through_endpoints.py` |  | 已验收（用例 `http_identity::admin_passthrough::endpoint_update_needs_the_version_last_read`、`http_identity::admin_passthrough::endpoint_reads_and_writes_do_not_reveal_other_organizations`；新路径 `GET`） |
 | POST | `/config/pass_through_endpoint` | `P/pass_through_endpoints/pass_through_endpoints.py` |  | 已验收（用例 `http_identity::admin_passthrough::endpoint_create_is_idempotent`、`http_identity::admin_passthrough::endpoint_update_needs_the_version_last_read`、`http_identity::admin_passthrough::auth_none_is_platform_global_only`；新路径 `POST`） |
 | GET | `/config/pass_through_endpoint/team/{team_id}` | `P/pass_through_endpoints/pass_through_endpoints.py` |  | 已验收（用例 `http_identity::admin_passthrough::endpoint_update_needs_the_version_last_read`、`http_identity::admin_passthrough::endpoint_reads_and_writes_do_not_reveal_other_organizations`；新路径 `GET`） |
 | POST | `/config/pass_through_endpoint/{endpoint_id}` | `P/pass_through_endpoints/pass_through_endpoints.py` |  | 已验收（用例 `http_identity::admin_passthrough::endpoint_update_needs_the_version_last_read`、`http_identity::admin_passthrough::endpoint_reads_and_writes_do_not_reveal_other_organizations`；新路径 `PATCH`） |
-| GET/POST/PUT/DELETE/PATCH | `/cursor/{endpoint:path}` | `P/pass_through_endpoints/llm_passthrough_endpoints.py` |  | 未开始 |
-| WEBSOCKET | `/deepgram/listen` | `P/pass_through_endpoints/llm_passthrough_endpoints.py` |  | 未开始 |
-| WEBSOCKET | `/deepgram/v1/listen` | `P/pass_through_endpoints/llm_passthrough_endpoints.py` |  | 未开始 |
-| GET/POST/PUT/DELETE/PATCH | `/eu.assemblyai/{endpoint:path}` | `P/pass_through_endpoints/llm_passthrough_endpoints.py` |  | 未开始 |
-| POST | `/eu_jev/v1/systemone` | `P/pass_through_endpoints/llm_passthrough_endpoints.py` |  | 未开始 |
-| GET/POST/PUT/DELETE/PATCH | `/fal_ai/{endpoint:path}` | `P/pass_through_endpoints/llm_passthrough_endpoints.py` |  | 未开始 |
-| GET/POST/PUT/DELETE/PATCH | `/gemini/{endpoint:path}` | `P/pass_through_endpoints/llm_passthrough_endpoints.py` |  | 未开始 |
+| GET/POST/PUT/DELETE/PATCH | `/cursor/{endpoint:path}` | `P/pass_through_endpoints/llm_passthrough_endpoints.py` |  | 已验收（用例 `api_http::passthrough_routes::builtin_provider_routes_without_a_readable_model_are_refused_before_any_upstream_call`） |
+| WEBSOCKET | `/deepgram/listen` | `P/pass_through_endpoints/llm_passthrough_endpoints.py` |  | 已验收（用例 `api_http::passthrough_ws_routes::ws_passthrough_unauthenticated_upgrade_refused_before_accept`） |
+| WEBSOCKET | `/deepgram/v1/listen` | `P/pass_through_endpoints/llm_passthrough_endpoints.py` |  | 已验收（用例 `api_http::passthrough_ws_routes::ws_passthrough_unauthenticated_upgrade_refused_before_accept`） |
+| GET/POST/PUT/DELETE/PATCH | `/eu.assemblyai/{endpoint:path}` | `P/pass_through_endpoints/llm_passthrough_endpoints.py` |  | 已验收（用例 `api_http::passthrough_routes::builtin_provider_routes_without_a_readable_model_are_refused_before_any_upstream_call`） |
+| POST | `/eu_jev/v1/systemone` | `P/pass_through_endpoints/llm_passthrough_endpoints.py` |  | 已验收（用例 `api_http::passthrough_routes::builtin_provider_routes_serve_the_group_the_request_names_after_authentication`） |
+| GET/POST/PUT/DELETE/PATCH | `/fal_ai/{endpoint:path}` | `P/pass_through_endpoints/llm_passthrough_endpoints.py` |  | 已验收（用例 `api_http::passthrough_routes::builtin_provider_routes_without_a_readable_model_are_refused_before_any_upstream_call`） |
+| GET/POST/PUT/DELETE/PATCH | `/gemini/{endpoint:path}` | `P/pass_through_endpoints/llm_passthrough_endpoints.py` |  | 已验收（用例 `api_http::passthrough_routes::builtin_provider_routes_serve_the_group_the_request_names_after_authentication`） |
 | GET/POST/PUT/DELETE/PATCH | `/gigachat/{endpoint:path}` | `P/pass_through_endpoints/llm_passthrough_endpoints.py` |  | 未开始 |
 | GET/POST/PUT/DELETE/PATCH | `/langfuse/{endpoint:path}` | `P/vertex_ai_endpoints/langfuse_endpoints.py` |  | 未开始 |
-| POST | `/laya/v1/systemone` | `P/pass_through_endpoints/llm_passthrough_endpoints.py` |  | 未开始 |
+| POST | `/laya/v1/systemone` | `P/pass_through_endpoints/llm_passthrough_endpoints.py` |  | 已验收（用例 `api_http::passthrough_routes::builtin_provider_routes_serve_the_group_the_request_names_after_authentication`） |
 | GET/POST/PUT/DELETE/PATCH | `/milvus/{endpoint:path}` | `P/pass_through_endpoints/llm_passthrough_endpoints.py` |  | 未开始 |
 | GET/POST/PUT/DELETE/PATCH | `/mistral/{endpoint:path}` | `P/pass_through_endpoints/llm_passthrough_endpoints.py` |  | 未开始 |
 | GET/POST/PUT/DELETE/PATCH | `/nvidia_nim/{endpoint:path}` | `P/pass_through_endpoints/llm_passthrough_endpoints.py` |  | 未开始 |
-| GET/POST/PUT/DELETE/PATCH | `/openai/{endpoint:path}` | `P/pass_through_endpoints/llm_passthrough_endpoints.py` |  | 未开始 |
-| WEBSOCKET | `/openai/{endpoint:path}` | `P/pass_through_endpoints/llm_passthrough_endpoints.py` |  | 未开始 |
+| GET/POST/PUT/DELETE/PATCH | `/openai/{endpoint:path}` | `P/pass_through_endpoints/llm_passthrough_endpoints.py` |  | 已验收（用例 `api_http::passthrough_routes::builtin_provider_routes_serve_the_group_the_request_names_after_authentication`） |
+| WEBSOCKET | `/openai/{endpoint:path}` | `P/pass_through_endpoints/llm_passthrough_endpoints.py` |  | 已验收（用例 `api_http::passthrough_ws_routes::ws_passthrough_unauthenticated_upgrade_refused_before_accept`） |
 | GET/POST/PUT/DELETE/PATCH | `/openai_passthrough/{endpoint:path}` | `P/pass_through_endpoints/openai_passthrough_endpoints.py` |  | 未开始 |
-| WEBSOCKET | `/openai_passthrough/{endpoint:path}` | `P/pass_through_endpoints/llm_passthrough_endpoints.py` |  | 未开始 |
+| WEBSOCKET | `/openai_passthrough/{endpoint:path}` | `P/pass_through_endpoints/llm_passthrough_endpoints.py` |  | 已验收（用例 `api_http::passthrough_ws_routes::ws_passthrough_unauthenticated_upgrade_refused_before_accept`） |
 | GET/POST/PUT/DELETE/PATCH | `/openrouter/{endpoint:path}` | `P/pass_through_endpoints/llm_passthrough_endpoints.py` |  | 未开始 |
-| GET/POST | `/tinyfish/{endpoint:path}` | `P/pass_through_endpoints/llm_passthrough_endpoints.py` |  | 未开始 |
+| GET/POST | `/tinyfish/{endpoint:path}` | `P/pass_through_endpoints/llm_passthrough_endpoints.py` |  | 已验收（用例 `api_http::passthrough_routes::builtin_provider_routes_without_a_readable_model_are_refused_before_any_upstream_call`） |
 | POST | `/transcribe` | `P/pass_through_endpoints/llm_passthrough_endpoints.py` |  | 未开始 |
-| POST | `/transcribe/{operation}` | `P/pass_through_endpoints/llm_passthrough_endpoints.py` |  | 未开始 |
+| POST | `/transcribe/{operation}` | `P/pass_through_endpoints/llm_passthrough_endpoints.py` |  | 已验收（用例 `api_http::passthrough_routes::builtin_provider_routes_without_a_readable_model_are_refused_before_any_upstream_call`） |
 | GET/POST/PUT/DELETE/PATCH | `/typesafe/{endpoint:path}` | `P/pass_through_endpoints/llm_passthrough_endpoints.py` |  | 未开始 |
-| GET/POST/PUT/DELETE/PATCH | `/vertex-ai/{endpoint:path}` | `P/pass_through_endpoints/llm_passthrough_endpoints.py` |  | 未开始 |
-| GET/POST/PUT/DELETE/PATCH | `/vertex_ai/discovery/{endpoint:path}` | `P/pass_through_endpoints/llm_passthrough_endpoints.py` |  | 未开始 |
-| GET/POST/PUT/DELETE/PATCH | `/vertex_ai/{endpoint:path}` | `P/pass_through_endpoints/llm_passthrough_endpoints.py` |  | 未开始 |
+| GET/POST/PUT/DELETE/PATCH | `/vertex-ai/{endpoint:path}` | `P/pass_through_endpoints/llm_passthrough_endpoints.py` |  | 已验收（用例 `api_http::passthrough_routes::builtin_provider_routes_serve_the_group_the_request_names_after_authentication`） |
+| GET/POST/PUT/DELETE/PATCH | `/vertex_ai/discovery/{endpoint:path}` | `P/pass_through_endpoints/llm_passthrough_endpoints.py` |  | 已验收（用例 `api_http::passthrough_routes::builtin_provider_routes_serve_the_group_the_request_names_after_authentication`） |
+| GET/POST/PUT/DELETE/PATCH | `/vertex_ai/{endpoint:path}` | `P/pass_through_endpoints/llm_passthrough_endpoints.py` |  | 已验收（用例 `api_http::passthrough_routes::builtin_provider_routes_serve_the_group_the_request_names_after_authentication`） |
 | GET/POST/PUT/DELETE/PATCH | `/vllm/{endpoint:path}` | `P/pass_through_endpoints/llm_passthrough_endpoints.py` |  | 未开始 |
 | GET/POST/PUT/DELETE/PATCH | `/watsonx/{endpoint:path}` | `P/pass_through_endpoints/llm_passthrough_endpoints.py` |  | 未开始 |
 
@@ -8342,25 +8342,25 @@ P11 已写入的正式 ADR（2026-12-02 补写）：`adr_043`（单一加密 pro
 | POST | `/claude_code_gateway/oauth/device_authorization` | `P/anthropic_endpoints/gateway_endpoints.py` |  | 已验收（用例 `api_http::claude_code_gateway::oauth_aliases_reach_the_canonical_authorization_server_and_issue_nothing_themselves`，用例在未合入分支 feature/p9-gateway-misc，合入后生效） |
 | POST | `/claude_code_gateway/oauth/revoke` | `P/anthropic_endpoints/gateway_endpoints.py` |  | 已验收（用例 `api_http::claude_code_gateway::oauth_aliases_reach_the_canonical_authorization_server_and_issue_nothing_themselves`，用例在未合入分支 feature/p9-gateway-misc，合入后生效） |
 | POST | `/claude_code_gateway/oauth/token` | `P/anthropic_endpoints/gateway_endpoints.py` |  | 已验收（用例 `api_http::claude_code_gateway::oauth_aliases_reach_the_canonical_authorization_server_and_issue_nothing_themselves`，用例在未合入分支 feature/p9-gateway-misc，合入后生效） |
-| POST | `/claude_code_gateway/v1/logs` | `P/anthropic_endpoints/gateway_endpoints.py` |  | 未开始 |
+| POST | `/claude_code_gateway/v1/logs` | `P/anthropic_endpoints/gateway_endpoints.py` |  | 已验收（用例 `api_http::claude_code_gateway::claude_code_gateway_telemetry_posts_are_200_discard_with_a_valid_key_and_401_without`） |
 | POST | `/claude_code_gateway/v1/messages` | `P/anthropic_endpoints/gateway_endpoints.py` |  | 已验收（用例 `api_http::claude_code_gateway::gateway_aliases_use_the_same_auth_admission_and_billing_as_the_canonical_routes`，用例在未合入分支 feature/p9-gateway-misc，合入后生效） |
 | POST | `/claude_code_gateway/v1/messages/count_tokens` | `P/anthropic_endpoints/gateway_endpoints.py` |  | 已验收（用例 `api_http::claude_code_gateway::gateway_aliases_use_the_same_auth_admission_and_billing_as_the_canonical_routes`，用例在未合入分支 feature/p9-gateway-misc，合入后生效） |
-| POST | `/claude_code_gateway/v1/metrics` | `P/anthropic_endpoints/gateway_endpoints.py` |  | 未开始 |
+| POST | `/claude_code_gateway/v1/metrics` | `P/anthropic_endpoints/gateway_endpoints.py` |  | 已验收（用例 `api_http::claude_code_gateway::claude_code_gateway_telemetry_posts_are_200_discard_with_a_valid_key_and_401_without`） |
 | GET | `/claude_code_gateway/v1/models` | `P/anthropic_endpoints/gateway_endpoints.py` |  | 已验收（用例 `api_http::claude_code_gateway::oauth_aliases_reach_the_canonical_authorization_server_and_issue_nothing_themselves`、`api_http::claude_code_gateway::gateway_aliases_use_the_same_auth_admission_and_billing_as_the_canonical_routes`，用例在未合入分支 feature/p9-gateway-misc，合入后生效） |
-| POST | `/claude_code_gateway/v1/traces` | `P/anthropic_endpoints/gateway_endpoints.py` |  | 未开始 |
+| POST | `/claude_code_gateway/v1/traces` | `P/anthropic_endpoints/gateway_endpoints.py` |  | 已验收（用例 `api_http::claude_code_gateway::claude_code_gateway_telemetry_posts_are_200_discard_with_a_valid_key_and_401_without`） |
 
 #### Claude Code 插件市场（8 条，Rust 归属：app::platform::claude_code_marketplace）
 
 | 方法 | 旧路径 | 来源 | 企业 | 状态 |
 |---|---|---|---|---|
-| GET | `/claude-code/marketplace.json` | `P/anthropic_endpoints/claude_code_endpoints/claude_code_marketplace.py` |  | 未开始 |
-| GET | `/claude-code/plugins` | `P/anthropic_endpoints/claude_code_endpoints/claude_code_marketplace.py` |  | 未开始 |
-| POST | `/claude-code/plugins` | `P/anthropic_endpoints/claude_code_endpoints/claude_code_marketplace.py` |  | 未开始 |
+| GET | `/claude-code/marketplace.json` | `P/anthropic_endpoints/claude_code_endpoints/claude_code_marketplace.py` |  | 已验收（用例 `server::p9_wiring::marketplace_serves_by_reader_and_auth_required_refuses_anonymous_and_url_keys`） |
+| GET | `/claude-code/plugins` | `P/anthropic_endpoints/claude_code_endpoints/claude_code_marketplace.py` |  | 已验收（用例 `server::p9_wiring::admin_routes_of_memories_skills_and_plugins_answer_the_platform_admin_only`） |
+| POST | `/claude-code/plugins` | `P/anthropic_endpoints/claude_code_endpoints/claude_code_marketplace.py` |  | 已验收（用例 `http_identity::admin_platform_resources::plugin_registration_maps_duplicates_and_invalid_manifests`） |
 | DELETE | `/claude-code/plugins/{plugin_name}` | `P/anthropic_endpoints/claude_code_endpoints/claude_code_marketplace.py` |  | 已验收（用例 `http_identity::admin_platform_resources::enabling_disabling_and_replacing_need_if_match`，用例在未合入分支 feature/memory-skills，合入后生效；新路径 `DELETE`） |
-| GET | `/claude-code/plugins/{plugin_name}` | `P/anthropic_endpoints/claude_code_endpoints/claude_code_marketplace.py` |  | 未开始 |
+| GET | `/claude-code/plugins/{plugin_name}` | `P/anthropic_endpoints/claude_code_endpoints/claude_code_marketplace.py` |  | 已验收（用例 `http_identity::admin_claude_code_plugin_read::reading_a_plugin_returns_its_fields_and_maps_unknown_forbidden_and_malformed_ids`） |
 | PUT | `/claude-code/plugins/{plugin_name}` | `P/anthropic_endpoints/claude_code_endpoints/claude_code_marketplace.py` |  | 已验收（用例 `http_identity::admin_platform_resources::enabling_disabling_and_replacing_need_if_match`，用例在未合入分支 feature/memory-skills，合入后生效；新路径 `PUT`） |
-| POST | `/claude-code/plugins/{plugin_name}/disable` | `P/anthropic_endpoints/claude_code_endpoints/claude_code_marketplace.py` |  | 未开始 |
-| POST | `/claude-code/plugins/{plugin_name}/enable` | `P/anthropic_endpoints/claude_code_endpoints/claude_code_marketplace.py` |  | 未开始 |
+| POST | `/claude-code/plugins/{plugin_name}/disable` | `P/anthropic_endpoints/claude_code_endpoints/claude_code_marketplace.py` |  | 已验收（用例 `http_identity::admin_platform_resources::enabling_disabling_and_replacing_need_if_match`） |
+| POST | `/claude-code/plugins/{plugin_name}/enable` | `P/anthropic_endpoints/claude_code_endpoints/claude_code_marketplace.py` |  | 已验收（用例 `http_identity::admin_platform_resources::enabling_disabling_and_replacing_need_if_match`） |
 
 #### MCP（93 条，Rust 归属：app::mcp + api-http::mcp）
 
@@ -8368,79 +8368,79 @@ P11 已写入的正式 ADR（2026-12-02 补写）：`adr_043`（单一加密 pro
 
 | 方法 | 旧路径 | 来源 | 企业 | 状态 |
 |---|---|---|---|---|
-| GET | `/.well-known/jwks.json` | `P/mcp_server/discoverable_endpoints.py` |  | 实现中（P7 Task 25b：同路径，只发布公钥；已验收待 Task 41 与 live 证据） |
-| GET | `/.well-known/litellm-cli-auth` | `P/mcp_server/discoverable_endpoints.py` |  | 实现中（P7 Task 25：同路径（CLI 登录契约，§8.27.1）；已验收待 Task 41 与 live 证据） |
-| GET | `/.well-known/oauth-authorization-server` | `P/mcp_server/byok_oauth_endpoints.py`<br>`P/mcp_server/discoverable_endpoints.py` |  | 实现中（P7 Task 25：同路径族，聚合、per-server relay 与 passthrough 三种资源形态；已验收待 Task 41 与 live 证据） |
-| GET | `/.well-known/oauth-authorization-server/mcp` | `P/mcp_server/discoverable_endpoints.py` |  | 实现中（P7 Task 25：同路径族，聚合、per-server relay 与 passthrough 三种资源形态；已验收待 Task 41 与 live 证据） |
-| GET | `/.well-known/oauth-authorization-server/mcp/{mcp_server_name}` | `P/mcp_server/discoverable_endpoints.py` |  | 实现中（P7 Task 25：同路径族，聚合、per-server relay 与 passthrough 三种资源形态；已验收待 Task 41 与 live 证据） |
-| GET | `/.well-known/oauth-authorization-server/v1/mcp/oauth` | `P/mcp_server/byok_oauth_endpoints.py` |  | 实现中（P7 Task 28：同路径（BYOK 授权服务器元数据）；已验收待 Task 41 与 live 证据） |
-| GET | `/.well-known/oauth-authorization-server/{mcp_server_name}` | `P/mcp_server/discoverable_endpoints.py` |  | 实现中（P7 Task 25：同路径族，聚合、per-server relay 与 passthrough 三种资源形态；已验收待 Task 41 与 live 证据） |
-| GET | `/.well-known/oauth-authorization-server/{mcp_server_name}/mcp` | `P/mcp_server/discoverable_endpoints.py` |  | 实现中（P7 Task 25：同路径族，聚合、per-server relay 与 passthrough 三种资源形态；已验收待 Task 41 与 live 证据） |
+| GET | `/.well-known/jwks.json` | `P/mcp_server/discoverable_endpoints.py` |  | 实现中（用例 `http_mcp::oauth::jwks_endpoint_publishes_only_public_keys`；P7 Task 25b：同路径，只发布公钥；已验收待 Task 41 与 live 证据） |
+| GET | `/.well-known/litellm-cli-auth` | `P/mcp_server/discoverable_endpoints.py` |  | 实现中（用例 `http_mcp::oauth::metadata_endpoints_use_public_base_url_never_host_header`；P7 Task 25：同路径（CLI 登录契约，§8.27.1）；已验收待 Task 41 与 live 证据） |
+| GET | `/.well-known/oauth-authorization-server` | `P/mcp_server/byok_oauth_endpoints.py`<br>`P/mcp_server/discoverable_endpoints.py` |  | 实现中（用例 `http_mcp::oauth::legacy_discovery_paths_describe_the_same_resources_as_the_bare_forms`；P7 Task 25：同路径族，聚合、per-server relay 与 passthrough 三种资源形态；已验收待 Task 41 与 live 证据） |
+| GET | `/.well-known/oauth-authorization-server/mcp` | `P/mcp_server/discoverable_endpoints.py` |  | 实现中（用例 `http_mcp::oauth::legacy_discovery_paths_describe_the_same_resources_as_the_bare_forms`；P7 Task 25：同路径族，聚合、per-server relay 与 passthrough 三种资源形态；已验收待 Task 41 与 live 证据） |
+| GET | `/.well-known/oauth-authorization-server/mcp/{mcp_server_name}` | `P/mcp_server/discoverable_endpoints.py` |  | 实现中（用例 `http_mcp::oauth::legacy_discovery_paths_describe_the_same_resources_as_the_bare_forms`；P7 Task 25：同路径族，聚合、per-server relay 与 passthrough 三种资源形态；已验收待 Task 41 与 live 证据） |
+| GET | `/.well-known/oauth-authorization-server/v1/mcp/oauth` | `P/mcp_server/byok_oauth_endpoints.py` |  | 实现中（用例 `http_mcp::oauth::byok_metadata_and_routes_are_their_own_authorization_server`；P7 Task 28：同路径（BYOK 授权服务器元数据）；已验收待 Task 41 与 live 证据） |
+| GET | `/.well-known/oauth-authorization-server/{mcp_server_name}` | `P/mcp_server/discoverable_endpoints.py` |  | 实现中（用例 `http_mcp::oauth::legacy_discovery_paths_describe_the_same_resources_as_the_bare_forms`；P7 Task 25：同路径族，聚合、per-server relay 与 passthrough 三种资源形态；已验收待 Task 41 与 live 证据） |
+| GET | `/.well-known/oauth-authorization-server/{mcp_server_name}/mcp` | `P/mcp_server/discoverable_endpoints.py` |  | 实现中（用例 `http_mcp::oauth::legacy_discovery_paths_describe_the_same_resources_as_the_bare_forms`；P7 Task 25：同路径族，聚合、per-server relay 与 passthrough 三种资源形态；已验收待 Task 41 与 live 证据） |
 | GET | `/.well-known/oauth-authorization-server/{root_path:path}/v1/mcp/oauth` | `P/mcp_server/byok_oauth_endpoints.py` |  | 实现中（P7 Task 28：同 `/.well-known/oauth-authorization-server/v1/mcp/oauth`，按 `public_base_url` 取根路径；已验收待 Task 41 与 live 证据） |
-| GET | `/.well-known/oauth-protected-resource` | `P/mcp_server/discoverable_endpoints.py` |  | 实现中（P7 Task 25：同路径族，聚合、per-server relay 与 passthrough 三种资源形态；已验收待 Task 41 与 live 证据） |
-| GET | `/.well-known/oauth-protected-resource/mcp` | `P/mcp_server/discoverable_endpoints.py` |  | 实现中（P7 Task 25：同路径族，聚合、per-server relay 与 passthrough 三种资源形态；已验收待 Task 41 与 live 证据） |
-| GET | `/.well-known/oauth-protected-resource/mcp/{mcp_server_name}` | `P/mcp_server/discoverable_endpoints.py` |  | 实现中（P7 Task 25：同路径族，聚合、per-server relay 与 passthrough 三种资源形态；已验收待 Task 41 与 live 证据） |
-| GET | `/.well-known/oauth-protected-resource/{mcp_server_name}/mcp` | `P/mcp_server/discoverable_endpoints.py` |  | 实现中（P7 Task 25：同路径族，聚合、per-server relay 与 passthrough 三种资源形态；已验收待 Task 41 与 live 证据） |
-| GET | `/.well-known/openid-configuration` | `P/mcp_server/discoverable_endpoints.py` |  | 实现中（P7 Task 25：同路径族，聚合、per-server relay 与 passthrough 三种资源形态；已验收待 Task 41 与 live 证据） |
-| GET | `/authorize` | `P/mcp_server/discoverable_endpoints.py` |  | 实现中（P7 Task 25 至 28：同路径；已验收待 Task 41 与 live 证据） |
-| POST | `/authorize/complete` | `P/mcp_server/discoverable_endpoints.py` |  | 实现中（P7 Task 25 至 28：同路径；已验收待 Task 41 与 live 证据） |
-| GET | `/authorize/flow` | `P/mcp_server/discoverable_endpoints.py` |  | 实现中（P7 Task 25 至 28：同路径；已验收待 Task 41 与 live 证据） |
-| GET | `/authorize/mcp-session` | `P/mcp_server/discoverable_endpoints.py` | 别名：与 `/authorize` 同一 handler（§8.10.12 授权入口行） | 实现中 |
+| GET | `/.well-known/oauth-protected-resource` | `P/mcp_server/discoverable_endpoints.py` |  | 实现中（用例 `http_mcp::oauth::protected_resource_metadata_per_route_shape`；P7 Task 25：同路径族，聚合、per-server relay 与 passthrough 三种资源形态；已验收待 Task 41 与 live 证据） |
+| GET | `/.well-known/oauth-protected-resource/mcp` | `P/mcp_server/discoverable_endpoints.py` |  | 实现中（用例 `http_mcp::oauth::legacy_discovery_paths_describe_the_same_resources_as_the_bare_forms`；P7 Task 25：同路径族，聚合、per-server relay 与 passthrough 三种资源形态；已验收待 Task 41 与 live 证据） |
+| GET | `/.well-known/oauth-protected-resource/mcp/{mcp_server_name}` | `P/mcp_server/discoverable_endpoints.py` |  | 实现中（用例 `http_mcp::oauth::legacy_discovery_paths_describe_the_same_resources_as_the_bare_forms`；P7 Task 25：同路径族，聚合、per-server relay 与 passthrough 三种资源形态；已验收待 Task 41 与 live 证据） |
+| GET | `/.well-known/oauth-protected-resource/{mcp_server_name}/mcp` | `P/mcp_server/discoverable_endpoints.py` |  | 实现中（用例 `http_mcp::oauth::legacy_discovery_paths_describe_the_same_resources_as_the_bare_forms`；P7 Task 25：同路径族，聚合、per-server relay 与 passthrough 三种资源形态；已验收待 Task 41 与 live 证据） |
+| GET | `/.well-known/openid-configuration` | `P/mcp_server/discoverable_endpoints.py` |  | 实现中（用例 `http_mcp::oauth::legacy_discovery_paths_describe_the_same_resources_as_the_bare_forms`；P7 Task 25：同路径族，聚合、per-server relay 与 passthrough 三种资源形态；已验收待 Task 41 与 live 证据） |
+| GET | `/authorize` | `P/mcp_server/discoverable_endpoints.py` |  | 实现中（用例 `http_mcp::oauth::authorize_routes_send_an_anonymous_browser_to_login_and_a_signed_in_one_to_the_connection_page`；P7 Task 25 至 28：同路径；已验收待 Task 41 与 live 证据） |
+| POST | `/authorize/complete` | `P/mcp_server/discoverable_endpoints.py` |  | 实现中（用例 `http_mcp::oauth::connection_page_and_complete_issue_a_single_use_code_that_token_exchanges_and_revoke_ends`；P7 Task 25 至 28：同路径；已验收待 Task 41 与 live 证据） |
+| GET | `/authorize/flow` | `P/mcp_server/discoverable_endpoints.py` |  | 实现中（用例 `http_mcp::oauth::the_connection_page_redirects_only_to_the_configured_console`；P7 Task 25 至 28：同路径；已验收待 Task 41 与 live 证据） |
+| GET | `/authorize/mcp-session` | `P/mcp_server/discoverable_endpoints.py` | 别名：与 `/authorize` 同一 handler（§8.10.12 授权入口行） | 已验收（用例 `http_mcp::oauth::the_mcp_session_authorize_alias_is_the_aggregate_authorization_entry`） |
 | GET | `/callback` | `P/mcp_server/discoverable_endpoints.py` |  | 已验收（用例 `http_mcp::oauth::bridged_server_authorizes_through_its_own_routes_and_answers_with_envelopes`） |
 | GET | `/get/mcp_semantic_filter_settings` | `P/ui_crud_endpoints/proxy_setting_endpoints.py` |  | 已验收（用例 `http_mcp::admin_me::settings_sections_share_one_document_and_one_version`；新路径 `GET`） |
 | GET | `/get/mcp_tool_search_settings` | `P/ui_crud_endpoints/proxy_setting_endpoints.py` |  | 已验收（用例 `http_mcp::admin_me::settings_sections_share_one_document_and_one_version`、`http_mcp::admin_me::legacy_me_route_parity`；新路径 `GET`） |
 | POST | `/introspect` | `P/mcp_server/discoverable_endpoints.py` |  | 已验收（用例 `http_mcp::oauth::introspect_route_needs_a_credential_and_hides_other_users_tokens`） |
 | GET/POST/PUT/DELETE/PATCH/OPTIONS/HEAD | `/mcp` | `P/proxy_server.py` |  | 已验收（用例 `http_mcp::downstream::client_supplied_session_id_is_ignored`、`http_mcp::downstream::disabled_capability_is_32601_and_absent_from_initialize`、`http_mcp::downstream::host_and_origin_are_validated`；新路径 `POST`） |
-| POST | `/mcp-rest/test/connection` | `P/mcp_server/rest_endpoints.py` |  | 实现中（P7 Task 30：同路径（管理测试接口）；已验收待 Task 41 与 live 证据） |
-| POST | `/mcp-rest/test/tools/list` | `P/mcp_server/rest_endpoints.py` |  | 实现中（P7 Task 30：同路径（管理测试接口，含 OpenAPI 预览）；已验收待 Task 41 与 live 证据） |
+| POST | `/mcp-rest/test/connection` | `P/mcp_server/rest_endpoints.py` |  | 实现中（用例 `http_mcp::admin_servers::mcp_rest_test_routes_delegate_to_the_same_use_cases_and_require_manage_capability`；P7 Task 30：同路径（管理测试接口）；已验收待 Task 41 与 live 证据） |
+| POST | `/mcp-rest/test/tools/list` | `P/mcp_server/rest_endpoints.py` |  | 实现中（用例 `http_mcp::admin_servers::mcp_rest_test_routes_delegate_to_the_same_use_cases_and_require_manage_capability`；P7 Task 30：同路径（管理测试接口，含 OpenAPI 预览）；已验收待 Task 41 与 live 证据） |
 | POST | `/mcp-rest/tools/call` | `P/mcp_server/rest_endpoints.py` |  | 已验收（用例 `http_mcp::rest::rest_errors_map_to_the_documented_statuses`、`http_mcp::rest::tools_list_and_call_use_the_same_use_cases`） |
 | GET | `/mcp-rest/tools/list` | `P/mcp_server/rest_endpoints.py` |  | 已验收（用例 `http_mcp::rest::tools_list_and_call_use_the_same_use_cases`） |
 | MOUNT | `/mcp/` | `P/mcp_server/server.py` |  | 已验收（用例 `http_mcp::downstream::all_downstream_routes_answer`；新路径 `POST`） |
 | GET | `/v1/mcp/access_groups` | `P/management_endpoints/mcp_management_endpoints.py` |  | 实现中（P7 Task 31：对应 `access-groups` 管理资源（成员 kind `mcp_server`，D5）；已验收待 Task 41 与 live 证据） |
 | GET | `/v1/mcp/discover` | `P/management_endpoints/mcp_management_endpoints.py` |  | 已验收（用例 `http_mcp::admin_me::legacy_me_route_parity`；新路径 `GET`） |
 | GET | `/mcp/enabled` | `P/mcp_server/server.py` |  | 已验收（用例 `http_mcp::downstream::all_downstream_routes_answer`） |
-| POST | `/v1/mcp/make_public` | `P/management_endpoints/mcp_management_endpoints.py` |  | 实现中（P7 Task 30：对应 server 的 `public_listing` 字段（`mcp_server:make_public`）；已验收待 Task 41 与 live 证据） |
-| MOUNT | `/mcp/mcp` | `P/mcp_server/server.py` |  | 实现中（P7 Task 21：同 `/mcp` 的别名路由；已验收待 Task 41 与 live 证据） |
-| GET | `/v1/mcp/network/client-ip` | `P/management_endpoints/mcp_management_endpoints.py` |  | 实现中（P7 Task 32：对应 `GET /admin/v1/network/client-ip`；已验收待 Task 41 与 live 证据） |
+| POST | `/v1/mcp/make_public` | `P/management_endpoints/mcp_management_endpoints.py` |  | 实现中（用例 `http_mcp::admin_servers::public_listing_needs_the_version_and_stays_with_global_servers`；P7 Task 30：对应 server 的 `public_listing` 字段（`mcp_server:make_public`）；已验收待 Task 41 与 live 证据） |
+| MOUNT | `/mcp/mcp` | `P/mcp_server/server.py` |  | 实现中（用例 `http_mcp::downstream::the_mcp_mcp_mount_is_scoped_to_the_server_named_mcp_and_needs_authentication`；P7 Task 21：同 `/mcp` 的别名路由；已验收待 Task 41 与 live 证据） |
+| GET | `/v1/mcp/network/client-ip` | `P/management_endpoints/mcp_management_endpoints.py` |  | 实现中（用例 `http_mcp::admin::client_ip_endpoint_reports_internal_cidr_hit_without_trusting_xff_from_untrusted_peer`；P7 Task 32：对应 `GET /admin/v1/network/client-ip`；已验收待 Task 41 与 live 证据） |
 | GET | `/v1/mcp/oauth/authorize` | `P/mcp_server/byok_oauth_endpoints.py` |  | 已验收（用例 `http_mcp::oauth::byok_flow_requires_a_login_session_and_answers_token_errors_as_rfc6749`） |
 | POST | `/v1/mcp/oauth/authorize` | `P/mcp_server/byok_oauth_endpoints.py` |  | 已验收（用例 `http_mcp::oauth::byok_flow_requires_a_login_session_and_answers_token_errors_as_rfc6749`） |
 | GET | `/v1/mcp/oauth/protected-resource` | `P/mcp_server/byok_oauth_endpoints.py` |  | 已验收（用例 `http_mcp::oauth::byok_metadata_and_routes_are_their_own_authorization_server`） |
 | POST | `/v1/mcp/oauth/token` | `P/mcp_server/byok_oauth_endpoints.py` |  | 已验收（用例 `http_mcp::oauth::byok_flow_requires_a_login_session_and_answers_token_errors_as_rfc6749`） |
 | GET | `/v1/mcp/openapi-registry` | `P/management_endpoints/mcp_management_endpoints.py` |  | 已验收（用例 `http_mcp::admin_me::legacy_me_route_parity`；新路径 `GET`） |
 | GET/POST/PUT/DELETE/PATCH/OPTIONS/HEAD | `/mcp/proxy` | `P/proxy_server.py` |  | 已验收（用例 `http_mcp::downstream::toolset_route_wins_over_server_route`、`http_mcp::downstream::all_downstream_routes_answer`；新路径 `POST`） |
-| GET | `/v1/mcp/registry.json` | `P/management_endpoints/mcp_management_endpoints.py` |  | 实现中（P7 Task 32：对应 `GET /registry.json`（`api_http::mcp::public`，只列全局 public server）；已验收待 Task 41 与 live 证据） |
+| GET | `/v1/mcp/registry.json` | `P/management_endpoints/mcp_management_endpoints.py` |  | 实现中（用例 `http_mcp::admin_me::public_registry_is_off_by_default_and_gated_by_the_platform_setting`；P7 Task 32：对应 `GET /registry.json`（`api_http::mcp::public`，只列全局 public server）；已验收待 Task 41 与 live 证据） |
 | GET | `/v1/mcp/server` | `P/management_endpoints/mcp_management_endpoints.py` |  | 已验收（用例 `http_mcp::servers::server_crud_rbac_global_vs_org_private`；新路径 `GET`） |
 | POST | `/v1/mcp/server` | `P/management_endpoints/mcp_management_endpoints.py` |  | 已验收（用例 `http_mcp::servers::server_crud_rbac_global_vs_org_private`、`http_mcp::admin_servers::a_saved_servers_client_needs_write_on_the_owner_and_is_stored_once_with_its_secret`、`http_mcp::servers::server_settings_are_written_by_an_update_and_the_default_group_must_be_usable_by_the_owner`，用例在未合入分支 feature/mcp-debts、feature/mcp-features，合入后生效；新路径 `POST`） |
-| PUT | `/v1/mcp/server` | `P/management_endpoints/mcp_management_endpoints.py` |  | 实现中（P7 Task 30：对应 `/admin/v1/mcp-servers`；已验收待 Task 41 与 live 证据） |
-| GET | `/v1/mcp/server/health` | `P/management_endpoints/mcp_management_endpoints.py` |  | 实现中（P7 Task 30：对应 `GET /admin/v1/mcp-servers/{id}/health`；已验收待 Task 41 与 live 证据） |
+| PUT | `/v1/mcp/server` | `P/management_endpoints/mcp_management_endpoints.py` |  | 实现中（用例 `http_mcp::servers::server_crud_rbac_global_vs_org_private`；P7 Task 30：对应 `/admin/v1/mcp-servers`；已验收待 Task 41 与 live 证据） |
+| GET | `/v1/mcp/server/health` | `P/management_endpoints/mcp_management_endpoints.py` |  | 实现中（用例 `http_mcp::admin_servers::legacy_server_capabilities_are_served_by_the_new_resources`；P7 Task 30：对应 `GET /admin/v1/mcp-servers/{id}/health`；已验收待 Task 41 与 live 证据） |
 | POST | `/v1/mcp/server/import` | `P/management_endpoints/mcp_management_endpoints.py` |  | 已验收（用例 `http_mcp::admin_servers::import_is_one_transaction_with_per_item_results_and_rolls_back_on_failure`；新路径 `POST`） |
-| POST | `/v1/mcp/server/oauth/session` | `P/management_endpoints/mcp_management_endpoints.py` |  | 实现中（P7：对应 `POST /admin/v1/mcp-server-drafts`，Redis 草稿 5 分钟、只对创建者可见、保存时迁移 OAuth 状态，用例 `http_mcp::admin_servers::{draft_is_creator_only_expires_in_5_minutes_and_never_visible_to_principals, draft_promotion_migrates_oauth_state}`；路径不同按 §2.1）。草稿的 OAuth 授权测试见下三行与 §8.10.15 |
-| GET | `/v1/mcp/server/oauth/{server_id}/authorize` | `P/management_endpoints/mcp_management_endpoints.py` |  | 实现中（P7 Task 28：对应 per-server relay 的 `GET /{s}/authorize`，`OAuthDelegate + dcr = bridge` 的 server 由已登录用户经网关跳上游授权并由 `/callback` 带回，PKCE 只接受 S256；旧系统按 server id 寻址、新系统按 server 名；未登录一律先去登录，不泄露名字是否存在；路径不同按 §2.1，用例 `app::oauth::bridge::*`、`http_mcp::oauth::bridged_server_authorizes_through_its_own_routes_and_answers_with_envelopes`）。临时 server（草稿）的授权：`POST /admin/v1/mcp-server-drafts/{id}/oauth/authorize`，创建者专用，无 client 时临时 client，上游回调走网关 `/callback`，用例 `app::mcp::draft_oauth::{a_clientless_authorization_mints_one_ephemeral_client_until_it_expires, concurrent_clientless_authorizations_register_one_client, another_user_cannot_use_a_drafts_relay, the_callback_attaches_the_token_to_the_draft_and_the_state_is_single_use, a_denied_failed_or_late_callback_attaches_nothing, an_organizations_draft_runs_only_as_a_client_of_its_own, the_return_address_must_be_a_path_of_the_console}`、`http_mcp::admin_servers::draft_oauth::a_drafts_oauth_relay_serves_its_creator_and_creates_nothing_until_the_draft_is_saved`、`infra_mcp::oauth::draft_relay::an_authorization_runs_s256_and_redeems_once_without_storing_anything` |
-| POST | `/v1/mcp/server/oauth/{server_id}/register` | `P/management_endpoints/mcp_management_endpoints.py` |  | 实现中（P7 Task 25：对应 `POST /{s}/register`，聚合与 per-server 注册都登记公共 client，redirect 规则见 §8.10.12，按 IP 限流；路径不同按 §2.1，用例 `http_mcp::oauth::registration_is_ip_rate_limited`）。旧系统的上游 DCR 转发在草稿上实现：`POST /admin/v1/mcp-server-drafts/{id}/oauth/register` 把注册转发给 server 经 RFC 9728 发现的授权服务器（redirect 恒为网关回调，拒绝按旧分类归为 400/403/502，secret 密封、不回显），结果记入草稿、保存时落 `mcp_oauth_clients`；用例 `infra_mcp::oauth::draft_relay::{registration_is_forwarded_to_the_authorization_server_the_server_names, a_confidential_registration_keeps_its_secret_out_of_debug_output, registration_refusals_are_classified_without_the_upstreams_text, no_registration_endpoint_and_hostile_endpoints_register_nothing}`、`app::mcp::draft_oauth::a_registered_client_is_attached_to_the_draft_and_its_secret_never_shown`。已保存 server 的共享 client 由草稿转正落库（"首个注册者获胜"在保存路径上由 server 唯一的 `oauth_client_id` 体现），不另设按已保存 server 的上游注册路由 |
-| POST | `/v1/mcp/server/oauth/{server_id}/token` | `P/management_endpoints/mcp_management_endpoints.py` |  | 实现中（P7 Task 28：对应 `POST /{s}/token`，网关桥码（`bridge.` 前缀）与 refresh 信封都由网关自己封装，持有它们即授权凭证，所以匿名可调；旧系统要求 refresh 走网关登录，因为上游 client secret 由网关附带，新系统的信封绑定 user 与 server，续期前重新解析用户；`authorization_code` 单次使用，redirect 与 verifier 绑定；路径不同按 §2.1，用例 `app::oauth::bridge::{bridge_code_is_single_use_and_bound_to_client_redirect_and_verifier, refresh_envelope_renews_through_the_upstream_and_maps_refusals_to_invalid_grant}`）。草稿没有 `/token` 路由：上游回调到 `/callback` 后网关自己带 verifier 兑换 code，token 只记入草稿，不经过浏览器 |
-| POST | `/v1/mcp/server/register` | `P/management_endpoints/mcp_management_endpoints.py` |  | 实现中（P7：对应 `POST /admin/v1/mcp-server-submissions`，团队成员提交、`pending_review`、不进入运行时、stdio 与平台管理员直接提交被拒；路径不同按 §2.1，用例 `http_mcp::servers::submission_goes_pending_review_invisible_and_member_cannot_review`） |
-| GET | `/v1/mcp/server/submissions` | `P/management_endpoints/mcp_management_endpoints.py` |  | 实现中（P7 Task 30：对应 `/admin/v1/mcp-server-submissions`；已验收待 Task 41 与 live 证据） |
+| POST | `/v1/mcp/server/oauth/session` | `P/management_endpoints/mcp_management_endpoints.py` |  | 已验收（用例 `http_mcp::admin_servers::draft_is_creator_only_expires_in_5_minutes_and_never_visible_to_principals`；P7：对应 `POST /admin/v1/mcp-server-drafts`，Redis 草稿 5 分钟、只对创建者可见、保存时迁移 OAuth 状态，用例 `http_mcp::admin_servers::{draft_is_creator_only_expires_in_5_minutes_and_never_visible_to_principals, draft_promotion_migrates_oauth_state}`；路径不同按 §2.1）。草稿的 OAuth 授权测试见下三行与 §8.10.15） |
+| GET | `/v1/mcp/server/oauth/{server_id}/authorize` | `P/management_endpoints/mcp_management_endpoints.py` |  | 已验收（用例 `http_mcp::oauth::bridged_server_authorizes_through_its_own_routes_and_answers_with_envelopes`；P7 Task 28：对应 per-server relay 的 `GET /{s}/authorize`，`OAuthDelegate + dcr = bridge` 的 server 由已登录用户经网关跳上游授权并由 `/callback` 带回，PKCE 只接受 S256；旧系统按 server id 寻址、新系统按 server 名；未登录一律先去登录，不泄露名字是否存在；路径不同按 §2.1，用例 `app::oauth::bridge::*`、`http_mcp::oauth::bridged_server_authorizes_through_its_own_routes_and_answers_with_envelopes`）。临时 server（草稿）的授权：`POST /admin/v1/mcp-server-drafts/{id}/oauth/authorize`，创建者专用，无 client 时临时 client，上游回调走网关 `/callback`，用例 `app::mcp::draft_oauth::{a_clientless_authorization_mints_one_ephemeral_client_until_it_expires, concurrent_clientless_authorizations_register_one_client, another_user_cannot_use_a_drafts_relay, the_callback_attaches_the_token_to_the_draft_and_the_state_is_single_use, a_denied_failed_or_late_callback_attaches_nothing, an_organizations_draft_runs_only_as_a_client_of_its_own, the_return_address_must_be_a_path_of_the_console}`、`http_mcp::admin_servers::draft_oauth::a_drafts_oauth_relay_serves_its_creator_and_creates_nothing_until_the_draft_is_saved`、`infra_mcp::oauth::draft_relay::an_authorization_runs_s256_and_redeems_once_without_storing_anything`） |
+| POST | `/v1/mcp/server/oauth/{server_id}/register` | `P/management_endpoints/mcp_management_endpoints.py` |  | 已验收（用例 `http_mcp::oauth::the_per_server_relay_routes_answer_anonymously_with_rfc6749_errors_and_register_public_clients`；P7 Task 25：对应 `POST /{s}/register`，聚合与 per-server 注册都登记公共 client，redirect 规则见 §8.10.12，按 IP 限流；路径不同按 §2.1，用例 `http_mcp::oauth::registration_is_ip_rate_limited`）。旧系统的上游 DCR 转发在草稿上实现：`POST /admin/v1/mcp-server-drafts/{id}/oauth/register` 把注册转发给 server 经 RFC 9728 发现的授权服务器（redirect 恒为网关回调，拒绝按旧分类归为 400/403/502，secret 密封、不回显），结果记入草稿、保存时落 `mcp_oauth_clients`；用例 `infra_mcp::oauth::draft_relay::{registration_is_forwarded_to_the_authorization_server_the_server_names, a_confidential_registration_keeps_its_secret_out_of_debug_output, registration_refusals_are_classified_without_the_upstreams_text, no_registration_endpoint_and_hostile_endpoints_register_nothing}`、`app::mcp::draft_oauth::a_registered_client_is_attached_to_the_draft_and_its_secret_never_shown`。已保存 server 的共享 client 由草稿转正落库（"首个注册者获胜"在保存路径上由 server 唯一的 `oauth_client_id` 体现），不另设按已保存 server 的上游注册路由） |
+| POST | `/v1/mcp/server/oauth/{server_id}/token` | `P/management_endpoints/mcp_management_endpoints.py` |  | 实现中（用例 `http_mcp::oauth::the_per_server_relay_routes_answer_anonymously_with_rfc6749_errors_and_register_public_clients`；P7 Task 28：对应 `POST /{s}/token`，网关桥码（`bridge.` 前缀）与 refresh 信封都由网关自己封装，持有它们即授权凭证，所以匿名可调；旧系统要求 refresh 走网关登录，因为上游 client secret 由网关附带，新系统的信封绑定 user 与 server，续期前重新解析用户；`authorization_code` 单次使用，redirect 与 verifier 绑定；路径不同按 §2.1，用例 `app::oauth::bridge::{bridge_code_is_single_use_and_bound_to_client_redirect_and_verifier, refresh_envelope_renews_through_the_upstream_and_maps_refusals_to_invalid_grant}`）。草稿没有 `/token` 路由：上游回调到 `/callback` 后网关自己带 verifier 兑换 code，token 只记入草稿，不经过浏览器） |
+| POST | `/v1/mcp/server/register` | `P/management_endpoints/mcp_management_endpoints.py` |  | 已验收（用例 `http_mcp::servers::submission_goes_pending_review_invisible_and_member_cannot_review`；P7：对应 `POST /admin/v1/mcp-server-submissions`，团队成员提交、`pending_review`、不进入运行时、stdio 与平台管理员直接提交被拒；路径不同按 §2.1，用例 `http_mcp::servers::submission_goes_pending_review_invisible_and_member_cannot_review`） |
+| GET | `/v1/mcp/server/submissions` | `P/management_endpoints/mcp_management_endpoints.py` |  | 实现中（用例 `http_mcp::servers::the_review_list_shows_pending_submissions_to_the_organization_administrator_only`；P7 Task 30：对应 `/admin/v1/mcp-server-submissions`；已验收待 Task 41 与 live 证据） |
 | DELETE | `/v1/mcp/server/{server_id}` | `P/management_endpoints/mcp_management_endpoints.py` |  | 已验收（用例 `http_mcp::servers::server_crud_rbac_global_vs_org_private`；新路径 `DELETE`） |
 | GET | `/v1/mcp/server/{server_id}` | `P/management_endpoints/mcp_management_endpoints.py` |  | 已验收（用例 `http_mcp::servers::server_crud_rbac_global_vs_org_private`；新路径 `GET`） |
-| PUT | `/v1/mcp/server/{server_id}/approve` | `P/management_endpoints/mcp_management_endpoints.py` |  | 实现中（P7 Task 30：对应 `POST /admin/v1/mcp-server-submissions/{id}/approve`；已验收待 Task 41 与 live 证据） |
-| DELETE | `/v1/mcp/server/{server_id}/oauth-user-credential` | `P/management_endpoints/mcp_management_endpoints.py` |  | 实现中（P7 Task 32：对应 `/admin/v1/me/mcp-servers/{id}/oauth-credential`；已验收待 Task 41 与 live 证据） |
+| PUT | `/v1/mcp/server/{server_id}/approve` | `P/management_endpoints/mcp_management_endpoints.py` |  | 实现中（用例 `http_mcp::servers::submission_goes_pending_review_invisible_and_member_cannot_review`；P7 Task 30：对应 `POST /admin/v1/mcp-server-submissions/{id}/approve`；已验收待 Task 41 与 live 证据） |
+| DELETE | `/v1/mcp/server/{server_id}/oauth-user-credential` | `P/management_endpoints/mcp_management_endpoints.py` |  | 实现中（用例 `http_mcp::admin_me::oauth_credential_delete_removes_only_the_callers_token_and_leaves_an_audit_entry`；P7 Task 32：对应 `/admin/v1/me/mcp-servers/{id}/oauth-credential`；已验收待 Task 41 与 live 证据） |
 | POST | `/v1/mcp/server/{server_id}/oauth-user-credential` | `P/management_endpoints/mcp_management_endpoints.py` |  | 实现中（P7 Task 32：对应 `/admin/v1/me/mcp-servers/{id}/oauth-credential`；已验收待 Task 41 与 live 证据） |
-| GET | `/v1/mcp/server/{server_id}/oauth-user-credential/status` | `P/management_endpoints/mcp_management_endpoints.py` |  | 实现中（P7 Task 32：对应 `GET /admin/v1/me/mcp-servers/{id}/oauth-credential/status`；已验收待 Task 41 与 live 证据） |
-| DELETE | `/v1/mcp/server/{server_id}/pin` | `P/management_endpoints/mcp_management_endpoints.py` |  | 实现中（P7 Task 30：对应 `/admin/v1/mcp-servers/{id}/pin`；已验收待 Task 41 与 live 证据） |
-| POST | `/v1/mcp/server/{server_id}/pin` | `P/management_endpoints/mcp_management_endpoints.py` |  | 实现中（P7 Task 30：对应 `/admin/v1/mcp-servers/{id}/pin`；已验收待 Task 41 与 live 证据） |
-| PUT | `/v1/mcp/server/{server_id}/reject` | `P/management_endpoints/mcp_management_endpoints.py` |  | 实现中（P7 Task 30：对应 `POST /admin/v1/mcp-server-submissions/{id}/reject`；已验收待 Task 41 与 live 证据） |
+| GET | `/v1/mcp/server/{server_id}/oauth-user-credential/status` | `P/management_endpoints/mcp_management_endpoints.py` |  | 实现中（用例 `http_mcp::admin_me::oauth_credential_status_reports_only_the_callers_own_authorization_and_never_the_secret`；P7 Task 32：对应 `GET /admin/v1/me/mcp-servers/{id}/oauth-credential/status`；已验收待 Task 41 与 live 证据） |
+| DELETE | `/v1/mcp/server/{server_id}/pin` | `P/management_endpoints/mcp_management_endpoints.py` |  | 实现中（用例 `http_mcp::admin_servers::pin_requires_credential_for_per_user_servers_409`；P7 Task 30：对应 `/admin/v1/mcp-servers/{id}/pin`；已验收待 Task 41 与 live 证据） |
+| POST | `/v1/mcp/server/{server_id}/pin` | `P/management_endpoints/mcp_management_endpoints.py` |  | 实现中（用例 `http_mcp::admin_servers::pin_requires_credential_for_per_user_servers_409`；P7 Task 30：对应 `/admin/v1/mcp-servers/{id}/pin`；已验收待 Task 41 与 live 证据） |
+| PUT | `/v1/mcp/server/{server_id}/reject` | `P/management_endpoints/mcp_management_endpoints.py` |  | 实现中（用例 `http_mcp::servers::submission_goes_pending_review_invisible_and_member_cannot_review`；P7 Task 30：对应 `POST /admin/v1/mcp-server-submissions/{id}/reject`；已验收待 Task 41 与 live 证据） |
 | DELETE | `/v1/mcp/server/{server_id}/user-credential` | `P/management_endpoints/mcp_management_endpoints.py` |  | 已验收（用例 `http_mcp::admin_me::credential_writes_carry_their_own_audit_entry_and_no_secret`、`http_mcp::admin_me::credential_write_evicts_caches_and_revokes_redis_token_cache`；新路径 `DELETE`） |
 | POST | `/v1/mcp/server/{server_id}/user-credential` | `P/management_endpoints/mcp_management_endpoints.py` |  | 已验收（用例 `http_mcp::admin_me::credential_writes_carry_their_own_audit_entry_and_no_secret`、`http_mcp::admin_me::credential_write_evicts_caches_and_revokes_redis_token_cache`；新路径 `PUT`） |
 | GET | `/v1/mcp/server/{server_id}/user-credentials` | `P/management_endpoints/mcp_management_endpoints.py` |  | 已验收（用例 `http_mcp::admin_me::user_credential_listing_is_metadata_only`、`http_mcp::admin_me::legacy_me_route_parity`；新路径 `GET`） |
 | DELETE | `/v1/mcp/server/{server_id}/user-env-vars` | `P/management_endpoints/mcp_management_endpoints.py` |  | 已验收（用例 `http_mcp::admin_me::credential_write_evicts_caches_and_revokes_redis_token_cache`；新路径 `DELETE`） |
 | GET | `/v1/mcp/server/{server_id}/user-env-vars` | `P/management_endpoints/mcp_management_endpoints.py` |  | 已验收（用例 `http_mcp::admin_me::credential_write_evicts_caches_and_revokes_redis_token_cache`；新路径 `GET`） |
 | POST | `/v1/mcp/server/{server_id}/user-env-vars` | `P/management_endpoints/mcp_management_endpoints.py` |  | 已验收（用例 `http_mcp::admin_me::credential_write_evicts_caches_and_revokes_redis_token_cache`；新路径 `PUT`） |
-| DELETE | `/v1/mcp/sessions` | `P/management_endpoints/mcp_management_endpoints.py` |  | 实现中（P7 Task 32：对应 `/admin/v1/mcp-sessions`；已验收待 Task 41 与 live 证据） |
-| GET | `/v1/mcp/sessions` | `P/management_endpoints/mcp_management_endpoints.py` |  | 实现中（P7 Task 32：对应 `/admin/v1/mcp-sessions`；已验收待 Task 41 与 live 证据） |
+| DELETE | `/v1/mcp/sessions` | `P/management_endpoints/mcp_management_endpoints.py` |  | 实现中（用例 `http_mcp::admin::sessions::sessions_delete_requires_a_selector_and_resolves_a_unique_prefix`；P7 Task 32：对应 `/admin/v1/mcp-sessions`；已验收待 Task 41 与 live 证据） |
+| GET | `/v1/mcp/sessions` | `P/management_endpoints/mcp_management_endpoints.py` |  | 实现中（用例 `http_mcp::admin::sessions::sessions_list_hides_full_session_id_and_is_org_scoped_for_org_admin`；P7 Task 32：对应 `/admin/v1/mcp-sessions`；已验收待 Task 41 与 live 证据） |
 | GET | `/mcp/sse` | `P/mcp_server/server.py` |  | 已验收（用例 `http_mcp::legacy::host_and_origin_are_validated_and_endpoint_url_is_same_origin`、`http_mcp::legacy::legacy_sessions_are_capped_per_owner`） |
-| GET | `/mcp/sse/` | `P/mcp_server/server.py` |  | 实现中（P7 Task 22：同 `/mcp/sse`；已验收待 Task 41 与 live 证据） |
+| GET | `/mcp/sse/` | `P/mcp_server/server.py` |  | 实现中（用例 `http_mcp::legacy::trailing_slash_sse_routes_open_a_stream_and_accept_messages`；P7 Task 22：同 `/mcp/sse`；已验收待 Task 41 与 live 证据） |
 | POST | `/mcp/sse/messages` | `P/mcp_server/server.py` |  | 已验收（用例 `http_mcp::legacy::sse_endpoint_event_and_messages_roundtrip`） |
-| POST | `/mcp/sse/messages/` | `P/mcp_server/server.py` |  | 实现中（P7 Task 22：同 `/mcp/sse/messages`；已验收待 Task 41 与 live 证据） |
+| POST | `/mcp/sse/messages/` | `P/mcp_server/server.py` |  | 实现中（用例 `http_mcp::legacy::trailing_slash_sse_routes_open_a_stream_and_accept_messages`；P7 Task 22：同 `/mcp/sse/messages`；已验收待 Task 41 与 live 证据） |
 | GET | `/v1/mcp/tools` | `P/management_endpoints/mcp_management_endpoints.py` |  | 已验收（用例 `http_mcp::admin_catalog::toolset_legacy_route_parity`；新路径 `GET`） |
 | GET | `/v1/mcp/toolset` | `P/management_endpoints/mcp_management_endpoints.py` |  | 已验收（用例 `http_mcp::servers::toolset_replace_needs_the_version_and_every_write_is_audited`、`http_mcp::admin_catalog::toolset_legacy_route_parity`；新路径 `GET`） |
 | POST | `/v1/mcp/toolset` | `P/management_endpoints/mcp_management_endpoints.py` |  | 已验收（用例 `http_mcp::servers::toolset_replace_needs_the_version_and_every_write_is_audited`、`http_mcp::admin_catalog::toolset_legacy_route_parity`；新路径 `POST`） |
@@ -8452,9 +8452,9 @@ P11 已写入的正式 ADR（2026-12-02 补写）：`adr_043`（单一加密 pro
 | MOUNT | `/mcp/{mcp_server_name}/mcp` | `P/mcp_server/server.py` |  | 已验收（用例 `http_mcp::downstream::toolset_route_wins_over_server_route`、`http_mcp::downstream::all_downstream_routes_answer`；新路径 `POST`） |
 | GET | `/oauth/client-metadata.json` | `P/mcp_server/discoverable_endpoints.py` |  | 已验收（用例 `http_mcp::oauth::client_metadata_document_names_the_callback_and_needs_an_https_base`） |
 | POST | `/register` | `P/mcp_server/discoverable_endpoints.py` |  | 已验收（用例 `http_mcp::oauth::registration_is_ip_rate_limited`、`http_mcp::oauth::bridged_server_authorizes_through_its_own_routes_and_answers_with_envelopes`） |
-| POST | `/revoke` | `P/mcp_server/discoverable_endpoints.py` |  | 实现中（P7 Task 25 至 28：同路径；已验收待 Task 41 与 live 证据） |
+| POST | `/revoke` | `P/mcp_server/discoverable_endpoints.py` |  | 实现中（用例 `http_mcp::oauth::connection_page_and_complete_issue_a_single_use_code_that_token_exchanges_and_revoke_ends`；P7 Task 25 至 28：同路径；已验收待 Task 41 与 live 证据） |
 | POST | `/token` | `P/mcp_server/discoverable_endpoints.py` |  | 已验收（用例 `http_mcp::oauth::idjag_and_token_exchange_issue_gateway_credentials_through_the_token_route`） |
-| GET/POST/PUT/DELETE/PATCH/OPTIONS/HEAD | `/toolset/{toolset_name}/mcp` | `P/proxy_server.py` |  | 实现中（P7 Task 21、31：toolset 作用域路由；已验收待 Task 41 与 live 证据） |
+| GET/POST/PUT/DELETE/PATCH/OPTIONS/HEAD | `/toolset/{toolset_name}/mcp` | `P/proxy_server.py` |  | 实现中（用例 `http_mcp::downstream::the_toolset_route_refuses_every_method_before_the_service_runs_a_tool`；P7 Task 21、31：toolset 作用域路由；已验收待 Task 41 与 live 证据） |
 | PATCH | `/update/mcp_semantic_filter_settings` | `P/ui_crud_endpoints/proxy_setting_endpoints.py` |  | 已验收（用例 `http_mcp::admin_me::settings_sections_share_one_document_and_one_version`；新路径 `PUT`） |
 | PATCH | `/update/mcp_tool_search_settings` | `P/ui_crud_endpoints/proxy_setting_endpoints.py` |  | 已验收（用例 `http_mcp::admin_me::settings_sections_share_one_document_and_one_version`、`http_mcp::admin_me::legacy_me_route_parity`；新路径 `PUT`） |
 | GET | `/{mcp_server_name}/authorize` | `P/mcp_server/discoverable_endpoints.py` |  | 已验收（用例 `http_mcp::oauth::bridged_server_authorizes_through_its_own_routes_and_answers_with_envelopes`） |
@@ -8466,28 +8466,28 @@ P11 已写入的正式 ADR（2026-12-02 补写）：`adr_043`（单一加密 pro
 
 | 方法 | 旧路径 | 来源 | 企业 | 状态 |
 |---|---|---|---|---|
-| POST | `/v1/a2a/discover` | `P/a2a/endpoints.py` |  | 未开始 |
-| POST | `/a2a/{agent_id}` | `P/agent_endpoints/a2a_endpoints.py` |  | 未开始 |
+| POST | `/v1/a2a/discover` | `P/a2a/endpoints.py` |  | 已验收（用例 `http_identity::admin_agents::make_public_needs_if_match_delete_answers_no_content_and_refusals_keep_their_codes`） |
+| POST | `/a2a/{agent_id}` | `P/agent_endpoints/a2a_endpoints.py` |  | 已验收（用例 `api_http::a2a_routes::every_route_authenticates_and_the_card_names_the_gateway`） |
 | GET | `/a2a/{agent_id}/.well-known/agent-card.json` | `P/agent_endpoints/a2a_endpoints.py` |  | 已验收（用例 `api_http::a2a_routes::every_route_authenticates_and_the_card_names_the_gateway`） |
-| GET | `/a2a/{agent_id}/.well-known/agent.json` | `P/agent_endpoints/a2a_endpoints.py` |  | 未开始 |
-| POST | `[/v1]/a2a/{agent_id}/message/send` | `P/agent_endpoints/a2a_endpoints.py` |  | 未开始 |
+| GET | `/a2a/{agent_id}/.well-known/agent.json` | `P/agent_endpoints/a2a_endpoints.py` |  | 已验收（用例 `api_http::a2a_routes::every_route_authenticates_and_the_card_names_the_gateway`） |
+| POST | `[/v1]/a2a/{agent_id}/message/send` | `P/agent_endpoints/a2a_endpoints.py` |  | 已验收（用例 `api_http::a2a_routes::every_route_authenticates_and_the_card_names_the_gateway`） |
 | GET | `/v1/agents` | `P/agent_endpoints/endpoints.py` |  | 已验收（用例 `api_http::agents_list_routes::the_agent_listing_authenticates_parses_its_query_and_shows_no_secret`） |
-| POST | `/v1/agents` | `P/agent_endpoints/endpoints.py` |  | 未开始 |
-| GET | `/v1/agents/identity/providers` | `P/agent_endpoints/endpoints.py` |  | 未开始 |
-| POST | `/v1/agents/make_public` | `P/agent_endpoints/endpoints.py` |  | 未开始 |
-| DELETE | `/v1/agents/{agent_id}` | `P/agent_endpoints/endpoints.py` |  | 未开始 |
-| GET | `/v1/agents/{agent_id}` | `P/agent_endpoints/endpoints.py` |  | 未开始 |
-| PATCH | `/v1/agents/{agent_id}` | `P/agent_endpoints/endpoints.py` |  | 未开始 |
-| PUT | `/v1/agents/{agent_id}` | `P/agent_endpoints/endpoints.py` |  | 未开始 |
-| GET | `/v1/agents/{agent_id}/identity` | `P/agent_endpoints/endpoints.py` |  | 未开始 |
-| POST | `/v1/agents/{agent_id}/kill_switch` | `P/agent_endpoints/endpoints.py` |  | 未开始 |
-| POST | `/v1/agents/{agent_id}/make_public` | `P/agent_endpoints/endpoints.py` |  | 未开始 |
+| POST | `/v1/agents` | `P/agent_endpoints/endpoints.py` |  | 已验收（用例 `http_identity::admin_agents::create_passes_the_idempotency_key_and_a_digest_that_ignores_secret_values`） |
+| GET | `/v1/agents/identity/providers` | `P/agent_endpoints/endpoints.py` |  | 已验收（用例 `http_identity::admin_routing_subscriptions::a_binding_needs_a_trusted_issuer_of_the_owner_scope_and_the_owners_authority`） |
+| POST | `/v1/agents/make_public` | `P/agent_endpoints/endpoints.py` |  | 已验收（用例 `http_identity::admin_agents::make_public_needs_if_match_delete_answers_no_content_and_refusals_keep_their_codes`） |
+| DELETE | `/v1/agents/{agent_id}` | `P/agent_endpoints/endpoints.py` |  | 已验收（用例 `http_identity::admin_agents::make_public_needs_if_match_delete_answers_no_content_and_refusals_keep_their_codes`） |
+| GET | `/v1/agents/{agent_id}` | `P/agent_endpoints/endpoints.py` |  | 已验收（用例 `http_identity::admin_agents::a_read_never_shows_a_header_value_a_credential_or_a_query_secret`） |
+| PATCH | `/v1/agents/{agent_id}` | `P/agent_endpoints/endpoints.py` |  | 已验收（用例 `http_identity::admin_agents::an_update_needs_if_match_and_maps_credential_fields_to_edits`） |
+| PUT | `/v1/agents/{agent_id}` | `P/agent_endpoints/endpoints.py` |  | 已验收（用例 `http_identity::admin_agents::an_update_needs_if_match_and_maps_credential_fields_to_edits`） |
+| GET | `/v1/agents/{agent_id}/identity` | `P/agent_endpoints/endpoints.py` |  | 已验收（用例 `http_identity::admin_routing_subscriptions::an_agent_is_bound_and_rebound_by_its_owner_with_the_revision_rising`） |
+| POST | `/v1/agents/{agent_id}/kill_switch` | `P/agent_endpoints/endpoints.py` |  | 已验收（用例 `http_identity::admin_agents::the_kill_switch_answers_with_the_webhook_outcome_status`） |
+| POST | `/v1/agents/{agent_id}/make_public` | `P/agent_endpoints/endpoints.py` |  | 已验收（用例 `http_identity::admin_agents::make_public_needs_if_match_delete_answers_no_content_and_refusals_keep_their_codes`） |
 
 #### Agent traces（OTLP 接收与查询）（9 条，Rust 归属：app::platform::traces）
 
 | 方法 | 旧路径 | 来源 | 企业 | 状态 |
 |---|---|---|---|---|
-| POST | `/v1/logs` | `P/tracing_endpoints.py` |  | 未开始 |
+| POST | `/v1/logs` | `P/tracing_endpoints.py` |  | 已验收（用例 `api_http::traces_routes::the_trace_reads_and_the_telemetry_intake_share_the_paths_without_overlapping`） |
 | GET | `/v1/traces` | `P/tracing_endpoints.py` |  | 已验收（用例 `api_http::traces_routes::trace_routes_are_authenticated_scoped_and_carry_no_body`） |
 | POST | `/v1/traces` | `P/tracing_endpoints.py` |  | 已验收（用例 `api_http::traces_routes::trace_routes_are_authenticated_scoped_and_carry_no_body`） |
 | GET | `/v1/traces/agents` | `P/tracing_endpoints.py` |  | 已验收（用例 `api_http::traces_routes::trace_routes_are_authenticated_scoped_and_carry_no_body`） |
@@ -8526,31 +8526,31 @@ P11 已写入的正式 ADR（2026-12-02 补写）：`adr_043`（单一加密 pro
 |---|---|---|---|---|
 | POST | `[/v1]/decisions` | `P/decisions_endpoints/endpoints.py` |  | 已验收（用例 `api_http::decisions::extraction_is_open_to_any_key_but_needs_one`、`api_http::decisions::every_path_serves_its_endpoint_and_answers_in_the_callers_format`） |
 | POST | `[/v1]/extraction` | `P/decisions_endpoints/endpoints.py` |  | 已验收（用例 `api_http::decisions::extraction_is_open_to_any_key_but_needs_one`） |
-| POST | `[/v1]/systemone` | `P/decisions_endpoints/endpoints.py` |  | 未开始 |
+| POST | `[/v1]/systemone` | `P/decisions_endpoints/endpoints.py` |  | 已验收（用例 `api_http::decisions::every_path_serves_its_endpoint_and_answers_in_the_callers_format`） |
 
 #### Guardrails（24 条，Rust 归属：app::guardrails）
 
 | 方法 | 旧路径 | 来源 | 企业 | 状态 |
 |---|---|---|---|---|
-| POST | `/apply_guardrail` | `P/guardrails/guardrail_endpoints.py` |  | 未开始 |
+| POST | `/apply_guardrail` | `P/guardrails/guardrail_endpoints.py` |  | 已验收（用例 `api_http::apply_guardrail::the_edge_authenticates_parses_strictly_and_renders_the_envelope`） |
 | POST | `/guardrails` | `P/guardrails/guardrail_endpoints.py` |  | 已验收（用例 `api_http::guardrails::org_admin_instance_goes_pending_and_global_approval_flips_it`；新路径 `POST`） |
-| POST | `/guardrails/apply_guardrail` | `P/guardrails/guardrail_endpoints.py` |  | 未开始 |
+| POST | `/guardrails/apply_guardrail` | `P/guardrails/guardrail_endpoints.py` |  | 已验收（用例 `api_http::apply_guardrail::the_edge_authenticates_parses_strictly_and_renders_the_envelope`） |
 | GET | `/guardrails/list` | `P/guardrails/guardrail_endpoints.py` |  | 已验收（用例 `api_http::guardrails::org_admin_instance_goes_pending_and_global_approval_flips_it`；新路径 `GET`） |
 | POST | `/guardrails/register` | `P/guardrails/guardrail_endpoints.py` |  | 已验收（用例 `api_http::guardrails::org_admin_instance_goes_pending_and_global_approval_flips_it`；新路径 `POST`） |
 | GET | `/guardrails/submissions` | `P/guardrails/guardrail_endpoints.py` |  | 已验收（用例 `api_http::guardrails::org_admin_instance_goes_pending_and_global_approval_flips_it`；新路径 `GET`） |
 | GET | `/guardrails/submissions/{guardrail_id}` | `P/guardrails/guardrail_endpoints.py` |  | 已验收（用例 `api_http::guardrails::org_admin_instance_goes_pending_and_global_approval_flips_it`；新路径 `GET`） |
 | POST | `/guardrails/submissions/{guardrail_id}/approve` | `P/guardrails/guardrail_endpoints.py` |  | 已验收（用例 `api_http::guardrails::org_admin_instance_goes_pending_and_global_approval_flips_it`；新路径 `POST`） |
 | POST | `/guardrails/submissions/{guardrail_id}/reject` | `P/guardrails/guardrail_endpoints.py` |  | 已验收（用例 `api_http::guardrails::org_admin_instance_goes_pending_and_global_approval_flips_it`；新路径 `POST`） |
-| POST | `/guardrails/test_custom_code` | `P/guardrails/guardrail_endpoints.py` |  | 未开始 |
-| GET | `/guardrails/ui/add_guardrail_settings` | `P/guardrails/guardrail_endpoints.py` |  | 未开始 |
+| POST | `/guardrails/test_custom_code` | `P/guardrails/guardrail_endpoints.py` |  | 已验收（用例 `api_http::guardrails::test_endpoint_does_not_bill_and_runs_the_draft_once`） |
+| GET | `/guardrails/ui/add_guardrail_settings` | `P/guardrails/guardrail_endpoints.py` |  | 已验收（用例 `api_http::guardrails::driver_listing_matches_the_manifest_and_marks_p7_owned_entries`） |
 | GET | `/guardrails/ui/category_yaml/{category_name}` | `P/guardrails/guardrail_endpoints.py` |  | 已验收（用例 `api_http::guardrail_lists::shipped_files_are_readable_and_a_shipped_category_passes_validation`；新路径 `GET`） |
 | GET | `/guardrails/ui/major_airlines` | `P/guardrails/guardrail_endpoints.py` |  | 已验收（用例 `api_http::guardrail_lists::shipped_files_are_readable_and_a_shipped_category_passes_validation`；新路径 `GET`） |
-| GET | `/guardrails/ui/provider_specific_params` | `P/guardrails/guardrail_endpoints.py` |  | 未开始 |
+| GET | `/guardrails/ui/provider_specific_params` | `P/guardrails/guardrail_endpoints.py` |  | 已验收（用例 `api_http::guardrails::driver_listing_matches_the_manifest_and_marks_p7_owned_entries`） |
 | GET | `/guardrails/usage/detail/{guardrail_id}` | `P/guardrails/usage_endpoints.py` |  | 已验收（用例 `api_http::guardrail_lists::result_log_pages_cover_every_row_once_and_respect_organizations`、`api_http::guardrail_lists::recorded_verdicts_reach_the_usage_api_through_the_consumer`、`api_http::guardrail_lists::usage_is_scoped_to_the_organizations_the_caller_reads`；新路径 `GET`） |
 | GET | `/guardrails/usage/logs` | `P/guardrails/usage_endpoints.py` |  | 已验收（用例 `api_http::guardrail_lists::result_log_pages_cover_every_row_once_and_respect_organizations`、`api_http::guardrail_lists::recorded_verdicts_reach_the_usage_api_through_the_consumer`；新路径 `GET`） |
 | GET | `/guardrails/usage/overview` | `P/guardrails/usage_endpoints.py` |  | 已验收（用例 `api_http::guardrail_lists::recorded_verdicts_reach_the_usage_api_through_the_consumer`、`api_http::guardrail_lists::usage_is_scoped_to_the_organizations_the_caller_reads`；新路径 `GET`） |
 | POST | `/guardrails/validate_blocked_words_file` | `P/guardrails/guardrail_endpoints.py` |  | 已验收（用例 `api_http::guardrail_lists::shipped_files_are_readable_and_a_shipped_category_passes_validation`；新路径 `POST`） |
-| DELETE | `/guardrails/{guardrail_id}` | `P/guardrails/guardrail_endpoints.py` |  | 未开始 |
+| DELETE | `/guardrails/{guardrail_id}` | `P/guardrails/guardrail_endpoints.py` |  | 已验收（用例 `api_http::guardrails::delete_removes_the_guardrail_only_for_its_owner_and_audits_and_publishes`） |
 | GET | `/guardrails/{guardrail_id}` | `P/guardrails/guardrail_endpoints.py` |  | 已验收（用例 `api_http::guardrails::org_admin_instance_goes_pending_and_global_approval_flips_it`；新路径 `GET`） |
 | PATCH | `/guardrails/{guardrail_id}` | `P/guardrails/guardrail_endpoints.py` |  | 已验收（用例 `api_http::guardrails::org_admin_instance_goes_pending_and_global_approval_flips_it`；新路径 `PATCH`） |
 | PUT | `/guardrails/{guardrail_id}` | `P/guardrails/guardrail_endpoints.py` |  | 已验收（用例 `api_http::guardrails::org_admin_instance_goes_pending_and_global_approval_flips_it`；新路径 `PATCH`） |
@@ -8571,7 +8571,7 @@ P11 已写入的正式 ADR（2026-12-02 补写）：`adr_043`（单一加密 pro
 | GET | `/policies/list` | `P/policy_engine/policy_endpoints.py` |  | 已验收（用例 `http_identity::admin_policies::another_orgs_rows_do_not_exist_and_global_writes_need_the_platform`、`http_identity::admin_policies::create_read_list_and_status_show_what_was_written`；新路径 `GET`） |
 | DELETE | `/policies/name/{policy_name}/all-versions` | `P/policy_engine/policy_endpoints.py` |  | 未开始 |
 | GET | `/policies/name/{policy_name}/versions` | `P/policy_engine/policy_endpoints.py` |  | 已验收（用例 `http_identity::admin_policies::create_read_list_and_status_show_what_was_written`；新路径 `GET`） |
-| POST | `/policies/name/{policy_name}/versions` | `P/policy_engine/policy_endpoints.py` |  | 未开始 |
+| POST | `/policies/name/{policy_name}/versions` | `P/policy_engine/policy_endpoints.py` |  | 已验收（用例 `http_identity::admin_policies::posting_a_policy_with_an_existing_name_appends_the_next_version_for_a_writer_only`） |
 | POST | `/policies/resolve` | `P/policy_engine/policy_resolve_endpoints.py` |  | 已验收（用例 `http_identity::admin_policies::resolve_preview_shows_what_a_request_would_get_and_fails_closed`；新路径 `POST`） |
 | POST | `/policies/test-pipeline` | `P/policy_engine/policy_endpoints.py` |  | 已验收（用例 `http_identity::admin_policies::test_pipeline_validates_the_pipeline_and_runs_it_for_the_callers_org`；新路径 `POST`） |
 | GET | `/policies/usage/overview` | `P/guardrails/usage_endpoints.py` |  | 已验收（用例 `http_identity::admin_policies::compare_resolved_guardrails_and_overview_read_what_the_rows_say`；新路径 `GET`） |
@@ -8579,14 +8579,14 @@ P11 已写入的正式 ADR（2026-12-02 补写）：`adr_043`（单一加密 pro
 | GET | `/policies/{policy_id}` | `P/policy_engine/policy_endpoints.py` |  | 已验收（用例 `http_identity::admin_policies::another_orgs_rows_do_not_exist_and_global_writes_need_the_platform`、`http_identity::admin_policies::create_read_list_and_status_show_what_was_written`、`http_identity::admin_policies::compare_resolved_guardrails_and_overview_read_what_the_rows_say`；新路径 `GET`） |
 | PUT | `/policies/{policy_id}` | `P/policy_engine/policy_endpoints.py` |  | 已验收（用例 `http_identity::admin_policies::patch_and_status_need_if_match_and_each_failure_has_its_status`；新路径 `PATCH`） |
 | GET | `/policies/{policy_id}/resolved-guardrails` | `P/policy_engine/policy_endpoints.py` |  | 已验收（用例 `http_identity::admin_policies::compare_resolved_guardrails_and_overview_read_what_the_rows_say`；新路径 `GET`） |
-| PUT | `/policies/{policy_id}/status` | `P/policy_engine/policy_endpoints.py` |  | 未开始 |
+| PUT | `/policies/{policy_id}/status` | `P/policy_engine/policy_endpoints.py` |  | 已验收（用例 `http_identity::admin_policies::put_status_walks_draft_to_published_to_production_for_a_writer_only`） |
 | GET | `/policy/info/{policy_name}` | `P/management_endpoints/policy_endpoints/endpoints.py` |  | 已验收（用例 `http_identity::admin_policies::another_orgs_rows_do_not_exist_and_global_writes_need_the_platform`、`http_identity::admin_policies::create_read_list_and_status_show_what_was_written`、`http_identity::admin_policies::compare_resolved_guardrails_and_overview_read_what_the_rows_say`；新路径 `GET`） |
 | GET | `/policy/list` | `P/management_endpoints/policy_endpoints/endpoints.py` |  | 已验收（用例 `http_identity::admin_policies::another_orgs_rows_do_not_exist_and_global_writes_need_the_platform`、`http_identity::admin_policies::create_read_list_and_status_show_what_was_written`；新路径 `GET`） |
-| GET | `/policy/templates` | `P/management_endpoints/policy_endpoints/endpoints.py` |  | 未开始 |
-| POST | `/policy/templates/enrich` | `P/management_endpoints/policy_endpoints/endpoints.py` |  | 未开始 |
-| POST | `/policy/templates/enrich/stream` | `P/management_endpoints/policy_endpoints/endpoints.py` |  | 未开始 |
-| POST | `/policy/templates/suggest` | `P/management_endpoints/policy_endpoints/endpoints.py` |  | 未开始 |
-| POST | `/policy/templates/test` | `P/management_endpoints/policy_endpoints/endpoints.py` |  | 未开始 |
+| GET | `/policy/templates` | `P/management_endpoints/policy_endpoints/endpoints.py` |  | 已验收（用例 `http_identity::admin_policy_templates::get_policy_templates_lists_the_built_ins_for_an_admin_and_refuses_a_member`） |
+| POST | `/policy/templates/enrich` | `P/management_endpoints/policy_endpoints/endpoints.py` |  | 已验收（用例 `http_identity::admin_policy_templates::post_policy_templates_enrich_fills_definitions_with_discovered_names`） |
+| POST | `/policy/templates/enrich/stream` | `P/management_endpoints/policy_endpoints/endpoints.py` |  | 实现中（用例 `http_identity::admin_policy_templates::post_policy_templates_enrich_fills_definitions_with_discovered_names` 覆盖部分行为） |
+| POST | `/policy/templates/suggest` | `P/management_endpoints/policy_endpoints/endpoints.py` |  | 已验收（用例 `http_identity::admin_policy_templates::post_policy_templates_suggest_keeps_only_real_template_ids_and_maps_refusals`） |
+| POST | `/policy/templates/test` | `P/management_endpoints/policy_endpoints/endpoints.py` |  | 已验收（用例 `http_identity::admin_policy_templates::post_policy_templates_test_runs_content_filters_only_and_folds_to_the_worst_action`） |
 | POST | `/policy/test` | `P/management_endpoints/policy_endpoints/endpoints.py` |  | 未开始 |
 | POST | `/policy/validate` | `P/management_endpoints/policy_endpoints/endpoints.py` |  | 未开始 |
 | POST | `/utils/test_policies_and_guardrails` | `P/management_endpoints/policy_endpoints/endpoints.py` |  | 已验收（用例 `http_identity::admin_policies::test_pipeline_validates_the_pipeline_and_runs_it_for_the_callers_org`；新路径 `POST`） |
@@ -8597,14 +8597,14 @@ P11 已写入的正式 ADR（2026-12-02 补写）：`adr_043`（单一加密 pro
 |---|---|---|---|---|
 | POST | `/prompts` | `P/prompts/prompt_endpoints.py` |  | 已验收（用例 `http_identity::admin_prompts::put_and_patch_need_if_match_and_a_stale_one_is_a_conflict`、`http_identity::admin_prompts::create_read_list_and_versions_show_what_was_written`、`http_identity::admin_prompts::writes_are_mapped_to_their_statuses`；新路径 `POST`） |
 | GET | `/prompts/list` | `P/prompts/prompt_endpoints.py` |  | 已验收（用例 `http_identity::admin_prompts::create_read_list_and_versions_show_what_was_written`、`http_identity::admin_prompts::writes_are_mapped_to_their_statuses`；新路径 `GET`） |
-| POST | `/prompts/test` | `P/prompts/prompt_endpoints.py` |  | 未开始 |
-| DELETE | `/prompts/{prompt_id}` | `P/prompts/prompt_endpoints.py` |  | 未开始 |
+| POST | `/prompts/test` | `P/prompts/prompt_endpoints.py` |  | 已验收（用例 `http_identity::admin_prompts::test_and_convert_answer_without_storing_anything`） |
+| DELETE | `/prompts/{prompt_id}` | `P/prompts/prompt_endpoints.py` |  | 已验收（用例 `http_identity::admin_prompts::deleting_a_prompt_removes_it_and_its_versions_and_only_a_writer_may`） |
 | GET | `/prompts/{prompt_id}` | `P/prompts/prompt_endpoints.py` |  | 已验收（用例 `http_identity::admin_prompts::create_read_list_and_versions_show_what_was_written`、`http_identity::admin_prompts::writes_are_mapped_to_their_statuses`；新路径 `GET`） |
 | PATCH | `/prompts/{prompt_id}` | `P/prompts/prompt_endpoints.py` |  | 已验收（用例 `http_identity::admin_prompts::put_and_patch_need_if_match_and_a_stale_one_is_a_conflict`；新路径 `PATCH`） |
 | PUT | `/prompts/{prompt_id}` | `P/prompts/prompt_endpoints.py` |  | 已验收（用例 `http_identity::admin_prompts::put_and_patch_need_if_match_and_a_stale_one_is_a_conflict`；新路径 `PUT`） |
 | GET | `/prompts/{prompt_id}/info` | `P/prompts/prompt_endpoints.py` |  | 已验收（用例 `http_identity::admin_prompts::create_read_list_and_versions_show_what_was_written`、`http_identity::admin_prompts::writes_are_mapped_to_their_statuses`；新路径 `GET`） |
 | GET | `/prompts/{prompt_id}/versions` | `P/prompts/prompt_endpoints.py` |  | 已验收（用例 `http_identity::admin_prompts::create_read_list_and_versions_show_what_was_written`；新路径 `GET`） |
-| POST | `/utils/dotprompt_json_converter` | `P/prompts/prompt_endpoints.py` |  | 未开始 |
+| POST | `/utils/dotprompt_json_converter` | `P/prompts/prompt_endpoints.py` |  | 已验收（用例 `http_identity::admin_prompts::convert_dotprompt_splits_front_matter_and_rejects_bad_yaml_and_alias_bombs`） |
 
 #### Tool 管理与策略（8 条，Rust 归属：app::admin::tools）
 
@@ -8659,9 +8659,9 @@ P11 已写入的正式 ADR（2026-12-02 补写）：`adr_043`（单一加密 pro
 | POST | `/scim/v2/placeholders/{user_id}/merge` | `P/management_endpoints/scim/scim_v2.py` | ENT | 已验收（P6，Task 29 管理面，Task 31 接入 server；新路径 `POST /admin/v1/user-identities/merge`） |
 | POST | `/session/logout` | `P/management_endpoints/session_endpoints.py` |  | 已验收（P6，Task 28 路由与用例，Task 31 接入 server；新路径 `POST /auth/v1/logout`） |
 | GET | `/sso/callback` | `P/management_endpoints/ui_sso.py` |  | 已验收（P6，Task 28 路由与用例，Task 31 接入 server；新路径 `GET /auth/v1/oidc/callback`；Keycloak live 用例按 E-LIVE-1 登记欠账） |
-| POST | `/sso/cli/complete/{login_id}` | `P/management_endpoints/ui_sso.py` |  | 未开始（P7，D29） |
-| GET | `/sso/cli/poll/{key_id}` | `P/management_endpoints/ui_sso.py` |  | 未开始（P7，D29） |
-| POST | `/sso/cli/start` | `P/management_endpoints/ui_sso.py` |  | 未开始（P7，D29） |
+| POST | `/sso/cli/complete/{login_id}` | `P/management_endpoints/ui_sso.py` |  | 已验收（用例 `http_mcp::oauth::cli_login::device_login_over_http_is_polled_pending_approved_then_redeemed_once`） |
+| GET | `/sso/cli/poll/{key_id}` | `P/management_endpoints/ui_sso.py` |  | 已验收（用例 `http_mcp::oauth::cli_login::device_login_over_http_is_polled_pending_approved_then_redeemed_once`） |
+| POST | `/sso/cli/start` | `P/management_endpoints/ui_sso.py` |  | 已验收（用例 `http_mcp::oauth::cli_login::device_login_over_http_is_polled_pending_approved_then_redeemed_once`） |
 | GET | `/sso/debug/callback` | `P/management_endpoints/ui_sso.py` |  | 已验收（P6，Task 29 管理面，Task 31 接入 server；新路径 `GET /auth/v1/oidc/debug/callback`；Keycloak live 用例按 E-LIVE-1 登记欠账） |
 | GET | `/sso/debug/login` | `P/management_endpoints/ui_sso.py` | ENT | 已验收（P6，Task 29 管理面，Task 31 接入 server；新路径 `GET /admin/v1/identity-providers/{id}/debug-login`；Keycloak live 用例按 E-LIVE-1 登记欠账） |
 | GET | `/sso/get/ui_settings` | `P/management_endpoints/ui_sso.py` |  | 已验收（P6，Task 28 路由与用例，Task 31 接入 server；新路径 `GET /auth/v1/providers`） |
@@ -8693,22 +8693,22 @@ P11 已写入的正式 ADR（2026-12-02 补写）：`adr_043`（单一加密 pro
 
 | 方法 | 旧路径 | 来源 | 企业 | 状态 |
 |---|---|---|---|---|
-| GET | `/key/aliases` | `P/management_endpoints/key_management_endpoints.py` |  | 未开始 |
+| GET | `/key/aliases` | `P/management_endpoints/key_management_endpoints.py` |  | 已验收（用例 `http_identity::admin_legacy_management_routes::key_list_alias_search_and_info_show_each_caller_only_its_visible_keys`） |
 | POST | `/key/block` | `P/management_endpoints/key_management_endpoints.py` |  | 已验收（用例 `http_identity::admin_keys::rotate_claim_revoke_block_unblock_flow`；新路径 `POST`） |
-| POST | `/key/bulk_update` | `P/management_endpoints/key_management_endpoints.py` |  | 未开始 |
+| POST | `/key/bulk_update` | `P/management_endpoints/key_management_endpoints.py` |  | 已验收（用例 `http_identity::admin_keys::bulk_update_applies_each_item_alone_and_a_retry_cannot_apply_twice`） |
 | POST | `/key/delete` | `P/management_endpoints/key_management_endpoints.py` |  | 已验收（用例 `http_identity::admin_keys::rotate_claim_revoke_block_unblock_flow`；新路径 `POST`） |
 | POST | `/key/generate` | `P/management_endpoints/key_management_endpoints.py` |  | 已验收（用例 `http_identity::admin_keys::create_requires_idempotency_key_and_returns_the_secret_exactly_once`、`http_identity::admin_routing_subscriptions::an_agent_key_needs_the_agent_and_its_owner_to_match_the_keys_organization`，用例在未合入分支 feature/routing-subscriptions，合入后生效；新路径 `POST`） |
 | POST | `/key/health` | `P/management_endpoints/key_management_endpoints.py` |  | 未开始 |
 | GET | `/key/info` | `P/management_endpoints/key_management_endpoints.py` |  | 已验收（用例 `http_identity::admin_keys::opting_a_key_out_of_global_guardrails_needs_an_organization_admin`，用例在未合入分支 feature/p6-p8-residuals，合入后生效；新路径 `GET`） |
-| GET | `/key/list` | `P/management_endpoints/key_management_endpoints.py` |  | 未开始 |
-| POST | `/key/regenerate` | `P/management_endpoints/key_management_endpoints.py` | ENT | 未开始 |
+| GET | `/key/list` | `P/management_endpoints/key_management_endpoints.py` |  | 已验收（用例 `http_identity::admin_legacy_management_routes::key_list_alias_search_and_info_show_each_caller_only_its_visible_keys`） |
+| POST | `/key/regenerate` | `P/management_endpoints/key_management_endpoints.py` | ENT | 已验收（用例 `http_identity::admin_legacy_management_routes::key_rotation_and_update_answer_alike_for_community_lapsed_and_licensed_gateways`） |
 | POST | `/key/service-account/generate` | `P/management_endpoints/key_management_endpoints.py` |  | 已验收（用例 `http_identity::admin_keys::create_requires_idempotency_key_and_returns_the_secret_exactly_once`、`http_identity::admin_routing_subscriptions::an_agent_key_needs_the_agent_and_its_owner_to_match_the_keys_organization`，用例在未合入分支 feature/routing-subscriptions，合入后生效；新路径 `POST`） |
 | POST | `/key/unblock` | `P/management_endpoints/key_management_endpoints.py` |  | 已验收（用例 `http_identity::admin_keys::rotate_claim_revoke_block_unblock_flow`；新路径 `POST`） |
-| POST | `/key/update` | `P/management_endpoints/key_management_endpoints.py` | ENT | 未开始 |
-| POST | `/key/{key:path}/regenerate` | `P/management_endpoints/key_management_endpoints.py` | ENT | 未开始 |
-| POST | `/key/{key:path}/reset_spend` | `P/management_endpoints/key_management_endpoints.py` |  | 未开始 |
-| POST | `/team/key/bulk_update` | `P/management_endpoints/key_management_endpoints.py` |  | 未开始 |
-| POST | `/v2/key/info` | `P/management_endpoints/key_management_endpoints.py` |  | 未开始 |
+| POST | `/key/update` | `P/management_endpoints/key_management_endpoints.py` | ENT | 已验收（用例 `http_identity::admin_legacy_management_routes::key_rotation_and_update_answer_alike_for_community_lapsed_and_licensed_gateways`） |
+| POST | `/key/{key:path}/regenerate` | `P/management_endpoints/key_management_endpoints.py` | ENT | 已验收（用例 `http_identity::admin_legacy_management_routes::key_rotation_and_update_answer_alike_for_community_lapsed_and_licensed_gateways`） |
+| POST | `/key/{key:path}/reset_spend` | `P/management_endpoints/key_management_endpoints.py` |  | 已验收（用例 `http_identity::admin_legacy_management_routes::reset_spend_is_a_credit_on_the_key_and_membership_accounts_for_administrators_only`） |
+| POST | `/team/key/bulk_update` | `P/management_endpoints/key_management_endpoints.py` |  | 已验收（用例 `http_identity::admin_legacy_management_routes::team_key_bulk_update_edits_visible_keys_and_refuses_foreign_items_alone`） |
+| POST | `/v2/key/info` | `P/management_endpoints/key_management_endpoints.py` |  | 已验收（用例 `http_identity::admin_legacy_management_routes::key_list_alias_search_and_info_show_each_caller_only_its_visible_keys`） |
 
 #### Users / Teams / Orgs / Customers / Projects（68 条，Rust 归属：app::admin::tenancy）
 
@@ -8719,69 +8719,69 @@ P11 已写入的正式 ADR（2026-12-02 补写）：`adr_043`（单一加密 pro
 | GET | `/customer/info` | `P/management_endpoints/customer_endpoints.py` |  | 已验收（用例 `http_identity::admin_tenancy_objects::tags_end_users_and_templates_round_trip_with_hidden_foreign_rows`；新路径 `GET`） |
 | GET | `/customer/list` | `P/management_endpoints/customer_endpoints.py` |  | 已验收（用例 `http_identity::admin_tenancy_objects::tags_end_users_and_templates_round_trip_with_hidden_foreign_rows`；新路径 `GET`） |
 | POST | `/customer/new` | `P/management_endpoints/customer_endpoints.py` |  | 已验收（用例 `http_identity::admin_tenancy_objects::tags_end_users_and_templates_round_trip_with_hidden_foreign_rows`；新路径 `POST`） |
-| POST | `/customer/unblock` | `P/management_endpoints/customer_endpoints.py` |  | 未开始 |
-| POST | `/customer/update` | `P/management_endpoints/customer_endpoints.py` |  | 未开始 |
+| POST | `/customer/unblock` | `P/management_endpoints/customer_endpoints.py` |  | 已验收（用例 `http_identity::admin_legacy_management_routes::end_user_unblock_and_limit_policy_are_version_checked_and_scoped_to_the_organization`） |
+| POST | `/customer/update` | `P/management_endpoints/customer_endpoints.py` |  | 已验收（用例 `http_identity::admin_legacy_management_routes::end_user_unblock_and_limit_policy_are_version_checked_and_scoped_to_the_organization`） |
 | POST | `/end_user/block` | `P/management_endpoints/customer_endpoints.py` |  | 已验收（用例 `http_identity::admin_tenancy_objects::tags_end_users_and_templates_round_trip_with_hidden_foreign_rows`；新路径 `POST`） |
 | POST | `/end_user/delete` | `P/management_endpoints/customer_endpoints.py` |  | 已验收（用例 `http_identity::admin_tenancy_objects::tags_end_users_and_templates_round_trip_with_hidden_foreign_rows`；新路径 `DELETE`） |
 | GET | `/end_user/info` | `P/management_endpoints/customer_endpoints.py` |  | 已验收（用例 `http_identity::admin_tenancy_objects::tags_end_users_and_templates_round_trip_with_hidden_foreign_rows`；新路径 `GET`） |
 | GET | `/end_user/list` | `P/management_endpoints/customer_endpoints.py` |  | 已验收（用例 `http_identity::admin_tenancy_objects::tags_end_users_and_templates_round_trip_with_hidden_foreign_rows`；新路径 `GET`） |
 | POST | `/end_user/new` | `P/management_endpoints/customer_endpoints.py` |  | 已验收（用例 `http_identity::admin_tenancy_objects::tags_end_users_and_templates_round_trip_with_hidden_foreign_rows`；新路径 `POST`） |
-| POST | `/end_user/unblock` | `P/management_endpoints/customer_endpoints.py` |  | 未开始 |
-| POST | `/end_user/update` | `P/management_endpoints/customer_endpoints.py` |  | 未开始 |
+| POST | `/end_user/unblock` | `P/management_endpoints/customer_endpoints.py` |  | 已验收（用例 `http_identity::admin_legacy_management_routes::end_user_unblock_and_limit_policy_are_version_checked_and_scoped_to_the_organization`） |
+| POST | `/end_user/update` | `P/management_endpoints/customer_endpoints.py` |  | 已验收（用例 `http_identity::admin_legacy_management_routes::end_user_unblock_and_limit_policy_are_version_checked_and_scoped_to_the_organization`） |
 | POST | `/management/v1/teams/{team_id}/members/bulk_delete` | `P/management_endpoints/management_v1/teams.py` |  | 待核实（拟不适用，待 waiver：one DELETE per membership; the bulk form of members is the addition only (design 8.11.2)；依据 tests/test_suite/fixtures/admin/parity 的 g27 行） |
 | POST | `/management/v1/teams/{team_id}/members/bulk_update` | `P/management_endpoints/management_v1/teams.py` |  | 待核实（拟不适用，待 waiver：one PATCH per membership; the bulk form of members is the addition only (design 8.11.2)；依据 tests/test_suite/fixtures/admin/parity 的 g27 行） |
-| POST | `/management/v1/users/bulk` | `P/management_endpoints/management_v1/users.py` | ENT | 未开始 |
+| POST | `/management/v1/users/bulk` | `P/management_endpoints/management_v1/users.py` | ENT | 已验收（用例 `http_identity::admin_legacy_management_routes::user_routes_answer_alike_for_community_lapsed_and_licensed_gateways`） |
 | POST | `/management/v1/users/bulk_delete` | `P/management_endpoints/management_v1/users.py` |  | 待核实（拟不适用，待 waiver：one DELETE per user; the bulk forms of users are creation and update (design 8.11.2)；依据 tests/test_suite/fixtures/admin/parity 的 g27 行） |
-| GET | `/management/v1/users/me` | `P/management/users/endpoints.py` |  | 未开始 |
-| DELETE | `/organization/delete` | `P/management_endpoints/organization_endpoints.py` | ENT | 未开始 |
-| GET | `/organization/info` | `P/management_endpoints/organization_endpoints.py` | ENT | 未开始 |
-| POST | `/organization/info` | `P/management_endpoints/organization_endpoints.py` | ENT | 未开始 |
-| GET | `/organization/list` | `P/management_endpoints/organization_endpoints.py` | ENT | 未开始 |
-| POST | `/organization/member_add` | `P/management_endpoints/organization_endpoints.py` | ENT | 未开始 |
-| DELETE | `/organization/member_delete` | `P/management_endpoints/organization_endpoints.py` | ENT | 未开始 |
-| PATCH | `/organization/member_update` | `P/management_endpoints/organization_endpoints.py` | ENT | 未开始 |
-| POST | `/organization/new` | `P/management_endpoints/organization_endpoints.py` | ENT | 未开始 |
-| PATCH | `/organization/update` | `P/management_endpoints/organization_endpoints.py` | ENT | 未开始 |
-| DELETE | `/project/delete` | `E/proxy/management_endpoints/project_endpoints.py` | ENT | 未开始 |
-| GET | `/project/info` | `E/proxy/management_endpoints/project_endpoints.py` | ENT | 未开始 |
-| GET | `/project/list` | `E/proxy/management_endpoints/project_endpoints.py` | ENT | 未开始 |
-| POST | `/project/new` | `E/proxy/management_endpoints/project_endpoints.py` | ENT | 未开始 |
-| POST | `/project/update` | `E/proxy/management_endpoints/project_endpoints.py` | ENT | 未开始 |
+| GET | `/management/v1/users/me` | `P/management/users/endpoints.py` |  | 已验收（用例 `http_identity::admin_legacy_management_routes::me_reports_the_callers_own_user_team_and_role`） |
+| DELETE | `/organization/delete` | `P/management_endpoints/organization_endpoints.py` | ENT | 已验收（用例 `http_identity::admin_legacy_management_routes::organization_and_project_routes_answer_alike_for_community_lapsed_and_licensed_gateways`） |
+| GET | `/organization/info` | `P/management_endpoints/organization_endpoints.py` | ENT | 已验收（用例 `http_identity::admin_legacy_management_routes::organization_and_project_routes_answer_alike_for_community_lapsed_and_licensed_gateways`） |
+| POST | `/organization/info` | `P/management_endpoints/organization_endpoints.py` | ENT | 已验收（用例 `http_identity::admin_legacy_management_routes::organization_and_project_routes_answer_alike_for_community_lapsed_and_licensed_gateways`） |
+| GET | `/organization/list` | `P/management_endpoints/organization_endpoints.py` | ENT | 已验收（用例 `http_identity::admin_legacy_management_routes::organization_and_project_routes_answer_alike_for_community_lapsed_and_licensed_gateways`） |
+| POST | `/organization/member_add` | `P/management_endpoints/organization_endpoints.py` | ENT | 已验收（用例 `http_identity::admin_legacy_management_routes::organization_and_project_routes_answer_alike_for_community_lapsed_and_licensed_gateways`） |
+| DELETE | `/organization/member_delete` | `P/management_endpoints/organization_endpoints.py` | ENT | 已验收（用例 `http_identity::admin_legacy_management_routes::organization_and_project_routes_answer_alike_for_community_lapsed_and_licensed_gateways`） |
+| PATCH | `/organization/member_update` | `P/management_endpoints/organization_endpoints.py` | ENT | 已验收（用例 `http_identity::admin_legacy_management_routes::organization_and_project_routes_answer_alike_for_community_lapsed_and_licensed_gateways`） |
+| POST | `/organization/new` | `P/management_endpoints/organization_endpoints.py` | ENT | 已验收（用例 `http_identity::admin_legacy_management_routes::organization_and_project_routes_answer_alike_for_community_lapsed_and_licensed_gateways`） |
+| PATCH | `/organization/update` | `P/management_endpoints/organization_endpoints.py` | ENT | 已验收（用例 `http_identity::admin_legacy_management_routes::organization_and_project_routes_answer_alike_for_community_lapsed_and_licensed_gateways`） |
+| DELETE | `/project/delete` | `E/proxy/management_endpoints/project_endpoints.py` | ENT | 已验收（用例 `http_identity::admin_legacy_management_routes::organization_and_project_routes_answer_alike_for_community_lapsed_and_licensed_gateways`） |
+| GET | `/project/info` | `E/proxy/management_endpoints/project_endpoints.py` | ENT | 已验收（用例 `http_identity::admin_legacy_management_routes::organization_and_project_routes_answer_alike_for_community_lapsed_and_licensed_gateways`） |
+| GET | `/project/list` | `E/proxy/management_endpoints/project_endpoints.py` | ENT | 已验收（用例 `http_identity::admin_legacy_management_routes::organization_and_project_routes_answer_alike_for_community_lapsed_and_licensed_gateways`） |
+| POST | `/project/new` | `E/proxy/management_endpoints/project_endpoints.py` | ENT | 已验收（用例 `http_identity::admin_legacy_management_routes::organization_and_project_routes_answer_alike_for_community_lapsed_and_licensed_gateways`） |
+| POST | `/project/update` | `E/proxy/management_endpoints/project_endpoints.py` | ENT | 已验收（用例 `http_identity::admin_legacy_management_routes::organization_and_project_routes_answer_alike_for_community_lapsed_and_licensed_gateways`） |
 | GET | `/team/available` | `P/management_endpoints/team_endpoints.py` |  | 已验收（用例 `http_identity::admin_tenancy::teams_list_filters_by_organization_inside_the_callers_visible_scope`，用例在未合入分支 feature/console-routes，合入后生效；新路径 `GET`） |
 | POST | `/team/block` | `P/management_endpoints/team_endpoints.py` |  | 已验收（用例 `http_identity::admin_tenancy::teams_crud_block_and_cascade_conflict_lists_the_blocker`；新路径 `POST`） |
-| POST | `/team/bulk_member_add` | `P/management_endpoints/team_endpoints.py` |  | 未开始 |
+| POST | `/team/bulk_member_add` | `P/management_endpoints/team_endpoints.py` |  | 已验收（用例 `http_identity::admin_legacy_management_routes::team_routes_answer_alike_for_community_lapsed_and_licensed_gateways`） |
 | POST | `/team/delete` | `P/management_endpoints/team_endpoints.py` |  | 已验收（用例 `http_identity::admin_tenancy::teams_crud_block_and_cascade_conflict_lists_the_blocker`；新路径 `DELETE`） |
 | GET | `/team/filter/ui` | `P/management_endpoints/team_endpoints.py` |  | 已验收（用例 `http_identity::admin_tenancy::teams_list_filters_by_organization_inside_the_callers_visible_scope`，用例在未合入分支 feature/console-routes，合入后生效；新路径 `GET`） |
-| GET | `/team/info` | `P/management_endpoints/team_endpoints.py` |  | 未开始 |
+| GET | `/team/info` | `P/management_endpoints/team_endpoints.py` |  | 已验收（用例 `http_identity::admin_legacy_management_routes::team_routes_answer_alike_for_community_lapsed_and_licensed_gateways`） |
 | GET | `/team/list` | `P/management_endpoints/team_endpoints.py` |  | 已验收（用例 `http_identity::admin_tenancy::teams_list_filters_by_organization_inside_the_callers_visible_scope`，用例在未合入分支 feature/console-routes，合入后生效；新路径 `GET`） |
-| POST | `/team/member_add` | `P/management_endpoints/team_endpoints.py` | ENT | 未开始 |
+| POST | `/team/member_add` | `P/management_endpoints/team_endpoints.py` | ENT | 已验收（用例 `http_identity::admin_legacy_management_routes::team_routes_answer_alike_for_community_lapsed_and_licensed_gateways`） |
 | POST | `/team/member_delete` | `P/management_endpoints/team_endpoints.py` |  | 已验收（用例 `http_identity::admin_tenancy::projects_members_and_limit_policy_versions`；新路径 `DELETE`） |
-| POST | `/team/member_update` | `P/management_endpoints/team_endpoints.py` | ENT | 未开始 |
+| POST | `/team/member_update` | `P/management_endpoints/team_endpoints.py` | ENT | 已验收（用例 `http_identity::admin_legacy_management_routes::team_routes_answer_alike_for_community_lapsed_and_licensed_gateways`） |
 | GET | `/team/metadata_schema` | `P/management_endpoints/team_endpoints.py` |  | 待核实（拟不适用，待 waiver：a team has typed fields, not free-form metadata, so there is no schema to describe (design 8.11.2)；依据 tests/test_suite/fixtures/admin/parity 的 g27 行） |
-| POST | `/team/model/add` | `P/management_endpoints/team_endpoints.py` |  | 未开始 |
-| POST | `/team/model/delete` | `P/management_endpoints/team_endpoints.py` |  | 未开始 |
-| POST | `/team/new` | `P/management_endpoints/team_endpoints.py` | ENT | 未开始 |
+| POST | `/team/model/add` | `P/management_endpoints/team_endpoints.py` |  | 已验收（用例 `http_identity::admin_legacy_management_routes::team_routes_answer_alike_for_community_lapsed_and_licensed_gateways`） |
+| POST | `/team/model/delete` | `P/management_endpoints/team_endpoints.py` |  | 已验收（用例 `http_identity::admin_legacy_management_routes::team_routes_answer_alike_for_community_lapsed_and_licensed_gateways`） |
+| POST | `/team/new` | `P/management_endpoints/team_endpoints.py` | ENT | 已验收（用例 `http_identity::admin_legacy_management_routes::team_routes_answer_alike_for_community_lapsed_and_licensed_gateways`） |
 | POST | `/team/permissions_bulk_update` | `P/management_endpoints/team_endpoints.py` |  | 待核实（拟不适用，待 waiver：the permissions of a plain member are a read-only static set per role (OD-19)；依据 tests/test_suite/fixtures/admin/parity 的 g27 行） |
-| GET | `/team/permissions_list` | `P/management_endpoints/team_endpoints.py` |  | 未开始 |
+| GET | `/team/permissions_list` | `P/management_endpoints/team_endpoints.py` |  | 已验收（用例 `http_identity::admin_legacy_management_routes::team_routes_answer_alike_for_community_lapsed_and_licensed_gateways`） |
 | POST | `/team/permissions_update` | `P/management_endpoints/team_endpoints.py` |  | 待核实（拟不适用，待 waiver：the permissions of a plain member are a read-only static set per role (OD-19)；依据 tests/test_suite/fixtures/admin/parity 的 g27 行） |
 | POST | `/team/unblock` | `P/management_endpoints/team_endpoints.py` |  | 已验收（用例 `http_identity::admin_tenancy::teams_crud_block_and_cascade_conflict_lists_the_blocker`；新路径 `POST`） |
-| POST | `/team/update` | `P/management_endpoints/team_endpoints.py` | ENT | 未开始 |
-| PATCH | `/team/{team_id}` | `P/management_endpoints/team_endpoints.py` |  | 未开始 |
+| POST | `/team/update` | `P/management_endpoints/team_endpoints.py` | ENT | 已验收（用例 `http_identity::admin_legacy_management_routes::team_routes_answer_alike_for_community_lapsed_and_licensed_gateways`） |
+| PATCH | `/team/{team_id}` | `P/management_endpoints/team_endpoints.py` |  | 已验收（用例 `http_identity::admin_legacy_management_routes::team_routes_answer_alike_for_community_lapsed_and_licensed_gateways`） |
 | POST | `/team/{team_id}/member/{user_id}/reset_budget` | `P/management_endpoints/team_endpoints.py` |  | 待核实（拟不适用，待 waiver：budget periods are calendar-aligned in UTC (design 8.2), there is no manual period reset; a credit goes through budget-adjustments；依据 tests/test_suite/fixtures/admin/parity 的 g27 行） |
-| POST | `/team/{team_id}/member/{user_id}/reset_spend` | `P/management_endpoints/team_endpoints.py` |  | 未开始 |
-| GET | `/team/{team_id}/members/me` | `P/management_endpoints/team_endpoints.py` |  | 未开始 |
+| POST | `/team/{team_id}/member/{user_id}/reset_spend` | `P/management_endpoints/team_endpoints.py` |  | 已验收（用例 `http_identity::admin_legacy_management_routes::reset_spend_is_a_credit_on_the_key_and_membership_accounts_for_administrators_only`） |
+| GET | `/team/{team_id}/members/me` | `P/management_endpoints/team_endpoints.py` |  | 已验收（用例 `http_identity::admin_legacy_management_routes::me_reports_the_callers_own_user_team_and_role`） |
 | GET | `/user/available_roles` | `P/management_endpoints/internal_user_endpoints.py` |  | 已验收（用例 `http_identity::admin_tenancy_objects::grants_access_groups_and_meta_roles`；新路径 `GET`） |
-| GET | `/user/available_users` | `E/proxy/management_endpoints/internal_user_endpoints.py` | ENT | 未开始 |
-| POST | `/user/bulk_update` | `P/management_endpoints/internal_user_endpoints.py` |  | 未开始 |
-| POST | `/user/delete` | `P/management_endpoints/internal_user_endpoints.py` |  | 未开始 |
-| GET | `/user/filter/ui` | `P/management_endpoints/internal_user_endpoints.py` |  | 未开始 |
-| GET | `/user/info` | `P/management_endpoints/internal_user_endpoints.py` |  | 未开始 |
-| GET | `/user/list` | `P/management_endpoints/internal_user_endpoints.py` |  | 未开始 |
-| POST | `/user/new` | `P/management_endpoints/internal_user_endpoints.py` | ENT | 未开始 |
-| POST | `/user/update` | `P/management_endpoints/internal_user_endpoints.py` |  | 未开始 |
-| PATCH | `/v2/organization/{organization_id}` | `P/management_endpoints/organization_endpoints.py` | ENT | 未开始 |
+| GET | `/user/available_users` | `E/proxy/management_endpoints/internal_user_endpoints.py` | ENT | 已验收（用例 `http_identity::admin_legacy_management_routes::user_routes_answer_alike_for_community_lapsed_and_licensed_gateways`） |
+| POST | `/user/bulk_update` | `P/management_endpoints/internal_user_endpoints.py` |  | 已验收（用例 `http_identity::admin_legacy_management_routes::user_routes_answer_alike_for_community_lapsed_and_licensed_gateways`） |
+| POST | `/user/delete` | `P/management_endpoints/internal_user_endpoints.py` |  | 已验收（用例 `http_identity::admin_legacy_management_routes::user_routes_answer_alike_for_community_lapsed_and_licensed_gateways`） |
+| GET | `/user/filter/ui` | `P/management_endpoints/internal_user_endpoints.py` |  | 已验收（用例 `http_identity::admin_legacy_management_routes::user_routes_answer_alike_for_community_lapsed_and_licensed_gateways`） |
+| GET | `/user/info` | `P/management_endpoints/internal_user_endpoints.py` |  | 已验收（用例 `http_identity::admin_legacy_management_routes::user_routes_answer_alike_for_community_lapsed_and_licensed_gateways`） |
+| GET | `/user/list` | `P/management_endpoints/internal_user_endpoints.py` |  | 已验收（用例 `http_identity::admin_legacy_management_routes::user_routes_answer_alike_for_community_lapsed_and_licensed_gateways`） |
+| POST | `/user/new` | `P/management_endpoints/internal_user_endpoints.py` | ENT | 已验收（用例 `http_identity::admin_legacy_management_routes::user_routes_answer_alike_for_community_lapsed_and_licensed_gateways`） |
+| POST | `/user/update` | `P/management_endpoints/internal_user_endpoints.py` |  | 已验收（用例 `http_identity::admin_legacy_management_routes::user_routes_answer_alike_for_community_lapsed_and_licensed_gateways`） |
+| PATCH | `/v2/organization/{organization_id}` | `P/management_endpoints/organization_endpoints.py` | ENT | 已验收（用例 `http_identity::admin_legacy_management_routes::organization_and_project_routes_answer_alike_for_community_lapsed_and_licensed_gateways`） |
 | GET | `/v2/team/list` | `P/management_endpoints/team_endpoints.py` |  | 已验收（用例 `http_identity::admin_tenancy::teams_list_filters_by_organization_inside_the_callers_visible_scope`，用例在未合入分支 feature/console-routes，合入后生效；新路径 `GET`） |
-| GET | `/v2/user/info` | `P/management_endpoints/internal_user_endpoints.py` |  | 未开始 |
+| GET | `/v2/user/info` | `P/management_endpoints/internal_user_endpoints.py` |  | 已验收（用例 `http_identity::admin_legacy_management_routes::user_routes_answer_alike_for_community_lapsed_and_licensed_gateways`） |
 
 #### Models / Credentials / Access groups（45 条，Rust 归属：app::admin::models）
 
@@ -8791,46 +8791,46 @@ P11 已写入的正式 ADR（2026-12-02 补写）：`adr_043`（单一加密 pro
 | POST | `/v1/access_group` | `P/management_endpoints/access_group_endpoints.py` |  | 已验收（用例 `http_identity::admin_tenancy_objects::grants_access_groups_and_meta_roles`；新路径 `POST`） |
 | GET | `/access_group/list` | `P/management_endpoints/model_access_group_management_endpoints.py` |  | 已验收（用例 `http_identity::admin_tenancy_objects::grants_access_groups_and_meta_roles`；新路径 `GET`） |
 | POST | `/access_group/new` | `P/management_endpoints/model_access_group_management_endpoints.py` |  | 已验收（用例 `http_identity::admin_tenancy_objects::grants_access_groups_and_meta_roles`；新路径 `POST`） |
-| DELETE | `/v1/access_group/{access_group_id}` | `P/management_endpoints/access_group_endpoints.py` |  | 未开始 |
+| DELETE | `/v1/access_group/{access_group_id}` | `P/management_endpoints/access_group_endpoints.py` |  | 已验收（用例 `http_identity::admin_models::legacy_routes::access_group_rename_and_delete_serve_every_legacy_family`） |
 | GET | `/v1/access_group/{access_group_id}` | `P/management_endpoints/access_group_endpoints.py` |  | 已验收（用例 `http_identity::admin_tenancy_objects::grants_access_groups_and_meta_roles`；新路径 `GET`） |
-| PUT | `/v1/access_group/{access_group_id}` | `P/management_endpoints/access_group_endpoints.py` |  | 未开始 |
+| PUT | `/v1/access_group/{access_group_id}` | `P/management_endpoints/access_group_endpoints.py` |  | 已验收（用例 `http_identity::admin_models::legacy_routes::access_group_rename_and_delete_serve_every_legacy_family`） |
 | DELETE | `/access_group/{access_group}/budget` | `P/management_endpoints/model_access_group_management_endpoints.py` |  | 待核实（拟不适用，待 waiver：an access group holds no limit; limits live on the grantee and in limit-policy templates (design 8.11.2)；依据 tests/test_suite/fixtures/admin/parity 的 g28 行） |
 | GET | `/access_group/{access_group}/budget` | `P/management_endpoints/model_access_group_management_endpoints.py` |  | 待核实（拟不适用，待 waiver：an access group holds no limit; limits live on the grantee and in limit-policy templates (design 8.11.2)；依据 tests/test_suite/fixtures/admin/parity 的 g28 行） |
 | PUT | `/access_group/{access_group}/budget` | `P/management_endpoints/model_access_group_management_endpoints.py` |  | 待核实（拟不适用，待 waiver：an access group holds no limit; limits live on the grantee and in limit-policy templates (design 8.11.2)；依据 tests/test_suite/fixtures/admin/parity 的 g28 行） |
-| DELETE | `/access_group/{access_group}/delete` | `P/management_endpoints/model_access_group_management_endpoints.py` |  | 未开始 |
+| DELETE | `/access_group/{access_group}/delete` | `P/management_endpoints/model_access_group_management_endpoints.py` |  | 已验收（用例 `http_identity::admin_models::legacy_routes::access_group_rename_and_delete_serve_every_legacy_family`） |
 | GET | `/access_group/{access_group}/info` | `P/management_endpoints/model_access_group_management_endpoints.py` |  | 已验收（用例 `http_identity::admin_tenancy_objects::grants_access_groups_and_meta_roles`；新路径 `GET`） |
-| PUT | `/access_group/{access_group}/update` | `P/management_endpoints/model_access_group_management_endpoints.py` |  | 未开始 |
+| PUT | `/access_group/{access_group}/update` | `P/management_endpoints/model_access_group_management_endpoints.py` |  | 已验收（用例 `http_identity::admin_models::legacy_routes::access_group_rename_and_delete_serve_every_legacy_family`） |
 | GET | `/credentials` | `P/credential_endpoints/endpoints.py` |  | 已验收（用例 `http_identity::admin_models::org_admin_manages_private_groups_and_credentials_only`；新路径 `GET`） |
 | POST | `/credentials` | `P/credential_endpoints/endpoints.py` |  | 已验收（用例 `http_identity::admin_models::org_admin_manages_private_groups_and_credentials_only`；新路径 `POST`） |
-| GET | `/credentials/by_model/{model_id}` | `P/credential_endpoints/endpoints.py` |  | 未开始 |
+| GET | `/credentials/by_model/{model_id}` | `P/credential_endpoints/endpoints.py` |  | 已验收（用例 `http_identity::admin_models::legacy_routes::organization_model_lifecycle_answers_alike_unlicensed_lapsed_and_licensed`） |
 | GET | `/credentials/by_name/{credential_name:path}` | `P/credential_endpoints/endpoints.py` |  | 已验收（用例 `http_identity::admin_models::org_admin_manages_private_groups_and_credentials_only`；新路径 `GET`） |
 | POST | `/credentials/migrate-encryption` | `P/management_endpoints/key_management_endpoints.py` |  | 待核实（拟不适用，待 waiver：KEK rotation is system/kek (design 8.13), not a per-request migration；依据 tests/test_suite/fixtures/admin/parity 的 g28 行） |
 | GET | `/credentials/migrate-encryption/check` | `P/management_endpoints/key_management_endpoints.py` |  | 待核实（拟不适用，待 waiver：KEK rotation is system/kek (design 8.13), not a per-request migration；依据 tests/test_suite/fixtures/admin/parity 的 g28 行） |
-| GET | `/credentials/user_connections` | `P/credential_endpoints/endpoints.py` |  | 未开始 |
-| DELETE | `/credentials/{credential_name:path}` | `P/credential_endpoints/endpoints.py` |  | 未开始 |
-| PATCH | `/credentials/{credential_name:path}` | `P/credential_endpoints/endpoints.py` |  | 未开始 |
+| GET | `/credentials/user_connections` | `P/credential_endpoints/endpoints.py` |  | 已验收（用例 `http_identity::admin_ops::provider_connection_routes_list_start_poll_delete_and_never_show_the_token`） |
+| DELETE | `/credentials/{credential_name:path}` | `P/credential_endpoints/endpoints.py` |  | 已验收（用例 `http_identity::admin_models::legacy_routes::credential_rename_and_delete_follow_ownership_and_versions`） |
+| PATCH | `/credentials/{credential_name:path}` | `P/credential_endpoints/endpoints.py` |  | 已验收（用例 `http_identity::admin_models::legacy_routes::credential_rename_and_delete_follow_ownership_and_versions`） |
 | GET | `/credentials/{credential_name:path}/jwks` | `P/credential_endpoints/endpoints.py` |  | 未开始 |
-| DELETE | `/credentials/{credential_name:path}/user_connection` | `P/credential_endpoints/endpoints.py` |  | 未开始 |
-| POST | `/credentials/{credential_name:path}/user_connection/poll` | `P/credential_endpoints/endpoints.py` |  | 未开始 |
-| POST | `/credentials/{credential_name:path}/user_connection/start` | `P/credential_endpoints/endpoints.py` |  | 未开始 |
-| POST | `/model/block` | `P/management_endpoints/model_management_endpoints.py` |  | 未开始 |
-| POST | `/model/delete` | `P/management_endpoints/model_management_endpoints.py` | ENT | 未开始 |
-| GET | `[/v1]/model/info` | `P/proxy_server.py` |  | 未开始 |
-| POST | `/model/new` | `P/management_endpoints/model_management_endpoints.py` | ENT | 未开始 |
-| GET | `/model/settings` | `P/proxy_server.py` |  | 未开始 |
-| POST | `/model/unblock` | `P/management_endpoints/model_management_endpoints.py` |  | 未开始 |
-| POST | `/model/update` | `P/management_endpoints/model_management_endpoints.py` | ENT | 未开始 |
-| PATCH | `/model/{model_id}/update` | `P/management_endpoints/model_management_endpoints.py` | ENT | 未开始 |
+| DELETE | `/credentials/{credential_name:path}/user_connection` | `P/credential_endpoints/endpoints.py` |  | 已验收（用例 `http_identity::admin_ops::provider_connection_routes_list_start_poll_delete_and_never_show_the_token`） |
+| POST | `/credentials/{credential_name:path}/user_connection/poll` | `P/credential_endpoints/endpoints.py` |  | 已验收（用例 `http_identity::admin_ops::provider_connection_routes_list_start_poll_delete_and_never_show_the_token`） |
+| POST | `/credentials/{credential_name:path}/user_connection/start` | `P/credential_endpoints/endpoints.py` |  | 已验收（用例 `http_identity::admin_ops::provider_connection_routes_list_start_poll_delete_and_never_show_the_token`） |
+| POST | `/model/block` | `P/management_endpoints/model_management_endpoints.py` |  | 已验收（用例 `http_identity::admin_models::legacy_routes::organization_model_lifecycle_answers_alike_unlicensed_lapsed_and_licensed`） |
+| POST | `/model/delete` | `P/management_endpoints/model_management_endpoints.py` | ENT | 已验收（用例 `http_identity::admin_models::legacy_routes::organization_model_lifecycle_answers_alike_unlicensed_lapsed_and_licensed`） |
+| GET | `[/v1]/model/info` | `P/proxy_server.py` |  | 已验收（用例 `http_identity::admin_models::group_lifecycle_needs_the_version_last_read`） |
+| POST | `/model/new` | `P/management_endpoints/model_management_endpoints.py` | ENT | 已验收（用例 `http_identity::admin_models::legacy_routes::organization_model_lifecycle_answers_alike_unlicensed_lapsed_and_licensed`） |
+| GET | `/model/settings` | `P/proxy_server.py` |  | 已验收（用例 `http_identity::admin_models::legacy_routes::organization_model_lifecycle_answers_alike_unlicensed_lapsed_and_licensed`） |
+| POST | `/model/unblock` | `P/management_endpoints/model_management_endpoints.py` |  | 已验收（用例 `http_identity::admin_models::legacy_routes::organization_model_lifecycle_answers_alike_unlicensed_lapsed_and_licensed`） |
+| POST | `/model/update` | `P/management_endpoints/model_management_endpoints.py` | ENT | 已验收（用例 `http_identity::admin_models::legacy_routes::organization_model_lifecycle_answers_alike_unlicensed_lapsed_and_licensed`） |
+| PATCH | `/model/{model_id}/update` | `P/management_endpoints/model_management_endpoints.py` | ENT | 已验收（用例 `http_identity::admin_models::legacy_routes::organization_model_lifecycle_answers_alike_unlicensed_lapsed_and_licensed`） |
 | GET | `/model_group/info` | `P/proxy_server.py` |  | 已验收（用例 `http_identity::admin_models::group_lifecycle_needs_the_version_last_read`、`http_identity::admin_models::org_admin_manages_private_groups_and_credentials_only`；新路径 `GET`） |
-| POST | `/model_group/make_public` | `P/management_endpoints/model_management_endpoints.py` |  | 未开始 |
-| POST | `/model_hub/update_useful_links` | `P/management_endpoints/model_management_endpoints.py` |  | 未开始 |
-| GET | `[/v1]/models` | `P/proxy_server.py` |  | 未开始 |
+| POST | `/model_group/make_public` | `P/management_endpoints/model_management_endpoints.py` |  | 已验收（用例 `http_identity::admin_models::legacy_routes::organization_model_lifecycle_answers_alike_unlicensed_lapsed_and_licensed`） |
+| POST | `/model_hub/update_useful_links` | `P/management_endpoints/model_management_endpoints.py` |  | 已验收（用例 `http_identity::admin_models::legacy_routes::hub_useful_links_are_https_only_and_platform_written`） |
+| GET | `[/v1]/models` | `P/proxy_server.py` |  | 已验收（用例 `api_http::inference::models_list_only_accessible_and_get_hides_existence`） |
 | GET | `[/v1]/models/{model_id}` | `P/proxy_server.py` |  | 已验收（用例 `client::data_plane::model_id_is_one_path_segment_and_expand_is_a_query`、`e2e::replay_all::generate_content_and_a2a_clients_take_the_model_from_the_recorded_request`，用例在未合入分支 feature/p11-client-cli、feature/p3p4-remainder，合入后生效） |
 | GET | `/v1/unified_access_group` | `P/management_endpoints/access_group_endpoints.py` |  | 已验收（用例 `http_identity::admin_tenancy_objects::grants_access_groups_and_meta_roles`；新路径 `GET`） |
 | POST | `/v1/unified_access_group` | `P/management_endpoints/access_group_endpoints.py` |  | 已验收（用例 `http_identity::admin_tenancy_objects::grants_access_groups_and_meta_roles`；新路径 `POST`） |
-| DELETE | `/v1/unified_access_group/{access_group_id}` | `P/management_endpoints/access_group_endpoints.py` |  | 未开始 |
+| DELETE | `/v1/unified_access_group/{access_group_id}` | `P/management_endpoints/access_group_endpoints.py` |  | 已验收（用例 `http_identity::admin_models::legacy_routes::access_group_rename_and_delete_serve_every_legacy_family`） |
 | GET | `/v1/unified_access_group/{access_group_id}` | `P/management_endpoints/access_group_endpoints.py` |  | 已验收（用例 `http_identity::admin_tenancy_objects::grants_access_groups_and_meta_roles`；新路径 `GET`） |
-| PUT | `/v1/unified_access_group/{access_group_id}` | `P/management_endpoints/access_group_endpoints.py` |  | 未开始 |
+| PUT | `/v1/unified_access_group/{access_group_id}` | `P/management_endpoints/access_group_endpoints.py` |  | 已验收（用例 `http_identity::admin_models::legacy_routes::access_group_rename_and_delete_serve_every_legacy_family`） |
 | GET | `/v2/model/info` | `P/proxy_server.py` |  | 已验收（用例 `http_identity::admin_models::group_lifecycle_needs_the_version_last_read`、`http_identity::admin_models::org_admin_manages_private_groups_and_credentials_only`；新路径 `GET`） |
 
 #### 模型目录 / cost map 刷新（6 条，Rust 归属：app::admin::catalog）
@@ -8838,7 +8838,7 @@ P11 已写入的正式 ADR（2026-12-02 补写）：`adr_043`（单一加密 pro
 | 方法 | 旧路径 | 来源 | 企业 | 状态 |
 |---|---|---|---|---|
 | GET | `/model/cost_map/source` | `P/proxy_server.py` |  | 已验收（用例 `http_identity::admin_pricing::catalog_versions_are_listed_switched_and_refreshed_by_the_platform_only`；新路径 `GET`） |
-| GET | `[/v1]/model/deprecations` | `P/proxy_server.py` |  | 未开始 |
+| GET | `[/v1]/model/deprecations` | `P/proxy_server.py` |  | 已验收（用例 `http_identity::admin_models::legacy_routes::model_group_reads_carry_the_catalog_deprecation_date`） |
 | POST | `/reload/model_cost_map` | `P/proxy_server.py` |  | 已验收（用例 `http_identity::admin_pricing::catalog_versions_are_listed_switched_and_refreshed_by_the_platform_only`；新路径 `POST`） |
 | DELETE | `/schedule/model_cost_map_reload` | `P/proxy_server.py` |  | 待核实（拟不适用，待 waiver：the refresh interval is bootstrap configuration [catalog], not a runtime schedule (P1)；依据 tests/test_suite/fixtures/admin/parity 的 g29 行） |
 | POST | `/schedule/model_cost_map_reload` | `P/proxy_server.py` |  | 待核实（拟不适用，待 waiver：the refresh interval is bootstrap configuration [catalog], not a runtime schedule (P1)；依据 tests/test_suite/fixtures/admin/parity 的 g29 行） |
@@ -8848,85 +8848,85 @@ P11 已写入的正式 ADR（2026-12-02 补写）：`adr_043`（单一加密 pro
 
 | 方法 | 旧路径 | 来源 | 企业 | 状态 |
 |---|---|---|---|---|
-| POST | `/reload/anthropic_beta_headers` | `P/proxy_server.py` |  | 未开始 |
-| DELETE | `/schedule/anthropic_beta_headers_reload` | `P/proxy_server.py` |  | 未开始 |
-| POST | `/schedule/anthropic_beta_headers_reload` | `P/proxy_server.py` |  | 未开始 |
-| GET | `/schedule/anthropic_beta_headers_reload/status` | `P/proxy_server.py` |  | 未开始 |
+| POST | `/reload/anthropic_beta_headers` | `P/proxy_server.py` |  | 已验收（用例 `http_identity::admin_branch_dependent_routes::beta_header_schedule_is_set_read_and_cleared_by_platform_admins_only`） |
+| DELETE | `/schedule/anthropic_beta_headers_reload` | `P/proxy_server.py` |  | 已验收（用例 `http_identity::admin_branch_dependent_routes::beta_header_schedule_is_set_read_and_cleared_by_platform_admins_only`） |
+| POST | `/schedule/anthropic_beta_headers_reload` | `P/proxy_server.py` |  | 已验收（用例 `http_identity::admin_branch_dependent_routes::beta_header_schedule_is_set_read_and_cleared_by_platform_admins_only`） |
+| GET | `/schedule/anthropic_beta_headers_reload/status` | `P/proxy_server.py` |  | 已验收（用例 `http_identity::admin_branch_dependent_routes::beta_header_schedule_is_set_read_and_cleared_by_platform_admins_only`） |
 
 #### 智能路由（auto / adaptive / complexity router）（13 条，Rust 归属：app::router::smart）
 
 | 方法 | 旧路径 | 来源 | 企业 | 状态 |
 |---|---|---|---|---|
-| GET | `/adaptive_router/state` | `P/proxy_server.py` |  | 未开始 |
+| GET | `/adaptive_router/state` | `P/proxy_server.py` |  | 已验收（用例 `http_identity::admin_routing_subscriptions::adaptive_state_shows_cells_only_of_readable_adaptive_profiles`） |
 | POST | `/auto_router/availability` | `P/management_endpoints/auto_router_endpoints.py` | ENT | 未开始 |
-| GET | `/auto_router/benchmarks` | `P/management_endpoints/auto_router_endpoints.py` |  | 未开始 |
+| GET | `/auto_router/benchmarks` | `P/management_endpoints/auto_router_endpoints.py` |  | 已验收（用例 `http_identity::admin_routing_subscriptions::benchmarks_sum_the_days_of_the_window_per_router_group`） |
 | GET | `/auto_router/classifier/default_prompt` | `P/management_endpoints/model_management_endpoints.py` |  | 未开始 |
 | POST | `/auto_router/classifier/default_prompt` | `P/management_endpoints/model_management_endpoints.py` |  | 未开始 |
-| GET | `/auto_router/session` | `P/management_endpoints/auto_router_endpoints.py` |  | 未开始 |
+| GET | `/auto_router/session` | `P/management_endpoints/auto_router_endpoints.py` |  | 已验收（用例 `http_identity::admin_routing_subscriptions::session_summary_is_not_found_without_a_flushed_turn_and_needs_an_id`） |
 | GET | `/auto_router/shadow_eval` | `P/management_endpoints/auto_router_endpoints.py` |  | 未开始 |
 | POST | `/auto_router/shadow_eval/start` | `P/management_endpoints/auto_router_endpoints.py` |  | 未开始 |
 | GET | `/auto_router/shadow_eval/{job_id}` | `P/management_endpoints/auto_router_endpoints.py` |  | 未开始 |
 | POST | `/auto_router/shadow_eval/{job_id}/stop` | `P/management_endpoints/auto_router_endpoints.py` |  | 未开始 |
 | POST | `/auto_router/test_routing` | `P/management_endpoints/auto_router_endpoints.py` |  | 未开始 |
-| POST | `/auto_router/validate_complexity_router_config` | `P/management_endpoints/auto_router_endpoints.py` |  | 未开始 |
-| GET | `/model/{model_id}/kubernetes_pods` | `P/management_endpoints/model_management_endpoints.py` |  | 未开始 |
+| POST | `/auto_router/validate_complexity_router_config` | `P/management_endpoints/auto_router_endpoints.py` |  | 已验收（用例 `http_identity::admin_branch_dependent_routes::complexity_validation_itemizes_rules_stores_nothing_and_needs_a_writer`） |
+| GET | `/model/{model_id}/kubernetes_pods` | `P/management_endpoints/model_management_endpoints.py` |  | 已验收（用例 `http_identity::admin_models::legacy_routes::kubernetes_pods_are_read_by_platform_callers_only`） |
 
 #### Router 设置 / Fallback 管理（5 条，Rust 归属：app::admin::routing）
 
 | 方法 | 旧路径 | 来源 | 企业 | 状态 |
 |---|---|---|---|---|
-| POST | `/fallback` | `P/management_endpoints/fallback_management_endpoints.py` |  | 未开始 |
-| DELETE | `/fallback/{model}` | `P/management_endpoints/fallback_management_endpoints.py` |  | 未开始 |
-| GET | `/fallback/{model}` | `P/management_endpoints/fallback_management_endpoints.py` |  | 未开始 |
-| GET | `/router/fields` | `P/management_endpoints/router_settings_endpoints.py` |  | 未开始 |
-| GET | `/router/settings` | `P/management_endpoints/router_settings_endpoints.py` |  | 未开始 |
+| POST | `/fallback` | `P/management_endpoints/fallback_management_endpoints.py` |  | 已验收（用例 `http_identity::admin_models::legacy_routes::fallback_chains_are_set_read_cleared_and_bounded`） |
+| DELETE | `/fallback/{model}` | `P/management_endpoints/fallback_management_endpoints.py` |  | 已验收（用例 `http_identity::admin_models::legacy_routes::fallback_chains_are_set_read_cleared_and_bounded`） |
+| GET | `/fallback/{model}` | `P/management_endpoints/fallback_management_endpoints.py` |  | 已验收（用例 `http_identity::admin_models::legacy_routes::fallback_chains_are_set_read_cleared_and_bounded`） |
+| GET | `/router/fields` | `P/management_endpoints/router_settings_endpoints.py` |  | 已验收（用例 `http_identity::admin_models::legacy_routes::fallback_chains_are_set_read_cleared_and_bounded`） |
+| GET | `/router/settings` | `P/management_endpoints/router_settings_endpoints.py` |  | 已验收（用例 `http_identity::admin_models::legacy_routes::fallback_chains_are_set_read_cleared_and_bounded`） |
 
 #### Spend / Analytics / Audit / Logs（96 条，Rust 归属：app::admin::spend / app::admin::audit）
 
 | 方法 | 旧路径 | 来源 | 企业 | 状态 |
 |---|---|---|---|---|
-| GET | `/agent/daily/activity` | `P/agent_endpoints/endpoints.py` |  | 未开始 |
-| GET | `/agent/daily/activity/aggregated` | `P/management_endpoints/daily_activity_routes.py` |  | 未开始 |
+| GET | `/agent/daily/activity` | `P/agent_endpoints/endpoints.py` |  | 实现中（用例 `http_identity::admin_spend_legacy_routes::legacy_agent_reports_find_no_unknown_agent_and_refuse_a_grouping_the_scope_lacks` 覆盖部分行为） |
+| GET | `/agent/daily/activity/aggregated` | `P/management_endpoints/daily_activity_routes.py` |  | 实现中（用例 `http_identity::admin_spend_legacy_routes::legacy_agent_reports_find_no_unknown_agent_and_refuse_a_grouping_the_scope_lacks` 覆盖部分行为） |
 | GET | `/agent/daily/activity/aggregated/keys` | `P/management_endpoints/daily_activity_routes.py` |  | 未开始 |
 | GET | `/agent/daily/activity/aggregated/model_top_keys` | `P/management_endpoints/daily_activity_routes.py` |  | 未开始 |
 | GET | `/agent/daily/activity/aggregated/search` | `P/management_endpoints/daily_activity_routes.py` |  | 未开始 |
-| GET | `/agent/daily/activity/export` | `P/management_endpoints/daily_activity_routes.py` |  | 未开始 |
-| GET | `/audit` | `E/proxy/audit_logging_endpoints.py` | ENT | 未开始 |
-| GET | `/audit/{id}` | `E/proxy/audit_logging_endpoints.py` | ENT | 未开始 |
+| GET | `/agent/daily/activity/export` | `P/management_endpoints/daily_activity_routes.py` |  | 已验收（用例 `http_identity::admin_spend_legacy_routes::legacy_daily_activity_exports_are_spend_exports_of_the_requesters_scope`） |
+| GET | `/audit` | `E/proxy/audit_logging_endpoints.py` | ENT | 已验收（用例 `http_identity::admin_spend_legacy_routes::audit_list_and_read_work_and_writes_are_recorded_with_a_license`） |
+| GET | `/audit/{id}` | `E/proxy/audit_logging_endpoints.py` | ENT | 已验收（用例 `http_identity::admin_spend_legacy_routes::audit_list_and_read_work_and_writes_are_recorded_with_a_license`） |
 | GET | `/cost_optimization/prompt_caching/requests` | `P/management_endpoints/prompt_caching_requests.py` |  | 已验收（用例 `http_identity::admin_request_logs::prompt_caching_reports_cache_tokens_per_day_weighted_by_the_sample`；新路径 `GET`） |
-| GET | `/customer/daily/activity` | `P/management_endpoints/customer_endpoints.py` |  | 未开始 |
-| GET | `/customer/daily/activity/aggregated` | `P/management_endpoints/daily_activity_routes.py` |  | 未开始 |
+| GET | `/customer/daily/activity` | `P/management_endpoints/customer_endpoints.py` |  | 已验收（用例 `http_identity::admin_spend_legacy_routes::legacy_spend_reports_read_the_rollup_of_the_scope_type_they_map_to`） |
+| GET | `/customer/daily/activity/aggregated` | `P/management_endpoints/daily_activity_routes.py` |  | 已验收（用例 `http_identity::admin_spend_legacy_routes::legacy_spend_reports_read_the_rollup_of_the_scope_type_they_map_to`） |
 | GET | `/customer/daily/activity/aggregated/keys` | `P/management_endpoints/daily_activity_routes.py` |  | 未开始 |
 | GET | `/customer/daily/activity/aggregated/model_top_keys` | `P/management_endpoints/daily_activity_routes.py` |  | 未开始 |
 | GET | `/customer/daily/activity/aggregated/search` | `P/management_endpoints/daily_activity_routes.py` |  | 未开始 |
-| GET | `/customer/daily/activity/export` | `P/management_endpoints/daily_activity_routes.py` |  | 未开始 |
-| GET | `/end_user/daily/activity` | `P/management_endpoints/customer_endpoints.py` |  | 未开始 |
-| GET | `/end_user/daily/activity/aggregated` | `P/management_endpoints/daily_activity_routes.py` |  | 未开始 |
+| GET | `/customer/daily/activity/export` | `P/management_endpoints/daily_activity_routes.py` |  | 已验收（用例 `http_identity::admin_spend_legacy_routes::legacy_daily_activity_exports_are_spend_exports_of_the_requesters_scope`） |
+| GET | `/end_user/daily/activity` | `P/management_endpoints/customer_endpoints.py` |  | 已验收（用例 `http_identity::admin_spend_legacy_routes::legacy_spend_reports_read_the_rollup_of_the_scope_type_they_map_to`） |
+| GET | `/end_user/daily/activity/aggregated` | `P/management_endpoints/daily_activity_routes.py` |  | 已验收（用例 `http_identity::admin_spend_legacy_routes::legacy_spend_reports_read_the_rollup_of_the_scope_type_they_map_to`） |
 | GET | `/end_user/daily/activity/aggregated/keys` | `P/management_endpoints/daily_activity_routes.py` |  | 未开始 |
 | GET | `/end_user/daily/activity/aggregated/model_top_keys` | `P/management_endpoints/daily_activity_routes.py` |  | 未开始 |
 | GET | `/end_user/daily/activity/aggregated/search` | `P/management_endpoints/daily_activity_routes.py` |  | 未开始 |
-| GET | `/end_user/daily/activity/export` | `P/management_endpoints/daily_activity_routes.py` |  | 未开始 |
+| GET | `/end_user/daily/activity/export` | `P/management_endpoints/daily_activity_routes.py` |  | 已验收（用例 `http_identity::admin_spend_legacy_routes::legacy_daily_activity_exports_are_spend_exports_of_the_requesters_scope`） |
 | GET | `/gateway/daily/activity` | `P/management_endpoints/gateway_request_endpoints.py` |  | 已验收（用例 `http_identity::admin_request_logs::analytics_follow_the_scope_of_each_role_and_the_tenantless_bucket_is_platform_only`、`http_identity::admin_request_logs::analytics_money_comes_from_the_ledger_and_windows_are_bounded`；新路径 `GET`） |
 | GET | `/gateway/errors/activity` | `P/management_endpoints/request_error_endpoints.py` |  | 已验收（用例 `http_identity::admin_request_logs::the_errors_report_ranks_deployments_by_their_failures`；新路径 `GET`） |
 | GET | `/global/activity` | `P/spend_tracking/spend_management_endpoints.py` |  | 已验收（用例 `http_identity::admin_request_logs::analytics_follow_the_scope_of_each_role_and_the_tenantless_bucket_is_platform_only`、`http_identity::admin_request_logs::analytics_money_comes_from_the_ledger_and_windows_are_bounded`；新路径 `GET`） |
-| GET | `/global/activity/cache_hits` | `P/analytics_endpoints/analytics_endpoints.py` |  | 未开始 |
+| GET | `/global/activity/cache_hits` | `P/analytics_endpoints/analytics_endpoints.py` |  | 已验收（用例 `http_identity::admin_spend_legacy_routes::legacy_cache_hit_and_user_agent_reports_are_served_by_analytics`） |
 | GET | `/global/activity/exceptions` | `P/spend_tracking/spend_management_endpoints.py` |  | 已验收（用例 `http_identity::admin_request_logs::the_errors_report_ranks_deployments_by_their_failures`；新路径 `GET`） |
 | GET | `/global/activity/exceptions/deployment` | `P/spend_tracking/spend_management_endpoints.py` |  | 已验收（用例 `http_identity::admin_request_logs::the_errors_report_ranks_deployments_by_their_failures`；新路径 `GET`） |
 | GET | `/global/activity/model` | `P/spend_tracking/spend_management_endpoints.py` |  | 已验收（用例 `http_identity::admin_request_logs::analytics_money_comes_from_the_ledger_and_windows_are_bounded`；新路径 `GET`） |
-| GET | `/global/all_end_users` | `P/spend_tracking/spend_management_endpoints.py` |  | 未开始 |
-| GET | `/global/spend` | `P/spend_tracking/spend_management_endpoints.py` |  | 未开始 |
-| GET | `/global/spend/all_tag_names` | `P/spend_tracking/spend_management_endpoints.py` |  | 未开始 |
-| POST | `/global/spend/end_users` | `P/spend_tracking/spend_management_endpoints.py` |  | 未开始 |
-| GET | `/global/spend/keys` | `P/spend_tracking/spend_management_endpoints.py` |  | 未开始 |
+| GET | `/global/all_end_users` | `P/spend_tracking/spend_management_endpoints.py` |  | 已验收（用例 `http_identity::admin_spend_legacy_routes::legacy_spend_reports_read_the_rollup_of_the_scope_type_they_map_to`） |
+| GET | `/global/spend` | `P/spend_tracking/spend_management_endpoints.py` |  | 已验收（用例 `http_identity::admin_spend_legacy_routes::legacy_spend_reports_read_the_rollup_of_the_scope_type_they_map_to`） |
+| GET | `/global/spend/all_tag_names` | `P/spend_tracking/spend_management_endpoints.py` |  | 已验收（用例 `http_identity::admin_spend_legacy_routes::legacy_spend_reports_read_the_rollup_of_the_scope_type_they_map_to`） |
+| POST | `/global/spend/end_users` | `P/spend_tracking/spend_management_endpoints.py` |  | 已验收（用例 `http_identity::admin_spend_legacy_routes::legacy_spend_reports_read_the_rollup_of_the_scope_type_they_map_to`） |
+| GET | `/global/spend/keys` | `P/spend_tracking/spend_management_endpoints.py` |  | 已验收（用例 `http_identity::admin_spend_legacy_routes::legacy_spend_reports_read_the_rollup_of_the_scope_type_they_map_to`） |
 | GET | `/global/spend/logs` | `P/spend_tracking/spend_management_endpoints.py` |  | 已验收（用例 `http_identity::admin_request_logs::each_documented_list_filter_selects_exactly_the_rows_that_match`、`http_identity::admin_request_logs::list_needs_a_window_of_at_most_31_days_and_a_selective_filter_beyond_7`、`http_identity::admin_request_logs::scopes_member_own_rows_org_admin_own_org_auth_failures_platform_only`；新路径 `GET`） |
-| GET | `/global/spend/models` | `P/spend_tracking/spend_management_endpoints.py` |  | 未开始 |
-| GET | `/global/spend/provider` | `P/spend_tracking/spend_management_endpoints.py` |  | 未开始 |
+| GET | `/global/spend/models` | `P/spend_tracking/spend_management_endpoints.py` |  | 已验收（用例 `http_identity::admin_spend_legacy_routes::legacy_provider_and_model_reports_are_the_provider_and_resource_groupings`） |
+| GET | `/global/spend/provider` | `P/spend_tracking/spend_management_endpoints.py` |  | 已验收（用例 `http_identity::admin_spend_legacy_routes::legacy_provider_and_model_reports_are_the_provider_and_resource_groupings`） |
 | POST | `/global/spend/refresh` | `P/spend_tracking/spend_management_endpoints.py` |  | 待核实（拟不适用，待 waiver：rollups are refreshed inside the settlement transaction；依据 tests/test_suite/fixtures/admin/parity 的 g33 行） |
-| GET | `/global/spend/report` | `P/spend_tracking/spend_management_endpoints.py` | ENT | 未开始 |
+| GET | `/global/spend/report` | `P/spend_tracking/spend_management_endpoints.py` | ENT | 实现中（用例 `http_identity::admin_spend_legacy_routes::legacy_provider_and_model_reports_are_the_provider_and_resource_groupings` 覆盖部分行为） |
 | POST | `/global/spend/reset` | `P/spend_tracking/spend_management_endpoints.py` |  | 待核实（拟不适用，待 waiver：the ledger is immutable (design 8.7)；依据 tests/test_suite/fixtures/admin/parity 的 g33 行） |
-| GET | `/global/spend/tags` | `P/spend_tracking/spend_management_endpoints.py` |  | 未开始 |
-| GET | `/global/spend/teams` | `P/spend_tracking/spend_management_endpoints.py` |  | 未开始 |
-| GET | `/key/spend/report` | `P/spend_tracking/spend_management_endpoints.py` |  | 未开始 |
+| GET | `/global/spend/tags` | `P/spend_tracking/spend_management_endpoints.py` |  | 已验收（用例 `http_identity::admin_spend_legacy_routes::legacy_spend_reports_read_the_rollup_of_the_scope_type_they_map_to`） |
+| GET | `/global/spend/teams` | `P/spend_tracking/spend_management_endpoints.py` |  | 已验收（用例 `http_identity::admin_spend_legacy_routes::legacy_provider_and_model_reports_are_the_provider_and_resource_groupings`） |
+| GET | `/key/spend/report` | `P/spend_tracking/spend_management_endpoints.py` |  | 已验收（用例 `http_identity::admin_spend_legacy_routes::legacy_spend_reports_read_the_rollup_of_the_scope_type_they_map_to`） |
 | GET | `/management/v1/spend_logs/end_users` | `P/management_endpoints/management_v1/spend_logs.py` |  | 未开始 |
 | GET | `/management/v1/spend_logs/users` | `P/management_endpoints/management_v1/spend_logs.py` |  | 未开始 |
 | GET | `/model-insights` | `P/management_endpoints/model_insights_endpoints.py` |  | 已验收（用例 `http_identity::admin_request_logs::analytics_money_comes_from_the_ledger_and_windows_are_bounded`；新路径 `GET`） |
@@ -8935,52 +8935,52 @@ P11 已写入的正式 ADR（2026-12-02 补写）：`adr_043`（单一加密 pro
 | GET | `/model/metrics/exceptions` | `P/proxy_server.py` |  | 未开始 |
 | GET | `/model/metrics/slow_responses` | `P/proxy_server.py` |  | 未开始 |
 | GET | `/model/streaming_metrics` | `P/proxy_server.py` |  | 未开始 |
-| GET | `/organization/daily/activity` | `P/management_endpoints/organization_endpoints.py` | ENT | 未开始 |
-| GET | `/organization/daily/activity/aggregated` | `P/management_endpoints/daily_activity_routes.py` |  | 未开始 |
+| GET | `/organization/daily/activity` | `P/management_endpoints/organization_endpoints.py` | ENT | 实现中（用例 `http_identity::admin_spend_legacy_routes::legacy_spend_reports_read_the_rollup_of_the_scope_type_they_map_to` 覆盖部分行为） |
+| GET | `/organization/daily/activity/aggregated` | `P/management_endpoints/daily_activity_routes.py` |  | 已验收（用例 `http_identity::admin_spend_legacy_routes::legacy_spend_reports_read_the_rollup_of_the_scope_type_they_map_to`） |
 | GET | `/organization/daily/activity/aggregated/keys` | `P/management_endpoints/daily_activity_routes.py` |  | 未开始 |
 | GET | `/organization/daily/activity/aggregated/model_top_keys` | `P/management_endpoints/daily_activity_routes.py` |  | 未开始 |
 | GET | `/organization/daily/activity/aggregated/search` | `P/management_endpoints/daily_activity_routes.py` |  | 未开始 |
-| GET | `/organization/daily/activity/export` | `P/management_endpoints/daily_activity_routes.py` |  | 未开始 |
-| GET | `/organization/spend/report` | `P/spend_tracking/spend_management_endpoints.py` |  | 未开始 |
+| GET | `/organization/daily/activity/export` | `P/management_endpoints/daily_activity_routes.py` |  | 已验收（用例 `http_identity::admin_spend_legacy_routes::legacy_daily_activity_exports_are_spend_exports_of_the_requesters_scope`） |
+| GET | `/organization/spend/report` | `P/spend_tracking/spend_management_endpoints.py` |  | 已验收（用例 `http_identity::admin_spend_legacy_routes::legacy_spend_reports_read_the_rollup_of_the_scope_type_they_map_to`） |
 | POST | `/spend/calculate` | `P/spend_tracking/spend_management_endpoints.py` |  | 已验收（用例 `http_identity::admin_pricing::estimate_prices_usage_for_any_signed_in_caller_and_writes_nothing`；新路径 `POST`） |
 | GET | `/spend/capture_rate` | `P/spend_tracking/spend_management_endpoints.py` |  | 已验收（用例 `http_identity::admin_billing_ops::legacy_capture_rate_route_parity`；新路径 `GET`） |
-| GET | `/spend/keys` | `P/spend_tracking/spend_management_endpoints.py` |  | 未开始 |
+| GET | `/spend/keys` | `P/spend_tracking/spend_management_endpoints.py` |  | 已验收（用例 `http_identity::admin_spend_legacy_routes::legacy_spend_reports_read_the_rollup_of_the_scope_type_they_map_to`） |
 | GET | `/spend/logs` | `P/spend_tracking/spend_management_endpoints.py` |  | 已验收（用例 `http_identity::admin_request_logs::each_documented_list_filter_selects_exactly_the_rows_that_match`、`http_identity::admin_request_logs::list_needs_a_window_of_at_most_31_days_and_a_selective_filter_beyond_7`、`http_identity::admin_request_logs::scopes_member_own_rows_org_admin_own_org_auth_failures_platform_only`；新路径 `GET`） |
 | GET | `/spend/logs/session/ui` | `P/spend_tracking/spend_management_endpoints.py` |  | 已验收（用例 `http_identity::admin_request_logs::a_session_lists_the_last_seven_days_unless_a_window_is_given`，用例在未合入分支 feature/reqlog-remainders，合入后生效；新路径 `GET`） |
 | GET | `/spend/logs/ui` | `P/spend_tracking/spend_management_endpoints.py` |  | 已验收（用例 `http_identity::admin_request_logs::each_documented_list_filter_selects_exactly_the_rows_that_match`、`http_identity::admin_request_logs::list_needs_a_window_of_at_most_31_days_and_a_selective_filter_beyond_7`、`http_identity::admin_request_logs::scopes_member_own_rows_org_admin_own_org_auth_failures_platform_only`；新路径 `GET`） |
 | GET | `/spend/logs/ui/{request_id}` | `P/spend_tracking/spend_management_endpoints.py` |  | 已验收（用例 `http_identity::admin_request_logs::scopes_member_own_rows_org_admin_own_org_auth_failures_platform_only`、`http_identity::admin_request_logs::a_team_admin_sees_its_own_team_and_the_body_stays_closed_to_every_role_but_platform_admin`，用例在未合入分支 feature/reqlog-remainders，合入后生效；新路径 `GET`） |
 | GET | `/spend/logs/v2` | `P/spend_tracking/spend_management_endpoints.py` |  | 已验收（用例 `http_identity::admin_request_logs::each_documented_list_filter_selects_exactly_the_rows_that_match`、`http_identity::admin_request_logs::list_needs_a_window_of_at_most_31_days_and_a_selective_filter_beyond_7`、`http_identity::admin_request_logs::scopes_member_own_rows_org_admin_own_org_auth_failures_platform_only`；新路径 `GET`） |
-| GET | `/spend/tags` | `P/spend_tracking/spend_management_endpoints.py` |  | 未开始 |
-| GET | `/spend/users` | `P/spend_tracking/spend_management_endpoints.py` |  | 未开始 |
+| GET | `/spend/tags` | `P/spend_tracking/spend_management_endpoints.py` |  | 已验收（用例 `http_identity::admin_spend_legacy_routes::legacy_spend_reports_read_the_rollup_of_the_scope_type_they_map_to`） |
+| GET | `/spend/users` | `P/spend_tracking/spend_management_endpoints.py` |  | 已验收（用例 `http_identity::admin_spend_legacy_routes::legacy_spend_reports_read_the_rollup_of_the_scope_type_they_map_to`） |
 | GET | `/tag/daily/activity` | `P/management_endpoints/tag_management_endpoints.py` |  | 已验收（用例 `http_identity::admin_request_logs::tag_activity_comes_from_the_rollups_and_follows_the_organization_scope`；新路径 `GET`） |
 | GET | `/tag/daily/activity/aggregated` | `P/management_endpoints/daily_activity_routes.py` |  | 已验收（用例 `http_identity::admin_request_logs::tag_activity_comes_from_the_rollups_and_follows_the_organization_scope`；新路径 `GET`） |
 | GET | `/tag/daily/activity/aggregated/keys` | `P/management_endpoints/daily_activity_routes.py` |  | 已验收（用例 `http_identity::admin_request_logs::tag_activity_comes_from_the_rollups_and_follows_the_organization_scope`；新路径 `GET`） |
 | GET | `/tag/daily/activity/aggregated/model_top_keys` | `P/management_endpoints/daily_activity_routes.py` |  | 已验收（用例 `http_identity::admin_request_logs::tag_activity_comes_from_the_rollups_and_follows_the_organization_scope`；新路径 `GET`） |
 | GET | `/tag/daily/activity/aggregated/search` | `P/management_endpoints/daily_activity_routes.py` |  | 已验收（用例 `http_identity::admin_request_logs::tag_activity_comes_from_the_rollups_and_follows_the_organization_scope`；新路径 `GET`） |
 | GET | `/tag/daily/activity/export` | `P/management_endpoints/daily_activity_routes.py` |  | 已验收（用例 `http_identity::admin_request_logs::tag_activity_comes_from_the_rollups_and_follows_the_organization_scope`；新路径 `GET`） |
-| GET | `/tag/dau` | `P/management_endpoints/user_agent_analytics_endpoints.py` |  | 未开始 |
+| GET | `/tag/dau` | `P/management_endpoints/user_agent_analytics_endpoints.py` |  | 已验收（用例 `http_identity::admin_spend_legacy_routes::legacy_cache_hit_and_user_agent_reports_are_served_by_analytics`） |
 | GET | `/tag/distinct` | `P/management_endpoints/user_agent_analytics_endpoints.py` |  | 已验收（用例 `http_identity::admin_tenancy_objects::tags_end_users_and_templates_round_trip_with_hidden_foreign_rows`；新路径 `GET`） |
-| GET | `/tag/mau` | `P/management_endpoints/user_agent_analytics_endpoints.py` |  | 未开始 |
-| GET | `/tag/summary` | `P/management_endpoints/user_agent_analytics_endpoints.py` |  | 未开始 |
-| GET | `/tag/user-agent/per-user-analytics` | `P/management_endpoints/user_agent_analytics_endpoints.py` |  | 未开始 |
-| GET | `/tag/wau` | `P/management_endpoints/user_agent_analytics_endpoints.py` |  | 未开始 |
-| GET | `/team/daily/activity` | `P/management_endpoints/team_endpoints.py` |  | 未开始 |
-| GET | `/team/daily/activity/aggregated` | `P/management_endpoints/daily_activity_routes.py` |  | 未开始 |
+| GET | `/tag/mau` | `P/management_endpoints/user_agent_analytics_endpoints.py` |  | 已验收（用例 `http_identity::admin_spend_legacy_routes::legacy_cache_hit_and_user_agent_reports_are_served_by_analytics`） |
+| GET | `/tag/summary` | `P/management_endpoints/user_agent_analytics_endpoints.py` |  | 已验收（用例 `http_identity::admin_spend_legacy_routes::legacy_cache_hit_and_user_agent_reports_are_served_by_analytics`） |
+| GET | `/tag/user-agent/per-user-analytics` | `P/management_endpoints/user_agent_analytics_endpoints.py` |  | 已验收（用例 `http_identity::admin_spend_legacy_routes::legacy_cache_hit_and_user_agent_reports_are_served_by_analytics`） |
+| GET | `/tag/wau` | `P/management_endpoints/user_agent_analytics_endpoints.py` |  | 已验收（用例 `http_identity::admin_spend_legacy_routes::legacy_cache_hit_and_user_agent_reports_are_served_by_analytics`） |
+| GET | `/team/daily/activity` | `P/management_endpoints/team_endpoints.py` |  | 已验收（用例 `http_identity::admin_spend_legacy_routes::legacy_spend_reports_read_the_rollup_of_the_scope_type_they_map_to`） |
+| GET | `/team/daily/activity/aggregated` | `P/management_endpoints/daily_activity_routes.py` |  | 已验收（用例 `http_identity::admin_spend_legacy_routes::legacy_spend_reports_read_the_rollup_of_the_scope_type_they_map_to`） |
 | GET | `/team/daily/activity/aggregated/keys` | `P/management_endpoints/daily_activity_routes.py` |  | 未开始 |
 | GET | `/team/daily/activity/aggregated/model_top_keys` | `P/management_endpoints/daily_activity_routes.py` |  | 未开始 |
 | GET | `/team/daily/activity/aggregated/search` | `P/management_endpoints/daily_activity_routes.py` |  | 未开始 |
-| GET | `/team/daily/activity/export` | `P/management_endpoints/daily_activity_routes.py` |  | 未开始 |
-| GET | `/team/spend/by_user` | `P/management_endpoints/team_endpoints.py` |  | 未开始 |
-| GET | `/team/spend/report` | `P/spend_tracking/spend_management_endpoints.py` |  | 未开始 |
-| GET | `/user/daily/activity` | `P/management_endpoints/internal_user_endpoints.py` |  | 未开始 |
-| GET | `/user/daily/activity/aggregated` | `P/management_endpoints/daily_activity_routes.py` |  | 未开始 |
+| GET | `/team/daily/activity/export` | `P/management_endpoints/daily_activity_routes.py` |  | 已验收（用例 `http_identity::admin_spend_legacy_routes::legacy_daily_activity_exports_are_spend_exports_of_the_requesters_scope`） |
+| GET | `/team/spend/by_user` | `P/management_endpoints/team_endpoints.py` |  | 已验收（用例 `http_identity::admin_spend_legacy_routes::legacy_provider_and_model_reports_are_the_provider_and_resource_groupings`） |
+| GET | `/team/spend/report` | `P/spend_tracking/spend_management_endpoints.py` |  | 已验收（用例 `http_identity::admin_spend_legacy_routes::legacy_provider_and_model_reports_are_the_provider_and_resource_groupings`） |
+| GET | `/user/daily/activity` | `P/management_endpoints/internal_user_endpoints.py` |  | 已验收（用例 `http_identity::admin_spend_legacy_routes::legacy_spend_reports_read_the_rollup_of_the_scope_type_they_map_to`） |
+| GET | `/user/daily/activity/aggregated` | `P/management_endpoints/daily_activity_routes.py` |  | 已验收（用例 `http_identity::admin_spend_legacy_routes::legacy_spend_reports_read_the_rollup_of_the_scope_type_they_map_to`） |
 | GET | `/user/daily/activity/aggregated/cache_leakage_keys` | `P/management_endpoints/daily_activity_routes.py` |  | 已验收（用例 `http_identity::admin_request_logs::analytics_money_comes_from_the_ledger_and_windows_are_bounded`、`http_identity::admin_request_logs::leaky_keys_are_weighted_by_the_sample_weight_like_prompt_caching`，用例在未合入分支 feature/reqlog-remainders，合入后生效；新路径 `GET`） |
 | GET | `/user/daily/activity/aggregated/keys` | `P/management_endpoints/daily_activity_routes.py` |  | 未开始 |
 | GET | `/user/daily/activity/aggregated/model_top_keys` | `P/management_endpoints/daily_activity_routes.py` |  | 未开始 |
 | GET | `/user/daily/activity/aggregated/search` | `P/management_endpoints/daily_activity_routes.py` |  | 未开始 |
 | GET | `/user/daily/activity/aggregated/users` | `P/management_endpoints/daily_activity_routes.py` |  | 未开始 |
-| GET | `/user/daily/activity/export` | `P/management_endpoints/daily_activity_routes.py` |  | 未开始 |
-| GET | `/user/spend/report` | `P/spend_tracking/spend_management_endpoints.py` |  | 未开始 |
+| GET | `/user/daily/activity/export` | `P/management_endpoints/daily_activity_routes.py` |  | 已验收（用例 `http_identity::admin_spend_legacy_routes::legacy_daily_activity_exports_are_spend_exports_of_the_requesters_scope`） |
+| GET | `/user/spend/report` | `P/spend_tracking/spend_management_endpoints.py` |  | 已验收（用例 `http_identity::admin_spend_legacy_routes::legacy_spend_reports_read_the_rollup_of_the_scope_type_they_map_to`） |
 
 #### Budgets / Tags（13 条，Rust 归属：app::admin::limits）
 
@@ -8993,7 +8993,7 @@ P11 已写入的正式 ADR（2026-12-02 补写）：`adr_043`（单一加密 pro
 | GET | `/budget/settings` | `P/management_endpoints/budget_management_endpoints.py` |  | 待核实（拟不适用，待 waiver：the fields of a budget are the LimitPolicy type of the OpenAPI document, there is no separate field listing；依据 tests/test_suite/fixtures/admin/parity 的 g34 行） |
 | POST | `/budget/update` | `P/management_endpoints/budget_management_endpoints.py` |  | 已验收（用例 `http_identity::admin_tenancy_objects::tags_end_users_and_templates_round_trip_with_hidden_foreign_rows`；新路径 `PATCH`） |
 | GET | `/management/v1/budgets` | `P/management_endpoints/management_v1/budgets.py` |  | 已验收（用例 `http_identity::admin_tenancy_objects::tags_end_users_and_templates_round_trip_with_hidden_foreign_rows`；新路径 `GET`） |
-| GET | `/provider/budgets` | `P/spend_tracking/spend_management_endpoints.py` |  | 未开始 |
+| GET | `/provider/budgets` | `P/spend_tracking/spend_management_endpoints.py` |  | 已验收（用例 `http_identity::admin_provider_budget_routes::platform_admin_creates_reads_updates_and_deletes_a_global_provider_budget`） |
 | POST | `/tag/delete` | `P/management_endpoints/tag_management_endpoints.py` |  | 已验收（用例 `http_identity::admin_tenancy_objects::tags_end_users_and_templates_round_trip_with_hidden_foreign_rows`；新路径 `DELETE`） |
 | POST | `/tag/info` | `P/management_endpoints/tag_management_endpoints.py` |  | 已验收（用例 `http_identity::admin_tenancy_objects::tags_end_users_and_templates_round_trip_with_hidden_foreign_rows`；新路径 `GET`） |
 | GET | `/tag/list` | `P/management_endpoints/tag_management_endpoints.py` |  | 已验收（用例 `http_identity::admin_tenancy_objects::tags_end_users_and_templates_round_trip_with_hidden_foreign_rows`；新路径 `GET`） |
@@ -9017,36 +9017,36 @@ P11 已写入的正式 ADR（2026-12-02 补写）：`adr_043`（单一加密 pro
 
 | 方法 | 旧路径 | 来源 | 企业 | 状态 |
 |---|---|---|---|---|
-| DELETE | `/cloudzero/delete` | `P/spend_tracking/cloudzero_endpoints.py` |  | 未开始 |
-| POST | `/cloudzero/dry-run` | `P/spend_tracking/cloudzero_endpoints.py` |  | 未开始 |
-| POST | `/cloudzero/export` | `P/spend_tracking/cloudzero_endpoints.py` |  | 未开始 |
-| POST | `/cloudzero/init` | `P/spend_tracking/cloudzero_endpoints.py` |  | 未开始 |
-| GET | `/cloudzero/settings` | `P/spend_tracking/cloudzero_endpoints.py` |  | 未开始 |
-| PUT | `/cloudzero/settings` | `P/spend_tracking/cloudzero_endpoints.py` |  | 未开始 |
-| DELETE | `/vantage/delete` | `P/spend_tracking/vantage_endpoints.py` |  | 未开始 |
-| POST | `/vantage/dry-run` | `P/spend_tracking/vantage_endpoints.py` |  | 未开始 |
-| POST | `/vantage/export` | `P/spend_tracking/vantage_endpoints.py` |  | 未开始 |
-| POST | `/vantage/init` | `P/spend_tracking/vantage_endpoints.py` |  | 未开始 |
-| GET | `/vantage/settings` | `P/spend_tracking/vantage_endpoints.py` |  | 未开始 |
-| PUT | `/vantage/settings` | `P/spend_tracking/vantage_endpoints.py` |  | 未开始 |
+| DELETE | `/cloudzero/delete` | `P/spend_tracking/cloudzero_endpoints.py` |  | 已验收（用例 `api_http::integrations::finops_exports::finops_export_delete_removes_the_destination_and_is_scoped_to_its_org`） |
+| POST | `/cloudzero/dry-run` | `P/spend_tracking/cloudzero_endpoints.py` |  | 已验收（用例 `api_http::integrations::finops_exports::finops_export_dry_run_goes_through_the_test_route_and_is_audited`） |
+| POST | `/cloudzero/export` | `P/spend_tracking/cloudzero_endpoints.py` |  | 已验收（用例 `api_http::integrations::finops_exports::finops_export_run_starts_the_runner_only_for_a_permitted_caller`） |
+| POST | `/cloudzero/init` | `P/spend_tracking/cloudzero_endpoints.py` |  | 已验收（用例 `api_http::integrations::finops_exports::finops_export_init_stores_the_kind_and_only_platform_admin_creates_global`） |
+| GET | `/cloudzero/settings` | `P/spend_tracking/cloudzero_endpoints.py` |  | 已验收（用例 `api_http::integrations::finops_exports::finops_export_settings_read_and_update_validate_the_config_schema`） |
+| PUT | `/cloudzero/settings` | `P/spend_tracking/cloudzero_endpoints.py` |  | 已验收（用例 `api_http::integrations::finops_exports::finops_export_settings_read_and_update_validate_the_config_schema`） |
+| DELETE | `/vantage/delete` | `P/spend_tracking/vantage_endpoints.py` |  | 已验收（用例 `api_http::integrations::finops_exports::finops_export_delete_removes_the_destination_and_is_scoped_to_its_org`） |
+| POST | `/vantage/dry-run` | `P/spend_tracking/vantage_endpoints.py` |  | 已验收（用例 `api_http::integrations::finops_exports::finops_export_dry_run_goes_through_the_test_route_and_is_audited`） |
+| POST | `/vantage/export` | `P/spend_tracking/vantage_endpoints.py` |  | 已验收（用例 `api_http::integrations::finops_exports::finops_export_run_starts_the_runner_only_for_a_permitted_caller`） |
+| POST | `/vantage/init` | `P/spend_tracking/vantage_endpoints.py` |  | 已验收（用例 `api_http::integrations::finops_exports::finops_export_init_stores_the_kind_and_only_platform_admin_creates_global`） |
+| GET | `/vantage/settings` | `P/spend_tracking/vantage_endpoints.py` |  | 已验收（用例 `api_http::integrations::finops_exports::finops_export_settings_read_and_update_validate_the_config_schema`） |
+| PUT | `/vantage/settings` | `P/spend_tracking/vantage_endpoints.py` |  | 已验收（用例 `api_http::integrations::finops_exports::finops_export_settings_read_and_update_validate_the_config_schema`） |
 
 #### Subscription accounts（4 条，Rust 归属：app::platform::subscription_accounts）
 
 | 方法 | 旧路径 | 来源 | 企业 | 状态 |
 |---|---|---|---|---|
 | POST | `/subscription_accounts/delete` | `P/management_endpoints/subscription_accounts.py` |  | 未开始 |
-| POST | `/subscription_accounts/new` | `P/management_endpoints/subscription_accounts.py` |  | 未开始 |
+| POST | `/subscription_accounts/new` | `P/management_endpoints/subscription_accounts.py` |  | 已验收（用例 `http_identity::admin_routing_subscriptions::an_org_admin_account_is_org_private_and_a_global_account_is_platform_only`） |
 | POST | `/subscription_accounts/update` | `P/management_endpoints/subscription_accounts.py` |  | 未开始 |
-| GET | `/subscription_accounts/usage` | `P/management_endpoints/subscription_accounts.py` |  | 未开始 |
+| GET | `/subscription_accounts/usage` | `P/management_endpoints/subscription_accounts.py` |  | 已验收（用例 `http_identity::admin_routing_subscriptions::usage_counts_the_fee_once_per_period_in_the_accounts_own_currency`） |
 
 #### Cache 管理（10 条，Rust 归属：app::admin::cache）
 
 | 方法 | 旧路径 | 来源 | 企业 | 状态 |
 |---|---|---|---|---|
-| POST | `/cache/delete` | `P/caching_routes.py` |  | 未开始 |
-| POST | `/cache/flushall` | `P/caching_routes.py` |  | 未开始 |
-| GET | `/cache/ping` | `P/caching_routes.py` |  | 未开始 |
-| GET | `/cache/redis/info` | `P/caching_routes.py` |  | 未开始 |
+| POST | `/cache/delete` | `P/caching_routes.py` |  | 已验收（用例 `http_identity::admin_ops::cache_routes::cache_key_delete_removes_exactly_the_named_entry`） |
+| POST | `/cache/flushall` | `P/caching_routes.py` |  | 已验收（用例 `http_identity::admin_ops::cache_routes::cache_flush_retires_one_namespace_and_replays_under_the_same_idempotency_key`） |
+| GET | `/cache/ping` | `P/caching_routes.py` |  | 已验收（用例 `http_identity::admin_ops::cache_routes::cache_ping_and_info_answer_a_platform_administrator_and_refuse_everyone_else`） |
+| GET | `/cache/redis/info` | `P/caching_routes.py` |  | 已验收（用例 `http_identity::admin_ops::cache_routes::cache_ping_and_info_answer_a_platform_administrator_and_refuse_everyone_else`） |
 | GET | `/cache/settings` | `P/management_endpoints/cache_settings_endpoints.py` |  | 待核实（拟不适用，待 waiver：replaced by bootstrap configuration, read-only status via GET /admin/v1/system/dependencies (design 8.11.9)；依据 tests/test_suite/fixtures/admin/parity 的 g38 行） |
 | POST | `/cache/settings` | `P/management_endpoints/cache_settings_endpoints.py` |  | 待核实（拟不适用，待 waiver：replaced by bootstrap configuration, read-only status via GET /admin/v1/system/dependencies (design 8.11.9)；依据 tests/test_suite/fixtures/admin/parity 的 g38 行） |
 | POST | `/cache/settings/test` | `P/management_endpoints/cache_settings_endpoints.py` |  | 待核实（拟不适用，待 waiver：replaced by bootstrap configuration, connection test via POST /admin/v1/system/dependencies:test (design 8.11.9)；依据 tests/test_suite/fixtures/admin/parity 的 g38 行） |
@@ -9058,16 +9058,16 @@ P11 已写入的正式 ADR（2026-12-02 补写）：`adr_043`（单一加密 pro
 
 | 方法 | 旧路径 | 来源 | 企业 | 状态 |
 |---|---|---|---|---|
-| GET | `/active/callbacks` | `P/health_endpoints/_health_endpoints.py` |  | 未开始 |
-| GET | `/callbacks/configs` | `P/management_endpoints/callback_management_endpoints.py` |  | 未开始 |
-| GET | `/callbacks/list` | `P/management_endpoints/callback_management_endpoints.py` |  | 未开始 |
-| POST | `/config/callback/delete` | `P/proxy_server.py` |  | 未开始 |
-| GET | `/get/config/callbacks` | `P/proxy_server.py` |  | 未开始 |
+| GET | `/active/callbacks` | `P/health_endpoints/_health_endpoints.py` |  | 已验收（用例 `api_http::integrations::team_callbacks::paused_callback_is_listed_as_disabled_and_resume_makes_it_active_again`） |
+| GET | `/callbacks/configs` | `P/management_endpoints/callback_management_endpoints.py` |  | 已验收（用例 `api_http::integrations::team_callbacks::callback_kinds_list_needs_a_login_and_names_the_logging_destinations`） |
+| GET | `/callbacks/list` | `P/management_endpoints/callback_management_endpoints.py` |  | 已验收（用例 `api_http::integrations::team_callbacks::paused_callback_is_listed_as_disabled_and_resume_makes_it_active_again`） |
+| POST | `/config/callback/delete` | `P/proxy_server.py` |  | 已验收（用例 `api_http::integrations::team_callbacks::team_admin_adds_lists_and_deletes_only_its_own_team_callbacks`） |
+| GET | `/get/config/callbacks` | `P/proxy_server.py` |  | 已验收（用例 `api_http::integrations::team_callbacks::team_admin_adds_lists_and_deletes_only_its_own_team_callbacks`） |
 | POST | `/v1/rust_control_plane/logs` | `P/logging_endpoints/callback_logs_endpoints.py` |  | 未开始 |
-| GET | `/team/{team_id:path}/callback` | `P/management_endpoints/team_callback_endpoints.py` |  | 未开始 |
-| POST | `/team/{team_id:path}/callback` | `P/management_endpoints/team_callback_endpoints.py` |  | 未开始 |
-| DELETE | `/team/{team_id:path}/callback/{callback_name}` | `P/management_endpoints/team_callback_endpoints.py` |  | 未开始 |
-| POST | `/team/{team_id}/disable_logging` | `P/management_endpoints/team_callback_endpoints.py` |  | 未开始 |
+| GET | `/team/{team_id:path}/callback` | `P/management_endpoints/team_callback_endpoints.py` |  | 已验收（用例 `api_http::integrations::team_callbacks::team_admin_adds_lists_and_deletes_only_its_own_team_callbacks`） |
+| POST | `/team/{team_id:path}/callback` | `P/management_endpoints/team_callback_endpoints.py` |  | 已验收（用例 `api_http::integrations::team_callbacks::team_admin_adds_lists_and_deletes_only_its_own_team_callbacks`） |
+| DELETE | `/team/{team_id:path}/callback/{callback_name}` | `P/management_endpoints/team_callback_endpoints.py` |  | 已验收（用例 `api_http::integrations::team_callbacks::team_admin_adds_lists_and_deletes_only_its_own_team_callbacks`） |
+| POST | `/team/{team_id}/disable_logging` | `P/management_endpoints/team_callback_endpoints.py` |  | 已验收（用例 `api_http::integrations::team_callbacks::team_logging_off_is_a_team_policy_its_org_admin_sets_and_other_orgs_cannot`） |
 
 #### 外部连接器（Moyai / LiteAdmin Slack）（4 条，Rust 归属：app::integrations::connectors）
 
@@ -9082,9 +9082,9 @@ P11 已写入的正式 ADR（2026-12-02 补写）：`adr_043`（单一加密 pro
 
 | 方法 | 旧路径 | 来源 | 企业 | 状态 |
 |---|---|---|---|---|
-| GET | `/alerting/settings` | `P/proxy_server.py` | ENT | 未开始 |
-| GET | `/email/event_settings` | `E/enterprise_callbacks/send_emails/endpoints.py` | ENT | 未开始 |
-| PATCH | `/email/event_settings` | `E/enterprise_callbacks/send_emails/endpoints.py` | ENT | 未开始 |
+| GET | `/alerting/settings` | `P/proxy_server.py` | ENT | 已验收（用例 `api_http::alerting::settings_read::alerting_settings_read_is_scoped_and_not_gated_by_the_license`） |
+| GET | `/email/event_settings` | `E/enterprise_callbacks/send_emails/endpoints.py` | ENT | 已验收（用例 `api_http::alerting::email_event_template_needs_the_branding_license_and_switching_does_not`） |
+| PATCH | `/email/event_settings` | `E/enterprise_callbacks/send_emails/endpoints.py` | ENT | 已验收（用例 `api_http::alerting::email_event_template_needs_the_branding_license_and_switching_does_not`） |
 | POST | `/email/event_settings/reset` | `E/enterprise_callbacks/send_emails/endpoints.py` | ENT | 未开始 |
 
 #### 配置 / 设置 / UI 设置 / Secret 后端覆盖（29 条，Rust 归属：app::admin::settings）
@@ -9098,35 +9098,35 @@ P11 已写入的正式 ADR（2026-12-02 补写）：`adr_043`（单一加密 pro
 | POST | `/config/update` | `P/proxy_server.py` |  | 待核实（拟不适用，待 waiver：replaced by typed resources or bootstrap configuration (design 8.11.9)；依据 tests/test_suite/fixtures/admin/parity 的 g42 行） |
 | GET | `/config/yaml` | `P/proxy_server.py` |  | 待核实（拟不适用，待 waiver：replaced by typed resources or bootstrap configuration (design 8.11.9)；依据 tests/test_suite/fixtures/admin/parity 的 g42 行） |
 | DELETE | `/config_overrides/cyberark` | `P/management_endpoints/config_override_endpoints.py` |  | 待核实（拟不适用，待 waiver：replaced by bootstrap configuration (design 8.11.9)；依据 tests/test_suite/fixtures/admin/parity 的 g42 行） |
-| GET | `/config_overrides/cyberark` | `P/management_endpoints/config_override_endpoints.py` |  | 未开始 |
+| GET | `/config_overrides/cyberark` | `P/management_endpoints/config_override_endpoints.py` |  | 已验收（用例 `http_identity::admin_settings_legacy_equivalents::secret_backend_status_reads_without_probing_and_the_probe_needs_write_rights`） |
 | POST | `/config_overrides/cyberark` | `P/management_endpoints/config_override_endpoints.py` |  | 待核实（拟不适用，待 waiver：replaced by bootstrap configuration (design 8.11.9)；依据 tests/test_suite/fixtures/admin/parity 的 g42 行） |
-| POST | `/config_overrides/cyberark/test_connection` | `P/management_endpoints/config_override_endpoints.py` |  | 未开始 |
+| POST | `/config_overrides/cyberark/test_connection` | `P/management_endpoints/config_override_endpoints.py` |  | 已验收（用例 `http_identity::admin_settings_legacy_equivalents::secret_backend_status_reads_without_probing_and_the_probe_needs_write_rights`） |
 | DELETE | `/config_overrides/hashicorp_vault` | `P/management_endpoints/config_override_endpoints.py` |  | 待核实（拟不适用，待 waiver：replaced by bootstrap configuration (design 8.11.9)；依据 tests/test_suite/fixtures/admin/parity 的 g42 行） |
-| GET | `/config_overrides/hashicorp_vault` | `P/management_endpoints/config_override_endpoints.py` |  | 未开始 |
+| GET | `/config_overrides/hashicorp_vault` | `P/management_endpoints/config_override_endpoints.py` |  | 已验收（用例 `http_identity::admin_settings_legacy_equivalents::secret_backend_status_reads_without_probing_and_the_probe_needs_write_rights`） |
 | POST | `/config_overrides/hashicorp_vault` | `P/management_endpoints/config_override_endpoints.py` |  | 待核实（拟不适用，待 waiver：infrastructure connection, read-only status only (design 8.11.9)；依据 tests/test_suite/fixtures/admin/parity 的 g42 行） |
-| POST | `/config_overrides/hashicorp_vault/test_connection` | `P/management_endpoints/config_override_endpoints.py` |  | 未开始 |
-| GET | `/get/default_team_settings` | `P/ui_crud_endpoints/proxy_setting_endpoints.py` |  | 未开始 |
-| GET | `/get/internal_user_settings` | `P/ui_crud_endpoints/proxy_setting_endpoints.py` |  | 未开始 |
-| GET | `/get/latest_release_info` | `P/ui_crud_endpoints/latest_release_endpoints.py` |  | 未开始 |
-| GET | `/get/ui_settings` | `P/ui_crud_endpoints/proxy_setting_endpoints.py` |  | 未开始 |
-| GET | `/get/ui_theme_settings` | `P/ui_crud_endpoints/proxy_setting_endpoints.py` |  | 未开始 |
-| GET | `/get/user_banner` | `P/ui_crud_endpoints/user_banner_endpoints.py` |  | 未开始 |
-| GET | `/get/websearch_interception_settings` | `P/ui_crud_endpoints/proxy_setting_endpoints.py` |  | 未开始 |
+| POST | `/config_overrides/hashicorp_vault/test_connection` | `P/management_endpoints/config_override_endpoints.py` |  | 已验收（用例 `http_identity::admin_settings_legacy_equivalents::secret_backend_status_reads_without_probing_and_the_probe_needs_write_rights`） |
+| GET | `/get/default_team_settings` | `P/ui_crud_endpoints/proxy_setting_endpoints.py` |  | 已验收（用例 `http_identity::admin_settings_legacy_equivalents::tenant_defaults_team_and_user_round_trip_with_the_version_rule_and_refuse_wide_roles`） |
+| GET | `/get/internal_user_settings` | `P/ui_crud_endpoints/proxy_setting_endpoints.py` |  | 已验收（用例 `http_identity::admin_settings_legacy_equivalents::tenant_defaults_team_and_user_round_trip_with_the_version_rule_and_refuse_wide_roles`） |
+| GET | `/get/latest_release_info` | `P/ui_crud_endpoints/latest_release_endpoints.py` |  | 已验收（用例 `http_identity::admin_settings_legacy_equivalents::release_check_setting_is_off_by_default_and_reaches_only_a_configured_https_url`） |
+| GET | `/get/ui_settings` | `P/ui_crud_endpoints/proxy_setting_endpoints.py` |  | 已验收（用例 `http_identity::admin_settings_legacy_equivalents::ui_settings_theme_and_banner_read_back_what_was_written_and_refuse_bad_values`） |
+| GET | `/get/ui_theme_settings` | `P/ui_crud_endpoints/proxy_setting_endpoints.py` |  | 已验收（用例 `http_identity::admin_settings_legacy_equivalents::ui_settings_theme_and_banner_read_back_what_was_written_and_refuse_bad_values`） |
+| GET | `/get/user_banner` | `P/ui_crud_endpoints/user_banner_endpoints.py` |  | 已验收（用例 `http_identity::admin_settings_legacy_equivalents::ui_settings_theme_and_banner_read_back_what_was_written_and_refuse_bad_values`） |
+| GET | `/get/websearch_interception_settings` | `P/ui_crud_endpoints/proxy_setting_endpoints.py` |  | 已验收（用例 `http_identity::admin_settings_legacy_equivalents::websearch_interception_settings_need_a_tool_when_enabled_and_bump_the_revision`） |
 | GET | `/settings` | `P/health_endpoints/_health_endpoints.py` |  | 已验收（用例 `http_identity::admin_settings::pricing_setting_round_trips_with_version_and_etag`；新路径 `GET`） |
-| PATCH | `/update/default_team_settings` | `P/ui_crud_endpoints/proxy_setting_endpoints.py` |  | 未开始 |
-| PATCH | `/update/internal_user_settings` | `P/ui_crud_endpoints/proxy_setting_endpoints.py` |  | 未开始 |
-| PATCH | `/update/ui_settings` | `P/ui_crud_endpoints/proxy_setting_endpoints.py` |  | 未开始 |
-| PATCH | `/update/ui_theme_settings` | `P/ui_crud_endpoints/proxy_setting_endpoints.py` |  | 未开始 |
-| PATCH | `/update/user_banner` | `P/ui_crud_endpoints/user_banner_endpoints.py` |  | 未开始 |
-| PATCH | `/update/websearch_interception_settings` | `P/ui_crud_endpoints/proxy_setting_endpoints.py` |  | 未开始 |
-| POST | `/upload/logo` | `P/ui_crud_endpoints/proxy_setting_endpoints.py` |  | 未开始 |
+| PATCH | `/update/default_team_settings` | `P/ui_crud_endpoints/proxy_setting_endpoints.py` |  | 已验收（用例 `http_identity::admin_settings_legacy_equivalents::tenant_defaults_team_and_user_round_trip_with_the_version_rule_and_refuse_wide_roles`） |
+| PATCH | `/update/internal_user_settings` | `P/ui_crud_endpoints/proxy_setting_endpoints.py` |  | 已验收（用例 `http_identity::admin_settings_legacy_equivalents::tenant_defaults_team_and_user_round_trip_with_the_version_rule_and_refuse_wide_roles`） |
+| PATCH | `/update/ui_settings` | `P/ui_crud_endpoints/proxy_setting_endpoints.py` |  | 已验收（用例 `http_identity::admin_settings_legacy_equivalents::ui_settings_theme_and_banner_read_back_what_was_written_and_refuse_bad_values`） |
+| PATCH | `/update/ui_theme_settings` | `P/ui_crud_endpoints/proxy_setting_endpoints.py` |  | 已验收（用例 `http_identity::admin_settings_legacy_equivalents::ui_settings_theme_and_banner_read_back_what_was_written_and_refuse_bad_values`） |
+| PATCH | `/update/user_banner` | `P/ui_crud_endpoints/user_banner_endpoints.py` |  | 已验收（用例 `http_identity::admin_settings_legacy_equivalents::ui_settings_theme_and_banner_read_back_what_was_written_and_refuse_bad_values`） |
+| PATCH | `/update/websearch_interception_settings` | `P/ui_crud_endpoints/proxy_setting_endpoints.py` |  | 已验收（用例 `http_identity::admin_settings_legacy_equivalents::websearch_interception_settings_need_a_tool_when_enabled_and_bump_the_revision`） |
+| POST | `/upload/logo` | `P/ui_crud_endpoints/proxy_setting_endpoints.py` |  | 已验收（用例 `http_identity::admin_settings::logo_upload_limits_types_and_public_headers`） |
 
 #### 公开目录（public hub / UI 发现）（18 条，Rust 归属：app::platform::public_catalog）
 
 | 方法 | 旧路径 | 来源 | 企业 | 状态 |
 |---|---|---|---|---|
-| GET | `/.well-known/litellm-ui-config` | `P/discovery_endpoints/ui_discovery_endpoints.py` |  | 未开始 |
-| GET | `/litellm/.well-known/litellm-ui-config` | `P/discovery_endpoints/ui_discovery_endpoints.py` |  | 未开始 |
+| GET | `/.well-known/litellm-ui-config` | `P/discovery_endpoints/ui_discovery_endpoints.py` |  | 已验收（用例 `http_identity::admin_settings_legacy_equivalents::public_ui_config_follows_the_hub_setting_and_legacy_discovery_paths_are_not_served`） |
+| GET | `/litellm/.well-known/litellm-ui-config` | `P/discovery_endpoints/ui_discovery_endpoints.py` |  | 已验收（用例 `http_identity::admin_settings_legacy_equivalents::public_ui_config_follows_the_hub_setting_and_legacy_discovery_paths_are_not_served`） |
 | GET | `/public/agent_hub` | `P/public_endpoints/public_endpoints.py` |  | 已验收（用例 `http_identity::public_model_hub::v1_and_agent_routes_share_the_configured_address_limit`，用例在未合入分支 feature/console-routes，合入后生效） |
 | GET | `/public/agents/fields` | `P/public_endpoints/public_endpoints.py` |  | 未开始 |
 | GET | `/public/autorouter_presets` | `P/public_endpoints/public_endpoints.py` |  | 已验收（用例 `http_identity::public_catalog::autorouter_presets_are_fetched_once_per_process_and_fall_back_when_unusable`，用例在未合入分支 feature/console-routes，合入后生效） |
@@ -9181,14 +9181,14 @@ P11 已写入的正式 ADR（2026-12-02 补写）：`adr_043`（单一加密 pro
 
 | 方法 | 旧路径 | 来源 | 企业 | 状态 |
 |---|---|---|---|---|
-| GET | `/` | `P/proxy_server.py` |  | 未开始 |
+| GET | `/` | `P/proxy_server.py` |  | 已验收（用例 `console::serving::root_swagger_redoc_redirects_and_next_prefixes_are_404`） |
 | MOUNT | `/_next` | `P/proxy_server.py` |  | 未开始 |
-| GET | `/get_favicon` | `P/proxy_server.py` |  | 未开始 |
-| GET | `/get_image` | `P/proxy_server.py` |  | 未开始 |
-| GET | `/get_logo_url` | `P/proxy_server.py` |  | 未开始 |
+| GET | `/get_favicon` | `P/proxy_server.py` |  | 已验收（用例 `http_identity::admin_settings::logo_upload_limits_types_and_public_headers`） |
+| GET | `/get_image` | `P/proxy_server.py` |  | 已验收（用例 `http_identity::admin_settings::logo_upload_limits_types_and_public_headers`） |
+| GET | `/get_logo_url` | `P/proxy_server.py` |  | 已验收（用例 `http_identity::admin_settings::logo_upload_limits_types_and_public_headers`） |
 | MOUNT | `/litellm-asset-prefix/_next` | `P/proxy_server.py` |  | 未开始 |
-| MOUNT | `/swagger` | `P/proxy_server.py` |  | 未开始 |
-| MOUNT | `/ui` | `P/proxy_server.py` |  | 未开始 |
+| MOUNT | `/swagger` | `P/proxy_server.py` |  | 已验收（用例 `console::serving::root_swagger_redoc_redirects_and_next_prefixes_are_404`） |
+| MOUNT | `/ui` | `P/proxy_server.py` |  | 已验收（用例 `console::serving::index_is_no_cache_with_etag_and_304_and_assets_are_immutable`） |
 
 #### Health / Metrics / Debug / Ops（31 条，Rust 归属：api-http::ops）
 
@@ -9201,30 +9201,30 @@ P11 已写入的正式 ADR（2026-12-02 补写）：`adr_043`（单一加密 pro
 | POST | `/debug/memory/gc/configure` | `P/common_utils/debug_utils.py` |  | 待核实（拟不适用，待 waiver：Python interpreter introspection, no Rust counterpart (OD-8)；依据 tests/test_suite/fixtures/admin/parity 的 g49 行） |
 | GET | `/debug/memory/summary` | `P/common_utils/debug_utils.py` |  | 待核实（拟不适用，待 waiver：Python interpreter introspection, no Rust counterpart (OD-8)；依据 tests/test_suite/fixtures/admin/parity 的 g49 行） |
 | GET | `/debug/report` | `P/common_utils/debug_utils.py` |  | 待核实（拟不适用，待 waiver：Python interpreter introspection, no Rust counterpart (OD-8)；依据 tests/test_suite/fixtures/admin/parity 的 g49 行） |
-| GET | `/health` | `P/health_endpoints/_health_endpoints.py` |  | 未开始 |
-| GET | `/health/backlog` | `P/health_endpoints/_health_endpoints.py` |  | 实现中（P3，D34：返回 `{in_flight_requests, admitted_requests, rejected_requests}`（本实例计数），E-T25-1：不对普通租户 key 开放，需要 `[server] drain_token`（`X-Drain-Token`）或平台管理员作用域） |
+| GET | `/health` | `P/health_endpoints/_health_endpoints.py` |  | 已验收（用例 `http_identity::admin_health::latest_lists_one_row_per_deployment_and_an_org_admin_sees_only_own_org`） |
+| GET | `/health/backlog` | `P/health_endpoints/_health_endpoints.py` |  | 已验收（用例 `api_http::ops::backlog_counts`；P3，D34：返回 `{in_flight_requests, admitted_requests, rejected_requests}`（本实例计数），E-T25-1：不对普通租户 key 开放，需要 `[server] drain_token`（`X-Drain-Token`）或平台管理员作用域） |
 | GET | `/health/deployment_warnings` | `P/health_endpoints/deployment_warning_endpoints.py` |  | 已验收（用例 `http_identity::admin_ops::warnings_can_be_acknowledged_and_org_admins_reach_nothing`；新路径 `GET`） |
 | PATCH | `/health/deployment_warnings/{warning_id}` | `P/health_endpoints/deployment_warning_endpoints.py` |  | 已验收（用例 `http_identity::admin_ops::warnings_can_be_acknowledged_and_org_admins_reach_nothing`；新路径 `PATCH`） |
-| GET | `/health/drain` | `P/health_endpoints/_health_endpoints.py` |  | 实现中（P3，D34：默认 404，配置 `[server] drain_token` 后启用，`X-Drain-Token` 常量时间比较，错误 401，错误令牌按地址与全局限流 429，把实例置为关停中并等待在途请求排空或 `[server] drain_timeout`，返回 `{status: "drained", drained_requests}`，超时为 `{status: "timeout", ...}`；方法保持 GET，与旧行为对等） |
-| GET | `/health/history` | `P/health_endpoints/_health_endpoints.py` |  | 未开始 |
-| GET | `/health/latest` | `P/health_endpoints/_health_endpoints.py` |  | 未开始 |
+| GET | `/health/drain` | `P/health_endpoints/_health_endpoints.py` |  | 已验收（用例 `api_http::ops::drain_disabled_404_wrong_token_401_drains_inflight`；P3，D34：默认 404，配置 `[server] drain_token` 后启用，`X-Drain-Token` 常量时间比较，错误 401，错误令牌按地址与全局限流 429，把实例置为关停中并等待在途请求排空或 `[server] drain_timeout`，返回 `{status: "drained", drained_requests}`，超时为 `{status: "timeout", ...}`；方法保持 GET，与旧行为对等） |
+| GET | `/health/history` | `P/health_endpoints/_health_endpoints.py` |  | 已验收（用例 `http_identity::admin_health::history_pages_newest_first_filters_by_source_and_refuses_bad_parameters`） |
+| GET | `/health/latest` | `P/health_endpoints/_health_endpoints.py` |  | 已验收（用例 `http_identity::admin_health::latest_lists_one_row_per_deployment_and_an_org_admin_sees_only_own_org`） |
 | GET | `/health/license` | `P/health_endpoints/_health_endpoints.py` | ENT | 已验收（P6，Task 29、31，D36：新路径 `GET /admin/v1/license`，platform_viewer 可读，返回 state、生效授权、features、limits、usage、`t_eval`、宽限截止时间与回拨标记，不保留旧路径别名；用例 `http_identity::admin_license::*`，授权导入、吊销、状态机与 limits 的用例层验收见 §8.17.14 的 `app::license::*`） |
-| GET | `/health/liveliness` | `P/health_endpoints/_health_endpoints.py` |  | 实现中（P1，Task 25 已落地路由与用例，Task 26 装配后验收；新路径 `/health/live`、`/health/ready`，不保留旧路径别名）|
-| OPTIONS | `/health/liveliness` | `P/health_endpoints/_health_endpoints.py` |  | 实现中（P1，Task 25 已落地路由与用例，Task 26 装配后验收；新路径 `/health/live`、`/health/ready`，不保留旧路径别名）|
-| GET | `/health/liveness` | `P/health_endpoints/_health_endpoints.py` |  | 实现中（P1，Task 25 已落地路由与用例，Task 26 装配后验收；新路径 `/health/live`、`/health/ready`，不保留旧路径别名）|
-| OPTIONS | `/health/liveness` | `P/health_endpoints/_health_endpoints.py` |  | 实现中（P1，Task 25 已落地路由与用例，Task 26 装配后验收；新路径 `/health/live`、`/health/ready`，不保留旧路径别名）|
-| GET | `/health/readiness` | `P/health_endpoints/_health_endpoints.py` |  | 实现中（P1，Task 25 已落地路由与用例，Task 26 装配后验收；新路径 `/health/live`、`/health/ready`，不保留旧路径别名）|
-| OPTIONS | `/health/readiness` | `P/health_endpoints/_health_endpoints.py` |  | 实现中（P1，Task 25 已落地路由与用例，Task 26 装配后验收；新路径 `/health/live`、`/health/ready`，不保留旧路径别名）|
-| GET | `/health/readiness/details` | `P/health_endpoints/_health_endpoints.py` |  | 未开始 |
-| GET | `/health/services` | `P/health_endpoints/_health_endpoints.py` |  | 实现中（P8，Task 18：新系统不提供旧路径，由 `POST /admin/v1/integrations/{id}/test` 取代，`/health/services` 返回 404）|
-| GET | `/health/shared-status` | `P/health_endpoints/_health_endpoints.py` |  | 实现中（P3，D34：返回 `{shared_health_enabled, redis_available, cooling_deployments}`，访问控制同 `/health/backlog`） |
+| GET | `/health/liveliness` | `P/health_endpoints/_health_endpoints.py` |  | 实现中（用例 `server::probe_and_unserved_routes::probe_routes_answer_get_and_options_and_the_legacy_names_do_not_exist`；P1，Task 25 已落地路由与用例，Task 26 装配后验收；新路径 `/health/live`、`/health/ready`，不保留旧路径别名） |
+| OPTIONS | `/health/liveliness` | `P/health_endpoints/_health_endpoints.py` |  | 实现中（用例 `server::probe_and_unserved_routes::probe_routes_answer_get_and_options_and_the_legacy_names_do_not_exist`；P1，Task 25 已落地路由与用例，Task 26 装配后验收；新路径 `/health/live`、`/health/ready`，不保留旧路径别名） |
+| GET | `/health/liveness` | `P/health_endpoints/_health_endpoints.py` |  | 实现中（用例 `server::probe_and_unserved_routes::probe_routes_answer_get_and_options_and_the_legacy_names_do_not_exist`；P1，Task 25 已落地路由与用例，Task 26 装配后验收；新路径 `/health/live`、`/health/ready`，不保留旧路径别名） |
+| OPTIONS | `/health/liveness` | `P/health_endpoints/_health_endpoints.py` |  | 实现中（用例 `server::probe_and_unserved_routes::probe_routes_answer_get_and_options_and_the_legacy_names_do_not_exist`；P1，Task 25 已落地路由与用例，Task 26 装配后验收；新路径 `/health/live`、`/health/ready`，不保留旧路径别名） |
+| GET | `/health/readiness` | `P/health_endpoints/_health_endpoints.py` |  | 实现中（用例 `server::probe_and_unserved_routes::probe_routes_answer_get_and_options_and_the_legacy_names_do_not_exist`；P1，Task 25 已落地路由与用例，Task 26 装配后验收；新路径 `/health/live`、`/health/ready`，不保留旧路径别名） |
+| OPTIONS | `/health/readiness` | `P/health_endpoints/_health_endpoints.py` |  | 实现中（用例 `server::probe_and_unserved_routes::probe_routes_answer_get_and_options_and_the_legacy_names_do_not_exist`；P1，Task 25 已落地路由与用例，Task 26 装配后验收；新路径 `/health/live`、`/health/ready`，不保留旧路径别名） |
+| GET | `/health/readiness/details` | `P/health_endpoints/_health_endpoints.py` |  | 已验收（用例 `http_identity::admin_system_dependencies::dependencies_list_status_without_probing_and_the_test_route_probes`） |
+| GET | `/health/services` | `P/health_endpoints/_health_endpoints.py` |  | 已验收（用例 `server::probe_and_unserved_routes::probe_routes_answer_get_and_options_and_the_legacy_names_do_not_exist`；P8，Task 18：新系统不提供旧路径，由 `POST /admin/v1/integrations/{id}/test` 取代，`/health/services` 返回 404） |
+| GET | `/health/shared-status` | `P/health_endpoints/_health_endpoints.py` |  | 已验收（用例 `api_http::ops::shared_status_reports_redis`；P3，D34：返回 `{shared_health_enabled, redis_available, cooling_deployments}`，访问控制同 `/health/backlog`） |
 | POST | `/health/test_connection` | `P/health_endpoints/_health_endpoints.py` | ENT | 未开始 |
 | POST | `/lazy/warm/{name}` | `P/_lazy_features.py` |  | 待核实（拟不适用，待 waiver：Python lazy route loading, no Rust counterpart (OD-8)；依据 tests/test_suite/fixtures/admin/parity 的 g49 行） |
 | GET | `/memory-usage` | `P/common_utils/debug_utils.py` |  | 待核实（拟不适用，待 waiver：Python interpreter introspection, no Rust counterpart (OD-8)；依据 tests/test_suite/fixtures/admin/parity 的 g49 行） |
 | GET | `/memory-usage-in-mem-cache` | `P/common_utils/debug_utils.py` |  | 待核实（拟不适用，待 waiver：Python interpreter introspection, no Rust counterpart (OD-8)；依据 tests/test_suite/fixtures/admin/parity 的 g49 行） |
 | GET | `/memory-usage-in-mem-cache-items` | `P/common_utils/debug_utils.py` |  | 待核实（拟不适用，待 waiver：Python interpreter introspection, no Rust counterpart (OD-8)；依据 tests/test_suite/fixtures/admin/parity 的 g49 行） |
 | GET | `/otel-spans` | `P/common_utils/debug_utils.py` |  | 待核实（拟不适用，待 waiver：replaced by the OpenTelemetry backend (OD-8)；依据 tests/test_suite/fixtures/admin/parity 的 g49 行） |
-| GET | `/robots.txt` | `E/proxy/enterprise_routes.py` | ENT | 未开始 |
+| GET | `/robots.txt` | `E/proxy/enterprise_routes.py` | ENT | 已验收（用例 `server::probe_and_unserved_routes::robots_txt_forbids_crawling_for_everyone_with_or_without_a_license`） |
 | GET | `/routes` | `P/proxy_server.py` |  | 未开始 |
 | GET | `/test` | `P/health_endpoints/_health_endpoints.py` |  | 未开始 |
 
