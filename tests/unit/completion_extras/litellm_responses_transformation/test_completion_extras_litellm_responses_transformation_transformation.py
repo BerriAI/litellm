@@ -6391,21 +6391,25 @@ def test_a_stored_reasoning_item_without_an_id_is_replayed_without_inventing_one
     (
         (
             [{"type": "tool_reference", "tool_name": "WebFetch"}],
-            [{"type": "input_text", "text": "Loaded tool WebFetch."}],
+            "Loaded tool WebFetch.",
         ),
         (
-            [{"type": "tool_reference", "tool_name": "WebFetch"}, {"type": "text", "text": "1 tool found"}],
-            [{"type": "input_text", "text": "Loaded tool WebFetch."}, {"type": "input_text", "text": "1 tool found"}],
+            [
+                {"type": "text", "text": "Matches:"},
+                {"type": "tool_reference", "tool_name": "WebFetch"},
+                {"type": "tool_reference", "tool_name": "WebSearch"},
+            ],
+            "Matches:\nLoaded tool WebFetch.\nLoaded tool WebSearch.",
         ),
         (
             [{"type": "tool_reference", "tool_name": ""}, {"type": "text", "text": "1 tool found"}],
-            [{"type": "input_text", "text": "1 tool found"}],
+            "1 tool found",
         ),
     ),
-    ids=["reference_only", "reference_then_text", "reference_without_a_name"],
+    ids=["reference_only", "text_then_references", "reference_without_a_name"],
 )
 def test_convert_chat_completion_messages_to_responses_api_tool_result_with_tool_reference(
-    content: list[dict[str, str]], expected_output: list[dict[str, str]]
+    content: list[dict[str, str]], expected_output: str
 ) -> None:
     from litellm.completion_extras.litellm_responses_transformation.transformation import (
         LiteLLMResponsesTransformationHandler,

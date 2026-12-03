@@ -56,6 +56,7 @@ from litellm.litellm_core_utils.core_helpers import (
 from litellm.litellm_core_utils.hidden_params import get_hidden_params, get_or_create_hidden_params
 from litellm.litellm_core_utils.prompt_templates.common_utils import (
     is_unrendered_block_without_text,
+    tool_reference_parts_as_text_in_tool_messages,
     tool_reference_text,
 )
 from litellm.litellm_core_utils.prompt_templates.prompt_cache_breakpoint_utils import (
@@ -1330,7 +1331,7 @@ class LiteLLMResponsesTransformationHandler(CompletionTransformationBridge):
             len(messages),
         )
 
-        for index, msg in enumerate(messages):
+        for index, msg in enumerate(tool_reference_parts_as_text_in_tool_messages(messages)):
             role = msg.get("role")
             content = msg.get("content", "")
             tool_calls = msg.get("tool_calls")
