@@ -392,7 +392,7 @@ describe("AutoRoutersPanel", () => {
       await refetchList();
 
       const newRouterRow = () => screen.getByRole("row", { name: /new-heuristic-router/ });
-      await waitFor(() => expect(within(newRouterRow()).queryByText("LLM Classifier")).toBeInTheDocument());
+      await waitFor(() => expect(within(newRouterRow()).getByText("LLM Classifier")).toBeInTheDocument());
       expect(screen.getAllByRole("button", { name: "new-heuristic-router" })).toHaveLength(1);
     });
 
@@ -427,7 +427,7 @@ describe("AutoRoutersPanel", () => {
       await createRouter(user);
 
       const newRouterRow = () => screen.getByRole("row", { name: /new-heuristic-router/ });
-      await waitFor(() => expect(within(newRouterRow()).queryByText("Heuristic")).toBeInTheDocument());
+      await waitFor(() => expect(within(newRouterRow()).getByText("Heuristic")).toBeInTheDocument());
       expect(screen.getAllByRole("button", { name: "new-heuristic-router" })).toHaveLength(1);
     });
 
