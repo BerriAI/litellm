@@ -10,6 +10,7 @@ from integration._support.aws_control_plane import ControlPlane, control_plane, 
 from integration._support.client import JSON_OBJECT, Gateway, delete_key_if_present, gateway_from_environment
 from integration._support.database import write_rows
 from integration._support.process import owned_proxy
+from integration._support.wire import Reply
 from pydantic import JsonValue
 
 BEARER: Final = "scripted-codex-subscription-bearer"
@@ -96,6 +97,46 @@ def test_rejected_upstream_bearer_is_not_bound(codex: tuple[Gateway, ControlPlan
         assert response.status_code == 401, response.text
         assert [request.credential for request in upstream.drain()] == [rejected]
         assert gateway.request("GET", AUTH_ROUTE, key=rejected).status_code == 401
+
+
+def test_codex_stream_survives_binding_store_outage_and_binds_after_recovery(
+    codex: tuple[Gateway, ControlPlane],
+) -> None:
+    gateway, upstream = codex
+    bearer: Final = f"{BEARER}-stream"
+    event: Final = b'event: response.completed\ndata: {"type":"response.completed","response":{"id":"resp-audit"}}\n\n'
+    payload: Final[dict[str, JsonValue]] = {"model": "scripted-subscription-model", "input": [], "stream": True}
+    route: Final = "/backend-api/codex/responses"
+    with (
+        gateway.scenario() as scenario,
+        upstream.answering(bearer, lambda _: Reply(body=event, content_type="text/event-stream")),
+    ):
+        key: Final = scenario.key()
+        headers: Final = {"x-litellm-api-key": key}
+        write_rows(
+            'ALTER TABLE "LiteLLM_ChatGPTBearerBinding" RENAME TO "unavailable_binding_store"',
+            (),
+            database_url=gateway.database_url,
+        )
+        try:
+            during_outage: Final = gateway.request("POST", route, payload, key=bearer, headers=headers)
+            assert during_outage.status_code == 200, during_outage.text
+            assert during_outage.content == event
+            (forwarded,) = upstream.drain()
+            assert (forwarded.method, forwarded.path) == ("POST", route)
+        finally:
+            write_rows(
+                'ALTER TABLE "unavailable_binding_store" RENAME TO "LiteLLM_ChatGPTBearerBinding"',
+                (),
+                database_url=gateway.database_url,
+            )
+        assert gateway.request("GET", AUTH_ROUTE, key=bearer).status_code == 401
+        recovered: Final = gateway.request("POST", route, payload, key=bearer, headers=headers)
+        assert recovered.status_code == 200, recovered.text
+        assert recovered.content == event
+        (forwarded_after_recovery,) = upstream.drain()
+        assert (forwarded_after_recovery.method, forwarded_after_recovery.path) == ("POST", route)
+        assert gateway.request("GET", AUTH_ROUTE, key=bearer).json() == {"key_hash": sha256(key.encode()).hexdigest()}
 
 
 def test_rotated_bearer_resolves_while_stale_binding_expires(codex: tuple[Gateway, ControlPlane]) -> None:
