@@ -332,6 +332,7 @@ impl Rig {
             RedisSessionStore::new(client.clone(), key_space()),
             directory.clone(),
             fx.clock.clone(),
+            Arc::new(litellm_infra_postgres::audit::PgAuditSink::new(&fx.h.pools)),
         ));
         let login = LocalLogin::new(
             Argon2Hasher::new(),

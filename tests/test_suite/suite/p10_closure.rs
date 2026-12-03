@@ -210,9 +210,13 @@ fn is_write(method: &str) -> bool {
     matches!(method, "POST" | "PUT" | "PATCH" | "DELETE")
 }
 
-/// Path templates compare by shape: a `{name}` or `${name}` segment is one wildcard.
+/// Path templates compare by shape: a `{name}` or `${name}` segment is one wildcard, and a query
+/// string is not part of the path.
 fn shape(path: &str) -> String {
-    path.split('/')
+    path.split('?')
+        .next()
+        .unwrap_or_default()
+        .split('/')
         .map(|segment| {
             if segment.contains('{') && segment.contains('}') && !segment.contains(':') {
                 "{}".to_owned()
@@ -781,4 +785,73 @@ fn every_write_route_writes_one_audit_row() {
         unaccounted.is_empty(),
         "write routes with neither a sample nor a pending row: {unaccounted:?}"
     );
+}
+
+/// The rows of the design's table of runtime-registered routes as `(method, path)`: the cell text
+/// before its first full-width parenthesis, the path as its first backtick span.
+fn runtime_route_rows(design: &str) -> Vec<(String, String)> {
+    let start = design
+        .find("**逐条清单**（11 条")
+        .expect("the runtime route list is in the design");
+    design[start..]
+        .lines()
+        .skip_while(|line| !line.starts_with("| 方法"))
+        .skip(2)
+        .take_while(|line| line.starts_with('|'))
+        .map(|line| {
+            let cells: Vec<&str> = line.split('|').map(str::trim).collect();
+            let method = cells[1].split('（').next().unwrap().trim().to_owned();
+            let path = cells[2]
+                .split('`')
+                .nth(1)
+                .unwrap_or_else(|| panic!("no path in `{line}`"))
+                .to_owned();
+            (method, path)
+        })
+        .collect()
+}
+
+/// Targets of `route` rows that the management document does not list: `GET /redoc` is served by
+/// the console (`crates/api-http/src/console.rs`).
+const RUNTIME_ROUTE_TARGETS: [(&str, &str); 1] = [("GET", "/redoc")];
+
+#[test]
+fn runtime_registered_route_rows_have_exactly_one_disposition_each() {
+    let design = read("docs/superpowers/specs/2026-10-31-rust-rewrite-design.md");
+    let mut expected = runtime_route_rows(&design);
+    assert_eq!(expected.len(), 11, "the design lists 11 runtime routes");
+    let rows = toml_rows(&format!("{PARITY}/g50-docs.toml"));
+    let mut mapped: Vec<(String, String)> = rows
+        .iter()
+        .map(|[method, path, _, _]| (method.clone(), path.clone()))
+        .collect();
+    expected.sort();
+    mapped.sort();
+    assert_eq!(
+        mapped, expected,
+        "g50-docs.toml carries the rows of the design table, no more and no fewer"
+    );
+    let documented = documented();
+    for [method, path, disposition, detail] in rows {
+        match disposition.as_str() {
+            "route" => {
+                let mut words = detail.split_whitespace();
+                let (Some(target_method), Some(target)) = (words.next(), words.next()) else {
+                    panic!("`{method} {path}` names no route: {detail}");
+                };
+                let known = documented.contains(&(target_method.to_owned(), target.to_owned()))
+                    || STATIC_TARGETS.contains(&(target_method, target))
+                    || RUNTIME_ROUTE_TARGETS.contains(&(target_method, target));
+                assert!(
+                    known,
+                    "`{method} {path}` points at `{target_method} {target}`, which is not served"
+                );
+            }
+            "not_applicable" | "other_phase" => assert!(
+                detail.len() > 10,
+                "`{method} {path}` carries no reason: {detail}"
+            ),
+            other => panic!("`{method} {path}` has the disposition `{other}`"),
+        }
+    }
 }

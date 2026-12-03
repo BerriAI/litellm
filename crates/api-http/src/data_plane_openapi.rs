@@ -592,6 +592,7 @@ const FAMILIES: &[Family] = &[
             ("GET", "/health/drain"),
             ("GET", "/health/shared-status"),
             ("GET", "/metrics"),
+            ("GET", "/v1/openapi.json"),
         ],
     },
 ];

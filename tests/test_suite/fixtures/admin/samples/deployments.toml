@@ -1,0 +1,94 @@
+# Deployments of a gateway-wide model group, written by the platform (design §8.11.4): create,
+# update, disable, enable, delete, the lifting of a contract pause, and the two connection checks.
+# A connection check goes to `${upstream}`, a listener the rig starts (the runner defines it), and
+# writes no audit row: it reads the deployment and calls the upstream, nothing is changed. Lifting
+# a pause that does not exist is a no-op, so it writes no audit row (the ledger audits a real
+# clearing, `PgBillingRepo::clear_contract_pause`).
+
+[[step]]
+method = "POST"
+path = "/admin/v1/model-groups"
+caller = "platform"
+body = { name = "samples-dep-group" }
+status = 201
+audit_rows = 1
+capture = { dep_group = "id" }
+
+[[step]]
+method = "POST"
+path = "/admin/v1/deployments"
+caller = "platform"
+body = { group_id = "${dep_group}", provider = "openai", endpoint = { kind = "url", base_url = "https://api.example.com" }, upstream_model = "gpt-test" }
+status = 201
+audit_rows = 1
+capture = { dep_id = "id", dep_version = "version" }
+
+[[step]]
+method = "PATCH"
+path = "/admin/v1/deployments/${dep_id}"
+caller = "platform"
+body = { weight = 2 }
+if_match = "${dep_version}"
+status = 200
+audit_rows = 1
+
+[[step]]
+method = "POST"
+path = "/admin/v1/deployments/${dep_id}/disable"
+caller = "platform"
+status = 200
+audit_rows = 1
+
+[[step]]
+method = "POST"
+path = "/admin/v1/deployments/${dep_id}/enable"
+caller = "platform"
+status = 200
+audit_rows = 1
+
+[[step]]
+method = "POST"
+path = "/admin/v1/deployments/${dep_id}/clear-contract-pause"
+caller = "platform"
+headers = { idempotency-key = "samples-dep-clear-pause" }
+status = 204
+audit_rows = 0
+
+[[step]]
+method = "DELETE"
+path = "/admin/v1/deployments/${dep_id}"
+caller = "platform"
+status = 204
+audit_rows = 1
+
+[[step]]
+method = "POST"
+path = "/admin/v1/deployments"
+caller = "platform"
+body = { group_id = "${dep_group}", provider = "openai", endpoint = { kind = "url", base_url = "${upstream}" }, upstream_model = "gpt-test" }
+status = 201
+audit_rows = 1
+capture = { dep_probe = "id" }
+
+[[step]]
+method = "POST"
+path = "/admin/v1/deployments/${dep_probe}/test-connection"
+caller = "platform"
+status = 200
+audit_rows = 0
+
+[[step]]
+method = "POST"
+path = "/admin/v1/deployments:test-connection"
+caller = "platform"
+body = { provider = "ollama", endpoint = { kind = "url", base_url = "${upstream}" } }
+status = 200
+audit_rows = 0
+
+# Deleting the group deletes its deployments with one audit row.
+[[step]]
+method = "DELETE"
+path = "/admin/v1/model-groups/${dep_group}"
+caller = "platform"
+status = 204
+audit_rows = 1

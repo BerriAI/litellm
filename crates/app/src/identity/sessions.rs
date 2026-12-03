@@ -19,8 +19,9 @@ use litellm_domain::authz::{
 };
 use litellm_domain::identity::login::UserStatus;
 use litellm_domain::identity::session::{session_alive, ttl_for};
-use litellm_domain::ids::{IdentityProviderId, OrgId, UserId};
+use litellm_domain::ids::{EventId, IdentityProviderId, OrgId, UserId};
 use litellm_domain::keys::{KeyHash, hash_matches, hash_token};
+use litellm_ports::audit::{AuditEntry, AuditSink};
 use litellm_ports::clock::{Clock, SecretRng};
 use litellm_ports::identity::{IdentityRepo, LoginRepo};
 use litellm_ports::sessions::{SessionHash, SessionRecord, SessionStore, SessionStoreError};
@@ -32,6 +33,7 @@ use zeroize::Zeroize;
 use super::directory::IdentityDirectory;
 use super::local::LoginError;
 use crate::OsSecretRng;
+use crate::admin::tenancy::audit_entry;
 use crate::auth::{AuthError, RequestContext};
 use litellm_domain::identity::provider::ProviderConfig;
 
@@ -82,6 +84,7 @@ pub struct Sessions<L, S, C, I> {
     directory: IdentityDirectory<I>,
     clock: C,
     on_logout: Option<Arc<dyn LogoutHook>>,
+    audit: Arc<dyn AuditSink>,
 }
 
 pub(crate) fn random_token() -> SecretValue {
@@ -169,6 +172,7 @@ where
         store: S,
         directory: IdentityDirectory<I>,
         clock: C,
+        audit: Arc<dyn AuditSink>,
     ) -> Sessions<L, S, C, I> {
         Sessions {
             repo,
@@ -176,6 +180,7 @@ where
             directory,
             clock,
             on_logout: None,
+            audit,
         }
     }
 
@@ -476,7 +481,29 @@ where
         self.store.delete(session).await.map_err(|error| {
             store_failed(error);
             SessionError::Unavailable
-        })
+        })?;
+        self.record_revocation(actor, session, rec.user_id).await;
+        Ok(())
+    }
+
+    /// The `audit_log` row of an administrator ending a session. A failed write is logged: the
+    /// session is already gone.
+    async fn record_revocation(&self, actor: &Actor, session: &SessionHash, user: UserId) {
+        let base = audit_entry(actor, EventId::new(ulid::Ulid::new()));
+        let hash: String = session.0.iter().map(|byte| format!("{byte:02x}")).collect();
+        let entry = AuditEntry {
+            id: base.id,
+            actor_kind: base.actor_kind,
+            actor_id: base.actor_id,
+            action: "session.revoke",
+            target_kind: "session",
+            target_id: hash,
+            org: None,
+            details: serde_json::json!({"user": user.to_string()}),
+        };
+        if self.audit.record(entry).await.is_err() {
+            tracing::error!(event = "session_revoke_audit_failed", user = %user);
+        }
     }
 }
 

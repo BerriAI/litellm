@@ -274,6 +274,7 @@ pub(crate) async fn build(
             RedisSessionStore::new(parts.redis.clone(), parts.keys.clone()),
             directory.clone(),
             SystemClock,
+            Arc::new(litellm_infra_postgres::audit::PgAuditSink::new(parts.pools)),
         )
         .with_logout_hook(Arc::clone(&parts.logout_hook)),
     );

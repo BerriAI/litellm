@@ -1,0 +1,11 @@
+# A credit to the current month of the fixture team's budget account (design §8.11.3): it carries
+# an Idempotency-Key, writes one adjustment and one audit row, and never touches the ledger. The
+# runner seeds the team's monthly account (an admission derives it, the rig has none).
+
+[[step]]
+method = "POST"
+path = "/admin/v1/budget-adjustments"
+headers = { idempotency-key = "samples-budget-adjustment-1" }
+body = { scope_type = "team", scope_id = "${team}", period = "month", amount = "0.50", reason = "samples budget adjustment" }
+status = 201
+audit_rows = 1

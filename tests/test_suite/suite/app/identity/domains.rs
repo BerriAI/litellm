@@ -142,7 +142,13 @@ impl Rig {
         let logins = PgLoginRepo::new(&fx.h.pools);
         let directory = IdentityDirectory::load(identity).await.unwrap();
         let store = RedisSessionStore::new(connect(&redis).await, KeySpace::new(redis.prefix()));
-        let sessions = Sessions::new(Arc::new(logins.clone()), store, directory, fx.clock.clone());
+        let sessions = Sessions::new(
+            Arc::new(logins.clone()),
+            store,
+            directory,
+            fx.clock.clone(),
+            Arc::new(litellm_infra_postgres::audit::PgAuditSink::new(&fx.h.pools)),
+        );
         let dns = FakeDns::default();
         let domain_repo = PgDomainRepo::new(&fx.h.pools, Arc::new(UlidGen));
         Rig {

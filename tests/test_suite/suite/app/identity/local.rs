@@ -114,6 +114,7 @@ async fn assemble(
     logins: &PgLoginRepo,
     directory: &IdentityDirectory<PgIdentityRepo>,
     http: &HttpClients,
+    pools: &litellm_infra_postgres::pools::PgPools,
 ) -> (Arc<Sess>, Login) {
     let client = connect(redis).await;
     let keys = || KeySpace::new(redis.prefix());
@@ -122,6 +123,7 @@ async fn assemble(
         RedisSessionStore::new(client.clone(), keys()),
         directory.clone(),
         clock.clone(),
+        Arc::new(litellm_infra_postgres::audit::PgAuditSink::new(pools)),
     ));
     let login = LocalLogin::new(
         Argon2Hasher::new(),
@@ -142,7 +144,8 @@ impl Rig {
         let logins = PgLoginRepo::new(&fx.h.pools);
         let directory = IdentityDirectory::load(identity.clone()).await.unwrap();
         let http = HttpClients::new(HttpConfig::default()).unwrap();
-        let (sessions, login) = assemble(&redis, &fx.clock, &logins, &directory, &http).await;
+        let (sessions, login) =
+            assemble(&redis, &fx.clock, &logins, &directory, &http, &fx.h.pools).await;
         Rig {
             fx,
             redis,
@@ -164,6 +167,7 @@ impl Rig {
             &self.logins,
             &self.directory,
             &self.http,
+            &self.fx.h.pools,
         )
         .await;
         self.sessions = sessions;
@@ -1188,6 +1192,9 @@ async fn flaky_sessions(rig: &Rig) -> (FlakySessions, Arc<StoreSwitches>) {
         },
         rig.directory.clone(),
         rig.fx.clock.clone(),
+        Arc::new(litellm_infra_postgres::audit::PgAuditSink::new(
+            &rig.fx.h.pools,
+        )),
     );
     (sessions, switches)
 }
@@ -1371,6 +1378,9 @@ async fn a_session_subject_read_failure_is_unavailable_and_keeps_the_session() {
             RedisSessionStore::new(connect(&rig.redis).await, KeySpace::new(rig.redis.prefix())),
             rig.directory.clone(),
             rig.fx.clock.clone(),
+            Arc::new(litellm_infra_postgres::audit::PgAuditSink::new(
+                &rig.fx.h.pools,
+            )),
         );
         let live = sessions.issue(user, None, &here()).await.unwrap();
 

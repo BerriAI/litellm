@@ -160,6 +160,7 @@ impl<W: SsoWebhookClient> Rig<W> {
             RedisSessionStore::new(client, KeySpace::new(redis.prefix())),
             directory.clone(),
             fx.clock.clone(),
+            Arc::new(litellm_infra_postgres::audit::PgAuditSink::new(&fx.h.pools)),
         ));
         let keys = TestKeys::load().unwrap();
         let license_repo = PgLicenseRepo::new(&fx.h.pools, Arc::new(UlidGen));
@@ -2028,6 +2029,9 @@ async fn repository_failures_during_a_login_are_unavailable_and_create_nobody() 
             ),
             rig.directory.clone(),
             rig.fx.clock.clone(),
+            Arc::new(litellm_infra_postgres::audit::PgAuditSink::new(
+                &rig.fx.h.pools,
+            )),
         ));
         let login = LoginOrchestrator::new(
             Arc::clone(&sessions),

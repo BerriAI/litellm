@@ -225,6 +225,74 @@ fn kek() -> KekId {
     KekId("kek-1".to_owned())
 }
 
+/// The license gate as the delivery side sees it.
+struct GateEntitlement(Arc<dyn litellm_app::license::RuntimeGate>);
+
+impl DeliveryEntitlement for GateEntitlement {
+    fn entitled(&self, feature: FeatureId, scope_key: &str) -> bool {
+        self.0.runtime(feature, scope_key) == litellm_app::license::RuntimeDecision::Allowed
+    }
+}
+
+/// The integration routes over the real use cases, store, config validator and test-send path of
+/// `pools`, behind the management authentication of the caller (the admin sample rig). The
+/// destination of a delivery is a local webhook receiver, returned with the routes: the caller
+/// keeps it alive and its `endpoint()` is where a sample integration delivers. Loopback is an
+/// allowed egress target, as in the other tests of this module; secrets, exports and the replay
+/// of a parked event are probes, and the license decisions are `gate`'s.
+pub(crate) async fn routes<Au: litellm_api_http::admin::extract::AdminAuthority>(
+    pools: &PgPools,
+    gate: Arc<dyn litellm_app::license::RuntimeGate>,
+    auth: Au,
+) -> (Router, FakeDestination) {
+    let egress = Arc::new(EgressFactory::new(
+        Arc::new(HttpClients::new(HttpConfig::default()).unwrap()),
+        EgressConfig {
+            allow_private: vec!["127.0.0.0/8".parse().unwrap()],
+            request_timeout: Duration::from_secs(10),
+        },
+    ));
+    let schemas = Arc::new(ManifestSchemas::load().unwrap());
+    let entitlement = Arc::new(GateEntitlement(gate));
+    let secrets = Arc::new(ProbeSecrets::default());
+    let admin = IntegrationAdmin::new(
+        PgIntegrations::new(pools),
+        AdminServices {
+            validator: ConfigValidator::new(schemas.clone(), egress.clone(), BTreeMap::new()),
+            schemas,
+            secrets: secrets.clone(),
+            entitlement: entitlement.clone(),
+            replay: Arc::new(ReplayProbe::default()),
+            exports: Arc::new(ExportProbe::default()),
+            clock: Arc::new(SystemClock),
+            ids: Arc::new(UlidGen),
+        },
+        TestSendServices {
+            drivers: Arc::new(FakeRegistry::new(FakeDestinationDriver::new(
+                litellm_domain::integrations::BatchPolicy {
+                    max_events: 512,
+                    max_bytes: 4 * 1024 * 1024,
+                    max_linger: Duration::ZERO,
+                },
+            ))),
+            egress,
+            secrets,
+            entitlement,
+            clock: Arc::new(SystemClock),
+            ids: Arc::new(UlidGen),
+            redactor: SecretRedactor::new(DEFAULT_MINIMUM_CUSTOM_KEY_LENGTH).unwrap(),
+        },
+    );
+    let destination = FakeDestination::start().await.unwrap();
+    (
+        router(IntegrationsApi {
+            auth,
+            admin: Arc::new(admin),
+        }),
+        destination,
+    )
+}
+
 struct Site {
     _db: TestDb,
     pool: PgPool,

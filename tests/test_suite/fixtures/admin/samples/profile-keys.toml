@@ -1,0 +1,17 @@
+# The calling console user's own keys (design §8.11.3): the playground key and the CLI login key,
+# each issued for the fixture team by the administrator of the fixture organization. A first issue
+# revokes no earlier key of its name, so each writes one audit row (`key.create`).
+
+[[step]]
+method = "POST"
+path = "/admin/v1/me/playground-keys"
+body = { team_id = "${team}" }
+status = 201
+audit_rows = 1
+
+[[step]]
+method = "POST"
+path = "/admin/v1/me/cli-keys"
+body = { team_id = "${team}", name = "integration:claude:laptop.example.test" }
+status = 201
+audit_rows = 1

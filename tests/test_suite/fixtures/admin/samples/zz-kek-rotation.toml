@@ -1,0 +1,11 @@
+# The platform starts a key-encryption-key rotation toward a KEK the instance holds (design
+# §8.11.8). The rotation stays requested for the rest of the run, so this file sorts last.
+# One audit row (`kek.rotation_requested`).
+
+[[step]]
+method = "POST"
+path = "/admin/v1/system/kek"
+caller = "platform"
+body = { target_kek_id = "kek-b" }
+status = 200
+audit_rows = 1

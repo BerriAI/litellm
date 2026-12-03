@@ -1666,8 +1666,10 @@ async fn bulk_create_users_over_max_users_succeeds_and_enters_grace() {
         assert_eq!(created.len(), 2);
         assert_eq!(env.usage("users").await, 4);
         assert!(env.over_limit_since().await.is_some());
+        // Design §8.17.9: the alert is `license_over_limit:<counter>:<UTC date of t_eval>`, one
+        // per counter per day however many creations cross or stay over the limit.
         let alerts = env.over_limit_alerts("users").await;
-        assert!(!alerts.is_empty(), "{alerts:?}");
+        assert_eq!(alerts.len(), 1, "{alerts:?}");
         assert_eq!(alerts[0].1["counter"], "users");
         assert_eq!(alerts[0].1["limit"], 2);
         assert_eq!(env.active_users().await, 4);
