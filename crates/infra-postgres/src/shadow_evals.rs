@@ -5,7 +5,7 @@
 use std::collections::BTreeMap;
 
 use jiff::civil::Date;
-use litellm_domain::ids::{ModelGroupId, OrgId, ShadowEvalJobId, UserId};
+use litellm_domain::ids::{ApiKeyId, ModelGroupId, OrgId, ShadowEvalJobId, UserId};
 use litellm_domain::limits::account::{AccountKey, account_id};
 use litellm_domain::limits::{BudgetPeriod, LimitScope, ScopeKind};
 use litellm_domain::smart_routing::profile::{ReferenceRole, RouterKind, RouterProfileConfig};
@@ -435,6 +435,20 @@ fn counter(value: u64) -> Result<i64, ShadowEvalStoreError> {
 }
 
 impl ShadowEvalRunRepo for PgShadowEvalRunRepo {
+    async fn key_allowed_models(
+        &self,
+        key: ApiKeyId,
+    ) -> Result<Option<Vec<String>>, ShadowEvalStoreError> {
+        sqlx::query_scalar!(
+            r#"SELECT allowed_models AS "allowed_models!" FROM api_keys
+               WHERE id = $1 AND deleted_at IS NULL"#,
+            to_uuid(key.ulid())
+        )
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(db)
+    }
+
     async fn active_legs(&self) -> Result<Vec<ActiveLeg>, ShadowEvalStoreError> {
         let rows = sqlx::query!(
             r#"SELECT j.id AS "id!", j.target_type AS "target_type!", j.target_id AS "target_id!",

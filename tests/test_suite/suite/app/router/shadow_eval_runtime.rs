@@ -19,7 +19,9 @@ use litellm_app::auth::Principal;
 use litellm_app::guardrails::logging::{Billee, LoggedPrincipals};
 use litellm_app::integrations::InternalConsumer;
 use litellm_app::jobs::{Job, ShadowEvalCloseJob};
-use litellm_app::router::smart::shadow_consumer::{GroupNames, ShadowEvalConsumer};
+use litellm_app::router::smart::shadow_consumer::{
+    ArmAccess, GroupNames, KeyArmAccess, ShadowEvalConsumer,
+};
 use litellm_app::router::smart::shadow_jobs::{ActiveLegs, FunnelCounters, FunnelFlusher, Stage};
 use litellm_app::router::smart::shadow_runner::{ReplayCalls, ShadowRunner, SwapSource};
 use litellm_app::router::smart::shadow_stage::{
@@ -79,6 +81,9 @@ struct Repo {
     flush_fails: Arc<AtomicBool>,
     closed: Arc<Mutex<Vec<ShadowEvalJobId>>>,
     current_epoch: Arc<Mutex<u64>>,
+    /// What the key row holds: `None` = a key without a list of its own, `Some(Ok(None))` = the key
+    /// is gone, `Some(Err(()))` = the read fails.
+    key_models: Arc<Mutex<Option<Result<Option<Vec<String>>, ()>>>>,
 }
 
 impl Repo {
@@ -106,6 +111,17 @@ impl Repo {
 }
 
 impl ShadowEvalRunRepo for Repo {
+    async fn key_allowed_models(
+        &self,
+        _: ApiKeyId,
+    ) -> Result<Option<Vec<String>>, ShadowEvalStoreError> {
+        match self.key_models.lock().unwrap().clone() {
+            None => Ok(Some(Vec::new())),
+            Some(Ok(listed)) => Ok(listed),
+            Some(Err(())) => Err(ShadowEvalStoreError::Db("down".to_owned())),
+        }
+    }
+
     async fn active_legs(&self) -> Result<Vec<ActiveLeg>, ShadowEvalStoreError> {
         if self.unreadable.load(Ordering::SeqCst) {
             return Err(ShadowEvalStoreError::Db("down".to_owned()));
@@ -448,6 +464,15 @@ impl GroupNames for Names {
     }
 }
 
+/// Every arm allowed: the cases that are not about the key's allow-list.
+struct OpenAccess;
+
+impl ArmAccess for OpenAccess {
+    fn allowed<'a>(&'a self, _: &'a Principal, models: &'a [String]) -> BoxFuture<'a, Vec<bool>> {
+        Box::pin(async move { vec![true; models.len()] })
+    }
+}
+
 struct World2 {
     principal: Arc<Principal>,
     repo: Repo,
@@ -465,8 +490,26 @@ async fn world(
     swap: bool,
     concurrency: usize,
 ) -> World2 {
-    let principal = principal();
     let repo = Repo::with_legs(legs);
+    world_over(
+        repo,
+        principal(),
+        Arc::new(OpenAccess),
+        staged,
+        ledger,
+        (calls, swap, concurrency),
+    )
+    .await
+}
+
+async fn world_over(
+    repo: Repo,
+    principal: Arc<Principal>,
+    access: Arc<dyn ArmAccess>,
+    staged: Option<Result<Option<Staged>, ()>>,
+    ledger: bool,
+    (calls, swap, concurrency): (Arc<Calls>, bool, usize),
+) -> World2 {
     let active = Arc::new(ActiveLegs::default());
     active.refresh(&repo, &mut 0).await;
     let funnel = Arc::new(FunnelCounters::default());
@@ -491,6 +534,7 @@ async fn world(
             Arc::new(Principals(ledger.then(|| Arc::clone(&principal))))
                 as Arc<dyn LoggedPrincipals>,
             Arc::new(Names) as Arc<dyn GroupNames>,
+            access,
         ),
         runner,
     );
@@ -1455,4 +1499,95 @@ async fn a_principal_no_leg_targets_is_not_wanted() {
         ..(*s.principal).clone()
     };
     assert!(!s.staging.wants(&stranger));
+}
+
+// ------------------------------------------------ the key's own allow-list
+
+/// A world whose snapshot holds the two routers the legs name, a caller with a key, and a store
+/// that answers with `key_models` for that key.
+async fn keyed(
+    key_models: Option<Result<Option<Vec<String>>, ()>>,
+) -> (World2, RequestId, ActiveLeg) {
+    let mut fx = World::new();
+    fx.smart_router_group("router-a", &[]);
+    fx.smart_router_group("router-b", &[]);
+    let snapshot = fx.publish().await;
+    let caller = Arc::new(Principal {
+        key: Some(ApiKeyId::new(u(9))),
+        ..fx.principal()
+    });
+    let leg = leg_for(&caller, 1);
+    let (hit, _) = sampled_and_not(&leg);
+    let repo = Repo::with_legs(vec![leg.clone()]);
+    *repo.key_models.lock().unwrap() = key_models;
+    let access = Arc::new(KeyArmAccess {
+        repo: repo.clone(),
+        snapshot,
+    });
+    let calls = Calls::answering("shadow", &judged("B"));
+    let w = world_over(
+        repo,
+        caller,
+        access,
+        Some(Ok(Some(Staged::Turn(Box::new(turn(None)))))),
+        true,
+        (calls, false, 16),
+    )
+    .await;
+    (w, hit, leg)
+}
+
+#[tokio::test]
+async fn an_arm_whose_model_the_key_may_not_use_is_withheld_and_never_replayed() {
+    let (w, hit, leg) = keyed(Some(Ok(Some(vec!["router-a".to_owned()])))).await;
+
+    w.handle(usage_of(&w.principal, hit, UsageOrigin::User))
+        .await;
+
+    let attempts = w.repo.attempts();
+    assert_eq!(attempts.len(), 1, "only the allowed arm runs");
+    assert_eq!(attempts[0].router, ModelGroupId::new(u(101)));
+    assert_eq!(w.pending(leg.id).withheld, 1, "the refused arm is counted");
+    let models: Vec<Value> = w
+        .calls
+        .seen()
+        .iter()
+        .map(|s| s.1["model"].clone())
+        .collect();
+    assert!(!models.contains(&json!("router-b")), "{models:?}");
+}
+
+#[tokio::test]
+async fn a_key_whose_allow_list_cannot_be_read_withholds_every_arm() {
+    for (case, stored) in [
+        ("the key row is gone", Some(Ok(None))),
+        ("the read fails", Some(Err(()))),
+    ] {
+        let (w, hit, leg) = keyed(stored).await;
+
+        w.handle(usage_of(&w.principal, hit, UsageOrigin::User))
+            .await;
+
+        assert!(w.calls.seen().is_empty(), "{case}");
+        assert!(w.repo.attempts().is_empty(), "{case}");
+        assert_eq!(w.pending(leg.id).withheld, 2, "{case}: one per arm");
+    }
+}
+
+#[tokio::test]
+async fn an_arm_whose_model_the_key_allows_is_replayed() {
+    let (w, hit, leg) = keyed(Some(Ok(Some(vec![
+        "router-a".to_owned(),
+        "router-b".to_owned(),
+    ]))))
+    .await;
+    w.calls
+        .push(UsageOrigin::ShadowEval, Answer::Text("shadow b".to_owned()));
+    w.calls.push(UsageOrigin::Judge, Answer::Text(judged("A")));
+
+    w.handle(usage_of(&w.principal, hit, UsageOrigin::User))
+        .await;
+
+    assert_eq!(w.repo.attempts().len(), 2);
+    assert_eq!(w.pending(leg.id).withheld, 0);
 }

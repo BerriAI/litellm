@@ -1948,7 +1948,9 @@ pub(crate) struct ShadowEval {
 /// Builds the shadow evaluation and starts the loops that read the active legs and flush the funnel
 /// counters of this instance.
 pub(crate) fn shadow_eval(parts: ShadowEvalParts<'_>, tasks: Tasks<'_>) -> ShadowEval {
-    use litellm_app::router::smart::shadow_consumer::{ShadowEvalConsumer, SnapshotGroupNames};
+    use litellm_app::router::smart::shadow_consumer::{
+        KeyArmAccess, ShadowEvalConsumer, SnapshotGroupNames,
+    };
     use litellm_app::router::smart::shadow_jobs::{
         ActiveLegs, FunnelCounters, FunnelFlusher, REFRESH_PERIOD,
     };
@@ -2021,7 +2023,11 @@ pub(crate) fn shadow_eval(parts: ShadowEvalParts<'_>, tasks: Tasks<'_>) -> Shado
                 scopes,
                 snapshot.clone(),
             )),
-            Arc::new(SnapshotGroupNames(snapshot)),
+            Arc::new(SnapshotGroupNames(snapshot.clone())),
+            Arc::new(KeyArmAccess {
+                repo: PgShadowEvalRunRepo::new(pools),
+                snapshot,
+            }),
         ),
         runner,
     );

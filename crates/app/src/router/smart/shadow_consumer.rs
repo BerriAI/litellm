@@ -19,6 +19,7 @@ use litellm_ports::shadow_evals::{ActiveLeg, ShadowEvalRunRepo};
 use super::shadow_jobs::{ActiveLegs, FunnelCounters, Stage};
 use super::shadow_runner::{Arm, ReplayCalls, ReplayWork, ShadowRunner};
 use super::shadow_stage::{StagedTurns, sampled};
+use crate::auth::{Principal, key_allows_model};
 use crate::config::SnapshotHandle;
 use crate::guardrails::logging::LoggedPrincipals;
 use crate::integrations::InternalConsumer;
@@ -51,6 +52,54 @@ impl GroupNames for SnapshotGroupNames {
             .chain(own)
             .find(|row| row.id == group)
             .map(|row| row.name.clone())
+    }
+}
+
+/// Which arms the key of the sampled request may call: a replay never reaches a model the original
+/// key may not use.
+pub trait ArmAccess: Send + Sync {
+    /// One answer per model, in order. A key whose allow-list cannot be read (deleted, or the read
+    /// failed) allows none.
+    fn allowed<'a>(
+        &'a self,
+        principal: &'a Principal,
+        models: &'a [String],
+    ) -> BoxFuture<'a, Vec<bool>>;
+}
+
+/// [`ArmAccess`] from the key row and the configuration snapshot.
+pub struct KeyArmAccess<R> {
+    pub repo: R,
+    pub snapshot: SnapshotHandle,
+}
+
+impl<R: ShadowEvalRunRepo> ArmAccess for KeyArmAccess<R> {
+    fn allowed<'a>(
+        &'a self,
+        principal: &'a Principal,
+        models: &'a [String],
+    ) -> BoxFuture<'a, Vec<bool>> {
+        Box::pin(async move {
+            let Some(key) = principal.key else {
+                return vec![true; models.len()];
+            };
+            let listed = match self.repo.key_allowed_models(key).await {
+                Ok(Some(listed)) => listed,
+                Ok(None) => {
+                    tracing::warn!(%key, "the key of a sampled request is gone; its replays are withheld");
+                    return vec![false; models.len()];
+                }
+                Err(error) => {
+                    tracing::warn!(%key, %error, "the key allow-list is unreadable; its replays are withheld");
+                    return vec![false; models.len()];
+                }
+            };
+            let snapshot = self.snapshot.load();
+            models
+                .iter()
+                .map(|model| key_allows_model(&snapshot, principal, &listed, model))
+                .collect()
+        })
     }
 }
 
@@ -111,6 +160,7 @@ pub struct ShadowEvalConsumer<C, R> {
     staged: Arc<dyn StagedTurns>,
     principals: Arc<dyn LoggedPrincipals>,
     names: Arc<dyn GroupNames>,
+    access: Arc<dyn ArmAccess>,
     runner: Arc<ShadowRunner<C, R>>,
     funnel: Arc<FunnelCounters>,
 }
@@ -118,10 +168,11 @@ pub struct ShadowEvalConsumer<C, R> {
 impl<C: ReplayCalls + 'static, R: ShadowEvalRunRepo + 'static> ShadowEvalConsumer<C, R> {
     pub fn new(
         (legs, funnel): (Arc<ActiveLegs>, Arc<FunnelCounters>),
-        (staged, principals, names): (
+        (staged, principals, names, access): (
             Arc<dyn StagedTurns>,
             Arc<dyn LoggedPrincipals>,
             Arc<dyn GroupNames>,
+            Arc<dyn ArmAccess>,
         ),
         runner: Arc<ShadowRunner<C, R>>,
     ) -> ShadowEvalConsumer<C, R> {
@@ -130,6 +181,7 @@ impl<C: ReplayCalls + 'static, R: ShadowEvalRunRepo + 'static> ShadowEvalConsume
             staged,
             principals,
             names,
+            access,
             runner,
             funnel,
         }
@@ -183,6 +235,19 @@ impl<C: ReplayCalls + 'static, R: ShadowEvalRunRepo + 'static> ShadowEvalConsume
             if arms.is_empty() {
                 tracing::warn!(leg = %leg.id, "no candidate router of the leg is visible to the sampled request");
                 self.funnel.add(leg.id, Stage::Withheld);
+                continue;
+            }
+            let models: Vec<String> = arms.iter().map(|arm| arm.model.clone()).collect();
+            let permitted = self.access.allowed(&billee.principal, &models).await;
+            let (arms, refused): (Vec<_>, Vec<_>) = arms
+                .into_iter()
+                .zip(permitted)
+                .partition(|(_, allowed)| *allowed);
+            for _ in &refused {
+                self.funnel.add(leg.id, Stage::Withheld);
+            }
+            let arms: Vec<Arm> = arms.into_iter().map(|(arm, _)| arm).collect();
+            if arms.is_empty() {
                 continue;
             }
             self.runner.submit(ReplayWork {

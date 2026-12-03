@@ -5,7 +5,7 @@
 use std::future::Future;
 
 use jiff::Timestamp;
-use litellm_domain::ids::{ModelGroupId, OrgId, ShadowEvalJobId, UserId};
+use litellm_domain::ids::{ApiKeyId, ModelGroupId, OrgId, ShadowEvalJobId, UserId};
 use rust_decimal::Decimal;
 use ulid::Ulid;
 
@@ -264,6 +264,13 @@ pub trait ShadowEvalRunRepo: Send + Sync {
         &self,
         deltas: &[(ShadowEvalJobId, LegFunnel)],
     ) -> impl Future<Output = Result<(), ShadowEvalStoreError>> + Send;
+
+    /// The model names the key itself allows (an empty list inherits the layers above); `None`
+    /// when the key row no longer exists.
+    fn key_allowed_models(
+        &self,
+        key: ApiKeyId,
+    ) -> impl Future<Output = Result<Option<Vec<String>>, ShadowEvalStoreError>> + Send;
 
     /// Stamps `stopped_at` on every leg past its end or without budget left and returns them.
     fn close_due(
