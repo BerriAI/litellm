@@ -1,5 +1,7 @@
 use std::num::NonZeroU64;
 
+pub use litellm_token_usage::SearchContextSize;
+
 /// What a price counts. A variation only one meter has, such as cache TTL or image size, lives inside its variant
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum Meter {
@@ -81,18 +83,6 @@ pub enum Feature {
     BrowserOpen,
     /// `cost_per_additional_result`, Parallel AI results past the ones the query price includes
     AdditionalResult,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
-#[cfg_attr(
-    feature = "serde",
-    derive(serde::Deserialize),
-    serde(rename_all = "lowercase")
-)]
-pub enum SearchContextSize {
-    Low,
-    Medium,
-    High,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]

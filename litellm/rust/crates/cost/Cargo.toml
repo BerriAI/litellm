@@ -6,13 +6,14 @@ license.workspace = true
 repository.workspace = true
 
 [features]
-serde = ["dep:serde", "dep:serde_with", "jiff/serde"]
+serde = ["dep:serde", "dep:serde_with", "jiff/serde", "litellm-token-usage/serde"]
 schema = ["serde", "dep:schemars"]
 test-support = []
 
 [dependencies]
 jiff = { version = "0.2.37", default-features = false, features = ["std", "tzdb-bundle-always"] }
 litellm-fnmatch.workspace = true
+litellm-token-usage.workspace = true
 schemars = { workspace = true, optional = true }
 serde = { workspace = true, optional = true }
 serde_with = { workspace = true, optional = true }

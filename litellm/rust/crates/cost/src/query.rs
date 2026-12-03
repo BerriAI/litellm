@@ -6,11 +6,11 @@
 
 use std::time::Duration;
 
-use crate::call::{InferenceGeo, Speed};
+pub use litellm_token_usage::{CacheReads, CacheWrites, Modalities, TokenUsage, WebSearchUse};
+
 use crate::money::UnitPrice;
 use crate::price::{
-    CacheReadMode, CacheTtl, InputUnit, Meter, OutputUnit, Residency, SearchContextSize,
-    ServiceTier, TokenKind,
+    CacheReadMode, CacheTtl, InputUnit, Meter, OutputUnit, Residency, ServiceTier, TokenKind,
 };
 use crate::priced::Quantity;
 use crate::row::RowRef;
@@ -174,67 +174,6 @@ pub struct ReportedCost {
     pub usd: f64,
 }
 
-/// Billed quantities of a token call, with the overlap between cached and per-modality counts already removed
-#[derive(Clone, Debug, Default, PartialEq)]
-#[cfg_attr(feature = "serde", derive(serde::Deserialize), serde(default))]
-pub struct TokenUsage {
-    /// Prompt size as reported, cache included. Only picks the band
-    pub prompt_tokens: u64,
-    /// Uncached prompt tokens
-    pub input: Modalities,
-    pub cache_read: CacheReads,
-    pub cache_write: CacheWrites,
-    /// Completion tokens, reasoning excluded
-    pub output: Modalities,
-    pub reasoning: u64,
-    pub input_characters: u64,
-    pub input_images: u64,
-    pub input_audio_seconds: f64,
-    pub input_video_seconds: f64,
-    pub queries: u64,
-    /// `server_tool_use.web_search_requests` when the usage reports it, zero included
-    pub web_search: Option<WebSearchUse>,
-    pub speed: Option<Speed>,
-    pub inference_geo: Option<InferenceGeo>,
-}
-
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-#[cfg_attr(feature = "serde", derive(serde::Deserialize), serde(default))]
-pub struct Modalities {
-    pub text: u64,
-    pub audio: u64,
-    pub image: u64,
-    pub video: u64,
-}
-
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-#[cfg_attr(feature = "serde", derive(serde::Deserialize), serde(default))]
-pub struct CacheReads {
-    pub text: u64,
-    pub audio: u64,
-    pub image: u64,
-    /// The reads hit a cache the caller created
-    pub explicit: bool,
-}
-
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-#[cfg_attr(feature = "serde", derive(serde::Deserialize), serde(default))]
-pub struct CacheWrites {
-    /// Every write not reported as 1h or 12h
-    pub default: u64,
-    pub one_hour: u64,
-    pub twelve_hours: u64,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[cfg_attr(feature = "serde", derive(serde::Deserialize))]
-pub struct WebSearchUse {
-    pub requests: u64,
-    /// `web_search_options.search_context_size` of the request, read only by providers that price per call
-    #[cfg_attr(feature = "serde", serde(default))]
-    pub context: Option<SearchContextSize>,
-}
-
 impl Basis {
     /// The residency uplift the call names
     pub fn residency(&self) -> Option<Residency> {
@@ -257,66 +196,62 @@ impl Basis {
     }
 }
 
-impl TokenUsage {
+impl From<&TokenUsage> for Usage {
     /// The quantities `calculate` bills, each under its meter
-    pub fn to_billed_usage(&self) -> Usage {
-        let read_mode = if self.cache_read.explicit {
+    fn from(usage: &TokenUsage) -> Self {
+        let read_mode = if usage.cache_read.explicit {
             CacheReadMode::Explicit
         } else {
             CacheReadMode::Implicit
         };
-        let input = self
-            .input
-            .by_kind()
+        let input = by_kind(usage.input)
             .into_iter()
             .map(|(kind, tokens)| (Meter::Input(InputUnit::Token(kind)), tokens));
-        let output = self
-            .output
-            .by_kind()
+        let output = by_kind(usage.output)
             .into_iter()
             .map(|(kind, tokens)| (Meter::Output(OutputUnit::Token(kind)), tokens));
         let cache_read = [
-            (TokenKind::Text, self.cache_read.text),
-            (TokenKind::Audio, self.cache_read.audio),
-            (TokenKind::Image, self.cache_read.image),
+            (TokenKind::Text, usage.cache_read.text),
+            (TokenKind::Audio, usage.cache_read.audio),
+            (TokenKind::Image, usage.cache_read.image),
         ]
         .map(|(kind, tokens)| {
             let mode = read_mode;
             (Meter::CacheRead { kind, mode }, tokens)
         });
         let cache_write = [
-            (CacheTtl::Default, self.cache_write.default),
-            (CacheTtl::OneHour, self.cache_write.one_hour),
-            (CacheTtl::TwelveHours, self.cache_write.twelve_hours),
+            (CacheTtl::Default, usage.cache_write.default),
+            (CacheTtl::OneHour, usage.cache_write.one_hour),
+            (CacheTtl::TwelveHours, usage.cache_write.twelve_hours),
         ]
         .map(|(ttl, tokens)| {
             let kind = TokenKind::Text;
             (Meter::CacheWrite { kind, ttl }, tokens)
         });
         let other = [
-            (Meter::REASONING, self.reasoning),
-            (Meter::Input(InputUnit::Character), self.input_characters),
-            (Meter::Input(InputUnit::Image), self.input_images),
+            (Meter::REASONING, usage.reasoning),
+            (Meter::Input(InputUnit::Character), usage.input_characters),
+            (Meter::Input(InputUnit::Image), usage.input_images),
             (
                 Meter::Input(InputUnit::Query { over_results: None }),
-                self.queries,
+                usage.queries,
             ),
         ];
         let seconds = [
             (
                 Meter::Input(InputUnit::AudioSecond),
-                self.input_audio_seconds,
+                usage.input_audio_seconds,
             ),
             (
                 Meter::Input(InputUnit::VideoSecond { over_seconds: None }),
-                self.input_video_seconds,
+                usage.input_video_seconds,
             ),
         ]
         .into_iter()
         .filter(|(_, seconds)| *seconds > 0.0)
         .map(|(meter, seconds)| (meter, Quantity::Duration(Duration::from_secs_f64(seconds))));
         Usage::new(
-            self.prompt_tokens,
+            usage.prompt_tokens,
             input
                 .chain(cache_read)
                 .chain(cache_write)
@@ -326,35 +261,15 @@ impl TokenUsage {
                 .chain(seconds),
         )
     }
-
-    /// Every cache read, whatever its modality
-    pub fn cache_read_total(&self) -> u64 {
-        self.cache_read.text + self.cache_read.audio + self.cache_read.image
-    }
-
-    pub fn cache_write_total(&self) -> u64 {
-        self.cache_write.default + self.cache_write.one_hour + self.cache_write.twelve_hours
-    }
-
-    /// Completion tokens, reasoning included
-    pub fn completion_total(&self) -> u64 {
-        self.output.total() + self.reasoning
-    }
 }
 
-impl Modalities {
-    fn by_kind(self) -> Vec<(TokenKind, u64)> {
-        vec![
-            (TokenKind::Text, self.text),
-            (TokenKind::Audio, self.audio),
-            (TokenKind::Image, self.image),
-            (TokenKind::Video, self.video),
-        ]
-    }
-
-    pub fn total(self) -> u64 {
-        self.text + self.audio + self.image + self.video
-    }
+fn by_kind(modalities: Modalities) -> Vec<(TokenKind, u64)> {
+    vec![
+        (TokenKind::Text, modalities.text),
+        (TokenKind::Audio, modalities.audio),
+        (TokenKind::Image, modalities.image),
+        (TokenKind::Video, modalities.video),
+    ]
 }
 
 #[cfg(test)]
@@ -416,7 +331,7 @@ mod tests {
             },
             ..TokenUsage::default()
         };
-        let billed = usage.to_billed_usage();
+        let billed = Usage::from(&usage);
 
         assert_eq!(
             billed.quantities,
