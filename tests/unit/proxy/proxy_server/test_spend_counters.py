@@ -928,28 +928,28 @@ def _refuse_redis_delete_of(refused: frozenset[str]) -> Callable[[tuple[str, ...
     return refuse
 
 
-@pytest.mark.asyncio
-@pytest.mark.parametrize(
-    ("refused_deletes", "expected_counters"),
-    [
-        pytest.param(frozenset(), {_HELD_KEY_COUNTER: 12.0, _HELD_TEAM_COUNTER: 12.0}, id="every_delete_succeeds"),
-        pytest.param(
-            frozenset({_HELD_KEY_COUNTER, _HELD_TEAM_COUNTER}),
-            {_HELD_KEY_COUNTER: 15.0, _HELD_TEAM_COUNTER: 15.0},
-            id="every_delete_fails",
-        ),
-        pytest.param(
-            frozenset({_HELD_KEY_COUNTER}),
-            {_HELD_KEY_COUNTER: 15.0, _HELD_TEAM_COUNTER: 12.0},
-            id="only_the_key_delete_fails",
-        ),
-        pytest.param(
-            frozenset({_HELD_TEAM_COUNTER}),
-            {_HELD_KEY_COUNTER: 12.0, _HELD_TEAM_COUNTER: 15.0},
-            id="only_the_team_delete_fails",
-        ),
-    ],
+RESERVED_COUNTER_DROP_OUTCOMES: Final = (
+    pytest.param(frozenset(), {_HELD_KEY_COUNTER: 12.0, _HELD_TEAM_COUNTER: 12.0}, id="every_delete_succeeds"),
+    pytest.param(
+        frozenset({_HELD_KEY_COUNTER, _HELD_TEAM_COUNTER}),
+        {_HELD_KEY_COUNTER: 15.0, _HELD_TEAM_COUNTER: 15.0},
+        id="every_delete_fails",
+    ),
+    pytest.param(
+        frozenset({_HELD_KEY_COUNTER}),
+        {_HELD_KEY_COUNTER: 15.0, _HELD_TEAM_COUNTER: 12.0},
+        id="only_the_key_delete_fails",
+    ),
+    pytest.param(
+        frozenset({_HELD_TEAM_COUNTER}),
+        {_HELD_KEY_COUNTER: 12.0, _HELD_TEAM_COUNTER: 15.0},
+        id="only_the_team_delete_fails",
+    ),
 )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("refused_deletes", "expected_counters"), RESERVED_COUNTER_DROP_OUTCOMES)
 async def test_failed_reconcile_never_charges_a_counter_whose_reservation_could_not_be_dropped(
     monkeypatch, refused_deletes: frozenset[str], expected_counters: dict[str, float]
 ):
