@@ -3051,7 +3051,7 @@ def _cleaned_request_headers(
     general_settings: Mapping[str, object] | None,
     *,
     allow_client_message_redaction_opt_out: bool,
-) -> dict[str, str]:
+) -> Mapping[str, str]:
     headers: Final = clean_headers(
         request.headers,
         litellm_key_header_name=(
@@ -3152,10 +3152,12 @@ async def add_litellm_data_to_request(
 
     general_settings_view: Final = as_str_mapping(general_settings)
     forward_llm_auth: Final = _forwards_llm_provider_auth_headers(general_settings)
-    _headers: Final[dict[str, str]] = _cleaned_request_headers(
-        request,
-        general_settings,
-        allow_client_message_redaction_opt_out=_allow_client_message_redaction_opt_out,
+    _headers: Final[dict[str, str]] = dict(
+        _cleaned_request_headers(
+            request,
+            general_settings,
+            allow_client_message_redaction_opt_out=_allow_client_message_redaction_opt_out,
+        )
     )
     _logging_safe_headers: Final = _logging_safe_headers_from(_headers)
     verbose_proxy_logger.debug("Request Headers: %s", _logging_safe_headers)
