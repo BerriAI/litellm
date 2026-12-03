@@ -13707,8 +13707,20 @@ def test_converse_drops_safeguards_under_drop_params_unless_the_beta_rides_along
 
 @pytest.mark.parametrize(
     ("base_model", "forwarded"),
-    [("us.anthropic.claude-opus-4-1-20250805-v1:0", False), (f"bedrock/{_SONNET_4_5_PROFILE}", True)],
-    ids=["old_base_model", "flagged_base_model"],
+    [
+        ("us.anthropic.claude-opus-4-1-20250805-v1:0", False),
+        (f"bedrock/{_SONNET_4_5_PROFILE}", True),
+        ("claude-sonnet-4-5", True),
+        ("claude-sonnet-4-5-20250929", True),
+        ("claude-opus-4-1", False),
+    ],
+    ids=[
+        "old_base_model",
+        "flagged_base_model",
+        "anthropic_api_base_model",
+        "dated_anthropic_api_base_model",
+        "old_anthropic_api_base_model",
+    ],
 )
 def test_converse_safeguards_on_an_application_profile_follow_its_base_model(
     monkeypatch: pytest.MonkeyPatch, local_model_cost_map: None, base_model: str, forwarded: bool
@@ -13719,9 +13731,9 @@ def test_converse_safeguards_on_an_application_profile_follow_its_base_model(
     request: Final = AmazonConverseConfig().transform_request(
         model="arn:aws:bedrock:us-east-1:000000000000:application-inference-profile/qa",
         messages=[{"role": "user", "content": "hi"}],
-        optional_params={"safeguards": safeguards},
+        optional_params={"safeguards": safeguards, "anthropic_beta": ["dangerous-tool-use-2026-09-03"]},
         litellm_params={"drop_params": True, "base_model": base_model},
-        headers={"anthropic-beta": "dangerous-tool-use-2026-09-03"},
+        headers={},
     )
 
     assert (request.get("additionalModelRequestFields", {}).get("safeguards") == safeguards) is forwarded

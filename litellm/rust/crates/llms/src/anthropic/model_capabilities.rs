@@ -217,7 +217,7 @@ pub fn bedrock_model_capabilities(
         supports_safeguards: declared(SAFEGUARDS).unwrap_or_else(|| {
             match base_model.map(strip_bedrock_routing_prefix) {
                 Some(base) if is_bedrock_application_inference_profile_arn(model) => {
-                    safeguards_support(&Probe::new(catalog, base, base, BEDROCK, &|_| None), base)
+                    base_model_safeguards_support(catalog, base)
                 }
                 _ => safeguards_support(&probe, model),
             }
@@ -322,6 +322,18 @@ impl<'a> Probe<'a> {
     fn mapped(&self, capability: &str) -> Option<bool> {
         flag(self.info.as_ref(), capability)
     }
+}
+
+fn base_model_safeguards_support(catalog: &Catalog, base_model: &str) -> bool {
+    let name = if base_model.to_ascii_lowercase().starts_with("claude-") {
+        format!("anthropic.{base_model}")
+    } else {
+        base_model.to_owned()
+    };
+    safeguards_support(
+        &Probe::new(catalog, &name, &name, BEDROCK, &|_| None),
+        &name,
+    )
 }
 
 fn safeguards_support(probe: &Probe, model: &str) -> bool {
@@ -964,6 +976,9 @@ mod tests {
     #[case::old_base_model(Some("us.anthropic.claude-opus-4-1-20250805-v1:0"), false)]
     #[case::prefixed_flagged_base_model(Some(SONNET_4_5), true)]
     #[case::no_base_model(None, true)]
+    #[case::anthropic_api_base_model(Some("claude-sonnet-4-5"), true)]
+    #[case::dated_anthropic_api_base_model(Some("claude-sonnet-4-5-20250929"), true)]
+    #[case::old_anthropic_api_base_model(Some("claude-opus-4-1"), false)]
     fn application_profile_safeguards_follow_its_base_model_as_python_does(
         bundled: Catalog,
         #[case] base_model: Option<&str>,

@@ -1888,11 +1888,12 @@ def bedrock_supports_safeguards(model: str, model_info: Mapping[str, object] | N
     deployment_flag: Final = (model_info or {}).get("supports_safeguards")
     if isinstance(deployment_flag, bool):
         return deployment_flag
-    mapped_flag: Final = AnthropicModelInfo.resolved_model_capability(model, "supports_safeguards", "bedrock")
+    bedrock_model: Final = f"anthropic.{model}" if model.lower().startswith("claude-") else model
+    mapped_flag: Final = AnthropicModelInfo.resolved_model_capability(bedrock_model, "supports_safeguards", "bedrock")
     if mapped_flag is not None:
         return mapped_flag
     return "claude" not in model.lower() or AnthropicModelInfo.supports_model_capability(
-        model, "supports_safeguards", "bedrock"
+        bedrock_model, "supports_safeguards", "bedrock"
     )
 
 
