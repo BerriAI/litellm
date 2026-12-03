@@ -448,6 +448,10 @@ _UNFINISHED_STREAMS: Final = (
     pytest.param((_gemini_event("Hel"),), id="before-any-finish"),
     pytest.param((_gemini_event("Hel"), _gemini_event("lo", "FINISH_REASON_UNSPECIFIED")), id="unspecified-finish"),
     pytest.param((_two_candidate_event((None, None)), _two_candidate_event(("STOP", None))), id="second-unfinished"),
+    pytest.param(
+        (f"data: {json.dumps({'candidates': [{'finishReason': 'STOP'}, {}]})}\n\n",),
+        id="second-unfinished-without-index",
+    ),
 )
 
 

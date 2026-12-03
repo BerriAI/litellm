@@ -3162,23 +3162,32 @@ def _openai_choice_chunk(index: int, content: str | None, finish_reason: Literal
     )
 
 
-def _two_openai_choices_then_connection_reset(finished: Sequence[int]) -> Iterator[ChatCompletionChunk]:
-    yield _openai_choice_chunk(0, "A", None)
-    yield _openai_choice_chunk(1, "B", None)
-    yield from (_openai_choice_chunk(index, None, "stop") for index in finished)
+def _then_connection_reset(chunks: Sequence[object]) -> Iterator[object]:
+    yield from chunks
     raise httpx.ReadError("Response payload is not completed")
+
+
+def _stream_cut_after(
+    chunks: Sequence[object], custom_llm_provider: str, logging_obj: Logging, sync_stream: bool
+) -> CustomStreamWrapper:
+    stream: Final = _then_connection_reset(chunks)
+    return CustomStreamWrapper(
+        completion_stream=stream if sync_stream else _as_async(stream),
+        model="gpt-5.4-mini",
+        logging_obj=logging_obj,
+        custom_llm_provider=custom_llm_provider,
+    )
 
 
 def _openai_two_choice_stream_cut_after(
     finished: Sequence[int], logging_obj: Logging, sync_stream: bool
 ) -> CustomStreamWrapper:
-    chunks: Final = _two_openai_choices_then_connection_reset(finished)
-    return CustomStreamWrapper(
-        completion_stream=chunks if sync_stream else _as_async(chunks),
-        model="gpt-5.4-mini",
-        logging_obj=logging_obj,
-        custom_llm_provider="openai",
+    chunks: Final = (
+        _openai_choice_chunk(0, "A", None),
+        _openai_choice_chunk(1, "B", None),
+        *(_openai_choice_chunk(index, None, "stop") for index in finished),
     )
+    return _stream_cut_after(chunks, "openai", logging_obj, sync_stream)
 
 
 @pytest.mark.asyncio
@@ -3207,6 +3216,78 @@ async def test_openai_two_choice_stream_reset_after_both_finish_ends_cleanly(
         1: "B",
     }
     assert received[-1].choices[0].finish_reason == "stop"
+
+
+def _text_completion_choice_chunk(index: int, text: str, finish_reason: Literal["stop"] | None) -> Completion:
+    return Completion.model_construct(
+        id="cmpl-cut",
+        object="text_completion",
+        created=1,
+        model="gpt-5.4-mini",
+        choices=[{"index": index, "text": text, "finish_reason": finish_reason, "logprobs": None}],
+    )
+
+
+_TWO_TEXT_COMPLETION_CHOICES: Final = (
+    _text_completion_choice_chunk(0, "A", None),
+    _text_completion_choice_chunk(1, "B", None),
+    _text_completion_choice_chunk(0, "", "stop"),
+)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("sync_stream", [True, False], ids=["sync", "async"])
+@pytest.mark.parametrize("custom_llm_provider", ["text-completion-openai", "azure_text"])
+async def test_text_completion_stream_reset_before_second_choice_finishes_still_fails(
+    custom_llm_provider: str, sync_stream: bool, logging_obj: Logging
+) -> None:
+    wrapper: Final = _stream_cut_after(_TWO_TEXT_COMPLETION_CHOICES, custom_llm_provider, logging_obj, sync_stream)
+
+    with pytest.raises(MidStreamFallbackError, match="Response payload is not completed"):
+        await _drain(wrapper, sync_stream)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("sync_stream", [True, False], ids=["sync", "async"])
+@pytest.mark.parametrize("custom_llm_provider", ["text-completion-openai", "azure_text"])
+async def test_text_completion_stream_reset_after_both_choices_finish_ends_cleanly(
+    custom_llm_provider: str, sync_stream: bool, logging_obj: Logging
+) -> None:
+    chunks: Final = (*_TWO_TEXT_COMPLETION_CHOICES, _text_completion_choice_chunk(1, "", "stop"))
+    wrapper: Final = _stream_cut_after(chunks, custom_llm_provider, logging_obj, sync_stream)
+
+    received: Final = list(wrapper) if sync_stream else [chunk async for chunk in wrapper]
+
+    assert "".join(chunk.choices[0].delta.content or "" for chunk in received if chunk.choices) == "AB"
+    assert received[-1].choices[0].finish_reason == "stop"
+
+
+_TRITON_TEXT_CHUNK: Final = {"text_output": "A", "is_finished": False}
+_TRITON_FINISH_CHUNK: Final = {"text_output": "B", "is_finished": True, "stop_reason": "stop"}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("sync_stream", [True, False], ids=["sync", "async"])
+async def test_stream_without_choice_indices_reset_after_its_finish_ends_with_stop(
+    sync_stream: bool, logging_obj: Logging
+) -> None:
+    wrapper: Final = _stream_cut_after((_TRITON_TEXT_CHUNK, _TRITON_FINISH_CHUNK), "triton", logging_obj, sync_stream)
+
+    received: Final = list(wrapper) if sync_stream else [chunk async for chunk in wrapper]
+
+    assert "".join(chunk.choices[0].delta.content or "" for chunk in received if chunk.choices) == "AB"
+    assert received[-1].choices[0].finish_reason == "stop"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("sync_stream", [True, False], ids=["sync", "async"])
+async def test_stream_without_choice_indices_reset_before_its_finish_still_fails(
+    sync_stream: bool, logging_obj: Logging
+) -> None:
+    wrapper: Final = _stream_cut_after((_TRITON_TEXT_CHUNK,), "triton", logging_obj, sync_stream)
+
+    with pytest.raises(MidStreamFallbackError):
+        await _drain(wrapper, sync_stream)
 
 
 def test_streaming_handler_with_created_time_propagation(

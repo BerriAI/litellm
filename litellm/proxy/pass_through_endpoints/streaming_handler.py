@@ -1,5 +1,5 @@
 import traceback
-from collections.abc import Callable, Coroutine, Mapping, Sequence
+from collections.abc import AsyncIterator, Callable, Coroutine, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from typing import Final, Protocol
@@ -8,6 +8,7 @@ import httpx
 from pydantic import TypeAdapter
 
 from litellm._logging import verbose_proxy_logger
+from litellm.google_genai.streaming_iterator import UPSTREAM_CONNECTION_LOST, every_candidate_finished
 from litellm.litellm_core_utils.asyncify import asyncify
 from litellm.litellm_core_utils.core_helpers import (
     as_str_mapping,
@@ -185,6 +186,24 @@ class PassThroughStreamingHandler:
         )
 
     @staticmethod
+    async def _upstream_bytes(
+        response: httpx.Response, endpoint_type: EndpointType, relayed: Sequence[bytes]
+    ) -> AsyncIterator[bytes]:
+        try:
+            async for chunk in response.aiter_bytes():
+                yield chunk
+        except UPSTREAM_CONNECTION_LOST as e:
+            if not every_candidate_finished(b"".join(relayed)):
+                raise
+            verbose_proxy_logger.warning(
+                "%s pass-through stream lost its upstream connection after every candidate finished, "
+                "ending it normally: %s: %s",
+                endpoint_type.value,
+                type(e).__name__,
+                e,
+            )
+
+    @staticmethod
     async def chunk_processor(
         response: httpx.Response,
         request_body: dict[str, object] | None,
@@ -244,7 +263,7 @@ class PassThroughStreamingHandler:
         try:
             if not cost_injection_active:
                 # Hot path: just buffer for end-of-stream logging and forward.
-                async for chunk in response.aiter_bytes():
+                async for chunk in PassThroughStreamingHandler._upstream_bytes(response, endpoint_type, raw_bytes):
                     raw_bytes.append(chunk)
                     PassThroughStreamingHandler._stamp_first_chunk_if_needed(litellm_logging_obj)
                     if tinyfish_scan_active:
@@ -267,7 +286,7 @@ class PassThroughStreamingHandler:
                 assert model_name is not None
                 resolved_model_name: Final[str] = model_name
                 pending = b""
-                async for chunk in response.aiter_bytes():
+                async for chunk in PassThroughStreamingHandler._upstream_bytes(response, endpoint_type, raw_bytes):
                     raw_bytes.append(chunk)
                     PassThroughStreamingHandler._stamp_first_chunk_if_needed(litellm_logging_obj)
                     complete_frames, pending = split_complete_sse_frames(pending + chunk)
