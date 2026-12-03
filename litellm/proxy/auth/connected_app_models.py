@@ -9,7 +9,7 @@ from starlette.types import Message
 
 import litellm
 from litellm._internal_context import provider_attempt_guard
-from litellm.litellm_core_utils.access_windows import is_window_active
+from litellm.litellm_core_utils.access_windows import reservation_blocking_window
 from litellm.proxy._types import ProxyException
 from litellm.proxy.auth.auth_checks import DelegatedModelPermissions
 from litellm.proxy.auth.connected_app_admission import (
@@ -66,15 +66,13 @@ def require_connected_router(decision: ConnectedDecision, router: litellm.Router
 
 def connected_deployment_allowed(team_id: str | None, deployment: Deployment, *, listing: bool = False) -> bool:
     info: Final = deployment.model_info
-    now: Final = datetime.now(timezone.utc)
-    active_windows: Final = tuple(window for window in info.access_windows or () if is_window_active(window, now))
     if deployment.blocked or info.blocked:
         return False
     if listing and info.discoverable is False:
         return False
     if info.team_id is not None and info.team_id != team_id:
         return False
-    if active_windows and not any(team_id in window.team_ids for window in active_windows):
+    if reservation_blocking_window(info.access_windows or (), team_id, datetime.now(timezone.utc)) is not None:
         return False
     return classify_strategy_router_model(deployment.litellm_params.model) is None
 

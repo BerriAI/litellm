@@ -46,18 +46,20 @@ class ReservationFilterResult(Generic[_DeploymentT]):
     blocking_window: ModelAccessWindow | None
 
 
-def _reservation_blocking_window(
-    deployment: Mapping[str, object], request_team_id: str | None, now: datetime
+def reservation_blocking_window(
+    windows: Sequence[ModelAccessWindow], request_team_id: str | None, now: datetime
 ) -> ModelAccessWindow | None:
-    model_info: Final = deployment.get("model_info")
-    if not isinstance(model_info, Mapping):
-        return None
-    active: Final = tuple(window for window in parse_access_windows(model_info) if is_window_active(window, now))
+    active: Final = tuple(window for window in windows if is_window_active(window, now))
     if not active:
         return None
     if request_team_id is not None and any(request_team_id in window.team_ids for window in active):
         return None
     return active[0]
+
+
+def _deployment_access_windows(deployment: Mapping[str, object]) -> tuple[ModelAccessWindow, ...]:
+    model_info: Final = deployment.get("model_info")
+    return parse_access_windows(model_info) if isinstance(model_info, Mapping) else ()
 
 
 def filter_reserved_deployments(
@@ -66,7 +68,7 @@ def filter_reserved_deployments(
     now: datetime,
 ) -> ReservationFilterResult[_DeploymentT]:
     checks: Final = tuple(
-        (deployment, _reservation_blocking_window(deployment, request_team_id, now))
+        (deployment, reservation_blocking_window(_deployment_access_windows(deployment), request_team_id, now))
         for deployment in healthy_deployments
     )
     return ReservationFilterResult(
