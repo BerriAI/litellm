@@ -8,9 +8,9 @@
 //! feature service (harness turn, A2A stream, priority queue wait, RAG query permit, lost runner,
 //! SIGTERM of a call and of a background response) are cited with the test that drives them.
 //!
-//! Open debt (recorded in the P9 ledger): no case yet covers SIGTERM during a harness turn or an
-//! A2A stream, nor a client leaving during a RAG ingest; those need the real runner rig behind
-//! the server process, which exists only for the mount checks.
+//! SIGTERM during a harness turn, an A2A stream and a RAG ingest whose client has left run on the
+//! process rig of `e2e/drills/shutdown_platform.rs` (the sandbox runner behind the server
+//! process).
 
 use std::time::Duration;
 
@@ -137,6 +137,21 @@ fn the_operations_a_feature_service_owns_are_pinned_by_that_features_test() {
             family: "SIGTERM: a background response is cancelled and settled partial",
             file: "server/p4_wiring.rs",
             test: "sigterm_cancels_background_after_grace_and_settles_partial",
+        },
+        Cited {
+            family: "SIGTERM: a harness turn is interrupted and settled partial",
+            file: "e2e/drills/shutdown_platform.rs",
+            test: "sigterm_interrupts_a_harness_turn_and_settles_partial_evidence",
+        },
+        Cited {
+            family: "SIGTERM: an A2A stream is cancelled and settled partial",
+            file: "e2e/drills/shutdown_platform.rs",
+            test: "sigterm_cancels_an_a2a_stream_and_settles_partial_evidence",
+        },
+        Cited {
+            family: "SIGTERM: a RAG ingest whose client left leaves no worker and no file",
+            file: "e2e/drills/shutdown_platform.rs",
+            test: "sigterm_during_a_rag_pdf_ingest_with_the_client_gone_leaves_no_worker_and_nothing_stored",
         },
     ]);
 }
