@@ -32,6 +32,7 @@ mod session_summary;
 pub(crate) mod smart_adaptive;
 pub(crate) mod smart_affinity;
 pub(crate) mod smart_complexity;
+pub(crate) mod smart_feedback;
 pub(crate) mod smart_freeze;
 pub(crate) mod smart_quality;
 pub(crate) mod subscription_coverage;

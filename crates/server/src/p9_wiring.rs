@@ -1838,6 +1838,11 @@ pub(crate) struct SmartRoutingParts<'a> {
     /// Embeds through the pipeline the routing is part of, so it is bound after construction.
     pub(crate) embedder:
         litellm_app::plugins::runtime::Late<dyn litellm_app::router::smart::Embedder>,
+    pub(crate) snapshot: SnapshotHandle,
+    /// Seals what an adaptive router session remembers under the team data key.
+    pub(crate) sealer: Arc<dyn ChunkSealer>,
+    /// The updates the adaptive router learns, flushed by the loop startup spawns.
+    pub(crate) adaptive: Arc<AdaptiveAccumulator>,
 }
 
 /// Step 0 of the pipeline (design §8.24.1): one strategy per profile kind. With
@@ -1857,6 +1862,9 @@ pub(crate) fn smart_routing(
         redis,
         keys,
         embedder,
+        snapshot,
+        sealer,
+        adaptive,
     } = parts;
     if !cfg.routing.smart_enabled {
         return Arc::new(NoSmartRouting);
@@ -1888,7 +1896,27 @@ pub(crate) fn smart_routing(
         }
         Err(error) => tracing::error!(%error, "the quality router scorer does not build"),
     }
-    Arc::new(SmartRuntime::new(strategies).with_affinity(Arc::new(
-        litellm_infra_redis::RedisSmartAffinity::new(redis, keys),
-    )))
+    let feedback = litellm_app::router::smart::feedback::AdaptiveFeedback::new(
+        litellm_infra_postgres::adaptive::PgAdaptiveStore::new(pools),
+        Arc::new(litellm_infra_redis::RedisAdaptiveSessions::new(
+            redis.clone(),
+            keys.clone(),
+        )),
+        sealer,
+        Arc::new(SnapshotRetention::new(
+            snapshot,
+            RetentionDefaults {
+                request_log_days: cfg.retention.request_log_days,
+                body_days: cfg.retention.body_days,
+            },
+        )),
+        adaptive,
+    );
+    Arc::new(
+        SmartRuntime::new(strategies)
+            .with_affinity(Arc::new(litellm_infra_redis::RedisSmartAffinity::new(
+                redis, keys,
+            )))
+            .with_feedback(RouterKind::Adaptive, Arc::new(feedback)),
+    )
 }

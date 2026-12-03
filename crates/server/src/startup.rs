@@ -1131,6 +1131,7 @@ async fn start(
                 identity: &identity,
                 credential_service: &credential_service,
                 cache_backends,
+                adaptive: Arc::clone(&adaptive),
             })?;
             life.inference = Some(inference.shutdown_handles());
             inference.surface.load_routes().await.map_err(fail(
@@ -1468,6 +1469,8 @@ struct InferenceParts<'a> {
     identity: &'a Identity,
     credential_service: &'a Arc<CredentialService<PgCredentialRepo, Arc<KeyRing>>>,
     cache_backends: p9_wiring::CacheBackends,
+    /// The adaptive router updates of this instance: the feedback of the calls it routed is added to them.
+    adaptive: Arc<AdaptiveAccumulator>,
 }
 
 /// The embedder of the router profile utterances: bound to the pipeline once it exists.
@@ -1729,6 +1732,7 @@ fn inference(parts: InferenceParts<'_>) -> Result<Inference, StartupError> {
         identity,
         credential_service,
         cache_backends,
+        adaptive,
     } = parts;
     let cfg = &boot.loaded.config;
     let clock: Arc<dyn Clock> = Arc::new(SystemClock);
@@ -2023,6 +2027,9 @@ fn inference(parts: InferenceParts<'_>) -> Result<Inference, StartupError> {
             redis: redis.clone(),
             keys: keys.clone(),
             embedder: router_embedder.clone(),
+            snapshot: snapshot.clone(),
+            sealer: Arc::clone(&team_sealer) as Arc<dyn litellm_ports::blob::ChunkSealer>,
+            adaptive,
         }),
     });
     p8.models().connect(&services);

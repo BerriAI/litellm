@@ -10,7 +10,8 @@ use litellm_domain::ids::RouterProfileId;
 use litellm_domain::smart_routing::adaptive::request_type::RequestType;
 use litellm_domain::smart_routing::adaptive::signals::Signals;
 use litellm_ports::adaptive::{
-    AdaptiveStore, AdaptiveStoreError, CellDelta, FlushReport, SessionTotals, StoredCell,
+    AdaptiveStore, AdaptiveStoreError, CellDelta, FlushReport, SessionTotals, SessionWrite,
+    StoredCell,
 };
 use ulid::Ulid;
 
@@ -48,6 +49,10 @@ impl AdaptiveStore for Recording {
         _: RouterProfileId,
     ) -> Result<Vec<SessionTotals>, AdaptiveStoreError> {
         Ok(Vec::new())
+    }
+
+    async fn record_session(&self, _: &SessionWrite) -> Result<bool, AdaptiveStoreError> {
+        Ok(false)
     }
 }
 
