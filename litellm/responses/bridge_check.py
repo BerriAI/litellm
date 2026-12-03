@@ -30,6 +30,7 @@ from litellm.utils import ProviderConfigManager, get_model_info_helper
 _OPENAI_DEFAULT_API_BASE: Final = "https://api.openai.com/v1"
 RESPONSES_WEB_SEARCH_PROVIDERS: Final = frozenset({"openai", "azure"})
 _OPENAI_API_HOST: Final = "api.openai.com"
+_SDK_MERGED_REASONING_KEYS: Final = ("reasoning",)
 
 
 def _is_openai_backed_api_base(api_base: str) -> bool:
@@ -84,14 +85,40 @@ def bridge_allowed_params(*, bridges_to_responses_api: bool, custom_llm_provider
     return ("reasoning_effort",)
 
 
+def extra_body_as_sent(route_params: Mapping[str, object]) -> Mapping[str, object] | None:
+    extra_body: Final = str_keyed_mapping(route_params.get("extra_body"))
+    sdk_merged: Final = {
+        key: value for key in _SDK_MERGED_REASONING_KEYS if (value := route_params.get(key)) is not None
+    }
+    if not sdk_merged:
+        return extra_body
+    return {**(extra_body or {}), **sdk_merged}
+
+
+def _reaches_openai(custom_llm_provider: str, api_base: str | None) -> bool:
+    resolved_api_base: Final = _resolve_openai_api_base(api_base).strip()
+    return custom_llm_provider == "openai" and (
+        resolved_api_base == "" or _is_openai_backed_api_base(resolved_api_base)
+    )
+
+
 def bridge_reasoning_effort(
-    reasoning_effort: str | Mapping[str, object] | None, extra_body: object
+    reasoning_effort: str | Mapping[str, object] | None,
+    extra_body: object,
+    *,
+    custom_llm_provider: str,
+    api_base: str | None,
 ) -> str | Mapping[str, object] | None:
     nested_body: Final = str_keyed_mapping(extra_body)
     if reasoning_effort is not None or nested_body is None:
         return reasoning_effort
     nested_effort: Final = nested_body.get("reasoning_effort")
-    return nested_effort if isinstance(nested_effort, str) else str_keyed_mapping(nested_effort)
+    if isinstance(nested_effort, str):
+        return nested_effort
+    nested_object: Final = str_keyed_mapping(nested_effort)
+    if nested_object is not None or not _reaches_openai(custom_llm_provider, api_base):
+        return nested_object
+    return str_keyed_mapping(nested_body.get("reasoning"))
 
 
 def chat_target_accepts_reasoning_summary(model: str, custom_llm_provider: str | None) -> bool:

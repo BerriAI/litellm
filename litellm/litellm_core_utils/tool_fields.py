@@ -396,6 +396,8 @@ ROUTES_WITHOUT_MCP_SERVERS: Final = frozenset(
     {"bedrock", "databricks", "deepseek", "gemini", "gigachat", "ollama", "ollama_chat", "vertex_ai", "vertex_ai_beta"}
 )
 
+ROUTES_REFUSING_MCP_SERVERS: Final = frozenset({"azure", "openai"})
+
 
 def _mcp_server_name(server: object) -> str:
     match server:

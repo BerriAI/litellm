@@ -1147,6 +1147,7 @@ from litellm.responses.bridge_check import (  # noqa: E402  # imported at the ol
     bridge_allowed_params,
     bridge_check_request_params,
     bridge_reasoning_effort,
+    extra_body_as_sent,
     serves_only_responses,
 )
 from litellm.responses.bridge_check import (  # noqa: E402  # re-export at the old definition site
@@ -5978,7 +5979,12 @@ def completion(
                 custom_llm_provider=custom_llm_provider,
                 web_search_options=web_search_options,
                 tools=tools,
-                reasoning_effort=bridge_reasoning_effort(reasoning_effort, route_request_params.get("extra_body")),
+                reasoning_effort=bridge_reasoning_effort(
+                    reasoning_effort,
+                    extra_body_as_sent(route_request_params),
+                    custom_llm_provider=custom_llm_provider,
+                    api_base=api_base,
+                ),
                 reasoning_summary=peek_reasoning_summary_aliases(route_request_params),
                 api_base=api_base,
                 base_model=base_model if isinstance(base_model, str) else None,

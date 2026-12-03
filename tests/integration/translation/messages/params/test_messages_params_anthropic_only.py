@@ -9,7 +9,11 @@ from integration.translation.messages.bases.azure import GPT_5_4_TEST_CASE
 from integration.translation.runner import assert_translation
 from pydantic import JsonValue
 
-ANTHROPIC_ONLY_PARAMS: Final = {"inference_geo": "us", "speed": "fast"}
+ANTHROPIC_ONLY_PARAMS: Final = {
+    "inference_geo": "us",
+    "speed": "fast",
+    "mcp_servers": [{"type": "url", "url": "https://mcp.deepwiki.com/mcp", "name": "deepwiki"}],
+}
 AZURE_UNRECOGNIZED_ARGUMENT: Final[dict[str, JsonValue]] = {
     "error": {
         "message": "Unrecognized request argument supplied: inference_geo",

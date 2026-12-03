@@ -1566,6 +1566,16 @@ class VertexGeminiConfig(VertexAIBaseConfig, BaseConfig):
                 optional_params["include_server_side_tool_invocations"] = True
                 return
 
+    def _drops_logprobs(
+        self, model: str, drop_params: bool, allowed_openai_params: Sequence[str], *, streams: bool
+    ) -> bool:
+        if not drops_unsupported_params(drop_params) or {"logprobs", "top_logprobs"} & set(allowed_openai_params):
+            return False
+        if streams:
+            return True
+        rows: Final = cast(Mapping[str, Mapping[str, object]], litellm.model_cost)  # cast-ok: JSON rows by model id
+        return rows.get(f"{self._route}/{model.split('/')[-1]}", {}).get("supports_logprobs") is False
+
     def hosted_mcp_tool_handling(self, model: str) -> HostedMcpToolHandling:
         return "drops"
 
@@ -1604,6 +1614,7 @@ class VertexGeminiConfig(VertexAIBaseConfig, BaseConfig):
         drop_params: bool,
         *,
         allow_unsupported_n: bool = False,
+        allowed_openai_params: Sequence[str] = (),
     ) -> dict:
         request_params: Final = tool_params_without_hosted_mcp(
             non_default_params,
@@ -1614,6 +1625,9 @@ class VertexGeminiConfig(VertexAIBaseConfig, BaseConfig):
         )
         typed_request_params: Final = _REQUEST_PARAMS.validate_python(request_params)
         self._apply_include_server_side_tool_invocations(typed_request_params, optional_params)
+        drops_logprobs: Final = self._drops_logprobs(
+            model, drop_params, allowed_openai_params, streams=typed_request_params.get("stream") is True
+        )
         candidate_params: Final = _CANDIDATE_COUNT_PARAMS.validate_python(typed_request_params)
         candidate_count: Final = gemini_image_candidate_count(model, candidate_params, drop_params, self._route)
         if isinstance(candidate_count, UnsupportedParamsError) and not allow_unsupported_n:
@@ -1626,6 +1640,8 @@ class VertexGeminiConfig(VertexAIBaseConfig, BaseConfig):
         pins_fit: Final = self._schema_pins_fit(typed_request_params, model, keeps_search_tools_with_functions)
         gemini_sampling_params_warned: bool = False
         for param, value in request_params.items():
+            if param in ("logprobs", "top_logprobs") and drops_logprobs:
+                continue
             if param == "temperature":
                 if VertexGeminiConfig._is_gemini_3_or_newer(model):
                     if value is not None and value < 1.0:
