@@ -102,6 +102,7 @@ class CacheRead:
     cached_result: object | None = None
     model: str = ""
     end_time: datetime.datetime | None = None
+    model_prefix: str | None = None
 
     @property
     def hit(self) -> bool:
@@ -558,14 +559,14 @@ class LLMCachingHandler:
         if litellm.cache is not None and read.checked:
             if read.end_time is not None:
                 cached_result = self._convert_cached_result_to_model_response(
-                    cached_result=_without_stored_model_prefix(cached_result),
+                    cached_result=cached_result,
                     call_type=original_function.__name__,
                     kwargs=kwargs,
                     logging_obj=logging_obj,
                     model=read.model,
                     custom_llm_provider=kwargs.get("custom_llm_provider", None),
                     args=args,
-                    stored_model_prefix=_stored_model_prefix(cached_result),
+                    stored_model_prefix=read.model_prefix,
                 )
                 if not _should_defer_streaming_cache_hit_callbacks(cached_result=cached_result):
                     # LOG SUCCESS
@@ -641,14 +642,15 @@ class LLMCachingHandler:
             return CacheRead(kwargs=read_kwargs)
         verbose_logger.debug("Checking Async Cache")
         logging_obj.reset_caching_details()
-        cached_result: Final = await self._retrieve_from_cache(
+        stored: Final = await self._retrieve_from_cache(
             call_type=call_type,
             kwargs=read_kwargs,
             args=args,
         )
         cache_check_end_time: Final = time.perf_counter()
-        if _is_cache_miss(cached_result):
-            return CacheRead(kwargs=read_kwargs, checked=True, cached_result=cached_result)
+        if _is_cache_miss(stored):
+            return CacheRead(kwargs=read_kwargs, checked=True, cached_result=stored)
+        cached_result: Final = _without_stored_model_prefix(stored)
         verbose_logger.debug("Cache Hit!")
         end_time: Final = datetime.datetime.now()
         provider_model, custom_llm_provider, _, _ = litellm.get_llm_provider(
@@ -672,6 +674,7 @@ class LLMCachingHandler:
             cached_result=cached_result,
             model=provider_model,
             end_time=end_time,
+            model_prefix=_stored_model_prefix(stored),
         )
 
     def hit_cache_key(self) -> object:
