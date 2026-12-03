@@ -12,7 +12,7 @@ use litellm_domain::smart_routing::text::last_user_text;
 use litellm_ports::config::RouterProfileRow;
 
 use super::hook::{SmartCtx, SmartError, SmartStrategy, StrategyDecision};
-use crate::router::group_row;
+use crate::router::{group_deployments, group_row};
 
 pub const MODEL_HEADER: &str = "x-litellm-quality-router-model";
 pub const CAUSE_HEADER: &str = "x-litellm-quality-router-cause";
@@ -34,8 +34,9 @@ impl QualityStrategy {
     }
 }
 
-/// The models of `names` the caller may use, with what their groups declare. The input cost is
-/// unknown here, so within a tier the order and then the name decide.
+/// The models of `names` the caller may use, with what their groups declare and what the catalog
+/// prices an input token at. An unpriced group has no cost, so within a tier it ranks after every
+/// priced one and the order and then the name decide between unpriced ones.
 fn models_of(cx: &SmartCtx<'_>, names: &[String]) -> Vec<QualityModel> {
     names
         .iter()
@@ -50,7 +51,10 @@ fn models_of(cx: &SmartCtx<'_>, names: &[String]) -> Vec<QualityModel> {
                     .unwrap_or(u32::from(DEFAULT_QUALITY_TIER)),
                 keywords: prefs.keywords,
                 order: prefs.order,
-                input_cost_per_token: None,
+                input_cost_per_token: super::savings::input_cost_per_token(
+                    cx.snapshot,
+                    &group_deployments(cx.snapshot, cx.principal, resolved.group),
+                ),
             })
         })
         .collect()

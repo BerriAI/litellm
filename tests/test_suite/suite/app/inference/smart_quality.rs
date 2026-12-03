@@ -132,3 +132,79 @@ async fn a_keyword_of_a_group_the_caller_may_not_use_never_routes_there() {
     })
     .await;
 }
+
+#[tokio::test]
+async fn a_tie_between_a_priced_and_an_unpriced_group_goes_to_the_priced_one() {
+    bounded(async {
+        let mut rig = Rig::open("inf_quality_price_view", Setup::default()).await;
+        for (name, upstream) in [
+            ("a_unpriced", "model-the-catalog-lacks"),
+            ("z_priced", PRICED_MODEL),
+        ] {
+            let group = rig
+                .group_granted(name, ModelGroupKind::Exact, GroupPolicy::default(), true)
+                .await;
+            rig.deployment(group, STUB, closed_base(), upstream).await;
+        }
+        rig.smart_router_group_of(
+            "auto",
+            "quality",
+            json!({"available_models": ["a_unpriced", "z_priced"]}),
+        )
+        .await;
+        rig.publish().await;
+        rig.smart.set(Arc::new(SmartRuntime::new(BTreeMap::from([(
+            RouterKind::Quality,
+            Arc::new(QualityStrategy::new().unwrap()) as Arc<dyn SmartStrategy>,
+        )]))));
+
+        let response = rig.call(ask("hello"), &[]).await.unwrap();
+
+        assert_eq!(response.headers.model_group, "z_priced");
+        rig.close().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn the_price_view_prices_a_catalog_model_and_leaves_an_unknown_one_unpriced() {
+    use litellm_app::router::smart::savings::input_cost_per_token;
+    bounded(async {
+        let mut rig = Rig::open("inf_price_view", Setup::default()).await;
+        let priced = rig
+            .group_granted(
+                "priced",
+                ModelGroupKind::Exact,
+                GroupPolicy::default(),
+                true,
+            )
+            .await;
+        rig.deployment(priced, STUB, closed_base(), PRICED_MODEL)
+            .await;
+        let unknown = rig
+            .group_granted(
+                "unknown",
+                ModelGroupKind::Exact,
+                GroupPolicy::default(),
+                true,
+            )
+            .await;
+        rig.deployment(unknown, STUB, closed_base(), "model-the-catalog-lacks")
+            .await;
+        rig.publish().await;
+        let snapshot = rig.services().snapshot.load();
+        let principal = rig.principal().await;
+        let rows = |group| litellm_app::router::group_deployments(&snapshot, &principal, group);
+
+        let priced_cost = input_cost_per_token(&snapshot, &rows(priced));
+
+        assert!(
+            priced_cost.is_some_and(|cost| cost > 0.0),
+            "{priced_cost:?}"
+        );
+        assert_eq!(input_cost_per_token(&snapshot, &rows(unknown)), None);
+        assert_eq!(input_cost_per_token(&snapshot, &[]), None);
+        rig.close().await;
+    })
+    .await;
+}

@@ -221,3 +221,57 @@ fn pool_groups(config: &ComplexityCfg) -> Vec<String> {
         .map(names)
         .unwrap_or_default()
 }
+
+/// Input tokens the unit price of a group is taken over; the price per token is its cost divided
+/// by this, so the figure keeps the precision of the catalog's per-token prices.
+const PRICE_VIEW_INPUT_TOKENS: u64 = 1_000_000;
+
+/// What one input token of the models of a group costs, as the catalog prices it: the dearest of
+/// the group's deployments, because the router may land on any of them. `None` when the group has
+/// no deployment, a deployment is a wildcard, or any deployment cannot be priced: an unpriced
+/// group is never priced at zero, and a ranking gives it no cost advantage.
+///
+/// This is the one price view of the smart routers; the savings baseline prices its candidates
+/// through the same `apply_peak` call.
+pub fn input_cost_per_token(snapshot: &Snapshot, rows: &[DeploymentRow]) -> Option<f64> {
+    use rust_decimal::prelude::ToPrimitive;
+    if rows.is_empty() {
+        return None;
+    }
+    let at = jiff::Timestamp::now();
+    let ctx = PricingContext {
+        at,
+        explicit_cache: false,
+        price_version: version_of(snapshot)?,
+    };
+    let usage = Usage {
+        input_uncached: PRICE_VIEW_INPUT_TOKENS,
+        usage_source: UsageSource::Estimated,
+        ..Usage::default()
+    };
+    let mut dearest: Option<Money> = None;
+    for row in rows {
+        if row.upstream_model.contains(CAPTURE_PLACEHOLDER) {
+            return None;
+        }
+        let entry = snapshot.priced_entry(row, &upstream_model_of(row, None), at)?;
+        let cost = apply_peak(
+            &entry.lowered.prices,
+            &entry.lowered.adjustments,
+            &usage,
+            &ctx,
+        )
+        .ok()?;
+        if !cost.price_missing.is_empty() {
+            return None;
+        }
+        dearest = Some(match dearest {
+            Some(best) if best.amount() >= cost.total.amount() => best,
+            _ => cost.total,
+        });
+    }
+    dearest?
+        .amount()
+        .to_f64()
+        .map(|total| total / PRICE_VIEW_INPUT_TOKENS as f64)
+}

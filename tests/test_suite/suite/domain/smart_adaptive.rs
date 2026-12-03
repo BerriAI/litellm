@@ -476,7 +476,11 @@ fn tool_results_are_read_from_the_newest_turn_of_each_text_endpoint() {
         {"role": "user", "content": "again"},
     ]});
     let results = tool_results_of(&chat);
-    assert_eq!(results.len(), 1, "the result before the last assistant item is not new");
+    assert_eq!(
+        results.len(),
+        1,
+        "the result before the last assistant item is not new"
+    );
     assert_eq!(results[0]["content"], "boom");
     assert_eq!(results[0]["is_error"], true);
 
@@ -535,4 +539,20 @@ fn a_reply_yields_its_text_and_tool_calls_for_each_text_endpoint() {
         None,
         "an empty reply is no text"
     );
+}
+
+#[test]
+fn an_unpriced_candidate_takes_the_dearest_cost_and_is_never_free() {
+    use litellm_domain::smart_routing::adaptive::bandit::without_cost_advantage;
+    assert_eq!(
+        without_cost_advantage(&[Some(1.0), None, Some(4.0)]),
+        vec![1.0, 4.0, 4.0]
+    );
+    // Nothing priced: every cost is equal, which normalises to the neutral term.
+    let all_unpriced = without_cost_advantage(&[None, None]);
+    assert_eq!(all_unpriced, vec![0.0, 0.0]);
+    assert!(close(normalized_cost(all_unpriced[0], &all_unpriced), 0.5));
+    // The unpriced one scores like the dearest priced one: no cost advantage.
+    let costs = without_cost_advantage(&[Some(1.0), None, Some(4.0)]);
+    assert!(close(normalized_cost(costs[1], &costs), 0.0));
 }
