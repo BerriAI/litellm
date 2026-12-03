@@ -400,6 +400,7 @@ async def _areported(
     *,
     fails_before_first_item: bool = True,
     cache_read_tokens: Callable[[object], int] | None = None,
+    ended_incomplete: Callable[[], Exception | None] | None = None,
 ) -> AsyncGenerator[_ItemT, None]:
     """``items``, reporting the attempt's stream once they end: a success with the tokens
     ``total_tokens`` reads off the last item, or the failure they raise, unless they raise it before
@@ -421,6 +422,10 @@ async def _areported(
         else:
             attempt.outcome_reported = True  # rebind-ok: a stream that never opened counts nothing
         raise
+    incomplete: Final = ended_incomplete() if ended_incomplete is not None else None
+    if incomplete is not None:
+        attempt.report_failure(incomplete)
+        return
     attempt.report_success(total_tokens(last), last, None if cache_read_tokens is None else cache_read_tokens(last))
 
 
@@ -490,18 +495,22 @@ class _AnthropicStreamUsage:
     cumulative output tokens on each ``message_delta``. A frame split across byte chunks is read once its
     line completes."""
 
-    __slots__ = ("_open_line", "_output", "_prompt")
+    __slots__ = ("_open_line", "_output", "_prompt", "saw_terminal_event")
 
     def __init__(self) -> None:
         self._open_line = b""
+        self.saw_terminal_event = False
         self._prompt: dict[str, int] = {}  # mutable-ok: the newest count per prompt field
         self._output = 0
 
     def observe(self, chunk: object) -> None:
         if not isinstance(chunk, (bytes, bytearray)):
+            self.saw_terminal_event = self.saw_terminal_event or _is_terminal_anthropic_chunk(chunk)
             return
         *lines, self._open_line = (self._open_line + bytes(chunk)).split(b"\n")
         for line in lines:
+            if line.rstrip(b"\r") in _ANTHROPIC_TERMINAL_EVENT_LINES:
+                self.saw_terminal_event = True
             if line.startswith(b"data:") and b'"usage"' in line:
                 self._read(line[len(b"data:") :])
 
@@ -530,6 +539,23 @@ class _AnthropicStreamUsage:
 
     def cache_read_tokens(self, _last: object = None) -> int:
         return self._prompt.get("cache_read_input_tokens", 0)
+
+
+_ANTHROPIC_TERMINAL_EVENT_LINES: Final = frozenset((b"event: message_stop", b"event: error"))
+
+
+def _is_terminal_anthropic_chunk(chunk: object) -> bool:
+    from litellm.llms.anthropic.messages.native.streaming_iterator import is_message_stop_chunk, is_provider_error_chunk
+
+    return is_message_stop_chunk(chunk) or is_provider_error_chunk(chunk)
+
+
+def _incomplete_anthropic_stream_error(model: str) -> Exception:
+    from litellm.llms.anthropic.messages.native.utils import INCOMPLETE_STREAM_ERROR_MESSAGE
+
+    return litellm_exceptions.ServiceUnavailableError(
+        message=INCOMPLETE_STREAM_ERROR_MESSAGE, model=model, llm_provider="anthropic"
+    )
 
 
 # --- the first chunk ----------------------------------------------------------------------------
@@ -1810,7 +1836,14 @@ def wrap_anthropic_stream(
                 else reads
             )
             async for chunk in _areported(
-                attempt, items, usage.total_tokens, usage.observe, cache_read_tokens=usage.cache_read_tokens
+                attempt,
+                items,
+                usage.total_tokens,
+                usage.observe,
+                cache_read_tokens=usage.cache_read_tokens,
+                ended_incomplete=lambda: (
+                    None if usage.saw_terminal_event else _incomplete_anthropic_stream_error(model)
+                ),
             ):
                 if _goes_out_live_while_held(chunk, not has_generated_content, sends_message_start_live, not buffered):
                     message_start_sent = message_start_sent or _opens_message_start(chunk)
