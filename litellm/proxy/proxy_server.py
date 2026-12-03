@@ -4388,24 +4388,6 @@ _CachedSpendObjectT = TypeVar(
 )
 
 
-def _add_spend_to_locally_cached_object(
-    cache: UserApiKeyCache, key: AuthObject, model_type: type[_CachedSpendObjectT], response_cost: float
-) -> None:
-    if model_type is LiteLLM_TeamTableCachedObj:
-        cache.add_local_team_spend(key, response_cost)
-        return
-    current: Final = cache.get_cache(key=key, local_only=True, model_type=model_type)
-    if current is None:
-        return
-    cache.set_cache(
-        key=key,
-        value=current.model_copy(update={"spend": (current.spend or 0.0) + response_cost}),
-        local_only=True,
-        model_type=model_type,
-        ttl=get_management_object_ttl(cache),
-    )
-
-
 async def _add_spend_to_shared_global_proxy_spend(cache: UserApiKeyCache, response_cost: float) -> float | None:
     try:
         return await cache.increment_if_present(AuthObject.global_proxy_spend(), response_cost)
@@ -4511,7 +4493,7 @@ async def update_cache(
 
     def _add_spend(key: AuthObject, model_type: type[_CachedSpendObjectT], cost: float) -> None:
         try:
-            _add_spend_to_locally_cached_object(target, key, model_type, cost)
+            target.add_local_spend(key, cost)
         except Exception as e:
             verbose_proxy_logger.warning(
                 "Spend tracking - failed to update %s spend in cache. "
