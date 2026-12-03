@@ -386,6 +386,11 @@
     "api_key_env": "HUAWEI_MAAS_API_KEY",
     "api_base_env": "HUAWEI_MAAS_API_BASE"
   },
+  "saanora": {
+    "base_url": "https://api.saanora.com/v1",
+    "api_key_env": "SAANORA_API_KEY",
+    "api_base_env": "SAANORA_API_BASE"
+  },
   "wally": {
     "base_url": "https://inference.runanywhere.ai/v1",
     "api_key_env": "WALLY_API_KEY",
