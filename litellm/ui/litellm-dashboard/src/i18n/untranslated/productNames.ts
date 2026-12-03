@@ -17,6 +17,7 @@ export const productNames = {
   claudeCode: "Claude Code",
   codex: "Codex",
   cursor: "Cursor",
+  cysuo: "Cysuo",
   cloudZero: "CloudZero",
   cyberArkConjur: "CyberArk Conjur",
   hashicorpVault: "Hashicorp Vault",
