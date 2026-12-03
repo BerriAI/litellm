@@ -141,6 +141,7 @@ from litellm.types.utils import (
 from litellm.utils import (
     ProviderConfigManager,
     client,
+    responses_input_without_foreign_thought_signatures,
 )
 
 if TYPE_CHECKING:
@@ -2051,7 +2052,13 @@ def responses(
             litellm_logging_obj.custom_cost_per_second = litellm_params.cost_per_second
         # Decode any litellm-encoded encrypted-content item IDs back to their original IDs
         input = with_compaction_items_as_summaries(
-            with_compaction_items_as_params(ResponsesAPIRequestUtils.restore_encrypted_content_item_ids_in_input(input))
+            with_compaction_items_as_params(
+                responses_input_without_foreign_thought_signatures(
+                    ResponsesAPIRequestUtils.restore_encrypted_content_item_ids_in_input(input),
+                    model,
+                    custom_llm_provider,
+                )
+            )
         )
 
         # Call the handler with _is_async flag instead of directly calling the async handler
@@ -3029,7 +3036,13 @@ def compact_responses(
         # Decode any litellm-encoded encrypted-content item IDs back to their original IDs
         # before forwarding to the upstream provider.
         input = with_compaction_items_as_summaries(
-            with_compaction_items_as_params(ResponsesAPIRequestUtils.restore_encrypted_content_item_ids_in_input(input))
+            with_compaction_items_as_params(
+                responses_input_without_foreign_thought_signatures(
+                    ResponsesAPIRequestUtils.restore_encrypted_content_item_ids_in_input(input),
+                    model,
+                    custom_llm_provider,
+                )
+            )
         )
 
         # Call the handler with _is_async flag instead of directly calling the async handler

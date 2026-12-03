@@ -288,7 +288,7 @@ function LayoutContent({ children }: { children: React.ReactNode }) {
   // A session flagged for a forced password reset can only reach the change-password
   // endpoint server-side; keep the UI on the matching page.
   useEffect(() => {
-    if (!authLoading && passwordResetRequired && !pathname?.endsWith("/change-password")) {
+    if (!authLoading && passwordResetRequired && routeSegmentForPathname(pathname) !== "change-password") {
       router.replace(uiHref("change-password"));
     }
   }, [authLoading, passwordResetRequired, pathname, router]);

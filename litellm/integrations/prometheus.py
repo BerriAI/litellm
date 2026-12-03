@@ -312,6 +312,7 @@ _SERIES_CLEANUP_INTERVAL: Final[TypeAdapter[float]] = TypeAdapter(Annotated[floa
 _DEFAULT_SERIES_CLEANUP_INTERVAL_SECONDS: Final = 60.0
 _ADDITIONAL_HEADERS: Final[TypeAdapter[Mapping[object, object]]] = TypeAdapter(Mapping[object, object])
 _LOGGED_FIELDS: Final[TypeAdapter[Mapping[str, object]]] = TypeAdapter(Mapping[str, object])
+_KWARG_VALUE: Final[TypeAdapter[object]] = TypeAdapter(object)
 _NO_LOGGED_FIELDS: Final[Mapping[str, object]] = MappingProxyType({})
 
 
@@ -1183,7 +1184,8 @@ class PrometheusLogger(CustomLogger):
                 name="litellm_zero_cost_requests_total",
                 documentation=(
                     "Requests that carried usage but were logged at $0 on a model whose pricing entry "
-                    "has a non-zero rate, by reason (missing_pricing_key, pricing_not_applied, cost_calculation_error)"
+                    "has a non-zero rate, or on a Bedrock ARN that names no priced model, by reason "
+                    "(missing_pricing_key, pricing_not_applied, cost_calculation_error, unpriced_bedrock_arn)"
                 ),
                 labelnames=self.get_labels_for_metric("litellm_zero_cost_requests_total"),
             )
@@ -4275,7 +4277,7 @@ class PrometheusLogger(CustomLogger):
         standard_metadata: Final[StandardLoggingMetadata] = StandardLoggingPayloadSetup.get_standard_logging_metadata(
             metadata=_metadata
         )
-        _new_model: Final = kwargs.get("model")
+        _new_model: Final = _KWARG_VALUE.validate_python(kwargs.get("model"))
         _tags: Final = cast(list[str], kwargs.get("tags") or [])
 
         enum_values: Final = UserAPIKeyLabelValues(
@@ -4314,7 +4316,7 @@ class PrometheusLogger(CustomLogger):
             original_model_group,
             kwargs,
         )
-        _new_model: Final = kwargs.get("model")
+        _new_model: Final = _KWARG_VALUE.validate_python(kwargs.get("model"))
         _metadata_key: Final = get_metadata_variable_name_from_kwargs(kwargs)
         _metadata: Final = kwargs.get(_metadata_key) or {}
         _tags: Final = cast(list[str], kwargs.get("tags") or [])

@@ -3,7 +3,7 @@ from collections.abc import Mapping, Sequence
 from dataclasses import MISSING, dataclass, field, fields
 from enum import Enum
 from types import MappingProxyType
-from typing import Any, ClassVar, Final, Literal, cast
+from typing import ClassVar, Final, Literal, cast
 
 from pydantic import TypeAdapter
 
@@ -1143,7 +1143,7 @@ class UserAPIKeyLabelValues:
     input_sequence_length: str | None = None
 
     # Added for test compatibility.
-    def __init__(self, **kwargs: Any) -> None:
+    def __init__(self, **kwargs: object) -> None:
         """
         Match former Pydantic behavior: unknown keys are ignored; ``api_key_hash`` maps to
         ``hashed_api_key``. This supports ``**standard_logging_payload`` in tests.

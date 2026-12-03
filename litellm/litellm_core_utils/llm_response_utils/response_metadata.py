@@ -8,9 +8,15 @@ import httpx
 from pydantic import TypeAdapter, ValidationError
 
 from litellm.constants import LITELLM_DETAILED_TIMING
-from litellm.litellm_core_utils.core_helpers import get_litellm_metadata_from_kwargs, process_response_headers
+from litellm.litellm_core_utils.core_helpers import (
+    UPSTREAM_USAGE_COST,
+    get_litellm_metadata_from_kwargs,
+    process_response_headers,
+    stamp_litellm_bill_on_usage,
+)
 from litellm.litellm_core_utils.llm_response_utils.get_api_base import get_api_base
 from litellm.litellm_core_utils.logging_utils import LiteLLMLoggingObject
+from litellm.types.llms.openai import ResponseAPIUsage, ResponsesAPIResponse
 from litellm.types.utils import (
     EmbeddingResponse,
     HiddenParams,
@@ -297,6 +303,19 @@ class ResponseMetadata:
             self.result._hidden_params = self._hidden_params
 
 
+def _stamp_responses_usage_cost(result: object) -> None:
+    """A non-streaming Responses body carries in ``usage.cost`` the bill its response-cost header reports, the way
+    the streamed terminal event does."""
+    if not isinstance(result, ResponsesAPIResponse) or UPSTREAM_USAGE_COST in result.hidden_params:
+        return
+    usage: Final = result.usage
+    bill: Final[object] = result.hidden_params.get("response_cost")
+    if not isinstance(usage, ResponseAPIUsage) or isinstance(bill, bool) or not isinstance(bill, (int, float)):
+        return
+    if bill > 0 or isinstance(usage.cost, (int, float)):
+        stamp_litellm_bill_on_usage(result, usage, float(bill))
+
+
 def update_response_metadata(
     result: object,
     logging_obj: LiteLLMLoggingObject,
@@ -332,6 +351,8 @@ def update_response_metadata(
     metadata.set_timing_metrics(start_time, end_time, logging_obj, include_overhead)
     metadata.set_hidden_params(logging_obj, model, kwargs, cache_hit=cache_hit)
     metadata.apply()
+    if logging_obj.stream is not True:
+        _stamp_responses_usage_cost(result)
     if logging_obj.stream is True:
         # the response assembled from the chunks never inherits the stream wrapper's
         # ``_hidden_params``, so the logging payload reads the timing from the logging object

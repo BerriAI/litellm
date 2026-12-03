@@ -273,6 +273,46 @@ fn first_non_empty(first: Option<&str>, second: impl FnOnce() -> Option<String>)
     }
 }
 
+fn drop_incoherent_prefix_hashes(clean: &mut Dict, prompt_tokens: i64) {
+    let Some(spend @ Value::Dict(entries)) = clean.get("spend_logs_metadata") else {
+        return;
+    };
+    let Some(hashes) = get(spend, "prefix_block_hashes") else {
+        return;
+    };
+    if prefix_hashes_match(hashes, prompt_tokens) {
+        return;
+    }
+    let mut retained = Dict::from_entries(entries);
+    retained.remove("prefix_block_hashes");
+    if matches!(hashes, Value::Dict(_)) {
+        retained.set("prefix_block_hashes_status", text("token_count_mismatch"));
+    }
+    clean.set("spend_logs_metadata", retained.into_value());
+}
+
+fn positive_block_size(value: &Value) -> Option<i64> {
+    match value {
+        Value::Int(number) => number.to_i64().filter(|size| *size > 0),
+        _ => None,
+    }
+}
+
+fn prefix_hashes_match(hashes: &Value, prompt_tokens: i64) -> bool {
+    if prompt_tokens < 1 {
+        return false;
+    }
+    let Some(block_size) = get(hashes, "block_size").and_then(positive_block_size) else {
+        return false;
+    };
+    let Some(Value::List(ids)) = get(hashes, "hash_ids") else {
+        return false;
+    };
+    let expected = 1 + (prompt_tokens - 1) / block_size;
+    i64::try_from(ids.len()).ok() == Some(expected)
+        && ids.iter().all(|id| matches!(id, Value::Str(_)))
+}
+
 /// A token count as the integer column stores it. Counts that are not integers are read as their
 /// integer part, and anything that is not a number as zero.
 fn token_count(value: &Value) -> i64 {
@@ -327,13 +367,10 @@ pub(crate) fn build(
     let attribution = Attribution { payload };
     let rejected_as_unknown_model = input.unknown_model_error_message.is_some();
 
-    let payload_token_count = |field: &str| {
-        payload
-            .and_then(|payload| payload.field(field))
-            .map_or(0, token_count)
+    let usage_value = |field: &str| {
+        get(usage, field).or_else(|| payload.and_then(|payload| payload.field(field)))
     };
-    let usage_token_count =
-        |field: &str| get(usage, field).map_or_else(|| payload_token_count(field), token_count);
+    let usage_token_count = |field: &str| usage_value(field).map_or(0, token_count);
 
     let auth = &input.auth;
     let api_key_value = auth.user_api_key.clone().unwrap_or_else(|| text(""));
@@ -650,6 +687,12 @@ pub(crate) fn build(
     let agent_id = first_non_empty(kwargs.agent_id.as_deref(), || auth.agent_id.clone());
     let billing_agent_id = clean.get("billing_agent_id").and_then(text_of);
     let requester_ip_address = clean.get("requester_ip_address").and_then(text_of);
+    let prompt_tokens = usage_token_count("prompt_tokens");
+    let comparable_prompt_tokens = match usage_value("prompt_tokens") {
+        Some(Value::Int(_)) => prompt_tokens,
+        _ => 0,
+    };
+    drop_incoherent_prefix_hashes(&mut clean, comparable_prompt_tokens);
     let metadata_json = safe_dumps(&clean.into_value(), true)?;
 
     let placeholdered_request = model_is_placeholdered
@@ -691,7 +734,7 @@ pub(crate) fn build(
         cache_key: input.cache_key.clone(),
         spend: kwargs.response_cost,
         total_tokens: usage_token_count("total_tokens"),
-        prompt_tokens: usage_token_count("prompt_tokens"),
+        prompt_tokens,
         completion_tokens: usage_token_count("completion_tokens"),
         request_tags,
         end_user: end_user_id.unwrap_or_default(),
@@ -769,4 +812,170 @@ fn session_id(
             .clone()
             .unwrap_or_else(|| input.fallback_session_id.clone()),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use litellm_python_compat::{Value, json};
+    use litellm_redaction::TokenRedactor;
+    use rstest::{fixture, rstest};
+
+    use crate::py::{as_str, get};
+    use crate::{RowConfig, RowInput, SpendLogRow, SpendLogRowBuilder};
+
+    #[fixture]
+    fn row_builder() -> SpendLogRowBuilder {
+        SpendLogRowBuilder::new(
+            RowConfig::default(),
+            Arc::new(TokenRedactor::new(16, Vec::new())),
+        )
+    }
+
+    fn native_row(
+        row_builder: &SpendLogRowBuilder,
+        prompt_tokens: &str,
+        hashes: &str,
+        logging_prompt_tokens: i64,
+    ) -> SpendLogRow {
+        let input = format!(
+            r#"{{
+                "now": 1,
+                "fallback_session_id": "session",
+                "start_time": {{"utc": "2026-01-01T00:00:00+00:00", "raw": "2026-01-01T00:00:00+00:00"}},
+                "end_time": {{"utc": "2026-01-01T00:00:01+00:00", "raw": "2026-01-01T00:00:01+00:00"}},
+                "usage": {{{prompt_tokens}}},
+                "standard_logging_object": {{"prompt_tokens": {logging_prompt_tokens}, "completion_tokens": 17, "total_tokens": 0}},
+                "metadata": {{"status": "success", "spend_logs_metadata": {{"owner": "kept", "prefix_block_hashes": {hashes}}}}},
+                "kwargs": {{"response_cost": 0.125, "model": "gpt-4o-mini"}},
+                "cache_key": "Cache OFF"
+            }}"#
+        );
+        let parsed = RowInput::from_json(&input).expect("row input");
+        row_builder.build_row(&parsed).expect("row")
+    }
+
+    #[rstest]
+    #[case::partial(
+        511,
+        r#"{"block_size": 512, "hash_ids": ["a"], "status": "ready"}"#,
+        true
+    )]
+    #[case::exact(
+        512,
+        r#"{"block_size": 512, "hash_ids": ["a"], "status": "ready"}"#,
+        true
+    )]
+    #[case::next_block(
+        513,
+        r#"{"block_size": 512, "hash_ids": ["a", "b"], "status": "ready"}"#,
+        true
+    )]
+    #[case::thousand_matched(
+        1000,
+        r#"{"block_size": 512, "hash_ids": ["a", "b"], "status": "ready"}"#,
+        true
+    )]
+    #[case::thousand_excess(1000, r#"{"block_size": 512, "hash_ids": ["a", "b", "c"]}"#, false)]
+    #[case::thousand_deficit(1000, r#"{"block_size": 512, "hash_ids": ["a"]}"#, false)]
+    #[case::five_sixteen_matched(
+        516,
+        r#"{"block_size": 512, "hash_ids": ["a", "b"], "status": "ready"}"#,
+        true
+    )]
+    #[case::five_sixteen_deficit(516, r#"{"block_size": 512, "hash_ids": ["a"]}"#, false)]
+    #[case::custom_block(
+        1000,
+        r#"{"block_size": 256, "hash_ids": ["a", "b", "c", "d"], "status": "ready"}"#,
+        true
+    )]
+    #[case::largest_block(
+        1000,
+        r#"{"block_size": 9223372036854775807, "hash_ids": ["a"]}"#,
+        true
+    )]
+    #[case::malformed(512, r#""nope""#, false)]
+    #[case::unavailable_usage(0, r#"{"block_size": 512, "hash_ids": []}"#, false)]
+    fn prefix_hashes_follow_the_stored_prompt_tokens(
+        row_builder: SpendLogRowBuilder,
+        #[case] prompt_tokens: i64,
+        #[case] hashes: &str,
+        #[case] kept: bool,
+    ) {
+        let row = native_row(
+            &row_builder,
+            &format!(r#""prompt_tokens": {prompt_tokens}, "completion_tokens": 17"#),
+            hashes,
+            9999,
+        );
+        let metadata = json::loads(&row.metadata).expect("metadata");
+        let spend = get(&metadata, "spend_logs_metadata").expect("spend metadata");
+        assert_eq!(get(spend, "owner").and_then(as_str), Some("kept"));
+        let stored = get(spend, "prefix_block_hashes");
+        if kept {
+            assert_eq!(stored, Some(&json::loads(hashes).expect("hashes")));
+            assert_eq!(get(spend, "prefix_block_hashes_status"), None);
+        } else {
+            assert_eq!(stored, None);
+            let expected = matches!(json::loads(hashes).expect("hashes"), Value::Dict(_))
+                .then_some("token_count_mismatch");
+            assert_eq!(
+                get(spend, "prefix_block_hashes_status").and_then(as_str),
+                expected
+            );
+        }
+        assert_eq!(row.prompt_tokens, prompt_tokens);
+        assert_eq!(row.completion_tokens, 17);
+        assert_eq!(row.spend, Some(0.125));
+        assert_eq!(get(&metadata, "status").and_then(as_str), Some("success"));
+    }
+
+    #[rstest]
+    fn prefix_hashes_use_response_usage_ahead_of_the_logging_fallback(
+        row_builder: SpendLogRowBuilder,
+    ) {
+        let hashes = r#"{"block_size": 512, "hash_ids": ["a"], "status": "ready"}"#;
+        let row = native_row(
+            &row_builder,
+            r#""prompt_tokens": 512, "completion_tokens": 1"#,
+            hashes,
+            1000,
+        );
+        let metadata = json::loads(&row.metadata).expect("metadata");
+        let spend = get(&metadata, "spend_logs_metadata").expect("spend metadata");
+        assert_eq!(
+            get(spend, "prefix_block_hashes"),
+            Some(&json::loads(hashes).expect("hashes"))
+        );
+        assert_eq!(row.prompt_tokens, 512);
+        assert_eq!(row.completion_tokens, 1);
+    }
+
+    #[rstest]
+    #[case::null("null", 0)]
+    #[case::boolean("true", 1)]
+    #[case::string(r#""512""#, 0)]
+    #[case::float("512.5", 512)]
+    fn invalid_prompt_usage_drops_prefix_hashes_without_changing_billing(
+        row_builder: SpendLogRowBuilder,
+        #[case] prompt_usage: &str,
+        #[case] stored_prompt_tokens: i64,
+    ) {
+        let row = native_row(
+            &row_builder,
+            &format!(r#""prompt_tokens": {prompt_usage}, "completion_tokens": 1"#),
+            r#"{"block_size": 512, "hash_ids": ["a"]}"#,
+            512,
+        );
+        let metadata = json::loads(&row.metadata).expect("metadata");
+        let spend = get(&metadata, "spend_logs_metadata").expect("spend metadata");
+        assert_eq!(get(spend, "prefix_block_hashes"), None);
+        assert_eq!(
+            get(spend, "prefix_block_hashes_status").and_then(as_str),
+            Some("token_count_mismatch")
+        );
+        assert_eq!(row.prompt_tokens, stored_prompt_tokens);
+        assert_eq!(row.spend, Some(0.125));
+    }
 }
