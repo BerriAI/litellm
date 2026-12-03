@@ -115,6 +115,8 @@ _OPTIONAL_PARAMS: Final = TypeAdapter(Mapping[str, object])
 
 _CLAUDE_CODE_WEB_SEARCH_PROMPT_PREFIX: Final = "Perform a web search for the query:"
 
+_EVERY_PROVIDER: Final = "*"
+
 _ResponseT = TypeVar("_ResponseT")
 
 
@@ -395,10 +397,9 @@ class WebSearchInterceptionLogger(CustomLogger):
     ):
         """
         Args:
-            enabled_providers: List of LLM providers to enable interception for.
-                              Use LlmProviders enum values (e.g., [LlmProviders.BEDROCK])
-                              If None or empty list, enables for ALL providers.
-                              Default: None (all providers enabled)
+            enabled_providers: LLM providers to enable interception for, as LlmProviders values
+                              or provider name strings. "*" enables every provider.
+                              If None or empty, only Bedrock is intercepted.
             search_tool_name: Name of search tool configured in router's search_tools.
                              If None, will attempt to use first available search tool.
             max_agentic_loops: How many rounds of searching one intercepted /v1/messages turn may run.
@@ -407,13 +408,16 @@ class WebSearchInterceptionLogger(CustomLogger):
         """
         super().__init__()
         # Convert enum values to strings for comparison
-        if enabled_providers is None:
+        if not enabled_providers:
             self.enabled_providers = [LlmProviders.BEDROCK.value]
         else:
             self.enabled_providers = [p.value if isinstance(p, LlmProviders) else p for p in enabled_providers]
         self.search_tool_name = search_tool_name
         self.max_agentic_loops = self._validated_max_agentic_loops(max_agentic_loops)
         self._request_has_websearch = False  # Track if current request has web search
+
+    def _intercepts(self, custom_llm_provider: str) -> bool:
+        return _EVERY_PROVIDER in self.enabled_providers or custom_llm_provider in self.enabled_providers
 
     @staticmethod
     def _validated_max_agentic_loops(max_agentic_loops: object) -> int | None:
@@ -538,7 +542,7 @@ class WebSearchInterceptionLogger(CustomLogger):
 
         # Check if provider is in enabled list
         provider_str: Final = custom_llm_provider or ""
-        if self.enabled_providers is not None and provider_str not in self.enabled_providers:
+        if not self._intercepts(provider_str):
             return None
 
         # Only short-circuit for providers whose Anthropic Messages agentic loop
@@ -666,7 +670,7 @@ class WebSearchInterceptionLogger(CustomLogger):
                 _, custom_llm_provider, _, _ = litellm.get_llm_provider(model=call_kwargs_view["model"])
             except Exception:
                 custom_llm_provider = ""
-        if custom_llm_provider not in self.enabled_providers:
+        if not self._intercepts(custom_llm_provider):
             return None
 
         # Check if request has tools with native web_search
@@ -829,15 +833,17 @@ class WebSearchInterceptionLogger(CustomLogger):
             Modified kwargs dict with converted tools, or None if no modifications needed
         """
         # Check if this request is for an enabled provider
-        custom_llm_provider: Final = kwargs.get("litellm_params", {}).get("custom_llm_provider", "")
+        litellm_params: Final = _STR_KEYED_MAPPING.validate_python(kwargs.get("litellm_params") or {})
+        raw_provider: Final = litellm_params.get("custom_llm_provider")
+        custom_llm_provider: Final = raw_provider if isinstance(raw_provider, str) else ""
 
         verbose_logger.debug(
             "WebSearchInterception: Pre-request hook called - custom_llm_provider=%s - enabled_providers=%s",
             custom_llm_provider,
-            self.enabled_providers or "ALL",
+            self.enabled_providers,
         )
 
-        if self.enabled_providers is not None and custom_llm_provider not in self.enabled_providers:
+        if not self._intercepts(custom_llm_provider):
             verbose_logger.debug(
                 "WebSearchInterception: Skipping - provider %s not in %s", custom_llm_provider, self.enabled_providers
             )
@@ -939,7 +945,7 @@ class WebSearchInterceptionLogger(CustomLogger):
         # Check if provider should be intercepted
         # Note: custom_llm_provider is already normalized by get_llm_provider()
         # (e.g., "bedrock/invoke/..." -> "bedrock")
-        if self.enabled_providers is not None and custom_llm_provider not in self.enabled_providers:
+        if not self._intercepts(custom_llm_provider):
             verbose_logger.debug(
                 "WebSearchInterception: Skipping provider %s (not in enabled list: %s)",
                 custom_llm_provider,
@@ -1035,7 +1041,7 @@ class WebSearchInterceptionLogger(CustomLogger):
         verbose_logger.debug("WebSearchInterception: Response type: %s", type(response))
 
         # Check if provider should be intercepted
-        if self.enabled_providers is not None and custom_llm_provider not in self.enabled_providers:
+        if not self._intercepts(custom_llm_provider):
             verbose_logger.debug(
                 "WebSearchInterception: Skipping provider %s (not in enabled list: %s)",
                 custom_llm_provider,
@@ -1088,7 +1094,7 @@ class WebSearchInterceptionLogger(CustomLogger):
             "WebSearchInterception: Responses hook called! provider=%s, stream=%s", custom_llm_provider, stream
         )
 
-        if self.enabled_providers is not None and custom_llm_provider not in self.enabled_providers:
+        if not self._intercepts(custom_llm_provider):
             verbose_logger.debug(
                 "WebSearchInterception: Skipping provider %s (not in enabled list: %s)",
                 custom_llm_provider,

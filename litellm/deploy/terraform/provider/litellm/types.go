@@ -61,6 +61,7 @@ type TeamResponse struct {
 	MaxBudget                *float64               `json:"max_budget,omitempty"`
 	SoftBudget               *float64               `json:"soft_budget,omitempty"`
 	BudgetDuration           string                 `json:"budget_duration,omitempty"`
+	BudgetLimits             []teamBudgetLimit      `json:"budget_limits,omitempty"`
 	Models                   []string               `json:"models"`
 	Blocked                  bool                   `json:"blocked,omitempty"`
 	TeamMemberPermissions    []string               `json:"team_member_permissions,omitempty"`
@@ -76,6 +77,11 @@ type TeamResponse struct {
 	ModelTPMLimit            map[string]interface{} `json:"model_tpm_limit,omitempty"`
 	AllowedPassthroughRoutes []string               `json:"allowed_passthrough_routes,omitempty"`
 	TeamMemberBudgetTable    *TeamMemberBudgetTable `json:"team_member_budget_table,omitempty"`
+}
+
+type teamBudgetLimit struct {
+	BudgetDuration string  `json:"budget_duration"`
+	MaxBudget      float64 `json:"max_budget"`
 }
 
 // TeamMemberBudgetTable is the team's default member budget row, the only place /team/info returns team_member_model_max_budget.
