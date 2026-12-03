@@ -81,6 +81,7 @@ pub struct BedrockCapabilities {
     pub supports_per_turn_control: bool,
     #[serde(default)]
     pub supports_safeguards: bool,
+    #[serde(default)]
     pub supports_per_turn_effort: bool,
     #[serde(default)]
     pub supports_server_side_fallback: bool,
@@ -252,5 +253,16 @@ impl MessagesTransformContext {
             },
             ..*self
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::BedrockCapabilities;
+
+    #[test]
+    fn bedrock_capabilities_default_every_key_the_catalog_omits() {
+        let parsed: BedrockCapabilities = serde_json::from_value(serde_json::json!({})).unwrap();
+        assert_eq!(parsed, BedrockCapabilities::default());
     }
 }
