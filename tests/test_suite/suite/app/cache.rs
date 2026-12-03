@@ -242,6 +242,7 @@ static NO_CONTROLS: KeyedControls = KeyedControls {
     fallbacks: BTreeMap::new(),
     semantic_filter: BTreeMap::new(),
     min_quality_tier: None,
+    router_group: None,
 };
 
 type ControlEdit = Box<dyn Fn(&mut KeyedControls)>;
@@ -282,6 +283,7 @@ fn answer(
             served_group: served,
             deployment,
             authorized_groups: path.to_vec(),
+            router_group: None,
         },
         usage: Usage::default(),
         body: json!({"choices": [{"message": {"content": SECRET_ANSWER}}]}),
@@ -870,6 +872,47 @@ async fn result_affecting_controls_do_not_share_entries() {
                 CacheDecision::Hit { entry, .. } => assert_eq!(*entry, *expected),
                 other => panic!("expected a hit, got {other:?}"),
             }
+        }
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn entries_of_different_router_groups_never_mix_and_the_entry_records_its_router_group() {
+    bounded(async {
+        let rig = Rig::open("cache_router_group_keyed").await;
+        let mut world = rig.world();
+        let (group, deployment) = caching_group(&mut world, "gpt");
+        let p = world.principal();
+        let cache = rig.cache(&world).await;
+        let controls = CacheControls::default();
+        let body = prompt("same body");
+        let first_router = ModelGroupId::new(Ulid::new());
+        let second_router = ModelGroupId::new(Ulid::new());
+        let routed = |router: ModelGroupId| KeyedControls {
+            router_group: Some(router),
+            ..KeyedControls::default()
+        };
+        let by_first = with_controls(group, &body, &routed(first_router));
+        let by_second = with_controls(group, &body, &routed(second_router));
+        let direct = request(group, &body);
+        let mut first_answer = answer(group, group, deployment, &[group]);
+        first_answer.provenance.router_group = Some(first_router);
+        put(&cache, &p, &by_first, &controls, &first_answer).await;
+
+        assert_eq!(
+            miss(&cache.lookup(&p, &by_second, &controls).await),
+            Some(MissReason::NotFound)
+        );
+        assert_eq!(
+            miss(&cache.lookup(&p, &direct, &controls).await),
+            Some(MissReason::NotFound)
+        );
+        match cache.lookup(&p, &by_first, &controls).await {
+            CacheDecision::Hit { entry, .. } => {
+                assert_eq!(entry.provenance.router_group, Some(first_router));
+            }
+            other => panic!("expected a hit, got {other:?}"),
         }
     })
     .await;
