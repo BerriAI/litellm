@@ -151,13 +151,10 @@ def _stamp_refusal_billing(
 ) -> None:
     """Only Anthropic's own API is known to leave a refusal unbilled, so one from any other upstream host keeps its
     charge."""
+    if not url_route or urlparse(url_route).hostname == ANTHROPIC_API_HOST:
+        return
     provider: Final = logging_obj.model_call_details.get("custom_llm_provider")
-    if (
-        isinstance(response, ModelResponse)
-        and provider in (None, "", litellm.LlmProviders.ANTHROPIC.value)
-        and url_route
-        and urlparse(url_route).hostname != ANTHROPIC_API_HOST
-    ):
+    if isinstance(response, ModelResponse) and provider in (None, "", litellm.LlmProviders.ANTHROPIC.value):
         mark_upstream_bills_refusals(response)
 
 
