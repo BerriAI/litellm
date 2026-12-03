@@ -10,7 +10,7 @@ from types import MappingProxyType
 from typing import Final, Literal, cast
 
 from pydantic import TypeAdapter, ValidationError
-from typing_extensions import ReadOnly, Required, TypedDict
+from typing_extensions import NotRequired, ReadOnly, Required, TypedDict
 
 import litellm
 from litellm import verbose_logger
@@ -18,7 +18,7 @@ from litellm._uuid import uuid
 from litellm.litellm_core_utils.core_helpers import as_str_mapping
 from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
 from litellm.litellm_core_utils.model_cost_table import published
-from litellm.litellm_core_utils.reasoning_effort_capability import declared_reasoning_efforts
+from litellm.litellm_core_utils.reasoning_effort_capability import declared_reasoning_efforts_for_map_key
 from litellm.litellm_core_utils.url_utils import join_api_base
 from litellm.llms.base_llm.realtime.transcription_protocol import new_event_id
 from litellm.llms.base_llm.realtime.transformation import BaseRealtimeConfig, RealtimeSessionUpdateRejection
@@ -63,7 +63,6 @@ from litellm.types.llms.vertex_ai import (
     HttpxBlobType,
     HttpxContentType,
     HttpxPartType,
-    PromptTokensDetails,
 )
 from litellm.types.realtime import (
     ALL_DELTA_TYPES,
@@ -219,7 +218,14 @@ def _base64_decoded_byte_count(data: str) -> int:
 _JSON_ARRAY: Final = TypeAdapter(tuple[object, ...])
 _JSON_OBJECT: Final = TypeAdapter(Mapping[str, object])
 _DECODED_JSON: Final = TypeAdapter(object)
-_MODALITY_TOKEN_COUNTS: Final = TypeAdapter(tuple[PromptTokensDetails, ...])
+
+
+class _ModalityTokenCount(TypedDict):
+    modality: ReadOnly[str]
+    tokenCount: NotRequired[ReadOnly[int]]
+
+
+_MODALITY_TOKEN_COUNTS: Final = TypeAdapter(tuple[_ModalityTokenCount, ...])
 
 
 def _modality_token_counts(value: object) -> Mapping[str, int] | None:
@@ -229,7 +235,7 @@ def _modality_token_counts(value: object) -> Mapping[str, int] | None:
         return None
     modalities: Final = tuple(dict.fromkeys(detail["modality"] for detail in details))
     return {
-        modality: sum(detail["tokenCount"] for detail in details if detail["modality"] == modality)
+        modality: sum(detail.get("tokenCount", 0) for detail in details if detail["modality"] == modality)
         for modality in modalities
     }
 
@@ -486,7 +492,7 @@ class GeminiRealtimeConfig(BaseRealtimeConfig):
             "voice",
             "avatar",
             "avatar_video_bitrate_bps",
-            "reasoning",
+            *(("reasoning",) if self._declared_reasoning_levels(model) is not None else ()),
         ]
 
     def map_openai_params(self, optional_params: dict, non_default_params: dict, *, model: str) -> dict:
@@ -551,10 +557,18 @@ class GeminiRealtimeConfig(BaseRealtimeConfig):
     @classmethod
     def _thinking_level(cls, model: str, reasoning: object) -> str | None:
         effort: Final = cls._requested_reasoning_effort(reasoning)
-        levels: Final = declared_reasoning_efforts(cls._model_cost_entry(model))
+        levels: Final = cls._declared_reasoning_levels(model)
         if not isinstance(effort, str) or levels is None or effort not in levels:
             return None
         return effort.upper()
+
+    @classmethod
+    def _declared_reasoning_levels(cls, model: str) -> tuple[str, ...] | None:
+        stripped: Final = model.split("/", 1)[-1]
+        keys: Final = (model, stripped, *(f"{prefix}/{stripped}" for prefix in cls._cost_map_provider_prefixes()))
+        return next(
+            (levels for key in keys if (levels := declared_reasoning_efforts_for_map_key(key)) is not None), None
+        )
 
     def _avatar_config(self, session: Mapping[str, object]) -> Mapping[str, object]:
         if not self._supports_avatars():
@@ -765,8 +779,8 @@ class GeminiRealtimeConfig(BaseRealtimeConfig):
 
     def _reasoning_rejection(self, model: str, session: Mapping[str, object]) -> RealtimeSessionUpdateRejection | None:
         effort: Final = self._requested_reasoning_effort(session.get("reasoning"))
-        levels: Final = declared_reasoning_efforts(self._model_cost_entry(model))
-        if effort is None or levels is None or effort in levels:
+        levels: Final = self._declared_reasoning_levels(model) or ()
+        if effort is None or effort in levels:
             return None
         return RealtimeSessionUpdateRejection(
             code="invalid_value",
@@ -1513,7 +1527,7 @@ class GeminiRealtimeConfig(BaseRealtimeConfig):
         current_conversation_id: str | None,
         output_items: list[OpenAIRealtimeOutputItemDone] | None,
         session_configuration_request: str | None = None,
-        cancelled: bool = False,
+        cancel_reason: Literal["turn_detected", "client_cancelled"] | None = None,
     ) -> OpenAIRealtimeDoneEvent:
         if current_conversation_id is None:
             current_conversation_id = f"conv_{uuid.uuid4()}"
@@ -1565,8 +1579,8 @@ class GeminiRealtimeConfig(BaseRealtimeConfig):
             response=OpenAIRealtimeResponseDoneObject(
                 object="realtime.response",
                 id=current_response_id,
-                status="cancelled" if cancelled else "completed",
-                status_details={"type": "cancelled", "reason": "turn_detected"} if cancelled else None,
+                status="completed" if cancel_reason is None else "cancelled",
+                status_details=None if cancel_reason is None else {"type": "cancelled", "reason": cancel_reason},
                 output=([output_item["item"] for output_item in output_items] if output_items else []),
                 conversation_id=current_conversation_id,
                 modalities=_modalities,
@@ -1739,7 +1753,7 @@ class GeminiRealtimeConfig(BaseRealtimeConfig):
             current_response_id=response_id,
             current_conversation_id=None,
             output_items=None,
-            cancelled=True,
+            cancel_reason="client_cancelled" if cancelled_response_id is None else "turn_detected",
         )
 
     def transform_realtime_response(
@@ -2111,23 +2125,16 @@ class GeminiRealtimeConfig(BaseRealtimeConfig):
                         self._pending_usage_metadata = json_message["usageMetadata"]
                     server_content_handled = True
                     continue
-                if turn_in_progress:
-                    self._carried_usage_metadata = self._consume_usage_metadata_for_response_done(json_message)
-                    self._in_progress_response_id = current_response_id
-                    current_output_item_id = None
-                    server_content_handled = True
-                    continue
                 _has_pending_function_call = current_item_chunks and any(
                     chunk.get("item", {}).get("type") == "function_call" for chunk in current_item_chunks
                 )
-                if current_response_id is None and _has_pending_function_call:
-                    # Trailing bare turnComplete after a toolCall (Vertex emits ~5
-                    # bookkeeping tokens before the follow-up answer). Suppress the
-                    # empty response.done so collect_until("response.done") clients
-                    # don't stop prematurely; buffer usage for the next real turn.
-                    standalone_usage_metadata = json_message.get("usageMetadata")
-                    if isinstance(standalone_usage_metadata, dict):
-                        self._pending_usage_metadata = standalone_usage_metadata
+                # A trailing bare turnComplete after a toolCall gets no empty response.done, so
+                # collect_until("response.done") clients don't stop prematurely. Like an IN_PROGRESS
+                # turn, its usage is billed on the next response.done.
+                if turn_in_progress or (current_response_id is None and _has_pending_function_call):
+                    self._carried_usage_metadata = self._consume_usage_metadata_for_response_done(json_message)
+                    self._in_progress_response_id = current_response_id
+                    current_output_item_id = None
                     server_content_handled = True
                     continue
                 transformed_response_done_event = self.transform_response_done_event(
@@ -2136,7 +2143,11 @@ class GeminiRealtimeConfig(BaseRealtimeConfig):
                     current_conversation_id=current_conversation_id,
                     session_configuration_request=session_configuration_request,
                     output_items=None,
-                    cancelled=current_response_id is not None and current_response_id == self._cancelled_response_id,
+                    cancel_reason=(
+                        "turn_detected"
+                        if current_response_id is not None and current_response_id == self._cancelled_response_id
+                        else None
+                    ),
                 )
                 self._cancelled_response_id = None
                 returned_message.append(transformed_response_done_event)
