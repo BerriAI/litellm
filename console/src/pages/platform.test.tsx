@@ -7,6 +7,8 @@ import { clearBrowserCookies, connectGateway } from '../test/gateway';
 import { FakeModel, wireModel } from '../test/fakeModel';
 import { renderApp, signIn, strictI18n } from '../test/harness';
 import { definePageCases, entryOf, openAs, say, sectionOf, settled } from '../test/pages';
+import { panelsOf } from './kit/types';
+import { specs } from './registry';
 
 let model: FakeModel;
 
@@ -116,6 +118,11 @@ describe('platform', () => {
     const { default: axe } = await import('axe-core');
     const result = await axe.run(view.container, { rules: { 'color-contrast': { enabled: false } } });
     expect(result.violations.filter((v) => v.impact === 'serious' || v.impact === 'critical').map((v) => v.id)).toEqual([]);
+  });
+
+  it('pages_platform::agent_identity_providers_read_the_served_identity_routes', () => {
+    const paths = panelsOf(specs['agents']?.['identity_providers']).map((panel) => (panel.kind === 'report' ? panel.path : panel.kind));
+    expect(paths).toEqual(['/admin/v1/agents/identity-providers', '/admin/v1/agents/{id}/identity']);
   });
 
   it('pages_platform::workflows_runs_are_read_from_the_management_route_not_marked_unavailable', async () => {
