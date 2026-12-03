@@ -6,10 +6,12 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 from fastapi.testclient import TestClient
+from litellm.caching.caching import Cache
 
 
 from litellm.proxy._types import DefaultInternalUserParams, LitellmUserRoles
 from litellm.proxy.proxy_server import app
+from litellm.types.caching import LiteLLMCacheType
 from litellm.types.proxy.management_endpoints.ui_sso import (
     DefaultTeamSSOParams,
     SSOConfig,
@@ -1774,7 +1776,10 @@ class TestProxySettingEndpoints:
             LitellmUserRoles.INTERNAL_USER_VIEW_ONLY,
         ],
     )
-    def test_get_ui_settings_allows_internal_roles(self, monkeypatch, user_role):
+    @pytest.mark.parametrize("semantic", [False, True])
+    def test_get_ui_settings_allows_internal_roles(
+        self, monkeypatch: pytest.MonkeyPatch, user_role: LitellmUserRoles, semantic: bool
+    ) -> None:
         """Ensure internal users and viewers can fetch UI settings"""
         from unittest.mock import AsyncMock, MagicMock
 
@@ -1787,6 +1792,13 @@ class TestProxySettingEndpoints:
             return_value=mock_db_record
         )
         monkeypatch.setattr("litellm.proxy.proxy_server.prisma_client", mock_prisma)
+
+        cache: Final = (
+            Cache(type=LiteLLMCacheType.REDIS_SEMANTIC, redis_url="redis://localhost:6379", similarity_threshold=0.8)
+            if semantic
+            else Cache(type=LiteLLMCacheType.LOCAL)
+        )
+        monkeypatch.setattr("litellm.cache", cache)
 
         class MockUser:
             def __init__(self, role):
@@ -1811,6 +1823,7 @@ class TestProxySettingEndpoints:
         assert response.status_code == 200
         data = response.json()
         assert data["values"]["disable_model_add_for_internal_users"] is False
+        assert data["supports_similarity_threshold"] is semantic
         mock_prisma.db.litellm_uisettings.find_unique.assert_called_once_with(
             where={"id": "ui_settings"}
         )
@@ -4137,6 +4150,68 @@ class TestEnableChatUISetting:
         assert response.json()["values"]["enable_chat_ui"] is False
 
 
+class TestEnableMoyaiUISetting:
+    def test_moyai_ui_is_on_when_nothing_is_stored(self, mock_auth, monkeypatch):
+        TestPtuCostAttributionUISetting._mock_prisma(monkeypatch)
+
+        response = client.get("/get/ui_settings")
+
+        assert response.status_code == 200
+        assert response.json()["values"]["enable_moyai_ui"] is True
+
+    def test_admin_can_turn_moyai_ui_off(self, mock_auth, monkeypatch):
+        TestPtuCostAttributionUISetting._mock_prisma(monkeypatch, stored={"enable_moyai_ui": False})
+
+        response = client.get("/get/ui_settings")
+
+        assert response.status_code == 200
+        assert response.json()["values"]["enable_moyai_ui"] is False
+
+    def test_admin_can_patch_moyai_ui_off(self, mock_auth, monkeypatch):
+        from litellm.proxy._types import UserAPIKeyAuth
+        from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
+
+        app.dependency_overrides[user_api_key_auth] = lambda: UserAPIKeyAuth(
+            user_id="test-user-123",
+            user_role=LitellmUserRoles.PROXY_ADMIN,
+        )
+        monkeypatch.setattr("litellm.proxy.proxy_server.store_model_in_db", True)
+        mock_prisma = TestPtuCostAttributionUISetting._mock_prisma(monkeypatch)
+
+        try:
+            response = client.patch("/update/ui_settings", json={"enable_moyai_ui": False})
+        finally:
+            app.dependency_overrides.clear()
+
+        assert response.status_code == 200
+        upsert_data = mock_prisma.db.litellm_uisettings.upsert.call_args.kwargs["data"]
+        assert json.loads(upsert_data["create"]["ui_settings"])["enable_moyai_ui"] is False
+
+    def test_patch_refuses_moyai_ui_owned_by_config_file(self, mock_auth, monkeypatch):
+        from litellm.proxy import proxy_server
+        from litellm.proxy._types import UserAPIKeyAuth
+        from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
+
+        store: Final = proxy_server.proxy_config.settings
+        store.load_yaml({"enable_moyai_ui": False})
+        monkeypatch.setattr(proxy_server.proxy_config, "_settings_stores", {"general_settings": store})
+        app.dependency_overrides[user_api_key_auth] = lambda: UserAPIKeyAuth(
+            user_id="test-user-123",
+            user_role=LitellmUserRoles.PROXY_ADMIN,
+        )
+        monkeypatch.setattr("litellm.proxy.proxy_server.store_model_in_db", True)
+        mock_prisma: Final = TestPtuCostAttributionUISetting._mock_prisma(monkeypatch)
+
+        try:
+            response: Final = client.patch("/update/ui_settings", json={"enable_moyai_ui": True})
+        finally:
+            app.dependency_overrides.clear()
+
+        assert response.status_code == 400
+        assert response.json()["detail"]["keys"] == ["enable_moyai_ui"]
+        mock_prisma.db.litellm_uisettings.upsert.assert_not_called()
+
+
 class TestApplyUserBudgetToTeamKeysUISetting:
     """``apply_user_budget_to_team_keys`` mirrors general_settings on every GET.
 
@@ -4664,11 +4739,11 @@ class TestMoyaiUrlSetting:
 
 
 @pytest.mark.parametrize("setting,initial_value,submitted,default", (
-    ("usage_default_time_range", None, "today", "last_7_days"),
-    ("usage_default_time_range", None, "last_7_days", "last_7_days"),
-    ("usage_default_time_range", None, "last_30_days", "last_7_days"),
-    ("usage_default_time_range", None, "month_to_date", "last_7_days"),
-    ("usage_default_time_range", None, "year_to_date", "last_7_days"),
+    ("usage_default_time_range", None, "today", "month_to_date"),
+    ("usage_default_time_range", None, "last_7_days", "month_to_date"),
+    ("usage_default_time_range", None, "last_30_days", "month_to_date"),
+    ("usage_default_time_range", "last_7_days", "month_to_date", "month_to_date"),
+    ("usage_default_time_range", None, "year_to_date", "month_to_date"),
     ("disable_aria", None, False, False),
     ("disable_aria", None, True, False),
     ("disable_aria", False, True, False),

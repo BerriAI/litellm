@@ -420,6 +420,7 @@ async def test_can_team_member_view_log_none_team_id():
     # team_id=None should immediately return False
     class MockPrisma:
         read_db = property(lambda self: ReadTargetOf(self.db))
+
         class DB:
             class TeamTable:
                 async def find_unique(self, where: dict):
@@ -442,6 +443,7 @@ async def test_can_team_member_view_log_team_not_found(monkeypatch):
     # Non-existent team should return False
     class MockPrisma:
         read_db = property(lambda self: ReadTargetOf(self.db))
+
         class DB:
             class TeamTable:
                 async def find_unique(self, where: dict):
@@ -482,6 +484,7 @@ async def test_can_team_member_view_log_not_admin(monkeypatch):
 
     class MockPrisma:
         read_db = property(lambda self: ReadTargetOf(self.db))
+
         class DB:
             class TeamTable:
                 async def find_unique(self, where: dict):
@@ -521,6 +524,7 @@ async def test_can_team_member_view_log_admin(monkeypatch):
 
     class MockPrisma:
         read_db = property(lambda self: ReadTargetOf(self.db))
+
         class DB:
             class TeamTable:
                 async def find_unique(self, where: dict):
@@ -589,6 +593,7 @@ def _make_owner_lookup_prisma(rows):
 
     class MockPrisma:
         read_db = property(lambda self: ReadTargetOf(self.db))
+
         def __init__(self):
             self.db = MockDB()
 
@@ -1321,6 +1326,7 @@ async def test_ui_view_spend_logs_sort_by_and_sort_order(
 
     class MockPrismaClient:
         read_db = property(lambda self: ReadTargetOf(self.db))
+
         def __init__(self):
             self.db = MagicMock()
             self.db.litellm_spendlogs = MagicMock()
@@ -1383,6 +1389,7 @@ async def test_ui_view_spend_logs_sort_validation_errors(client, monkeypatch, so
 
     class MockPrismaClient:
         read_db = property(lambda self: ReadTargetOf(self.db))
+
         def __init__(self):
             self.db = MagicMock()
             self.db.litellm_spendlogs = MagicMock()
@@ -1460,6 +1467,7 @@ async def test_ui_view_spend_logs_sort_by_request_duration_ms(client, monkeypatc
 
     class MockPrismaClient:
         read_db = property(lambda self: ReadTargetOf(self.db))
+
         def __init__(self):
             self.db = MagicMock()
             self.db.litellm_spendlogs = MagicMock()
@@ -1557,6 +1565,7 @@ async def test_ui_view_spend_logs_sort_by_model(client, monkeypatch, sort_order,
 
     class MockPrismaClient:
         read_db = property(lambda self: ReadTargetOf(self.db))
+
         def __init__(self):
             self.db = MagicMock()
             self.db.litellm_spendlogs = MagicMock()
@@ -1670,6 +1679,7 @@ async def test_ui_view_spend_logs_sort_by_ttft_ms(client, monkeypatch):
 
     class MockPrismaClient:
         read_db = property(lambda self: ReadTargetOf(self.db))
+
         def __init__(self):
             self.db = MagicMock()
             self.db.litellm_spendlogs = MagicMock()
@@ -2473,6 +2483,7 @@ async def test_ui_view_session_spend_logs_pagination(client, monkeypatch):
 
     class MockPrismaClient:
         read_db = property(lambda self: ReadTargetOf(self.db))
+
         def __init__(self):
             self.db = MockDB()
             self.db.litellm_spendlogs = self.db
@@ -2526,6 +2537,7 @@ async def test_ui_view_session_spend_logs_rehydrates_metadata_jsonb_text(client,
 
     class MockPrismaClient:
         read_db = property(lambda self: ReadTargetOf(self.db))
+
         def __init__(self):
             self.db = MockDB()
             self.db.litellm_spendlogs = self.db
@@ -2575,6 +2587,7 @@ async def test_ui_view_session_spend_logs_includes_permitted_team_logs(client, m
 
     class MockPrismaClient:
         read_db = property(lambda self: ReadTargetOf(self.db))
+
         def __init__(self):
             self.db = MockDB()
             self.db.litellm_spendlogs = self.db
@@ -3065,6 +3078,7 @@ async def test_ui_view_request_response_rejects_foreign_row_inserted_after_owner
 
     class MockPrisma:
         read_db = property(lambda self: ReadTargetOf(self.db))
+
         def __init__(self):
             self.db = MockDB()
 
@@ -3097,6 +3111,7 @@ async def test_ui_view_request_response_custom_logger_denies_foreign_payload_own
 
     class MockPrisma:
         read_db = property(lambda self: ReadTargetOf(self.db))
+
         def __init__(self):
             self.db = MockDB()
 
@@ -4173,7 +4188,7 @@ class TestSpendLogsPayload:
                     "model": "gpt-4o",
                     "user": "",
                     "team_id": "",
-                    "metadata": '{"user_api_key_customer_usage": null, "user_api_key_user_email": null, "actor_agent_id": null, "target_agent_id": null, "billing_agent_id": null, "agent_execution_mode": null, "verified_human_user_id": null, "applied_guardrails": [], "attempted_fallbacks": null, "original_model_group": null, "batch_models": null, "batch_successful_requests": null, "batch_failed_requests": null, "mcp_tool_call_metadata": null, "vector_store_request_metadata": null, "routing_decision": null, "internal_call_origin": null, "guardrail_information": null, "compression_savings": null, "litellm_gateway_injected_cache": null, "router_metadata": null, "autorouter_savings_estimate": null, "autorouter_baseline_observation": null, "azure_spillover": null, "used_client_oauth_token": null, "claude_subscription_usage": null, "litellm_roi_estimator": false, "billed_retry_attempt": false, "usage_object": {"completion_tokens": 20, "prompt_tokens": 10, "total_tokens": 30, "completion_tokens_details": null, "prompt_tokens_details": null}, "model_map_information": {"model_map_key": "gpt-4o", "model_map_value": {"key": "gpt-4o", "max_tokens": 16384, "max_input_tokens": 128000, "max_output_tokens": 16384, "input_cost_per_token": 2.5e-06, "cache_creation_input_token_cost": null, "cache_read_input_token_cost": 1.25e-06, "input_cost_per_character": null, "input_cost_per_token_above_128k_tokens": null, "input_cost_per_token_above_200k_tokens": null, "input_cost_per_query": null, "input_cost_per_second": null, "input_cost_per_audio_token": null, "input_cost_per_token_batches": 1.25e-06, "output_cost_per_token_batches": 5e-06, "output_cost_per_token": 1e-05, "output_cost_per_audio_token": null, "output_cost_per_character": null, "output_cost_per_token_above_128k_tokens": null, "output_cost_per_character_above_128k_tokens": null, "output_cost_per_token_above_200k_tokens": null, "output_cost_per_second": null, "output_cost_per_reasoning_token": null, "output_cost_per_image": null, "output_vector_size": null, "litellm_provider": "openai", "mode": "chat", "supports_system_messages": true, "supports_response_schema": true, "supports_vision": true, "supports_function_calling": true, "supports_tool_choice": true, "supports_assistant_prefill": false, "supports_prompt_caching": true, "supports_audio_input": false, "supports_audio_output": false, "supports_pdf_input": false, "supports_embedding_image_input": false, "supports_native_streaming": null, "supports_web_search": true, "supports_reasoning": false, "search_context_cost_per_query": {"search_context_size_low": 0.03, "search_context_size_medium": 0.035, "search_context_size_high": 0.05}, "tpm": null, "rpm": null, "supported_openai_params": ["frequency_penalty", "logit_bias", "logprobs", "top_logprobs", "max_tokens", "max_completion_tokens", "modalities", "prediction", "n", "presence_penalty", "seed", "stop", "stream", "stream_options", "temperature", "top_p", "tools", "tool_choice", "function_call", "functions", "max_retries", "extra_headers", "parallel_tool_calls", "audio", "response_format", "user"]}}, "additional_usage_values": {"completion_tokens_details": null, "prompt_tokens_details": null}}',
+                    "metadata": '{"user_api_key_customer_usage": null, "user_api_key_user_email": null, "actor_agent_id": null, "target_agent_id": null, "billing_agent_id": null, "agent_execution_mode": null, "verified_human_user_id": null, "litellm_previous_response_ids": null, "applied_guardrails": [], "attempted_fallbacks": null, "original_model_group": null, "batch_models": null, "batch_successful_requests": null, "batch_failed_requests": null, "mcp_tool_call_metadata": null, "vector_store_request_metadata": null, "routing_decision": null, "internal_call_origin": null, "guardrail_information": null, "compression_savings": null, "litellm_gateway_injected_cache": null, "router_metadata": null, "autorouter_savings_estimate": null, "autorouter_baseline_observation": null, "azure_spillover": null, "used_client_oauth_token": null, "claude_subscription_usage": null, "litellm_roi_estimator": false, "billed_retry_attempt": false, "usage_object": {"completion_tokens": 20, "prompt_tokens": 10, "total_tokens": 30, "completion_tokens_details": null, "prompt_tokens_details": null}, "model_map_information": {"model_map_key": "gpt-4o", "model_map_value": {"key": "gpt-4o", "max_tokens": 16384, "max_input_tokens": 128000, "max_output_tokens": 16384, "input_cost_per_token": 2.5e-06, "cache_creation_input_token_cost": null, "cache_read_input_token_cost": 1.25e-06, "input_cost_per_character": null, "input_cost_per_token_above_128k_tokens": null, "input_cost_per_token_above_200k_tokens": null, "input_cost_per_query": null, "input_cost_per_second": null, "input_cost_per_audio_token": null, "input_cost_per_token_batches": 1.25e-06, "output_cost_per_token_batches": 5e-06, "output_cost_per_token": 1e-05, "output_cost_per_audio_token": null, "output_cost_per_character": null, "output_cost_per_token_above_128k_tokens": null, "output_cost_per_character_above_128k_tokens": null, "output_cost_per_token_above_200k_tokens": null, "output_cost_per_second": null, "output_cost_per_reasoning_token": null, "output_cost_per_image": null, "output_vector_size": null, "litellm_provider": "openai", "mode": "chat", "supports_system_messages": true, "supports_response_schema": true, "supports_vision": true, "supports_function_calling": true, "supports_tool_choice": true, "supports_assistant_prefill": false, "supports_prompt_caching": true, "supports_audio_input": false, "supports_audio_output": false, "supports_pdf_input": false, "supports_embedding_image_input": false, "supports_native_streaming": null, "supports_web_search": true, "supports_reasoning": false, "search_context_cost_per_query": {"search_context_size_low": 0.03, "search_context_size_medium": 0.035, "search_context_size_high": 0.05}, "tpm": null, "rpm": null, "supported_openai_params": ["frequency_penalty", "logit_bias", "logprobs", "top_logprobs", "max_tokens", "max_completion_tokens", "modalities", "prediction", "n", "presence_penalty", "seed", "stop", "stream", "stream_options", "temperature", "top_p", "tools", "tool_choice", "function_call", "functions", "max_retries", "extra_headers", "parallel_tool_calls", "audio", "response_format", "user"]}}, "additional_usage_values": {"completion_tokens_details": null, "prompt_tokens_details": null}}',
                     "cache_key": "Cache OFF",
                     "spend": 0.00022500000000000002,
                     "total_tokens": 30,
@@ -4416,6 +4431,7 @@ async def test_view_spend_logs_summarize_parameter(client, monkeypatch):
 
     class MockPrismaClient:
         read_db = property(lambda self: ReadTargetOf(self.db))
+
         def __init__(self):
             self.db = MockDB()
 
@@ -4512,6 +4528,7 @@ async def test_view_spend_logs_bounds_row_count(client, monkeypatch):
 
     class MockPrismaClient:
         read_db = property(lambda self: ReadTargetOf(self.db))
+
         def __init__(self):
             self.db = MockDB()
 
@@ -4636,6 +4653,7 @@ def _tag_query_prisma_client(assert_query_raw):
 
     class MockPrismaClient:
         read_db = property(lambda self: ReadTargetOf(self.db))
+
         def __init__(self):
             self.db = MockDB()
 
@@ -4856,6 +4874,7 @@ async def test_view_spend_logs_with_date_range_summarized(client, monkeypatch):
 
     class MockPrismaClient:
         read_db = property(lambda self: ReadTargetOf(self.db))
+
         def __init__(self):
             self.db = MockDB()
 
@@ -4919,6 +4938,7 @@ async def test_view_spend_logs_summarize_groups_by_day_in_sql(client, monkeypatc
 
     class MockPrismaClient:
         read_db = property(lambda self: ReadTargetOf(self.db))
+
         def __init__(self):
             self.db = MockDB()
 
@@ -4985,6 +5005,7 @@ async def test_view_spend_logs_summarize_empty_rows(client, monkeypatch):
 
     class MockPrismaClient:
         read_db = property(lambda self: ReadTargetOf(self.db))
+
         def __init__(self):
             self.db = MockDB()
 
@@ -5025,6 +5046,7 @@ async def test_view_spend_logs_summarize_unhashed_api_key_without_padding(client
 
     class MockPrismaClient:
         read_db = property(lambda self: ReadTargetOf(self.db))
+
         def __init__(self):
             self.db = MockDB()
 
@@ -5875,6 +5897,7 @@ async def test_can_team_member_view_log_with_spend_logs_permission(monkeypatch):
 
     class MockPrisma:
         read_db = property(lambda self: ReadTargetOf(self.db))
+
         class DB:
             class TeamTable:
                 async def find_unique(self, where: dict):
@@ -5912,6 +5935,7 @@ async def test_can_team_member_view_log_without_spend_logs_permission(monkeypatc
 
     class MockPrisma:
         read_db = property(lambda self: ReadTargetOf(self.db))
+
         class DB:
             class TeamTable:
                 async def find_unique(self, where: dict):
@@ -6370,7 +6394,9 @@ def test_org_admin_spend_logs_select_stored_organizations(
     )
 
     def filtered(where: Mapping[str, object]) -> list[dict[str, object]]:
-        organizations: Final = TypeAdapter(dict[str, tuple[str, ...]] | None).validate_python(where.get("organization_id"))
+        organizations: Final = TypeAdapter(dict[str, tuple[str, ...]] | None).validate_python(
+            where.get("organization_id")
+        )
         allowed: Final = organizations.get("in", ()) if organizations is not None else ("org-a", "org-b", None)
         own_org: Final = tuple(row for row in rows if row["organization_id"] in allowed)
         own_user: Final = tuple(row for row in own_org if where.get("user", row["user"]) == row["user"])
@@ -6964,6 +6990,7 @@ async def test_ui_view_spend_logs_rehydrates_metadata_jsonb_text(client, monkeyp
 
     class MockPrismaClient:
         read_db = property(lambda self: ReadTargetOf(self.db))
+
         def __init__(self):
             self.db = MagicMock()
             self.db.litellm_spendlogs = MagicMock()
@@ -7049,6 +7076,7 @@ async def test_ui_view_spend_logs_metadata_invalid_json_falls_back_to_empty_dict
 
     class MockPrismaClient:
         read_db = property(lambda self: ReadTargetOf(self.db))
+
         def __init__(self):
             self.db = MagicMock()
             self.db.litellm_spendlogs = MagicMock()
@@ -8570,7 +8598,9 @@ _FakeSpendLogRows: TypeAlias = Sequence[Mapping[str, object]]
 
 
 class _FakeRawQuery(Protocol):
-    def __call__(self, statement_timeout_set: bool, sql_query: str, /, *params: object) -> Awaitable[_FakeSpendLogRows]: ...
+    def __call__(
+        self, statement_timeout_set: bool, sql_query: str, /, *params: object
+    ) -> Awaitable[_FakeSpendLogRows]: ...
 
 
 def _started_at_or_after(row: Mapping[str, object], start: object) -> bool:
@@ -8905,7 +8935,9 @@ def test_capture_rate_is_admin_only(client, monkeypatch):
 
 
 def test_capture_rate_without_the_admin_key_is_503(client, monkeypatch):
-    monkeypatch.setattr("litellm.proxy.proxy_server.prisma_client", MagicMock())
+    prisma = MagicMock()
+    prisma.db.query_raw = AsyncMock(return_value=[])
+    monkeypatch.setattr("litellm.proxy.proxy_server.prisma_client", prisma)
     monkeypatch.delenv("OPENAI_ADMIN_KEY", raising=False)
     app.dependency_overrides[ps.user_api_key_auth] = _admin_auth
     try:
@@ -8939,7 +8971,20 @@ def test_capture_rate_rejects_a_range_over_the_maximum(client, monkeypatch):
     monkeypatch.setattr("litellm.proxy.proxy_server.prisma_client", MagicMock())
     windows = []
 
-    async def fake_report(prisma_client, *, provider, start_date, end_date, threshold, openai_project_ids=()):
+    async def fake_report(
+        prisma_client,
+        *,
+        provider,
+        start_date,
+        end_date,
+        threshold,
+        upper_threshold=None,
+        openai_project_ids=(),
+        bedrock_scope=None,
+        azure_scope=None,
+        gcp_scope=None,
+        use_stored_bill=False,
+    ):
         windows.append((start_date, end_date))
         return compute_capture_rate(
             provider=provider,
@@ -8987,13 +9032,15 @@ def test_capture_rate_returns_the_report_for_the_requested_window(client, monkey
             captured_by_day={"2026-09-17": 8.0},
             billed_by_day={"2026-09-17": 10.0},
             threshold=kwargs["threshold"],
+            upper_threshold=kwargs["upper_threshold"],
         )
 
     monkeypatch.setattr(spend_management_endpoints, "capture_rate_report", fake_report)
     app.dependency_overrides[ps.user_api_key_auth] = _admin_auth
     try:
         response = client.get(
-            "/spend/capture_rate?start_date=2026-09-17&end_date=2026-09-18&threshold=0.5&project_ids=p1&project_ids=p2",
+            "/spend/capture_rate?start_date=2026-09-17&end_date=2026-09-18&threshold=0.5&upper_threshold=1.5"
+            "&project_ids=p1&project_ids=p2",
             headers={"Authorization": "Bearer sk-test"},
         )
     finally:
@@ -9003,8 +9050,70 @@ def test_capture_rate_returns_the_report_for_the_requested_window(client, monkey
     assert (body["provider"], body["start_date"], body["end_date"]) == ("openai", "2026-09-17", "2026-09-18")
     assert (body["captured_spend"], body["provider_spend"], body["capture_rate"]) == (8.0, 10.0, 0.8)
     assert (body["threshold"], body["below_threshold"]) == (0.5, False)
+    assert (body["upper_threshold"], body["above_threshold"]) == (1.5, False)
     assert [d["date"] for d in body["days"]] == ["2026-09-17", "2026-09-18"]
     assert seen["openai_project_ids"] == ("p1", "p2")
+
+
+def test_capture_rate_reads_the_configured_openai_projects_when_the_request_names_none(client, monkeypatch):
+    from litellm.proxy.spend_tracking.spend_capture_rate import compute_capture_rate
+
+    monkeypatch.setattr("litellm.proxy.proxy_server.prisma_client", MagicMock())
+    monkeypatch.setattr(ps, "general_settings", {"spend_capture_rate_check": {"openai_project_ids": ["proj_a"]}})
+    seen = {}
+
+    async def fake_report(prisma_client, **kwargs):
+        seen.update(kwargs)
+        return compute_capture_rate(
+            provider=kwargs["provider"],
+            start_date=kwargs["start_date"],
+            end_date=kwargs["end_date"],
+            captured_by_day={},
+            billed_by_day={},
+            threshold=kwargs["threshold"],
+        )
+
+    monkeypatch.setattr(spend_management_endpoints, "capture_rate_report", fake_report)
+    app.dependency_overrides[ps.user_api_key_auth] = _admin_auth
+    try:
+        response = client.get(
+            "/spend/capture_rate?start_date=2026-09-17&end_date=2026-09-18",
+            headers={"Authorization": "Bearer sk-test"},
+        )
+    finally:
+        app.dependency_overrides.pop(ps.user_api_key_auth, None)
+    assert response.status_code == 200, response.text
+    assert tuple(seen["openai_project_ids"]) == ("proj_a",)
+
+
+def test_capture_rate_flags_a_rate_over_110_percent_when_no_upper_threshold_is_sent(client, monkeypatch):
+    from litellm.proxy.spend_tracking.spend_capture_rate import compute_capture_rate
+
+    monkeypatch.setattr("litellm.proxy.proxy_server.prisma_client", MagicMock())
+
+    async def fake_report(prisma_client, **kwargs):
+        return compute_capture_rate(
+            provider=kwargs["provider"],
+            start_date=kwargs["start_date"],
+            end_date=kwargs["end_date"],
+            captured_by_day={"2026-09-17": 12.0},
+            billed_by_day={"2026-09-17": 10.0},
+            threshold=kwargs["threshold"],
+            upper_threshold=kwargs["upper_threshold"],
+        )
+
+    monkeypatch.setattr(spend_management_endpoints, "capture_rate_report", fake_report)
+    app.dependency_overrides[ps.user_api_key_auth] = _admin_auth
+    try:
+        response = client.get(
+            "/spend/capture_rate?start_date=2026-09-17&end_date=2026-09-17",
+            headers={"Authorization": "Bearer sk-test"},
+        )
+    finally:
+        app.dependency_overrides.pop(ps.user_api_key_auth, None)
+    assert response.status_code == 200, response.text
+    body = response.json()
+    assert (body["capture_rate"], body["upper_threshold"], body["above_threshold"]) == (1.2, 1.1, True)
 
 
 def test_capture_rate_reports_an_unreadable_bill_as_502(client, monkeypatch):
@@ -9321,3 +9430,103 @@ def test_spend_calculate_rejection_body_is_openai_shaped(client):
     assert error["type"] == "invalid_request_error"
     assert error["param"] is None
     assert error["code"] == "400"
+
+
+_ACTIVITY_ADMIN: Final = UserAPIKeyAuth(user_role=LitellmUserRoles.PROXY_ADMIN, user_id="admin_user")
+
+
+def _activity_prisma(rows: Sequence[Mapping[str, object]]) -> SimpleNamespace:
+    return SimpleNamespace(db=SimpleNamespace(query_raw=AsyncMock(return_value=[dict(row) for row in rows])))
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("route", "rows", "expected"),
+    [
+        pytest.param(
+            partial(spend_management_endpoints.get_global_activity, user_api_key_dict=_ACTIVITY_ADMIN),
+            (
+                {"date": "2024-01-23T00:00:00+00:00", "api_requests": 3, "total_tokens": 30},
+                {"date": "2024-01-22T00:00:00+00:00", "api_requests": 2, "total_tokens": 20},
+            ),
+            {
+                "daily_data": [
+                    {"date": "Jan 22", "api_requests": 2, "total_tokens": 20},
+                    {"date": "Jan 23", "api_requests": 3, "total_tokens": 30},
+                ],
+                "sum_api_requests": 5,
+                "sum_total_tokens": 50,
+            },
+            id="activity",
+        ),
+        pytest.param(
+            partial(spend_management_endpoints.get_global_activity_model, user_api_key_dict=_ACTIVITY_ADMIN),
+            (
+                {"model_group": "gpt-a", "date": "2024-01-23T00:00:00+00:00", "api_requests": 1, "total_tokens": 10},
+                {"model_group": "gpt-b", "date": "2024-01-22T00:00:00+00:00", "api_requests": 4, "total_tokens": 40},
+                {"model_group": "gpt-a", "date": "2024-01-22T00:00:00+00:00", "api_requests": 1, "total_tokens": 5},
+            ),
+            [
+                {
+                    "model": "gpt-b",
+                    "daily_data": [{"model_group": "gpt-b", "date": "Jan 22", "api_requests": 4, "total_tokens": 40}],
+                    "sum_api_requests": 4,
+                    "sum_total_tokens": 40,
+                },
+                {
+                    "model": "gpt-a",
+                    "daily_data": [
+                        {"model_group": "gpt-a", "date": "Jan 22", "api_requests": 1, "total_tokens": 5},
+                        {"model_group": "gpt-a", "date": "Jan 23", "api_requests": 1, "total_tokens": 10},
+                    ],
+                    "sum_api_requests": 2,
+                    "sum_total_tokens": 15,
+                },
+            ],
+            id="activity-model",
+        ),
+        pytest.param(
+            partial(spend_management_endpoints.get_global_activity_exceptions, model_group="gpt-a"),
+            (
+                {"date": "2024-01-23", "num_rate_limit_exceptions": 4},
+                {"date": "2024-01-22", "num_rate_limit_exceptions": 1},
+            ),
+            {
+                "daily_data": [
+                    {"date": "Jan 22", "num_rate_limit_exceptions": 1},
+                    {"date": "Jan 23", "num_rate_limit_exceptions": 4},
+                ],
+                "sum_num_rate_limit_exceptions": 5,
+            },
+            id="exceptions",
+        ),
+        pytest.param(
+            partial(spend_management_endpoints.get_global_activity_exceptions_per_deployment, model_group="gpt-a"),
+            (
+                {"api_base": "https://a.example", "date": "2024-01-23", "num_rate_limit_exceptions": 1},
+                {"api_base": "https://b.example", "date": "2024-01-22", "num_rate_limit_exceptions": 3},
+                {"api_base": "https://a.example", "date": "2024-01-22", "num_rate_limit_exceptions": 1},
+            ),
+            [
+                {
+                    "api_base": "https://b.example",
+                    "daily_data": [{"api_base": "https://b.example", "date": "Jan 22", "num_rate_limit_exceptions": 3}],
+                    "sum_num_rate_limit_exceptions": 3,
+                },
+                {
+                    "api_base": "https://a.example",
+                    "daily_data": [
+                        {"api_base": "https://a.example", "date": "Jan 22", "num_rate_limit_exceptions": 1},
+                        {"api_base": "https://a.example", "date": "Jan 23", "num_rate_limit_exceptions": 1},
+                    ],
+                    "sum_num_rate_limit_exceptions": 2,
+                },
+            ],
+            id="exceptions-per-deployment",
+        ),
+    ],
+)
+async def test_global_activity_routes_return_display_dated_daily_rows_and_totals(monkeypatch, route, rows, expected):
+    monkeypatch.setattr("litellm.proxy.proxy_server.prisma_client", _activity_prisma(rows))
+
+    assert await route(start_date="2024-01-22", end_date="2024-01-23") == expected

@@ -16,7 +16,7 @@ use pyo3::{
 use serde::Serialize;
 use serde_json::{Map, Value};
 
-use super::{NativeCall, RequestView};
+use super::{RequestView, RustCall};
 use crate::{
     errors::{RequestMarker, route_failure},
     marshal::{
@@ -40,7 +40,7 @@ impl InferenceHost {
         Self { view, module }
     }
 
-    pub fn project(
+    pub fn project_call(
         &mut self,
         py: Python<'_>,
         arguments: &Bound<'_, PyDict>,
@@ -117,11 +117,11 @@ impl InferenceHost {
     }
 
     pub fn error(&self, py: Python<'_>, error: Error) -> PyResult<PyErr> {
-        route_failure(py, error, RequestMarker::Unmarked, |native| {
+        route_failure(py, error, RequestMarker::Unmarked, |rust| {
             let mapped = py
                 .import(self.module)?
                 .getattr("map_failure")?
-                .call1((native.value(py), self.view.request(py)?))?;
+                .call1((rust.value(py), self.view.request(py)?))?;
             Ok(PyErr::from_value(mapped))
         })
     }
@@ -151,13 +151,15 @@ pub(super) trait InferenceRoute: Sized + 'static {
 
 pub(super) fn run_inference<R, H>(
     py: Python<'_>,
-    call: NativeCall<'_>,
+    call: RustCall<'_>,
     asynchronous: bool,
     host: H,
 ) -> PyResult<Py<PyAny>>
 where
     R: InferenceRoute,
-    H: PythonBinding<Protocol = R::Protocol> + PythonHostCalls<R::Protocol> + 'static,
+    H: PythonBinding<Protocol = R::Protocol, Decoded = <R::Protocol as Protocol>::Request>
+        + PythonHostCalls<R::Protocol>
+        + 'static,
 {
     let call_type = if asynchronous {
         R::ASYNC_CALL_TYPE
