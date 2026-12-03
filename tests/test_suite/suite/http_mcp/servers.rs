@@ -957,3 +957,63 @@ async fn the_review_list_shows_pending_submissions_to_the_organization_administr
     );
     w.close().await;
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn only_the_platform_can_create_a_stdio_server_and_only_as_a_global_one() {
+    let w = world("http_mcp_servers_stdio_global").await;
+    let stdio = |owner: Option<OrgId>| {
+        let mut body = server("stdio_one", owner, "https://x.example.org/mcp");
+        body["transport"] = json!("stdio");
+        body["url"] = Value::Null;
+        body["stdio_spec_id"] = json!(Ulid::new().to_string());
+        body
+    };
+    // An organization administrator's own organization is not a place for a process on the
+    // platform's runner: the definition itself is refused, by the domain rule.
+    let (status, reply) = w
+        .call(
+            "POST",
+            "/admin/v1/mcp-servers",
+            &w.org_admin(w.org_a),
+            &[],
+            Some(stdio(Some(w.org_a))),
+        )
+        .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{reply}");
+    assert!(
+        reply.to_string().contains("a stdio server must be global"),
+        "{reply}"
+    );
+    // A global one is the platform administrator's.
+    let (status, _) = w
+        .call(
+            "POST",
+            "/admin/v1/mcp-servers",
+            &w.org_admin(w.org_a),
+            &[],
+            Some(stdio(None)),
+        )
+        .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    // The platform administrator is held to the same rule for an organization's server.
+    let (status, reply) = w
+        .call(
+            "POST",
+            "/admin/v1/mcp-servers",
+            "platform",
+            &[],
+            Some(stdio(Some(w.org_a))),
+        )
+        .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{reply}");
+    assert!(
+        reply.to_string().contains("a stdio server must be global"),
+        "{reply}"
+    );
+    let stored = sqlx::query_scalar!("SELECT count(*) FROM mcp_servers WHERE name = 'stdio_one'")
+        .fetch_one(&w.pool)
+        .await
+        .unwrap();
+    assert_eq!(stored, Some(0), "no refused definition is stored");
+    w.close().await;
+}
