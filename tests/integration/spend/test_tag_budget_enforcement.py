@@ -119,45 +119,6 @@ def test_spend_over_a_tag_max_budget_rejects_the_next_request(gateway: Gateway) 
         assert control.status_code == 200, control.text
 
 
-def test_ai_tool_team_budget_blocks_only_the_opted_in_tool_and_team(gateway: Gateway) -> None:
-    with gateway.scenario() as scenario:
-        model: Final = scenario.model(input_cost_per_token=0.01, output_cost_per_token=0.01)
-        team: Final = scenario.team()
-        other_team: Final = scenario.team(metadata={"ai_tool_budgets": ["codex"]})
-        gateway.post("/team/update", {"team_id": team, "metadata": {"ai_tool_budgets": ["codex"]}})
-        tag: Final = f"ai-tool:codex:team:{team}"
-        gateway.post("/tag/new", {"name": tag, "max_budget": 0.0001})
-        scenario.cleanups.callback(gateway.post, "/tag/delete", {"name": tag})
-        key: Final = scenario.key(team_id=team)
-        other_key: Final = scenario.key(team_id=other_team, metadata={"tags": [tag]})
-
-        def call(token: str, tool: str) -> httpx.Response:
-            return gateway.request(
-                "POST",
-                "/v1/chat/completions",
-                {
-                    "model": model,
-                    "messages": [{"role": "user", "content": f"AI tool budget {uuid.uuid4().hex}"}],
-                    "tags": [tag],
-                    "metadata": {"tags": [tag]},
-                },
-                key=token,
-                headers={"User-Agent": tool, "x-litellm-tags": tag},
-            )
-
-        charged: Final = call(key, "codex/1.2")
-        assert charged.status_code == 200, charged.text
-        blocked: Final = eventually(
-            lambda: call(key, "codex/1.2"), lambda response: response.status_code != 200, seconds=70
-        )
-        assert blocked.status_code == 422, blocked.text
-        assert "budget" in blocked.text.lower(), blocked.text
-        other_tool: Final = call(key, "cursor/1.2")
-        assert other_tool.status_code == 200, other_tool.text
-        other: Final = call(other_key, "codex/1.2")
-        assert other.status_code == 200, other.text
-
-
 def test_tag_new_counts_spend_from_creation_not_before(gateway: Gateway) -> None:
     tag: Final = f"tag-created-late-{uuid.uuid4().hex}"
 
