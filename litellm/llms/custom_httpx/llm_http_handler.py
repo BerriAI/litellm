@@ -6468,13 +6468,8 @@ class BaseLLMHTTPHandler:
 
             if callback is not None:
                 try:
-                    return billed_responses_follow_up(
-                        first_round,
-                        await callback.async_post_agentic_loop_response_hook(
-                            response=response, plan=plan, kwargs=kwargs
-                        ),
-                        logging_obj,
-                        plan,
+                    hooked: Final = await callback.async_post_agentic_loop_response_hook(
+                        response=response, plan=plan, kwargs=kwargs
                     )
                 except Exception as e:
                     _call_id: Final = getattr(logging_obj, "litellm_call_id", "unknown")
@@ -6485,6 +6480,8 @@ class BaseLLMHTTPHandler:
                         model,
                         str(e),
                     )
+                else:
+                    return billed_responses_follow_up(first_round, hooked, logging_obj, plan)
 
             return billed_responses_follow_up(first_round, response, logging_obj, plan)
         finally:

@@ -398,12 +398,11 @@ def _billed_with_the_round_it_follows(
         and isinstance(logging_obj, LiteLLMLoggingObject)
     ):
         return follow_up
-    bridged: Final = logging_obj.bridged_chat_request is not None
-    if (not bridged and not plan.bills_every_round) or (
-        bridged and not (is_internal_call.get() or logging_obj.unpark_success_log())
-    ):
+    if logging_obj.bridged_chat_request is None:
+        return _billed_as_one_request(round_served, follow_up, logging_obj) if plan.bills_every_round else follow_up
+    if not (is_internal_call.get() or logging_obj.unpark_success_log()):
         return follow_up
-    return (_billed_with_every_round if bridged else _billed_as_one_request)(round_served, follow_up, logging_obj)
+    return _billed_with_every_round(round_served, follow_up, logging_obj)
 
 
 def _billed_as_one_request(round_served: _Round, follow_up: _Round, logging_obj: LiteLLMLoggingObject) -> _Round:
@@ -453,14 +452,10 @@ def billed_responses_follow_up(
 
 def replay_billed_for_every_round(replay: _Replay, billed: object, logging_obj: object) -> _Replay:
     every_round: Final = _price_of_every_round(billed) if isinstance(billed, ResponsesAPIResponse) else None
+    if every_round is None or every_round.cost is None or not isinstance(logging_obj, LiteLLMLoggingObject):
+        return replay
     terminal: Final[object] = getattr(getattr(replay, "completed_response", None), "response", None)
-    if (
-        every_round is None
-        or every_round.cost is None
-        or not isinstance(terminal, ResponsesAPIResponse)
-        or terminal.usage is None
-        or not isinstance(logging_obj, LiteLLMLoggingObject)
-    ):
+    if not isinstance(terminal, ResponsesAPIResponse) or terminal.usage is None:
         return replay
     stamp_litellm_bill_on_usage(terminal, terminal.usage, every_round.cost)
     logging_obj.record_every_round_breakdown(every_round.cost_breakdown)
