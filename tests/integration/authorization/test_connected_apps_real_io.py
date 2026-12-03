@@ -172,47 +172,62 @@ def test_connected_storage_migrations_can_be_replayed(database: str) -> None:
 
 @pytest.mark.asyncio
 async def test_connected_agent_scopes_survive_nullable_grant_arrays(
-    database: str, monkeypatch: pytest.MonkeyPatch
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    from prisma import Prisma
-
     from litellm.proxy import proxy_server
+    from litellm.proxy._types import UserAPIKeyAuth
     from litellm.proxy.agent_endpoints.connected_apps import connected_agents
     from litellm.proxy.auth.connected_app_admission import ConnectedDecision
 
     gateway_id = str(uuid4())
-    with psycopg.connect(database) as conn:
-        conn.execute(
-            """ALTER TABLE "LiteLLM_TeamTable" ADD COLUMN object_permission_id text, ADD COLUMN access_group_ids text[];
-               CREATE TABLE "LiteLLM_ObjectPermissionTable" (
-                   object_permission_id text, agents text[], agent_access_groups text[]);
-               CREATE TABLE "LiteLLM_AccessGroupTable" (
-                   access_group_id text, access_agent_ids text[], assigned_team_ids text[]);
-               CREATE TABLE "LiteLLM_AgentsTable" (
-                   agent_id text, agent_name text, agent_card_params jsonb, agent_access_groups text[],
-                   enabled boolean DEFAULT true, identity_managed boolean DEFAULT false);
-               INSERT INTO "LiteLLM_AgentsTable" (agent_id, agent_name, agent_card_params, agent_access_groups)
-               VALUES ('shared', 'Shared', '{}', ARRAY['shared-group']),
-                      ('team-only', 'Team', '{}', ARRAY['shared-group']),
-                      ('user-only', 'User', '{}', ARRAY['user-group']);
-               INSERT INTO "LiteLLM_ObjectPermissionTable" VALUES
-                   ('user', ARRAY['shared', 'user-only'], NULL), ('team', NULL, ARRAY['shared-group']);
-               UPDATE "LiteLLM_UserTable" SET object_permission_id = 'user';
-               UPDATE "LiteLLM_TeamTable" SET object_permission_id = 'team';"""
+    with scratch_database("connected_agents") as dsn:
+        schema = _MIGRATION.parents[4] / "proxy" / "schema.prisma"
+        subprocess.run(
+            [sys.executable, "-I", "-m", "prisma", "db", "push", "--skip-generate", "--schema", str(schema)],
+            env={**os.environ, "DATABASE_URL": dsn},
+            check=True,
+            capture_output=True,
+            timeout=90,
         )
-        conn.execute('INSERT INTO "LiteLLM_ConnectedAppGateway" (instance_id) VALUES (%s)', (gateway_id,))
-    async with Prisma(datasource={"url": database}) as db:
-        monkeypatch.setattr(proxy_server, "prisma_client", Writer(db))
-        now = datetime.now(timezone.utc)
-        decision = ConnectedDecision(
-            {"user_id": "u", "team_id": "t"},
-            gateway_id,
-            0,
-            now.isoformat(),
-            (now + timedelta(seconds=25)).isoformat(),
-            monotonic() + 25,
-        )
-        assert tuple(agent.agent_id for agent in await connected_agents(decision)) == ("shared",)
+        with psycopg.connect(dsn) as conn:
+            conn.execute(_MIGRATION.read_text(), prepare=False)
+            conn.execute(
+                """INSERT INTO "LiteLLM_AgentsTable"
+                       (agent_id, agent_name, agent_card_params, agent_access_groups, created_by, updated_by, updated_at)
+                   VALUES ('shared', 'Shared', '{}', ARRAY['shared-group'], 'owner', 'owner', now()),
+                          ('team-only', 'Team', '{}', ARRAY['shared-group'], 'owner', 'owner', now()),
+                          ('user-only', 'User', '{}', ARRAY['user-group'], 'owner', 'owner', now());
+                   INSERT INTO "LiteLLM_ObjectPermissionTable" (object_permission_id, agents, agent_access_groups)
+                   VALUES ('user', ARRAY['shared', 'user-only'], NULL), ('team', NULL, ARRAY['shared-group']);
+                   INSERT INTO "LiteLLM_UserTable" (user_id, teams, object_permission_id)
+                   VALUES ('u', ARRAY['t'], 'user');
+                   INSERT INTO "LiteLLM_TeamTable" (team_id, members_with_roles, object_permission_id, updated_at)
+                   VALUES ('t', '[{"user_id":"u","role":"user"}]', 'team', now());"""
+            )
+            conn.execute('INSERT INTO "LiteLLM_ConnectedAppGateway" (instance_id) VALUES (%s)', (gateway_id,))
+        with monkeypatch.context() as db_env:
+            db_env.setenv("DATABASE_URL", dsn)
+            db_env.delenv("DATABASE_URL_READ_REPLICA", raising=False)
+            prisma = PrismaClient(database_url=dsn, proxy_logging_obj=proxy_server.proxy_logging_obj)
+            await prisma.connect()
+        db = await Database.open(prisma, dsn, None, writer_connections=2, reader_connections=0)
+        try:
+            monkeypatch.setattr(proxy_server, "prisma_client", prisma)
+            now = datetime.now(timezone.utc)
+            decision = ConnectedDecision(
+                {"user_id": "u", "team_id": "t"},
+                gateway_id,
+                0,
+                now.isoformat(),
+                (now + timedelta(seconds=25)).isoformat(),
+                monotonic() + 25,
+            )
+            auth = UserAPIKeyAuth(user_id="u", team_id="t", object_permission_id="user")
+            auth.requires_fresh_policy = True
+            auth.is_delegated = True
+            assert tuple(agent.agent_id for agent in await connected_agents(decision, auth)) == ("shared",)
+        finally:
+            await db.aclose()
 
 
 @pytest.mark.asyncio

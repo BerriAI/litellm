@@ -778,7 +778,7 @@ async def get_agent_card(
     if (decision := connected_resource_decision(request)) is not None:
         if request.query_params:
             raise ConnectedAdmissionError("invalid_request", 400)
-        return JSONResponse(connected_agent_card(await connected_agent(decision, agent_id)))
+        return JSONResponse(connected_agent_card(await connected_agent(decision, user_api_key_dict, agent_id)))
 
     try:
         agent: Final = await _get_agent(agent_id)
@@ -912,7 +912,11 @@ async def invoke_agent_a2a(
                 params.pop(key)
 
         # Find the agent
-        agent: Final = await connected_agent(decision, agent_id) if decision is not None else await _get_agent(agent_id)
+        agent: Final = (
+            await connected_agent(decision, user_api_key_dict, agent_id)
+            if decision is not None
+            else await _get_agent(agent_id)
+        )
         if agent is None:
             await _log_agent_rejection(
                 proxy_logging_obj=proxy_logging_obj,

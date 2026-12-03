@@ -5982,7 +5982,15 @@ def connected_model_entry(monkeypatch: pytest.MonkeyPatch, rust_auth_stores: Rus
                     "approved_config_digest": "startup",
                     "user_id": user["user_id"],
                     "team_id": team["team_id"],
-                    "scopes": ["models:read", "models:invoke", "mcp:read", "skills:read"],
+                    "user_object_permission_id": user.get("object_permission_id"),
+                    "scopes": [
+                        "models:read",
+                        "models:invoke",
+                        "mcp:read",
+                        "skills:read",
+                        "agents:read",
+                        "agents:invoke",
+                    ],
                 }
             raise AssertionError(sql)
 
@@ -6035,8 +6043,8 @@ def connected_model_entry(monkeypatch: pytest.MonkeyPatch, rust_auth_stores: Rus
         }
         rust_auth_stores.user.writer = {user["user_id"]: dict(user)}
 
-    def request(model=None, *, path=None, query=b""):
-        method = "GET" if model is None else "POST"
+    def request(model=None, *, path=None, query=b"", body=None):
+        method = "GET" if model is None and body is None else "POST"
         path = path or ("/v1/models" if model is None else "/v1/chat/completions")
         token = "llmca_at_" + "A" * 43
         proof = jwt.encode(
@@ -6053,7 +6061,8 @@ def connected_model_entry(monkeypatch: pytest.MonkeyPatch, rust_auth_stores: Rus
         )
 
         async def receive():
-            return {"type": "http.request", "body": json.dumps({"model": model, "messages": []}).encode()}
+            data = body if body is not None else {"model": model, "messages": []}
+            return {"type": "http.request", "body": json.dumps(data).encode()}
 
         return Request(
             {
@@ -6383,6 +6392,86 @@ async def test_connected_skill_detail_uses_live_assigned_group_with_model_config
     with pytest.raises(ConnectedAdmissionError, match="gateway_permission_denied"):
         await fetch()
     assert len(entry.claims) == 2
+
+
+@pytest.mark.asyncio
+async def test_connected_agent_list_card_and_send_use_fresh_grants_with_model_config(
+    connected_model_entry, monkeypatch: pytest.MonkeyPatch, rust_auth_stores: RustAuthStores
+):
+    import litellm.a2a_protocol
+    from starlette.responses import Response
+
+    from litellm.proxy import proxy_server
+    from litellm.proxy._types import LiteLLM_ObjectPermissionTable
+    from litellm.proxy.agent_endpoints.a2a_endpoints import get_agent_card, invoke_agent_a2a
+    from litellm.proxy.agent_endpoints.endpoints import get_agents
+    from litellm.proxy.auth.connected_app_admission import ConnectedAdmissionError
+    from litellm.types.agents import AgentResponse
+
+    entry = connected_model_entry
+    entry.team.update(metadata={"model_config": {"model": "override"}}, object_permission_id="team-grant")
+    entry.publish()
+    rust_auth_stores.object_permission.writer = {
+        "team-grant": LiteLLM_ObjectPermissionTable(object_permission_id="team-grant", agents=["selected-agent"])
+    }
+    agent = AgentResponse(
+        agent_id="selected-agent",
+        agent_name="Selected",
+        agent_card_params={"url": "https://agent.example", "name": "Selected"},
+    )
+
+    async def find_agents(*, where, order):
+        assert order == {"agent_id": "asc"}
+        assert where == {"agent_id": {"in": ["selected-agent"]}, "enabled": True, "identity_managed": False}
+        return [agent]
+
+    writer = proxy_server.prisma_client.writer_db
+    monkeypatch.setattr(
+        writer, "litellm_accessgrouptable", SimpleNamespace(find_many=AsyncMock(return_value=[])), raising=False
+    )
+    monkeypatch.setattr(writer, "litellm_agentstable", SimpleNamespace(find_many=find_agents), raising=False)
+    result = {
+        "kind": "message",
+        "role": "agent",
+        "messageId": "response",
+        "parts": [{"kind": "text", "text": "answer"}],
+    }
+    upstream = AsyncMock(return_value={"jsonrpc": "2.0", "id": "call", "result": result})
+    monkeypatch.setattr(litellm.a2a_protocol, "asend_message", upstream)
+
+    listing = entry.request(path="/v1/agents")
+    listed = await get_agents(listing, user_api_key_dict=await user_api_key_auth(listing))
+    assert [row["agent_id"] for row in json.loads(listed.body)] == ["selected-agent"]
+    path = "/a2a/selected-agent/.well-known/agent-card.json"
+    card = entry.request(path=path)
+    described = await get_agent_card("selected-agent", card, await user_api_key_auth(card))
+    assert json.loads(described.body)["name"] == "Selected"
+
+    send = entry.request(
+        path="/a2a/selected-agent",
+        body={
+            "jsonrpc": "2.0",
+            "id": "call",
+            "method": "message/send",
+            "params": {
+                "message": {
+                    "kind": "message",
+                    "role": "user",
+                    "messageId": "request",
+                    "parts": [{"kind": "text", "text": "question"}],
+                }
+            },
+        },
+    )
+    response = await invoke_agent_a2a("selected-agent", send, Response(), await user_api_key_auth(send))
+    assert json.loads(response.body) == {"jsonrpc": "2.0", "id": "call", "result": result}
+    assert len(entry.claims) == 3
+    upstream.assert_awaited_once()
+
+    rust_auth_stores.object_permission.writer.clear()
+    denied = entry.request(path=path)
+    with pytest.raises(ConnectedAdmissionError, match="gateway_policy_unavailable"):
+        await get_agent_card("selected-agent", denied, await user_api_key_auth(denied))
 
 
 @pytest.mark.asyncio

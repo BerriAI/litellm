@@ -30,6 +30,7 @@ from litellm.proxy.agent_endpoints.auth.agent_access_groups import (
 from litellm.proxy.agent_endpoints.auth.agent_caller import agent_caller_auth
 from litellm.proxy.agent_endpoints.auth.managed_authorization import managed_agent_policy
 from litellm.proxy.mcp_server.ui_session_utils import build_effective_auth_contexts
+from litellm.repositories.access_group_repository import AccessGroupRepository
 from litellm.repositories.table_repositories import AgentsRepository
 from litellm.types.agents import AgentResponse
 
@@ -370,7 +371,7 @@ class AgentRequestHandler:
             access_group_agents: Final = (
                 tuple(
                     await AgentRequestHandler._get_agents_from_access_groups(
-                        declared_access_groups, check_db_only=strict
+                        declared_access_groups, check_db_only=strict, include_config=not user_api_key_auth.is_delegated
                     )
                 )
                 if declared_access_groups
@@ -555,7 +556,9 @@ class AgentRequestHandler:
             return RestrictedAgentAccess(frozenset())
 
     @staticmethod
-    async def _team_agent_grants(team: LiteLLM_TeamTable, *, strict: bool) -> AgentAccess:
+    async def _team_agent_grants(
+        team: LiteLLM_TeamTable, *, strict: bool, assigned_group_ids: Sequence[str] = (), delegated: bool = False
+    ) -> AgentAccess:
         """The agents one loaded team grants: its object_permission agents plus its access groups.
         Declared-but-empty grants stay restricted; a team with no grant at all does not restrict."""
         # 1. Get agents from object_permission (native permissions)
@@ -565,14 +568,16 @@ class AgentRequestHandler:
             object_permissions.agent_access_groups or () if object_permissions is not None else ()
         )
         # 2. Also include agents from team's access_group_ids (unified access groups)
-        team_access_group_ids: Final = tuple(team.access_group_ids or ())
+        team_access_group_ids: Final = tuple(dict.fromkeys((*(team.access_group_ids or ()), *assigned_group_ids)))
 
         if not direct_agents and not declared_access_groups and not team_access_group_ids:
             return UnrestrictedAgentAccess()
 
         access_group_agents: Final = (
             tuple(
-                await AgentRequestHandler._get_agents_from_access_groups(declared_access_groups, check_db_only=strict)
+                await AgentRequestHandler._get_agents_from_access_groups(
+                    declared_access_groups, check_db_only=strict, include_config=not delegated
+                )
             )
             if declared_access_groups
             else ()
@@ -636,7 +641,17 @@ class AgentRequestHandler:
             if team_obj is None:
                 return RestrictedAgentAccess(frozenset()) if strict else UnrestrictedAgentAccess()
 
-            return await AgentRequestHandler._team_agent_grants(team_obj, strict=strict)
+            delegated: Final = user_api_key_auth.is_delegated
+            assigned_group_ids: Final = (
+                await AccessGroupRepository(prisma_client, use_writer=strict).find_ids_assigned_to_team(
+                    team_obj.team_id
+                )
+                if delegated
+                else ()
+            )
+            return await AgentRequestHandler._team_agent_grants(
+                team_obj, strict=strict, assigned_group_ids=assigned_group_ids, delegated=delegated
+            )
         except Exception as e:
             if strict:
                 raise HTTPException(503, "Agent invocation policy is unavailable") from e
@@ -695,6 +710,7 @@ class AgentRequestHandler:
         access_groups: Sequence[str],
         *,
         check_db_only: bool = False,
+        include_config: bool = True,
     ) -> list[str]:
         """
         Resolve agent access groups to agent IDs by querying BOTH the agent table (DB) AND config-loaded agents.
@@ -702,8 +718,10 @@ class AgentRequestHandler:
         from litellm.proxy.agent_endpoints.agent_registry import global_agent_registry
         from litellm.proxy.proxy_server import prisma_client
 
-        config_agent_ids: Final = AgentRequestHandler._get_config_agent_ids_for_access_groups(
-            global_agent_registry.agent_list, access_groups
+        config_agent_ids: Final = (
+            AgentRequestHandler._get_config_agent_ids_for_access_groups(global_agent_registry.agent_list, access_groups)
+            if include_config
+            else set()
         )
 
         # Use the helper for DB agents

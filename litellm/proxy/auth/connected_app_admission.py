@@ -192,9 +192,9 @@ async def authenticate_connected_resource(
             request_route=route.value[1],
         )
         auth.requires_fresh_policy = True
-        auth.is_delegated = route in CONNECTED_SKILL_ROUTES
+        auth.is_delegated = route in CONNECTED_SKILL_ROUTES or route in CONNECTED_AGENT_ROUTES
         auth.mcp_explicit_grants_only = route in CONNECTED_MCP_ROUTES
-        if route in CONNECTED_MCP_ROUTES and auth.team_id is None:
+        if route in CONNECTED_AGENT_ROUTES or (route in CONNECTED_MCP_ROUTES and auth.team_id is None):
             permission_id: Final = decision.record.get("user_object_permission_id")
             auth.object_permission_id = permission_id if isinstance(permission_id, str) else None
     except Exception as exc:

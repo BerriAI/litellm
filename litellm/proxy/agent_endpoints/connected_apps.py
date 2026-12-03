@@ -6,13 +6,17 @@ from fastapi import Request
 from pydantic import BaseModel, ConfigDict, Field, StringConstraints, ValidationError
 
 from litellm.litellm_core_utils.core_helpers import as_object_list, as_str_mapping
+from litellm.proxy.agent_endpoints.auth.agent_permission_handler import AgentRequestHandler, RestrictedAgentAccess
 from litellm.proxy.auth.connected_app_admission import (
     ConnectedAdmissionError,
     ConnectedDecision,
     verify_connected_resource,
 )
-from litellm.proxy.auth.connected_app_oauth import configured_issuer, repository
+from litellm.proxy.auth.connected_app_oauth import configured_issuer
+from litellm.proxy.mcp_server.auth.user_api_key_auth_mcp import MCPRequestHandler
+from litellm.repositories.table_repositories import AgentsRepository
 from litellm.types.agents import AgentResponse
+from litellm.types.proxy.auth.user_api_key_auth import UserAPIKeyAuth
 
 _Text: TypeAlias = Annotated[str, StringConstraints(min_length=1)]
 
@@ -53,58 +57,37 @@ async def validate_connected_send(request: Request) -> ConnectedSend:
         raise ConnectedAdmissionError("invalid_request", 400) from exc
 
 
-async def connected_agents(decision: ConnectedDecision, agent_id: str | None = None) -> tuple[AgentResponse, ...]:
+async def connected_agents(
+    decision: ConnectedDecision, auth: UserAPIKeyAuth, agent_id: str | None = None
+) -> tuple[AgentResponse, ...]:
+    from litellm.proxy.proxy_server import prisma_client
+
     try:
-        async with repository().transaction() as tx:
-            rows: Final = await tx.query_raw(
-                """WITH principal AS (
-                       SELECT u.object_permission_id AS user_permission, t.object_permission_id AS team_permission,
-                              t.access_group_ids, t.team_id
-                       FROM "LiteLLM_UserTable" u LEFT JOIN "LiteLLM_TeamTable" t ON t.team_id = $2
-                       WHERE u.user_id = $1
-                   ),
-                   grants AS (
-                       SELECT up.agents AS user_agents, up.agent_access_groups AS user_groups,
-                              tp.agents AS team_agents, tp.agent_access_groups AS team_groups,
-                              ARRAY(SELECT unnest(g.access_agent_ids) FROM "LiteLLM_AccessGroupTable" g
-                                    WHERE g.access_group_id = ANY(p.access_group_ids)
-                                       OR p.team_id = ANY(g.assigned_team_ids)) AS unified_team_agents
-                       FROM principal p
-                       LEFT JOIN "LiteLLM_ObjectPermissionTable" up ON up.object_permission_id = p.user_permission
-                       LEFT JOIN "LiteLLM_ObjectPermissionTable" tp ON tp.object_permission_id = p.team_permission
-                   )
-                   SELECT to_jsonb(a) AS agent
-                   FROM "LiteLLM_AgentsTable" a CROSS JOIN grants g
-                   CROSS JOIN LATERAL (
-                       SELECT COALESCE(a.agent_id = ANY(g.user_agents)
-                                  OR a.agent_access_groups && g.user_groups, false) AS user_allowed,
-                              COALESCE(a.agent_id = ANY(g.team_agents)
-                                  OR a.agent_access_groups && g.team_groups, false)
-                                  OR a.agent_id = ANY(g.unified_team_agents) AS team_allowed,
-                              COALESCE(cardinality(g.user_agents), 0)
-                                  + COALESCE(cardinality(g.user_groups), 0) > 0 AS user_scoped,
-                              COALESCE(cardinality(g.team_agents), 0) + COALESCE(cardinality(g.team_groups), 0)
-                                  + COALESCE(cardinality(g.unified_team_agents), 0) > 0 AS team_scoped
-                   ) access
-                   WHERE ($3::text IS NULL OR a.agent_id = $3)
-                     AND a.enabled AND NOT a.identity_managed
-                     AND (access.user_allowed OR access.team_allowed)
-                     AND (NOT access.user_scoped OR access.user_allowed)
-                     AND (NOT access.team_scoped OR access.team_allowed)
-                   ORDER BY a.agent_id""",
-                decision.record["user_id"],
-                decision.record["team_id"],
-                agent_id,
+        auth.apply_object_permission(await MCPRequestHandler.key_object_permission_hydrated(auth))
+        access: Final = (
+            await AgentRequestHandler.resolve_key_team_agent_access(auth, strict=True)
+            if agent_id is None
+            else await AgentRequestHandler.resolve_agent_access(auth, strict=True)
+        )
+        ids: Final = access.agent_ids if isinstance(access, RestrictedAgentAccess) else frozenset()
+        selected: Final = sorted(ids if agent_id is None else ids.intersection((agent_id,)))
+        rows: Final = (
+            await AgentsRepository(prisma_client, use_writer=True).table.find_many(
+                where={"agent_id": {"in": selected}, "enabled": True, "identity_managed": False},
+                order={"agent_id": "asc"},
             )
-            agents: Final = tuple(AgentResponse.model_validate(row["agent"]) for row in rows)
+            if selected
+            else ()
+        )
+        agents: Final = tuple(AgentResponse.model_validate(row.model_dump()) for row in rows)
     except Exception as exc:
         raise ConnectedAdmissionError("gateway_policy_unavailable", 503) from exc
     await verify_connected_resource(decision)
     return agents
 
 
-async def connected_agent(decision: ConnectedDecision, agent_id: str) -> AgentResponse:
-    agents: Final = await connected_agents(decision, agent_id)
+async def connected_agent(decision: ConnectedDecision, auth: UserAPIKeyAuth, agent_id: str) -> AgentResponse:
+    agents: Final = await connected_agents(decision, auth, agent_id)
     if not agents:
         raise ConnectedAdmissionError("gateway_permission_denied", 403)
     return agents[0]
