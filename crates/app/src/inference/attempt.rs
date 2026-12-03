@@ -862,9 +862,12 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
             .snapshot
             .catalog_for(row.owner_org)
             .and_then(|catalog| lookup(catalog, &row.provider, &model));
-        let caps = entry.map_or_else(Default::default, |entry| {
+        let mut caps = entry.map_or_else(Default::default, |entry| {
             crate::bridge::ModelCaps::of_catalog(&entry.capabilities)
         });
+        // The Messages protocol itself takes `top_k` (design B8: `generationConfig.topK` is Mapped
+        // when the target is messages); the catalog lists no flag for it.
+        caps.top_k |= protocol == Protocol::Messages;
         let catalog_max_output = entry.and_then(|entry| entry.capabilities.max_output_tokens);
         let cx = crate::bridge::BridgeCx {
             target_model: &model,

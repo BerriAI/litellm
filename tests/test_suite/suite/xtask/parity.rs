@@ -1620,8 +1620,8 @@ mod a3_a4_tables {
                 .0
         };
         assert_eq!(status("D-W1"), RowStatus::Accepted);
-        assert_eq!(status("D-S1"), RowStatus::InProgress);
-        assert_eq!(status("D-BT1"), RowStatus::InProgress);
+        assert_eq!(status("D-S1"), RowStatus::Accepted);
+        assert_eq!(status("D-BT1"), RowStatus::Accepted);
     }
 
     #[test]

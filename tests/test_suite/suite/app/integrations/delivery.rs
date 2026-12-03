@@ -588,10 +588,25 @@ impl Env {
     }
 
     pub(crate) async fn wait_failures(&self, id: IntegrationId, failures: i32) {
-        eventually("the failure count", || async move {
-            self.cursor(id).await.consecutive_failures == failures
-        })
-        .await;
+        let deadline = Instant::now() + Duration::from_secs(25);
+        loop {
+            let row = self.cursor(id).await;
+            if row.consecutive_failures == failures {
+                return;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "timed out waiting for {failures} consecutive failures; the cursor is at seq {}, state {}, breaker {}, {} failures, leased {}, last error {:?}, next attempt at {} us",
+                row.cursor_seq,
+                row.state,
+                row.breaker_state,
+                row.consecutive_failures,
+                row.leased,
+                row.last_error,
+                row.next_micros
+            );
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
     }
 
     pub(crate) async fn consent(&self, org: Ulid, id: IntegrationId) {

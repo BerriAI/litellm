@@ -156,10 +156,25 @@ async fn rehearsal_privileged_steps_leave_audit_rows() {
     .await;
     assert!(key["secret"].as_str().is_some_and(|s| s.starts_with("sk-")));
 
+    // The list needs a window of at most 31 days (design 8.7.1); the operation was made now.
+    let today = jiff::Timestamp::now();
+    let day = jiff::SignedDuration::from_hours(24);
+    let (from, to) = (
+        today
+            .checked_sub(day)
+            .unwrap()
+            .to_zoned(jiff::tz::TimeZone::UTC)
+            .date(),
+        today
+            .checked_add(day)
+            .unwrap()
+            .to_zoned(jiff::tz::TimeZone::UTC)
+            .date(),
+    );
     let listed = master_call(
         &server,
         "GET",
-        "/admin/v1/billing-operations?state=uncertain&from=2020-01-01",
+        &format!("/admin/v1/billing-operations?state=uncertain&from={from}&to={to}"),
         &[],
         &json!({}),
     )

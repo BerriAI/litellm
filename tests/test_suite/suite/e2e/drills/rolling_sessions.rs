@@ -137,7 +137,8 @@ async fn rolling_restart_ends_a_realtime_session_and_settles_its_turn_once() {
     while ws.connections() == 0 {
         assert!(
             Instant::now() < deadline,
-            "the gateway never opened the upstream socket"
+            "the gateway never opened the upstream socket; the gateway wrote:\n{}",
+            gateway.server.output_text()
         );
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
@@ -427,7 +428,12 @@ async fn rolling_restart_keeps_an_async_job_and_finishes_it_once() {
         r#"{"model":"chat-main","prompt":"a cat","seconds":"4","size":"1280x720"}"#,
     )
     .await;
-    assert_eq!(status, 200, "{body}");
+    assert_eq!(
+        status,
+        200,
+        "{body}; the gateway wrote:\n{}",
+        gateway.server.output_text()
+    );
     assert_eq!(video.state.submitted.load(Ordering::SeqCst), 1);
     assert_eq!(job_state(&gateway).await, "running");
     // The first poll is 30 s away; hold it further off so that no instance polls during the roll.

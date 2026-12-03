@@ -269,9 +269,8 @@ async fn platform_quota_is_429_with_retry_after_whatever_the_org_and_user_allowa
     )
     .await
     .unwrap();
-    let first = rig
-        .ensure(&shared_spec(), &instance_key("shared", 1, 11))
-        .await;
+    let existing = instance_key("shared", 1, 11);
+    let first = rig.ensure(&shared_spec(), &existing).await;
     assert_eq!(first.status(), 200);
     let second = rig
         .ensure(&shared_spec(), &instance_key("shared", 1, 12))
@@ -283,9 +282,7 @@ async fn platform_quota_is_429_with_retry_after_whatever_the_org_and_user_allowa
     );
     assert_eq!(second.headers()["retry-after"], "7");
     assert_eq!(live_instances(&rig).await, 1);
-    let again = rig
-        .ensure(&shared_spec(), &instance_key("shared", 1, 11))
-        .await;
+    let again = rig.ensure(&shared_spec(), &existing).await;
     assert_eq!(
         again.status(),
         200,

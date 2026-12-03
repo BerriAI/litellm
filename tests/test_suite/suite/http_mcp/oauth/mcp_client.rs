@@ -437,8 +437,12 @@ async fn mcp_client_discovers_authorizes_and_calls_tools_end_to_end() {
     )
     .await
     .unwrap();
-    let Opened::Ready(mut session) = opened else {
-        panic!("a client with the access token was refused");
+    let mut session = match opened {
+        Opened::Ready(session) => session,
+        Opened::Refused(reply) => panic!(
+            "a client with the access token was refused: {} {}",
+            reply.status, reply.body
+        ),
     };
     let listed = session.rpc("tools/list", json!({})).await.unwrap();
     assert_eq!(listed["result"]["tools"][0]["name"], "echo", "{listed}");

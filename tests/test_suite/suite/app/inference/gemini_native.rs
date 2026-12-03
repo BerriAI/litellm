@@ -20,7 +20,7 @@ use litellm_app::inference::{CallResponse, GenerateContentEndpoint, ResponseBody
 use litellm_domain::admission::models::ModelGroupKind;
 use litellm_domain::billing::SettlementBasis;
 use litellm_domain::router::UpstreamErrorClass;
-use litellm_domain::usage::{ServerToolKind, Usage};
+use litellm_domain::usage::{ServerToolKind, Usage, UsageSource};
 use litellm_ports::provider::{
     Call, CallResult, Capabilities, CostBoundProvider, DeploymentView, FamilyPorts, FrozenRequest,
     GeminiGenerateProvider, Outcome, ParamMatrix, Protocol, Provider, ProviderId, ProviderPorts,
@@ -927,6 +927,7 @@ fn reported() -> Usage {
     Usage {
         input_uncached: 11,
         output_text: 5,
+        usage_source: UsageSource::Upstream,
         ..Usage::estimated()
     }
 }

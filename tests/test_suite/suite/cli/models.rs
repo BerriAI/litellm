@@ -161,6 +161,7 @@ fn items(output: &std::process::Output) -> Vec<Value> {
 #[serial(pg_heavy)]
 async fn add_then_list_then_delete_roundtrip() {
     let gateway = Gateway::with_master_key("cli_models_roundtrip").await;
+    gateway.bootstrap().await;
     let home = Home::new("cli_models_roundtrip_home");
     let base = gateway.base.as_str();
     let (status, group) = gateway
@@ -233,6 +234,7 @@ async fn add_then_list_then_delete_roundtrip() {
 #[serial(pg_heavy)]
 async fn import_creates_the_seed_and_never_prints_the_secret() {
     let gateway = Gateway::with_master_key("cli_models_import").await;
+    gateway.bootstrap().await;
     let home = Home::new("cli_models_import_home");
     let base = gateway.base.as_str();
     let file = home.root.join("seed.toml");

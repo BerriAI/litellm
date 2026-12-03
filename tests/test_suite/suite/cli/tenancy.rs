@@ -49,6 +49,7 @@ fn id(created: &Value) -> String {
 #[serial(pg_heavy)]
 async fn org_team_user_crud_roundtrip() {
     let gateway = Gateway::with_master_key("cli_tenancy_crud").await;
+    gateway.bootstrap().await;
     let home = Home::new("cli_tenancy_crud_home");
     let cli = Cli {
         home: &home,
