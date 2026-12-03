@@ -9281,7 +9281,7 @@ async def _enforce_unique_key_alias(
             )
 
 
-def require_model_max_budget_license(model_max_budget: Mapping[str, object] | None) -> None:
+def require_model_max_budget_license(model_max_budget: object) -> None:
     """Refuse a non-empty model_max_budget on a proxy without an enterprise license."""
     if not model_max_budget:
         return
