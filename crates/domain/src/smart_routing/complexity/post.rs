@@ -619,6 +619,11 @@ fn window_can_hold(window: Option<u64>, needed: u64, buffer: f64) -> bool {
     window.is_none_or(|window| needed <= buffer_of(window, buffer))
 }
 
+/// Whether a group with `facts` may hold `needed` tokens; an unknown window may.
+pub fn can_hold(facts: GroupFacts, needed: u64, buffer: f64) -> bool {
+    window_can_hold(facts.window, needed, buffer)
+}
+
 fn buffer_of(window: u64, buffer: f64) -> u64 {
     (window as f64 * buffer).trunc() as u64
 }

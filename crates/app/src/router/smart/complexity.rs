@@ -1,38 +1,92 @@
-//! The complexity router as a strategy of step 0 (design §8.24.3), for the local heuristic
-//! classifier: the newest user text is scored by the v1 scorer of the profile, the tier it maps to
-//! picks the tier's target, and a tier with no target the caller may use goes to the profile's
-//! fallback tier, then to its default target.
+//! The complexity router as a strategy of step 0 (design §8.24.3). The newest human ask is first
+//! read by the rules that decide before a classifier is asked (the plan-mode floor when nothing
+//! outranks it, keyword tier rules, the housekeeping sentinel, a held `user_turn` tier), else the
+//! profile's classifier decides. The tier then goes through the fixed placement rules of
+//! `domain::smart_routing::complexity::post` (escalation keyword, stall, plan-mode floor, context
+//! window, modality, health) with the facts of the groups, and the adaptive soft floor may
+//! replace the picked group by a model of a nearby tier. A classifier that cannot answer never
+//! leaves the request unrouted; see [`classification`].
 //!
-//! The model classifiers (llm, capability, llm_v2, heuristic_first, hybrid) run only when the strategy
-//! was given [`Classifiers`]; without them, and for `oss_classifier` (no contract in the design), a
-//! profile is unavailable and is never routed by a classifier it was not configured with.
+//! The model classifiers (llm, capability, llm_v2, heuristic_first, hybrid) run only when the
+//! strategy was given [`Classifiers`]; without them, and for `oss_classifier` (no contract in the
+//! design), a profile is unavailable and is never routed by a classifier it was not configured with.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, Mutex, PoisonError};
+use std::time::Duration;
 
 use futures_util::future::BoxFuture;
+use litellm_domain::billing::UsageOrigin;
 use litellm_domain::ids::RouterProfileId;
+use litellm_domain::smart_routing::adaptive::bandit::{SplitMix64, apply, prior};
+use litellm_domain::smart_routing::adaptive::request_type;
 use litellm_domain::smart_routing::complexity::heuristic_v1::HeuristicCfg;
 use litellm_domain::smart_routing::complexity::post::{
-    conversation_of, human_asks_newest_first, reminder_markers,
+    GroupFacts, KeywordRules, Ladder, PlaceError, PlaceInput, Placed, can_hold, contains_image,
+    conversation_of, detect_stalled_task, escalation_keywords, housekeeping_sentinel,
+    human_asks_newest_first, matched_escalation_keyword, newest_turn_ask, newest_turn_is_human_ask,
+    place, plan_mode_sentinel, reminder_markers, tier_output_cap,
 };
+use litellm_domain::smart_routing::complexity::soft_floor::{self, SoftCandidate, SoftInput};
 use litellm_domain::smart_routing::decision::Cause;
 use litellm_domain::smart_routing::profile::{
-    ComplexityCfg, RouterProfileConfig, RouterProfileRow,
+    ClassificationMode, ComplexityCfg, RouterProfileConfig, RouterProfileRow,
 };
+use litellm_domain::smart_routing::semantic::{DEFAULT_TOP_K, RouteVectors, decide};
 use litellm_domain::smart_routing::tiers::{TierParams, TierTarget};
+use serde_json::Value;
+use ulid::Ulid;
 
-use self::classification::{Conversation, classify};
+use self::classification::{Classified, Conversation, classify};
 use self::classifier::Classifiers;
+use self::facts::{Facts, RouteEnv, count_tokens, group_facts, prompt_text};
+use self::session::{SessionScope, SessionState, SessionStates};
+use super::Embedder;
+use super::adaptive::{AdaptiveCellSource, MODEL_HEADER, prefs_of};
+use super::affinity::is_stand_in;
 use super::hook::{SmartCtx, SmartError, SmartStrategy, StrategyDecision};
 
 pub mod classification;
 pub mod classifier;
+pub mod facts;
+pub mod session;
 
-#[derive(Default)]
+/// What a profile version compiles to, once.
+struct Compiled {
+    scorer: HeuristicCfg,
+    rules: KeywordRules,
+}
+
+/// The embedding model and bound of the semantic keyword rules.
+struct SemanticKeywords {
+    embedder: Arc<dyn Embedder>,
+    timeout: Duration,
+}
+
 pub struct ComplexityStrategy {
     classifiers: Option<Classifiers>,
-    scorers: Mutex<HashMap<(RouterProfileId, u64), Arc<HeuristicCfg>>>,
+    env: Option<RouteEnv>,
+    sessions: Option<SessionStates>,
+    adaptive: Option<Arc<dyn AdaptiveCellSource>>,
+    semantic: Option<SemanticKeywords>,
+    compiled: Mutex<HashMap<(RouterProfileId, u64), Arc<Compiled>>>,
+    keyword_vectors: Mutex<HashMap<(RouterProfileId, u64), Arc<Vec<RouteVectors>>>>,
+    draws: Mutex<SplitMix64>,
+}
+
+impl Default for ComplexityStrategy {
+    fn default() -> ComplexityStrategy {
+        ComplexityStrategy {
+            classifiers: None,
+            env: None,
+            sessions: None,
+            adaptive: None,
+            semantic: None,
+            compiled: Mutex::new(HashMap::new()),
+            keyword_vectors: Mutex::new(HashMap::new()),
+            draws: Mutex::new(SplitMix64(Ulid::new().random() as u64)),
+        }
+    }
 }
 
 impl ComplexityStrategy {
@@ -46,40 +100,347 @@ impl ComplexityStrategy {
         self
     }
 
-    /// The scorer a profile version describes, compiled once.
-    fn scorer(
+    /// The health of deployments and the tokenizer the placement rules read. Without it every
+    /// group's facts are unknown and no request is counted.
+    pub fn with_env(mut self, env: RouteEnv) -> ComplexityStrategy {
+        self.env = Some(env);
+        self
+    }
+
+    /// Where `classification_mode = user_turn` keeps the previous tier of a session.
+    pub fn with_sessions(mut self, sessions: SessionStates) -> ComplexityStrategy {
+        self.sessions = Some(sessions);
+        self
+    }
+
+    /// The learned cells the adaptive soft floor reads. A profile with `adaptive` and no source is
+    /// unavailable.
+    pub fn with_adaptive(mut self, cells: Arc<dyn AdaptiveCellSource>) -> ComplexityStrategy {
+        self.adaptive = Some(cells);
+        self
+    }
+
+    /// Embeds the rules of a profile with `semantic_keyword_matching`; without it those rules
+    /// match nothing and the classifier decides.
+    pub fn with_semantic_keywords(
+        mut self,
+        embedder: Arc<dyn Embedder>,
+        timeout: Duration,
+    ) -> ComplexityStrategy {
+        self.semantic = Some(SemanticKeywords { embedder, timeout });
+        self
+    }
+
+    /// The scorer and keyword rules a profile version describes, compiled once.
+    fn compiled(
         &self,
         profile: &RouterProfileRow,
         cfg: &ComplexityCfg,
-    ) -> Result<Arc<HeuristicCfg>, SmartError> {
+    ) -> Result<Arc<Compiled>, SmartError> {
         let key = (profile.id, profile.version);
-        if let Some(scorer) = self
-            .scorers
+        if let Some(compiled) = self
+            .compiled
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .get(&key)
         {
-            return Ok(Arc::clone(scorer));
+            return Ok(Arc::clone(compiled));
         }
-        let scorer = Arc::new(HeuristicCfg::from_profile(cfg).map_err(|_| SmartError::Config)?);
-        let mut scorers = self.scorers.lock().unwrap_or_else(PoisonError::into_inner);
-        scorers.retain(|(id, version), _| *id != profile.id || *version == profile.version);
-        scorers.insert(key, Arc::clone(&scorer));
-        Ok(scorer)
+        let compiled = Arc::new(Compiled {
+            scorer: HeuristicCfg::from_profile(cfg).map_err(|_| SmartError::Config)?,
+            rules: KeywordRules::compile(cfg.keyword_tier_rules.as_deref().unwrap_or(&[]))
+                .map_err(|_| SmartError::Config)?,
+        });
+        let mut all = self.compiled.lock().unwrap_or_else(PoisonError::into_inner);
+        all.retain(|(id, version), _| *id != profile.id || *version == profile.version);
+        all.insert(key, Arc::clone(&compiled));
+        Ok(compiled)
+    }
+
+    /// The tier a keyword rule forces: the most severe literal match, or with
+    /// `semantic_keyword_matching` the tier whose keywords are nearest to the ask. A semantic match
+    /// that cannot be made (no embedder, a failed call) is no match, and the classifier decides.
+    async fn keyword_tier(
+        &self,
+        cx: &SmartCtx<'_>,
+        cfg: &ComplexityCfg,
+        compiled: &Compiled,
+        ladder: &Ladder,
+        ask: &str,
+    ) -> Option<(String, Cause)> {
+        let rules = cfg
+            .keyword_tier_rules
+            .as_deref()
+            .filter(|r| !r.is_empty())?;
+        if !cfg.semantic_keyword_matching {
+            let (tier, _) = compiled.rules.lexical_override(ask, ladder)?;
+            return Some((tier, Cause::LiteralKeywordMatch));
+        }
+        let tier = self.semantic_tier(cx, cfg, rules, ask).await?;
+        ladder
+            .severity(&tier)
+            .map(|_| (tier, Cause::SemanticKeywordMatch))
+    }
+
+    async fn semantic_tier(
+        &self,
+        cx: &SmartCtx<'_>,
+        cfg: &ComplexityCfg,
+        rules: &[litellm_domain::smart_routing::profile::KeywordTierRule],
+        ask: &str,
+    ) -> Option<String> {
+        let semantic = self.semantic.as_ref()?;
+        let model = cfg.embedding_model.as_deref()?;
+        let parent = cx.parent(UsageOrigin::RouterClassifier);
+        let key = (cx.profile.id, cx.profile.version);
+        let known = self
+            .keyword_vectors
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(&key)
+            .cloned();
+        let routes = match known {
+            Some(routes) => routes,
+            None => {
+                let keywords: Vec<String> = rules
+                    .iter()
+                    .flat_map(|rule| rule.keywords.iter().cloned())
+                    .collect();
+                let reply = semantic
+                    .embedder
+                    .embed(&parent, model, keywords.clone(), semantic.timeout)
+                    .await
+                    .inspect_err(|error| {
+                        tracing::warn!(event = "semantic_keyword_rules_unavailable", %error);
+                    })
+                    .ok()?;
+                if reply.vectors.len() != keywords.len() {
+                    return None;
+                }
+                let mut vectors = reply.vectors.into_iter();
+                let mut by_tier: BTreeMap<&str, Vec<Vec<f32>>> = BTreeMap::new();
+                for rule in rules {
+                    for _ in &rule.keywords {
+                        by_tier
+                            .entry(rule.tier.as_str())
+                            .or_default()
+                            .extend(vectors.next());
+                    }
+                }
+                let routes = Arc::new(
+                    by_tier
+                        .into_iter()
+                        .map(|(tier, vectors)| RouteVectors {
+                            name: tier.to_owned(),
+                            vectors,
+                            score_threshold: Some(cfg.match_threshold as f32),
+                        })
+                        .collect::<Vec<_>>(),
+                );
+                let mut all = self
+                    .keyword_vectors
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner);
+                all.retain(|(id, version), _| {
+                    *id != cx.profile.id || *version == cx.profile.version
+                });
+                all.insert(key, Arc::clone(&routes));
+                routes
+            }
+        };
+        let query = semantic
+            .embedder
+            .embed(&parent, model, vec![ask.to_owned()], semantic.timeout)
+            .await
+            .inspect_err(|error| tracing::warn!(event = "semantic_keyword_match_failed", %error))
+            .ok()?
+            .vectors
+            .into_iter()
+            .next()?;
+        let decision = decide(&query, &routes, "", DEFAULT_TOP_K);
+        (decision.cause == Cause::SemanticMatch && !decision.target.is_empty())
+            .then_some(decision.target)
+    }
+
+    /// The tier a `user_turn` session held from its previous turn, when this turn only continues
+    /// an agent loop and that tier is still one of the profile's.
+    async fn held_tier(
+        &self,
+        cx: &SmartCtx<'_>,
+        cfg: &ComplexityCfg,
+        ladder: &Ladder,
+        messages: &[Value],
+        markers: &[(String, String)],
+    ) -> Option<String> {
+        if cfg.classification_mode != ClassificationMode::UserTurn
+            || newest_turn_is_human_ask(messages, markers)
+        {
+            return None;
+        }
+        let state = self.sessions.as_ref()?.load(scope_of(cx)?).await?;
+        ladder.severity(&state.tier).map(|_| state.tier)
+    }
+
+    /// The adaptive soft floor: a bandit pick among the models near the placed tier, or `None`
+    /// when it keeps the placement.
+    async fn soft_pick(
+        &self,
+        cx: &SmartCtx<'_>,
+        cfg: &ComplexityCfg,
+        inputs: &SoftPick<'_>,
+    ) -> Result<Option<(String, String)>, SmartError> {
+        let source = self.adaptive.as_ref().ok_or(SmartError::Config)?;
+        let tier = inputs.placed_tier;
+        let pools = &inputs.place.pools;
+        let kind = request_type::classify(inputs.ask);
+        let stored = source.cells(cx.profile.id).await;
+        let mut names: Vec<&String> = Vec::new();
+        for pool in pools.values() {
+            for name in pool {
+                if !names.contains(&name) {
+                    names.push(name);
+                }
+            }
+        }
+        let candidates: Vec<SoftCandidate> = names
+            .into_iter()
+            .filter(|name| {
+                let facts = inputs
+                    .place
+                    .facts
+                    .get(*name)
+                    .copied()
+                    .unwrap_or(GroupFacts::UNKNOWN);
+                facts.healthy
+                    && inputs
+                        .place
+                        .needed_tokens
+                        .is_none_or(|needed| can_hold(facts, needed, inputs.place.window_buffer))
+            })
+            .filter_map(|name| {
+                let group = cx.resolve(name)?.group;
+                let row = crate::router::group_row(cx.snapshot, cx.principal, group)?;
+                let base = prior(&prefs_of(row.routing_preferences.as_ref()), kind).ok()?;
+                let learned = stored
+                    .iter()
+                    .find(|cell| cell.request_type == kind && cell.model == *name);
+                let cell =
+                    learned.map_or(base, |cell| apply(base, cell.alpha_delta, cell.beta_delta));
+                Some(SoftCandidate {
+                    model: name.clone(),
+                    cell,
+                    observed: learned.is_some_and(|cell| cell.total_samples > 0),
+                    tiers: pools
+                        .iter()
+                        .filter(|(_, pool)| pool.contains(name))
+                        .map(|(tier, _)| tier.clone())
+                        .collect(),
+                })
+            })
+            .collect();
+        let input = SoftInput {
+            ladder: inputs.place.ladder,
+            classified_tier: tier,
+            eligible: cfg.adaptive_eligible,
+            weights: &cfg.adaptive_weights,
+            tier_distance_penalty: cfg.tier_distance_penalty,
+            hard_floor: inputs.hard_floor,
+            hard_ceiling: inputs.hard_ceiling,
+        };
+        let picked = {
+            let mut draws = self.draws.lock().unwrap_or_else(PoisonError::into_inner);
+            soft_floor::pick(&candidates, &input, &mut *draws).cloned()
+        };
+        Ok(picked.map(|candidate| {
+            let nearest = candidate
+                .tiers
+                .iter()
+                .min_by_key(|name| {
+                    inputs
+                        .place
+                        .ladder
+                        .severity(name)
+                        .zip(inputs.place.ladder.severity(tier))
+                        .map_or(usize::MAX, |(at, from)| at.abs_diff(from))
+                })
+                .cloned()
+                .unwrap_or_else(|| tier.to_owned());
+            (candidate.model, nearest)
+        }))
     }
 }
 
-/// The first model of the tier's target the caller may use, with the overrides written beside it.
-fn pick<'t>(cx: &SmartCtx<'_>, target: &'t TierTarget) -> Option<(&'t str, TierParams)> {
-    match target {
-        TierTarget::Model(name) => cx
-            .available(name)
-            .then_some((name.as_str(), TierParams::default())),
-        TierTarget::Object { model_name, params } => cx
-            .available(model_name)
-            .then_some((model_name.as_str(), *params)),
-        TierTarget::Pool(entries) => entries.iter().find_map(|entry| pick(cx, entry)),
+/// What the soft floor reads besides the placement input.
+struct SoftPick<'a> {
+    place: &'a PlaceInput<'a>,
+    placed_tier: &'a str,
+    ask: &'a str,
+    hard_floor: Option<&'a str>,
+    hard_ceiling: Option<&'a str>,
+}
+
+fn scope_of<'a>(cx: &'a SmartCtx<'_>) -> Option<SessionScope<'a>> {
+    Some(SessionScope {
+        profile: cx.profile.id,
+        org: cx.principal.org,
+        team: cx.principal.team,
+        session: cx.session_id?,
+    })
+}
+
+/// The groups of each tier the caller may use, in the order the profile lists them.
+fn pools_of(
+    cx: &SmartCtx<'_>,
+    cfg: &ComplexityCfg,
+    ladder: &Ladder,
+) -> BTreeMap<String, Vec<String>> {
+    ladder
+        .names()
+        .iter()
+        .filter_map(|tier| {
+            let mut pool: Vec<String> = Vec::new();
+            for name in cfg.tiers.get(tier)?.model_names() {
+                if cx.available(name) && !pool.iter().any(|known| known == name) {
+                    pool.push(name.to_owned());
+                }
+            }
+            Some((tier.clone(), pool))
+        })
+        .collect()
+}
+
+/// The overrides written beside `group` in the entry of `tier`.
+fn params_of(cfg: &ComplexityCfg, tier: &str, group: &str) -> TierParams {
+    fn find(target: &TierTarget, group: &str) -> Option<TierParams> {
+        match target {
+            TierTarget::Model(name) => (name == group).then(TierParams::default),
+            TierTarget::Object { model_name, params } => (model_name == group).then_some(*params),
+            TierTarget::Pool(entries) => entries.iter().find_map(|entry| find(entry, group)),
+        }
     }
+    cfg.tiers
+        .get(tier)
+        .and_then(|target| find(target, group))
+        .unwrap_or_default()
+}
+
+/// The smallest positive output limit the caller sent under any of its three names.
+fn callers_output_cap(body: &Value) -> Option<u64> {
+    ["max_tokens", "max_completion_tokens", "max_output_tokens"]
+        .iter()
+        .filter_map(|key| body.get(*key).and_then(Value::as_u64))
+        .filter(|cap| *cap > 0)
+        .min()
+}
+
+fn decision_of(placed: &Placed, classified: &Classified, params: TierParams) -> StrategyDecision {
+    let mut decision = StrategyDecision::to(placed.group.clone(), placed.cause);
+    decision.tier = placed.tier.clone();
+    decision.classifier_model = classified.classifier_model.clone();
+    decision.classifier_cost = classified.classifier_cost;
+    decision.classifier_failure = classified.failure;
+    decision.params = params;
+    decision
 }
 
 impl SmartStrategy for ComplexityStrategy {
@@ -106,49 +467,203 @@ impl SmartStrategy for ComplexityStrategy {
             let RouterProfileConfig::Complexity(cfg) = cx.config else {
                 return Err(SmartError::Config);
             };
-            let default = || -> Result<StrategyDecision, SmartError> {
-                let name = cx
-                    .profile
-                    .default_target
-                    .as_deref()
-                    .ok_or(SmartError::NoDefaultTarget)?;
-                Ok(StrategyDecision::to(name, Cause::DefaultModelFallback))
-            };
+            let default =
+                |classified: Option<&Classified>| -> Result<StrategyDecision, SmartError> {
+                    let name = cx
+                        .profile
+                        .default_target
+                        .as_deref()
+                        .ok_or(SmartError::NoDefaultTarget)?;
+                    let mut decision = StrategyDecision::to(name, Cause::DefaultModelFallback);
+                    if let Some(classified) = classified {
+                        decision.classifier_model = classified.classifier_model.clone();
+                        decision.classifier_cost = classified.classifier_cost;
+                        decision.classifier_failure = classified.failure;
+                    }
+                    Ok(decision)
+                };
             let messages = conversation_of(cx.body);
-            let Some(text) = human_asks_newest_first(&messages, &reminder_markers(cfg))
+            let markers = reminder_markers(cfg);
+            let Some(ask) = human_asks_newest_first(&messages, &markers)
                 .into_iter()
                 .next()
             else {
-                return default();
+                return default(None);
             };
-            let scorer = self.scorer(cx.profile, cfg)?;
-            let conversation = Conversation {
-                text: &text,
-                messages: &messages,
-            };
+            let compiled = self.compiled(cx.profile, cfg)?;
+            let ladder = Ladder::of(cfg);
+            let newest = newest_turn_ask(&messages, &markers);
+            let escalation = newest
+                .as_deref()
+                .and_then(|text| matched_escalation_keyword(text, &escalation_keywords(cfg)))
+                .is_some();
+            let stalled = cfg.stall_escalation_enabled
+                && detect_stalled_task(
+                    &messages,
+                    cfg.stall_escalation_window,
+                    cfg.stall_escalation_repeat_threshold,
+                );
+            let plan_extra = cfg.plan_mode_patterns.as_deref().unwrap_or(&[]);
+            let plan_floor = plan_mode_sentinel(cx.body, &messages, plan_extra, &markers)
+                .and(cfg.plan_mode_min_tier.as_deref())
+                .filter(|tier| ladder.severity(tier).is_some());
+
             let classified =
-                classify(cx, cfg, self.classifiers.as_ref(), &scorer, &conversation).await?;
-            let cause = classified.cause;
-            let Some(tier) = classified.tier.as_deref() else {
-                let mut decision = default()?;
-                decision.classifier_model = classified.classifier_model;
-                return Ok(decision);
+                if let Some(tier) = self.held_tier(cx, cfg, &ladder, &messages, &markers).await {
+                    Classified::local(tier, Cause::UserTurnContinuation)
+                } else if let Some(floor) = plan_floor.filter(|floor| ladder.floor_is_top(floor)) {
+                    Classified::local(floor.to_owned(), Cause::PlanMode)
+                } else if let Some((tier, cause)) =
+                    self.keyword_tier(cx, cfg, &compiled, &ladder, &ask).await
+                {
+                    Classified::local(tier, cause)
+                } else if let Some(tier) = cfg
+                    .route_housekeeping_to_cheapest_tier
+                    .then(|| {
+                        let extra = cfg.housekeeping_patterns.as_deref().unwrap_or(&[]);
+                        newest
+                            .as_deref()
+                            .and_then(|text| housekeeping_sentinel(text, extra))
+                            .and_then(|_| ladder.cheapest_configured().map(str::to_owned))
+                    })
+                    .flatten()
+                {
+                    Classified::local(tier, Cause::Housekeeping)
+                } else {
+                    let conversation = Conversation {
+                        text: &ask,
+                        messages: &messages,
+                    };
+                    classify(
+                        cx,
+                        cfg,
+                        self.classifiers.as_ref(),
+                        &compiled.scorer,
+                        &conversation,
+                    )
+                    .await?
+                };
+            let tier = match (classified.tier.as_deref(), plan_floor) {
+                (Some(tier), _) => tier.to_owned(),
+                (None, Some(floor)) => floor.to_owned(),
+                (None, None) => return default(Some(&classified)),
             };
-            let chosen = [Some(tier), cfg.fallback_tier.as_deref()]
-                .into_iter()
+
+            let pools = pools_of(cx, cfg, &ladder);
+            let default_group = cx
+                .profile
+                .default_target
+                .as_deref()
+                .filter(|name| cx.available(name));
+            let mut group_facts_of: BTreeMap<String, Facts> = BTreeMap::new();
+            for name in pools
+                .values()
                 .flatten()
-                .find_map(|name| {
-                    let target = cfg.tiers.get(name)?;
-                    pick(cx, target).map(|(model, params)| (name, model, params))
+                .map(String::as_str)
+                .chain(default_group)
+            {
+                if !group_facts_of.contains_key(name)
+                    && let Some(found) = group_facts(self.env.as_ref(), cx, name).await
+                {
+                    group_facts_of.insert(name.to_owned(), found);
+                }
+            }
+            let facts: BTreeMap<String, GroupFacts> = group_facts_of
+                .iter()
+                .map(|(name, found)| (name.clone(), found.group))
+                .collect();
+            let needed_tokens = if cfg.enable_context_window_escalation {
+                let smallest = facts.values().filter_map(|facts| facts.window).min();
+                let text = prompt_text(cx.body, &messages);
+                let may_not_fit = smallest.is_some_and(|window| {
+                    u64::try_from(text.len()).unwrap_or(u64::MAX)
+                        > (window as f64 * cfg.context_window_escalation_buffer).trunc() as u64
                 });
-            let Some((used_tier, model, params)) = chosen else {
-                return default();
+                if may_not_fit {
+                    count_tokens(self.env.as_ref(), text).await
+                } else {
+                    None
+                }
+            } else {
+                None
             };
-            let mut decision = StrategyDecision::to(model, cause);
-            decision.classifier_model = classified.classifier_model;
-            decision.classifier_cost = classified.classifier_cost;
-            decision.tier = Some(used_tier.to_owned());
-            decision.params = params;
+            let input = PlaceInput {
+                ladder: &ladder,
+                pools: &pools,
+                facts: &facts,
+                fallback_tier: cfg.fallback_tier.as_deref(),
+                default_group,
+                escalation_keyword: escalation,
+                stalled,
+                plan_floor,
+                needed_tokens,
+                window_buffer: cfg.context_window_escalation_buffer,
+                has_images: contains_image(&messages),
+                modality_routing: cfg.modality_routing,
+            };
+            let mut placed =
+                place(&tier, classified.cause, &input).map_err(|error| match error {
+                    PlaceError::NoImageCapableGroup | PlaceError::NoGroup => SmartError::Forbidden,
+                })?;
+            let mut headers = Vec::new();
+            if cfg.adaptive
+                && let Some(placed_tier) = placed.tier.clone()
+            {
+                let capability_decided = matches!(
+                    classified.cause,
+                    Cause::CapabilityClassifier | Cause::CapabilityClassifierFallback
+                );
+                let hard_floor = (placed.context_original_tier.is_some() || capability_decided)
+                    .then_some(placed_tier.as_str())
+                    .or(plan_floor);
+                let hard_ceiling =
+                    (classified.cause == Cause::Housekeeping).then_some(placed_tier.as_str());
+                let inputs = SoftPick {
+                    place: &input,
+                    placed_tier: &placed_tier,
+                    ask: &ask,
+                    hard_floor,
+                    hard_ceiling,
+                };
+                if let Some((model, model_tier)) = self.soft_pick(cx, cfg, &inputs).await? {
+                    headers.push((MODEL_HEADER.to_owned(), model.clone()));
+                    placed.group = model;
+                    placed.tier = Some(model_tier);
+                }
+            }
+            let mut params = placed
+                .tier
+                .as_deref()
+                .map(|tier| params_of(cfg, tier, &placed.group))
+                .unwrap_or_default();
+            if params.max_tokens.is_none() {
+                let ceiling = group_facts_of
+                    .get(&placed.group)
+                    .and_then(|found| found.output_ceiling);
+                params.max_tokens = tier_output_cap(
+                    cfg.max_tokens_from_tier_model,
+                    callers_output_cap(cx.body),
+                    ceiling,
+                )
+                .and_then(|cap| u32::try_from(cap).ok());
+            }
+            if cfg.classification_mode == ClassificationMode::UserTurn
+                && !cx.dry_run
+                && !is_stand_in(placed.cause)
+                && let (Some(sessions), Some(scope), Some(held)) =
+                    (self.sessions.as_ref(), scope_of(cx), placed.tier.as_ref())
+            {
+                let state = SessionState { tier: held.clone() };
+                sessions
+                    .save(
+                        scope,
+                        &state,
+                        Duration::from_secs(cfg.session_affinity_ttl_seconds),
+                    )
+                    .await;
+            }
+            let mut decision = decision_of(&placed, &classified, params);
+            decision.response_headers = headers;
             Ok(decision)
         })
     }

@@ -4,7 +4,7 @@
 use std::time::Duration;
 
 use futures_util::future::BoxFuture;
-use litellm_domain::ids::{ModelGroupId, OrgId};
+use litellm_domain::ids::{ModelGroupId, OrgId, RouterProfileId};
 use litellm_domain::smart_routing::complexity::breaker::Permit;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -87,5 +87,28 @@ pub trait ClassifierBreakers: Send + Sync {
         &'a self,
         key: &'a BreakerKey,
         permit: Permit,
+    ) -> BoxFuture<'a, Result<(), SmartStateError>>;
+}
+
+/// The sealed session state of a complexity router profile (`lgw:cxs`, design §8.24.3), per
+/// profile and organization. The store holds opaque bytes: the application seals them under the
+/// team's data key, so a store never sees a tier or a group.
+pub trait SmartSession: Send + Sync {
+    /// The sealed state of the session. Reading does not extend its life.
+    fn get<'a>(
+        &'a self,
+        profile: RouterProfileId,
+        org: OrgId,
+        session: &'a str,
+    ) -> BoxFuture<'a, Result<Option<Vec<u8>>, SmartStateError>>;
+
+    /// Stores the sealed state for `ttl`, replacing what was there.
+    fn put<'a>(
+        &'a self,
+        profile: RouterProfileId,
+        org: OrgId,
+        session: &'a str,
+        sealed: &'a [u8],
+        ttl: Duration,
     ) -> BoxFuture<'a, Result<(), SmartStateError>>;
 }
