@@ -1,4 +1,5 @@
 import json
+import re
 from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import Final, Protocol, TypeVar
@@ -17,6 +18,7 @@ ANTHROPIC_GOOGLE_CLOUD_NON_REQUEST_PARAMS: Final = frozenset({"workspace_id"})
 GOOGLE_CLOUD_DEPLOYMENT_KWARGS: Final = ("vertex_credentials", "vertex_project")
 _HEADERS_THE_ROUTE_OWNS: Final = frozenset({"x-api-key", "authorization", "anthropic-workspace-id"})
 _MESSAGES_ROUTE: Final = "v1/messages"
+_PROJECT_IN_URL: Final = re.compile(r"/projects/([^/]+)/")
 
 _HeaderValue: Final = TypeVar("_HeaderValue")
 
@@ -40,6 +42,11 @@ def _first_str(sources: tuple[Mapping[str, object], ...], key: str) -> str | Non
 
 def _configured_api_base(api_base: str | None) -> str | None:
     return api_base or get_secret_str("ANTHROPIC_GOOGLE_CLOUD_BASE_URL")
+
+
+def _project_in_url(url: str | None) -> str | None:
+    match: Final = _PROJECT_IN_URL.search(url) if url else None
+    return match.group(1) if match else None
 
 
 def _credentials_of(value: object) -> VERTEX_CREDENTIALS_TYPES | None:
@@ -86,6 +93,9 @@ class GoogleCloudDeployment:
             )
         return self.workspace_id
 
+    def token_project(self, api_base: str | None) -> str | None:
+        return self.project or _project_in_url(_configured_api_base(api_base))
+
     def invoke_base(self, project: str, model: str) -> str:
         return (
             f"{ANTHROPIC_GOOGLE_CLOUD_HOST}/v1/projects/{project}/locations/{ANTHROPIC_GOOGLE_CLOUD_LOCATION}"
@@ -97,15 +107,17 @@ class GoogleCloudDeployment:
 class AnthropicGoogleCloudAuth:
     token_source: GoogleAccessTokenSource
 
-    def access_token(self, api_key: str | None, deployment: GoogleCloudDeployment) -> str:
+    def access_token(self, api_key: str | None, api_base: str | None, deployment: GoogleCloudDeployment) -> str:
         if api_key:
             return api_key
-        return self.token_source.get_access_token(deployment.credentials, deployment.project)[0]
+        return self.token_source.get_access_token(deployment.credentials, deployment.token_project(api_base))[0]
 
-    async def aaccess_token(self, api_key: str | None, deployment: GoogleCloudDeployment) -> str:
+    async def aaccess_token(self, api_key: str | None, api_base: str | None, deployment: GoogleCloudDeployment) -> str:
         if api_key:
             return api_key
-        return (await self.token_source.get_access_token_async(deployment.credentials, deployment.project))[0]
+        return (
+            await self.token_source.get_access_token_async(deployment.credentials, deployment.token_project(api_base))
+        )[0]
 
     def api_base(self, api_base: str | None, deployment: GoogleCloudDeployment, model: str) -> str:
         if configured := _configured_api_base(api_base):

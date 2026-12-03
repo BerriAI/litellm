@@ -110,3 +110,23 @@ def test_api_base_wins_over_the_base_url_env(monkeypatch: pytest.MonkeyPatch) ->
     )
 
     assert url == "https://from-param.example/invoke/v1/messages"
+
+
+def test_the_base_url_env_alone_mints_a_token_when_nothing_names_a_project(monkeypatch: pytest.MonkeyPatch) -> None:
+    for name in ENV_NAMES:
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setenv(
+        "ANTHROPIC_GOOGLE_CLOUD_BASE_URL",
+        URL_TEMPLATE.format(project="url-project", workspace="wrkspc_url").removesuffix("/v1/messages"),
+    )
+    config: Final = AnthropicGoogleCloudConfig(token_source=GoogleTokens(token="ya29.minted", credentials_project=None))
+
+    headers: Final = config.validate_environment(
+        headers={},
+        model="claude-opus-5-5",
+        messages=[{"role": "user", "content": "hi"}],
+        optional_params={},
+        litellm_params={},
+    )
+
+    assert {name.lower(): value for name, value in headers.items()}["authorization"] == "Bearer ya29.minted"
