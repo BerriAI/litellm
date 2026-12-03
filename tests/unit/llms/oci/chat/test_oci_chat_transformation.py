@@ -2281,3 +2281,36 @@ def test_other_oci_models_preserve_system_message_positions(model: str) -> None:
         {"role": "USER", "content": [{"type": "TEXT", "text": "Hello."}]},
         {"role": "SYSTEM", "content": [{"type": "TEXT", "text": "Conversation summary."}]},
     ]
+
+
+def test_generic_model_receives_tool_search_results_as_loaded_tool_lines():
+    messages: Final = [
+        {"role": "user", "content": "find a weather tool"},
+        {
+            "role": "assistant",
+            "content": None,
+            "tool_calls": [
+                {"id": "call_1", "type": "function", "function": {"name": "tool_search", "arguments": "{}"}}
+            ],
+        },
+        {
+            "role": "tool",
+            "tool_call_id": "call_1",
+            "content": [
+                {"type": "tool_reference", "tool_name": "get_weather"},
+                {"type": "tool_reference", "tool_name": "get_forecast"},
+            ],
+        },
+    ]
+
+    request: Final = OCIChatConfig().transform_request(
+        model=TEST_MODEL_NAME,
+        messages=messages,  # pyright: ignore[reportArgumentType]  # literal dicts stand in for the message TypedDicts
+        optional_params={"oci_compartment_id": TEST_COMPARTMENT_ID},
+        litellm_params={},
+        headers={},
+    )
+
+    tool_message: Final = request["chatRequest"]["messages"][-1]
+    assert tool_message["toolCallId"] == "call_1"
+    assert [part["text"] for part in tool_message["content"]] == ["Loaded tool get_weather.\nLoaded tool get_forecast."]

@@ -84,6 +84,7 @@ from .common_utils import (
     inline_refs_outside_root_defs,
     is_encrypted_reasoning_block,
     is_non_content_values_set,
+    is_tool_reference_part,
     is_unsignable_thinking_block,
     native_redacted_thinking_data,
     parse_tool_call_arguments,
@@ -5182,7 +5183,9 @@ def _build_bedrock_tool_result_content_blocks(
         return [BedrockToolResultContentBlock(text=message_content)], False
     if isinstance(message_content, list):
         content_blocks: Final = _parse_bedrock_tool_result_content_list(message_content, drop_params=drop_params)
-        return content_blocks or [BedrockToolResultContentBlock(text="")], False
+        if content_blocks or not any(map(is_tool_reference_part, message_content)):
+            return content_blocks, False
+        return [BedrockToolResultContentBlock(text="")], False
     return [], False
 
 

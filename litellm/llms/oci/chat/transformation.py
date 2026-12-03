@@ -26,6 +26,7 @@ from litellm.litellm_core_utils.prompt_templates.common_utils import (
     merge_consecutive_system_messages,
     messages_with_file_parts_as_image_urls,
     system_messages_first,
+    tool_reference_parts_as_text_in_tool_messages,
 )
 from litellm.litellm_core_utils.reasoning_effort_capability import declared_reasoning_efforts_for_model
 from litellm.litellm_core_utils.reasoning_effort_utils import warn_dropped_reasoning
@@ -732,7 +733,9 @@ class OCIChatConfig(BaseConfig):
                 servingMode=serving_mode,
                 chatRequest=OCIChatRequestPayload(
                     apiFormat=vendor.value,
-                    messages=adapt_messages_to_generic_oci_standard(normalized_messages),
+                    messages=adapt_messages_to_generic_oci_standard(
+                        tool_reference_parts_as_text_in_tool_messages(normalized_messages)
+                    ),
                     **self._get_optional_params(vendor, optional_params, model),
                 ),
             )

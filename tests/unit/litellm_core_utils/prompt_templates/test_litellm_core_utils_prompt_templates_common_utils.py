@@ -851,6 +851,24 @@ def test_a_tool_result_flattened_to_text_names_each_loaded_tool(content: list[ob
     assert convert_content_list_to_str(cast(AllMessageValues, _tool_msg(content))) == flattened
 
 
+@pytest.mark.parametrize(
+    "text_parts",
+    [
+        pytest.param([{"type": "text", "text": "kept"}], id="one-text-part"),
+        pytest.param([{"type": "text", "text": "a"}, {"type": "text", "text": "b"}], id="two-text-parts"),
+        pytest.param([{"type": "input_text", "text": "kept?"}], id="input-text-part"),
+    ],
+)
+def test_a_tool_reference_leaves_the_flattened_text_of_the_other_parts_unchanged(text_parts: list[object]):
+    reference: Final = {"type": "tool_reference", "tool_name": "get_weather"}
+    text_only: Final = convert_content_list_to_str(cast(AllMessageValues, _tool_msg(text_parts)))
+
+    flattened: Final = convert_content_list_to_str(cast(AllMessageValues, _tool_msg([*text_parts, reference])))
+
+    assert text_only
+    assert flattened == f"{text_only}\nLoaded tool get_weather."
+
+
 def test_tool_messages_without_references_pass_through():
     from litellm.litellm_core_utils.prompt_templates.common_utils import (
         tool_reference_parts_as_text_in_tool_messages,
