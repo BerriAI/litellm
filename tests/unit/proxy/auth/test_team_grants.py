@@ -1,4 +1,5 @@
 import pytest
+from pydantic import ValidationError
 
 from litellm.proxy._types import (
     LiteLLM_BudgetTable,
@@ -115,6 +116,30 @@ def test_team_model_aliases_none_without_relation_loaded():
     team.litellm_model_table = None
     assert team_model_aliases(team) is None
     assert team_model_aliases(None) is None
+
+
+@pytest.mark.parametrize("stored_aliases", ["not json", '["a", "b"]', {"fast": 3}])
+def test_strict_team_grants_refuse_malformed_aliases(stored_aliases):
+    team = _full_team(model_aliases=stored_aliases)
+    with pytest.raises(ValidationError, match="model_aliases"):
+        team_grants(team, None, USER_ID, strict=True)
+
+
+def test_strict_team_grants_refuse_missing_named_alias_row():
+    team = _full_team().model_copy(update={"model_id": 1, "litellm_model_table": None})
+    with pytest.raises(ValueError, match="Referenced team model alias row not found"):
+        team_grants(team, None, USER_ID, strict=True)
+
+
+def test_strict_team_grants_refuse_malformed_metadata():
+    team = _full_team().model_copy(update={"metadata": ["invalid"]})
+    with pytest.raises(ValidationError, match="metadata"):
+        team_grants(team, None, USER_ID, strict=True)
+
+
+def test_strict_team_grants_project_stored_json_aliases():
+    team = _full_team(model_aliases='{"fast": "gpt-4o-mini"}')
+    assert team_grants(team, _membership(), USER_ID, strict=True)["team_model_aliases"] == {"fast": "gpt-4o-mini"}
 
 
 def test_team_member_is_the_callers_row_only():

@@ -10,7 +10,7 @@ from collections.abc import Mapping, Sequence
 from types import MappingProxyType
 from typing import Annotated, Final
 
-from pydantic import BeforeValidator, ConfigDict, TypeAdapter, ValidationError
+from pydantic import BeforeValidator, ConfigDict, TypeAdapter, ValidationError, ValidationInfo
 from pydantic.main import IncEx
 from typing_extensions import ReadOnly, TypedDict
 
@@ -29,13 +29,15 @@ _JSON_COLUMNS: Final[Mapping[str, IncEx | bool]] = MappingProxyType(
 )
 
 
-def _decode_model_aliases(value: object) -> object:
+def _decode_model_aliases(value: object, info: ValidationInfo) -> object:
     """``LiteLLM_ModelTable.model_aliases`` is typed ``str | dict``; writers hand Prisma ``json.dumps(...)``, so take both."""
     if not isinstance(value, str):
         return value
     try:
         return _MODEL_ALIASES_ADAPTER.validate_json(value)
     except ValidationError:
+        if info.context is True:
+            raise
         return None
 
 
@@ -160,10 +162,14 @@ async def team_grant_billing_auth_update(
     )
 
 
-def _json_columns(team_object: LiteLLM_TeamTable) -> _TeamJsonColumns:
+def _json_columns(team_object: LiteLLM_TeamTable, *, strict: bool = False) -> _TeamJsonColumns:
+    if strict and team_object.model_id is not None and team_object.litellm_model_table is None:
+        raise ValueError("Referenced team model alias row not found")
     try:
-        return _TeamJsonColumns.model_validate(team_object.model_dump(include=_JSON_COLUMNS))
+        return _TeamJsonColumns.model_validate(team_object.model_dump(include=_JSON_COLUMNS), context=strict)
     except ValidationError:
+        if strict:
+            raise
         return _TeamJsonColumns()
 
 
@@ -178,10 +184,12 @@ def team_grants(
     team_object: LiteLLM_TeamTable | None,
     team_membership: LiteLLM_TeamMembership | None,
     user_id: str | None,
+    *,
+    strict: bool = False,
 ) -> TeamGrants:
     if team_object is None:
         return TeamGrants()
-    json_columns: Final = _json_columns(team_object)
+    json_columns: Final = _json_columns(team_object, strict=strict)
     return TeamGrants(
         team_alias=team_object.team_alias,
         team_tpm_limit=team_object.tpm_limit,
