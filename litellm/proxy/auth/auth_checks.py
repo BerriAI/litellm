@@ -3210,7 +3210,7 @@ async def get_user_object(
         if should_check_db:
             from litellm.proxy import proxy_server
 
-            settings: Final = as_str_mapping(proxy_server.general_settings) or {}
+            settings: Final = proxy_server.general_settings_view()
             lens_configured: Final = LensController.is_lens_setup(settings.get("tracing")) or bool(
                 os.getenv("LENS_URL") and os.getenv("LENS_TRACING_KEY")
             )
