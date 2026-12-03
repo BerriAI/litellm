@@ -315,6 +315,7 @@ from litellm.proxy.guardrails.guardrail_hooks.unified_guardrail.unified_guardrai
     UnifiedLLMGuardrails,
     resolve_endpoint_translation,
 )
+from litellm.proxy.guardrails.shadow_guardrail import ShadowGuardrail
 from litellm.proxy.hooks import PROXY_HOOKS, get_proxy_hook
 from litellm.proxy.hooks.cache_control_check import (  # noqa: F401, RUF100  # legacy module exports
     PROXY_CacheControlCheck,
@@ -791,9 +792,11 @@ def _pipeline_step_streams_live(step: "PipelineStep") -> bool:
     the chunks reach the client. A guardrail that masks response content keeps buffering, since the client would
     already hold the unredacted stream, and a guardrail that is not loaded keeps buffering so the executor's
     not-found outcome settles the stream before release"""
+    callback: Final = PipelineExecutor.find_guardrail_callback(step.guardrail)
+    if callback is not None and callback.shadow_mode:
+        return True
     if not pipeline_step_is_detect_only(step):
         return False
-    callback: Final = PipelineExecutor.find_guardrail_callback(step.guardrail)
     if callback is None or callback.mask_response_content:
         return False
     return not unified_guardrail.resolve_streaming_flag(callback, "streaming_buffer_until_moderated", True)
@@ -3333,13 +3336,32 @@ class ProxyLogging:
         Returns:
             Result from the guardrail execution
         """
+        if callback.shadow_mode:
+            await ShadowGuardrail.run(
+                callback,
+                data,
+                GuardrailEventHooks(hook_type),
+                partial(self._invoke_guardrail_hook, callback, hook_type, user_api_key_dict, call_type, response),
+            )
+            return None
+        return await self._invoke_guardrail_hook(callback, hook_type, user_api_key_dict, call_type, response, data)
+
+    async def _invoke_guardrail_hook(
+        self,
+        callback: CustomGuardrail,
+        hook_type: str,
+        user_api_key_dict: UserAPIKeyAuth | None,
+        call_type: CallTypesLiteral,
+        response: LLMResponseTypes | None,
+        data: dict[str, object],  # mutable-ok: existing guardrail hooks mutate request data
+    ) -> object:
         # Use unified_guardrail if callback has apply_guardrail method
         has_apply_guardrail: Final = routes_through_apply_guardrail(callback)
         use_unified: Final = has_apply_guardrail and not (
             hook_type == "during_call" and getattr(callback, "use_native_during_call_hook", False)
         )
         if use_unified:
-            data["guardrail_to_apply"] = callback
+            data["guardrail_to_apply"] = callback  # rebind-ok: unified hook reads the selected callback here
 
         target: Final = unified_guardrail if use_unified else callback
 
@@ -4540,6 +4562,30 @@ class ProxyLogging:
         user_api_key_auth_dict: UserAPIKeyAuth | dict[str, object] | None,
         call_type: CallTypesLiteral,
     ) -> None:
+        if callback.shadow_mode:
+            await ShadowGuardrail.run(
+                callback,
+                data,
+                GuardrailEventHooks.during_call,
+                partial(
+                    self._invoke_during_call_guardrail,
+                    callback,
+                    user_api_key_dict,
+                    user_api_key_auth_dict,
+                    call_type,
+                ),
+            )
+            return
+        await self._invoke_during_call_guardrail(callback, user_api_key_dict, user_api_key_auth_dict, call_type, data)
+
+    async def _invoke_during_call_guardrail(
+        self,
+        callback: CustomGuardrail,
+        user_api_key_dict: UserAPIKeyAuth | None,
+        user_api_key_auth_dict: UserAPIKeyAuth | dict[str, object] | None,  # mutable-ok: legacy hook contract
+        call_type: CallTypesLiteral,
+        data: dict[str, object],  # mutable-ok: existing guardrail hooks mutate request data
+    ) -> None:
         if (
             routes_through_apply_guardrail(callback)
             and user_api_key_dict is not None
@@ -5310,13 +5356,30 @@ class ProxyLogging:
     async def _post_call_guardrail(
         self, guardrails: "_PostCallGuardrails", callback: CustomGuardrail, response: LLMResponseTypes
     ) -> LLMResponseTypes | None:
-        data: Final = guardrails.data
+        if callback.shadow_mode:
+
+            async def scan(data: dict[str, object]) -> object:  # mutable-ok: disposable hook payload
+                return await self._invoke_post_call_guardrail(
+                    callback, guardrails.user_api_key_dict, copy.deepcopy(response), data
+                )
+
+            await ShadowGuardrail.run(callback, guardrails.data, GuardrailEventHooks.post_call, scan)
+            return None
+        return await self._invoke_post_call_guardrail(callback, guardrails.user_api_key_dict, response, guardrails.data)
+
+    async def _invoke_post_call_guardrail(
+        self,
+        callback: CustomGuardrail,
+        user_api_key_dict: UserAPIKeyAuth,
+        response: LLMResponseTypes,
+        data: dict[str, object],  # mutable-ok: existing guardrail hooks mutate request data
+    ) -> LLMResponseTypes | None:
         if routes_through_apply_guardrail(callback):
             data["guardrail_to_apply"] = callback
             return await self._run_guardrail_with_metrics(  # pyright: ignore[reportReturnType]  # unified hook is untyped
                 callback,
                 unified_guardrail.async_post_call_success_hook(
-                    user_api_key_dict=guardrails.user_api_key_dict,
+                    user_api_key_dict=user_api_key_dict,
                     data=data,
                     response=response,
                 ),
@@ -5326,7 +5389,7 @@ class ProxyLogging:
         return await self._run_guardrail_with_metrics(
             callback,
             callback.async_post_call_success_hook(
-                user_api_key_dict=guardrails.user_api_key_dict,
+                user_api_key_dict=user_api_key_dict,
                 data=data,
                 response=response,
             ),
@@ -5405,6 +5468,18 @@ class ProxyLogging:
         if not scans_mcp_tool_results(callback):
             return
         if callback.should_run_guardrail(data=request_data, event_type=GuardrailEventHooks.post_mcp_call) is not True:
+            return
+        if callback.shadow_mode and isinstance(request_data, dict):
+
+            async def scan(data: dict[str, object]) -> object:  # mutable-ok: disposable hook payload
+                return await handler_cls().process_output_response(
+                    response=copy.deepcopy(run.response),
+                    guardrail_to_apply=callback,
+                    user_api_key_dict=user_api_key_dict,
+                    request_data=data,
+                )
+
+            await ShadowGuardrail.run(callback, request_data, GuardrailEventHooks.post_mcp_call, scan)
             return
         run.hold(
             await self._run_guardrail_with_metrics(
@@ -5557,7 +5632,7 @@ class ProxyLogging:
         expected_keys: Final = ["jsonrpc", "id", "result"]
         return all(key in response for key in expected_keys)
 
-    async def async_post_call_streaming_hook(
+    async def async_post_call_streaming_hook(  # noqa: C901  # keeps per-chunk activation and callback order together
         self,
         data: dict[str, object],
         response: object,
@@ -5629,6 +5704,17 @@ class ProxyLogging:
                     else:
                         _callback = callback
                     if _callback is not None and isinstance(_callback, CustomLogger):
+                        if isinstance(_callback, CustomGuardrail) and _callback.shadow_mode:
+                            if response_str and _overrides_hook(_callback, "async_post_call_streaming_hook"):
+
+                                async def scan(_scratch: Mapping[str, object]) -> object:
+                                    return await _callback.async_post_call_streaming_hook(
+                                        user_api_key_dict=user_api_key_dict,
+                                        response=(str_so_far or "") + response_str,
+                                    )
+
+                                await ShadowGuardrail.run(_callback, data, GuardrailEventHooks.post_call, scan)
+                            continue
                         _drop_token_ids_ahead_of_chunk_check(_callback, response, data)
                         if not response_str:
                             continue
@@ -5642,7 +5728,7 @@ class ProxyLogging:
                     raise e
         return response
 
-    async def async_post_call_streaming_iterator_hook(
+    async def async_post_call_streaming_iterator_hook(  # noqa: C901  # owns the ordered stream layers and their cleanup
         self,
         response,
         user_api_key_dict: UserAPIKeyAuth,
@@ -5693,7 +5779,7 @@ class ProxyLogging:
             )
         )
         drops_token_ids: Final = bool(post_call_pipelines) or any(
-            isinstance(callback, CustomGuardrail) for callback, _ in running_overrides
+            isinstance(callback, CustomGuardrail) and not callback.shadow_mode for callback, _ in running_overrides
         )
         if drops_token_ids:
             _drop_built_stream_token_ids(request_data)
@@ -5715,27 +5801,27 @@ class ProxyLogging:
                 )
                 else kind
             )
-            hook: _StreamIteratorHook[object] = (
-                partial(
-                    resolved_callback.async_post_call_streaming_iterator_hook,
-                    user_api_key_dict=user_api_key_dict,
-                    request_data=request_data,
-                )
+            hook_factory = (
+                partial(resolved_callback.async_post_call_streaming_iterator_hook, user_api_key_dict=user_api_key_dict)
                 if effective_kind == "override"
                 else partial(
                     unified_guardrail.async_post_call_streaming_iterator_hook,
                     user_api_key_dict=user_api_key_dict,
-                    request_data=request_data,
                     guardrail_to_apply=resolved_callback,
                     buffer_until_moderated_default=(kind == "override"),
                 )
             )
-            current_response = self._wrap_streaming_iterator_with_enrichment(
-                resolved_callback,
-                current_response,
-                hook,
-                request_data=request_data,
-            )
+            if isinstance(resolved_callback, CustomGuardrail) and resolved_callback.shadow_mode:
+                current_response = ShadowGuardrail.stream(
+                    resolved_callback, request_data, current_response, hook_factory
+                )
+            else:
+                current_response = self._wrap_streaming_iterator_with_enrichment(
+                    resolved_callback,
+                    current_response,
+                    partial(hook_factory, request_data=request_data),
+                    request_data=request_data,
+                )
             guarded_layers.append(current_response)
 
         pipeline_translation: Final = (

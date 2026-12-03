@@ -928,6 +928,8 @@ class InMemoryGuardrailHandler:
         )
         try:
             for custom_guardrail_callback in created_callbacks:
+                custom_guardrail_callback.shadow_guardrail_id = guardrail_id
+                custom_guardrail_callback.shadow_mode = litellm_params.shadow_mode
                 _configure_callback_scoping(
                     custom_guardrail_callback,
                     guardrail["guardrail_name"],

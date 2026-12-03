@@ -15,6 +15,7 @@ interface GuardrailTableProps {
   isLoading: boolean;
   onDeleteClick: (guardrailId: string, guardrailName: string) => void;
   onGuardrailClick: (id: string) => void;
+  onShadowModeChange?: (id: string, shadowMode: boolean) => Promise<void>;
 }
 
 const DEFAULT_SORTING: SortingState = [{ id: "created_at", desc: true }];
@@ -37,14 +38,15 @@ const GuardrailTable: React.FC<GuardrailTableProps> = ({
   isLoading,
   onDeleteClick,
   onGuardrailClick,
+  onShadowModeChange,
 }) => {
   const { t } = useTranslation();
   const [sorting, setSorting] = useState<SortingState>(DEFAULT_SORTING);
 
-  const columns = useMemo(
-    () => getGuardrailTableColumns({ onGuardrailClick, onDeleteClick, t }),
-    [onGuardrailClick, onDeleteClick, t],
-  );
+  const columns = useMemo(() => {
+    const options = { onGuardrailClick, onDeleteClick, onShadowModeChange, t };
+    return getGuardrailTableColumns(options);
+  }, [onGuardrailClick, onDeleteClick, onShadowModeChange, t]);
 
   return (
     <DataTable
