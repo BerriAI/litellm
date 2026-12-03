@@ -146,7 +146,7 @@ struct World {
 }
 
 async fn world(case: &str, cause: Cause) -> World {
-    let rig = Rig::open(case, Setup::default()).await;
+    let mut rig = Rig::open(case, Setup::default()).await;
     let mut revoked = None;
     for (name, granted) in [("stubbed", true), ("revoked", false)] {
         let group = rig

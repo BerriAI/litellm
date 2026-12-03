@@ -30,8 +30,9 @@ use litellm_domain::smart_routing::complexity::post::{
 use litellm_domain::smart_routing::complexity::soft_floor::{self, SoftCandidate, SoftInput};
 use litellm_domain::smart_routing::decision::Cause;
 use litellm_domain::smart_routing::profile::{
-    ClassificationMode, ComplexityCfg, RouterProfileConfig, RouterProfileRow,
+    ClassificationMode, ComplexityCfg, RouterProfileConfig,
 };
+use litellm_ports::config::RouterProfileRow;
 use litellm_domain::smart_routing::semantic::{DEFAULT_TOP_K, RouteVectors, decide};
 use litellm_domain::smart_routing::tiers::{TierParams, TierTarget};
 use serde_json::Value;
@@ -493,9 +494,10 @@ impl SmartStrategy for ComplexityStrategy {
             let compiled = self.compiled(cx.profile, cfg)?;
             let ladder = Ladder::of(cfg);
             let newest = newest_turn_ask(&messages, &markers);
+            let keywords = escalation_keywords(cfg);
             let escalation = newest
                 .as_deref()
-                .and_then(|text| matched_escalation_keyword(text, &escalation_keywords(cfg)))
+                .and_then(|text| matched_escalation_keyword(text, &keywords))
                 .is_some();
             let stalled = cfg.stall_escalation_enabled
                 && detect_stalled_task(

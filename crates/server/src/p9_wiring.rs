@@ -1911,7 +1911,7 @@ pub(crate) fn smart_routing(
         sealer,
         snapshot,
         retention,
-        adaptive,
+        adaptive: accumulator,
         baseline_counter,
         fingerprint_key,
     } = parts;
@@ -1959,8 +1959,8 @@ pub(crate) fn smart_routing(
                         redis.clone(),
                         keys.clone(),
                     )),
-                    sealer,
-                    Arc::new(SnapshotRetention::new(snapshot, retention)),
+                    Arc::clone(&sealer),
+                    Arc::new(SnapshotRetention::new(snapshot.clone(), retention)),
                 ))
                 .with_adaptive(adaptive)
                 .with_semantic_keywords(keyword_embedder, cfg.smart_routing.semantic_query_timeout),
@@ -1979,14 +1979,8 @@ pub(crate) fn smart_routing(
             keys.clone(),
         )),
         sealer,
-        Arc::new(SnapshotRetention::new(
-            snapshot.clone(),
-            RetentionDefaults {
-                request_log_days: cfg.retention.request_log_days,
-                body_days: cfg.retention.body_days,
-            },
-        )),
-        adaptive,
+        Arc::new(SnapshotRetention::new(snapshot.clone(), retention)),
+        accumulator,
     );
     let baseline_recorder =
         litellm_app::router::smart::baseline_recorder::AutorouterBaselineRecorder::new(
