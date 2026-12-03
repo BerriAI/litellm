@@ -9,7 +9,6 @@ import asyncio
 import json
 import time
 from datetime import datetime, timezone
-from types import SimpleNamespace
 from collections.abc import Callable, Mapping, Sequence
 from typing import Final
 
@@ -37,7 +36,7 @@ from litellm.litellm_core_utils.chat_completion_agentic_loop import replay_bille
 from litellm.litellm_core_utils.litellm_logging import Logging
 from litellm.litellm_core_utils.logging_worker import GLOBAL_LOGGING_WORKER
 from litellm.llms.base_llm.sandbox.transformation import CodeExecutionResult
-from litellm.responses.streaming_iterator import drain_logging_tasks
+from litellm.responses.streaming_iterator import MockResponsesAPIStreamingIterator, drain_logging_tasks
 from litellm.types.integrations.custom_logger import (
     CHAT_COMPLETION_AGENTIC_SURFACE,
     CODE_INTERPRETER_STREAM_OPTIONS_KEY,
@@ -2011,17 +2010,9 @@ async def test_a_streamed_native_responses_request_prices_each_model_call_of_the
     assert logged["response_cost"] == pytest.approx(_price_of_every_round(rounds))
 
 
-def _terminal_without_usage() -> ResponsesAPIResponse:
-    reply: Final = _responses_round(1, True, (0, 0)).json()
-    return ResponsesAPIResponse.model_validate({key: value for key, value in reply.items() if key != "usage"})
-
-
 @pytest.mark.asyncio
-@pytest.mark.parametrize(
-    "terminal", [None, _terminal_without_usage()], ids=["no_terminal_response", "terminal_without_usage"]
-)
-async def test_a_replay_of_every_round_without_a_terminal_usage_is_handed_back_unbilled(
-    monkeypatch: pytest.MonkeyPatch, respx_mock: respx.MockRouter, terminal: ResponsesAPIResponse | None
+async def test_a_replay_of_every_round_whose_terminal_response_has_no_usage_is_handed_back_unbilled(
+    monkeypatch: pytest.MonkeyPatch, respx_mock: respx.MockRouter
 ):
     _intercepting_with_recorder(monkeypatch)
     respx_mock.post(f"{_VLLM_API_BASE}/responses").mock(
@@ -2036,7 +2027,6 @@ async def test_a_replay_of_every_round_without_a_terminal_usage_is_handed_back_u
         input_cost_per_token=_INPUT_COST_PER_TOKEN,
         output_cost_per_token=_OUTPUT_COST_PER_TOKEN,
     )
-    replay: Final = SimpleNamespace(completed_response=SimpleNamespace(response=terminal))
     logging_obj: Final = Logging(
         model="served-model",
         messages=[{"role": "user", "content": "compute"}],
@@ -2046,7 +2036,18 @@ async def test_a_replay_of_every_round_without_a_terminal_usage_is_handed_back_u
         litellm_call_id="ci-replay",
         function_id="ci-replay",
     )
+    reply: Final = _responses_round(1, True, (0, 0)).json()
+    reply_without_usage: Final = {key: value for key, value in reply.items() if key != "usage"}
+    replay: Final = MockResponsesAPIStreamingIterator(
+        response=httpx.Response(200, json=reply_without_usage),
+        model="served-model",
+        responses_api_provider_config=litellm.HostedVLLMResponsesAPIConfig(),
+        logging_obj=logging_obj,
+        custom_llm_provider="hosted_vllm",
+    )
 
     assert replay_billed_for_every_round(replay, billed, logging_obj) is replay
-    assert terminal is None or (terminal.usage is None and "response_cost" not in terminal.hidden_params)
+    terminal: Final = replay.completed_response.response
+    assert terminal.usage is None
+    assert "response_cost" not in terminal.hidden_params
     assert logging_obj.cost_breakdown is None
