@@ -30,6 +30,7 @@
 - `publish`, `write` and `changed_in_place` are the only writers. Each moves `ModelCostVersion`
 - The version is `(id(table), len(table), writes)`, so replacing the dict or changing its size moves it without a writer
   - An in-place value edit does not, so code that edits rows in place calls `changed_in_place()`
+- `model_cost_version()` first applies `scheduled_pricing`: once per UTC hour and per table write it writes every due entry's prices onto its row, moves the version when a price moved and calls the `when_scheduled_prices_move` listeners (a router's own lru caches, which check through `ScheduleCheckedCache` before they answer)
 - Anything derived from the table is cached under the version (`@VersionCached`, `model_cost_version()`), never cleared by hand
 - Compat names exist only so code written against main keeps working. New code never calls them, and they never gain behavior of their own
   - `utils._invalidate_model_cost_lowercase_map` forwards to `changed_in_place`
