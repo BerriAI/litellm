@@ -12,4 +12,5 @@ mod privileged_steps;
 mod redis_loss;
 mod rollback;
 mod rolling;
+mod rolling_sessions;
 mod support;
