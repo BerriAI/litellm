@@ -304,7 +304,19 @@ class ResponseMetadata:
             self.result._hidden_params = self._hidden_params
 
 
-_RESPONSES_CALL_TYPES: Final = frozenset({CallTypes.responses.value, CallTypes.aresponses.value})
+_RESPONSES_CALL_TYPES: Final = frozenset(
+    call_type.value
+    for call_type in (
+        CallTypes.responses,
+        CallTypes.aresponses,
+        CallTypes.compact_responses,
+        CallTypes.acompact_responses,
+        CallTypes.get_responses,
+        CallTypes.aget_responses,
+        CallTypes.cancel_responses,
+        CallTypes.acancel_responses,
+    )
+)
 
 
 def _stamp_responses_usage_cost(result: object) -> None:

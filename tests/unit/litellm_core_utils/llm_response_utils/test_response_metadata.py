@@ -775,7 +775,7 @@ def _stamped_responses_result(call_type: str) -> tuple[ResponsesAPIResponse, Log
     return result, logging_obj
 
 
-@pytest.mark.parametrize("call_type", ["responses", "aresponses"])
+@pytest.mark.parametrize("call_type", ["responses", "aresponses", "compact_responses", "acompact_responses"])
 def test_update_response_metadata_writes_the_bill_to_non_streaming_responses_usage_cost(call_type: str):
     result, logging_obj = _stamped_responses_result(call_type)
 
