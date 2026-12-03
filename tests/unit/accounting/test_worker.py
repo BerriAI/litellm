@@ -325,16 +325,8 @@ def _team_of(delivery: DeliveryProjection) -> tuple[str, ...]:
 
 
 class _TeamLedger:
-    def __init__(
-        self,
-        held_team: str,
-        failure: Exception,
-        *delivery_ids: str,
-        lost_team: str | None = None,
-        payloads: Mapping[str, Mapping[str, object]] = MappingProxyType({}),
-    ) -> None:
+    def __init__(self, held_team: str, failure: Exception, *delivery_ids: str, lost_team: str | None = None) -> None:
         self.held_team = held_team
-        self.payloads = payloads
         self.failure = failure
         self.lost_team = lost_team
         self.order = delivery_ids
@@ -351,8 +343,6 @@ class _TeamLedger:
         )
 
     def _payload(self, delivery_id: str) -> str:
-        if delivery_id in self.payloads:
-            return json.dumps({"request_id": delivery_id, "spend": 0.25, **self.payloads[delivery_id]})
         team: Final = delivery_id.split("-")[0]
         entities: Final = {"api_key": f"{team}-key", "team_id": team}
         return json.dumps({"request_id": delivery_id, "spend": 0.25, "metadata": {"accounting_entities": entities}})
@@ -369,8 +359,6 @@ class _TeamLedger:
             if self.lost_team and any(str(delivery_id).startswith(self.lost_team) for delivery_id in _ids(args[0])):
                 raise ConnectionError("database connection lost")
             return tuple({"delivery_id": delivery_id, "attempts": 0} for delivery_id in _ids(args[0]))
-        if query.startswith("SELECT pg_try_advisory_xact_lock"):
-            return ({"locked": args[0] != self.held_team},)
         if "SET attempts = attempts + 1" in query:
             failed: Final = tuple(str(row["delivery_id"]) for row in _CLAIMED_ROWS.validate_json(str(args[0])))
             self.attempts = MappingProxyType(
@@ -386,9 +374,8 @@ class _TeamLedger:
             raise self.failure
         if "SET state = 'applied'" in query:
             self.pending = self.pending - frozenset(_ids(args[0]))
-        if "SET next_attempt_at" in query:
+        if query.lstrip().startswith("WITH deferred"):
             self.deferred = self.deferred | frozenset(_ids(args[0]))
-            return len(_ids(args[0]))
         return 0
 
     def update_key(self, *, where: object, data: object) -> None:
@@ -408,9 +395,18 @@ async def _lock_teams(transaction: LedgerTransaction, deliveries: tuple[Delivery
 
 
 @pytest.mark.asyncio
-async def test_a_team_whose_lock_is_held_does_not_hold_back_another_teams_spend_in_the_same_flush() -> None:
-    waited: Final = AssertionError("the flush waited on a team lock another worker holds")
-    ledger: Final = _TeamLedger("held", waited, "held-1", "free-1")
+@pytest.mark.parametrize(
+    ("failure", "held_attempts", "held_deferred"),
+    [
+        (_lock_timeout(), 0, True),
+        (TransactionExpiredError("Transaction already closed: the timeout was 60000 ms"), 1, False),
+    ],
+    ids=["lock-timeout", "transaction-expired"],
+)
+async def test_a_team_whose_lock_is_held_does_not_hold_back_another_teams_spend_in_the_same_flush(
+    failure: Exception, held_attempts: int, held_deferred: bool
+) -> None:
+    ledger: Final = _TeamLedger("held", failure, "held-1", "free-1")
     deferred_before: Final = _deferred_total()
 
     await flush_accounting_deliveries(
@@ -421,30 +417,9 @@ async def test_a_team_whose_lock_is_held_does_not_hold_back_another_teams_spend_
 
     assert ledger.pending == {"held-1"}
     assert ledger.spend == {"free-key": 0.25}
-    assert ledger.attempts == {}
-    assert ledger.deferred == {"held-1"}
-    assert _deferred_total() == deferred_before + 1
-
-
-@pytest.mark.asyncio
-async def test_a_member_charge_waits_for_its_accounting_teams_lock_not_the_team_reported_on_the_log() -> None:
-    member_charge: Final = {
-        "metadata": {"accounting_entities": {"api_key": "member-key", "team_id": "held", "user": "member"}},
-        "team_id": "free",
-    }
-    waited: Final = AssertionError("the flush waited on a team lock another worker holds")
-    ledger: Final = _TeamLedger("held", waited, "member-1", "free-1", payloads={"member-1": member_charge})
-
-    await flush_accounting_deliveries(
-        DBSpendUpdateWriter(accounting_clock=lambda: 0.0),
-        _database_over(ledger),
-        ProxyLogging(user_api_key_cache=UserApiKeyCache()),
-    )
-
-    assert ledger.pending == {"member-1"}
-    assert ledger.deferred == {"member-1"}
-    assert ledger.attempts == {}
-    assert ledger.spend == {"free-key": 0.25}
+    assert ledger.attempts.get("held-1", 0) == held_attempts
+    assert ("held-1" in ledger.deferred) is held_deferred
+    assert _deferred_total() == deferred_before + int(held_deferred)
 
 
 @pytest.mark.asyncio
