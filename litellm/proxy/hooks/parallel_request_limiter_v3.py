@@ -387,7 +387,7 @@ def _resolve_deployment_id_group_via_proxy_router(model: str) -> str | None:
     return resolve_deployment_id_group(llm_router, model)
 
 
-def _resolve_model_group_alias_via_proxy_router(model: str) -> str | None:
+def resolve_model_group_alias_via_proxy_router(model: str) -> str | None:
     from litellm.proxy.proxy_server import llm_router
 
     if llm_router is None:
@@ -1206,7 +1206,7 @@ class ParallelRequestLimiterHook(CustomLogger):
         internal_usage_cache: InternalUsageCache,
         time_provider: Callable[[], datetime] | None = None,
         tag_rate_limit_resolver: TagRateLimitResolver = resolve_tag_rate_limits_from_db,
-        model_group_resolver: Callable[[str], str | None] = _resolve_model_group_alias_via_proxy_router,
+        model_group_resolver: Callable[[str], str | None] = resolve_model_group_alias_via_proxy_router,
         deployment_id_group_resolver: Callable[[str], str | None] = _resolve_deployment_id_group_via_proxy_router,
         counted_models_resolver: Callable[[str, str | None], Sequence[str]] = _resolve_counted_models_via_proxy_router,
         media_model_resolver: Callable[[str, str | None], tuple[str, ...]] = _resolve_media_models_via_proxy_router,
@@ -3022,7 +3022,7 @@ def token_rate_limit_type() -> Literal["output", "input", "total"]:
 
 def resolve_rate_limited_model(
     requested_model: str | None,
-    model_group_resolver: Callable[[str], str | None] = _resolve_model_group_alias_via_proxy_router,
+    model_group_resolver: Callable[[str], str | None] = resolve_model_group_alias_via_proxy_router,
 ) -> RateLimitedModel | None:
     if not requested_model:
         return None

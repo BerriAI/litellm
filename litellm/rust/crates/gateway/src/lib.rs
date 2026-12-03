@@ -185,7 +185,12 @@ pub(crate) async fn inference_over(
                     .filter(|_| {
                         callbacks::registration::PROMETHEUS.count_served_spellings(config) > 0
                     })
-                    .map(|metrics| (prometheus::NAME, metrics.to_registered(router.clone()))),
+                    .map(|metrics| {
+                        (
+                            prometheus::NAME,
+                            metrics.to_registered(router.clone(), config),
+                        )
+                    }),
             )
             .collect(),
     );
