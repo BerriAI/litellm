@@ -171,6 +171,7 @@ _JSON_SCHEMA_COLUMN_PATH: Final = (*_VERTEX_REQUEST_COLUMN_PATH, "generation_con
 _MAX_TRACKED_BATCH_COLUMNS: Final = 10_000
 _MAX_BATCH_LINE_PROBLEMS: Final = 10
 _MAX_LISTED_LINES_PER_PROBLEM: Final = 10
+_MAX_LISTED_KEYS: Final = 10
 
 
 class _GcsObjectMetadataJson(TypedDict, total=False):
@@ -1167,6 +1168,12 @@ class _VertexBatchLine:
     columns: tuple[_Columns, ...] = ()
 
 
+@dataclass(frozen=True, slots=True)
+class _UnloadableVertexBatchLine:
+    problem: str
+    columns: tuple[_Columns, ...]
+
+
 _NO_JSON_SCHEMA: Final = _LoadableJsonSchema(
     schema=_EMPTY_JSON_SCHEMA,
     columns=MappingProxyType({}),
@@ -1212,9 +1219,23 @@ def _loadable_json_schema(schema_json: str, drop_params: bool) -> _LoadableJsonS
     )
 
 
+def _listed_key(key: str) -> str:
+    if len(key) <= _BIGQUERY_COLUMN_NAME_MAX_LENGTH:
+        return repr(key)
+    shown: Final = key[:_BIGQUERY_COLUMN_NAME_MAX_LENGTH]
+    return f"{shown!r} (first {len(shown)} of {len(key)} characters)"
+
+
+def _listed_keys(keys: Iterable[str]) -> str:
+    ordered: Final = sorted(keys)
+    shown: Final = f"[{', '.join(map(_listed_key, ordered[:_MAX_LISTED_KEYS]))}]"
+    unlisted: Final = len(ordered) - _MAX_LISTED_KEYS
+    return f"{shown} and {unlisted} more" if unlisted > 0 else shown
+
+
 def _bigquery_refused_keys_message(row: _RefusedKeys, json_schema: _LoadableJsonSchema) -> str:
-    unnamable: Final = sorted(row.unnamable | json_schema.refused.unnamable)
-    case_duplicates: Final = sorted(row.case_duplicates | json_schema.refused.case_duplicates)
+    unnamable: Final = row.unnamable | json_schema.refused.unnamable
+    case_duplicates: Final = row.case_duplicates | json_schema.refused.case_duplicates
     refs_hint: Final = (
         ". Refs into $defs are inlined, so a $ref or $defs left in a json_schema is a recursive ref, a ref to a name "
         "no $defs block defines, a nested $defs block, or a key inside a const, default, enum, or example value"
@@ -1222,13 +1243,15 @@ def _bigquery_refused_keys_message(row: _RefusedKeys, json_schema: _LoadableJson
         else ""
     )
     drop_params_hint: Final = (
-        f". Remove {sorted(json_schema.droppable)}, or set drop_params to drop them" if json_schema.droppable else ""
+        f". Remove {_listed_keys(json_schema.droppable)}, or set drop_params to drop them"
+        if json_schema.droppable
+        else ""
     )
     reasons: Final = (
         *json_schema.problems,
         (
-            f"keys {unnamable} cannot go in a Vertex AI batch, because BigQuery column names take only letters, "
-            "marks, numbers, underscores, dashes, spaces and & % = + : ' < > # |, 1 to "
+            f"keys {_listed_keys(unnamable)} cannot go in a Vertex AI batch, because BigQuery column names take only "
+            "letters, marks, numbers, underscores, dashes, spaces and & % = + : ' < > # |, 1 to "
             f"{_BIGQUERY_COLUMN_NAME_MAX_LENGTH} of them, and no prefix in "
             f"{list(_BIGQUERY_RESERVED_COLUMN_NAME_PREFIXES)} in any case "
             f"(https://cloud.google.com/bigquery/docs/schemas#column_names){refs_hint}{drop_params_hint}"
@@ -1236,8 +1259,8 @@ def _bigquery_refused_keys_message(row: _RefusedKeys, json_schema: _LoadableJson
             else ""
         ),
         (
-            f"keys {case_duplicates} cannot go in a Vertex AI batch, because BigQuery column names in one object, "
-            "or across the objects of one array, must differ by more than case"
+            f"keys {_listed_keys(case_duplicates)} cannot go in a Vertex AI batch, because BigQuery column names in "
+            "one object, or across the objects of one array, must differ by more than case"
             if case_duplicates
             else ""
         ),
@@ -1270,7 +1293,7 @@ def _bigquery_loadable_gemini_line(
     vertex_request_body: Mapping[str, object],
     drop_params: bool,
     loadable_json_schema: Callable[[str, bool], _LoadableJsonSchema],
-) -> _VertexBatchLine:
+) -> _VertexBatchLine | _UnloadableVertexBatchLine:
     """
     Vertex loads a batch file into one BigQuery table where every key of every row is a column, so one key BigQuery
     cannot name fails the whole batch with no error, and the row answers 400 naming every such key instead. Each
@@ -1287,14 +1310,15 @@ def _bigquery_loadable_gemini_line(
         vertex_request_body, None if json_schema is None else _EMPTY_JSON_SCHEMA
     )
     request_columns: Final = _column_keys(without_json_schema, _VERTEX_REQUEST_COLUMN_PATH)
+    columns: Final = (request_columns, loadable.columns)
     message: Final = _bigquery_refused_keys_message(_refused_keys(request_columns), loadable)
     if message:
-        raise ValueError(message)
+        return _UnloadableVertexBatchLine(problem=message, columns=columns)
     request: Final = _with_json_schema_config_in_its_own_column(
         vertex_request_body,
         None if json_schema is None else loadable.schema,
     )
-    return _VertexBatchLine(rows=({"request": request},), columns=(request_columns, loadable.columns))
+    return _VertexBatchLine(rows=({"request": request},), columns=columns)
 
 
 def _openai_batch_jsonl_entry_to_vertex_line(
@@ -1303,7 +1327,7 @@ def _openai_batch_jsonl_entry_to_vertex_line(
     batch_model: str | None = None,
     deployment_params: Mapping[str, object] = MappingProxyType({}),
     loadable_json_schema: Callable[[str, bool], _LoadableJsonSchema] = _loadable_json_schema,
-) -> _VertexBatchLine:
+) -> _VertexBatchLine | _UnloadableVertexBatchLine:
     """
     Transforms a single OpenAI JSONL batch entry into the Vertex rows it maps to, with the BigQuery columns of a
     Gemini row.
@@ -1501,6 +1525,7 @@ def _parse_vertex_batch_output_row(line: str) -> _VertexBatchRow:
 class _RefusedBatchLine:
     lineno: int
     problem: str
+    columns: tuple[_Columns, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -1556,7 +1581,7 @@ def _refused_batch_lines_message(first: _RefusedBatchLine, rest: Iterator[_Verte
         _RefusedBatchLines(linenos_by_problem=MappingProxyType({first.problem: (first.lineno,)})),
     )
     problems: Final = (
-        f"Batch input file {_numbered_lines(linenos)} {problem}"
+        f"Batch input file {_numbered_lines(linenos)} could not be converted to a Vertex AI request: {problem}"
         for problem, linenos in refused.linenos_by_problem.items()
     )
     unlisted: Final = (
@@ -1574,7 +1599,8 @@ class _BatchColumnSpellings:
 
     def _unseen_at(self, column: tuple[_ColumnPath, frozenset[str]]) -> Iterator[tuple[tuple[_ColumnPath, str], str]]:
         path, keys = column
-        return (((path, key.lower()), key) for key in keys.difference(self._seen.get(path, ())))
+        unseen: Final = filter(_is_bigquery_column_name, keys.difference(self._seen.get(path, ())))
+        return (((path, key.lower()), key) for key in unseen)
 
     def clashes(self, columns: Iterable[_Columns]) -> frozenset[tuple[str, str]]:
         column_items: Final = itertools.chain.from_iterable(column.items() for column in columns)
@@ -1598,10 +1624,23 @@ class _BatchColumnSpellings:
 
 def _cross_line_case_clash_problem(clashes: frozenset[tuple[str, str]]) -> str:
     return (
-        f"could not be converted to a Vertex AI request: keys {sorted(key for _, key in clashes)} cannot go in a "
-        f"Vertex AI batch, because earlier lines spell the same columns {sorted(first for first, _ in clashes)}, "
-        "and BigQuery column names across the rows of one batch file must differ by more than case"
+        f"keys {_listed_keys(key for _, key in clashes)} cannot go in a Vertex AI batch, because earlier lines spell "
+        f"the same columns {_listed_keys(first for first, _ in clashes)}, and BigQuery column names across the rows "
+        "of one batch file must differ by more than case"
     )
+
+
+def _with_cross_line_case_clashes(
+    line: _VertexBatchLine | _RefusedBatchLine, lineno: int, clashes: frozenset[tuple[str, str]]
+) -> _RefusedBatchLine:
+    clash: Final = _cross_line_case_clash_problem(clashes)
+    match line:
+        case _VertexBatchLine():
+            return _RefusedBatchLine(lineno, clash)
+        case _RefusedBatchLine(problem=problem):
+            return _RefusedBatchLine(lineno, f"{problem}. {clash}")
+        case _:
+            assert_never(line)
 
 
 class _OpenAIToVertexBatchUploadStream(BaseFileUploadStream):
@@ -1627,7 +1666,7 @@ class _OpenAIToVertexBatchUploadStream(BaseFileUploadStream):
 
     def _vertex_batch_line(self, lineno: int, entry: Mapping[str, object]) -> _VertexBatchLine | _RefusedBatchLine:
         try:
-            return _openai_batch_jsonl_entry_to_vertex_line(
+            line: Final = _openai_batch_jsonl_entry_to_vertex_line(
                 entry,
                 self._map_openai_to_vertex_params,
                 batch_model=self._batch_model,
@@ -1635,19 +1674,21 @@ class _OpenAIToVertexBatchUploadStream(BaseFileUploadStream):
                 loadable_json_schema=self._loadable_json_schema,
             )
         except Exception as e:  # noqa: BLE001  # the 400 names every line that fails, not just the first
-            return _RefusedBatchLine(
-                lineno, f"could not be converted to a Vertex AI request: {_describe_batch_row_error(e)}"
-            )
+            return _RefusedBatchLine(lineno, _describe_batch_row_error(e))
+        match line:
+            case _VertexBatchLine():
+                return line
+            case _UnloadableVertexBatchLine(problem=problem, columns=columns):
+                return _RefusedBatchLine(lineno, problem, columns)
+            case _:
+                assert_never(line)
 
     def _iter_vertex_batch_lines(self) -> Iterator[_VertexBatchLine | _RefusedBatchLine]:
         spellings: Final = _BatchColumnSpellings()
         for lineno, entry in _iter_openai_jsonl_entries(self._openai_file_content):
             line = self._vertex_batch_line(lineno, entry)
-            if isinstance(line, _RefusedBatchLine):
-                yield line
-                continue
             clashes = spellings.clashes(line.columns)
-            yield _RefusedBatchLine(lineno, _cross_line_case_clash_problem(clashes)) if clashes else line
+            yield _with_cross_line_case_clashes(line, lineno, clashes) if clashes else line
 
     def _iter_vertex_rows(self) -> Iterator[Mapping[str, object]]:
         lines: Final = self._iter_vertex_batch_lines()
