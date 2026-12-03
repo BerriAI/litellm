@@ -33,7 +33,8 @@ impl EndUserRepository {
         &self,
         end_user_id: &str,
     ) -> Result<Option<EndUserRecord>, litellm_db::Error> {
-        self.find_with_budget_and_object_permission_on_side(end_user_id, Side::Read).await
+        self.find_with_budget_and_object_permission_on_side(end_user_id, Side::Read)
+            .await
     }
 
     pub async fn find_with_budget_and_object_permission_on_side(

@@ -26,7 +26,11 @@ impl RustProjectRepository {
         use_writer: bool,
     ) -> PyResult<Bound<'py, PyAny>> {
         let repository = Arc::clone(&self.0);
-        let side = if use_writer { litellm_repositories::Side::Writer } else { litellm_repositories::Side::Read };
+        let side = if use_writer {
+            litellm_repositories::Side::Writer
+        } else {
+            litellm_repositories::Side::Read
+        };
         crate::execution::run_async_value(
             py,
             crate::db::for_caller(py, async move {
