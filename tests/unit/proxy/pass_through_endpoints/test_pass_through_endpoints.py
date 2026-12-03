@@ -14601,3 +14601,46 @@ async def test_parse_request_data_by_content_type_reads_json_sent_as_multipart(
     request: Final = _request_with_body("multipart/form-data; boundary=x", body)
 
     assert await _parse_request_data_by_content_type(request) == expected
+
+
+@pytest.mark.parametrize(
+    ("status", "headers", "log_body", "cap", "inspect", "expected"),
+    [
+        (200, {"content-type": "application/json", "content-length": "100"}, True, 512, False, True),
+        (200, {"content-type": "application/json", "content-length": "1024"}, True, 512, False, False),
+        (200, {"content-type": "application/json", "content-length": "1024"}, True, 512, True, True),
+        (200, {"content-type": "application/json", "content-length": "100"}, False, 512, False, False),
+        (200, {"content-type": "application/json", "content-length": "100"}, False, 512, True, True),
+        (200, {"content-type": "application/json", "content-length": "100"}, True, 0, False, False),
+        (500, {"content-type": "application/json", "content-length": "1024"}, False, 0, False, True),
+    ],
+)
+def test_should_buffer_passthrough_response_respects_log_body_and_size_cap(
+    status: int,
+    headers: dict[str, str],
+    log_body: bool,
+    cap: int | None,
+    inspect: bool,
+    expected: bool,
+) -> None:
+    from litellm.proxy.pass_through_endpoints.pass_through_endpoints import _should_buffer_passthrough_response
+
+    response: Final = httpx.Response(status, headers=headers)
+    assert (
+        _should_buffer_passthrough_response(
+            response,
+            log_body=log_body,
+            max_logged_response_bytes=cap,
+            requires_body_inspection=inspect,
+        )
+        is expected
+    )
+
+
+def test_pass_through_generic_endpoint_log_body_defaults_true_and_accepts_false() -> None:
+    from litellm.proxy._types import PassThroughGenericEndpoint
+
+    default_ep: Final = PassThroughGenericEndpoint(path="/default", target="https://example.test")
+    assert default_ep.log_body is True
+    disabled_ep: Final = PassThroughGenericEndpoint(path="/quiet", target="https://example.test", log_body=False)
+    assert disabled_ep.log_body is False

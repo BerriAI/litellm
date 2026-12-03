@@ -603,3 +603,103 @@ async def test_a_streamed_background_create_that_ran_to_completion_records_no_cr
 
     assert creators.rows == {}
     assert not fetch.request.done()
+
+
+def test_bounded_stream_buffer_keeps_head_and_tail_and_evicts_middle():
+    from litellm.proxy.pass_through_endpoints.streaming_handler import _BoundedStreamBuffer
+
+    buf: Final = _BoundedStreamBuffer(max_bytes=20)
+    buf.append(b"HEAD-12345")
+    buf.append(b"MIDDLE-DROPPED-BYTES" * 5)
+    buf.append(b"TAIL-67890")
+
+    chunks: Final = buf.to_chunks()
+    joined: Final = b"".join(chunks)
+    assert buf.truncated is True
+    assert buf.total_bytes == 10 + 100 + 10
+    assert b"HEAD-12345" in joined
+    assert b"TAIL-67890" in joined
+    assert b"MIDDLE" not in joined
+    assert len(joined) <= 21
+
+
+def test_bounded_stream_buffer_zero_and_none_caps():
+    from litellm.proxy.pass_through_endpoints.streaming_handler import _BoundedStreamBuffer
+
+    zero: Final = _BoundedStreamBuffer(max_bytes=0)
+    zero.append(b"abcdef")
+    assert zero.total_bytes == 6
+    assert zero.truncated is True
+    assert zero.to_chunks() == []
+
+    unlimited: Final = _BoundedStreamBuffer(max_bytes=None)
+    unlimited.append(b"abc")
+    unlimited.append(b"def")
+    assert unlimited.total_bytes == 6
+    assert unlimited.truncated is False
+    assert unlimited.to_chunks() == [b"abcdef"]
+
+
+@pytest.mark.asyncio
+async def test_chunk_processor_bounds_logged_bytes_while_relaying_full_stream():
+    captured: list[list[bytes]] = []
+
+    async def capture_logging(
+        *,
+        litellm_logging_obj: LiteLLMLoggingObj,
+        passthrough_success_handler_obj: PassThroughEndpointLogging,
+        url_route: str,
+        request_body: dict[str, object],
+        endpoint_type: EndpointType,
+        start_time: datetime,
+        raw_bytes: list[bytes],
+        end_time: datetime,
+    ) -> None:
+        captured.append(list(raw_bytes))
+
+    chunks: Final = (
+        b"event: start\ndata: FIRST\n\n",
+        b"event: delta\ndata: " + (b"M" * 400) + b"\n\n",
+        b"event: done\ndata: LAST\n\n",
+    )
+
+    class _AsyncChunks(httpx.AsyncByteStream):
+        async def __aiter__(self):
+            for c in chunks:
+                yield c
+
+    response: Final = httpx.Response(
+        200, stream=_AsyncChunks(), request=httpx.Request("POST", "https://example.test/stream")
+    )
+    now: Final = datetime(2026, 1, 1, 0, 0, 0)
+    logging_obj: Final = LiteLLMLoggingObj(
+        model="passthrough",
+        messages=[],
+        stream=True,
+        call_type="pass_through_endpoint",
+        start_time=now,
+        litellm_call_id="bounded-stream-test",
+        function_id="test",
+    )
+    relayed: list[bytes] = []
+    async for part in PassThroughStreamingHandler.chunk_processor(
+        response=response,
+        request_body={},
+        litellm_logging_obj=logging_obj,
+        endpoint_type=EndpointType.GENERIC,
+        start_time=now,
+        passthrough_success_handler_obj=PassThroughEndpointLogging(),
+        url_route="https://example.test/stream",
+        route_streaming_logging=capture_logging,
+        max_logged_bytes=64,
+    ):
+        relayed.append(part)
+
+    await GLOBAL_LOGGING_WORKER.flush()
+    assert b"".join(relayed) == b"".join(chunks)
+    assert len(captured) == 1
+    logged: Final = b"".join(captured[0])
+    assert b"FIRST" in logged
+    assert b"LAST" in logged
+    assert b"M" * 100 not in logged
+    assert len(logged) <= 65

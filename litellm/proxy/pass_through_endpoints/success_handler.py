@@ -13,6 +13,7 @@ import httpx
 from pydantic import TypeAdapter
 from typing_extensions import ReadOnly, TypedDict
 
+import litellm
 from litellm._logging import verbose_proxy_logger
 from litellm.constants import (
     AZURE_SPEECH_CUSTOM_LLM_PROVIDER,
@@ -261,16 +262,22 @@ def _finishes_despite_cancellation_when_finalizing(
     return handle
 
 
-def _safe_response_text(httpx_response: httpx.Response) -> str:
+def _safe_response_text(httpx_response: httpx.Response, *, max_bytes: int | None = -1) -> str:
     """
     Streamed passthrough responses are relayed to the client without being read
     into memory, so accessing .text on them raises ResponseNotRead. Their body is
     intentionally uninspected; log an empty string instead of failing the row.
     """
     try:
-        return httpx_response.text
+        raw: Final = httpx_response.content
     except httpx.ResponseNotRead:
         return ""
+    resolved_cap: Final[int | None] = (
+        litellm.pass_through_max_logged_response_bytes if max_bytes == -1 else max_bytes
+    )
+    if resolved_cap is not None and len(raw) > resolved_cap:
+        return ""
+    return httpx_response.text
 
 
 def _websocket_frames(
@@ -1006,6 +1013,7 @@ class PassThroughEndpointLogging:
         passthrough_logging_payload: PassthroughStandardLoggingPayload,
         custom_llm_provider: str | None = None,
         finalize_before_dispatch: bool = False,
+        log_body: bool = True,
         **kwargs: object,
     ) -> None:
         logging_obj.model_call_details["passthrough_logging_payload"] = passthrough_logging_payload
@@ -1093,6 +1101,7 @@ class PassThroughEndpointLogging:
                 custom_llm_provider=custom_llm_provider,
                 finalize_before_dispatch=finalize_before_dispatch,
                 background_response_settled_before=leaves_the_caller_unbilled(settlement),
+                log_body=log_body,
                 forwarded=kwargs,
             )
             await self.register_background_response_create(
@@ -1121,6 +1130,7 @@ class PassThroughEndpointLogging:
         finalize_before_dispatch: bool,
         background_response_settled_before: bool,
         forwarded: Mapping[str, object],
+        log_body: bool = True,
     ) -> bool:
         try:
             normalized_llm_passthrough_logging_payload: Final = self.normalize_llm_passthrough_logging_payload(
@@ -1146,7 +1156,7 @@ class PassThroughEndpointLogging:
             "standard_logging_response_object"
         ]
         standard_logging_response_object: Final[PassThroughEndpointLoggingResultValues] = (
-            StandardPassThroughResponseObject(response=_safe_response_text(httpx_response))
+            StandardPassThroughResponseObject(response="" if not log_body else _safe_response_text(httpx_response))
             if normalized_response_object is None
             else normalized_response_object
         )

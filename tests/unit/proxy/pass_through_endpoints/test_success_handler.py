@@ -866,3 +866,13 @@ async def test_completed_passthrough_cancellation_preserves_accounting(
     assert reservation["finalized"] is True
     for key in ("spend:key:pass-through-key", "spend:team:pass-through-team"):
         assert counters.get_local(key) == pytest.approx(1.98)
+
+
+def test_safe_response_text_returns_empty_when_body_exceeds_max_bytes() -> None:
+    from litellm.proxy.pass_through_endpoints.success_handler import _safe_response_text
+
+    small: Final = httpx.Response(200, content=b'{"ok": true}')
+    large: Final = httpx.Response(200, content=b'{"b64": "' + (b"A" * 2048) + b'"}')
+    assert _safe_response_text(small, max_bytes=512) == '{"ok": true}'
+    assert _safe_response_text(large, max_bytes=512) == ""
+    assert _safe_response_text(large, max_bytes=None).startswith('{"b64": "')

@@ -7,6 +7,7 @@ from typing import Final, Literal, Protocol
 import httpx
 from pydantic import TypeAdapter
 
+import litellm
 from litellm._logging import verbose_proxy_logger
 from litellm.litellm_core_utils.asyncify import asyncify
 from litellm.litellm_core_utils.core_helpers import (
@@ -56,6 +57,75 @@ from .success_handler import PassThroughEndpointLogging
 
 _JSON_OBJECT: Final = TypeAdapter(Mapping[str, object])
 _REQUEST_FIELDS: Final = TypeAdapter(dict[str, object])
+
+
+class _BoundedStreamBuffer:
+    __slots__ = ("_head", "_head_limit", "_max_bytes", "_tail", "_tail_limit", "_total_bytes", "_truncated")
+
+    def __init__(self, max_bytes: int | None) -> None:
+        self._max_bytes: Final[int | None] = max_bytes
+        head_limit: Final[int] = 0 if (max_bytes is None or max_bytes <= 0) else max_bytes // 2
+        self._head_limit: Final[int] = head_limit
+        self._tail_limit: Final[int] = 0 if (max_bytes is None or max_bytes <= 0) else max_bytes - head_limit
+        self._head: Final = bytearray()
+        self._tail: Final = bytearray()
+        self._total_bytes = 0
+        self._truncated = False
+
+    @property
+    def total_bytes(self) -> int:
+        return self._total_bytes
+
+    @property
+    def truncated(self) -> bool:
+        return self._truncated
+
+    def append(self, chunk: bytes) -> None:
+        if not chunk:
+            return
+        self._total_bytes += len(chunk)
+        if self._max_bytes is None:
+            self._head.extend(chunk)
+            return
+        if self._max_bytes <= 0:
+            self._truncated = True
+            return
+
+        remaining_head: Final = self._head_limit - len(self._head)
+        if remaining_head > 0:
+            self._head.extend(chunk[:remaining_head])
+        overflow: Final = chunk[remaining_head:] if remaining_head > 0 else chunk
+
+        if not overflow:
+            return
+
+        if len(self._tail) + len(overflow) > self._tail_limit:
+            self._truncated = True
+
+        if self._tail_limit == 0:
+            self._truncated = True
+            return
+
+        if len(overflow) >= self._tail_limit:
+            self._tail.clear()
+            self._tail.extend(overflow[-self._tail_limit :])
+            return
+
+        self._tail.extend(overflow)
+        excess: Final = len(self._tail) - self._tail_limit
+        if excess > 0:
+            del self._tail[:excess]
+
+    def to_chunks(self) -> list[bytes]:
+        if not self._head and not self._tail:
+            return []
+        if not self._truncated:
+            if self._head and self._tail:
+                return [bytes(self._head), bytes(self._tail)]
+            return [bytes(self._head or self._tail)]
+        if self._head and self._tail:
+            return [bytes(self._head), b"\n", bytes(self._tail)]
+        return [bytes(self._head or self._tail)]
 
 
 class RouteStreamingLogging(Protocol):
@@ -203,12 +273,20 @@ class PassThroughStreamingHandler:
         url_route: str,
         route_streaming_logging: RouteStreamingLogging | None = None,
         on_upstream_error: Callable[[Exception], object] = lambda _: None,
+        log_body: bool = True,
+        max_logged_bytes: int | None = -1,
     ):
         resolved_route_streaming_logging: Final[RouteStreamingLogging] = (
             route_streaming_logging or PassThroughStreamingHandler.route_streaming_logging_to_handler
         )
         PassThroughStreamingHandler._retain_anthropic_response_headers(response, endpoint_type, litellm_logging_obj)
-        raw_bytes: Final[list[bytes]] = []
+        configured_cap: Final[int | None] = (
+            litellm.pass_through_max_logged_response_bytes if max_logged_bytes == -1 else max_logged_bytes
+        )
+        effective_cap: Final[int | None] = (
+            0 if (not log_body and endpoint_type == EndpointType.GENERIC) else configured_cap
+        )
+        stream_buffer: Final = _BoundedStreamBuffer(effective_cap)
         resolved_request_body: Final[dict[str, object]] = request_body or {}
 
         def _build_logging_coroutine() -> Coroutine[None, None, None]:
@@ -219,7 +297,7 @@ class PassThroughStreamingHandler:
                 request_body=resolved_request_body,
                 endpoint_type=endpoint_type,
                 start_time=start_time,
-                raw_bytes=raw_bytes,
+                raw_bytes=stream_buffer.to_chunks(),
                 end_time=datetime.now(),
             )
 
@@ -253,7 +331,7 @@ class PassThroughStreamingHandler:
             if not cost_injection_active:
                 # Hot path: just buffer for end-of-stream logging and forward.
                 async for chunk in response.aiter_bytes():
-                    raw_bytes.append(chunk)
+                    stream_buffer.append(chunk)
                     PassThroughStreamingHandler._stamp_first_chunk_if_needed(litellm_logging_obj)
                     if tinyfish_scan_active:
                         complete_frames, tinyfish_pending = split_complete_sse_frames(tinyfish_pending + chunk)
@@ -276,7 +354,7 @@ class PassThroughStreamingHandler:
                 resolved_model_name: Final[str] = model_name
                 pending = b""
                 async for chunk in response.aiter_bytes():
-                    raw_bytes.append(chunk)
+                    stream_buffer.append(chunk)
                     PassThroughStreamingHandler._stamp_first_chunk_if_needed(litellm_logging_obj)
                     complete_frames, pending = split_complete_sse_frames(pending + chunk)
                     if complete_frames:
@@ -296,7 +374,7 @@ class PassThroughStreamingHandler:
             # upstream exceptions log a failure instead (LIT-3798).
             if (
                 getattr(litellm_logging_obj, "_on_deferred_stream_complete", None) is not None
-                and raw_bytes
+                and stream_buffer.total_bytes > 0
                 and response.status_code < 400
             ):
                 logging_scheduled = True
@@ -311,7 +389,7 @@ class PassThroughStreamingHandler:
                     litellm_logging_obj=litellm_logging_obj,
                     endpoint_type=endpoint_type,
                     request_body=resolved_request_body,
-                    raw_bytes=raw_bytes,
+                    raw_bytes=stream_buffer.to_chunks(),
                     exception=e,
                     stream_context=PassThroughStreamContext(
                         passthrough_success_handler_obj=passthrough_success_handler_obj,
@@ -328,19 +406,20 @@ class PassThroughStreamingHandler:
             # the caller before this generator starts (see
             # _log_passthrough_upstream_failure); logging them again here as
             # a success would double-log the same request.
-            if not logging_scheduled and raw_bytes and response.status_code < 400:
+            collected_chunks: Final = stream_buffer.to_chunks()
+            if not logging_scheduled and stream_buffer.total_bytes > 0 and response.status_code < 400:
                 logging_scheduled = True
                 superseded_error_event: Final = (
                     None
                     if stream_ended
-                    else PassThroughStreamingHandler._error_frame_closed_at(endpoint_type, raw_bytes)
+                    else PassThroughStreamingHandler._error_frame_closed_at(endpoint_type, collected_chunks)
                 )
                 try:
                     await PassThroughStreamingHandler._schedule_stream_end_logging(
                         litellm_logging_obj=litellm_logging_obj,
                         endpoint_type=endpoint_type,
                         request_body=resolved_request_body,
-                        raw_bytes=tuple(raw_bytes),
+                        raw_bytes=tuple(collected_chunks),
                         error_event=superseded_error_event,
                         success_logging=_build_logging_coroutine,
                     )
@@ -352,7 +431,7 @@ class PassThroughStreamingHandler:
                 passthrough_success_handler_obj=passthrough_success_handler_obj,
                 endpoint_type=endpoint_type,
                 response=response,
-                raw_bytes=raw_bytes,
+                raw_bytes=collected_chunks,
                 request_body=resolved_request_body,
                 litellm_logging_obj=litellm_logging_obj,
                 url_route=url_route,
@@ -734,7 +813,9 @@ class PassThroughStreamingHandler:
 
         if standard_logging_response_object is None:
             standard_logging_response_object = StandardPassThroughResponseObject(
-                response=f"cannot parse chunks to standard response object. Chunks={all_chunks}"
+                response=""
+                if not all_chunks
+                else f"cannot parse chunks to standard response object. Chunks={all_chunks}"
             )
         return standard_logging_response_object, kwargs
 
@@ -782,7 +863,8 @@ class PassThroughStreamingHandler:
         # errors="replace" so a stream cut mid-multibyte-sequence (client disconnect)
         # still decodes and logs the usage events already received, instead of raising
         # and dropping the whole request from SpendLogs
-        combined_str: Final = b"".join(raw_bytes).decode("utf-8", errors="replace")
+        joined: Final = raw_bytes[0] if len(raw_bytes) == 1 else b"".join(raw_bytes)
+        combined_str: Final = joined.decode("utf-8", errors="replace")
 
         # Split by newlines and filter out empty lines
         lines: Final = [line.strip() for line in combined_str.split("\n") if line.strip()]
