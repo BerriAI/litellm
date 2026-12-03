@@ -2522,39 +2522,42 @@ if MCP_AVAILABLE:
         )
         return mcp_servers[0] if reauthorizes else None
 
-    def _normalize_sdk_envelope_error(send: Send) -> Send:
+    class _SDKEnvelopeErrorResponder:
         """Normalize the SDK's HTTP 400 envelope-validation response (python-sdk#3557)."""
-        pending_start: Message | None = None
 
-        async def wrapped_send(message: Message) -> None:
-            nonlocal pending_start
+        def __init__(self, send: Send) -> None:
+            self.send: Final = send
+            self.pending_start: Message | None = None
+
+        async def __call__(self, message: Message) -> None:
             if message["type"] == "http.response.start" and message["status"] == 400:
-                pending_start = message
+                self.pending_start = message
                 return
-            if pending_start is not None:
-                # The SDK emits transport errors as a single JSON response. A
-                # streaming response or a different error passes through intact.
-                if message["type"] == "http.response.body" and not message.get("more_body", False):
-                    try:
-                        error = JSONRPCError.model_validate_json(message.get("body", b""))
-                    except ValidationError:
-                        pass
-                    else:
-                        if error.error.code == INVALID_PARAMS and error.error.message.startswith("Validation error: "):
-                            body = JSONResponse(
-                                {
-                                    "jsonrpc": "2.0",
-                                    "id": error.id,
-                                    "error": {"code": INVALID_REQUEST, "message": "Invalid Request"},
-                                }
-                            ).body
-                            message = {**message, "body": body}
-                            MutableHeaders(scope=pending_start)["content-length"] = str(len(body))
-                await send(pending_start)
-                pending_start = None
-            await send(message)
+            start: Final = self.pending_start
+            if start is None:
+                await self.send(message)
+                return
+            self.pending_start = None
+            body_frame: Final = self._normalize_body(start, message)
+            await self.send(start)
+            await self.send(body_frame)
 
-        return wrapped_send
+        @staticmethod
+        def _normalize_body(start: Message, message: Message) -> Message:
+            # The SDK emits transport errors as a single JSON response.
+            if message["type"] != "http.response.body" or message.get("more_body", False):
+                return message
+            try:
+                error: Final = JSONRPCError.model_validate_json(message.get("body", b""))
+            except ValidationError:
+                return message
+            if error.error.code != INVALID_PARAMS or not error.error.message.startswith("Validation error: "):
+                return message
+            body: Final = JSONResponse(
+                {"jsonrpc": "2.0", "id": error.id, "error": {"code": INVALID_REQUEST, "message": "Invalid Request"}}
+            ).body
+            MutableHeaders(scope=start)["content-length"] = str(len(body))
+            return {**message, "body": body}
 
     async def handle_streamable_http_mcp(scope: Scope, receive: Receive, send: Send) -> None:
         """Handle MCP requests through StreamableHTTP."""
@@ -2901,7 +2904,7 @@ if MCP_AVAILABLE:
                             status_code=400,
                         )(scope, receive, send)
                         return
-                    await target_manager.handle_request(scope, receive, _normalize_sdk_envelope_error(local_send))
+                    await target_manager.handle_request(scope, receive, _SDKEnvelopeErrorResponder(local_send))
                     if use_stateful and session_id and scope.get("method") == "DELETE":
                         _remove_stateful_session_tracking(session_id)
 
