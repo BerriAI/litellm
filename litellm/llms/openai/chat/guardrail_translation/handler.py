@@ -1311,9 +1311,8 @@ class OpenAIChatCompletionsHandler(BaseTranslation):
             if (name, arguments) == before:
                 continue
             head, *tail = fragments
-            head_payload = _fragment_payload(head)
-            head_payload.name = name
-            setattr(head_payload, _payload_text_field(head), arguments)
+            _fragment_payload(head).name = name
+            setattr(_fragment_payload(head), _payload_text_field(head), arguments)
             for fragment in tail:
                 setattr(_fragment_payload(fragment), _payload_text_field(fragment), "")
 
