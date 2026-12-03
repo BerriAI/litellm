@@ -27,19 +27,26 @@ from litellm.integrations.custom_logger import CustomLogger
 from litellm.integrations.email_templates.email_footer import EMAIL_FOOTER
 from litellm.integrations.email_templates.key_created_email import (
     KEY_CREATED_EMAIL_TEMPLATE,
+    KEY_CREATED_INSTRUCTIONS,
+    KEY_CREATED_MESSAGE,
 )
 from litellm.integrations.email_templates.key_expiring_email import KEY_EXPIRING_EMAIL_TEMPLATE
 from litellm.integrations.email_templates.key_rotated_email import (
     KEY_ROTATED_EMAIL_TEMPLATE,
+    KEY_ROTATED_INSTRUCTIONS,
+    KEY_ROTATED_MESSAGE,
 )
 from litellm.integrations.email_templates.templates import (
     MAX_BUDGET_ALERT_EMAIL_TEMPLATE,
     SOFT_BUDGET_ALERT_EMAIL_TEMPLATE,
+    TEAM_MAX_BUDGET_ALERT_EMAIL_TEMPLATE,
     TEAM_MEMBER_MAX_BUDGET_ALERT_EMAIL_TEMPLATE,
     TEAM_SOFT_BUDGET_ALERT_EMAIL_TEMPLATE,
 )
 from litellm.integrations.email_templates.user_invitation_email import (
     USER_INVITATION_EMAIL_TEMPLATE,
+    USER_INVITATION_INSTRUCTIONS,
+    USER_INVITATION_MESSAGE,
 )
 from litellm.proxy._types import (
     CallInfo,
@@ -47,6 +54,9 @@ from litellm.proxy._types import (
     Litellm_EntityType,
     UserAPIKeyAuth,
     WebhookEvent,
+)
+from litellm.proxy.common_utils.budget_alerts import (
+    parse_budget_alert_recipients as _parse_email_list,
 )
 from litellm.repositories.table_repositories import InvitationLinkRepository
 from litellm.repositories.user_repository import UserRepository
@@ -56,19 +66,37 @@ from litellm.types.integrations.slack_alerting import LITELLM_LOGO_URL
 _BUDGET_ALERT_CLAIMS_TARGET: Final = "budget_alert_claims"
 
 
+def _render_email_body(
+    template: str, default_message: str, default_instructions: str, params: EmailParams, **event_values: str
+) -> str:
+    values: Final = dict(
+        email_logo_url=params.logo_url,
+        recipient_email=params.recipient_email,
+        base_url=params.base_url,
+        email_support_contact=params.support_contact,
+        email_footer=params.signature,
+        **event_values,
+    )
+
+    def render_copy(custom: str | None, default: str) -> str:
+        if custom is None:
+            return default.format(**values)
+        escaped: Final = "<br>".join(html.escape(custom).splitlines())
+        return f"<p>{escaped}</p>"
+
+    return template.format(
+        **values,
+        message=render_copy(params.message, default_message),
+        instructions=render_copy(params.instructions, default_instructions),
+    )
+
+
 def _max_budget_alert_id(user_info: CallInfo) -> str:
+    if user_info.event_group == Litellm_EntityType.TEAM:
+        return f"team:{user_info.team_id}"
     if user_info.event_group == Litellm_EntityType.TEAM_MEMBER:
         return f"team_member:{user_info.user_id}:{user_info.team_id}"
     return user_info.token or user_info.user_id or "default_id"
-
-
-def _parse_email_list(raw) -> List[str]:
-    """Parse emails from a list or comma-separated string."""
-    if isinstance(raw, list):
-        return [e.strip() for e in raw if isinstance(e, str) and e.strip()]
-    elif isinstance(raw, str):
-        return [e.strip() for e in raw.split(",") if e.strip()]
-    return []
 
 
 class BaseEmailLogger(CustomLogger):
@@ -111,13 +139,12 @@ class BaseEmailLogger(CustomLogger):
             f"send_user_invitation_email_event: {json.dumps(event, indent=4, default=str)}"
         )
 
-        email_html_content = USER_INVITATION_EMAIL_TEMPLATE.format(
-            email_logo_url=email_params.logo_url,
-            recipient_email=email_params.recipient_email,
+        email_html_content = _render_email_body(
+            USER_INVITATION_EMAIL_TEMPLATE,
+            USER_INVITATION_MESSAGE,
+            USER_INVITATION_INSTRUCTIONS,
+            email_params,
             invitation_link=email_params.base_url,
-            base_url=email_params.base_url,
-            email_support_contact=email_params.support_contact,
-            email_footer=email_params.signature,
         )
 
         await self.send_email(
@@ -130,7 +157,10 @@ class BaseEmailLogger(CustomLogger):
         pass
 
     async def send_key_created_email(
-        self, send_key_created_email_event: SendKeyCreatedEmailEvent
+        self,
+        send_key_created_email_event: SendKeyCreatedEmailEvent,
+        *,
+        await_delivery: bool = False,
     ):
         """
         Send email to user after creating key for the user
@@ -158,23 +188,22 @@ class BaseEmailLogger(CustomLogger):
             else "[Key hidden for security - retrieve from dashboard]"
         )
 
-        email_html_content = KEY_CREATED_EMAIL_TEMPLATE.format(
-            email_logo_url=email_params.logo_url,
-            recipient_email=email_params.recipient_email,
+        email_html_content = _render_email_body(
+            KEY_CREATED_EMAIL_TEMPLATE,
+            KEY_CREATED_MESSAGE,
+            KEY_CREATED_INSTRUCTIONS,
+            email_params,
             key_budget=self._format_key_budget(send_key_created_email_event.max_budget),
             key_token=key_token_display,
-            base_url=email_params.base_url,
-            email_support_contact=email_params.support_contact,
-            email_footer=email_params.signature,
         )
 
-        await self.send_email(
+        send = self.send_email_and_confirm if await_delivery else self.send_email
+        await send(
             from_email=self.DEFAULT_LITELLM_EMAIL,
             to_email=[email_params.recipient_email],
             subject=email_params.subject,
             html_body=email_html_content,
         )
-        pass
 
     async def send_key_expiring_email(
         self,
@@ -239,14 +268,13 @@ class BaseEmailLogger(CustomLogger):
             else "[Key hidden for security - retrieve from dashboard]"
         )
 
-        email_html_content = KEY_ROTATED_EMAIL_TEMPLATE.format(
-            email_logo_url=email_params.logo_url,
-            recipient_email=email_params.recipient_email,
+        email_html_content = _render_email_body(
+            KEY_ROTATED_EMAIL_TEMPLATE,
+            KEY_ROTATED_MESSAGE,
+            KEY_ROTATED_INSTRUCTIONS,
+            email_params,
             key_budget=self._format_key_budget(send_key_rotated_email_event.max_budget),
             key_token=key_token_display,
-            base_url=email_params.base_url,
-            email_support_contact=email_params.support_contact,
-            email_footer=email_params.signature,
         )
 
         await self.send_email(
@@ -426,6 +454,18 @@ class BaseEmailLogger(CustomLogger):
                 email_html_content = TEAM_MEMBER_MAX_BUDGET_ALERT_EMAIL_TEMPLATE.format(
                     email_logo_url=email_params.logo_url,
                     member=html.escape(event.user_email or event.user_id or ""),
+                    team_alias=html.escape(event.team_alias or event.team_id or ""),
+                    percentage=percentage,
+                    spend=spend_str,
+                    max_budget=max_budget_str,
+                    alert_threshold=alert_threshold_str,
+                    base_url=email_params.base_url,
+                    email_support_contact=email_params.support_contact,
+                    email_footer=email_params.signature,
+                )
+            elif event.event_group == Litellm_EntityType.TEAM:
+                email_html_content = TEAM_MAX_BUDGET_ALERT_EMAIL_TEMPLATE.format(
+                    email_logo_url=email_params.logo_url,
                     team_alias=html.escape(event.team_alias or event.team_id or ""),
                     percentage=percentage,
                     spend=spend_str,
@@ -698,11 +738,12 @@ class BaseEmailLogger(CustomLogger):
             if send_count is not None and send_count > 1:
                 continue
 
-            event_message = (
-                f"Team Member Budget Alert - {threshold_pct}% of Team Member Budget Reached"
-                if user_info.event_group == Litellm_EntityType.TEAM_MEMBER
-                else f"Max Budget Alert - {threshold_pct}% of Maximum Budget Reached"
-            )
+            if user_info.event_group == Litellm_EntityType.TEAM_MEMBER:
+                event_message = f"Team Member Budget Alert - {threshold_pct}% of Team Member Budget Reached"
+            elif user_info.event_group == Litellm_EntityType.TEAM:
+                event_message = f"Team Budget Alert - {threshold_pct}% of Team Budget Reached"
+            else:
+                event_message = f"Max Budget Alert - {threshold_pct}% of Maximum Budget Reached"
             webhook_event = WebhookEvent(
                 event="max_budget_alert",
                 event_message=event_message,
@@ -772,7 +813,7 @@ class BaseEmailLogger(CustomLogger):
         custom_subject_key_created = os.getenv("EMAIL_SUBJECT_KEY_CREATED", None)
 
         # Track which custom values were not applied
-        unused_custom_fields = []
+        unused_custom_fields: list[str] = []
 
         # Function to safely get custom value or default
         def get_custom_or_default(
@@ -844,6 +885,24 @@ class BaseEmailLogger(CustomLogger):
                 user_id=user_id, base_url=base_url
             )
 
+        copy_suffix: Final = {
+            EmailEvent.new_user_invitation: "INVITATION",
+            EmailEvent.virtual_key_created: "KEY_CREATED",
+            EmailEvent.virtual_key_rotated: "KEY_ROTATED",
+        }.get(email_event)
+
+        def get_body_copy(field: str) -> str | None:
+            if copy_suffix is None:
+                return None
+            setting: Final = f"EMAIL_{field}_{copy_suffix}"
+            value: Final = os.getenv(setting)
+            if value is None or not value.strip():
+                return None
+            return get_custom_or_default(value, "", setting) or None
+
+        message: Final = get_body_copy("MESSAGE")
+        instructions: Final = get_body_copy("INSTRUCTIONS")
+
         # If any custom fields were not applied, log a warning
         if unused_custom_fields:
             fields_str = ", ".join(unused_custom_fields)
@@ -861,6 +920,8 @@ class BaseEmailLogger(CustomLogger):
             recipient_email=recipient_email,
             subject=subject,
             signature=signature,
+            message=message,
+            instructions=instructions,
         )
 
     def _format_key_budget(self, max_budget: Optional[float]) -> str:
@@ -1013,3 +1074,13 @@ class BaseEmailLogger(CustomLogger):
         html_body: str,
     ):
         pass
+
+    async def send_email_and_confirm(
+        self,
+        from_email: str,
+        to_email: List[str],
+        subject: str,
+        html_body: str,
+    ) -> None:
+        """Send and raise when the provider is known to have refused the email."""
+        await self.send_email(from_email=from_email, to_email=to_email, subject=subject, html_body=html_body)

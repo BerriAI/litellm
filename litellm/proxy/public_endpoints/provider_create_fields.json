@@ -740,7 +740,47 @@
         "label": "Azure API Key",
         "placeholder": null,
         "tooltip": null,
-        "required": true,
+        "required": false,
+        "field_type": "password",
+        "options": null,
+        "default_value": null
+      },
+      {
+        "key": "azure_ad_token",
+        "label": "Azure AD Token",
+        "placeholder": "Enter your Azure AD Token",
+        "tooltip": null,
+        "required": false,
+        "field_type": "password",
+        "options": null,
+        "default_value": null
+      },
+      {
+        "key": "tenant_id",
+        "label": "Tenant ID",
+        "placeholder": "Enter your Azure AD tenant ID",
+        "tooltip": "Entra ID (Service Principal) auth. Provide tenant id, client id, and client secret together as an alternative to api key.",
+        "required": false,
+        "field_type": "text",
+        "options": null,
+        "default_value": null
+      },
+      {
+        "key": "client_id",
+        "label": "Client ID",
+        "placeholder": "Enter your Service Principal client ID",
+        "tooltip": "Entra ID (Service Principal) auth. Provide tenant id, client id, and client secret together as an alternative to api key.",
+        "required": false,
+        "field_type": "text",
+        "options": null,
+        "default_value": null
+      },
+      {
+        "key": "client_secret",
+        "label": "Client Secret",
+        "placeholder": "Enter your Service Principal client secret",
+        "tooltip": "Entra ID (Service Principal) auth. Provide tenant id, client id, and client secret together as an alternative to api key.",
+        "required": false,
         "field_type": "password",
         "options": null,
         "default_value": null
@@ -1926,6 +1966,34 @@
     "default_model_placeholder": "gpt-3.5-turbo"
   },
   {
+    "provider": "Gnani",
+    "provider_display_name": "Gnani",
+    "litellm_provider": "gnani",
+    "credential_fields": [
+      {
+        "key": "api_base",
+        "label": "API Base",
+        "placeholder": "https://api.vachana.ai",
+        "tooltip": null,
+        "required": false,
+        "field_type": "text",
+        "options": null,
+        "default_value": null
+      },
+      {
+        "key": "api_key",
+        "label": "Gnani API Key",
+        "placeholder": null,
+        "tooltip": "Supports Prisma v3 and v2.5 Speech-to-Text on /v1/audio/transcriptions.",
+        "required": true,
+        "field_type": "password",
+        "options": null,
+        "default_value": null
+      }
+    ],
+    "default_model_placeholder": "gnani/prisma-v3.0"
+  },
+  {
     "provider": "Google_AI_Studio",
     "provider_display_name": "Google AI Studio",
     "litellm_provider": "gemini",
@@ -1980,6 +2048,38 @@
       }
     ],
     "default_model_placeholder": "gpt-3.5-turbo"
+  },
+  {
+    "provider": "Gradium",
+    "provider_display_name": "Gradium",
+    "litellm_provider": "gradium",
+    "credential_fields": [
+      {
+        "key": "api_key",
+        "label": "API Key",
+        "placeholder": null,
+        "tooltip": null,
+        "required": true,
+        "field_type": "password",
+        "options": null,
+        "default_value": null
+      },
+      {
+        "key": "api_base",
+        "label": "API Base",
+        "placeholder": null,
+        "tooltip": "Gradium endpoint. Use api.gradium.ai to route to the closest region.",
+        "required": true,
+        "field_type": "select",
+        "options": [
+          "https://api.gradium.ai",
+          "https://eu.api.gradium.ai",
+          "https://us.api.gradium.ai"
+        ],
+        "default_value": "https://api.gradium.ai"
+      }
+    ],
+    "default_model_placeholder": "gradium/default"
   },
   {
     "provider": "Groq",
@@ -3328,6 +3428,34 @@
     "default_model_placeholder": "gpt-3.5-turbo"
   },
   {
+    "provider": "PERPLEXITY_ORCHESTRATOR",
+    "provider_display_name": "Perplexity Orchestrator",
+    "litellm_provider": "perplexity_orchestrator",
+    "credential_fields": [
+      {
+        "key": "api_base",
+        "label": "API Base",
+        "placeholder": "https://api.perplexity.ai/orchestrator/v1",
+        "tooltip": null,
+        "required": false,
+        "field_type": "text",
+        "options": null,
+        "default_value": null
+      },
+      {
+        "key": "api_key",
+        "label": "API Key",
+        "placeholder": null,
+        "tooltip": null,
+        "required": true,
+        "field_type": "password",
+        "options": null,
+        "default_value": null
+      }
+    ],
+    "default_model_placeholder": "perplexity_orchestrator/anthropic/claude-sonnet-5-5"
+  },
+  {
     "provider": "PETALS",
     "provider_display_name": "Petals",
     "litellm_provider": "petals",
@@ -3552,6 +3680,34 @@
     "default_model_placeholder": "gpt-3.5-turbo"
   },
   {
+    "provider": "RESETDATA",
+    "provider_display_name": "ResetData",
+    "litellm_provider": "resetdata",
+    "credential_fields": [
+      {
+        "key": "api_base",
+        "label": "API Base",
+        "placeholder": "https://api.resetdata.ai/api/v1",
+        "tooltip": null,
+        "required": false,
+        "field_type": "text",
+        "options": null,
+        "default_value": null
+      },
+      {
+        "key": "api_key",
+        "label": "API Key",
+        "placeholder": null,
+        "tooltip": null,
+        "required": true,
+        "field_type": "password",
+        "options": null,
+        "default_value": null
+      }
+    ],
+    "default_model_placeholder": "resetdata/zai/glm-5.3"
+  },
+  {
     "provider": "RUNWAYML",
     "provider_display_name": "Runwayml",
     "litellm_provider": "runwayml",
@@ -3664,6 +3820,34 @@
     "default_model_placeholder": "wally/glm-5.3-flash"
   },
   {
+    "provider": "HUAWEI_MAAS",
+    "provider_display_name": "Huawei Cloud MaaS",
+    "litellm_provider": "huawei_maas",
+    "credential_fields": [
+      {
+        "key": "api_base",
+        "label": "API Base",
+        "placeholder": "https://api-ap-southeast-1.modelarts-maas.com/openai/v1",
+        "tooltip": null,
+        "required": false,
+        "field_type": "text",
+        "options": null,
+        "default_value": null
+      },
+      {
+        "key": "api_key",
+        "label": "API Key",
+        "placeholder": null,
+        "tooltip": null,
+        "required": true,
+        "field_type": "password",
+        "options": null,
+        "default_value": null
+      }
+    ],
+    "default_model_placeholder": "huawei_maas/glm-5.3"
+  },
+  {
     "provider": "Sail",
     "provider_display_name": "Sail",
     "litellm_provider": "sail",
@@ -3726,6 +3910,34 @@
       }
     ],
     "default_model_placeholder": "sap/gpt-4"
+  },
+  {
+    "provider": "SARVAM",
+    "provider_display_name": "Sarvam",
+    "litellm_provider": "sarvam",
+    "credential_fields": [
+      {
+        "key": "api_base",
+        "label": "API Base",
+        "placeholder": "https://api.sarvam.ai/v2",
+        "tooltip": null,
+        "required": false,
+        "field_type": "text",
+        "options": null,
+        "default_value": null
+      },
+      {
+        "key": "api_key",
+        "label": "API Key",
+        "placeholder": null,
+        "tooltip": null,
+        "required": true,
+        "field_type": "password",
+        "options": null,
+        "default_value": null
+      }
+    ],
+    "default_model_placeholder": "sarvam/sarvam-105b"
   },
   {
     "provider": "SCX_AI",
@@ -4494,6 +4706,24 @@
     "default_model_placeholder": "zerogpu/gpt-oss-120b"
   },
   {
+    "provider": "ZOOM_AI",
+    "provider_display_name": "Zoom AI Services",
+    "litellm_provider": "zoom_ai",
+    "credential_fields": [
+      {
+        "key": "api_key",
+        "label": "Zoom AI Services API Key",
+        "placeholder": null,
+        "tooltip": "Get your credentials at https://www.zoom.ai/. Supports Zoom Scribe Fast on /v1/audio/transcriptions.",
+        "required": true,
+        "field_type": "password",
+        "options": null,
+        "default_value": null
+      }
+    ],
+    "default_model_placeholder": "zoom_ai/zoom-scribe-en"
+  },
+  {
     "provider": "CURSOR",
     "provider_display_name": "Cursor",
     "litellm_provider": "cursor",
@@ -4548,5 +4778,33 @@
       }
     ],
     "default_model_placeholder": "bigmodel/glm-5.3"
+  },
+  {
+    "provider": "VISPARK",
+    "provider_display_name": "Vispark",
+    "litellm_provider": "vispark",
+    "credential_fields": [
+      {
+        "key": "api_base",
+        "label": "API Base",
+        "placeholder": "https://api.lab.vispark.in/v1",
+        "tooltip": null,
+        "required": false,
+        "field_type": "text",
+        "options": null,
+        "default_value": null
+      },
+      {
+        "key": "api_key",
+        "label": "API Key",
+        "placeholder": null,
+        "tooltip": null,
+        "required": true,
+        "field_type": "password",
+        "options": null,
+        "default_value": null
+      }
+    ],
+    "default_model_placeholder": "vispark/vision-medium"
   }
 ]

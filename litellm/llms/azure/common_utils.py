@@ -7,7 +7,7 @@ import re
 from collections.abc import Awaitable, Callable, Iterator, Mapping
 from contextlib import closing
 from types import MappingProxyType
-from typing import Final, Literal, NamedTuple, NoReturn, cast
+from typing import Final, Literal, NamedTuple, NoReturn, TypeVar, cast, overload
 
 import httpx
 from openai import APIError, AsyncAzureOpenAI, AsyncOpenAI, AzureOpenAI, OpenAI
@@ -18,6 +18,7 @@ import litellm
 from litellm._logging import verbose_logger
 from litellm.caching.caching import DualCache
 from litellm.constants import DEFAULT_MAX_RETRIES
+from litellm.litellm_core_utils.core_helpers import SupportsGet, str_param
 from litellm.litellm_core_utils.single_flight import SingleFlight, single_flight_lru_cache
 from litellm.llms.base_llm.chat.transformation import BaseLLMException
 from litellm.llms.custom_httpx.http_handler import HTTPHandler, MaskedHTTPStatusError
@@ -73,7 +74,7 @@ class AzureOpenAIError(BaseLLMException):
     def __init__(
         self,
         status_code,
-        message,
+        message: str,
         request: httpx.Request | None = None,
         response: httpx.Response | None = None,
         headers: httpx.Headers | dict | None = None,
@@ -249,8 +250,8 @@ def _entra_rejections_as_auth_errors(
     return call_provider
 
 
-def process_azure_headers(headers: httpx.Headers | dict) -> dict:
-    openai_headers: Final = {}
+def process_azure_headers(headers: httpx.Headers | Mapping[str, str]) -> dict[str, str]:
+    openai_headers: Final[dict[str, str]] = {}
     if "x-ratelimit-limit-requests" in headers:
         openai_headers["x-ratelimit-limit-requests"] = headers["x-ratelimit-limit-requests"]
     if "x-ratelimit-remaining-requests" in headers:
@@ -311,6 +312,41 @@ def _cached_default_azure_credential_provider(scope: str) -> Callable[[], str]:
 
 def cached_azure_ad_token_refresh_provider(scope: str) -> Callable[[], str]:
     return _cached_azure_ad_token_refresh_provider(scope)
+
+
+def _param_or_env_set(
+    litellm_params: Mapping[str, object], environ: Mapping[str, str], param_key: str, env_var_key: str
+) -> bool:
+    param_value: Final = litellm_params.get(param_key)
+    return bool(param_value if param_value is not None else environ.get(env_var_key))
+
+
+def uses_azure_entra_id_auth(
+    litellm_params: Mapping[str, object], environ: Mapping[str, str], token_refresh_enabled: bool
+) -> bool:
+    client_id_set: Final = _param_or_env_set(litellm_params, environ, "client_id", "AZURE_CLIENT_ID")
+    return (
+        litellm_params.get("azure_ad_token_provider") is not None
+        or bool(litellm_params.get("azure_ad_token"))
+        or (
+            client_id_set
+            and _param_or_env_set(litellm_params, environ, "tenant_id", "AZURE_TENANT_ID")
+            and _param_or_env_set(litellm_params, environ, "client_secret", "AZURE_CLIENT_SECRET")
+        )
+        or (
+            client_id_set
+            and _param_or_env_set(litellm_params, environ, "azure_username", "AZURE_USERNAME")
+            and _param_or_env_set(litellm_params, environ, "azure_password", "AZURE_PASSWORD")
+        )
+        or token_refresh_enabled
+    )
+
+
+def has_explicit_azure_entra_credentials(params: SupportsGet | None) -> bool:
+    return params is not None and (
+        bool(str_param(params, "azure_ad_token"))
+        or all(str_param(params, field) for field in ("tenant_id", "client_id", "client_secret"))
+    )
 
 
 def _async_azure_ad_token_provider(
@@ -541,6 +577,19 @@ def get_azure_ad_token_from_oidc(
     )
 
 
+AZURE_V1_API_VERSION: Final = "v1"
+
+
+def is_azure_openai_v1_base(api_base: str | None) -> bool:
+    return api_base is not None and httpx.URL(api_base).path.rstrip("/").endswith("/openai/v1")
+
+
+def default_azure_api_version(api_base: str | None, env_api_version: str | None) -> str:
+    if is_azure_openai_v1_base(api_base):
+        return AZURE_V1_API_VERSION
+    return env_api_version or litellm.AZURE_DEFAULT_API_VERSION
+
+
 def select_azure_base_url_or_endpoint(azure_client_params: dict):
     azure_endpoint: Final = azure_client_params.get("azure_endpoint", None)
     if azure_endpoint is not None:
@@ -583,18 +632,15 @@ def get_azure_ad_token(
     # Extract parameters
     # Use `or` instead of default parameter to handle cases where key exists but value is None
     azure_ad_token_provider = litellm_params.get("azure_ad_token_provider")
-    azure_ad_token = litellm_params.get("azure_ad_token") or get_secret_str("AZURE_AD_TOKEN")
-    tenant_id: Final = litellm_params.get("tenant_id") or os.getenv("AZURE_TENANT_ID")
-    client_id: Final = litellm_params.get("client_id") or os.getenv("AZURE_CLIENT_ID")
-    client_secret: Final = litellm_params.get("client_secret") or os.getenv("AZURE_CLIENT_SECRET")
-    azure_username: Final = litellm_params.get("azure_username") or os.getenv("AZURE_USERNAME")
-    azure_password: Final = litellm_params.get("azure_password") or os.getenv("AZURE_PASSWORD")
-    scope = litellm_params.get("azure_scope") or os.getenv(
+    azure_ad_token = str_param(litellm_params, "azure_ad_token") or get_secret_str("AZURE_AD_TOKEN")
+    tenant_id: Final = str_param(litellm_params, "tenant_id") or os.getenv("AZURE_TENANT_ID")
+    client_id: Final = str_param(litellm_params, "client_id") or os.getenv("AZURE_CLIENT_ID")
+    client_secret: Final = str_param(litellm_params, "client_secret") or os.getenv("AZURE_CLIENT_SECRET")
+    azure_username: Final = str_param(litellm_params, "azure_username") or os.getenv("AZURE_USERNAME")
+    azure_password: Final = str_param(litellm_params, "azure_password") or os.getenv("AZURE_PASSWORD")
+    scope = str_param(litellm_params, "azure_scope") or os.getenv(
         "AZURE_SCOPE", "https://cognitiveservices.azure.com/.default"
     )
-    if scope is None:
-        scope = "https://cognitiveservices.azure.com/.default"
-
     # Try to get token provider from Entra ID
     if azure_ad_token_provider is None and tenant_id and client_id and client_secret:
         verbose_logger.debug("Using Azure AD Token Provider from Entra ID for Azure Auth")
@@ -668,6 +714,7 @@ def get_azure_ad_token(
     return azure_ad_token
 
 
+_AzureHeaders = TypeVar("_AzureHeaders", bound="dict[str, str] | dict[str, object]")
 _AZURE_AUTH_HEADER_NAMES: Final = frozenset(("api-key", "authorization"))
 _REDACTED_AZURE_HEADER_VALUE: Final = "***REDACTED***"
 
@@ -740,12 +787,12 @@ class BaseAzureLLM(BaseOpenAILLM):
         api_base: str | None,
         api_version: str | None = None,
         client: AzureOpenAI | AsyncAzureOpenAI | OpenAI | AsyncOpenAI | None = None,
-        litellm_params: dict | None = None,
+        litellm_params: dict[str, object] | None = None,
         _is_async: bool = False,
         model: str | None = None,
     ) -> AzureOpenAI | AsyncAzureOpenAI | OpenAI | AsyncOpenAI | None:
         openai_client: AzureOpenAI | AsyncAzureOpenAI | OpenAI | AsyncOpenAI | None = None
-        client_initialization_params: Final[dict] = locals()
+        client_initialization_params: Final[dict[str, object]] = locals()
         client_initialization_params["is_async"] = _is_async
         _lp: Final = litellm_params or {}
         _ad_provider: Final = _lp.get("azure_ad_token_provider")
@@ -829,7 +876,7 @@ class BaseAzureLLM(BaseOpenAILLM):
                 v1_trimmed if v1_trimmed.endswith("/openai/v1") else f"{v1_trimmed.removesuffix('/openai')}/openai/v1"
             )
             v1_params: Final[_AzureV1ClientParams] = {
-                "api_key": v1_api_key,
+                "api_key": v1_api_key or "",
                 "base_url": f"{v1_root}/",
                 "default_query": dict(v1_query),
             }
@@ -1029,19 +1076,24 @@ class BaseAzureLLM(BaseOpenAILLM):
         return client
 
     @staticmethod
-    def _base_validate_azure_environment(headers: dict, litellm_params: GenericLiteLLMParams | None) -> dict:
+    def _base_validate_azure_environment(
+        headers: _AzureHeaders, litellm_params: GenericLiteLLMParams | None, *, prefer_deployment_entra: bool = False
+    ) -> _AzureHeaders:
         litellm_params = litellm_params or GenericLiteLLMParams()
 
         # Check if api-key is already in headers; if so, use it
         if "api-key" in headers:
             return headers
 
-        api_key: Final = (
-            litellm_params.api_key
-            or litellm.api_key
-            or litellm.azure_key
-            or get_secret_str("AZURE_OPENAI_API_KEY")
-            or get_secret_str("AZURE_API_KEY")
+        api_key: Final = litellm_params.api_key or (
+            None
+            if prefer_deployment_entra and has_explicit_azure_entra_credentials(litellm_params)
+            else (
+                litellm.api_key
+                or litellm.azure_key
+                or get_secret_str("AZURE_OPENAI_API_KEY")
+                or get_secret_str("AZURE_API_KEY")
+            )
         )
 
         if api_key:
@@ -1056,13 +1108,37 @@ class BaseAzureLLM(BaseOpenAILLM):
 
         return headers
 
+    @overload
     @classmethod
     def base_validate_azure_environment(
         cls,
         headers: dict[str, str],  # mutable-ok: mirrors override contract
         litellm_params: GenericLiteLLMParams | None,
-    ) -> dict[str, str]:  # mutable-ok: mirrors override contract
-        return cls._base_validate_azure_environment(headers, litellm_params)
+        *,
+        prefer_deployment_entra: bool = False,
+    ) -> dict[str, str]: ...  # mutable-ok: mirrors override contract
+
+    @overload
+    @classmethod
+    def base_validate_azure_environment(
+        cls,
+        headers: dict[str, object],  # mutable-ok: mirrors override contract
+        litellm_params: GenericLiteLLMParams | None,
+        *,
+        prefer_deployment_entra: bool = False,
+    ) -> dict[str, object]: ...  # mutable-ok: mirrors override contract
+
+    @classmethod
+    def base_validate_azure_environment(
+        cls,
+        headers: _AzureHeaders,
+        litellm_params: GenericLiteLLMParams | None,
+        *,
+        prefer_deployment_entra: bool = False,
+    ) -> _AzureHeaders:
+        return cls._base_validate_azure_environment(
+            headers, litellm_params, prefer_deployment_entra=prefer_deployment_entra
+        )
 
     @staticmethod
     def resolve_azure_api_base(api_base: str | None) -> str | None:
