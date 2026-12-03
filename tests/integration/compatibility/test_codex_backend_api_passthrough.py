@@ -303,6 +303,19 @@ def test_bound_voice_call_obeys_the_keys_session_model_budget(rig: _Rig) -> None
         assert rig.wire.drain() == ()
 
 
+def test_bound_voice_call_keeps_the_client_body_after_model_alias_resolution(rig: _Rig) -> None:
+    with rig.gateway.scenario() as scenario:
+        key: Final = scenario.key(
+            user_id=rig.user, router_settings={"model_group_alias": {_VOICE_MODEL: "configured-voice-model"}}
+        )
+        token: Final = _bind_bearer(rig, key=key)
+
+        response: Final = rig.gateway.client.post(_VOICE_CALL, headers=_bearer(token), json=dict(_VOICE_BODY))
+        assert response.status_code == 201, response.text
+        call: Final = _forwarded(rig, "POST", _VOICE_CALL, token)
+        assert responses_vendor.JSON_OBJECT.validate_json(call.body) == _VOICE_BODY
+
+
 def test_bound_voice_call_obeys_its_session_models_request_limit(rig: _Rig) -> None:
     with rig.gateway.scenario() as scenario:
         token: Final = _bind_bearer(rig, key=scenario.key(user_id=rig.user, model_rpm_limit={_VOICE_MODEL: 1}))

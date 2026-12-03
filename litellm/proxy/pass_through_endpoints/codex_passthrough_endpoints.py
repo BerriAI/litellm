@@ -64,6 +64,7 @@ router: Final = APIRouter()
 _CHATGPT_PROVIDER: Final = "chatgpt"
 _BACKEND_API: Final = "/backend-api/"
 _VOICE_CALL: Final = f"{_BACKEND_API}wham/realtime/calls"
+_VOICE_REQUEST_BODY: Final = "litellm.codex.voice_request_body"
 _NATIVE_MODELS: Final = f"{_BACKEND_API}codex/models"
 _NATIVE_RESPONSES: Final = f"{_BACKEND_API}codex/responses"
 _WEBVIEW_METHODS: Final = ("GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS")
@@ -801,10 +802,14 @@ async def resolve_chatgpt_webview_key(request: Request) -> UserAPIKeyAuth:
         raise HTTPException(status_code=405, detail="Method not allowed", headers={"Allow": native_method})
     key: Final = await chatgpt_bearer_auth(request)
     user: Final = key.model_copy(update={"api_key": key.token})
-    data: Final = await _webview_admission_body(request, route)
+    original: Final = await _webview_json_body(request)
+    data: Final = dict(_project_voice_model(original, route))
     authorized: Final = await authorize_authenticated_request(
-        user, request, dict(data), route, user.token or "", force_virtual_key_checks=True
+        user, request, data, route, user.token or "", force_virtual_key_checks=True
     )
+    if route == _VOICE_CALL:
+        voice_body: Final = _VoiceRequestBody(original, data.get("model"))
+        request.scope[_VOICE_REQUEST_BODY] = voice_body  # rebind-ok: request snapshot
     return authorized or user
 
 
@@ -816,11 +821,21 @@ def _webview_is_json(media_type: str) -> bool:
     return media_type == "application/json" or media_type.endswith("+json")
 
 
-async def _webview_admission_body(request: Request, route: str) -> Mapping[str, object]:
+async def _webview_json_body(request: Request) -> Mapping[str, object]:
     if not _webview_is_json(_webview_media_type(request)):
         return {}
-    body: Final = TypeAdapter(dict[str, object]).validate_python(await read_request_body(request))
-    return _project_voice_model(body, route)
+    return TypeAdapter(dict[str, object]).validate_python(await read_request_body(request))
+
+
+@dataclass(frozen=True)
+class _VoiceRequestBody:
+    original: Mapping[str, object]
+    authorized_model: object
+
+    def for_hooks(self) -> Mapping[str, object]:
+        if self.authorized_model == self.original.get("model"):
+            return self.original
+        return {**self.original, "model": self.authorized_model}
 
 
 def _project_voice_model(body: Mapping[str, object], route: str) -> Mapping[str, object]:
@@ -939,12 +954,17 @@ async def relay_chatgpt_webview(request: Request, user: UserAPIKeyAuth, path: st
     headers: Final = MappingProxyType(
         {name: value for name, value in request.headers.items() if name in allowed_headers}
     )
+    voice_body: Final[object] = request.scope.get(_VOICE_REQUEST_BODY)
     original: Final = (
-        TypeAdapter(dict[str, object]).validate_python(await read_request_body(request))
-        if path == _VOICE_CALL and _webview_is_json(media_type)
+        voice_body.original
+        if isinstance(voice_body, _VoiceRequestBody)
+        else await _webview_json_body(request)
+        if path == _VOICE_CALL
         else {}
     )
-    projected: Final = _project_voice_model(original, path)
+    projected: Final = (
+        voice_body.for_hooks() if isinstance(voice_body, _VoiceRequestBody) else _project_voice_model(original, path)
+    )
 
     def restore_wire_model(
         outgoing_headers: Mapping[str, str], body: Mapping[str, object] | None, _: Mapping[str, object]
