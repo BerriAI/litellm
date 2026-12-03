@@ -830,6 +830,15 @@ async def check_user_model_budget(
     )
 
 
+async def _check_fixed_upstream_model_budgets(
+    token: UserAPIKeyAuth, limiter: _EveryModelBudgetLimiter, models: Sequence[str]
+) -> None:
+    if model_max_budget_of(token) and token.token is not None:
+        for model in models:
+            await limiter.is_key_within_model_budget(user_api_key_dict=token, model=model)
+    await check_user_model_budget(valid_token=token, model_max_budget_limiter=limiter, models=models)
+
+
 async def enforce_user_model_budget(
     *,
     user_id: str,
@@ -2978,6 +2987,7 @@ async def run_centralized_common_checks(
         if force_virtual_key_checks:
             user_api_key_auth_obj.user_rpm_limit = user_object.rpm_limit  # rebind-ok: request auth
             user_api_key_auth_obj.user_tpm_limit = user_object.tpm_limit  # rebind-ok: request auth
+            user_api_key_auth_obj.user_model_max_budget = model_max_budget_of(user_object)  # rebind-ok: request auth
     project_object: Final[LiteLLM_ProjectTableCachedObj | None] = (
         None if isinstance(project_result, BaseException) else project_result
     )
@@ -3186,6 +3196,8 @@ async def run_centralized_common_checks(
                     proxy_logging_obj=proxy_logging_obj,
                     user_obj=user_object,
                 )
+                if force_virtual_key_checks and not route_skips_budget_checks(route=route):
+                    await _check_fixed_upstream_model_budgets(user_api_key_auth_obj, model_max_budget_limiter, models)
 
         if committed_spend_tracked():
             await carry_committed_budget_spend(

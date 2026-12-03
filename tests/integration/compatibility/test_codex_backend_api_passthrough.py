@@ -290,6 +290,19 @@ def test_bound_requests_obey_the_key_owners_request_limit(rig: _Rig) -> None:
         assert rig.wire.drain() == ()
 
 
+def test_bound_voice_call_obeys_the_keys_session_model_budget(rig: _Rig) -> None:
+    with rig.gateway.scenario() as scenario:
+        key: Final = scenario.key(
+            user_id=rig.user, model_max_budget={_VOICE_MODEL: {"max_budget": 0, "budget_duration": "1d"}}
+        )
+        token: Final = _bind_bearer(rig, key=key)
+
+        denied: Final = rig.gateway.client.post(_VOICE_CALL, headers=_bearer(token), json=dict(_VOICE_BODY))
+        assert denied.status_code == 422, denied.text
+        assert f"exceeded budget for model={_VOICE_MODEL}" in denied.text
+        assert rig.wire.drain() == ()
+
+
 def test_bound_voice_call_obeys_its_session_models_request_limit(rig: _Rig) -> None:
     with rig.gateway.scenario() as scenario:
         token: Final = _bind_bearer(rig, key=scenario.key(user_id=rig.user, model_rpm_limit={_VOICE_MODEL: 1}))
