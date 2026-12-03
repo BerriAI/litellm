@@ -11,6 +11,8 @@ from litellm.constants import OPENAI_CHAT_COMPLETION_PARAMS
 from litellm.endpoints.speech.speech_to_completion_bridge.transformation import (
     SpeechToCompletionBridgeTransformationHandler,
 )
+from litellm.llms.vertex_ai.gemini.transformation import gemini_convert_messages_with_history
+from litellm.types.llms.openai import ChatCompletionUserMessage
 from litellm.types.utils import ChatCompletionAudioResponse, Choices, Message, ModelResponse
 
 GEMINI_TTS_MODEL: Final = "gemini-3.1-flash-tts-preview"
@@ -136,3 +138,75 @@ def test_non_gemini_response_keeps_original_bytes_and_mpeg_content_type() -> Non
 
     assert response.response.content == PCM_BYTES
     assert response.response.headers["content-type"] == "audio/mpeg"
+
+
+def _bridge_request_with_instructions(instructions: object, custom_llm_provider: str, model: str) -> dict:
+    return SpeechToCompletionBridgeTransformationHandler().transform_request(
+        model=model,
+        input="Hello from LiteLLM",
+        voice="Kore",
+        optional_params={"instructions": instructions, "response_format": "wav"},
+        litellm_params={},
+        headers={},
+        litellm_logging_obj=MagicMock(),
+        custom_llm_provider=custom_llm_provider,
+    )
+
+
+@pytest.mark.parametrize("custom_llm_provider", ["vertex_ai", "vertex_ai_beta"])
+def test_vertex_gemini_tts_request_sends_instructions_as_speech_metadata_style(custom_llm_provider: str) -> None:
+    request: Final = _bridge_request_with_instructions("Whisper, slowly", custom_llm_provider, GEMINI_TTS_MODEL)
+
+    styled_message: Final[ChatCompletionUserMessage] = {
+        "role": "user",
+        "content": [{"type": "text", "text": "Hello from LiteLLM", "speech_metadata": {"style": "Whisper, slowly"}}],
+    }
+    assert "instructions" not in request
+    assert request["messages"] == [styled_message]
+
+    contents: Final = gemini_convert_messages_with_history(
+        messages=[styled_message], model=GEMINI_TTS_MODEL, custom_llm_provider=custom_llm_provider
+    )
+    assert contents == [
+        {"role": "user", "parts": [{"text": "Hello from LiteLLM", "speechMetadata": {"style": "Whisper, slowly"}}]}
+    ]
+
+
+@pytest.mark.parametrize(
+    ("instructions", "custom_llm_provider", "model"),
+    [
+        pytest.param("Whisper, slowly", "gemini", GEMINI_TTS_MODEL, id="google-ai-studio"),
+        pytest.param("Whisper, slowly", "openai", "gpt-4o-audio-preview", id="not-gemini"),
+        pytest.param("", "vertex_ai", GEMINI_TTS_MODEL, id="empty-instructions"),
+        pytest.param(None, "vertex_ai", GEMINI_TTS_MODEL, id="no-instructions"),
+        pytest.param({"style": "Whisper"}, "vertex_ai", GEMINI_TTS_MODEL, id="instructions-not-a-string"),
+    ],
+)
+def test_request_keeps_plain_text_input_when_instructions_have_no_speech_metadata_target(
+    instructions: object, custom_llm_provider: str, model: str
+) -> None:
+    request: Final = _bridge_request_with_instructions(instructions, custom_llm_provider, model)
+
+    assert "instructions" not in request
+    assert request["messages"] == [{"role": "user", "content": "Hello from LiteLLM"}]
+
+
+@pytest.mark.parametrize(
+    "speech_metadata",
+    [
+        pytest.param(None, id="absent"),
+        pytest.param({}, id="no-style"),
+        pytest.param({"style": ""}, id="empty-style"),
+        pytest.param({"style": 3}, id="style-not-a-string"),
+        pytest.param("Whisper", id="metadata-not-a-mapping"),
+    ],
+)
+def test_gemini_user_text_part_without_a_usable_style_is_text_only(speech_metadata: object) -> None:
+    text_block: Final = {"type": "text", "text": "Hello from LiteLLM"}
+    block: Final = text_block if speech_metadata is None else {**text_block, "speech_metadata": speech_metadata}
+
+    contents: Final = gemini_convert_messages_with_history(
+        messages=[{"role": "user", "content": [block]}], model=GEMINI_TTS_MODEL, custom_llm_provider="vertex_ai"
+    )
+
+    assert contents == [{"role": "user", "parts": [{"text": "Hello from LiteLLM"}]}]

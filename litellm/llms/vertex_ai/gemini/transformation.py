@@ -69,6 +69,7 @@ from litellm.types.llms.vertex_ai import (
     PartType,
     RequestBody,
     SafetSettingsConfig,
+    SpeechMetadataType,
     SystemInstructions,
     ToolConfig,
     Tools,
@@ -1078,6 +1079,20 @@ def _assistant_text_and_image_parts(
     return parts
 
 
+def _gemini_user_text_part(element: ChatCompletionTextObject) -> PartType:
+    """
+    Build the Gemini part for a user text block.
+
+    A `speech_metadata.style` on the block becomes the part's `speechMetadata.style`: a direction for a
+    Gemini TTS model that the model follows and does not speak.
+    """
+    speech_metadata: Final = element.get("speech_metadata")
+    style: Final = speech_metadata.get("style") if isinstance(speech_metadata, Mapping) else None
+    if not isinstance(style, str) or not style:
+        return PartType(text=element["text"])
+    return PartType(text=element["text"], speechMetadata=SpeechMetadataType(style=style))
+
+
 def gemini_convert_messages_with_history(
     messages: list[AllMessageValues],
     model: str | None = None,
@@ -1131,7 +1146,7 @@ def gemini_convert_messages_with_history(
                     for element_idx, element in enumerate(_message_content):
                         if element["type"] == "text" and "text" in element and len(element["text"]) > 0:
                             element = cast(ChatCompletionTextObject, element)
-                            _part = PartType(text=element["text"])
+                            _part = _gemini_user_text_part(element)
                             _parts.append(_part)
                         elif element["type"] == "image_url":
                             element = cast(ChatCompletionImageObject, element)

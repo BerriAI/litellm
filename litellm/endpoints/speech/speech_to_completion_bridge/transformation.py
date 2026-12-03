@@ -10,7 +10,11 @@ from litellm.types.files import FILE_MIME_TYPES, FileType
 
 if TYPE_CHECKING:
     from litellm import Logging as LiteLLMLoggingObj
-    from litellm.types.llms.openai import ChatCompletionUserMessage, HttpxBinaryResponseContent
+    from litellm.types.llms.openai import (
+        ChatCompletionTextObject,
+        ChatCompletionUserMessage,
+        HttpxBinaryResponseContent,
+    )
     from litellm.types.utils import ModelResponse
 
 
@@ -80,22 +84,48 @@ class SpeechToCompletionBridgeTransformationHandler:
         audio: Final[ChatAudioParam] = {"voice": voice, "format": audio_format}
         return audio
 
+    def _user_message(
+        self, model: str, input: str, optional_params: Mapping[str, object], custom_llm_provider: str
+    ) -> "ChatCompletionUserMessage":
+        """
+        Carry `instructions` to a Vertex AI Gemini TTS model as `speechMetadata.style` on the text part.
+
+        Vertex follows that field and does not speak it. No chat parameter holds a style direction, so
+        without this the bridge drops `instructions`.
+        """
+        import litellm
+
+        instructions: Final = optional_params.get("instructions")
+        style: Final = instructions if isinstance(instructions, str) and instructions else None
+        takes_speech_metadata: Final = custom_llm_provider.startswith("vertex_ai") and self._is_gemini_tts_model(
+            litellm.model_alias_map.get(model, model)
+        )
+        if style is None or not takes_speech_metadata:
+            plain_message: Final[ChatCompletionUserMessage] = {"role": "user", "content": input}
+            return plain_message
+        text_part: Final[ChatCompletionTextObject] = {
+            "type": "text",
+            "text": input,
+            "speech_metadata": {"style": style},
+        }
+        styled_message: Final[ChatCompletionUserMessage] = {"role": "user", "content": [text_part]}
+        return styled_message
+
     def transform_request(
         self,
         model: str,
         input: str,
         voice: str | dict | None,
-        optional_params: dict,
+        optional_params: Mapping[str, object],
         litellm_params: dict,
         headers: dict,
         litellm_logging_obj: "LiteLLMLoggingObj",
         custom_llm_provider: str,
     ) -> dict:
         self._validate_response_format(model, custom_llm_provider, optional_params)
-        user_message: Final[ChatCompletionUserMessage] = {"role": "user", "content": input}
         return_kwargs: Final = {
             "model": model,
-            "messages": [user_message],
+            "messages": [self._user_message(model, input, optional_params, custom_llm_provider)],
             "modalities": ["audio"],
             **self._chat_completion_params(optional_params),
             "audio": self._chat_audio_param(model, voice, optional_params),
