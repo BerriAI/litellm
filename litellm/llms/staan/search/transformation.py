@@ -1,4 +1,5 @@
 from collections.abc import Collection, Iterable, Mapping, Sequence
+from itertools import chain
 from types import MappingProxyType
 from typing import Annotated, Final, Literal
 from urllib.parse import urlsplit
@@ -29,14 +30,14 @@ class StaanSearchRequest(TypedDict, total=False):
 
 
 class _StaanExtraSnippet(BaseModel):
-    model_config = ConfigDict(extra="allow")
+    model_config = ConfigDict(extra="allow", frozen=True)
 
     chunk: str
     score: float
 
 
 class _StaanFullContent(BaseModel):
-    model_config = ConfigDict(extra="allow")
+    model_config = ConfigDict(extra="allow", frozen=True)
 
     text: str
     format: Literal["markdown", "html"]
@@ -44,7 +45,7 @@ class _StaanFullContent(BaseModel):
 
 
 class _StaanWebResult(BaseModel):
-    model_config = ConfigDict(extra="allow")
+    model_config = ConfigDict(extra="allow", frozen=True)
 
     title: str = ""
     url: str = ""
@@ -55,22 +56,24 @@ class _StaanWebResult(BaseModel):
 
 
 class _StaanWebResponse(BaseModel):
-    model_config = ConfigDict(extra="allow")
+    model_config = ConfigDict(extra="allow", frozen=True)
 
     results: Sequence[_StaanWebResult] = ()
 
 
 class _StaanSearchResponse(BaseModel):
-    model_config = ConfigDict(extra="allow")
+    model_config = ConfigDict(extra="allow", frozen=True)
 
     web: _StaanWebResponse = Field(default_factory=_StaanWebResponse)
 
 
 _STAAN_REQUEST_ADAPTER: Final = TypeAdapter(StaanSearchRequest)
 _STAAN_RESPONSE_ADAPTER: Final = TypeAdapter(_StaanSearchResponse)
-_STAAN_DOMAIN_LIST_ADAPTER: Final = TypeAdapter(
-    Annotated[list[Annotated[str, Field(min_length=1)]], Field(max_length=10)]
+_STAAN_DOMAIN_LIST_ADAPTER: Final[TypeAdapter[tuple[str, ...]]] = TypeAdapter(
+    Annotated[tuple[Annotated[str, Field(min_length=1)], ...], Field(max_length=10)]
 )
+# Domain filters were validated when the request was built; the response side only re-reads them.
+_STAAN_STRINGS_ADAPTER: Final[TypeAdapter[tuple[str, ...]]] = TypeAdapter(tuple[str, ...])
 _STAAN_MARKETS: Final = frozenset(("fr-fr", "en-us", "de-de"))
 _STAAN_OFFSETS: Final = frozenset((0, 10, 20, 30))
 _COUNTRY_TO_MARKET: Final[Mapping[str, str]] = MappingProxyType(
@@ -90,7 +93,7 @@ _NORMALIZED_RESPONSE_FIELDS: Final = frozenset(("object", "results"))
 
 
 def _normalize_domains(*domain_groups: Iterable[str]) -> frozenset[str]:
-    return frozenset(domain.lower().removeprefix("www.") for group in domain_groups for domain in group)
+    return frozenset(domain.lower().removeprefix("www.") for domain in chain.from_iterable(domain_groups))
 
 
 def _default_market() -> str | None:
@@ -117,11 +120,11 @@ class StaanSearchConfig(BaseSearchConfig):
 
     def validate_environment(
         self,
-        headers: Mapping[str, str],
+        headers: dict[str, object],  # mutable-ok: BaseSearchConfig interface
         api_key: str | None = None,
         api_base: str | None = None,
-        **kwargs: object,  # kwargs-ok: BaseSearchConfig hook accepts provider keyword arguments
-    ) -> dict:  # mutable-ok: BaseSearchConfig requires mutable request headers
+        **kwargs: object,  # kwargs-ok: BaseSearchConfig interface
+    ) -> dict[str, object]:  # mutable-ok: HTTP handler requires mutable request headers
         resolved_api_key: Final = self.resolve_server_api_key(
             caller_api_key=api_key,
             caller_api_base=api_base,
@@ -131,7 +134,7 @@ class StaanSearchConfig(BaseSearchConfig):
         )
         if not resolved_api_key:
             raise ValueError("STAAN_API_KEY is not set. Set `STAAN_API_KEY` environment variable.")
-        request_headers: Final[dict[str, str]] = {  # mutable-ok: HTTP handler hooks require mutable request headers
+        request_headers: Final[dict[str, object]] = {  # mutable-ok: HTTP handler requires mutable request headers
             **headers,
             "Accept": "application/json",
             "Authorization": f"Bearer {resolved_api_key}",
@@ -142,22 +145,19 @@ class StaanSearchConfig(BaseSearchConfig):
     def get_complete_url(
         self,
         api_base: str | None,
-        optional_params: dict,  # mutable-ok: BaseSearchConfig hook requires this signature
-        data: dict | list[dict] | None = None,  # mutable-ok: BaseSearchConfig hook requires this signature
-        **kwargs: object,  # kwargs-ok: BaseSearchConfig hook accepts provider keyword arguments
+        optional_params: dict[str, object],  # mutable-ok: BaseSearchConfig interface
+        data: dict[str, object] | list[dict[str, object]] | None = None,  # mutable-ok: BaseSearchConfig interface
+        **kwargs: object,  # kwargs-ok: BaseSearchConfig interface
     ) -> str:
         return (api_base or get_secret_str("STAAN_API_BASE") or self.STAAN_API_BASE).rstrip("/")
 
     def transform_search_request(
         self,
-        query: str | Sequence[str],
-        optional_params: dict,  # mutable-ok: BaseSearchConfig hook requires this signature
-        api_key: str | None = None,
-        api_base: str | None = None,
-        headers: Mapping[str, str] | None = None,
-        **kwargs: object,  # kwargs-ok: BaseSearchConfig hook accepts provider keyword arguments
-    ) -> StaanSearchRequest:
-        search_params: Final = MappingProxyType(optional_params)
+        query: str | list[str],  # mutable-ok: BaseSearchConfig interface
+        optional_params: dict[str, object],  # mutable-ok: BaseSearchConfig interface
+        **kwargs: object,  # kwargs-ok: BaseSearchConfig interface
+    ) -> dict[str, object]:  # mutable-ok: HTTP handler requires a JSON dict
+        search_params: Final[Mapping[str, object]] = MappingProxyType(optional_params)
         search_query: Final = " ".join(query) if not isinstance(query, str) else query
         if len(search_query) > 400:
             raise ValueError("query must be at most 400 characters")
@@ -178,19 +178,19 @@ class StaanSearchConfig(BaseSearchConfig):
             *domain_params.items(),
             *enrichment_params.items(),
         )
-        request_data: Final[StaanSearchRequest] = MappingProxyType(dict(request_fields))
+        request_data: Final[Mapping[str, object]] = MappingProxyType(dict(request_fields))
         try:
             validated_request: Final = _STAAN_REQUEST_ADAPTER.validate_python(request_data)
         except ValidationError as exc:
             raise ValueError(f"Invalid Staan search parameters: {exc}") from exc
-        return validated_request
+        return dict(validated_request)
 
     @staticmethod
     def _resolve_market(optional_params: Mapping[str, object]) -> str | None:
         """An explicit `market` wins, then LiteLLM's unified `country`, then the `STAAN_MARKET` default."""
         explicit_market: Final = optional_params.get("market")
         if explicit_market:
-            if explicit_market not in _STAAN_MARKETS:
+            if not isinstance(explicit_market, str) or explicit_market not in _STAAN_MARKETS:
                 raise ValueError("market must be one of: fr-fr, en-us, de-de")
             return explicit_market
 
@@ -207,7 +207,7 @@ class StaanSearchConfig(BaseSearchConfig):
         return _default_market()
 
     @staticmethod
-    def _validate_count(count: int | None) -> None:
+    def _validate_count(count: object) -> None:
         if count is not None and count != 10:
             raise ValueError("Staan fixes count at 10; use max_results to limit results")
 
@@ -223,7 +223,7 @@ class StaanSearchConfig(BaseSearchConfig):
     def _build_domain_params(
         cls,
         optional_params: Mapping[str, object],
-    ) -> StaanSearchRequest:
+    ) -> Mapping[str, object]:
         raw_include_domains: Final = optional_params.get("include_domains")
         raw_search_domain_filter: Final = optional_params.get("search_domain_filter")
         raw_exclude_domains: Final = optional_params.get("exclude_domains")
@@ -238,7 +238,7 @@ class StaanSearchConfig(BaseSearchConfig):
                 (
                     (
                         "include_domains",
-                        _STAAN_DOMAIN_LIST_ADAPTER.validate_python(merged_include_domains),
+                        list(_STAAN_DOMAIN_LIST_ADAPTER.validate_python(merged_include_domains)),
                     ),
                 )
                 if merged_include_domains
@@ -248,7 +248,7 @@ class StaanSearchConfig(BaseSearchConfig):
                 (
                     (
                         "exclude_domains",
-                        _STAAN_DOMAIN_LIST_ADAPTER.validate_python(exclude_domains),
+                        list(_STAAN_DOMAIN_LIST_ADAPTER.validate_python(exclude_domains)),
                     ),
                 )
                 if exclude_domains
@@ -256,7 +256,7 @@ class StaanSearchConfig(BaseSearchConfig):
             )
         except ValidationError as exc:
             raise ValueError(f"Invalid Staan domain filters: {exc}") from exc
-        domain_params: Final[StaanSearchRequest] = MappingProxyType(dict(domain_entries + excluded_entry))
+        domain_params: Final[Mapping[str, object]] = MappingProxyType(dict(domain_entries + excluded_entry))
         return domain_params
 
     @staticmethod
@@ -264,7 +264,7 @@ class StaanSearchConfig(BaseSearchConfig):
         if value is None:
             return ()
         try:
-            return tuple(_STAAN_DOMAIN_LIST_ADAPTER.validate_python(value))
+            return _STAAN_DOMAIN_LIST_ADAPTER.validate_python(value)
         except ValidationError as exc:
             raise ValueError(f"Invalid Staan domain filter `{name}`: {exc}") from exc
 
@@ -272,7 +272,7 @@ class StaanSearchConfig(BaseSearchConfig):
     def _build_enrichment_params(
         cls,
         optional_params: Mapping[str, object],
-    ) -> StaanSearchRequest:
+    ) -> Mapping[str, object]:
         extra_snippets: Final = optional_params.get("extra_snippets")
         should_fetch_snippets: Final = cls._parse_bool(
             optional_params.get("max_snippets") is not None if extra_snippets is None else extra_snippets
@@ -300,7 +300,7 @@ class StaanSearchConfig(BaseSearchConfig):
         )
         score_entry: Final = (("min_score", min_score),) if should_fetch_snippets and min_score is not None else ()
         content_entry: Final = (("full_content", full_content),) if full_content is not None else ()
-        enrichment_params: Final[StaanSearchRequest] = MappingProxyType(
+        enrichment_params: Final[Mapping[str, object]] = MappingProxyType(
             dict(enrichment_entries + max_snippet_entry + score_entry + content_entry)
         )
         return enrichment_params
@@ -322,19 +322,21 @@ class StaanSearchConfig(BaseSearchConfig):
         self,
         raw_response: httpx.Response,
         logging_obj: LiteLLMLoggingObj,
-        optional_params: dict | None = None,  # mutable-ok: required by the BaseSearchConfig hook
-        **kwargs: object,  # kwargs-ok: required by the BaseSearchConfig hook
+        optional_params: Mapping[str, object] | None = None,
+        **kwargs: object,  # kwargs-ok: BaseSearchConfig interface
     ) -> SearchResponse:
         try:
             response: Final = _STAAN_RESPONSE_ADAPTER.validate_python(raw_response.json())
         except ValueError as exc:  # json.JSONDecodeError and pydantic.ValidationError are ValueErrors
             raise ValueError(f"Unexpected Staan search response: {exc}") from exc
-        search_options: Final = MappingProxyType(optional_params or _EMPTY_MAPPING)
+        search_options: Final[Mapping[str, object]] = optional_params or _EMPTY_MAPPING
         included_domains: Final = _normalize_domains(
-            search_options.get("search_domain_filter", ()),
-            search_options.get("include_domains", ()),
+            _STAAN_STRINGS_ADAPTER.validate_python(search_options.get("search_domain_filter") or ()),
+            _STAAN_STRINGS_ADAPTER.validate_python(search_options.get("include_domains") or ()),
         )
-        excluded_domains: Final = _normalize_domains(search_options.get("exclude_domains", ()))
+        excluded_domains: Final = _normalize_domains(
+            _STAAN_STRINGS_ADAPTER.validate_python(search_options.get("exclude_domains") or ())
+        )
         results: Final = tuple(
             self._transform_result(result)
             for result in response.web.results
@@ -347,7 +349,7 @@ class StaanSearchConfig(BaseSearchConfig):
             {key: value for key, value in response_extra + web_extra if key not in _NORMALIZED_RESPONSE_FIELDS}
         )
         normalized_response: Final[SearchResponse] = SearchResponse(
-            results=tuple(results[:max_results] if max_results is not None else results),
+            results=list(results[:max_results] if max_results is not None else results),
             object="search",
         )
         return normalized_response.model_copy(update=response_extra_fields)

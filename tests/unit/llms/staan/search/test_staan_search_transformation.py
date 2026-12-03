@@ -1,16 +1,15 @@
 """Tests for the Staan search provider transformation."""
 
+import json
 from collections.abc import Mapping
-from types import SimpleNamespace
 from typing import Final
-from unittest.mock import AsyncMock, patch
 
 import httpx
 import pytest
+import respx
 
 import litellm
 from litellm.llms.staan.search.transformation import StaanSearchConfig
-from litellm.router_utils.search_api_router import SearchAPIRouter
 from litellm.types.utils import SearchProviders
 from litellm.utils import ProviderConfigManager
 
@@ -489,24 +488,15 @@ def test_staan_max_results_does_not_truncate_extra_snippets() -> None:
     )
 
 
-@pytest.mark.asyncio
-async def test_search_tool_enrichment_defaults_reach_provider_call() -> None:
-    router = SimpleNamespace(
-        search_tools=[
-            {
-                "search_tool_name": "search",
-                "litellm_params": {
-                    "search_provider": "staan",
-                    "api_key": "test-key",
-                    "extra_snippets": True,
-                    "max_snippets": 5,
-                },
-            }
-        ]
+async def test_router_forwards_search_tool_enrichment_defaults(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.delenv("STAAN_MARKET", raising=False)
+    monkeypatch.setattr(  # test-quality-ok: select HTTPX so respx can intercept the external HTTP boundary
+        litellm, "disable_aiohttp_transport", True
     )
-
-    response = httpx.Response(
-        200,
+    litellm.in_memory_llm_clients_cache.flush_cache()
+    route: Final = respx_mock.post("https://api.staan.ai/v2/search/web").respond(
         json={
             "web": {
                 "results": [
@@ -521,40 +511,34 @@ async def test_search_tool_enrichment_defaults_reach_provider_call() -> None:
                     }
                 ]
             }
-        },
-    )
-    with (
-        patch.dict("os.environ", {"STAAN_API_KEY": "test-key"}),
-        patch(
-            "litellm.llms.custom_httpx.http_handler.AsyncHTTPHandler.post",
-            new_callable=AsyncMock,
-            return_value=response,
-        ) as post,
-    ):
-        result = await SearchAPIRouter.async_search_with_fallbacks_helper(
-            router_instance=router,
-            model="search",
-            original_generic_function=litellm.asearch,
-            query="vector search",
-        )
-
-        assert post.call_args.kwargs["json"] == {
-            "q": "vector search",
-            "extra_snippets": True,
-            "max_snippets": 5,
         }
-        assert result.results[0].snippet == "Preview\n\nPassage one\n\nPassage two"
+    )
+    router: Final = litellm.Router(
+        model_list=[],
+        search_tools=[
+            {
+                "search_tool_name": "search",
+                "litellm_params": {
+                    "search_provider": "staan",
+                    "api_key": "tool-key",
+                    "extra_snippets": True,
+                    "max_snippets": 5,
+                },
+            }
+        ],
+        num_retries=0,
+    )
 
-        await SearchAPIRouter.async_search_with_fallbacks_helper(
-            router_instance=router,
-            model="search",
-            original_generic_function=litellm.asearch,
-            query="vector search",
-            max_snippets=3,
-            extra_snippets=False,
-        )
+    result: Final = await router.asearch(search_tool_name="search", query="vector search")
 
-        assert post.call_args.kwargs["json"] == {"q": "vector search"}
+    assert route.calls.last.request.headers["authorization"] == "Bearer tool-key"
+    assert json.loads(route.calls.last.request.content) == {
+        "q": "vector search",
+        "extra_snippets": True,
+        "max_snippets": 5,
+    }
+    assert result.results[0].snippet == "Preview\n\nPassage one\n\nPassage two"
+    litellm.in_memory_llm_clients_cache.flush_cache()
 
 
 def test_staan_rejects_unsupported_country_type() -> None:

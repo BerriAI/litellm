@@ -38,6 +38,16 @@ def test_dashboard_discovers_webiq_with_its_display_name() -> None:
     ]
 
 
+def test_dashboard_discovers_staan_with_its_display_name() -> None:
+    with _override_auth(UserAPIKeyAuth(user_role=LitellmUserRoles.PROXY_ADMIN)):
+        response: Final = client.get("/search_tools/ui/available_providers")
+
+    assert response.status_code == 200, response.text
+    assert [provider for provider in response.json()["providers"] if provider["provider_name"] == "staan"] == [
+        {"provider_name": "staan", "ui_friendly_name": "Staan"}
+    ]
+
+
 @pytest.mark.asyncio
 async def test_list_search_tools_db_only(monkeypatch):
     """Test listing search tools when only DB tools exist"""
