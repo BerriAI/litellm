@@ -30,6 +30,8 @@ use crate::config::Snapshot;
 use crate::router::{group_deployments, group_row};
 use crate::subcall::SubCallParent;
 
+use super::savings::SavingsBaselines;
+
 /// Why step 0 gave no target.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SmartFailure {
@@ -315,6 +317,7 @@ pub struct SmartRuntime {
     strategies: BTreeMap<RouterKind, Arc<dyn SmartStrategy>>,
     affinity: Option<Arc<dyn SmartAffinity>>,
     feedback: BTreeMap<RouterKind, Arc<dyn SmartFeedback>>,
+    savings: SavingsBaselines,
 }
 
 /// What learns from the calls a router of one profile kind routed.
@@ -328,6 +331,7 @@ impl SmartRuntime {
             strategies,
             affinity: None,
             feedback: BTreeMap::new(),
+            savings: SavingsBaselines::default(),
         }
     }
 
@@ -460,6 +464,9 @@ impl SmartRouting for SmartRuntime {
                 };
                 super::affinity::remember(store, &cx, request.router.id, session, entry, ttl).await;
             }
+            let baseline = (!request.dry_run)
+                .then(|| self.savings.of(request.snapshot, profile))
+                .flatten();
             Ok(SmartOutcome {
                 decision: RoutingDecision {
                     router_group_id: request.router.id,
@@ -469,8 +476,8 @@ impl SmartRouting for SmartRuntime {
                     tier: decided.tier,
                     classifier_model: decided.classifier_model,
                     classifier_cost: decided.classifier_cost,
-                    savings_baseline_model: None,
-                    savings_baseline_deployment_id: None,
+                    savings_baseline_model: baseline.as_ref().map(|b| b.model.clone()),
+                    savings_baseline_deployment_id: baseline.and_then(|b| b.deployment_id),
                 },
                 target,
                 params: decided.params,

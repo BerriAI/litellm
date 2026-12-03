@@ -147,3 +147,31 @@ async fn a_profile_with_a_classifier_this_strategy_does_not_run_is_unavailable()
     })
     .await;
 }
+
+#[tokio::test]
+async fn a_decision_records_the_savings_baseline_of_the_hardest_tier() {
+    bounded(async {
+        let rig = open(
+            "inf_complexity_savings_baseline",
+            json!({"tiers": {
+                "SIMPLE": "cheap", "MEDIUM": "cheap", "COMPLEX": "mid", "REASONING": "mid"
+            }}),
+            &[("cheap", true), ("mid", true)],
+        )
+        .await;
+
+        rig.call(hello(), &[]).await.unwrap();
+
+        let decided = decision(&rig).await;
+        assert_eq!(
+            decided["savings_baseline_model"],
+            format!("{STUB}/{PRICED_MODEL}")
+        );
+        assert!(
+            decided["savings_baseline_deployment_id"].is_string(),
+            "{decided}"
+        );
+        rig.close().await;
+    })
+    .await;
+}
