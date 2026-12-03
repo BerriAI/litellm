@@ -33,6 +33,14 @@ from litellm.litellm_core_utils.logging_worker import GLOBAL_LOGGING_WORKER
 from litellm.types.utils import CallTypes, ModelResponse
 
 
+class _Observed:
+    def __init__(self) -> None:
+        self.values: tuple[bool, ...] = ()
+
+    def record(self, value: bool) -> None:
+        self.values = (*self.values, value)
+
+
 async def _drain_logging_worker() -> None:
     """Run every queued logging task to completion on the current event loop.
 
@@ -265,10 +273,10 @@ async def test_aquery_inside_an_mcp_round_hides_its_rerank_sub_call():
     from litellm._internal_context import internal_sub_call, logged_by_its_parent
     from litellm.types.rerank import RerankResponse
 
-    rerank_logged_by_caller = []
+    rerank_logged_by_caller = _Observed()
 
     async def fake_arerank(**kwargs):
-        rerank_logged_by_caller.append(logged_by_its_parent("rerank-sub-call"))
+        rerank_logged_by_caller.record(logged_by_its_parent("rerank-sub-call"))
         return RerankResponse(id="rr_1", results=[{"index": 0, "relevance_score": 0.9}], meta={})
 
     with patch("litellm.arerank", side_effect=fake_arerank), internal_sub_call("mcp-round-call"):
@@ -280,7 +288,9 @@ async def test_aquery_inside_an_mcp_round_hides_its_rerank_sub_call():
             mock_response="hi there",
         )
 
-    assert rerank_logged_by_caller == [True], "the rerank inside the query must be logged by the query's own event"
+    assert rerank_logged_by_caller.values == (True,), (
+        "the rerank inside the query must be logged by the query's own event"
+    )
 
 
 @pytest.mark.asyncio

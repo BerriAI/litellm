@@ -31,6 +31,14 @@ from litellm.llms.openai.responses.transformation import OpenAIResponsesAPIConfi
 # ---------------------------------------------------------------------------
 
 
+class _Observed:
+    def __init__(self) -> None:
+        self.values: tuple[bool, ...] = ()
+
+    def record(self, value: bool) -> None:
+        self.values = (*self.values, value)
+
+
 def _make_unified_vs_id(
     unified_uuid: str = "abc-123",
     provider_resource_id: str = "vs_provider_native",
@@ -800,11 +808,11 @@ class TestEmulatedFileSearchHandler:
         final_resp = self._make_mock_responses_api_response(text="answer")
         mock_search_response = MagicMock()
         mock_search_response.data = []
-        hidden_from_own_rows = []
+        hidden_from_own_rows = _Observed()
 
         async def provider_call(**_kwargs):
-            hidden_from_own_rows.append(logged_by_its_parent("file-search-sub-call"))
-            return first_resp if len(hidden_from_own_rows) == 1 else final_resp
+            hidden_from_own_rows.record(logged_by_its_parent("file-search-sub-call"))
+            return first_resp if len(hidden_from_own_rows.values) == 1 else final_resp
 
         with (
             patch.object(
@@ -823,7 +831,9 @@ class TestEmulatedFileSearchHandler:
                 tools=[{"type": "file_search", "vector_store_ids": ["vs_001"]}],
             )
 
-        assert hidden_from_own_rows == [True, True], "both provider calls must be logged by the file search's caller"
+        assert hidden_from_own_rows.values == (True, True), (
+            "both provider calls must be logged by the file search's caller"
+        )
 
     @pytest.mark.asyncio
     async def test_H11b_emulated_full_flow_primary_queries_schema(self):
