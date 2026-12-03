@@ -12,7 +12,12 @@ from fastapi import HTTPException
 
 import litellm
 from litellm.caching.caching import DualCache
-from litellm.exceptions import BudgetExceededError
+from litellm.exceptions import (
+    BlockedPiiEntityError,
+    BudgetExceededError,
+    GuardrailRaisedException,
+    ModifyResponseException,
+)
 from litellm.llms.anthropic.messages.caller_model_checks import CallerModelVerdict
 from litellm.proxy._types import UserAPIKeyAuth
 from litellm.proxy.common_utils.proxy_rate_limit_error import ProxyRateLimitError
@@ -54,10 +59,15 @@ def _allowed_reranker(route: AsyncMock, caller: UserAPIKeyAuth, key_limits: Magi
     return router_reranker(route, _allow_every_model, "rerank-2.5", caller, key_limits, {})
 
 
-def _pass_through_key_limits() -> MagicMock:
+def _key_limits(pre_call: Callable[..., object] | Exception) -> MagicMock:
     limits = MagicMock()
-    limits.pre_call_hook = AsyncMock(side_effect=lambda user_api_key_dict, data, call_type: data)
+    limits.pre_call_hook = AsyncMock(side_effect=pre_call)
+    limits.post_call_failure_hook = AsyncMock(return_value=None)
     return limits
+
+
+def _pass_through_key_limits() -> MagicMock:
+    return _key_limits(lambda user_api_key_dict, data, call_type: data)
 
 
 def _rerank_route(scores: Sequence[float] = (0.1, 0.9, 0.4)) -> AsyncMock:
@@ -140,8 +150,23 @@ async def test_an_invalid_answer_is_a_failure(scores: tuple[RerankScore, ...], r
         ValueError("response body did not parse"),
         ProxyRateLimitError(detail="rpm exceeded"),
         HTTPException(status_code=400, detail="blocked by guardrail"),
+        ModifyResponseException(message="blocked by bedrock", model="rerank-2.5", request_data={}),
+        GuardrailRaisedException(guardrail_name="generic-api", message="the word chargeback is not allowed"),
+        BlockedPiiEntityError(entity_type="CREDIT_CARD", guardrail_name="presidio"),
+        Exception("Generic Guardrail API failed: Cannot connect to host"),
     ),
-    ids=("timeout", "provider-error", "budget", "unparseable-body", "rate-limit", "guardrail"),
+    ids=(
+        "timeout",
+        "provider-error",
+        "budget",
+        "unparseable-body",
+        "rate-limit",
+        "guardrail",
+        "guardrail-reply",
+        "guardrail-violation",
+        "pii-block",
+        "guardrail-unreachable",
+    ),
 )
 @pytest.mark.asyncio
 async def test_a_failed_call_is_a_failure(error: Exception) -> None:
@@ -172,6 +197,40 @@ async def test_router_reranker_asks_for_every_document_and_attributes_spend_to_t
     assert checked["data"]["model"] == "rerank-2.5"
     assert checked["data"]["query"] == QUERY
     assert checked["data"]["documents"] == list(DOCUMENTS)
+    key_limits.post_call_failure_hook.assert_not_awaited()
+
+
+GUARDRAIL_BLOCK: Final = HTTPException(status_code=400, detail="blocked by guardrail")
+GUARDRAIL_REPLY: Final = ModifyResponseException(message="blocked by bedrock", model="rerank-2.5", request_data={})
+PROVIDER_DOWN: Final = litellm.APIConnectionError(
+    message="provider unreachable", model="rerank-2.5", llm_provider="voyage"
+)
+
+
+@pytest.mark.parametrize(
+    ("pre_call", "route", "error"),
+    (
+        (GUARDRAIL_BLOCK, _rerank_route(), GUARDRAIL_BLOCK),
+        (GUARDRAIL_REPLY, _rerank_route(), GUARDRAIL_REPLY),
+        (lambda user_api_key_dict, data, call_type: data, AsyncMock(side_effect=PROVIDER_DOWN), PROVIDER_DOWN),
+    ),
+    ids=("guardrail-block", "guardrail-reply", "provider-error"),
+)
+@pytest.mark.asyncio
+async def test_a_failed_rerank_call_runs_the_proxy_failure_hooks_like_rerank_so_its_rate_limit_slot_is_freed(
+    pre_call: Callable[..., object] | Exception, route: AsyncMock, error: Exception
+) -> None:
+    key_limits = _key_limits(pre_call)
+
+    outcome: Final = await rerank_order(QUERY, DOCUMENTS, _allowed_reranker(route, CALLER, key_limits))
+
+    assert outcome == RerankFailed(reason=f"rerank call failed: {error}")
+    key_limits.post_call_failure_hook.assert_awaited_once()
+    reported: Final = key_limits.post_call_failure_hook.await_args.kwargs
+    assert reported["original_exception"] is error
+    assert reported["user_api_key_dict"] is CALLER
+    assert reported["request_data"]["model"] == "rerank-2.5"
+    assert reported["dispatched_call_type"] == "arerank"
 
 
 @pytest.mark.parametrize(
@@ -195,9 +254,8 @@ async def test_the_callers_model_region_reaches_the_router_like_on_rerank(
 @pytest.mark.asyncio
 async def test_the_rerank_model_sees_the_query_as_the_guardrails_rewrote_it() -> None:
     route = _rerank_route()
-    key_limits = MagicMock()
-    key_limits.pre_call_hook = AsyncMock(
-        side_effect=lambda user_api_key_dict, data, call_type: {
+    key_limits = _key_limits(
+        lambda user_api_key_dict, data, call_type: {
             **data,
             "query": "[MASKED]",
             "metadata": {**data["metadata"], "guardrail": "masked"},
@@ -224,8 +282,7 @@ def _pii_guardrail(
 async def test_a_guardrail_assigned_to_the_calling_key_runs_on_the_rerank_call() -> None:
     caller: Final = UserAPIKeyAuth(api_key="hashed-caller-key", metadata={"guardrails": ["pii-mask"]})
     route = _rerank_route()
-    key_limits = MagicMock()
-    key_limits.pre_call_hook = AsyncMock(side_effect=_pii_guardrail)
+    key_limits = _key_limits(_pii_guardrail)
 
     with patch(  # test-quality-ok: key guardrails are gated on this proxy global, as on /rerank
         "litellm.proxy.proxy_server.premium_user", True
@@ -295,8 +352,7 @@ async def test_rerank_spend_counts_toward_the_callers_per_model_budget(
 async def test_a_key_over_its_limit_never_reaches_the_rerank_model() -> None:
     route = _rerank_route()
     over_limit: Final = ProxyRateLimitError(detail="rpm exceeded")
-    key_limits = MagicMock()
-    key_limits.pre_call_hook = AsyncMock(side_effect=over_limit)
+    key_limits = _key_limits(over_limit)
 
     outcome: Final = await rerank_order(QUERY, DOCUMENTS, _allowed_reranker(route, CALLER, key_limits))
 

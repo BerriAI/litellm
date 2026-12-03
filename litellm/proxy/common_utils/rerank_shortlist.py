@@ -7,14 +7,12 @@ from collections.abc import Awaitable, Mapping, Sequence
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Final, Protocol
 
-from fastapi import HTTPException
-from openai import OpenAIError
 from pydantic import ConfigDict
 
-from litellm.exceptions import BudgetExceededError
 from litellm.litellm_core_utils.redact_messages import MESSAGE_REDACTION_ENABLE_HEADERS
 from litellm.proxy.common_utils.semantic_text_index import embedding_spend_metadata
 from litellm.types.llms.base import LiteLLMBaseModel
+from litellm.types.utils import CallTypes
 
 if TYPE_CHECKING:
     from litellm.llms.anthropic.messages.caller_model_checks import CallerModelVerdict
@@ -23,7 +21,9 @@ if TYPE_CHECKING:
     from litellm.router import Router
 
 RERANK_SHORTLIST_SIZE: Final = 50
-"""How many base-ranked candidates one rerank call sees, so it can promote ones below the requested top_k."""
+"""Fewest base-ranked candidates one rerank call sees, so it can promote ones below top_k.
+
+A larger top_k is reranked whole."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -183,7 +183,7 @@ def router_reranker(
     proxy_logging_obj: ProxyLogging,
     request_headers: Mapping[str, str],
 ) -> Reranker:
-    """Reranks once the caller may use the model, after the rate-limit, budget and guardrail hooks /rerank runs."""
+    """Reranks once the caller may use the model, running the pre-call and failure hooks /rerank runs."""
 
     async def rerank(query: str, documents: Sequence[str]) -> Sequence[RerankScore] | RerankFailed:
         from litellm.proxy.litellm_pre_call_utils import (
@@ -206,22 +206,31 @@ def router_reranker(
         await move_guardrails_to_metadata(
             data=request, _metadata_variable_name="metadata", user_api_key_dict=user_api_key_dict
         )
-        processed: Final = _RerankRequest.model_validate(
-            await proxy_logging_obj.pre_call_hook(  # pyright: ignore[reportUnknownMemberType]  # its overloads take an untyped dict
-                user_api_key_dict=user_api_key_dict, data=request, call_type="arerank"
+        try:
+            processed: Final = _RerankRequest.model_validate(
+                await proxy_logging_obj.pre_call_hook(  # pyright: ignore[reportUnknownMemberType]  # its overloads take an untyped dict
+                    user_api_key_dict=user_api_key_dict, data=request, call_type="arerank"
+                )
             )
-        )
-        region: Final = user_api_key_dict.allowed_model_region
-        response: Final = await route(
-            {
-                "model": processed.model,
-                "query": processed.query,
-                "documents": list(processed.documents),
-                "top_n": len(processed.documents),
-                "metadata": processed.metadata,
-                **({} if region is None else {"allowed_model_region": region}),
-            }
-        )
+            region: Final = user_api_key_dict.allowed_model_region
+            response: Final = await route(
+                {
+                    "model": processed.model,
+                    "query": processed.query,
+                    "documents": list(processed.documents),
+                    "top_n": len(processed.documents),
+                    "metadata": processed.metadata,
+                    **({} if region is None else {"allowed_model_region": region}),
+                }
+            )
+        except Exception as exc:
+            await proxy_logging_obj.post_call_failure_hook(  # pyright: ignore[reportUnknownMemberType]  # takes the untyped request dict
+                user_api_key_dict=user_api_key_dict,
+                original_exception=exc,
+                request_data=request,
+                dispatched_call_type=CallTypes.arerank.value,
+            )
+            raise
         return tuple(
             RerankScore(index=result.index, score=result.relevance_score)
             for result in _RerankData.model_validate(response).results
@@ -244,7 +253,7 @@ async def rerank_order(
     """Scores best first, ties in document order."""
     try:
         answer: Final = await rerank(query, documents)
-    except (HTTPException, OpenAIError, ValueError, BudgetExceededError) as exc:
+    except Exception as exc:  # noqa: BLE001  # guardrails raise bare Exception subclasses and any rerank failure keeps the base order
         return RerankFailed(reason=f"rerank call failed: {exc}")
     if isinstance(answer, RerankFailed):
         return answer

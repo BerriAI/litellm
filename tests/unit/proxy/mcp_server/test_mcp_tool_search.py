@@ -398,6 +398,15 @@ class TestRerankedMcpToolSearch:
         assert _names(results) == [f"tool-{RERANK_SHORTLIST_SIZE - 1 - offset}" for offset in range(3)]
 
     @pytest.mark.asyncio
+    async def test_a_top_k_above_the_shortlist_size_reranks_every_tool_it_returns(self) -> None:
+        tools = _make_tools([(f"tool-{index}", "matches the query") for index in range(RERANK_SHORTLIST_SIZE + 20)])
+        reranker = ScriptedReranker(scores={tool.name: float(index) for index, tool in enumerate(tools)})
+        limit = RERANK_SHORTLIST_SIZE + 10
+        results = await search_mcp_tools("query", tools, limit, MCPToolSearchSettings(top_k=limit), None, reranker)
+        assert reranker.calls == [("query", tuple(_text(tool) for tool in tools[:limit]))]
+        assert _names(results) == [f"tool-{limit - 1 - offset}" for offset in range(limit)]
+
+    @pytest.mark.asyncio
     async def test_core_tools_lead_and_are_never_reranked(self) -> None:
         reranker = ScriptedReranker()
         settings = MCPToolSearchSettings(embedding_model="emb", core_tools=(CALENDAR_TOOL.name,))
