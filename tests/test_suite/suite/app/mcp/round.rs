@@ -32,7 +32,7 @@ use crate::app::subcall::{drained, request, stocked};
 use crate::infra_postgres::billing::monthly;
 use crate::support::bounded;
 
-async fn principal_of(rig: &Rig) -> Arc<Principal> {
+pub(crate) async fn principal_of(rig: &Rig) -> Arc<Principal> {
     let inbound = rig.inbound(json!({}), &[]);
     rig.services()
         .auth
@@ -149,15 +149,15 @@ type Seen = (http::HeaderMap, std::collections::HashSet<http::HeaderName>);
 
 /// An MCP side with one tool `srv-search`, whose result is `result`. Optionally, once a call has
 /// started, the team's hard budget is spent as soon as round 0 is settled.
-struct ScriptedMcp {
+pub(crate) struct ScriptedMcp {
     result: String,
     seen: std::sync::Mutex<Option<Seen>>,
-    calls: std::sync::Mutex<Vec<ToolCallRequest>>,
+    pub(crate) calls: std::sync::Mutex<Vec<ToolCallRequest>>,
     exhaust: std::sync::Mutex<Option<(sqlx::PgPool, RequestId)>>,
 }
 
 impl ScriptedMcp {
-    fn new(result: &str) -> Arc<ScriptedMcp> {
+    pub(crate) fn new(result: &str) -> Arc<ScriptedMcp> {
         Arc::new(ScriptedMcp {
             result: result.to_owned(),
             seen: std::sync::Mutex::new(None),
@@ -244,7 +244,7 @@ fn tool_call(id: &str) -> Value {
     json!({ "id": id, "type": "function", "function": { "name": "srv-search", "arguments": "{}" } })
 }
 
-fn calling_message(ids: &[&str]) -> Value {
+pub(crate) fn calling_message(ids: &[&str]) -> Value {
     json!({
         "role": "assistant",
         "content": null,
@@ -264,7 +264,7 @@ fn loop_body(stream: bool) -> Value {
     body
 }
 
-fn service(
+pub(crate) fn service(
     rig: &Rig,
     mcp: &Arc<ScriptedMcp>,
 ) -> Arc<ToolLoopService<crate::app::inference::rig::Api>> {

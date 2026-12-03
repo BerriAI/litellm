@@ -135,6 +135,10 @@ pub enum RoutingEvent {
 pub trait Metrics: Send + Sync {
     fn request(&self, l: &RequestLabels, outcome: &RequestOutcome);
 
+    /// A round after the first of a tool loop: its tokens and spend join the loop's request, which
+    /// the first round counted, so no request and no duration is counted.
+    fn loop_round(&self, l: &RequestLabels, outcome: &RequestOutcome);
+
     fn routing(&self, l: &RequestLabels, ev: RoutingEvent);
 
     fn bridge_lossy(&self, bridge: &str, field: &str);

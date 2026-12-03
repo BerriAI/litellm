@@ -406,6 +406,48 @@ impl MetricsRegistry {
         [group, provider, surface_label(l.surface)]
     }
 
+    /// Counts the tokens and spend of served work, and returns the metrics whose series folded.
+    fn served(&self, l: &RequestLabels, outcome: &RequestOutcome) -> Vec<Option<&'static str>> {
+        let [group, provider, surface] = self.group_labels(l);
+        let listed = l
+            .tenant
+            .org
+            .filter(|caller| self.org_whitelist.contains(caller));
+        let series = [group, provider, surface];
+        let mut folded = Vec::new();
+        let directions = [("input", outcome.tokens_in), ("output", outcome.tokens_out)]
+            .into_iter()
+            .chain(
+                outcome
+                    .extra_tokens
+                    .labelled()
+                    .into_iter()
+                    .filter(|(_, tokens)| *tokens > 0),
+            );
+        for (direction, tokens) in directions {
+            folded.push(
+                self.tokens
+                    .add(
+                        &[group, provider, surface, direction],
+                        &l.tenant,
+                        listed,
+                        tokens.to_f64().unwrap_or(0.0),
+                    )
+                    .then_some("litellm_tokens_total"),
+            );
+        }
+        let cost = outcome.cost.to_f64().unwrap_or(0.0);
+        if cost < 0.0 {
+            self.warn_negative_cost();
+        }
+        folded.push(
+            self.spend
+                .add(&series, &l.tenant, listed, cost.max(0.0))
+                .then_some("litellm_spend_total"),
+        );
+        folded
+    }
+
     fn org_label(&self, l: &RequestLabels) -> String {
         match l.org {
             None => GLOBAL_ORG.to_owned(),
@@ -501,37 +543,15 @@ impl Metrics for MetricsRegistry {
         if let Some(ttft) = outcome.ttft {
             Self::observe(&self.durations.ttft, &series, ttft);
         }
-        let directions = [("input", outcome.tokens_in), ("output", outcome.tokens_out)]
-            .into_iter()
-            .chain(
-                outcome
-                    .extra_tokens
-                    .labelled()
-                    .into_iter()
-                    .filter(|(_, tokens)| *tokens > 0),
-            );
-        for (direction, tokens) in directions {
-            folded.push(
-                self.tokens
-                    .add(
-                        &[group, provider, surface, direction],
-                        &l.tenant,
-                        listed,
-                        tokens.to_f64().unwrap_or(0.0),
-                    )
-                    .then_some("litellm_tokens_total"),
-            );
-        }
-        let cost = outcome.cost.to_f64().unwrap_or(0.0);
-        if cost < 0.0 {
-            self.warn_negative_cost();
-        }
-        folded.push(
-            self.spend
-                .add(&series, &l.tenant, listed, cost.max(0.0))
-                .then_some("litellm_spend_total"),
-        );
+        folded.extend(self.served(l, outcome));
         folded
+            .into_iter()
+            .flatten()
+            .for_each(|metric| self.metric_series_folded(metric));
+    }
+
+    fn loop_round(&self, l: &RequestLabels, outcome: &RequestOutcome) {
+        self.served(l, outcome)
             .into_iter()
             .flatten()
             .for_each(|metric| self.metric_series_folded(metric));

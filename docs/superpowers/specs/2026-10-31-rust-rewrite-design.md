@@ -2742,7 +2742,7 @@ adr_008 的 10 项 P7 后续测试（真实 Redis 单点与集群重跑 S1–S8�
 - 网关凭证不上游：循环为 MCP 调用方构造 `McpPrincipal` 时，请求头按 `client_floor` 拆分，凭证与 cookie 头进入 `consumed`，只有可转发的余量进入 `headers`。
 - 流式事件失败关闭：工具调用参数与工具结果内容只有在 `none_apply` 确认请求没有任何护栏时才随事件下发；有护栏或无法判定时事件带 `withheld: true` 且无内容。网关没有对"非模型输出文本"运行输出护栏的引擎，所以不做逐事件脱敏。
 - Responses 循环：循环内部用 chat 形态的消息，每一轮写成 Responses 请求（`store: false`，输入项为 `message`、`function_call`、`function_call_output`，其他输入项类型拒绝），应答读回 `message` 与 `function_call` 输出项；最终响应在 `usage.litellm_rounds` 给出每轮明细。
-- 轮数上限取 `[mcp] bridge_max_rounds`（1 至 100，默认 10）。一个循环在请求指标里只计一次（第一轮），后续轮次只写账本。
+- 轮数上限取 `[mcp] bridge_max_rounds`（1 至 100，默认 10）。一个循环在请求指标里只计一次请求（第一轮：请求数、失败数与时延样本），后续轮次的 tokens 与 spend 经 `Metrics::loop_round` 计入 `litellm_tokens_total` 与 `litellm_spend_total`，使各轮之和与账本一致（用户裁定（按推荐方案，2026-12-03））。
 
 #### 8.10.18 可观测性与诊断
 
