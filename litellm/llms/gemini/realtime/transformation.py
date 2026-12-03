@@ -253,6 +253,16 @@ def _summed_usage_value(first: object, second: object) -> object:
     ]
 
 
+def _starts_user_speech(frame: Mapping[str, object]) -> bool:
+    voice_activity: Final = as_str_mapping(frame.get("voiceActivity"))
+    return voice_activity is not None and voice_activity.get("type") == "ACTIVITY_START"
+
+
+def _carries_model_output(frame: Mapping[str, object]) -> bool:
+    server_content: Final = as_str_mapping(frame.get("serverContent")) or {}
+    return "toolCall" in frame or "modelTurn" in server_content or "outputTranscription" in server_content
+
+
 def _summed_usage_metadata(first: Mapping[str, object], second: Mapping[str, object]) -> Mapping[str, object]:
     return {key: _summed_usage_value(first.get(key), second.get(key)) for key in {**first, **second}}
 
@@ -282,6 +292,9 @@ class GeminiRealtimeConfig(BaseRealtimeConfig):
         self._pending_usage_metadata: dict[str, object] | None = None
         self._carried_usage_metadata: Mapping[str, object] | None = None
         self._in_progress_response_id: str | None = None
+        self._held_answer_started: bool = False
+        self._user_turn_in_thinking_pause: bool = False
+        self._hold_suspended_until_idle: bool = False
         self._cancelled_response_id: str | None = None
         self._closed_output_item_id: str | None = None
         self._output_index: int = 0
@@ -431,6 +444,7 @@ class GeminiRealtimeConfig(BaseRealtimeConfig):
         if not self._manual_activity_open:
             return ()
         self._manual_activity_open = False
+        self._note_user_turn()
         activity_end: Final[BidiGenerateContentRealtimeInput] = {"activityEnd": {}}
         return (json.dumps({"realtimeInput": activity_end}),)
 
@@ -990,6 +1004,7 @@ class GeminiRealtimeConfig(BaseRealtimeConfig):
         if not text:
             return []
 
+        self._note_user_turn()
         client_content_message: Final = {
             "clientContent": {
                 "turns": [{"role": "user", "parts": [{"text": text}]}],
@@ -1384,8 +1399,39 @@ class GeminiRealtimeConfig(BaseRealtimeConfig):
 
     def _end_response(self) -> None:
         self._in_progress_response_id = None
+        self._held_answer_started = False
+        self._user_turn_in_thinking_pause = False
         self._output_index = 0
         self._response_output_count = 0
+
+    def _holds_turn(self, turn_in_progress: bool) -> bool:
+        return turn_in_progress and not self._hold_suspended_until_idle
+
+    def _note_user_turn(self) -> None:
+        if self._in_progress_response_id is not None and not self._held_answer_started:
+            self._user_turn_in_thinking_pause = True
+
+    def _held_response_done_for_new_user_turn(
+        self,
+        frame: Mapping[str, object],
+        current_conversation_id: str | None,
+        session_configuration_request: str | None,
+    ) -> OpenAIRealtimeDoneEvent | None:
+        if _starts_user_speech(frame):
+            self._note_user_turn()
+        if not self._user_turn_in_thinking_pause:
+            self._held_answer_started = self._held_answer_started or _carries_model_output(frame)
+            return None
+        held_response_id: Final = self._in_progress_response_id
+        self._end_response()
+        self._hold_suspended_until_idle = True
+        return self.transform_response_done_event(
+            message=BidiGenerateContentServerMessage(),
+            current_response_id=held_response_id,
+            current_conversation_id=current_conversation_id,
+            output_items=None,
+            session_configuration_request=session_configuration_request,
+        )
 
     def _close_output_item_events(
         self,
@@ -1785,14 +1831,27 @@ class GeminiRealtimeConfig(BaseRealtimeConfig):
 
         logging_session_id: Final = logging_obj.litellm_trace_id
 
-        current_output_item_id = realtime_response_transform_input["current_output_item_id"]
-        current_response_id = realtime_response_transform_input["current_response_id"]
         current_conversation_id = realtime_response_transform_input["current_conversation_id"]
-        current_delta_chunks = realtime_response_transform_input["current_delta_chunks"]
         session_configuration_request: Final = realtime_response_transform_input["session_configuration_request"]
+        server_frame: Final = as_str_mapping(json_message) or {}
+        held_response_done: Final = (
+            self._held_response_done_for_new_user_turn(
+                server_frame, current_conversation_id, session_configuration_request
+            )
+            if self._in_progress_response_id is not None
+            and realtime_response_transform_input["current_response_id"] == self._in_progress_response_id
+            else None
+        )
+        current_output_item_id = (
+            None if held_response_done is not None else realtime_response_transform_input["current_output_item_id"]
+        )
+        current_response_id = (
+            None if held_response_done is not None else realtime_response_transform_input["current_response_id"]
+        )
+        current_delta_chunks = realtime_response_transform_input["current_delta_chunks"]
         current_item_chunks = realtime_response_transform_input["current_item_chunks"]
         current_delta_type: ALL_DELTA_TYPES | None = realtime_response_transform_input["current_delta_type"]
-        returned_message: Final[list[OpenAIRealtimeEvents]] = []
+        returned_message: Final[list[OpenAIRealtimeEvents]] = [] if held_response_done is None else [held_response_done]
 
         server_content: Final = json_message.get("serverContent")
         if isinstance(server_content, dict):
@@ -2099,10 +2158,12 @@ class GeminiRealtimeConfig(BaseRealtimeConfig):
                 current_response_id = None
                 self._end_response()
             elif openai_event == OpenAIRealtimeEventTypes.RESPONSE_DONE:
-                turn_server_content = as_str_mapping(json_message["serverContent"]) or {}
+                turn_server_content = as_str_mapping(server_frame["serverContent"]) or {}
                 interrupted = "interrupted" in turn_server_content
                 turn_in_progress = not interrupted and turn_server_content.get("interactionStatus") == "IN_PROGRESS"
                 turn_ends_output_item = turn_in_progress or interrupted or "generationComplete" in turn_server_content
+                if "turnComplete" in turn_server_content and not turn_in_progress:
+                    self._hold_suspended_until_idle = False
                 if interrupted:
                     self._cancelled_response_id = current_response_id
                 if (
@@ -2130,9 +2191,10 @@ class GeminiRealtimeConfig(BaseRealtimeConfig):
                 # A trailing bare turnComplete after a toolCall gets no empty response.done, so
                 # collect_until("response.done") clients don't stop prematurely. Like an IN_PROGRESS
                 # turn, its usage is billed on the next response.done.
-                if turn_in_progress or (current_response_id is None and _has_pending_function_call):
+                if self._holds_turn(turn_in_progress) or (current_response_id is None and _has_pending_function_call):
                     self._carried_usage_metadata = self._consume_usage_metadata_for_response_done(json_message)
                     self._in_progress_response_id = current_response_id
+                    self._held_answer_started = False
                     current_output_item_id = None
                     server_content_handled = True
                     continue
