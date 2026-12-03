@@ -129,7 +129,9 @@ def _apply_scheduled_pricing(table: Mapping[str, object]) -> None:
     if _SCHEDULE_CHECK.checked == (hour, id(table), len(table), _WRITES.count):
         return
     with _SCHEDULE_CHECK.lock:
-        if _SCHEDULE_CHECK.checked == (hour, id(table), len(table), _WRITES.count):
+        size: Final = len(table)
+        writes: Final = _WRITES.count
+        if _SCHEDULE_CHECK.checked == (hour, id(table), size, writes):
             return
         now: Final = datetime.fromtimestamp(seconds, timezone.utc)
         scheduled: Final = {  # pyright: ignore[reportUnknownVariableType]  # a row is untyped JSON
@@ -150,7 +152,8 @@ def _apply_scheduled_pricing(table: Mapping[str, object]) -> None:
             _WRITES.record()
             for _, drop_cached_prices in alive:
                 drop_cached_prices()
-        _SCHEDULE_CHECK.checked = (hour, id(table), len(table), _WRITES.count)
+        # A write that lands during this scan leaves the live version past this one, so the next lookup scans again.
+        _SCHEDULE_CHECK.checked = (hour, id(table), size, writes + (1 if moved else 0))
 
 
 class ScheduleCheckedCache(Generic[P, R, Info]):
