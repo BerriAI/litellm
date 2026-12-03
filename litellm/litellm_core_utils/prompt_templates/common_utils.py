@@ -3149,7 +3149,7 @@ def hoist_images_from_tool_messages(
     ]
 
 
-def _is_tool_reference_part(part: object) -> bool:
+def is_tool_reference_part(part: object) -> bool:
     return isinstance(part, dict) and part.get("type") == "tool_reference"
 
 
@@ -3165,11 +3165,11 @@ def _tool_message_carries_tool_reference(message: Mapping[str, object]) -> bool:
     if message.get("role") != "tool":
         return False
     content = message.get("content")
-    return isinstance(content, list) and any(_is_tool_reference_part(part) for part in content)
+    return isinstance(content, list) and any(is_tool_reference_part(part) for part in content)
 
 
 def _tool_reference_part_as_text(part: object) -> tuple[object, ...]:
-    if not _is_tool_reference_part(part):
+    if not is_tool_reference_part(part):
         return (part,)
     text: Final = tool_reference_text(part)
     return () if text is None else (ChatCompletionTextObject(type="text", text=text),)
@@ -3199,20 +3199,24 @@ def _tool_reference_parts_as_text(message: AllMessageValues) -> AllMessageValues
     return cast(AllMessageValues, rewritten)  # cast-ok: dict spread keeps keys like cache_control
 
 
-def _text_part(part: object) -> str | None:
-    match part:
-        case {"type": "text", "text": str() as text}:
-            return text
-        case _:
-            return None
-
-
 def _tool_reference_result_text(message: Mapping[str, object]) -> str | None:
     if not _tool_message_carries_tool_reference(message):
         return None
     content: Final = cast("list[object]", message.get("content"))  # cast-ok: the guard above ensures a list
-    rendered_parts: Final = chain.from_iterable(map(_tool_reference_part_as_text, content))
-    return "\n".join(filter(None, map(_text_part, rendered_parts)))
+    runs: Final = groupby(content, key=is_tool_reference_part)
+    return "\n".join(filter(None, (_tool_result_run_text(is_reference, parts) for is_reference, parts in runs)))
+
+
+def _tool_result_run_text(is_reference: bool, parts: Iterable[object]) -> str:
+    if is_reference:
+        return "\n".join(filter(None, map(tool_reference_text, parts)))
+    return "".join(filter(None, map(_part_text_value, parts)))
+
+
+def _part_text_value(part: object) -> str | None:
+    fields: Final = as_str_mapping(part)
+    text: Final = None if fields is None else fields.get("text")
+    return text if isinstance(text, str) else None
 
 
 def tool_reference_parts_as_text_in_tool_messages(

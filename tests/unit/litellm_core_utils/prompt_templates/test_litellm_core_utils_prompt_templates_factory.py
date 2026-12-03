@@ -5586,6 +5586,21 @@ def test_convert_to_bedrock_tool_call_result_answers_a_result_holding_only_a_nam
     assert result == {"toolResult": {"toolUseId": "toolu_1", "content": [{"text": ""}]}}
 
 
+@pytest.mark.parametrize(
+    "content",
+    [[], [{"type": "input_audio", "input_audio": {"data": "", "format": "wav"}}]],
+    ids=["empty_list", "only_unsupported_parts"],
+)
+def test_convert_to_bedrock_tool_call_result_adds_no_text_block_to_a_result_without_tool_references(
+    content: list[object],
+) -> None:
+    message: Final = cast(ChatCompletionToolMessage, {"role": "tool", "tool_call_id": "toolu_1", "content": content})
+
+    result: Final = _convert_to_bedrock_tool_call_result(message, drop_params=True)
+
+    assert result == {"toolResult": {"toolUseId": "toolu_1", "content": []}}
+
+
 def test_bedrock_converse_messages_pt_document_various_formats():
     """Test that various document media types produce the correct format value."""
     test_cases = [
