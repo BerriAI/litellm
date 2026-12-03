@@ -217,3 +217,49 @@ async fn finops_export_delete_removes_the_destination_and_is_scoped_to_its_org()
     })
     .await;
 }
+
+#[tokio::test]
+async fn finops_export_at_team_or_key_scope_is_refused_and_stores_nothing() {
+    bounded(async {
+        let site = Site::open("itg_finops_scope_refused").await;
+        let scopes = [
+            (
+                "team",
+                json!({"type": "team", "team_id": site.a.team.to_string()}),
+            ),
+            (
+                "key",
+                json!({"type": "key", "key_id": site.a.key.to_string()}),
+            ),
+        ];
+        for (kind, extra) in KINDS {
+            for (level, scope) in &scopes {
+                for token in [ORG_A, PLATFORM] {
+                    let (status, body) = site
+                        .post(
+                            token,
+                            "/admin/v1/integrations",
+                            json!({"scope": scope, "kind": kind,
+                                   "name": format!("{kind} {level} export"),
+                                   "config": config(&site, extra)}),
+                        )
+                        .await;
+                    assert_eq!(
+                        status,
+                        StatusCode::UNPROCESSABLE_ENTITY,
+                        "{kind} at {level} scope: {body}"
+                    );
+                    assert_eq!(body["error"]["code"], "scope_not_allowed", "{kind}: {body}");
+                }
+            }
+        }
+        let (status, body) = site.get(PLATFORM, "/admin/v1/integrations").await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert!(
+            body["data"].as_array().unwrap().is_empty(),
+            "a refused destination is never stored: {body}"
+        );
+        site.close().await;
+    })
+    .await;
+}

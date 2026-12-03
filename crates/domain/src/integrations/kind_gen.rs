@@ -127,6 +127,14 @@ pub enum DeliveryMode {
     Scheduled,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum ScopeLevel {
+    Global,
+    Org,
+    Team,
+    Key,
+}
+
 /// Where a name of the old system lands.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LegacyTarget {
@@ -421,6 +429,283 @@ impl IntegrationKind {
             IntegrationKind::Cloudzero => DeliveryMode::Scheduled,
             IntegrationKind::DatadogCostManagement => DeliveryMode::Scheduled,
             IntegrationKind::Internal => DeliveryMode::Event,
+        }
+    }
+
+    /// The scope levels a destination of this kind may be created at.
+    pub fn scopes(self) -> &'static [ScopeLevel] {
+        match self {
+            IntegrationKind::GenericApi => &[
+                ScopeLevel::Global,
+                ScopeLevel::Org,
+                ScopeLevel::Team,
+                ScopeLevel::Key,
+            ],
+            IntegrationKind::GcsBucket => &[
+                ScopeLevel::Global,
+                ScopeLevel::Org,
+                ScopeLevel::Team,
+                ScopeLevel::Key,
+            ],
+            IntegrationKind::AzureBlob => &[
+                ScopeLevel::Global,
+                ScopeLevel::Org,
+                ScopeLevel::Team,
+                ScopeLevel::Key,
+            ],
+            IntegrationKind::GcsPubsub => &[
+                ScopeLevel::Global,
+                ScopeLevel::Org,
+                ScopeLevel::Team,
+                ScopeLevel::Key,
+            ],
+            IntegrationKind::Otel => &[
+                ScopeLevel::Global,
+                ScopeLevel::Org,
+                ScopeLevel::Team,
+                ScopeLevel::Key,
+            ],
+            IntegrationKind::S3V2 => &[
+                ScopeLevel::Global,
+                ScopeLevel::Org,
+                ScopeLevel::Team,
+                ScopeLevel::Key,
+            ],
+            IntegrationKind::AwsSqs => &[
+                ScopeLevel::Global,
+                ScopeLevel::Org,
+                ScopeLevel::Team,
+                ScopeLevel::Key,
+            ],
+            IntegrationKind::Dynamodb => &[
+                ScopeLevel::Global,
+                ScopeLevel::Org,
+                ScopeLevel::Team,
+                ScopeLevel::Key,
+            ],
+            IntegrationKind::Langsmith => &[
+                ScopeLevel::Global,
+                ScopeLevel::Org,
+                ScopeLevel::Team,
+                ScopeLevel::Key,
+            ],
+            IntegrationKind::Opik => &[
+                ScopeLevel::Global,
+                ScopeLevel::Org,
+                ScopeLevel::Team,
+                ScopeLevel::Key,
+            ],
+            IntegrationKind::Braintrust => &[
+                ScopeLevel::Global,
+                ScopeLevel::Org,
+                ScopeLevel::Team,
+                ScopeLevel::Key,
+            ],
+            IntegrationKind::Posthog => &[
+                ScopeLevel::Global,
+                ScopeLevel::Org,
+                ScopeLevel::Team,
+                ScopeLevel::Key,
+            ],
+            IntegrationKind::Argilla => &[
+                ScopeLevel::Global,
+                ScopeLevel::Org,
+                ScopeLevel::Team,
+                ScopeLevel::Key,
+            ],
+            IntegrationKind::Arize => &[
+                ScopeLevel::Global,
+                ScopeLevel::Org,
+                ScopeLevel::Team,
+                ScopeLevel::Key,
+            ],
+            IntegrationKind::ArizePhoenix => &[
+                ScopeLevel::Global,
+                ScopeLevel::Org,
+                ScopeLevel::Team,
+                ScopeLevel::Key,
+            ],
+            IntegrationKind::Langfuse => &[
+                ScopeLevel::Global,
+                ScopeLevel::Org,
+                ScopeLevel::Team,
+                ScopeLevel::Key,
+            ],
+            IntegrationKind::LangfuseOtel => &[
+                ScopeLevel::Global,
+                ScopeLevel::Org,
+                ScopeLevel::Team,
+                ScopeLevel::Key,
+            ],
+            IntegrationKind::Langtrace => &[
+                ScopeLevel::Global,
+                ScopeLevel::Org,
+                ScopeLevel::Team,
+                ScopeLevel::Key,
+            ],
+            IntegrationKind::Logfire => &[
+                ScopeLevel::Global,
+                ScopeLevel::Org,
+                ScopeLevel::Team,
+                ScopeLevel::Key,
+            ],
+            IntegrationKind::WeaveOtel => &[
+                ScopeLevel::Global,
+                ScopeLevel::Org,
+                ScopeLevel::Team,
+                ScopeLevel::Key,
+            ],
+            IntegrationKind::Levo => &[
+                ScopeLevel::Global,
+                ScopeLevel::Org,
+                ScopeLevel::Team,
+                ScopeLevel::Key,
+            ],
+            IntegrationKind::Signoz => &[
+                ScopeLevel::Global,
+                ScopeLevel::Org,
+                ScopeLevel::Team,
+                ScopeLevel::Key,
+            ],
+            IntegrationKind::Agentops => &[
+                ScopeLevel::Global,
+                ScopeLevel::Org,
+                ScopeLevel::Team,
+                ScopeLevel::Key,
+            ],
+            IntegrationKind::Newrelic => &[
+                ScopeLevel::Global,
+                ScopeLevel::Org,
+                ScopeLevel::Team,
+                ScopeLevel::Key,
+            ],
+            IntegrationKind::Mlflow => &[
+                ScopeLevel::Global,
+                ScopeLevel::Org,
+                ScopeLevel::Team,
+                ScopeLevel::Key,
+            ],
+            IntegrationKind::Traceloop => &[
+                ScopeLevel::Global,
+                ScopeLevel::Org,
+                ScopeLevel::Team,
+                ScopeLevel::Key,
+            ],
+            IntegrationKind::DatadogLlmObservability => &[
+                ScopeLevel::Global,
+                ScopeLevel::Org,
+                ScopeLevel::Team,
+                ScopeLevel::Key,
+            ],
+            IntegrationKind::Galileo => &[
+                ScopeLevel::Global,
+                ScopeLevel::Org,
+                ScopeLevel::Team,
+                ScopeLevel::Key,
+            ],
+            IntegrationKind::Literalai => &[
+                ScopeLevel::Global,
+                ScopeLevel::Org,
+                ScopeLevel::Team,
+                ScopeLevel::Key,
+            ],
+            IntegrationKind::Deepeval => &[
+                ScopeLevel::Global,
+                ScopeLevel::Org,
+                ScopeLevel::Team,
+                ScopeLevel::Key,
+            ],
+            IntegrationKind::Helicone => &[
+                ScopeLevel::Global,
+                ScopeLevel::Org,
+                ScopeLevel::Team,
+                ScopeLevel::Key,
+            ],
+            IntegrationKind::Lunary => &[
+                ScopeLevel::Global,
+                ScopeLevel::Org,
+                ScopeLevel::Team,
+                ScopeLevel::Key,
+            ],
+            IntegrationKind::Athina => &[
+                ScopeLevel::Global,
+                ScopeLevel::Org,
+                ScopeLevel::Team,
+                ScopeLevel::Key,
+            ],
+            IntegrationKind::Promptlayer => &[
+                ScopeLevel::Global,
+                ScopeLevel::Org,
+                ScopeLevel::Team,
+                ScopeLevel::Key,
+            ],
+            IntegrationKind::Greenscale => &[
+                ScopeLevel::Global,
+                ScopeLevel::Org,
+                ScopeLevel::Team,
+                ScopeLevel::Key,
+            ],
+            IntegrationKind::AzureSentinel => &[
+                ScopeLevel::Global,
+                ScopeLevel::Org,
+                ScopeLevel::Team,
+                ScopeLevel::Key,
+            ],
+            IntegrationKind::Datadog => &[
+                ScopeLevel::Global,
+                ScopeLevel::Org,
+                ScopeLevel::Team,
+                ScopeLevel::Key,
+            ],
+            IntegrationKind::DatadogMetrics => &[
+                ScopeLevel::Global,
+                ScopeLevel::Org,
+                ScopeLevel::Team,
+                ScopeLevel::Key,
+            ],
+            IntegrationKind::Clickhouse => &[
+                ScopeLevel::Global,
+                ScopeLevel::Org,
+                ScopeLevel::Team,
+                ScopeLevel::Key,
+            ],
+            IntegrationKind::Zerobus => &[
+                ScopeLevel::Global,
+                ScopeLevel::Org,
+                ScopeLevel::Team,
+                ScopeLevel::Key,
+            ],
+            IntegrationKind::Supabase => &[
+                ScopeLevel::Global,
+                ScopeLevel::Org,
+                ScopeLevel::Team,
+                ScopeLevel::Key,
+            ],
+            IntegrationKind::Pointfive => &[
+                ScopeLevel::Global,
+                ScopeLevel::Org,
+                ScopeLevel::Team,
+                ScopeLevel::Key,
+            ],
+            IntegrationKind::Lago => &[
+                ScopeLevel::Global,
+                ScopeLevel::Org,
+                ScopeLevel::Team,
+                ScopeLevel::Key,
+            ],
+            IntegrationKind::Openmeter => &[
+                ScopeLevel::Global,
+                ScopeLevel::Org,
+                ScopeLevel::Team,
+                ScopeLevel::Key,
+            ],
+            IntegrationKind::Focus => &[ScopeLevel::Global, ScopeLevel::Org],
+            IntegrationKind::Vantage => &[ScopeLevel::Global, ScopeLevel::Org],
+            IntegrationKind::Mavvrik => &[ScopeLevel::Global, ScopeLevel::Org],
+            IntegrationKind::Ternary => &[ScopeLevel::Global, ScopeLevel::Org],
+            IntegrationKind::Cloudzero => &[ScopeLevel::Global, ScopeLevel::Org],
+            IntegrationKind::DatadogCostManagement => &[ScopeLevel::Global, ScopeLevel::Org],
+            IntegrationKind::Internal => &[ScopeLevel::Global],
         }
     }
 
