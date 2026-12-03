@@ -2718,7 +2718,9 @@ async def test_model_connection(
                 allow_client_side_credentials=general_settings.get("allow_client_side_credentials") is True,
                 selected_by_id=selected_by_id,
             ),
-            **request_litellm_params,
+            **CustomPricingLiteLLMParams.strip_custom_pricing_fields(
+                dict(_OBJECT_MAPPING.validate_python(request_litellm_params))
+            ),
         }
 
         resolved_model_info: Final = loaded_model_info if loaded_model_info is not None else model_info

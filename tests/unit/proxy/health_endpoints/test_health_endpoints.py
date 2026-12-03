@@ -905,6 +905,39 @@ async def test_test_model_connection_overridden_model_probe_params_follow_the_pr
 
 
 @pytest.mark.asyncio
+async def test_test_model_connection_probe_is_priced_by_the_deployment_not_the_request():
+    deployment: Final = MappingProxyType(
+        {
+            "model_name": "priced-claude",
+            "litellm_params": {
+                "model": "anthropic/claude-haiku-4-5",
+                "api_key": "fake-anthropic-key",
+                "input_cost_per_token": 1e-6,
+            },
+            "model_info": {"id": "priced-claude-id"},
+        }
+    )
+    with _test_connection_probe(deployment) as ahealth_check:
+        result: Final = await health_test_model_connection(
+            request=MagicMock(),
+            mode="chat",
+            litellm_params={
+                "model": "anthropic/claude-haiku-4-5",
+                "input_cost_per_token": 5.0,
+                "output_cost_per_token": 5.0,
+            },
+            model_info={"id": "priced-claude-id"},
+            user_api_key_dict=UserAPIKeyAuth(user_id="test-user", token="test-token"),
+        )
+
+    probe_params: Final = ahealth_check.call_args.kwargs["model_params"]
+    assert result["status"] == "success"
+    assert probe_params["api_key"] == "fake-anthropic-key"
+    assert probe_params["input_cost_per_token"] == 1e-6
+    assert "output_cost_per_token" not in probe_params
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("deployment_params", "deployment_model_info"),
     [
