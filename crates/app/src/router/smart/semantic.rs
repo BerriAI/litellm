@@ -6,15 +6,18 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
+use futures_util::future::BoxFuture;
+use litellm_domain::billing::UsageOrigin;
 use litellm_domain::ids::RouterProfileId;
 use litellm_domain::smart_routing::decision::{Cause, ClassifierFailureReason};
-use litellm_domain::smart_routing::profile::SemanticCfg;
+use litellm_domain::smart_routing::profile::{RouterProfileConfig, SemanticCfg};
 use litellm_domain::smart_routing::semantic::{DEFAULT_TOP_K, RouteVectors, decide};
 use litellm_domain::smart_routing::text::{Message, last_user_text};
 use litellm_ports::config::RouterProfileRow;
 use litellm_ports::router_embeddings::{RouterEmbeddingStore, StoredVector};
 
 use super::Embedder;
+use super::hook::{SmartCtx, SmartError, SmartStrategy, StrategyDecision};
 use crate::subcall::{SubCallError, SubCallParent};
 
 pub struct SemanticRequest<'a> {
@@ -191,4 +194,73 @@ fn group(cfg: &SemanticCfg, stored: Vec<StoredVector>) -> Vec<RouteVectors> {
             score_threshold: route.score_threshold,
         })
         .collect()
+}
+
+/// The semantic router as a strategy of step 0: its candidates are the routes and the default
+/// target, and a matched route the caller may not use falls back to the default target.
+pub struct SemanticStrategy<S, E> {
+    router: SemanticRouter<S, E>,
+    timeout: Duration,
+}
+
+impl<S: RouterEmbeddingStore, E: Embedder> SemanticStrategy<S, E> {
+    /// `timeout` is how long the one embedding of the question may take.
+    pub fn new(router: SemanticRouter<S, E>, timeout: Duration) -> SemanticStrategy<S, E> {
+        SemanticStrategy { router, timeout }
+    }
+}
+
+impl<S, E> SmartStrategy for SemanticStrategy<S, E>
+where
+    S: RouterEmbeddingStore + Send + Sync + 'static,
+    E: Embedder + 'static,
+{
+    fn candidate_groups(&self, profile: &RouterProfileRow) -> Vec<String> {
+        let routes = match &profile.config {
+            Some(RouterProfileConfig::Semantic(cfg)) => {
+                cfg.routes.iter().map(|route| route.name.clone()).collect()
+            }
+            _ => Vec::new(),
+        };
+        routes
+            .into_iter()
+            .chain(profile.default_target.clone())
+            .collect()
+    }
+
+    fn route<'a>(
+        &'a self,
+        cx: &'a SmartCtx<'a>,
+    ) -> BoxFuture<'a, Result<StrategyDecision, SmartError>> {
+        Box::pin(async move {
+            let RouterProfileConfig::Semantic(cfg) = cx.config else {
+                return Err(SmartError::Config);
+            };
+            let parent = cx.parent(UsageOrigin::RouterEmbedding);
+            let outcome = self
+                .router
+                .route(SemanticRequest {
+                    profile: cx.profile,
+                    cfg,
+                    messages: cx.messages,
+                    parent: &parent,
+                    timeout: self.timeout,
+                })
+                .await
+                .map_err(|_| SmartError::NoDefaultTarget)?;
+            let default = cx
+                .profile
+                .default_target
+                .as_deref()
+                .ok_or(SmartError::NoDefaultTarget)?;
+            let (target, cause) = if cx.available(&outcome.target) {
+                (outcome.target, outcome.cause)
+            } else {
+                (default.to_owned(), Cause::DefaultFallback)
+            };
+            let mut decision = StrategyDecision::to(target, cause);
+            decision.classifier_model = Some(outcome.classifier_model);
+            Ok(decision)
+        })
+    }
 }

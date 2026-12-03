@@ -12,7 +12,8 @@ use std::time::{Duration, Instant};
 use futures_util::future::BoxFuture;
 use litellm_app::router::smart::Embedder;
 use litellm_app::router::smart::embeddings_job::{EMBEDDINGS_PERIOD, RouterEmbeddingsJob};
-use litellm_app::router::smart::semantic::{SemanticRequest, SemanticRouter};
+use litellm_app::router::smart::hook::SmartStrategy;
+use litellm_app::router::smart::semantic::{SemanticRequest, SemanticRouter, SemanticStrategy};
 use litellm_app::subcall::{EmbedReply, SubCallError, SubCallParent};
 use litellm_domain::billing::UsageOrigin;
 use litellm_domain::ids::{InstanceId, OrgId, RouterProfileId};
@@ -219,6 +220,43 @@ async fn route_with(
         })
         .await
         .unwrap()
+}
+
+#[test]
+fn the_strategy_candidates_are_the_routes_and_the_default_target() {
+    let config = cfg(2000);
+    let row = profile(&config, 1);
+    let strategy = SemanticStrategy::new(
+        SemanticRouter::new(
+            MemStore::default(),
+            Shared(Stub::new(Answer::Fail)),
+            Duration::ZERO,
+        ),
+        Duration::from_secs(3),
+    );
+
+    assert_eq!(
+        strategy.candidate_groups(&row),
+        vec![
+            "code-model".to_owned(),
+            "chat-model".to_owned(),
+            DEFAULT.to_owned()
+        ]
+    );
+
+    let mut no_default = row.clone();
+    no_default.default_target = None;
+    assert_eq!(
+        strategy.candidate_groups(&no_default),
+        vec!["code-model".to_owned(), "chat-model".to_owned()]
+    );
+
+    let mut other_kind = row;
+    other_kind.config = None;
+    assert_eq!(
+        strategy.candidate_groups(&other_kind),
+        vec![DEFAULT.to_owned()]
+    );
 }
 
 #[tokio::test]
