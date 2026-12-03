@@ -2854,6 +2854,9 @@ async def run_centralized_common_checks(
             max_budget=budget_row.max_budget if budget_row is not None else None,
             budget_limits=budget_row.budget_limits if budget_row is not None else None,
             user_email=budget_row.user_email if budget_row is not None else None,
+            teams=(
+                budget_row.teams if budget_row is not None and user_api_key_auth_obj.allowed_scope is not None else []
+            ),
             object_permission_id=(
                 user_object.object_permission_id if isinstance(user_object, LiteLLM_UserTable) else None
             ),

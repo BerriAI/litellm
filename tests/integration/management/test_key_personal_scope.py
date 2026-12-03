@@ -1,13 +1,16 @@
 import uuid
 from hashlib import sha256
+from pathlib import Path
 from typing import Final
 
 import httpx
 import pytest
+import yaml
 
 from tests.integration._support.client import Gateway, Scenario, eventually, list_value, object_value, string_value
 from tests.integration._support.daily_activity import DAY, USER_SPEND, DailyRow, delete_daily_rows, insert_daily_rows
 from tests.integration._support.database import read_rows
+from tests.integration._support.process import owned_proxy
 
 
 def _denied_by_scope(response: httpx.Response) -> bool:
@@ -244,6 +247,73 @@ def test_personal_key_sees_the_model_info_rows_and_access_an_internal_user_sees(
         assert seen["viewer_personal"] == seen["internal_user"]
         assert seen["admin_unscoped"] != seen["internal_user"]
         assert seeded["public"] in {name for name, _, _ in seen["internal_user"]}
+
+
+def _team_capped_proxy_config(directory: Path) -> Path:
+    base: Final = yaml.safe_load(Path("tests/integration/proxy_config.yaml").read_text())
+    path: Final = directory / "personal-key-model-access-from-teams.yaml"
+    path.write_text(
+        yaml.safe_dump(
+            {**base, "litellm_settings": {**base["litellm_settings"], "personal_key_model_access_from_teams": True}}
+        )
+    )
+    return path
+
+
+def test_personal_key_of_an_admin_is_capped_to_its_owners_team_models(gateway: Gateway, tmp_path: Path) -> None:
+    with (
+        owned_proxy(gateway, tmp_path, {}, config=_team_capped_proxy_config(tmp_path)) as candidate,
+        candidate.scenario() as scenario,
+    ):
+        team_model: Final = scenario.model()
+        outside_model: Final = scenario.model()
+        team: Final = scenario.team(models=[team_model])
+        owners: Final = {role: scenario.user(user_role=role) for role in ("proxy_admin", "internal_user")}
+        added: Final = candidate.request(
+            "POST",
+            "/team/member_add",
+            {"team_id": team, "member": [{"role": "user", "user_id": owner} for owner in owners.values()]},
+        )
+        assert added.status_code == 200, added.text
+        keys: Final = {
+            "internal_personal": scenario.key(user_id=owners["internal_user"], allowed_scope="personal"),
+            "admin_personal": scenario.key(user_id=owners["proxy_admin"], allowed_scope="personal"),
+            "admin_unscoped": scenario.key(user_id=owners["proxy_admin"]),
+        }
+        seeded: Final = {team_model: "team", outside_model: "outside"}
+
+        def reach(key: str) -> dict[str, object]:
+            listed: Final = candidate.request("GET", "/v1/models", key=key)
+            described: Final = candidate.request("GET", "/v1/model/info", key=key)
+            assert (listed.status_code, described.status_code) == (200, 200), (listed.text, described.text)
+            return {
+                "listed": sorted(seeded[row["id"]] for row in listed.json()["data"] if row["id"] in seeded),
+                "described": sorted(
+                    {seeded[row["model_name"]] for row in described.json()["data"] if row["model_name"] in seeded}
+                ),
+                "called": {
+                    name: candidate.request(
+                        "POST",
+                        "/v1/chat/completions",
+                        {"model": model, "messages": [{"role": "user", "content": "team model cap"}]},
+                        key=key,
+                    ).status_code
+                    for model, name in seeded.items()
+                },
+            }
+
+        seen: Final = {name: reach(key) for name, key in keys.items()}
+
+        capped: Final = {"listed": ["team"], "described": ["team"], "called": {"team": 200, "outside": 403}}
+        assert seen == {
+            "internal_personal": capped,
+            "admin_personal": capped,
+            "admin_unscoped": {
+                "listed": ["outside", "team"],
+                "described": ["outside", "team"],
+                "called": {"team": 200, "outside": 200},
+            },
+        }
 
 
 def test_personal_key_keeps_its_narrower_allowed_routes(gateway: Gateway) -> None:
