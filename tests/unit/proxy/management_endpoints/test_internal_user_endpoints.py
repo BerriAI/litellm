@@ -2725,6 +2725,128 @@ async def test_user_update_keeps_existing_budget_reset_when_the_duration_is_rese
     assert ("budget_reset_at" in written) is moves_reset
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("stored_role", "request_fields", "written_budget"),
+    [
+        (LitellmUserRoles.INTERNAL_USER, {}, {}),
+        (LitellmUserRoles.INTERNAL_USER, {"max_budget": 75.0}, {"max_budget": 75.0}),
+        (LitellmUserRoles.INTERNAL_USER_VIEW_ONLY, {}, {"max_budget": 10.0, "budget_duration": "30d"}),
+        (None, {}, {"max_budget": 10.0, "budget_duration": "30d"}),
+        (LitellmUserRoles.INTERNAL_USER_VIEW_ONLY, {"max_budget": 75.0}, {"max_budget": 75.0, "budget_duration": "30d"}),
+    ],
+)
+async def test_user_update_applies_internal_user_budget_defaults_only_when_the_user_joins_the_role(
+    mocker: MockerFixture,
+    monkeypatch: pytest.MonkeyPatch,
+    stored_role: LitellmUserRoles | None,
+    request_fields: dict[str, object],
+    written_budget: dict[str, object],
+) -> None:
+    import litellm
+    from litellm.proxy._types import LiteLLM_UserTable
+    from litellm.proxy.management_endpoints.internal_user_endpoints import _update_single_user_helper
+
+    monkeypatch.setattr(litellm, "max_internal_user_budget", 10.0)
+    monkeypatch.setattr(litellm, "internal_user_budget_duration", "30d")
+    saved_user: Final = LiteLLM_UserTable(
+        user_id="user-spruce",
+        user_role=stored_role,
+        max_budget=50.0,
+        budget_duration="1d",
+        budget_reset_at=datetime(2099, 1, 1, tzinfo=timezone.utc),
+    )
+    prisma_client: Final = mocker.MagicMock()
+    prisma_client.db.litellm_usertable.find_first = mocker.AsyncMock(return_value=saved_user)
+    prisma_client.update_data = mocker.AsyncMock(return_value={"user_id": saved_user.user_id, "data": saved_user})
+    prisma_client.db.litellm_usertable.update = mocker.AsyncMock(return_value=saved_user)
+    prisma_client.jsonify_object = PrismaClient.jsonify_object.__get__(prisma_client)
+    transaction: Final = prisma_client.tx.return_value.__aenter__.return_value
+    transaction.query_raw = mocker.AsyncMock(return_value=[saved_user.model_dump()])
+    transaction.litellm_usertable.upsert = mocker.AsyncMock(return_value=saved_user)
+    mocker.patch(
+        "litellm.proxy.proxy_server.prisma_client", prisma_client
+    )  # test-quality-ok: substitute the database dependency
+    mocker.patch(  # test-quality-ok: keep the Redis publication boundary offline
+        "litellm.proxy.common_utils.cache_invalidation_pubsub.publish_cache_invalidation",
+        new_callable=mocker.AsyncMock,
+    )
+
+    await _update_single_user_helper(
+        user_request=UpdateUserRequest(
+            user_id=saved_user.user_id,
+            user_role=LitellmUserRoles.INTERNAL_USER,
+            metadata={"department": "engineering"},
+            **request_fields,
+        ),
+        user_api_key_dict=UserAPIKeyAuth(user_id="admin-spruce", user_role=LitellmUserRoles.PROXY_ADMIN),
+    )
+
+    written: Final = (
+        transaction.litellm_usertable.upsert.call_args.kwargs["data"]["update"]
+        if transaction.litellm_usertable.upsert.await_count
+        else prisma_client.db.litellm_usertable.update.call_args.kwargs["data"]
+        if prisma_client.db.litellm_usertable.update.await_count
+        else prisma_client.update_data.call_args.kwargs["data"]
+    )
+    assert {
+        key: written[key] for key in ("max_budget", "budget_duration", "budget_reset_at") if key in written
+    } == written_budget | (
+        {"budget_reset_at": written.get("budget_reset_at")} if "budget_duration" in written_budget else {}
+    )
+    assert ("budget_reset_at" in written) is ("budget_duration" in written_budget)
+
+
+@pytest.mark.asyncio
+async def test_bulk_all_users_role_resend_gives_budget_defaults_only_to_users_joining_the_role(
+    mocker: MockerFixture, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import litellm
+    from litellm.proxy._types import LiteLLM_UserTable
+    from litellm.proxy.management_endpoints.internal_user_endpoints import bulk_user_update
+    from litellm.types.proxy.management_endpoints.internal_user_endpoints import BulkUpdateUserRequest
+
+    monkeypatch.setattr(litellm, "max_internal_user_budget", 10.0)
+    monkeypatch.setattr(litellm, "internal_user_budget_duration", "30d")
+    saved_users: Final = (
+        LiteLLM_UserTable(
+            user_id="user-spruce", user_role=LitellmUserRoles.INTERNAL_USER, max_budget=50.0, budget_duration="1d"
+        ),
+        LiteLLM_UserTable(user_id="user-fir", user_role=LitellmUserRoles.INTERNAL_USER_VIEW_ONLY, max_budget=50.0),
+    )
+    prisma_client: Final = mocker.MagicMock()
+    prisma_client.db.litellm_usertable.find_many = mocker.AsyncMock(return_value=list(saved_users))
+    prisma_client.db.litellm_usertable.update_many = mocker.AsyncMock(return_value=1)
+    prisma_client.tx = lambda: _transaction_over(prisma_client.db)
+    mocker.patch(
+        "litellm.proxy.proxy_server.prisma_client", prisma_client
+    )  # test-quality-ok: substitute the database dependency
+    mocker.patch(  # test-quality-ok: keep the Redis publication boundary offline
+        "litellm.proxy.common_utils.cache_invalidation_pubsub.publish_cache_invalidation",
+        new_callable=mocker.AsyncMock,
+    )
+
+    response: Final = await bulk_user_update(
+        data=BulkUpdateUserRequest(all_users=True, user_updates={"user_role": LitellmUserRoles.INTERNAL_USER}),
+        user_api_key_dict=UserAPIKeyAuth(user_id="admin-spruce", user_role=LitellmUserRoles.PROXY_ADMIN),
+        litellm_changed_by=None,
+    )
+
+    budget_writes: Final = [
+        call.kwargs
+        for call in prisma_client.db.litellm_usertable.update_many.await_args_list
+        if call.kwargs["data"].keys() & {"max_budget", "budget_duration", "budget_reset_at"}
+    ]
+    assert [write["where"] for write in budget_writes] == [{"user_id": {"in": ["user-fir"]}}]
+    assert {key: budget_writes[0]["data"][key] for key in ("max_budget", "budget_duration")} == {
+        "max_budget": 10.0,
+        "budget_duration": "30d",
+    }
+    assert {
+        result.user_id: (result.updated_user or {}).get("max_budget") for result in response.results
+    } == {"user-spruce": None, "user-fir": 10.0}
+
+
 _OWED_RESET: Final = datetime(2020, 1, 1, tzinfo=timezone.utc)
 _RUNNING_RESET: Final = datetime(2099, 1, 1, tzinfo=timezone.utc)
 _RESENT_WINDOWS: Final = (
