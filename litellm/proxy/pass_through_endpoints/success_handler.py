@@ -552,9 +552,7 @@ class PassThroughEndpointLogging:
                 return True
             case ClaimUnrecorded():
                 # Without a database the worker that took the submit is the only one that knows the job.
-                return not self.fal_ai_job_poller.database_recorded() and await self.bill_background_response_creator(
-                    creator, polled
-                )
+                return not self.fal_ai_job_poller.database_recorded() and await self._bill_creator_once(creator, polled)
 
     async def register_fal_ai_job(
         self,
@@ -599,8 +597,7 @@ class PassThroughEndpointLogging:
         creator: Final = await self.background_response_creators.creator(request_id)
         if not isinstance(creator, BackgroundResponseCreator) or not is_fal_ai_job(creator):
             return
-        if await self.settle_polled_fal_ai_job(creator, polled):
-            await self.background_response_creators.forget(request_id)
+        await self.settle_polled_fal_ai_job(creator, polled)
 
     async def sweep_fal_ai_jobs_periodically(self, api_base: str, poll_headers: PollHeaders) -> None:
         await sweep_periodically(

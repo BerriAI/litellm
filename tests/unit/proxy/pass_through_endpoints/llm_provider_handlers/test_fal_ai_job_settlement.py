@@ -82,10 +82,6 @@ async def test_a_running_job_keeps_polling_without_reading_its_result(status: st
             httpx.Response(200, json={}, headers={"x-fal-billable-units": "1.5"}),
             Fetched(body={"status": "COMPLETED", "x-fal-billable-units": "1.5"}),
         ),
-        (
-            httpx.Response(422, json={"detail": "failed"}, headers={"x-fal-billable-units": "0"}),
-            Fetched(body={"status": "COMPLETED", "x-fal-billable-units": "0"}),
-        ),
         (httpx.Response(200, json={}), Fetched(body={"status": "COMPLETED"})),
     ],
 )
@@ -102,3 +98,10 @@ async def test_a_transient_fal_failure_is_retried_and_a_rejected_poll_stops() ->
     assert isinstance((await _fetch(completed, httpx.Response(429)))[0], RetryLater)
     assert isinstance((await _fetch(httpx.Response(200, content=b"not json"), completed))[0], RetryLater)
     assert (await _fetch(httpx.Response(404), completed))[0] == StopPolling(status_code=404)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("refused", [401, 403, 404, 422])
+async def test_a_refused_result_read_leaves_the_job_unsettled(refused: int) -> None:
+    outcome, _ = await _fetch(httpx.Response(200, json={"status": "COMPLETED"}), httpx.Response(refused))
+    assert outcome == StopPolling(status_code=refused)

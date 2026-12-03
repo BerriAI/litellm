@@ -104,6 +104,8 @@ class FalAIJobFetch:
             return RetryLater(reason=f"{type(e).__name__}: {e}")
         if _retryable(result):
             return RetryLater(reason=f"fal answered {result.status_code} for the job result")
+        if not result.is_success:
+            return StopPolling(status_code=result.status_code)
         units: Final = dict(result.headers).get(FAL_BILLABLE_UNITS_HEADER)
         return Fetched(
             body={"status": FAL_AI_JOB_COMPLETED, **({} if units is None else {FAL_BILLABLE_UNITS_HEADER: units})}
