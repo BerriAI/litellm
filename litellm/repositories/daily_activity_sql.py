@@ -562,7 +562,9 @@ def build_export_sql(
 ) -> SqlQuery:
     _bounded_limit(batch_size)
     where_clause, where_params = build_where_clause(scope)
-    group_key, output_key, user_fields, type_joins = _export_grouping(export_type, include_metadata=include_metadata)
+    group_key, output_key, user_fields, type_joins = _export_grouping(
+        export_type, scope.table, include_metadata=include_metadata
+    )
     grouping_keys: Final = (
         f"scoped.date, COALESCE(scoped.\"{scope.entity_id_field}\", '')",
         *((group_key,) if export_type is not ExportType.DAILY else ()),
@@ -649,9 +651,14 @@ _KEY_METADATA_FIELD: Final = _metadata_object_field(
 )
 
 
-def _export_grouping(export_type: ExportType, *, include_metadata: bool) -> tuple[str, str, str, tuple[str, ...]]:
+def _export_grouping(
+    export_type: ExportType, table: DailyActivityTable, *, include_metadata: bool
+) -> tuple[str, str, str, tuple[str, ...]]:
     key_metadata: Final = _KEY_METADATA_FIELD if include_metadata else _EMPTY_KEY_METADATA_FIELD
     user_metadata: Final = _USER_METADATA_FIELD if include_metadata else _EMPTY_USER_METADATA_FIELD
+    user_id: Final = "scoped.user_id" if table is DailyActivityTable.USER else "COALESCE(vt.user_id, dvt.user_id)"
+    user_join: Final = f'LEFT JOIN "LiteLLM_UserTable" u ON u.user_id = {user_id}'
+    user_fields: Final = f"MAX({user_id}) AS user_id, MAX(u.user_email) AS user_email"
     if export_type is ExportType.DAILY:
         return (
             "''",
@@ -665,8 +672,7 @@ def _export_grouping(export_type: ExportType, *, include_metadata: bool) -> tupl
             _API_KEY_EXPR,
             "MAX(CASE WHEN scoped.api_key = '' THEN 'Unattributed' "
             "ELSE COALESCE(vt.key_alias, dvt.key_alias) END) AS key_alias, "
-            f"MAX(COALESCE(vt.user_id, dvt.user_id)) AS user_id, MAX(u.user_email) AS user_email, "
-            f"{key_metadata}, {user_metadata}",
+            f"{user_fields}, {key_metadata}, {user_metadata}",
             (
                 "LEFT JOIN \"LiteLLM_VerificationToken\" vt ON vt.token = scoped.api_key AND scoped.api_key <> ''",
                 """LEFT JOIN LATERAL (
@@ -676,7 +682,7 @@ def _export_grouping(export_type: ExportType, *, include_metadata: bool) -> tupl
                     ORDER BY deleted_at DESC
                     LIMIT 1
                 ) dvt ON vt.token IS NULL AND scoped.api_key <> ''""",
-                'LEFT JOIN "LiteLLM_UserTable" u ON u.user_id = COALESCE(vt.user_id, dvt.user_id)',
+                user_join,
             ),
         )
     if export_type is ExportType.DAILY_WITH_MODELS:
@@ -687,12 +693,10 @@ def _export_grouping(export_type: ExportType, *, include_metadata: bool) -> tupl
             (),
         )
     if export_type is ExportType.DAILY_WITH_USERS:
-        return (
-            "COALESCE(vt.user_id, dvt.user_id, '')",
-            "NULL::text",
-            "NULL::text AS key_alias, MAX(COALESCE(vt.user_id, dvt.user_id)) AS user_id, "
-            f"MAX(u.user_email) AS user_email, {_EMPTY_KEY_METADATA_FIELD}, {user_metadata}",
-            (
+        key_joins: Final = (
+            ()
+            if table is DailyActivityTable.USER
+            else (
                 'LEFT JOIN "LiteLLM_VerificationToken" vt ON vt.token = scoped.api_key',
                 """LEFT JOIN LATERAL (
                     SELECT key_alias, user_id, metadata
@@ -701,8 +705,13 @@ def _export_grouping(export_type: ExportType, *, include_metadata: bool) -> tupl
                     ORDER BY deleted_at DESC
                     LIMIT 1
                 ) dvt ON vt.token IS NULL""",
-                'LEFT JOIN "LiteLLM_UserTable" u ON u.user_id = COALESCE(vt.user_id, dvt.user_id)',
-            ),
+            )
+        )
+        return (
+            f"COALESCE({user_id}, '')",
+            "NULL::text",
+            f"NULL::text AS key_alias, {user_fields}, {_EMPTY_KEY_METADATA_FIELD}, {user_metadata}",
+            (*key_joins, user_join),
         )
     assert_never(export_type)
     raise AssertionError("unreachable")

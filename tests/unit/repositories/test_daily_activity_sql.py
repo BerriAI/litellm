@@ -406,9 +406,9 @@ def test_query_builders_reject_nonpositive_limits(builder) -> None:
         (ExportType.DAILY_WITH_MODELS, "COALESCE(NULLIF(model, ''), 'unknown-model')", "api_key <> $3", ""),
         (
             ExportType.DAILY_WITH_USERS,
-            "COALESCE(vt.user_id, dvt.user_id, '')",
+            "COALESCE(scoped.user_id, '')",
             "api_key <> $3",
-            'LEFT JOIN "LiteLLM_VerificationToken"',
+            'LEFT JOIN "LiteLLM_UserTable" u ON u.user_id = scoped.user_id',
         ),
     ],
 )
@@ -446,7 +446,9 @@ def test_export_groups_by_requested_key_and_binds_cursor_after_scope(
 
 @pytest.mark.parametrize("export_type", [ExportType.DAILY_WITH_KEYS, ExportType.DAILY_WITH_USERS])
 def test_export_uses_latest_deleted_key_metadata(export_type: ExportType) -> None:
-    query: Final = build_export_sql(_scope(entity_ids=None), export_type=export_type, after=None, batch_size=2)
+    query: Final = build_export_sql(
+        _scope(table=DailyActivityTable.TEAM, entity_ids=None), export_type=export_type, after=None, batch_size=2
+    )
 
     assert 'FROM "LiteLLM_DeletedVerificationToken"' in query.sql
     assert "ORDER BY deleted_at DESC" in query.sql

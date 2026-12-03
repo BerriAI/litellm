@@ -295,6 +295,69 @@ async def test_repository_queries_and_exports_seeded_daily_activity(monkeypatch:
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
+    ("export_type", "expected"),
+    (
+        (
+            ExportType.DAILY_WITH_USERS,
+            (
+                ("user-1", "user-1", "user@example.com", "research", None, None, 193.0),
+                ("user-2", "user-2", "other@example.com", "support", None, None, 4.0),
+            ),
+        ),
+        (
+            ExportType.DAILY_WITH_KEYS,
+            (
+                ("user-1", "user-1", "user@example.com", "research", "key-a", "cc-1", 100.0),
+                ("user-1", "user-1", "user@example.com", "research", "key-b", None, 90.0),
+                ("user-1", "user-1", "user@example.com", "research", "unattributed", None, 3.0),
+                ("user-2", "user-2", "other@example.com", "support", "key-a", "cc-1", 4.0),
+            ),
+        ),
+    ),
+)
+async def test_user_activity_export_attributes_spend_to_the_recorded_user(
+    monkeypatch: pytest.MonkeyPatch,
+    export_type: ExportType,
+    expected: tuple[tuple[str, str, str, str, str | None, str | None, float], ...],
+) -> None:
+    async with _daily_activity_database() as database:
+        await database.execute_raw(
+            """INSERT INTO "LiteLLM_UserTable" (user_id, user_email, metadata)
+            VALUES ('user-2', 'other@example.com', '{"department": "support"}')"""
+        )
+        await database.execute_raw(
+            """UPDATE "LiteLLM_VerificationToken" SET user_id = 'user-2' WHERE token = 'key-a'"""
+        )
+        await database.execute_raw(
+            """INSERT INTO "LiteLLM_DailyUserSpend" (id, user_id, date, api_key, spend, updated_at)
+            VALUES ('user-row-unattributed', 'user-1', '2026-06-01', '', 3, now()),
+                   ('user-row-reassigned', 'user-2', '2026-06-01', 'key-a', 4, now())"""
+        )
+        monkeypatch.setattr(constants, "USAGE_EXPORT_BATCH_SIZE", 1)
+        scope: Final = replace(
+            _scope(DailyActivityTable.USER, "user_id", "user-1", ("", "key-a", "key-b")), entity_ids=None
+        )
+        rows: Final = _repository(database).export_rows(scope, export_type=export_type, include_metadata=True)
+        actual: Final = tuple(
+            [
+                (
+                    row.entity_id,
+                    row.user_id,
+                    row.user_email,
+                    row.user_metadata.get("department"),
+                    row.api_key,
+                    row.key_metadata.get("cost_center"),
+                    row.spend,
+                )
+                async for row in rows
+            ]
+        )
+
+        assert actual == expected
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
     ("search", "api_keys", "expected_keys"),
     (
         ("needle-alias", None, ("needle-key",)),
