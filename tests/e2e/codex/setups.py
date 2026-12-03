@@ -22,9 +22,13 @@ GPT_ON_BEDROCK_RUNTIME: Final = f"bedrock/global.openai.{GPT}"
 GPT_ON_AZURE_OPENAI: Final = f"azure/{GPT}"
 GPT_ON_OPENAI: Final = f"openai/{GPT}"
 CLAUDE_ON_BEDROCK: Final = f"bedrock/us.anthropic.{CLAUDE}"
+CLAUDE_OPUS: Final = "claude-opus-5-5"
+CLAUDE_OPUS_ON_AZURE_AI: Final = f"azure_ai/{CLAUDE_OPUS}"
 _BEDROCK_REGION: Final = "us-east-1"
 
-type SetupId = Literal["bedrock_mantle", "bedrock_runtime", "azure_openai", "openai", "claude_bedrock", "vertex_ai"]
+type SetupId = Literal[
+    "bedrock_mantle", "bedrock_runtime", "azure_openai", "openai", "claude_bedrock", "vertex_ai", "claude_azure_ai"
+]
 
 
 @dataclass(frozen=True, slots=True)
@@ -133,6 +137,20 @@ SETUPS: Final = (
         ),
         id="vertex_ai",
         marks=_drives(Provider.VERTEX_AI, GEMINI_ON_VERTEX),
+    ),
+    pytest.param(
+        Deployment(
+            LiteLLMParamsBody(
+                model=CLAUDE_OPUS_ON_AZURE_AI,
+                api_base="os.environ/AZURE_AI_API_BASE",
+                api_key="os.environ/AZURE_AI_API_KEY",
+            ),
+            RateBucket.AZURE,
+            real_model_name=CLAUDE_OPUS,
+            codex_entry=CodexEntry("openai", CLAUDE_OPUS),
+        ),
+        id="claude_azure_ai",
+        marks=_drives(Provider.AZURE_AI, CLAUDE_OPUS_ON_AZURE_AI),
     ),
 )
 

@@ -11,7 +11,11 @@ from litellm.proxy.mcp_server.outbound_credentials.oauth_token_store import (
 from litellm.proxy.mcp_server.outbound_credentials.per_user_oauth_store import (
     LazyPerUserOAuthTokenStore,
     ServerLookup,
+    _decode_refresh_error,
+    _encode_refresh_error,
 )
+from litellm.proxy.mcp_server.outbound_credentials.result import Error, Ok, Result
+from litellm.proxy.mcp_server.outbound_credentials.types import CredError
 
 
 class _RecordingStore:
@@ -98,7 +102,8 @@ async def test_native_refresh_persists_actual_grant_through_storage_adapter(
     await record_oauth_scope_refusal(credentials_prisma, "alice", "srv", "gist")
     refresher = AuthorizationCodeRefresher(lambda _: server, token_endpoint, _persist_credential)
     refreshed = await refresher.refresh("alice", "srv", OAuthToken("old", refresh_token="refresh", scopes=prior_scopes))
-    assert refreshed is not None and refreshed.scopes == tuple(expected)
+    assert isinstance(refreshed, Ok)
+    assert refreshed.ok.scopes == tuple(expected)
     payload = await get_user_oauth_credential(credentials_prisma, "alice", "srv")
     assert payload is not None and payload.get("scopes") == expected
     assert payload["access_token"] == "rotated"
@@ -118,6 +123,17 @@ class _BlockingStore:
         self.started.set()
         await self.release.wait()
         return OAuthToken(access_token=self._access_token)
+
+    async def refresh_now(
+        self, user_id: str, server_id: str, failed_access_token: str
+    ) -> Result[OAuthToken, CredError]:
+        self.calls.append((user_id, server_id))
+        self.started.set()
+        await self.release.wait()
+        return Ok(OAuthToken(access_token=self._access_token))
+
+    async def peek(self, user_id: str, server_id: str) -> OAuthToken | None:
+        return await self.fetch(user_id, server_id)
 
     async def invalidate(self, user_id: str, server_id: str) -> None:
         self.invalidations.append((user_id, server_id))
@@ -284,6 +300,49 @@ async def test_cancelled_local_fetch_still_blocks_the_redis_rebuild_until_it_fin
     second = await second_fetch
 
     assert second is not None and second.access_token == "redis"
+    assert redis_store.calls == [("u", "s")]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("operation", ["refresh_now", "peek"])
+async def test_cancelled_local_reactive_read_still_blocks_the_redis_rebuild_until_it_finishes(operation: str) -> None:
+    local_store = _BlockingStore("local")
+    redis_store = _RecordingStore("redis")
+    redis_available = _RedisAvailability()
+
+    def build_store(_server_lookup: ServerLookup) -> tuple[InvalidatableOAuthTokenStore, bool]:
+        if redis_available.available:
+            return redis_store, True
+        return local_store, False
+
+    def server_lookup(_server_id: str) -> None:
+        return None
+
+    store = LazyPerUserOAuthTokenStore(
+        server_lookup,
+        store_builder=build_store,
+        redis_available=redis_available,
+    )
+
+    refresh = asyncio.create_task(
+        store.refresh_now("u", "s", "rejected") if operation == "refresh_now" else store.peek("u", "s")
+    )
+    await local_store.started.wait()
+    refresh.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await refresh
+
+    redis_available.available = True
+    fetch = asyncio.create_task(store.fetch("u", "s"))
+    await asyncio.sleep(0)
+    await asyncio.sleep(0)
+
+    assert redis_store.calls == []
+
+    local_store.release.set()
+    fetched = await fetch
+
+    assert fetched is not None and fetched.access_token == "redis"
     assert redis_store.calls == [("u", "s")]
 
 
@@ -688,3 +747,84 @@ async def test_invalidate_during_local_fetch_does_not_deadlock_when_redis_become
     assert invalidations == [("local", "user-1", "srv-1"), ("redis", "user-1", "srv-1")]
     next_token: Final = await asyncio.wait_for(store.fetch("user-1", "srv-1"), timeout=2.0)
     assert next_token is not None and next_token.access_token == "redis-tok"
+
+
+def test_refresh_error_publication_roundtrips_the_exact_failure_class():
+    for original in (
+        Error(CredError.of_misconfigured("OAuth client authentication failed; check the server client configuration.")),
+        Error(CredError.of_precondition_required("OAuth identity binding did not match.")),
+    ):
+        encoded: Final = _encode_refresh_error(original)
+        assert encoded is not None
+        decoded: Final = _decode_refresh_error(encoded)
+        assert decoded == original
+
+
+def test_refresh_error_publication_never_encodes_a_token():
+    assert _encode_refresh_error(Ok(OAuthToken(access_token="secret-access-token"))) is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("invalidated", [True, False])
+async def test_revoke_credential_evicts_shared_token_cache_only_when_grant_invalidated(
+    monkeypatch: pytest.MonkeyPatch, invalidated: bool
+) -> None:
+    from litellm.proxy import proxy_server
+    from litellm.proxy.mcp_server import db, mcp_server_manager
+    from litellm.proxy.mcp_server.outbound_credentials.per_user_oauth_store import _revoke_credential
+
+    evicted: Final[list[tuple[str, str]]] = []
+
+    async def _fake_invalidate_db(
+        _prisma: object, _user_id: str, _server_id: str, _access: str, _refresh: str | None
+    ) -> bool:
+        return invalidated
+
+    async def _fake_evict(user_id: str, server_id: str) -> None:
+        evicted.append((user_id, server_id))
+
+    monkeypatch.setattr(proxy_server, "prisma_client", object())
+    monkeypatch.setattr(db, "invalidate_user_oauth_credential_if_grant_matches", _fake_invalidate_db)
+    monkeypatch.setattr(mcp_server_manager.global_mcp_server_manager, "invalidate_user_oauth_token_cache", _fake_evict)
+
+    await _revoke_credential("user-1", "srv-1", "dead-at", "dead-rt")
+    assert evicted == ([("user-1", "srv-1")] if invalidated else [])
+
+
+@pytest.mark.asyncio
+async def test_lazy_store_peek_enforces_identity_binding_and_invalidates_mismatch():
+    from litellm.types.mcp_server.mcp_server_manager import MCPServer
+
+    server = MCPServer(
+        server_id="srv",
+        name="srv",
+        url="https://mcp.example/mcp",
+        transport="http",
+        auth_type="oauth2",
+        oauth_identity_binding={"mode": "enforce", "issuer": "https://idp.example", "audiences": ["client"]},
+    )
+    invalidated: list[tuple[str, str]] = []
+
+    class FakeReactiveStore:
+        async def fetch(self, user_id: str, server_id: str):
+            return OAuthToken(access_token="cached")
+
+        async def fetch_result(self, user_id: str, server_id: str):
+            return Ok(OAuthToken(access_token="cached"))
+
+        async def peek(self, user_id: str, server_id: str):
+            return OAuthToken(access_token="cached", identity_binding_proof=None)
+
+        async def refresh_now(self, user_id: str, server_id: str, failed_access_token: str):
+            return Error(CredError.of_unauthorized("expired"))
+
+        async def invalidate(self, user_id: str, server_id: str):
+            invalidated.append((user_id, server_id))
+
+    store = LazyPerUserOAuthTokenStore(
+        lambda _: server,
+        store_builder=lambda _: (FakeReactiveStore(), False),
+        redis_available=lambda: False,
+    )
+    assert await store.peek("alice", "srv") is None
+    assert invalidated == [("alice", "srv")]

@@ -81,7 +81,7 @@ from litellm.litellm_core_utils.redact_messages import should_redact_message_log
 from litellm.litellm_core_utils.service_tier_utils import GEMINI_TRAFFIC_TYPE_SERVICE_TIERS
 from litellm.llms.base_llm.search.transformation import SearchResponse
 from litellm.responses.utils import ResponseAPILoggingUtils
-from litellm.rust_bridge._native import NativeReceipt, billable_service_tier
+from litellm.rust_bridge._rust import RustReceipt, billable_service_tier
 from litellm.types.agents import LiteLLMSendMessageResponse
 from litellm.types.decisions import (
     DecisionsResponse,
@@ -518,6 +518,12 @@ def cost_per_token(
     if model is None:
         raise Exception("Invalid arg. Model cannot be none.")
 
+    # `model` is normally a string, but callers that mock the transport can pass
+    # non-string objects. Only run the string-based dedup/prefix-join when it is
+    # actually a string — e.g. a MagicMock's `.startswith()` is always truthy and
+    # its slices return new mocks, which would spin the dedup loop forever.
+    model_is_str: Final = isinstance(model, str)
+
     ## RECONSTRUCT USAGE BLOCK ##
     if usage_object is not None:
         usage_block = usage_object
@@ -569,9 +575,13 @@ def cost_per_token(
 
     # Anthropic reports prompt_tokens as input_tokens (excluding cache tokens).
     # Adjust so the helper's "prompt_tokens includes cache tokens" invariant holds.
-    _normalized_prompt_tokens = float(prompt_tokens)
-    if _is_anthropic_style:
-        _normalized_prompt_tokens += _cache_read_tokens + _cache_creation_tokens
+    copilot_chat_usage: Final = usage_object is not None and (
+        custom_llm_provider == "github_copilot"
+        or (custom_llm_provider is None and model_is_str and model.startswith("github_copilot/"))
+    )
+    _normalized_prompt_tokens: Final = float(prompt_tokens) + (
+        _cache_read_tokens + _cache_creation_tokens if _is_anthropic_style and not copilot_chat_usage else 0
+    )
 
     response_cost: Final = _cost_per_token_custom_pricing_helper(
         prompt_tokens=_normalized_prompt_tokens,
@@ -614,12 +624,6 @@ def cost_per_token(
     # behavior: `model_with_provider` stays equal to the raw `model` string
     # (provider is detected below for downstream use only).
     caller_supplied_provider: Final = custom_llm_provider is not None
-
-    # `model` is normally a string, but callers that mock the transport can pass
-    # non-string objects. Only run the string-based dedup/prefix-join when it is
-    # actually a string — e.g. a MagicMock's `.startswith()` is always truthy and
-    # its slices return new mocks, which would spin the dedup loop forever.
-    model_is_str: Final = isinstance(model, str)
 
     # Router/proxy deployments may repeat the provider segment (e.g. model_name
     # "openai/openai/gpt-5.5"). Strip duplicated `{provider}/` chains before joining.
@@ -1420,6 +1424,10 @@ def _extract_service_tier(source: object) -> str | None:
     return None
 
 
+def _no_usage(_key: str, /) -> None:
+    return None
+
+
 def get_usage_object(
     completion_response: object,
 ) -> Usage | None:
@@ -1428,7 +1436,7 @@ def get_usage_object(
         (
             completion_response.get("usage")
             if isinstance(completion_response, dict)
-            else getattr(completion_response, "get", lambda x: None)("usage")
+            else getattr(completion_response, "get", _no_usage)("usage")
         ),
     )
 
@@ -1450,7 +1458,9 @@ def get_usage_object(
         and ResponseAPILoggingUtils.is_response_api_usage(usage_obj)
     ):
         return ResponseAPILoggingUtils.transform_response_api_usage_to_chat_usage(usage_obj)
-    elif TranscriptionUsageObjectTransformation.is_transcription_usage_object(usage_obj):
+    elif isinstance(usage_obj, BaseModel) and TranscriptionUsageObjectTransformation.is_transcription_usage_object(
+        usage_obj
+    ):
         return TranscriptionUsageObjectTransformation.transform_transcription_usage_object(
             cast(
                 TranscriptionUsageDurationObject | TranscriptionUsageTokensObject,
@@ -2154,7 +2164,7 @@ def rust_priced_cost(
 
 def store_receipt_breakdown(
     litellm_logging_obj: LitellmLoggingObject | None,
-    receipt: NativeReceipt,
+    receipt: RustReceipt,
     service_tier: str | None,
     data_residency: str | None,
     vertex_location: str | None,
@@ -3488,7 +3498,12 @@ def rerank_cost(
         )
 
         try:
-            model_info: ModelInfo | None = litellm.get_model_info(model=model, custom_llm_provider=custom_llm_provider)
+            model_info: ModelInfo | None = ModelInfo(
+                **cached_get_model_info_helper(
+                    model=model, custom_llm_provider=custom_llm_provider, preserve_unset_costs=True
+                ),
+                supported_openai_params=None,
+            )
         except Exception:
             model_info = None
 

@@ -14,7 +14,7 @@ BEDROCK_BACKENDS: Final = (
     pytest.param(f"bedrock/converse/{BEDROCK_MODEL_ID}", id="bedrock-converse"),
     pytest.param(f"bedrock/invoke/{BEDROCK_MODEL_ID}", id="bedrock-invoke"),
 )
-ANTHROPIC_MODEL: Final = "anthropic/claude-sonnet-4-5-20250929"
+ANTHROPIC_MODEL: Final = "anthropic/claude-sonnet-5-5"
 TOOL_SEARCH_BACKENDS: Final = (
     pytest.param(ANTHROPIC_MODEL, id="anthropic"),
     *BEDROCK_BACKENDS,
