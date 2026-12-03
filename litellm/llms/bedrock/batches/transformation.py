@@ -11,6 +11,7 @@ from litellm.exceptions import ModelNotMappedError
 from litellm.litellm_core_utils.aws_partition import get_aws_dns_suffix, is_bedrock_arn
 from litellm.litellm_core_utils.cloud_storage_security import (
     BEDROCK_MANAGED_S3_BATCH_PREFIX,
+    BEDROCK_MANAGED_S3_OUTPUT_PREFIX,
 )
 from litellm.litellm_core_utils.safe_json_dumps import safe_dumps
 from litellm.llms.base_llm.batches.transformation import BaseBatchesConfig
@@ -82,6 +83,16 @@ def _validate_bedrock_tags(raw_tags: object) -> list[BedrockTag]:
             "Invalid 'bedrock_tags' value. Expected a list of {'key': <str>, 'value': <str>} dicts, "
             f"e.g. [{{'key': 'team', 'value': 'genai'}}]. Got: {raw_tags!r}"
         ) from e
+
+
+def bedrock_batch_output_s3_prefix(input_bucket: str, litellm_params: Mapping[str, object]) -> str:
+    configured_output_bucket: Final = litellm_params.get("s3_output_bucket_name")
+    output_bucket: Final = (
+        (configured_output_bucket if isinstance(configured_output_bucket, str) else None)
+        or os.getenv("AWS_S3_OUTPUT_BUCKET_NAME")
+        or input_bucket
+    )
+    return f"s3://{output_bucket}/{BEDROCK_MANAGED_S3_OUTPUT_PREFIX}"
 
 
 def openai_endpoint_for_bedrock_job_model(
@@ -227,12 +238,6 @@ class BedrockBatchesConfig(BaseAWSLLM, BaseBatchesConfig):
         # Extract S3 information from file ID using common utility
         input_bucket, input_key = self.common_utils.parse_s3_uri(input_file_id)
 
-        # Get output S3 configuration
-        output_bucket = litellm_params.get("s3_output_bucket_name") or os.getenv("AWS_S3_OUTPUT_BUCKET_NAME")
-        if not output_bucket:
-            # Use same bucket as input if no output bucket specified
-            output_bucket = input_bucket
-
         # Get IAM role ARN
         role_arn: Final = (
             litellm_params.get("aws_batch_role_arn")
@@ -250,7 +255,6 @@ class BedrockBatchesConfig(BaseAWSLLM, BaseBatchesConfig):
 
         # Generate job name with the correct model ID using common utility
         job_name: Final = self.common_utils.generate_unique_job_name(model, prefix="litellm")
-        output_key: Final = f"litellm-batch-outputs/{job_name}/"
 
         s3_bucket_owner: Final = resolve_s3_bucket_owner(litellm_params=litellm_params, optional_params=optional_params)
         s3_encryption_key_id: Final = resolve_s3_encryption_key_id(
@@ -264,7 +268,7 @@ class BedrockBatchesConfig(BaseAWSLLM, BaseBatchesConfig):
         }
         output_data_config: Final[BedrockOutputDataConfig] = {
             "s3OutputDataConfig": _build_s3_output_config(
-                s3_uri=f"s3://{output_bucket}/{output_key}",
+                s3_uri=f"{bedrock_batch_output_s3_prefix(input_bucket, litellm_params)}{job_name}/",
                 s3_bucket_owner=s3_bucket_owner,
                 s3_encryption_key_id=s3_encryption_key_id,
             )

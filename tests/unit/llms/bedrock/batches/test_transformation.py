@@ -14,6 +14,7 @@ URL/ARN handling, and the error class. AWS auth/sigv4 is the only external seam
 we mock; everything else runs for real.
 """
 
+import json
 from collections.abc import Callable, Mapping
 from typing import Final
 from unittest.mock import MagicMock, patch
@@ -141,6 +142,45 @@ def test_create_request_defaults_output_bucket_to_input_bucket(config):
         bedrock_request["outputDataConfig"]["s3OutputDataConfig"]["s3Uri"]
         == "s3://same-bucket/litellm-batch-outputs/litellm-batch-cafef00d/"
     )
+
+
+@pytest.mark.parametrize(
+    ("litellm_params", "output_bucket_env", "expected_output_prefix"),
+    (
+        ({"s3_output_bucket_name": "deployment-out"}, "env-out", "s3://deployment-out/litellm-batch-outputs/"),
+        ({}, "env-out", "s3://env-out/litellm-batch-outputs/"),
+        ({"s3_output_bucket_name": ""}, "env-out", "s3://env-out/litellm-batch-outputs/"),
+        ({}, None, "s3://in-bucket/litellm-batch-outputs/"),
+    ),
+    ids=("deployment_output_bucket", "env_output_bucket", "blank_deployment_output_bucket", "next_to_the_input"),
+)
+def test_create_request_writes_the_output_where_the_output_bucket_settings_point(
+    config, monkeypatch, litellm_params, output_bucket_env, expected_output_prefix
+):
+    monkeypatch.delenv("AWS_S3_BUCKET_OWNER", raising=False)
+    monkeypatch.delenv("AWS_S3_ENCRYPTION_KEY_ID", raising=False)
+    if output_bucket_env is None:
+        monkeypatch.delenv("AWS_S3_OUTPUT_BUCKET_NAME", raising=False)
+    else:
+        monkeypatch.setenv("AWS_S3_OUTPUT_BUCKET_NAME", output_bucket_env)
+
+    result = config.transform_create_batch_request(
+        model="m",
+        create_batch_data={"input_file_id": "s3://in-bucket/litellm-bedrock-files-m.jsonl"},
+        optional_params={},
+        litellm_params={
+            **litellm_params,
+            "aws_batch_role_arn": "arn:aws:iam::1:role/r",
+            "aws_access_key_id": "AKIAEXAMPLE",
+            "aws_secret_access_key": "secret",
+            "aws_region_name": "us-west-2",
+        },
+    )
+
+    body = json.loads(result["data"])
+    assert body["outputDataConfig"] == {
+        "s3OutputDataConfig": {"s3Uri": f"{expected_output_prefix}{body['jobName']}/"}
+    }
 
 
 def test_create_request_adds_kms_encryption_key_when_provided(config):

@@ -74,6 +74,18 @@ TERMINAL_MANAGED_OBJECT_STATUSES: Final[Tuple[str, ...]] = (
 UNPOLLED_BATCH_STATUSES: Final[Tuple[str, ...]] = ("failed", "expired", "cancelled", "stale_expired")
 
 
+def _stale_cutoff() -> datetime:
+    return datetime.now(timezone.utc) - timedelta(days=MANAGED_OBJECT_STALENESS_CUTOFF_DAYS)
+
+
+def _the_stale_cleanup_expires(job: ManagedObjectRow) -> bool:
+    return (
+        job.status is not None
+        and job.status not in TERMINAL_MANAGED_OBJECT_STATUSES
+        and job.created_at < _stale_cutoff()
+    )
+
+
 class _ReadableFileContent(Protocol):
     async def read(self) -> bytes: ...
 
@@ -177,12 +189,12 @@ class CheckBatchCost:
         in non-terminal states as 'stale_expired'. These will never complete and
         should not be polled.
         """
-        cutoff: Final = datetime.now(timezone.utc) - timedelta(days=MANAGED_OBJECT_STALENESS_CUTOFF_DAYS)
         result: Final = await _managed_object_table(self.prisma_client).update_many(
             where={
+                **self._polled_unified_ids(),
                 "file_purpose": "batch",
                 "status": {"not_in": list(TERMINAL_MANAGED_OBJECT_STATUSES)},
-                "created_at": {"lt": cutoff},
+                "created_at": {"lt": _stale_cutoff()},
             },
             data={"status": "stale_expired"},
         )
@@ -513,10 +525,11 @@ class CheckBatchCost:
             self._record_error(prom_logger, "unmanaged_no_matching_deployment")
             return None
 
-        if not self._can_read_batch_output(unmanaged_model, deployment_id):
+        if not self._can_read_batch_output(job, unmanaged_model, deployment_id):
             verbose_proxy_logger.info(
                 f"Skipping unmanaged {unmanaged_model.llm_provider} batch {unified_object_id}: deployment "
-                f"{deployment_id} cannot read the output next to its input file {unmanaged_model.input_file_id}"
+                f"{deployment_id} cannot read where the batch of input file {unmanaged_model.input_file_id} "
+                "writes its output"
             )
             self._record_error(prom_logger, "unmanaged_output_unreadable")
             return None
@@ -526,26 +539,44 @@ class CheckBatchCost:
     def owns_unmanaged_batch_cost(self, job: "ManagedObjectRow") -> bool:
         if not self.tracks_unmanaged_batch_cost or job.batch_processed or job.status in UNPOLLED_BATCH_STATUSES:
             return False
+        if _the_stale_cleanup_expires(job):
+            return False
         unmanaged_model: Final = self._unmanaged_batch_model(job)
         if unmanaged_model is None:
             return False
         deployment_id: Final = self._unmanaged_batch_deployment_id(job, unmanaged_model)
-        return deployment_id is not None and self._can_read_batch_output(unmanaged_model, deployment_id)
+        return deployment_id is not None and self._can_read_batch_output(job, unmanaged_model, deployment_id)
 
     def _deployment_file_access(self, model_id: str) -> Mapping[str, object]:
         credentials: Final = self.llm_router.get_deployment_credentials_with_provider(model_id) or {}
         return {**credentials, "_litellm_internal_model_credentials": MappingProxyType(dict(credentials))}
 
-    def _can_read_batch_output(self, unmanaged_model: _UnmanagedBatchModel, deployment_id: str) -> bool:
-        from litellm.llms.vertex_ai.files.transformation import VertexAIFilesConfig
+    def _can_read_batch_output(
+        self, job: "ManagedObjectRow", unmanaged_model: _UnmanagedBatchModel, deployment_id: str
+    ) -> bool:
+        from litellm.llms.bedrock.common_utils import BedrockError
 
-        if unmanaged_model.llm_provider != "vertex_ai":
-            return True
         try:
-            VertexAIFilesConfig().parse_gcs_uri(unmanaged_model.input_file_id, self._deployment_file_access(deployment_id))
-        except ValueError:
+            self._resolve_batch_output_read(job, unmanaged_model, deployment_id)
+        except (ValueError, BedrockError):
             return False
         return True
+
+    def _resolve_batch_output_read(
+        self, job: "ManagedObjectRow", unmanaged_model: _UnmanagedBatchModel, deployment_id: str
+    ) -> tuple[str, str]:
+        from litellm.llms.bedrock.batches.transformation import bedrock_batch_output_s3_prefix
+        from litellm.llms.bedrock.files.transformation import resolve_managed_s3_object
+        from litellm.llms.vertex_ai.files.transformation import VertexAIFilesConfig
+
+        file_access: Final = self._deployment_file_access(deployment_id)
+        if unmanaged_model.llm_provider == "vertex_ai":
+            return VertexAIFilesConfig().parse_gcs_uri(unmanaged_model.input_file_id, file_access)
+        create_params: Final[Mapping[str, object]] = (
+            file_access if self._get_stored_model_id(job) == deployment_id else MappingProxyType({})
+        )
+        input_bucket: Final = unmanaged_model.input_file_id.removeprefix("s3://").partition("/")[0]
+        return resolve_managed_s3_object(bedrock_batch_output_s3_prefix(input_bucket, create_params), file_access)
 
     @staticmethod
     def _is_outside_the_vertex_upload_prefix(unmanaged_model: _UnmanagedBatchModel) -> bool:

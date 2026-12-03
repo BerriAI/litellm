@@ -8424,6 +8424,7 @@ async def test_the_started_batch_cost_poller_owns_a_vertex_batch_only_in_the_buc
     batch_row.file_purpose = "batch"
     batch_row.batch_processed = False
     batch_row.status = "validating"
+    batch_row.created_at = datetime.now(timezone.utc)
     batch_row.file_object = LiteLLMBatch(
         id="8823717160934178816",
         completion_window="24h",

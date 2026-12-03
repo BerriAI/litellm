@@ -1702,6 +1702,12 @@ def _vertex_files_bucket(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.delenv("GCS_BATCH_BUCKET_NAME", raising=False)
 
 
+@pytest.fixture
+def _bedrock_files_bucket(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("AWS_S3_BUCKET_NAME", "bucket")
+    monkeypatch.delenv("AWS_S3_OUTPUT_BUCKET_NAME", raising=False)
+
+
 @pytest.mark.usefixtures("_vertex_files_bucket")
 class TestUnmanagedVertexRouting:
     """Routing of unmanaged Vertex batches whose unified_object_id is a raw provider job id."""
@@ -2031,6 +2037,7 @@ class TestUnmanagedVertexRouting:
         assert update_data["status"] == "complete"
 
 
+@pytest.mark.usefixtures("_bedrock_files_bucket")
 class TestUnmanagedBedrockRouting:
     """Routing of unmanaged Bedrock batches whose unified_object_id is a raw model-invocation-job ARN."""
 
@@ -2248,7 +2255,7 @@ class TestUnmanagedBedrockRouting:
         assert update_data["status"] == "complete"
 
 
-@pytest.mark.usefixtures("_vertex_files_bucket")
+@pytest.mark.usefixtures("_vertex_files_bucket", "_bedrock_files_bucket")
 class TestUnmanagedBatchCostFlagIsGeneralized:
     """The single track_unmanaged_batch_cost flag must cover both Vertex and Bedrock, not
     just the provider it was originally added for."""
@@ -4797,3 +4804,123 @@ async def test_on_a_schema_without_batch_processed_a_tracked_unmanaged_batch_wit
     assert journal == []
     assert row.status == "validating"
     router.aretrieve_batch.assert_not_awaited()
+
+
+_BEDROCK_ARN: Final = "arn:aws:bedrock:us-east-1:298249409318:model-invocation-job/1ofb47x17jua"
+_UNMANAGED_BEDROCK_INPUT_IN_THE_ENV_BUCKET: Final = (
+    "s3://bucket-x/litellm-bedrock-files-us.anthropic.claude-sonnet-4-6-74b61828-9191-4d80-addb-5a0f9ab0ec6a.jsonl"
+)
+
+
+def _bedrock_batch_router(deployment_params: dict[str, str]) -> MagicMock:
+    router: Final = TestMultiPodBatchCostClaim._router()
+    router.resolve_model_name_from_model_id.return_value = None
+    router.get_model_ids.return_value = []
+    router.get_model_list.return_value = [
+        {
+            "model_name": "claude-sonnet-4-6",
+            "litellm_params": {"model": "bedrock/us.anthropic.claude-sonnet-4-6"},
+            "model_info": {"id": "bedrock-deployment"},
+        }
+    ]
+    router.get_deployment_credentials_with_provider.return_value = {
+        "custom_llm_provider": "bedrock",
+        **deployment_params,
+    }
+    return router
+
+
+def _unmanaged_bedrock_row(created_by_deployment: str | None) -> _FakeManagedObjectRow:
+    row: Final = _FakeManagedObjectRow()
+    row.unified_object_id = _BEDROCK_ARN
+    stored_batch: Final = json.loads(
+        _unmanaged_bedrock_file_object(input_file_id=_UNMANAGED_BEDROCK_INPUT_IN_THE_ENV_BUCKET, status="in_progress")
+    )
+    row.file_object = json.dumps(
+        stored_batch if created_by_deployment is None else {**stored_batch, "model_id": created_by_deployment}
+    )
+    return row
+
+
+@pytest.mark.asyncio
+async def test_a_tracked_unmanaged_bedrock_batch_whose_output_the_deployment_cannot_read_is_skipped_without_a_write(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("AWS_S3_BUCKET_NAME", "bucket-x")
+    monkeypatch.delenv("AWS_S3_OUTPUT_BUCKET_NAME", raising=False)
+    row: Final = _unmanaged_bedrock_row(created_by_deployment=None)
+    journal: Final = []
+    router: Final = _bedrock_batch_router({"s3_bucket_name": "bucket-y"})
+    poller: Final = _unmanaged_tracking_poller(
+        TestMultiPodBatchCostClaim._prisma(row, journal), router, track_unmanaged_batch_cost=True
+    )
+    prom: Final = MagicMock()
+
+    await poller.check_batch_cost()
+
+    assert poller.owns_unmanaged_batch_cost(row) is False
+    assert poller._resolve_job_routing(row, prom) is None
+    prom.record_check_batch_cost_error.assert_called_once_with("unmanaged_output_unreadable")
+    router.aretrieve_batch.assert_not_awaited()
+    assert journal == []
+    assert (row.status, row.batch_processed) == ("in_progress", False)
+
+
+@pytest.mark.parametrize(
+    ("created_by_deployment", "poller_owns_it"),
+    (("bedrock-deployment", True), (None, False), ("a-deployment-since-removed", False)),
+    ids=(
+        "created_by_the_deployment_that_reads_its_output_bucket",
+        "created_without_a_deployment",
+        "created_by_another_deployment",
+    ),
+)
+def test_a_bedrock_batch_created_through_a_deployment_is_owned_when_that_deployment_reads_its_output_bucket(
+    monkeypatch: pytest.MonkeyPatch, created_by_deployment: str | None, poller_owns_it: bool
+) -> None:
+    monkeypatch.setenv("AWS_S3_BUCKET_NAME", "bucket-x")
+    monkeypatch.delenv("AWS_S3_OUTPUT_BUCKET_NAME", raising=False)
+    router: Final = _bedrock_batch_router({"s3_bucket_name": "bucket-y", "s3_output_bucket_name": "bucket-out"})
+    router.get_deployment.side_effect = lambda model_id: MagicMock() if model_id == "bedrock-deployment" else None
+    poller: Final = _unmanaged_tracking_poller(
+        TestMultiPodBatchCostClaim._prisma(_FakeManagedObjectRow(), []), router, track_unmanaged_batch_cost=True
+    )
+
+    assert poller.owns_unmanaged_batch_cost(_unmanaged_bedrock_row(created_by_deployment)) is poller_owns_it
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("unified_object_id", "track_unmanaged_batch_cost", "status_after_the_cleanup"),
+    (
+        (_CLAIM_UNIFIED_BATCH_ID, False, "stale_expired"),
+        (_CLAIM_UNIFIED_BATCH_ID, True, "stale_expired"),
+        (_BEDROCK_ARN, False, "in_progress"),
+        ("8823717160934178816", False, "in_progress"),
+        (_BEDROCK_ARN, True, "stale_expired"),
+        ("8823717160934178816", True, "stale_expired"),
+    ),
+    ids=(
+        "managed_tracking_off",
+        "managed_tracking_on",
+        "unmanaged_bedrock_tracking_off",
+        "unmanaged_vertex_tracking_off",
+        "unmanaged_bedrock_tracking_on",
+        "unmanaged_vertex_tracking_on",
+    ),
+)
+async def test_the_stale_cleanup_expires_an_old_unmanaged_batch_only_while_unmanaged_tracking_is_on(
+    unified_object_id: str, track_unmanaged_batch_cost: bool, status_after_the_cleanup: str
+) -> None:
+    row: Final = _FakeManagedObjectRow()
+    row.unified_object_id = unified_object_id
+    row.created_at = datetime(2000, 1, 1, tzinfo=timezone.utc)
+    poller: Final = _unmanaged_tracking_poller(
+        TestMultiPodBatchCostClaim._prisma(row, []),
+        TestMultiPodBatchCostClaim._router(),
+        track_unmanaged_batch_cost=track_unmanaged_batch_cost,
+    )
+
+    await poller._cleanup_stale_managed_objects()
+
+    assert row.status == status_after_the_cleanup

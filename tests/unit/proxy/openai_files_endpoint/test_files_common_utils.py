@@ -1,4 +1,5 @@
 from collections.abc import Mapping
+from datetime import datetime, timedelta, timezone
 from types import MappingProxyType
 from typing import Final
 from unittest.mock import AsyncMock, MagicMock
@@ -7,6 +8,7 @@ import pytest
 from litellm_enterprise.proxy.hooks.managed_files import _PROXY_LiteLLMManagedFiles
 
 from litellm import Router
+from litellm.constants import MANAGED_OBJECT_STALENESS_CUTOFF_DAYS
 from litellm.caching.caching import DualCache
 from litellm.proxy.openai_files_endpoints.common_utils import (
     apply_unified_file_ids,
@@ -192,12 +194,13 @@ def test_batch_cost_poller_is_active_is_false_when_no_scheduler_exists(monkeypat
 
 
 class _OneUnmanagedBatchRowTable:
-    def __init__(self, input_file_id: str, batch_processed: bool, status: str):
+    def __init__(self, input_file_id: str, batch_processed: bool, status: str, created_at: datetime):
         self.row = MagicMock()
         self.row.unified_object_id = "8823717160934178816"
         self.row.file_purpose = "batch"
         self.row.batch_processed = batch_processed
         self.row.status = status
+        self.row.created_at = created_at
         self.row.file_object = LiteLLMBatch(
             id="8823717160934178816",
             completion_window="24h",
@@ -224,6 +227,8 @@ _BEDROCK_BATCH_INPUT: Final = (
     "s3://bucket/litellm-bedrock-files-us.anthropic.claude-sonnet-4-6-74b61828-9191-4d80-addb-5a0f9ab0ec6a.jsonl"
 )
 _BEDROCK_MODEL: Final = "bedrock/us.anthropic.claude-sonnet-4-6"
+_PAST_THE_STALE_CUTOFF: Final = timedelta(days=MANAGED_OBJECT_STALENESS_CUTOFF_DAYS, hours=1)
+_JUST_BEFORE_THE_STALE_CUTOFF: Final = timedelta(days=MANAGED_OBJECT_STALENESS_CUTOFF_DAYS, hours=-1)
 
 
 def _unmanaged_batch_poller_setup(
@@ -234,12 +239,16 @@ def _unmanaged_batch_poller_setup(
     batch_processed: bool,
     deployed_model: str,
     status: str = "validating",
+    deployment_params: Mapping[str, str] = MappingProxyType({}),
+    age: timedelta = timedelta(0),
 ) -> tuple[MagicMock, _OneUnmanagedBatchRowTable]:
     import litellm.constants
     import litellm.proxy.proxy_server as proxy_server_module
     from litellm_enterprise.proxy.common_utils.check_batch_cost import CheckBatchCost
 
-    table: Final = _OneUnmanagedBatchRowTable(input_file_id, batch_processed, status)
+    table: Final = _OneUnmanagedBatchRowTable(
+        input_file_id, batch_processed, status, created_at=datetime.now(timezone.utc) - age
+    )
     prisma_client: Final = MagicMock()
     prisma_client.db.litellm_managedobjecttable = table
     poller: Final = CheckBatchCost(
@@ -249,7 +258,7 @@ def _unmanaged_batch_poller_setup(
             model_list=[
                 {
                     "model_name": deployed_model.split("/", 1)[1],
-                    "litellm_params": {"model": deployed_model},
+                    "litellm_params": {"model": deployed_model, **deployment_params},
                     "model_info": {"id": "batch-deployment"},
                 }
             ]
@@ -264,14 +273,25 @@ def _unmanaged_batch_poller_setup(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("track_unmanaged_batch_cost", "input_file_id", "batch_processed", "status", "deployed_model", "poller_owns_it"),
     (
-        (True, _BEDROCK_BATCH_INPUT, False, "validating", _BEDROCK_MODEL, True),
-        (True, _BEDROCK_BATCH_INPUT, True, "complete", _BEDROCK_MODEL, False),
-        (False, _BEDROCK_BATCH_INPUT, False, "validating", _BEDROCK_MODEL, False),
-        (True, _BEDROCK_BATCH_INPUT, False, "stale_expired", _BEDROCK_MODEL, False),
-        (True, _BEDROCK_BATCH_INPUT, False, "validating", "bedrock/us.amazon.nova-lite-v1:0", False),
-        (True, "file-abc-123", False, "validating", _BEDROCK_MODEL, False),
+        "track_unmanaged_batch_cost",
+        "input_file_id",
+        "batch_processed",
+        "status",
+        "age",
+        "deployed_model",
+        "poller_owns_it",
+    ),
+    (
+        (True, _BEDROCK_BATCH_INPUT, False, "validating", timedelta(0), _BEDROCK_MODEL, True),
+        (True, _BEDROCK_BATCH_INPUT, True, "complete", timedelta(0), _BEDROCK_MODEL, False),
+        (False, _BEDROCK_BATCH_INPUT, False, "validating", timedelta(0), _BEDROCK_MODEL, False),
+        (True, _BEDROCK_BATCH_INPUT, False, "stale_expired", timedelta(0), _BEDROCK_MODEL, False),
+        (True, _BEDROCK_BATCH_INPUT, False, "validating", timedelta(0), "bedrock/us.amazon.nova-lite-v1:0", False),
+        (True, "file-abc-123", False, "validating", timedelta(0), _BEDROCK_MODEL, False),
+        (True, _BEDROCK_BATCH_INPUT, False, "validating", _PAST_THE_STALE_CUTOFF, _BEDROCK_MODEL, False),
+        (True, _BEDROCK_BATCH_INPUT, False, "completed", _PAST_THE_STALE_CUTOFF, _BEDROCK_MODEL, True),
+        (True, _BEDROCK_BATCH_INPUT, False, "validating", _JUST_BEFORE_THE_STALE_CUTOFF, _BEDROCK_MODEL, True),
     ),
     ids=(
         "tracked_and_routable",
@@ -280,13 +300,18 @@ def _unmanaged_batch_poller_setup(
         "given_up_by_the_poller",
         "no_deployment_for_its_model",
         "no_model_in_its_input_file",
+        "old_and_unfinished_so_the_stale_cleanup_expires_it",
+        "old_with_a_terminal_saved_status",
+        "young_and_unfinished",
     ),
 )
 async def test_the_cost_poller_owns_an_unmanaged_batch_it_can_route_and_has_not_retired_or_given_up_on(
-    monkeypatch, track_unmanaged_batch_cost, input_file_id, batch_processed, status, deployed_model, poller_owns_it
+    monkeypatch, track_unmanaged_batch_cost, input_file_id, batch_processed, status, age, deployed_model, poller_owns_it
 ):
     from litellm.proxy.openai_files_endpoints.common_utils import batch_cost_poller_owns_unmanaged_batch
 
+    monkeypatch.setenv("AWS_S3_BUCKET_NAME", "bucket")
+    monkeypatch.delenv("AWS_S3_OUTPUT_BUCKET_NAME", raising=False)
     prisma_client, _ = _unmanaged_batch_poller_setup(
         monkeypatch,
         track_unmanaged_batch_cost=track_unmanaged_batch_cost,
@@ -294,6 +319,7 @@ async def test_the_cost_poller_owns_an_unmanaged_batch_it_can_route_and_has_not_
         batch_processed=batch_processed,
         status=status,
         deployed_model=deployed_model,
+        age=age,
     )
 
     assert await batch_cost_poller_owns_unmanaged_batch("8823717160934178816", prisma_client) is poller_owns_it
@@ -333,6 +359,53 @@ async def test_the_cost_poller_owns_a_vertex_batch_only_when_it_can_read_the_out
         input_file_id=input_file_id,
         batch_processed=False,
         deployed_model=_GEMINI_MODEL,
+    )
+
+    assert await batch_cost_poller_owns_unmanaged_batch("8823717160934178816", prisma_client) is poller_owns_it
+
+
+_BEDROCK_BATCH_INPUT_IN_THE_ENV_BUCKET: Final = _BEDROCK_BATCH_INPUT.replace("s3://bucket/", "s3://bucket-x/")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("deployment_params", "output_bucket_env", "poller_owns_it"),
+    (
+        ({"s3_bucket_name": "bucket-y"}, None, False),
+        ({"s3_bucket_name": "bucket-y", "s3_output_bucket_name": "bucket-out"}, None, False),
+        ({"s3_bucket_name": "bucket-x/team-a"}, None, False),
+        ({"s3_bucket_name": "bucket-x"}, None, True),
+        ({}, None, True),
+        ({"s3_bucket_name": "bucket-y"}, "bucket-y", True),
+        ({"s3_bucket_name": "bucket-y", "s3_output_bucket_name": "bucket-out"}, "bucket-out", True),
+    ),
+    ids=(
+        "output_next_to_an_input_outside_the_deployment_bucket",
+        "deployment_output_bucket_a_raw_create_never_writes_to",
+        "output_outside_the_deployment_bucket_folder",
+        "output_next_to_an_input_in_the_deployment_bucket",
+        "output_next_to_an_input_in_the_env_bucket_the_deployment_reads",
+        "env_output_bucket_the_deployment_reads_as_its_files_bucket",
+        "env_output_bucket_the_deployment_reads_as_its_output_bucket",
+    ),
+)
+async def test_the_cost_poller_owns_a_bedrock_batch_only_when_it_can_read_where_the_create_wrote_the_output(
+    monkeypatch, deployment_params, output_bucket_env, poller_owns_it
+):
+    from litellm.proxy.openai_files_endpoints.common_utils import batch_cost_poller_owns_unmanaged_batch
+
+    monkeypatch.setenv("AWS_S3_BUCKET_NAME", "bucket-x")
+    if output_bucket_env is None:
+        monkeypatch.delenv("AWS_S3_OUTPUT_BUCKET_NAME", raising=False)
+    else:
+        monkeypatch.setenv("AWS_S3_OUTPUT_BUCKET_NAME", output_bucket_env)
+    prisma_client, _ = _unmanaged_batch_poller_setup(
+        monkeypatch,
+        track_unmanaged_batch_cost=True,
+        input_file_id=_BEDROCK_BATCH_INPUT_IN_THE_ENV_BUCKET,
+        batch_processed=False,
+        deployed_model=_BEDROCK_MODEL,
+        deployment_params=deployment_params,
     )
 
     assert await batch_cost_poller_owns_unmanaged_batch("8823717160934178816", prisma_client) is poller_owns_it
