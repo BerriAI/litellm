@@ -237,7 +237,7 @@ RESPONSES_OPTIONAL: Final = MappingProxyType(
         ),
         "output[]": frozenset(("namespace", "status", "phase")),
         "output[].content[]": frozenset(("logprobs",)),
-        "usage": frozenset(("input_tokens_details", "output_tokens_details", "cost", "speed")),
+        "usage": frozenset(("input_tokens_details", "output_tokens_details", "cost")),
     }
 )
 
