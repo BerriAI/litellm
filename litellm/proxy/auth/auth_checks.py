@@ -2217,7 +2217,7 @@ async def get_team_member_default_budget(
             BudgetRepository(prisma_client).find_team_member_default(budget_id, use_writer=True), name="budget"
         )
         if primary_budget is None:
-            raise HTTPException(status_code=403, detail="Referenced team member default budget does not exist")
+            raise RequiredPolicyRowMissing("Referenced team member default budget does not exist")
         return reject_windowed_budget(primary_budget)
 
     cache_key: Final = AuthObject.team_member_default_budget(budget_id)
@@ -3218,7 +3218,7 @@ async def get_team_membership(
             use_writer=True,
         )
         if membership is not None and membership.budget_id is not None and membership.litellm_budget_table is None:
-            raise HTTPException(status_code=403, detail="Referenced team membership budget does not exist")
+            raise RequiredPolicyRowMissing("Referenced team membership budget does not exist")
         return membership
 
     l1_cached: Final = await _raw_cache(user_api_key_cache).async_get_cache(key=_key, local_only=True)
@@ -3912,6 +3912,11 @@ async def _evict_auth_cache_then_broadcast(hashed_tokens: Sequence[str], user_ap
 
 class _TeamNotFoundDetail(TypedDict):
     error: ReadOnly[str]
+
+
+class RequiredPolicyRowMissing(HTTPException):
+    def __init__(self, detail: str) -> None:
+        super().__init__(status_code=403, detail=detail)
 
 
 class TeamNotFoundError(HTTPException):
@@ -4850,7 +4855,7 @@ async def get_object_permission(
 
         if _perm_obj is None:
             if check_db_only:
-                raise HTTPException(status_code=403, detail="Referenced object permission does not exist")
+                raise RequiredPolicyRowMissing("Referenced object permission does not exist")
             return None
         await user_api_key_cache.async_set_cache(
             key=key,
@@ -4974,7 +4979,7 @@ async def get_org_object(
         if primary_org is None:
             raise OrganizationNotFoundError("Referenced organization does not exist")
         if include_budget_table and primary_org.litellm_budget_table is None:
-            raise HTTPException(status_code=403, detail="Referenced organization budget does not exist")
+            raise RequiredPolicyRowMissing("Referenced organization budget does not exist")
         if primary_org.object_permission_id is not None:
             primary_org.object_permission = await get_object_permission(
                 primary_org.object_permission_id, prisma_client, user_api_key_cache, check_db_only=True

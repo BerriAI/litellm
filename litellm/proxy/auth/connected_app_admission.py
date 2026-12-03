@@ -7,11 +7,11 @@ from types import MappingProxyType
 from typing import Final
 from urllib.parse import urlsplit
 
-from fastapi import Request
+from fastapi import HTTPException, Request
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 from litellm.proxy._types import LitellmUserRoles, ProxyException, UserAPIKeyAuth
-from litellm.proxy.auth.auth_utils import get_request_route
+from litellm.proxy.auth.auth_utils import get_request_route, is_unauthorized_error
 from litellm.proxy.auth.connected_app_oauth import (
     configured_issuer,
     connected_execution_enabled,
@@ -93,15 +93,28 @@ class ConnectedAdmissionError(ProxyException):
 
 
 def connected_admission_error(exc: Exception) -> ConnectedAdmissionError | None:
+    from litellm.proxy.auth.auth_checks import OrganizationNotFoundError, RequiredPolicyRowMissing
+
+    if isinstance(exc, ConnectedAdmissionError):
+        return None
     if isinstance(exc, ConnectedScopeDenied):
         return ConnectedAdmissionError(
             "gateway_permission_denied", 403, f'DPoP error="insufficient_scope", scope="{exc.required_scope}"'
         )
-    if isinstance(exc, InvalidGrant):
+    if isinstance(exc, InvalidGrant) or is_unauthorized_error(exc):
         return ConnectedAdmissionError("reauthorization_required", 401, 'DPoP error="invalid_token", algs="ES256"')
     if isinstance(exc, InvalidProof):
         return ConnectedAdmissionError("invalid_dpop_proof", 401, 'DPoP error="invalid_dpop_proof", algs="ES256"')
-    if isinstance(exc, ConnectedAppPolicyUnavailable) or PrismaDBExceptionHandler.is_database_outage_in_chain(exc):
+    if isinstance(
+        exc, (ConnectedAppPolicyUnavailable, OrganizationNotFoundError, RequiredPolicyRowMissing)
+    ) or PrismaDBExceptionHandler.is_database_outage_in_chain(exc):
+        return ConnectedAdmissionError("gateway_policy_unavailable", 503)
+    status_code: Final = (
+        exc.status_code if isinstance(exc, HTTPException) else exc.code if isinstance(exc, ProxyException) else None
+    )
+    if str(status_code) == "403":
+        return ConnectedAdmissionError("gateway_permission_denied", 403)
+    if str(status_code) == "503":
         return ConnectedAdmissionError("gateway_policy_unavailable", 503)
     return None
 

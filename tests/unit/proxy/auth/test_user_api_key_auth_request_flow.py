@@ -6192,6 +6192,74 @@ async def test_connected_model_entry_denies_dangling_team_group_even_with_direct
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("case", "status", "code", "challenge"),
+    [
+        ("member_budget", 503, "gateway_policy_unavailable", None),
+        ("default_budget", 503, "gateway_policy_unavailable", None),
+        ("organization", 503, "gateway_policy_unavailable", None),
+        ("organization_budget", 503, "gateway_policy_unavailable", None),
+        ("object_permission", 503, "gateway_policy_unavailable", None),
+        ("model_denied", 403, "gateway_permission_denied", None),
+        ("route_denied", 401, "reauthorization_required", 'DPoP error="invalid_token", algs="ES256"'),
+    ],
+)
+async def test_connected_shared_policy_errors_use_the_http_contract(
+    connected_model_entry, rust_auth_stores, monkeypatch, case, status, code, challenge
+):
+    from litellm.proxy import proxy_server
+    from litellm.proxy.auth.connected_app_admission import ConnectedAdmissionError, ConnectedAppBoundary
+
+    entry = connected_model_entry
+    if case == "member_budget":
+        rust_auth_stores.team_membership.writer = {
+            ("delegate", "selected"): LiteLLM_TeamMembership(
+                user_id="delegate", team_id="selected", budget_id="missing"
+            )
+        }
+    elif case == "default_budget":
+        entry.team["metadata"] = {"team_member_budget_id": "missing"}
+    elif case in ("organization", "organization_budget"):
+        entry.team["organization_id"] = "org"
+        if case == "organization_budget":
+            rust_auth_stores.organization.rows["org"] = {
+                "organization_id": "org",
+                "budget_id": "missing",
+                "created_by": "owner",
+                "updated_by": "owner",
+            }
+    elif case == "object_permission":
+        entry.user["object_permission_id"] = "missing"
+    elif case == "model_denied":
+        entry.user["models"] = ["second"]
+    else:
+        from litellm_enterprise.proxy.auth.route_checks import EnterpriseRouteChecks
+
+        monkeypatch.setattr(
+            EnterpriseRouteChecks, "should_call_route", MagicMock(side_effect=fastapi.HTTPException(401))
+        )
+    entry.publish()
+    request = entry.request("first")
+    app = fastapi.FastAPI()
+    app.add_exception_handler(ConnectedAdmissionError, proxy_server.connected_admission_exception_handler)
+
+    @app.post("/v1/chat/completions", dependencies=[fastapi.Depends(user_api_key_auth)])
+    async def unexpected_success():
+        pytest.fail("Denied requests must not reach the handler")
+
+    transport = httpx.ASGITransport(app=ConnectedAppBoundary(app, lambda: None))
+    async with httpx.AsyncClient(transport=transport, base_url="http://gateway") as client:
+        response = await client.post(request.url.path, headers=request.headers, content=await request.body())
+    assert response.status_code == status, response.text
+    assert response.json() == {
+        "error": {"code": code, "message": code.replace("_", " "), "retryable": status == 503}
+    }
+    assert response.headers["x-litellm-connected-app-admission"] == "denied"
+    assert response.headers["cache-control"] == "no-store"
+    assert response.headers.get("www-authenticate") == challenge
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("change", ["renamed", "removed"])
 async def test_connected_entry_does_not_inherit_cached_access_group_rule(
     connected_model_entry, rust_auth_stores: RustAuthStores, change: str
