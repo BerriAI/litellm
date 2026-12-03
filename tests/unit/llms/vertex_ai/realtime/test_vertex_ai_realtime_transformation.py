@@ -816,13 +816,15 @@ def test_vertex_only_text_only_live_model_estimates_usage_for_streamed_audio(
     assert usage["input_token_details"]["audio_tokens"] > 0
 
 
-def test_vertex_session_update_sends_a_declared_reasoning_effort_as_the_thinking_level(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    monkeypatch.setattr(
-        litellm,
-        "model_cost",
-        {f"vertex_ai/{_SYNTHETIC_LIVE_MODEL}": {"mode": "realtime", "reasoning_effort_levels": ["low", "high"]}},
+def test_vertex_session_update_sends_a_declared_reasoning_effort_as_the_thinking_level() -> None:
+    litellm.register_model(
+        {
+            f"vertex_ai/{_SYNTHETIC_LIVE_MODEL}": {
+                "litellm_provider": "vertex_ai",
+                "mode": "realtime",
+                "reasoning_effort_levels": ["low", "high"],
+            }
+        }
     )
 
     messages: Final = _vertex_config().transform_realtime_request(
