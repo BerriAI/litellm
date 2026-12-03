@@ -27,6 +27,7 @@ use litellm_domain::router::policy::{
 use litellm_domain::smart_routing::profile::{
     RouterKind, RouterProfileConfig, ValidateCtx, validate as validate_profile,
 };
+use litellm_domain::smart_routing::quality::GroupPreferences;
 use litellm_ports::catalog::DocKind;
 use litellm_ports::config::{
     ConfigScope, ConfigSnapshotData, CredentialRow, DeploymentRow, GlobalConfig, GrantRow, Grantee,
@@ -607,7 +608,7 @@ async fn fetch_groups(
     let rows = sqlx::query_as!(
         GroupRecord,
         "SELECT id, owner_org, name, version, aliases, admission, kind, router_profile_id, \
-         routing_policy, cache_policy, wildcard FROM model_groups \
+         routing_policy, cache_policy, wildcard, routing_preferences FROM model_groups \
          WHERE deleted_at IS NULL AND ((owner_org IS NULL AND $1::boolean) OR owner_org = ANY($2)) \
          ORDER BY id",
         want_global,
@@ -631,6 +632,7 @@ struct GroupRecord {
     routing_policy: serde_json::Value,
     cache_policy: serde_json::Value,
     wildcard: Option<serde_json::Value>,
+    routing_preferences: Option<serde_json::Value>,
 }
 
 const GROUPS: &str = "model_groups";
@@ -639,6 +641,12 @@ const GROUPS: &str = "model_groups";
 /// (E-T9-1); the table's CHECK keeps `kind` valid, the name decides it otherwise.
 fn group_row(r: GroupRecord) -> Result<ModelGroupRow, SnapshotError> {
     let settings = isolate_failed("model_group", group_settings(&r));
+    let routing_preferences = r.routing_preferences.clone().and_then(|raw| {
+        isolate_failed(
+            "model_group_preferences",
+            json::<GroupPreferences>(GROUPS, r.id, "routing_preferences", raw),
+        )
+    });
     let kind = r.kind.parse::<ModelGroupKind>().unwrap_or_else(|_| {
         if names_wildcard_group(&r.name) {
             ModelGroupKind::Wildcard
@@ -656,6 +664,7 @@ fn group_row(r: GroupRecord) -> Result<ModelGroupRow, SnapshotError> {
         router_profile_id: r
             .router_profile_id
             .map(|id| RouterProfileId::new(from_uuid(id))),
+        routing_preferences,
         settings,
     })
 }

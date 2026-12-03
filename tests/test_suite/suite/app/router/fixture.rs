@@ -435,6 +435,7 @@ impl World {
             aliases: Vec::new(),
             kind,
             router_profile_id: None,
+            routing_preferences: None,
             settings,
         }
     }
