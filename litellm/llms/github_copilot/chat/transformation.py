@@ -1,6 +1,7 @@
 import json
 import os
 from collections.abc import Mapping, Sequence
+from types import MappingProxyType
 from typing import TYPE_CHECKING, Final, cast  # noqa: TID251  # spread dict loses the role literal without a cast
 
 import httpx
@@ -9,6 +10,11 @@ from pydantic import TypeAdapter
 from litellm.exceptions import AuthenticationError
 from litellm.litellm_core_utils.core_helpers import as_object_list, as_str_mapping
 from litellm.litellm_core_utils.prompt_templates.common_utils import handle_messages_with_text_only_content_lists_as_str
+from litellm.litellm_core_utils.prompt_templates.json_schema_utils import (
+    drop_non_python_regex_patterns,
+    schema_has_node_matching,
+    tool_with_sanitized_parameters,
+)
 from litellm.llms.anthropic.chat.transformation import AnthropicConfig
 from litellm.llms.openai.common_utils import decoded_json_object
 from litellm.llms.openai.openai import OpenAIConfig
@@ -30,6 +36,19 @@ if TYPE_CHECKING:
     from litellm.litellm_core_utils.tokenizer import Encoding
 
 _DECODED_JSON: Final = TypeAdapter(object)
+_UNSAFE_SCHEMA_KEYWORDS: Final = frozenset({"$ref", "oneOf", "not", "if", "then", "else"})
+
+
+def _skip_schema_sanitization(node: Mapping[str, object]) -> bool:
+    return not _UNSAFE_SCHEMA_KEYWORDS.isdisjoint(node) or (
+        isinstance(node.get("additionalProperties"), dict) and bool(as_str_mapping(node.get("patternProperties")))
+    )
+
+
+def _sanitize_tool_schema(schema: Mapping[str, object]) -> Mapping[str, object]:
+    if schema_has_node_matching(schema, _skip_schema_sanitization):
+        return schema
+    return drop_non_python_regex_patterns(schema)
 
 
 def _block_cache_control(message: Mapping[str, object]) -> object:
@@ -114,6 +133,20 @@ class GithubCopilotConfig(OpenAIConfig):
             _system_message_for_copilot(message, role) if message.get("role") == "system" else message
             for message in messages
         ]
+
+    def _transform_chat_request_params(
+        self, optional_params: Mapping[str, object], litellm_params: Mapping[str, object]
+    ) -> Mapping[str, object]:
+        tools: Final = as_object_list(optional_params.get("tools"))
+        if litellm_params.get("custom_llm_provider") != "github_copilot" or tools is None:
+            return optional_params
+        sanitized: Final = [
+            tool_with_sanitized_parameters(tool_map, _sanitize_tool_schema)
+            if (tool_map := as_str_mapping(tool)) is not None
+            else tool
+            for tool in tools
+        ]
+        return MappingProxyType({**optional_params, "tools": sanitized})
 
     def _copilot_headers(self, session_token: str | None) -> Mapping[str, str]:
         if session_token is not None:
