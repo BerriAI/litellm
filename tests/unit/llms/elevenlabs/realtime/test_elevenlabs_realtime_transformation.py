@@ -676,6 +676,7 @@ def test_keyterms_add_a_priced_addon_model_to_the_session(options: ElevenLabsRea
     config.transform_realtime_request(_session_update(model=model), model)
     addons: Final = config.transcription_addon_pricing_models()
 
+    assert config.get_complete_url(None, f"elevenlabs/{model}") == DEFAULT_ELEVENLABS_REALTIME_URL
     assert len(addons) == addon_count
     assert all((litellm.get_model_info(addon)["input_cost_per_second"] or 0) > 0 for addon in addons)
 
