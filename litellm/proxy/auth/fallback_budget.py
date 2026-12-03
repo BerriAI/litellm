@@ -77,6 +77,7 @@ class _ScopeModelBudgetLimiter(Protocol):
         organization_id: str,
         organization_model_max_budget: Mapping[str, object],
         model: str,
+        team_id: str | None = None,
     ) -> bool: ...
 
     async def is_project_within_model_budget(
@@ -84,6 +85,7 @@ class _ScopeModelBudgetLimiter(Protocol):
         project_id: str,
         project_model_max_budget: Mapping[str, object],
         model: str,
+        team_id: str | None = None,
     ) -> bool: ...
 
     async def is_tag_within_model_budget(
@@ -91,6 +93,7 @@ class _ScopeModelBudgetLimiter(Protocol):
         tag: str,
         tag_model_max_budget: Mapping[str, object],
         model: str,
+        team_id: str | None = None,
     ) -> bool: ...
 
 
@@ -103,15 +106,19 @@ async def _scopes_within_model_budget(
                 organization_id=organization_id,
                 organization_model_max_budget=organization_budget,
                 model=model,
+                team_id=valid_token.team_id,
             )
         for project_id, project_budget in (valid_token.project_model_max_budgets or {}).items():
             await limiter.is_project_within_model_budget(
                 project_id=project_id,
                 project_model_max_budget=project_budget,
                 model=model,
+                team_id=valid_token.team_id,
             )
         for tag, tag_budget in (valid_token.tag_model_max_budgets or {}).items():
-            await limiter.is_tag_within_model_budget(tag=tag, tag_model_max_budget=tag_budget, model=model)
+            await limiter.is_tag_within_model_budget(
+                tag=tag, tag_model_max_budget=tag_budget, model=model, team_id=valid_token.team_id
+            )
     except litellm.BudgetExceededError:
         return False
     return True

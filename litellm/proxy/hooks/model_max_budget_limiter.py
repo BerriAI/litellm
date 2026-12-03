@@ -1162,11 +1162,12 @@ class _PROXY_VirtualKeyModelMaxBudgetLimiter(RouterBudgetLimiting):
         organization_id: str,
         organization_model_max_budget: Mapping[str, object],
         model: str,
+        team_id: str | None = None,
     ) -> bool:
         return await self._is_entity_within_model_budget(
             entity_type=Litellm_EntityType.ORGANIZATION,
             entity_id=organization_id,
-            team_id=None,
+            team_id=team_id,
             model_max_budget=organization_model_max_budget,
             model=model,
             exceeded_message=f"LiteLLM Organization: {organization_id}, exceeded budget for model={model}",
@@ -1178,11 +1179,12 @@ class _PROXY_VirtualKeyModelMaxBudgetLimiter(RouterBudgetLimiting):
         project_id: str,
         project_model_max_budget: Mapping[str, object],
         model: str,
+        team_id: str | None = None,
     ) -> bool:
         return await self._is_entity_within_model_budget(
             entity_type=Litellm_EntityType.PROJECT,
             entity_id=project_id,
-            team_id=None,
+            team_id=team_id,
             model_max_budget=project_model_max_budget,
             model=model,
             exceeded_message=f"LiteLLM Project: {project_id}, exceeded budget for model={model}",
@@ -1194,11 +1196,12 @@ class _PROXY_VirtualKeyModelMaxBudgetLimiter(RouterBudgetLimiting):
         tag: str,
         tag_model_max_budget: Mapping[str, object],
         model: str,
+        team_id: str | None = None,
     ) -> bool:
         return await self._is_entity_within_model_budget(
             entity_type=Litellm_EntityType.TAG,
             entity_id=tag,
-            team_id=None,
+            team_id=team_id,
             model_max_budget=tag_model_max_budget,
             model=model,
             exceeded_message=f"LiteLLM Tag: {tag}, exceeded budget for model={model}",

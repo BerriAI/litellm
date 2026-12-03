@@ -1824,16 +1824,17 @@ async def common_checks(
         budget_error: Final = next((r for r in budget_results if isinstance(r, BaseException)), None)
         if budget_error is not None:
             raise budget_error
-        await _organization_project_tag_model_budget_check(
-            model=_model,
-            request_body=request_body,
-            valid_token=valid_token,
-            team_object=team_object,
-            project_object=project_object,
-            prisma_client=prisma_client,
-            user_api_key_cache=user_api_key_cache,
-            proxy_logging_obj=proxy_logging_obj,
-        )
+    await _organization_project_tag_model_budget_check(
+        model=_model,
+        request_body=request_body,
+        valid_token=valid_token,
+        team_object=team_object,
+        project_object=project_object,
+        prisma_client=prisma_client,
+        user_api_key_cache=user_api_key_cache,
+        proxy_logging_obj=proxy_logging_obj,
+        enforce=not skip_all_budget_checks,
+    )
 
     _enforce_user_param_check(general_settings, request, request_body, route)
     _global_proxy_budget_check(global_proxy_spend, skip_all_budget_checks, route)
@@ -8262,8 +8263,9 @@ async def _organization_project_tag_model_budget_check(
     prisma_client: PrismaClient | None,
     user_api_key_cache: UserApiKeyCache,
     proxy_logging_obj: ProxyLogging,
+    enforce: bool,
 ) -> None:
-    if valid_token is None or prisma_client is None:
+    if valid_token is None or prisma_client is None or not (enforce or model):
         return
     from litellm.proxy.common_utils.http_parsing_utils import get_tags_from_request_body
     from litellm.proxy.proxy_server import model_max_budget_limiter
@@ -8283,7 +8285,18 @@ async def _organization_project_tag_model_budget_check(
         if project_object is not None and project_model_max_budget
         else {}
     )
-    tags: Final = get_tags_from_request_body(request_body=request_body)
+    key_metadata: Final = as_str_mapping(
+        valid_token.metadata  # pyright: ignore[reportUnknownMemberType, reportUnknownArgumentType]  # key metadata is an untyped dict
+    )
+    key_tags: Final = _opaque_control_items((key_metadata or {}).get("tags"))
+    tags: Final = list(
+        dict.fromkeys(
+            (
+                *get_tags_from_request_body(request_body=request_body),
+                *(tag for tag in key_tags if isinstance(tag, str)),
+            )
+        )
+    )
     tag_objects: Final = (
         await get_tag_objects_batch(
             tag_names=tags,
@@ -8303,24 +8316,29 @@ async def _organization_project_tag_model_budget_check(
     valid_token.project_model_max_budgets = project_budgets or None  # rebind-ok: request-scoped credential
     valid_token.tag_model_max_budgets = tag_budgets or None  # rebind-ok: request-scoped credential
 
+    if not enforce:
+        return
     for model_name in (model,) if isinstance(model, str) else model or ():
         for organization_id, organization_model_max_budget in organization_budgets.items():
             await model_max_budget_limiter.is_organization_within_model_budget(
                 organization_id=organization_id,
                 organization_model_max_budget=organization_model_max_budget,
                 model=model_name,
+                team_id=valid_token.team_id,
             )
         for project_id, project_budget in project_budgets.items():
             await model_max_budget_limiter.is_project_within_model_budget(
                 project_id=project_id,
                 project_model_max_budget=project_budget,
                 model=model_name,
+                team_id=valid_token.team_id,
             )
         for tag_name, tag_budget in tag_budgets.items():
             await model_max_budget_limiter.is_tag_within_model_budget(
                 tag=tag_name,
                 tag_model_max_budget=tag_budget,
                 model=model_name,
+                team_id=valid_token.team_id,
             )
 
 

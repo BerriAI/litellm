@@ -83,9 +83,7 @@ async def test_organization_budget_exceeded_blocks_request():
 
     with patch("litellm.proxy.proxy_server.prisma_client") as mock_prisma:
         with patch("litellm.proxy.proxy_server.user_api_key_cache") as mock_cache:
-            with patch(
-                "litellm.proxy.auth.auth_checks.get_org_object", new_callable=AsyncMock
-            ) as mock_get_org:
+            with patch("litellm.proxy.auth.auth_checks.get_org_object", new_callable=AsyncMock) as mock_get_org:
                 mock_get_org.return_value = org_object
 
                 # BUG: This should raise BudgetExceededError but currently passes
@@ -160,9 +158,7 @@ async def test_multiple_teams_exceed_organization_budget():
 
     with patch("litellm.proxy.proxy_server.prisma_client") as mock_prisma:
         with patch("litellm.proxy.proxy_server.user_api_key_cache") as mock_cache:
-            with patch(
-                "litellm.proxy.auth.auth_checks.get_org_object", new_callable=AsyncMock
-            ) as mock_get_org:
+            with patch("litellm.proxy.auth.auth_checks.get_org_object", new_callable=AsyncMock) as mock_get_org:
                 mock_get_org.return_value = org_object
 
                 # Org is at budget limit, should raise BudgetExceededError
@@ -232,9 +228,7 @@ async def test_organization_budget_fields_are_checked():
 
     with patch("litellm.proxy.proxy_server.prisma_client") as mock_prisma:
         with patch("litellm.proxy.proxy_server.user_api_key_cache") as mock_cache:
-            with patch(
-                "litellm.proxy.auth.auth_checks.get_org_object", new_callable=AsyncMock
-            ) as mock_get_org:
+            with patch("litellm.proxy.auth.auth_checks.get_org_object", new_callable=AsyncMock) as mock_get_org:
                 mock_get_org.return_value = org_over_budget
 
                 # Organization is over budget, should raise BudgetExceededError
@@ -331,9 +325,7 @@ async def test_both_team_and_org_budget_enforced():
 
     with patch("litellm.proxy.proxy_server.prisma_client") as mock_prisma:
         with patch("litellm.proxy.proxy_server.user_api_key_cache") as mock_cache:
-            with patch(
-                "litellm.proxy.auth.auth_checks.get_org_object", new_callable=AsyncMock
-            ) as mock_get_org:
+            with patch("litellm.proxy.auth.auth_checks.get_org_object", new_callable=AsyncMock) as mock_get_org:
                 mock_get_org.return_value = org_over_budget
 
                 # Organization is over budget, should raise BudgetExceededError
@@ -400,7 +392,9 @@ async def test_a_spent_model_max_budget_on_an_organization_project_or_tag_blocks
         "get_tag_objects_batch",
         AsyncMock(
             return_value={
-                "tag-1": LiteLLM_TagTable(tag_name="tag-1", litellm_budget_table=budget_table if scope == "tag" else None)
+                "tag-1": LiteLLM_TagTable(
+                    tag_name="tag-1", litellm_budget_table=budget_table if scope == "tag" else None
+                )
             }
         ),
     )
@@ -409,7 +403,7 @@ async def test_a_spent_model_max_budget_on_an_organization_project_or_tag_blocks
     request = MagicMock()
     request.url.path = "/v1/chat/completions"
 
-    async def call(model: str) -> UserAPIKeyAuth:
+    async def call(model: str, skip_budget_checks: bool = False) -> UserAPIKeyAuth:
         valid_token = UserAPIKeyAuth(token="hashed-token", team_id="team-1")
         await common_checks(
             request_body={"model": model, "metadata": {"tags": ["tag-1"]}},
@@ -423,8 +417,11 @@ async def test_a_spent_model_max_budget_on_an_organization_project_or_tag_blocks
             proxy_logging_obj=proxy_logging,
             valid_token=valid_token,
             request=request,
+            skip_budget_checks=skip_budget_checks,
             project_object=LiteLLM_ProjectTableCachedObj(
-                project_id="project-1", team_id="team-1", litellm_budget_table=budget_table if scope == "project" else None
+                project_id="project-1",
+                team_id="team-1",
+                litellm_budget_table=budget_table if scope == "project" else None,
             ),
         )
         return valid_token
@@ -433,9 +430,12 @@ async def test_a_spent_model_max_budget_on_an_organization_project_or_tag_blocks
         await call("gpt-4")
     assert (exc_info.value.current_cost, exc_info.value.max_budget) == (0.75, 0.5)
 
-    admitted = await call("gpt-4o-mini")
-    assert (
-        admitted.organization_model_max_budgets,
-        admitted.project_model_max_budgets,
-        admitted.tag_model_max_budgets,
-    ) == tuple({entity_id: model_max_budget} if scope == name else None for name in ("organization", "project", "tag"))
+    carried = tuple(
+        {entity_id: model_max_budget} if scope == name else None for name in ("organization", "project", "tag")
+    )
+    for admitted in (await call("gpt-4o-mini"), await call("gpt-4", skip_budget_checks=True)):
+        assert (
+            admitted.organization_model_max_budgets,
+            admitted.project_model_max_budgets,
+            admitted.tag_model_max_budgets,
+        ) == carried
