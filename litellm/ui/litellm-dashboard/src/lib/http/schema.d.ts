@@ -56521,6 +56521,21 @@ export interface components {
             /** Percent */
             percent: number;
         };
+        /** WrappedRank */
+        WrappedRank: {
+            /** Name */
+            name: string;
+            /** Requests */
+            requests: number;
+        };
+        /** WrappedStatus */
+        WrappedStatus: {
+            /**
+             * Status
+             * @enum {string}
+             */
+            status: "preparing" | "partial";
+        };
         /** WrappedSummary */
         WrappedSummary: {
             /** Busiest Weekday */
@@ -56538,9 +56553,15 @@ export interface components {
             models_used: number;
             /** Monthly Requests */
             monthly_requests: number[];
+            /** Partial */
+            partial: boolean;
             peak_day: components["schemas"]["WrappedDay"];
             /** Providers */
             providers: components["schemas"]["WrappedProvider"][];
+            /** Top Agents */
+            top_agents: components["schemas"]["WrappedRank"][];
+            /** Top Clients */
+            top_clients: components["schemas"]["WrappedRank"][];
             /** Top Model */
             top_model: string | null;
             /** Total Requests */
@@ -97454,7 +97475,7 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["WrappedSummary"] | null;
+                    "application/json": components["schemas"]["WrappedSummary"] | components["schemas"]["WrappedStatus"] | null;
                 };
             };
             /** @description Validation Error */

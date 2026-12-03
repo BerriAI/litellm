@@ -1,11 +1,12 @@
 import userEvent from "@testing-library/user-event";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { renderWithProviders, screen, testQueryClient, waitFor, within } from "../../../tests/test-utils";
-import { WrappedButton, WrappedProvider } from "./Wrapped";
+import { WrappedButton, WrappedProvider, type WrappedStatus } from "./Wrapped";
 import type { WrappedSummary } from "./WrappedDialog";
 
 const summary: WrappedSummary = {
   year: 2026,
+  partial: false,
   total_requests: 825,
   total_tokens: 8200,
   total_spend: 120,
@@ -13,6 +14,8 @@ const summary: WrappedSummary = {
   top_model: "custom-model",
   models_used: 1,
   providers: [{ name: "custom-provider", percent: 100 }],
+  top_agents: [{ name: "Support agent", requests: 425 }],
+  top_clients: [],
   peak_day: { date: "2026-01-01", requests: 825 },
   busiest_weekday: "Thursday",
   monthly_requests: [825, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
@@ -20,7 +23,7 @@ const summary: WrappedSummary = {
   gateway_level: "single_model",
 };
 
-function proxy({ role = "proxy_admin", version = "1.103.0", usage = summary as WrappedSummary | null } = {}) {
+function proxy({ role = "proxy_admin", version = "1.103.0", usage = summary as WrappedSummary | WrappedStatus | null } = {}) {
   const wrapped = vi.fn(() => Response.json(usage));
   const currentUser = vi.fn(() => Response.json({ user_id: "ada", user_email: "ada@example.com", user_role: role }));
   vi.stubGlobal("fetch", async (input: RequestInfo | URL) => {
@@ -63,6 +66,10 @@ describe("LiteLLM Wrapped", () => {
     expect(within(dialog).getByText("My 2026")).toBeInTheDocument();
     expect(within(dialog).getByText("@ada")).toBeInTheDocument();
     expect(within(dialog).getByText("custom-model")).toBeInTheDocument();
+    expect(within(dialog).getByText("Top agents by requests")).toBeInTheDocument();
+    expect(within(dialog).getByText("Support agent")).toHaveTextContent("Support agent");
+    expect(within(dialog).getByText("425")).toBeInTheDocument();
+    expect(within(dialog).queryByText("Top clients by requests")).not.toBeInTheDocument();
     expect(within(dialog).queryByText("Total spend")).not.toBeInTheDocument();
 
     await user.click(within(dialog).getByRole("switch", { name: "Hide spend $" }));
@@ -100,5 +107,18 @@ describe("LiteLLM Wrapped", () => {
     await waitFor(() => expect(wrapped).toHaveBeenCalledOnce());
     expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
     expect(screen.queryByRole("button", { name: "LiteLLM Wrapped" })).not.toBeInTheDocument();
+  });
+
+  it("shows a disabled preparing button and opens the recap after a refresh finds it ready", async () => {
+    const { wrapped } = proxy({ usage: { status: "preparing" } });
+    const first = renderWithProviders(dashboard());
+
+    expect(await screen.findByRole("button", { name: "Preparing your recap" })).toBeDisabled();
+    expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+    first.unmount();
+    wrapped.mockImplementation(() => Response.json(summary));
+    renderWithProviders(dashboard());
+
+    expect(await screen.findByRole("dialog", { name: "Your gateway’s 2026, wrapped." })).toBeInTheDocument();
   });
 });

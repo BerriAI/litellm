@@ -26,6 +26,31 @@ function dateInYear(year: number, month: string, day: string) {
   return new Date(`${String(year).padStart(4, "0")}-${month}-${day}T00:00:00Z`);
 }
 
+function RankedUsage({
+  entries,
+  title,
+  format,
+}: {
+  entries: WrappedSummary["top_agents"];
+  title: string;
+  format: Intl.NumberFormat;
+}) {
+  if (!entries.length) return null;
+  return (
+    <div className="min-w-0 rounded-xl bg-[#161616] p-2.5">
+      <p className="font-mono text-[11px] font-bold tracking-wider uppercase">{title}</p>
+      <ol className="mt-1.5 space-y-1">
+        {entries.map(({ name, requests }) => (
+          <li key={name} className="flex items-baseline justify-between gap-2 text-xs">
+            <span className="min-w-0 font-bold [overflow-wrap:anywhere]">{name}</span>
+            <span className="shrink-0 font-mono text-[#c5c2b9]">{format.format(requests)}</span>
+          </li>
+        ))}
+      </ol>
+    </div>
+  );
+}
+
 function WrappedCard({
   summary,
   version,
@@ -69,6 +94,7 @@ function WrappedCard({
           </p>
         </div>
       </div>
+      {summary.partial && <p className="mb-2 text-xs text-[#c5c2b9]">{t("usage.wrapped.partial")}</p>}
       <div className="grid grid-cols-[1.25fr_1fr] gap-2.5">
         <div className={cn(tile, "bg-[#d4ff3f]")}>
           <p className={label}>{t("usage.wrapped.requests")}</p>
@@ -145,6 +171,12 @@ function WrappedCard({
           </div>
         )}
       </dl>
+      {Boolean(summary.top_agents.length || summary.top_clients.length) && (
+        <div className="mt-2.5 grid auto-cols-fr grid-flow-col gap-2">
+          <RankedUsage entries={summary.top_agents} title={t("usage.wrapped.topAgents")} format={compact} />
+          <RankedUsage entries={summary.top_clients} title={t("usage.wrapped.topClients")} format={compact} />
+        </div>
+      )}
       <div className="mt-3 flex items-center justify-between gap-2 rounded-xl border border-[#f3f1ea] px-3 py-2">
         <span className={label}>{t("usage.wrapped.gatewayLevel")}</span>
         <strong className="text-right text-base font-black">{t(levelLabels[summary.gateway_level])}</strong>

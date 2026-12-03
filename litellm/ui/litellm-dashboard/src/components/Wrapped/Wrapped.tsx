@@ -10,33 +10,50 @@ import { getProxyBaseUrl } from "@/components/networking";
 import { Button } from "@/components/ui/button";
 import { useWorker } from "@/hooks/useWorker";
 import { backgroundFetchClient } from "@/lib/http/api";
+import type { components } from "@/lib/http/schema";
 import { getLocalStorageItem, setLocalStorageItem } from "@/utils/localStorageUtils";
 import { isProxyAdminRole } from "@/utils/roles";
 import { WrappedDialog, type WrappedSummary } from "./WrappedDialog";
 
-const WrappedContext = createContext<(() => void) | null>(null);
+type WrappedButtonState = (() => void) | "preparing" | "partial" | null;
+export type WrappedStatus = components["schemas"]["WrappedStatus"];
+
+const WrappedContext = createContext<WrappedButtonState>(null);
 
 export function WrappedButton() {
-  const open = useContext(WrappedContext);
+  const state = useContext(WrappedContext);
   const { t } = useTranslation();
-  if (!open) return null;
+  if (!state) return null;
+  if (typeof state !== "function") {
+    return (
+      <Button variant="outline" disabled>
+        {t(state === "preparing" ? "usage.wrapped.preparing" : "usage.wrapped.unavailable")}
+      </Button>
+    );
+  }
   return (
-    <Button variant="outline" onClick={open}>
+    <Button variant="outline" onClick={state}>
       {t("usage.wrapped.open")}
     </Button>
   );
 }
 
-function useWrappedSummary(scope: string | null, connected: boolean): WrappedSummary | null | undefined {
+function useWrappedSummary(scope: string | null, connected: boolean) {
   const year = new Date().getUTCFullYear();
   const options = {
     queryKey: ["wrapped", scope, year],
-    queryFn: async ({ signal }: { signal: AbortSignal }) => {
+    queryFn: async ({ signal }: { signal: AbortSignal }): Promise<WrappedSummary | WrappedStatus | null> => {
       const { data } = await backgroundFetchClient.GET("/wrapped/summary", { params: { query: { year } }, signal });
       return data ?? null;
     },
     enabled: scope !== null && connected,
-    staleTime: 5 * 60 * 1000,
+    refetchOnMount: true,
+    staleTime: (query: { state: { data?: WrappedSummary | WrappedStatus | null } }) =>
+      query.state.data && "status" in query.state.data ? 0 : 5 * 60 * 1000,
+    refetchInterval: (query: { state: { data?: WrappedSummary | WrappedStatus | null; dataUpdateCount: number } }) => {
+      const { data, dataUpdateCount } = query.state;
+      return data && "status" in data && data.status === "preparing" && dataUpdateCount < 9 ? 30_000 : false;
+    },
     retry: false,
   } as const;
   return useQuery(options).data;
@@ -54,35 +71,48 @@ function useWrappedDialog(storageKey: string | null) {
   return { open: dialog.open, setOpen };
 }
 
-export function WrappedProvider({ accessToken, children }: { accessToken: string | null; children: ReactNode }) {
+function useWrappedRecap(accessToken: string | null) {
   const { data: user, isError: userError } = useCurrentUser(accessToken);
-  const admin = !userError && user && isProxyAdminRole(user.user_role) ? user : null;
+  const admin = !userError && user && isProxyAdminRole(user.user_role ?? "") ? user : null;
   const adminToken = admin ? accessToken : null;
   const { data: health } = useHealthReadinessDetails(adminToken);
   const { data: release } = useLatestReleaseInfo(adminToken);
-  const { selectedWorker } = useWorker();
   const version = health?.litellm_version;
   const scope = adminToken && admin?.user_id && version ? JSON.stringify([getProxyBaseUrl(), admin.user_id, version]) : null;
   const summary = useWrappedSummary(scope, health?.db === "connected");
-  const storageKey = scope && summary ? `litellm:wrapped:${scope}` : null;
-  const { open, setOpen } = useWrappedDialog(storageKey);
-  const canShow = storageKey && admin && version && summary;
+  if (!scope || !summary || !admin || !version) return null;
+  if ("status" in summary) return summary;
+  return {
+    storageKey: `litellm:wrapped:${scope}`,
+    summary,
+    version,
+    handle: admin.user_email?.split("@")[0] || admin.user_id,
+    releaseUrl: release?.version === version ? release.release_url : undefined,
+  };
+}
+
+export function WrappedProvider({ accessToken, children }: { accessToken: string | null; children: ReactNode }) {
+  const result = useWrappedRecap(accessToken);
+  const state = result && "status" in result ? result.status : null;
+  const recap = result && "summary" in result ? result : null;
+  const { open, setOpen } = useWrappedDialog(recap?.storageKey ?? null);
+  const { selectedWorker } = useWorker();
 
   return (
-    <WrappedContext.Provider value={storageKey ? () => setOpen(true) : null}>
+    <WrappedContext.Provider value={recap ? () => setOpen(true) : state}>
       {children}
-      {canShow ? (
+      {recap && (
         <WrappedDialog
-          key={storageKey}
+          key={recap.storageKey}
           open={open}
           onOpenChange={setOpen}
-          summary={summary}
-          version={version}
-          handle={admin.user_email?.split("@")[0] || admin.user_id}
+          summary={recap.summary}
+          version={recap.version}
+          handle={recap.handle}
           gateway={selectedWorker?.name}
-          releaseUrl={release?.version === version ? release.release_url : undefined}
+          releaseUrl={recap.releaseUrl}
         />
-      ) : null}
+      )}
     </WrappedContext.Provider>
   );
 }
