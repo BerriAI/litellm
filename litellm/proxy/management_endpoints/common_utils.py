@@ -914,7 +914,7 @@ def _drop_cleared_key_duration(
     if cleared:
         del updated_kv[field]  # rebind-ok: update_metadata_fields edits the caller's update dict in place
     metadata: Final = updated_kv.get("metadata")
-    if isinstance(metadata, dict) and (cleared or metadata.get(field, "") is None):  # pyright: ignore[reportUnknownMemberType]  # metadata is the request's raw JSON dict
+    if cleared and isinstance(metadata, dict):
         metadata.pop(field, None)  # pyright: ignore[reportUnknownMemberType]  # metadata is the request's raw JSON dict
 
 
