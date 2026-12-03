@@ -369,6 +369,20 @@ def _fireworks_region_params(create_request: Mapping[str, object], drops_params:
     return MappingProxyType({} if geo is None else {"inference_geo": geo})
 
 
+def _line_region_conflict(lines: Sequence[BatchInputLine], line_params: Mapping[str, object]) -> str | None:
+    batch_geo: Final = line_params.get("inference_geo")
+    if batch_geo is None:
+        return None
+    conflicting: Final = next((line for line in lines if line.body.get("inference_geo", batch_geo) != batch_geo), None)
+    if conflicting is None:
+        return None
+    return (
+        f"Line {json.dumps(conflicting.custom_id)} sets inference_geo {json.dumps(conflicting.body.get('inference_geo'))}, "
+        f"but the batch runs every line with inference_geo {json.dumps(batch_geo)}. Remove it from the line or send the "
+        "same region"
+    )
+
+
 def _validate_endpoint(endpoint: object) -> BatchEndpoint:
     try:
         return _BATCH_ENDPOINT_ADAPTER.validate_python(endpoint)
@@ -501,6 +515,9 @@ class LiteLLMExecutedBatchRunner:
         parsed: Final = parse_batch_input(content, endpoint, self._body_rejection(model, user_api_key_dict.team_id))
         if isinstance(parsed, InvalidBatchInput):
             raise batch_error(400, f"Invalid batch input file: {parsed.describe()}")
+        region_conflict: Final = _line_region_conflict(parsed, line_params)
+        if region_conflict is not None:
+            raise batch_error(400, region_conflict)
         llm_batch_id: Final = f"{LITELLM_EXECUTED_BATCH_ID_PREFIX}{uuid_module.uuid4().hex}"
         model_id: Final = next(iter(self.llm_router.registry().names(model, kind="ids")), model)
         unified_batch_id: Final = self.managed_files.get_unified_batch_id(batch_id=llm_batch_id, model_id=model_id)

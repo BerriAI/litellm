@@ -940,12 +940,32 @@ async def test_fireworks_batch_runs_every_line_in_the_requested_region(extra: Ma
     assert dispatched_geos(harness.router) == {"hi 1": "us", "hi 2": "us"}
 
 
-async def test_fireworks_batch_keeps_a_line_s_own_inference_geo() -> None:
-    harness = make_runner(content=jsonl(chat_row("row-1", "hi 1", inference_geo="eu"), chat_row("row-2", "hi 2")))
+@pytest.mark.parametrize("line_geo", ["eu", None], ids=["another region", "null"])
+async def test_fireworks_batch_rejects_a_line_that_overrides_the_batch_region(line_geo: object) -> None:
+    harness = make_runner(content=jsonl(chat_row("row-1", "hi 1"), chat_row("row-2", "hi 2", inference_geo=line_geo)))
+    with pytest.raises(ProxyException) as raised:
+        await harness.create(extra={"placement": {"multiRegion": "US"}}, provider="fireworks_ai")
+    assert raised.value.code == "400"
+    assert f'"row-2" sets inference_geo {json.dumps(line_geo)}' in raised.value.message
+    assert harness.store.calls == []
+    assert harness.router.acompletion.await_count == 0
 
-    await run_fireworks_batch(harness, {"inference_geo": "us"})
 
-    assert dispatched_geos(harness.router) == {"hi 1": "eu", "hi 2": "us"}
+async def test_fireworks_batch_runs_a_line_that_repeats_the_batch_region() -> None:
+    harness = make_runner(content=jsonl(chat_row("row-1", "hi 1", inference_geo="us"), chat_row("row-2", "hi 2")))
+
+    finished = await run_fireworks_batch(harness, {"inference_geo": "us"})
+
+    assert finished.status == "completed"
+    assert dispatched_geos(harness.router) == {"hi 1": "us", "hi 2": "us"}
+
+
+async def test_fireworks_batch_without_a_region_keeps_a_line_s_own_inference_geo() -> None:
+    harness = make_runner(content=jsonl(chat_row("row-1", "hi 1", inference_geo="us"), chat_row("row-2", "hi 2")))
+
+    await run_fireworks_batch(harness, {})
+
+    assert dispatched_geos(harness.router) == {"hi 1": "us", "hi 2": None}
 
 
 async def test_fireworks_batch_without_a_region_sends_none() -> None:
