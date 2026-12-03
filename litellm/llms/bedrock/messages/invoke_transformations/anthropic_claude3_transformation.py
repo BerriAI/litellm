@@ -103,7 +103,7 @@ class AmazonAnthropicClaudeMessagesConfig(
     def beta_headers_provider(self) -> str:
         return self.custom_llm_provider or "bedrock"
 
-    def _drop_thinking(
+    def _drop_clear_thinking_edits(
         self,
         optional_params: MutableMapping[str, object],  # mutable-ok: edits optional params in place
         model: str,
@@ -113,7 +113,6 @@ class AmazonAnthropicClaudeMessagesConfig(
         """Keep the clear_thinking edit: it makes
         ``_ensure_thinking_for_clear_thinking_context_management`` add thinking back,
         and ``_filter_context_management_for_bedrock_invoke`` strips it before sending."""
-        optional_params.pop("thinking", None)
 
     def model_specific_anthropic_betas(self, model: str, litellm_params: GenericLiteLLMParams) -> frozenset[str]:
         if bedrock_supports_per_turn_control(

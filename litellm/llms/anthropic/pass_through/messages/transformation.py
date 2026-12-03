@@ -93,6 +93,15 @@ class AnthropicMessagesConfig(BaseAnthropicMessagesConfig):
         max_tokens: int | None,
     ) -> None:
         optional_params.pop("thinking", None)
+        self._drop_clear_thinking_edits(optional_params, model, custom_llm_provider, max_tokens)
+
+    def _drop_clear_thinking_edits(
+        self,
+        optional_params: MutableMapping[str, object],  # mutable-ok: edits optional params in place
+        model: str,
+        custom_llm_provider: str,
+        max_tokens: int | None,
+    ) -> None:
         drop_clear_thinking_edits_for_model(optional_params, model, custom_llm_provider)
 
     def thinking_signature_rule_provider(self) -> str:
@@ -396,12 +405,17 @@ class AnthropicMessagesConfig(BaseAnthropicMessagesConfig):
         )
 
     def _translate_reasoning_effort_to_anthropic(
-        self, model: str, optional_params: dict[str, object], max_tokens: int | None, custom_llm_provider: str
+        self,
+        model: str,
+        optional_params: dict[str, object],
+        max_tokens: int | None,
+        custom_llm_provider: str,
+        drop_params: bool = False,
     ) -> None:
         """Map OpenAI-style ``reasoning_effort`` to native Anthropic params.
 
         Caller-supplied ``thinking`` / ``output_config`` win over the alias.
-        ``effort='none'`` clears both. Invalid efforts raise a 400. A mapped
+        ``effort='none'`` disables optional default thinking and clears effort. Invalid efforts raise a 400. A mapped
         thinking budget is capped below ``max_tokens`` and dropped when even
         the minimum budget cannot fit.
         """
@@ -415,18 +429,22 @@ class AnthropicMessagesConfig(BaseAnthropicMessagesConfig):
         if not isinstance(reasoning_effort, str):
             return
 
+        if reasoning_effort == "none":
+            optional_params.pop("thinking", None)
+            optional_params.pop("output_config", None)
+
         try:
             mapped_thinking: Final = AnthropicConfig.map_reasoning_effort(
                 reasoning_effort=reasoning_effort,
                 model=model,
                 custom_llm_provider=custom_llm_provider,
+                drop_params=drop_params,
             )
         except _BadRequestError as e:
             raise AnthropicError(message=str(e.message), status_code=400)
 
         if mapped_thinking is None:
             self._drop_thinking(optional_params, model, custom_llm_provider, max_tokens)
-            optional_params.pop("output_config", None)
             return
 
         fitted_thinking: Final = AnthropicConfig.cap_thinking_budget_to_max_tokens(mapped_thinking, max_tokens)
@@ -437,6 +455,9 @@ class AnthropicMessagesConfig(BaseAnthropicMessagesConfig):
             return
 
         optional_params.setdefault("thinking", fitted_thinking)
+        if fitted_thinking.get("type") in ("disabled", "between_tools"):
+            self._drop_clear_thinking_edits(optional_params, model, custom_llm_provider, max_tokens)
+            return
         if AnthropicModelInfo.is_adaptive_thinking_model(model, custom_llm_provider):
             mapped_effort: Final = REASONING_EFFORT_TO_OUTPUT_CONFIG_EFFORT.get(reasoning_effort)
             if mapped_effort is None:
@@ -620,13 +641,22 @@ class AnthropicMessagesConfig(BaseAnthropicMessagesConfig):
             optional_params=anthropic_messages_optional_request_params,  # pyright: ignore[reportUnknownArgumentType]  # the request params arrive as a bare dict
             max_tokens=max_tokens,
             custom_llm_provider=self._resolved_provider,
+            drop_params=getattr(litellm_params, "drop_params", None) is True,
         )
 
-        AnthropicModelInfo.maybe_drop_disabled_thinking(
+        requested_thinking: Final = anthropic_messages_optional_request_params.get("thinking")  # pyright: ignore[reportUnknownMemberType, reportUnknownVariableType]  # the request params arrive as a bare dict
+        AnthropicModelInfo.map_disabled_thinking(
             model=model,
             optional_params=anthropic_messages_optional_request_params,
             custom_llm_provider=self._resolved_provider,
         )
+        if anthropic_messages_optional_request_params.get("thinking") != requested_thinking:  # pyright: ignore[reportUnknownMemberType]  # the request params arrive as a bare dict
+            self._drop_clear_thinking_edits(
+                optional_params=anthropic_messages_optional_request_params,  # pyright: ignore[reportUnknownArgumentType]  # the request params arrive as a bare dict
+                model=model,
+                custom_llm_provider=self._resolved_provider,
+                max_tokens=max_tokens,  # pyright: ignore[reportUnknownArgumentType]  # max_tokens is popped from the bare request dict
+            )
 
         AnthropicModelInfo.translate_legacy_thinking_for_adaptive_model(
             model=model,
