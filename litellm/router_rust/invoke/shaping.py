@@ -10,7 +10,7 @@ the same precedence and the same oddities. Nothing here reads a Python router.
 import dataclasses
 import math
 from collections.abc import Callable, Iterable, Mapping, MutableMapping, Sequence
-from functools import partial
+from functools import cache, partial
 from itertools import product
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Final, Literal
@@ -19,6 +19,7 @@ from pydantic import TypeAdapter, ValidationError
 
 import litellm
 from litellm import exceptions as litellm_exceptions
+from litellm._logging import verbose_router_logger
 from litellm.constants import (
     BAGGAGE_MAPPED_TAGS_METADATA_KEY,
     INTERNAL_CALL_ORIGIN_METADATA_KEY,
@@ -415,9 +416,24 @@ def is_requested_stream_ttft_timeout(value: object) -> bool:
     return _stream_ttft_seconds(value) is not None
 
 
+@cache
+def _warn_unusable_deployment_stream_ttft_timeout(value: str) -> None:
+    verbose_router_logger.warning(
+        "stream_ttft_timeout=%s is not a positive number of seconds, so streams on this deployment have no "
+        "first-output deadline",
+        value,
+    )
+
+
 def stream_ttft_timeout(kwargs: Mapping[str, object], deployment_params: Mapping[str, object]) -> float | None:
     requested: Final = _stream_ttft_seconds(kwargs.get("stream_ttft_timeout"))
-    return requested if requested is not None else _stream_ttft_seconds(deployment_params.get("stream_ttft_timeout"))
+    if requested is not None:
+        return requested
+    configured: Final = deployment_params.get("stream_ttft_timeout")
+    seconds: Final = _stream_ttft_seconds(configured)
+    if seconds is None and configured is not None:
+        _warn_unusable_deployment_stream_ttft_timeout(repr(configured))
+    return seconds
 
 
 def non_stream_timeout(shaping: Shaping, kwargs: Mapping[str, object], data: Mapping[str, object]) -> object:

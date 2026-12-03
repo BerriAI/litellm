@@ -83,7 +83,7 @@ from litellm.responses.streaming_iterator import BaseResponsesAPIStreamingIterat
 from litellm.router_rust.invoke.slots import hold_slot_until_closed
 from litellm.router_rust.surface.health import failure_already_logged, logged_call
 from litellm.types.llms.openai import ResponsesAPIStreamEvents
-from litellm.types.utils import CostBreakdown, ModelResponseStream, Usage
+from litellm.types.utils import CostBreakdown, ModelResponse, ModelResponseStream, Usage
 
 if TYPE_CHECKING:
     from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLogging
@@ -2614,7 +2614,7 @@ async def answered_before(
     return FirstOutputMissed(deadline)
 
 
-def _first_output_expired(attempt: StreamAttempt, seconds: float | None) -> MidStreamFallbackError:
+def _first_output_expired(attempt: StreamAttempt, seconds: float | None, cut_stream: object) -> MidStreamFallbackError:
     from litellm.litellm_core_utils.get_llm_provider_logic import inferred_provider
 
     model: Final = str(attempt.kwargs.get("model", attempt.group))
@@ -2624,11 +2624,25 @@ def _first_output_expired(attempt: StreamAttempt, seconds: float | None) -> MidS
     )
     timeout.stream_ttft_expired = True  # pyright: ignore[reportAttributeAccessIssue]  # router-owned expiry marker
     timeout.stream_ttft_client_side = attempt.kwargs.get("client_side_stream_ttft_timeout") is True  # pyright: ignore[reportAttributeAccessIssue]  # who chose the deadline that fired
-    _log_first_output_miss(attempt, timeout)
+    _log_first_output_miss(attempt, timeout, cut_stream)
     return _stream_pre_content_error(timeout, model, provider)
 
 
-def _log_first_output_miss(attempt: StreamAttempt, timeout: Exception) -> None:
+def _cut_chat_stream(cut_stream: object) -> CustomStreamWrapper | None:
+    from litellm.responses.litellm_completion_transformation.streaming_iterator import (
+        LiteLLMCompletionStreamingIterator,
+    )
+
+    match cut_stream:
+        case CustomStreamWrapper():
+            return cut_stream
+        case LiteLLMCompletionStreamingIterator():
+            return cut_stream.litellm_custom_stream_wrapper
+        case _:
+            return None
+
+
+def _log_first_output_miss(attempt: StreamAttempt, timeout: Exception, cut_stream: object) -> None:
     """Run the failure callbacks for a missed deadline: the router abandons the provider call or stream
     before it fails, so nothing else logs this attempt's failure."""
     from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLogging
@@ -2636,13 +2650,17 @@ def _log_first_output_miss(attempt: StreamAttempt, timeout: Exception) -> None:
     logging_obj: Final = attempt.kwargs.get("litellm_logging_obj")
     if not isinstance(logging_obj, LiteLLMLogging):
         return
+    chat_stream: Final = _cut_chat_stream(cut_stream)
+    partial: Final = chat_stream.partial_response() if chat_stream is not None else None
+    if isinstance(partial, ModelResponse):
+        logging_obj.record_assembled_response_for_failure(partial)
     _ = _record_in_background(
         logging_obj.dispatch_attempt_failure_handlers(timeout, "".join(traceback.format_exception_only(timeout)))
     )
 
 
 def first_output_expiry(attempt: StreamAttempt, missed: FirstOutputMissed) -> Exception:
-    return _mid_stream_retry_trigger(_first_output_expired(attempt, missed.deadline.seconds))
+    return _mid_stream_retry_trigger(_first_output_expired(attempt, missed.deadline.seconds, None))
 
 
 async def open_attempt_stream(
@@ -2656,7 +2674,7 @@ async def open_attempt_stream(
     seconds: Final = first_output.seconds if first_output is not None else None
 
     def expired() -> MidStreamFallbackError:
-        return _first_output_expired(attempt, seconds)
+        return _first_output_expired(attempt, seconds, response)
 
     if attempt.op == "acompletion" and isinstance(response, CustomStreamWrapper):
         needs_fetch: Final = response.completion_stream is None and response.make_call is not None  # pyright: ignore[reportUnknownMemberType]  # untyped attributes

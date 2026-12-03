@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 import os
 import time
 from collections.abc import AsyncIterator, Awaitable, Callable, Iterator, Mapping
@@ -19,6 +20,7 @@ from openai.types.chat import ChatCompletionChunk
 
 import litellm
 from litellm import Router
+from litellm._logging import verbose_router_logger
 from litellm.integrations.custom_logger import CustomLogger
 from litellm.litellm_core_utils.core_helpers import as_str_mapping
 from litellm.litellm_core_utils.hidden_params import get_hidden_params
@@ -874,6 +876,58 @@ async def test_stream_ttft_timeout_is_resolved_per_attempt_and_kept_out_of_provi
     assert "client_side_stream_ttft_timeout" not in json.loads(route.calls.last.request.content)
 
 
+class _RecordedLogs(logging.Handler):
+    def __init__(self) -> None:
+        super().__init__()
+        self.records: tuple[logging.LogRecord, ...] = ()
+
+    def emit(self, record: logging.LogRecord) -> None:
+        self.records = (*self.records, record)
+
+
+@pytest.mark.usefixtures("stream_clock")
+@pytest.mark.asyncio
+async def test_an_unusable_deployment_stream_ttft_timeout_is_warned_about_once(
+    respx_mock: respx.MockRouter,
+    ttft_httpx_transport: None,
+) -> None:
+    warnings: Final = _RecordedLogs()
+    _ = respx_mock.post("https://ttft.invalid/v1/chat/completions").respond(
+        200, content=_ttft_chat_chunk({"content": "answer"}, "stop") + b"data: [DONE]\n\n"
+    )
+    router: Final = Router(
+        model_list=[
+            {
+                "model_name": "ttft",
+                "litellm_params": {
+                    "model": "openai/ttft-model",
+                    "api_key": "fake",
+                    "api_base": "https://ttft.invalid/v1",
+                    "stream_ttft_timeout": "2s-in-a-test",
+                },
+            }
+        ],
+        num_retries=0,
+    )
+    verbose_router_logger.addHandler(warnings)
+    try:
+        answers: Final = [
+            "".join(
+                [
+                    chunk.choices[0].delta.content or ""
+                    async for chunk in await router.acompletion(
+                        model="ttft", messages=[{"role": "user", "content": "hi"}], stream=True
+                    )
+                ]
+            )
+            for _ in range(2)
+        ]
+    finally:
+        verbose_router_logger.removeHandler(warnings)
+    assert answers == ["answer", "answer"]
+    assert [record.levelname for record in warnings.records if "'2s-in-a-test'" in record.getMessage()] == ["WARNING"]
+
+
 class _TTFTByteStream(httpx.AsyncByteStream):
     def __init__(self, clock: _ManualClock, frames: tuple[tuple[float, bytes], ...]) -> None:
         self.clock: Final = clock
@@ -1127,6 +1181,44 @@ async def test_stream_ttft_miss_after_message_start_logs_only_the_fallback_succe
     await GLOBAL_LOGGING_WORKER.flush()
     assert success_log.successes == (("ttft-fallback", 50, 7),)
     assert failure_log.failures == (("ttft-primary", "Timeout"),)
+
+
+class _TTFTFailureUsageLog(CustomLogger):
+    def __init__(self) -> None:
+        super().__init__()
+        self.failures: tuple[tuple[object, object], ...] = ()
+
+    async def async_log_failure_event(
+        self, kwargs: Mapping[str, object], response_obj: object, start_time: object, end_time: object
+    ) -> None:
+        payload: Final = as_str_mapping(kwargs.get("standard_logging_object")) or {}
+        self.failures = (*self.failures, (payload.get("model_id"), payload.get("prompt_tokens")))
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("endpoint", ("chat/completions", "responses"))
+async def test_stream_ttft_miss_after_message_start_bills_the_cut_attempts_prompt(
+    endpoint: str,
+    stream_clock: _ManualClock,
+    respx_mock: respx.MockRouter,
+    ttft_httpx_transport: None,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    failure_log: Final = _TTFTFailureUsageLog()
+    monkeypatch.setattr(litellm, "_async_failure_callback", [failure_log])
+    primary_opening, primary_rest = _ttft_messages_answer("primary", 500)
+    fallback_opening, fallback_rest = _ttft_messages_answer("fallback", 50)
+
+    async def opens_then_stalls(_request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, stream=_TTFTByteStream(stream_clock, ((0.0, primary_opening), (0.3, primary_rest))))
+
+    _ = respx_mock.post(host="ttft.invalid").mock(
+        side_effect=[opens_then_stalls, httpx.Response(200, content=fallback_opening + fallback_rest)]
+    )
+    router: Final = _ttft_router("anthropic")
+    assert await _ttft_answer_text(router, endpoint, litellm_logging_obj=request_logging("primary")) == "fallback"
+    await stream_clock.elapse(1.0)
+    assert failure_log.failures == (("ttft-primary", 500),)
 
 
 class _TTFTChatStream:
