@@ -157,14 +157,28 @@ pub async fn classify(
                     Cause::HeuristicFirstShortCircuit,
                 ),
                 _ => (
-                    hybrid_decides(&outcome, &cfg.tier_boundaries, cfg.hybrid_boundary_margin, images),
+                    hybrid_decides(
+                        &outcome,
+                        &cfg.tier_boundaries,
+                        cfg.hybrid_boundary_margin,
+                        images,
+                    ),
                     Cause::HybridShortCircuit,
                 ),
             };
             if decided {
                 return Ok(Classified::local(tier, cause));
             }
-            fallback_after(cx, cfg, model()?, scorer, conversation, &ladder, Some(version2)).await
+            fallback_after(
+                cx,
+                cfg,
+                model()?,
+                scorer,
+                conversation,
+                &ladder,
+                Some(version2),
+            )
+            .await
         }
         ClassifierType::Capability => capability_tier(cx, cfg, model()?, conversation).await,
         ClassifierType::LlmV2 => fuse_tier(cx, cfg, model()?, conversation).await,
@@ -227,7 +241,10 @@ fn request_of(
     let markers = reminder_markers(cfg);
     let payload = context_payload(cfg, conversation.messages, &markers);
     let images = llm.vision.enabled.then(|| {
-        newest_images(conversation.messages, usize::try_from(llm.vision.max_images).unwrap_or(usize::MAX))
+        newest_images(
+            conversation.messages,
+            usize::try_from(llm.vision.max_images).unwrap_or(usize::MAX),
+        )
     });
     let user = match images {
         Some(parts) if !parts.is_empty() => {
@@ -388,7 +405,8 @@ async fn fuse_tier(
             .and_then(|target| target.model_names().first().copied())
             .map(str::to_owned)
     };
-    let (Some(efficient), Some(capable)) = (model_of(&v2.efficient_tier), model_of(&v2.capable_tier))
+    let (Some(efficient), Some(capable)) =
+        (model_of(&v2.efficient_tier), model_of(&v2.capable_tier))
     else {
         return Err(SmartError::Config);
     };

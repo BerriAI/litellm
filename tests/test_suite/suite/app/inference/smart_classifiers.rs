@@ -30,7 +30,8 @@ use crate::app::admission::e2e::Setup;
 use crate::infra_redis::limiter::connect;
 use crate::support::bounded;
 
-type Script = Box<dyn Fn(&ClassifierRequest) -> Result<ClassifierReply, SubCallError> + Send + Sync>;
+type Script =
+    Box<dyn Fn(&ClassifierRequest) -> Result<ClassifierReply, SubCallError> + Send + Sync>;
 
 /// A classifier model that answers by script and keeps what it was asked.
 struct Scripted {
@@ -92,8 +93,10 @@ impl ClassifierBreakers for DownBreakers {
         &'a self,
         _: &'a BreakerKey,
         _: u64,
-    ) -> BoxFuture<'a, Result<Option<litellm_domain::smart_routing::complexity::breaker::Permit>, SmartStateError>>
-    {
+    ) -> BoxFuture<
+        'a,
+        Result<Option<litellm_domain::smart_routing::complexity::breaker::Permit>, SmartStateError>,
+    > {
         Box::pin(std::future::ready(Err(SmartStateError::Unavailable)))
     }
 
@@ -117,7 +120,8 @@ impl ClassifierBreakers for DownBreakers {
     }
 }
 
-const TIERS: &str = r#"{"SIMPLE": "cheap", "MEDIUM": "mid", "COMPLEX": "strong", "REASONING": "strong"}"#;
+const TIERS: &str =
+    r#"{"SIMPLE": "cheap", "MEDIUM": "mid", "COMPLEX": "strong", "REASONING": "strong"}"#;
 
 fn profile(extra: Value) -> Value {
     let mut profile = json!({
@@ -157,7 +161,10 @@ async fn classifiers(case: &str, caller: &Arc<Scripted>) -> (Classifiers, TestRe
     let redis = TestRedis::new(case).unwrap();
     let breaker = RedisSmartBreaker::new(connect(&redis).await, KeySpace::new(redis.prefix()));
     (
-        Classifiers::new(Arc::clone(caller) as Arc<dyn ClassifierCaller>, Arc::new(breaker)),
+        Classifiers::new(
+            Arc::clone(caller) as Arc<dyn ClassifierCaller>,
+            Arc::new(breaker),
+        ),
         redis,
     )
 }
@@ -240,7 +247,8 @@ async fn llm_failure_follows_classifier_fallback_heuristic_or_default_model() {
             ("default_model", "default_model_fallback", "mid"),
         ] {
             let caller = Scripted::new(Box::new(|_| Err(SubCallError::Timeout)));
-            let (classifiers, _redis) = classifiers(&format!("cx_fallback_{fallback}"), &caller).await;
+            let (classifiers, _redis) =
+                classifiers(&format!("cx_fallback_{fallback}"), &caller).await;
             let mut profile = profile(json!({
                 "classifier_type": "llm",
                 "classifier_fallback": fallback
@@ -248,7 +256,12 @@ async fn llm_failure_follows_classifier_fallback_heuristic_or_default_model() {
             if let Some(object) = profile.as_object_mut() {
                 object.insert("default_target".to_owned(), json!("mid"));
             }
-            let rig = open(&format!("inf_cx_fallback_{fallback}"), profile, Some(classifiers)).await;
+            let rig = open(
+                &format!("inf_cx_fallback_{fallback}"),
+                profile,
+                Some(classifiers),
+            )
+            .await;
 
             let routed = rig.call(ask(SIMPLE_WITH_SIGNAL), &[]).await.unwrap();
 
@@ -280,7 +293,10 @@ async fn capability_failure_is_fail_closed_to_capable_tier() {
         let routed = rig.call(ask(SIMPLE_WITH_SIGNAL), &[]).await.unwrap();
 
         assert_eq!(routed.headers.model_group, "strong");
-        assert_eq!(decision(&rig).await["cause"], "capability_classifier_fallback");
+        assert_eq!(
+            decision(&rig).await["cause"],
+            "capability_classifier_fallback"
+        );
         rig.close().await;
     })
     .await;
@@ -364,7 +380,8 @@ async fn classifier_cost_is_recorded_on_the_routing_decision() {
 }
 
 #[tokio::test]
-async fn classifier_prompt_never_includes_system_prompt_or_tool_results_beyond_the_context_budget() {
+async fn classifier_prompt_never_includes_system_prompt_or_tool_results_beyond_the_context_budget()
+{
     bounded(async {
         let caller = Scripted::answering(r#"{"tier": "SIMPLE"}"#);
         let (classifiers, _redis) = classifiers("cx_payload", &caller).await;

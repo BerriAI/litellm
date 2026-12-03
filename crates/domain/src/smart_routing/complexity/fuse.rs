@@ -464,8 +464,8 @@ pub fn classifier_system_prompt(
         cfg.harness_preset.as_deref(),
         ProfileKind::Harness,
     )?;
-    let schema = (cfg.response_format == ResponseFormat::JsonObject)
-        .then(|| verdict_schema().to_string());
+    let schema =
+        (cfg.response_format == ResponseFormat::JsonObject).then(|| verdict_schema().to_string());
     system_prompt(
         &harness,
         (efficient_model, &efficient),

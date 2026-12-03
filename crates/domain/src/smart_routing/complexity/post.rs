@@ -466,8 +466,10 @@ struct ToolCall {
 fn canonical(value: &Value) -> Value {
     match value {
         Value::Object(map) => {
-            let sorted: BTreeMap<&String, Value> =
-                map.iter().map(|(key, inner)| (key, canonical(inner))).collect();
+            let sorted: BTreeMap<&String, Value> = map
+                .iter()
+                .map(|(key, inner)| (key, canonical(inner)))
+                .collect();
             let mut out = Map::new();
             for (key, inner) in sorted {
                 out.insert(key.clone(), inner);
@@ -504,7 +506,10 @@ fn tool_calls_newest_first(messages: &[Value]) -> Vec<ToolCall> {
                 continue;
             }
             if let Some(id) = part.get("tool_use_id").and_then(Value::as_str) {
-                let failed = part.get("is_error").and_then(Value::as_bool).unwrap_or(false);
+                let failed = part
+                    .get("is_error")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
                 errors.insert(id.to_owned(), failed);
             }
         }
@@ -619,7 +624,10 @@ fn buffer_of(window: u64, buffer: f64) -> u64 {
 }
 
 fn provably_fits(facts: GroupFacts, needed: u64, buffer: f64) -> bool {
-    facts.window.is_some_and(|window| needed <= buffer_of(window, buffer)) && !facts.window_unknown
+    facts
+        .window
+        .is_some_and(|window| needed <= buffer_of(window, buffer))
+        && !facts.window_unknown
 }
 
 /// What the placement rules read.
@@ -793,10 +801,7 @@ pub fn place(
         },
         None => Placed {
             tier: None,
-            group: input
-                .default_group
-                .ok_or(PlaceError::NoGroup)?
-                .to_owned(),
+            group: input.default_group.ok_or(PlaceError::NoGroup)?.to_owned(),
             cause: Cause::DefaultModelFallback,
             escalated,
             context_original_tier,
@@ -807,9 +812,7 @@ pub fn place(
 }
 
 fn modality_gate(placed: Placed, input: &PlaceInput<'_>) -> Result<Placed, PlaceError> {
-    if !input.modality_routing
-        || !input.has_images
-        || input.facts_of(&placed.group).accepts_images
+    if !input.modality_routing || !input.has_images || input.facts_of(&placed.group).accepts_images
     {
         return Ok(placed);
     }
@@ -869,7 +872,12 @@ fn health_gate(placed: Placed, input: &PlaceInput<'_>) -> Placed {
     let tiers: Vec<&String> = if widened {
         input.ladder.names().iter().skip(start).collect()
     } else {
-        input.ladder.names().iter().filter(|name| **name == decided).collect()
+        input
+            .ladder
+            .names()
+            .iter()
+            .filter(|name| **name == decided)
+            .collect()
     };
     for tier in tiers {
         let peer = input.pool(tier).iter().find(|group| {
