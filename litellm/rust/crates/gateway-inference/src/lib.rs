@@ -103,13 +103,20 @@ impl<H: Host> Gateway<H> {
         }
     }
 
-    /// The client headers a call sends on to the provider.
+    /// The client headers a call sends on to every provider it tries, read of the headers as the
+    /// client sent them.
     fn forwarded_client_headers(
         &self,
-        headers: &axum::http::HeaderMap,
+        parts: &axum::http::request::Parts,
     ) -> Option<serde_json::Map<String, serde_json::Value>> {
         self.forward_client_headers_to_llm_api
-            .then(|| client_headers::forwarded(headers))
+            .then(|| {
+                client_headers::forwarded(
+                    &record::as_sent(&parts.headers, &parts.extensions)
+                        .map(|(name, value)| (name.clone(), value.clone()))
+                        .collect(),
+                )
+            })
             .flatten()
     }
 

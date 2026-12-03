@@ -393,6 +393,63 @@ async fn a_forwarded_call_id_is_the_last_one_the_client_sent(
 
 #[rstest]
 #[tokio::test]
+async fn a_fallback_sends_the_client_headers_beside_its_own_deployments_key() {
+    let (failing, healthy) = (MockServer::start().await, MockServer::start().await);
+    Mock::given(method("POST"))
+        .respond_with(
+            ResponseTemplate::new(400).set_body_json(json!({"error": {"message": "refused"}})),
+        )
+        .expect(1)
+        .mount(&failing)
+        .await;
+    Mock::given(method("POST"))
+        .respond_with(served_message())
+        .expect(1)
+        .mount(&healthy)
+        .await;
+    let deployment = |name: &str, upstream: &MockServer| {
+        format!(
+            "  - model_name: {name}\n    litellm_params:\n      model: anthropic/claude-unlisted-9\n      api_base: {}\n      api_key: {name}-key\n",
+            upstream.uri()
+        )
+    };
+    let config = format!(
+        "model_list:\n{}{}router_settings:\n  fallbacks:\n    - primary: [backup]\ngeneral_settings:\n  master_key: gateway-key\n  forward_client_headers_to_llm_api: true\n",
+        deployment("primary", &failing),
+        deployment("backup", &healthy),
+    );
+    let mut request = messages_request(
+        &json!({"model": "primary", "max_tokens": 8, "messages": [{"role": "user", "content": "hi"}]}),
+    );
+    request
+        .headers_mut()
+        .insert("x-app", "cli".parse().unwrap());
+
+    let response = app(&config).await.oneshot(request).await.unwrap();
+
+    assert_eq!(response.status().as_u16(), 200);
+    let (failed, served) = (
+        &failing.received_requests().await.unwrap()[0],
+        &healthy.received_requests().await.unwrap()[0],
+    );
+    let keys_and_app = |sent: &wiremock::Request| {
+        ["x-api-key", "x-app"].map(|name| {
+            sent.headers
+                .get(name)
+                .map(|value| value.to_str().unwrap().to_owned())
+        })
+    };
+    assert_eq!(
+        [keys_and_app(failed), keys_and_app(served)],
+        [
+            [Some("primary-key".to_owned()), Some("cli".to_owned())],
+            [Some("backup-key".to_owned()), Some("cli".to_owned())],
+        ]
+    );
+}
+
+#[rstest]
+#[tokio::test]
 async fn a_failed_model_group_falls_back_to_the_configured_group() {
     let (failing, healthy) = (MockServer::start().await, MockServer::start().await);
     Mock::given(method("POST"))

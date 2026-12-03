@@ -12,6 +12,7 @@ use litellm_python_compat::unicode::decode_latin1;
 
 const FORWARDED_FOR: &str = "x-forwarded-for";
 const CALL_ID: &str = "x-litellm-call-id";
+static CALL_ID_HEADER: HeaderName = HeaderName::from_static(CALL_ID);
 
 /// Every `x-litellm-call-id` value the client sent, in order, before the gateway kept, replaced or
 /// added one, which the call id layer puts in the request's extensions. Python logs and forwards
@@ -66,7 +67,6 @@ impl RequestFacts {
 /// The visible ASCII headers of `request` as its client sent them.
 fn sent_headers(request: &Request) -> Vec<(String, String)> {
     as_sent(request.headers(), request.extensions())
-        .iter()
         .filter_map(|(name, value)| {
             Some((name.as_str().to_owned(), value.to_str().ok()?.to_owned()))
         })
@@ -75,19 +75,18 @@ fn sent_headers(request: &Request) -> Vec<(String, String)> {
 
 /// `headers` as the client sent them: the `x-litellm-call-id` the call id layer kept, replaced or
 /// added is swapped back for the ones the client sent, and dropped when it sent none.
-pub(crate) fn as_sent(headers: &HeaderMap, extensions: &Extensions) -> HeaderMap {
-    let Some(SentCallId(sent)) = extensions.get::<SentCallId>() else {
-        return headers.clone();
-    };
+pub(crate) fn as_sent<'a>(
+    headers: &'a HeaderMap,
+    extensions: &'a Extensions,
+) -> impl Iterator<Item = (&'a HeaderName, &'a HeaderValue)> {
+    let sent = extensions.get::<SentCallId>();
     headers
         .iter()
-        .filter(|(name, _)| name.as_str() != CALL_ID)
-        .map(|(name, value)| (name.clone(), value.clone()))
+        .filter(move |(name, _)| sent.is_none() || *name != CALL_ID_HEADER)
         .chain(
-            sent.iter()
-                .map(|value| (HeaderName::from_static(CALL_ID), value.clone())),
+            sent.into_iter()
+                .flat_map(|SentCallId(sent)| sent.iter().map(|value| (&CALL_ID_HEADER, value))),
         )
-        .collect()
 }
 
 /// `_get_request_ip_address`, which `add_litellm_data_to_request` stamps as the requester's
