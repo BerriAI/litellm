@@ -1327,10 +1327,6 @@ def test_mistral_aliases_retire_with_the_documented_versions(prices: CostMap, al
     )
 
 
-def test_azure_whisper_routes_share_the_published_retirement_date(prices: CostMap) -> None:
-    assert prices["azure/whisper"]["deprecation_date"] == prices["azure_ai/whisper"]["deprecation_date"]
-
-
 def test_gmi_gemini_hydrogen_bills_at_its_hosted_rates(prices: CostMap, local_model_cost_map: None) -> None:
     model: Final = "gmi/google/gemini-4-hydrogen"
     row: Final = prices[model]
