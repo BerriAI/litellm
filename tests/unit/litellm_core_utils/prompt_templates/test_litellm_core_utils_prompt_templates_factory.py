@@ -5883,6 +5883,18 @@ def _assistant_calling(name: str) -> ChatCompletionAssistantMessage:
             id="latest-history-call-wins-reversed",
         ),
         pytest.param(
+            [],
+            [_assistant_calling("get.weather"), _assistant_calling("get_weather")],
+            {},
+            id="later-unchanged-history-call-wins",
+        ),
+        pytest.param(
+            [],
+            [_assistant_calling("get_weather"), _assistant_calling("get.weather")],
+            {"get_weather": "get.weather"},
+            id="later-renamed-history-call-wins-over-unchanged",
+        ),
+        pytest.param(
             [_weather_function("get.weather")],
             [_assistant_calling("get:weather")],
             {"get_weather": "get.weather"},
