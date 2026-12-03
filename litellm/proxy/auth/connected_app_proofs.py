@@ -8,8 +8,10 @@ from dataclasses import dataclass
 from typing import Final, Literal
 
 import jwt
+from cryptography.hazmat.primitives.asymmetric import ec
 
 from litellm.litellm_core_utils.llm_cost_calc.guardrail_cost import is_str_keyed_dict
+from litellm.llms.base_llm.auth.jwt_signing import rfc7638_thumbprint
 
 _SEGMENT: Final = re.compile(r"[A-Za-z0-9_-]+", re.ASCII)
 _WINDOW: Final = 60
@@ -79,11 +81,11 @@ def _decode_segment(segment: str) -> bytes:
     return octets
 
 
-def _verify_signature(token: str, jwk: Mapping[str, str]) -> None:
+def _verify_signature(token: str, key: ec.EllipticCurvePublicKey) -> None:
     try:
         jwt.decode(
             token,
-            jwt.PyJWK.from_dict(dict(jwk), algorithm="ES256"),
+            key,
             algorithms=["ES256"],
             options={
                 "verify_aud": False,
@@ -99,7 +101,7 @@ def _verify_signature(token: str, jwk: Mapping[str, str]) -> None:
         raise InvalidProof("Invalid ES256 signature") from exc
 
 
-def _public_jwk(value: object) -> Mapping[str, str]:
+def _public_jwk(value: object) -> ec.EllipticCurvePublicKey:
     if not is_str_keyed_dict(value) or value.keys() != {"kty", "crv", "x", "y"}:
         raise InvalidProof("Expected a public P-256 JWK")
     x, y = value["x"], value["y"]
@@ -107,7 +109,13 @@ def _public_jwk(value: object) -> Mapping[str, str]:
         raise InvalidProof("Invalid public P-256 JWK")
     if any(not _canonical_coordinate(coord) for coord in (x, y)):
         raise InvalidProof("Invalid public P-256 JWK")
-    return {"kty": "EC", "crv": "P-256", "x": x, "y": y}
+    try:
+        key: Final[object] = jwt.PyJWK.from_dict(dict(value), algorithm="ES256").key
+    except (jwt.PyJWTError, ValueError, TypeError) as exc:
+        raise InvalidProof("Invalid public P-256 JWK") from exc
+    if not isinstance(key, ec.EllipticCurvePublicKey):
+        raise InvalidProof("Invalid public P-256 JWK")
+    return key
 
 
 def _canonical_coordinate(value: str) -> bool:
@@ -136,11 +144,11 @@ def verify_dpop(
     header, claims = _jwt_objects(token)
     if set(header) != {"alg", "typ", "jwk"} or header["alg"] != "ES256" or header["typ"] != "dpop+jwt":
         raise InvalidProof("Invalid DPoP header")
-    jwk: Final = _public_jwk(header["jwk"])
-    jkt: Final = sha256_b64(json.dumps(jwk, sort_keys=True, separators=(",", ":")).encode("ascii"))
+    key: Final = _public_jwk(header["jwk"])
+    jkt: Final = rfc7638_thumbprint(key)
     if not hmac.compare_digest(jkt, enrolled_jkt):
         raise InvalidProof("DPoP key is not enrolled")
-    _verify_signature(token, jwk)
+    _verify_signature(token, key)
     if claims.get("htm") != method or claims.get("htu") != external_uri:
         raise InvalidProof("DPoP target does not match")
     ath: Final = claims.get("ath")

@@ -1,8 +1,10 @@
 """Shared helpers for the MCP OAuth authorization endpoints
 (BYOK + discoverable / pass-through OAuth proxy)."""
 
+import hashlib
 import os
 import re
+from base64 import urlsafe_b64encode
 from collections.abc import Mapping
 from dataclasses import dataclass
 from ipaddress import ip_address
@@ -31,6 +33,11 @@ if TYPE_CHECKING:
 # RFC 6749 §5.1 / OAuth 2.1 draft-15 §4.1.3: token-endpoint responses
 # must not be cached — both success and error bodies may reveal secrets.
 TOKEN_NO_CACHE_HEADERS: Final = {"Cache-Control": "no-store", "Pragma": "no-cache"}
+
+
+def pkce_s256_challenge(verifier: str) -> str:
+    return urlsafe_b64encode(hashlib.sha256(verifier.encode("ascii", "replace")).digest()).rstrip(b"=").decode("ascii")
+
 
 # Stripped from netloc before same-origin comparison so
 # ``llm.example.com`` matches ``llm.example.com:443`` (load balancers

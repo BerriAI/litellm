@@ -1,5 +1,4 @@
 import base64
-import hashlib
 import json
 import secrets
 from collections.abc import Sequence
@@ -11,6 +10,7 @@ from cryptography.hazmat.primitives.asymmetric import ec
 from fastapi import APIRouter, Depends, HTTPException, Response
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
+from litellm.llms.base_llm.auth.jwt_signing import rfc7638_thumbprint
 from litellm.proxy._types import LitellmUserRoles, UserAPIKeyAuth
 from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
 from litellm.proxy.db.connected_apps import ConnectedAppRepository, PublicKey
@@ -51,11 +51,12 @@ class PublicJwk(BaseModel):
     y: B64Url32
 
     def enrolled_key(self, jkt: str) -> PublicKey:
-        ec.EllipticCurvePublicNumbers(_p256_coordinate(self.x), _p256_coordinate(self.y), ec.SECP256R1()).public_key()
-        canonical: Final = json.dumps(self.model_dump(), separators=(",", ":"), sort_keys=True)
-        if _b64url(hashlib.sha256(canonical.encode()).digest()) != jkt:
+        key: Final = ec.EllipticCurvePublicNumbers(
+            _p256_coordinate(self.x), _p256_coordinate(self.y), ec.SECP256R1()
+        ).public_key()
+        if rfc7638_thumbprint(key) != jkt:
             raise ValueError("The JWK thumbprint does not match its public key")
-        return PublicKey(jkt, canonical)
+        return PublicKey(jkt, json.dumps(self.model_dump(), separators=(",", ":"), sort_keys=True))
 
 
 class RegistrationBundle(BaseModel):

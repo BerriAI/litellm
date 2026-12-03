@@ -37,11 +37,9 @@ egress by user id.
 
 from __future__ import annotations
 
-import hashlib
 import hmac
 import html
 import secrets
-from base64 import urlsafe_b64encode
 from collections.abc import Awaitable, Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -75,6 +73,7 @@ from litellm.proxy.mcp_server.oauth_utils import (
     decode_upstream_scope,
     get_request_base_url,
     is_loopback_redirect_host,
+    pkce_s256_challenge,
     validate_redirect_uri_shape,
 )
 from litellm.proxy.mcp_server.outbound_credentials.session_credentials import (
@@ -1389,9 +1388,7 @@ def _pkce_verifier_matches(code_verifier: str, code_challenge: str) -> bool:
     authorize request) simply fails to match instead of raising ``TypeError`` the way
     ``hmac.compare_digest`` does on two ``str`` with non-ASCII content. The verifier is
     ASCII per spec; a compliant client's challenge is base64url and matches."""
-    digest: Final = hashlib.sha256(code_verifier.encode("ascii", "replace")).digest()
-    computed: Final = urlsafe_b64encode(digest).rstrip(b"=")
-    return hmac.compare_digest(computed, code_challenge.encode("utf-8"))
+    return hmac.compare_digest(pkce_s256_challenge(code_verifier).encode("ascii"), code_challenge.encode("utf-8"))
 
 
 ClaimOutcome = Literal["first", "replayed", "unavailable"]

@@ -10,7 +10,6 @@ from litellm.litellm_core_utils.core_helpers import as_object_list
 from litellm.proxy.auth.connected_app_proofs import (
     InvalidProof,
     ReplayEvidence,
-    sha256_b64,
     verify_client_assertion,
     verify_dpop,
 )
@@ -19,6 +18,7 @@ from litellm.proxy.db.connected_apps import (
     ConnectedAppPolicyUnavailable,
     ConnectedAppRepository,
 )
+from litellm.proxy.mcp_server.oauth_utils import pkce_s256_challenge
 
 if TYPE_CHECKING:
     from litellm.proxy.db.prisma_client import PrismaTransaction
@@ -272,7 +272,7 @@ async def exchange_code(
         redirect_uri,
         resource,
         issuer,
-        sha256_b64(verifier.encode("ascii")),
+        pkce_s256_challenge(verifier),
         client["dpop_jkt"],
     )
     if record is None:
