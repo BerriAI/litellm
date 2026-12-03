@@ -25,6 +25,7 @@ from unittest.mock import Mock, patch
 import httpx
 import pytest
 import yaml
+from pydantic import ValidationError
 
 import litellm
 from litellm import Router
@@ -4924,3 +4925,13 @@ def test_deployments_built_on_one_model_info_object_each_keep_their_own_prices(
     )
 
     assert (opus.model_info.input_cost_per_token, haiku.model_info.input_cost_per_token) == (0.000004, 0.0000001)
+
+
+@pytest.mark.parametrize("model_info", ("chat", ["mode", "chat"], 42), ids=("string", "list", "number"))
+def test_a_model_info_that_is_not_an_object_fails_validation_on_that_field(model_info: object) -> None:
+    with pytest.raises(ValidationError) as caught:
+        Deployment.model_validate(
+            {"model_name": "junk", "litellm_params": {"model": "anthropic/claude-haiku-5-5"}, "model_info": model_info}
+        )
+
+    assert [error["loc"] for error in caught.value.errors()] == [("model_info",)]
