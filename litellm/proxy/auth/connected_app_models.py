@@ -1,5 +1,5 @@
 import asyncio
-from collections.abc import Mapping, Sequence
+from collections.abc import Mapping
 from datetime import datetime, timezone
 from time import monotonic
 from typing import TYPE_CHECKING, Final
@@ -10,7 +10,7 @@ from starlette.types import Message
 import litellm
 from litellm._internal_context import provider_attempt_guard
 from litellm.litellm_core_utils.access_windows import is_window_active
-from litellm.proxy._types import ModelAccessDeniedProxyException, ProxyException
+from litellm.proxy._types import ProxyException
 from litellm.proxy.auth.auth_checks import DelegatedModelPermissions
 from litellm.proxy.auth.connected_app_admission import (
     ConnectedAdmissionError,
@@ -28,7 +28,6 @@ from litellm.proxy.auth.connected_app_model_request import (
 from litellm.proxy.auth.connected_app_oauth import connected_execution_enabled
 from litellm.proxy.auth.route_checks import RouteChecks
 from litellm.proxy.common_utils.http_parsing_utils import read_request_body, safe_set_request_parsed_body
-from litellm.proxy.common_utils.model_listing_utils import CallerAliases, dispatched_model
 from litellm.proxy.db.connected_apps import ConnectedAppPolicyUnavailable
 from litellm.proxy.route_llm_request import route_request
 from litellm.router_strategy.auto_router.auto_router_model_naming import classify_strategy_router_model
@@ -220,27 +219,6 @@ async def connected_models_list(
     )
     await verify_connected_model_dispatch(request, active_router)
     return {"object": "list", "data": listing.rows}
-
-
-async def filter_connected_model_entries(
-    entries: Sequence[tuple[str, str]],
-    aliases: CallerAliases,
-    auth: UserAPIKeyAuth,
-    permissions: DelegatedModelPermissions,
-    router: litellm.Router | None,
-) -> tuple[tuple[str, str], ...]:
-    if router is None:
-        raise ConnectedAdmissionError("gateway_policy_unavailable", 503)
-    accepted: Final = list[tuple[str, str]]()
-    for name, _ in entries:
-        model = dispatched_model(name, aliases)
-        try:
-            connected_route_candidates(router, auth.team_id, model, listing=True)
-            await permissions.check(model, router)
-        except (ConnectedModelDenied, ModelAccessDeniedProxyException):
-            continue
-        accepted.append((name, model))
-    return tuple(accepted)
 
 
 async def verify_connected_model_dispatch(request: Request, router: litellm.Router | None) -> litellm.Router:

@@ -489,6 +489,7 @@ from litellm.proxy.auth.auth_checks import (
     ExperimentalUIJWTToken,
     can_agent_call_model,
     can_key_call_resolved_model,
+    check_principal_model_access,
     get_team_object,
     log_db_metrics,
     personal_key_team_model_access_applies,
@@ -12950,8 +12951,7 @@ async def _key_model_listing(
         only_model_access_groups=only_model_access_groups,
         return_wildcard_routes=include_wildcard_routes,
         user_api_key_cache=user_api_key_cache,
-        delegated_permissions=delegated_permissions,
-        caller_aliases=caller_aliases,
+        use_loaded_policy=delegated_permissions is not None,
     )
     names: Final = (*available, *(name for name in offered_model_names if name not in available))
     excluded: Final = hidden_names | undiscoverable_model_names(
@@ -12979,11 +12979,27 @@ async def _key_model_listing(
         if entry[0] not in verdict.hid
     )
     if delegated_permissions is not None:
-        from litellm.proxy.auth.connected_app_models import filter_connected_model_entries
+        from litellm.proxy._types import ModelAccessDeniedProxyException
+        from litellm.proxy.auth.connected_app_models import ConnectedModelDenied, connected_route_candidates
 
-        entries = await filter_connected_model_entries(
-            alias_entries, caller_aliases, user_api_key_dict, delegated_permissions, llm_router
-        )
+        if llm_router is None:
+            raise ConnectedAdmissionError("gateway_policy_unavailable", 503)
+        router: Final = llm_router
+        authorized: Final[dict[str, bool]] = {}
+        accepted: Final[list[tuple[str, str]]] = []
+        for name, _ in alias_entries:
+            target = dispatched_model(name, caller_aliases)
+            if target not in authorized:
+                try:
+                    connected_route_candidates(router, user_api_key_dict.team_id, target, listing=True)
+                    await check_principal_model_access(target, router, delegated_permissions, user_api_key_dict)
+                except (ConnectedModelDenied, ModelAccessDeniedProxyException):
+                    authorized[target] = False
+                else:
+                    authorized[target] = True
+            if authorized[target]:
+                accepted.append((name, target))
+        entries = tuple(accepted)
     else:
         entries = alias_entries
     return _KeyModelListing(

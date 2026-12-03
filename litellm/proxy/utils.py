@@ -87,7 +87,6 @@ from litellm.litellm_core_utils.bug_report import (
 from litellm.llms.gemini.empty_image_response import ImageRefusalError, UnservedImageError, is_answer_without_an_image
 from litellm.proxy._types import (
     CommonProxyErrors,
-    ModelAccessDeniedProxyException,
     ProxyErrorTypes,
     ProxyException,
     SpendLogsMetadata,
@@ -98,7 +97,6 @@ from litellm.proxy.auth.password_policy import MIN_ALLOWED_LENGTH
 from litellm.proxy.bug_report_config import build_proxy_bug_report
 from litellm.proxy.common_utils.fips import fips_mode_active
 from litellm.proxy.common_utils.hook_cache import HookCache
-from litellm.proxy.common_utils.model_listing_utils import CallerAliases, dispatched_model
 from litellm.proxy.common_utils.openai_error_payload import (
     attribute_of,
     error_status_code,
@@ -409,7 +407,6 @@ if TYPE_CHECKING:
     from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
     from litellm.llms.base_llm.guardrail_translation.base_translation import BaseTranslation
     from litellm.models.team import LiteLLM_TeamTableCachedObj
-    from litellm.proxy.auth.auth_checks import DelegatedModelPermissions
     from litellm.proxy.db.autorouter_session_rollup import AutoRouterTurnTransaction, UnwrittenTurns
     from litellm.proxy.db.baseline_accounting import BaselineAccountingRecord
     from litellm.proxy.db.model_usage_rollup import ModelUsageTransaction
@@ -10959,8 +10956,7 @@ async def get_available_models_for_user(
     return_wildcard_routes: bool = False,
     user_api_key_cache: Optional["UserApiKeyCache"] = None,
     resolve_agent_ceiling: CeilingResolver = resolve_agent_access_group_ceiling,
-    delegated_permissions: "DelegatedModelPermissions | None" = None,
-    caller_aliases: CallerAliases | None = None,
+    use_loaded_policy: bool = False,
 ) -> list[str]:
     """
     Get the list of models available to a user based on their API key and team permissions.
@@ -10991,42 +10987,16 @@ async def get_available_models_for_user(
         run_model_listing,
     )
 
-    if delegated_permissions is not None and llm_router is not None:
-        registry: Final = llm_router.registry()
-        names: Final = registry.names(team_id=user_api_key_dict.team_id)
-
-        async def permitted(name: str) -> bool:
-            try:
-                await delegated_permissions.check(
-                    dispatched_model(name, caller_aliases) if caller_aliases is not None else name, llm_router
-                )
-            except ModelAccessDeniedProxyException:
-                return False
-            return True
-
-        allowed: Final = [name for name in names if await permitted(name)]
-        return await run_model_listing(
-            partial(
-                get_complete_model_list,
-                key_models=(),
-                team_models=(),
-                proxy_model_list=allowed,
-                user_model=None,
-                infer_model_from_keys=False,
-                return_wildcard_routes=False,
-                llm_router=llm_router,
-                model_access_groups=registry.access_groups(),
-                team_id=user_api_key_dict.team_id,
-                expand_wildcard_routes=False,
-            )
-        )
-
     # Get proxy model list and access groups
     if llm_router is None:
         proxy_model_list = []
         model_access_groups = {}
     else:
-        proxy_model_list = llm_router.registry().names()
+        proxy_model_list = (
+            llm_router.registry().names(team_id=user_api_key_dict.team_id)
+            if use_loaded_policy
+            else llm_router.registry().names()
+        )
         model_access_groups = llm_router.registry().access_groups()
 
     requested_team_object: Final = (
@@ -11037,13 +11007,14 @@ async def get_available_models_for_user(
             user_api_key_cache=user_api_key_cache,
             proxy_logging_obj=proxy_logging_obj,
         )
-        if team_id and prisma_client and proxy_logging_obj and user_api_key_cache
+        if not use_loaded_policy and team_id and prisma_client and proxy_logging_obj and user_api_key_cache
         else None
     )
 
     key_models: Final[Sequence[str]] = (
         ()
-        if requested_team_object is not None and requested_team_object.team_id != user_api_key_dict.team_id
+        if use_loaded_policy
+        or (requested_team_object is not None and requested_team_object.team_id != user_api_key_dict.team_id)
         else get_key_models(
             user_api_key_dict=user_api_key_dict,
             proxy_model_list=proxy_model_list,
@@ -11052,13 +11023,17 @@ async def get_available_models_for_user(
         )
     )
 
-    team_models: Final = get_team_models(
-        team_models=(
-            requested_team_object.models if requested_team_object is not None else user_api_key_dict.team_models
-        ),
-        proxy_model_list=proxy_model_list,
-        model_access_groups=model_access_groups,
-        include_model_access_groups=include_model_access_groups,
+    team_models: Final = (
+        ()
+        if use_loaded_policy
+        else get_team_models(
+            team_models=(
+                requested_team_object.models if requested_team_object is not None else user_api_key_dict.team_models
+            ),
+            proxy_model_list=proxy_model_list,
+            model_access_groups=model_access_groups,
+            include_model_access_groups=include_model_access_groups,
+        )
     )
 
     effective_team_id: Final = team_id or user_api_key_dict.team_id
@@ -11105,16 +11080,19 @@ async def get_available_models_for_user(
             key_models=granted_key_models,
             team_models=granted_team_models,
             proxy_model_list=proxy_model_list,
-            user_model=user_model,
-            infer_model_from_keys=general_settings.get("infer_model_from_keys", False),
+            user_model=None if use_loaded_policy else user_model,
+            infer_model_from_keys=not use_loaded_policy and general_settings.get("infer_model_from_keys", False),
             return_wildcard_routes=return_wildcard_routes,
             llm_router=llm_router,
             model_access_groups=model_access_groups,
             include_model_access_groups=include_model_access_groups,
             only_model_access_groups=only_model_access_groups,
             team_id=effective_team_id,
+            expand_wildcard_routes=not use_loaded_policy,
         )
     )
+    if use_loaded_policy:
+        return complete_models
     all_models: Final = (
         list(
             await personal_key_team_visible_models(

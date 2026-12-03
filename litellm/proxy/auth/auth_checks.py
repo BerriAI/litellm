@@ -1492,49 +1492,11 @@ async def common_checks(
         raise Exception(f"Team={team_object.team_id} is blocked. Update via `/team/unblock` if you're an admin.")
 
     # 2. If team can call model (or key's access_group_ids grant it)
-    if _model and delegated_model_permissions is not None:
-        await delegated_model_permissions.check(_model, llm_router)
-    if _model and team_object and delegated_model_permissions is None:
-        if delegated_model_scope and SpecialModelNames.no_default_models.value in team_object.models:
-            raise _delegated_default_model_denial(_model)
-        with tracer.trace("litellm.proxy.auth.common_checks.can_team_access_model"):
-            try:
-                await can_team_access_model(
-                    model=_model,
-                    team_object=team_object,
-                    llm_router=llm_router,
-                    team_model_aliases=(valid_token.team_model_aliases if valid_token else None),
-                    key_model_aliases=key_model_aliases_for_auth_check(valid_token),
-                    check_db_only=strict_policy,
-                )
-            except ProxyException as team_denial:
-                if team_denial.type != ProxyErrorTypes.team_model_access_denied:
-                    raise
-                if not await key_access_group_grants_model(
-                    model=_model,
-                    valid_token=valid_token,
-                    team_object=team_object,
-                    llm_router=llm_router,
-                    key_model_aliases=key_model_aliases_for_auth_check(valid_token),
-                    check_db_only=strict_policy,
-                ):
-                    raise
-
-    # 2.2. If team member has per-member model scope, enforce it
-    if _model and team_object and valid_token and valid_token.user_id and delegated_model_permissions is None:
-        with tracer.trace("litellm.proxy.auth.common_checks.check_team_member_model_access"):
-            await check_team_member_model_access(
-                model=_model,
-                team_object=team_object,
-                valid_token=valid_token,
-                llm_router=llm_router,
-                prisma_client=prisma_client,
-                user_api_key_cache=user_api_key_cache,
-                proxy_logging_obj=proxy_logging_obj,
-                team_membership=loaded_team_membership,
-                team_membership_loaded=membership_available,
-                key_model_aliases=key_model_aliases_for_auth_check(valid_token),
-            )
+    if _model:
+        model_policy: Final = delegated_model_permissions or DelegatedModelPermissions(
+            user_object, team_object, org_object, loaded_team_membership, None
+        )
+        await check_principal_model_access(_model, llm_router, model_policy, valid_token, strict=strict_policy)
 
     # Require trace id for agent keys when agent has require_trace_id_on_calls_by_agent
     if valid_token is not None and valid_token.agent_id:
@@ -1640,30 +1602,6 @@ async def common_checks(
         user_api_key_cache=user_api_key_cache,
         proxy_logging_obj=proxy_logging_obj,
     )
-
-    if _model and user_object is not None and delegated_model_permissions is None:
-        if team_object is not None and delegated_model_scope:
-            can_object_call_model(
-                model=_model,
-                llm_router=llm_router,
-                models=[name for name in user_object.models if name != SpecialModelNames.no_default_models.value],
-                team_id=team_object.team_id,
-                object_type="user",
-            )
-
-        elif team_object is None and not (
-            _is_dashboard_session(valid_token) and personal_key_team_model_access_applies(valid_token)
-        ):
-            with tracer.trace("litellm.proxy.auth.common_checks.can_user_call_model"):
-                await can_user_call_model(
-                    model=_model,
-                    llm_router=llm_router,
-                    user_object=user_object,
-                    key_model_aliases=key_model_aliases_for_auth_check(valid_token),
-                )
-
-    if _model and delegated_model_scope and delegated_model_permissions is None:
-        _check_delegated_model_permissions(_model, llm_router, user_object, team_object, org_object)
 
     if end_user_object is not None and end_user_object.models:
         with tracer.trace("litellm.proxy.auth.common_checks.can_customer_call_model"):
@@ -1936,32 +1874,70 @@ class DelegatedModelPermissions:
     team: LiteLLM_TeamTable | None
     organization: LiteLLM_OrganizationTable | None
     membership: LiteLLM_TeamMembership | None
-    access_groups: tuple[LiteLLM_AccessGroupTable, ...]
+    access_groups: tuple[LiteLLM_AccessGroupTable, ...] | None
 
-    async def check(self, model: str | list[str], router: Router | None) -> None:
-        team: Final = self.team
-        if team is not None:
-            if SpecialModelNames.no_default_models.value in team.models:
-                raise _delegated_default_model_denial(model)
-            await can_team_access_model(model, team, router, access_groups=self.access_groups)
-            _check_loaded_team_member_model_access(
-                model, team, router, self.membership, delegated=True, key_model_aliases=None
-            )
-            if self.user is not None:
-                can_object_call_model(
-                    model=model,
-                    llm_router=router,
-                    models=[
-                        name
-                        for name in self.user.models  # pyright: ignore[reportUnknownMemberType]  # persisted user model names are a legacy untyped list
-                        if isinstance(name, str) and name != SpecialModelNames.no_default_models.value
-                    ],
-                    team_id=team.team_id,
-                    object_type="user",
+
+async def check_principal_model_access(
+    model: str | list[str],
+    router: Router | None,
+    policy: DelegatedModelPermissions,
+    auth: UserAPIKeyAuth | None,
+    *,
+    strict: bool = False,
+) -> None:
+    delegated: Final = auth is not None and auth.is_delegated
+    use_loaded_groups: Final = delegated and policy.access_groups is not None
+    aliases: Final = None if use_loaded_groups else key_model_aliases_for_auth_check(auth)
+    team: Final = policy.team
+    user: Final = policy.user
+    if team is not None:
+        if delegated and SpecialModelNames.no_default_models.value in team.models:
+            raise _delegated_default_model_denial(model)
+        with tracer.trace("litellm.proxy.auth.common_checks.can_team_access_model"):
+            try:
+                await can_team_access_model(
+                    model,
+                    team,
+                    router,
+                    team_model_aliases=auth.team_model_aliases if auth is not None and not use_loaded_groups else None,
+                    key_model_aliases=aliases,
+                    check_db_only=strict,
+                    access_groups=policy.access_groups,
                 )
-        else:
-            await can_user_call_model(model, router, self.user)
-        _check_delegated_model_permissions(model, router, self.user, team, self.organization)
+            except ProxyException as denial:
+                if use_loaded_groups or denial.type != ProxyErrorTypes.team_model_access_denied:
+                    raise
+                if not await key_access_group_grants_model(
+                    model, auth, team, router, key_model_aliases=aliases, check_db_only=strict
+                ):
+                    raise
+        with tracer.trace("litellm.proxy.auth.common_checks.check_team_member_model_access"):
+            _check_loaded_team_member_model_access(
+                model,
+                team,
+                router,
+                policy.membership,
+                delegated=delegated,
+                key_model_aliases=aliases,
+            )
+    if user is not None:
+        if team is not None and delegated:
+            can_object_call_model(
+                model=model,
+                llm_router=router,
+                models=[
+                    name
+                    for name in user.models
+                    if isinstance(name, str) and name != SpecialModelNames.no_default_models.value
+                ],
+                team_id=team.team_id,
+                object_type="user",
+            )
+        elif team is None and not (_is_dashboard_session(auth) and personal_key_team_model_access_applies(auth)):
+            with tracer.trace("litellm.proxy.auth.common_checks.can_user_call_model"):
+                await can_user_call_model(model, router, user, key_model_aliases=aliases)
+    if delegated:
+        _check_delegated_model_permissions(model, router, user, team, policy.organization)
 
 
 def _check_delegated_model_permissions(
