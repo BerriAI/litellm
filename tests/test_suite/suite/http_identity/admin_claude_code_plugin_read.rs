@@ -20,7 +20,7 @@ use litellm_ports::tenancy::Actor;
 use serde_json::json;
 use ulid::Ulid;
 
-use super::{Req, body_json, ctx, edge};
+use super::{Base, Req, body_json, ctx, edge};
 
 fn id(n: u128) -> Ulid {
     Ulid::from_parts(1_793_491_200_000, n)
@@ -73,6 +73,19 @@ fn plugin() -> ClaudeCodePlugin {
         updated_at: now(),
         version: 4,
     }
+}
+
+/// The marketplace plugin routes over the real use case and repository of `base`.
+pub(super) fn routes<Au: AdminAuthority>(
+    base: &Base,
+    auth: Au,
+    edge: litellm_api_http::session::PublicEdge,
+) -> axum::Router {
+    let admin = litellm_app::platform::claude_code_marketplace::PluginAdmin::new(
+        litellm_infra_postgres::claude_code_plugins::PgClaudeCodePluginRepo::new(&base.pools),
+        litellm_app::UlidGen,
+    );
+    claude_code_plugins::router(auth, Arc::new(admin), edge)
 }
 
 /// Answers only the read: one known id, one the caller may not see, everything else unknown.

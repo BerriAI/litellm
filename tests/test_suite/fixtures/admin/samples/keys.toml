@@ -1,0 +1,69 @@
+# Key issue and lifecycle (design §8.11.3) by the administrator of the fixture organization. Issue,
+# rotate and bulk update carry `Idempotency-Key`; a lifecycle write is one audit row. The key of the
+# administrator is owned by the administrator, which may not lift its own administrative block
+# (`Keys::unblock`), so block and unblock run on a key owned by `accounts_sa_keep` (accounts.toml).
+# A fresh key is at version 1.
+
+[[step]]
+method = "POST"
+path = "/admin/v1/keys"
+headers = { idempotency-key = "keys-create-user" }
+body = { team_id = "${team}", name = "keys-user", scopes = ["inference"] }
+status = 201
+audit_rows = 1
+capture = { keys_user_key = "key_id" }
+
+[[step]]
+method = "PATCH"
+path = "/admin/v1/keys/${keys_user_key}"
+headers = { if-match = "1" }
+body = { name = "keys-user-renamed" }
+status = 200
+audit_rows = 1
+
+[[step]]
+method = "POST"
+path = "/admin/v1/keys/bulk-update"
+headers = { idempotency-key = "keys-bulk-update" }
+body = { items = [{ id = "${keys_user_key}", version = 2, name = "keys-user-bulk" }] }
+status = 200
+audit_rows = 1
+
+[[step]]
+method = "POST"
+path = "/admin/v1/keys/${keys_user_key}/rotate"
+headers = { idempotency-key = "keys-rotate" }
+body = {}
+status = 201
+audit_rows = 1
+capture = { keys_successor = "key_id" }
+
+[[step]]
+method = "POST"
+path = "/admin/v1/keys/${keys_successor}/revoke"
+body = {}
+status = 204
+audit_rows = 1
+
+[[step]]
+method = "POST"
+path = "/admin/v1/keys"
+headers = { idempotency-key = "keys-create-service-account" }
+body = { team_id = "${team}", name = "keys-service-account", scopes = ["inference"], owner = { service_account_id = "${accounts_sa_keep}" } }
+status = 201
+audit_rows = 1
+capture = { keys_sa_key = "key_id" }
+
+[[step]]
+method = "POST"
+path = "/admin/v1/keys/${keys_sa_key}/block"
+body = {}
+status = 204
+audit_rows = 1
+
+[[step]]
+method = "POST"
+path = "/admin/v1/keys/${keys_sa_key}/unblock"
+body = {}
+status = 204
+audit_rows = 1

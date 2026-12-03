@@ -24,7 +24,7 @@ use serde_json::{Value, json};
 use sqlx::PgPool;
 use ulid::Ulid;
 
-use super::{Req, body_json, ctx, edge};
+use super::{Base, Req, body_json, ctx, edge};
 use crate::app::prompts::peer::{Creds, SharedCreds};
 use crate::support::bounded;
 
@@ -47,6 +47,21 @@ struct Env {
     ids: FixtureIds,
     admin: axum::Router,
     platform: axum::Router,
+}
+
+/// The prompt routes over the services of `base`.
+pub(super) fn routes<Au: AdminAuthority>(
+    base: &Base,
+    auth: Au,
+    edge: litellm_api_http::session::PublicEdge,
+) -> axum::Router {
+    let service = PromptService::new(
+        PgPromptRepo::new(&base.pools),
+        MiniJinjaEngine::new(EngineLimits::default()),
+        SharedCreds(Arc::new(Creds::default())),
+        UlidGen,
+    );
+    prompts::router(auth, Arc::new(service), edge)
 }
 
 fn router(user: Ulid, grant: RoleGrant, pools: &PgPools) -> axum::Router {

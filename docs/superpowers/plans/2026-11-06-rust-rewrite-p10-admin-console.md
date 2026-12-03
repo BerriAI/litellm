@@ -1813,6 +1813,8 @@
 
 基线：`feature/p10-closeout`，自 `feature/integration` 的 `dd2f6ac37f` 切出。本节不运行任何 cargo、npm、vitest、playwright 命令，所有状态取自 P10 台账（`.superpowers/sdd/2026-11-06-rust-rewrite-p10-admin-console/progress.md`，下称台账）、`docs/superpowers/integration-notes-2026-12-01.md` 与当前树的源码核对。**任务状态里的"done"指代码与测试已写入并通过过集成检查点的筛选运行，不等于附录 A 行的"已验收"**：附录 A.2、A.3.11 的行状态保持"实现中"，直到 Task 48 Step 4b 的 `xtask parity --profile rc` 退出码 0（工具层依赖 P12 Task 5，未落地时顺延，见下文）。
 
+**写操作样例的静态数字（2026-12-03，audit-samples 车道，未编译未运行）：** 管理文档写操作 315 个，已有样例 267 个，仍待办 48 个（`samples_pending.toml` 逐组写明原因），样例步骤 328 个，分布在 48 个文件；运行数字仍待检查点。
+
 **最终验证数字（待协调者在集成检查点后填写，本行为占位）：** `CLOSEOUT-NUMBERS-PENDING`：全量 `cargo test --profile release-fast --test test_suite` 通过 / 失败 / 跳过 = `__ / __ / __`；`console::` 三个 vitest 套件与 `console::e2e` = `__`；`cargo clippy --workspace --all-targets -D warnings` = `__`；`xtask sqlx-prepare --check`、`xtask openapi --check`、`xtask console-check`、`xtask zero-python`、`xtask deps` = `__`；`domain::request_log`、`domain::permissions`、`domain::admin::fallback_graph` 行覆盖率 = `__`；`dist/test_suite/skipped.tsv` 条数 = `__`。台账中已有的最近记录：2026-12-01 的最终门（HEAD `b4cd6ac4e7`）筛选集 1883 通过 0 失败；之后又合入多批，数字以检查点为准。
 
 ### 每任务状态

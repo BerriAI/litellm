@@ -81,6 +81,60 @@ impl DefinitionTester for Tester {
     }
 }
 
+/// The model of the admin sample rig: answers every question with the same two names and never
+/// calls a tool, so a suggestion finds no template.
+struct RigModel;
+
+impl AssistModel for RigModel {
+    fn ask<'a>(
+        &'a self,
+        _actor: &'a Actor,
+        _request: AssistRequest,
+    ) -> BoxFuture<'a, Result<AssistReply, AssistFailure>> {
+        Box::pin(std::future::ready(Ok(AssistReply {
+            text: "Rival A\nRival B".to_owned(),
+            tool_arguments: None,
+        })))
+    }
+}
+
+/// The policy template routes over the services of `base` (the admin sample rig): the model is the
+/// stand-in above, a template test runs a content filter with the real driver and runner.
+pub(super) fn rig_routes<Au: litellm_api_http::admin::extract::AdminAuthority>(
+    base: &super::Base,
+    auth: Au,
+    edge: litellm_api_http::session::PublicEdge,
+) -> axum::Router {
+    let registry = std::sync::Arc::new(
+        litellm_infra_guardrails_core::StaticGuardrailRegistry::new()
+            .register(
+                &["litellm_content_filter"],
+                std::sync::Arc::new(
+                    litellm_infra_guardrails_local::content_filter::ContentFilterDriver::new(),
+                ),
+            )
+            .unwrap(),
+    );
+    let runner = std::sync::Arc::new(litellm_app::guardrails::runner::GuardrailRunner::new(
+        registry as std::sync::Arc<dyn litellm_ports::egress::GuardrailRegistry>,
+        std::sync::Arc::new(litellm_test_suite::fake_guardrail_vendor::LoopbackEgressProvider::new()),
+        std::sync::Arc::new(litellm_infra_postgres::integrations::PgOpsAlertWriter::new(
+            &base.pools,
+            std::sync::Arc::new(litellm_app::SystemClock),
+        )),
+        std::sync::Arc::new(litellm_ports::telemetry::NoopServiceMetrics),
+        std::sync::Arc::new(litellm_app::SystemClock),
+    ));
+    let service = std::sync::Arc::new(PolicyTemplates::new(
+        RigModel,
+        litellm_app::policy::templates::ContentFilterTester::new(
+            runner,
+            std::time::Duration::from_secs(5),
+        ),
+    ));
+    policy_templates::router(auth, service, edge, std::time::Duration::from_secs(15))
+}
+
 fn text(text: &str) -> Result<AssistReply, AssistFailure> {
     Ok(AssistReply {
         text: text.to_owned(),

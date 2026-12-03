@@ -1,0 +1,55 @@
+# Router profiles (design §8.24.1): a semantic profile of the fixture organization needs the two
+# model groups it names, an embedding group and the default target.
+
+[[step]]
+method = "POST"
+path = "/admin/v1/model-groups"
+body = { owner_org_id = "${org}", name = "closure-rp-embed" }
+status = 201
+audit_rows = 1
+
+[[step]]
+method = "POST"
+path = "/admin/v1/model-groups"
+body = { owner_org_id = "${org}", name = "closure-rp-default" }
+status = 201
+audit_rows = 1
+
+# Validation writes nothing.
+[[step]]
+method = "POST"
+path = "/admin/v1/router-profiles/validate"
+body = { org_id = "${org}", kind = "semantic", config = { routes = [{ name = "closure-rp-default", utterances = ["write a function that sorts a list"] }], embedding_model = "closure-rp-embed" }, default_target = "closure-rp-default" }
+status = 200
+audit_rows = 0
+
+[[step]]
+method = "POST"
+path = "/admin/v1/router-profiles"
+headers = { idempotency-key = "closure-rp-create" }
+body = { org_id = "${org}", name = "closure-router", kind = "semantic", config = { routes = [{ name = "closure-rp-default", utterances = ["write a function that sorts a list"] }], embedding_model = "closure-rp-embed" }, default_target = "closure-rp-default", tags = ["closure"] }
+status = 201
+audit_rows = 1
+capture = { rp_profile = "id", rp_etag = "@etag" }
+
+[[step]]
+method = "PATCH"
+path = "/admin/v1/router-profiles/${rp_profile}"
+if_match = "${rp_etag}"
+body = { tags = ["closure", "live"] }
+status = 200
+audit_rows = 1
+
+# The check of the gated capabilities reads the license and writes nothing.
+[[step]]
+method = "POST"
+path = "/admin/v1/router-profiles/availability"
+body = { org_id = "${org}" }
+status = 200
+audit_rows = 0
+
+[[step]]
+method = "DELETE"
+path = "/admin/v1/router-profiles/${rp_profile}"
+status = 204
+audit_rows = 1

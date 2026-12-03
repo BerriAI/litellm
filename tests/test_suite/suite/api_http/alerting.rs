@@ -110,6 +110,34 @@ impl ChannelTester for Delivery {
     }
 }
 
+/// The alerting routes over the real use cases and store of `pools`, behind the management
+/// authentication of the caller (the admin sample rig). The channel test goes through a stand-in
+/// for the vendor delivery that always succeeds; the license decisions are `gate`'s.
+pub(crate) fn routes<Au: litellm_api_http::admin::extract::AdminAuthority>(
+    pools: &litellm_infra_postgres::pools::PgPools,
+    gate: Arc<dyn RuntimeGate>,
+    auth: Au,
+) -> Router {
+    let repo = Arc::new(litellm_infra_postgres::alerting::PgAlerts::new(pools));
+    let admin = AlertAdmin::new(AlertAdminParts {
+        repo: repo.clone(),
+        extra: repo.clone(),
+        alerts: repo,
+        filter: Arc::new(CelAlertFilter::new()),
+        gate,
+        tester: Arc::new(Delivery {
+            fail: AtomicBool::new(false),
+            sent: Mutex::new(0),
+        }),
+        clock: Arc::new(litellm_app::SystemClock),
+        ids: Arc::new(UlidGen),
+    });
+    router(AlertingApi {
+        auth,
+        admin: Arc::new(admin),
+    })
+}
+
 struct Site {
     w: World,
     app: Router,

@@ -1,0 +1,69 @@
+# Sandbox profiles, their grants and sandbox tools (design §8.23): a platform profile is granted
+# to the fixture organization, replaced under its version, and a tool runs on it. A tool is
+# deleted before its profile (a profile in use is refused).
+
+[[step]]
+method = "POST"
+path = "/admin/v1/sandbox-profiles"
+caller = "platform"
+body = { name = "sbx-profile", backend = "kubernetes", image = "sha256:abababababababababababababababababababababababababababababababab", cpu = 1, memory_mib = 1024, max_session_seconds = 600, max_turn_seconds = 60, allowed_harnesses = ["claude_code"] }
+status = 201
+audit_rows = 1
+capture = { sbx_profile = "id", sbx_profile_version = "version" }
+
+[[step]]
+method = "POST"
+path = "/admin/v1/sandbox-profiles/${sbx_profile}/grants"
+caller = "platform"
+body = { kind = "org", id = "${org}" }
+status = 201
+audit_rows = 1
+capture = { sbx_grant = "id" }
+
+[[step]]
+method = "PUT"
+path = "/admin/v1/sandbox-profiles/${sbx_profile}"
+caller = "platform"
+headers = { if-match = "${sbx_profile_version}" }
+body = { backend = "kubernetes", image = "sha256:abababababababababababababababababababababababababababababababab", cpu = 2, memory_mib = 1024, max_session_seconds = 900, max_turn_seconds = 60, allowed_harnesses = ["claude_code"] }
+status = 200
+audit_rows = 1
+
+[[step]]
+method = "POST"
+path = "/admin/v1/sandbox-tools"
+caller = "platform"
+body = { name = "sbx-tool", backend = "kubernetes", profile_id = "${sbx_profile}", config = { template = "code-interpreter-v1" } }
+status = 201
+audit_rows = 1
+capture = { sbx_tool = "id", sbx_tool_version = "version" }
+
+[[step]]
+method = "PUT"
+path = "/admin/v1/sandbox-tools/${sbx_tool}"
+caller = "platform"
+headers = { if-match = "${sbx_tool_version}" }
+body = { config = { region = "eu-west-1" }, enabled = false }
+status = 200
+audit_rows = 1
+
+[[step]]
+method = "DELETE"
+path = "/admin/v1/sandbox-tools/${sbx_tool}"
+caller = "platform"
+status = 204
+audit_rows = 1
+
+[[step]]
+method = "DELETE"
+path = "/admin/v1/sandbox-profiles/${sbx_profile}/grants/${sbx_grant}"
+caller = "platform"
+status = 204
+audit_rows = 1
+
+[[step]]
+method = "DELETE"
+path = "/admin/v1/sandbox-profiles/${sbx_profile}"
+caller = "platform"
+status = 204
+audit_rows = 1

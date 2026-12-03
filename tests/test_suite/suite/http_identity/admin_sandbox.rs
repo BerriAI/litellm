@@ -23,7 +23,7 @@ use serde_json::{Value, json};
 use sqlx::PgPool;
 use ulid::Ulid;
 
-use super::{Req, body_json, ctx, edge};
+use super::{Base, Req, body_json, ctx, edge};
 use crate::support::bounded;
 
 #[derive(Clone)]
@@ -45,6 +45,16 @@ struct Env {
     ids: FixtureIds,
     admin: axum::Router,
     platform: axum::Router,
+}
+
+/// The sandbox profile and tool routes over the services of `base`.
+pub(super) fn routes<Au: AdminAuthority>(
+    base: &Base,
+    auth: Au,
+    edge: litellm_api_http::session::PublicEdge,
+) -> axum::Router {
+    let service = SandboxProfileService::new(PgSandboxProfileRepo::new(&base.pools), UlidGen);
+    sandbox::router(auth, Arc::new(service), edge)
 }
 
 fn router(user: Ulid, grant: RoleGrant, pools: &PgPools) -> axum::Router {

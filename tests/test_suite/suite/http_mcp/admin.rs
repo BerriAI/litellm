@@ -429,3 +429,25 @@ mod sessions {
         assert!(w.store.load(&mine).await.unwrap().is_none());
     }
 }
+
+/// The live session routes of the management API over the Redis session records of `base`; the
+/// roles of a session owner are read from the directory.
+pub(crate) fn sessions_routes<Au: litellm_api_http::admin::extract::AdminAuthority>(
+    base: &crate::http_identity::Base,
+    auth: Au,
+    edge: PublicEdge,
+) -> axum::Router {
+    let store = litellm_infra_redis::RedisMcpSessions::new(
+        base.client.clone(),
+        litellm_infra_redis::KeySpace::new(base.redis.prefix()),
+        crate::infra_redis::mcp::cfg(),
+    );
+    litellm_api_http::admin::mcp_sessions::router(
+        auth,
+        Arc::new(litellm_app::mcp::sessions::SessionAdminService::new(
+            store,
+            litellm_infra_postgres::mcp_directory::PgMcpDirectory::new(&base.pools),
+        )),
+        edge,
+    )
+}

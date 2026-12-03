@@ -96,6 +96,51 @@ fn root_user(w: &GuardrailWorld) -> UserId {
     }
 }
 
+/// The policy, attachment, preview and direct attachment routes over the services of `base`
+/// (the admin sample rig). The dry run of a pipeline is the stand-in of this file, which runs no
+/// guardrail; the license decisions are those of `base`'s licenses.
+pub(super) fn rig_routes<Au: AdminAuthority>(
+    base: &super::Base,
+    snapshot: litellm_app::config::SnapshotHandle,
+    auth: Au,
+    edge: litellm_api_http::session::PublicEdge,
+) -> axum::Router {
+    let gate = || {
+        litellm_app::license::Gate::new(
+            base.license.clone(),
+            litellm_infra_postgres::license::PgLicenseRepo::new(&base.pools, Arc::new(UlidGen)),
+            UlidGen,
+            Arc::new(litellm_app::license::GateCounters::default()),
+        )
+    };
+    let admin = Arc::new(PolicyAdmin::new(PgPolicyRepo::new(&base.pools), UlidGen));
+    let bindings = Arc::new(PolicyBindings::new(
+        PgPolicyRepo::new(&base.pools),
+        gate(),
+        UlidGen,
+    ));
+    let preview = Arc::new(PolicyPreview::new(
+        snapshot,
+        PolicyResolver::new(
+            PgPolicyRepo::new(&base.pools),
+            Arc::new(NoCel),
+            Arc::new(gate()),
+            DraftCache {
+                capacity: 16,
+                ttl: Duration::from_secs(30),
+            },
+        ),
+        Echo,
+    ));
+    policies::router(auth.clone(), admin, edge.clone())
+        .merge(policies::bindings_router(
+            auth.clone(),
+            bindings,
+            edge.clone(),
+        ))
+        .merge(policies::preview_router(auth, preview, edge))
+}
+
 struct Routes {
     admin: axum::Router,
     other: axum::Router,

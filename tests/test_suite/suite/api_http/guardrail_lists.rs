@@ -94,6 +94,23 @@ fn actor(grant: Role, scope: RoleScope) -> Actor {
     }
 }
 
+/// The content filter list routes over the real use cases and store of `pools`, behind the
+/// management authentication of the caller (the admin sample rig).
+pub(crate) fn routes<Au: litellm_api_http::admin::extract::AdminAuthority>(
+    pools: &PgPools,
+    auth: Au,
+) -> Router {
+    router(GuardrailListsApi {
+        auth,
+        lists: Arc::new(ContentFilterLists::new(
+            PgContentFilterLists::new(pools),
+            Arc::new(BuiltinCatalog),
+            Arc::new(UlidGen),
+        )),
+        usage: Arc::new(GuardrailUsage::new(PgGuardrailUsage::new(pools))),
+    })
+}
+
 struct Site {
     _db: TestDb,
     pool: PgPool,

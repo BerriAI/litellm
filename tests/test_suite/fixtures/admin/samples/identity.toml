@@ -1,0 +1,309 @@
+# Identity providers and their role mappings, jwt-key mappings, SCIM tokens, group links and
+# change guard, the platform authentication settings, organization e-mail domains, user merge and
+# the license import that the SCIM and jwt features need (design §8.21.14, §8.17.15).
+#
+# The runner supplies `${license_envelope}` (a license for scim, jwt_auth and jwt_key_mapping,
+# signed with the test key), `${srl_envelope}` (a revocation list of sequence 3 that revokes an
+# unknown license) and `${in_one_hour}` (the timestamp one hour from now), and publishes the license
+# evaluation after every step whose path is under `/admin/v1/licenses`.
+# The licensed section opens and closes inside this file, so no other file runs with the license.
+
+[[step]]
+method = "POST"
+path = "/admin/v1/keys"
+headers = { idempotency-key = "idn-key" }
+body = { team_id = "${team}", name = "idn-jwt-target", scopes = ["inference"] }
+status = 201
+audit_rows = 1
+capture = { idn_key = "key_id" }
+
+[[step]]
+method = "POST"
+path = "/admin/v1/licenses"
+caller = "platform"
+headers = { idempotency-key = "idn-license" }
+body = { envelopes = ["${license_envelope}"] }
+status = 201
+audit_rows = 1
+capture = { idn_license = "licenses.0.id" }
+
+[[step]]
+method = "POST"
+path = "/admin/v1/license-revocations"
+caller = "platform"
+body = { envelope = "${srl_envelope}" }
+status = 201
+audit_rows = 1
+
+# An OIDC provider: no license feature, a role mapping, a rename.
+[[step]]
+method = "POST"
+path = "/admin/v1/identity-providers"
+caller = "platform"
+headers = { idempotency-key = "idn-oidc" }
+body = { name = "idn-oidc", kind = "oidc", max_role = "org_admin", config = { template = "generic", issuer = "https://idp.example.test", client_id = "cid", scopes = ["openid", "email"], email_trust = "verified_claim" } }
+status = 201
+audit_rows = 1
+capture = { idn_oidc = "id" }
+
+[[step]]
+method = "PATCH"
+path = "/admin/v1/identity-providers/${idn_oidc}"
+caller = "platform"
+headers = { if-match = "1" }
+body = { name = "idn-oidc-renamed" }
+status = 200
+audit_rows = 1
+
+[[step]]
+method = "POST"
+path = "/admin/v1/identity-providers/${idn_oidc}/role-mappings"
+caller = "platform"
+headers = { idempotency-key = "idn-mapping" }
+body = { match = { type = "group", value = "idn-engineers" }, target = { scope = "org", org_id = "${org}", role = "member" } }
+status = 201
+audit_rows = 1
+capture = { idn_mapping = "id" }
+
+[[step]]
+method = "DELETE"
+path = "/admin/v1/identity-providers/${idn_oidc}/role-mappings/${idn_mapping}"
+caller = "platform"
+status = 204
+audit_rows = 1
+
+# A jwt provider with a jwt-key mapping onto a key of the fixture team. The refresh answers 200
+# with the outcome of the fetch in its body, whether or not the JWK Set could be read, and writes
+# nothing.
+[[step]]
+method = "POST"
+path = "/admin/v1/identity-providers"
+caller = "platform"
+headers = { idempotency-key = "idn-jwt" }
+body = { name = "idn-jwt", kind = "jwt", max_role = "member", config = { issuer = "https://jwt.example.test", audience = "api", jwks_uri = "https://jwt.example.test/jwks" } }
+status = 201
+audit_rows = 1
+capture = { idn_jwt = "id" }
+
+[[step]]
+method = "POST"
+path = "/admin/v1/identity-providers/${idn_jwt}/jwks/refresh"
+caller = "platform"
+status = 200
+audit_rows = 0
+
+[[step]]
+method = "POST"
+path = "/admin/v1/jwt-key-mappings"
+caller = "platform"
+headers = { idempotency-key = "idn-jwt-mapping" }
+body = { provider_id = "${idn_jwt}", claim_name = "team", claim_value = "eng", key_id = "${idn_key}" }
+status = 201
+audit_rows = 1
+capture = { idn_jwt_mapping = "id" }
+
+[[step]]
+method = "PATCH"
+path = "/admin/v1/jwt-key-mappings/${idn_jwt_mapping}"
+caller = "platform"
+headers = { if-match = "1" }
+body = { claim_value = "platform" }
+status = 200
+audit_rows = 1
+
+[[step]]
+method = "DELETE"
+path = "/admin/v1/jwt-key-mappings/${idn_jwt_mapping}"
+caller = "platform"
+status = 204
+audit_rows = 1
+
+# A SCIM provider: the diagnostics of a SCIM provider have no check to run, the tokens (a rotation
+# leaves two valid ones, the revocation of the first leaves one), the group links and the guard.
+[[step]]
+method = "POST"
+path = "/admin/v1/identity-providers"
+caller = "platform"
+headers = { idempotency-key = "idn-scim" }
+body = { name = "idn-scim", kind = "scim", max_role = "member", config = {} }
+status = 201
+audit_rows = 1
+capture = { idn_scim = "id" }
+
+[[step]]
+method = "POST"
+path = "/admin/v1/identity-providers/${idn_scim}/test"
+caller = "platform"
+status = 200
+audit_rows = 0
+
+[[step]]
+method = "POST"
+path = "/admin/v1/identity-providers/${idn_scim}/scim-tokens"
+caller = "platform"
+headers = { idempotency-key = "idn-scim-token" }
+body = { ttl_seconds = 86400 }
+status = 201
+audit_rows = 1
+capture = { idn_token = "id" }
+
+[[step]]
+method = "POST"
+path = "/admin/v1/identity-providers/${idn_scim}/scim-tokens/${idn_token}/rotate"
+caller = "platform"
+headers = { idempotency-key = "idn-scim-rotate" }
+status = 201
+audit_rows = 1
+capture = { idn_token_next = "id" }
+
+[[step]]
+method = "DELETE"
+path = "/admin/v1/identity-providers/${idn_scim}/scim-tokens/${idn_token}"
+caller = "platform"
+status = 204
+audit_rows = 1
+
+[[step]]
+method = "POST"
+path = "/admin/v1/identity-providers/${idn_scim}/scim-group-links"
+caller = "platform"
+body = { external_group = "idn-engineers", team_id = "${team}" }
+status = 201
+audit_rows = 1
+capture = { idn_group = "external_group" }
+
+[[step]]
+method = "PUT"
+path = "/admin/v1/identity-providers/${idn_scim}/scim-group-links/${idn_group}"
+caller = "platform"
+body = { team_id = "${team}" }
+status = 200
+audit_rows = 1
+
+[[step]]
+method = "DELETE"
+path = "/admin/v1/identity-providers/${idn_scim}/scim-group-links/${idn_group}"
+caller = "platform"
+status = 204
+audit_rows = 1
+
+[[step]]
+method = "POST"
+path = "/admin/v1/identity-providers/${idn_scim}/scim-guard/approve"
+caller = "platform"
+body = { until = "${in_one_hour}" }
+status = 204
+audit_rows = 1
+
+[[step]]
+method = "POST"
+path = "/admin/v1/identity-providers/${idn_scim}/scim-guard/reset"
+caller = "platform"
+status = 204
+audit_rows = 1
+
+# The providers go before the license does.
+[[step]]
+method = "DELETE"
+path = "/admin/v1/identity-providers/${idn_scim}"
+caller = "platform"
+status = 204
+audit_rows = 1
+
+[[step]]
+method = "DELETE"
+path = "/admin/v1/identity-providers/${idn_jwt}"
+caller = "platform"
+status = 204
+audit_rows = 1
+
+[[step]]
+method = "DELETE"
+path = "/admin/v1/identity-providers/${idn_oidc}"
+caller = "platform"
+status = 204
+audit_rows = 1
+
+[[step]]
+method = "DELETE"
+path = "/admin/v1/licenses/${idn_license}"
+caller = "platform"
+status = 204
+audit_rows = 1
+
+# The platform authentication settings: a merge patch at the version just read.
+[[step]]
+method = "GET"
+path = "/admin/v1/platform-settings/auth"
+caller = "platform"
+status = 200
+audit_rows = 0
+capture = { idn_auth_version = "version" }
+
+[[step]]
+method = "PATCH"
+path = "/admin/v1/platform-settings/auth"
+caller = "platform"
+headers = { if-match = "${idn_auth_version}" }
+body = { login_throttle = { max_failures = 7 } }
+status = 200
+audit_rows = 1
+
+# An organization e-mail domain: the DNS check finds no record (the answer is `unverified`, nothing
+# is written), a platform administrator approves the claim and then revokes it.
+[[step]]
+method = "POST"
+path = "/admin/v1/org-email-domains"
+caller = "platform"
+body = { org_id = "${org}", domain = "idn-claim.example" }
+status = 201
+audit_rows = 1
+capture = { idn_claim = "id" }
+
+[[step]]
+method = "POST"
+path = "/admin/v1/org-email-domains/${idn_claim}/verify"
+caller = "platform"
+status = 200
+audit_rows = 0
+
+[[step]]
+method = "POST"
+path = "/admin/v1/org-email-domains/${idn_claim}/approve"
+caller = "platform"
+status = 204
+audit_rows = 1
+
+[[step]]
+method = "POST"
+path = "/admin/v1/org-email-domains/${idn_claim}/revoke"
+caller = "platform"
+status = 204
+audit_rows = 1
+
+# A merge of two users without a home organization: the survivor's row and the absorbed user's row.
+[[step]]
+method = "POST"
+path = "/admin/v1/users"
+caller = "platform"
+body = { email = "idn-from@example.test" }
+status = 201
+audit_rows = 1
+capture = { idn_from = "id" }
+
+[[step]]
+method = "POST"
+path = "/admin/v1/users"
+caller = "platform"
+body = { email = "idn-into@example.test" }
+status = 201
+audit_rows = 1
+capture = { idn_into = "id" }
+
+[[step]]
+method = "POST"
+path = "/admin/v1/user-identities/merge"
+caller = "platform"
+body = { from_user = "${idn_from}", into_user = "${idn_into}" }
+status = 200
+audit_rows = 2
