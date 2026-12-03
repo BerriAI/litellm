@@ -34,7 +34,7 @@ use xtask::parity::cli::{
     report_json as parity_report_json, run as run_parity,
 };
 use xtask::parity::gate::Profile;
-use xtask::release::{Context as ReleaseContext, run_gate};
+use xtask::release::{Context as ReleaseContext, load_live_debts, run_gate};
 use xtask::release_check::{
     ClientMajor, api_path_major, check_client_major, check_versions, collect_versions,
     fill_formula, parse_checksums, verify_formula,
@@ -80,6 +80,7 @@ fn main() -> ExitCode {
         Some("span-quantiles") => span_quantiles_command(args.get(1..).unwrap_or_default()),
         Some("strict-scan") => strict_scan_command(args.get(1..).unwrap_or_default()),
         Some("release-gate") => release_gate_command(args.get(1..).unwrap_or_default()),
+        Some("live-debts") => live_debts_command(args.get(1..).unwrap_or_default()),
         Some("coverage-gate") => coverage_gate_command(args.get(1..).unwrap_or_default()),
         Some("license") => license_command(args.get(1..).unwrap_or_default()),
         Some("license-keys") => license_keys_command(args.get(1..).unwrap_or_default()),
@@ -898,6 +899,28 @@ fn release_gate_command(flags: &[String]) -> ExitCode {
         }
         Err(err) => {
             eprintln!("xtask release-gate: {err}");
+            ExitCode::from(1)
+        }
+    }
+}
+
+const LIVE_DEBTS_USAGE: &str = "usage: xtask live-debts --list";
+
+/// `live-debts --list`: one line per live debt of `docs/parity/live_debts.toml`, `group<TAB>test<TAB>waived_by`.
+fn live_debts_command(flags: &[String]) -> ExitCode {
+    if flags != ["--list"] {
+        eprintln!("{LIVE_DEBTS_USAGE}");
+        return ExitCode::from(2);
+    }
+    match workspace_root().and_then(|root| load_live_debts(&root)) {
+        Ok(debts) => {
+            for debt in &debts {
+                println!("{}\t{}\t{}", debt.group, debt.test, debt.waived_by);
+            }
+            ExitCode::SUCCESS
+        }
+        Err(err) => {
+            eprintln!("xtask live-debts: {err}");
             ExitCode::from(1)
         }
     }
