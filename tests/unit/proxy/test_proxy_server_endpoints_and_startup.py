@@ -33,6 +33,7 @@ from fastapi.encoders import jsonable_encoder
 from fastapi.staticfiles import StaticFiles
 from fastapi.testclient import TestClient
 from starlette.datastructures import URL
+from starlette.routing import Mount
 
 import litellm
 import litellm.proxy.proxy_server as proxy_server_module
@@ -919,6 +920,29 @@ def test_admin_ui_export_serves_nested_extensionless_routes(tmp_path: Path):
     landed = client.get("/ui/mcp/oauth/callback?code=abc&state=xyz")
     assert landed.status_code == 200
     assert "<html" in landed.text.lower()
+
+
+@pytest.mark.parametrize(
+    ("path", "expected_location"),
+    (
+        ("/ui", "/ui/"),
+        ("/ui/connect?connect_flow=x%2By&state=z", "/ui/connect/?connect_flow=x%2By&state=z"),
+    ),
+)
+def test_ui_slash_redirects_stay_on_the_public_host(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, path: str, expected_location: str
+) -> None:
+    (tmp_path / "connect").mkdir()
+    (tmp_path / "connect" / "index.html").write_text("Connect")
+    (tmp_path / "index.html").write_text("Dashboard")
+    ui: Final = Mount("/ui", app=StaticFiles(directory=tmp_path, html=True))
+    monkeypatch.setattr(app.router, "routes", [ui, *app.routes])
+    client: Final = TestClient(app, base_url="http://dashboard.example")
+
+    response: Final = client.head(path, headers={"Host": "internal.example"}, follow_redirects=False)
+
+    assert response.status_code == 307
+    assert response.headers["location"] == expected_location
 
 
 def test_restructure_always_happens(monkeypatch):
