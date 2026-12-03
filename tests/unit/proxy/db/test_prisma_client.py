@@ -411,6 +411,19 @@ async def test_connect_keeps_a_token_with_runway_left(azure_env, monkeypatch):
 
 
 @pytest.mark.asyncio
+async def test_connect_mints_a_new_token_when_the_inherited_one_is_about_to_expire(azure_env, monkeypatch):
+    monkeypatch.setenv("DATABASE_URL", _db_url_with_token(_entra_jwt(60)))
+    new_token = _entra_jwt(3600)
+    wrapper = _azure_wrapper(new_token)
+    seen = _record_db_url_at_connect(wrapper)
+
+    await wrapper.connect()
+
+    assert len(seen) == 1
+    assert urllib.parse.quote(new_token, safe="") in seen[0]
+
+
+@pytest.mark.asyncio
 async def test_connect_still_tries_the_inherited_url_when_the_mint_fails(azure_env, monkeypatch):
     from litellm.proxy.db.token_auth import AzureEntraTokenAuth
 
