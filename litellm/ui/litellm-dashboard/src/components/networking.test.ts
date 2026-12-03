@@ -191,6 +191,30 @@ describe("modelInfoCall", () => {
   });
 });
 
+describe("createGuardrailCall", () => {
+  let currentFetch: typeof global.fetch;
+
+  beforeEach(() => {
+    currentFetch = global.fetch;
+  });
+
+  afterEach(() => {
+    global.fetch = currentFetch;
+  });
+
+  it("asks for JSON, since POST /guardrails shares its path with the dashboard's guardrails page", async () => {
+    const mockFetch = vi.fn().mockResolvedValue({ ok: true, json: vi.fn().mockResolvedValue({}) });
+    global.fetch = mockFetch as unknown as typeof global.fetch;
+
+    await Networking.createGuardrailCall("token", { guardrail_name: "my-guard" });
+
+    const [url, init] = mockFetch.mock.calls[0] as [string, RequestInit];
+    expect(new URL(url, "http://example.com").pathname).toBe("/guardrails");
+    expect(init.method).toBe("POST");
+    expect(new Headers(init.headers).get("Accept")).toBe("application/json");
+  });
+});
+
 describe("UI config and public endpoints", () => {
   const originalFetch = global.fetch;
 
@@ -618,6 +642,29 @@ describe("uiSpendLogsCall exclude_internal_health_checks serialization", () => {
     await callWith({});
 
     expect(lastUrl(mockFetch).searchParams.has("exclude_internal_health_checks")).toBe(false);
+  });
+
+  it("stops waiting on the proxy once the caller aborts the request", async () => {
+    const controller = new AbortController();
+    global.fetch = vi.fn<typeof fetch>(
+      (_url, init) =>
+        new Promise((_resolve, reject) => {
+          init?.signal?.addEventListener("abort", () => reject(new DOMException("Aborted", "AbortError")));
+        }),
+    );
+    const consoleError = vi.spyOn(console, "error").mockImplementation(() => {});
+    const request = {
+      accessToken: "token",
+      start_date: "2026-01-01 00:00:00",
+      end_date: "2026-01-02 00:00:00",
+      signal: controller.signal,
+    };
+
+    const pending = Networking.uiSpendLogsCall(request);
+    controller.abort();
+
+    await expect(pending).rejects.toMatchObject({ name: "AbortError" });
+    consoleError.mockRestore();
   });
 });
 
@@ -1262,6 +1309,26 @@ describe("uploadClaudeCodeSkill", () => {
     expect(headers.get("Authorization")).toBe("Bearer upload-token");
     expect(headers.has("Content-Type")).toBe(false);
     expect(Object.fromEntries(init?.body as FormData)).toEqual({ file, metadata: JSON.stringify(metadata) });
+  });
+});
+
+describe("applyGuardrail", () => {
+  afterEach(() => vi.unstubAllGlobals());
+
+  it("sends the attached image with the text to the guardrail endpoint", async () => {
+    const fetch = vi.fn<typeof globalThis.fetch>().mockResolvedValue(Response.json({ response_text: "" }));
+    vi.stubGlobal("fetch", fetch);
+    const image = "data:image/png;base64,Y2F0";
+
+    await Networking.applyGuardrail("token", "bedrock-image-guardrail", "Is this safe?", null, null, null, [image]);
+
+    const [url, init] = fetch.mock.calls[0];
+    expect(String(url)).toMatch(/\/guardrails\/apply_guardrail$/);
+    expect(JSON.parse(init?.body as string)).toEqual({
+      guardrail_name: "bedrock-image-guardrail",
+      text: "Is this safe?",
+      images: [image],
+    });
   });
 });
 

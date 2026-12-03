@@ -46,6 +46,7 @@ from litellm.constants import (
     ROUTING_REQUEST_TAGS_METADATA_KEY,
     SEMANTIC_CACHE_POLICY_KEY,
     SESSION_DEPLOYMENT_AFFINITY_CONVERSATION_METADATA_KEY,
+    SESSION_DEPLOYMENT_AFFINITY_DECLINED_METADATA_KEY,
     SESSION_DEPLOYMENT_AFFINITY_TTL_METADATA_KEY,
     SESSION_ID_GENERATED_METADATA_KEY,
     SESSION_ID_INHERITED_METADATA_KEY,
@@ -665,6 +666,7 @@ _UNTRUSTED_METADATA_CONTROL_FIELDS: Final = (
     GATEWAY_INJECTED_CACHE_METADATA_KEY,
     SESSION_DEPLOYMENT_AFFINITY_TTL_METADATA_KEY,
     SESSION_DEPLOYMENT_AFFINITY_CONVERSATION_METADATA_KEY,
+    SESSION_DEPLOYMENT_AFFINITY_DECLINED_METADATA_KEY,
     CONSUMED_REQUEST_TAGS_METADATA_KEY,
     ROUTING_REQUEST_TAGS_METADATA_KEY,
     INTERNAL_CALL_ORIGIN_METADATA_KEY,
@@ -1471,6 +1473,8 @@ def convert_key_logging_metadata_to_callback(
         if var.startswith("newrelic_") and data.callback_name != "newrelic":
             continue
         if var.startswith("signoz_") and data.callback_name != "signoz":
+            continue
+        if var.startswith("mixpanel_") and data.callback_name != "mixpanel":
             continue
         if team_callback_settings_obj.callback_vars is None:
             team_callback_settings_obj.callback_vars = {}
@@ -2586,7 +2590,11 @@ class LiteLLMProxyRequestSetup:
         )
         if key_opts_out or request_cache.get("use-cache") is not True or not request_is_allowed:
             return MappingProxyType({})
-        return {k: v for k, v in request_cache.items() if not (k == "s-max-age" and "s-maxage" in key_cache)}
+        return {
+            k: v
+            for k, v in request_cache.items()
+            if k != "namespace" and not (k == "s-max-age" and "s-maxage" in key_cache)
+        }
 
     @staticmethod
     def add_key_level_controls(
@@ -4441,7 +4449,7 @@ def _extract_credential_from_entry(entry: object, provider: str | None = None) -
 
 
 def _get_enforced_params(general_settings: dict | None, user_api_key_dict: UserAPIKeyAuth) -> list | None:
-    enforced_params: list | None = None
+    enforced_params: list[object] | None = None
     if general_settings is not None:
         enforced_params = general_settings.get("enforced_params")
         if (
@@ -4476,7 +4484,7 @@ def check_if_token_is_service_account(valid_token: UserAPIKeyAuth) -> bool:
 
 def _enforced_params_check(
     request_body: Mapping[str, object],
-    general_settings: dict | None,
+    general_settings: dict[str, object] | None,
     user_api_key_dict: UserAPIKeyAuth,
     premium_user: bool,
 ) -> bool:
@@ -5037,8 +5045,15 @@ def add_provider_specific_headers_to_request(
 ) -> bool:
     from litellm.llms.anthropic.common_utils import anthropic_oauth_token_from_header, is_anthropic_oauth_key
     from litellm.llms.chatgpt.common_utils import select_chatgpt_client_credential_headers
+    from litellm.llms.github_copilot.common_utils import copilot_supported_anthropic_betas
 
     anthropic_api_headers: Final = {header: headers[header] for header in ANTHROPIC_API_HEADERS if header in headers}
+    caller_beta: Final = anthropic_api_headers.get("anthropic-beta")
+    copilot_beta: Final = None if caller_beta is None else copilot_supported_anthropic_betas(caller_beta)
+    copilot_anthropic_api_headers: Final = {
+        **{header: value for header, value in anthropic_api_headers.items() if header != "anthropic-beta"},
+        **({"anthropic-beta": copilot_beta} if copilot_beta is not None else {}),
+    }
     anthropic_oauth_credential_headers: Final = {
         header: value
         for header, value in headers.items()
@@ -5061,6 +5076,11 @@ def add_provider_specific_headers_to_request(
             ProviderSpecificHeader(
                 custom_llm_provider=_NATIVE_MESSAGES_ANTHROPIC_API_HEADER_PROVIDERS,
                 extra_headers=anthropic_api_headers,
+                native_anthropic_messages_only=True,
+            ),
+            ProviderSpecificHeader(
+                custom_llm_provider=LlmProviders.GITHUB_COPILOT.value,
+                extra_headers=copilot_anthropic_api_headers,
                 native_anthropic_messages_only=True,
             ),
             ProviderSpecificHeader(

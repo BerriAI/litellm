@@ -66,12 +66,7 @@ GEMINI_FILES_API_URI_PREFIXES: Final = (
 )
 
 
-def gemini_media_capability(
-    model: str,
-    key: Literal["supports_part_media_resolution", "supports_media_in_tool_response"],
-    *,
-    custom_llm_provider: str | None = None,
-) -> bool:
+def _gemini_catalog_flag(model: str, key: str, custom_llm_provider: str | None) -> bool | None:
     name: Final = model.rsplit("/", 1)[-1]
     qualified_name: Final = f"gemini/{name}"
     catalog: Final = cast(  # cast-ok: the published catalog contains model rows
@@ -91,13 +86,27 @@ def gemini_media_capability(
             return flag
     defaults: Final = match_fill_missing_generalizations(qualified_name, custom_llm_provider or "gemini")
     default_flag: Final = defaults.get(key) if defaults is not None else None
-    if isinstance(default_flag, bool):
-        return default_flag
+    return default_flag if isinstance(default_flag, bool) else None
+
+
+def gemini_media_capability(
+    model: str,
+    key: Literal["supports_part_media_resolution", "supports_media_in_tool_response"],
+    *,
+    custom_llm_provider: str | None = None,
+) -> bool:
+    flag: Final = _gemini_catalog_flag(model, key, custom_llm_provider)
+    if flag is not None:
+        return flag
 
     from .gemini.vertex_and_google_ai_studio_gemini import VertexGeminiConfig
 
     # Older cost maps lack these flags, including for models no longer listed in the catalog.
     return VertexGeminiConfig.is_gemini_3_or_newer(model)
+
+
+def gemini_creates_explicit_context_caches(model: str, custom_llm_provider: str) -> bool:
+    return _gemini_catalog_flag(model, "supports_explicit_context_caching", custom_llm_provider) is not False
 
 
 _YOUTUBE_VIDEO_URL: Final = re.compile(
@@ -2014,7 +2023,7 @@ class VertexAITokenCounter(BaseTokenCounter):
                 VertexGeminiCountContextError,
                 count_context_error_response,
                 gemini_count_contents,
-                malformed_tool_result_text_count_error,
+                malformed_messages_error,
                 provider_error_response,
                 unconvertible_messages_error,
                 vertex_gemini_count_context,
@@ -2037,7 +2046,7 @@ class VertexAITokenCounter(BaseTokenCounter):
                 return count_context_error_response(count_context, request_model, model_to_use)
             blocks_error: Final = unconvertible_messages_error(
                 request_view.messages, messages_format
-            ) or malformed_tool_result_text_count_error(messages, messages_format, resolved_deployment)
+            ) or malformed_messages_error(messages, messages_format, resolved_deployment)
             if blocks_error is not None:
                 return count_context_error_response(blocks_error, request_model, model_to_use)
 

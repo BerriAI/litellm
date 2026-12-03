@@ -364,6 +364,8 @@ class ModelInfo(MirroredPricingParams):
 
     max_embedding_batch_size: Annotated[int, Field(gt=0)] | None = None
 
+    batch_enqueued_token_limit: Annotated[int, Field(gt=0)] | None = None
+
     # deployments that set the same value share one provider encryption boundary, so encrypted reasoning
     # minted on one can be replayed to another (e.g. regional endpoints of one OpenAI organization)
     encrypted_content_boundary: Annotated[str, Field(min_length=1)] | None = None
@@ -398,7 +400,7 @@ class ModelInfo(MirroredPricingParams):
         # Define custom behavior for the 'in' operator
         return hasattr(self, key)
 
-    def get(self, key: str, default=None):
+    def get(self, key: str, default: object = None) -> object:
         # Custom .get() method to access attributes with a default value if the attribute doesn't exist
         return getattr(self, key, default)
 
@@ -770,7 +772,7 @@ class GenericLiteLLMParams(CredentialLiteLLMParams, CustomPricingLiteLLMParams):
         # Define custom behavior for the 'in' operator
         return hasattr(self, key)
 
-    def get(self, key: str, default=None):
+    def get(self, key: str, default: object = None) -> object:
         # Custom .get() method to access attributes with a default value if the attribute doesn't exist
         return getattr(self, key, default)
 
@@ -799,7 +801,7 @@ class LiteLLM_Params(GenericLiteLLMParams):
         # Define custom behavior for the 'in' operator
         return hasattr(self, key)
 
-    def get(self, key: str, default=None):
+    def get(self, key: str, default: object = None) -> object:
         # Custom .get() method to access attributes with a default value if the attribute doesn't exist
         return getattr(self, key, default)
 
