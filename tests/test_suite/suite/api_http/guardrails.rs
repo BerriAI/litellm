@@ -213,6 +213,51 @@ impl GuardrailWriteGate for Licence {
     }
 }
 
+/// The guardrail management routes over the real use cases and store of `pools`, behind the
+/// management authentication of the caller (the admin sample rig). The registry holds the real
+/// local driver `block_code_execution`; credentials are not used, so the secret store is a probe,
+/// and the license decisions of a write are `gate`'s.
+pub(crate) fn routes<Au, G>(pools: &PgPools, gate: G, auth: Au) -> Router
+where
+    Au: litellm_api_http::admin::extract::AdminAuthority,
+    G: GuardrailWriteGate + 'static,
+{
+    let registry = Arc::new(
+        StaticGuardrailRegistry::new()
+            .register(
+                &["block_code_execution"],
+                Arc::new(litellm_infra_guardrails_local::block_code::BlockCodeExecutionDriver::new()),
+            )
+            .unwrap(),
+    );
+    let runner = Arc::new(GuardrailRunner::new(
+        Arc::clone(&registry) as Arc<dyn GuardrailRegistry>,
+        Arc::new(LoopbackEgressProvider::new()),
+        Arc::new(NoAlerts),
+        Arc::new(NoopServiceMetrics),
+        Arc::new(SystemClock),
+    ));
+    let admin = GuardrailAdmin::new(
+        PgGuardrailAdmin::new(pools),
+        AdminServices {
+            registry: registry as Arc<dyn GuardrailRegistry>,
+            drivers: Arc::new(ManifestDrivers),
+            secrets: Arc::new(Secrets {
+                refuse: AtomicBool::new(false),
+            }),
+            gate: Arc::new(gate),
+            runner,
+            models: RequestModels(Arc::new(RefusingModels)),
+            ids: Arc::new(UlidGen),
+            default_timeout: Duration::from_secs(5),
+        },
+    );
+    router(GuardrailsApi {
+        auth,
+        admin: Arc::new(admin),
+    })
+}
+
 struct Site {
     _db: TestDb,
     pool: PgPool,

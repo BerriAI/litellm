@@ -1,0 +1,40 @@
+# The MCP settings documents (design §8.10.11): the platform document and one organization's,
+# each with the semantic filter and the sections. The platform and organization documents are one
+# row each, so every write after the first sends the version the last write answered. Only a
+# platform administrator writes them. `=tool-search` is the literal section the route names.
+
+[[step]]
+method = "PUT"
+path = "/admin/v1/mcp-settings/semantic-filter"
+caller = "platform"
+body = { enabled = false, top_k = 10, similarity_threshold = 0.3, min_tools = 20 }
+status = 200
+audit_rows = 1
+capture = { mcpset_platform_v = "version", mcpset_section = "=tool-search" }
+
+[[step]]
+method = "PUT"
+path = "/admin/v1/mcp-settings/${mcpset_section}"
+caller = "platform"
+if_match = "${mcpset_platform_v}"
+body = { default_on = false }
+status = 200
+audit_rows = 1
+
+[[step]]
+method = "PUT"
+path = "/admin/v1/organizations/${org}/mcp-settings/semantic-filter"
+caller = "platform"
+body = {}
+status = 200
+audit_rows = 1
+capture = { mcpset_org_v = "version" }
+
+[[step]]
+method = "PUT"
+path = "/admin/v1/organizations/${org}/mcp-settings/${mcpset_section}"
+caller = "platform"
+if_match = "${mcpset_org_v}"
+body = { default_on = false }
+status = 200
+audit_rows = 1

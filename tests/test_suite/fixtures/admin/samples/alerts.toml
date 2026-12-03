@@ -1,0 +1,77 @@
+# Alert channels, routes, silences and detector settings (design §8.22.6). The administrator of
+# the fixture organization owns a Slack channel (no license feature), routes and silences the
+# budget alerts of the organization to it and sets the organization's budget thresholds; the
+# platform administrator sets a platform detector. Every write is one audit row. A channel test
+# goes through a stand-in for the Slack delivery and is one audit row (`alert_channel.test`)
+# whatever the delivery result is. The email event settings are in `email-event-settings.toml`.
+
+[[step]]
+method = "POST"
+path = "/admin/v1/alert-channels"
+body = { kind = "slack", owner_org = "${org}", config = { webhook = "credential" } }
+status = 201
+audit_rows = 1
+capture = { alerts_channel = "id" }
+
+[[step]]
+method = "POST"
+path = "/admin/v1/alert-routes"
+body = { alert_type = "budget_alerts", scope = { type = "org", org_id = "${org}" }, channel_id = "${alerts_channel}" }
+status = 201
+audit_rows = 1
+capture = { alerts_route = "id" }
+
+[[step]]
+method = "POST"
+path = "/admin/v1/alert-silences"
+body = { alert_type = "budget_alerts", scope = { type = "org", org_id = "${org}" }, starts_at = "2031-01-01T00:00:00Z", ends_at = "2031-01-02T00:00:00Z", reason = "closure sample" }
+status = 201
+audit_rows = 1
+capture = { alerts_silence = "id" }
+
+[[step]]
+method = "PATCH"
+path = "/admin/v1/alert-detectors/${detector_budget}"
+body = { org_id = "${org}", settings = { thresholds_pct = [50, 80, 100] } }
+status = 200
+audit_rows = 1
+
+[[step]]
+method = "PATCH"
+path = "/admin/v1/alert-detectors/${detector_outage}"
+caller = "platform"
+body = { settings = { every_s = 60 } }
+status = 200
+audit_rows = 1
+
+[[step]]
+method = "POST"
+path = "/admin/v1/alert-channels/${alerts_channel}/test"
+body = {}
+status = 200
+audit_rows = 1
+
+[[step]]
+method = "PATCH"
+path = "/admin/v1/alert-channels/${alerts_channel}"
+body = { active = false }
+status = 200
+audit_rows = 1
+
+[[step]]
+method = "DELETE"
+path = "/admin/v1/alert-silences/${alerts_silence}"
+status = 204
+audit_rows = 1
+
+[[step]]
+method = "DELETE"
+path = "/admin/v1/alert-routes/${alerts_route}"
+status = 204
+audit_rows = 1
+
+[[step]]
+method = "DELETE"
+path = "/admin/v1/alert-channels/${alerts_channel}"
+status = 204
+audit_rows = 1

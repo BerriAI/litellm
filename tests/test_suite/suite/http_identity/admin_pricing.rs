@@ -47,7 +47,7 @@ pub(super) fn routes<Au: AdminAuthority>(base: &Base, auth: Au, edge: PublicEdge
     )
 }
 
-async fn seed_catalog(rig: &AdminRig) -> String {
+pub(super) async fn seed_catalog(rig: &AdminRig) -> String {
     let store = PgCatalogStore::new(&rig.base.pools, Arc::new(UlidGen));
     let document = parse_document(EMBEDDED_PRICE_CATALOG).unwrap();
     store
@@ -63,6 +63,23 @@ async fn seed_catalog(rig: &AdminRig) -> String {
         .active(DocKind::PriceCatalog)
         .await
         .unwrap()
+        .unwrap()
+        .id
+        .to_string()
+}
+
+/// A second price catalog version that is stored and not active.
+pub(super) async fn seed_changed_catalog(rig: &AdminRig) -> String {
+    let store = PgCatalogStore::new(&rig.base.pools, Arc::new(UlidGen));
+    let changed = catalog_with_changed_price().unwrap();
+    store
+        .upsert_embedded(
+            DocKind::PriceCatalog,
+            &changed,
+            &parse_document(&changed).unwrap(),
+            &[],
+        )
+        .await
         .unwrap()
         .id
         .to_string()
@@ -385,19 +402,7 @@ async fn catalog_versions_are_listed_switched_and_refreshed_by_the_platform_only
     let rig = AdminRig::new("catalog_versions_http").await;
     let admin = platform_admin(&rig).await;
     let first = seed_catalog(&rig).await;
-    let store = PgCatalogStore::new(&rig.base.pools, Arc::new(UlidGen));
-    let changed = catalog_with_changed_price().unwrap();
-    let second = store
-        .upsert_embedded(
-            DocKind::PriceCatalog,
-            &changed,
-            &parse_document(&changed).unwrap(),
-            &[],
-        )
-        .await
-        .unwrap()
-        .id
-        .to_string();
+    let second = seed_changed_catalog(&rig).await;
     let list = admin
         .get("/admin/v1/catalog-versions?doc_kind=price_catalog&limit=1")
         .send(&rig.app)

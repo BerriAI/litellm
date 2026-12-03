@@ -7,8 +7,12 @@
 use std::collections::BTreeMap;
 
 use http::Method;
+use jiff::SignedDuration;
+use litellm_domain::ids::LicenseId;
+use litellm_test_suite::http_fixture::HttpFixture;
 use litellm_test_suite::workspace_root;
 use serde_json::{Value, json};
+use ulid::Ulid;
 
 use super::admin_identity::{AdminRig, Browser, MASTER};
 use super::admin_models::ensure_kek;
@@ -172,6 +176,49 @@ async fn run(case: &str) -> (AdminRig, Vec<String>) {
         ("team".to_owned(), rig.base.team.to_string()),
         ("canary".to_owned(), CANARY.to_owned()),
     ]);
+    vars.insert(
+        "license_envelope".to_owned(),
+        String::from_utf8(
+            rig.base
+                .license_envelope(&["scim", "jwt_auth", "jwt_key_mapping"])
+                .await,
+        )
+        .unwrap(),
+    );
+    vars.insert(
+        "srl_envelope".to_owned(),
+        String::from_utf8(rig.base.srl_envelope(3, LicenseId::new(Ulid::new()))).unwrap(),
+    );
+    vars.insert(
+        "in_one_hour".to_owned(),
+        (rig.base.pg_now().await + SignedDuration::from_hours(1)).to_string(),
+    );
+    vars.insert(
+        "in_one_day".to_owned(),
+        (rig.base.pg_now().await + SignedDuration::from_hours(24)).to_string(),
+    );
+    vars.insert("kind_team".to_owned(), "team".to_owned());
+    // Path segments the management document spells as a template: a sample names them by variable.
+    vars.insert("kind_integration".to_owned(), "integration".to_owned());
+    vars.insert("detector_budget".to_owned(), "budget_alerts".to_owned());
+    vars.insert("detector_outage".to_owned(), "outage".to_owned());
+    vars.insert(
+        "catalog_first".to_owned(),
+        super::admin_pricing::seed_catalog(&rig).await,
+    );
+    vars.insert(
+        "catalog_second".to_owned(),
+        super::admin_pricing::seed_changed_catalog(&rig).await,
+    );
+    super::admin_budgets::account(&rig).await;
+    vars.insert("webhook".to_owned(), rig.webhook.endpoint());
+    rig.base.grant(&["scoped_policies"]).await;
+    // A listener that answers a connection check; it lives as long as the run.
+    let upstream = HttpFixture::start(None).await.unwrap();
+    vars.insert(
+        "upstream".to_owned(),
+        format!("http://127.0.0.1:{}/", upstream.port()),
+    );
     let mut responses = Vec::new();
     let mut failures: Vec<String> = Vec::new();
     for (index, step) in steps().into_iter().enumerate() {
@@ -218,6 +265,12 @@ async fn run(case: &str) -> (AdminRig, Vec<String>) {
         let response_headers = response.headers().clone();
         let reply = body_json_or_null(response).await;
         let after = audit_rows(&rig).await;
+        if path.starts_with("/admin/v1/licenses")
+            || path.starts_with("/admin/v1/license-revocations")
+        {
+            // An import does not publish the evaluation: the entitlements apply from here on.
+            rig.base.evaluate().await;
+        }
         responses.push(reply.to_string());
         if status != step.status {
             failures.push(format!(

@@ -1,0 +1,25 @@
+# Subscription accounts (design §8.23.20): a fixed monthly fee of an organization's provider
+# account.
+
+[[step]]
+method = "POST"
+path = "/admin/v1/subscription-accounts"
+headers = { idempotency-key = "closure-sa-create" }
+body = { org_id = "${org}", name = "closure-plan", provider = "chatgpt", account_id = "closure-acct-1", label = "Pro", monthly_fee = "20.00", currency = "EUR", billing_period_start = "2026-01-31" }
+status = 201
+audit_rows = 1
+capture = { sa_account = "id", sa_etag = "@etag" }
+
+[[step]]
+method = "PATCH"
+path = "/admin/v1/subscription-accounts/${sa_account}"
+if_match = "${sa_etag}"
+body = { monthly_fee = "25.50" }
+status = 200
+audit_rows = 1
+
+[[step]]
+method = "DELETE"
+path = "/admin/v1/subscription-accounts/${sa_account}"
+status = 204
+audit_rows = 1

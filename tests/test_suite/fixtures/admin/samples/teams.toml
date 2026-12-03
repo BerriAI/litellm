@@ -1,0 +1,166 @@
+# Teams, their members and the projects of a team (design §8.11.2), as the administrator of the
+# fixture organization. The users are created by the platform scope: user creation is platform-wide.
+
+[[step]]
+method = "POST"
+path = "/admin/v1/teams"
+body = { org_id = "${org}", name = "closure-team" }
+status = 201
+audit_rows = 1
+capture = { teams_team = "id" }
+
+[[step]]
+method = "POST"
+path = "/admin/v1/users"
+caller = "platform"
+body = { email = "closure-team-a@example.test" }
+status = 201
+audit_rows = 1
+capture = { teams_user_a = "id" }
+
+[[step]]
+method = "POST"
+path = "/admin/v1/users"
+caller = "platform"
+body = { email = "closure-team-b@example.test" }
+status = 201
+audit_rows = 1
+capture = { teams_user_b = "id" }
+
+[[step]]
+method = "POST"
+path = "/admin/v1/users"
+caller = "platform"
+body = { email = "closure-team-c@example.test" }
+status = 201
+audit_rows = 1
+capture = { teams_user_c = "id" }
+
+[[step]]
+method = "POST"
+path = "/admin/v1/teams/${teams_team}/members"
+body = { user_id = "${teams_user_a}", role = "member" }
+status = 201
+audit_rows = 1
+capture = { teams_member = "id" }
+
+[[step]]
+method = "GET"
+path = "/admin/v1/teams/${teams_team}/members"
+status = 200
+audit_rows = 0
+capture = { teams_member_version = "items.0.version" }
+
+[[step]]
+method = "PATCH"
+path = "/admin/v1/teams/${teams_team}/members/${teams_member}"
+headers = { if-match = "${teams_member_version}" }
+body = { role = "viewer" }
+status = 200
+audit_rows = 1
+
+[[step]]
+method = "DELETE"
+path = "/admin/v1/teams/${teams_team}/members/${teams_member}"
+status = 200
+audit_rows = 1
+
+# One audit row per member added.
+[[step]]
+method = "POST"
+path = "/admin/v1/teams/${teams_team}/members/bulk"
+headers = { idempotency-key = "closure-team-bulk-1" }
+body = { members = [{ user_id = "${teams_user_b}", role = "member" }, { user_id = "${teams_user_c}", role = "member" }] }
+status = 201
+audit_rows = 2
+
+[[step]]
+method = "POST"
+path = "/admin/v1/projects"
+body = { team_id = "${teams_team}", name = "closure-project" }
+status = 201
+audit_rows = 1
+capture = { teams_project = "id" }
+
+[[step]]
+method = "GET"
+path = "/admin/v1/projects/${teams_project}"
+status = 200
+audit_rows = 0
+capture = { teams_project_version = "version" }
+
+[[step]]
+method = "PATCH"
+path = "/admin/v1/projects/${teams_project}"
+headers = { if-match = "${teams_project_version}" }
+body = { name = "closure-project-renamed" }
+status = 200
+audit_rows = 1
+capture = { teams_project_version_renamed = "version" }
+
+[[step]]
+method = "PUT"
+path = "/admin/v1/projects/${teams_project}/limit-policy"
+headers = { if-match = "${teams_project_version_renamed}" }
+body = {}
+status = 200
+audit_rows = 1
+
+[[step]]
+method = "DELETE"
+path = "/admin/v1/projects/${teams_project}"
+status = 204
+audit_rows = 1
+
+[[step]]
+method = "GET"
+path = "/admin/v1/teams/${teams_team}"
+status = 200
+audit_rows = 0
+capture = { teams_version = "version" }
+
+[[step]]
+method = "PATCH"
+path = "/admin/v1/teams/${teams_team}"
+headers = { if-match = "${teams_version}" }
+body = { name = "closure-team-renamed", joinable = true }
+status = 200
+audit_rows = 1
+capture = { teams_version_joinable = "version" }
+
+# The administrator of the organization is a member of it, so the open team admits them.
+[[step]]
+method = "POST"
+path = "/admin/v1/teams/${teams_team}/join"
+status = 201
+audit_rows = 1
+
+[[step]]
+method = "POST"
+path = "/admin/v1/teams/${teams_team}/block"
+headers = { if-match = "${teams_version_joinable}" }
+status = 200
+audit_rows = 1
+capture = { teams_version_blocked = "version" }
+
+[[step]]
+method = "POST"
+path = "/admin/v1/teams/${teams_team}/unblock"
+headers = { if-match = "${teams_version_blocked}" }
+status = 200
+audit_rows = 1
+capture = { teams_version_unblocked = "version" }
+
+[[step]]
+method = "PUT"
+path = "/admin/v1/teams/${teams_team}/limit-policy"
+headers = { if-match = "${teams_version_unblocked}" }
+body = {}
+status = 200
+audit_rows = 1
+
+[[step]]
+method = "DELETE"
+path = "/admin/v1/teams/${teams_team}"
+status = 200
+audit_rows = 1

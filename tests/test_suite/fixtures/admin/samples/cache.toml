@@ -1,0 +1,20 @@
+# Cache administration, platform administrators only (design §8.23.26): the removal of one entry
+# and the retirement of one team's namespace. Both are one audit row; the flush carries an
+# Idempotency-Key. The key names no entry that exists, which removes nothing and is not an error.
+
+[[step]]
+method = "POST"
+path = "/admin/v1/cache/keys:delete"
+caller = "platform"
+body = { cache_key = "${team}:0000000000000000000000000000000000000000000000000000000000000000" }
+status = 204
+audit_rows = 1
+
+[[step]]
+method = "POST"
+path = "/admin/v1/cache/flush"
+caller = "platform"
+headers = { idempotency-key = "samples-cache-flush-1" }
+body = { namespace = "${team}" }
+status = 200
+audit_rows = 1

@@ -1,0 +1,161 @@
+# MCP servers (design §8.10.15): registration, update, public listing, review of submissions,
+# import, the two connection probes, pin and unpin, drafts, OpenAPI specifications and deletion.
+# The upstream is the rig's probe (it lists one tool, `echo`) and the specification host its fetcher
+# (it serves one OpenAPI document), so no step reaches a network. A draft lives in Redis only and a
+# probe changes nothing, so those steps write no audit row.
+
+[[step]]
+method = "POST"
+path = "/admin/v1/mcp-servers"
+body = { owner_org = "${org}", name = "mcpsrv_main", transport = "http", url = "https://mcp.example.test/main", auth = { kind = "none" } }
+status = 201
+audit_rows = 1
+capture = { mcpsrv_main = "id", mcpsrv_main_v = "version" }
+
+[[step]]
+method = "PUT"
+path = "/admin/v1/mcp-servers/${mcpsrv_main}"
+if_match = "${mcpsrv_main_v}"
+body = { owner_org = "${org}", name = "mcpsrv_main", transport = "http", url = "https://mcp.example.test/main", auth = { kind = "none" }, forward_headers = [], settings = { timeout_ms = 20000 } }
+status = 200
+audit_rows = 1
+capture = { mcpsrv_main_v = "version" }
+
+[[step]]
+method = "POST"
+path = "/admin/v1/mcp-servers/${mcpsrv_main}/pin"
+body = {}
+status = 200
+audit_rows = 1
+
+[[step]]
+method = "DELETE"
+path = "/admin/v1/mcp-servers/${mcpsrv_main}/pin"
+status = 204
+audit_rows = 1
+
+# Only a platform administrator lists a global server publicly: the organization administrator and
+# the platform administrator are both refused for an organization's server (authz `McpMakePublic`).
+[[step]]
+method = "POST"
+path = "/admin/v1/mcp-servers"
+caller = "platform"
+body = { name = "mcpsrv_global", transport = "http", url = "https://mcp.example.test/global", auth = { kind = "none" } }
+status = 201
+audit_rows = 1
+capture = { mcpsrv_global = "id", mcpsrv_global_v = "version" }
+
+[[step]]
+method = "PATCH"
+path = "/admin/v1/mcp-servers/${mcpsrv_global}"
+caller = "platform"
+if_match = "${mcpsrv_global_v}"
+body = { public_listing = true }
+status = 200
+audit_rows = 1
+
+# A platform administrator submits into the organization (the organization administrator may
+# review, not submit); the organization administrator approves one and rejects the other.
+[[step]]
+method = "POST"
+path = "/admin/v1/mcp-server-submissions"
+caller = "platform"
+body = { owner_org = "${org}", name = "mcpsrv_sub_ok", transport = "http", url = "https://mcp.example.test/sub-ok", auth = { kind = "none" } }
+status = 201
+audit_rows = 1
+capture = { mcpsrv_sub_ok = "id" }
+
+[[step]]
+method = "POST"
+path = "/admin/v1/mcp-server-submissions/${mcpsrv_sub_ok}/approve"
+body = { notes = "reviewed" }
+status = 200
+audit_rows = 1
+
+[[step]]
+method = "POST"
+path = "/admin/v1/mcp-server-submissions"
+caller = "platform"
+body = { owner_org = "${org}", name = "mcpsrv_sub_no", transport = "http", url = "https://mcp.example.test/sub-no", auth = { kind = "none" } }
+status = 201
+audit_rows = 1
+capture = { mcpsrv_sub_no = "id" }
+
+[[step]]
+method = "POST"
+path = "/admin/v1/mcp-server-submissions/${mcpsrv_sub_no}/reject"
+body = { notes = "not needed" }
+status = 200
+audit_rows = 1
+
+[[step]]
+method = "POST"
+path = "/admin/v1/mcp-servers:import"
+body = { servers = [{ owner_org = "${org}", name = "mcpsrv_imported", transport = "http", url = "https://mcp.example.test/imported", auth = { kind = "none" } }] }
+status = 201
+audit_rows = 1
+
+[[step]]
+method = "POST"
+path = "/admin/v1/mcp-servers:test-connection"
+body = { server = { owner_org = "${org}", name = "mcpsrv_probe", transport = "http", url = "https://mcp.example.test/probe", auth = { kind = "none" } } }
+status = 200
+audit_rows = 0
+
+[[step]]
+method = "POST"
+path = "/admin/v1/mcp-servers:test-list-tools"
+body = { server_id = "${mcpsrv_main}" }
+status = 200
+audit_rows = 0
+
+[[step]]
+method = "POST"
+path = "/admin/v1/mcp-server-drafts"
+body = { owner_org = "${org}", name = "mcpsrv_drafted", transport = "http", url = "https://mcp.example.test/drafted", auth = { kind = "none" } }
+status = 201
+audit_rows = 0
+capture = { mcpsrv_draft_saved = "id" }
+
+[[step]]
+method = "POST"
+path = "/admin/v1/mcp-server-drafts/${mcpsrv_draft_saved}/save"
+body = { owner_org = "${org}", name = "mcpsrv_drafted", transport = "http", url = "https://mcp.example.test/drafted", auth = { kind = "none" } }
+status = 201
+audit_rows = 1
+
+[[step]]
+method = "POST"
+path = "/admin/v1/mcp-server-drafts"
+body = { owner_org = "${org}", name = "mcpsrv_discarded", transport = "http", url = "https://mcp.example.test/discarded", auth = { kind = "none" } }
+status = 201
+audit_rows = 0
+capture = { mcpsrv_draft_discarded = "id" }
+
+[[step]]
+method = "DELETE"
+path = "/admin/v1/mcp-server-drafts/${mcpsrv_draft_discarded}"
+status = 204
+audit_rows = 0
+
+[[step]]
+method = "POST"
+path = "/admin/v1/mcp-openapi-specs"
+body = { owner_org = "${org}", name = "mcpspec_pets", url = "https://specs.example.test/pets.yaml" }
+status = 201
+audit_rows = 1
+capture = { mcpspec = "id", mcpspec_v = "version" }
+
+[[step]]
+method = "POST"
+path = "/admin/v1/mcp-openapi-specs/${mcpspec}/refresh"
+if_match = "${mcpspec_v}"
+body = {}
+status = 200
+audit_rows = 1
+
+[[step]]
+method = "DELETE"
+path = "/admin/v1/mcp-servers/${mcpsrv_main}"
+status = 204
+audit_rows = 1
