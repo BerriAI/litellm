@@ -95,7 +95,11 @@ from litellm.llms.deepgram.common_utils import (
     deepgram_speak_requested_model,
     deepgram_speak_websocket_target,
 )
-from litellm.llms.fal_ai.cost_calculator import fal_ai_passthrough_cost, fal_ai_queue_base
+from litellm.llms.fal_ai.cost_calculator import (
+    fal_ai_passthrough_bills_from_result,
+    fal_ai_passthrough_cost,
+    fal_ai_queue_base,
+)
 from litellm.llms.nvidia_nim.passthrough.transformation import nvidia_nim_model_group_in_path
 from litellm.llms.openai.common_utils import OpenAIError as LiteLLMOpenAIError
 from litellm.llms.openai.common_utils import is_openai_agents_api_path, openai_api_resource
@@ -866,6 +870,7 @@ async def fal_ai_proxy_route(
     upstream_endpoint: Final = _fal_upstream_endpoint(updated_url)
     if (
         "/requests/" not in upstream_endpoint
+        and not fal_ai_passthrough_bills_from_result(upstream_endpoint)
         and fal_ai_passthrough_cost(upstream_endpoint, await read_request_body(request)) is None
     ):
         raise HTTPException(
@@ -4044,18 +4049,39 @@ async def openai_passthrough_poll_headers(base_target_url: str) -> Mapping[str, 
     return None if api_key is None else openai_api_key_headers(api_key)
 
 
+async def fal_ai_passthrough_poll_headers(base_target_url: str) -> Mapping[str, str] | None:
+    api_key: Final = passthrough_endpoint_router.get_credentials(custom_llm_provider="fal_ai", region_name=None)
+    return None if api_key is None else {"Authorization": f"Key {api_key}"}
+
+
 _VERTEX_INTERACTIONS_TARGET: Final = re.compile(
     r"/projects/(?P<project>[^/]+)/locations/(?P<location>[^/]+)/interactions"
 )
 
 
+def _same_origin(url: httpx.URL, base_url: str) -> bool:
+    base: Final = httpx.URL(base_url)
+    return (url.scheme, url.host, url.port) == (base.scheme, base.host, base.port)
+
+
+def _is_vertex_interactions_host(url: httpx.URL, location: str) -> bool:
+    try:
+        return _same_origin(url, get_vertex_base_url(location))
+    except ValueError:
+        return False
+
+
 async def interactions_passthrough_poll_headers(url: httpx.URL) -> Mapping[str, str] | None:
     vertex_target: Final = _VERTEX_INTERACTIONS_TARGET.search(url.path)
     if vertex_target is None:
+        if not _same_origin(url, os.getenv("GEMINI_API_BASE") or "https://generativelanguage.googleapis.com"):
+            return None
         gemini_api_key: Final = passthrough_endpoint_router.get_credentials(
             custom_llm_provider=litellm.LlmProviders.GEMINI.value, region_name=None
         )
         return None if gemini_api_key is None else {"x-goog-api-key": gemini_api_key}
+    if not _is_vertex_interactions_host(url, vertex_target["location"]):
+        return None
     vertex_credentials: Final = passthrough_endpoint_router.get_vertex_credentials(
         project_id=vertex_target["project"], location=vertex_target["location"]
     )
