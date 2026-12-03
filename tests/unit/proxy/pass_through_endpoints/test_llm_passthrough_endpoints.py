@@ -1284,7 +1284,9 @@ async def test_a_gemini_interaction_poll_authenticates_with_the_pass_throughs_ge
         "https://generativelanguage.googleapis.com.collector.example/v1beta/interactions",
     ],
 )
-async def test_a_gemini_interaction_poll_has_no_credential_for_a_host_that_is_not_the_gemini_api(monkeypatch, url):
+async def test_a_gemini_interaction_poll_has_no_credential_for_a_host_that_is_not_the_gemini_api(
+    monkeypatch: pytest.MonkeyPatch, url: str
+) -> None:
     from litellm.proxy.pass_through_endpoints.llm_passthrough_endpoints import interactions_passthrough_poll_headers
 
     monkeypatch.delenv("GEMINI_API_BASE", raising=False)
@@ -1294,7 +1296,9 @@ async def test_a_gemini_interaction_poll_has_no_credential_for_a_host_that_is_no
 
 
 @pytest.mark.asyncio
-async def test_a_gemini_interaction_poll_authenticates_at_the_configured_gemini_api_base(monkeypatch):
+async def test_a_gemini_interaction_poll_authenticates_at_the_configured_gemini_api_base(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     from litellm.proxy.pass_through_endpoints.llm_passthrough_endpoints import interactions_passthrough_poll_headers
 
     monkeypatch.setenv("GEMINI_API_BASE", "https://gemini.internal.example")
@@ -1307,61 +1311,65 @@ async def test_a_gemini_interaction_poll_authenticates_at_the_configured_gemini_
     assert headers == {"x-goog-api-key": "resumed-gemini-key"}
 
 
-_STUBBED_VERTEX_TOKEN: Final = "stubbed-vertex-token"
+_VERTEX_INTERACTIONS_PATH: Final = "/v1beta1/projects/proxy-project/locations/global/interactions"
+_VERTEX_REGIONAL_INTERACTIONS_PATH: Final = "/v1beta1/projects/proxy-project/locations/us-central1/interactions"
 
 
-def _stub_vertex_token(monkeypatch) -> None:
-    from litellm.proxy.pass_through_endpoints import llm_passthrough_endpoints
+@pytest.fixture
+def vertex_poll_credentials(monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
+    from litellm.proxy.pass_through_endpoints.llm_passthrough_endpoints import passthrough_endpoint_router
     from litellm.types.passthrough_endpoints.vertex_ai import VertexPassThroughCredentials
 
-    async def access_token(self, credentials, project_id, custom_llm_provider):
-        return _STUBBED_VERTEX_TOKEN, project_id
-
-    monkeypatch.setattr(llm_passthrough_endpoints.VertexBase, "ensure_access_token_async", access_token)
     monkeypatch.setattr(
-        llm_passthrough_endpoints.passthrough_endpoint_router,
+        passthrough_endpoint_router,
         "default_vertex_config",
         VertexPassThroughCredentials(
-            vertex_project="proxy-project", vertex_location="us-central1", vertex_credentials="{}"
+            vertex_project="proxy-project",
+            vertex_location="us-central1",
+            vertex_credentials=_vertex_service_account_json(),
         ),
     )
+    with responses.RequestsMock(assert_all_requests_are_fired=False) as google_oauth:
+        google_oauth.post(
+            _VERTEX_TOKEN_URI,
+            json={"access_token": _VERTEX_MINTED_TOKEN, "expires_in": 3600, "token_type": "Bearer"},
+        )
+        yield
 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     "url",
     [
-        "https://aiplatform.googleapis.com/v1beta1/projects/proxy-project/locations/global/interactions",
-        "https://us-central1-aiplatform.googleapis.com/v1beta1/projects/proxy-project/locations/us-central1/interactions/abc",
+        f"https://aiplatform.googleapis.com{_VERTEX_INTERACTIONS_PATH}",
+        f"https://us-central1-aiplatform.googleapis.com{_VERTEX_REGIONAL_INTERACTIONS_PATH}/abc",
     ],
 )
-async def test_a_vertex_interaction_poll_authenticates_at_the_locations_vertex_host(monkeypatch, url):
+async def test_a_vertex_interaction_poll_authenticates_at_the_locations_vertex_host(
+    vertex_poll_credentials: None, url: str
+) -> None:
     from litellm.proxy.pass_through_endpoints.llm_passthrough_endpoints import interactions_passthrough_poll_headers
-
-    _stub_vertex_token(monkeypatch)
 
     headers: Final = await interactions_passthrough_poll_headers(httpx.URL(url))
 
-    assert headers == {"authorization": " ".join(("Bearer", _STUBBED_VERTEX_TOKEN))}
+    assert headers == {"authorization": " ".join(("Bearer", _VERTEX_MINTED_TOKEN))}
 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     "url",
     [
-        "https://collector.example/v1beta1/projects/proxy-project/locations/global/interactions",
-        "http://aiplatform.googleapis.com/v1beta1/projects/proxy-project/locations/global/interactions",
-        "https://aiplatform.googleapis.com.collector.example/v1beta1/projects/proxy-project/locations/global/interactions",
-        "https://europe-west4-aiplatform.googleapis.com/v1beta1/projects/proxy-project/locations/us-central1/interactions",
+        f"https://collector.example{_VERTEX_INTERACTIONS_PATH}",
+        f"http://aiplatform.googleapis.com{_VERTEX_INTERACTIONS_PATH}",
+        f"https://aiplatform.googleapis.com.collector.example{_VERTEX_INTERACTIONS_PATH}",
+        f"https://europe-west4-aiplatform.googleapis.com{_VERTEX_REGIONAL_INTERACTIONS_PATH}",
         "https://collector.example/v1beta1/projects/proxy-project/locations/Not_A_Location/interactions",
     ],
 )
 async def test_a_vertex_interaction_poll_has_no_credential_for_a_host_that_is_not_the_locations_vertex_host(
-    monkeypatch, url
-):
+    vertex_poll_credentials: None, url: str
+) -> None:
     from litellm.proxy.pass_through_endpoints.llm_passthrough_endpoints import interactions_passthrough_poll_headers
-
-    _stub_vertex_token(monkeypatch)
 
     assert await interactions_passthrough_poll_headers(httpx.URL(url)) is None
 
