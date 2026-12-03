@@ -238,11 +238,12 @@ async def test_master_key_cached_by_one_end_user_carries_none_of_their_limits_to
         params={"end_user_id": "large"},
     )
 
+    already_running: Final = asyncio.all_tasks()
     first: Final = await auth_identity.project(
         _Outcome(identity=RustIdentity.MasterKey(hash="master-hash", end_user=small)),  # pyright: ignore[reportArgumentType]  # outcome double
         host,
     )
-    _ = await asyncio.gather(*(asyncio.all_tasks() - {asyncio.current_task()}))
+    _ = await asyncio.gather(*(asyncio.all_tasks() - already_running))
     cached: Final = await host.user_api_key_cache.async_get_cache(
         key=AuthObject.virtual_key("master-hash"), model_type=UserAPIKeyAuth
     )
