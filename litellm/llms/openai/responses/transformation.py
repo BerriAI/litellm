@@ -364,13 +364,6 @@ def _bundled_openai_reasoning_models() -> frozenset[str]:
     )
 
 
-def _is_catalogued_model(cost_map_key: str) -> bool:
-    """Whether the cost map describes the model, as opposed to holding the row a Router deployment registers
-    for a model the map has never listed, which names no provider and so says nothing about reasoning."""
-    entry: Final = litellm.model_cost.get(cost_map_key)
-    return entry is not None and entry.get("litellm_provider") is not None
-
-
 class _DeleteResponseBody(TypedDict):
     """Decoded body of the Responses API delete call."""
 
@@ -485,7 +478,7 @@ class OpenAIResponsesAPIConfig(BaseResponsesAPIConfig):
 
     @staticmethod
     def supports_reasoning_param(model: str) -> bool:
-        from litellm.utils import get_model_info_helper
+        from litellm.utils import catalog_with_runtime_registrations, get_model_info_helper
 
         try:
             info: Final = get_model_info_helper(
@@ -498,7 +491,7 @@ class OpenAIResponsesAPIConfig(BaseResponsesAPIConfig):
             return declared
         if info["key"] in _bundled_openai_reasoning_models():
             return True
-        return not _is_catalogued_model(info["key"])
+        return info["key"] not in catalog_with_runtime_registrations()
 
     @staticmethod
     def _is_known_non_reasoning_model(model: str) -> bool:

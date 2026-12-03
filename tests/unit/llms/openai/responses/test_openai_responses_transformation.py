@@ -3479,21 +3479,26 @@ class TestReasoningFollowsModelSupport:
         assert "reasoning" not in mapped
 
     @pytest.mark.parametrize(
-        "model_info",
-        [{}, {"max_input_tokens": 200000}],
+        "deployments",
+        [
+            (("my-custom-reasoning-model", {}),),
+            (("my-custom-reasoning-model", {"model_info": {"max_input_tokens": 200000}}),),
+            (("first-alias", {}), ("second-alias", {})),
+        ],
     )
     def test_a_router_deployment_of_an_unlisted_model_keeps_reasoning(
-        self, local_model_cost_map, monkeypatch, model_info
+        self, local_model_cost_map, monkeypatch, deployments
     ):
         monkeypatch.setattr(litellm, "drop_params", False)
         model: Final = "my-custom-reasoning-model"
         litellm.Router(
             model_list=[
                 {
-                    "model_name": model,
+                    "model_name": model_name,
                     "litellm_params": {"model": f"openai/{model}", "api_key": "x", "api_base": "http://127.0.0.1:9"},
-                    "model_info": model_info,
+                    **fields,
                 }
+                for model_name, fields in deployments
             ]
         )
         mapped = OpenAIResponsesAPIConfig().map_openai_params(
