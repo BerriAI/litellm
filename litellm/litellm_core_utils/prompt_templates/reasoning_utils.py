@@ -235,6 +235,17 @@ def native_redacted_thinking_data(data: str) -> str:
     return _converse_wrapped_payload(data) or data
 
 
+_OPENAI_REDACTED_REASONING_TAG: Final = b"rsn_"
+
+
+def is_openai_redacted_reasoning(data: str) -> bool:
+    """Whether a redacted_thinking block's `data` is the `redactedContent` an OpenAI GPT model returned on Converse."""
+    try:
+        return base64.b64decode(data, validate=True).startswith(_OPENAI_REDACTED_REASONING_TAG)
+    except (binascii.Error, ValueError):
+        return False
+
+
 def converse_redacted_content(data: str) -> str:
     """The `redactedContent` Bedrock Converse expects for a redacted_thinking block's `data`."""
     return base64.b64encode(native_redacted_thinking_data(data).encode()).decode()

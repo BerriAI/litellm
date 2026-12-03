@@ -91,6 +91,7 @@ from .common_utils import (
 )
 from .image_handling import convert_url_to_base64, is_pdf_media_type
 from .json_schema_utils import schema_with_root_ref_resolved, schema_without_unreferenced_defs
+from .reasoning_utils import is_openai_redacted_reasoning
 
 
 def default_pt(messages):
@@ -6145,7 +6146,7 @@ class BedrockConverseMessagesProcessor:
                 )
             )
             for thinking_block in thinking_blocks
-            if not (reasoning_target != "other" and is_encrypted_reasoning_block(thinking_block))
+            if not (reasoning_target == "claude" and is_encrypted_reasoning_block(thinking_block))
             and not (drop_signed and BedrockConverseMessagesProcessor._is_signed(thinking_block))
         ]
 
@@ -6174,9 +6175,13 @@ class BedrockConverseMessagesProcessor:
         reasoning_target: BedrockConverseReasoningTarget,
     ) -> BedrockConverseReasoningContentBlock:
         match thinking_block, reasoning_target:
-            case {"type": "redacted_thinking", "data": str() as data}, "claude" if data.strip():
+            case {"type": "redacted_thinking", "data": str() as data}, "claude" if data.strip() and not (
+                is_openai_redacted_reasoning(data)
+            ):
                 return BedrockConverseReasoningContentBlock(redactedContent=converse_redacted_content(data))
-            case {"type": "redacted_thinking", "data": str() as data}, "openai_gpt" if data.strip():
+            case {"type": "redacted_thinking", "data": str() as data}, "openai_gpt" if is_openai_redacted_reasoning(
+                data
+            ):
                 return BedrockConverseReasoningContentBlock(redactedContent=data)
             case {"signature": signature}, _ if signature is not None:
                 return BedrockConverseReasoningContentBlock(

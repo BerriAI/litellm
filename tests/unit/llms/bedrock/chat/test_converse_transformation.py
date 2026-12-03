@@ -1873,9 +1873,12 @@ async def test_transform_request_replays_redacted_thinking_only_to_claude(
     }
 
 
-# Synthetic stand-in shaped like the redactedContent Converse returned for openai.gpt-6-luna and
-# openai.gpt-5.6-luna in November 2026: base64 of ASCII text holding underscores, which is never base64 itself
-_GPT_REDACTED_CONTENT: Final = base64.b64encode(b"abc_" + base64.b64encode(b"synthetic gpt reasoning")).decode()
+# Synthetic stand-in shaped like the redactedContent every openai.gpt-* model returned on Converse in us-east-1 on
+# 2026-12-03: base64 of ASCII "rsn_<base64>"
+_GPT_REDACTED_CONTENT: Final = base64.b64encode(b"rsn_" + base64.b64encode(b"synthetic gpt reasoning")).decode()
+_CLAUDE_REDACTED_CONTENT: Final = base64.b64encode(
+    b"EmwKAhgBEgy3va3pzix/LafPsn4aDFIT2Xlxh0L5L8rLVyIwxtE3rAFBa8cr3qpP"
+).decode()
 
 
 @pytest.mark.asyncio
@@ -1890,8 +1893,10 @@ _GPT_REDACTED_CONTENT: Final = base64.b64encode(b"abc_" + base64.b64encode(b"syn
         (_APPLICATION_PROFILE_ARN, {"base_model": "openai.gpt-6-luna"}, True),
         (_APPLICATION_PROFILE_ARN, {"base_model": "bedrock/us.openai.gpt-5.6-luna"}, True),
         ("arn:aws:bedrock:us-west-2:123456789012:provisioned-model/abc123", {"base_model": "openai.gpt-6-luna"}, True),
-        ("us.openai.gpt-5.5", {}, False),
+        ("us.openai.gpt-5.5", {}, True),
+        ("global.openai.gpt-5.4", {}, True),
         ("openai.gpt-oss-120b-1:0", {}, False),
+        ("us.xai.grok-4.7", {}, False),
         (_APPLICATION_PROFILE_ARN, {"base_model": "openai.gpt-oss-120b-1:0"}, False),
         ("us.amazon.nova-pro-v1:0", {}, False),
         ("us.amazon.nova-pro-v1:0", {"base_model": "openai.gpt-6-luna"}, False),
@@ -1920,6 +1925,36 @@ async def test_transform_request_replays_openai_gpt_redacted_reasoning_exactly_a
         if replays_redacted
         else [{"text": "hello"}],
     }
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("use_async", [False, True])
+@pytest.mark.parametrize(
+    ("model", "redacted_content"),
+    [
+        ("us.openai.gpt-6-luna", _CLAUDE_REDACTED_CONTENT),
+        ("us.openai.gpt-5.5", _CLAUDE_REDACTED_CONTENT),
+        ("us.anthropic.claude-sonnet-4-5-20250929-v1:0", _GPT_REDACTED_CONTENT),
+    ],
+)
+async def test_transform_request_drops_redacted_reasoning_another_model_family_returned(
+    use_async: bool, model: str, redacted_content: str
+):
+    """Claude and GPT on Converse each 400 on redactedContent the other family returned, so each only gets its own back."""
+    config: Final = AmazonConverseConfig()
+    returned_blocks: Final = config._transform_thinking_blocks([{"redactedContent": redacted_content}])
+    messages: Final = [
+        {"role": "user", "content": "hi"},
+        {"role": "assistant", "content": "hello", "thinking_blocks": returned_blocks},
+        {"role": "user", "content": "again"},
+    ]
+    kwargs: Final = dict(model=model, messages=messages, optional_params={}, litellm_params={})
+
+    request: Final = (
+        await config._async_transform_request(**kwargs) if use_async else config._transform_request(**kwargs)
+    )
+
+    assert request["messages"][1] == {"role": "assistant", "content": [{"text": "hello"}]}
 
 
 def test_transform_request_drops_lookaround_regex_around_pre_formatted_tool_blocks():

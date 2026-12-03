@@ -79,7 +79,6 @@ _ERROR_REQUEST_URL: Final = "https://docs.litellm.ai/docs"
 _OPENAI_FAMILY_MODEL_RE: Final = re.compile(r"(^|[./])openai\.")
 _OPENAI_GPT_VERSION_RE: Final = re.compile(r"(^|[./])openai\.gpt-(\d{1,3})(?!\d)(?:\.(\d{1,3})(?!\d))?")
 _BEDROCK_RUNTIME_CHAT_COMPLETIONS_DEFAULT_SINCE: Final = (5, 6)
-_BEDROCK_CONVERSE_GPT_REDACTED_REPLAY_SINCE: Final = (5, 6)
 _XAI_GROK_MODEL_RE: Final = re.compile(r"(^|[./])xai\.grok-")
 _BEDROCK_RUNTIME_CHAT_COMPLETIONS_ENDPOINT: Final = "/v1/chat/completions"
 BEDROCK_RUNTIME_OPENAI_CHAT_ROUTE_SUFFIXES: Final = (
@@ -1639,17 +1638,17 @@ def bedrock_converse_reasoning_target(model: str, base_model: str | None) -> Bed
     """
     Whose rules a Converse request follows for replayed ``reasoningContent.redactedContent``.
 
-    Claude takes back base64 of its own ``data``. GPT 5.6 and later take back the ``redactedContent`` Converse
-    returned (gpt-5.6 and gpt-6 accepted it in November 2026). Nova, Llama, DeepSeek and gpt-oss 400 on it (checked
-    live in us-west-2 on 2026-10-14), so every other target drops the block. A model id that names its model
+    Claude takes back base64 of its own ``data``. A model whose cost map entry sets
+    ``supports_bedrock_converse_openai_redacted_reasoning`` takes back the ``redactedContent`` an OpenAI GPT model
+    returned. Nova, Llama, DeepSeek and gpt-oss 400 on it (checked live in us-west-2 on 2026-10-14), and Grok 400s on
+    a GPT block (us-east-1, 2026-12-03), so every other target drops the block. A model id that names its model
     decides on its own. An ARN that hides its model, like an application inference profile, falls back to the
     deployment's ``base_model`` and is ``"other"`` without one.
     """
     target: Final = _converse_target_model(model, base_model)
     if _is_claude(target):
         return "claude"
-    gpt_version: Final = _openai_gpt_version(target)
-    if gpt_version is not None and gpt_version >= _BEDROCK_CONVERSE_GPT_REDACTED_REPLAY_SINCE:
+    if _bedrock_price_map_flag(target, "supports_bedrock_converse_openai_redacted_reasoning"):
         return "openai_gpt"
     return "other"
 
