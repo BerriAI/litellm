@@ -33,7 +33,7 @@ from opentelemetry.sdk.trace import TracerProvider
 from opentelemetry.sdk.trace.export import SimpleSpanProcessor
 from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
 from opentelemetry.trace import StatusCode
-from redis.exceptions import NoPermissionError, ResponseError
+from redis.exceptions import AskError, MovedError, NoPermissionError, ResponseError
 from redis.exceptions import TimeoutError as RedisTimeoutError
 
 import litellm
@@ -1413,10 +1413,12 @@ async def test_overlapping_end_user_cold_seeds_charge_the_cached_balance_once(
             False,
         ),
         (
-            ResponseError("ACL failure in script: User seed-user has no permissions to run the 'expire' command script:"),
-            True,
+            ResponseError("ACL failure in script: User seed-user has no permissions to run the 'get' command script:"),
+            False,
         ),
-        (ResponseError("@user_script:1: The user executing the script can't run this command or subcommand"), True),
+        (ResponseError("@user_script:1: The user executing the script can't run this command or subcommand"), False),
+        (AskError("1234 127.0.0.1:7001"), False),
+        (MovedError("1234 127.0.0.1:7001"), False),
         (RedisTimeoutError(), True),
     ],
 )

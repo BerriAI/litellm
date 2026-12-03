@@ -9,9 +9,11 @@ import pytest
 import yaml
 from integration._support.client import Gateway, eventually, object_value
 from integration._support.database import read_rows
-from integration._support.process import owned_proxy
+from integration._support.process import OwnedState, owned_proxy
+from integration._support.redis_process import owned_redis
 from integration._support.upstream import JsonResponse, SseResponse, delete_scenario, register_scenario
 from pydantic import BaseModel, JsonValue, TypeAdapter
+from redis import Redis
 
 _JSON_OBJECT: Final = TypeAdapter(dict[str, JsonValue])
 
@@ -518,6 +520,43 @@ def _config_with_general_settings(tmp_path: Path, general_settings: Mapping[str,
     path: Final = tmp_path / "config.yaml"
     path.write_text(yaml.safe_dump(config))
     return path
+
+
+def test_cold_end_user_spend_is_charged_when_redis_denies_get(gateway: Gateway, tmp_path: Path) -> None:
+    with owned_redis(tmp_path) as counters, Redis(host=counters.host, port=counters.port) as redis:
+        config: Final = _config_with_general_settings(
+            tmp_path,
+            {
+                "disable_budget_reservation": True,
+                "coordination_redis": {"host": counters.host, "port": counters.port},
+            },
+        )
+        with (
+            owned_proxy(gateway, tmp_path, {}, config=config, workers=2, state=OwnedState.PRIVATE) as candidate,
+            candidate.scenario() as scenario,
+        ):
+            end_user: Final = f"integration-end-user-{uuid.uuid4().hex}"
+            counter_key: Final = f"spend:end_user:{end_user}"
+            _new_customer(candidate, end_user, spend=6.0)
+            scenario.cleanups.callback(candidate.request, "POST", "/customer/delete", {"user_ids": [end_user]})
+            model: Final = scenario.model(input_cost_per_token=0.001, output_cost_per_token=0.002)
+            key: Final = scenario.key(models=[model])
+            assert redis.mget([counter_key]) == [None]
+            redis.acl_setuser("default", commands=["-get"])
+
+            response: Final = candidate.request(
+                "POST",
+                "/v1/chat/completions",
+                {"model": model, "messages": [{"role": "user", "content": end_user}], "user": end_user},
+                key=key,
+            )
+
+            assert response.status_code == 200, response.text
+            assert response.json()["usage"]["total_tokens"] == 40, response.text
+            expected: Final = 6.0 + 20 * 0.001 + 20 * 0.002
+            assert eventually(lambda: redis.mget([counter_key]), lambda values: values[0] is not None, seconds=15) == [
+                str(expected).encode()
+            ]
 
 
 @pytest.mark.parametrize(

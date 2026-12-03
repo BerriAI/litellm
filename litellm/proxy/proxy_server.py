@@ -60,7 +60,7 @@ from pydantic import BaseModel, ConfigDict, Json, JsonValue, TypeAdapter, Valida
 from pydantic.fields import FieldInfo, PydanticUndefined
 from pydantic.main import IncEx
 from pydantic_core import PydanticSerializationError, to_json, to_jsonable_python
-from redis.exceptions import NoPermissionError, ResponseError
+from redis.exceptions import ResponseError
 from typing_extensions import NotRequired, ReadOnly, TypedDict, assert_never
 
 from litellm._uuid import uuid
@@ -4104,19 +4104,10 @@ async def _seed_spend_counter_cache(counter_key: str, spend: float) -> None:
 
     try:
         await redis_cache.async_set_max(key=counter_key, value=spend)
-    except Exception as error:
-        if isinstance(error, ResponseError):
-            message: Final = str(error).lower()
-            if (
-                isinstance(error, NoPermissionError)
-                or message.startswith("unknown command 'eval'")
-                or (
-                    message.startswith("acl failure in script:")
-                    and " has no permissions to run the 'set' command script:" in message
-                )
-            ):
-                await increment_spend_counter_cache(counter_key=counter_key, increment=spend)
-                return
+    except ResponseError:
+        await increment_spend_counter_cache(counter_key=counter_key, increment=spend)
+        return
+    except Exception:
         await invalidate_spend_counter(counter_key)
         raise
     # Probe the charge command before batching, since EVAL can succeed during a slot migration that rejects INCRBYFLOAT.
