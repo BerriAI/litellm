@@ -4961,21 +4961,28 @@ def register_model(
     return model_cost
 
 
-@lru_cache(maxsize=DEFAULT_MAX_LRU_CACHE_SIZE)
-def _warn_dropped_params_once(param_names: tuple[str, ...], model: str | None, custom_llm_provider: str | None) -> None:
-    verbose_logger.warning(
-        "Dropping unsupported params %s for model=%s (drop_params=True) because %s does not support them. "
-        "This is logged once per model and set of params.",
-        list(param_names),
-        model,
-        custom_llm_provider,
-    )
+_MAX_DROPPED_PARAM_WARNINGS: Final = 1000
+_warned_dropped_params: Final[set[tuple[tuple[str, ...], str | None, str | None]]] = set()
 
 
 def _warn_dropped_params(param_names: Iterable[str], model: str | None, custom_llm_provider: str | None) -> None:
     names: Final = tuple(sorted(param_names))
-    if names:
-        _warn_dropped_params_once(names, model, custom_llm_provider)
+    key: Final = (names, model, custom_llm_provider)
+    if not names or key in _warned_dropped_params or len(_warned_dropped_params) >= _MAX_DROPPED_PARAM_WARNINGS:
+        return
+    _warned_dropped_params.add(key)
+    verbose_logger.warning(
+        "Dropping unsupported params %s for model=%s (drop_params=True) because %s does not support them. "
+        "This is logged once per model and set of params.",
+        list(names),
+        model,
+        custom_llm_provider,
+    )
+    if len(_warned_dropped_params) == _MAX_DROPPED_PARAM_WARNINGS:
+        verbose_logger.warning(
+            "Logged %d distinct dropped-param warnings, further ones are suppressed for this process.",
+            _MAX_DROPPED_PARAM_WARNINGS,
+        )
 
 
 def _should_drop_param(k: object, additional_drop_params: object) -> bool:

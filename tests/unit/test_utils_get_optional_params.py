@@ -2473,7 +2473,7 @@ def _dropped_param_warnings(caplog: pytest.LogCaptureFixture) -> list[str]:
 def test_dropping_an_unsupported_param_warns_once_per_model_and_param_set(
     local_model_cost_map: None, caplog: pytest.LogCaptureFixture
 ) -> None:
-    litellm.utils._warn_dropped_params_once.cache_clear()
+    litellm.utils._warned_dropped_params.clear()
     with caplog.at_level(logging.WARNING, logger="LiteLLM"):
         dropped: Final = tuple(
             get_optional_params(
@@ -2500,7 +2500,7 @@ def test_dropping_an_unsupported_param_warns_once_per_model_and_param_set(
 def test_no_dropped_param_warning_when_every_param_is_supported(
     local_model_cost_map: None, caplog: pytest.LogCaptureFixture
 ) -> None:
-    litellm.utils._warn_dropped_params_once.cache_clear()
+    litellm.utils._warned_dropped_params.clear()
     with caplog.at_level(logging.WARNING, logger="LiteLLM"):
         get_optional_params(
             model="claude-sonnet-4-5", custom_llm_provider="anthropic", temperature=0.5, drop_params=True
@@ -2510,7 +2510,7 @@ def test_no_dropped_param_warning_when_every_param_is_supported(
 
 
 def test_dropping_an_unsupported_embedding_param_warns(caplog: pytest.LogCaptureFixture) -> None:
-    litellm.utils._warn_dropped_params_once.cache_clear()
+    litellm.utils._warned_dropped_params.clear()
     with caplog.at_level(logging.WARNING, logger="LiteLLM"):
         optional_params: Final = get_optional_params_embeddings(
             model="text-embedding-ada-002", custom_llm_provider="openai", dimensions=8, drop_params=True
@@ -2518,3 +2518,16 @@ def test_dropping_an_unsupported_embedding_param_warns(caplog: pytest.LogCapture
 
     assert "dimensions" not in optional_params
     assert any("['dimensions']" in warning for warning in _dropped_param_warnings(caplog))
+
+
+def test_dropped_param_warnings_never_repeat_once_the_dedup_set_is_full(caplog: pytest.LogCaptureFixture) -> None:
+    litellm.utils._warned_dropped_params.clear()
+    models: Final = tuple(f"model-{i}" for i in range(litellm.utils._MAX_DROPPED_PARAM_WARNINGS + 5))
+    with caplog.at_level(logging.WARNING, logger="LiteLLM"):
+        for _ in range(2):
+            for model in models:
+                litellm.utils._warn_dropped_params(("logit_bias",), model, "anthropic")
+
+    assert len(_dropped_param_warnings(caplog)) == litellm.utils._MAX_DROPPED_PARAM_WARNINGS
+    assert sum("further ones are suppressed" in record.getMessage() for record in caplog.records) == 1
+    litellm.utils._warned_dropped_params.clear()
