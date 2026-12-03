@@ -1537,6 +1537,15 @@ impl Rig {
         let id = ModelFixture::smart_router_group(pool, None, name, profile)
             .await
             .unwrap();
+        // The router group opts in to the callers' routing hints (`smart_routing_hints`).
+        sqlx::query!(
+            "UPDATE model_groups SET routing_policy = $2 WHERE id = $1",
+            to_uuid(id.ulid()),
+            serde_json::json!({ "flags": ["smart_routing_hints"] })
+        )
+        .execute(pool)
+        .await
+        .unwrap();
         sqlx::query!(
             "INSERT INTO grants (id, model_group_id, org_id, team_id, project_id, created_by_user_id) \
              VALUES ($1, $2, $3, $4, $5, $6)",
@@ -1551,6 +1560,19 @@ impl Rig {
         .await
         .unwrap();
         id
+    }
+
+    /// Sets the `default_target` column of the gateway-wide router profile `profile` (the single
+    /// source of a profile's default target, design §8.24.1); publish afterwards.
+    pub(in crate::app) async fn set_default_target(&self, profile: &str, target: &str) {
+        sqlx::query!(
+            "UPDATE router_profiles SET default_target = $2 WHERE name = $1 AND owner_org IS NULL",
+            profile,
+            target
+        )
+        .execute(&self.stack.fx.h.pool)
+        .await
+        .unwrap();
     }
 
     pub(in crate::app) async fn wildcard(

@@ -20,6 +20,7 @@ use litellm_domain::admission::models::ModelGroupKind;
 use litellm_domain::cache::RetentionLimits;
 use litellm_domain::ids::{OrgId, RouterProfileId, TeamId};
 use litellm_domain::router::UpstreamErrorClass;
+use litellm_domain::smart_routing::adaptive::signals::{Signals, increments};
 use litellm_domain::smart_routing::profile::RouterKind;
 use litellm_infra_postgres::ids::to_uuid;
 use litellm_ports::adaptive::{
@@ -338,8 +339,10 @@ async fn a_disengaged_follow_up_teaches_the_model_that_answered_the_turn_before(
             .call(conversation(3, "never mind, forget it"), &[FLOOR, SESSION])
             .await
             .unwrap();
+        // Every learned turn writes its snapshot (design 8.24.4: the counters add up), the first
+        // one with no signal: the second turn is the second write.
         until("the second turn is learned from", || {
-            !w.store.sessions().is_empty()
+            w.store.sessions().len() == 2
         })
         .await;
 
@@ -347,19 +350,19 @@ async fn a_disengaged_follow_up_teaches_the_model_that_answered_the_turn_before(
         assert_eq!(deltas.len(), 1, "{deltas:?}");
         assert_eq!(deltas[0].model, "strong");
         let writes = w.store.sessions();
-        assert_eq!(writes.len(), 1, "{writes:?}");
-        assert_eq!(writes[0].model, "strong");
-        assert_eq!(writes[0].signals.disengagement, 1);
-        assert_eq!(writes[0].signals.misalignment, 0);
+        assert_eq!(writes.len(), 2, "{writes:?}");
+        assert_eq!(writes[0].signals, Signals::default());
+        assert_eq!(writes[1].model, "strong");
+        assert_eq!(writes[1].signals.disengagement, 1);
         assert_eq!(deltas[0].alpha, 0.0);
         assert_eq!(
             deltas[0].beta,
-            f64::from(writes[0].signals.disengagement + writes[0].signals.stagnation),
+            increments(&writes[1].signals).1,
             "the cell and the session snapshot count the same signals"
         );
-        assert_eq!(writes[0].turns, 1);
-        assert_eq!(writes[0].turn, 2);
-        assert_eq!(writes[0].terminal_status, None);
+        assert_eq!(writes[1].turns, 1);
+        assert_eq!(writes[1].turn, 2);
+        assert_eq!(writes[1].terminal_status, None);
         w.rig.close().await;
     })
     .await;

@@ -81,24 +81,23 @@ async fn a_short_greeting_is_simple_and_goes_to_the_simple_tier_target() {
 }
 
 #[tokio::test]
-async fn a_tier_target_the_caller_may_not_use_goes_to_the_fallback_tier() {
+async fn a_tier_target_the_caller_may_not_use_goes_to_the_default_target() {
     bounded(async {
-        let rig = open(
-            "inf_complexity_fallback_tier",
-            json!({
-                "tiers": {
-                    "SIMPLE": "locked", "MEDIUM": "mid", "COMPLEX": "mid", "REASONING": "mid"
-                },
-                "fallback_tier": "MEDIUM"
-            }),
+        let mut rig = open(
+            "inf_complexity_default_target",
+            json!({"tiers": {
+                "SIMPLE": "locked", "MEDIUM": "mid", "COMPLEX": "mid", "REASONING": "mid"
+            }}),
             &[("locked", false), ("mid", true)],
         )
         .await;
+        rig.set_default_target("auto", "mid").await;
+        rig.publish().await;
 
         let response = rig.call(hello(), &[]).await.unwrap();
 
         assert_eq!(response.headers.model_group, "mid");
-        assert_eq!(decision(&rig).await["tier"], "MEDIUM");
+        assert_eq!(decision(&rig).await["cause"], "default_model_fallback");
         rig.close().await;
     })
     .await;

@@ -194,7 +194,9 @@ fn ask(text: &str) -> Value {
 }
 
 const SIMPLE_WITH_SIGNAL: &str = "what is the capital of France";
-const NO_SIGNAL: &str = "zzz qqq";
+/// Neither short (under 15 estimated tokens) nor long, and no keyword of any dimension: the
+/// scorer has no signal to base a verdict on.
+const NO_SIGNAL: &str = "zzz qqq xxx www vvv uuu ttt sss rrr ppp ooo nnn mmm lll kkk jjj iii hhh";
 const REASONING: &str = "think through this step by step, break down the proof, analyze this carefully and explain your reasoning";
 
 #[tokio::test]
@@ -258,19 +260,18 @@ async fn llm_failure_follows_classifier_fallback_heuristic_or_default_model() {
             let caller = Scripted::new(Box::new(|_| Err(SubCallError::Timeout)));
             let (classifiers, _redis) =
                 classifiers(&format!("cx_fallback_{fallback}"), &caller).await;
-            let mut profile = profile(json!({
+            let profile = profile(json!({
                 "classifier_type": "llm",
                 "classifier_fallback": fallback
             }));
-            if let Some(object) = profile.as_object_mut() {
-                object.insert("default_target".to_owned(), json!("mid"));
-            }
-            let rig = open(
+            let mut rig = open(
                 &format!("inf_cx_fallback_{fallback}"),
                 profile,
                 Some(classifiers),
             )
             .await;
+            rig.set_default_target("auto", "mid").await;
+            rig.publish().await;
 
             let routed = rig.call(ask(SIMPLE_WITH_SIGNAL), &[]).await.unwrap();
 
@@ -320,10 +321,11 @@ async fn fuse_failure_is_fail_closed_to_the_strong_solver() {
             "inf_cx_fuse",
             profile(json!({
                 "classifier_type": "llm_v2",
+                "tiers": { "SIMPLE": "cheap", "REASONING": "strong" },
                 "llm_v2_config": {
                     "efficient_tier": "SIMPLE", "capable_tier": "REASONING",
-                    "efficient_profile_preset": "gpt-4o-mini", "capable_profile_preset": "gpt-4o",
-                    "harness_preset": "claude-code", "max_quality_gap": 0.1
+                    "efficient_profile_preset": "claude-haiku-4-5-v1", "capable_profile_preset": "claude-opus-5-v1",
+                    "harness_preset": "claude-code-v1", "max_quality_gap": 0.1
                 }
             })),
             Some(classifiers),
