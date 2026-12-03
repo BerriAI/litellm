@@ -35,6 +35,10 @@ const classifyRequest = (request: unknown): RequestPayload => {
   if (typeof input === "string" || Array.isArray(input)) {
     return { kind: "responses", instructions: asString(request.instructions), input };
   }
+  // MCP tool call (call_mcp_tool): the logged body is { name, arguments, metadata }, with no model.
+  if (typeof request.name === "string" && "arguments" in request) {
+    return { kind: "mcp_tool_call", name: request.name, arguments: request.arguments };
+  }
   return { kind: "unknown" };
 };
 
@@ -42,6 +46,10 @@ const classifyResponse = (response: unknown): ResponsePayload => {
   if (!isRecord(response)) return { kind: "unknown" };
   if (Array.isArray(response.choices)) return { kind: "chat", choices: response.choices };
   if (Array.isArray(response.output)) return { kind: "responses", output: response.output };
+  // MCP CallToolResult: { content: [...], is_error, structured_content }
+  if (Array.isArray(response.content) && ("is_error" in response || "isError" in response)) {
+    return { kind: "mcp_tool_result", content: response.content };
+  }
   return { kind: "unknown" };
 };
 
@@ -67,6 +75,14 @@ const parseRequestMessages = (payload: RequestPayload): ParsedMessage[] => {
           : payload.input.flatMap(parseResponsesInputItem);
       return [...instructions, ...input];
     }
+    case "mcp_tool_call":
+      return [
+        {
+          role: "assistant",
+          content: "",
+          toolCalls: [{ id: "", name: payload.name, arguments: parseToolArguments(payload.arguments) }],
+        },
+      ];
     case "unknown":
       return [];
   }
@@ -93,6 +109,10 @@ const parseResponseMessage = (payload: ResponsePayload): ParsedMessage | null =>
       const toolCalls = payload.output.filter(isResponsesFunctionCall).map(parseResponsesFunctionCall);
       if (content.length === 0 && toolCalls.length === 0) return null;
       return { role: "assistant", content, toolCalls: toolCalls.length > 0 ? toolCalls : undefined };
+    }
+    case "mcp_tool_result": {
+      const content = parseMessageContent(payload.content);
+      return content.length > 0 ? { role: "tool", content } : null;
     }
     case "unknown":
       return null;

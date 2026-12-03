@@ -238,4 +238,43 @@ describe("PrettyMessagesView", () => {
     expect(screen.getByText("Test")).toBeInTheDocument();
     expect(screen.getByText("Reply")).toBeInTheDocument();
   });
+
+  describe("MCP tool calls", () => {
+    const request = {
+      name: "google_gmail-search_threads",
+      arguments: { query: "newer_than:30d", pageSize: 5 },
+      metadata: { headers: { "mcp-session-id": "abc" } },
+    };
+    const response = {
+      meta: null,
+      content: [{ meta: null, text: '{"resultCountEstimate": "201"}', type: "text", annotations: null }],
+      is_error: false,
+      structured_content: { resultCountEstimate: "201" },
+    };
+
+    it("renders the tool name and arguments as the input and the result text as the output", () => {
+      render(<PrettyMessagesView request={request} response={response} />);
+      expect(screen.getByText("google_gmail-search_threads")).toBeInTheDocument();
+      expect(screen.getByText(/newer_than:30d/)).toBeInTheDocument();
+      expect(screen.getByText('{"resultCountEstimate": "201"}')).toBeInTheDocument();
+      expect(screen.queryByText("No response data available")).not.toBeInTheDocument();
+    });
+
+    it("still renders the input when the tool result is empty", () => {
+      render(<PrettyMessagesView request={request} response={{ content: [], is_error: false }} />);
+      expect(screen.getByText("google_gmail-search_threads")).toBeInTheDocument();
+      expect(screen.getByText("No response data available")).toBeInTheDocument();
+    });
+
+    it("does not mistake a chat request that has a name field for an MCP call", () => {
+      render(
+        <PrettyMessagesView
+          request={{ name: "x", messages: [{ role: "user", content: "Hello" }] }}
+          response={{ choices: [{ message: { role: "assistant", content: "Hi" } }] }}
+        />,
+      );
+      expect(screen.getByText("Hello")).toBeInTheDocument();
+      expect(screen.queryByText("x")).not.toBeInTheDocument();
+    });
+  });
 });
