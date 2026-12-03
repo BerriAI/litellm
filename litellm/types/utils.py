@@ -232,6 +232,7 @@ class ProviderSpecificModelInfo(TypedDict, total=False):
     supports_adaptive_thinking: bool | None
     supports_legacy_thinking: ReadOnly[bool | None]
     thinking_always_on: ReadOnly[bool | None]
+    supports_between_tools_thinking: ReadOnly[bool | None]
     thinking_on_by_default: ReadOnly[bool | None]
     supports_tool_search: bool | None
     supports_per_turn_control: ReadOnly[bool | None]
@@ -3697,7 +3698,7 @@ class StandardLoggingModelCostFailureDebugInformation(TypedDict, total=False):
     custom_pricing: bool | None
 
 
-ZeroCostReason = Literal["missing_pricing_key", "pricing_not_applied", "cost_calculation_error"]
+ZeroCostReason = Literal["missing_pricing_key", "pricing_not_applied", "cost_calculation_error", "unpriced_bedrock_arn"]
 
 
 class StandardLoggingZeroCostDiagnostic(TypedDict):
@@ -4858,6 +4859,7 @@ class LlmProviders(str, Enum):
     NVIDIA_RIVA = "nvidia_riva"
     GNANI = "gnani"
     SONIOX = "soniox"
+    ZOOM_AI = "zoom_ai"
     CEREBRAS = "cerebras"
     NADIR = "nadir"
     AI21_CHAT = "ai21_chat"

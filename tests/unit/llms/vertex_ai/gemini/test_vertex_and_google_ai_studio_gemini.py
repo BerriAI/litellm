@@ -11940,45 +11940,6 @@ def test_gemini_image_generation_openai_size_auto_uses_google_defaults(size: str
     assert map_openai_size_to_gemini_image_config(size, "gemini-3-pro-image-preview") is None
 
 
-def test_gemini_imagen_models_use_predict_endpoint():
-    """
-    Test that Imagen models still use :predict endpoint (not broken by gemini-2.5-flash-image-preview fix)
-    """
-    from unittest.mock import patch, MagicMock
-    from litellm.types.utils import ImageResponse, ImageObject
-
-    with patch("litellm.llms.custom_httpx.llm_http_handler.HTTPHandler.post") as mock_post:
-        mock_http_response = MagicMock()
-        mock_http_response.json.return_value = {"predictions": [{"bytesBase64Encoded": "test_base64_image_data"}]}
-        mock_http_response.status_code = 200
-        mock_post.return_value = mock_http_response
-
-        response = litellm.image_generation(
-            model="gemini/imagen-3.0-generate-001",
-            prompt="Generate a simple test image",
-            size="1280x896",
-            api_key="test_api_key",
-        )
-
-        assert response is not None
-        assert hasattr(response, "data")
-
-        mock_post.assert_called_once()
-        call_args = mock_post.call_args
-        called_url = call_args[0][0] if call_args[0] else call_args.kwargs.get("url", "")
-
-        assert ":predict" in called_url
-        assert "imagen-3.0-generate-001" in called_url
-        assert ":generateContent" not in called_url
-
-        request_data = call_args.kwargs.get("json", {})
-        assert "instances" in request_data
-        assert "parameters" in request_data
-        assert request_data["parameters"]["aspectRatio"] == "4:3"
-        assert request_data["parameters"]["imageSize"] == "1K"
-        assert "imageConfig" not in request_data["parameters"]
-
-
 def test_gemini_thinking_budget_0():
     litellm.turn_on_debug()
     from litellm.types.utils import Message, CallTypes

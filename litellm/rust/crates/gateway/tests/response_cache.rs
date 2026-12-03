@@ -8,7 +8,7 @@ use axum::{
     http::{Request, StatusCode},
 };
 use litellm_config::{Config, Environment};
-use litellm_gateway::{Admit, AppState, StoredConfig};
+use litellm_gateway::{Admit, AppState, Companion, StoredConfig};
 use litellm_redis_testing::{RedisDeployment, Topology};
 use rstest::rstest;
 use serde_json::{Value, json};
@@ -99,7 +99,12 @@ async fn sent_twice_to(
     let state = AppState::build(&config, &Environment::default())
         .await
         .unwrap();
-    let admit = Arc::new(Admit::new(&config, &state, StoredConfig::Unused));
+    let admit = Arc::new(Admit::new(
+        &config,
+        &state,
+        StoredConfig::Unused,
+        Companion::Python,
+    ));
     let app = litellm_gateway::router(state, &config);
     let mut answers = Vec::new();
     for (group, cache_control) in cache_control.into_iter().enumerate() {
