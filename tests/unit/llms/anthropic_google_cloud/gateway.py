@@ -80,6 +80,27 @@ TEXT_STREAM: Final = _sse(
 )
 
 
+def tool_call_stream(tool_name: str) -> bytes:
+    return _sse(
+        (
+            {"type": "message_start", "message": {**TEXT_REPLY, "content": [], "stop_reason": None}},
+            {
+                "type": "content_block_start",
+                "index": 0,
+                "content_block": {"type": "tool_use", "id": "toolu_01", "name": tool_name, "input": {}},
+            },
+            {
+                "type": "content_block_delta",
+                "index": 0,
+                "delta": {"type": "input_json_delta", "partial_json": '{"city": "Paris"}'},
+            },
+            {"type": "content_block_stop", "index": 0},
+            {"type": "message_delta", "delta": {"stop_reason": "tool_use", "stop_sequence": None}, "usage": {"output_tokens": 9}},
+            {"type": "message_stop"},
+        )
+    )
+
+
 @dataclass(frozen=True, slots=True)
 class SentRequest:
     url: str
@@ -91,12 +112,19 @@ class SentRequest:
 class Gateway:
     reply: Mapping[str, object] = field(default_factory=lambda: TEXT_REPLY)
     sent: list[SentRequest] = field(default_factory=list)
+    stream_calls_the_first_tool: bool = False
+
+    def _stream(self, body: Mapping[str, object]) -> bytes:
+        tools: Final = body.get("tools")
+        if self.stream_calls_the_first_tool and isinstance(tools, list) and tools:
+            return tool_call_stream(tools[0]["name"])
+        return TEXT_STREAM
 
     def _respond(self, request: httpx.Request) -> httpx.Response:
         body: Final = json.loads(request.content or b"{}")
         self.sent.append(SentRequest(url=str(request.url), headers=request.headers, body=body))
         if body.get("stream") is True:
-            return httpx.Response(200, content=TEXT_STREAM, headers={"content-type": "text/event-stream"})
+            return httpx.Response(200, content=self._stream(body), headers={"content-type": "text/event-stream"})
         return httpx.Response(200, json=dict(self.reply))
 
     def sync_client(self) -> HTTPHandler:

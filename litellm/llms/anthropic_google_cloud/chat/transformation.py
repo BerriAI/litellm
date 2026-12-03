@@ -1,7 +1,13 @@
 from collections.abc import AsyncIterator, Iterator, Mapping
 from typing import TYPE_CHECKING, Final
 
-from litellm.llms.anthropic.chat.transformation import AnthropicConfig, JsonModeRequest
+from pydantic import TypeAdapter
+
+from litellm.llms.anthropic.chat.transformation import (
+    ANTHROPIC_TOOL_NAME_REVERSE_MAP_KEY,
+    AnthropicConfig,
+    JsonModeRequest,
+)
 from litellm.types.llms.openai import AllMessageValues
 from litellm.types.utils import ModelResponse
 
@@ -18,6 +24,8 @@ from ..common_utils import (
 if TYPE_CHECKING:
     from litellm.litellm_core_utils.litellm_logging import Logging
     from litellm.llms.anthropic.chat.handler import ModelResponseIterator
+
+_TOOL_NAME_REVERSE_MAP: Final = TypeAdapter[dict[str, str] | None](dict[str, str] | None)
 
 
 class AnthropicGoogleCloudConfig(AnthropicConfig):
@@ -86,6 +94,7 @@ class AnthropicGoogleCloudConfig(AnthropicConfig):
         json_mode: bool | None,
         optional_params: Mapping[str, object],
         logging_obj: "Logging | None" = None,
+        litellm_params: Mapping[str, object] | None = None,
     ) -> "ModelResponseIterator":
         from litellm.llms.anthropic.chat.handler import ModelResponseIterator
 
@@ -94,4 +103,7 @@ class AnthropicGoogleCloudConfig(AnthropicConfig):
             sync_stream=sync_stream,
             json_mode=bool(json_mode),
             response_format_schema=JsonModeRequest.model_validate(optional_params).tool_schema() if json_mode else None,
+            tool_name_reverse_map=_TOOL_NAME_REVERSE_MAP.validate_python(
+                litellm_params.get(ANTHROPIC_TOOL_NAME_REVERSE_MAP_KEY) if litellm_params else None
+            ),
         )

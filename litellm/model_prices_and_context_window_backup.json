@@ -129389,8 +129389,8 @@
         "prompt_cache_min_tokens": 512,
         "supports_native_structured_output": true,
         "source": "https://platform.claude.com/docs/en/build-with-claude/claude-models-on-google-cloud/anthropic-managed",
-        "supports_fast_mode": true,
-        "supports_speed": true
+        "supports_fast_mode": false,
+        "supports_speed": false
     },
     "anthropic_google_cloud/claude-mythos-5-1": {
         "supports_anthropic_compaction": true,
@@ -129571,8 +129571,8 @@
             "fast": 2.0
         },
         "supports_output_config": true,
-        "supports_speed": true,
-        "supports_fast_mode": true,
+        "supports_speed": false,
+        "supports_fast_mode": false,
         "prompt_cache_min_tokens": 512,
         "source": "https://platform.claude.com/docs/en/build-with-claude/claude-models-on-google-cloud/anthropic-managed"
     },

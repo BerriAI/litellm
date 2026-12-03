@@ -1074,11 +1074,17 @@ class AnthropicConfig(AnthropicModelInfo, BaseConfig):
         Fast mode is first-party Claude API-only (not Bedrock, Vertex, or Azure).
         Those providers strip their prefix before this shared transform runs, so a
         bare ``claude-opus-4-8`` would otherwise resolve to the direct-API entry;
-        the routed provider is checked explicitly to keep them out.
+        the routed provider is checked explicitly to keep them out, and each
+        first-party host reads its own entry, since they offer fast mode on different models.
         """
         if custom_llm_provider is not None and custom_llm_provider not in FIRST_PARTY_ANTHROPIC_API_PROVIDERS:
             return False
-        return AnthropicModelInfo._get_exact_model_capability(model, "supports_speed") is True
+        return (
+            AnthropicModelInfo._get_exact_model_capability(
+                AnthropicModelInfo._host_model_map_key(model, custom_llm_provider), "supports_speed"
+            )
+            is True
+        )
 
     @staticmethod
     def _maybe_drop_speed_param(

@@ -22,6 +22,7 @@ def first_party_key_in_env(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.delenv("ANTHROPIC_GOOGLE_CLOUD_WORKSPACE_ID", raising=False)
     monkeypatch.delenv("ANTHROPIC_GOOGLE_CLOUD_PROJECT", raising=False)
     monkeypatch.delenv("GOOGLE_CLOUD_PROJECT", raising=False)
+    monkeypatch.delenv("ANTHROPIC_GOOGLE_CLOUD_BASE_URL", raising=False)
 
 
 @pytest.mark.asyncio
@@ -66,3 +67,40 @@ async def test_async_auth_mints_the_google_token_off_the_blocking_path() -> None
         "authorization": "Bearer ya29.minted-async"
     }
     assert invoke_base == INVOKE_BASE.replace(PROJECT, "project-of-the-credentials")
+
+
+@pytest.mark.asyncio
+async def test_messages_go_to_the_base_url_env_without_a_workspace(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("ANTHROPIC_GOOGLE_CLOUD_BASE_URL", "https://claude-proxy.internal.example/invoke")
+    gateway: Final = Gateway()
+
+    await litellm.anthropic.messages.acreate(
+        model="anthropic_google_cloud/claude-opus-5-5",
+        messages=[{"role": "user", "content": "hi"}],
+        max_tokens=16,
+        api_key="ya29.explicit",
+        client=gateway.async_client(),
+    )
+
+    (sent,) = gateway.sent
+    assert sent.url == "https://claude-proxy.internal.example/invoke/v1/messages"
+
+
+@pytest.mark.asyncio
+async def test_the_advisor_tool_reaches_google_as_sent() -> None:
+    advisor: Final = {"type": "advisor_20260301", "name": "advisor", "model": "claude-opus-5-5", "max_uses": 1}
+    gateway: Final = Gateway()
+
+    await litellm.anthropic.messages.acreate(
+        model="anthropic_google_cloud/claude-haiku-5-5",
+        messages=[{"role": "user", "content": "Is 17 prime?"}],
+        max_tokens=64,
+        tools=[advisor],
+        api_key="ya29.explicit",
+        vertex_project=PROJECT,
+        workspace_id=WORKSPACE,
+        client=gateway.async_client(),
+    )
+
+    (sent,) = gateway.sent
+    assert sent.body["tools"] == [advisor]
