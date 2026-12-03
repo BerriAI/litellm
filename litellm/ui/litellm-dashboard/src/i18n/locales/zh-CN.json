@@ -3359,7 +3359,7 @@
         },
         "weekly": {
           "label": "每周",
-          "resetHint": "每周日 UTC 00:00 重置"
+          "resetHint": "每周一 UTC 00:00 重置"
         },
         "monthly": {
           "label": "每月",

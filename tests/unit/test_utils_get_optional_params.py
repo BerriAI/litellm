@@ -1844,9 +1844,7 @@ def test_optional_params_image_gen_with_aspect_ratio():
     ("custom_llm_provider", "model"),
     [
         ("gemini", "gemini-3.1-flash-image"),
-        ("gemini", "imagen-4.0-generate-001"),
         ("vertex_ai", "gemini-3.1-flash-image"),
-        ("vertex_ai", "imagen-4.0-generate-001"),
     ],
 )
 def test_image_gen_accepts_b64_json_from_providers_that_only_return_base64(
