@@ -790,6 +790,62 @@ async fn priced_tool_goes_through_admission_and_settles() {
     .await;
 }
 
+/// The priced call of a stdio server: the same admission, dispatch and settlement as any other
+/// server's, with the dispatch going through the real connector to a real runner's instance.
+#[tokio::test(flavor = "multi_thread")]
+#[serial_test::serial(pg_heavy)]
+async fn priced_stdio_tool_call_settles_through_the_mcp_billing() {
+    bounded(async {
+        let runner = litellm_test_suite::runner_harness::RunnerRig::start(
+            "mcp_call_stdio_priced_runner",
+            litellm_test_suite::runner_harness::RigOptions::default(),
+        )
+        .await
+        .unwrap();
+        let rig = Rig::open("mcp_call_stdio_priced", e2e::Setup::default(), priced()).await;
+        let pipeline = ToolCallPipeline::new(
+            Arc::clone(&rig.catalog),
+            Arc::new(rig.stack.service_with(rig.stack.cfg)),
+            Arc::new(crate::sandbox_runner::gateway_stdio::shared_connector(
+                &runner,
+            )),
+            McpUsageOutbox::new(&rig.stack.fx.h.pools),
+            rig.stack.running.handle.clone(),
+            Arc::new(SystemClock),
+            Arc::new(UlidGen),
+        );
+        let outcome = pipeline
+            .call(
+                &rig.principal,
+                &RouteScope::Aggregate,
+                Rig::request("echo", json!({"text": "hi"})),
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+        assert!(!outcome.is_error);
+        assert!(text_of(&outcome).contains("hi"), "{}", text_of(&outcome));
+        assert_eq!(
+            (outcome.usage.calls, outcome.usage.cost),
+            (1, money("0.25"))
+        );
+        assert!(
+            rig.up.calls().is_empty(),
+            "the call went to the runner's instance, not to the catalog's connector"
+        );
+        assert_eq!(
+            crate::sandbox_runner::gateway_stdio::live_count(&runner).await,
+            1
+        );
+        assert_eq!(rig.spend().await, vec![basis("authoritative", "0.25")]);
+        assert_eq!(rig.stack.in_state("settled").await, 1);
+        assert_eq!(rig.usage_events().await, 1);
+        rig.close().await;
+        runner.stop().await;
+    })
+    .await;
+}
+
 #[tokio::test]
 #[serial_test::serial(pg_heavy)]
 async fn unpriced_tool_creates_no_operation_but_emits_zero_usage() {
