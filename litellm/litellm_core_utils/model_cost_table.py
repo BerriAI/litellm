@@ -19,6 +19,7 @@ from litellm.constants import DEFAULT_MAX_LRU_CACHE_SIZE, FAILED_MODEL_INFO_LOOK
 
 P = ParamSpec("P")
 R = TypeVar("R")
+Info = TypeVar("Info")
 
 
 class AliasedCostEntry(dict[str, object]):
@@ -141,26 +142,26 @@ def _apply_scheduled_pricing(table: Mapping[str, object]) -> None:
             row.update({name: value for name, value in prices.items() if value is not None})  # pyright: ignore[reportUnknownMemberType]  # a row is untyped JSON
             for name in (name for name, value in prices.items() if value is None):
                 del row[name]
-        if moved:
-            _WRITES.record()
-        _SCHEDULE_CHECK.checked = (hour, id(table), len(table), _WRITES.count)
         alive: Final = tuple(
             (listener, drop) for listener in _SCHEDULE_CHECK.listeners if (drop := listener()) is not None
         )
         _SCHEDULE_CHECK.listeners = tuple(listener for listener, _ in alive)
-    if moved:
-        for _, drop_cached_prices in alive:
-            drop_cached_prices()
+        if moved:
+            _WRITES.record()
+            for _, drop_cached_prices in alive:
+                drop_cached_prices()
+        _SCHEDULE_CHECK.checked = (hour, id(table), len(table), _WRITES.count)
 
 
-class ScheduleCheckedCache(Generic[P, R]):
+class ScheduleCheckedCache(Generic[P, R, Info]):
     """An ``lru_cache`` outside the table version that applies due ``scheduled_pricing`` before it answers."""
 
-    __slots__ = ("cache_clear", "cached")
+    __slots__ = ("cache_clear", "cache_info", "cached")
 
-    def __init__(self, cached: Callable[P, R], cache_clear: Callable[[], None]) -> None:
+    def __init__(self, cached: Callable[P, R], cache_clear: Callable[[], None], cache_info: Callable[[], Info]) -> None:
         self.cached: Final = cached
         self.cache_clear: Final = cache_clear
+        self.cache_info: Final = cache_info
 
     def __call__(self, *args: P.args, **kwargs: P.kwargs) -> R:  # kwargs-ok: forwards a ParamSpec unchanged
         _ = model_cost_version()
