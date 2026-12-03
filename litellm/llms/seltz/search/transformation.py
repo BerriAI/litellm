@@ -13,7 +13,7 @@ from types import MappingProxyType
 from typing import TYPE_CHECKING, Final
 
 import httpx
-from pydantic import BaseModel, ConfigDict, JsonValue, ValidationError
+from pydantic import BaseModel, ConfigDict, JsonValue, TypeAdapter, ValidationError
 
 from litellm.litellm_core_utils.url_utils import ensure_api_route
 from litellm.llms.base_llm.chat.transformation import BaseLLMException
@@ -24,17 +24,20 @@ if TYPE_CHECKING:
     from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
 
 
-_SEARCH_ROUTE: Final = "/v1/search"
+_API_VERSION: Final = "/v1"
+_SEARCH_ROUTE: Final = f"{_API_VERSION}/search"
 _BODY_API_KEY: Final = "api_key"
 _DOCUMENT_FIELDS: Final = frozenset({"url", "content", "published_date", "snippets", "properties"})
 _RESPONSE_FIELDS: Final = frozenset({"documents", "request_id", "results", "object"})
+_DEFAULT_TOKENS_PER_PAGE: Final = 1024
+_TOKENS_PER_PAGE: Final = TypeAdapter(int)
 _CHARACTERS_PER_TOKEN: Final = 4
 _MIN_CONTENT_CHARACTERS: Final = 100
 _MAX_CONTENT_CHARACTERS: Final = 1_000_000
 
 
 class _SeltzSnippet(BaseModel):
-    model_config = ConfigDict(extra="allow", frozen=True)
+    model_config = ConfigDict(frozen=True)
 
     text: str | None = None
 
@@ -61,11 +64,20 @@ def _extra_fields(model: BaseModel, reserved: frozenset[str]) -> MappingProxyTyp
     return MappingProxyType({key: value for key, value in extra.items() if key not in reserved})
 
 
+def _tokens_per_page(params: Mapping[str, object]) -> int:
+    requested: Final = params.get("max_tokens_per_page")
+    if requested is None:
+        return _DEFAULT_TOKENS_PER_PAGE
+    try:
+        return _TOKENS_PER_PAGE.validate_python(requested)
+    except ValidationError as exc:
+        raise BaseLLMException(status_code=400, message=f"max_tokens_per_page must be an integer: {exc}") from exc
+
+
 def _content_ceiling(params: Mapping[str, object]) -> tuple[tuple[str, object], ...]:
-    max_tokens: Final = params.get("max_tokens_per_page")
-    if not isinstance(max_tokens, int):
-        return ()
-    characters: Final = min(max(max_tokens * _CHARACTERS_PER_TOKEN, _MIN_CONTENT_CHARACTERS), _MAX_CONTENT_CHARACTERS)
+    characters: Final = min(
+        max(_tokens_per_page(params) * _CHARACTERS_PER_TOKEN, _MIN_CONTENT_CHARACTERS), _MAX_CONTENT_CHARACTERS
+    )
     return (("fields", {"content": {"max_characters_per_result": characters}}),)
 
 
@@ -77,16 +89,13 @@ def _mapped_fields(params: Mapping[str, object]) -> tuple[tuple[str, object], ..
 
 def _search_result(document: _SeltzDocument) -> SearchResult:
     passages: Final = tuple(snippet.text for snippet in document.snippets if snippet.text)
-    snippets: Final = [snippet.model_dump() for snippet in document.snippets]
     content: Final = {"content": document.content} if passages and document.content is not None else {}
     properties: Final = {"properties": document.properties} if document.properties is not None else {}
-    raw_snippets: Final = {"snippets": snippets} if snippets else {}
     return SearchResult.model_validate(
         {
             **_extra_fields(document, _DOCUMENT_FIELDS),
             **content,
             **properties,
-            **raw_snippets,
             "title": "",
             "url": document.url or "",
             "snippet": "\n".join(passages) if passages else document.content or "",
@@ -129,7 +138,7 @@ class SeltzSearchConfig(BaseSearchConfig):
         **kwargs: object,  # kwargs-ok: BaseSearchConfig interface
     ) -> str:
         resolved_base: Final = api_base or get_secret_str("SELTZ_API_BASE") or self.SELTZ_API_BASE
-        return ensure_api_route(resolved_base, _SEARCH_ROUTE)
+        return ensure_api_route(resolved_base.rstrip("/").removesuffix(_API_VERSION), _SEARCH_ROUTE)
 
     def transform_search_request(
         self,
@@ -139,9 +148,9 @@ class SeltzSearchConfig(BaseSearchConfig):
     ) -> dict[str, object]:  # mutable-ok: the http handler sends this as the JSON body
         """
         Unified params -> Seltz body: ``query`` (a list is joined with spaces), ``max_results`` kept,
-        ``search_domain_filter`` -> ``include_domains``, ``max_tokens_per_page`` -> a per-result content ceiling
-        of 4 characters a token within Seltz's 100 to 1,000,000 range. ``country`` has no Seltz field and is
-        dropped. Native params (``scope``, ``tier``, ``exclude_domains``, ``from_date``,
+        ``search_domain_filter`` -> ``include_domains``, ``max_tokens_per_page`` (1024 when unset, the unified
+        search API's documented default) -> a per-result content ceiling of 4 characters a token within Seltz's
+        100 to 1,000,000 range. ``country`` has no Seltz field and is dropped. Native params (``scope``, ``tier``, ``exclude_domains``, ``from_date``,
         ``to_date``, ``fields``, ``include_domains``) pass through and override a mapped key of the same name.
         ``tier`` is forwarded as written. Seltz matches it without case or surrounding whitespace.
         """

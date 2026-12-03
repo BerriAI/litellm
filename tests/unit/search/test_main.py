@@ -375,7 +375,7 @@ def test_sync_seltz_base_search_reports_the_base_price_and_sends_the_tier_as_wri
     response: Final = litellm.search(
         query="litellm release notes", search_provider="seltz", api_key="test-seltz-key", tier=" Base "
     )
-    assert json.loads(respx_mock.calls.last.request.content) == {"query": "litellm release notes", "tier": " Base "}
+    assert json.loads(respx_mock.calls.last.request.content)["tier"] == " Base "
     assert response.hidden_params["response_cost"] == pytest.approx(
         litellm.model_cost["seltz/search-base"]["input_cost_per_query"]
     )

@@ -92,7 +92,6 @@ def test_search_maps_unified_params_and_keeps_seltz_fields(respx_mock: respx.Moc
                 "date": "2025-10-28T00:00:00Z",
                 "last_updated": None,
                 "content": "Revenue grew 12% on strong demand for the new line.",
-                "snippets": [{"text": "Revenue grew.", "score": 0.9}],
                 "properties": {"company": {"name": "Example"}},
                 "language": "en",
             },
@@ -102,7 +101,6 @@ def test_search_maps_unified_params_and_keeps_seltz_fields(respx_mock: respx.Moc
                 "snippet": "First passage\nSecond passage",
                 "date": None,
                 "last_updated": None,
-                "snippets": [{"text": "First passage"}, {"text": None}, {"text": "Second passage"}],
             },
         ],
     }
@@ -120,21 +118,35 @@ def test_native_include_domains_overrides_the_unified_filter_and_a_query_string_
     assert SeltzSearchConfig().transform_search_request("how much is the fish", params) == {
         "query": "how much is the fish",
         "include_domains": ["native.example"],
+        "fields": {"content": {"max_characters_per_result": 4096}},
     }
     assert params == before
 
 
 @pytest.mark.parametrize(
-    ("max_tokens_per_page", "max_characters_per_result"),
-    [(10, 100), (512, 2048), (300_000, 1_000_000)],
+    ("params", "max_characters_per_result"),
+    [
+        ({}, 4096),
+        ({"max_tokens_per_page": 10}, 100),
+        ({"max_tokens_per_page": 512}, 2048),
+        ({"max_tokens_per_page": "512"}, 2048),
+        ({"max_tokens_per_page": 300_000}, 1_000_000),
+    ],
 )
 def test_max_tokens_per_page_caps_the_content_of_each_result(
-    max_tokens_per_page: int, max_characters_per_result: int
+    params: dict[str, object], max_characters_per_result: int
 ) -> None:
-    assert SeltzSearchConfig().transform_search_request("q", {"max_tokens_per_page": max_tokens_per_page}) == {
+    assert SeltzSearchConfig().transform_search_request("q", params) == {
         "query": "q",
         "fields": {"content": {"max_characters_per_result": max_characters_per_result}},
     }
+
+
+def test_max_tokens_per_page_that_is_not_a_number_is_rejected(respx_mock: respx.MockRouter) -> None:
+    route: Final = respx_mock.post(SELTZ_SEARCH_URL).respond(json={"documents": []})
+    with pytest.raises(openai.BadRequestError, match="max_tokens_per_page"):
+        litellm.search(query="q", search_provider="seltz", api_key="key", max_tokens_per_page="lots")
+    assert not route.called
 
 
 @pytest.mark.parametrize(
@@ -143,6 +155,8 @@ def test_max_tokens_per_page_caps_the_content_of_each_result(
         (None, SELTZ_SEARCH_URL),
         ("https://api.seltz.ai", SELTZ_SEARCH_URL),
         ("https://api.seltz.ai/", SELTZ_SEARCH_URL),
+        ("https://api.seltz.ai/v1", SELTZ_SEARCH_URL),
+        ("https://api.seltz.ai/v1/", SELTZ_SEARCH_URL),
         ("https://api.seltz.ai/v1/search", SELTZ_SEARCH_URL),
         ("https://api.seltz.ai/v1/search/", SELTZ_SEARCH_URL),
         ("https://gateway.example/seltz", "https://gateway.example/seltz/v1/search"),
@@ -164,7 +178,7 @@ def test_environment_base_and_key_are_used_when_the_caller_omits_them(
 
     assert response.model_dump() == {"object": "search", "results": []}
     assert route.calls.last.request.headers["x-api-key"] == "environment-key"
-    assert json.loads(route.calls.last.request.content) == {"query": "no matches"}
+    assert json.loads(route.calls.last.request.content) == {"query": "no matches", "fields": {"content": {"max_characters_per_result": 4096}}}
 
 
 async def test_asearch_uses_an_explicit_key_at_a_custom_base(respx_mock: respx.MockRouter) -> None:
@@ -307,4 +321,5 @@ async def test_router_resolves_named_seltz_tool_and_forwards_its_configuration(
         "query": "ground this",
         "max_results": 2,
         "scope": "web",
+        "fields": {"content": {"max_characters_per_result": 4096}},
     }
