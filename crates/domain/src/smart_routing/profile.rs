@@ -1429,7 +1429,8 @@ impl ComplexityCfg {
         )
     }
 
-    fn tier_names(&self) -> Vec<&str> {
+    /// The active tier names in ascending severity: the defined names, or the built-in ladder.
+    pub fn tier_names(&self) -> Vec<&str> {
         match &self.tier_definitions {
             Some(definitions) => definitions.names(),
             None => built_in_tiers(self.enable_non_reasoning_tier),

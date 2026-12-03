@@ -5,6 +5,7 @@ use std::time::Duration;
 
 use futures_util::future::BoxFuture;
 use litellm_domain::ids::{ModelGroupId, OrgId};
+use litellm_domain::smart_routing::complexity::breaker::Permit;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AffinityEntry {
@@ -39,5 +40,44 @@ pub trait SmartAffinity: Send + Sync {
         session: &'a str,
         entry: &'a AffinityEntry,
         ttl: Duration,
+    ) -> BoxFuture<'a, Result<(), SmartStateError>>;
+}
+
+/// Whose classifier breaker: the organization of the caller, the router profile, and the group
+/// the classifier model is served by. One breaker per triple, so one tenant's classifier trouble
+/// never opens the breaker of another.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BreakerKey {
+    pub org: String,
+    pub profile: String,
+    pub classifier_group: String,
+}
+
+/// The circuit breakers of the complexity router's classifiers (design §8.24.3), shared by every
+/// gateway instance. The transitions are those of
+/// `domain::smart_routing::complexity::breaker`; the store makes each of them atomic, so exactly
+/// one caller is granted the recovery probe.
+pub trait ClassifierBreakers: Send + Sync {
+    /// A permit while the breaker is closed, the probe permit for the one caller that arrives
+    /// first after the cooldown, `None` for everyone else.
+    fn acquire<'a>(
+        &'a self,
+        key: &'a BreakerKey,
+        now_ms: u64,
+    ) -> BoxFuture<'a, Result<Option<Permit>, SmartStateError>>;
+
+    fn record_success<'a>(
+        &'a self,
+        key: &'a BreakerKey,
+        permit: Permit,
+    ) -> BoxFuture<'a, Result<(), SmartStateError>>;
+
+    fn record_failure<'a>(
+        &'a self,
+        key: &'a BreakerKey,
+        permit: Permit,
+        is_timeout: bool,
+        now_ms: u64,
+        cooldown_ms: u64,
     ) -> BoxFuture<'a, Result<(), SmartStateError>>;
 }
