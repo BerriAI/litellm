@@ -170,9 +170,9 @@ type Reads = HashMap<SpendCounter, Read>;
 pub(crate) type Held = Vec<(String, SpendCounter)>;
 
 /// What the reconcile left: the Redis keys of the counters the reservation still holds, which the
-/// charge skips, and the adjustments still to be written. When the reconcile failed there are no
-/// adjustments, and only the counters that could not be dropped are still held. The charge
-/// compares keys, as the Python step does, because a key such as
+/// charge skips, and the adjustments still to be written. When the reconcile failed, only the
+/// counters that could not be dropped are held, and the adjustments are the costs their holds did
+/// not cover. The charge compares keys, as the Python step does, because a key such as
 /// `spend:team_member:alice:org:engineering` parses back to other ids than the planned counter.
 #[derive(Default)]
 struct Reconciled {
