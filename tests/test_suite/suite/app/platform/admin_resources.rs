@@ -508,13 +508,13 @@ struct Blobs {
 }
 
 impl BlobStore for Blobs {
-    fn put<'a>(
+    async fn put<'a>(
         &'a self,
         _team: TeamId,
         _body: BoxStream<'a, Result<Bytes, BlobError>>,
         _max_bytes: u64,
-    ) -> impl std::future::Future<Output = Result<BlobRef, BlobError>> + Send + 'a {
-        async { Err(BlobError::Source) }
+    ) -> Result<BlobRef, BlobError> {
+        Err(BlobError::Source)
     }
 
     fn open<'a>(&'a self, _team: TeamId, _id: BlobId) -> BoxStream<'a, Result<Bytes, BlobError>> {

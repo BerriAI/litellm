@@ -6,6 +6,7 @@
 //! `server::p10_maintenance`. The loss of a KEK is listed in the live acceptance register.
 
 use std::process::Command;
+use std::time::Duration;
 
 use aes_gcm::KeyInit;
 use aes_gcm::aead::Aead;
@@ -16,6 +17,7 @@ use litellm_domain::limits::ScopeKind;
 use litellm_ports::billing::BillingRepo;
 use litellm_test_suite::dist_dir;
 use litellm_test_suite::drill_probe::{ledger_check, parse_request_ids};
+use litellm_test_suite::http_fixture::LocalHttp;
 use litellm_test_suite::pg::TestDb;
 use rust_decimal::Decimal;
 use serial_test::serial;
@@ -225,16 +227,22 @@ async fn a_team_data_key_in_plaintext_is_in_no_table_and_no_log() {
     )
     .await;
     // A stored Response is sealed under the team's data key, which creates it.
-    let stored = reqwest::Client::new()
-        .post(format!("{}/v1/responses", gateway.server().base_url()))
-        .bearer_auth(gateway.key())
-        .header("content-type", "application/json")
-        .body(r#"{"model":"chat-main","input":"hi","store":true}"#)
-        .send()
+    let stored = LocalHttp::new(Duration::from_secs(60))
+        .unwrap()
+        .post(
+            &format!("{}/v1/responses", gateway.server().base_url()),
+            &[
+                (
+                    "authorization",
+                    format!("Bearer {}", gateway.key()).as_str(),
+                ),
+                ("content-type", "application/json"),
+            ],
+            r#"{"model":"chat-main","input":"hi","store":true}"#,
+        )
         .await
         .unwrap();
-    let status = stored.status().as_u16();
-    assert_eq!(status, 200, "{}", stored.text().await.unwrap_or_default());
+    assert_eq!(stored.status, 200, "{}", stored.text());
     let rows = sqlx::query!("SELECT wrapped_dek, kek_id FROM team_deks")
         .fetch_all(gateway.pool())
         .await

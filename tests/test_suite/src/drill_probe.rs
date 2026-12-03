@@ -7,20 +7,27 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::io::Write;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
 use std::time::{Duration, Instant};
 
+use bytes::Bytes;
+use http::header::{AUTHORIZATION, CONTENT_TYPE};
+use http::{Method, Request};
+use ipnet::IpNet;
+use litellm_infra_http::{HttpClients, HttpConfig, OutboundClient, PoolKey, TlsProfile, UrlPolicy};
 use litellm_infra_postgres::ids::to_uuid;
 use rust_decimal::Decimal;
 use sqlx::PgPool;
 use sqlx::postgres::PgPoolOptions;
 use ulid::Ulid;
-use url::Url;
+use url::{Host, Url};
 use uuid::Uuid;
 use xtask::drill::{TimelineRow, check_target};
 
 use crate::SupportError;
+use crate::browser::exchange;
 
 pub const USAGE: &str = "usage: drill_probe timeline --gateway <url> --duration <dur> --out <tsv> \
 --canary-body <file> --canary-key-file <file> [--interval <dur>] [--acked-out <tsv>] [--canary-path <path>]\n       \
@@ -107,7 +114,7 @@ impl TimelineArgs {
 
 /// One round of both probes. A transport failure is status `0`.
 async fn sample(
-    client: &reqwest::Client,
+    client: &OutboundClient,
     args: &TimelineArgs,
     body: &str,
     key: &str,
@@ -116,30 +123,61 @@ async fn sample(
     let canary_url = args
         .gateway
         .join(args.canary_path.trim_start_matches('/'))?;
-    let ready = client.get(ready_url).send();
-    let canary = client
-        .post(canary_url)
-        .bearer_auth(key)
-        .header("content-type", "application/json")
-        .body(body.to_owned())
-        .send();
-    let (ready, canary) = tokio::join!(ready, canary);
-    let ready = ready.map_or(0, |reply| reply.status().as_u16());
+    let ready = request(Method::GET, &ready_url, None, Bytes::new())?;
+    let canary = request(
+        Method::POST,
+        &canary_url,
+        Some(key),
+        Bytes::from(body.to_owned()),
+    )?;
+    let (ready, canary) = tokio::join!(exchange(client, ready), exchange(client, canary));
+    let ready = ready.map_or(0, |(status, _, _)| status.as_u16());
+    // The body is read to the end by `exchange`: a billed stream is acknowledged only when it
+    // finished, so a body that breaks off is a failed sample.
     let (canary_status, request_id) = match canary {
-        Ok(reply) => {
-            let status = reply.status().as_u16();
-            let id = reply
-                .headers()
+        Ok((status, headers, _)) => {
+            let id = headers
                 .get("x-request-id")
                 .and_then(|value| value.to_str().ok())
                 .map(str::to_owned);
-            // The body is read to the end: a billed stream is acknowledged only when it finished.
-            let complete = reply.bytes().await.is_ok();
-            (if complete { status } else { 0 }, id)
+            (status.as_u16(), id)
         }
         Err(_) => (0, None),
     };
     Ok((ready, canary_status, request_id))
+}
+
+/// One probe request; a canary carries the key as a bearer token and a JSON body.
+fn request(
+    method: Method,
+    url: &Url,
+    bearer: Option<&str>,
+    body: Bytes,
+) -> Result<Request<Bytes>, SupportError> {
+    let mut builder = Request::builder().method(method).uri(url.as_str());
+    if let Some(key) = bearer {
+        builder = builder
+            .header(AUTHORIZATION, format!("Bearer {key}"))
+            .header(CONTENT_TYPE, "application/json");
+    }
+    builder
+        .body(body)
+        .map_err(|error| SupportError::Command(format!("probe request: {error}")))
+}
+
+/// The probe talks to the gateway under test, which runs on this host or at the address its URL
+/// names; no other internal network is reachable through it.
+fn gateway_policy(gateway: &Url) -> UrlPolicy {
+    let mut nets = vec![
+        IpNet::from(IpAddr::V4(Ipv4Addr::LOCALHOST)),
+        IpNet::from(IpAddr::V6(Ipv6Addr::LOCALHOST)),
+    ];
+    match gateway.host() {
+        Some(Host::Ipv4(ip)) => nets.push(IpNet::from(IpAddr::V4(ip))),
+        Some(Host::Ipv6(ip)) => nets.push(IpNet::from(IpAddr::V6(ip))),
+        Some(Host::Domain(_)) | None => {}
+    }
+    UrlPolicy::with_allowed(nets)
 }
 
 /// Polls until `duration` has passed and writes one timeline row per round to `args.out`. A
@@ -149,10 +187,21 @@ pub async fn run_timeline(args: &TimelineArgs) -> Result<u64, SupportError> {
     let body = std::fs::read_to_string(&args.canary_body)?;
     let key = std::fs::read_to_string(&args.canary_key_file)?;
     let key = key.trim();
-    let client = reqwest::Client::builder()
-        .timeout(PROBE_TIMEOUT)
-        .build()
-        .map_err(|error| SupportError::Command(format!("http client: {error}")))?;
+    let clients = HttpClients::new(HttpConfig {
+        request_timeout: PROBE_TIMEOUT,
+        ..HttpConfig::default()
+    })?;
+    let origin = PoolKey::origin_of(&args.gateway)
+        .ok_or_else(|| SupportError::Command("the gateway url has no host or port".to_owned()))?;
+    let client = clients.client(
+        PoolKey {
+            purpose: "drill-probe".to_owned(),
+            origin,
+            tls: TlsProfile::Default,
+            credential: None,
+        },
+        gateway_policy(&args.gateway),
+    )?;
     let mut out = std::fs::File::create(&args.out)?;
     let mut acked = args
         .acked_out

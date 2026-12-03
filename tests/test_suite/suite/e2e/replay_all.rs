@@ -450,8 +450,7 @@ async fn replay_through_gateway(
         sample,
         family,
         &path,
-        group,
-        targets,
+        (group, targets),
         &upstream.base_url,
         scenario,
     )
@@ -515,8 +514,7 @@ async fn run_gateway(
     sample: &Sample,
     family: &str,
     path: &str,
-    group: &GroupConfig,
-    targets: &[GroupConfig],
+    (group, targets): (&GroupConfig, &[GroupConfig]),
     upstream_url: &str,
     scenario: &Scenario,
 ) -> Result<Replayed, String> {

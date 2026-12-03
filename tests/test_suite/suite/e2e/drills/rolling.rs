@@ -9,6 +9,7 @@
 
 use std::time::{Duration, Instant};
 
+use litellm_test_suite::http_fixture::LocalHttp;
 use litellm_test_suite::server::ServerProcess;
 use litellm_test_suite::sql_checks::backlog;
 use serial_test::serial;
@@ -33,14 +34,16 @@ fn with_drain_token(config: &mut toml::Table) {
 }
 
 async fn drain(server: &ServerProcess) -> serde_json::Value {
-    let reply = reqwest::Client::new()
-        .get(format!("{}/health/drain", server.base_url()))
-        .header("X-Drain-Token", DRAIN_TOKEN)
-        .send()
+    let reply = LocalHttp::new(Duration::from_secs(60))
+        .unwrap()
+        .get(
+            &format!("{}/health/drain", server.base_url()),
+            &[("X-Drain-Token", DRAIN_TOKEN)],
+        )
         .await
         .unwrap();
-    assert_eq!(reply.status().as_u16(), 200);
-    serde_json::from_slice(&reply.bytes().await.unwrap()).unwrap()
+    assert_eq!(reply.status, 200);
+    serde_json::from_slice(&reply.body).unwrap()
 }
 
 /// Rolls `server` while `other_port` keeps serving: a call is in flight, the drain waits for it,
@@ -158,17 +161,21 @@ async fn rolling_restart_fails_a_background_response_that_outlasts_the_grace() {
     peer.wait_ready(STARTUP).await.unwrap();
     gateway.wait_for_group(&peer).await;
 
-    let client = reqwest::Client::new();
+    let client = LocalHttp::new(Duration::from_secs(60)).unwrap();
+    let bearer = format!("Bearer {key}");
     let created = client
-        .post(format!("{}/v1/responses", gateway.server().base_url()))
-        .bearer_auth(&key)
-        .header("content-type", "application/json")
-        .body(r#"{"model":"chat-main","input":"hi","background":true,"store":true}"#)
-        .send()
+        .post(
+            &format!("{}/v1/responses", gateway.server().base_url()),
+            &[
+                ("authorization", bearer.as_str()),
+                ("content-type", "application/json"),
+            ],
+            r#"{"model":"chat-main","input":"hi","background":true,"store":true}"#,
+        )
         .await
         .unwrap();
-    let status = created.status().as_u16();
-    let body: serde_json::Value = serde_json::from_slice(&created.bytes().await.unwrap()).unwrap();
+    let status = created.status;
+    let body: serde_json::Value = serde_json::from_slice(&created.body).unwrap();
     assert!(status == 200 || status == 202, "{status} {body}");
     let id = body["id"].as_str().unwrap().to_owned();
     upstream
@@ -182,13 +189,13 @@ async fn rolling_restart_fails_a_background_response_that_outlasts_the_grace() {
     let deadline = Instant::now() + Duration::from_secs(30);
     let ended = loop {
         let read = client
-            .get(format!("{}/v1/responses/{id}", peer.base_url()))
-            .bearer_auth(&key)
-            .send()
+            .get(
+                &format!("{}/v1/responses/{id}", peer.base_url()),
+                &[("authorization", bearer.as_str())],
+            )
             .await
             .unwrap();
-        let read: serde_json::Value =
-            serde_json::from_slice(&read.bytes().await.unwrap_or_default()).unwrap_or_default();
+        let read: serde_json::Value = serde_json::from_slice(&read.body).unwrap_or_default();
         if read["status"] == "failed" {
             break read;
         }

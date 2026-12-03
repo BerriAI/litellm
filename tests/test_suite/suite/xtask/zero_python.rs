@@ -294,7 +294,7 @@ fn repository_has_no_python() {
 
 mod image_scan {
     use std::io::Write;
-    use std::path::PathBuf;
+    use std::path::{Path, PathBuf};
 
     use ::xtask::zero_python::{HitRule, scan_image};
     use litellm_test_suite::dist_dir;
@@ -358,7 +358,7 @@ mod image_scan {
         path
     }
 
-    fn reasons(path: &PathBuf) -> Vec<(String, HitRule)> {
+    fn reasons(path: &Path) -> Vec<(String, HitRule)> {
         scan_image(path)
             .unwrap()
             .into_iter()

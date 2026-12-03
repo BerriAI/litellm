@@ -500,8 +500,7 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
         principal: &Principal,
         group: ModelGroupId,
         request: &Value,
-        guardrails: &BoundGuardrails,
-        controls: &RequestControls,
+        (guardrails, controls): (&BoundGuardrails, &RequestControls),
         (cancel, deadline, edge): (&CancellationToken, Instant, Option<&RequestEdge>),
         (snapshot, price, max_output, priced_at): (&Snapshot, PriceVersion, u64, jiff::Timestamp),
     ) -> Result<AttachedPlan, AppError> {

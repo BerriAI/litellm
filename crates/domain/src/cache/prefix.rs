@@ -14,6 +14,12 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use sha2::Sha256;
 
+/// The blocks of one message, each with the lifetime of its breakpoint if it has one.
+type MessageBlocks = Vec<(Value, Option<u32>)>;
+
+/// A request-level field name and the check its value has to pass.
+type RequestFieldCheck = (&'static str, fn(&Value) -> bool);
+
 /// How long a stored observation outlives its expiry: stale evidence stays readable for a day.
 pub const OBSERVATION_RETENTION: Duration = Duration::from_secs(86_400);
 
@@ -299,7 +305,7 @@ fn valid_result_text(block: &Value) -> Option<()> {
 }
 
 /// The role and the blocks of one message, each with the lifetime of its breakpoint if it has one.
-fn message_blocks(message: &Value) -> Option<(&str, Vec<(Value, Option<u32>)>)> {
+fn message_blocks(message: &Value) -> Option<(&str, MessageBlocks)> {
     let message = message.as_object()?;
     only_keys(message, &["role", "content"])?;
     let role = message
@@ -572,7 +578,11 @@ pub fn cache_plan(body: &Value, key: &[u8; 32]) -> Result<CachePlan, PlanRefusal
     if markers.len() > MAX_BREAKPOINTS {
         return Err(PlanRefusal::TooManyCacheBreakpoints);
     }
-    if markers.windows(2).any(|pair| pair[0].1 < pair[1].1) {
+    if markers
+        .iter()
+        .zip(markers.iter().skip(1))
+        .any(|(earlier, later)| earlier.1 < later.1)
+    {
         return Err(PlanRefusal::InvalidCacheTtlOrder);
     }
     let settings: Map<String, Value> = SETTINGS
@@ -677,7 +687,7 @@ fn is_integer(value: &Value) -> bool {
 fn plan_request(request: &Map<String, Value>) -> Option<Option<u32>> {
     only_keys(request, &PLAN_REQUEST_KEYS)?;
     let present = |name: &str| request.get(name).filter(|value| !value.is_null());
-    let checks: [(&str, fn(&Value) -> bool); 10] = [
+    let checks: [RequestFieldCheck; 10] = [
         ("model", Value::is_string),
         ("stream", Value::is_boolean),
         ("max_tokens", is_integer),
@@ -776,7 +786,7 @@ fn marker_ttl(control: Option<&Value>) -> Option<Option<u32>> {
 
 /// The role and blocks of one message of a plan: a system message and thinking blocks are
 /// allowed, and a text content may be blank (it is then a block no breakpoint can end at).
-fn plan_message_blocks(message: &Value) -> Option<(&str, Vec<(Value, Option<u32>)>)> {
+fn plan_message_blocks(message: &Value) -> Option<(&str, MessageBlocks)> {
     let message = message.as_object()?;
     only_keys(message, &["role", "content"])?;
     let role = message

@@ -50,9 +50,9 @@ pub fn router<S: PublicCatalogFlows>(
 }
 
 /// The reply of a document: admitted, then the document or the refusal.
-fn document(admission: Result<(), Response>, answer: Result<Value, HubError>) -> Response {
+fn document(admission: Result<(), Box<Response>>, answer: Result<Value, HubError>) -> Response {
     if let Err(refused) = admission {
-        return refused;
+        return *refused;
     }
     match answer {
         Ok(body) => cacheable(json_reply(StatusCode::OK, &body)),
@@ -125,7 +125,7 @@ document_route!(
 #[utoipa::path(get, path = "/public/litellm_model_cost_map", tag = "console", operation_id = "public_cost_map", params(("catalog_only" = Option<bool>, Query, description = "true: the catalog as loaded, without the gateway's price overrides")), responses((status = 200, body = Object), (status = 400, body = crate::session::CodeReply), (status = 404, body = crate::session::CodeReply), (status = 429, body = crate::session::CodeReply), (status = 503, body = crate::session::CodeReply)))]
 async fn cost_map<S: PublicCatalogFlows>(State(st): State<HubState<S>>, parts: Parts) -> Response {
     if let Err(refused) = admitted(&st, &parts) {
-        return refused;
+        return *refused;
     }
     let pairs = form_pairs(parts.uri.query().unwrap_or("").as_bytes());
     let catalog_only = match (pairs.as_slice(), only(&pairs, "catalog_only")) {

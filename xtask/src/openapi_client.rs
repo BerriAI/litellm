@@ -109,10 +109,10 @@ fn sanitize(value: &mut serde_json::Value) {
             if map.get("additionalProperties") == Some(&serde_json::Value::Bool(false)) {
                 map.remove("additionalProperties");
             }
-            if let Some(serde_json::Value::String(target)) = map.get_mut("$ref") {
-                if let Some(name) = target.strip_prefix(COMPONENTS_REF) {
-                    *target = format!("{DEFINITIONS_REF}{name}");
-                }
+            if let Some(serde_json::Value::String(target)) = map.get_mut("$ref")
+                && let Some(name) = target.strip_prefix(COMPONENTS_REF)
+            {
+                *target = format!("{DEFINITIONS_REF}{name}");
             }
             for child in map.values_mut() {
                 sanitize(child);

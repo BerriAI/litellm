@@ -45,10 +45,10 @@ async fn query<A: ApiAuthentication + 'static>(
     let (http_ref, parts_ref) = (&http, &parts);
     traced(&http, &parts.headers, path, |entry| async move {
         let (http, parts) = (http_ref, parts_ref);
-        if let Err(error) = http.authenticate(&parts, path).await {
+        if let Err(error) = http.authenticate(parts, path).await {
             return fail(&error, ErrorProtocol::OpenAi);
         }
-        let raw = match read_managed_body(&http, &parts.headers, body).await {
+        let raw = match read_managed_body(http, &parts.headers, body).await {
             Ok(bytes) => bytes,
             Err(error) => return fail(&error, ErrorProtocol::OpenAi),
         };
@@ -57,11 +57,11 @@ async fn query<A: ApiAuthentication + 'static>(
             return fail(&error, ErrorProtocol::OpenAi);
         }
         serve_call::<ChatEndpoint, A>(
-            &http,
+            http,
             entry,
             ErrorProtocol::OpenAi,
             path,
-            &parts,
+            parts,
             Body::from(raw),
         )
         .await
@@ -117,7 +117,7 @@ async fn ingest_document<A: ApiAuthentication + 'static>(
         let Some(in_flight) = http.edge.drain.enter() else {
             return fail(&AppError::ShuttingDown, ErrorProtocol::OpenAi);
         };
-        let principal = match http.authenticate(&parts, path).await {
+        let principal = match http.authenticate(parts, path).await {
             Ok(principal) => principal,
             Err(error) => return fail(&error, ErrorProtocol::OpenAi),
         };
@@ -140,7 +140,7 @@ async fn ingest_document<A: ApiAuthentication + 'static>(
             })
             .await
         } else {
-            let raw = match read_managed_body(&http, &headers, body).await {
+            let raw = match read_managed_body(http, &headers, body).await {
                 Ok(bytes) => bytes,
                 Err(error) => return fail(&error, ErrorProtocol::OpenAi),
             };

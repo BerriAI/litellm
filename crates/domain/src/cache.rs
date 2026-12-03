@@ -396,11 +396,14 @@ fn mark_messages(
             if used >= budget {
                 return;
             }
-            if message_marks(&messages[target]) > 0 {
+            let Some(message) = messages.get_mut(target) else {
+                continue;
+            };
+            if message_marks(message) > 0 {
                 continue;
             }
-            mark_message(&mut messages[target], point.control, dialect);
-            if message_marks(&messages[target]) > 0 {
+            mark_message(message, point.control, dialect);
+            if message_marks(message) > 0 {
                 used += 1;
             }
         }

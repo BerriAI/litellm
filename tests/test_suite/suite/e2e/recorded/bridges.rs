@@ -28,7 +28,6 @@ async fn two_successes_per_bridge_and_mode() {
         return;
     }
     for cell in &cells {
-        let passed;
         per_sample(
             test,
             cell,
@@ -46,7 +45,7 @@ async fn two_successes_per_bridge_and_mode() {
             },
         )
         .await;
-        passed = super::replay_all::cell_samples(cell)
+        let passed = super::replay_all::cell_samples(cell)
             .iter()
             .filter_map(|dir| super::replay_all::load_sample(dir).ok())
             .filter(|sample| sample.expect.status == 200)

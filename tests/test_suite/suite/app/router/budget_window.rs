@@ -194,7 +194,7 @@ async fn deployment_at_or_over_budget_is_filtered_and_all_filtered_is_the_named_
 
         // Below both limits both are candidates.
         r.windows.refresh(&Budgets(Vec::new())).await;
-        assert!(matches!(r.fx.route(&ask(g)).await, Ok(_)));
+        assert!(r.fx.route(&ask(g)).await.is_ok());
 
         spend(&r.counters, deployment_key(capped), 10);
         r.windows.refresh(&Budgets(Vec::new())).await;

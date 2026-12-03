@@ -46,10 +46,11 @@ fn request_id_of(headers: &HeaderMap) -> RequestId {
 
 /// The tool ran once, with the model's call, and both rounds are booked under the request's id.
 async fn assert_tool_ran_and_settled(site: &Site, mcp: &ScriptedMcp, request_id: RequestId) {
-    let calls = mcp.calls.lock().unwrap();
-    assert_eq!(calls.len(), 1, "the gateway executed the tool once");
-    assert_eq!(calls[0].name, "srv-search");
-    drop(calls);
+    {
+        let calls = mcp.calls.lock().unwrap();
+        assert_eq!(calls.len(), 1, "the gateway executed the tool once");
+        assert_eq!(calls[0].name, "srv-search");
+    }
     drained(&site.rig).await;
     assert_eq!(parts_in(site.rig.pg(), request_id).await, [0, 1]);
     assert_eq!(site.rig.stub.calls.load(Ordering::SeqCst), 2);

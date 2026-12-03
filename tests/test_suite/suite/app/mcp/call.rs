@@ -1907,10 +1907,12 @@ async fn concurrent_callers_of_a_sampling_server_each_get_their_own_sampling_req
         assert_eq!(answer(&first), json!(hex::encode(&a.digest()[..8])));
         assert_eq!(answer(&second), json!(hex::encode(&b.digest()[..8])));
         // Two sampling requests, one per call, booked under two different tool call requests.
-        let seen = chat.seen.lock().unwrap();
-        assert_eq!(seen.len(), 2);
-        assert_ne!(seen[0].0, seen[1].0);
-        assert_ne!(seen[0].1, seen[1].1);
+        {
+            let seen = chat.seen.lock().unwrap();
+            assert_eq!(seen.len(), 2);
+            assert_ne!(seen[0].0, seen[1].0);
+            assert_ne!(seen[0].1, seen[1].1);
+        }
         // Both calls had connections of their own, answered by a handler.
         let handled = rig
             .up
@@ -1921,7 +1923,6 @@ async fn concurrent_callers_of_a_sampling_server_each_get_their_own_sampling_req
             .filter(|handled| **handled)
             .count();
         assert_eq!(handled, 2);
-        drop(seen);
         rig.close().await;
     })
     .await;

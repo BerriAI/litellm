@@ -344,8 +344,10 @@ async fn controls_that_change_the_output_partition_the_namespace() {
         ask_and_store(&cache, &embedder, &p, request(group, &body), &stored).await;
         let controls = CacheControls::default();
 
-        let mut tagged = KeyedControls::default();
-        tagged.tags = vec!["gold".to_owned()];
+        let tagged = KeyedControls {
+            tags: vec!["gold".to_owned()],
+            ..KeyedControls::default()
+        };
         let mut shaped = KeyedControls::default();
         shaped
             .response

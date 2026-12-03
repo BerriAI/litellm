@@ -34,11 +34,14 @@ use crate::support::bounded;
 
 const SECRET: &str = "TOPSECRET-PROMPT-TEXT";
 
+/// Answers by what is asked.
+type CountRule = fn(&CountTokensRequest) -> Result<u64, CountFailure>;
+
 /// Answers the count the test chooses, remembers what it was asked and how many asks ran at once.
 struct Counting {
     answer: Mutex<Result<u64, CountFailure>>,
     /// Answers by what is asked instead of `answer` when set.
-    rule: Option<fn(&CountTokensRequest) -> Result<u64, CountFailure>>,
+    rule: Option<CountRule>,
     delay: Duration,
     calls: AtomicUsize,
     running: AtomicUsize,
@@ -59,10 +62,7 @@ impl Counting {
         })
     }
 
-    fn by_rule(
-        rule: fn(&CountTokensRequest) -> Result<u64, CountFailure>,
-        delay: Duration,
-    ) -> Arc<Counting> {
+    fn by_rule(rule: CountRule, delay: Duration) -> Arc<Counting> {
         Arc::new(Counting {
             answer: Mutex::new(Ok(0)),
             rule: Some(rule),
@@ -252,8 +252,10 @@ async fn a_complete_anthropic_answer_records_the_baseline_input_tokens_usage_and
         assert!(data["baseline_digest"].is_string(), "{data}");
         assert_eq!(data["reason"], Value::Null);
         assert_eq!(counter.calls.load(Ordering::SeqCst), 1);
-        let asked = counter.asked.lock().unwrap_or_else(PoisonError::into_inner);
-        assert_eq!(asked[0].model, PRICED_MODEL);
+        {
+            let asked = counter.asked.lock().unwrap_or_else(PoisonError::into_inner);
+            assert_eq!(asked[0].model, PRICED_MODEL);
+        }
         world.rig.close().await;
     })
     .await;

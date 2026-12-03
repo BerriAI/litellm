@@ -82,10 +82,9 @@ fn prune(doc: &mut DocumentMut) {
         .and_then(|providers| providers.get(PROVIDER))
         .and_then(Item::as_table)
         .is_some_and(Table::is_empty);
-    if emptied {
-        if let Some(providers) = doc.get_mut("model_providers").and_then(Item::as_table_mut) {
-            providers.remove(PROVIDER);
-        }
+    if emptied && let Some(providers) = doc.get_mut("model_providers").and_then(Item::as_table_mut)
+    {
+        providers.remove(PROVIDER);
     }
     if doc
         .get("model_providers")

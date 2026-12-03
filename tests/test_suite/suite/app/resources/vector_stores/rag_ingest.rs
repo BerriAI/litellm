@@ -573,13 +573,15 @@ async fn document_content_is_never_logged() {
         .await
         .unwrap();
         w.v.stub.fail_attach.store(true, Ordering::SeqCst);
-        let _ = ingest(
-            &w,
-            &w.owner,
-            options(&w.store.id, json!({})),
-            text("again.txt", "TOP-SECRET-CONTENT-888"),
-        )
-        .await;
+        drop(
+            ingest(
+                &w,
+                &w.owner,
+                options(&w.store.id, json!({})),
+                text("again.txt", "TOP-SECRET-CONTENT-888"),
+            )
+            .await,
+        );
         let logged = logs.text();
         assert!(
             !logged.contains("TOP-SECRET-CONTENT"),

@@ -5,6 +5,7 @@
 
 use std::collections::HashSet;
 use std::sync::Mutex;
+use std::time::Duration;
 
 use futures_util::future::BoxFuture;
 use litellm_api_http::mcp::router as mcp_router;
@@ -16,6 +17,7 @@ use litellm_app::mcp::session::{
     ListedTools, McpAccessError, McpAdmission, McpFlowError, McpFlows, ToolReply,
 };
 use litellm_app::oauth::grants::GatewayAdmission;
+use litellm_test_suite::http_fixture::LocalHttp;
 use litellm_test_suite::mcp_client::{McpSession, McpTestClient, Opened, Transport};
 use rmcp::transport::streamable_http_server::session::local::LocalSessionManager;
 use tokio_util::sync::CancellationToken;
@@ -140,13 +142,16 @@ async fn consent_and_connect_pages_escape_all_dynamic_values_and_set_csp() {
     assert_page_headers(&device, "the device code page");
 }
 
+/// The user, team and token label a served request ran as.
+type ServedAs = (UserId, Option<TeamId>, Option<String>);
+
 /// The MCP use cases of the stub, behind the admission of the gateway's own access tokens: a
 /// request is served only when the token of the real authorization server is accepted, and it
 /// is then the user and the team of the grant who are served.
 struct TokenFlows {
     stub: Arc<StubFlows>,
     admission: GatewayAdmission<crate::app::oauth::support::MemGrants>,
-    served: Mutex<Vec<(UserId, Option<TeamId>, Option<String>)>>,
+    served: Mutex<Vec<ServedAs>>,
 }
 
 impl McpFlows for TokenFlows {
@@ -223,12 +228,8 @@ impl McpFlows for TokenFlows {
     }
 }
 
-fn http_client() -> reqwest::Client {
-    reqwest::Client::builder()
-        .no_proxy()
-        .redirect(reqwest::redirect::Policy::none())
-        .build()
-        .unwrap()
+fn http_client() -> LocalHttp {
+    LocalHttp::new(Duration::from_secs(60)).unwrap()
 }
 
 /// The value of a quoted parameter of a `WWW-Authenticate` challenge.
@@ -307,29 +308,24 @@ async fn mcp_client_discovers_authorizes_and_calls_tools_end_to_end() {
     );
 
     // 2. The protected resource names its authorization server, which describes its endpoints.
-    let resource: Value = http
-        .get(&metadata_url)
-        .send()
-        .await
-        .unwrap()
-        .bytes()
-        .await
-        .map(|body| serde_json::from_slice::<Value>(&body).unwrap())
-        .unwrap();
+    let resource: Value =
+        serde_json::from_slice(&http.get(&metadata_url, &[]).await.unwrap().body).unwrap();
     assert_eq!(resource["resource"], format!("{base}/mcp"));
     let issuer = resource["authorization_servers"][0]
         .as_str()
         .unwrap()
         .to_owned();
-    let server_metadata: Value = http
-        .get(format!("{issuer}/.well-known/oauth-authorization-server"))
-        .send()
-        .await
-        .unwrap()
-        .bytes()
-        .await
-        .map(|body| serde_json::from_slice::<Value>(&body).unwrap())
-        .unwrap();
+    let server_metadata: Value = serde_json::from_slice(
+        &http
+            .get(
+                &format!("{issuer}/.well-known/oauth-authorization-server"),
+                &[],
+            )
+            .await
+            .unwrap()
+            .body,
+    )
+    .unwrap();
     assert_eq!(server_metadata["issuer"], issuer);
     assert_eq!(
         server_metadata["code_challenge_methods_supported"],
@@ -338,17 +334,19 @@ async fn mcp_client_discovers_authorizes_and_calls_tools_end_to_end() {
     let endpoint = |name: &str| server_metadata[name].as_str().unwrap().to_owned();
 
     // 3. Dynamic registration of a public client.
-    let registered: Value = http
-        .post(endpoint("registration_endpoint"))
-        .header("content-type", "application/json")
-        .body(json!({"redirect_uris": [REDIRECT], "client_name": "End To End Client"}).to_string())
-        .send()
-        .await
-        .unwrap()
-        .bytes()
-        .await
-        .map(|body| serde_json::from_slice::<Value>(&body).unwrap())
-        .unwrap();
+    let registered: Value = serde_json::from_slice(
+        &http
+            .post(
+                &endpoint("registration_endpoint"),
+                &[("content-type", "application/json")],
+                json!({"redirect_uris": [REDIRECT], "client_name": "End To End Client"})
+                    .to_string(),
+            )
+            .await
+            .unwrap()
+            .body,
+    )
+    .unwrap();
     let client = registered["client_id"].as_str().unwrap().to_owned();
 
     // 4. The browser step: authorize, land on the connection page, complete.
@@ -357,18 +355,16 @@ async fn mcp_client_discovers_authorizes_and_calls_tools_end_to_end() {
         "{}?response_type=code&client_id={client}&redirect_uri={}&state=e2e-state&code_challenge={challenge}&code_challenge_method=S256&scope=mcp&resource={}",
         endpoint("authorization_endpoint"),
         encoded(REDIRECT),
-        encoded(&resource["resource"].as_str().unwrap().to_owned()),
+        encoded(resource["resource"].as_str().unwrap()),
     );
     let started = http
-        .get(&authorize)
-        .header("cookie", "litellm_session=s1")
-        .send()
+        .get(&authorize, &[("cookie", "litellm_session=s1")])
         .await
         .unwrap();
-    assert_eq!(started.status(), 303);
-    assert_eq!(started.headers()["location"], "/authorize/flow");
+    assert_eq!(started.status, 303);
+    assert_eq!(started.headers["location"], "/authorize/flow");
     let flow_cookie = started
-        .headers()
+        .headers
         .get_all("set-cookie")
         .iter()
         .map(|value| value.to_str().unwrap())
@@ -380,43 +376,48 @@ async fn mcp_client_discovers_authorizes_and_calls_tools_end_to_end() {
         .to_owned();
     let browser = format!("litellm_session=s1; {flow_cookie}");
     let page = http
-        .get(format!("{base}/authorize/flow"))
-        .header("cookie", &browser)
-        .send()
+        .get(
+            &format!("{base}/authorize/flow"),
+            &[("cookie", browser.as_str())],
+        )
         .await
         .unwrap();
-    assert_eq!(page.status(), 200);
-    assert!(page.headers().contains_key("content-security-policy"));
+    assert_eq!(page.status, 200);
+    assert!(page.headers.contains_key("content-security-policy"));
     let done = http
-        .post(format!("{base}/authorize/complete"))
-        .header("cookie", &browser)
-        .header("content-type", "application/x-www-form-urlencoded")
-        .body("csrf=c")
-        .send()
+        .post(
+            &format!("{base}/authorize/complete"),
+            &[
+                ("cookie", browser.as_str()),
+                ("content-type", "application/x-www-form-urlencoded"),
+            ],
+            "csrf=c",
+        )
         .await
         .unwrap();
-    assert_eq!(done.status(), 303);
-    let back = Url::parse(done.headers()["location"].to_str().unwrap()).unwrap();
+    assert_eq!(done.status, 303);
+    let back = Url::parse(done.header("location").unwrap()).unwrap();
     assert_eq!(back.host_str(), Some("127.0.0.1"));
     assert_eq!(query(&back, "state").as_deref(), Some("e2e-state"));
     assert_eq!(query(&back, "iss").as_deref(), Some(issuer.as_str()));
     let code = query(&back, "code").unwrap();
 
     // 5. The token endpoint: the code and the verifier give an access token and a refresh token.
-    let tokens: Value = http
-        .post(endpoint("token_endpoint"))
-        .header("content-type", "application/x-www-form-urlencoded")
-        .body(format!(
+    let tokens: Value = serde_json::from_slice(
+        &http
+            .post(
+                &endpoint("token_endpoint"),
+                &[("content-type", "application/x-www-form-urlencoded")],
+                format!(
             "grant_type=authorization_code&client_id={client}&code={code}&redirect_uri={}&code_verifier={CLIENT_VERIFIER}",
             encoded(REDIRECT)
-        ))
-        .send()
-        .await
-        .unwrap()
-        .bytes()
-        .await
-        .map(|body| serde_json::from_slice::<Value>(&body).unwrap())
-        .unwrap();
+                ),
+            )
+            .await
+            .unwrap()
+            .body,
+    )
+    .unwrap();
     let access = tokens["access_token"].as_str().unwrap().to_owned();
     let refresh = tokens["refresh_token"].as_str().unwrap().to_owned();
     assert_eq!(
@@ -487,13 +488,14 @@ async fn mcp_client_discovers_authorizes_and_calls_tools_end_to_end() {
 
     // 8. Revoking the grant ends the access token's use at once.
     let revoked = http
-        .post(format!("{base}/revoke"))
-        .header("content-type", "application/x-www-form-urlencoded")
-        .body(format!("token={refresh}"))
-        .send()
+        .post(
+            &format!("{base}/revoke"),
+            &[("content-type", "application/x-www-form-urlencoded")],
+            format!("token={refresh}"),
+        )
         .await
         .unwrap();
-    assert_eq!(revoked.status(), 200);
+    assert_eq!(revoked.status, 200);
     let after = anonymous()
         .with_token(&access)
         .send(

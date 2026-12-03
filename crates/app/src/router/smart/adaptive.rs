@@ -178,6 +178,9 @@ pub const MIN_TIER_HEADER: &str = "x-litellm-min-quality-tier";
 /// The label-only response header that names the group the router picked.
 pub const MODEL_HEADER: &str = "x-litellm-adaptive-router-model";
 
+/// The cells of each profile with the instant they were read from the store.
+type ProfileCells = HashMap<RouterProfileId, (Instant, Arc<Vec<StoredCell>>)>;
+
 /// The adaptive router as a strategy of step 0 (design §8.24.4): a Thompson draw per eligible
 /// model from its cell for the request type, the cell being the model's prior plus what the
 /// persisted updates taught. The cells are read from the store at most once per `refresh` for a
@@ -185,7 +188,7 @@ pub const MODEL_HEADER: &str = "x-litellm-adaptive-router-model";
 pub struct AdaptiveStrategy<S> {
     store: S,
     refresh: Duration,
-    cells: Mutex<HashMap<RouterProfileId, (Instant, Arc<Vec<StoredCell>>)>>,
+    cells: Mutex<ProfileCells>,
     draws: Mutex<SplitMix64>,
 }
 

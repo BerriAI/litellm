@@ -209,11 +209,9 @@ impl PriorityQueue for RedisPriorityQueue {
                 self.feed(group, sender);
             }
             stream::unfold(receiver, |mut receiver| async move {
-                loop {
-                    match receiver.recv().await {
-                        Ok(()) | Err(RecvError::Lagged(_)) => return Some(((), receiver)),
-                        Err(RecvError::Closed) => return None,
-                    }
+                match receiver.recv().await {
+                    Ok(()) | Err(RecvError::Lagged(_)) => Some(((), receiver)),
+                    Err(RecvError::Closed) => None,
                 }
             })
             .boxed()

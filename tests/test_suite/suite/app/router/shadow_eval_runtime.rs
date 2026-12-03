@@ -72,6 +72,10 @@ fn cents(n: i64) -> Decimal {
 
 // ---------------------------------------------------------------- the store
 
+/// What a key row holds: `None` = a key without a list of its own, `Some(Ok(None))` = the key is
+/// gone, `Some(Err(()))` = the read fails.
+type KeyModels = Option<Result<Option<Vec<String>>, ()>>;
+
 #[derive(Clone, Default)]
 struct Repo {
     legs: Arc<Mutex<Vec<ActiveLeg>>>,
@@ -81,9 +85,8 @@ struct Repo {
     flush_fails: Arc<AtomicBool>,
     closed: Arc<Mutex<Vec<ShadowEvalJobId>>>,
     current_epoch: Arc<Mutex<u64>>,
-    /// What the key row holds: `None` = a key without a list of its own, `Some(Ok(None))` = the key
-    /// is gone, `Some(Err(()))` = the read fails.
-    key_models: Arc<Mutex<Option<Result<Option<Vec<String>>, ()>>>>,
+    /// What the key row holds.
+    key_models: Arc<Mutex<KeyModels>>,
 }
 
 impl Repo {
@@ -1323,7 +1326,7 @@ impl RetentionSource for Limits {
         _: OrgId,
         _: TeamId,
     ) -> BoxFuture<'a, Result<RetentionLimits, RetentionError>> {
-        Box::pin(async move { Ok(self.0.clone()) })
+        Box::pin(async move { Ok(self.0) })
     }
 }
 

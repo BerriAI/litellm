@@ -99,7 +99,7 @@ pub(crate) async fn hub<S: PublicSkillHubFlows>(
     parts: Parts,
 ) -> Response {
     if let Err(refused) = admit_public(&parts, &st.edge, &st.limiter) {
-        return refused;
+        return *refused;
     }
     match st.service.plugins().await {
         Ok(plugins) => {

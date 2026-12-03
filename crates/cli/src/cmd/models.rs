@@ -162,21 +162,23 @@ async fn import(ctx: &Ctx, client: &Client, file: &std::path::Path) -> Result<()
         })?;
         let endpoint = serde_json::to_value(&deployment.endpoint)
             .map_err(|_| CliError::usage("a deployment endpoint is not representable as JSON"))?;
-        let mut body = json!({
-            "group_id": group_id,
-            "provider": deployment.provider,
-            "endpoint": endpoint,
-            "upstream_model": deployment.upstream_model,
-        });
+        let mut body = serde_json::Map::new();
+        body.insert("group_id".to_owned(), json!(group_id));
+        body.insert("provider".to_owned(), json!(deployment.provider));
+        body.insert("endpoint".to_owned(), endpoint);
+        body.insert(
+            "upstream_model".to_owned(),
+            json!(deployment.upstream_model),
+        );
         if let Some(name) = &deployment.credential {
             let id = credential_ids.get(name).ok_or_else(|| {
                 CliError::usage(format!(
                     "a deployment names the unknown credential `{name}`"
                 ))
             })?;
-            body["credential_id"] = json!(id);
+            body.insert("credential_id".to_owned(), json!(id));
         }
-        let created = create(client, DEPLOYMENTS, &body).await?;
+        let created = create(client, DEPLOYMENTS, &Value::Object(body)).await?;
         if !deployment.enabled {
             let id = id_of(&created)?;
             let path = encode_path(&["admin", "v1", "deployments", &id, "disable"]);

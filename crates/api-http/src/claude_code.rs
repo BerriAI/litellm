@@ -173,7 +173,7 @@ where
     };
     let Some((creds, source)) = sent else {
         if let Err(refused) = admit_public(&parts, &api.edge, &api.limiter) {
-            return refused;
+            return *refused;
         }
         return match api.service.anonymous().await {
             Ok(plugins) => document(plugins, ANONYMOUS_MAX_AGE),

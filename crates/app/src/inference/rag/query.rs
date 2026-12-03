@@ -56,8 +56,6 @@ const RETRIEVAL_KEYS: [&str; 2] = ["vector_store_id", "top_k"];
 const RERANK_KEYS: [&str; 3] = ["enabled", "model", "top_n"];
 /// Documents one search unit of a rerank covers.
 const RERANK_DOCUMENTS_PER_UNIT: u64 = 100;
-/// The part of the request a rerank is booked under; the completion is part 0.
-
 /// The bounds of a query. A request over `max_top_k` is refused, never clamped; the context
 /// caps drop whole chunks from the end, never cut one.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -605,20 +603,22 @@ impl<A: ApiAuthentication + 'static> RagAttached<A> {
         call: &AttachedCall<'_>,
         parsed: ParsedQuery,
         resource: ResourceRef,
-    ) -> Result<AttachedRun, AttachedRun> {
-        let svc = self.services().map_err(refused_run(resource, false))?;
+    ) -> Result<AttachedRun, Box<AttachedRun>> {
+        let refuse =
+            |sent: bool| move |error: AppError| Box::new(refused_run(resource, sent)(error));
+        let svc = self.services().map_err(refuse(false))?;
         let stores = (self.stores)(Arc::clone(&svc));
         let search = parsed.search();
         let pricing = stores
             .search_pricing(call.principal, &parsed.store, &search)
             .await
-            .map_err(refused_run(resource, false))?;
+            .map_err(refuse(false))?;
         let found = stores
             .search_unmetered(call.principal, &parsed.store, search)
             .await
             .map_err(|error| {
                 let sent = !matches!(&error, AppError::Upstream(failure) if !failure.sent);
-                refused_run(resource, sent)(error)
+                refuse(sent)(error)
             })?;
         let chunks = chunk_texts(&found);
         let (rewrite, carry) = match &parsed.rerank {
@@ -830,7 +830,8 @@ impl<A: ApiAuthentication + 'static> AttachedRuntime for RagAttached<A> {
                     Err(error) => return refused_run(item.resource, false)(error),
                 };
                 match self.retrieve(call, parsed, item.resource).await {
-                    Ok(run) | Err(run) => run,
+                    Ok(run) => run,
+                    Err(run) => *run,
                 }
             }),
             AttachedRole::RagRerank => Box::pin(self.rerank(call, item)),

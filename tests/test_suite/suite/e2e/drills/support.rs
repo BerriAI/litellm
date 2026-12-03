@@ -7,6 +7,7 @@ use std::process::Stdio;
 use std::time::{Duration, Instant};
 
 use litellm_test_suite::drill_probe::{LedgerCheckArgs, LedgerFinding, run_ledger_check};
+use litellm_test_suite::http_fixture::LocalHttp;
 use litellm_test_suite::live::{self, require};
 use litellm_test_suite::server::free_port;
 use litellm_test_suite::sql_checks::backlog;
@@ -390,44 +391,33 @@ pub(super) async fn call(
     path: &str,
     body: &str,
 ) -> (u16, Option<String>, String) {
-    let client = reqwest::Client::builder()
-        .timeout(CALL_TIMEOUT)
-        .build()
-        .unwrap();
+    let client = LocalHttp::new(CALL_TIMEOUT).unwrap();
     let sent = client
-        .post(format!("http://127.0.0.1:{port}{path}"))
-        .bearer_auth(key)
-        .header("content-type", "application/json")
-        .body(body.to_owned())
-        .send()
+        .post(
+            &format!("http://127.0.0.1:{port}{path}"),
+            &[
+                ("authorization", format!("Bearer {key}").as_str()),
+                ("content-type", "application/json"),
+            ],
+            body.to_owned(),
+        )
         .await;
-    let reply = match sent {
-        Ok(reply) => reply,
-        Err(error) => return (0, None, error.to_string()),
-    };
-    let status = reply.status().as_u16();
-    let id = reply
-        .headers()
-        .get("x-request-id")
-        .and_then(|value| value.to_str().ok())
-        .map(str::to_owned);
-    match reply.text().await {
-        Ok(body) => (status, id, body),
-        Err(error) => (0, id, error.to_string()),
+    match sent {
+        Ok(reply) => {
+            let id = reply.header("x-request-id").map(str::to_owned);
+            (reply.status, id, reply.text())
+        }
+        Err(error) => (0, None, error.to_string()),
     }
 }
 
 /// `GET /health/ready` of the local gateway on `port`: the status, `0` when the transport failed.
 async fn ready_status(port: u16) -> u16 {
-    let client = reqwest::Client::builder()
-        .timeout(Duration::from_secs(5))
-        .build()
-        .unwrap();
+    let client = LocalHttp::new(Duration::from_secs(5)).unwrap();
     client
-        .get(format!("http://127.0.0.1:{port}/health/ready"))
-        .send()
+        .get(&format!("http://127.0.0.1:{port}/health/ready"), &[])
         .await
-        .map_or(0, |reply| reply.status().as_u16())
+        .map_or(0, |reply| reply.status)
 }
 
 /// The in-process twin of `drill_probe timeline` for a local gateway: every 100 ms one readiness

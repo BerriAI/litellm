@@ -2,7 +2,7 @@
 //! store, the egress and the key ring. The use cases and the registry are the real ones.
 
 use std::collections::HashMap;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use bytes::Bytes;
 use litellm_domain::ids::CredentialId;
@@ -13,14 +13,16 @@ use litellm_ports::ui_plugins::{
 use litellm_util::secret::SecretValue;
 use zeroize::Zeroizing;
 
+fn locked<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
 #[derive(Clone, Default)]
 pub struct MemKeys(pub Arc<Mutex<HashMap<CredentialId, String>>>);
 
 impl PluginKeys for MemKeys {
     async fn open(&self, credential: CredentialId) -> Result<SecretValue, PluginKeyError> {
-        self.0
-            .lock()
-            .unwrap()
+        locked(&self.0)
             .get(&credential)
             .map(|key| SecretValue::new(key.clone()))
             .ok_or(PluginKeyError::Unusable)
@@ -45,22 +47,18 @@ pub struct ScriptedUpstream {
 
 impl PluginUpstream for ScriptedUpstream {
     async fn call(&self, call: UpstreamCall) -> Result<UpstreamReply, UpstreamFault> {
-        self.sent.lock().unwrap().push(Sent {
+        locked(&self.sent).push(Sent {
             method: call.method,
             url: call.url.to_string(),
             headers: call.headers,
             bearer: call.bearer.map(|key| key.expose().to_owned()),
             body: call.body,
         });
-        self.next
-            .lock()
-            .unwrap()
-            .take()
-            .unwrap_or(Ok(UpstreamReply {
-                status: 200,
-                headers: Vec::new(),
-                body: Bytes::new(),
-            }))
+        locked(&self.next).take().unwrap_or(Ok(UpstreamReply {
+            status: 200,
+            headers: Vec::new(),
+            body: Bytes::new(),
+        }))
     }
 }
 

@@ -212,9 +212,12 @@ async fn hedge_loser_settles_partial_recorded() {
     .await;
 }
 
+/// The continuation samples with their directories, and the samples that are not one.
+type Continuations = (Vec<(PathBuf, Sample)>, Vec<Sample>);
+
 /// The recorded continuation exchange of a cell and the samples that are not one: the request of
 /// a continuation ends with the text already written out as an assistant message.
-fn split_continuation(cell: &str) -> Result<(Vec<(PathBuf, Sample)>, Vec<Sample>), String> {
+fn split_continuation(cell: &str) -> Result<Continuations, String> {
     let mut plain = Vec::new();
     let mut continuations = Vec::new();
     for dir in cell_samples(cell) {

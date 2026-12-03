@@ -1518,7 +1518,7 @@ async fn tool_logs_return_that_tools_calls_inside_the_visible_scope_and_the_wind
         )
         .await;
     assert_eq!(status, StatusCode::OK, "{page}");
-    assert_eq!(request_ids(&page), [mine.clone()]);
+    assert_eq!(request_ids(&page), std::slice::from_ref(&mine));
     assert_eq!(page["items"][0]["tool_name"], "search");
     let (status, wide) = w
         .call(
@@ -1529,7 +1529,7 @@ async fn tool_logs_return_that_tools_calls_inside_the_visible_scope_and_the_wind
         )
         .await;
     assert_eq!(status, StatusCode::OK, "{wide}");
-    assert_eq!(request_ids(&wide), [mine.clone()]);
+    assert_eq!(request_ids(&wide), std::slice::from_ref(&mine));
     // Another organization's administrator cannot read the tool, so it has no logs to read, and
     // its own tool of the same name shows only its own calls.
     let (status, _) = w

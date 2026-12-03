@@ -801,8 +801,7 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
                 &principal,
                 requested.group,
                 &value,
-                &guardrails,
-                &controls,
+                (&guardrails, &controls),
                 (origin.1, deadline, origin.6.as_deref()),
                 (&snapshot, price, max_output, priced_at),
             )

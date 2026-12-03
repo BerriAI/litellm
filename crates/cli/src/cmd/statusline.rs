@@ -118,10 +118,10 @@ pub async fn run(ctx: &Ctx, args: &StatuslineArgs) -> Result<(), crate::exit::Cl
     }
     match fetch(ctx, &session, agent).await {
         Some(fresh) => {
-            if let Ok(bytes) = serde_json::to_vec(&fresh) {
-                if write_private(&path, &bytes).is_err() {
-                    eprintln!("litellm: could not write the status line cache");
-                }
+            if let Ok(bytes) = serde_json::to_vec(&fresh)
+                && write_private(&path, &bytes).is_err()
+            {
+                eprintln!("litellm: could not write the status line cache");
             }
             println!("{}", text_of(&fresh));
         }

@@ -23,10 +23,13 @@ fn inputs(sample: &Sample) -> Option<Vec<Value>> {
     }
 }
 
+/// The sample the gateway is asked through, the samples served beside it and the request.
+type SubBatches = (PathBuf, Sample, Vec<Sample>, Value);
+
 /// Three distinct successful sub-batches: the first one is the sample the gateway is asked
 /// through, the others are served beside it. One client request carries all their inputs and
 /// the deployment is limited to a batch of one input, so the gateway sends three upstream calls.
-fn sub_batches() -> Result<Option<(PathBuf, Sample, Vec<Sample>, Value)>, String> {
+fn sub_batches() -> Result<Option<SubBatches>, String> {
     let mut found: Vec<(PathBuf, Sample)> = Vec::new();
     for dir in cell_samples(CELL) {
         let sample = load_sample(&dir)?;

@@ -154,6 +154,14 @@ fn arms_of(
     )
 }
 
+/// The stores the consumer reads a turn, its principal, group names and arm access from.
+type TurnSources = (
+    Arc<dyn StagedTurns>,
+    Arc<dyn LoggedPrincipals>,
+    Arc<dyn GroupNames>,
+    Arc<dyn ArmAccess>,
+);
+
 /// Samples settled user turns for the active shadow evaluation legs and hands them to the runner.
 pub struct ShadowEvalConsumer<C, R> {
     legs: Arc<ActiveLegs>,
@@ -168,12 +176,7 @@ pub struct ShadowEvalConsumer<C, R> {
 impl<C: ReplayCalls + 'static, R: ShadowEvalRunRepo + 'static> ShadowEvalConsumer<C, R> {
     pub fn new(
         (legs, funnel): (Arc<ActiveLegs>, Arc<FunnelCounters>),
-        (staged, principals, names, access): (
-            Arc<dyn StagedTurns>,
-            Arc<dyn LoggedPrincipals>,
-            Arc<dyn GroupNames>,
-            Arc<dyn ArmAccess>,
-        ),
+        (staged, principals, names, access): TurnSources,
         runner: Arc<ShadowRunner<C, R>>,
     ) -> ShadowEvalConsumer<C, R> {
         ShadowEvalConsumer {

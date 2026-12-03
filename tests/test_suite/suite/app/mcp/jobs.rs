@@ -538,7 +538,7 @@ async fn openapi_refresh_respects_size_cap_and_url_policy() {
         let (same, _) = serving(DOCUMENT).await;
         let store = MemoryStore::honoring(1);
         store.specs.lock().unwrap().push(stored_spec(
-            &same.url("/spec.yaml").unwrap().to_string(),
+            same.url("/spec.yaml").unwrap().as_ref(),
             DOCUMENT,
         ));
         refresh_job(&store, loopback_policy(), 4096)
@@ -551,7 +551,7 @@ async fn openapi_refresh_respects_size_cap_and_url_policy() {
         let (big, _) = serving(BIG).await;
         let store = MemoryStore::honoring(1);
         store.specs.lock().unwrap().push(stored_spec(
-            &big.url("/spec.yaml").unwrap().to_string(),
+            big.url("/spec.yaml").unwrap().as_ref(),
             DOCUMENT,
         ));
         let error = refresh_job(&store, loopback_policy(), 128)
@@ -566,7 +566,7 @@ async fn openapi_refresh_respects_size_cap_and_url_policy() {
         let (refused, refused_hits) = serving(CHANGED).await;
         let store = MemoryStore::honoring(1);
         store.specs.lock().unwrap().push(stored_spec(
-            &refused.url("/spec.yaml").unwrap().to_string(),
+            refused.url("/spec.yaml").unwrap().as_ref(),
             DOCUMENT,
         ));
         let error = refresh_job(&store, UrlPolicy::public_only(), 4096)

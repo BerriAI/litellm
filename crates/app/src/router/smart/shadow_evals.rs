@@ -72,7 +72,10 @@ fn store(error: ShadowEvalStoreError) -> AdminFailure {
 
 fn issue_field(issue: JobIssue) -> AdminFailure {
     let (path, reason) = match issue {
-        JobIssue::TargetCount => ("targets", "key, team and user targets together must be 1 to 100"),
+        JobIssue::TargetCount => (
+            "targets",
+            "key, team and user targets together must be 1 to 100",
+        ),
         JobIssue::Percentage => ("shadow_percentage", "must be 0.1 to 100"),
         JobIssue::PercentagePrecision => ("shadow_percentage", "may have at most 2 decimals"),
         JobIssue::JudgeNotOrdinary => ("judge_model", "must be an ordinary model, not a router"),
@@ -301,7 +304,13 @@ where
         let mut jobs: Vec<Vec<LegRow>> = Vec::new();
         for leg in legs {
             match jobs.last_mut() {
-                Some(current) if current[0].group_id == leg.group_id => current.push(leg),
+                Some(current)
+                    if current
+                        .first()
+                        .is_some_and(|first| first.group_id == leg.group_id) =>
+                {
+                    current.push(leg);
+                }
                 _ => jobs.push(vec![leg]),
             }
         }
@@ -327,13 +336,15 @@ where
     /// Stops every active leg of the job.
     pub async fn stop(&self, actor: &Actor, group_id: Ulid) -> Result<Value, AdminFailure> {
         let legs = self.readable(actor, group_id).await?;
-        let owner = legs[0].owner;
+        let owner = legs.first().ok_or(AdminFailure::NotFound)?.owner;
         if !allowed(actor, Action::Write(AdminResource::ShadowEvals), owner) {
             return Err(AdminFailure::Forbidden);
         }
         let audit = audit_entry(actor, EventId::new(self.ids.ulid()));
         self.repo
-            .stop(&audit, group_id, session_user(actor)).await.map_err(store)?;
+            .stop(&audit, group_id, session_user(actor))
+            .await
+            .map_err(store)?;
         self.get(actor, group_id).await
     }
 }

@@ -133,11 +133,7 @@ fn equal_costs_use_the_neutral_cost_term_0_5() {
 
 fn candidates<'a>(spec: &[(&'a str, Beta, f64)]) -> Vec<Candidate<'a>> {
     spec.iter()
-        .map(|(model, cell, cost)| Candidate {
-            model: *model,
-            cell: *cell,
-            cost: *cost,
-        })
+        .map(|&(model, cell, cost)| Candidate { model, cell, cost })
         .collect()
 }
 

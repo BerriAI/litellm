@@ -216,7 +216,6 @@ fn lar1_target_type_table_incl_unverified_mem_and_threshold_edges() {
         confidence: 0.95,
         evidence: vec![Evidence::Confirmed, Evidence::Retrieved],
         time: Time::Ctx,
-        ..Lar1Meta::default()
     };
     assert_eq!(target_type(&confirmed, &th), "deep");
     // Custom thresholds move the edges.
