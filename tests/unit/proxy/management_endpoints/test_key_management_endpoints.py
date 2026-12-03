@@ -23608,6 +23608,106 @@ async def test_key_generation_uses_default_team_for_project_ownership(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("service_account", (False, True))
+async def test_enabled_project_requirement_rejects_unbound_key_generation(
+    monkeypatch: pytest.MonkeyPatch, service_account: bool
+) -> None:
+    prisma_client: Final = _configure_key_endpoints(monkeypatch, UserApiKeyCache())
+    prisma_client.db.litellm_teamtable.find_unique = AsyncMock(return_value=LiteLLM_TeamTable(team_id="team-a"))
+    monkeypatch.setattr("litellm.proxy.proxy_server.general_settings", {"require_project_for_virtual_keys": True})
+    endpoint: Final = generate_service_account_key_fn if service_account else generate_key_fn
+
+    with pytest.raises(HTTPException if service_account else ProxyException) as rejected:
+        await endpoint(
+            data=GenerateKeyRequest(team_id="team-a" if service_account else None),
+            user_api_key_dict=UserAPIKeyAuth(user_role=LitellmUserRoles.PROXY_ADMIN),
+            litellm_changed_by=None,
+        )
+
+    if isinstance(rejected.value, HTTPException):
+        assert rejected.value.status_code == 400
+        assert rejected.value.detail == "project_id is required for virtual keys."
+    else:
+        assert rejected.value.code == "400"
+        assert rejected.value.message == "project_id is required for virtual keys."
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("project_id", (None, "", "  "), ids=("null", "empty", "whitespace"))
+async def test_enabled_project_requirement_rejects_detaching_key(
+    monkeypatch: pytest.MonkeyPatch, project_id: str | None
+) -> None:
+    monkeypatch.setattr("litellm.proxy.proxy_server.general_settings", {"require_project_for_virtual_keys": True})
+    existing: Final = LiteLLM_VerificationToken(token=_POLICY_HASHED_TOKEN, project_id="project-a")
+    _setup_update_key_fn_policy_mocks(monkeypatch, existing)
+
+    with pytest.raises(ProxyException) as rejected:
+        await update_key_fn(
+            request=MagicMock(),
+            data=UpdateKeyRequest(key=_POLICY_HASHED_TOKEN, project_id=project_id),
+            user_api_key_dict=_make_regenerate_user_api_key_dict(),
+            litellm_changed_by=None,
+        )
+
+    assert rejected.value.code == "400"
+    assert rejected.value.message == "project_id is required for virtual keys."
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("project_id", (None, "", "  "), ids=("null", "empty", "whitespace"))
+async def test_enabled_project_requirement_rejects_detaching_key_on_regenerate(
+    monkeypatch: pytest.MonkeyPatch, project_id: str | None
+) -> None:
+    monkeypatch.setattr("litellm.proxy.proxy_server.general_settings", {"require_project_for_virtual_keys": True})
+    existing: Final = LiteLLM_VerificationToken(token="hashed-key", project_id="project-a")
+
+    with pytest.raises(HTTPException) as rejected:
+        await _regenerate_under_policy(
+            _make_regenerate_mock_prisma(), existing, RegenerateKeyRequest(project_id=project_id)
+        )
+
+    assert rejected.value.status_code == 400
+    assert rejected.value.detail == "project_id is required for virtual keys."
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stored_project", (None, "project-a"), ids=("legacy", "bound"))
+async def test_enabled_project_requirement_keeps_project_when_update_omits_it(
+    monkeypatch: pytest.MonkeyPatch, stored_project: str | None
+) -> None:
+    monkeypatch.setattr("litellm.proxy.proxy_server.general_settings", {"require_project_for_virtual_keys": True})
+    existing: Final = LiteLLM_VerificationToken(token=_POLICY_HASHED_TOKEN, project_id=stored_project)
+    database: Final = _setup_update_key_fn_policy_mocks(monkeypatch, existing)
+    database.update_data.return_value = {"data": {"key_alias": "new", "project_id": stored_project}}
+
+    updated: Final = await update_key_fn(
+        request=MagicMock(),
+        data=UpdateKeyRequest(key=_POLICY_HASHED_TOKEN, key_alias="new"),
+        user_api_key_dict=_make_regenerate_user_api_key_dict(),
+        litellm_changed_by=None,
+    )
+
+    prepared: Final = database.update_data.await_args.kwargs["data"]
+    assert "project_id" not in prepared
+    assert prepared["key_alias"] == "new"
+    assert updated["project_id"] == stored_project
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("data", (None, RegenerateKeyRequest()), ids=("no-body", "omitted-field"))
+async def test_enabled_project_requirement_allows_regenerating_legacy_key(
+    monkeypatch: pytest.MonkeyPatch, data: RegenerateKeyRequest | None
+) -> None:
+    monkeypatch.setattr("litellm.proxy.proxy_server.general_settings", {"require_project_for_virtual_keys": True})
+    database: Final = _make_regenerate_mock_prisma()
+
+    regenerated: Final = await _regenerate_under_policy(database, _make_regenerate_existing_key(), data)
+
+    assert regenerated.key
+    assert "project_id" not in database.db.litellm_verificationtoken.update.await_args.kwargs["data"]
+
+
+@pytest.mark.asyncio
 async def test_service_account_generation_rejects_foreign_project_team(monkeypatch: pytest.MonkeyPatch) -> None:
     team_id: Final = "service-account-team"
     user_api_key_cache: Final = await _cache_with_project(_OWNED_PROJECT, [], team_id="team-b")
