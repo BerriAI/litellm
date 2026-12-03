@@ -38,6 +38,9 @@ def _no_proxy_env(monkeypatch: pytest.MonkeyPatch) -> None:
         ("https://proxy.example.com/", "https://proxy.example.com/search/web-search"),
         ("https://proxy.example.com/v1", "https://proxy.example.com/v1/search/web-search"),
         ("https://gateway.example.com/litellm", "https://gateway.example.com/litellm/search/web-search"),
+        ("https://proxy.example.com/v1/search", "https://proxy.example.com/v1/search/web-search"),
+        ("https://proxy.example.com/search/", "https://proxy.example.com/search/web-search"),
+        ("https://proxy.example.com/search/web-search", "https://proxy.example.com/search/web-search"),
     ],
 )
 def test_search_calls_the_named_proxy_tool_and_returns_its_response_unchanged(
@@ -186,7 +189,13 @@ def test_a_price_set_on_the_tool_wins_over_the_cost_the_proxy_reports(respx_mock
     assert response._hidden_params["response_cost"] == pytest.approx(0.05)
 
 
-def test_a_caller_authorization_header_never_joins_the_proxy_key(respx_mock: respx.MockRouter) -> None:
+@pytest.mark.parametrize(
+    "key_header",
+    ["authorization", "Authorization", "x-litellm-api-key", "API-Key", "x-api-key", "x-goog-api-key", "Ocp-Apim-Subscription-Key"],
+)
+def test_a_caller_key_header_never_reaches_the_proxy_beside_the_tool_key(
+    respx_mock: respx.MockRouter, key_header: str
+) -> None:
     route: Final = respx_mock.post("https://proxy.example.com/search/web-search").respond(json=PROXY_RESPONSE)
 
     litellm.search(
@@ -195,11 +204,27 @@ def test_a_caller_authorization_header_never_joins_the_proxy_key(respx_mock: res
         search_tool_name="web-search",
         api_base="https://proxy.example.com",
         api_key="sk-virtual-key",
-        extra_headers={"authorization": "Bearer sk-user-chosen", "x-litellm-tags": "team-a"},
+        extra_headers={key_header: "sk-user-chosen", "x-litellm-tags": "team-a"},
     )
 
-    assert route.calls.last.request.headers.get_list("authorization") == ["Bearer sk-virtual-key"]
-    assert route.calls.last.request.headers["x-litellm-tags"] == "team-a"
+    sent: Final = route.calls.last.request.headers
+    assert sent.get_list("authorization") == ["Bearer sk-virtual-key"]
+    assert "sk-user-chosen" not in json.dumps(dict(sent.multi_items()))
+    assert sent["x-litellm-tags"] == "team-a"
+
+
+def test_a_caller_key_header_reaches_a_proxy_tool_that_has_no_key_of_its_own(respx_mock: respx.MockRouter) -> None:
+    route: Final = respx_mock.post("https://proxy.example.com/search/web-search").respond(json=PROXY_RESPONSE)
+
+    litellm.search(
+        query="q",
+        search_provider="litellm_proxy",
+        search_tool_name="web-search",
+        api_base="https://proxy.example.com",
+        extra_headers={"x-litellm-api-key": "sk-caller-own"},
+    )
+
+    assert route.calls.last.request.headers["x-litellm-api-key"] == "sk-caller-own"
 
 
 @pytest.mark.parametrize("tool_name", ["..", ".", ""])
