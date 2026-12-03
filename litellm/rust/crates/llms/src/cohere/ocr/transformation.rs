@@ -2,7 +2,7 @@ use litellm_core_utils::{
     call_arguments::{CallArguments, parse_options},
     url_utils::ApiUrl,
 };
-use litellm_llms_types::serde_compat::LaxI64;
+use litellm_python_compat::pydantic::ValidatedI64;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use serde_with::serde_as;
@@ -65,7 +65,7 @@ pub struct CohereResponse {
 #[serde_as]
 #[derive(Deserialize)]
 struct CoherePage {
-    #[serde_as(deserialize_as = "Option<LaxI64>")]
+    #[serde_as(deserialize_as = "Option<ValidatedI64>")]
     index: Option<i64>,
     markdown: Option<CohereMarkdown>,
     blocks: Option<Vec<Map<String, Value>>>,
@@ -86,7 +86,7 @@ struct CohereMeta {
 #[serde_as]
 #[derive(Deserialize)]
 struct CohereBilledUnits {
-    #[serde_as(deserialize_as = "Option<LaxI64>")]
+    #[serde_as(deserialize_as = "Option<ValidatedI64>")]
     pages: Option<i64>,
 }
 

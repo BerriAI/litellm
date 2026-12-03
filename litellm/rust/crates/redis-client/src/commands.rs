@@ -87,7 +87,7 @@ pub(crate) struct Op {
 
 impl Plan {
     /// What a pipeline sends for this op.
-    pub(crate) fn pipelined(&self) -> Vec<Cmd> {
+    pub(crate) fn pipeline_commands(&self) -> Vec<Cmd> {
         match self {
             Self::Reply(_) => Vec::new(),
             Self::Commands(commands) => commands.clone(),
@@ -151,7 +151,7 @@ fn decode<T: FromRedisValue>(value: Value) -> Result<T, Error> {
     T::from_redis_value(value).map_err(|error| Error::Decode(error.into()))
 }
 
-fn owned(keys: &[&str]) -> Vec<String> {
+fn to_owned_keys(keys: &[&str]) -> Vec<String> {
     keys.iter().map(|key| (*key).to_owned()).collect()
 }
 
@@ -264,7 +264,7 @@ pub fn set_nx(key: &str, value: impl ToSingleRedisArg, ttl: Duration) -> Command
 pub fn del(keys: &[&str]) -> Command<usize> {
     Command::new(
         Operation::Command("DEL"),
-        owned(keys),
+        to_owned_keys(keys),
         true,
         |keys| match keys.is_empty() {
             true => Plan::Reply(Value::Int(0)),
@@ -357,7 +357,7 @@ pub fn eval<T: FromRedisValue + 'static>(
     let args = args.to_redis_args();
     Command::new(
         Operation::Script,
-        owned(keys),
+        to_owned_keys(keys),
         false,
         move |keys| Plan::Script(ScriptCall { script, keys, args }),
         decode,
@@ -374,7 +374,7 @@ pub fn eval_source<T: FromRedisValue + 'static>(
     let args = args.to_redis_args();
     Command::new(
         Operation::Script,
-        owned(keys),
+        to_owned_keys(keys),
         false,
         move |keys| {
             Plan::Commands(vec![
@@ -387,18 +387,6 @@ pub fn eval_source<T: FromRedisValue + 'static>(
             ])
         },
         decode,
-    )
-}
-
-/// The channel is sent as given, without the namespace, like redis-py's `publish`.
-pub fn publish(channel: &str, payload: &[u8]) -> Command<()> {
-    let command = redis::cmd("PUBLISH").arg(channel).arg(payload).to_owned();
-    Command::new(
-        Operation::Command("PUBLISH"),
-        Vec::new(),
-        false,
-        move |_| Plan::Commands(vec![command]),
-        |_| Ok(()),
     )
 }
 

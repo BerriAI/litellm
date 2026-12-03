@@ -1,5 +1,5 @@
 import time
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from unittest.mock import AsyncMock
 
 import pytest
@@ -146,6 +146,36 @@ async def test_add_metrics_from_log(clean_env):
     assert count["type"] == 1  # count
     assert count["points"][0]["value"] == 1.0
     assert "status_code:200" in count["tags"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("metadata_key", ["metadata", "litellm_metadata"])
+async def test_total_latency_covers_overhead_measured_from_proxy_receive_time(clean_env, metadata_key):
+    """Overhead is measured from proxy receive time, so total latency has to start there too."""
+    logger = DatadogMetricsLogger(batch_size=100, start_periodic_flush=False)
+
+    now = datetime.now()
+    received_at = (now - timedelta(milliseconds=500)).astimezone(timezone.utc)
+    overhead_ms = 305.0
+
+    payload = StandardLoggingPayload(
+        custom_llm_provider="openai",
+        model="gpt-4o",
+        hidden_params={"litellm_overhead_time_ms": overhead_ms},
+    )
+    kwargs = {
+        "start_time": now - timedelta(milliseconds=200),
+        "api_call_start_time": now - timedelta(milliseconds=195),
+        "end_time": now,
+        "litellm_params": {metadata_key: {"litellm_received_at": received_at}},
+    }
+
+    logger._add_metrics_from_log(log=payload, kwargs=kwargs, status_code="200")
+
+    values = {s["metric"]: s["points"][0]["value"] for s in logger.log_queue}
+    assert values["litellm.request.total_latency"] == pytest.approx(0.5)
+    assert values["litellm.overhead.latency"] == pytest.approx(overhead_ms / 1000)
+    assert values["litellm.request.total_latency"] >= values["litellm.overhead.latency"]
 
 
 @pytest.mark.asyncio

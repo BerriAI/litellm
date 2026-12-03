@@ -82,17 +82,20 @@ describe("usage view and tab", () => {
     expect(usageViewFromParams(load(query))).toBe("user-agent-activity");
   });
 
-  it.each(["users", "errors"] as const)("round-trips the %s tab", (tab) => {
+  it.each(["users", "errors", "reconciliation"] as const)("round-trips the %s tab", (tab) => {
     const query = applyPatch("", usageTabPatch(tab));
 
     expect(query).toBe(`?tab=${tab}`);
     expect(usageTabFromParams(load(query))).toBe(tab);
   });
 
-  it("falls back from the admin-only Errors tab for an internal user", () => {
-    expect(usageTabFromParams(load("?tab=errors"), false)).toBe("cost");
-    expect(clean("?tab=errors", internalUserAccess)).toEqual({ query: "", deniedAccess: false });
-  });
+  it.each(["errors", "reconciliation"] as const)(
+    "falls back from the admin-only %s tab for an internal user",
+    (tab) => {
+      expect(usageTabFromParams(load(`?tab=${tab}`), false)).toBe("cost");
+      expect(clean(`?tab=${tab}`, internalUserAccess)).toEqual({ query: "", deniedAccess: false });
+    },
+  );
 
   it("keeps the default tab out of the URL", () => {
     expect(applyPatch("?tab=models", usageTabPatch("cost"))).toBe("");
@@ -376,11 +379,20 @@ describe("client team scope", () => {
 describe("configured Usage default", () => {
   afterEach(() => vi.useRealTimers());
 
-  it.each([undefined, null, "unknown", "last_7_days"])("preserves the rolling seven-day fallback for %s", (setting) => {
+  it.each([undefined, null, "unknown"])("defaults to the current month through today for %s", (setting) => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date(2026, 9, 24, 12, 34, 56, 789));
+    expect(defaultUsageDateRange(setting)).toEqual({
+      value: { from: new Date(2026, 9, 1), to: new Date(2026, 9, 24, 23, 59, 59, 999) },
+      preset: "MTD",
+    });
+  });
+
+  it("preserves the rolling seven-day range when explicitly configured", () => {
     vi.useFakeTimers();
     const now = new Date(2026, 9, 24, 12, 34, 56, 789);
     vi.setSystemTime(now);
-    expect(defaultUsageDateRange(setting)).toEqual({
+    expect(defaultUsageDateRange("last_7_days")).toEqual({
       value: { from: new Date(now.getTime() - 7 * 24 * 60 * 60 * 1000), to: now },
       preset: null,
     });

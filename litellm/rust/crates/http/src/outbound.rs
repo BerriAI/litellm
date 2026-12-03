@@ -19,6 +19,10 @@ use crate::{Error, error::Repr};
 /// Returns the headers to add to the request; it never sees a mutable request.
 pub trait RequestSigner: Send + Sync {
     fn sign(&self, request: &Request) -> Result<HeaderMap, Error>;
+
+    fn owned_headers(&self) -> &'static [&'static str] {
+        &[]
+    }
 }
 
 pub fn json(
@@ -63,9 +67,13 @@ pub fn from_http<B: Into<reqwest::Body>>(request: http::Request<B>) -> Result<Re
     Request::try_from(request).map_err(|error| Repr::RequestUrl(error.without_url()).into())
 }
 
-pub fn signed(mut request: Request, signer: &dyn RequestSigner) -> Result<Request, Error> {
+pub fn sign_request(mut request: Request, signer: &dyn RequestSigner) -> Result<Request, Error> {
     let signature = signer.sign(&request)?;
-    request.headers_mut().extend(signature);
+    let headers = request.headers_mut();
+    for name in signer.owned_headers() {
+        headers.remove(*name);
+    }
+    headers.extend(signature);
     Ok(request)
 }
 
@@ -95,7 +103,7 @@ mod tests {
     #[test]
     fn the_signer_sees_exactly_the_bytes_that_are_sent() {
         let signer = Recording::default();
-        let request = signed(
+        let request = sign_request(
             json(
                 "https://provider.test/",
                 &[("x-caller".into(), "kept".into())],
@@ -129,14 +137,14 @@ mod tests {
             }
         }
 
-        let defaulted = signed(
+        let defaulted = sign_request(
             json("https://u.test/", &[], &json!({}), None).unwrap(),
             &RequiresContentType,
         )
         .unwrap();
         assert_eq!(defaulted.headers()[CONTENT_TYPE], "application/json");
 
-        let provider = signed(
+        let provider = sign_request(
             json(
                 "https://u.test/",
                 &[("Content-Type".into(), "application/x-amz-json-1.1".into())],
@@ -159,16 +167,53 @@ mod tests {
         struct Refuses;
         impl RequestSigner for Refuses {
             fn sign(&self, _request: &Request) -> Result<HeaderMap, Error> {
-                Err(Error::computed_header("authorization"))
+                Err(Error::unsignable_body())
             }
         }
 
-        let error = signed(
+        let error = sign_request(
             json("https://u.test/", &[], &json!({}), None).unwrap(),
             &Refuses,
         )
         .unwrap_err();
-        assert!(error.is_computed_header());
+        assert!(!error.may_have_reached_provider());
+    }
+
+    #[test]
+    fn a_header_the_signer_owns_is_dropped_even_when_the_signer_omits_it() {
+        struct OwnsDate;
+        impl RequestSigner for OwnsDate {
+            fn sign(&self, _request: &Request) -> Result<HeaderMap, Error> {
+                Ok(HeaderMap::from_iter([(
+                    reqwest::header::AUTHORIZATION,
+                    HeaderValue::from_static("signed"),
+                )]))
+            }
+
+            fn owned_headers(&self) -> &'static [&'static str] {
+                &["date", "authorization"]
+            }
+        }
+
+        let request = sign_request(
+            json(
+                "https://u.test/",
+                &[
+                    ("Date".into(), "caller".into()),
+                    ("Authorization".into(), "caller".into()),
+                    ("x-kept".into(), "1".into()),
+                ],
+                &json!({}),
+                None,
+            )
+            .unwrap(),
+            &OwnsDate,
+        )
+        .unwrap();
+
+        assert!(!request.headers().contains_key("date"));
+        assert_eq!(request.headers()["authorization"], "signed");
+        assert_eq!(request.headers()["x-kept"], "1");
     }
 
     #[rstest]
@@ -189,7 +234,7 @@ mod tests {
             .build()
             .unwrap();
         let signer = Recording::default();
-        let request = signed(
+        let request = sign_request(
             json(
                 url,
                 &[("x-caller".into(), "kept".into())],
@@ -254,7 +299,7 @@ mod tests {
         let error = from_http(request).unwrap_err();
 
         assert!(error.is_request());
-        assert!(!error.dispatched());
+        assert!(!error.may_have_reached_provider());
         let report = litellm_error::Report::new(&error).to_string();
         assert!(!report.contains("secret"), "{report}");
     }
