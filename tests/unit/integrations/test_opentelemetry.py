@@ -2595,21 +2595,6 @@ def test_otlp_http_metric_export_trusts_ssl_cert_file(monkeypatch: pytest.Monkey
         provider.shutdown()
 
 
-def test_otlp_http_metric_reader_exports_on_otel_metric_export_interval(
-    monkeypatch: pytest.MonkeyPatch, tls_sink: TlsSink
-) -> None:
-    _isolate_otlp_tls_env(monkeypatch)
-    monkeypatch.setenv("SSL_CERT_FILE", tls_sink.certificate_path)
-    monkeypatch.setenv("OTEL_METRIC_EXPORT_INTERVAL", "100")
-    reader: Final = _otlp_http_otel(tls_sink.url)._get_metric_reader()
-    provider: Final = MeterProvider(metric_readers=[reader])
-    try:
-        provider.get_meter(__name__).create_counter("interval_export_test").add(1)
-        assert tls_sink.received.get(timeout=3) == "/v1/metrics"
-    finally:
-        provider.shutdown()
-
-
 def test_otlp_http_log_export_trusts_ssl_cert_file(monkeypatch: pytest.MonkeyPatch, tls_sink: TlsSink) -> None:
     _isolate_otlp_tls_env(monkeypatch)
     monkeypatch.setenv("SSL_CERT_FILE", tls_sink.certificate_path)

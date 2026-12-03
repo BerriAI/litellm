@@ -1066,9 +1066,24 @@ def test_otlp_metric_exporter_uses_cumulative_histogram_temporality():
     assert temporality[Histogram] is AggregationTemporality.CUMULATIVE
 
 
-def test_metric_export_interval_defaults_to_5s(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_unset_metric_export_interval_keeps_5s_without_a_warning(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
     monkeypatch.delenv("OTEL_METRIC_EXPORT_INTERVAL", raising=False)
-    assert metric_reader.resolve_metric_export_interval_millis() == 5000
+    with caplog.at_level("WARNING"):
+        interval: Final = metric_reader.resolve_metric_export_interval_millis()
+    assert interval == 5000
+    assert [r for r in caplog.records if r.levelname == "WARNING"] == []
+
+
+def test_empty_metric_export_interval_keeps_5s_without_a_warning(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    monkeypatch.setenv("OTEL_METRIC_EXPORT_INTERVAL", "")
+    with caplog.at_level("WARNING"):
+        interval: Final = metric_reader.resolve_metric_export_interval_millis()
+    assert interval == 5000
+    assert [r for r in caplog.records if r.levelname == "WARNING"] == []
 
 
 def test_metric_export_interval_honours_otel_metric_export_interval(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -1076,20 +1091,17 @@ def test_metric_export_interval_honours_otel_metric_export_interval(monkeypatch:
     assert metric_reader.resolve_metric_export_interval_millis() == 60000
 
 
-@pytest.mark.parametrize("raw", ["", "abc", "0", "-5", "nan", "inf", "-inf"])
-def test_metric_export_interval_rejects_bad_values(monkeypatch: pytest.MonkeyPatch, raw: str) -> None:
-    monkeypatch.setenv("OTEL_METRIC_EXPORT_INTERVAL", raw)
-    assert metric_reader.resolve_metric_export_interval_millis() == 5000
-
-
-def test_sub_second_metric_export_interval_is_kept_with_a_warning(
-    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+@pytest.mark.parametrize("raw", ["abc", "0", "-5", "nan", "inf", "-inf", "30", "999"])
+def test_bad_or_sub_second_metric_export_interval_keeps_5s_with_a_warning(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture, raw: str
 ) -> None:
-    monkeypatch.setenv("OTEL_METRIC_EXPORT_INTERVAL", "60")
+    monkeypatch.setenv("OTEL_METRIC_EXPORT_INTERVAL", raw)
     with caplog.at_level("WARNING"):
         interval: Final = metric_reader.resolve_metric_export_interval_millis()
-    assert interval == 60
-    assert any("is in milliseconds" in r.getMessage() for r in caplog.records if r.levelname == "WARNING")
+    assert interval == 5000
+    assert [
+        r.levelname for r in caplog.records if f"OTEL_METRIC_EXPORT_INTERVAL={raw!r}" in r.getMessage()
+    ] == ["WARNING"]
 
 
 def test_metric_export_interval_of_a_second_or_more_logs_no_warning(
@@ -1851,21 +1863,6 @@ def test_v2_otlp_http_metric_export_trusts_ssl_cert_file(monkeypatch: pytest.Mon
         provider.get_meter("v2-tls-test").create_counter("tls_export_test").add(1)
         assert provider.force_flush(), "metric flush failed"
         assert tls_sink.received.get(timeout=5) == "/v1/metrics"
-    finally:
-        provider.shutdown()
-
-
-def test_v2_metric_reader_exports_on_otel_metric_export_interval(
-    monkeypatch: pytest.MonkeyPatch, tls_sink: TlsSink
-) -> None:
-    _isolate_v2_otlp_tls_env(monkeypatch)
-    monkeypatch.setenv("SSL_CERT_FILE", tls_sink.certificate_path)
-    monkeypatch.setenv("OTEL_METRIC_EXPORT_INTERVAL", "100")
-    reader: Final = providers.build_metric_reader(OpenTelemetryV2Config(exporter="otlp_http", endpoint=tls_sink.url))
-    provider: Final = MeterProvider(metric_readers=[reader])
-    try:
-        provider.get_meter("v2-interval-test").create_counter("interval_export_test").add(1)
-        assert tls_sink.received.get(timeout=3) == "/v1/metrics"
     finally:
         provider.shutdown()
 

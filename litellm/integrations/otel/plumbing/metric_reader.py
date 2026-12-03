@@ -8,7 +8,7 @@ from opentelemetry.sdk.metrics.export import MetricExporter, PeriodicExportingMe
 from litellm._logging import verbose_logger
 
 DEFAULT_METRIC_EXPORT_INTERVAL_MILLIS: Final = 5000
-SUB_SECOND_MILLIS: Final = 1000
+MIN_METRIC_EXPORT_INTERVAL_MILLIS: Final = 1000
 
 
 def resolve_metric_export_interval_millis() -> float:
@@ -24,20 +24,14 @@ def resolve_metric_export_interval_millis() -> float:
             DEFAULT_METRIC_EXPORT_INTERVAL_MILLIS,
         )
         return DEFAULT_METRIC_EXPORT_INTERVAL_MILLIS
-    if not math.isfinite(interval) or interval <= 0:
+    if not math.isfinite(interval) or interval < MIN_METRIC_EXPORT_INTERVAL_MILLIS:
         verbose_logger.warning(
-            "OTEL_METRIC_EXPORT_INTERVAL=%r must be a positive finite number; using %sms",
+            "OTEL_METRIC_EXPORT_INTERVAL=%r is in milliseconds and must be a finite number of at least %s; using %sms",
             raw,
+            MIN_METRIC_EXPORT_INTERVAL_MILLIS,
             DEFAULT_METRIC_EXPORT_INTERVAL_MILLIS,
         )
         return DEFAULT_METRIC_EXPORT_INTERVAL_MILLIS
-    if interval < SUB_SECOND_MILLIS:
-        verbose_logger.warning(
-            "OTEL_METRIC_EXPORT_INTERVAL=%r is in milliseconds, so OpenTelemetry metrics export every %sms",
-            raw,
-            interval,
-        )
-        return interval
     verbose_logger.info("Exporting OpenTelemetry metrics every %sms (OTEL_METRIC_EXPORT_INTERVAL=%r)", interval, raw)
     return interval
 
