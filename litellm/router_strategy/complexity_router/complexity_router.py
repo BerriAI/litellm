@@ -2670,13 +2670,8 @@ class ComplexityRouter(CustomLogger):
             case "auto":
                 return (
                     None
-                    if any(
-                        is_claude_code_user_agent(user_agent)
-                        for metadata in (
-                            self._iter_metadata_dicts(request_kwargs) if request_kwargs is not None else ()
-                        )
-                        if isinstance(user_agent := metadata.get("user_agent"), str)
-                    )
+                    if request_kwargs is not None
+                    and self._request_user_agent_matches(request_kwargs, is_claude_code_user_agent)
                     else system_prompt
                 )
 
