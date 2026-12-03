@@ -39,7 +39,7 @@ from litellm.types.proxy.policy_engine.pipeline_types import (
     PipelineStep,
     PipelineStepResult,
 )
-from litellm.types.utils import GenericGuardrailAPIInputs, StandardLoggingGuardrailInformation
+from litellm.types.utils import GenericGuardrailAPIInputs, LLMResponseTypes, StandardLoggingGuardrailInformation
 
 if TYPE_CHECKING:
     from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
@@ -377,6 +377,20 @@ async def _run_pre_call_hook(
     return payload
 
 
+async def _run_post_call_hook(
+    target: CustomLogger,
+    hook_input: dict[str, object],  # mutable-ok: same request-payload shape the hooks mutate
+    user_api_key_dict: "UserAPIKeyAuth",
+) -> object:
+    response: Final = cast(LLMResponseTypes, hook_input.get("response"))  # cast-ok: the proxy supplies the LLM response
+    result: Final[object] = await target.async_post_call_success_hook(
+        user_api_key_dict=user_api_key_dict,
+        data=hook_input,
+        response=response,
+    )
+    return result
+
+
 def _name_step_that_ran(
     request_data: dict[str, object],  # mutable-ok: the request payload the step's name is recorded on
     metadata_key: Literal["metadata", "litellm_metadata"],
@@ -670,7 +684,7 @@ class PipelineExecutor:
             hook_input["guardrail_to_apply"] = callback
 
         try:
-            if callback.shadow_mode:
+            if callback.shadow_mode is True:
 
                 async def scan(scratch: dict[str, object]) -> object:  # mutable-ok: disposable hook payload
                     if use_unified:
@@ -680,11 +694,7 @@ class PipelineExecutor:
                             target, callback, scratch, scratch, user_api_key_dict, call_type
                         )
                     if streaming_chunks is None:
-                        return await target.async_post_call_success_hook(
-                            user_api_key_dict=user_api_key_dict,
-                            data=scratch,
-                            response=scratch.get("response"),
-                        )
+                        return await _run_post_call_hook(target, scratch, user_api_key_dict)
                     if endpoint_translation is not None:
                         await PipelineExecutor._run_streaming_step(
                             step=step,
@@ -730,11 +740,8 @@ class PipelineExecutor:
                     metadata_key,
                     step.guardrail,
                 )
-                response = await target.async_post_call_success_hook(
-                    user_api_key_dict=user_api_key_dict,
-                    data=data,
-                    response=data.get("response"),
-                )
+                post_call_input: Final = cast(dict[str, object], data)  # cast-ok: the request payload is str-keyed
+                response = await _run_post_call_hook(target, post_call_input, user_api_key_dict)
             else:
                 return ("error", None, f"Unsupported pipeline mode: {mode}", None)
 

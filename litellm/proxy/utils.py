@@ -793,7 +793,7 @@ def _pipeline_step_streams_live(step: "PipelineStep") -> bool:
     already hold the unredacted stream, and a guardrail that is not loaded keeps buffering so the executor's
     not-found outcome settles the stream before release"""
     callback: Final = PipelineExecutor.find_guardrail_callback(step.guardrail)
-    if callback is not None and callback.shadow_mode:
+    if callback is not None and callback.shadow_mode is True:
         return True
     if not pipeline_step_is_detect_only(step):
         return False
@@ -3336,7 +3336,7 @@ class ProxyLogging:
         Returns:
             Result from the guardrail execution
         """
-        if callback.shadow_mode:
+        if callback.shadow_mode is True:
             await ShadowGuardrail.run(
                 callback,
                 data,
@@ -4562,7 +4562,7 @@ class ProxyLogging:
         user_api_key_auth_dict: UserAPIKeyAuth | dict[str, object] | None,
         call_type: CallTypesLiteral,
     ) -> None:
-        if callback.shadow_mode:
+        if callback.shadow_mode is True:
             await ShadowGuardrail.run(
                 callback,
                 data,
@@ -5356,7 +5356,7 @@ class ProxyLogging:
     async def _post_call_guardrail(
         self, guardrails: "_PostCallGuardrails", callback: CustomGuardrail, response: LLMResponseTypes
     ) -> LLMResponseTypes | None:
-        if callback.shadow_mode:
+        if callback.shadow_mode is True:
 
             async def scan(data: dict[str, object]) -> object:  # mutable-ok: disposable hook payload
                 return await self._invoke_post_call_guardrail(
@@ -5469,15 +5469,16 @@ class ProxyLogging:
             return
         if callback.should_run_guardrail(data=request_data, event_type=GuardrailEventHooks.post_mcp_call) is not True:
             return
-        if callback.shadow_mode and isinstance(request_data, dict):
+        if callback.shadow_mode is True and isinstance(request_data, dict):
 
             async def scan(data: dict[str, object]) -> object:  # mutable-ok: disposable hook payload
-                return await handler_cls().process_output_response(
+                result: Final[object] = await handler_cls().process_output_response(
                     response=copy.deepcopy(run.response),
                     guardrail_to_apply=callback,
                     user_api_key_dict=user_api_key_dict,
                     request_data=data,
                 )
+                return result
 
             await ShadowGuardrail.run(callback, request_data, GuardrailEventHooks.post_mcp_call, scan)
             return
@@ -5680,8 +5681,6 @@ class ProxyLogging:
                         if callback.guardrail_name in pipeline_gated:
                             continue
                         # Main - V2 Guardrails implementation
-                        from litellm.types.guardrails import GuardrailEventHooks
-
                         ## CHECK FOR MODEL-LEVEL GUARDRAILS (cached per-request)
                         if not _guardrail_data_computed:
                             _cached_guardrail_data = check_and_merge_model_level_guardrails(
@@ -5704,11 +5703,13 @@ class ProxyLogging:
                     else:
                         _callback = callback
                     if _callback is not None and isinstance(_callback, CustomLogger):
-                        if isinstance(_callback, CustomGuardrail) and _callback.shadow_mode:
+                        if isinstance(_callback, CustomGuardrail) and _callback.shadow_mode is True:
                             if response_str and _overrides_hook(_callback, "async_post_call_streaming_hook"):
 
-                                async def scan(_scratch: Mapping[str, object]) -> object:
-                                    return await _callback.async_post_call_streaming_hook(
+                                async def scan(
+                                    _scratch: Mapping[str, object], shadow_callback: CustomGuardrail = _callback
+                                ) -> object:
+                                    return await shadow_callback.async_post_call_streaming_hook(
                                         user_api_key_dict=user_api_key_dict,
                                         response=(str_so_far or "") + response_str,
                                     )
@@ -5733,7 +5734,7 @@ class ProxyLogging:
         response,
         user_api_key_dict: UserAPIKeyAuth,
         request_data: dict[str, object],
-    ):
+    ) -> AsyncGenerator[object, None]:
         """
         Allow user to modify outgoing streaming data -> Given a whole response iterator.
         This hook is best used when you need to modify multiple chunks of the response at once.
@@ -5779,7 +5780,8 @@ class ProxyLogging:
             )
         )
         drops_token_ids: Final = bool(post_call_pipelines) or any(
-            isinstance(callback, CustomGuardrail) and not callback.shadow_mode for callback, _ in running_overrides
+            isinstance(callback, CustomGuardrail) and callback.shadow_mode is not True
+            for callback, _ in running_overrides
         )
         if drops_token_ids:
             _drop_built_stream_token_ids(request_data)
@@ -5811,7 +5813,7 @@ class ProxyLogging:
                     buffer_until_moderated_default=(kind == "override"),
                 )
             )
-            if isinstance(resolved_callback, CustomGuardrail) and resolved_callback.shadow_mode:
+            if isinstance(resolved_callback, CustomGuardrail) and resolved_callback.shadow_mode is True:
                 current_response = ShadowGuardrail.stream(
                     resolved_callback, request_data, current_response, hook_factory
                 )

@@ -431,7 +431,7 @@ async def _defined_guardrail(prisma_client: "PrismaClient", id_or_name: str) -> 
     )
 
 
-class ShadowUsageCounts(LiteLLMBaseModel, frozen=True):
+class ShadowUsageCounts(BaseModel, frozen=True):
     requests_evaluated: int = 0
     would_have_blocked: int = 0
     blocked: int = 0
