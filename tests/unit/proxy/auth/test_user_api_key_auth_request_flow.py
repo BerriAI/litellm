@@ -5793,20 +5793,29 @@ async def test_delegated_model_checks_intersect_organization_and_object_permissi
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("team_policy", "org_model_budget", "detail"),
+    ("route", "team_policy", "org_model_budget", "detail"),
     [
-        ({"model_id": 1}, None, "Invalid delegated team policy"),
+        ("/chat/completions", {"model_id": 1}, None, "Invalid delegated team policy"),
         (
+            "/chat/completions",
             {"litellm_model_table": {"model_aliases": "invalid", "created_by": "owner", "updated_by": "owner"}},
             None,
             "Invalid delegated team policy",
         ),
         (
+            "/chat/completions",
             {"metadata": {"model_config": {"model": "override"}}},
             None,
             "Team credential overrides are not supported for delegated models",
         ),
         (
+            "/v1/models",
+            {"metadata": {"model_config": {"model": "override"}}},
+            None,
+            "Team credential overrides are not supported for delegated models",
+        ),
+        (
+            "/chat/completions",
             {},
             {"allowed": {"max_budget": 1.0}},
             "Organization per-model budgets are not supported for delegated models",
@@ -5814,6 +5823,7 @@ async def test_delegated_model_checks_intersect_organization_and_object_permissi
     ],
 )
 async def test_delegated_finalizer_denies_unsupported_policy(
+    route: str,
     team_policy: dict[str, object],
     org_model_budget: dict[str, object] | None,
     detail: str,
@@ -5839,8 +5849,34 @@ async def test_delegated_finalizer_denies_unsupported_policy(
         monkeypatch.setattr(litellm.proxy.proxy_server, name, value)
 
     with pytest.raises(HTTPException) as denied:
-        await run_centralized_common_checks(auth, _chat_request(), {"model": "allowed"}, "/chat/completions")
+        await run_centralized_common_checks(
+            auth, _chat_request(), {"model": "allowed"} if route != "/v1/models" else {}, route
+        )
     assert (denied.value.status_code, denied.value.detail) == (503, detail)
+
+
+@pytest.mark.asyncio
+async def test_delegated_finalizer_does_not_apply_model_credential_guard_to_mcp(
+    monkeypatch: pytest.MonkeyPatch,
+    rust_auth_stores: RustAuthStores,
+) -> None:
+    route = "/mcp-rest/tools/list"
+    auth = UserAPIKeyAuth(user_id="delegate", team_id="selected", request_route=route)
+    auth.requires_fresh_policy = True
+    auth.is_delegated = True
+    rust_auth_stores.user.writer = {"delegate": {"user_id": "delegate"}}
+    rust_auth_stores.team.writer = {
+        "selected": {"team_id": "selected", "metadata": {"model_config": {"model": "override"}}}
+    }
+    for name, value in {
+        **_proxy_attrs_for_centralized_checks(),
+        "prisma_client": prisma_with_empty_config(),
+    }.items():
+        monkeypatch.setattr(litellm.proxy.proxy_server, name, value)
+
+    request = Request(scope={"type": "http", "method": "GET", "path": route, "headers": []})
+    await run_centralized_common_checks(auth, request, {}, route)
+    assert (auth.user_id, auth.team_id) == ("delegate", "selected")
 
 
 @pytest.mark.asyncio

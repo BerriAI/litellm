@@ -144,6 +144,7 @@ from litellm.proxy.auth.auth_utils import (
     request_fields_for_body_check,
     route_in_additonal_public_routes,
 )
+from litellm.proxy.auth.connected_app_admission import CONNECTED_MODEL_ROUTES
 from litellm.proxy.auth.customer_hierarchy_auth import (
     CustomerBudgetExceededError,
     CustomerIdentityHeaderNames,
@@ -322,6 +323,7 @@ _CLAUDE_MODEL_NORMALIZED: Final = "litellm.claude_model_normalized"
 _GENERAL_SETTINGS_ADAPTER: Final = TypeAdapter(dict[str, object])
 _KEY_METADATA_ADAPTER: Final = TypeAdapter(dict[str, object])
 _REQUEST_HEADERS_ADAPTER: Final = TypeAdapter(Mapping[str, object])
+_DELEGATED_MODEL_PATHS: Final = frozenset(connected_route.value[1] for connected_route in CONNECTED_MODEL_ROUTES)
 
 
 async def _normalize_claude_model(
@@ -3113,7 +3115,8 @@ async def run_centralized_common_checks(
             except ValueError as exc:
                 raise HTTPException(status_code=503, detail="Invalid delegated team policy") from exc
             metadata: Final = grants.get("team_metadata")
-            if metadata and metadata.get("model_config"):
+            model_route: Final = route if route.startswith("/v1/") else f"/v1{route}"
+            if model_route in _DELEGATED_MODEL_PATHS and metadata and metadata.get("model_config"):
                 raise HTTPException(
                     status_code=503, detail="Team credential overrides are not supported for delegated models"
                 )
