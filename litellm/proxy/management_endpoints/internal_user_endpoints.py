@@ -2328,7 +2328,9 @@ async def bulk_user_update(
         non_default_values.pop("user_id", None)
         non_default_values.pop("user_email", None)
 
-        shared_values: Final = MappingProxyType({k: v for k, v in non_default_values.items() if k not in ("budget_limits", "metadata")})
+        shared_values: Final = MappingProxyType(
+            {k: v for k, v in non_default_values.items() if k not in ("budget_limits", "metadata")}
+        )
 
         successful_updates = 0
         failed_updates: Final = 0
