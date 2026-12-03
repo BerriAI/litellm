@@ -1339,7 +1339,7 @@ async def _create_batch_through_pass_through(
         "state": {},
     }
 
-    async def receive() -> dict:
+    async def receive() -> dict[str, object]:
         return {"type": "http.request", "body": body, "more_body": False}
 
     return await BaseOpenAIPassThroughHandler.base_openai_pass_through_handler(
