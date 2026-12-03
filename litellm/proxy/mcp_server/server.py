@@ -21,7 +21,7 @@ from typing import TYPE_CHECKING, Final, Literal, NoReturn, Protocol
 import httpx
 from fastapi import FastAPI, HTTPException
 from pydantic import ConfigDict, TypeAdapter, ValidationError
-from starlette.datastructures import MutableHeaders
+from starlette.datastructures import Headers
 from starlette.requests import Request as StarletteRequest
 from starlette.responses import JSONResponse, Response
 from starlette.routing import Route
@@ -2542,26 +2542,27 @@ if MCP_AVAILABLE:
                 await self.send(message)
                 return
             self.pending_start = None
-            body_frame: Final = self._normalize_body(start, message)
-            await self.send(start)
+            start_frame, body_frame = self._normalize_error(start, message)
+            await self.send(start_frame)
             await self.send(body_frame)
 
         @staticmethod
-        def _normalize_body(start: Message, message: Message) -> Message:
+        def _normalize_error(start: Message, message: Message) -> tuple[Message, Message]:
             # The SDK emits transport errors as a single JSON response.
             if message["type"] != "http.response.body" or message.get("more_body", False):
-                return message
+                return start, message
             try:
                 error: Final = JSONRPCError.model_validate_json(message.get("body", b""))
             except ValidationError:
-                return message
+                return start, message
             if error.error.code != INVALID_PARAMS or not error.error.message.startswith("Validation error: "):
-                return message
+                return start, message
             body: Final = JSONResponse(
                 {"jsonrpc": "2.0", "id": error.id, "error": {"code": INVALID_REQUEST, "message": "Invalid Request"}}
             ).body
-            MutableHeaders(scope=start)["content-length"] = str(len(body))
-            return {**message, "body": body}
+            headers: Final = Headers(raw=start.get("headers", [])).mutablecopy()
+            headers["content-length"] = str(len(body))
+            return {**start, "headers": headers.raw}, {**message, "body": body}
 
     async def handle_streamable_http_mcp(scope: Scope, receive: Receive, send: Send) -> None:
         """Handle MCP requests through StreamableHTTP."""

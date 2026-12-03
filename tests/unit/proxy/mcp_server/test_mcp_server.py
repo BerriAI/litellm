@@ -3516,16 +3516,15 @@ async def test_sdk_error_response(code: int, detail: str, expected_code: int, ex
 
     transport: Final = StreamableHTTPServerTransport(mcp_session_id="example")
     response: Final = transport._create_error_response(detail, HTTPStatus.BAD_REQUEST, code)
-    events: Final[list[Message]] = []
-
-    async def capture(message: Message) -> None:
-        events.append(message)
+    events: Final[asyncio.Queue[Message]] = asyncio.Queue()
 
     async def receive() -> Message:
         raise AssertionError("Response should not read the request")
 
-    await response({"type": "http"}, receive, _SDKEnvelopeErrorResponder(capture))
-    start, body = events
+    await response({"type": "http"}, receive, _SDKEnvelopeErrorResponder(events.put))
+    start: Final = events.get_nowait()
+    body: Final = events.get_nowait()
+    assert events.empty()
     assert start["status"] == 400
     headers: Final = dict(start["headers"])
     assert headers[b"mcp-session-id"] == b"example"
