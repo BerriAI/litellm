@@ -1187,6 +1187,16 @@ model LiteLLM_DailyUserSpend {
   @@index([endpoint])
 }
 
+model LiteLLM_ProviderDailyBilledSpend {
+  provider     String
+  date         String
+  billed_spend Float
+  scope        String
+  fetched_at   DateTime @default(now())
+
+  @@id([provider, date])
+}
+
 // Key-free daily rollup of LiteLLM_DailyUserSpend, read by the global usage view
 model LiteLLM_DailyGlobalSpend {
   id                  String   @id @default(uuid())

@@ -17429,7 +17429,7 @@ export interface paths {
          * @description Compare the spend LiteLLM captured for a provider against that provider's own bill, per UTC day.
          *
          *     Admin only. Reads the provider's billing API with the billing credential set on the proxy
-         *     (OpenAI: `OPENAI_ADMIN_KEY`) and sums `LiteLLM_DailyUserSpend` for the same days.
+         *     (OpenAI: `OPENAI_ADMIN_KEY`; Bedrock: the proxy's AWS credentials with `ce:GetCostAndUsage`) and sums `LiteLLM_DailyUserSpend` for the same days.
          *
          *     Example:
          *     ```
@@ -19411,6 +19411,8 @@ export interface paths {
          *     - enforced_file_expires_after: Optional[dict] - Enforced file expiration policy for the team. Keys created under this team will inherit this policy for file uploads. Example - {"anchor": "created_at", "days": 30}.
          *     - enforced_batch_output_expires_after: Optional[dict] - Enforced batch output file expiration policy for the team. Keys created under this team will inherit this policy for batch output files. Example - {"anchor": "created_at", "days": 30}.
          *     - budget_limits: Optional[list] - List of concurrent budget windows for the team. Each window specifies a budget_limit, time_period, and optional budget_duration. Example - [{"budget_limit": 10.0, "time_period": "1d"}, {"budget_limit": 50.0, "time_period": "7d"}].
+         *     - agent_max_budget: Optional[Dict[str, dict]] - Shared team max budget per agent or client ID (or '*' for unregistered shadow agents). Example - {"code-gen-agent": {"budget_limit": 1000.0, "time_period": "30d"}}.
+         *     - team_member_agent_max_budget: Optional[Dict[str, dict]] - Default per-member max budget per agent or client ID (or '*' for unregistered shadow agents). Example - {"code-gen-agent": {"budget_limit": 25.0, "time_period": "30d"}}.
          *     - default_team_member_models: Optional[List[str]] - Default models assigned to new team members when they join this team. Must be a subset of the team's models.
          *
          *     ```
@@ -19466,30 +19468,6 @@ export interface paths {
          *     ```
          */
         patch: operations["patch_team_team__team_id__patch"];
-        trace?: never;
-    };
-    "/team/{team_id}/ai_tool_budgets": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        /**
-         * List Team Ai Tool Budgets
-         * @description List a team's shared AI tool limits and tracked spend.
-         */
-        get: operations["list_team_ai_tool_budgets_team__team_id__ai_tool_budgets_get"];
-        /**
-         * Update Team Ai Tool Budget
-         * @description Set a team's shared limit for one AI tool, or remove it with null.
-         */
-        put: operations["update_team_ai_tool_budget_team__team_id__ai_tool_budgets_put"];
-        post?: never;
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
         trace?: never;
     };
     "/team/{team_id}/callback": {
@@ -19652,30 +19630,6 @@ export interface paths {
          *     ```
          */
         post: operations["disable_team_logging_team__team_id__disable_logging_post"];
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
-    "/team/{team_id}/member/{user_id}/ai_tool_budgets": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        /**
-         * List Team Member Ai Tool Budgets
-         * @description List a team member's AI tool limits and tracked spend.
-         */
-        get: operations["list_team_member_ai_tool_budgets_team__team_id__member__user_id__ai_tool_budgets_get"];
-        /**
-         * Update Team Member Ai Tool Budget
-         * @description Set a member's limit for one AI tool, or remove that limit with null.
-         */
-        put: operations["update_team_member_ai_tool_budget_team__team_id__member__user_id__ai_tool_budgets_put"];
-        post?: never;
         delete?: never;
         options?: never;
         head?: never;
@@ -21013,6 +20967,7 @@ export interface paths {
          *         - metadata: Optional[dict] - Metadata for user, store information for user. Example metadata = {"team": "core-infra", "app": "app2", "email": "ishaan@berri.ai" }
          *         - max_parallel_requests: Optional[int] - Rate limit a user based on the number of parallel requests. Raises 429 error, if user's parallel requests > x.
          *         - model_max_budget: Optional[dict] - Model-specific max budget for user, keyed by model name, `*` pattern, or model access group. [Docs](https://docs.litellm.ai/docs/proxy/users#add-model-specific-budgets-to-keys)
+         *         - agent_max_budget: Optional[dict] - Per-agent or client max budget for user (or `*` for unregistered shadow agents), e.g. {"code-gen-agent": {"budget_limit": 50.0, "time_period": "30d"}}.
          *         - budget_fallbacks: Optional[Dict[str, List[str]]] - Per-model fallback chain tried in order when that model's own `model_max_budget` is exceeded, e.g. {"gpt-4o": ["gpt-4o-mini"]}.
          *         - model_rpm_limit: Optional[float] - Model-specific rpm limit for user. [Docs](https://docs.litellm.ai/docs/proxy/users#add-model-specific-limits-to-keys)
          *         - mcp_rpm_limit: Optional[dict] - Per-MCP-server rpm limit, keyed by MCP server name {"github": 100, "slack": 200}. Enforced for keys and teams only; values set on a user are stored but not enforced per user.
@@ -27410,34 +27365,6 @@ export interface paths {
 export type webhooks = Record<string, never>;
 export interface components {
     schemas: {
-        /** AIToolBudget */
-        AIToolBudget: {
-            /** Budget Duration */
-            budget_duration?: ("1d" | "7d" | "30d") | null;
-            /** Budget Reset At */
-            budget_reset_at?: string | null;
-            /** Default Member Max Budget */
-            default_member_max_budget?: number | null;
-            /** Limit Source */
-            limit_source?: ("team_default" | "override") | null;
-            /** Max Budget */
-            max_budget: number | null;
-            /** Spend */
-            spend: number;
-            /** Tool Id */
-            tool_id: string;
-        };
-        /** AIToolBudgetUpdate */
-        AIToolBudgetUpdate: {
-            /** Budget Duration */
-            budget_duration?: ("1d" | "7d" | "30d") | null;
-            /** Default Member Max Budget */
-            default_member_max_budget?: number | null;
-            /** Max Budget */
-            max_budget: number | null;
-            /** Tool Id */
-            tool_id: string;
-        };
         /**
          * APIKeySecurityScheme
          * @description Defines a security scheme using an API key.
@@ -32125,6 +32052,8 @@ export interface components {
         };
         /** CaptureRateReport */
         CaptureRateReport: {
+            /** Above Threshold */
+            above_threshold: boolean;
             /** Below Threshold */
             below_threshold: boolean;
             /** Capture Rate */
@@ -32137,15 +32066,17 @@ export interface components {
             end_date: string;
             /**
              * Provider
-             * @constant
+             * @enum {string}
              */
-            provider: "openai";
+            provider: "openai" | "bedrock" | "azure" | "vertex_ai";
             /** Provider Spend */
             provider_spend: number;
             /** Start Date */
             start_date: string;
             /** Threshold */
             threshold: number;
+            /** Upper Threshold */
+            upper_threshold: number | null;
         };
         /** ChangePasswordRequest */
         ChangePasswordRequest: {
@@ -51544,6 +51475,51 @@ export interface components {
          */
         SpendCaptureRateCheckSettings: {
             /**
+             * Azure Cost Management Scopes
+             * @description Azure Cost Management scopes summed as the Azure bill, such as /subscriptions/<id> or /subscriptions/<id>/resourceGroups/<name>. Required for the azure provider
+             * @default []
+             */
+            azure_cost_management_scopes: string[];
+            /**
+             * Azure Cost Service Names
+             * @description Limit the Azure bill to these Cost Management ServiceName values; empty counts every charge in the scopes, which fits a subscription or resource group that holds only model deployments
+             * @default []
+             */
+            azure_cost_service_names: string[];
+            /**
+             * Bedrock Cost Explorer Services
+             * @description AWS Cost Explorer SERVICE names summed as the Bedrock bill. Models sold through AWS Marketplace are billed under their own service name, so list each one LiteLLM calls
+             * @default [
+             *       "Amazon Bedrock"
+             *     ]
+             */
+            bedrock_cost_explorer_services: string[];
+            /**
+             * Bedrock Linked Account Ids
+             * @description Scope the Bedrock bill to these AWS account ids; empty compares against every account the billing credential can see. Captured spend is never scoped, so list every account LiteLLM's Bedrock traffic uses
+             * @default []
+             */
+            bedrock_linked_account_ids: string[];
+            /**
+             * Gcp Billing Export Table
+             * @description The Cloud Billing standard usage cost export table in BigQuery, as <project>.<dataset>.<table>. Required for the vertex_ai provider
+             */
+            gcp_billing_export_table?: string | null;
+            /**
+             * Gcp Billing Project Ids
+             * @description Scope the Google Cloud bill to these project ids; empty compares against every project in the export. Captured spend is never scoped, so list every project LiteLLM's Vertex AI traffic uses
+             * @default []
+             */
+            gcp_billing_project_ids: string[];
+            /**
+             * Gcp Billing Service Names
+             * @description service.description values in the export summed as the Vertex AI bill. Partner models are billed under their own service name, so list each one LiteLLM calls
+             * @default [
+             *       "Vertex AI"
+             *     ]
+             */
+            gcp_billing_service_names: string[];
+            /**
              * Lookback Days
              * @default 7
              */
@@ -51560,12 +51536,24 @@ export interface components {
              *       "openai"
              *     ]
              */
-            providers: "openai"[];
+            providers: ("openai" | "bedrock" | "azure" | "vertex_ai")[];
+            /**
+             * Settle Days
+             * @description Most recent UTC days left out of the window, today included, so a bill that lags is not read early
+             * @default 3
+             */
+            settle_days: number;
             /**
              * Threshold
              * @default 0.9
              */
             threshold: number;
+            /**
+             * Upper Threshold
+             * @description Also alert when the rate is over this; null never alerts on a rate above 1.0
+             * @default 1.1
+             */
+            upper_threshold: number | null;
         };
         /** SpendLogsMetadataFields */
         SpendLogsMetadataFields: {
@@ -56503,7 +56491,7 @@ export interface components {
             enabled: boolean;
             /**
              * Enabled Providers
-             * @description LLM providers to intercept for (e.g. 'bedrock', 'vertex_ai'). Empty intercepts Bedrock only.
+             * @description LLM providers to intercept for (e.g. 'bedrock', 'vertex_ai'), or '*' for every provider. Empty intercepts Bedrock only.
              */
             enabled_providers?: string[];
             /**
@@ -56739,6 +56727,8 @@ export interface components {
             allow_fail_open?: boolean | null;
             /** Base Model */
             base_model?: string | null;
+            /** Batch Enqueued Token Limit */
+            batch_enqueued_token_limit?: number | null;
             /** Blocked */
             blocked?: boolean | null;
             /** Cache Creation Input Token Cost */
@@ -82767,11 +82757,13 @@ export interface operations {
                 start_date: string;
                 /** @description Last UTC day of the range, YYYY-MM-DD, inclusive */
                 end_date: string;
-                /** @description Provider whose bill to compare against; needs OPENAI_ADMIN_KEY set on the proxy */
-                provider?: "openai";
+                /** @description Provider whose bill to compare against. openai needs OPENAI_ADMIN_KEY set on the proxy; bedrock reads AWS Cost Explorer with the proxy's AWS credentials and azure reads Azure Cost Management with the proxy's Azure identity and vertex_ai reads the Cloud Billing BigQuery export with the proxy's Google credentials, all three scoped by general_settings.spend_capture_rate_check */
+                provider?: "openai" | "bedrock" | "azure" | "vertex_ai";
                 /** @description Ratio under which the report flags below_threshold */
                 threshold?: number;
-                /** @description Scope the OpenAI bill to these project ids; omit to compare against the whole organization. Captured spend is never scoped, so pass every project LiteLLM's OpenAI keys belong to */
+                /** @description Ratio over which the report flags above_threshold */
+                upper_threshold?: number;
+                /** @description Scope the OpenAI bill to these project ids; omit to use spend_capture_rate_check.openai_project_ids, or the whole organization when that is unset. Captured spend is never scoped, so pass every project LiteLLM's OpenAI keys belong to */
                 project_ids?: string[] | null;
             };
             header?: never;
@@ -85484,72 +85476,6 @@ export interface operations {
             };
         };
     };
-    list_team_ai_tool_budgets_team__team_id__ai_tool_budgets_get: {
-        parameters: {
-            query?: never;
-            header?: never;
-            path: {
-                team_id: string;
-            };
-            cookie?: never;
-        };
-        requestBody?: never;
-        responses: {
-            /** @description Successful Response */
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["AIToolBudget"][];
-                };
-            };
-            /** @description Validation Error */
-            422: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["HTTPValidationError"];
-                };
-            };
-        };
-    };
-    update_team_ai_tool_budget_team__team_id__ai_tool_budgets_put: {
-        parameters: {
-            query?: never;
-            header?: never;
-            path: {
-                team_id: string;
-            };
-            cookie?: never;
-        };
-        requestBody: {
-            content: {
-                "application/json": components["schemas"]["AIToolBudgetUpdate"];
-            };
-        };
-        responses: {
-            /** @description Successful Response */
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["AIToolBudget"][];
-                };
-            };
-            /** @description Validation Error */
-            422: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["HTTPValidationError"];
-                };
-            };
-        };
-    };
     get_team_callbacks_team__team_id__callback_get: {
         parameters: {
             query?: never;
@@ -85675,74 +85601,6 @@ export interface operations {
                 };
                 content: {
                     "application/json": unknown;
-                };
-            };
-            /** @description Validation Error */
-            422: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["HTTPValidationError"];
-                };
-            };
-        };
-    };
-    list_team_member_ai_tool_budgets_team__team_id__member__user_id__ai_tool_budgets_get: {
-        parameters: {
-            query?: never;
-            header?: never;
-            path: {
-                team_id: string;
-                user_id: string;
-            };
-            cookie?: never;
-        };
-        requestBody?: never;
-        responses: {
-            /** @description Successful Response */
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["AIToolBudget"][];
-                };
-            };
-            /** @description Validation Error */
-            422: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["HTTPValidationError"];
-                };
-            };
-        };
-    };
-    update_team_member_ai_tool_budget_team__team_id__member__user_id__ai_tool_budgets_put: {
-        parameters: {
-            query?: never;
-            header?: never;
-            path: {
-                team_id: string;
-                user_id: string;
-            };
-            cookie?: never;
-        };
-        requestBody: {
-            content: {
-                "application/json": components["schemas"]["AIToolBudgetUpdate"];
-            };
-        };
-        responses: {
-            /** @description Successful Response */
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["AIToolBudget"][];
                 };
             };
             /** @description Validation Error */
