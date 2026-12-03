@@ -19,18 +19,31 @@ SCOPE_RESPONSE_KEY: Final = "litellm.mcp.scope_response"
 _REQUEST: Final = TypeAdapter[dict[str, object]](dict[str, object])
 
 
-def is_tool_call_request(body: bytes) -> bool:
+LISTING_METHODS: Final = frozenset({"tools/list", "prompts/list", "resources/list", "resources/templates/list"})
+
+
+def _request_method(body: bytes) -> object:
     try:
-        return _REQUEST.validate_json(body).get("method") == "tools/call"
+        return _REQUEST.validate_json(body).get("method")
     except ValidationError:
-        return False
+        return None
+
+
+def is_tool_call_request(body: bytes) -> bool:
+    return _request_method(body) == "tools/call"
+
+
+def is_listing_request(body: bytes) -> bool:
+    method: Final = _request_method(body)
+    return isinstance(method, str) and method in LISTING_METHODS
 
 
 class OAuthScopeResponse:
-    def __init__(self, send: Send, base_url: str, request_path: str | None) -> None:
+    def __init__(self, send: Send, base_url: str, request_path: str | None, reauthorize_as: str | None = None) -> None:
         self._send = send
         self._base_url = base_url
         self._request_path = request_path
+        self._reauthorize_as = reauthorize_as
         self._ready = asyncio.Event()
         self._lock = asyncio.Lock()
         self._challenge: MCPUpstreamAuthError | None = None
@@ -44,8 +57,43 @@ class OAuthScopeResponse:
         self._ready.set()
 
     def deny(self, error: MCPUpstreamAuthError) -> None:
-        if self.pending and error.status_code == 403 and error.required_scope is not None:
-            self._challenge = error
+        if self._is_gateway_challenge(error):
+            self._refuse(error)
+
+    @staticmethod
+    def _is_gateway_challenge(error: MCPUpstreamAuthError) -> bool:
+        if error.status_code == 401:
+            return error.managed_reauth
+        if error.status_code == 403:
+            return error.required_scope is not None
+        return False
+
+    def deny_reauth(self) -> None:
+        if self._reauthorize_as is not None:
+            self._refuse(
+                MCPUpstreamAuthError(
+                    status_code=401,
+                    www_authenticate=None,
+                    server_name=self._reauthorize_as,
+                    managed_reauth=True,
+                )
+            )
+
+    def _refuse(self, error: MCPUpstreamAuthError) -> None:
+        if self.pending:
+            self._challenge = (
+                MCPUpstreamAuthError(
+                    status_code=error.status_code,
+                    www_authenticate=error.www_authenticate,
+                    server_name=self._reauthorize_as,
+                    required_scope=error.required_scope,
+                    server_id=error.server_id,
+                    public_detail=error.public_detail,
+                    managed_reauth=error.managed_reauth,
+                )
+                if self._reauthorize_as is not None and error.managed_reauth
+                else error
+            )
             self._ready.set()
 
     async def __call__(self, message: Message) -> None:

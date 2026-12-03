@@ -16,10 +16,10 @@ import litellm
 from litellm.constants import TIKTOKEN_ENCODE_CHUNK_SIZE_CHARS
 from litellm.litellm_core_utils.token_counter import openai_tokenizer_encoding
 from litellm.proxy.spend_tracking.input_tokens import count_input_tokens_for_model
-from litellm.rust_bridge import _native as native
+from litellm.rust_bridge import _rust as native
 from litellm.rust_bridge import token_counter as bridge
 from litellm.rust_bridge import tokenizer as tokenizer_dispatch
-from litellm.rust_bridge._native import Tokenizer
+from litellm.rust_bridge._rust import Tokenizer
 from litellm.utils import claude_json_str
 
 MODEL: Final = "claude-sonnet-4-5-20250929"
@@ -144,9 +144,10 @@ async def test_each_tokenizer_gets_its_own_cached_counter(fake_tokenizers: None)
         ("gemini/gemini-2.5-pro", "cl100k_base"),
         ("mistral/mistral-large-latest", "cl100k_base"),
         ("my-router-alias", "cl100k_base"),
-        ("azure/gpt-4o", "o200k_base"),
         ("command-r-plus", "cl100k_base"),
         ("gpt-4o", "o200k_base"),
+        ("azure/gpt-4o", "o200k_base"),
+        ("eu/gpt-5.6-sol", "o200k_base"),
         ("gpt-4o-mini", "o200k_base"),
         ("gpt-4o-2024-08-06", "o200k_base"),
         ("gpt-4.1", "o200k_base"),
@@ -239,6 +240,7 @@ def test_disabled_token_counter_declines_every_model(monkeypatch: pytest.MonkeyP
 
 PARITY_REQUESTS: Final[tuple[dict[str, object], ...]] = (
     {"model": MODEL, "messages": [{"role": "user", "content": "Hello, how are you today?"}]},
+    {"model": MODEL, "messages": [{"role": "user", "content": "Hello, how are you today?"}], "tool_choice": "none"},
     {
         "model": MODEL,
         "messages": [
