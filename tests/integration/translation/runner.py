@@ -37,7 +37,6 @@ def expected_response_for_deployment(
 def expected_response_with_billed_cost(
     expected: Mapping[str, JsonValue], headers: Mapping[str, str]
 ) -> Mapping[str, JsonValue]:
-    """A Responses body reports in ``usage.cost`` the bill its ``x-litellm-response-cost`` header carries."""
     usage: Final = expected.get("usage")
     bill: Final = float(headers.get("x-litellm-response-cost", "0"))
     if not isinstance(usage, dict) or "cost" not in usage or usage["cost"] is not None or bill <= 0:
