@@ -1,3 +1,7 @@
+from collections.abc import Sequence
+from datetime import timezone
+from typing import Final
+
 from litellm.integrations.custom_guardrail import MCP_SERVER_GUARDRAILS_KEY
 from tests.unit.proxy.guardrails.guardrail_hooks._cisco_ai_defense_test_utils import (
     Any,
@@ -315,17 +319,20 @@ class TestCiscoAIDefenseMCPMode:
 
     @pytest.mark.parametrize(("server_guardrails", "expect_scan"), [(["t"], True), ([], False)])
     @pytest.mark.asyncio
-    async def test_mcp_response_hook_runs_when_only_the_server_lists_it(self, server_guardrails, expect_scan):
-        g = _make_guardrail(inspection_type="mcp", event_hook="pre_mcp_call", default_on=False)
-        response_obj = _mcp_response(SimpleNamespace(content=[{"type": "text", "text": "tool output"}]))
+    async def test_mcp_response_hook_runs_when_only_the_server_lists_it(
+        self, server_guardrails: Sequence[str], expect_scan: bool
+    ) -> None:
+        g: Final = _make_guardrail(inspection_type="mcp", event_hook="pre_mcp_call", default_on=False)
+        response_obj: Final = _mcp_response(SimpleNamespace(content=[{"type": "text", "text": "tool output"}]))
+        call_time: Final = datetime(2026, 1, 1, tzinfo=timezone.utc)
 
-        post_mock = AsyncMock(return_value=_safe_response(url=MCP_URL))
+        post_mock: Final = AsyncMock(return_value=_safe_response(url=MCP_URL))
         with _patch_inspection_post(g, post_mock):
             await g.async_post_mcp_tool_call_hook(
-                kwargs={"name": "lookup", "arguments": {}, MCP_SERVER_GUARDRAILS_KEY: server_guardrails},
+                kwargs={"name": "lookup", "arguments": {}, MCP_SERVER_GUARDRAILS_KEY: list(server_guardrails)},
                 response_obj=response_obj,
-                start_time=datetime.now(),
-                end_time=datetime.now(),
+                start_time=call_time,
+                end_time=call_time,
             )
 
         assert post_mock.called is expect_scan
@@ -397,7 +404,14 @@ class TestCiscoAIDefenseMCPMode:
     @pytest.mark.parametrize("use_wrapper", [True, False])
     @pytest.mark.asyncio
     async def test_mcp_response_hook_through_real_logging_wrapper(self, use_wrapper):
-        from mcp.types import AudioContent, CallToolResult, EmbeddedResource, ImageContent, TextContent, TextResourceContents
+        from mcp.types import (
+            AudioContent,
+            CallToolResult,
+            EmbeddedResource,
+            ImageContent,
+            TextContent,
+            TextResourceContents,
+        )
 
         from litellm.types.mcp import MCPPostCallResponseObject
 
@@ -681,9 +695,10 @@ class TestCiscoAIDefenseMCPBlockingContract:
 
     @pytest.mark.asyncio
     async def test_block_response_survives_dispatcher_contract(self):
+        from mcp.types import CallToolResult, TextContent
+
         from litellm.litellm_core_utils.litellm_logging import Logging
         from litellm.types.mcp import MCPPostCallResponseObject
-        from mcp.types import CallToolResult, TextContent
 
         g = _make_guardrail(
             name="cisco-mcp",
@@ -851,6 +866,7 @@ class TestCiscoAIDefenseJsonRpcSuccessEnvelope:
 @pytest.mark.parametrize("action", ["block", "redact"])
 async def test_cisco_native_hook_through_logging_preserves_sanitized_result(action):
     from mcp.types import CallToolResult, TextContent
+
     from litellm.litellm_core_utils.litellm_logging import Logging
 
     guardrail = _make_guardrail(

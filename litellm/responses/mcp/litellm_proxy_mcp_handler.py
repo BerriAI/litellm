@@ -1095,12 +1095,12 @@ class LiteLLM_Proxy_MCP_Handler:
 
                 if litellm_logging_obj:
                     litellm_logging_obj.model_call_details["mcp_tool_call_metadata"] = standard_logging_mcp_tool_call
-                    litellm_logging_obj.model_call_details[MCP_SERVER_GUARDRAILS_KEY] = (
-                        list(mcp_server.guardrails or ()) if mcp_server else []
-                    )
                     litellm_logging_obj.model = f"MCP: {tool_name}"
                     litellm_logging_obj.call_type = CallTypes.call_mcp_tool.value
 
+                server_guardrails = list(
+                    global_mcp_server_manager.guardrails_for_tool_call(server_name, sanitized_tool_name)
+                )
                 result = await url_elicitation_as_error_result(
                     global_mcp_server_manager.call_tool(
                         server_name=server_name,
@@ -1122,6 +1122,9 @@ class LiteLLM_Proxy_MCP_Handler:
                     )
                 )
 
+                if litellm_logging_obj:
+                    litellm_logging_obj.model_call_details[MCP_SERVER_GUARDRAILS_KEY] = server_guardrails
+
                 if proxy_logging_obj:
                     result = await proxy_logging_obj.post_mcp_call_hook(
                         response=result,
@@ -1129,10 +1132,7 @@ class LiteLLM_Proxy_MCP_Handler:
                             **(
                                 litellm_logging_obj.model_call_details
                                 if litellm_logging_obj
-                                else {
-                                    "mcp_tool_name": tool_name,
-                                    MCP_SERVER_GUARDRAILS_KEY: list(mcp_server.guardrails or ()) if mcp_server else [],
-                                }
+                                else {"mcp_tool_name": tool_name, MCP_SERVER_GUARDRAILS_KEY: server_guardrails}
                             ),
                             "metadata": logging_metadata,
                         },

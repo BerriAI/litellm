@@ -6,6 +6,7 @@ through `pre_call_tool_check` before dispatch, the same as managed
 MCP server tools.
 """
 
+from collections.abc import Mapping, Sequence
 from datetime import datetime, timezone
 from typing import Final, Literal
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -495,7 +496,7 @@ class _ResultMaskingGuardrail(CustomGuardrail):
     async def apply_guardrail(
         self,
         inputs: GenericGuardrailAPIInputs,
-        request_data: dict[str, object],
+        request_data: Mapping[str, object],
         input_type: Literal["request", "response"],
         logging_obj: Logging | None = None,
     ) -> GenericGuardrailAPIInputs:
@@ -507,7 +508,10 @@ class _ResultMaskingGuardrail(CustomGuardrail):
     ("listed", "expected"), [(("result-mask",), "legacy local tool [MASKED]"), (None, "legacy local tool ran")]
 )
 async def test_legacy_local_tool_fallback_runs_the_checked_servers_listed_guardrails(
-    legacy_local_tool, monkeypatch: pytest.MonkeyPatch, listed: tuple[str, ...] | None, expected: str
+    legacy_local_tool: tuple[MCPServer, Sequence[Mapping[str, object]]],
+    monkeypatch: pytest.MonkeyPatch,
+    listed: tuple[str, ...] | None,
+    expected: str,
 ) -> None:
     server, _executed = legacy_local_tool
     listed_server: Final = server.model_copy(update={"guardrails": listed})
@@ -516,11 +520,11 @@ async def test_legacy_local_tool_fallback_runs_the_checked_servers_listed_guardr
     ProxyLogging._callback_capabilities_cache.clear()
 
     try:
-        result = await mcp_operations.execute_mcp_tool(
+        result: Final = await mcp_operations.execute_mcp_tool(
             name=f"{LEGACY_SERVER_NAME}-{LEGACY_TOOL}",
             arguments={},
             allowed_mcp_servers=[listed_server],
-            start_time=datetime.now(timezone.utc),
+            start_time=datetime(2026, 1, 1, tzinfo=timezone.utc),
             user_api_key_auth=_caller_entitled_to([LEGACY_TOOL]),
         )
     finally:

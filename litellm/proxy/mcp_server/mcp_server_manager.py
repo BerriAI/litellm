@@ -73,7 +73,7 @@ from litellm.constants import (
     MCP_UPSTREAM_SESSION_SHUTDOWN_TIMEOUT_SECONDS,
 )
 from litellm.exceptions import BlockedPiiEntityError, GuardrailRaisedException
-from litellm.integrations.custom_guardrail import MCP_SERVER_GUARDRAILS_KEY, CustomGuardrail
+from litellm.integrations.custom_guardrail import MCP_SERVER_GUARDRAILS_KEY
 from litellm.litellm_core_utils.core_helpers import as_object_list, decoded_json_object, require_get
 from litellm.litellm_core_utils.url_utils import SSRFError, async_safe_get
 from litellm.llms.custom_httpx.http_handler import get_async_httpx_client
@@ -192,8 +192,10 @@ from litellm.proxy.mcp_server.tool_catalog_guard import (
     BlockedTool,
     CatalogAlert,
     apply_description_overrides,
+    guardrails_skipped_on_openapi_tools,
     pin_tool_catalog,
     scan_tool_descriptions,
+    unresolved_guardrails_reason,
 )
 from litellm.proxy.mcp_server.tool_catalog_guard import (
     record_mcp_guardrail_evaluations as _record_mcp_guardrail_evaluations,
@@ -1877,18 +1879,21 @@ def _warn_overlapping_tool_policies(server: MCPServer) -> None:
 
 
 def _warn_unknown_server_guardrails(server: MCPServer) -> None:
-    loaded: Final = frozenset(
-        callback.guardrail_name
-        for callback in litellm.logging_callback_manager.get_custom_loggers_for_type(callback_type=CustomGuardrail)
-        if isinstance(callback, CustomGuardrail)
-    )
-    unknown: Final = tuple(name for name in server.guardrails or () if name not in loaded)
-    if unknown:
+    reason: Final = unresolved_guardrails_reason(server)
+    if reason is not None:
         verbose_logger.warning(
-            "MCP server %s lists guardrails that are not loaded: %s. They will not run for this server "
-            "until a guardrail with that name exists. Guardrails added through the UI load after this check.",
+            "%s. Its tools are refused until each one is loaded with an MCP mode. "
+            "Guardrails added through the UI load after this check.",
+            reason,
+        )
+        return
+    skipped: Final = guardrails_skipped_on_openapi_tools(server)
+    if skipped:
+        verbose_logger.warning(
+            "MCP server %s lists %s, which run only during_mcp_call. On /mcp and REST its OpenAPI tools have no "
+            "during-call phase, so those calls skip these checks.",
             server.name,
-            ", ".join(unknown),
+            ", ".join(skipped),
         )
 
 
@@ -6661,6 +6666,10 @@ class MCPServerManager:
             user_api_key_auth=user_api_key_auth,
         )
 
+        unresolved_reason: Final = unresolved_guardrails_reason(server)
+        if unresolved_reason is not None:
+            raise HTTPException(status_code=403, detail={"error": unresolved_reason})
+
         ## filter parameters based on allowed_params configuration
         self.validate_allowed_params(
             tool_name=name,
@@ -6746,6 +6755,7 @@ class MCPServerManager:
             and proxy_logging_obj.has_pre_call_guardrails(
                 TypeAdapter(Mapping[str, object]).validate_python(initial_data.get("metadata") or {}),
                 event_type=GuardrailEventHooks.pre_mcp_call,
+                server_guardrails=tuple(server.guardrails or ()),
             )
             else tool
         )
@@ -6810,10 +6820,10 @@ class MCPServerManager:
         user_api_key_auth: UserAPIKeyAuth | None,
         proxy_logging_obj: ProxyLogging,
         start_time: datetime.datetime,
+        server_guardrails: tuple[str, ...],
         litellm_logging_obj: "LiteLLMLoggingObj | None" = None,
         guardrail_context: Mapping[str, object] | None = None,
-        server_guardrails: tuple[str, ...] = (),
-    ):
+    ) -> "asyncio.Task[Mapping[str, object] | None]":
         """Create and return a during hook task for MCP tool calls.
 
         ``litellm_logging_obj`` is the request's logger; see ``pre_call_tool_check``.
@@ -7342,6 +7352,13 @@ class MCPServerManager:
             if isinstance(result, InputRequiredResult)
             else cast("CallToolResult", result)
         )
+
+    # interface-ok: the model tool loop's post-call checks must follow the server call_tool resolves
+    def guardrails_for_tool_call(self, server_name: str, name: str) -> tuple[str, ...]:
+        """Guardrails listed by the server ``call_tool`` sends this call to.
+
+        Raises ValueError for an unknown tool and a 403 HTTPException for a blocked stdio server."""
+        return tuple(self._resolve_mcp_server_for_tool_call(server_name, name).guardrails or ())
 
     def _resolve_mcp_server_for_tool_call(
         self,

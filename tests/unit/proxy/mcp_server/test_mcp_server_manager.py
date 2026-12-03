@@ -16410,6 +16410,7 @@ async def test_call_tool_passes_attributed_auth_to_guardrail_hooks(monkeypatch: 
         original_auth=original_auth,
         guardrail_auth=post_guardrail_auth,
         request_data=inherited_request_data,
+        server_guardrails=(),
     )
     post_kwargs: Final = proxy_logging_obj.post_mcp_call_hook.await_args.kwargs
     assert post_kwargs["user_api_key_dict"] is post_guardrail_auth
@@ -16421,6 +16422,7 @@ async def test_call_tool_passes_attributed_auth_to_guardrail_hooks(monkeypatch: 
         original_auth=non_inherited_auth,
         guardrail_auth=non_inherited_auth,
         request_data={"metadata": {}},
+        server_guardrails=(),
     )
     non_inherited_post_kwargs: Final = proxy_logging_obj.post_mcp_call_hook.await_args.kwargs
     assert non_inherited_post_kwargs["user_api_key_dict"] is non_inherited_auth
