@@ -34980,18 +34980,6 @@
         "supports_vision": true,
         "source": "https://ai.google.dev/gemini-api/docs/pricing"
     },
-    "gemini/imagen-3.0-fast-generate-001": {
-        "litellm_provider": "gemini",
-        "mode": "image_generation",
-        "output_cost_per_image": 0.02,
-        "source": "https://cloud.google.com/vertex-ai/generative-ai/pricing"
-    },
-    "gemini/imagen-3.0-generate-001": {
-        "litellm_provider": "gemini",
-        "mode": "image_generation",
-        "output_cost_per_image": 0.04,
-        "source": "https://cloud.google.com/vertex-ai/generative-ai/pricing"
-    },
     "gemini/learnlm-1.5-pro-experimental": {
         "input_cost_per_audio_per_second": 0,
         "input_cost_per_audio_per_second_above_128k_tokens": 0,
@@ -51497,7 +51485,18 @@
     },
     "nvidia_nim/thinkingmachines/inkling-2-small": {
         "litellm_provider": "nvidia_nim",
-        "source": "https://integrate.api.nvidia.com/v1/models"
+        "max_input_tokens": 1048576,
+        "max_output_tokens": 131072,
+        "mode": "chat",
+        "source": "https://build.nvidia.com/thinkingmachines/inkling-2-small.md",
+        "supported_endpoints": [
+            "/v1/chat/completions"
+        ],
+        "supports_function_calling": true,
+        "supports_reasoning": true,
+        "supports_response_schema": true,
+        "supports_tool_choice": true,
+        "supports_vision": true
     },
     "nvidia_nim/writer/palmyra-creative-122b": {
         "litellm_provider": "nvidia_nim",
@@ -64798,14 +64797,14 @@
         "supports_tool_choice": true
     },
     "bedrock_mantle/openai.gpt-5.6-sol": {
-        "input_cost_per_token": 4.4e-06,
-        "input_cost_per_token_above_272k_tokens": 8.8e-06,
-        "cache_creation_input_token_cost": 5.5e-06,
-        "cache_creation_input_token_cost_above_272k_tokens": 1.1e-05,
-        "cache_read_input_token_cost": 4.4e-07,
-        "cache_read_input_token_cost_above_272k_tokens": 8.8e-07,
-        "output_cost_per_token": 2.2e-05,
-        "output_cost_per_token_above_272k_tokens": 3.3e-05,
+        "input_cost_per_token": 5.5e-06,
+        "input_cost_per_token_above_272k_tokens": 1.1e-05,
+        "cache_creation_input_token_cost": 6.875e-06,
+        "cache_creation_input_token_cost_above_272k_tokens": 1.375e-05,
+        "cache_read_input_token_cost": 5.5e-07,
+        "cache_read_input_token_cost_above_272k_tokens": 1.1e-06,
+        "output_cost_per_token": 3.3e-05,
+        "output_cost_per_token_above_272k_tokens": 4.95e-05,
         "search_context_cost_per_query": {
             "search_context_size_high": 0.012,
             "search_context_size_low": 0.012,
@@ -64838,7 +64837,7 @@
         "supports_vision": true,
         "supports_xhigh_reasoning_effort": true,
         "supports_web_search": true,
-        "source": "https://docs.aws.amazon.com/bedrock/latest/userguide/model-card-openai-gpt-56-sol.html"
+        "source": "https://pricing.us-east-1.amazonaws.com/offers/v1.0/aws/AmazonBedrockFoundationModels/current/index.json"
     },
     "bedrock_mantle/openai.gpt-5.6-terra": {
         "input_cost_per_token": 2.2e-06,
@@ -64998,21 +64997,21 @@
     },
     "us.openai.gpt-5.6-sol": {
         "supports_bedrock_runtime_chat_completions_response_format": true,
-        "input_cost_per_token": 4.4e-06,
-        "input_cost_per_token_above_272k_tokens": 8.8e-06,
-        "cache_creation_input_token_cost": 5.5e-06,
-        "cache_creation_input_token_cost_above_272k_tokens": 1.1e-05,
-        "cache_read_input_token_cost": 4.4e-07,
-        "cache_read_input_token_cost_above_272k_tokens": 8.8e-07,
-        "output_cost_per_token": 2.2e-05,
-        "output_cost_per_token_above_272k_tokens": 3.3e-05,
+        "input_cost_per_token": 5.5e-06,
+        "input_cost_per_token_above_272k_tokens": 1.1e-05,
+        "cache_creation_input_token_cost": 6.875e-06,
+        "cache_creation_input_token_cost_above_272k_tokens": 1.375e-05,
+        "cache_read_input_token_cost": 5.5e-07,
+        "cache_read_input_token_cost_above_272k_tokens": 1.1e-06,
+        "output_cost_per_token": 3.3e-05,
+        "output_cost_per_token_above_272k_tokens": 4.95e-05,
         "supports_openai_prompt_cache_breakpoint": true,
         "litellm_provider": "bedrock_converse",
         "supports_bedrock_converse_tool_result_images": false,
         "max_input_tokens": 922000,
         "max_output_tokens": 128000,
         "mode": "chat",
-        "source": "https://docs.aws.amazon.com/bedrock/latest/userguide/model-card-openai-gpt-56-sol.html",
+        "source": "https://pricing.us-east-1.amazonaws.com/offers/v1.0/aws/AmazonBedrockFoundationModels/current/index.json",
         "supported_modalities": [
             "text",
             "image"
@@ -65035,21 +65034,21 @@
     },
     "global.openai.gpt-5.6-sol": {
         "supports_bedrock_runtime_chat_completions_response_format": true,
-        "input_cost_per_token": 4e-06,
-        "input_cost_per_token_above_272k_tokens": 8e-06,
-        "cache_creation_input_token_cost": 5e-06,
-        "cache_creation_input_token_cost_above_272k_tokens": 1e-05,
-        "cache_read_input_token_cost": 4e-07,
-        "cache_read_input_token_cost_above_272k_tokens": 8e-07,
-        "output_cost_per_token": 2e-05,
-        "output_cost_per_token_above_272k_tokens": 3e-05,
+        "input_cost_per_token": 5e-06,
+        "input_cost_per_token_above_272k_tokens": 1e-05,
+        "cache_creation_input_token_cost": 6.25e-06,
+        "cache_creation_input_token_cost_above_272k_tokens": 1.25e-05,
+        "cache_read_input_token_cost": 5e-07,
+        "cache_read_input_token_cost_above_272k_tokens": 1e-06,
+        "output_cost_per_token": 3e-05,
+        "output_cost_per_token_above_272k_tokens": 4.5e-05,
         "supports_openai_prompt_cache_breakpoint": true,
         "litellm_provider": "bedrock_converse",
         "supports_bedrock_converse_tool_result_images": false,
         "max_input_tokens": 922000,
         "max_output_tokens": 128000,
         "mode": "chat",
-        "source": "https://docs.aws.amazon.com/bedrock/latest/userguide/model-card-openai-gpt-56-sol.html",
+        "source": "https://pricing.us-east-1.amazonaws.com/offers/v1.0/aws/AmazonBedrockFoundationModels/current/index.json",
         "supported_modalities": [
             "text",
             "image"
@@ -67497,6 +67496,264 @@
         "deprecation_source": "https://docs.soniox.com/stt/models",
         "successor_model": "soniox/stt-rt-v5"
     },
+    "zoom_ai/add-on/diarization": {
+        "input_cost_per_second": 1.333e-05,
+        "litellm_provider": "zoom_ai",
+        "metadata": {
+            "calculation": "$0.0008/60 seconds = $0.00001333 per second",
+            "note": "Diarization add-on, billed on top of the Scribe model's own rate",
+            "original_pricing_per_minute": 0.0008
+        },
+        "mode": "audio_transcription",
+        "output_cost_per_second": 0.0,
+        "source": "https://www.zoom.ai/pricing",
+        "supported_endpoints": [
+            "/v1/audio/transcriptions"
+        ]
+    },
+    "zoom_ai/add-on/language_detection": {
+        "input_cost_per_second": 1.333e-05,
+        "litellm_provider": "zoom_ai",
+        "metadata": {
+            "calculation": "$0.0008/60 seconds = $0.00001333 per second",
+            "note": "Language Detection add-on, billed on top of the Scribe model's own rate",
+            "original_pricing_per_minute": 0.0008
+        },
+        "mode": "audio_transcription",
+        "output_cost_per_second": 0.0,
+        "source": "https://www.zoom.ai/pricing",
+        "supported_endpoints": [
+            "/v1/audio/transcriptions"
+        ]
+    },
+    "zoom_ai/add-on/text_polishing": {
+        "input_cost_per_second": 2.833e-05,
+        "litellm_provider": "zoom_ai",
+        "metadata": {
+            "calculation": "$0.0017/60 seconds = $0.00002833 per second",
+            "note": "Text Polishing add-on, billed on top of the Scribe model's own rate",
+            "original_pricing_per_minute": 0.0017
+        },
+        "mode": "audio_transcription",
+        "output_cost_per_second": 0.0,
+        "source": "https://www.zoom.ai/pricing",
+        "supported_endpoints": [
+            "/v1/audio/transcriptions"
+        ]
+    },
+    "zoom_ai/auto": {
+        "input_cost_per_second": 5.5e-05,
+        "litellm_provider": "zoom_ai",
+        "metadata": {
+            "calculation": "$0.0033/60 seconds = $0.00005500 per second",
+            "note": "zoom.ai/pricing has no auto rate. Used only when the model Scribe picked has no row of its own, at the Fast rate since Scribe's automatic selection picks a standard model and the multilingual and whisper models have rows",
+            "original_pricing_per_minute": 0.0033,
+            "pricing_tier": "Scribe API Fast"
+        },
+        "mode": "audio_transcription",
+        "output_cost_per_second": 0.0,
+        "source": "https://www.zoom.ai/pricing",
+        "supported_endpoints": [
+            "/v1/audio/transcriptions"
+        ]
+    },
+    "zoom_ai/whisper": {
+        "input_cost_per_second": 9.667e-05,
+        "litellm_provider": "zoom_ai",
+        "metadata": {
+            "calculation": "$0.0058/60 seconds = $0.00009667 per second",
+            "note": "zoom.ai/pricing has no Whisper line, so this assumes the Multilingual tier Whisper's languages fall under. Scribe does not auto-detect for Whisper, so pass language",
+            "original_pricing_per_minute": 0.0058,
+            "pricing_tier": "Scribe API Pro High-Accuracy / Multilingual Fast"
+        },
+        "mode": "audio_transcription",
+        "output_cost_per_second": 0.0,
+        "source": "https://www.zoom.ai/pricing",
+        "supported_endpoints": [
+            "/v1/audio/transcriptions"
+        ]
+    },
+    "zoom_ai/zoom-scribe-ar": {
+        "input_cost_per_second": 5.5e-05,
+        "litellm_provider": "zoom_ai",
+        "metadata": {
+            "calculation": "$0.0033/60 seconds = $0.00005500 per second",
+            "original_pricing_per_minute": 0.0033,
+            "pricing_tier": "Scribe API Fast"
+        },
+        "mode": "audio_transcription",
+        "output_cost_per_second": 0.0,
+        "source": "https://www.zoom.ai/pricing",
+        "supported_endpoints": [
+            "/v1/audio/transcriptions"
+        ]
+    },
+    "zoom_ai/zoom-scribe-de": {
+        "input_cost_per_second": 5.5e-05,
+        "litellm_provider": "zoom_ai",
+        "metadata": {
+            "calculation": "$0.0033/60 seconds = $0.00005500 per second",
+            "original_pricing_per_minute": 0.0033,
+            "pricing_tier": "Scribe API Fast"
+        },
+        "mode": "audio_transcription",
+        "output_cost_per_second": 0.0,
+        "source": "https://www.zoom.ai/pricing",
+        "supported_endpoints": [
+            "/v1/audio/transcriptions"
+        ]
+    },
+    "zoom_ai/zoom-scribe-en": {
+        "input_cost_per_second": 5.5e-05,
+        "litellm_provider": "zoom_ai",
+        "metadata": {
+            "calculation": "$0.0033/60 seconds = $0.00005500 per second",
+            "original_pricing_per_minute": 0.0033,
+            "pricing_tier": "Scribe API Fast"
+        },
+        "mode": "audio_transcription",
+        "output_cost_per_second": 0.0,
+        "source": "https://www.zoom.ai/pricing",
+        "supported_endpoints": [
+            "/v1/audio/transcriptions"
+        ]
+    },
+    "zoom_ai/zoom-scribe-en-pro": {
+        "input_cost_per_second": 9.667e-05,
+        "litellm_provider": "zoom_ai",
+        "metadata": {
+            "calculation": "$0.0058/60 seconds = $0.00009667 per second",
+            "original_pricing_per_minute": 0.0058,
+            "pricing_tier": "Scribe API Pro High-Accuracy / Multilingual Fast"
+        },
+        "mode": "audio_transcription",
+        "output_cost_per_second": 0.0,
+        "source": "https://www.zoom.ai/pricing",
+        "supported_endpoints": [
+            "/v1/audio/transcriptions"
+        ]
+    },
+    "zoom_ai/zoom-scribe-es": {
+        "input_cost_per_second": 5.5e-05,
+        "litellm_provider": "zoom_ai",
+        "metadata": {
+            "calculation": "$0.0033/60 seconds = $0.00005500 per second",
+            "original_pricing_per_minute": 0.0033,
+            "pricing_tier": "Scribe API Fast"
+        },
+        "mode": "audio_transcription",
+        "output_cost_per_second": 0.0,
+        "source": "https://www.zoom.ai/pricing",
+        "supported_endpoints": [
+            "/v1/audio/transcriptions"
+        ]
+    },
+    "zoom_ai/zoom-scribe-fr": {
+        "input_cost_per_second": 5.5e-05,
+        "litellm_provider": "zoom_ai",
+        "metadata": {
+            "calculation": "$0.0033/60 seconds = $0.00005500 per second",
+            "original_pricing_per_minute": 0.0033,
+            "pricing_tier": "Scribe API Fast"
+        },
+        "mode": "audio_transcription",
+        "output_cost_per_second": 0.0,
+        "source": "https://www.zoom.ai/pricing",
+        "supported_endpoints": [
+            "/v1/audio/transcriptions"
+        ]
+    },
+    "zoom_ai/zoom-scribe-it": {
+        "input_cost_per_second": 5.5e-05,
+        "litellm_provider": "zoom_ai",
+        "metadata": {
+            "calculation": "$0.0033/60 seconds = $0.00005500 per second",
+            "original_pricing_per_minute": 0.0033,
+            "pricing_tier": "Scribe API Fast"
+        },
+        "mode": "audio_transcription",
+        "output_cost_per_second": 0.0,
+        "source": "https://www.zoom.ai/pricing",
+        "supported_endpoints": [
+            "/v1/audio/transcriptions"
+        ]
+    },
+    "zoom_ai/zoom-scribe-ja": {
+        "input_cost_per_second": 5.5e-05,
+        "litellm_provider": "zoom_ai",
+        "metadata": {
+            "calculation": "$0.0033/60 seconds = $0.00005500 per second",
+            "original_pricing_per_minute": 0.0033,
+            "pricing_tier": "Scribe API Fast"
+        },
+        "mode": "audio_transcription",
+        "output_cost_per_second": 0.0,
+        "source": "https://www.zoom.ai/pricing",
+        "supported_endpoints": [
+            "/v1/audio/transcriptions"
+        ]
+    },
+    "zoom_ai/zoom-scribe-ko": {
+        "input_cost_per_second": 5.5e-05,
+        "litellm_provider": "zoom_ai",
+        "metadata": {
+            "calculation": "$0.0033/60 seconds = $0.00005500 per second",
+            "original_pricing_per_minute": 0.0033,
+            "pricing_tier": "Scribe API Fast"
+        },
+        "mode": "audio_transcription",
+        "output_cost_per_second": 0.0,
+        "source": "https://www.zoom.ai/pricing",
+        "supported_endpoints": [
+            "/v1/audio/transcriptions"
+        ]
+    },
+    "zoom_ai/zoom-scribe-multilingual": {
+        "input_cost_per_second": 9.667e-05,
+        "litellm_provider": "zoom_ai",
+        "metadata": {
+            "calculation": "$0.0058/60 seconds = $0.00009667 per second",
+            "original_pricing_per_minute": 0.0058,
+            "pricing_tier": "Scribe API Pro High-Accuracy / Multilingual Fast"
+        },
+        "mode": "audio_transcription",
+        "output_cost_per_second": 0.0,
+        "source": "https://www.zoom.ai/pricing",
+        "supported_endpoints": [
+            "/v1/audio/transcriptions"
+        ],
+        "supports_continuous_language_detection": true
+    },
+    "zoom_ai/zoom-scribe-pt": {
+        "input_cost_per_second": 5.5e-05,
+        "litellm_provider": "zoom_ai",
+        "metadata": {
+            "calculation": "$0.0033/60 seconds = $0.00005500 per second",
+            "original_pricing_per_minute": 0.0033,
+            "pricing_tier": "Scribe API Fast"
+        },
+        "mode": "audio_transcription",
+        "output_cost_per_second": 0.0,
+        "source": "https://www.zoom.ai/pricing",
+        "supported_endpoints": [
+            "/v1/audio/transcriptions"
+        ]
+    },
+    "zoom_ai/zoom-scribe-zh": {
+        "input_cost_per_second": 5.5e-05,
+        "litellm_provider": "zoom_ai",
+        "metadata": {
+            "calculation": "$0.0033/60 seconds = $0.00005500 per second",
+            "original_pricing_per_minute": 0.0033,
+            "pricing_tier": "Scribe API Fast"
+        },
+        "mode": "audio_transcription",
+        "output_cost_per_second": 0.0,
+        "source": "https://www.zoom.ai/pricing",
+        "supported_endpoints": [
+            "/v1/audio/transcriptions"
+        ]
+    },
     "tensormesh/Qwen/Qwen3.5-397B-A17B-FP8": {
         "litellm_provider": "tensormesh",
         "mode": "chat",
@@ -69583,6 +69840,15 @@
                 "description": "Claude at major 5 or higher, in any id shape that contains claude-<family>-<major>. Anthropic's thinking docs list every Claude 5+ model as thinking by default (on or always on) when the request sends no thinking param, and every 4.x as off. Two-digit majors are deliberately not matched so ids like claude-opus-41 (4.1) are not read as major 41. The response_format json tool is then left unforced, since a forced tool call skips the model's thinking.",
                 "model_info": {
                     "thinking_on_by_default": true
+                }
+            },
+            {
+                "name": "claude-xhigh-effort",
+                "pattern": "claude-[a-z]+-[5-9](?!\\d)",
+                "description": "Claude at major 5 or higher, in any id shape that contains claude-<family>-<major>, with the same version boundary as claude-thinking-on-by-default. Every mapped Claude 5+ row that declares supports_xhigh_reasoning_effort sets it true on every host that lists it, so an unmapped 5+ id accepts reasoning_effort xhigh and forwards output_config.effort=xhigh instead of being rejected before the request is sent. Claude 4.x is deliberately not matched, since 4.6 rows carry no xhigh and only some 4.7 and 4.8 rows do. Two-digit majors are deliberately not matched so ids like claude-opus-41 (4.1) are not read as major 41. It has no fill_missing_for_providers, so a mapped row keeps its own answer. supports_max_reasoning_effort and supports_speed stay off this rule because mapped 5+ rows disagree on them. supports_none_reasoning_effort is false because an unmapped id cannot show whether its thinking can be turned off, and Opus and Sonnet 5.5 refuse thinking.type.disabled, so a client that picks its default from these levels, like the Codex model catalog, starts at medium instead of none.",
+                "model_info": {
+                    "supports_xhigh_reasoning_effort": true,
+                    "supports_none_reasoning_effort": false
                 }
             },
             {
@@ -127788,13 +128054,13 @@
     },
     "together_ai/tencent/Hy4": {
         "cache_read_input_token_cost": 4.2e-08,
-        "input_cost_per_token": 8.3e-07,
+        "input_cost_per_token": 8.34e-07,
         "litellm_provider": "together_ai",
         "max_input_tokens": 1048576,
         "max_output_tokens": 1048576,
         "mode": "chat",
-        "output_cost_per_token": 2.5e-06,
-        "source": "https://www.together.ai/pricing",
+        "output_cost_per_token": 2.501e-06,
+        "source": "https://api.together.ai/v1/models",
         "supports_function_calling": true,
         "supports_prompt_caching": true,
         "supports_reasoning": true,
@@ -128929,5 +129195,21 @@
         "metadata": {"comment":"3 credits per 1,000 characters @ $0.01 per credit = $0.00003 per character; 1 credit minimum not modeled"},
         "mode": "audio_speech",
         "source": "https://docs.dev.runwayml.com/guides/pricing/"
+    },
+    "together_ai/stepfun-ai/Step-5": {
+        "cache_read_input_token_cost": 1e-07,
+        "input_cost_per_token": 1e-06,
+        "litellm_provider": "together_ai",
+        "max_input_tokens": 1048576,
+        "max_output_tokens": 1048576,
+        "mode": "chat",
+        "output_cost_per_token": 2.7e-06,
+        "source": "https://api.together.ai/v1/models",
+        "supports_function_calling": true,
+        "supports_prompt_caching": true,
+        "supports_reasoning": true,
+        "supports_response_schema": true,
+        "supports_tool_choice": true,
+        "supports_vision": true
     }
 }
