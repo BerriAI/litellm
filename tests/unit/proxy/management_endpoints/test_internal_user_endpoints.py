@@ -1505,6 +1505,29 @@ async def test_proxy_admin_cannot_create_a_user_with_invalid_semantic_cache_meta
 
 
 @pytest.mark.asyncio
+async def test_user_update_accepts_unchanged_lens_privacy_metadata(mocker: MockerFixture) -> None:
+    from litellm.proxy.management_endpoints.internal_user_endpoints import _update_single_user_helper
+
+    metadata: Final = {"lens_admin_excluded": True, "lens_self_opted_out": False}
+    user: Final = LiteLLM_UserTable(user_id="lens-round-trip", metadata=metadata)
+    prisma: Final = mocker.MagicMock()
+    prisma.db.litellm_usertable.find_first = mocker.AsyncMock(return_value=user)
+    prisma.jsonify_object = PrismaClient.jsonify_object.__get__(prisma)
+    transaction: Final = prisma.tx.return_value.__aenter__.return_value
+    transaction.query_raw = mocker.AsyncMock(return_value=[{"metadata": metadata}])
+    transaction.litellm_usertable.upsert = mocker.AsyncMock(return_value=user)
+    mocker.patch("litellm.proxy.proxy_server.prisma_client", prisma)
+
+    await _update_single_user_helper(
+        user_request=UpdateUserRequest(user_id=user.user_id, metadata={**metadata, "department": "engineering"}),
+        user_api_key_dict=UserAPIKeyAuth(user_id="admin", user_role=LitellmUserRoles.PROXY_ADMIN),
+    )
+
+    written: Final = transaction.litellm_usertable.upsert.call_args.kwargs["data"]["update"]
+    assert json.loads(written["metadata"]) == {**metadata, "department": "engineering"}
+
+
+@pytest.mark.asyncio
 async def test_update_single_user_non_admin_permissions_rejected(mocker):
     """`_update_single_user_helper` rejects a non-admin when `permissions`
     is present in the request body. Covers both `/user/update` and

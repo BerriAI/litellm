@@ -1707,9 +1707,13 @@ async def _invalidate_cached_user_entitlement(user_id: str | None, object_permis
     await evict_and_broadcast(cache_keys=keys, user_api_key_cache=user_api_key_cache)
 
 
-def reject_user_lens_privacy_metadata(metadata: object) -> None:
+def reject_user_lens_privacy_metadata(metadata: object, stored_metadata: object = None) -> None:
     fields: Final = as_str_mapping(metadata)
-    if fields is not None and LENS_USER_PRIVACY_FIELDS.intersection(fields):
+    stored: Final = as_str_mapping(stored_metadata) or {}
+    if fields is not None and any(
+        flag not in stored or type(fields[flag]) is not type(stored[flag]) or fields[flag] != stored[flag]
+        for flag in LENS_USER_PRIVACY_FIELDS.intersection(fields)
+    ):
         raise HTTPException(400, "Use the Lens privacy endpoints to change Lens user privacy settings.")
 
 
@@ -1814,7 +1818,9 @@ async def _update_single_user_helper(
         existing_user_row = await _user_table(prisma_client).find_first(where={"user_email": user_request.user_email})
 
     _check_user_update_authz(user_request, user_api_key_dict, existing_user_row)
-    reject_user_lens_privacy_metadata(attribute_or_none(user_request, "metadata"))
+    reject_user_lens_privacy_metadata(
+        attribute_or_none(user_request, "metadata"), attribute_or_none(existing_user_row, "metadata")
+    )
 
     if existing_user_row is not None:
         existing_user_row = LiteLLM_UserTable.model_validate(existing_user_row.model_dump(exclude_none=True))

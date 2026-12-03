@@ -801,6 +801,7 @@ async def test_handle_existing_user_by_email_existing_user_updated(mocker):
     mock_prisma_client.db.litellm_usertable = mocker.MagicMock()
     mock_prisma_client.db.litellm_usertable.find_first = AsyncMock(return_value=existing_user)
     mock_prisma_client.db.litellm_usertable.update = AsyncMock(return_value=updated_user)
+    _scim_profile_transaction(mock_prisma_client, {})
 
     mock_transform = mocker.patch(
         "litellm.proxy.management_endpoints.scim.scim_v2.ScimTransformations.transform_litellm_user_to_scim_user",
@@ -867,6 +868,7 @@ async def test_handle_existing_user_by_email_roster_changes_use_existing_user_id
     mock_prisma_client.db.litellm_usertable = mocker.MagicMock()
     mock_prisma_client.db.litellm_usertable.find_first = AsyncMock(return_value=existing_user)
     mock_prisma_client.db.litellm_usertable.update = AsyncMock(return_value={})
+    _scim_profile_transaction(mock_prisma_client, {})
 
     mock_team_member_add = mocker.patch(
         "litellm.proxy.management_endpoints.scim.scim_v2.team_member_add",
@@ -921,6 +923,7 @@ async def test_handle_existing_user_by_email_syncs_roster_and_dedups_teams(mocke
     mock_prisma_client.db.litellm_usertable = mocker.MagicMock()
     mock_prisma_client.db.litellm_usertable.find_first = AsyncMock(return_value=existing_user)
     mock_prisma_client.db.litellm_usertable.update = AsyncMock(return_value={})
+    _scim_profile_transaction(mock_prisma_client, {})
 
     mocker.patch(
         "litellm.proxy.management_endpoints.scim.scim_v2.ScimTransformations.transform_litellm_user_to_scim_user",
@@ -955,6 +958,12 @@ async def test_handle_existing_user_by_email_syncs_roster_and_dedups_teams(mocke
     assert update_calls[0].kwargs["where"] == {"user_id": "same-id"}
 
 
+def _scim_profile_transaction(prisma: MagicMock, metadata: object) -> None:
+    tx: Final = prisma.tx.return_value.__aenter__.return_value
+    tx.query_raw = AsyncMock(return_value=[{"metadata": metadata}])
+    tx.litellm_usertable = prisma.db.litellm_usertable
+
+
 class _EmailMatchedUserRow:
     def __init__(self, user: LiteLLM_UserTable) -> None:
         self.user = user
@@ -981,6 +990,7 @@ async def test_handle_existing_user_by_email_keeps_record_team_order(mocker: Moc
     mock_prisma_client: Final = mocker.MagicMock()
     mock_prisma_client.db = mocker.MagicMock()
     mock_prisma_client.db.litellm_usertable = user_rows
+    _scim_profile_transaction(mock_prisma_client, user_rows.user.metadata)
 
     mocker.patch(  # test-quality-ok: roster helpers are module-level, not injectable into the helper
         "litellm.proxy.management_endpoints.scim.scim_v2.ScimTransformations.transform_litellm_user_to_scim_user",
@@ -1032,6 +1042,7 @@ async def test_handle_existing_user_by_email_without_teams_preserves_memberships
     mock_prisma_client.db.litellm_usertable = mocker.MagicMock()
     mock_prisma_client.db.litellm_usertable.find_first = AsyncMock(return_value=existing_user)
     mock_prisma_client.db.litellm_usertable.update = AsyncMock(return_value={})
+    _scim_profile_transaction(mock_prisma_client, {})
 
     mocker.patch(  # test-quality-ok: roster helpers are module-level, not injectable into the helper
         "litellm.proxy.management_endpoints.scim.scim_v2.ScimTransformations.transform_litellm_user_to_scim_user",
@@ -1139,7 +1150,8 @@ async def test_handle_existing_user_by_email_roster_add_already_member_repairs_u
     mock_prisma_client.db.litellm_usertable.find_first = AsyncMock(return_value=existing_user)
     mock_prisma_client.db.litellm_usertable.update = AsyncMock(return_value={})
     tx = mocker.MagicMock()
-    tx.query_raw = AsyncMock(side_effect=[[{"locked": None}], [{"members_with_roles": roster}]])
+    tx.query_raw = AsyncMock(side_effect=[[{"locked": None}], [{"members_with_roles": roster}], [{"metadata": {}}]])
+    tx.litellm_usertable.update = mock_prisma_client.db.litellm_usertable.update
     tx.litellm_usertable.update_many = AsyncMock(return_value=1)
     tx_context = mocker.MagicMock()
     tx_context.__aenter__ = AsyncMock(return_value=tx)
@@ -1261,6 +1273,7 @@ async def test_handle_existing_user_by_email_roster_remove_already_absent_is_noo
     mock_prisma_client.db.litellm_usertable = mocker.MagicMock()
     mock_prisma_client.db.litellm_usertable.find_first = AsyncMock(return_value=existing_user)
     mock_prisma_client.db.litellm_usertable.update = AsyncMock(return_value={})
+    _scim_profile_transaction(mock_prisma_client, {})
 
     mock_team_member_delete = mocker.patch(
         "litellm.proxy.management_endpoints.scim.scim_v2.team_member_delete",
@@ -1437,6 +1450,7 @@ async def test_update_user_success(mocker):
     # Mock existing user
     existing_user = mocker.MagicMock()
     existing_user.teams = ["old-team"]
+    existing_user.metadata = {}
 
     # Mock updated user
     updated_user = {
@@ -1471,6 +1485,7 @@ async def test_update_user_success(mocker):
     mock_prisma_client.writer_db = mock_prisma_client.db
     mock_prisma_client.db.litellm_usertable = mocker.MagicMock()
     mock_prisma_client.db.litellm_usertable.update = AsyncMock(return_value=updated_user)
+    _scim_profile_transaction(mock_prisma_client, {"lens_admin_excluded": True, "lens_self_opted_out": False})
     mock_prisma_client.db.litellm_teamtable.find_many = AsyncMock(side_effect=_every_team_exists)
 
     # Mock dependencies
@@ -1502,6 +1517,11 @@ async def test_update_user_success(mocker):
     call_args = mock_prisma_client.db.litellm_usertable.update.call_args
     assert call_args[1]["where"] == {"user_id": "test-user"}
     assert call_args[1]["data"]["user_email"] == "updated@example.com"
+    assert json.loads(call_args[1]["data"]["metadata"]) == {
+        "scim_metadata": {"givenName": "Updated", "familyName": "User"},
+        "lens_admin_excluded": True,
+        "lens_self_opted_out": False,
+    }
 
 
 @pytest.mark.asyncio
@@ -1528,6 +1548,7 @@ async def test_update_user_put_with_valueless_entitlements_deactivates_user(scim
     mock_prisma_client.db = mocker.MagicMock()
     mock_prisma_client.db.litellm_usertable = mocker.MagicMock()
     mock_prisma_client.db.litellm_usertable.update = AsyncMock(return_value=updated_user)
+    _scim_profile_transaction(mock_prisma_client, {})
 
     mocker.patch(  # test-quality-ok: endpoint collaborators are module-level, not injectable
         "litellm.proxy.management_endpoints.scim.scim_v2._get_prisma_client_or_raise_exception",
@@ -1586,6 +1607,7 @@ async def test_update_user_put_deactivates_and_blocks_keys_when_a_group_has_no_t
     mock_prisma_client.db.litellm_usertable.update = AsyncMock(
         return_value={"user_id": "leaver", "user_email": "leaver@example.com", "teams": [], "metadata": "{}"}
     )
+    _scim_profile_transaction(mock_prisma_client, {})
     mock_prisma_client.db.litellm_teamtable.find_many = AsyncMock(return_value=[])
     mock_patch_team_membership: Final = mocker.patch(  # test-quality-ok: endpoint collaborators are module-level, not injectable
         "litellm.proxy.management_endpoints.scim.scim_v2.patch_team_membership",
@@ -1669,6 +1691,7 @@ async def test_update_user_without_groups_preserves_memberships_and_role(mocker,
     mock_prisma_client.db = mocker.MagicMock()
     mock_prisma_client.db.litellm_usertable = mocker.MagicMock()
     mock_prisma_client.db.litellm_usertable.update = AsyncMock(return_value={"user_id": "okta-user"})
+    _scim_profile_transaction(mock_prisma_client, {})
 
     mocker.patch(  # test-quality-ok: update_user's collaborators are module-level, not injectable
         "litellm.proxy.management_endpoints.scim.scim_v2._get_prisma_client_or_raise_exception",
@@ -1725,6 +1748,7 @@ async def test_update_user_put_keeps_the_record_order_of_teams_the_user_already_
     mock_prisma_client: Final = mocker.MagicMock()
     mock_prisma_client.writer_db = mock_prisma_client.db
     mock_prisma_client.db.litellm_usertable.update = AsyncMock(return_value={"user_id": "order-user"})
+    _scim_profile_transaction(mock_prisma_client, {})
     mock_prisma_client.db.litellm_teamtable.find_many = AsyncMock(side_effect=_every_team_exists)
     mocker.patch(  # test-quality-ok: update_user's collaborators are module-level, not injectable
         "litellm.proxy.management_endpoints.scim.scim_v2._get_prisma_client_or_raise_exception",
@@ -1819,6 +1843,7 @@ async def test_patch_user_success(mocker):
     mock_prisma_client.writer_db = mock_prisma_client.db
     mock_prisma_client.db.litellm_usertable = mocker.MagicMock()
     mock_prisma_client.db.litellm_usertable.update = AsyncMock(return_value=updated_user)
+    _scim_profile_transaction(mock_prisma_client, {})
     mock_prisma_client.db.litellm_teamtable.find_many = AsyncMock(side_effect=_every_team_exists)
 
     # Mock dependencies
@@ -2822,6 +2847,7 @@ async def test_update_user_demotes_admin_when_removed_from_scim_admin_group(mock
     mock_prisma_client.writer_db = mock_prisma_client.db
     mock_prisma_client.db.litellm_usertable = mocker.MagicMock()
     mock_prisma_client.db.litellm_usertable.update = AsyncMock(return_value=updated_user)
+    _scim_profile_transaction(mock_prisma_client, {})
     mock_prisma_client.db.litellm_teamtable.find_many = AsyncMock(side_effect=_every_team_exists)
 
     mocker.patch(
@@ -2882,6 +2908,7 @@ async def test_update_user_does_not_force_role_when_scim_admin_group_unset(mocke
     mock_prisma_client.db = mocker.MagicMock()
     mock_prisma_client.db.litellm_usertable = mocker.MagicMock()
     mock_prisma_client.db.litellm_usertable.update = AsyncMock(return_value=updated_user)
+    _scim_profile_transaction(mock_prisma_client, {})
 
     mocker.patch(
         "litellm.proxy.management_endpoints.scim.scim_v2._get_prisma_client_or_raise_exception",
@@ -2933,6 +2960,7 @@ async def test_update_user_keeps_the_admin_role_from_a_group_with_no_team_named_
     mock_prisma_client.db.litellm_usertable.update = AsyncMock(
         return_value={"user_id": "an-admin", "teams": [], "metadata": "{}"}
     )
+    _scim_profile_transaction(mock_prisma_client, {})
     mock_prisma_client.db.litellm_teamtable.find_many = AsyncMock(return_value=[])
     mocker.patch(  # test-quality-ok: endpoint collaborators are module-level, not injectable
         "litellm.proxy.management_endpoints.scim.scim_v2._get_prisma_client_or_raise_exception",
@@ -2991,6 +3019,7 @@ async def test_update_user_demotes_when_default_params_lack_user_role(mocker, mo
     mock_prisma_client.writer_db = mock_prisma_client.db
     mock_prisma_client.db.litellm_usertable = mocker.MagicMock()
     mock_prisma_client.db.litellm_usertable.update = AsyncMock(return_value=updated_user)
+    _scim_profile_transaction(mock_prisma_client, {})
     mock_prisma_client.db.litellm_teamtable.find_many = AsyncMock(side_effect=_every_team_exists)
 
     mocker.patch(
@@ -3052,6 +3081,7 @@ async def test_patch_user_demotes_admin_when_removed_from_scim_admin_group(mocke
     mock_prisma_client.writer_db = mock_prisma_client.db
     mock_prisma_client.db.litellm_usertable = mocker.MagicMock()
     mock_prisma_client.db.litellm_usertable.update = AsyncMock(return_value=updated_user)
+    _scim_profile_transaction(mock_prisma_client, {})
     mock_prisma_client.db.litellm_teamtable = mocker.MagicMock()
     mock_prisma_client.db.litellm_teamtable.find_unique = AsyncMock(return_value=engineering_team)
     mock_prisma_client.db.litellm_teamtable.find_many = AsyncMock(side_effect=_every_team_exists)
@@ -3121,6 +3151,7 @@ async def test_patch_user_grants_admin_by_team_display_name(mocker, monkeypatch)
     mock_prisma_client.writer_db = mock_prisma_client.db
     mock_prisma_client.db.litellm_usertable = mocker.MagicMock()
     mock_prisma_client.db.litellm_usertable.update = AsyncMock(return_value=updated_user)
+    _scim_profile_transaction(mock_prisma_client, {})
     mock_prisma_client.db.litellm_teamtable = mocker.MagicMock()
     mock_prisma_client.db.litellm_teamtable.find_unique = AsyncMock(return_value=admin_team)
     mock_prisma_client.db.litellm_teamtable.find_many = AsyncMock(side_effect=_every_team_exists)
@@ -3576,6 +3607,7 @@ async def test_handle_existing_user_by_email_applies_role_when_admin_group_set(m
     mock_prisma_client.db.litellm_usertable = mocker.MagicMock()
     mock_prisma_client.db.litellm_usertable.find_first = AsyncMock(return_value=existing_user)
     mock_prisma_client.db.litellm_usertable.update = AsyncMock(return_value={"user_id": "new-user-id"})
+    _scim_profile_transaction(mock_prisma_client, {})
     mocker.patch(
         "litellm.proxy.management_endpoints.scim.scim_v2.ScimTransformations.transform_litellm_user_to_scim_user",
         AsyncMock(return_value=mocker.MagicMock()),
@@ -3616,6 +3648,7 @@ async def test_handle_existing_user_by_email_leaves_role_when_admin_group_unset(
     mock_prisma_client.db.litellm_usertable = mocker.MagicMock()
     mock_prisma_client.db.litellm_usertable.find_first = AsyncMock(return_value=existing_user)
     mock_prisma_client.db.litellm_usertable.update = AsyncMock(return_value={"user_id": "new-user-id"})
+    _scim_profile_transaction(mock_prisma_client, {})
     mocker.patch(
         "litellm.proxy.management_endpoints.scim.scim_v2.ScimTransformations.transform_litellm_user_to_scim_user",
         AsyncMock(return_value=mocker.MagicMock()),
@@ -3673,6 +3706,7 @@ async def test_create_user_existing_email_upsert_demotes_when_admin_group_set(mo
     mock_prisma_client.db.litellm_usertable.find_many = AsyncMock(return_value=())
     mock_prisma_client.db.litellm_usertable.find_first = AsyncMock(return_value=existing_user)
     mock_prisma_client.db.litellm_usertable.update = AsyncMock(return_value={"user_id": "returning-user"})
+    _scim_profile_transaction(mock_prisma_client, {})
 
     mocker.patch(
         "litellm.proxy.management_endpoints.scim.scim_v2._get_prisma_client_or_raise_exception",

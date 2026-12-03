@@ -44,6 +44,7 @@ from litellm.constants import (
     REGISTRY_ERROR_NEGATIVE_CACHE_TTL,
     TAG_REGISTRY_MAX_SIZE,
 )
+from litellm.integrations.lens.config import LensController
 from litellm.litellm_core_utils.core_helpers import as_str_mapping
 from litellm.litellm_core_utils.dd_tracing import tracer
 from litellm.litellm_core_utils.decisions_pricing import decisions_pricing_fields, decisions_request_price
@@ -3207,6 +3208,12 @@ async def get_user_object(
         )
 
         if should_check_db:
+            from litellm.proxy import proxy_server
+
+            settings: Final = as_str_mapping(proxy_server.general_settings) or {}
+            lens_configured: Final = LensController.is_lens_setup(settings.get("tracing")) or bool(
+                os.getenv("LENS_URL") and os.getenv("LENS_TRACING_KEY")
+            )
             _response = await bounded_db_lookup(
                 UserRepository(prisma_client).resolve_for_auth(
                     user_id,
@@ -3214,7 +3221,7 @@ async def get_user_object(
                     user_email=user_email,
                     email_verified=email_verified,
                     links_any_user=_email_fallback_links_any_user(),
-                    use_writer=bool(check_db_only),
+                    use_writer=bool(check_db_only) or lens_configured,
                 ),
                 name="user",
             )
