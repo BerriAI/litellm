@@ -1355,17 +1355,17 @@ mod tests {
     #[rstest]
     #[case::member_gets_the_rebound_id_and_its_row(
         json!({"sub": "u1"}),
-        Ok((Some("canonical"), Some("canonical")))
+        Ok((Some("canonical"), Some("canonical"), false))
     )]
     #[case::unknown_user(json!({"sub": "ghost"}), Err(JwtDenial::UserNotFound { user_id: "ghost".to_owned() }.into()))]
     #[case::unknown_admin_keeps_the_claim(
         json!({"sub": "ghost", "scope": "litellm_proxy_admin"}),
-        Ok((Some("ghost"), None))
+        Ok((Some("ghost"), None, true))
     )]
     #[tokio::test]
     async fn resolve_identity(
         #[case] claims: Value,
-        #[case] expected: Result<(Option<&str>, Option<&str>), Error>,
+        #[case] expected: Result<(Option<&str>, Option<&str>, bool), Error>,
     ) {
         let host = ScriptedHost {
             users: HashMap::from([("u1", user("canonical", "internal_user", &[]))]),
@@ -1381,8 +1381,12 @@ mod tests {
         )
         .await;
         assert_eq!(
-            identity.map(|identity| (identity.user_id, identity.user)),
-            expected.map(|(id, user)| (id.map(str::to_owned), user.map(str::to_owned)))
+            identity.map(|identity| (identity.user_id, identity.user, identity.is_proxy_admin)),
+            expected.map(|(id, user, admin)| (
+                id.map(str::to_owned),
+                user.map(str::to_owned),
+                admin
+            ))
         );
     }
 

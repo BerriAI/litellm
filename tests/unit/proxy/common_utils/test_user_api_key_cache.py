@@ -51,7 +51,7 @@ class TestReadsAndWrites:
         assert matched.members_with_roles == roster[:1]
         matched.metadata["routes"].append("changed")
         matched.members_with_roles[0].role = "user"
-        cache.add_local_team_spend(key, 0.5)
+        cache.add_local_spend(key, 0.5)
 
         next_read: Final = await cache.get_auth_team(key, "member")
         full: Final = await cache.async_get_cache(key, model_type=LiteLLM_TeamTableCachedObj)
@@ -63,7 +63,7 @@ class TestReadsAndWrites:
         )
         assert (full.members_with_roles, full.spend) == (roster, 4.5)
         cache.delete_local(key.key)
-        cache.add_local_team_spend(key, 1.0)
+        cache.add_local_spend(key, 1.0)
         assert await cache.get_auth_team(key, "member") is None
 
     @pytest.mark.asyncio

@@ -1529,7 +1529,7 @@ async def test_pre_call_enforces_project_otpm_limit_for_batch():
 
     local_cache = DualCache()
     parallel_request_limiter = PROXY_MaxParallelRequestsHandler_v3(
-        internal_usage_cache=InternalUsageCache(local_cache)
+        internal_usage_cache=InternalUsageCache(local_cache), deployment_id_group_resolver=lambda _model: None
     )
     rate_limiter = PROXY_BatchRateLimiter(
         internal_usage_cache=InternalUsageCache(local_cache),
@@ -1587,7 +1587,7 @@ async def test_pre_call_enforces_project_itpm_limit_for_batch():
 
     local_cache = DualCache()
     parallel_request_limiter = PROXY_MaxParallelRequestsHandler_v3(
-        internal_usage_cache=InternalUsageCache(local_cache)
+        internal_usage_cache=InternalUsageCache(local_cache), deployment_id_group_resolver=lambda _model: None
     )
     rate_limiter = PROXY_BatchRateLimiter(
         internal_usage_cache=InternalUsageCache(local_cache),
@@ -1644,7 +1644,7 @@ async def test_pre_call_enforces_project_otpm_limit_for_non_routing_row_model():
 
     local_cache = DualCache()
     parallel_request_limiter = PROXY_MaxParallelRequestsHandler_v3(
-        internal_usage_cache=InternalUsageCache(local_cache)
+        internal_usage_cache=InternalUsageCache(local_cache), deployment_id_group_resolver=lambda _model: None
     )
     rate_limiter = PROXY_BatchRateLimiter(
         internal_usage_cache=InternalUsageCache(local_cache),
@@ -1707,7 +1707,7 @@ async def test_pre_call_charges_each_row_model_against_its_own_project_quota():
 
     local_cache = DualCache()
     parallel_request_limiter = PROXY_MaxParallelRequestsHandler_v3(
-        internal_usage_cache=InternalUsageCache(local_cache)
+        internal_usage_cache=InternalUsageCache(local_cache), deployment_id_group_resolver=lambda _model: None
     )
     rate_limiter = PROXY_BatchRateLimiter(
         internal_usage_cache=InternalUsageCache(local_cache),
@@ -2254,7 +2254,9 @@ def _enqueued_rate_limiter(
     local_cache = DualCache(default_in_memory_ttl=60)
     internal_usage_cache = InternalUsageCache(local_cache)
     parallel_request_limiter: Final = PROXY_MaxParallelRequestsHandler_v3(
-        internal_usage_cache=internal_usage_cache, model_group_resolver=model_group_resolver
+        internal_usage_cache=internal_usage_cache,
+        model_group_resolver=model_group_resolver,
+        deployment_id_group_resolver=deployment_model_name,
     )
     rate_limiter = PROXY_BatchRateLimiter(
         internal_usage_cache=internal_usage_cache,

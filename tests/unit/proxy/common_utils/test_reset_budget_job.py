@@ -253,7 +253,7 @@ def _raw_reset_write(query: str, args: Sequence[object]) -> dict[str, object] | 
         "LiteLLM_UserTable": ("user", "user_id"),
         "LiteLLM_TeamTable": ("team", "team_id"),
     }[query.split('"')[1]]
-    identity, reset_at, decrement, expected_reset_at, _ = args
+    identity, reset_at, decrement, expected_reset_at, *_ = args
     assert isinstance(identity, str) and isinstance(reset_at, str) and isinstance(decrement, str)
     assert expected_reset_at is None or isinstance(expected_reset_at, str)
     return {
@@ -542,7 +542,7 @@ def test_write_key_reset_updates_skips_none_token_and_still_writes_the_rest(rese
         {
             "table": "key",
             "op": "update_many",
-            "where": {"token": "tok-ok", "budget_reset_at": reset_at},
+            "where": {"token": "tok-ok", "budget_reset_at": reset_at, "budget_duration": None},
             "data": {"spend": {"decrement": 0.0}, "budget_reset_at": reset_at},
         }
     ]

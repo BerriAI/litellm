@@ -1044,12 +1044,17 @@ _SERVED_USAGE: Final = {"promptTokenCount": 200, "candidatesTokenCount": 100, "t
 
 
 def _refuser_with_a_backup() -> Router:
-    return Router(
+    router: Final = Router(
         model_list=[_gemini_image_deployment("refuser", {}), _gemini_image_deployment("backup", {"tpm": 599})],
         fallbacks=[{"refuser": ["backup"]}],
         optional_pre_call_checks=["enforce_model_rate_limits"],
         num_retries=0,
     )
+    # usage is counted per wall-clock minute, so every call of one test has to land in the same minute
+    for callback in router.optional_callbacks or []:
+        if isinstance(callback, ModelRateLimitingCheck):
+            callback.clock = Clock(DAY_ONE)
+    return router
 
 
 def _mock_refuser_and_backup(upstream: respx.MockRouter) -> respx.Route:
