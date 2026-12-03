@@ -1345,10 +1345,15 @@ class LiteLLMCompletionStreamingIterator(ResponsesAPIStreamingIterator):
         self._accumulated_reasoning_content_parts.clear()
         self._pending_response_events.append(self._reasoning_item_added_event(self._cached_reasoning_item_id))
 
-    def _streamed_layout(self) -> ThinkingTextLayout | None:
-        if not self._rolled_runs or not frozenset(self._web_search_calls).issubset(self._placed_web_search_ids()):
+    def _emitted_layout(self) -> ThinkingTextLayout | None:
+        if not self._rolled_runs:
             return None
         return interleaved_layout((*self._rolled_runs, self._segment_thinking, TextRun(chars=len(self._segment_text))))
+
+    def _streamed_layout(self) -> ThinkingTextLayout | None:
+        if not frozenset(self._web_search_calls).issubset(self._placed_web_search_ids()):
+            return None
+        return self._emitted_layout()
 
     def _final_segment_text(self, message: object) -> str:
         content: Final = attribute_or_none(message, "content")
@@ -1727,6 +1732,7 @@ class LiteLLMCompletionStreamingIterator(ResponsesAPIStreamingIterator):
                 request_input=self.request_input,
                 chat_completion_response=self._with_usage_of_every_streamed_chunk(built, messages),
                 responses_api_request=self.responses_api_request,
+                emitted_layout=self._emitted_layout(),
             )
         )
         partial: Final = self._with_encoded_response_id(
@@ -1751,6 +1757,7 @@ class LiteLLMCompletionStreamingIterator(ResponsesAPIStreamingIterator):
                     request_input=self.request_input,
                     chat_completion_response=litellm_model_response,
                     responses_api_request=self.responses_api_request,
+                    emitted_layout=self._emitted_layout(),
                 )
             )
 
