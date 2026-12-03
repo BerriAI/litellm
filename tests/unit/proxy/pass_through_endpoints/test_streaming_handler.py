@@ -2,7 +2,7 @@ import asyncio
 import json
 import logging
 from collections.abc import AsyncIterator, Iterator, Mapping
-from datetime import datetime
+from datetime import datetime, timezone
 from typing import Final
 from unittest.mock import MagicMock
 
@@ -371,9 +371,7 @@ async def test_failed_anthropic_stream_records_partial_usage_off_the_event_loop(
     logging_obj.get_router_model_id.return_value = None
     logging_obj.attempt_scoped_copy.return_value = logging_obj
     logging_obj.dispatch_failure_handlers = AsyncMock()
-    logging_obj.dispatch_attempt_failure_handlers = AsyncMock(
-        side_effect=logging_obj.dispatch_failure_handlers
-    )
+    logging_obj.dispatch_attempt_failure_handlers = AsyncMock(side_effect=logging_obj.dispatch_failure_handlers)
 
     _, took, lags = await timed_with_loop_lags(
         lambda: PassThroughStreamingHandler.schedule_stream_failure_logging(
@@ -483,9 +481,7 @@ class _CreatorRows:
 
 class _FirstPoll:
     def __init__(self) -> None:
-        self.request: Final[asyncio.Future[BackgroundResponsePollRequest]] = (
-            asyncio.get_running_loop().create_future()
-        )
+        self.request: Final[asyncio.Future[BackgroundResponsePollRequest]] = asyncio.get_running_loop().create_future()
 
     async def __call__(self, request: BackgroundResponsePollRequest) -> FetchOutcome:
         if not self.request.done():
@@ -603,3 +599,185 @@ async def test_a_streamed_background_create_that_ran_to_completion_records_no_cr
 
     assert creators.rows == {}
     assert not fetch.request.done()
+
+
+def test_bounded_stream_buffer_keeps_head_and_tail_and_evicts_middle():
+    from litellm.proxy.pass_through_endpoints.streaming_handler import _BoundedStreamBuffer
+
+    buf: Final = _BoundedStreamBuffer(max_bytes=20)
+    buf.append(b"HEAD-12345")
+    buf.append(b"MIDDLE-DROPPED-BYTES" * 5)
+    buf.append(b"TAIL-67890")
+
+    chunks: Final = buf.to_chunks()
+    joined: Final = b"".join(chunks)
+    assert buf.truncated is True
+    assert buf.total_bytes == 10 + 100 + 10
+    assert b"HEAD-12345" in joined
+    assert b"TAIL-67890" in joined
+    assert b"MIDDLE" not in joined
+    assert len(joined) <= 21
+
+
+def test_bounded_stream_buffer_zero_and_none_caps():
+    from litellm.proxy.pass_through_endpoints.streaming_handler import _BoundedStreamBuffer
+
+    zero: Final = _BoundedStreamBuffer(max_bytes=0)
+    zero.append(b"abcdef")
+    assert zero.total_bytes == 6
+    assert zero.truncated is True
+    assert zero.to_chunks() == []
+
+    unlimited: Final = _BoundedStreamBuffer(max_bytes=None)
+    unlimited.append(b"abc")
+    unlimited.append(b"def")
+    assert unlimited.total_bytes == 6
+    assert unlimited.truncated is False
+    assert unlimited.to_chunks() == [b"abc", b"def"]
+
+
+@pytest.mark.asyncio
+async def test_chunk_processor_bounds_logged_bytes_while_relaying_full_stream():
+    captured: list[list[bytes]] = []
+
+    async def capture_logging(
+        *,
+        litellm_logging_obj: LiteLLMLoggingObj,
+        passthrough_success_handler_obj: PassThroughEndpointLogging,
+        url_route: str,
+        request_body: dict[str, object],
+        endpoint_type: EndpointType,
+        start_time: datetime,
+        raw_bytes: list[bytes],
+        end_time: datetime,
+    ) -> None:
+        captured.append(list(raw_bytes))
+
+    chunks: Final = (
+        b"event: start\ndata: FIRST\n\n",
+        b"event: delta\ndata: " + (b"M" * 400) + b"\n\n",
+        b"event: done\ndata: LAST\n\n",
+    )
+
+    class _AsyncChunks(httpx.AsyncByteStream):
+        async def __aiter__(self):
+            for c in chunks:
+                yield c
+
+    response: Final = httpx.Response(
+        200, stream=_AsyncChunks(), request=httpx.Request("POST", "https://example.test/stream")
+    )
+    now: Final = datetime(2026, 1, 1, 0, 0, 0)
+    logging_obj: Final = LiteLLMLoggingObj(
+        model="passthrough",
+        messages=[],
+        stream=True,
+        call_type="pass_through_endpoint",
+        start_time=now,
+        litellm_call_id="bounded-stream-test",
+        function_id="test",
+    )
+    relayed: list[bytes] = []
+    async for part in PassThroughStreamingHandler.chunk_processor(
+        response=response,
+        request_body={},
+        litellm_logging_obj=logging_obj,
+        endpoint_type=EndpointType.GENERIC,
+        start_time=now,
+        passthrough_success_handler_obj=PassThroughEndpointLogging(),
+        url_route="https://example.test/stream",
+        route_streaming_logging=capture_logging,
+        max_logged_bytes=64,
+    ):
+        relayed.append(part)
+
+    await GLOBAL_LOGGING_WORKER.flush()
+    assert b"".join(relayed) == b"".join(chunks)
+    assert len(captured) == 1
+    logged: Final = b"".join(captured[0])
+    assert b"FIRST" in logged
+    assert b"LAST" in logged
+    assert b"M" * 100 not in logged
+    assert len(logged) <= 65
+
+
+def test_bounded_stream_buffer_preserves_usage_when_response_completed_exceeds_cap() -> None:
+    from litellm.proxy.pass_through_endpoints.streaming_handler import _BoundedStreamBuffer
+
+    buf: Final = _BoundedStreamBuffer(max_bytes=256)
+    created_event: Final = (
+        b'data: {"type":"response.created","response":{"id":"resp_img_1","model":"gpt-5.4","status":"in_progress"}}\n\n'
+    )
+    huge_completed: Final = (
+        b'data: {"type":"response.completed","response":{"id":"resp_img_1","model":"gpt-5.4","status":"completed",'
+        b'"output":[{"type":"image_generation_call","result":"'
+        + (b"A" * 4096)
+        + b'"}],"usage":{"input_tokens":120,"output_tokens":450,"total_tokens":570}}}\n\n'
+    )
+    buf.append(created_event)
+    buf.append(huge_completed)
+
+    assert buf.truncated is True
+    lines: Final = PassThroughStreamingHandler._convert_raw_bytes_to_str_lines(buf.to_chunks())
+    parsed_completed: Final = [
+        json.loads(line[len("data: ") :])
+        for line in lines
+        if line.startswith("data: ") and '"response.completed"' in line
+    ]
+    assert len(parsed_completed) == 1
+    response_obj: Final = parsed_completed[0]["response"]
+    assert response_obj["id"] == "resp_img_1"
+    assert response_obj["model"] == "gpt-5.4"
+    assert response_obj["usage"] == {"input_tokens": 120, "output_tokens": 450, "total_tokens": 570}
+
+
+def test_bounded_stream_buffer_usage_scanner_stays_linear_on_nested_usage_keys() -> None:
+    from litellm.proxy.pass_through_endpoints.streaming_handler import _BoundedStreamBuffer
+
+    buf: Final = _BoundedStreamBuffer(max_bytes=256)
+    nested_noise: Final = (b'"usage":{' * 2000) + (b"}" * 2000)
+    tail_usage: Final = b'data: {"model":"gpt-5.4","usage":{"input_tokens":10,"output_tokens":20}}\n\n'
+    buf.append(nested_noise + tail_usage)
+
+    assert buf.truncated is True
+    lines: Final = PassThroughStreamingHandler._convert_raw_bytes_to_str_lines(buf.to_chunks())
+    parsed_usage: Final = [
+        json.loads(line[len("data: ") :])["usage"] for line in lines if line.startswith("data: ") and '"usage"' in line
+    ]
+    assert parsed_usage[-1] == {"input_tokens": 10, "output_tokens": 20}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("tz", [None, timezone.utc])
+async def test_build_stream_logging_coroutine_matches_start_time_tzinfo(tz: timezone | None) -> None:
+    start_time: Final = datetime(2026, 1, 1, 0, 0, 0, tzinfo=tz)
+    observed: list[datetime] = []
+
+    async def _capture_route(
+        *,
+        litellm_logging_obj: object,
+        passthrough_success_handler_obj: object,
+        url_route: str,
+        request_body: object,
+        endpoint_type: EndpointType,
+        start_time: datetime,
+        raw_bytes: list[bytes],
+        end_time: datetime,
+    ) -> None:
+        observed.append(end_time)
+
+    coro: Final = PassThroughStreamingHandler._build_stream_logging_coroutine(
+        route_streaming_logging=_capture_route,  # pyright: ignore[reportArgumentType]  # test double
+        litellm_logging_obj=MagicMock(),
+        passthrough_success_handler_obj=MagicMock(),
+        url_route="https://upstream.test/stream",
+        request_body={},
+        endpoint_type=EndpointType.GENERIC,
+        start_time=start_time,
+        raw_bytes=[],
+        log_body=True,
+    )
+    await coro
+    assert len(observed) == 1
+    assert observed[0].tzinfo == start_time.tzinfo
+    assert (observed[0] - start_time).total_seconds() >= 0

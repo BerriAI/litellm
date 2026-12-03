@@ -5374,3 +5374,47 @@ class TestInteractionsPassthroughBackgroundCreatorBilling:
         _assert_interaction_billed_once_to_its_creator(rows, provider)
         assert [str(request.url) for request in fetch.requests] == [delete_url]
         assert fetch.requests[0].headers == (("authorization", "Bearer deleter-upstream-token"),)
+
+
+@pytest.mark.parametrize(
+    ("url", "expected_gen", "expected_edit"),
+    [
+        ("https://chatgpt.com/backend-api/codex/images/generations", True, False),
+        ("https://chatgpt.com/backend-api/codex/images/edits", False, True),
+        ("https://chatgpt.com/other/images/generations", False, False),
+        ("https://example.com/v1/images/generations", False, False),
+        ("https://api.openai.com/v1/images/generations", True, False),
+    ],
+)
+def test_codex_image_routes_are_recognized_for_openai_passthrough_billing(
+    url: str, expected_gen: bool, expected_edit: bool
+) -> None:
+    assert OpenAIPassthroughLoggingHandler.is_openai_image_generation_route(url) is expected_gen
+    assert OpenAIPassthroughLoggingHandler.is_openai_image_editing_route(url) is expected_edit
+    assert OpenAIPassthroughLoggingHandler.handles_route(url) is (expected_gen or expected_edit)
+
+
+def test_image_generation_cost_uses_token_usage_for_token_priced_models() -> None:
+    import litellm
+
+    model: Final = "gpt-image-2.6-sunburst"
+    model_info: Final = litellm.model_cost[model]
+    expected_cost: Final = 100 * float(model_info["input_cost_per_token"]) + 500 * float(
+        model_info["output_cost_per_image_token"]
+    )
+    response_body: Final[dict[str, object]] = {
+        "created": 1700000000,
+        "data": [{"b64_json": "AAAA"}],
+        "usage": {
+            "input_tokens": 100,
+            "output_tokens": 500,
+            "total_tokens": 600,
+            "input_tokens_details": {"text_tokens": 100, "image_tokens": 0},
+        },
+    }
+    cost: Final = OpenAIPassthroughLoggingHandler._calculate_image_generation_cost(
+        model=model,
+        response_body=response_body,
+        request_body={"model": model, "prompt": "square"},
+    )
+    assert cost == pytest.approx(expected_cost)

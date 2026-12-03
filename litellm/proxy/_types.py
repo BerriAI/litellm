@@ -2420,6 +2420,10 @@ class PassThroughGenericEndpoint(LiteLLMPydanticObjectBase):
         description="Forward caller traceparent and tracestate even when forward_headers is disabled, "
         "without injecting LiteLLM trace context on this HTTP endpoint.",
     )
+    log_body: bool = Field(
+        default=True,
+        description="When False, skips buffering and logging request and response bodies for this pass-through endpoint while still recording spend metadata.",
+    )
     auth: bool = Field(
         default=True,
         description="Whether authentication is required for the pass-through endpoint. Defaults to True so a pass-through silently created without an explicit value still requires a valid LiteLLM API key — set to False only if the endpoint is meant to be a public forwarder (e.g. an unauthenticated webhook target).",

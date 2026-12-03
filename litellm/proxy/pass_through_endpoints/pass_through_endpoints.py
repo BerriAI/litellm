@@ -4,7 +4,6 @@ import copy
 import json
 import posixpath
 import re
-import sys
 import traceback
 from base64 import b64encode
 from collections.abc import (
@@ -223,6 +222,7 @@ from .upstream_usage_headers import (
 
 if TYPE_CHECKING:
     from litellm.proxy.proxy_server import ProxyConfig
+    from litellm.proxy.utils import ProxyLogging
 
 router: Final = APIRouter()
 
@@ -1650,6 +1650,7 @@ async def pass_through_request(
     response_owner: AsyncExitStack | None = None,
     *,
     preserve_trace_context: bool = False,
+    log_body: bool = True,
 ):
     """
     Pass through endpoint handler, makes the httpx request for pass-through endpoints and ensures logging hooks are called
@@ -1678,6 +1679,7 @@ async def pass_through_request(
         raw_response: Relay opaque response bytes without parsing, buffering or following redirects
         response_owner: Request-scoped owner that closes the upstream even if streaming never starts
         preserve_trace_context: Relay the caller trace context without injecting the proxy span
+        log_body: When False, skip buffering and logging request and response bodies while keeping spend metadata
     """
     from litellm.exceptions import ModifyResponseException
     from litellm.litellm_core_utils.litellm_logging import Logging
@@ -1780,10 +1782,12 @@ async def pass_through_request(
             route_description="pass_through_endpoint",
         )
         litellm_trace_id: Final[str | None] = get_chain_id_from_headers(dict(request.headers))
-        received_body_for_logging: Final = safe_dumps(await truncate_base64_in_messages_async(_parsed_body))
+        received_body_for_logging: Final = (
+            "" if not log_body else safe_dumps(await truncate_base64_in_messages_async(_parsed_body))
+        )
         logging_obj = Logging(
             model=passthrough_model,
-            messages=[{"role": "user", "content": received_body_for_logging}],
+            messages=[] if not log_body else [{"role": "user", "content": received_body_for_logging}],
             stream=False,
             call_type="pass_through_endpoint",
             start_time=start_time,
@@ -1850,7 +1854,7 @@ async def pass_through_request(
         async_client: Final = async_client_obj.client
         passthrough_logging_payload: Final = PassthroughStandardLoggingPayload(
             url=str(url),
-            request_body=_parsed_body,
+            request_body=None if not log_body else _parsed_body,
             request_method=getattr(request, "method", None),
             cost_per_request=cost_per_request,
         )
@@ -2134,39 +2138,21 @@ async def pass_through_request(
             if callback_headers:
                 _response_headers.update(callback_headers)
 
-            return StreamingResponse(
-                wrap_passthrough_sse_bytes_with_keepalive_pings(
-                    stream=_own_streamed_managed_ids(
-                        stream=_relay_reporting_failures(
-                            stream=PassThroughStreamingHandler.chunk_processor(
-                                response=relay_response,
-                                request_body=_parsed_body,
-                                litellm_logging_obj=logging_obj,
-                                endpoint_type=endpoint_type,
-                                start_time=start_time,
-                                passthrough_success_handler_obj=pass_through_endpoint_logging,
-                                url_route=str(url),
-                            ),
-                            upstream_status=relay_response.status_code,
-                            user_api_key_dict=user_api_key_dict,
-                            request_payload=_build_passthrough_failure_request_payload(
-                                parsed_body=_parsed_body,
-                                kwargs=kwargs,
-                                logging_obj=logging_obj,
-                                custom_llm_provider=custom_llm_provider,
-                                url=url,
-                                builtin_provider_route=builtin_provider_route,
-                            ),
-                        ),
-                        managed_id_provider=_managed_id_provider,
-                        request=request,
-                        user_api_key_dict=user_api_key_dict,
-                    ),
-                    ping_interval_seconds=litellm.sse_keepalive_ping_interval_seconds,
-                    upstream_headers=relay_response.headers,
-                ),
-                headers=_response_headers,
-                status_code=relay_response.status_code,
+            return _build_streaming_passthrough_response(
+                relay_response=relay_response,
+                parsed_body=_parsed_body,
+                url=url,
+                start_time=start_time,
+                logging_obj=logging_obj,
+                endpoint_type=endpoint_type,
+                custom_llm_provider=custom_llm_provider,
+                kwargs=kwargs,
+                response_headers=_response_headers,
+                user_api_key_dict=user_api_key_dict,
+                request=request,
+                builtin_provider_route=builtin_provider_route,
+                managed_id_provider=_managed_id_provider,
+                log_body=log_body,
             )
 
         response = await HttpPassThroughEndpointHelpers.non_streaming_http_request_handler(
@@ -2254,76 +2240,46 @@ async def pass_through_request(
             if callback_headers:
                 _response_headers.update(callback_headers)
 
-            return StreamingResponse(
-                wrap_passthrough_sse_bytes_with_keepalive_pings(
-                    stream=_own_streamed_managed_ids(
-                        stream=_relay_reporting_failures(
-                            stream=PassThroughStreamingHandler.chunk_processor(
-                                response=detected_relay_response,
-                                request_body=_parsed_body,
-                                litellm_logging_obj=logging_obj,
-                                endpoint_type=endpoint_type,
-                                start_time=start_time,
-                                passthrough_success_handler_obj=pass_through_endpoint_logging,
-                                url_route=str(url),
-                            ),
-                            upstream_status=detected_relay_response.status_code,
-                            user_api_key_dict=user_api_key_dict,
-                            request_payload=_build_passthrough_failure_request_payload(
-                                parsed_body=_parsed_body,
-                                kwargs=kwargs,
-                                logging_obj=logging_obj,
-                                custom_llm_provider=custom_llm_provider,
-                                url=url,
-                                builtin_provider_route=builtin_provider_route,
-                            ),
-                        ),
-                        managed_id_provider=_managed_id_provider,
-                        request=request,
-                        user_api_key_dict=user_api_key_dict,
-                    ),
-                    ping_interval_seconds=litellm.sse_keepalive_ping_interval_seconds,
-                    upstream_headers=detected_relay_response.headers,
-                ),
-                headers=_response_headers,
-                status_code=detected_relay_response.status_code,
-            )
-
-        if not _should_buffer_passthrough_response(response):
-            relay_custom_headers: Final = ProxyBaseLLMRequestProcessing.get_custom_headers(
+            return _build_streaming_passthrough_response(
+                relay_response=detected_relay_response,
+                parsed_body=_parsed_body,
+                url=url,
+                start_time=start_time,
+                logging_obj=logging_obj,
+                endpoint_type=endpoint_type,
+                custom_llm_provider=custom_llm_provider,
+                kwargs=kwargs,
+                response_headers=_response_headers,
                 user_api_key_dict=user_api_key_dict,
-                call_id=litellm_call_id,
-                model_id=None,
-                cache_key=None,
-                api_base=str(url._uri_reference),
-            )
-            relay_callback_headers: Final = await proxy_logging_obj.post_call_response_headers_hook(
-                data=_parsed_body or {},
-                user_api_key_dict=user_api_key_dict,
-                response=response,
-                request_headers=dict(redact_credential_headers(request.headers)),
-            )
-            if relay_callback_headers:
-                relay_custom_headers.update(relay_callback_headers)
-
-            return StreamingResponse(
-                _relay_passthrough_response_bytes(
-                    response=response,
-                    request_body=_parsed_body or {},
-                    url_route=str(url),
-                    start_time=start_time,
-                    logging_obj=logging_obj,
-                    custom_llm_provider=custom_llm_provider,
-                    success_handler_kwargs=kwargs,
-                ),
-                status_code=response.status_code,
-                headers=HttpPassThroughEndpointHelpers.get_response_headers(
-                    headers=response.headers,
-                    custom_headers=relay_custom_headers,
-                ),
+                request=request,
+                builtin_provider_route=builtin_provider_route,
+                managed_id_provider=_managed_id_provider,
+                log_body=log_body,
             )
 
-        content = await response.aread()
+        max_logged_response_bytes: Final = litellm.pass_through_max_logged_response_bytes
+        content, relayed_response, requires_body_inspection = await _read_or_relay_passthrough_response(
+            response=response,
+            request=request,
+            parsed_body=_parsed_body,
+            url=url,
+            start_time=start_time,
+            logging_obj=logging_obj,
+            custom_llm_provider=custom_llm_provider,
+            kwargs=kwargs,
+            user_api_key_dict=user_api_key_dict,
+            litellm_call_id=litellm_call_id,
+            proxy_logging_obj=proxy_logging_obj,
+            endpoint_type=endpoint_type,
+            guardrails_to_run=guardrails_to_run,
+            managed_id_provider=_managed_id_provider,
+            passthrough_managed_object_ids=bool(proxy_general_settings.get("passthrough_managed_object_ids", False)),
+            log_body=log_body,
+            max_logged_response_bytes=max_logged_response_bytes,
+        )
+        if relayed_response is not None:
+            return relayed_response
+        assert content is not None
 
         ## POST-CALL GUARDRAILS ##
         # Guardrails and managed-id rewriting only apply to successful upstream
@@ -2445,13 +2401,18 @@ async def pass_through_request(
         # above; the success handler has no status-code awareness of its own; so
         # calling it here for a 4xx/5xx would double-log the same request as both
         # a failure and a success (corrupting spend tracking).
-        passthrough_logging_payload["response_body"] = response_body
+        omit_logged_body: Final = (not log_body) or (
+            max_logged_response_bytes is not None and len(content) > max_logged_response_bytes
+        )
+        passthrough_logging_payload["response_body"] = None if omit_logged_body else response_body
         end_time: Final = datetime.now()
         if response.status_code < 400:
             await pass_through_endpoint_logging.pass_through_async_success_handler(
                 finalize_before_dispatch=True,
                 httpx_response=response,
-                response_body=response_body,
+                response_body=response_body
+                if requires_body_inspection
+                else (None if omit_logged_body else response_body),
                 url_route=str(url),
                 result="",
                 start_time=start_time,
@@ -2460,6 +2421,7 @@ async def pass_through_request(
                 cache_hit=False,
                 request_body=_parsed_body or {},
                 custom_llm_provider=custom_llm_provider,
+                log_body=not omit_logged_body,
                 **kwargs,
             )
             bind_budget_reservation_to_callbacks(logging_obj.litellm_params)
@@ -2906,6 +2868,7 @@ def create_pass_through_route(
                         operation=operation,
                         keep_target_query=keep_target_query,
                         preserve_trace_context=target_params.get("preserve_trace_context") is True,
+                        log_body=target_params.get("log_body") is not False,
                     )
                 finally:
                     _clear_pass_through_request_state(request.state)
@@ -3749,6 +3712,7 @@ async def websocket_passthrough_request(
                     passthrough_logging_payload=logged_payload,
                     custom_llm_provider=custom_llm_provider if isinstance(custom_llm_provider, str) else None,
                     finalize_before_dispatch=False,
+                    log_body=True,
                     **success_kwargs,
                 )
             )
@@ -4156,7 +4120,147 @@ def _own_streamed_managed_ids(
     )
 
 
-def _should_buffer_passthrough_response(response: httpx.Response) -> bool:
+def _content_length_exceeds(response: httpx.Response, max_bytes: int) -> bool:
+    header: Final = response.headers.get("content-length")
+    if header is None:
+        return False
+    try:
+        return int(header) > max_bytes
+    except ValueError:
+        return False
+
+
+async def _read_passthrough_response_bounded(
+    response: httpx.Response, max_bytes: int
+) -> tuple[bytes | None, bytes | None, AsyncIterator[bytes] | None]:
+    """Read up to max_bytes from response; switch to streaming relay if exceeded."""
+    buf: Final = bytearray()
+    ait: Final = response.aiter_bytes()
+    async for chunk in ait:
+        buf.extend(chunk)
+        if len(buf) > max_bytes:
+            return None, bytes(buf), ait
+    data: Final = bytes(buf)
+    response._content = data  # rebind-ok: populate httpx response body cache after bounded incremental read
+    return data, None, None
+
+
+def _should_bounded_read_passthrough_response(
+    *,
+    response: httpx.Response,
+    requires_body_inspection: bool,
+    max_logged_response_bytes: int | None,
+) -> bool:
+    if requires_body_inspection or response.status_code >= 400:
+        return False
+    return max_logged_response_bytes is not None and not response.is_stream_consumed
+
+
+async def _read_or_relay_passthrough_response(
+    *,
+    response: httpx.Response,
+    request: Request,
+    parsed_body: Mapping[str, object] | None,
+    url: httpx.URL,
+    start_time: datetime,
+    logging_obj: LiteLLMLoggingObj,
+    custom_llm_provider: str | None,
+    kwargs: Mapping[str, object],
+    user_api_key_dict: UserAPIKeyAuth,
+    litellm_call_id: str,
+    proxy_logging_obj: "ProxyLogging",
+    endpoint_type: EndpointType,
+    guardrails_to_run: object,
+    managed_id_provider: str | None,
+    passthrough_managed_object_ids: bool,
+    log_body: bool,
+    max_logged_response_bytes: int | None,
+) -> tuple[bytes | None, StreamingResponse | None, bool]:
+    requires_body_inspection: Final = _requires_passthrough_body_inspection(
+        response=response,
+        endpoint_type=endpoint_type,
+        url=url,
+        guardrails_to_run=guardrails_to_run,
+        managed_id_provider=managed_id_provider,
+        passthrough_managed_object_ids=passthrough_managed_object_ids,
+    )
+    if not _should_buffer_passthrough_response(
+        response,
+        log_body=log_body,
+        max_logged_response_bytes=max_logged_response_bytes,
+        requires_body_inspection=requires_body_inspection,
+    ):
+        return (
+            None,
+            await _build_relayed_passthrough_response(
+                response=response,
+                request=request,
+                parsed_body=parsed_body,
+                url=url,
+                start_time=start_time,
+                logging_obj=logging_obj,
+                custom_llm_provider=custom_llm_provider,
+                kwargs=kwargs,
+                user_api_key_dict=user_api_key_dict,
+                litellm_call_id=litellm_call_id,
+                proxy_logging_obj=proxy_logging_obj,
+                log_body=log_body,
+                report_upstream_failures=_is_json_or_unknown_media_type(response),
+            ),
+            requires_body_inspection,
+        )
+    if _should_bounded_read_passthrough_response(
+        response=response,
+        requires_body_inspection=requires_body_inspection,
+        max_logged_response_bytes=max_logged_response_bytes,
+    ):
+        assert max_logged_response_bytes is not None
+        buffered_content, overflow_prefix, overflow_iter = await _read_passthrough_response_bounded(
+            response, max_logged_response_bytes
+        )
+        if overflow_prefix is not None:
+            return (
+                None,
+                await _build_relayed_passthrough_response(
+                    response=response,
+                    request=request,
+                    parsed_body=parsed_body,
+                    url=url,
+                    start_time=start_time,
+                    logging_obj=logging_obj,
+                    custom_llm_provider=custom_llm_provider,
+                    kwargs=kwargs,
+                    user_api_key_dict=user_api_key_dict,
+                    litellm_call_id=litellm_call_id,
+                    proxy_logging_obj=proxy_logging_obj,
+                    log_body=False,
+                    prefix_bytes=overflow_prefix,
+                    remaining_iter=overflow_iter,
+                    report_upstream_failures=True,
+                ),
+                requires_body_inspection,
+            )
+        return buffered_content or b"", None, requires_body_inspection
+    return await response.aread(), None, requires_body_inspection
+
+
+def _is_json_or_unknown_media_type(response: httpx.Response) -> bool:
+    content_type_header: Final[str] = _content_type_header(response)
+    media_type: Final = content_type_header.split(";")[0].strip().lower()
+    return (
+        media_type in ("", "application/json")
+        or media_type.endswith("+json")
+        or media_type.startswith("application/x-amz-json")
+    )
+
+
+def _should_buffer_passthrough_response(
+    response: httpx.Response,
+    *,
+    log_body: bool = True,
+    max_logged_response_bytes: int | None = None,
+    requires_body_inspection: bool = False,
+) -> bool:
     """
     Decide from the response headers whether the body must be read into memory.
 
@@ -4166,15 +4270,176 @@ def _should_buffer_passthrough_response(response: httpx.Response) -> bool:
     octet-stream files, ...) is relayed to the client chunk by chunk so a large
     body is never resident in full (LIT-4009). A missing content-type is buffered
     because the body cannot be classified.
+
+    When body inspection (guardrails, managed-id rewriting, or LLM spend parsing)
+    is not needed, endpoints with ``log_body=False`` or responses whose
+    Content-Length exceeds ``max_logged_response_bytes`` are also streamed
+    directly without buffering the full body in memory.
     """
     if response.status_code >= 400:
         return True
-    content_type_header: Final[str] = _content_type_header(response)
-    media_type: Final = content_type_header.split(";")[0].strip().lower()
-    return (
-        media_type in ("", "application/json")
-        or media_type.endswith("+json")
-        or media_type.startswith("application/x-amz-json")
+    if not _is_json_or_unknown_media_type(response):
+        return False
+    if requires_body_inspection:
+        return True
+    if not log_body:
+        return False
+    return not (
+        max_logged_response_bytes is not None
+        and (max_logged_response_bytes <= 0 or _content_length_exceeds(response, max_logged_response_bytes))
+    )
+
+
+def _requires_passthrough_body_inspection(
+    *,
+    response: httpx.Response,
+    endpoint_type: EndpointType,
+    url: httpx.URL,
+    guardrails_to_run: object,
+    managed_id_provider: str | None,
+    passthrough_managed_object_ids: bool,
+) -> bool:
+    managed_id_output_active: Final = (
+        passthrough_managed_object_ids and managed_id_provider is not None and response.status_code < 300
+    )
+    return bool(
+        guardrails_to_run
+        or managed_id_output_active
+        or endpoint_type != EndpointType.GENERIC
+        or pass_through_endpoint_logging.is_openai_route(str(url))
+    )
+
+
+async def _build_relayed_passthrough_response(
+    *,
+    response: httpx.Response,
+    request: Request,
+    parsed_body: Mapping[str, object] | None,
+    url: httpx.URL,
+    start_time: datetime,
+    logging_obj: LiteLLMLoggingObj,
+    custom_llm_provider: str | None,
+    kwargs: Mapping[str, object],
+    user_api_key_dict: UserAPIKeyAuth,
+    litellm_call_id: str,
+    proxy_logging_obj: "ProxyLogging",
+    log_body: bool,
+    prefix_bytes: bytes | None = None,
+    remaining_iter: AsyncIterator[bytes] | None = None,
+    report_upstream_failures: bool = False,
+) -> StreamingResponse:
+    relay_custom_headers: Final = ProxyBaseLLMRequestProcessing.get_custom_headers(
+        user_api_key_dict=user_api_key_dict,
+        call_id=litellm_call_id,
+        model_id=None,
+        cache_key=None,
+        api_base=str(url),
+    )
+    relay_callback_headers: Final = await proxy_logging_obj.post_call_response_headers_hook(
+        data=dict(parsed_body) if parsed_body is not None else {},
+        user_api_key_dict=user_api_key_dict,
+        response=response,
+        request_headers=dict(redact_credential_headers(request.headers)),
+    )
+    if relay_callback_headers:
+        relay_custom_headers.update(relay_callback_headers)
+
+    body_dict: Final = dict(parsed_body) if parsed_body is not None else {}
+    kwargs_dict: Final = dict(kwargs)
+    relay_stream: Final = _relay_passthrough_response_bytes(
+        response=response,
+        request_body=body_dict,
+        url_route=str(url),
+        start_time=start_time,
+        logging_obj=logging_obj,
+        custom_llm_provider=custom_llm_provider,
+        success_handler_kwargs=kwargs_dict,
+        log_body=log_body,
+        prefix_bytes=prefix_bytes,
+        remaining_iter=remaining_iter,
+        suppress_success_on_upstream_error=report_upstream_failures,
+    )
+    wrapped_stream: Final = (
+        _relay_reporting_failures(
+            stream=relay_stream,
+            upstream_status=response.status_code,
+            user_api_key_dict=user_api_key_dict,
+            request_payload=_build_passthrough_failure_request_payload(
+                parsed_body=body_dict,
+                kwargs=kwargs_dict,
+                logging_obj=logging_obj,
+                custom_llm_provider=custom_llm_provider,
+                url=url,
+                builtin_provider_route=False,
+            ),
+            logging_obj=logging_obj,
+        )
+        if report_upstream_failures
+        else relay_stream
+    )
+    return StreamingResponse(
+        wrapped_stream,
+        status_code=response.status_code,
+        headers=HttpPassThroughEndpointHelpers.get_response_headers(
+            headers=response.headers,
+            custom_headers=relay_custom_headers,
+        ),
+    )
+
+
+def _build_streaming_passthrough_response(
+    *,
+    relay_response: httpx.Response,
+    parsed_body: Mapping[str, object] | None,
+    url: httpx.URL,
+    start_time: datetime,
+    logging_obj: LiteLLMLoggingObj,
+    endpoint_type: EndpointType,
+    custom_llm_provider: str | None,
+    kwargs: Mapping[str, object],
+    response_headers: Mapping[str, str],
+    user_api_key_dict: UserAPIKeyAuth,
+    request: Request,
+    builtin_provider_route: bool,
+    managed_id_provider: str | None,
+    log_body: bool,
+) -> StreamingResponse:
+    body_dict: Final = dict(parsed_body) if parsed_body is not None else None
+    kwargs_dict: Final = dict(kwargs)
+    return StreamingResponse(
+        wrap_passthrough_sse_bytes_with_keepalive_pings(
+            stream=_own_streamed_managed_ids(
+                stream=_relay_reporting_failures(
+                    stream=PassThroughStreamingHandler.chunk_processor(
+                        response=relay_response,
+                        request_body=body_dict,
+                        litellm_logging_obj=logging_obj,
+                        endpoint_type=endpoint_type,
+                        start_time=start_time,
+                        passthrough_success_handler_obj=pass_through_endpoint_logging,
+                        url_route=str(url),
+                        log_body=log_body,
+                    ),
+                    upstream_status=relay_response.status_code,
+                    user_api_key_dict=user_api_key_dict,
+                    request_payload=_build_passthrough_failure_request_payload(
+                        parsed_body=body_dict,
+                        kwargs=kwargs_dict,
+                        logging_obj=logging_obj,
+                        custom_llm_provider=custom_llm_provider,
+                        url=url,
+                        builtin_provider_route=builtin_provider_route,
+                    ),
+                ),
+                managed_id_provider=managed_id_provider,
+                request=request,
+                user_api_key_dict=user_api_key_dict,
+            ),
+            ping_interval_seconds=litellm.sse_keepalive_ping_interval_seconds,
+            upstream_headers=relay_response.headers,
+        ),
+        headers=dict(response_headers),
+        status_code=relay_response.status_code,
     )
 
 
@@ -4187,22 +4452,54 @@ async def _relay_passthrough_response_bytes(
     custom_llm_provider: str | None,
     success_handler_kwargs: dict,
     raw_response: bool = False,
+    log_body: bool = True,
+    max_logged_bytes: int | None = -1,
+    prefix_bytes: bytes | None = None,
+    remaining_iter: AsyncIterator[bytes] | None = None,
+    suppress_success_on_upstream_error: bool = False,
 ) -> AsyncGenerator[bytes, None]:
     """
-    Yield upstream bytes to the client without accumulating them, then fire the
-    passthrough success handler with response_body=None (uninspected body). The
-    finally block also runs on client disconnect (GeneratorExit) so partial
-    downloads still produce a spend-log row, mirroring chunk_processor; a
-    disconnect additionally logs a warning with the number of bytes relayed so
-    partial deliveries are distinguishable from complete ones in proxy logs.
+    Yield upstream bytes to the client without accumulating unbounded memory,
+    then fire the passthrough success handler.
     """
     bytes_relayed = 0
     upstream_fully_relayed = False
+    resolved_cap: Final[int | None] = (
+        0
+        if not log_body
+        else (litellm.pass_through_max_logged_response_bytes if max_logged_bytes == -1 else max_logged_bytes)
+    )
+    media_type: Final = _content_type_header(response).split(";")[0].strip().lower()
+    capture_json_body: Final = (
+        log_body
+        and not raw_response
+        and prefix_bytes is None
+        and (resolved_cap is None or resolved_cap > 0)
+        and (
+            media_type in ("", "application/json")
+            or media_type.endswith("+json")
+            or media_type.startswith("application/x-amz-json")
+        )
+    )
+    captured: bytearray | None = bytearray() if capture_json_body else None
+    source_iter: Final = remaining_iter if remaining_iter is not None else response.aiter_bytes()
+    upstream_failed = False  # rebind-ok: flipped when upstream raises mid-relay
     try:
-        async for chunk in response.aiter_bytes():
+        if prefix_bytes:
+            bytes_relayed += len(prefix_bytes)
+            yield prefix_bytes
+        async for chunk in source_iter:
             bytes_relayed += len(chunk)
+            if captured is not None:
+                if resolved_cap is not None and len(captured) + len(chunk) > resolved_cap:
+                    captured = None
+                else:
+                    captured.extend(chunk)
             yield chunk
-        upstream_fully_relayed = True
+        upstream_fully_relayed = True  # rebind-ok: flipped once upstream stream finishes cleanly
+    except Exception:
+        upstream_failed = True
+        raise
     finally:
         if not upstream_fully_relayed:
             verbose_proxy_logger.warning(
@@ -4210,24 +4507,26 @@ async def _relay_passthrough_response_bytes(
                 url_route,
                 bytes_relayed,
             )
-        stream_exception: Final = sys.exc_info()[1]
         await response.aclose()
-        stream_finished: Final = upstream_fully_relayed or isinstance(
-            stream_exception, (GeneratorExit, asyncio.CancelledError)
-        )
-        if response.status_code < 400 and (not raw_response or stream_finished):
+        if response.status_code < 400 and not (
+            (raw_response or suppress_success_on_upstream_error) and upstream_failed
+        ):
+            captured_text: Final = (
+                captured.decode("utf-8", errors="replace") if (captured is not None and upstream_fully_relayed) else ""
+            )
             GLOBAL_LOGGING_WORKER.ensure_initialized_and_enqueue(
                 async_coroutine=pass_through_endpoint_logging.pass_through_async_success_handler(
                     httpx_response=response,
                     response_body=None,
                     url_route=url_route,
-                    result="",
+                    result=captured_text,
                     start_time=start_time,
                     end_time=datetime.now(),
                     logging_obj=logging_obj,
                     cache_hit=False,
                     request_body=request_body,
                     custom_llm_provider=custom_llm_provider,
+                    log_body=log_body,
                     **success_handler_kwargs,
                 )
             )
@@ -4405,6 +4704,7 @@ class InitPassThroughEndpointHelpers:
         timeout: float | None = None,
         *,
         preserve_trace_context: bool = False,
+        log_body: bool = True,
     ):
         """Add exact path route for pass-through endpoint"""
         # Default to all methods if none specified (backward compatibility)
@@ -4464,6 +4764,7 @@ class InitPassThroughEndpointHelpers:
                 "custom_headers": custom_headers,
                 "forward_headers": forward_headers,
                 "preserve_trace_context": preserve_trace_context,
+                "log_body": log_body,
                 "merge_query_params": merge_query_params,
                 "default_query_params": default_query_params,
                 "dependencies": dependencies,
@@ -4492,6 +4793,7 @@ class InitPassThroughEndpointHelpers:
         timeout: float | None = None,
         *,
         preserve_trace_context: bool = False,
+        log_body: bool = True,
     ):
         """Add wildcard route for sub-paths"""
         # Default to all methods if none specified (backward compatibility)
@@ -4552,6 +4854,7 @@ class InitPassThroughEndpointHelpers:
                 "custom_headers": custom_headers,
                 "forward_headers": forward_headers,
                 "preserve_trace_context": preserve_trace_context,
+                "log_body": log_body,
                 "merge_query_params": merge_query_params,
                 "default_query_params": default_query_params,
                 "dependencies": dependencies,
@@ -4788,6 +5091,7 @@ async def _register_pass_through_endpoint(
     custom_headers: Final = await set_env_variables_in_header(custom_headers=endpoint_data.get("headers"))
     forward_headers: Final = endpoint_data.get("forward_headers")
     preserve_trace_context: Final = endpoint_data.get("preserve_trace_context") is True
+    log_body: Final = endpoint_data.get("log_body") is not False
     merge_query_params: Final = endpoint_data.get("merge_query_params")
     default_query_params: Final = endpoint_data.get("default_query_params")
     auth: Final[bool | str | None] = endpoint_data.get("auth")
@@ -4819,6 +5123,7 @@ async def _register_pass_through_endpoint(
         custom_headers=custom_headers,
         forward_headers=forward_headers,
         preserve_trace_context=preserve_trace_context,
+        log_body=log_body,
         merge_query_params=merge_query_params,
         dependencies=dependencies,
         cost_per_request=cost_per_request,
@@ -4847,6 +5152,7 @@ async def _register_pass_through_endpoint(
             custom_headers=custom_headers,
             forward_headers=forward_headers,
             preserve_trace_context=preserve_trace_context,
+            log_body=log_body,
             merge_query_params=merge_query_params,
             dependencies=dependencies,
             cost_per_request=cost_per_request,
@@ -5258,6 +5564,7 @@ async def update_pass_through_endpoints(
             auth=updated_endpoint.auth,
             timeout=updated_endpoint.timeout,
             preserve_trace_context=updated_endpoint.preserve_trace_context,
+            log_body=updated_endpoint.log_body,
         )
     else:
         InitPassThroughEndpointHelpers.add_exact_path_route(
@@ -5276,6 +5583,7 @@ async def update_pass_through_endpoints(
             auth=updated_endpoint.auth,
             timeout=updated_endpoint.timeout,
             preserve_trace_context=updated_endpoint.preserve_trace_context,
+            log_body=updated_endpoint.log_body,
         )
     InitPassThroughEndpointHelpers.drop_llm_api_routes(
         replaced_llm_api_routes - InitPassThroughEndpointHelpers.auth_enforced_llm_api_routes()
@@ -5357,6 +5665,7 @@ async def create_pass_through_endpoints(
             auth=created_endpoint.auth,
             timeout=created_endpoint.timeout,
             preserve_trace_context=created_endpoint.preserve_trace_context,
+            log_body=created_endpoint.log_body,
         )
     else:
         InitPassThroughEndpointHelpers.add_exact_path_route(
@@ -5375,6 +5684,7 @@ async def create_pass_through_endpoints(
             auth=created_endpoint.auth,
             timeout=created_endpoint.timeout,
             preserve_trace_context=created_endpoint.preserve_trace_context,
+            log_body=created_endpoint.log_body,
         )
 
     return PassThroughEndpointResponse(endpoints=[created_endpoint])

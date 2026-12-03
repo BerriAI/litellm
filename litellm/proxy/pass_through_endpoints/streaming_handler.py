@@ -1,12 +1,15 @@
+import json
+import re
 import traceback
 from collections.abc import Callable, Coroutine, Mapping, Sequence
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import datetime, timezone, tzinfo
 from typing import Final, Literal, Protocol
 
 import httpx
 from pydantic import TypeAdapter
 
+import litellm
 from litellm._logging import verbose_proxy_logger
 from litellm.litellm_core_utils.asyncify import asyncify
 from litellm.litellm_core_utils.core_helpers import (
@@ -52,10 +55,212 @@ from .llm_provider_handlers.tinyfish_passthrough_logging_handler import (
 from .llm_provider_handlers.vertex_passthrough_logging_handler import (
     VertexPassthroughLoggingHandler,
 )
-from .success_handler import PassThroughEndpointLogging
+from .success_handler import PassThroughEndpointLogging, strip_response_body_for_logging
 
 _JSON_OBJECT: Final = TypeAdapter(Mapping[str, object])
 _REQUEST_FIELDS: Final = TypeAdapter(dict[str, object])
+
+
+_SCAN_WINDOW_BYTES: Final = 8192
+_RESPONSES_EVENT_RE: Final = re.compile(rb'"type"\s*:\s*"response\.(?:created|completed|incomplete|failed)"')
+_MODEL_FIELD_RE: Final = re.compile(rb'"model"\s*:\s*"([^"\\]{1,200})"')
+_RESPONSE_ID_RE: Final = re.compile(rb'"id"\s*:\s*"(resp_[^"\\]{1,200})"')
+_USAGE_KEY_RE: Final = re.compile(rb'"usage"\s*:\s*\{')
+
+
+_MAX_USAGE_JSON_BYTES: Final = 4096
+
+
+def _extract_balanced_json_object(buf: bytes, open_brace_idx: int) -> tuple[bytes | None, int]:
+    depth = 0  # rebind-ok: JSON brace nesting counter
+    in_string = False  # rebind-ok: tracks whether scanner is inside a JSON string literal
+    escaped = False  # rebind-ok: tracks backslash escape inside a JSON string literal
+    end_limit: Final = min(len(buf), open_brace_idx + _MAX_USAGE_JSON_BYTES)
+    for idx in range(open_brace_idx, end_limit):
+        ch = buf[idx]
+        if in_string:
+            if escaped:
+                escaped = False
+            elif ch == 92:  # '\\'
+                escaped = True
+            elif ch == 34:  # '"'
+                in_string = False
+            continue
+        if ch == 34:
+            in_string = True
+        elif ch == 123:  # '{'
+            depth += 1
+        elif ch == 125:  # '}'
+            depth -= 1
+            if depth == 0:
+                return buf[open_brace_idx : idx + 1], idx + 1
+    return None, end_limit
+
+
+class _BoundedStreamBuffer:
+    __slots__ = (
+        "_chunks",
+        "_head",
+        "_head_limit",
+        "_is_responses_stream",
+        "_last_model",
+        "_last_response_id",
+        "_last_usage_json",
+        "_max_bytes",
+        "_scan_tail",
+        "_tail",
+        "_tail_limit",
+        "_total_bytes",
+        "_truncated",
+    )
+
+    def __init__(self, max_bytes: int | None) -> None:
+        self._max_bytes: Final[int | None] = max_bytes
+        head_limit: Final[int] = 0 if (max_bytes is None or max_bytes <= 0) else max_bytes // 2
+        self._head_limit: Final[int] = head_limit
+        self._tail_limit: Final[int] = 0 if (max_bytes is None or max_bytes <= 0) else max_bytes - head_limit
+        self._chunks: Final[list[bytes]] = []  # mutable-ok: stores original chunk boundaries until cap is exceeded
+        self._head: Final = bytearray()
+        self._tail: Final = bytearray()
+        self._scan_tail: Final = bytearray()
+        self._is_responses_stream = False
+        self._last_model: str | None = None
+        self._last_response_id: str | None = None
+        self._last_usage_json: bytes | None = None
+        self._total_bytes = 0
+        self._truncated = False
+
+    @property
+    def total_bytes(self) -> int:
+        return self._total_bytes
+
+    @property
+    def truncated(self) -> bool:
+        return self._truncated
+
+    def _build_scan_window(self, chunk: bytes) -> bytes:
+        if len(chunk) >= _SCAN_WINDOW_BYTES:
+            large_window: Final = bytes(self._scan_tail) + chunk
+            self._scan_tail.clear()
+            self._scan_tail.extend(chunk[-_SCAN_WINDOW_BYTES:])
+            return large_window
+        self._scan_tail.extend(chunk)
+        small_window: Final = bytes(self._scan_tail)
+        if len(self._scan_tail) > _SCAN_WINDOW_BYTES:
+            del self._scan_tail[: len(self._scan_tail) - _SCAN_WINDOW_BYTES]
+        return small_window
+
+    def _scan_usage_metadata(self, chunk: bytes) -> None:
+        window: Final = self._build_scan_window(chunk)
+
+        if not self._is_responses_stream and _RESPONSES_EVENT_RE.search(window):
+            self._is_responses_stream = True
+        if self._last_model is None:
+            model_match: Final = _MODEL_FIELD_RE.search(window)
+            if model_match is not None:
+                self._last_model = model_match.group(1).decode("utf-8", errors="ignore")
+        if self._last_response_id is None:
+            id_match: Final = _RESPONSE_ID_RE.search(window)
+            if id_match is not None:
+                self._last_response_id = id_match.group(1).decode("utf-8", errors="ignore")
+
+        scan_pos = 0  # rebind-ok: single-pass cursor over window
+        for match in _USAGE_KEY_RE.finditer(window):
+            open_idx = match.end() - 1
+            if open_idx < scan_pos:
+                continue
+            raw_usage, next_pos = _extract_balanced_json_object(window, open_idx)
+            scan_pos = next_pos
+            if raw_usage is not None:
+                self._last_usage_json = raw_usage
+
+    def _synthetic_usage_chunk(self) -> bytes | None:
+        if not self._truncated or self._last_usage_json is None:
+            return None
+        try:
+            usage_obj: Final = json.loads(self._last_usage_json.decode("utf-8"))
+        except (UnicodeDecodeError, json.JSONDecodeError):
+            return None
+        if not isinstance(usage_obj, dict):
+            return None
+        payload: Final[Mapping[str, object]] = (
+            {
+                "type": "response.completed",
+                "response": {
+                    "id": self._last_response_id or "",
+                    "object": "response",
+                    "status": "completed",
+                    "model": self._last_model or "",
+                    "output": [],
+                    "usage": usage_obj,
+                },
+            }
+            if self._is_responses_stream
+            else {
+                "id": self._last_response_id or "",
+                "model": self._last_model or "",
+                "choices": [],
+                "usage": usage_obj,
+            }
+        )
+        return b"data: " + json.dumps(payload).encode("utf-8") + b"\n\n"
+
+    def _append_bounded(self, chunk: bytes) -> None:
+        remaining_head: Final = self._head_limit - len(self._head)
+        if remaining_head > 0:
+            self._head.extend(chunk[:remaining_head])
+        overflow: Final = chunk[remaining_head:] if remaining_head > 0 else chunk
+
+        if not overflow or self._tail_limit == 0:
+            return
+
+        if len(overflow) >= self._tail_limit:
+            self._tail.clear()
+            self._tail.extend(overflow[-self._tail_limit :])
+            return
+
+        self._tail.extend(overflow)
+        excess: Final = len(self._tail) - self._tail_limit
+        if excess > 0:
+            del self._tail[:excess]
+
+    def append(self, chunk: bytes) -> None:
+        if not chunk:
+            return
+        self._total_bytes += len(chunk)
+        if self._max_bytes is None:
+            self._chunks.append(chunk)
+            return
+        if self._max_bytes <= 0:
+            self._truncated = True
+            return
+
+        self._scan_usage_metadata(chunk)
+
+        if not self._truncated:
+            if self._total_bytes <= self._max_bytes:
+                self._chunks.append(chunk)
+                return
+            self._truncated = True
+            prior: Final = tuple(self._chunks)
+            self._chunks.clear()
+            for item in prior:
+                self._append_bounded(item)
+
+        self._append_bounded(chunk)
+
+    def to_chunks(self) -> list[bytes]:
+        if not self._truncated:
+            return list(self._chunks)
+        if not self._head and not self._tail:
+            return []
+        synthetic: Final = self._synthetic_usage_chunk()
+        base_chunks: Final = (
+            [bytes(self._head), b"\n", bytes(self._tail)]
+            if (self._head and self._tail)
+            else [bytes(self._head or self._tail)]
+        )
+        return [*base_chunks, b"\n", synthetic] if synthetic is not None else base_chunks
 
 
 class RouteStreamingLogging(Protocol):
@@ -193,6 +398,45 @@ class PassThroughStreamingHandler:
         )
 
     @staticmethod
+    def _build_stream_logging_coroutine(
+        *,
+        route_streaming_logging: RouteStreamingLogging | None,
+        litellm_logging_obj: LiteLLMLoggingObj,
+        passthrough_success_handler_obj: PassThroughEndpointLogging,
+        url_route: str,
+        request_body: dict[str, object],  # mutable-ok: downstream logging protocol expects dict[str, object]
+        endpoint_type: EndpointType,
+        start_time: datetime,
+        raw_bytes: list[bytes],  # mutable-ok: downstream logging protocol expects list[bytes]
+        log_body: bool,
+    ) -> Coroutine[None, None, None]:
+        raw_tz: Final = start_time.tzinfo
+        tz: Final = raw_tz if isinstance(raw_tz, tzinfo) else None
+        end_time: Final = datetime.now(tz=tz)
+        if route_streaming_logging is not None:
+            return route_streaming_logging(
+                litellm_logging_obj=litellm_logging_obj,
+                passthrough_success_handler_obj=passthrough_success_handler_obj,
+                url_route=url_route,
+                request_body=request_body,
+                endpoint_type=endpoint_type,
+                start_time=start_time,
+                raw_bytes=raw_bytes,
+                end_time=end_time,
+            )
+        return PassThroughStreamingHandler.route_streaming_logging_to_handler(
+            litellm_logging_obj=litellm_logging_obj,
+            passthrough_success_handler_obj=passthrough_success_handler_obj,
+            url_route=url_route,
+            request_body=request_body,
+            endpoint_type=endpoint_type,
+            start_time=start_time,
+            raw_bytes=raw_bytes,
+            end_time=end_time,
+            log_body=log_body,
+        )
+
+    @staticmethod
     async def chunk_processor(
         response: httpx.Response,
         request_body: dict[str, object] | None,
@@ -203,24 +447,30 @@ class PassThroughStreamingHandler:
         url_route: str,
         route_streaming_logging: RouteStreamingLogging | None = None,
         on_upstream_error: Callable[[Exception], object] = lambda _: None,
+        log_body: bool = True,
+        max_logged_bytes: int | None = -1,
     ):
-        resolved_route_streaming_logging: Final[RouteStreamingLogging] = (
-            route_streaming_logging or PassThroughStreamingHandler.route_streaming_logging_to_handler
-        )
         PassThroughStreamingHandler._retain_anthropic_response_headers(response, endpoint_type, litellm_logging_obj)
-        raw_bytes: Final[list[bytes]] = []
+        configured_cap: Final[int | None] = (
+            litellm.pass_through_max_logged_response_bytes if max_logged_bytes == -1 else max_logged_bytes
+        )
+        effective_cap: Final[int | None] = (
+            0 if (not log_body and endpoint_type == EndpointType.GENERIC) else configured_cap
+        )
+        stream_buffer: Final = _BoundedStreamBuffer(effective_cap)
         resolved_request_body: Final[dict[str, object]] = request_body or {}
 
         def _build_logging_coroutine() -> Coroutine[None, None, None]:
-            return resolved_route_streaming_logging(
+            return PassThroughStreamingHandler._build_stream_logging_coroutine(
+                route_streaming_logging=route_streaming_logging,
                 litellm_logging_obj=litellm_logging_obj,
                 passthrough_success_handler_obj=passthrough_success_handler_obj,
                 url_route=url_route,
                 request_body=resolved_request_body,
                 endpoint_type=endpoint_type,
                 start_time=start_time,
-                raw_bytes=raw_bytes,
-                end_time=datetime.now(),
+                raw_bytes=stream_buffer.to_chunks(),
+                log_body=log_body,
             )
 
         logging_scheduled = False
@@ -253,7 +503,7 @@ class PassThroughStreamingHandler:
             if not cost_injection_active:
                 # Hot path: just buffer for end-of-stream logging and forward.
                 async for chunk in response.aiter_bytes():
-                    raw_bytes.append(chunk)
+                    stream_buffer.append(chunk)
                     PassThroughStreamingHandler._stamp_first_chunk_if_needed(litellm_logging_obj)
                     if tinyfish_scan_active:
                         complete_frames, tinyfish_pending = split_complete_sse_frames(tinyfish_pending + chunk)
@@ -276,7 +526,7 @@ class PassThroughStreamingHandler:
                 resolved_model_name: Final[str] = model_name
                 pending = b""
                 async for chunk in response.aiter_bytes():
-                    raw_bytes.append(chunk)
+                    stream_buffer.append(chunk)
                     PassThroughStreamingHandler._stamp_first_chunk_if_needed(litellm_logging_obj)
                     complete_frames, pending = split_complete_sse_frames(pending + chunk)
                     if complete_frames:
@@ -296,7 +546,7 @@ class PassThroughStreamingHandler:
             # upstream exceptions log a failure instead (LIT-3798).
             if (
                 getattr(litellm_logging_obj, "_on_deferred_stream_complete", None) is not None
-                and raw_bytes
+                and stream_buffer.total_bytes > 0
                 and response.status_code < 400
             ):
                 logging_scheduled = True
@@ -311,7 +561,7 @@ class PassThroughStreamingHandler:
                     litellm_logging_obj=litellm_logging_obj,
                     endpoint_type=endpoint_type,
                     request_body=resolved_request_body,
-                    raw_bytes=raw_bytes,
+                    raw_bytes=stream_buffer.to_chunks(),
                     exception=e,
                     stream_context=PassThroughStreamContext(
                         passthrough_success_handler_obj=passthrough_success_handler_obj,
@@ -328,19 +578,20 @@ class PassThroughStreamingHandler:
             # the caller before this generator starts (see
             # _log_passthrough_upstream_failure); logging them again here as
             # a success would double-log the same request.
-            if not logging_scheduled and raw_bytes and response.status_code < 400:
+            collected_chunks: Final = stream_buffer.to_chunks()
+            if not logging_scheduled and stream_buffer.total_bytes > 0 and response.status_code < 400:
                 logging_scheduled = True
                 superseded_error_event: Final = (
                     None
                     if stream_ended
-                    else PassThroughStreamingHandler._error_frame_closed_at(endpoint_type, raw_bytes)
+                    else PassThroughStreamingHandler._error_frame_closed_at(endpoint_type, collected_chunks)
                 )
                 try:
                     await PassThroughStreamingHandler._schedule_stream_end_logging(
                         litellm_logging_obj=litellm_logging_obj,
                         endpoint_type=endpoint_type,
                         request_body=resolved_request_body,
-                        raw_bytes=tuple(raw_bytes),
+                        raw_bytes=tuple(collected_chunks),
                         error_event=superseded_error_event,
                         success_logging=_build_logging_coroutine,
                     )
@@ -352,7 +603,7 @@ class PassThroughStreamingHandler:
                 passthrough_success_handler_obj=passthrough_success_handler_obj,
                 endpoint_type=endpoint_type,
                 response=response,
-                raw_bytes=raw_bytes,
+                raw_bytes=collected_chunks,
                 request_body=resolved_request_body,
                 litellm_logging_obj=litellm_logging_obj,
                 url_route=url_route,
@@ -459,6 +710,7 @@ class PassThroughStreamingHandler:
         raw_bytes: Sequence[bytes],
         end_time: datetime,
         model: str | None = None,
+        log_body: bool = True,
     ):
         """
         Route the logging for the collected chunks to the appropriate handler
@@ -533,8 +785,8 @@ class PassThroughStreamingHandler:
             if isinstance(settlement, SettlesForCreator):
                 await passthrough_success_handler_obj.settle_for_creator(settlement)
             (
-                standard_logging_response_object,
-                kwargs,
+                raw_logging_response_object,
+                raw_kwargs,
             ) = await asyncify(PassThroughStreamingHandler._build_passthrough_logging_result)(
                 litellm_logging_obj=litellm_logging_obj,
                 passthrough_success_handler_obj=passthrough_success_handler_obj,
@@ -546,6 +798,25 @@ class PassThroughStreamingHandler:
                 end_time=end_time,
                 model=model,
                 background_response_settled_before=leaves_the_caller_unbilled(settlement),
+            )
+            passthrough_payload: Final = litellm_logging_obj.model_call_details.get("passthrough_logging_payload")
+            kwargs: Final[Mapping[str, object]] = (
+                passthrough_success_handler_obj.apply_cost_per_request(
+                    logging_obj=litellm_logging_obj,
+                    passthrough_logging_payload=passthrough_payload,
+                    kwargs=raw_kwargs,
+                )
+                if (
+                    isinstance(passthrough_payload, Mapping)
+                    and raw_kwargs.get("response_cost") is None
+                    and litellm_logging_obj.model_call_details.get("response_cost") is None
+                )
+                else raw_kwargs
+            )
+            standard_logging_response_object: Final[PassThroughEndpointLoggingResultValues] = (
+                raw_logging_response_object
+                if log_body
+                else strip_response_body_for_logging(raw_logging_response_object)
             )
             agents_call: Final = (
                 openai_agents_sessions_call(
@@ -734,7 +1005,9 @@ class PassThroughStreamingHandler:
 
         if standard_logging_response_object is None:
             standard_logging_response_object = StandardPassThroughResponseObject(
-                response=f"cannot parse chunks to standard response object. Chunks={all_chunks}"
+                response=""
+                if not all_chunks
+                else f"cannot parse chunks to standard response object. Chunks={all_chunks}"
             )
         return standard_logging_response_object, kwargs
 
@@ -782,7 +1055,8 @@ class PassThroughStreamingHandler:
         # errors="replace" so a stream cut mid-multibyte-sequence (client disconnect)
         # still decodes and logs the usage events already received, instead of raising
         # and dropping the whole request from SpendLogs
-        combined_str: Final = b"".join(raw_bytes).decode("utf-8", errors="replace")
+        joined: Final = raw_bytes[0] if len(raw_bytes) == 1 else b"".join(raw_bytes)
+        combined_str: Final = joined.decode("utf-8", errors="replace")
 
         # Split by newlines and filter out empty lines
         lines: Final = [line.strip() for line in combined_str.split("\n") if line.strip()]

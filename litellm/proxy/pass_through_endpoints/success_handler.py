@@ -13,6 +13,7 @@ import httpx
 from pydantic import TypeAdapter
 from typing_extensions import ReadOnly, TypedDict
 
+import litellm
 from litellm._logging import verbose_proxy_logger
 from litellm.constants import (
     AZURE_SPEECH_CUSTOM_LLM_PROVIDER,
@@ -261,16 +262,59 @@ def _finishes_despite_cancellation_when_finalizing(
     return handle
 
 
-def _safe_response_text(httpx_response: httpx.Response) -> str:
+def _safe_response_text(
+    httpx_response: httpx.Response,
+    *,
+    fallback_text: str = "",
+    max_bytes: int | None = -1,
+) -> str:
     """
     Streamed passthrough responses are relayed to the client without being read
     into memory, so accessing .text on them raises ResponseNotRead. Their body is
     intentionally uninspected; log an empty string instead of failing the row.
     """
+    resolved_cap: Final[int | None] = litellm.pass_through_max_logged_response_bytes if max_bytes == -1 else max_bytes
     try:
-        return httpx_response.text
+        raw: Final = httpx_response.content
     except httpx.ResponseNotRead:
+        if not fallback_text:
+            return ""
+        if resolved_cap is not None and len(fallback_text.encode("utf-8")) > resolved_cap:
+            return ""
+        return fallback_text
+    if resolved_cap is not None and len(raw) > resolved_cap:
         return ""
+    return httpx_response.text
+
+
+_BODY_FIELDS_TO_CLEAR: Final[tuple[tuple[str, object], ...]] = (
+    ("choices", []),
+    ("output", []),
+    ("data", []),
+    ("content", []),
+    ("text", ""),
+    ("response", ""),
+)
+_PRESERVED_DICT_KEYS: Final[frozenset[str]] = frozenset({"id", "model", "object", "created", "usage", "status"})
+
+
+def strip_response_body_for_logging(
+    response_object: PassThroughEndpointLoggingResultValues,
+) -> PassThroughEndpointLoggingResultValues:
+    """Remove response body content while keeping metadata and usage for spend tracking."""
+    if isinstance(response_object, dict):
+        if "response" in response_object and "usage" not in response_object:
+            return StandardPassThroughResponseObject(response="")
+        return {k: v for k, v in response_object.items() if k in _PRESERVED_DICT_KEYS}
+    model_fields: Final = getattr(type(response_object), "model_fields", None)
+    model_copy: Final = getattr(response_object, "model_copy", None)
+    if isinstance(model_fields, Mapping) and callable(model_copy):
+        updates: Final = {field: empty for field, empty in _BODY_FIELDS_TO_CLEAR if field in model_fields}
+        if updates:
+            copied: Final = model_copy(update=updates)
+            if isinstance(copied, type(response_object)):
+                return copied
+    return StandardPassThroughResponseObject(response="")
 
 
 def _websocket_frames(
@@ -1006,9 +1050,22 @@ class PassThroughEndpointLogging:
         passthrough_logging_payload: PassthroughStandardLoggingPayload,
         custom_llm_provider: str | None = None,
         finalize_before_dispatch: bool = False,
+        log_body: bool = True,
         **kwargs: object,
     ) -> None:
-        logging_obj.model_call_details["passthrough_logging_payload"] = passthrough_logging_payload
+        effective_passthrough_payload: Final[PassthroughStandardLoggingPayload] = (
+            passthrough_logging_payload
+            if log_body
+            else PassthroughStandardLoggingPayload(
+                url=passthrough_logging_payload.get("url", ""),
+                request_method=passthrough_logging_payload.get("request_method", ""),
+                request_body={},
+                response_body=None,
+                cost_per_request=passthrough_logging_payload.get("cost_per_request"),
+            )
+        )
+        sanitized: Final = effective_passthrough_payload
+        logging_obj.model_call_details["passthrough_logging_payload"] = sanitized  # rebind-ok: sanitized payload
         if self.is_tinyfish_route(url_route, custom_llm_provider):
             # polls and cancels never write spend rows; run-async bills once from the background poller
             if not TinyFishPassthroughLoggingHandler.should_log_request(httpx_response.request.method, url_route):
@@ -1089,10 +1146,11 @@ class PassThroughEndpointLogging:
                 start_time=start_time,
                 end_time=end_time,
                 cache_hit=cache_hit,
-                passthrough_logging_payload=passthrough_logging_payload,
+                passthrough_logging_payload=effective_passthrough_payload,
                 custom_llm_provider=custom_llm_provider,
                 finalize_before_dispatch=finalize_before_dispatch,
                 background_response_settled_before=leaves_the_caller_unbilled(settlement),
+                log_body=log_body,
                 forwarded=kwargs,
             )
             await self.register_background_response_create(
@@ -1121,6 +1179,7 @@ class PassThroughEndpointLogging:
         finalize_before_dispatch: bool,
         background_response_settled_before: bool,
         forwarded: Mapping[str, object],
+        log_body: bool = True,
     ) -> bool:
         try:
             normalized_llm_passthrough_logging_payload: Final = self.normalize_llm_passthrough_logging_payload(
@@ -1145,10 +1204,15 @@ class PassThroughEndpointLogging:
         normalized_response_object: Final = normalized_llm_passthrough_logging_payload[
             "standard_logging_response_object"
         ]
-        standard_logging_response_object: Final[PassThroughEndpointLoggingResultValues] = (
-            StandardPassThroughResponseObject(response=_safe_response_text(httpx_response))
+        raw_logging_response_object: Final[PassThroughEndpointLoggingResultValues] = (
+            StandardPassThroughResponseObject(
+                response="" if not log_body else _safe_response_text(httpx_response, fallback_text=result)
+            )
             if normalized_response_object is None
             else normalized_response_object
+        )
+        standard_logging_response_object: Final[PassThroughEndpointLoggingResultValues] = (
+            raw_logging_response_object if log_body else strip_response_body_for_logging(raw_logging_response_object)
         )
         kwargs: Final = self._set_cost_per_request(
             logging_obj=logging_obj,
@@ -1299,6 +1363,22 @@ class PassThroughEndpointLogging:
 
         return OpenAIPassthroughLoggingHandler.handles_route(url_route)
 
+    def apply_cost_per_request(
+        self,
+        logging_obj: LiteLLMLoggingObj,
+        passthrough_logging_payload: Mapping[str, object],
+        kwargs: Mapping[str, object],
+    ) -> Mapping[str, object]:
+        """Apply flat ``cost_per_request`` when no upstream usage has been reported."""
+        if has_upstream_reported_usage(logging_obj):
+            return kwargs
+
+        cost_per_request: Final = passthrough_logging_payload.get("cost_per_request")
+        if not isinstance(cost_per_request, (int, float)):
+            return kwargs
+        logging_obj.model_call_details["response_cost"] = float(cost_per_request)
+        return {**kwargs, "response_cost": float(cost_per_request)}
+
     def _set_cost_per_request(
         self,
         logging_obj: LiteLLMLoggingObj,
@@ -1318,14 +1398,8 @@ class PassThroughEndpointLogging:
         the reported value was unusable, where the contract records 0 rather
         than billing an estimate the upstream just contradicted.
         """
-        #########################################################
-        # Check if cost per request is set
-        #########################################################
-        if has_upstream_reported_usage(logging_obj):
-            return kwargs
-
-        cost_per_request: Final = passthrough_logging_payload.get("cost_per_request")
-        if cost_per_request is None:
-            return kwargs
-        logging_obj.model_call_details["response_cost"] = cost_per_request
-        return {**kwargs, "response_cost": cost_per_request}
+        return self.apply_cost_per_request(
+            logging_obj=logging_obj,
+            passthrough_logging_payload=passthrough_logging_payload,
+            kwargs=kwargs,
+        )
