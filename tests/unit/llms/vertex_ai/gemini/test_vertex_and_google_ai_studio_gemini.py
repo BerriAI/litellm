@@ -10794,7 +10794,13 @@ def test_litellm_api_base(monkeypatch, provider, route):
         mock_response.headers = {"Content-Type": "application/json"}
         mock_response.json.return_value = {
             "candidates": [
-                {"content": {"parts": [{"text": "test response"}], "role": "model"}, "finishReason": "STOP"}
+                {
+                    "content": {
+                        "parts": [{"text": "test response"}, {"inlineData": {"mimeType": "image/png", "data": "dGVzdA=="}}],
+                        "role": "model",
+                    },
+                    "finishReason": "STOP",
+                }
             ],
             "usageMetadata": {"promptTokenCount": 1, "candidatesTokenCount": 1, "totalTokenCount": 2},
             "embedding": {"values": [0.1, 0.2]},
@@ -11468,6 +11474,20 @@ PER_REQUEST_THOUGHT_SUMMARY_ASKS: Final = (
         True,
         False,
         id="effort-none-ignores-summary",
+    ),
+    pytest.param(
+        "gemini-3.8-flash",
+        {"reasoning_effort": {"effort": "low", "summary": None}},
+        True,
+        False,
+        id="level-null-summary-beats-on",
+    ),
+    pytest.param(
+        "gemini-2.5-flash",
+        {"reasoning_effort": {"effort": "low", "summary": None}},
+        True,
+        False,
+        id="budget-null-summary-beats-on",
     ),
 )
 

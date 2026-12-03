@@ -1263,6 +1263,8 @@ class VertexGeminiConfig(VertexAIBaseConfig, BaseConfig):
         match reasoning_effort:
             case {"summary": str()}:
                 return True
+            case {"summary": None}:
+                return False
             case _:
                 return None
 

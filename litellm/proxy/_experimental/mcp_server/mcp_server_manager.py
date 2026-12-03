@@ -107,6 +107,7 @@ from litellm.proxy._experimental.mcp_server.faults.list_outcomes import (
     upstream_auth_challenge,
     upstream_insufficient_scope,
 )
+from litellm.proxy._experimental.mcp_server.faults.traversal import iter_exception_tree
 from litellm.proxy._experimental.mcp_server.interactions import bind_target
 from litellm.proxy._experimental.mcp_server.legacy_callbacks import get_scope_response, has_active_mcp_request_context
 from litellm.proxy._experimental.mcp_server.mcp_debug import describe_upstream_http_failure, record_auth_resolution
@@ -132,8 +133,9 @@ from litellm.proxy._experimental.mcp_server.outbound_credentials.adapter import 
     to_server_spec,
     to_subject,
 )
+from litellm.proxy._experimental.mcp_server.outbound_credentials.httpx_auth import PER_USER_OAUTH_RECOVERY_EXTENSION
 from litellm.proxy._experimental.mcp_server.outbound_credentials.oauth_token_store import (
-    InvalidatableOAuthTokenStore,
+    ReactiveOAuthTokenStore,
 )
 from litellm.proxy._experimental.mcp_server.outbound_credentials.per_user_oauth_store import (
     LazyPerUserOAuthTokenStore,
@@ -144,6 +146,7 @@ from litellm.proxy._experimental.mcp_server.outbound_credentials.token_exchange_
 from litellm.proxy._experimental.mcp_server.outbound_credentials.types import (
     DEFAULT_CREDENTIAL_HEADER,
     AuthResolution,
+    CredError,
     IdJagConfig,
     PassthroughConfig,
     TokenExchangeConfig,
@@ -1595,6 +1598,16 @@ def caller_authorization_fans_out(
 _caller_authorization_fans_out: Final = caller_authorization_fans_out
 
 
+def _extract_per_user_oauth_recovery_error(exc: BaseException) -> CredError | None:
+    for current in iter_exception_tree(exc):
+        response = getattr(current, "response", None)
+        if isinstance(response, (httpx.Response, httpx2.Response)):
+            recovery_error = response.extensions.get(PER_USER_OAUTH_RECOVERY_EXTENSION)
+            if isinstance(recovery_error, CredError):
+                return recovery_error
+    return None
+
+
 def _extract_upstream_auth_failure(
     exc: BaseException,
 ) -> tuple[int, str | None] | None:
@@ -1611,6 +1624,24 @@ def _extract_upstream_auth_failure(
 def _upstream_failure_suffix(exc: BaseException) -> str:
     detail: Final = describe_upstream_http_failure(exc)
     return f"\n  upstream exchange: {detail}" if detail else ""
+
+
+async def _note_scope_refusal(
+    server: MCPServer, user_api_key_auth: UserAPIKeyAuth | None, error: BaseException
+) -> None:
+    """Note a provider's scope refusal on the caller's grant, so her next connect goes back to the provider."""
+    from litellm.proxy._experimental.mcp_server.db import record_oauth_scope_refusal  # noqa: PLC0415  # circular import
+    from litellm.proxy.proxy_server import prisma_client  # noqa: PLC0415  # circular import
+
+    managed_per_user: Final = server.is_gateway_managed_oauth2 and server.needs_user_oauth_token
+    refused_scope: Final = upstream_insufficient_scope(error) if managed_per_user else None
+    user_id: Final = user_api_key_auth.user_id if user_api_key_auth is not None else None
+    if refused_scope is None or not user_id or prisma_client is None:
+        return
+    try:
+        await record_oauth_scope_refusal(prisma_client, user_id, server.server_id, refused_scope)
+    except Exception as exc:  # noqa: BLE001  # the challenge still goes out when the note cannot be written
+        verbose_logger.warning("Failed to note an MCP scope refusal (%s)", type(exc).__name__)
 
 
 def _obo_retry_applies(server: MCPServer, subject_token: str | None) -> bool:
@@ -1985,7 +2016,7 @@ class MCPServerManager:
     def __init__(
         self,
         cred_provider: UpstreamCredentialProvider | None = None,
-        per_user_oauth_token_store: InvalidatableOAuthTokenStore | None = None,
+        per_user_oauth_token_store: ReactiveOAuthTokenStore | None = None,
         per_user_token_cache: MCPPerUserTokenCache | None = None,
         discovery_clock: Callable[[], float] = time.monotonic,
     ):
@@ -4577,6 +4608,7 @@ class MCPServerManager:
             # Pass-through 401 must surface to single-server routes so the
             # client triggers the upstream OAuth flow. The multi-server
             # aggregator catches this explicitly to keep absorbing.
+            await _note_scope_refusal(server, user_api_key_auth, upstream_auth_error)
             if server.is_dcr_bridge and upstream_auth_error.www_authenticate is not None:
                 raise MCPUpstreamAuthError(
                     status_code=upstream_auth_error.status_code,
@@ -4607,6 +4639,7 @@ class MCPServerManager:
             verbose_logger.warning(
                 "Failed to get tools from server %s: %s%s", server.name, type(e).__name__, _upstream_failure_suffix(e)
             )
+            await _note_scope_refusal(server, user_api_key_auth, e)
             raise_classified_list_failure(e, server.name, suppress_challenge=server.is_dcr_bridge)
 
     def clear_initialize_instructions(self) -> None:
@@ -4811,7 +4844,11 @@ class MCPServerManager:
             raw_headers=raw_headers,
             client_ip=client_ip,
         )
-        page: Final = await client.list_page(request)
+        try:
+            page: Final = await client.list_page(request)
+        except Exception as error:
+            await _note_scope_refusal(server, user_api_key_auth, error)
+            raise
         match page:
             case ListPromptsResult():
                 return page.model_copy(update={"prompts": self._create_prefixed_prompts(page.prompts, server)})
@@ -4879,6 +4916,7 @@ class MCPServerManager:
             return self._create_prefixed_prompts(items.prompts, server, add_prefix=add_prefix)
         except Exception as error:
             verbose_logger.warning("Failed to get prompts from server %s: %s", server.name, error)
+            await _note_scope_refusal(server, user_api_key_auth, error)
             return []
 
     async def get_resources_from_server(
@@ -4934,6 +4972,7 @@ class MCPServerManager:
             return self._create_prefixed_resources(items.resources, server, add_prefix=add_prefix)
         except Exception as error:
             verbose_logger.warning("Failed to get resources from server %s: %s", server.name, error)
+            await _note_scope_refusal(server, user_api_key_auth, error)
             return []
 
     async def get_resource_templates_from_server(
@@ -4989,6 +5028,7 @@ class MCPServerManager:
             return self._create_prefixed_resource_templates(items.resource_templates, server, add_prefix=add_prefix)
         except Exception as error:
             verbose_logger.warning("Failed to get resource_templates from server %s: %s", server.name, error)
+            await _note_scope_refusal(server, user_api_key_auth, error)
             return []
 
     async def read_resource_from_server(
@@ -5028,9 +5068,16 @@ class MCPServerManager:
             user_api_key_auth=user_api_key_auth,
         )
 
-        result: Final = await client.read_resource(
-            url, input_responses=input_responses, request_state=request_state, allow_input_required=allow_input_required
-        )
+        try:
+            result: Final = await client.read_resource(
+                url,
+                input_responses=input_responses,
+                request_state=request_state,
+                allow_input_required=allow_input_required,
+            )
+        except Exception as error:
+            await _note_scope_refusal(server, user_api_key_auth, error)
+            raise
         return bind_target(result, server) if isinstance(result, InputRequiredResult) else result
 
     async def get_prompt_from_server(
@@ -5077,7 +5124,13 @@ class MCPServerManager:
             input_responses=input_responses,
             request_state=request_state,
         )
-        result: Final = await client.get_prompt(get_prompt_request_params, allow_input_required=allow_input_required)
+        try:
+            result: Final = await client.get_prompt(
+                get_prompt_request_params, allow_input_required=allow_input_required
+            )
+        except Exception as error:
+            await _note_scope_refusal(server, user_api_key_auth, error)
+            raise
         return bind_target(result, server) if isinstance(result, InputRequiredResult) else result
 
     @staticmethod
@@ -6628,6 +6681,7 @@ class MCPServerManager:
                     except Exception as e:
                         required_scope: Final = upstream_insufficient_scope(e) if managed_per_user else None
                         if required_scope is not None:
+                            await _note_scope_refusal(mcp_server, user_api_key_auth, e)
                             raise MCPUpstreamAuthError(
                                 status_code=403,
                                 www_authenticate=None,
@@ -6636,6 +6690,20 @@ class MCPServerManager:
                                 server_id=mcp_server.server_id,
                             ) from e
                         auth_info: Final = _extract_upstream_auth_failure(e)
+                        recovery_error: Final = _extract_per_user_oauth_recovery_error(e) if managed_per_user else None
+                        match (recovery_error, auth_info):
+                            case (CredError() as oauth_error, (401, www_authenticate)):
+                                if oauth_error.tag == "unauthorized":
+                                    raise MCPUpstreamAuthError(
+                                        status_code=401,
+                                        www_authenticate=www_authenticate,
+                                        server_name=mcp_server.alias or server_label,
+                                        server_id=mcp_server.server_id,
+                                        managed_reauth=True,
+                                    ) from e
+                                raise_public(oauth_error)
+                            case _:
+                                pass
                         if not relays_upstream_auth or auth_info is None or auth_info[0] != 401:
                             # A genuine (non-auth or 403-forbidden) upstream/transport failure.
                             # raise_on_error demoted the client-layer log to debug, so surface it here at

@@ -2102,3 +2102,264 @@ async def test_jwt_path_skips_user_model_budget_only_for_zero_spend_mcp_methods(
 
     assert result.user_id == "jwt-user"
     assert user_model_budget_check.await_count == (1 if expect_user_model_budget_check else 0)
+
+
+class _RecordedSpendRows:
+    def __init__(self) -> None:
+        self.written: tuple[dict[str, object], ...] = ()
+
+    async def update_database(self, **kwargs: object) -> None:
+        self.written = (*self.written, kwargs)
+
+
+async def _raise_from_custom_auth(request: object, api_key: str) -> UserAPIKeyAuth:
+    raise ValueError("user not allowed")
+
+
+async def _expired_custom_auth_token(request: object, api_key: str) -> UserAPIKeyAuth:
+    from datetime import datetime, timezone
+
+    return UserAPIKeyAuth(api_key="custom-caller", expires=datetime(2020, 1, 1, tzinfo=timezone.utc))
+
+
+async def _model_restricted_custom_auth_token(request: object, api_key: str) -> UserAPIKeyAuth:
+    return UserAPIKeyAuth(api_key="custom-caller", models=["allowed-only"])
+
+
+_SAMPLE_JWT: Final = "eyJhbGciOiJSUzI1NiJ9.eyJzdWIiOiJ1MSJ9.sig"
+
+
+@pytest.mark.parametrize(
+    ("api_key", "headers", "general_settings", "custom_auth", "premium", "rows"),
+    [
+        pytest.param("", (), {}, None, False, 0, id="no_key"),
+        pytest.param("Bearer sk-not-the-master-key", (), {}, None, False, 0, id="wrong_key_without_a_database"),
+        pytest.param(
+            "Bearer sk-the-master-key",
+            (),
+            {"allowed_routes": ["/embeddings"]},
+            None,
+            False,
+            0,
+            id="route_outside_the_proxy_allowed_routes",
+        ),
+        pytest.param("Bearer sk-anything", (), {}, _raise_from_custom_auth, False, 0, id="custom_auth_raises"),
+        pytest.param("Bearer sk-anything", (), {}, _expired_custom_auth_token, False, 0, id="custom_auth_expired"),
+        pytest.param(f"Bearer {_SAMPLE_JWT}", (), {"enable_jwt_auth": True}, None, False, 0, id="jwt_without_a_license"),
+        pytest.param(
+            "Bearer opaque-oauth2-token",
+            (),
+            {"enable_oauth2_auth": True},
+            None,
+            True,
+            0,
+            id="oauth2_introspection_not_configured",
+        ),
+        pytest.param(
+            "Bearer sk-anything",
+            (),
+            {"custom_auth_run_common_checks": True},
+            _model_restricted_custom_auth_token,
+            False,
+            1,
+            id="authenticated_caller_refused_after_authenticating",
+        ),
+    ],
+)
+@pytest.mark.asyncio
+async def test_a_refusal_writes_a_spend_row_only_once_the_credential_authenticated(
+    monkeypatch: pytest.MonkeyPatch,
+    api_key: str,
+    headers: tuple[tuple[bytes, bytes], ...],
+    general_settings: dict[str, object],
+    custom_auth: object,
+    premium: bool,
+    rows: int,
+) -> None:
+    from typing import cast
+
+    from fastapi import Request as FastAPIRequest
+
+    from litellm.proxy import proxy_server
+    from litellm.proxy._types import LiteLLM_JWTAuth, ProxyException
+    from litellm.proxy.db.db_spend_update_writer import DBSpendUpdateWriter
+    from litellm.proxy.hooks.proxy_track_cost_callback import ProxyDBLogger
+
+    written: Final = _RecordedSpendRows()
+    monkeypatch.delenv("OAUTH_TOKEN_INFO_ENDPOINT", raising=False)
+    monkeypatch.setattr(litellm, "callbacks", [ProxyDBLogger(spend_writer=lambda: cast(DBSpendUpdateWriter, written))])
+    monkeypatch.setattr(litellm, "enable_post_custom_auth_checks", True, raising=False)
+    monkeypatch.setattr(proxy_server, "general_settings", general_settings)
+    monkeypatch.setattr(proxy_server, "premium_user", premium)
+    monkeypatch.setattr(proxy_server, "prisma_client", None)
+    monkeypatch.setattr(proxy_server, "user_custom_auth", custom_auth)
+    monkeypatch.setattr(proxy_server, "master_key", "sk-the-master-key")
+    monkeypatch.setattr(proxy_server.jwt_handler, "litellm_jwtauth", LiteLLM_JWTAuth(), raising=False)
+
+    async def _receive() -> Message:
+        return {"type": "http.request", "body": b'{"model":"gpt-4"}', "more_body": False}
+
+    request: Final = FastAPIRequest(
+        scope={"type": "http", "headers": list(headers), "method": "POST", "path": "/chat/completions"},
+        receive=_receive,
+    )
+    request._url = URL(url="/chat/completions")
+
+    with pytest.raises(ProxyException):
+        await user_api_key_auth(
+            request=request,
+            api_key=api_key,
+            azure_api_key_header="",
+            anthropic_api_key_header=None,
+            google_ai_studio_api_key_header=None,
+            azure_apim_header=None,
+            custom_litellm_key_header=None,
+        )
+    assert len(written.written) == rows
+
+
+@pytest.mark.asyncio
+async def test_ui_hash_key_decode_failure_is_marked_as_authentication_failure(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from litellm.proxy.auth.auth_checks import LITELLM_SESSION_TOKEN_PREFIX, ExperimentalUIJWTToken
+    from litellm.proxy.auth.auth_utils import is_authentication_failure
+    from litellm.proxy.common_utils.encrypt_decrypt_utils import encrypt_bearer_token
+
+    monkeypatch.setenv("LITELLM_SALT_KEY", "sk-test-salt-key-for-ui-hash-decode")
+    corrupt_token: Final = encrypt_bearer_token("not-json", prefix=LITELLM_SESSION_TOKEN_PREFIX)
+    with pytest.raises(Exception, match="Invalid hash key") as raised:
+        ExperimentalUIJWTToken.get_key_object_from_ui_hash_key(hashed_token=corrupt_token)
+    assert is_authentication_failure(raised.value)
+
+
+@pytest.mark.asyncio
+async def test_jwt_authentication_failure_is_marked_while_authorization_failure_is_not() -> None:
+    from litellm.proxy.auth.auth_utils import is_authentication_failure
+    from litellm.proxy.auth.handle_jwt import JWTAuthManager
+
+    failing_handler: Final = MagicMock()
+    failing_handler.litellm_jwtauth = MagicMock(oidc_userinfo_enabled=False, custom_validate=None)
+    failing_handler.is_jwt.return_value = True
+    failing_handler.auth_jwt = AsyncMock(side_effect=HTTPException(status_code=401, detail="Invalid signature"))
+
+    with pytest.raises(HTTPException) as raised_auth:
+        await JWTAuthManager.authenticate_jwt(api_key=_SAMPLE_JWT, jwt_handler=failing_handler)
+    assert is_authentication_failure(raised_auth.value)
+
+    rejected_custom_handler: Final = MagicMock()
+    rejected_custom_handler.litellm_jwtauth = MagicMock(
+        oidc_userinfo_enabled=False,
+        custom_validate=lambda _claims: False,
+    )
+    rejected_custom_handler.is_jwt.return_value = True
+    rejected_custom_handler.auth_jwt = AsyncMock(return_value={"sub": "u1"})
+
+    with pytest.raises(HTTPException) as raised_custom:
+        await JWTAuthManager.authenticate_jwt(api_key=_SAMPLE_JWT, jwt_handler=rejected_custom_handler)
+    assert is_authentication_failure(raised_custom.value)
+
+
+@pytest.mark.parametrize(
+    ("api_key", "cached_token", "rows"),
+    [
+        pytest.param("Bearer not-an-sk-key", None, 0, id="malformed_key"),
+        pytest.param(
+            "Bearer sk-blocked-key",
+            UserAPIKeyAuth(token="blocked", api_key="blocked", blocked=True),
+            0,
+            id="blocked_cached_key_preflight",
+        ),
+        pytest.param(
+            "Bearer sk-expired-key",
+            UserAPIKeyAuth(
+                token="expired",
+                api_key="expired",
+                expires="2020-01-01T00:00:00Z",
+            ),
+            0,
+            id="expired_virtual_key",
+        ),
+        pytest.param(
+            "Bearer sk-expired-restricted-key",
+            UserAPIKeyAuth(
+                token="expired-restricted",
+                api_key="expired-restricted",
+                expires="2020-01-01T00:00:00Z",
+                models=["allowed-only"],
+            ),
+            0,
+            id="expired_model_restricted_virtual_key",
+        ),
+        pytest.param(
+            "Bearer sk-valid-restricted-key",
+            UserAPIKeyAuth(
+                token="restricted",
+                api_key="restricted",
+                models=["allowed-only"],
+            ),
+            1,
+            id="authenticated_virtual_key_refused_for_model",
+        ),
+    ],
+)
+@pytest.mark.asyncio
+async def test_virtual_key_refusals_write_a_spend_row_only_after_the_key_authenticates(
+    monkeypatch: pytest.MonkeyPatch,
+    api_key: str,
+    cached_token: UserAPIKeyAuth | None,
+    rows: int,
+) -> None:
+    from typing import cast
+
+    from fastapi import Request as FastAPIRequest
+
+    from litellm.caching.dual_cache import DualCache
+    from litellm.proxy import proxy_server
+    from litellm.proxy._types import LiteLLM_JWTAuth, ProxyException
+    from litellm.proxy.auth.user_api_key_auth import hash_token
+    from litellm.proxy.db.db_spend_update_writer import DBSpendUpdateWriter
+    from litellm.proxy.hooks.proxy_track_cost_callback import ProxyDBLogger
+
+    written: Final = _RecordedSpendRows()
+    cache: Final = DualCache()
+    raw_key: Final = api_key.removeprefix("Bearer ")
+    if cached_token is not None:
+        hashed: Final = hash_token(raw_key)
+        cached_token.token = hashed
+        cached_token.api_key = hashed
+        await cache.async_set_cache(key=hashed, value=cached_token)
+
+    monkeypatch.setattr(litellm, "callbacks", [ProxyDBLogger(spend_writer=lambda: cast(DBSpendUpdateWriter, written))])
+    monkeypatch.setattr(proxy_server, "general_settings", {})
+    monkeypatch.setattr(proxy_server, "prisma_client", object())
+    monkeypatch.setattr(proxy_server, "user_api_key_cache", cache)
+    monkeypatch.setattr(proxy_server, "user_custom_auth", None)
+    monkeypatch.setattr(proxy_server, "master_key", "sk-the-master-key")
+    monkeypatch.setattr(proxy_server.jwt_handler, "litellm_jwtauth", LiteLLM_JWTAuth(), raising=False)
+
+    async def _receive() -> Message:
+        return {"type": "http.request", "body": b'{"model":"gpt-4"}', "more_body": False}
+
+    request: Final = FastAPIRequest(
+        scope={
+            "type": "http",
+            "headers": [(b"authorization", api_key.encode())],
+            "method": "POST",
+            "path": "/chat/completions",
+        },
+        receive=_receive,
+    )
+    request._url = URL(url="/chat/completions")
+
+    with pytest.raises(ProxyException):
+        await user_api_key_auth(
+            request=request,
+            api_key=api_key,
+            azure_api_key_header="",
+            anthropic_api_key_header=None,
+            google_ai_studio_api_key_header=None,
+            azure_apim_header=None,
+            custom_litellm_key_header=None,
+        )
+    assert len(written.written) == rows
