@@ -2883,3 +2883,185 @@ async def test_searches_streamed_between_text_and_the_first_thinking_open_where_
         "message",
     ]
     assert [(index, item.type, item.id) for index, item in enumerate(events[-1].response.output)] == added
+
+
+def _streamed_hosted_tool(
+    index: int, name: str, tool_input: dict[str, object], result: dict[str, object]
+) -> tuple[dict[str, object], ...]:
+    return (
+        {
+            "type": "content_block_start",
+            "index": index,
+            "content_block": {"type": "server_tool_use", "id": result["tool_use_id"], "name": name, "input": {}},
+        },
+        {
+            "type": "content_block_delta",
+            "index": index,
+            "delta": {"type": "input_json_delta", "partial_json": json.dumps(tool_input)},
+        },
+        {"type": "content_block_stop", "index": index},
+        {"type": "content_block_start", "index": index + 1, "content_block": result},
+        {"type": "content_block_stop", "index": index + 1},
+    )
+
+
+_CODE_EXECUTION: Final = _streamed_hosted_tool(
+    4,
+    "bash_code_execution",
+    {"command": "date +%Y"},
+    {
+        "type": "bash_code_execution_tool_result",
+        "tool_use_id": "srvtoolu_01Bash",
+        "content": {"type": "bash_code_execution_result", "stdout": "2026\n", "stderr": "", "return_code": 0},
+    },
+)
+_TOOL_SEARCH: Final = _streamed_hosted_tool(
+    4,
+    "tool_search_tool_regex",
+    {"pattern": "weather"},
+    {
+        "type": "tool_search_tool_result",
+        "tool_use_id": "srvtoolu_01Search",
+        "content": {
+            "type": "tool_search_tool_search_result",
+            "tool_references": [{"type": "tool_reference", "tool_name": "get_weather"}],
+        },
+    },
+)
+
+
+def _item_text(item: object) -> str:
+    fields: Final = item.model_dump() if hasattr(item, "model_dump") else dict(item)
+    parts: Final = fields.get("content") or fields.get("summary") or ()
+    return "".join(part.get("text") or "" for part in parts)
+
+
+def _streamed_deltas(stream: Iterable[dict[str, object]], delta_type: str, field: str) -> str:
+    return "".join(
+        str(event["delta"][field])
+        for event in stream
+        if event["type"] == "content_block_delta" and event["delta"]["type"] == delta_type
+    )
+
+
+def _added_items(events: Iterable[BaseLiteLLMOpenAIResponseObject]) -> list[tuple[int, str, str]]:
+    return [
+        (event.output_index, event.item.type, event.item.id)
+        for event in events
+        if getattr(event, "type", None) == ResponsesAPIStreamEvents.OUTPUT_ITEM_ADDED
+    ]
+
+
+_LAST_TEXT: Final = "The mark was dated this year."
+_UNPLACED_HOSTED_TOOLS: Final = pytest.mark.parametrize(
+    ("hosted_tool", "declared_tools"),
+    [
+        (_CODE_EXECUTION, [{"type": "code_execution_20250825", "name": "code_execution"}]),
+        (_TOOL_SEARCH, [{"type": "tool_search", "execution": "server"}, {**_GET_WEATHER, "defer_loading": True}]),
+        (
+            (*_TOOL_SEARCH, *_streamed_search(6, "srvtoolu_01Year", "watchmaker year marks")),
+            [
+                {"type": "tool_search", "execution": "server"},
+                {**_GET_WEATHER, "defer_loading": True},
+                {"type": "web_search"},
+            ],
+        ),
+    ],
+    ids=["code_execution", "server_tool_search", "web_search_after_server_tool_search"],
+)
+
+
+def _rolled_stream_then_hosted_tool(
+    hosted_tool: tuple[dict[str, object], ...],
+    declared_tools: list[dict[str, object]],
+    stop_reason: str,
+    sync_mode: bool,
+) -> tuple[tuple[dict[str, object], ...], LiteLLMCompletionStreamingIterator]:
+    from litellm.llms.anthropic.chat.handler import ModelResponseIterator
+
+    stream: Final = (
+        *_STREAMED_INTERLEAVED_THINKING[:-2],
+        *hosted_tool,
+        *_streamed_thinking(8, "The year checks out, so the watch is new.", "CAQS9nsKEAgUGAI4AUIIdGhpbmtpbmcSDKk3Lm2"),
+        *_streamed_text(9, _LAST_TEXT),
+        {"type": "message_delta", "delta": {"stop_reason": stop_reason}, "usage": {"output_tokens": 9120}},
+        {"type": "message_stop"},
+    )
+    parser: Final = ModelResponseIterator(streaming_response=MagicMock(), sync_stream=sync_mode, json_mode=False)
+    return stream, LiteLLMCompletionStreamingIterator(
+        model="claude-sonnet-5-5",
+        litellm_custom_stream_wrapper=_FakeStreamWrapper(map(parser.chunk_parser, stream)),
+        request_input="Write the story, check the year on the mark, then finish it.",
+        responses_api_request={"tools": declared_tools},
+        custom_llm_provider="anthropic",
+    )
+
+
+@pytest.mark.parametrize("sync_mode", [True, False])
+@pytest.mark.parametrize(
+    ("stop_reason", "terminal_event"),
+    [
+        ("end_turn", ResponsesAPIStreamEvents.RESPONSE_COMPLETED),
+        ("max_tokens", ResponsesAPIStreamEvents.RESPONSE_INCOMPLETE),
+    ],
+    ids=["completed", "incomplete"],
+)
+@_UNPLACED_HOSTED_TOOLS
+@pytest.mark.asyncio
+async def test_the_finished_response_keeps_every_streamed_item_when_a_later_hosted_tool_is_not_placed(
+    sync_mode: bool,
+    stop_reason: str,
+    terminal_event: ResponsesAPIStreamEvents,
+    hosted_tool: tuple[dict[str, object], ...],
+    declared_tools: list[dict[str, object]],
+) -> None:
+    stream, iterator = _rolled_stream_then_hosted_tool(hosted_tool, declared_tools, stop_reason, sync_mode)
+
+    events: Final = await _collect_events(iterator, sync_mode)
+
+    added: Final = _added_items(events)
+    streamed_ids: Final = {item_id for _, _, item_id in added}
+    streamed_texts: Final = {
+        event.item.id: _item_text(event.item)
+        for event in events
+        if getattr(event, "type", None) == ResponsesAPIStreamEvents.OUTPUT_ITEM_DONE
+        and event.item.type in ("reasoning", "message")
+    }
+    finished: Final = events[-1]
+    output: Final = finished.response.output
+    finished_texts: Final = {item.id: _item_text(item) for item in output if item.type in ("reasoning", "message")}
+    assert [item_type for _, item_type, _ in added].count("reasoning") > 1
+    assert finished.type == terminal_event
+    assert [(index, item.type, item.id) for index, item in enumerate(output) if item.id in streamed_ids] == added
+    assert finished_texts.keys() == streamed_texts.keys()
+    assert all(finished_texts[item_id].startswith(text) for item_id, text in streamed_texts.items())
+    assert "".join(_item_text(item) for item in output if item.type == "reasoning") == _streamed_deltas(
+        stream, "thinking_delta", "thinking"
+    )
+    assert "".join(_item_text(item) for item in output if item.type == "message") == _streamed_deltas(
+        stream, "text_delta", "text"
+    )
+
+
+def _is_last_text_delta(event: BaseLiteLLMOpenAIResponseObject) -> bool:
+    return getattr(event, "type", None) == ResponsesAPIStreamEvents.OUTPUT_TEXT_DELTA and event.delta == _LAST_TEXT
+
+
+@_UNPLACED_HOSTED_TOOLS
+def test_the_disconnect_response_keeps_every_relayed_item_when_a_later_hosted_tool_is_not_placed(
+    hosted_tool: tuple[dict[str, object], ...], declared_tools: list[dict[str, object]]
+) -> None:
+    _, iterator = _rolled_stream_then_hosted_tool(hosted_tool, declared_tools, "end_turn", sync_mode=True)
+    relayed: Final = list(itertools.takewhile(lambda event: not _is_last_text_delta(event), iterator))
+
+    incomplete: Final = iterator.partial_response_on_disconnect()
+
+    added: Final = _added_items(relayed)
+    relayed_ids: Final = {item_id for _, _, item_id in added}
+    assert [item_type for _, item_type, _ in added].count("reasoning") > 1
+    assert incomplete is not None
+    output: Final = incomplete.response.output
+    assert [(index, item.type, item.id) for index, item in enumerate(output) if item.id in relayed_ids] == added
+    assert {item.id for item in output if item.type in ("reasoning", "message")} == {
+        item_id for _, item_type, item_id in added if item_type in ("reasoning", "message")
+    }

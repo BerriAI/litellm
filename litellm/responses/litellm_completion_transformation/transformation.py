@@ -4062,6 +4062,7 @@ class LiteLLMCompletionResponsesConfig:
         request_input: str | ResponseInputParam,
         responses_api_request: ResponsesAPIOptionalRequestParams,
         chat_completion_response: ModelResponse | dict,
+        emitted_layout: ThinkingTextLayout | None = None,
     ) -> ResponsesAPIResponse:
         """
         Transform a Chat Completion response into a Responses API response
@@ -4099,6 +4100,7 @@ class LiteLLMCompletionResponsesConfig:
                 choices=getattr(chat_completion_response, "choices", []),
                 responses_api_request=responses_api_request,
                 request_input=request_input,
+                emitted_layout=emitted_layout,
             ),
             parallel_tool_calls=echoed.get("parallel_tool_calls", False),
             temperature=echoed.get("temperature"),
@@ -4143,6 +4145,7 @@ class LiteLLMCompletionResponsesConfig:
         choices: list[Choices],
         responses_api_request: ResponsesAPIOptionalRequestParams | None = None,
         request_input: str | ResponseInputParam | None = None,
+        emitted_layout: ThinkingTextLayout | None = None,
     ) -> list[
         GenericResponseOutputItem
         | OutputCodeInterpreterCall
@@ -4172,6 +4175,7 @@ class LiteLLMCompletionResponsesConfig:
             chat_completion_response,
             choices,
             asks_for_structured_output(responses_api_request),
+            emitted_layout,
         )
         placed_web_search_ids: Final = frozenset(
             item.id for item in reasoning_and_message_items if isinstance(item, ResponseFunctionWebSearch)
@@ -4219,12 +4223,17 @@ class LiteLLMCompletionResponsesConfig:
 
     @staticmethod
     def _reasoning_and_message_output_items(
-        chat_completion_response: ModelResponse, choices: Sequence[Choices], keeps_one_message: bool
+        chat_completion_response: ModelResponse,
+        choices: Sequence[Choices],
+        keeps_one_message: bool,
+        emitted_layout: ThinkingTextLayout | None,
     ) -> Sequence[GenericResponseOutputItem | OutputImageGenerationCall | ResponseFunctionWebSearch]:
         interleaved: Final = (
             None
             if keeps_one_message
-            else LiteLLMCompletionResponsesConfig._interleaved_output_items(chat_completion_response, choices)
+            else LiteLLMCompletionResponsesConfig._interleaved_output_items(
+                chat_completion_response, choices, emitted_layout
+            )
         )
         if interleaved is not None:
             return interleaved
@@ -4236,16 +4245,24 @@ class LiteLLMCompletionResponsesConfig:
 
     @staticmethod
     def _interleaved_output_items(
-        chat_completion_response: ModelResponse, choices: Sequence[Choices]
+        chat_completion_response: ModelResponse,
+        choices: Sequence[Choices],
+        emitted_layout: ThinkingTextLayout | None,
     ) -> tuple[GenericResponseOutputItem | OutputImageGenerationCall | ResponseFunctionWebSearch, ...] | None:
-        layout: Final = read_thinking_text_layout(get_hidden_params(chat_completion_response))
+        layout: Final = (
+            read_thinking_text_layout(get_hidden_params(chat_completion_response))
+            if emitted_layout is None
+            else emitted_layout
+        )
         if layout is None or len(choices) != 1:
             return None
         choice: Final = choices[0]
         web_search_calls: Final = LiteLLMCompletionResponsesConfig._web_search_calls_by_call_id(
             chat_completion_response
         )
-        if not LiteLLMCompletionResponsesConfig._splits_into_runs(choice, layout, web_search_calls):
+        if emitted_layout is None and not LiteLLMCompletionResponsesConfig._splits_into_runs(
+            choice, layout, web_search_calls
+        ):
             return None
         run_messages: Final = split_message_by_layout(choice.message, layout)
         if run_messages is None:
