@@ -4,7 +4,7 @@
 use std::collections::HashMap;
 use std::net::IpAddr;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
 
 use axum::Router;
@@ -27,6 +27,7 @@ use crate::inference::{Http, fail, traced};
 
 pub(crate) const LIVE_PATH: &str = "/health/live";
 pub(crate) const READY_PATH: &str = "/health/ready";
+const OPENAPI_PATH: &str = "/v1/openapi.json";
 const BACKLOG_PATH: &str = "/health/backlog";
 const DRAIN_PATH: &str = "/health/drain";
 const SHARED_STATUS_PATH: &str = "/health/shared-status";
@@ -39,7 +40,26 @@ pub fn router(readiness: ReadinessHandle) -> Router {
     Router::new()
         .route(LIVE_PATH, get(live).options(options))
         .route(READY_PATH, get(ready).options(options))
+        .route(OPENAPI_PATH, get(data_plane_document))
         .with_state(readiness)
+}
+
+/// `GET /v1/openapi.json` (design §8.25.1, the `api-reference` page, public like the other probe
+/// routes): the document the server's `openapi` subcommand prints for the data plane.
+async fn data_plane_document() -> Response {
+    static DOCUMENT: OnceLock<Result<String, String>> = OnceLock::new();
+    match DOCUMENT.get_or_init(|| {
+        crate::data_plane_openapi::data_plane_document().map_err(|error| error.to_string())
+    }) {
+        Ok(text) => ([(header::CONTENT_TYPE, "application/json")], text.clone()).into_response(),
+        Err(error) => {
+            tracing::error!(%error, "data plane openapi document failed to build");
+            json_response(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                &json!({"error": "openapi document unavailable"}),
+            )
+        }
+    }
 }
 
 pub(crate) fn json_response(status: StatusCode, body: &Value) -> Response {
