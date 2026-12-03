@@ -1040,6 +1040,36 @@ def test_mistral_api_receives_the_callers_tool_call_ids():
     ]
 
 
+def test_mistral_api_receives_the_tools_a_tool_search_result_loaded():
+    tool_call: Final = {"id": "call_1", "type": "function", "function": {"name": "tool_search", "arguments": "{}"}}
+    messages: Final = cast(
+        List[AllMessageValues],
+        [
+            {"role": "user", "content": "Find weather tools"},
+            {"role": "assistant", "content": None, "tool_calls": [tool_call]},
+            {
+                "role": "tool",
+                "tool_call_id": "call_1",
+                "content": [
+                    {"type": "text", "text": "Matches:"},
+                    {"type": "tool_reference", "tool_name": "get_weather"},
+                    {"type": "tool_reference", "tool_name": "get_forecast"},
+                ],
+            },
+        ],
+    )
+
+    request: Final = MistralConfig().transform_request(
+        model="mistral-medium-2508", messages=messages, optional_params={}, litellm_params={}, headers={}
+    )
+
+    assert request["messages"][2] == {
+        "role": "tool",
+        "tool_call_id": "call_1",
+        "content": "Matches:\nLoaded tool get_weather.\nLoaded tool get_forecast.",
+    }
+
+
 def test_mistral_api_chat_leaves_n_out_of_the_body() -> None:
     import litellm
 

@@ -190,7 +190,8 @@ def convert_content_list_to_str(
     Motivation: mistral api + azure ai don't support content as a list
     """
     texts = ""
-    message_content: Final = message.get("content")
+    reference_text: Final = _tool_reference_result_text(message)
+    message_content: Final = message.get("content") if reference_text is None else reference_text
     if message_content:
         if message_content is not None and isinstance(message_content, list):
             for c in message_content:
@@ -3160,7 +3161,7 @@ def tool_reference_text(part: object) -> str | None:
             return None
 
 
-def _tool_message_carries_tool_reference(message: AllMessageValues) -> bool:
+def _tool_message_carries_tool_reference(message: Mapping[str, object]) -> bool:
     if message.get("role") != "tool":
         return False
     content = message.get("content")
@@ -3196,6 +3197,22 @@ def _tool_reference_parts_as_text(message: AllMessageValues) -> AllMessageValues
     joined_text: Final = joined_plain_texts(rendered_parts)
     rewritten: Final = {**message, "content": rendered_parts if joined_text is None else joined_text}
     return cast(AllMessageValues, rewritten)  # cast-ok: dict spread keeps keys like cache_control
+
+
+def _text_part(part: object) -> str | None:
+    match part:
+        case {"type": "text", "text": str() as text}:
+            return text
+        case _:
+            return None
+
+
+def _tool_reference_result_text(message: Mapping[str, object]) -> str | None:
+    if not _tool_message_carries_tool_reference(message):
+        return None
+    content: Final = cast("list[object]", message.get("content"))  # cast-ok: the guard above ensures a list
+    rendered_parts: Final = chain.from_iterable(map(_tool_reference_part_as_text, content))
+    return "\n".join(filter(None, map(_text_part, rendered_parts)))
 
 
 def tool_reference_parts_as_text_in_tool_messages(
