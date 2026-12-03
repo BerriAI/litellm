@@ -1356,18 +1356,9 @@ async def _try_team_member_model_budget_fallback(
                 team_object=team_object,
                 team_membership=team_membership,
                 project_object=project_object,
-                refuse_agent_keys=valid_token.managed_agent_policy is None,
+                refuse_agent_keys=True,
             ):
                 continue
-            if valid_token.managed_agent_policy is not None:
-                await can_agent_call_model(
-                    model=fallback_model,
-                    valid_token=valid_token,
-                    llm_router=llm_router,
-                    prisma_client=resolved_prisma_client,
-                    user_api_key_cache=resolved_user_api_key_cache,
-                    proxy_logging_obj=resolved_proxy_logging_obj,
-                )
             valid_token.matched_model_access_groups = []  # rebind-ok: clear prior groups before evaluating this candidate
             matched_groups = await stamp_matched_model_access_groups(
                 model=fallback_model,
