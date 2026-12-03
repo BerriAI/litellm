@@ -415,6 +415,7 @@ model LiteLLM_TeamTable {
     object_permission LiteLLM_ObjectPermissionTable?   @relation(fields: [object_permission_id], references: [object_permission_id])
     projects LiteLLM_ProjectTable[]
     ai_tool_spend LiteLLM_TeamAIToolSpend[]
+    connected_app_incarnation LiteLLM_ConnectedAppTeam?
 
     @@index([organization_id])
     @@index([team_alias])
@@ -502,6 +503,7 @@ model LiteLLM_UserTable {
     rollover_credit Float?
     budget_limits Json?
     verified_subjects LiteLLM_VerifiedSubject[]
+    connected_app_subject LiteLLM_ConnectedAppSubject?
 		user_id    String @id
     user_alias String? 
     team_id    String?
@@ -1007,6 +1009,143 @@ model LiteLLM_UserNotifications {
   models              String[]
   justification       String
   status              String // approved, disapproved, pending
+}
+
+model LiteLLM_ConnectedAppGateway {
+  singleton Boolean @id @default(true)
+  instance_id String @unique @client.Uuid
+  issuer String?
+  resource String?
+  approved_config_digest String?
+  authorization_revision BigInt @default(0)
+  security_epoch BigInt @default(0)
+  clients LiteLLM_ConnectedAppClient[]
+  replay_claims LiteLLM_ConnectedAppReplayClaim[]
+}
+
+model LiteLLM_ConnectedAppClient {
+  client_id String @id
+  gateway_id String @client.Uuid
+  installation_id String @unique @client.Uuid
+  redirect_uri String
+  allowed_scopes String[]
+  allowed_team_ids Json
+  allow_personal_context Boolean @default(false)
+  dpop_jwk Json
+  dpop_jkt String
+  disabled_at DateTime? @client.Timestamptz
+  created_at DateTime @default(now()) @client.Timestamptz
+  gateway LiteLLM_ConnectedAppGateway @relation(fields: [gateway_id], references: [instance_id], onDelete: Restrict)
+  keys LiteLLM_ConnectedAppClientKey[]
+  codes LiteLLM_ConnectedAppCode[]
+  grants LiteLLM_ConnectedAppGrant[]
+}
+
+model LiteLLM_ConnectedAppClientKey {
+  client_id String
+  jkt String
+  jwk Json
+  retires_at DateTime? @client.Timestamptz
+  client LiteLLM_ConnectedAppClient @relation(fields: [client_id], references: [client_id], onDelete: Cascade)
+  @@id([client_id, jkt])
+}
+
+model LiteLLM_ConnectedAppSubject {
+  user_id String @id
+  subject_id String @unique @client.Uuid
+  user LiteLLM_UserTable @relation(fields: [user_id], references: [user_id], onDelete: Cascade, onUpdate: Restrict)
+  codes LiteLLM_ConnectedAppCode[]
+  grants LiteLLM_ConnectedAppGrant[]
+}
+
+model LiteLLM_ConnectedAppTeam {
+  team_id String @id
+  incarnation_id String @unique @client.Uuid
+  team LiteLLM_TeamTable @relation(fields: [team_id], references: [team_id], onDelete: Cascade, onUpdate: Restrict)
+  codes LiteLLM_ConnectedAppCode[]
+  grants LiteLLM_ConnectedAppGrant[]
+}
+
+model LiteLLM_ConnectedAppCode {
+  code_hash Bytes @id
+  client_id String
+  subject_id String @client.Uuid
+  team_incarnation_id String? @client.Uuid
+  redirect_uri String
+  issuer String
+  resource String
+  scopes String[]
+  dpop_jkt String
+  pkce_challenge String
+  security_epoch BigInt
+  expires_at DateTime @client.Timestamptz
+  consumed_at DateTime? @client.Timestamptz
+  invalidated_at DateTime? @client.Timestamptz
+  client LiteLLM_ConnectedAppClient @relation(fields: [client_id], references: [client_id], onDelete: Cascade)
+  subject LiteLLM_ConnectedAppSubject @relation(fields: [subject_id], references: [subject_id], onDelete: Cascade, onUpdate: Restrict)
+  team LiteLLM_ConnectedAppTeam? @relation(fields: [team_incarnation_id], references: [incarnation_id], onDelete: Cascade, onUpdate: Restrict)
+  @@index([client_id])
+  @@index([subject_id, team_incarnation_id])
+  @@index([team_incarnation_id])
+  @@index([expires_at])
+}
+
+model LiteLLM_ConnectedAppGrant {
+  grant_id String @id @client.Uuid
+  client_id String
+  subject_id String @client.Uuid
+  team_incarnation_id String? @client.Uuid
+  issuer String
+  resource String
+  scopes String[]
+  dpop_jkt String
+  security_epoch BigInt
+  refresh_hash Bytes @unique
+  created_at DateTime @default(now()) @client.Timestamptz
+  expires_at DateTime @client.Timestamptz
+  idle_expires_at DateTime @client.Timestamptz
+  revoked_at DateTime? @client.Timestamptz
+  client LiteLLM_ConnectedAppClient @relation(fields: [client_id], references: [client_id], onDelete: Cascade)
+  subject LiteLLM_ConnectedAppSubject @relation(fields: [subject_id], references: [subject_id], onDelete: Cascade, onUpdate: Restrict)
+  team LiteLLM_ConnectedAppTeam? @relation(fields: [team_incarnation_id], references: [incarnation_id], onDelete: Cascade, onUpdate: Restrict)
+  access_tokens LiteLLM_ConnectedAppAccessToken[]
+  @@index([client_id])
+  @@index([subject_id, team_incarnation_id])
+  @@index([team_incarnation_id])
+  @@index([expires_at])
+}
+
+model LiteLLM_ConnectedAppAccessToken {
+  token_hash Bytes @id
+  grant_id String @client.Uuid
+  expires_at DateTime @client.Timestamptz
+  grant LiteLLM_ConnectedAppGrant @relation(fields: [grant_id], references: [grant_id], onDelete: Cascade)
+  @@index([grant_id])
+  @@index([expires_at])
+}
+
+model LiteLLM_ConnectedAppReplayClaim {
+  gateway_id String @client.Uuid
+  kind String
+  key_or_client String
+  jti_digest Bytes
+  expires_at DateTime @client.Timestamptz
+  gateway LiteLLM_ConnectedAppGateway @relation(fields: [gateway_id], references: [instance_id], onDelete: Cascade)
+  @@id([gateway_id, kind, key_or_client, jti_digest])
+  @@index([expires_at])
+}
+
+model LiteLLM_ConnectedAppAudit {
+  event_id BigInt @id @default(autoincrement())
+  action String
+  actor_id String?
+  client_id String?
+  subject_id String? @client.Uuid
+  team_incarnation_id String? @client.Uuid
+  grant_id String? @client.Uuid
+  result String @default("success")
+  occurred_at DateTime @default(now()) @client.Timestamptz
+  @@index([occurred_at])
 }
 
 model LiteLLM_TeamMembership {
