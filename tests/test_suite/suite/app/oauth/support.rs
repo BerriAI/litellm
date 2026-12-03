@@ -69,11 +69,13 @@ impl IdGen for Ids {
     }
 }
 
-type FlowRows = Arc<Mutex<HashMap<(String, String), Vec<u8>>>>;
+/// A stored value and, when the store has a clock, the instant it stops being served.
+type FlowRows = Arc<Mutex<HashMap<(String, String), (Vec<u8>, Option<Timestamp>)>>>;
 
 #[derive(Clone, Default)]
 pub struct MemFlows {
     rows: FlowRows,
+    clock: Option<TestClock>,
 }
 
 fn kind_name(kind: FlowKind) -> String {
@@ -81,6 +83,21 @@ fn kind_name(kind: FlowKind) -> String {
 }
 
 impl MemFlows {
+    /// A store that stops serving a value once its time-to-live has passed on `clock`.
+    pub fn with_clock(clock: TestClock) -> MemFlows {
+        MemFlows {
+            rows: FlowRows::default(),
+            clock: Some(clock),
+        }
+    }
+
+    fn live(&self, expires: Option<Timestamp>) -> bool {
+        match (&self.clock, expires) {
+            (Some(clock), Some(at)) => clock.now() < at,
+            _ => true,
+        }
+    }
+
     pub fn holds(&self, kind: FlowKind) -> usize {
         let name = kind_name(kind);
         self.rows
@@ -93,7 +110,12 @@ impl MemFlows {
 
     /// Every stored value of every kind, for secret-leak scans.
     pub fn dump(&self) -> Vec<Vec<u8>> {
-        self.rows.lock().unwrap().values().cloned().collect()
+        self.rows
+            .lock()
+            .unwrap()
+            .values()
+            .map(|(value, _)| value.clone())
+            .collect()
     }
 }
 
@@ -103,30 +125,37 @@ impl FlowStore for MemFlows {
         kind: FlowKind,
         id: &str,
         value: &[u8],
-        _: Duration,
+        ttl: Duration,
     ) -> Result<(), SessionStoreError> {
+        let expires = self.clock.as_ref().and_then(|clock| {
+            jiff::SignedDuration::try_from(ttl)
+                .ok()
+                .and_then(|ttl| clock.now().checked_add(ttl).ok())
+        });
         self.rows
             .lock()
             .unwrap()
-            .insert((kind_name(kind), id.to_owned()), value.to_vec());
+            .insert((kind_name(kind), id.to_owned()), (value.to_vec(), expires));
         Ok(())
     }
 
     async fn take(&self, kind: FlowKind, id: &str) -> Result<Option<Vec<u8>>, SessionStoreError> {
-        Ok(self
+        let taken = self
             .rows
             .lock()
             .unwrap()
-            .remove(&(kind_name(kind), id.to_owned())))
+            .remove(&(kind_name(kind), id.to_owned()));
+        Ok(taken.and_then(|(value, expires)| self.live(expires).then_some(value)))
     }
 
     async fn peek(&self, kind: FlowKind, id: &str) -> Result<Option<Vec<u8>>, SessionStoreError> {
-        Ok(self
+        let found = self
             .rows
             .lock()
             .unwrap()
             .get(&(kind_name(kind), id.to_owned()))
-            .cloned())
+            .cloned();
+        Ok(found.and_then(|(value, expires)| self.live(expires).then_some(value)))
     }
 }
 
