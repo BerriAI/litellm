@@ -443,15 +443,14 @@ class TestPIIMaskingScenario:
         ]
 
     @pytest.mark.asyncio
-    @pytest.mark.parametrize("kept_text", [0, -1])
-    async def test_a_guardrail_returning_one_unchanged_text_keeps_every_copy(
-        self, kept_text: int
+    async def test_a_guardrail_returning_only_the_first_text_unchanged_keeps_every_copy(
+        self,
     ):
-        class SingleTextGuardrail(CustomGuardrail):
+        class FirstTextGuardrail(CustomGuardrail):
             async def apply_guardrail(
                 self, inputs: dict, request_data: dict, input_type: str, **kwargs
             ) -> dict:
-                return {"texts": [inputs["texts"][kept_text]]}
+                return {"texts": inputs["texts"][:1]}
 
         response = TranscriptionResponse(text="hello there. how are you")
         response["polished_text"] = "Hello there. How are you?"
@@ -469,10 +468,31 @@ class TestPIIMaskingScenario:
         before = response.model_dump_json()
 
         result = await OpenAIAudioTranscriptionHandler().process_output_response(
-            response, SingleTextGuardrail(guardrail_name="scan_one")
+            response, FirstTextGuardrail(guardrail_name="scan_first")
         )
 
         assert result.model_dump_json() == before
+
+    @pytest.mark.asyncio
+    async def test_a_mask_equal_to_another_copy_is_still_applied(self):
+        class BlankEveryTextGuardrail(CustomGuardrail):
+            async def apply_guardrail(
+                self, inputs: dict, request_data: dict, input_type: str, **kwargs
+            ) -> dict:
+                return {"texts": ["" for _ in inputs["texts"]]}
+
+        response = TranscriptionResponse(text="call 555-1234")
+        response["segments"] = [{"id": 0, "start": 0.0, "end": 1.0, "text": ""}]
+        response["words"] = [
+            {"word": "call", "start": 0.0, "end": 0.4},
+            {"word": "555-1234", "start": 0.4, "end": 1.0},
+        ]
+
+        result = await OpenAIAudioTranscriptionHandler().process_output_response(
+            response, BlankEveryTextGuardrail(guardrail_name="blank_all")
+        )
+
+        assert "555-1234" not in result.model_dump_json()
 
     @pytest.mark.asyncio
     async def test_a_guardrail_returning_no_texts_leaves_the_transcript_unchanged(self):
