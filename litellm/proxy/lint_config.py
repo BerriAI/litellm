@@ -298,7 +298,9 @@ def _type_findings(model: type[BaseModel], section: Mapping[str, object], path: 
             yield Finding("warning", (*path, *detail["loc"]), f"unexpected value: {detail['msg']}")
 
 
-def _strings(value: object, path: PathKey, ancestors: frozenset[int] = frozenset()) -> Iterator[tuple[PathKey, str]]:
+def _config_strings(
+    value: object, path: PathKey, ancestors: frozenset[int] = frozenset()
+) -> Iterator[tuple[PathKey, str]]:
     if isinstance(value, str):
         yield (path, value)
         return
@@ -308,15 +310,15 @@ def _strings(value: object, path: PathKey, ancestors: frozenset[int] = frozenset
     as_mapping: Final = _mapping(value)
     if as_mapping is not None:
         for key, item in as_mapping.items():
-            yield from _strings(item, (*path, key), inside)
+            yield from _config_strings(item, (*path, key), inside)
         return
     for index, item in enumerate(_sequence(value) or ()):
-        yield from _strings(item, (*path, index), inside)
+        yield from _config_strings(item, (*path, index), inside)
 
 
 def _env_findings(config: Mapping[str, object], environ: Mapping[str, str]) -> Iterator[Finding]:
     declared: Final = _mapping(config.get("environment_variables")) or {}
-    for path, value in _strings(config, ()):
+    for path, value in _config_strings(config, ()):
         name = value.removeprefix(_ENV_PREFIX)
         if value.startswith(_ENV_PREFIX) and name not in environ and name not in declared:
             yield Finding("warning", path, f"environment variable {name} is not set")

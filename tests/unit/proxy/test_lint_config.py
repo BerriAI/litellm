@@ -2,9 +2,11 @@ import fnmatch
 import importlib.util
 import os
 import re
+import runpy
 import sys
 import tomllib
 from contextvars import ContextVar
+from importlib.machinery import ModuleSpec
 from pathlib import Path
 from typing import Final, cast
 
@@ -218,6 +220,20 @@ def test_typo_of_a_gateway_only_general_setting_suggests_that_setting(tmp_path: 
     ]
 
 
+def test_old_checkout_command_runs_the_same_linter(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    config_path: Final = tmp_path / "config.yaml"
+    config_path.write_text("general_settings:\n  database_statment_timeout: 5\n", encoding="utf-8")
+    monkeypatch.setattr(sys, "argv", ["lint_config", "--strict", str(config_path)])
+    with pytest.raises(SystemExit) as exited:
+        runpy.run_module("litellm.scripts.lint_config", run_name="__main__")
+    old_command_output: Final = capsys.readouterr().out
+    new_command_exit_code: Final = main(["--strict", str(config_path)])
+    assert 'did you mean "database_statement_timeout"?' in old_command_output
+    assert (exited.value.code, old_command_output) == (new_command_exit_code, capsys.readouterr().out)
+
+
 _WHEEL_EXCLUDES_WHILE_LINTING: Final[ContextVar[tuple[str, ...]]] = ContextVar("wheel_excludes", default=())
 
 
@@ -240,6 +256,20 @@ def _left_out_of_the_wheel(path: Path, excludes: tuple[str, ...]) -> bool:
     )
 
 
+def _spec_locations(spec: object) -> tuple[str, ...]:
+    if not isinstance(spec, ModuleSpec):
+        return ()
+    return (*((spec.origin,) if spec.origin else ()), *(spec.submodule_search_locations or ()))
+
+
+def _imported_modules_the_wheel_leaves_out(excludes: tuple[str, ...]) -> tuple[str, ...]:
+    return tuple(
+        name
+        for name, module in tuple(sys.modules.items())
+        if any(_left_out_of_the_wheel(Path(where).resolve(), excludes) for where in _spec_locations(module.__spec__))
+    )
+
+
 def _refuse_data_files_the_wheel_leaves_out(event: str, args: tuple[object, ...]) -> None:
     excludes: Final = _WHEEL_EXCLUDES_WHILE_LINTING.get()
     opened: Final = args[0] if event == "open" and args else None
@@ -253,7 +283,7 @@ def _refuse_data_files_the_wheel_leaves_out(event: str, args: tuple[object, ...]
 sys.addaudithook(_refuse_data_files_the_wheel_leaves_out)
 
 
-def test_the_linter_and_the_data_files_it_reads_ship_in_the_wheel(
+def test_the_linter_and_every_file_it_reads_or_imports_ship_in_the_wheel(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     excludes: Final = _wheel_excludes()
@@ -269,6 +299,8 @@ def test_the_linter_and_the_data_files_it_reads_ship_in_the_wheel(
         "litellm_settings:\n  drop_paramz: true\ngeneral_settings:\n  database_statment_timeout: 5\n",
         encoding="utf-8",
     )
+    for name in _imported_modules_the_wheel_leaves_out(excludes):
+        monkeypatch.delitem(sys.modules, name)
     token: Final = _WHEEL_EXCLUDES_WHILE_LINTING.set(excludes)
     try:
         spec.loader.exec_module(fresh_linter)
@@ -278,6 +310,7 @@ def test_the_linter_and_the_data_files_it_reads_ship_in_the_wheel(
         ]
     finally:
         _WHEEL_EXCLUDES_WHILE_LINTING.reset(token)
+    assert _imported_modules_the_wheel_leaves_out(excludes) == ()
     assert findings == [
         'config.yaml:2: warning: litellm_settings.drop_paramz: unknown key, did you mean "drop_params"?',
         "config.yaml:4: warning: general_settings.database_statment_timeout: unknown key, "
