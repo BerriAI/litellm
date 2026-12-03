@@ -2643,6 +2643,8 @@ class ConfigGeneralSettings(LiteLLMPydanticObjectBase):
     Documents all the fields supported by `general_settings` in config.yaml
     """
 
+    enable_connected_apps: bool = False
+
     ldap_sync: LDAPSyncSettings | None = Field(
         None,
         description="Periodically synchronize LDAP groups to teams and existing users' memberships. Requires Redis.",

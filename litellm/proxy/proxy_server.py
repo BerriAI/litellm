@@ -828,6 +828,7 @@ from litellm.proxy.management_endpoints.common_utils import (  # noqa: F401, RUF
     user_api_key_has_admin_view,
     user_has_admin_privileges,
 )
+from litellm.proxy.management_endpoints.connected_apps import router as connected_apps_router
 from litellm.proxy.management_endpoints.coordination_redis_endpoints import (
     get_persisted_coordination_redis_settings,
 )
@@ -23472,6 +23473,7 @@ app.include_router(debugging_endpoints_router)
 app.include_router(rust_control_plane_router)
 app.include_router(ui_crud_endpoints_router)
 app.include_router(moyai_router)
+app.include_router(connected_apps_router)
 app.include_router(user_banner_endpoints_router)
 app.include_router(latest_release_endpoints_router)
 app.include_router(reference_rates_endpoints_router)
