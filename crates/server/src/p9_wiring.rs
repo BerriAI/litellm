@@ -10,7 +10,8 @@ use litellm_api_http::a2a::{self, A2aApi};
 use litellm_api_http::admin::{
     agent_identity, agents, beta_headers, claude_code_plugins, compliance as admin_compliance,
     mcp_settings, memories, policies, policy_templates, prompts, provider_budgets, router_insight,
-    router_profiles, sandbox, search_tools, skills, subscription_accounts, vector_stores,
+    router_profiles, sandbox, search_tools, shadow_evals, skills, subscription_accounts,
+    vector_stores,
     workflows as admin_workflows,
 };
 use litellm_api_http::claude_code::{self, MarketplaceApi};
@@ -61,6 +62,7 @@ use litellm_app::router::smart::Embedder;
 use litellm_app::router::smart::adaptive::AdaptiveAccumulator;
 use litellm_app::router::smart::admin::RouterProfileAdmin;
 use litellm_app::router::smart::insight::RouterProfileInsight;
+use litellm_app::router::smart::shadow_evals::ShadowEvalAdmin;
 use litellm_app::sandbox::{
     HarnessTurns, SandboxBilling, SessionConfig, SessionParts, SessionService,
 };
@@ -89,6 +91,7 @@ use litellm_infra_postgres::memories::PgMemoryRepo;
 use litellm_infra_postgres::provider_budgets::PgProviderBudgetRepo;
 use litellm_infra_postgres::search_tools::PgSearchToolRepo;
 use litellm_infra_postgres::settings::PgSettingsRepo;
+use litellm_infra_postgres::shadow_evals::PgShadowEvalAdminRepo;
 use litellm_infra_postgres::skills::PgSkillRepo;
 use litellm_infra_postgres::smart_insight::PgSmartInsightRepo;
 use litellm_infra_postgres::spend_admin::PgSpendReadRepo;
@@ -676,6 +679,15 @@ pub(crate) fn admin_routes(parts: AdminParts<'_>) -> Router {
         )),
         identity.edge(),
     );
+    let shadow_eval_routes = shadow_evals::router(
+        identity.admin_auth(),
+        Arc::new(ShadowEvalAdmin::new(
+            PgShadowEvalAdminRepo::new(pools),
+            UlidGen,
+            SystemClock,
+        )),
+        identity.edge(),
+    );
     let identity_routes = agent_identity::router(
         identity.admin_auth(),
         Arc::new(AgentIdentityAdmin::new(
@@ -713,6 +725,7 @@ pub(crate) fn admin_routes(parts: AdminParts<'_>) -> Router {
         .merge(subscription_routes)
         .merge(router_profile_routes)
         .merge(router_insight_routes)
+        .merge(shadow_eval_routes)
         .merge(identity_routes)
         .merge(provider_budget_routes)
         .merge(beta_header_routes)

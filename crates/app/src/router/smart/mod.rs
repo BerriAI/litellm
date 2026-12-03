@@ -6,6 +6,7 @@ pub mod embeddings_job;
 pub mod insight;
 pub mod rollup;
 pub mod semantic;
+pub mod shadow_evals;
 
 use std::time::Duration;
 
