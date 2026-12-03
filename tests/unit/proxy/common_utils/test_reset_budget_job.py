@@ -4775,7 +4775,7 @@ class _EndUserLedger:
                 litellm_customerteamtable=MockTable(),
                 litellm_customermembertable=types.SimpleNamespace(find_many=self._find_members),
                 batch_=self._batch,
-                query_raw=lambda _query, _budget_ids: _async_value([]),  # no key names a default end-user tier
+                query_raw=lambda _query, _budget_ids: _async_value([]),
             ),
             get_data=self._due_budgets,
         )
@@ -5756,7 +5756,7 @@ async def test_reset_budget_endusers_are_zeroed_with_the_budget_window_advance(f
     )
 
     prisma_client: Final = MagicMock()
-    prisma_client.writer_db.query_raw = AsyncMock(return_value=[])  # no key names a default end-user tier
+    prisma_client.writer_db.query_raw = AsyncMock(return_value=[])
 
     async def get_data_mock(
         *, table_name: str, query_type: str, reset_at: datetime, limit: int, expires: datetime | None = None
@@ -5819,7 +5819,7 @@ async def test_reset_budget_continues_other_categories_on_failure(frozen_reset_c
     )
 
     prisma_client: Final = MagicMock()
-    prisma_client.writer_db.query_raw = AsyncMock(return_value=[])  # no key names a default end-user tier
+    prisma_client.writer_db.query_raw = AsyncMock(return_value=[])
 
     async def fake_get_data(
         *, table_name: str, query_type: str, reset_at: datetime, limit: int, expires: datetime | None = None
@@ -6277,7 +6277,7 @@ async def test_service_logger_endusers_success():
         return []
 
     prisma_client = MagicMock()
-    prisma_client.writer_db.query_raw = AsyncMock(return_value=[])  # no key names a default end-user tier
+    prisma_client.writer_db.query_raw = AsyncMock(return_value=[])
     prisma_client.get_data = AsyncMock(side_effect=fake_get_data)
     prisma_client.update_data = AsyncMock()
     batch_calls = _wire_batcher_for_test(prisma_client)
@@ -6341,7 +6341,7 @@ async def test_service_logger_endusers_failure():
         return []
 
     prisma_client = MagicMock()
-    prisma_client.writer_db.query_raw = AsyncMock(return_value=[])  # no key names a default end-user tier
+    prisma_client.writer_db.query_raw = AsyncMock(return_value=[])
     prisma_client.get_data = AsyncMock(side_effect=fake_get_data)
     prisma_client.update_data = AsyncMock()
     _wire_batcher_for_test(prisma_client, fail_commit=True)
@@ -6408,7 +6408,7 @@ async def test_reset_budget_for_litellm_team_members_called():
     prisma_client.get_data = AsyncMock(side_effect=fake_get_data)
     prisma_client.update_data = AsyncMock()
     prisma_client.db = MagicMock()
-    prisma_client.writer_db.query_raw = AsyncMock(return_value=[])  # no key names a default end-user tier
+    prisma_client.writer_db.query_raw = AsyncMock(return_value=[])
     batch_calls = _wire_batcher_for_test(prisma_client)
     _wire_cascade_reads_for_test(prisma_client)
 
