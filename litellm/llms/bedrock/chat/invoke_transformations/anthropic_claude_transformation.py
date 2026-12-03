@@ -291,11 +291,11 @@ class AmazonAnthropicClaudeConfig(AmazonInvokeConfig, AnthropicConfig):
 
         self._convert_document_url_sources_to_base64(_anthropic_request)
         needs_context_window_clamp: Final = "max_tokens" not in with_extra_body_fields(optional_params) and (
-            AnthropicModelInfo.supports_model_capability(
+            AnthropicModelInfo._get_exact_model_capability(
                 _bedrock_capability_base_model(model, _LITELLM_PARAMS.validate_python(litellm_params)),
                 "supports_model_context_window_exceeded_beta",
-                "bedrock",
             )
+            is True
         )
         beta_list: Final = self._compute_bedrock_invoke_beta_headers(
             model=model,

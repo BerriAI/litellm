@@ -2554,7 +2554,6 @@ def test_bedrock_invoke_claude_context_window_clamp_beta_follows_the_cost_map_fl
         base_model,
         {**litellm.model_cost[base_model], "supports_model_context_window_exceeded_beta": flag},
     )
-    litellm.get_model_info.cache_clear()
 
     body: Final = AmazonAnthropicClaudeConfig().transform_request(
         model=f"invoke/us.{base_model}",
