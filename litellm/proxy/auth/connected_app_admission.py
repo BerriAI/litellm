@@ -17,7 +17,7 @@ from litellm.proxy.auth.connected_app_oauth import (
     resource_error,
 )
 from litellm.proxy.auth.connected_app_proofs import InvalidProof
-from litellm.proxy.db.connected_app_model_policy import ConnectedModelPolicy, read_model_policy
+from litellm.proxy.db.connected_app_model_policy import ConnectedModelPolicy, read_model_policy, registry_generation
 from litellm.proxy.db.connected_app_tokens import InvalidGrant, check_access_revision, read_access_identity
 from litellm.proxy.db.connected_apps import ConnectedAppPolicyUnavailable
 from litellm.types.proxy.auth.special_headers import SpecialHeaders
@@ -57,6 +57,13 @@ class ConnectedDecision:
     admission_expires_at: str
     model_policy: ConnectedModelPolicy | None
     local_deadline: float
+
+    @property
+    def registry_generation(self) -> str:
+        digest: Final = self.record.get("approved_config_digest")
+        if self.model_policy is None or not isinstance(digest, str) or not digest:
+            raise ConnectedAppPolicyUnavailable("No approved connected registry generation")
+        return registry_generation(self.model_policy.registry_generation, digest)
 
     def require_unexpired(self, now: float) -> None:
         if now >= self.local_deadline:

@@ -1,3 +1,6 @@
+from dataclasses import dataclass, field
+from hashlib import sha256
+from json import dumps
 from typing import TYPE_CHECKING, Final
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator
@@ -5,7 +8,9 @@ from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_valida
 from litellm.proxy.db.connected_apps import ConnectedAppPolicyUnavailable
 
 if TYPE_CHECKING:
-    from collections.abc import Mapping
+    from collections.abc import Mapping, Sequence
+
+    from prisma.models import LiteLLM_ProxyModelTable
 
     from litellm.proxy.db.prisma_client import PrismaTransaction
 
@@ -47,6 +52,22 @@ class ConnectedModelPolicy(BaseModel):
     registry_generation: str = Field(repr=False)
 
 
+@dataclass(frozen=True, slots=True)
+class ConnectedRegistryRows:
+    database_generation: str
+    models: "Sequence[LiteLLM_ProxyModelTable]" = field(repr=False)
+    credentials: "Sequence[Mapping[str, object]]" = field(repr=False)
+    router_settings: object = field(repr=False)
+
+
+def registry_input_digest(value: object) -> str:
+    return sha256(dumps(value, sort_keys=True, separators=(",", ":"), allow_nan=False).encode()).hexdigest()
+
+
+def registry_generation(database_generation: str, startup_config_digest: str) -> str:
+    return registry_input_digest((database_generation, startup_config_digest))
+
+
 _REGISTRY_GENERATION: Final = """
     SELECT encode(sha256(convert_to(jsonb_build_array(
         (SELECT jsonb_agg(to_jsonb(m) ORDER BY m.model_id) FROM "LiteLLM_ProxyModelTable" m),
@@ -67,13 +88,19 @@ async def read_registry_generation(tx: "PrismaTransaction") -> str:
     return generation
 
 
-async def read_registry_models(tx: "PrismaTransaction") -> tuple[str, tuple["Mapping[str, object]", ...]]:
+async def read_registry_rows(tx: "PrismaTransaction") -> ConnectedRegistryRows:
     generation: Final = await read_registry_generation(tx)
-    rows: Final = await tx.query_raw(
-        """SELECT model_id, model_name, litellm_params, model_info, blocked
-           FROM "LiteLLM_ProxyModelTable" ORDER BY model_id"""
+    models: Final = await tx.litellm_proxymodeltable.find_many()
+    credentials: Final = await tx.query_raw(
+        """SELECT credential_name, display_name, credential_values, COALESCE(credential_info, '{}'::jsonb)
+                  AS credential_info FROM "LiteLLM_CredentialsTable" ORDER BY credential_name"""
     )
-    return generation, tuple(rows)
+    settings: Final = await tx.query_first(
+        """SELECT param_value FROM "LiteLLM_Config" WHERE param_name = 'router_settings'"""
+    )
+    return ConnectedRegistryRows(
+        generation, tuple(models), tuple(credentials), settings["param_value"] if settings else None
+    )
 
 
 async def read_model_policy(tx: "PrismaTransaction", *, user_id: str, team_id: str | None) -> ConnectedModelPolicy:

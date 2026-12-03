@@ -14,7 +14,7 @@ import pytest_asyncio
 from cryptography.hazmat.primitives.asymmetric import ec
 
 from litellm.proxy.auth.connected_app_proofs import sha256_b64
-from litellm.proxy.db.connected_app_model_policy import read_model_policy
+from litellm.proxy.db.connected_app_model_policy import read_model_policy, read_registry_rows, registry_generation
 from litellm.proxy.db.connected_app_tokens import (
     InvalidGrant,
     authenticate_client,
@@ -115,6 +115,10 @@ def test_policy_revisions_commit_with_changes_and_ignore_spend(database: str) ->
 async def test_connected_primary_model_policy_reads_selected_team_and_optional_limits(database: str) -> None:
     from prisma import Prisma
 
+    import litellm
+    from litellm.proxy.proxy_server import ProxyConfig
+    from litellm.router_api import ChangeSet
+
     with psycopg.connect(database) as conn:
         conn.execute(
             """ALTER TABLE "LiteLLM_UserTable"
@@ -130,8 +134,12 @@ async def test_connected_primary_model_policy_reads_selected_team_and_optional_l
                CREATE TABLE "LiteLLM_AccessGroupTable" (
                    access_group_id text, access_model_names text[], assigned_team_ids text[]);
                CREATE TABLE "LiteLLM_ModelTable" (id integer, aliases jsonb);
-               CREATE TABLE "LiteLLM_ProxyModelTable" (model_id text, model_name text);
-               CREATE TABLE "LiteLLM_CredentialsTable" (credential_name text);
+               CREATE TABLE "LiteLLM_ProxyModelTable" (
+                   model_id text PRIMARY KEY, model_name text, litellm_params jsonb, model_info jsonb, blocked bool,
+                   created_at timestamp DEFAULT now(), created_by text DEFAULT 'admin',
+                   updated_at timestamp DEFAULT now(), updated_by text DEFAULT 'admin');
+               CREATE TABLE "LiteLLM_CredentialsTable" (
+                   credential_name text, display_name text, credential_values jsonb, credential_info jsonb);
                CREATE TABLE "LiteLLM_Config" (param_name text, param_value jsonb);
                CREATE TABLE "LiteLLM_ConfigOverrides" (config_type text, config_value jsonb);
                INSERT INTO "LiteLLM_AccessGroupTable" VALUES ('group', ARRAY['group-model'], ARRAY['t']);
@@ -143,6 +151,7 @@ async def test_connected_primary_model_policy_reads_selected_team_and_optional_l
         repository = ConnectedAppRepository(cast(PrismaClient, Writer(db)))
         async with repository.transaction(issuance=True) as tx:
             original = await read_model_policy(tx, user_id="u", team_id="t")
+            registry_before = await read_registry_rows(tx)
         assert (original.user_id, original.team_id, original.member) == ("u", "t", None)
         assert original.aliases == {"alias": "allowed-model"}
         assert original.access_group_models == ("group-model",)
@@ -151,10 +160,36 @@ async def test_connected_primary_model_policy_reads_selected_team_and_optional_l
             conn.execute(
                 """INSERT INTO "LiteLLM_BudgetTable" VALUES ('member-budget', 25.0, ARRAY['allowed-model'], 6);
                    INSERT INTO "LiteLLM_TeamMembership" VALUES ('u', 't', 'member-budget', 3.0);
-                   INSERT INTO "LiteLLM_ProxyModelTable" VALUES ('deployment', 'allowed-model');"""
+                   INSERT INTO "LiteLLM_ProxyModelTable" (model_id, model_name, litellm_params, model_info, blocked)
+                   VALUES ('deployment', 'allowed-model', '{"model":"openai/example"}', '{}', false);
+                   INSERT INTO "LiteLLM_CredentialsTable" VALUES ('provider', NULL, '{}', '{}');
+                   INSERT INTO "LiteLLM_Config" VALUES ('router_settings', '{"num_retries": 0}');"""
             )
         async with repository.transaction(issuance=True) as tx:
             changed = await read_model_policy(tx, user_id="u", team_id="t")
+            registry_after = await read_registry_rows(tx)
+        assert registry_before.models == registry_before.credentials == ()
+        assert registry_before.database_generation == original.registry_generation
+        assert registry_after.database_generation == changed.registry_generation
+        assert tuple(model.model_id for model in registry_after.models) == ("deployment",)
+        assert tuple(credential["credential_name"] for credential in registry_after.credentials) == ("provider",)
+        assert registry_after.router_settings == {"num_retries": 0}
+        proxy_config = ProxyConfig()
+        proxy_config.connected_startup_digest = "startup-digest"
+        router = litellm.Router(model_list=[], ignore_invalid_deployments=False)
+        original_credentials = litellm.credential_list
+        try:
+            await proxy_config._reconcile_connected_registry(cast(PrismaClient, Writer(db)), router, load_models=True)
+            assert proxy_config.loaded_connected_generation(router) == registry_generation(
+                changed.registry_generation, "startup-digest"
+            )
+            assert router.registry().deployment("deployment") is not None
+            assert [credential.credential_name for credential in litellm.credential_list] == ["provider"]
+            router.apply(ChangeSet(delete=("deployment",)))
+            assert proxy_config.loaded_connected_generation(router) is None
+        finally:
+            litellm.credential_list = original_credentials
+            router.retire()
         assert changed.member is not None
         assert (changed.member.models, changed.member.rpm_limit, changed.member.max_budget, changed.member.spend) == (
             ("allowed-model",),

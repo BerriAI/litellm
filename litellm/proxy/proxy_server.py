@@ -721,6 +721,8 @@ from litellm.proxy.config_resolvers.settings_rules import (
 from litellm.proxy.config_resolvers.sso import SSO_FIELD_ENV_VARS
 from litellm.proxy.container_endpoints.endpoints import router as container_router
 from litellm.proxy.credential_endpoints.endpoints import router as credential_router
+from litellm.proxy.db.connected_app_model_policy import read_registry_rows, registry_generation, registry_input_digest
+from litellm.proxy.db.connected_apps import ConnectedAppPolicyUnavailable, ConnectedAppRepository
 from litellm.proxy.db.connection_budget import (
     configure_pool_budget_from_settings,
     rust_connections,
@@ -5888,6 +5890,9 @@ class ProxyConfig:
 
     def __init__(self) -> None:
         self.config: Mapping[str, object] = MappingProxyType({})
+        self.connected_startup_digest: str | None = None
+        self.connected_startup_credentials: tuple[CredentialItem, ...] = ()
+        self.connected_loaded_registry: tuple[Router, int, str, str] | None = None
         self.auto_router_db_catalog: tuple[AutoRouterCatalogEntry, ...] | None = None
         self._last_semantic_filter_config: object = None
         self._last_websearch_interception_config: dict[str, object] | None = None
@@ -6795,6 +6800,13 @@ class ProxyConfig:
             config_passthrough_endpoints
 
         config: Final[dict] = await self.get_config(config_file_path=config_file_path)
+        self.connected_loaded_registry = None
+        self.connected_startup_digest = None
+        if _as_settings_mapping(config.get("general_settings")).get("enable_connected_apps") is True:
+            try:
+                self.connected_startup_digest = registry_input_digest(config)
+            except (TypeError, ValueError):
+                verbose_proxy_logger.warning("Cannot fingerprint connected app startup configuration")
 
         self._warn_on_misplaced_jwt_keys(config=config)
 
@@ -7613,6 +7625,9 @@ class ProxyConfig:
 
         ## CREDENTIALS
         credential_list_dict: Final = self.load_credential_list(config=config)
+        self.connected_startup_credentials = tuple(
+            credential.model_copy(deep=True) for credential in credential_list_dict
+        )
         litellm.credential_list = credential_list_dict
 
         ## NON-LLM CONFIGS eg. MCP tools, vector stores, etc.
@@ -8351,6 +8366,9 @@ class ProxyConfig:
             if db_router_settings is not None and db_router_settings.param_value is not None
             else _EMPTY_SETTINGS_MAPPING
         )
+        self._apply_db_router_settings(llm_router, db_values)
+
+    def _apply_db_router_settings(self, llm_router: Router, db_values: Mapping[str, SettingsJsonValue]) -> None:
         previous_content_policy_rules: Final = self.router_settings.resolved().get("content_policy_fallbacks")
         self.router_settings.apply_db_row("router_settings", db_values)
         combined_router_settings: Final = self.router_settings.resolved()
@@ -8841,6 +8859,93 @@ class ProxyConfig:
 
     _get_models_from_db = get_models_from_db
 
+    @staticmethod
+    def _connected_credential_digest() -> str:
+        return registry_input_digest([credential.model_dump(mode="json") for credential in litellm.credential_list])
+
+    def loaded_connected_generation(self, router: Router) -> str | None:
+        loaded: Final = self.connected_loaded_registry
+        if loaded is None:
+            return None
+        loaded_router, version, credentials, generation = loaded
+        if router is not loaded_router or router.registry().version != version:
+            return None
+        try:
+            return generation if self._connected_credential_digest() == credentials else None
+        except (TypeError, ValueError):
+            return None
+
+    async def _reconcile_connected_registry(
+        self, prisma_client: PrismaClient, router: Router, *, load_models: bool
+    ) -> frozenset[str]:
+        startup_digest: Final = self.connected_startup_digest
+        self.connected_loaded_registry = None
+        if startup_digest is None:
+            raise ConnectedAppPolicyUnavailable("No connected startup configuration")
+
+        async with ConnectedAppRepository(prisma_client).transaction(issuance=True) as tx:
+            source: Final = await read_registry_rows(tx)
+
+        credentials: Final = {
+            credential.credential_name: credential.model_copy(deep=True)
+            for credential in self.connected_startup_credentials
+        }
+        db_credentials: Final = tuple(self.decrypt_credentials(dict(credential)) for credential in source.credentials)
+        deployments: Final = (
+            tuple(
+                Deployment.model_validate(deployment)
+                for deployment in self.decrypt_model_list_from_db(
+                    [row.model_copy(update={"model_info": row.model_info or {}}, deep=True) for row in source.models]
+                )
+            )
+            if load_models
+            else ()
+        )
+        if load_models and len(deployments) != len(source.models):
+            raise ConnectedAppPolicyUnavailable("Incomplete connected model registry load")
+        registry: Final = router.registry()
+        existing: Final = tuple(Deployment.model_validate(item) for item in registry.deployments())
+        desired_ids: Final = frozenset(item.model_info.id for item in deployments)
+        deleted_ids: Final = (
+            tuple(
+                item.model_info.id
+                for item in existing
+                if item.model_info.db_model and item.model_info.id not in desired_ids and item.model_info.id is not None
+            )
+            if load_models
+            else ()
+        )
+        litellm.credential_list = list(
+            {
+                **credentials,
+                **{credential.credential_name: credential for credential in db_credentials},
+            }.values()
+        )
+        self._apply_db_router_settings(router, _as_settings_mapping(source.router_settings))
+        router.apply(ChangeSet(upsert=deployments, delete=deleted_ids))
+        for expected in deployments:
+            model_id: Final = expected.model_info.id
+            actual: Final = registry.deployment(model_id) if model_id is not None else None
+            if (
+                actual is None
+                or actual.model_name != expected.model_name
+                or actual.litellm_params != expected.litellm_params
+                or actual.model_info.blocked != expected.model_info.blocked
+            ):
+                raise ConnectedAppPolicyUnavailable("Router did not install its connected model snapshot")
+        self.auto_router_db_catalog = build_auto_router_catalog(source.models)
+        self.connected_loaded_registry = (
+            router,
+            registry.version,
+            self._connected_credential_digest(),
+            registry_generation(source.database_generation, startup_digest),
+        )
+        return frozenset(
+            item.model_info.id
+            for item in (*existing, *deployments)
+            if item.model_info.id is not None and item.model_info.id not in deleted_ids
+        )
+
     async def add_deployment(
         self,
         prisma_client: PrismaClient,
@@ -8908,12 +9013,19 @@ class ProxyConfig:
             )
 
             load_models: Final = self._should_load_db_object(object_type="models")
-            new_models: Final = await self.get_models_from_db(prisma_client=prisma_client) if load_models else None
-            await self.get_credentials(prisma_client=prisma_client)
-            if load_models:
-                still_desired_ids = await self._update_llm_router(
-                    new_models=new_models, proxy_logging_obj=proxy_logging_obj
+            self.connected_loaded_registry = None
+            if general_settings.get("enable_connected_apps") is True and llm_router is not None:
+                still_desired_ids = await self._reconcile_connected_registry(
+                    prisma_client, llm_router, load_models=load_models
                 )
+                llm_model_list = llm_router.registry().deployments()
+            else:
+                new_models: Final = await self.get_models_from_db(prisma_client=prisma_client) if load_models else None
+                await self.get_credentials(prisma_client=prisma_client)
+                if load_models:
+                    still_desired_ids = await self._update_llm_router(
+                        new_models=new_models, proxy_logging_obj=proxy_logging_obj
+                    )
 
             db_general_settings: Final[_ConfigParamRow | None] = await get_config_param(
                 prisma_client, "general_settings"
