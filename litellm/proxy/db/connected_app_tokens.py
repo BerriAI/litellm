@@ -52,7 +52,9 @@ def credential_digest(namespace: Credential, token: str) -> str:
 
 
 async def _primary_now(tx: "PrismaTransaction") -> int:
-    timing: Final = await tx.query_first("SELECT floor(extract(epoch FROM clock_timestamp()))::bigint AS seconds")
+    timing: Final = await tx.query_first(
+        "SELECT floor(extract(epoch FROM pg_catalog.clock_timestamp()))::bigint AS seconds"
+    )
     if timing is None or not isinstance(timing["seconds"], int):
         raise ConnectedAppPolicyUnavailable("Primary clock is unavailable")
     return timing["seconds"]

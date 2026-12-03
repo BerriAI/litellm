@@ -77,6 +77,16 @@ def database() -> Iterator[str]:
         yield dsn
 
 
+def test_connected_storage_migrations_can_be_replayed(database: str) -> None:
+    with psycopg.connect(database) as conn:
+        conn.execute(_MIGRATION.read_text(), prepare=False)
+        conn.execute(
+            (_MIGRATION.parent.parent / "20261203000000_connected_app_browser/migration.sql").read_text(),
+            prepare=False,
+        )
+        assert conn.execute('SELECT user_id FROM "LiteLLM_UserTable"').fetchall() == [("u",)]
+
+
 @pytest.mark.asyncio
 async def test_local_qualification_pins_the_startup_digest(database: str, monkeypatch: pytest.MonkeyPatch) -> None:
     from prisma import Prisma
