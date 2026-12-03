@@ -32,7 +32,7 @@ def test_search_maps_unified_params_and_keeps_seltz_fields(respx_mock: respx.Moc
             "documents": [
                 {
                     "url": "https://example.com/filing",
-                    "content": "Revenue grew.",
+                    "content": "Revenue grew 12% on strong demand for the new line.",
                     "published_date": "2025-10-28T00:00:00Z",
                     "snippets": [{"text": "Revenue grew.", "score": 0.9}],
                     "properties": {"company": {"name": "Example"}},
@@ -91,7 +91,7 @@ def test_search_maps_unified_params_and_keeps_seltz_fields(respx_mock: respx.Moc
                 "snippet": "Revenue grew.",
                 "date": "2025-10-28T00:00:00Z",
                 "last_updated": None,
-                "content": "Revenue grew.",
+                "content": "Revenue grew 12% on strong demand for the new line.",
                 "snippets": [{"text": "Revenue grew.", "score": 0.9}],
                 "properties": {"company": {"name": "Example"}},
                 "language": "en",
@@ -113,7 +113,6 @@ def test_native_include_domains_overrides_the_unified_filter_and_a_query_string_
         "search_domain_filter": ["unified.example"],
         "include_domains": ["native.example"],
         "country": "US",
-        "max_tokens_per_page": 10,
         "api_key": "must-not-be-in-the-body",
     }
     before: Final = params.copy()
@@ -123,6 +122,19 @@ def test_native_include_domains_overrides_the_unified_filter_and_a_query_string_
         "include_domains": ["native.example"],
     }
     assert params == before
+
+
+@pytest.mark.parametrize(
+    ("max_tokens_per_page", "max_characters_per_result"),
+    [(10, 100), (512, 2048), (300_000, 1_000_000)],
+)
+def test_max_tokens_per_page_caps_the_content_of_each_result(
+    max_tokens_per_page: int, max_characters_per_result: int
+) -> None:
+    assert SeltzSearchConfig().transform_search_request("q", {"max_tokens_per_page": max_tokens_per_page}) == {
+        "query": "q",
+        "fields": {"content": {"max_characters_per_result": max_characters_per_result}},
+    }
 
 
 @pytest.mark.parametrize(
@@ -258,7 +270,6 @@ def test_document_metadata_cannot_replace_standard_result_fields(respx_mock: res
                 "snippet": "Passage",
                 "date": "2025-01-02T00:00:00Z",
                 "last_updated": None,
-                "content": "Passage",
             }
         ],
     }
