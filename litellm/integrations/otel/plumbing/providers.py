@@ -74,6 +74,7 @@ from litellm.integrations.otel.model.semconv import (
 )
 from litellm.integrations.otel.model.spans import LiteLLMSpanKind
 from litellm.integrations.otel.plumbing.context import (
+    claimed_server_span,
     request_destinations,
     request_metadata,
     request_traces_excluded,
@@ -564,15 +565,22 @@ def without_named_trace_marks(span: ReadableSpan) -> ReadableSpan:
 _LANGFUSE_TYPED_BY: Final = frozenset(
     (LANGFUSE_OBSERVATION_TYPE, GenAI.OPERATION_NAME, OpenInferenceSpanAttributes.OPENINFERENCE_SPAN_KIND)
 )
-_LITELLM_WRITTEN_SCOPES: Final = frozenset((LITELLM_TRACER_NAME, "opentelemetry.instrumentation.fastapi"))
+
+
+def _litellm_wrote(ended: ReadableSpan) -> bool:
+    scope: Final = ended.instrumentation_scope
+    claimed: Final = claimed_server_span()
+    return (scope is not None and scope.name == LITELLM_TRACER_NAME) or (
+        claimed is not None and ended.context == claimed.get_span_context()
+    )
 
 
 def _langfuse_observation_type(ended: ReadableSpan) -> str | None:
     """``guardrail`` or ``span`` for a span LiteLLM wrote that nothing else types, since Langfuse calls any span
     carrying a model (which baggage puts on every span of a request) a generation. Application and third-party spans,
-    and a span whose count limit dropped attributes that may have typed it, keep whatever type Langfuse gives them."""
-    scope: Final = ended.instrumentation_scope
-    if scope is None or scope.name not in _LITELLM_WRITTEN_SCOPES or ended.dropped_attributes:
+    an application's own FastAPI request spans included, and a span whose count limit dropped attributes that may have
+    typed it, keep whatever type Langfuse gives them."""
+    if ended.dropped_attributes or not _litellm_wrote(ended):
         return None
     attributes: Final = ended.attributes or _NO_ATTRIBUTES
     if not attributes.keys().isdisjoint(_LANGFUSE_TYPED_BY):

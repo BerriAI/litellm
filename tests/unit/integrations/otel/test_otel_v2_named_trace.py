@@ -20,6 +20,7 @@ pytest.importorskip("opentelemetry.instrumentation.fastapi")
 
 from fastapi.testclient import TestClient  # noqa: E402  # optional dependencies are skipped first
 from opentelemetry import trace  # noqa: E402
+from opentelemetry.instrumentation.fastapi import FastAPIInstrumentor  # noqa: E402
 from opentelemetry.instrumentation.propagators import set_global_response_propagator  # noqa: E402
 from opentelemetry.sdk.trace import TracerProvider  # noqa: E402
 from opentelemetry.sdk.trace.export import SimpleSpanProcessor  # noqa: E402
@@ -270,6 +271,24 @@ def test_langfuse_gets_every_span_of_a_request_but_its_model_call_typed_as_a_pla
     (seen_root,) = [span for span in seen if span.kind is SpanKind.SERVER]
     assert dict(root.attributes) == {**seen_root.attributes, LANGFUSE_OBSERVATION_TYPE: "span"}
     assert all(LANGFUSE_OBSERVATION_TYPE not in span.attributes for span in seen)
+
+
+def test_langfuse_gets_an_applications_own_request_span_on_litellms_provider_as_it_was():
+    logger, exported = _logger()
+    app: Final = fastapi.FastAPI()
+    app.add_api_route("/ask", lambda: None, methods=["GET"])
+    FastAPIInstrumentor.instrument_app(
+        app,
+        tracer_provider=logger._tracer_provider,
+        server_request_hook=lambda span, _scope: span.set_attribute(GenAI.REQUEST_MODEL, "m"),
+        exclude_spans=["receive", "send"],
+    )
+
+    TestClient(app).get("/ask")
+
+    (received,) = exported.langfuse.get_finished_spans()
+    (seen,) = exported.otel.get_finished_spans()
+    assert dict(received.attributes) == dict(seen.attributes)
 
 
 @pytest.mark.parametrize(
