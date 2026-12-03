@@ -777,6 +777,7 @@ class RedisCache(BaseCache):
                 key=cache_key,
                 value=redis_async_client,
                 litellm_owned_client=isinstance(redis_async_client, RedisCluster),
+                keep_until_closed=True,
             )
 
         self.redis_async_client = redis_async_client
@@ -801,7 +802,12 @@ class RedisCache(BaseCache):
         pubsub_client: Final = _cluster_node_pubsub_client(  # pyright: ignore[reportUnknownVariableType]  # redis generics
             cluster=client
         )
-        in_memory_llm_clients_cache.set_cache(key=cache_key, value=pubsub_client, litellm_owned_client=True)  # pyright: ignore[reportUnknownMemberType, reportUnknownArgumentType]  # untyped in-memory client cache
+        in_memory_llm_clients_cache.set_cache(  # pyright: ignore[reportUnknownMemberType]  # untyped in-memory client cache
+            key=cache_key,
+            value=pubsub_client,  # pyright: ignore[reportUnknownArgumentType]  # redis generics
+            litellm_owned_client=True,
+            keep_until_closed=True,
+        )
         return pubsub_client  # pyright: ignore[reportUnknownVariableType]  # redis generics
 
     def _async_commands(self) -> _AsyncRedisCommands:

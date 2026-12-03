@@ -5,7 +5,7 @@ import ssl
 import weakref
 from collections.abc import Awaitable, Callable
 from importlib import import_module
-from typing import cast
+from typing import Final, cast
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
@@ -414,6 +414,64 @@ def test_evicted_async_client_is_closed_only_for_cluster(cluster: bool) -> None:
                 await asyncio.sleep(0)
                 await asyncio.sleep(0)
                 client.aclose.assert_not_awaited()
+
+        asyncio.run(exercise())
+
+
+class _ManualClock:
+    """Hand-advanced monotonic clock, so the closer's grace window needs no real waiting."""
+
+    def __init__(self) -> None:
+        self.now = 0.0
+
+    def __call__(self) -> float:
+        return self.now
+
+    def advance(self, seconds: float) -> None:
+        self.now += seconds
+
+
+@pytest.mark.parametrize("pubsub", [False, True], ids=["cluster-client", "node-pubsub-client"])
+def test_evicted_cluster_client_is_closed_after_the_grace_window_once_nothing_else_holds_it(pubsub: bool) -> None:
+    """The next Redis call swaps in a new client, after which nothing else holds the evicted one.
+
+    redis-py frees such a client on its last reference without closing it, which logs
+    "Unclosed RedisCluster client" and drops its node connections unclosed.
+    """
+    grace_seconds: Final = 900.0
+    clock: Final = _ManualClock()
+    clients: Final = LLMClientCache(evicted_client_closer=EvictedClientCloser(grace_seconds=grace_seconds, clock=clock))
+    with (
+        patch("litellm.in_memory_llm_clients_cache", clients),
+        patch("redis.RedisCluster", return_value=MagicMock()),
+        patch("redis.Redis", return_value=MagicMock()),
+    ):
+        cache: Final = RedisClusterCache(startup_nodes=[{"host": "127.0.0.1", "port": 7000}])
+        get_client: Final = cache.init_pubsub_client if pubsub else cache.init_async_client
+        cache_key: Final = f"{cache._get_async_client_cache_key()}{'-pubsub' if pubsub else ''}"
+
+        async def exercise() -> None:
+            closed: Final = asyncio.Event()
+
+            def take_a_client_that_signals_its_close() -> None:
+                client: Final = get_client()
+
+                async def aclose() -> None:
+                    closed.set()
+
+                client.aclose = aclose
+
+            take_a_client_that_signals_its_close()
+            clients.ttl_dict[clients.update_cache_key_with_event_loop(cache_key)] = 0
+            get_client()
+            gc.collect()
+            await asyncio.sleep(0)
+            assert not closed.is_set(), "the evicted client was closed inside its grace window"
+
+            clock.advance(grace_seconds + 1)
+            get_client()
+
+            await asyncio.wait_for(closed.wait(), timeout=1)
 
         asyncio.run(exercise())
 

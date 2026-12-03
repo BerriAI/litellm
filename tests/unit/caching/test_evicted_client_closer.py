@@ -13,7 +13,6 @@ import weakref
 from typing import Final
 from unittest.mock import AsyncMock
 
-import httpx
 import pytest
 from redis.asyncio import ConnectionPool, Redis
 
@@ -243,6 +242,30 @@ async def test_a_queued_client_is_not_kept_alive_by_the_queue():
     clock.advance(61.0)
     closer.reap()
     assert closer.pending_count == 0
+
+
+def test_a_loop_that_closed_releases_the_clients_queued_on_it():
+    """A kept client can hold its own loop alive, so a closed loop must count as gone."""
+    clock: Final = FakeClock()
+    closer: Final = make_closer(clock)
+    loop: Final = asyncio.new_event_loop()
+
+    async def evict() -> "weakref.ref[RecordingAsyncClient]":
+        client: Final = RecordingAsyncClient()
+        closer.mark_owned(client, keep_until_closed=True)
+        closer.schedule(client)
+        return weakref.ref(client)
+
+    try:
+        released: Final = loop.run_until_complete(evict())
+    finally:
+        loop.close()
+    clock.advance(61.0)
+    closer.reap()
+    gc.collect()
+
+    assert closer.pending_count == 0
+    assert released() is None, "the queue still holds a client whose loop can never close it"
 
 
 def test_sync_client_evicted_outside_an_event_loop_is_still_closed():

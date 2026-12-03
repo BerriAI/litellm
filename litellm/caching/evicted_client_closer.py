@@ -29,11 +29,16 @@ it does not belong to. Queued clients are therefore bucketed by what it takes to
 close them, and each bucket is ordered by deadline, so a reap walks the entries
 that are due rather than the whole queue.
 
-A bucket whose loop has been collected is dropped, and its clients are left to the
-collector, as they are when the queue is full.
+A bucket whose loop has closed or been collected is dropped, since nothing can
+await its closes any more, and its clients are left to the collector, as they are
+when the queue is full.
 
 The queue holds its clients weakly, so waiting out a grace window never keeps
-alive anything the collector would have reclaimed first.
+alive anything the collector would have reclaimed first. The exception is a client
+its owner marks ``keep_until_closed``: one that is freed as soon as its owner drops
+it, without closing itself, such as redis-py's async clients. Held weakly, such a
+client is gone before its grace window ends and is never closed, so the queue holds
+it until it is closed.
 """
 
 import asyncio
@@ -65,18 +70,27 @@ _LOOP_TOKEN_LOCK: Final = threading.Lock()
 
 
 @dataclass(frozen=True, slots=True)
+class _Kept:
+    """A strong reference with the call shape of ``weakref.ref``."""
+
+    client: object
+
+    def __call__(self) -> object:
+        return self.client
+
+
+@dataclass(frozen=True, slots=True)
 class _PendingClose:
     """A queued close.
 
-    The client is held weakly, so queueing one never keeps alive anything the
-    collector would otherwise have reclaimed first.
+    The client is held weakly unless its owner marked it ``keep_until_closed``.
 
     ``needs_loop`` is set for a client whose close is a coroutine; those can only
     be closed from the event loop they were evicted on, recorded in ``loop_token``.
     A client that closes synchronously carries neither constraint.
     """
 
-    client_ref: "weakref.ref[object]"
+    client_ref: "weakref.ref[object] | _Kept"
     loop_token: int | None
     needs_loop: bool
     close_after: float
@@ -104,6 +118,10 @@ def running_loop_token() -> int | None:
             return _LOOP_TOKENS.setdefault(loop, next(_LOOP_TOKEN_COUNTER))
     except TypeError:
         return id(loop)
+
+
+def _loop_is_gone(loop: asyncio.AbstractEventLoop | None) -> bool:
+    return loop is None or loop.is_closed()
 
 
 def _close_function(client: object) -> Callable[[], object] | None:
@@ -199,18 +217,21 @@ class EvictedClientCloser:
         self._grace_seconds = grace_seconds
         self._max_pending = max_pending
         self._clock = clock
-        self._owned: weakref.WeakSet[object] = weakref.WeakSet()
+        self._owned: weakref.WeakKeyDictionary[object, bool] = weakref.WeakKeyDictionary()
         self._buckets: dict[_BucketKey, deque[_PendingClose]] = {}  # mutable-ok: deadline-ordered queues
-        self._dead_loop_tokens: deque[int] = deque()  # mutable-ok: loop finalizers append without taking the queue lock
-        self._watched_loop_tokens: set[int] = set()  # mutable-ok: tracks tokens until their dead buckets are discarded
+        self._watched_loops: dict[int, weakref.ref[asyncio.AbstractEventLoop]] = {}  # mutable-ok: loops of buckets
         self._pending_count = 0
         self._queue_lock = threading.Lock()  # the cache is reachable from every worker thread's loop
         self._close_tasks: set[asyncio.Task[None]] = set()  # mutable-ok: strong refs to running closes
 
-    def mark_owned(self, client: object) -> None:
-        """Record that litellm created this client, so it may be closed on eviction."""
+    def mark_owned(self, client: object, keep_until_closed: bool = False) -> None:
+        """Record that litellm created this client, so it may be closed on eviction.
+
+        ``keep_until_closed`` is for a client that is freed on its last reference
+        without closing itself: the queue then holds it until it is closed.
+        """
         try:
-            self._owned.add(client)
+            self._owned[client] = keep_until_closed
         except TypeError:
             pass  # values that cannot be weak-referenced are never litellm clients
 
@@ -239,11 +260,9 @@ class EvictedClientCloser:
             self._discard_dead_loops()
             if self._pending_count >= self._max_pending:
                 return
-        if needs_loop and loop_token is not None:
-            self._watch_loop(loop_token)
         self._enqueue(
             _PendingClose(
-                client_ref=weakref.ref(client),
+                client_ref=_Kept(client) if self._owned.get(client) else weakref.ref(client),
                 loop_token=loop_token,
                 needs_loop=needs_loop,
                 close_after=self._clock() + self._grace_seconds,
@@ -272,25 +291,25 @@ class EvictedClientCloser:
     def pending_count(self) -> int:
         return self._pending_count
 
-    def _watch_loop(self, loop_token: int) -> None:
-        if loop_token in self._watched_loop_tokens:
+    def _watch_loop_locked(self, loop_token: int) -> None:
+        if loop_token in self._watched_loops:
             return
         try:
-            weakref.finalize(asyncio.get_running_loop(), self._dead_loop_tokens.append, loop_token)
+            self._watched_loops[loop_token] = weakref.ref(asyncio.get_running_loop())
         except TypeError:
             return
-        self._watched_loop_tokens.add(loop_token)
 
     def _discard_dead_loops(self) -> None:
         with self._queue_lock:
             self._discard_dead_loops_locked()
 
     def _discard_dead_loops_locked(self) -> None:
-        while self._dead_loop_tokens:
-            self._discard_dead_loop_token_locked(self._dead_loop_tokens.popleft())
+        dead_tokens: Final = tuple(token for token, loop in self._watched_loops.items() if _loop_is_gone(loop()))
+        for loop_token in dead_tokens:
+            self._discard_dead_loop_token_locked(loop_token)
 
     def _discard_dead_loop_token_locked(self, loop_token: int) -> None:
-        self._watched_loop_tokens.discard(loop_token)
+        del self._watched_loops[loop_token]
         bucket: Final = self._buckets.pop(loop_token, None)
         if bucket is not None:
             self._pending_count -= len(bucket)
@@ -304,6 +323,8 @@ class EvictedClientCloser:
         """
         with self._queue_lock:
             self._discard_dead_loops_locked()
+            if pending.needs_loop and pending.loop_token is not None:
+                self._watch_loop_locked(pending.loop_token)
             bucket: Final = self._buckets.setdefault(_bucket_key(pending), deque())
             while bucket and bucket[0].client_ref() is None:
                 bucket.popleft()
