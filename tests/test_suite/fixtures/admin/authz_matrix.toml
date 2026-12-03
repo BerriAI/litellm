@@ -313,4 +313,12 @@ rows = [
   ["member", "own_object", "ProviderBudgets", "read", "deny"],
   ["viewer", "own_team", "ProviderBudgets", "read", "deny"],
   ["viewer", "own_team", "ProviderBudgets", "write", "deny"],
+  # routing test (design 8.24.5, user ruling 2026-12-03): an org_admin in its organization, a team_admin in its own team
+  ["team_admin", "own_team", "RouterProfiles", "test", "allow"],
+  ["team_admin", "other_team_same_org", "RouterProfiles", "test", "deny"],
+  ["member", "own_object", "RouterProfiles", "test", "deny"],
+  ["viewer", "own_team", "RouterProfiles", "test", "deny"],
+  ["project_admin", "own_project", "RouterProfiles", "test", "deny"],
+  ["org_admin", "own_org", "RouterProfiles", "test", "allow"],
+  ["org_admin", "other_org", "RouterProfiles", "test", "deny"],
 ]
