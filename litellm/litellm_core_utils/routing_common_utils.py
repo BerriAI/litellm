@@ -159,7 +159,6 @@ def deployment_ids_failed_in_request(request_kwargs: Mapping[str, object]) -> fr
 
 
 def names_deployment_selector(name: str, registry: "RouterRegistry") -> bool:
-    """Whether ``name`` selects deployments by their ``litellm_params.model`` and names no model group."""
     return name not in registry.index("model_name") and name in registry.names(kind="deployment_names")
 
 

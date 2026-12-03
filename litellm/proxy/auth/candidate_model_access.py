@@ -1,13 +1,3 @@
-"""
-Authorize the deployments a request resolved to against the caller's key, team, user and agent model access.
-
-Every model access check keys by a public name: a model group, a team's public model name or an access
-group of them. A request may also name a deployment by its `litellm_params.model`, which no check keys
-by, so auth only admits such a name when the caller is granted a deployment it selects, and the router
-then asks `RouterCandidateAccessCheck` which of the deployments it resolved the caller may use. A
-deployment is kept when the caller could have requested its public name directly.
-"""
-
 import asyncio
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
@@ -121,10 +111,6 @@ def deployment_selector_denied(model: str) -> ModelAccessDeniedProxyException:
 async def refuse_ungranted_deployment_selector(
     request_kwargs: Mapping[str, object], caller: UserAPIKeyAuth | None, llm_router: RegistryReader
 ) -> None:
-    """
-    For a dispatch that skips the router's candidate stage: a name auth admitted only because it selects a
-    deployment the caller is granted is refused there, since nothing would keep it to that deployment.
-    """
     model: Final = request_kwargs.get("model")
     valid_token: Final = caller or _user_api_key_auth_from_request(request_kwargs)
     if valid_token is None or not isinstance(model, str):
@@ -137,12 +123,6 @@ async def refuse_ungranted_deployment_selector(
 
 @dataclass(frozen=True, slots=True)
 class RouterCandidateAccessCheck:
-    """
-    `CandidateAccessCheck` for the proxy's router. A key that could have requested `model` itself keeps
-    every candidate. Any other key keeps the candidates whose public name it could have requested.
-    Requests that carry no key (for example internal health checks) are not restricted.
-    """
-
     async def __call__(
         self, *, model: str, candidate_ids: Sequence[str], request_kwargs: Mapping[str, object], ctx: RoutingContext
     ) -> Sequence[str] | None:

@@ -3039,9 +3039,6 @@ class RustCore(
         )
 
     def _authorizes_candidates(self, request: Mapping[str, object], model: object) -> bool:
-        """Whether the candidate access check decides which resolved deployments may serve the request:
-        a caller's request for a name that selects deployments by their ``litellm_params.model``, which
-        no model access check keys by."""
         return (
             self._resolved.candidate_access_check is not None
             and isinstance(model, str)
@@ -3052,7 +3049,6 @@ class RustCore(
     async def _accessible_candidates(
         self, step: Mapping[str, object], request: Mapping[str, object]
     ) -> Mapping[str, object]:
-        """An ``authorize_candidates`` step: the candidates the request's caller may use, None for any."""
         kept: Final = await self._core_ctx.accessible_candidates(
             model=str(step.get("model")), candidate_ids=_strings(step.get("candidates")), request_kwargs=request
         )

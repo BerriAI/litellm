@@ -68,17 +68,35 @@ async def test_the_check_keeps_the_candidates_whose_public_name_the_key_could_re
     assert answer == kept
 
 
-def _broken_access_group_lookup(*args: object, **kwargs: object) -> NoReturn:
-    raise RuntimeError("access group store unavailable")
+@dataclass(frozen=True, slots=True)
+class _RegistryWithoutAccessGroups:
+    inner: object
+
+    def access_groups(self, *args: object, **kwargs: object) -> NoReturn:
+        raise RuntimeError("access group store unavailable")
+
+    def __getattr__(self, name: str) -> object:
+        return getattr(self.inner, name)
+
+
+@dataclass(frozen=True, slots=True)
+class _ContextWithoutAccessGroups:
+    inner: RoutingContext
+
+    def registry(self) -> _RegistryWithoutAccessGroups:
+        return _RegistryWithoutAccessGroups(self.inner.registry())
+
+    def __getattr__(self, name: str) -> object:
+        return getattr(self.inner, name)
 
 
 @pytest.mark.asyncio
-async def test_the_check_keeps_nothing_when_an_authorization_lookup_breaks(monkeypatch: pytest.MonkeyPatch) -> None:
-    router: Final = _router()
-    monkeypatch.setattr(type(router.registry()), "access_groups", _broken_access_group_lookup)
-
+async def test_the_check_keeps_nothing_when_an_authorization_lookup_breaks() -> None:
     answer: Final = await router_candidate_access_check(
-        model=SHARED, candidate_ids=(GROUP_A_ID,), request_kwargs=_request("group-a"), ctx=router._core_ctx
+        model=SHARED,
+        candidate_ids=(GROUP_A_ID,),
+        request_kwargs=_request("group-a"),
+        ctx=_ContextWithoutAccessGroups(_router()._core_ctx),  # pyright: ignore[reportArgumentType]  # a context whose access group lookup fails
     )
 
     assert answer == ()
