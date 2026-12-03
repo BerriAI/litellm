@@ -10,12 +10,14 @@ from __future__ import annotations
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
 from datetime import datetime, timezone
+from itertools import chain
 from typing import TYPE_CHECKING, Final, Protocol, TypeGuard, cast
 
 from pydantic import TypeAdapter
 
 from litellm._logging import verbose_proxy_logger
 from litellm.constants import CLI_SESSION_KEY_PREFIX
+from litellm.repositories.chunked_in import IN_LIST_CHUNK_SIZE
 from litellm.repositories.organization_repository import OrganizationRepository
 from litellm.repositories.table_repositories import (
     DeletedVerificationTokenRepository,
@@ -258,12 +260,17 @@ class ManagedObjectCreatorAttribution:
                 if org_id
                 else None
             )
-            tag_rows: Final = (
-                await TagRepository(self._prisma_client).table.find_many(
-                    where={"tag_name": {"in": tags}}, include={"litellm_budget_table": True}
+            tag_rows: Final = tuple(
+                chain.from_iterable(
+                    [
+                        await TagRepository(self._prisma_client).table.find_many(
+                            # bounded-ok: sliced to IN_LIST_CHUNK_SIZE values per statement
+                            where={"tag_name": {"in": (tags or [])[start : start + IN_LIST_CHUNK_SIZE]}},
+                            include={"litellm_budget_table": True},
+                        )
+                        for start in range(0, len(tags or []), IN_LIST_CHUNK_SIZE)
+                    ]
                 )
-                if tags
-                else ()
             )
         except Exception as e:
             verbose_proxy_logger.error(
