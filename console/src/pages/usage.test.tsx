@@ -325,6 +325,15 @@ describe('usage', () => {
     }
   });
 
+  it('pages_usage::router_benchmarks_are_read_from_the_live_route_not_marked_unavailable', () => {
+    const panels = panelsOf(specs['cost-optimization']?.['router_benchmarks']);
+    expect(panels).toHaveLength(1);
+    const panel = panels[0];
+    expect(panel?.kind).toBe('report');
+    expect(panel?.kind === 'report' ? panel.path : '').toBe('/admin/v1/router-profiles/{id}/benchmarks');
+    expect(panel?.kind === 'report' ? panel.filters : []).toEqual(['start_date', 'end_date', 'api_key_id', 'user_id']);
+  });
+
   it('pages_usage::subscription_accounts_show_their_fixed_cost_and_an_org_admin_cannot_write_a_global_account', async () => {
     const gateway = wire();
     await signIn(gateway.admin);
