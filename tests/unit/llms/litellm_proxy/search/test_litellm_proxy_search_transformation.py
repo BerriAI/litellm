@@ -71,6 +71,22 @@ def test_search_calls_the_named_proxy_tool_and_returns_its_response_unchanged(
     assert response.model_dump(mode="json") == PROXY_RESPONSE
 
 
+@pytest.mark.parametrize("api_base", ["https://proxy.example.com/v1", "https://proxy.example.com/v1/search"])
+def test_a_tool_named_search_is_called_at_its_own_route(respx_mock: respx.MockRouter, api_base: str) -> None:
+    route: Final = respx_mock.post("https://proxy.example.com/v1/search/search").respond(json=PROXY_RESPONSE)
+
+    response: Final = litellm.search(
+        query="What is the LiteLLM proxy?",
+        search_provider="litellm_proxy",
+        search_tool_name="search",
+        api_base=api_base,
+        api_key="sk-virtual-key",
+    )
+
+    assert route.call_count == 1
+    assert response.model_dump(mode="json") == PROXY_RESPONSE
+
+
 @pytest.mark.asyncio
 async def test_asearch_calls_the_named_proxy_tool_and_returns_its_response_unchanged(
     respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
@@ -191,7 +207,15 @@ def test_a_price_set_on_the_tool_wins_over_the_cost_the_proxy_reports(respx_mock
 
 @pytest.mark.parametrize(
     "key_header",
-    ["authorization", "Authorization", "x-litellm-api-key", "API-Key", "x-api-key", "x-goog-api-key", "Ocp-Apim-Subscription-Key"],
+    [
+        "authorization",
+        "Authorization",
+        "x-litellm-api-key",
+        "API-Key",
+        "x-api-key",
+        "x-goog-api-key",
+        "Ocp-Apim-Subscription-Key",
+    ],
 )
 def test_a_caller_key_header_never_reaches_the_proxy_beside_the_tool_key(
     respx_mock: respx.MockRouter, key_header: str
@@ -355,4 +379,3 @@ async def test_a_router_proxy_tool_without_a_downstream_name_is_a_bad_request_be
         await router.asearch(model="local-alias", search_tool_name="local-alias", query="What is the LiteLLM proxy?")
 
     assert route.call_count == 0
-
