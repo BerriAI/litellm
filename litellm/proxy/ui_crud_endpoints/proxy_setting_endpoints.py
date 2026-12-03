@@ -33,6 +33,7 @@ from typing_extensions import NotRequired, ReadOnly, TypedDict
 import litellm
 from litellm._internal_context import with_service_target
 from litellm._logging import verbose_proxy_logger
+from litellm.constants import REQUIRE_PROJECT_FOR_VIRTUAL_KEYS
 from litellm.litellm_core_utils.sensitive_data_masker import mask_sensitive_keys
 from litellm.proxy._types import *
 from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
@@ -451,6 +452,7 @@ class UISettingsResponse(SettingsResponse):
     supports_similarity_threshold: bool = Field(
         default=False, description="Whether the active response cache supports similarity thresholds"
     )
+    require_project_for_virtual_keys: bool = False
 
 
 # Allowlist of UI settings that can be stored
@@ -2071,7 +2073,7 @@ async def get_ui_settings():
     """
     Get UI-specific configuration flags.
     """
-    from litellm.proxy.proxy_server import prisma_client, proxy_config
+    from litellm.proxy.proxy_server import current_general_settings, prisma_client, proxy_config
 
     if prisma_client is None:
         raise HTTPException(
@@ -2138,6 +2140,7 @@ async def get_ui_settings():
         field_schema=resolved_settings.field_schema,
         source=source,
         supports_similarity_threshold=response_cache is not None and response_cache.is_semantic_cache(),
+        require_project_for_virtual_keys=current_general_settings().get(REQUIRE_PROJECT_FOR_VIRTUAL_KEYS) is True,
     )
 
 

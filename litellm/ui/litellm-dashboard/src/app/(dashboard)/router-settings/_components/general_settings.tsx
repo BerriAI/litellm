@@ -27,6 +27,11 @@ const PROMPT_CACHING_TAB = "prompt_caching";
 const ENABLE_ANTHROPIC_PROMPT_CACHING = "enable_anthropic_prompt_caching";
 const ANTHROPIC_PROMPT_CACHING_TTL = "anthropic_prompt_caching_ttl";
 const OPENAI_SYSTEM_MESSAGES_FIRST = "openai_system_messages_first";
+const REQUIRE_PROJECT_FOR_VIRTUAL_KEYS = "require_project_for_virtual_keys";
+
+const isReadOnly = (setting: generalSettingsItem) =>
+  setting.editable === false &&
+  (setting.field_name === "request_tag_mappings" || setting.field_name === REQUIRE_PROJECT_FOR_VIRTUAL_KEYS);
 
 const isOn = (value: unknown) => value === true || value === "true";
 
@@ -100,6 +105,7 @@ const SettingValueEditor: React.FC<{
     return (
       <Switch
         checked={setting.field_value === true || setting.field_value === "true"}
+        disabled={isReadOnly(setting)}
         onCheckedChange={(checked) => onChange(setting.field_name, checked)}
       />
     );
@@ -392,14 +398,15 @@ const GeneralSettings: React.FC<GeneralSettingsPageProps> = ({ accessToken, user
                         <TableCell>
                           <Button
                             disabled={
-                              value.field_name === "request_tag_mappings" &&
-                              (value.editable === false || !requestTagMappingsAreValid(value.field_value))
+                              isReadOnly(value) ||
+                              (value.field_name === "request_tag_mappings" &&
+                                !requestTagMappingsAreValid(value.field_value))
                             }
                             onClick={() => handleUpdateField(value.field_name)}
                           >
                             {t("routerSettings.generalSettings.update")}
                           </Button>
-                          {value.field_name === "request_tag_mappings" && value.editable === false ? null : (
+                          {isReadOnly(value) ? null : (
                             <span
                               onClick={() => handleResetField(value.field_name)}
                               className="inline-flex shrink-0 cursor-pointer items-center justify-center px-1.5 py-1.5 text-destructive"

@@ -8,6 +8,7 @@ interface ProjectDropdownProps {
   value?: string | null;
   onChange?: (value: string | null) => void;
   disabled?: boolean;
+  required?: boolean;
   loading?: boolean;
   /** When set, only show projects belonging to this team */
   teamId?: string | null;
@@ -19,6 +20,7 @@ const ProjectDropdown: React.FC<ProjectDropdownProps> = ({
   value,
   onChange,
   disabled,
+  required,
   loading,
   teamId,
   id,
@@ -42,6 +44,7 @@ const ProjectDropdown: React.FC<ProjectDropdownProps> = ({
       placeholder={t("projectDropdown.placeholder")}
       emptyText={loading ? t("projectDropdown.loading") : t("projectDropdown.empty")}
       disabled={disabled}
+      aria-required={required || undefined}
       inputId={id}
     />
   );

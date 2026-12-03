@@ -56,11 +56,12 @@ pub(crate) fn jwt_auth(litellm_jwtauth: &Bound<'_, PyAny>) -> PyResult<JwtAuthSe
 }
 
 /// The `general_settings` keys the auth core reads.
-const AUTH_KEYS: [&str; 6] = [
+const AUTH_KEYS: [&str; 7] = [
     "enable_jwt_auth",
     "enable_oauth2_auth",
     "enable_oauth2_proxy_auth",
     "allow_user_auth",
+    "require_project_for_virtual_keys",
     "enforce_rbac",
     "public_routes",
 ];

@@ -33980,6 +33980,12 @@ export interface components {
              */
             require_key_mcp_access_defined?: boolean | null;
             /**
+             * Require Project For Virtual Keys
+             * @description Require virtual keys to belong to a project before they can make inference requests.
+             * @default false
+             */
+            require_project_for_virtual_keys: boolean;
+            /**
              * Responses Websocket Session Limit Seconds
              * @description Maximum lifetime in seconds of a Responses API WebSocket session, measured from connection accept and covering the idle wait for the first response.create frame. Defaults to 3600, matching OpenAI's documented 60-minute WebSocket connection limit. Must be between 60 and 7200 seconds.
              * @default 3600
@@ -54502,6 +54508,11 @@ export interface components {
             field_schema: {
                 [key: string]: unknown;
             };
+            /**
+             * Require Project For Virtual Keys
+             * @default false
+             */
+            require_project_for_virtual_keys: boolean;
             /** Source */
             source: {
                 [key: string]: "config" | "db" | "env" | "default" | "unset";

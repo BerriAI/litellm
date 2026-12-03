@@ -243,6 +243,8 @@ pub struct GeneralSettings {
     pub enable_oauth2_proxy_auth: bool,
     #[serde_as(as = "IsTrue")]
     pub allow_user_auth: bool,
+    #[serde_as(as = "IsTrue")]
+    pub require_project_for_virtual_keys: bool,
     #[serde_as(as = "StrBool")]
     pub allow_requests_on_db_unavailable: bool,
     #[serde_as(as = "IsTrue")]
@@ -330,6 +332,7 @@ impl Default for GeneralSettings {
             enable_oauth2_auth: false,
             enable_oauth2_proxy_auth: false,
             allow_user_auth: false,
+            require_project_for_virtual_keys: false,
             allow_requests_on_db_unavailable: false,
             allow_client_side_credentials: false,
             disable_budget_reservation: false,

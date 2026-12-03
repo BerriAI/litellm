@@ -9,6 +9,7 @@ type TeamCeilings = Partial<Record<"max_budget" | "tpm_limit" | "rpm_limit" | "t
 interface KeyValidationContext {
   keyOwner: string;
   ownerRequiresTeam: boolean;
+  projectRequired: boolean;
   ownerLimitedToTeamMembers: boolean;
   team: TeamCeilings | null | undefined;
   advancedFields: readonly OpenAPIFieldValidation[];
@@ -27,7 +28,14 @@ const isValidJson = (value: string) => {
 
 export const createKeySchema = (
   registry: MountRegistry,
-  { keyOwner, ownerRequiresTeam, ownerLimitedToTeamMembers, team, advancedFields }: KeyValidationContext,
+  {
+    keyOwner,
+    ownerRequiresTeam,
+    projectRequired,
+    ownerLimitedToTeamMembers,
+    team,
+    advancedFields,
+  }: KeyValidationContext,
   t: TFunction,
 ) =>
   z.record(z.string(), z.unknown()).superRefine((values, ctx) => {
@@ -38,6 +46,7 @@ export const createKeySchema = (
       }
     };
     requireField("user_id", keyOwner === "another_user", t("createKey.userId.required"));
+    requireField("project_id", projectRequired, t("createKey.project.required"));
     requireField(
       "team_id",
       ownerRequiresTeam,

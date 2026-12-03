@@ -7,6 +7,7 @@ const uiSettingsKeys = createQueryKeys("uiSettings");
 export type AriaInternalUserAccess = "none" | "own_usage" | "own_and_team_usage";
 type UISettings = {
   supports_similarity_threshold?: boolean;
+  require_project_for_virtual_keys?: boolean;
   values?: Record<string, unknown> & {
     aria_internal_user_access?: AriaInternalUserAccess;
     disable_aria?: boolean;

@@ -21846,6 +21846,7 @@ _GENERAL_SETTINGS_CONFIG_LIST_FIELD_TYPES: Final[Mapping[str, str]] = MappingPro
         "pass_through_endpoints": "PydanticModel",
         "store_model_in_db": "Boolean",
         "return_wildcard_routes": "Boolean",
+        "require_project_for_virtual_keys": "Boolean",
         "disable_spend_logs": "Boolean",
         "disable_error_logs": "Boolean",
         "store_prompts_in_spend_logs": "Boolean",

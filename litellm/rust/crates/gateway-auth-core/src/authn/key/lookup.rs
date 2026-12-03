@@ -11,6 +11,7 @@ pub(super) struct Lookup<H: AuthHost> {
     pub(super) hash: KeyHash,
     pub(super) end_user: EndUserRow<H>,
     pub(super) key: Option<Keyed<KeyRow<H>>>,
+    pub(super) from_ui_session: bool,
 }
 
 pub(super) async fn find_presented_key<H: AuthHost>(
@@ -23,11 +24,18 @@ pub(super) async fn find_presented_key<H: AuthHost>(
         .await
         .map_err(Error::into_end_user_refusal)?;
     let hash = token.hash();
-    let key = found_key(host, token, settings, &hash).await?;
+    let cached = Error::absent_unless_declined(host.cached_key(&hash).await)?;
+    let from_ui_session = cached.is_none() && !token.is_virtual_key() && settings.ui_login;
+    let key = if from_ui_session {
+        host.ui_key(token).await?
+    } else {
+        cached
+    };
     Ok(Lookup {
         hash,
         end_user,
         key,
+        from_ui_session,
     })
 }
 
@@ -50,6 +58,7 @@ pub(super) async fn find_end_user_for_key<H: AuthHost>(
         hash,
         end_user,
         key: Some(key),
+        from_ui_session: false,
     })
 }
 
@@ -70,18 +79,6 @@ async fn request_end_user<H: AuthHost>(
             .await?;
     }
     host.find_end_user(end_user_id.as_deref()).await
-}
-
-async fn found_key<H: AuthHost>(
-    host: &H,
-    token: &Token,
-    settings: &KeySettings,
-    hash: &KeyHash,
-) -> Result<Option<Keyed<KeyRow<H>>>, Error> {
-    match Error::absent_unless_declined(host.cached_key(hash).await)? {
-        None if !token.is_virtual_key() && settings.ui_login => host.ui_key(token).await,
-        cached => Ok(cached),
-    }
 }
 
 /// A key whose cached team was refreshed after it takes that team's values.
