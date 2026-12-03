@@ -29750,6 +29750,393 @@
         "output_cost_per_billable_unit": 0.01,
         "source": "https://fal.ai/models/tripo3d/h3.1/multiview-to-3d"
     },
+    "fal_ai/fal-ai/hunyuan-3d/v3.1/pro/image-to-3d": {
+        "litellm_provider": "fal_ai",
+        "metadata": {
+            "comment": "image-to-3D, returns a mesh; fal bills $0.02 per unit and reports the unit count in the x-fal-billable-units header of the completed queue result; served through the /fal_ai pass-through route"
+        },
+        "mode": "image_generation",
+        "output_cost_per_billable_unit": 0.02,
+        "source": "https://fal.ai/models/fal-ai/hunyuan-3d/v3.1/pro/image-to-3d"
+    },
+    "fal_ai/fal-ai/hunyuan-3d/v3.1/pro/text-to-3d": {
+        "litellm_provider": "fal_ai",
+        "metadata": {
+            "comment": "text-to-3D, returns a mesh; fal bills $0.02 per unit and reports the unit count in the x-fal-billable-units header of the completed queue result; served through the /fal_ai pass-through route"
+        },
+        "mode": "image_generation",
+        "output_cost_per_billable_unit": 0.02,
+        "source": "https://fal.ai/models/fal-ai/hunyuan-3d/v3.1/pro/text-to-3d"
+    },
+    "fal_ai/fal-ai/hunyuan-3d/v3.1/rapid/image-to-3d": {
+        "litellm_provider": "fal_ai",
+        "metadata": {
+            "comment": "image-to-3D, returns a mesh; fal bills $0.02 per unit and reports the unit count in the x-fal-billable-units header of the completed queue result; served through the /fal_ai pass-through route"
+        },
+        "mode": "image_generation",
+        "output_cost_per_billable_unit": 0.02,
+        "source": "https://fal.ai/models/fal-ai/hunyuan-3d/v3.1/rapid/image-to-3d"
+    },
+    "fal_ai/fal-ai/hunyuan-3d/v3.1/rapid/text-to-3d": {
+        "litellm_provider": "fal_ai",
+        "metadata": {
+            "comment": "text-to-3D, returns a mesh; fal bills $0.02 per unit and reports the unit count in the x-fal-billable-units header of the completed queue result; served through the /fal_ai pass-through route"
+        },
+        "mode": "image_generation",
+        "output_cost_per_billable_unit": 0.02,
+        "source": "https://fal.ai/models/fal-ai/hunyuan-3d/v3.1/rapid/text-to-3d"
+    },
+    "fal_ai/fal-ai/meshy/rigging": {
+        "litellm_provider": "fal_ai",
+        "metadata": {
+            "comment": "3D-to-3D rigging, returns a rigged mesh; fal bills $0.8 per generation and reports the generation count in the x-fal-billable-units header of the completed queue result; served through the /fal_ai pass-through route"
+        },
+        "mode": "image_generation",
+        "output_cost_per_billable_unit": 0.8,
+        "source": "https://fal.ai/models/fal-ai/meshy/rigging"
+    },
+    "fal_ai/fal-ai/meshy/rigging/multi-animation": {
+        "litellm_provider": "fal_ai",
+        "metadata": {
+            "comment": "3D-to-3D rigging with animations, returns a rigged mesh; fal bills $0.8 per generation and reports the generation count in the x-fal-billable-units header of the completed queue result; served through the /fal_ai pass-through route"
+        },
+        "mode": "image_generation",
+        "output_cost_per_billable_unit": 0.8,
+        "source": "https://fal.ai/models/fal-ai/meshy/rigging/multi-animation"
+    },
+    "fal_ai/fal-ai/meshy/v6-preview/image-to-3d": {
+        "litellm_provider": "fal_ai",
+        "metadata": {
+            "comment": "image-to-3D, returns a mesh; fal bills $0.8 per generation and reports the generation count in the x-fal-billable-units header of the completed queue result; served through the /fal_ai pass-through route"
+        },
+        "mode": "image_generation",
+        "output_cost_per_billable_unit": 0.8,
+        "source": "https://fal.ai/models/fal-ai/meshy/v6-preview/image-to-3d"
+    },
+    "fal_ai/fal-ai/meshy/v6-preview/text-to-3d": {
+        "litellm_provider": "fal_ai",
+        "metadata": {
+            "comment": "text-to-3D, returns a mesh; fal bills $0.8 per generation and reports the generation count in the x-fal-billable-units header of the completed queue result; served through the /fal_ai pass-through route"
+        },
+        "mode": "image_generation",
+        "output_cost_per_billable_unit": 0.8,
+        "source": "https://fal.ai/models/fal-ai/meshy/v6-preview/text-to-3d"
+    },
+    "fal_ai/fal-ai/meshy/v6/image-to-3d": {
+        "litellm_provider": "fal_ai",
+        "metadata": {
+            "comment": "image-to-3D, returns a mesh; fal bills $0.8 per generation and reports the generation count in the x-fal-billable-units header of the completed queue result; served through the /fal_ai pass-through route"
+        },
+        "mode": "image_generation",
+        "output_cost_per_billable_unit": 0.8,
+        "source": "https://fal.ai/models/fal-ai/meshy/v6/image-to-3d"
+    },
+    "fal_ai/fal-ai/meshy/v6/text-to-3d": {
+        "litellm_provider": "fal_ai",
+        "metadata": {
+            "comment": "text-to-3D, returns a mesh; fal bills $0.8 per generation and reports the generation count in the x-fal-billable-units header of the completed queue result; served through the /fal_ai pass-through route"
+        },
+        "mode": "image_generation",
+        "output_cost_per_billable_unit": 0.8,
+        "source": "https://fal.ai/models/fal-ai/meshy/v6/text-to-3d"
+    },
+    "fal_ai/hitem3d/hi3d/image-to-3d": {
+        "litellm_provider": "fal_ai",
+        "metadata": {
+            "comment": "image-to-3D, returns a mesh; fal bills $0.02 per credit and reports the credit count in the x-fal-billable-units header of the completed queue result; served through the /fal_ai pass-through route"
+        },
+        "mode": "image_generation",
+        "output_cost_per_billable_unit": 0.02,
+        "source": "https://fal.ai/models/hitem3d/hi3d/image-to-3d"
+    },
+    "fal_ai/hitem3d/hi3d/multi-view-to-3d": {
+        "litellm_provider": "fal_ai",
+        "metadata": {
+            "comment": "multi-view-to-3D, returns a mesh; fal bills $0.02 per credit and reports the credit count in the x-fal-billable-units header of the completed queue result; served through the /fal_ai pass-through route"
+        },
+        "mode": "image_generation",
+        "output_cost_per_billable_unit": 0.02,
+        "source": "https://fal.ai/models/hitem3d/hi3d/multi-view-to-3d"
+    },
+    "fal_ai/hitem3d/hi3d/multicolor": {
+        "litellm_provider": "fal_ai",
+        "metadata": {
+            "comment": "3D-to-3D multicolor conversion, returns a mesh; fal bills $0.02 per credit and reports the credit count in the x-fal-billable-units header of the completed queue result; served through the /fal_ai pass-through route"
+        },
+        "mode": "image_generation",
+        "output_cost_per_billable_unit": 0.02,
+        "source": "https://fal.ai/models/hitem3d/hi3d/multicolor"
+    },
+    "fal_ai/hitem3d/hi3d/split": {
+        "litellm_provider": "fal_ai",
+        "metadata": {
+            "comment": "3D-to-3D part splitting, returns meshes; fal bills $0.02 per credit and reports the credit count in the x-fal-billable-units header of the completed queue result; served through the /fal_ai pass-through route"
+        },
+        "mode": "image_generation",
+        "output_cost_per_billable_unit": 0.02,
+        "source": "https://fal.ai/models/hitem3d/hi3d/split"
+    },
+    "fal_ai/hitem3d/hi3d/texture": {
+        "litellm_provider": "fal_ai",
+        "metadata": {
+            "comment": "3D-to-3D texturing, returns a mesh; fal bills $0.02 per credit and reports the credit count in the x-fal-billable-units header of the completed queue result; served through the /fal_ai pass-through route"
+        },
+        "mode": "image_generation",
+        "output_cost_per_billable_unit": 0.02,
+        "source": "https://fal.ai/models/hitem3d/hi3d/texture"
+    },
+    "fal_ai/hitem3d/hi3d/v3.0/image-to-3d": {
+        "litellm_provider": "fal_ai",
+        "metadata": {
+            "comment": "image-to-3D, returns a mesh; fal bills $0.02 per credit and reports the credit count in the x-fal-billable-units header of the completed queue result; served through the /fal_ai pass-through route"
+        },
+        "mode": "image_generation",
+        "output_cost_per_billable_unit": 0.02,
+        "source": "https://fal.ai/models/hitem3d/hi3d/v3.0/image-to-3d"
+    },
+    "fal_ai/hitem3d/hi3d/v3.0/multi-view-to-3d": {
+        "litellm_provider": "fal_ai",
+        "metadata": {
+            "comment": "multi-view-to-3D, returns a mesh; fal bills $0.02 per credit and reports the credit count in the x-fal-billable-units header of the completed queue result; served through the /fal_ai pass-through route"
+        },
+        "mode": "image_generation",
+        "output_cost_per_billable_unit": 0.02,
+        "source": "https://fal.ai/models/hitem3d/hi3d/v3.0/multi-view-to-3d"
+    },
+    "fal_ai/hunyuan-3d/v3.6/image-to-3d": {
+        "litellm_provider": "fal_ai",
+        "metadata": {
+            "comment": "image-to-3D, returns a mesh; fal bills $0.02 per unit and reports the unit count in the x-fal-billable-units header of the completed queue result; served through the /fal_ai pass-through route"
+        },
+        "mode": "image_generation",
+        "output_cost_per_billable_unit": 0.02,
+        "source": "https://fal.ai/models/hunyuan-3d/v3.6/image-to-3d"
+    },
+    "fal_ai/hunyuan-3d/v3.6/text-to-3d": {
+        "litellm_provider": "fal_ai",
+        "metadata": {
+            "comment": "text-to-3D, returns a mesh; fal bills $0.02 per unit and reports the unit count in the x-fal-billable-units header of the completed queue result; served through the /fal_ai pass-through route"
+        },
+        "mode": "image_generation",
+        "output_cost_per_billable_unit": 0.02,
+        "source": "https://fal.ai/models/hunyuan-3d/v3.6/text-to-3d"
+    },
+    "fal_ai/hyper3d/lowpoly/image-to-3d": {
+        "litellm_provider": "fal_ai",
+        "metadata": {
+            "comment": "image-to-3D, returns a mesh; fal bills $0.4 per unit and reports the unit count in the x-fal-billable-units header of the completed queue result; served through the /fal_ai pass-through route"
+        },
+        "mode": "image_generation",
+        "output_cost_per_billable_unit": 0.4,
+        "source": "https://fal.ai/models/hyper3d/lowpoly/image-to-3d"
+    },
+    "fal_ai/hyper3d/lowpoly/mesh-to-3d": {
+        "litellm_provider": "fal_ai",
+        "metadata": {
+            "comment": "mesh-to-3D, returns a mesh; fal bills $0.4 per unit and reports the unit count in the x-fal-billable-units header of the completed queue result; served through the /fal_ai pass-through route"
+        },
+        "mode": "image_generation",
+        "output_cost_per_billable_unit": 0.4,
+        "source": "https://fal.ai/models/hyper3d/lowpoly/mesh-to-3d"
+    },
+    "fal_ai/hyper3d/lowpoly/text-to-3d": {
+        "litellm_provider": "fal_ai",
+        "metadata": {
+            "comment": "text-to-3D, returns a mesh; fal bills $0.4 per unit and reports the unit count in the x-fal-billable-units header of the completed queue result; served through the /fal_ai pass-through route"
+        },
+        "mode": "image_generation",
+        "output_cost_per_billable_unit": 0.4,
+        "source": "https://fal.ai/models/hyper3d/lowpoly/text-to-3d"
+    },
+    "fal_ai/hyper3d/rigging": {
+        "litellm_provider": "fal_ai",
+        "metadata": {
+            "comment": "3D-to-3D rigging, returns a rigged mesh; fal bills $0.4 per unit and reports the unit count in the x-fal-billable-units header of the completed queue result; served through the /fal_ai pass-through route"
+        },
+        "mode": "image_generation",
+        "output_cost_per_billable_unit": 0.4,
+        "source": "https://fal.ai/models/hyper3d/rigging"
+    },
+    "fal_ai/meshy/n1/retexture": {
+        "litellm_provider": "fal_ai",
+        "metadata": {
+            "comment": "3D-to-3D retexturing, returns a mesh; fal bills $0.3 per unit and reports the unit count in the x-fal-billable-units header of the completed queue result; served through the /fal_ai pass-through route"
+        },
+        "mode": "image_generation",
+        "output_cost_per_billable_unit": 0.3,
+        "source": "https://fal.ai/models/meshy/n1/retexture"
+    },
+    "fal_ai/meshy/relief": {
+        "litellm_provider": "fal_ai",
+        "metadata": {
+            "comment": "image-to-3D relief, returns a mesh; fal bills $0.8 per unit and reports the unit count in the x-fal-billable-units header of the completed queue result; served through the /fal_ai pass-through route"
+        },
+        "mode": "image_generation",
+        "output_cost_per_billable_unit": 0.8,
+        "source": "https://fal.ai/models/meshy/relief"
+    },
+    "fal_ai/meshy/rigging": {
+        "litellm_provider": "fal_ai",
+        "metadata": {
+            "comment": "3D-to-3D rigging, returns a rigged mesh; fal bills $0.8 per generation and reports the generation count in the x-fal-billable-units header of the completed queue result; served through the /fal_ai pass-through route"
+        },
+        "mode": "image_generation",
+        "output_cost_per_billable_unit": 0.8,
+        "source": "https://fal.ai/models/meshy/rigging"
+    },
+    "fal_ai/meshy/rigging/multi-animation": {
+        "litellm_provider": "fal_ai",
+        "metadata": {
+            "comment": "3D-to-3D rigging with animations, returns a rigged mesh; fal bills $0.8 per generation and reports the generation count in the x-fal-billable-units header of the completed queue result; served through the /fal_ai pass-through route"
+        },
+        "mode": "image_generation",
+        "output_cost_per_billable_unit": 0.8,
+        "source": "https://fal.ai/models/meshy/rigging/multi-animation"
+    },
+    "fal_ai/meshy/t2.5/image-to-3d": {
+        "litellm_provider": "fal_ai",
+        "metadata": {
+            "comment": "image-to-3D, returns a mesh; fal bills $0.8 per generation and reports the generation count in the x-fal-billable-units header of the completed queue result; served through the /fal_ai pass-through route"
+        },
+        "mode": "image_generation",
+        "output_cost_per_billable_unit": 0.8,
+        "source": "https://fal.ai/models/meshy/t2.5/image-to-3d"
+    },
+    "fal_ai/meshy/t2.5/text-to-3d": {
+        "litellm_provider": "fal_ai",
+        "metadata": {
+            "comment": "text-to-3D, returns a mesh; fal bills $0.8 per generation and reports the generation count in the x-fal-billable-units header of the completed queue result; served through the /fal_ai pass-through route"
+        },
+        "mode": "image_generation",
+        "output_cost_per_billable_unit": 0.8,
+        "source": "https://fal.ai/models/meshy/t2.5/text-to-3d"
+    },
+    "fal_ai/meshy/t2/image-to-3d": {
+        "litellm_provider": "fal_ai",
+        "metadata": {
+            "comment": "image-to-3D, returns a mesh; fal bills $0.8 per generation and reports the generation count in the x-fal-billable-units header of the completed queue result; served through the /fal_ai pass-through route"
+        },
+        "mode": "image_generation",
+        "output_cost_per_billable_unit": 0.8,
+        "source": "https://fal.ai/models/meshy/t2/image-to-3d"
+    },
+    "fal_ai/meshy/t2/text-to-3d": {
+        "litellm_provider": "fal_ai",
+        "metadata": {
+            "comment": "text-to-3D, returns a mesh; fal bills $0.8 per generation and reports the generation count in the x-fal-billable-units header of the completed queue result; served through the /fal_ai pass-through route"
+        },
+        "mode": "image_generation",
+        "output_cost_per_billable_unit": 0.8,
+        "source": "https://fal.ai/models/meshy/t2/text-to-3d"
+    },
+    "fal_ai/meshy/v6-lite/retexture": {
+        "litellm_provider": "fal_ai",
+        "metadata": {
+            "comment": "3D-to-3D retexturing, returns a mesh; fal bills $0.3 per generation and reports the generation count in the x-fal-billable-units header of the completed queue result; served through the /fal_ai pass-through route"
+        },
+        "mode": "image_generation",
+        "output_cost_per_billable_unit": 0.3,
+        "source": "https://fal.ai/models/meshy/v6-lite/retexture"
+    },
+    "fal_ai/meshy/v6/retexture": {
+        "litellm_provider": "fal_ai",
+        "metadata": {
+            "comment": "3D-to-3D retexturing, returns a mesh; fal bills $0.3 per generation and reports the generation count in the x-fal-billable-units header of the completed queue result; served through the /fal_ai pass-through route"
+        },
+        "mode": "image_generation",
+        "output_cost_per_billable_unit": 0.3,
+        "source": "https://fal.ai/models/meshy/v6/retexture"
+    },
+    "fal_ai/microsoft/moge-2": {
+        "litellm_provider": "fal_ai",
+        "metadata": {
+            "comment": "image-to-3D geometry estimation; fal bills $0.01 per megapixel and reports the megapixel count in the x-fal-billable-units header of the completed queue result; served through the /fal_ai pass-through route"
+        },
+        "mode": "image_generation",
+        "output_cost_per_billable_unit": 0.01,
+        "source": "https://fal.ai/models/microsoft/moge-2"
+    },
+    "fal_ai/microsoft/moge-3": {
+        "litellm_provider": "fal_ai",
+        "metadata": {
+            "comment": "image-to-3D geometry estimation; fal bills $0.015 per megapixel and reports the megapixel count in the x-fal-billable-units header of the completed queue result; served through the /fal_ai pass-through route"
+        },
+        "mode": "image_generation",
+        "output_cost_per_billable_unit": 0.015,
+        "source": "https://fal.ai/models/microsoft/moge-3"
+    },
+    "fal_ai/tripo3d/p1/image-to-3d": {
+        "litellm_provider": "fal_ai",
+        "metadata": {
+            "comment": "image-to-3D, returns a mesh; fal bills $0.01 per credit and reports the credit count in the x-fal-billable-units header of the completed queue result; served through the /fal_ai pass-through route"
+        },
+        "mode": "image_generation",
+        "output_cost_per_billable_unit": 0.01,
+        "source": "https://fal.ai/models/tripo3d/p1/image-to-3d"
+    },
+    "fal_ai/tripo3d/p1/text-to-3d": {
+        "litellm_provider": "fal_ai",
+        "metadata": {
+            "comment": "text-to-3D, returns a mesh; fal bills $0.01 per credit and reports the credit count in the x-fal-billable-units header of the completed queue result; served through the /fal_ai pass-through route"
+        },
+        "mode": "image_generation",
+        "output_cost_per_billable_unit": 0.01,
+        "source": "https://fal.ai/models/tripo3d/p1/text-to-3d"
+    },
+    "fal_ai/tripo3d/p2/image-to-3d": {
+        "litellm_provider": "fal_ai",
+        "metadata": {
+            "comment": "image-to-3D, returns a mesh; fal bills $0.01 per credit and reports the credit count in the x-fal-billable-units header of the completed queue result; served through the /fal_ai pass-through route"
+        },
+        "mode": "image_generation",
+        "output_cost_per_billable_unit": 0.01,
+        "source": "https://fal.ai/models/tripo3d/p2/image-to-3d"
+    },
+    "fal_ai/tripo3d/p2/text-to-3d": {
+        "litellm_provider": "fal_ai",
+        "metadata": {
+            "comment": "text-to-3D, returns a mesh; fal bills $0.01 per credit and reports the credit count in the x-fal-billable-units header of the completed queue result; served through the /fal_ai pass-through route"
+        },
+        "mode": "image_generation",
+        "output_cost_per_billable_unit": 0.01,
+        "source": "https://fal.ai/models/tripo3d/p2/text-to-3d"
+    },
+    "fal_ai/tripo3d/tripo/remesh": {
+        "litellm_provider": "fal_ai",
+        "metadata": {
+            "comment": "3D-to-3D remeshing, returns a mesh; fal bills $0.01 per unit and reports the unit count in the x-fal-billable-units header of the completed queue result; served through the /fal_ai pass-through route"
+        },
+        "mode": "image_generation",
+        "output_cost_per_billable_unit": 0.01,
+        "source": "https://fal.ai/models/tripo3d/tripo/remesh"
+    },
+    "fal_ai/tripo3d/tripo/segment": {
+        "litellm_provider": "fal_ai",
+        "metadata": {
+            "comment": "3D-to-3D segmentation, returns a mesh; fal bills $0.01 per unit and reports the unit count in the x-fal-billable-units header of the completed queue result; served through the /fal_ai pass-through route"
+        },
+        "mode": "image_generation",
+        "output_cost_per_billable_unit": 0.01,
+        "source": "https://fal.ai/models/tripo3d/tripo/segment"
+    },
+    "fal_ai/tripo3d/tripo/v2.5/image-to-3d": {
+        "litellm_provider": "fal_ai",
+        "metadata": {
+            "comment": "image-to-3D, returns a mesh; fal bills $0.01 per credit and reports the credit count in the x-fal-billable-units header of the completed queue result; served through the /fal_ai pass-through route"
+        },
+        "mode": "image_generation",
+        "output_cost_per_billable_unit": 0.01,
+        "source": "https://fal.ai/models/tripo3d/tripo/v2.5/image-to-3d"
+    },
+    "fal_ai/tripo3d/tripo/v2.5/multiview-to-3d": {
+        "litellm_provider": "fal_ai",
+        "metadata": {
+            "comment": "multiview-to-3D, returns a mesh; fal bills $0.01 per credit and reports the credit count in the x-fal-billable-units header of the completed queue result; served through the /fal_ai pass-through route"
+        },
+        "mode": "image_generation",
+        "output_cost_per_billable_unit": 0.01,
+        "source": "https://fal.ai/models/tripo3d/tripo/v2.5/multiview-to-3d"
+    },
     "fal_ai/fal-ai/flux-lora-depth": {
         "litellm_provider": "fal_ai",
         "metadata": {"notes":"fal bills fal-ai/flux-lora-depth at $0.035 per megapixel, rounding each image up to the nearest megapixel. The per-pixel rate is used when Fal reports the output size, and the flat per-image price prices the default 1 MP output like the sibling flux entries"},
