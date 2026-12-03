@@ -3,6 +3,7 @@ Polls LiteLLM_ManagedObjectTable to check if the batch job is complete, and if t
 """
 
 import asyncio
+import base64
 import json
 import re
 from collections.abc import Callable, Mapping, Sequence
@@ -31,6 +32,7 @@ from litellm.constants import (
 from litellm.repositories.table_repositories import ManagedObjectRepository
 from litellm.repositories.team_repository import TeamRepository
 from litellm.repositories.verification_token_repository import VerificationTokenRepository
+from litellm.types.utils import SpecialEnums
 from litellm.utils import get_utc_datetime
 
 if TYPE_CHECKING:
@@ -54,6 +56,10 @@ CHECK_BATCH_COST_USER_AGENT = "LiteLLM Proxy/CheckBatchCost"
 RECENT_BATCH_POLL_WINDOW: Final = timedelta(hours=48)
 GIVE_UP_POLLING_AFTER: Final = timedelta(days=2 * MANAGED_OBJECT_STALENESS_CUTOFF_DAYS)
 _FILE_OBJECT_ADAPTER: Final[TypeAdapter[dict[str, object]]] = TypeAdapter(dict[str, object])
+_MANAGED_ID_PREFIX_BYTES: Final = SpecialEnums.LITELM_MANAGED_FILE_ID_PREFIX.value.encode()
+MANAGED_UNIFIED_ID_B64_PREFIX: Final = base64.urlsafe_b64encode(
+    _MANAGED_ID_PREFIX_BYTES[: len(_MANAGED_ID_PREFIX_BYTES) - len(_MANAGED_ID_PREFIX_BYTES) % 3]
+).decode()
 
 
 PROVIDER_TERMINAL_BATCH_STATUSES: Final[Tuple[str, ...]] = (
@@ -169,10 +175,16 @@ class CheckBatchCost:
             return
         self.batch_processed_support_confirmed = True
 
+    def _polled_unified_ids(self) -> Mapping[str, object]:
+        if self.tracks_unmanaged_batch_cost:
+            return {}
+        return {"unified_object_id": {"startswith": MANAGED_UNIFIED_ID_B64_PREFIX}}
+
     async def _fallback_find_jobs(self) -> "Sequence[ManagedObjectRow]":
         """Query batch jobs without the batch_processed filter (for older schemas)."""
         return await self._find_jobs(
             where={
+                **self._polled_unified_ids(),
                 "file_purpose": "batch",
                 "status": {
                     "not_in": [
@@ -301,8 +313,8 @@ class CheckBatchCost:
         if self._has_unified_id_without_model(job):
             await self._retire_job(job, "unified object id has no model id")
             return
-        if self._has_batch_processed_column and self._never_costs_unmanaged_batch(job):
-            await self._retire_job(job, "it is an unmanaged batch this poller never costs")
+        if self._has_batch_processed_column and self._is_tracked_unmanaged_batch_without_a_model(job):
+            await self._retire_job(job, "it is an unmanaged batch whose input file names no model")
             return
         await self._expire_if_old_and_unfinished(job)
 
@@ -553,8 +565,8 @@ class CheckBatchCost:
         unmanaged_model: Final = self._unmanaged_batch_model(job)
         return unmanaged_model is not None and self._unmanaged_batch_deployment_id(job, unmanaged_model) is not None
 
-    def _never_costs_unmanaged_batch(self, job: "ManagedObjectRow") -> bool:
-        return not self.tracks_unmanaged_batch_cost or self._unmanaged_batch_model(job) is None
+    def _is_tracked_unmanaged_batch_without_a_model(self, job: "ManagedObjectRow") -> bool:
+        return self.tracks_unmanaged_batch_cost and self._unmanaged_batch_model(job) is None
 
     @classmethod
     def _unmanaged_batch_model(cls, job: "ManagedObjectRow") -> _UnmanagedBatchModel | None:
@@ -1196,6 +1208,7 @@ class CheckBatchCost:
                 # already prevents reprocessing finished batches.
                 jobs = await self._find_jobs(
                     where={
+                        **self._polled_unified_ids(),
                         "file_purpose": "batch",
                         "batch_processed": False,
                         "status": {"not_in": list(UNPOLLED_BATCH_STATUSES)},
