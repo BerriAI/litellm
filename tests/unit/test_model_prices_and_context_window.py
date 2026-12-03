@@ -637,6 +637,7 @@ class _ShutdownRow(BaseModel):
     model_config = ConfigDict(frozen=True, extra="ignore")
 
     deprecation_date: str | None = None
+    successor_model: str | None = None
 
 
 @pytest.mark.parametrize("path", (PRICES_PATH, BACKUP_PRICES_PATH), ids=("main", "backup"))
@@ -648,6 +649,26 @@ def test_openai_gpt_4_series_aliases_retire_with_their_snapshots(path: Path, ali
         for snapshot in OPENAI_GPT_4_SERIES_SNAPSHOTS[alias]
     )
     assert snapshot_dates == {_ShutdownRow.model_validate(prices[alias]).deprecation_date}
+
+
+# Mistral's 2026-11-30 retirement notice, aliases from https://api.mistral.ai/v1/models read 2026-12-02,
+# mistral-large-3 being Mistral Large 3 per its row's source card
+MISTRAL_RETIRING_MODEL_ALIASES: Final = MappingProxyType(
+    {
+        "mistral/mistral-large-2512": ("mistral/mistral-large-3",),
+        "mistral/mistral-medium-3-5": ("mistral/mistral-medium-3.5", "mistral/mistral-medium-2604"),
+        "mistral/voxtral-mini-transcribe-realtime-2602": ("mistral/voxtral-mini-realtime-2602",),
+    }
+)
+
+
+@pytest.mark.parametrize("path", (PRICES_PATH, BACKUP_PRICES_PATH), ids=("main", "backup"))
+@pytest.mark.parametrize("model", sorted(MISTRAL_RETIRING_MODEL_ALIASES))
+def test_mistral_aliases_retire_with_their_model(path: Path, model: str) -> None:
+    prices: Final[dict[str, JsonValue]] = TypeAdapter(dict[str, JsonValue]).validate_json(path.read_bytes())
+    retiring: Final = _ShutdownRow.model_validate(prices[model])
+    assert retiring.deprecation_date is not None
+    assert {_ShutdownRow.model_validate(prices[alias]) for alias in MISTRAL_RETIRING_MODEL_ALIASES[model]} == {retiring}
 
 
 @pytest.mark.parametrize("model", ("pplx-decider", "pplx-decider-flash"))
