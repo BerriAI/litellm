@@ -383,12 +383,15 @@ def test_proxy_admin_viewer_allowed_management_reads(allowed_read_route):
     )
 
 
-@pytest.mark.parametrize("group, route", (
-    ("openai_routes", "/chat/completions"),
-    ("skill_hub_routes", "/skill-hub/skills/release-notes/downloads"),
-    ("management_routes", "/skill-hub/skills/release-notes/downloads"),
-    ("anthropic_routes", "/claude-code/plugins/release-notes/downloads"),
-))
+@pytest.mark.parametrize(
+    "group, route",
+    (
+        ("openai_routes", "/chat/completions"),
+        ("skill_hub_routes", "/skill-hub/skills/release-notes/downloads"),
+        ("management_routes", "/skill-hub/skills/release-notes/downloads"),
+        ("anthropic_routes", "/claude-code/plugins/release-notes/downloads"),
+    ),
+)
 def test_virtual_key_allowed_routes_with_litellm_routes_member_name_allowed(group: str, route: str) -> None:
     """Test that virtual key is allowed to call routes when allowed_routes contains LiteLLMRoutes member name"""
 
@@ -1436,6 +1439,67 @@ def test_non_proxy_admin_denies_auth_pass_through_without_allowlist():
         assert "allowed_passthrough_routes" in exc_info.value.detail
 
 
+@pytest.mark.parametrize(
+    "route",
+    [
+        "/watsonx/ml/v1/text/generation",
+        "/watsonx/v2/projects",
+        "/langfuse/api/public/traces",
+        "/langfuse/api/public/ingestion",
+    ],
+)
+def test_non_proxy_admin_denies_proxy_credential_pass_through_without_allowlist(route):
+    valid_token = UserAPIKeyAuth(
+        user_id="test_user",
+        user_role=LitellmUserRoles.INTERNAL_USER.value,
+    )
+
+    with pytest.raises(HTTPException) as exc_info:
+        RouteChecks.non_proxy_admin_allowed_routes_check(
+            user_obj=None,
+            _user_role=LitellmUserRoles.INTERNAL_USER.value,
+            route=route,
+            request=MagicMock(spec=Request),
+            valid_token=valid_token,
+            request_data={},
+        )
+
+    assert exc_info.value.status_code == 403, exc_info.value.detail
+    assert "allowed_passthrough_routes" in exc_info.value.detail
+
+
+@pytest.mark.parametrize(
+    ("route", "allowed_route"),
+    [
+        ("/watsonx/ml/v1/text/generation", "/watsonx"),
+        ("/langfuse/api/public/traces", "/langfuse"),
+    ],
+)
+def test_non_proxy_admin_allows_proxy_credential_pass_through_with_key_allowlist(route, allowed_route):
+    valid_token = UserAPIKeyAuth(
+        user_id="test_user",
+        user_role=LitellmUserRoles.INTERNAL_USER.value,
+        metadata={"allowed_passthrough_routes": [allowed_route]},
+    )
+
+    assert (
+        RouteChecks.non_proxy_admin_allowed_routes_check(
+            user_obj=None,
+            _user_role=LitellmUserRoles.INTERNAL_USER.value,
+            route=route,
+            request=MagicMock(spec=Request),
+            valid_token=valid_token,
+            request_data={},
+        )
+        is None
+    )
+
+
+@pytest.mark.parametrize("route", ["/watsonxyz/models", "/anthropic/v1/messages", "/openai/v1/chat/completions"])
+def test_other_mapped_pass_through_routes_stay_open_to_non_proxy_admin(route):
+    assert RouteChecks.is_auth_enforced_pass_through_route(route=route, method="POST") is False
+
+
 def test_non_proxy_admin_allows_auth_pass_through_with_team_allowlist():
     mock_registered_routes = {
         "test-uuid-1:exact:/my-pass-through:GET,POST": {
@@ -1934,9 +1998,7 @@ def test_an_empty_key_list_falls_back_to_the_team_list(key_routes: object) -> No
         team_metadata={"allowed_passthrough_routes": ["/custom-endpoint"]},
     )
 
-    assert (
-        RouteChecks.check_passthrough_route_access(route="/custom-endpoint/x", user_api_key_dict=valid_token) is True
-    )
+    assert RouteChecks.check_passthrough_route_access(route="/custom-endpoint/x", user_api_key_dict=valid_token) is True
 
 
 @pytest.mark.parametrize(
@@ -5294,11 +5356,14 @@ def test_every_dashboard_role_can_send_telemetry_ui_events(
         pytest.fail(f"{user_role.value} was denied {method} {route}: {exc.detail}")
 
 
-@pytest.mark.parametrize("route", [
-    "/skill-hub/skills/{name}/versions",
-    "/skill-hub/skills/{name}/versions/{version_id}",
-    "/skill-hub/skills/{name}/versions/{version_id}/archive",
-])
+@pytest.mark.parametrize(
+    "route",
+    [
+        "/skill-hub/skills/{name}/versions",
+        "/skill-hub/skills/{name}/versions/{version_id}",
+        "/skill-hub/skills/{name}/versions/{version_id}/archive",
+    ],
+)
 def test_member_can_reach_skill_history_visibility_checks(route: str) -> None:
     request: Final = MagicMock(spec=Request)
     request.method = "GET"

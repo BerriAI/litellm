@@ -49,12 +49,12 @@ import time
 import uuid
 from collections.abc import Mapping, Sequence
 from datetime import datetime
-from typing import Final, Protocol
+from typing import Final, Literal, Protocol, overload
 
 import litellm
 from litellm._logging import verbose_logger
 from litellm.integrations.custom_logger import CustomLogger
-from litellm.litellm_core_utils.core_helpers import float_of, has_attributes, require_attributes
+from litellm.litellm_core_utils.core_helpers import as_str_mapping, float_of, has_attributes, require_attributes
 from litellm.litellm_core_utils.redact_messages import should_redact_message_logging
 from litellm.llms.anthropic.common_utils import tool_calls_with_server_tool_calls
 from litellm.types.integrations.base_health_check import IntegrationHealthCheckStatus
@@ -73,6 +73,26 @@ class _SupportsTimestamp(Protocol):
 
 class _SupportsGet(Protocol):
     def get(self, key: str, /) -> object: ...
+
+
+class _ChoiceFields(Protocol):
+    @overload
+    def get(self, key: Literal["finish_reason"], /) -> str | None: ...
+
+    @overload
+    def get(self, key: Literal["message", "delta"], default: None, /) -> Message | Mapping[str, object] | None: ...
+
+
+class _ResponseFields(Protocol):
+    @overload
+    def get(self, key: Literal["id"], /) -> str | None: ...
+
+    @overload
+    def get(self, key: Literal["choices"], /) -> Sequence[_ChoiceFields] | None: ...
+
+
+def _response_fields(response_obj: object) -> _ResponseFields:
+    return require_attributes(response_obj, _ResponseFields, "get")
 
 
 class NewRelicLogger(CustomLogger):
@@ -326,7 +346,7 @@ class NewRelicLogger(CustomLogger):
         completion_id = None
 
         if response_obj:
-            completion_id = response_obj.get("id")
+            completion_id = _response_fields(response_obj).get("id")
 
         if not completion_id:
             completion_id = kwargs.get("litellm_call_id")
@@ -407,7 +427,7 @@ class NewRelicLogger(CustomLogger):
 
         Returns "unknown" if choices are not present or finish_reason is not found.
         """
-        choices: Final = response_obj.get("choices") or []
+        choices: Final = _response_fields(response_obj).get("choices") or []
         if choices and len(choices) > 0:
             return choices[0].get("finish_reason") or "unknown"
         return "unknown"
@@ -558,7 +578,10 @@ class NewRelicLogger(CustomLogger):
             request_messages = slo_messages
         else:
             request_messages = kwargs.get("messages") or []
-        for msg in request_messages:
+        for raw_msg in request_messages:
+            msg = raw_msg if isinstance(raw_msg, Message) else as_str_mapping(raw_msg)
+            if msg is None:
+                continue
             message_data: dict[str, object] = {
                 "role": msg.get("role") or "user",
                 "sequence": sequence,
@@ -577,7 +600,7 @@ class NewRelicLogger(CustomLogger):
             sequence += 1
 
         # Extract response messages from choices
-        choices: Final = response_obj.get("choices") or []
+        choices: Final = _response_fields(response_obj).get("choices") or []
         if choices and len(choices) > 0:
             for choice in choices:
                 # Prefer "message" (non-streaming); fall back to "delta" (streaming-assembled)

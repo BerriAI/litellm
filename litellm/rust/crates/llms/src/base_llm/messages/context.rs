@@ -52,6 +52,8 @@ pub struct MessagesModelCapabilities {
     #[serde(default)]
     pub supports_mid_conversation_system: bool,
     #[serde(default)]
+    pub supports_per_turn_effort: bool,
+    #[serde(default)]
     pub effort_tiers: SupportedEffortTiers,
     #[serde(default)]
     pub bedrock: BedrockCapabilities,
@@ -75,6 +77,8 @@ pub struct BedrockCapabilities {
     pub supports_tool_search: bool,
     #[serde(default)]
     pub supports_per_turn_control: bool,
+    #[serde(default)]
+    pub supports_per_turn_effort: bool,
     #[serde(default)]
     pub supports_server_side_fallback: bool,
     #[serde(default)]
@@ -119,6 +123,7 @@ impl Default for MessagesModelCapabilities {
             supports_sampling_params: true,
             supports_speed: false,
             supports_mid_conversation_system: false,
+            supports_per_turn_effort: false,
             effort_tiers: SupportedEffortTiers::default(),
             bedrock: BedrockCapabilities::default(),
         }
@@ -154,7 +159,7 @@ impl ThinkingBudgets {
     pub fn from_lookup(env: &impl Lookup) -> Self {
         let defaults = Self::default();
         let tier = |name: &str, default: u64| {
-            env.parsed::<u64>(&format!("DEFAULT_REASONING_EFFORT_{name}_THINKING_BUDGET"))
+            env.get_parsed::<u64>(&format!("DEFAULT_REASONING_EFFORT_{name}_THINKING_BUDGET"))
                 .unwrap_or(default)
         };
         Self {
@@ -165,7 +170,7 @@ impl ThinkingBudgets {
             xhigh: tier("XHIGH", defaults.xhigh),
             max: tier("MAX", defaults.max),
             bedrock_min: env
-                .parsed::<u64>("BEDROCK_MIN_THINKING_BUDGET_TOKENS")
+                .get_parsed::<u64>("BEDROCK_MIN_THINKING_BUDGET_TOKENS")
                 .unwrap_or(defaults.bedrock_min),
         }
     }
