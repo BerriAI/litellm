@@ -90,7 +90,7 @@ fn rel(root: &Path, path: &Path) -> String {
         .into_owned()
 }
 
-fn load_run_artifact(root: &Path, dir: &Path, head: &str) -> Result<RunArtifact, XtaskError> {
+pub fn load_run_artifact(root: &Path, dir: &Path, head: &str) -> Result<RunArtifact, XtaskError> {
     let report: RunReport =
         serde_json::from_str(&std::fs::read_to_string(dir.join("report.json"))?)
             .map_err(|err| XtaskError::Parity(format!("{}: {err}", dir.display())))?;

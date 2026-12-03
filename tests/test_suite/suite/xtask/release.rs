@@ -3,15 +3,17 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use ::xtask::parity::gate::{Evaluation, ParityRule, Profile, RunArtifact, evaluate};
-use ::xtask::parity::ledger::{Approvers, Ledger};
+use ::xtask::parity::ledger::{Approvers, Ledger, Waiver};
 use ::xtask::parity::ratchet::load_rc_report;
 use ::xtask::parity::results::{Run, SkipRow, TestOutcome};
 use ::xtask::parity::rows::{Row, RowId, RowStatus};
 use ::xtask::release::{
-    CARGO_STATIC, Context, OPPORTUNISTIC_REASON, Report, SKIPPED_FILE, Stage, StageResult,
-    TEST_MODE_VARIABLE, Totals, XTASK_STATIC, check_cleanup_attestation, check_skipped,
-    check_test_args, child_command, cutover, interpreter_violation, path_has_python, plan,
-    preconditions, remove_stale_skipped, sdk_lock_versions, workspace_version_is_ga, write_report,
+    CARGO_STATIC, Context, LiveDebt, OPPORTUNISTIC_REASON, Report, SKIPPED_FILE, Stage,
+    StageResult, TEST_MODE_VARIABLE, Totals, XTASK_STATIC, check_cleanup_attestation,
+    check_drill_records, check_skipped, check_test_args, child_command, cutover,
+    drill_records_stage, interpreter_violation, live_debts_findings, live_debts_stage,
+    load_live_debts, parse_live_debts, path_has_python, plan, preconditions, remove_stale_skipped,
+    sdk_lock_versions, workspace_version_is_ga, write_report,
 };
 use ::xtask::replay::scan_bytes;
 use ::xtask::repo::tip_valid;
@@ -663,5 +665,317 @@ mod handbook_names {
         );
         assert!(has_word("a lease_ttl b", "lease_ttl"));
         assert!(!has_word("a my_lease_ttl_x b", "lease_ttl"));
+    }
+}
+
+fn debt(test: &str, waived_by: &str) -> LiveDebt {
+    LiveDebt {
+        test: test.to_owned(),
+        group: "G9".to_owned(),
+        waived_by: waived_by.to_owned(),
+    }
+}
+
+fn artifact_with(test: &str, ok: bool, skipped: bool, tip_valid: bool) -> RunArtifact {
+    let outcome = if ok {
+        TestOutcome::Ok
+    } else {
+        TestOutcome::Failed
+    };
+    RunArtifact {
+        run: Run {
+            listed: [test.to_owned()].into(),
+            outcomes: [(test.to_owned(), outcome)].into(),
+            skipped: skipped
+                .then(|| SkipRow {
+                    test: test.to_owned(),
+                    reason: "missing: LITELLM_TEST_KEYCLOAK_URL".to_owned(),
+                })
+                .into_iter()
+                .collect(),
+        },
+        started_at: Timestamp::from_second(1_800_000_000).unwrap(),
+        source_tip: "tip".to_owned(),
+        tip_valid,
+    }
+}
+
+fn context(root: PathBuf, profile: Profile) -> Context {
+    Context {
+        root,
+        profile,
+        out: PathBuf::from("dist/release"),
+        runs: Vec::new(),
+        rc_report: None,
+        images: Vec::new(),
+    }
+}
+
+#[test]
+fn every_live_debt_test_id_must_be_ok_in_a_valid_run() {
+    let debts = [debt("a::one", "")];
+    let paid = live_debts_findings(
+        &debts,
+        &[artifact_with("a::one", true, false, true)],
+        &[],
+        Profile::Cutover,
+    );
+    assert!(paid.is_empty(), "{paid:?}");
+    for (label, run) in [
+        ("skipped", artifact_with("a::one", true, true, true)),
+        ("failed", artifact_with("a::one", false, false, true)),
+        ("invalid tip", artifact_with("a::one", true, false, false)),
+    ] {
+        let found = live_debts_findings(&debts, &[run], &[], Profile::Cutover);
+        assert_eq!(found.len(), 1, "{label}");
+        assert_eq!(found[0].rule, ParityRule::R3TestNotPassed, "{label}");
+    }
+}
+
+#[test]
+fn live_debt_ids_must_exist_in_the_test_list() {
+    let found = live_debts_findings(
+        &[debt("a::typo", "")],
+        &[artifact_with("a::one", true, false, true)],
+        &[],
+        Profile::Cutover,
+    );
+    assert_eq!(found.len(), 1);
+    assert_eq!(found[0].rule, ParityRule::R3EvidenceMissing);
+}
+
+#[test]
+fn a_waived_debt_needs_a_matching_waiver_record() {
+    let runs = [artifact_with("a::one", true, true, true)];
+    let waiver = Waiver {
+        row: "live-debt-a-one".to_owned(),
+        reason: "not applicable by design".to_owned(),
+        proposer: "alice".to_owned(),
+        approver: "bob".to_owned(),
+        anchor: "a".to_owned(),
+    };
+    let with_record = live_debts_findings(
+        &[debt("a::one", "live-debt-a-one")],
+        &runs,
+        std::slice::from_ref(&waiver),
+        Profile::Cutover,
+    );
+    assert!(with_record.is_empty(), "{with_record:?}");
+    let without_record = live_debts_findings(
+        &[debt("a::one", "live-debt-a-one")],
+        &runs,
+        &[],
+        Profile::Cutover,
+    );
+    assert_eq!(without_record.len(), 1);
+    assert_eq!(without_record[0].rule, ParityRule::R4NoWaiver);
+}
+
+#[test]
+fn live_debt_stage_is_blocking_in_cutover_and_reporting_in_rc() {
+    let debts = [debt("a::one", "")];
+    let runs = [artifact_with("a::one", true, true, true)];
+    let cutover = live_debts_findings(&debts, &runs, &[], Profile::Cutover);
+    let rc = live_debts_findings(&debts, &runs, &[], Profile::Rc);
+    assert_eq!(cutover.len(), 1);
+    assert_eq!(rc.len(), 1);
+    assert!(cutover[0].blocking);
+    assert!(!rc[0].blocking);
+}
+
+#[test]
+fn live_debt_stage_without_runs_reports_every_debt_and_blocks_only_in_cutover() {
+    let root = workspace_root();
+    let total = load_live_debts(&root).unwrap().len();
+    for (profile, ok) in [(Profile::Rc, true), (Profile::Cutover, false)] {
+        let outcome = live_debts_stage(&context(root.clone(), profile), "HEAD");
+        assert_eq!(outcome.stage, Stage::LiveDebts);
+        assert_eq!(outcome.ok, ok, "{profile:?}");
+        assert_eq!(outcome.detail, format!("{total} debts, {total} unpaid"));
+    }
+}
+
+#[test]
+fn live_debt_file_refuses_duplicate_blank_and_unknown_entries() {
+    let twice = "[[debt]]\ntest = \"a::one\"\ngroup = \"G1\"\n[[debt]]\ntest = \"a::one\"\ngroup = \"G2\"\n";
+    assert!(parse_live_debts(twice).is_err());
+    assert!(parse_live_debts("[[debt]]\ntest = \" \"\ngroup = \"G1\"\n").is_err());
+    assert!(parse_live_debts("[[debt]]\ntest = \"a\"\ngroup = \"G1\"\nextra = 1\n").is_err());
+}
+
+#[test]
+fn committed_live_debts_are_transcribed_from_the_register() {
+    let root = workspace_root();
+    let debts = load_live_debts(&root).unwrap();
+    assert_eq!(debts.len(), 60);
+    let register =
+        std::fs::read_to_string(root.join("docs/superpowers/live-acceptance-register.md")).unwrap();
+    let missing: Vec<&str> = debts
+        .iter()
+        .filter(|debt| {
+            let (module, name) = debt.test.rsplit_once("::").unwrap();
+            let last_module = module.rsplit("::").next().unwrap();
+            !register.contains(&debt.test)
+                && !(register.contains(name) && register.contains(last_module))
+        })
+        .map(|debt| debt.test.as_str())
+        .collect();
+    assert!(missing.is_empty(), "not in the register: {missing:?}");
+    assert!(debts.iter().all(|debt| debt.waived_by.is_empty()));
+}
+
+const REQUIRED_DRILLS: &str = "cases = [\"e2e::drills::one\", \"e2e::drills::two\"]\n";
+
+fn drill_record(tip: &str, cases: &[(&str, &str)]) -> String {
+    let mut text =
+        format!("source_tip = \"{tip}\"\nenvironment = \"staging\"\ndate = 2026-12-10\n");
+    for (case, artifact) in cases {
+        text.push_str(&format!(
+            "\n[[drills]]\ncase = \"{case}\"\nartifact = \"{artifact}\"\n"
+        ));
+    }
+    text
+}
+
+#[test]
+fn drill_records_cover_the_required_cases_on_a_valid_source_tip() {
+    let dir = repo("release_drill_records_valid");
+    let tip = commit(&dir, "crates/a/src/lib.rs", "one");
+    commit(&dir, "docs/parity/required_drills.toml", REQUIRED_DRILLS);
+    commit(&dir, "docs/release/drills/2026-12-10/one.txt", "timeline");
+    commit(&dir, "docs/release/drills/2026-12-10/two.txt", "timeline");
+    let head = commit(
+        &dir,
+        "docs/release/drills/2026-12-10.toml",
+        &drill_record(
+            &tip,
+            &[
+                ("e2e::drills::one", "docs/release/drills/2026-12-10/one.txt"),
+                ("e2e::drills::two", "docs/release/drills/2026-12-10/two.txt"),
+            ],
+        ),
+    );
+    let coverage = check_drill_records(&dir, &head).unwrap();
+    assert_eq!(coverage.records, 1);
+    assert_eq!(coverage.stale_records, 0);
+    assert!(coverage.missing.is_empty(), "{coverage:?}");
+}
+
+#[test]
+fn a_drill_record_on_a_stale_source_tip_covers_nothing() {
+    let dir = repo("release_drill_records_stale");
+    let tip = commit(&dir, "crates/a/src/lib.rs", "one");
+    commit(&dir, "docs/parity/required_drills.toml", REQUIRED_DRILLS);
+    commit(&dir, "docs/release/drills/2026-12-10/one.txt", "timeline");
+    commit(
+        &dir,
+        "docs/release/drills/2026-12-10.toml",
+        &drill_record(
+            &tip,
+            &[("e2e::drills::one", "docs/release/drills/2026-12-10/one.txt")],
+        ),
+    );
+    let head = commit(&dir, "crates/a/src/lib.rs", "two");
+    let coverage = check_drill_records(&dir, &head).unwrap();
+    assert_eq!(coverage.stale_records, 1);
+    assert_eq!(coverage.missing, ["e2e::drills::one", "e2e::drills::two"]);
+}
+
+#[test]
+fn a_drill_record_missing_a_required_case_lists_it() {
+    let dir = repo("release_drill_records_partial");
+    let tip = commit(&dir, "crates/a/src/lib.rs", "one");
+    commit(&dir, "docs/parity/required_drills.toml", REQUIRED_DRILLS);
+    commit(&dir, "docs/release/drills/2026-12-10/one.txt", "timeline");
+    let head = commit(
+        &dir,
+        "docs/release/drills/2026-12-10.toml",
+        &drill_record(
+            &tip,
+            &[("e2e::drills::one", "docs/release/drills/2026-12-10/one.txt")],
+        ),
+    );
+    assert_eq!(
+        check_drill_records(&dir, &head).unwrap().missing,
+        ["e2e::drills::two"]
+    );
+}
+
+#[test]
+fn malformed_drill_records_are_refused() {
+    let cases: [(&str, String); 4] = [
+        (
+            "artifact_absent",
+            drill_record("t", &[("e2e::drills::one", "docs/release/drills/none.txt")]),
+        ),
+        (
+            "artifact_outside",
+            drill_record("t", &[("e2e::drills::one", "../outside.txt")]),
+        ),
+        ("no_drill", drill_record("t", &[])),
+        (
+            "unknown_key",
+            format!("{}extra = 1\n", drill_record("t", &[])),
+        ),
+    ];
+    for (label, text) in cases {
+        let dir = repo(&format!("release_drill_records_bad_{label}"));
+        commit(&dir, "crates/a/src/lib.rs", "one");
+        commit(&dir, "docs/parity/required_drills.toml", REQUIRED_DRILLS);
+        let head = commit(&dir, "docs/release/drills/2026-12-10.toml", &text);
+        assert!(check_drill_records(&dir, &head).is_err(), "{label}");
+    }
+    let dir = repo("release_drill_records_bad_name");
+    let tip = commit(&dir, "crates/a/src/lib.rs", "one");
+    commit(&dir, "docs/parity/required_drills.toml", REQUIRED_DRILLS);
+    commit(&dir, "docs/release/drills/a.txt", "x");
+    let head = commit(
+        &dir,
+        "docs/release/drills/2026-12-11.toml",
+        &drill_record(&tip, &[("e2e::drills::one", "docs/release/drills/a.txt")]),
+    );
+    assert!(check_drill_records(&dir, &head).is_err());
+}
+
+#[test]
+fn drill_stage_blocks_missing_coverage_in_cutover_and_reports_it_in_rc() {
+    let dir = repo("release_drill_stage_profiles");
+    commit(&dir, "crates/a/src/lib.rs", "one");
+    let head = commit(&dir, "docs/parity/required_drills.toml", REQUIRED_DRILLS);
+    for (profile, ok) in [(Profile::Rc, true), (Profile::Cutover, false)] {
+        let outcome = drill_records_stage(&context(dir.clone(), profile), &head);
+        assert_eq!(outcome.stage, Stage::DrillRecords);
+        assert_eq!(outcome.ok, ok, "{profile:?}");
+        assert!(
+            outcome.detail.contains("e2e::drills::two"),
+            "{}",
+            outcome.detail
+        );
+    }
+}
+
+#[test]
+fn drill_stage_fails_in_every_profile_when_a_record_is_malformed() {
+    let dir = repo("release_drill_stage_malformed");
+    commit(&dir, "crates/a/src/lib.rs", "one");
+    commit(&dir, "docs/parity/required_drills.toml", REQUIRED_DRILLS);
+    let head = commit(&dir, "docs/release/drills/2026-12-10.toml", "not toml [");
+    assert!(!drill_records_stage(&context(dir, Profile::Rc), &head).ok);
+}
+
+#[test]
+fn committed_required_drills_name_cases_of_the_drill_runbook() {
+    let root = workspace_root();
+    let required = std::fs::read_to_string(root.join("docs/parity/required_drills.toml")).unwrap();
+    let runbook = std::fs::read_to_string(root.join("docs/release/dr-drills.md")).unwrap();
+    let cases: Vec<&str> = required
+        .lines()
+        .filter_map(|line| line.trim().strip_prefix('"'))
+        .filter_map(|rest| rest.split('"').next())
+        .collect();
+    assert!(!cases.is_empty());
+    for case in cases {
+        assert!(case.starts_with("e2e::drills::"), "{case}");
+        assert!(runbook.contains(case), "{case} is not in dr-drills.md");
     }
 }
