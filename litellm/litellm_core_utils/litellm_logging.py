@@ -3482,7 +3482,9 @@ class Logging(LiteLLMLoggingBaseClass):
         own usage while the request's failure log still bills every attempt."""
         failure_logged: Final = self._stash_failure_logged
         self._stash_failure_logged = False
-        if self._carry_parked_success():
+        carried_parked_success: Final = self._carry_parked_success()
+        self.bridged_model_response = None
+        if carried_parked_success:
             return
         usage: Final = self._model_call_details_view.get("combined_usage_object")
         response_cost: Final = self._model_call_details_view.get("response_cost")
