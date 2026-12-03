@@ -114,15 +114,19 @@ def test_a_service_tier_only_deployment_copies_the_rest_of_the_backend_entry(
     assert {field: entry.get(field) for field in inherited} == inherited
 
 
-def test_a_service_tier_rate_beside_a_base_rate_copies_no_other_base_rate(make_core: MakeCore) -> None:
+@pytest.mark.parametrize(
+    "base_field",
+    ("output_cost_per_image_token", "input_cost_per_token_above_256k_tokens"),
+)
+def test_a_service_tier_rate_beside_a_base_rate_copies_no_other_base_rate(make_core: MakeCore, base_field: str) -> None:
     entry: Final = registered(
         make_core,
         "gemini/gemini-2.5-flash-image",
-        model_info={"output_cost_per_image_token_flex": 7e-3, "output_cost_per_image_token": 9e-3},
+        model_info={"output_cost_per_image_token_flex": 7e-3, base_field: 9e-3},
     )
 
     assert entry["output_cost_per_image_token_flex"] == 7e-3
-    assert entry["output_cost_per_image_token"] == 9e-3
+    assert entry[base_field] == 9e-3
     assert entry.get("input_cost_per_token") is None
 
 

@@ -402,7 +402,10 @@ def _inherited_base_rates_for_service_tier_only(
 ) -> Mapping[str, object]:
     """The whole backend entry copied by an entry whose only prices are service-tier rates."""
     declared_prices: Final = tuple(
-        field for field in CustomPricingLiteLLMParams.model_fields if model_info.get(field) is not None
+        field
+        for field, value in model_info.items()
+        if value is not None
+        and (field in CustomPricingLiteLLMParams.model_fields or ABOVE_THRESHOLD_COST_KEY_PATTERN.search(field))
     )
     if not declared_prices or not all(field.endswith(SERVICE_TIER_COST_KEY_SUFFIXES) for field in declared_prices):
         return {}
