@@ -8,6 +8,7 @@ import litellm
 from litellm.proxy._types import CommonProxyErrors, InvitationNew, UserAPIKeyAuth
 from litellm.proxy.hooks.user_management_event_hooks import UserManagementEventHooks
 from litellm.proxy.management_helpers.audit_logs import is_audit_logging_enabled, track_audit_task
+from litellm.repositories.user_repository import UserRepository
 
 _FOREIGN_KEY_FAILURE: Final = "Foreign key constraint failed on the field"
 _INVITER_FOREIGN_KEYS: Final = ("LiteLLM_InvitationLink_created_by_fkey", "LiteLLM_InvitationLink_updated_by_fkey")
@@ -54,6 +55,19 @@ async def _insert_invitation_after_any_concurrent_inviter_insert(
         return await _insert_invitation(prisma_client, invitee, inviter, creates_inviter, current_time)
 
 
+async def _missing_inviter_fits_seat_limit(prisma_client: "PrismaClient", inviter: str) -> bool:
+    from litellm.proxy.proxy_server import (
+        _license_check,  # pyright: ignore[reportPrivateUsage]  # same proxy license singleton /user/new reads
+    )
+
+    if _license_check.user_seat_limit() is None:
+        return True
+    users: Final = UserRepository(prisma_client)
+    if await users.find_by_id(inviter) is not None:
+        return True
+    return not _license_check.is_over_limit(total_users=await users.count_billable_users() + 1)
+
+
 async def create_invitation_for_user(
     data: InvitationNew,
     user_api_key_dict: UserAPIKeyAuth,
@@ -70,12 +84,21 @@ async def create_invitation_for_user(
         )
 
     inviter: Final = user_api_key_dict.user_id or litellm_proxy_admin_name
+    creates_inviter: Final = inviter == litellm_proxy_admin_name
+    if creates_inviter and not await _missing_inviter_fits_seat_limit(prisma_client, inviter):
+        raise HTTPException(
+            status_code=403,
+            detail={
+                "error": f"License is over limit. Inviting with the master key adds user id={inviter}, "
+                "which needs a free seat. Please contact support@berri.ai to upgrade your license."
+            },
+        )
     try:
         invitation, created_inviter = await _insert_invitation_after_any_concurrent_inviter_insert(
             prisma_client,
             data.user_id,
             inviter,
-            inviter == litellm_proxy_admin_name,
+            creates_inviter,
             litellm.utils.get_utc_datetime(),
         )
     except Exception as e:

@@ -96,9 +96,9 @@ def _invitation_database(
     committed: Final[dict[str, dict[str, object]]] = {user_id: dict(row) for user_id, row in starting_users.items()}
 
     def tables(users: dict[str, dict[str, object]]) -> SimpleNamespace:
-        async def find_unique(where: Mapping[str, str]) -> SimpleNamespace | None:
+        async def find_unique(where: Mapping[str, str]) -> LiteLLM_UserTable | None:
             row: Final = users.get(where["user_id"])
-            return None if row is None else SimpleNamespace(**row)
+            return None if row is None else LiteLLM_UserTable(**row)
 
         async def create_user(data: Mapping[str, str]) -> LiteLLM_UserTable:
             user_id: Final = data["user_id"]
@@ -110,6 +110,9 @@ def _invitation_database(
             users[user_id] = dict(data)
             return LiteLLM_UserTable(**data)
 
+        async def count(where: Mapping[str, object] | None = None) -> int:
+            return sum(1 for row in users.values() if where is None or row.get("metadata") == {"scim_active": False})
+
         async def create_invitation(data: Mapping[str, object]) -> SimpleNamespace:
             missing: Final = next(
                 (constraint for field, constraint in _INVITATION_FOREIGN_KEYS if data[field] not in users), None
@@ -119,7 +122,7 @@ def _invitation_database(
             return SimpleNamespace(id="inv-new", is_accepted=False, accepted_at=None, **data)
 
         return SimpleNamespace(
-            litellm_usertable=SimpleNamespace(find_unique=find_unique, create=create_user),
+            litellm_usertable=SimpleNamespace(find_unique=find_unique, create=create_user, count=count),
             litellm_invitationlink=SimpleNamespace(create=create_invitation),
         )
 
@@ -215,6 +218,46 @@ def test_invitation_new_with_master_key_survives_a_concurrent_first_invite(
         "default_user_id",
         {"user-target": {"user_id": "user-target"}, "default_user_id": {"user_id": "default_user_id"}},
     )
+
+
+@pytest.mark.parametrize(
+    ("max_users", "other_rows", "status_code", "users_after"),
+    [
+        (2, {}, 200, {"user-target", "default_user_id"}),
+        (1, {}, 403, {"user-target"}),
+        (1, {"default_user_id": {"user_id": "default_user_id"}}, 200, {"user-target", "default_user_id"}),
+        (
+            2,
+            {"user-gone": {"user_id": "user-gone", "metadata": {"scim_active": False}}},
+            200,
+            {"user-target", "user-gone", "default_user_id"},
+        ),
+    ],
+    ids=["seat-free", "seats-full", "seats-full-but-row-exists", "deactivated-user-frees-a-seat"],
+)
+def test_invitation_new_with_master_key_adds_its_user_only_within_the_license_seat_limit(
+    client: TestClient,
+    auth_as: Callable[..., AbstractContextManager[object]],
+    monkeypatch: pytest.MonkeyPatch,
+    max_users: int,
+    other_rows: dict[str, dict[str, object]],
+    status_code: int,
+    users_after: set[str],
+) -> None:
+    from litellm.proxy import proxy_server as ps
+    from litellm.proxy._types import LitellmUserRoles
+    from litellm.proxy.auth.litellm_license import LicenseCheck
+
+    license_check: Final = LicenseCheck()
+    license_check.airgapped_license_data = {"max_users": max_users}  # pyright: ignore[reportAttributeAccessIssue]  # a test license needs only the seat cap
+    prisma, users = _invitation_database({"user-target": {"user_id": "user-target"}, **other_rows})
+    monkeypatch.setattr(ps, "prisma_client", prisma)
+    monkeypatch.setattr(ps, "_license_check", license_check)
+
+    with auth_as(LitellmUserRoles.PROXY_ADMIN, user_id="default_user_id"):
+        response: Final = client.post("/invitation/new", json={"user_id": "user-target"})
+
+    assert (response.status_code, set(users)) == (status_code, users_after)
 
 
 @pytest.mark.parametrize(
