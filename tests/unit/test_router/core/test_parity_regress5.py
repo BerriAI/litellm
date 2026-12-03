@@ -136,6 +136,23 @@ async def test_a_group_that_serves_no_chat_endpoint_names_what_it_serves(make_co
 
 
 @pytest.mark.asyncio
+async def test_a_decisions_model_refuses_chat_without_calling_the_provider(
+    make_core: MakeCore, host: ScriptedHost
+) -> None:
+    core: Final = make_core(
+        model_list=[deployment("d3-lite", "d1", model="hosted_vllm/d3-lite", model_info={"mode": "decisions"})],
+        num_retries=0,
+    )
+    with pytest.raises(EndpointNotSupportedByModelError) as refused:
+        await core.acompletion(model="d3-lite", messages=MESSAGES)  # pyright: ignore[reportAttributeAccessIssue, reportUnknownMemberType]  # an endpoint
+    assert (
+        refused.value.message
+        == "/v1/chat/completions is not supported by model=d3-lite. Supported endpoints: /v1/decisions, /v1/systemone"
+    )
+    assert host.deployments_called("acompletion") == []
+
+
+@pytest.mark.asyncio
 async def test_the_refusal_falls_back_like_any_bad_request_naming_no_provider(
     make_core: MakeCore, host: ScriptedHost
 ) -> None:
