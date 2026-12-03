@@ -1,6 +1,7 @@
 import json
 import types
 from collections.abc import AsyncIterator, Iterator, Mapping
+from dataclasses import dataclass
 from typing import TYPE_CHECKING, Final, TypeVar
 
 import httpx
@@ -429,6 +430,15 @@ def make_sync_call(
         raise BedrockError(status_code=500, message=str(e))
 
 
+_LLAMA_STREAM_EVENT: Final = TypeAdapter(dict[str, object])
+
+
+@dataclass(frozen=True, slots=True)
+class _LlamaStreamFields:
+    finish_reason: str
+    usage: ChatCompletionUsageBlock | None
+
+
 def _llama_finish_reason(stop_reason: object) -> str:
     # A stream that reports no reason already ends as "stop", so only a different reason is signalled
     if not isinstance(stop_reason, str) or not stop_reason:
@@ -774,7 +784,17 @@ class AWSEventStreamDecoder:
         ######## bedrock.cohere mappings ###############
         # meta mapping
         elif "generation" in chunk_data:
-            return self._llama_generation_chunk(chunk_data["generation"], chunk_data)
+            text = chunk_data["generation"]  # bedrock.meta
+            llama_fields: Final = self._llama_stream_fields(_LLAMA_STREAM_EVENT.validate_python(chunk_data))
+            llama_chunk: Final[GChunk] = {
+                "text": text,
+                "is_finished": bool(llama_fields.finish_reason),
+                "finish_reason": llama_fields.finish_reason,
+                "usage": llama_fields.usage,
+                "index": 0,
+                "tool_use": None,
+            }
+            return llama_chunk
         # cohere mapping
         elif "text" in chunk_data:
             text = chunk_data["text"]  # bedrock.cohere
@@ -794,18 +814,13 @@ class AWSEventStreamDecoder:
             tool_use=None,
         )
 
-    def _llama_generation_chunk(self, text: str, chunk_data: Mapping[str, object]) -> GChunk:
-        prompt_tokens: Final = chunk_data.get("prompt_token_count")
+    def _llama_stream_fields(self, event: Mapping[str, object]) -> _LlamaStreamFields:
+        prompt_tokens: Final = event.get("prompt_token_count")
         if isinstance(prompt_tokens, int):
             self._llama_prompt_tokens = prompt_tokens
-        finish_reason: Final = _llama_finish_reason(chunk_data.get("stop_reason"))
-        return GChunk(
-            text=text,
-            is_finished=bool(finish_reason),
-            finish_reason=finish_reason,
-            usage=self._llama_usage(chunk_data.get("generation_token_count")),
-            index=0,
-            tool_use=None,
+        finish_reason: Final = _llama_finish_reason(event.get("stop_reason"))
+        return _LlamaStreamFields(
+            finish_reason=finish_reason, usage=self._llama_usage(event.get("generation_token_count"))
         )
 
     def _llama_usage(self, generation_tokens: object) -> ChatCompletionUsageBlock | None:
