@@ -230,7 +230,6 @@ _SEARCH_CALL_TYPES: Final = frozenset(
 
 _CALL_TYPES_WITH_DEDICATED_PRICING: Final = frozenset(
     {
-        *_SPEECH_CALL_TYPES,
         *_SEARCH_CALL_TYPES,
         *DECISIONS_CALL_TYPES,
         CallTypes.ocr.value,
@@ -623,6 +622,9 @@ def cost_per_token(
                 billed_units=rerank_billed_units,
                 model_info=requested_model_info_override,
             )
+        character_price: Final = requested_model_info_override.get("input_cost_per_character")
+        if call_type in _SPEECH_CALL_TYPES and character_price is not None:
+            return (prompt_characters or 0) * character_price, 0.0
         per_second: Final = _per_second_pricing_cost_from_info(
             requested_model_info_override,
             response_time_ms,

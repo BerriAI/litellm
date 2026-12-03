@@ -32,7 +32,7 @@ from litellm.llms.custom_httpx.http_handler import HTTPHandler
 from litellm.llms.fireworks_ai.cost_calculator import get_base_model_for_pricing
 from litellm.llms.together_ai.cost_calculator import get_model_params_and_category
 from litellm.types.llms.base import CachedTokensDetails
-from litellm.types.llms.openai import OpenAIRealtimeStreamList, ResponseAPIUsage, ResponsesAPIResponse
+from litellm.types.llms.openai import HttpxBinaryResponseContent, OpenAIRealtimeStreamList, ResponseAPIUsage, ResponsesAPIResponse
 from litellm.types.llms.xai import RealtimeMeteredUsage
 from litellm.types.rerank import RerankResponse
 from litellm.types.utils import CallTypes, Choices, CompletionTokensDetailsWrapper, EmbeddingResponse, ImageObject, ImageResponse, ImageUsage, ImageUsageInputTokensDetails, LiteLLMRealtimeStreamLoggingObject, Message, ModelInfo, ModelResponse, PromptTokensDetails, PromptTokensDetailsWrapper, Usage
@@ -1623,13 +1623,14 @@ def _transcription(duration: float | None, response_ms: float) -> TranscriptionR
 
 @pytest.mark.parametrize("declared_provider", (None, "groq"))
 @pytest.mark.parametrize(
-    ("model", "prices", "call_type", "response", "expected_cost"),
+    ("model", "prices", "call_type", "response", "prompt", "expected_cost"),
     (
         pytest.param(
             "openai/whisper-1",
             {"input_cost_per_second": 0.0007},
             "transcription",
             lambda: _transcription(5, response_ms=2000),
+            "",
             5 * 0.0007,
             id="transcription-per-second",
         ),
@@ -1638,14 +1639,25 @@ def _transcription(duration: float | None, response_ms: float) -> TranscriptionR
             {"input_cost_per_second": 0.0007},
             "transcription",
             lambda: _transcription(None, response_ms=4000),
+            "",
             0.0,
             id="transcription-without-audio-duration",
+        ),
+        pytest.param(
+            "openai/tts-1",
+            {"input_cost_per_character": 7e-5},
+            "speech",
+            lambda: HttpxBinaryResponseContent(httpx.Response(200, content=b"audio")),
+            "a" * 600,
+            600 * 7e-5,
+            id="speech-per-character",
         ),
         pytest.param(
             "cohere/rerank-v4.0-pro",
             {"input_cost_per_query": 0.0125},
             "rerank",
             lambda: RerankResponse(id="rerank", results=[], meta={"billed_units": {"search_units": 2}}),
+            "",
             2 * 0.0125,
             id="rerank-per-query",
         ),
@@ -1654,6 +1666,7 @@ def _transcription(duration: float | None, response_ms: float) -> TranscriptionR
             {"input_cost_per_token": 2e-7},
             "embedding",
             lambda: EmbeddingResponse(data=[], usage=Usage(prompt_tokens=10, total_tokens=10)),
+            "",
             10 * 2e-7,
             id="embedding-input-price-only",
         ),
@@ -1662,6 +1675,7 @@ def _transcription(duration: float | None, response_ms: float) -> TranscriptionR
             {"ocr_cost_per_page": 0.01, "input_cost_per_token": 1e-6},
             "ocr",
             lambda: _ocr_response("mistral-ocr-latest", pages_processed=4),
+            "",
             4 * 0.01,
             id="ocr-page-and-token-prices",
         ),
@@ -1671,8 +1685,9 @@ def test_non_chat_deployment_prices_apply_whatever_provider_it_declares(
     declared_provider: str | None,
     model: str,
     prices: Mapping[str, float],
-    call_type: Literal["transcription", "rerank", "embedding", "ocr"],
+    call_type: Literal["transcription", "speech", "rerank", "embedding", "ocr"],
     response: Callable[[], object],
+    prompt: str,
     expected_cost: float,
 ) -> None:
     deployment_id: Final = _priced_deployment_id(model, prices, declared_provider)
@@ -1683,6 +1698,7 @@ def test_non_chat_deployment_prices_apply_whatever_provider_it_declares(
         model=bare_model,
         custom_llm_provider=call_provider,
         call_type=call_type,
+        prompt=prompt,
         custom_pricing=True,
         router_model_id=deployment_id,
     )
