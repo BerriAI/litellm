@@ -261,12 +261,17 @@ impl Base {
         let identity = PgIdentityRepo::new(&pools);
         let logins = PgLoginRepo::new(&pools);
         let directory = IdentityDirectory::load(identity.clone()).await.unwrap();
-        let sessions = Arc::new(Sessions::new(
-            Arc::new(logins.clone()),
-            RedisSessionStore::new(client.clone(), KeySpace::new(redis.prefix())),
-            directory.clone(),
-            SystemClock,
-        ));
+        let sessions = Arc::new(
+            Sessions::new(
+                Arc::new(logins.clone()),
+                RedisSessionStore::new(client.clone(), KeySpace::new(redis.prefix())),
+                directory.clone(),
+                SystemClock,
+            )
+            .with_audit(Arc::new(litellm_infra_postgres::audit::PgAuditSink::new(
+                &pools,
+            ))),
+        );
         Base {
             _db: db,
             pool,

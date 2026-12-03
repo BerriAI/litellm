@@ -343,3 +343,32 @@ async fn secret_canary_never_appears_in_any_response_audit_log_or_request_log() 
         "a request log row shows the secret"
     );
 }
+
+#[tokio::test]
+async fn revoking_a_session_writes_one_audit_row_naming_the_actor_the_action_and_the_session() {
+    let rig = AdminRig::new("p10_session_revoke_audit").await;
+    let admin = rig.bootstrap().await;
+    let browser = rig.admin_browser().await;
+    let listed = body_json_or_null(browser.get("/admin/v1/sessions").send(&rig.app).await).await;
+    let session = listed["items"][0]["id"].as_str().unwrap().to_owned();
+    let revoked = browser
+        .write(Method::DELETE, &format!("/admin/v1/sessions/{session}"))
+        .json(&json!({}))
+        .send(&rig.app)
+        .await;
+    assert_eq!(revoked.status().as_u16(), 204);
+    let rows = sqlx::query!(
+        r#"SELECT actor_kind AS "actor_kind!", actor_id AS "actor_id!", target_kind AS "target_kind!",
+                  target_id AS "target_id!", details AS "details!"
+             FROM audit_log WHERE action = 'session.revoke'"#
+    )
+    .fetch_all(&rig.base.pool)
+    .await
+    .unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].actor_kind, "user");
+    assert_eq!(rows[0].actor_id, admin.to_string());
+    assert_eq!(rows[0].target_kind, "session");
+    assert_eq!(rows[0].target_id, session);
+    assert_eq!(rows[0].details["user"], admin.to_string());
+}
