@@ -8,5 +8,6 @@ mod cimd;
 mod envelope;
 mod exchange;
 mod flows;
+mod refresh;
 mod resources;
 pub(crate) mod support;
