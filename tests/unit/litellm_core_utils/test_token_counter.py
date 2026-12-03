@@ -457,6 +457,14 @@ def test_token_counter_custom_tool_call_counts_input_like_function_arguments(cus
     assert custom_tokens > 300, f"custom tool call input must contribute real tokens, got {custom_tokens}"
 
 
+def test_token_counter_function_tool_call_with_stray_custom_key_counts_its_arguments():
+    function_call = {"id": "call_1", "type": "function", "function": {"name": "code_exec", "arguments": _CUSTOM_CODE}}
+
+    assert token_counter(model="gpt-4o", messages=_tool_call_turn({**function_call, "custom": {}})) == token_counter(
+        model="gpt-4o", messages=_tool_call_turn(function_call)
+    )
+
+
 @pytest.mark.parametrize(
     ("sdk_call", "dict_call"),
     (

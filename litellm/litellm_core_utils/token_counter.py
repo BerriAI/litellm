@@ -90,7 +90,7 @@ from litellm.types.llms.openai import (
     ChatCompletionToolParam,
     OpenAIMessageContentListBlock,
 )
-from litellm.types.utils import Message, SelectTokenizerResponse, is_custom_tool_call_dict
+from litellm.types.utils import Message, SelectTokenizerResponse, is_custom_tool_call_fields
 
 
 class UnsupportedContentTypeError(ValueError):
@@ -1123,7 +1123,7 @@ def _tool_call_fields(value: object) -> _ToolCallFields | None:
 
 
 def _tool_call_text(tool_call: _ToolCallFields) -> str:
-    is_custom: Final = is_custom_tool_call_dict({"type": tool_call.get("type"), "custom": tool_call.get("custom")})
+    is_custom: Final = is_custom_tool_call_fields(tool_call.get("type"), tool_call.get("custom"))
     payload: Final = _tool_call_fields(tool_call.get("custom" if is_custom else "function"))
     if payload is None:
         return ""

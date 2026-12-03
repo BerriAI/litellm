@@ -292,6 +292,23 @@ def test_messages_to_responses_input_maps_null_tool_call_payloads_to_empty_calls
     assert input_items[1:] == [expected]
 
 
+def test_messages_to_responses_input_keeps_a_function_typed_call_with_a_stray_custom_key_as_a_function_call():
+    function_call: Final = {"id": "call_fn", "type": "function", "function": {"name": "lookup", "arguments": "{}"}}
+
+    input_items, _ = OpenAICountTokensConfig.messages_to_responses_input(
+        [
+            {"role": "user", "content": "Run it"},
+            {"role": "assistant", "content": None, "tool_calls": [{**function_call, "custom": {}}]},
+            {"role": "tool", "tool_call_id": "call_fn", "content": "found"},
+        ]
+    )
+
+    assert input_items[1:] == [
+        {"type": "function_call", "call_id": "call_fn", "name": "lookup", "arguments": "{}"},
+        {"type": "function_call_output", "call_id": "call_fn", "output": "found"},
+    ]
+
+
 def test_transform_custom_tool_uses_the_flat_responses_shape():
     tool: Final = {
         "type": "custom",
