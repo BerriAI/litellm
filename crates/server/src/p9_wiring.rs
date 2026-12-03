@@ -59,7 +59,7 @@ use litellm_app::resources::vector_stores::{
 use litellm_app::resources::{BindingSealer, Deleters, ManagedResourceService, ResourcesConfig};
 use litellm_app::router::smart::Embedder;
 use litellm_app::router::smart::adaptive::AdaptiveAccumulator;
-use litellm_app::router::smart::admin::RouterProfileAdmin;
+use litellm_app::router::smart::admin::{RouterProfileAdmin, RouterRoutingTest};
 use litellm_app::router::smart::insight::RouterProfileInsight;
 use litellm_app::router::smart::shadow_evals::ShadowEvalAdmin;
 use litellm_app::sandbox::{
@@ -482,6 +482,13 @@ pub(crate) struct AdminParts<'a> {
     /// The adaptive router updates of this instance, shown by the state route and flushed by the
     /// loop that startup spawns.
     pub(crate) adaptive: Arc<AdaptiveAccumulator>,
+    /// Where a routing test takes its seat: the caller acting in a named team.
+    pub(crate) seats: Arc<crate::startup::PgAuthenticator>,
+    /// The routing of the data plane of this instance; a test of an instance without one is
+    /// refused as unavailable.
+    pub(crate) smart: Arc<dyn litellm_app::router::smart::hook::SmartRouting>,
+    /// How long a routing test lets the router (its classifier calls included) take.
+    pub(crate) test_routing_timeout: Duration,
 }
 
 /// What the beta header catalog management routes need besides the pools.
@@ -544,6 +551,9 @@ pub(crate) fn admin_routes(parts: AdminParts<'_>) -> Router {
         vector_store_resources,
         beta_headers,
         adaptive,
+        seats,
+        smart,
+        test_routing_timeout,
     } = parts;
     let resource_routes = platform_resource_routes(identity, pools, &team_sealer);
     let tools = Arc::new(SearchToolService::new(
@@ -678,6 +688,17 @@ pub(crate) fn admin_routes(parts: AdminParts<'_>) -> Router {
         )),
         identity.edge(),
     );
+    let routing_test_routes = router_profiles::routing_test_router(
+        identity.admin_auth(),
+        Arc::new(RouterRoutingTest::new(
+            seats,
+            PgTenancyRepo::new(pools),
+            smart,
+            UlidGen,
+            test_routing_timeout,
+        )),
+        identity.edge(),
+    );
     let shadow_eval_routes = shadow_evals::router(
         identity.admin_auth(),
         Arc::new(ShadowEvalAdmin::new(
@@ -724,6 +745,7 @@ pub(crate) fn admin_routes(parts: AdminParts<'_>) -> Router {
         .merge(subscription_routes)
         .merge(router_profile_routes)
         .merge(router_insight_routes)
+        .merge(routing_test_routes)
         .merge(shadow_eval_routes)
         .merge(identity_routes)
         .merge(provider_budget_routes)

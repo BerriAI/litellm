@@ -1249,6 +1249,12 @@ async fn start(
         team_sealer: Arc::clone(&agents_sealer),
         vector_store_resources,
         adaptive,
+        seats: Arc::clone(&auth),
+        smart: serving.as_ref().map_or_else(
+            || Arc::new(litellm_app::router::smart::hook::NoSmartRouting) as Arc<dyn litellm_app::router::smart::hook::SmartRouting>,
+            |serving| Arc::clone(&serving.services.smart),
+        ),
+        test_routing_timeout: cfg.smart_routing.test_routing_timeout,
         beta_headers: p9_wiring::BetaHeadersParts {
             source: boot.beta_headers_source.clone(),
             limits: BetaHeaderLimits {
