@@ -34,10 +34,9 @@ pub(crate) struct Gateway {
     pub base: Url,
 }
 
-/// The administrator and the team the tenancy of a [`Gateway`] holds.
+/// The administrator of the tenancy a [`Gateway`] holds.
 pub(crate) struct Tenancy {
     pub user_id: String,
-    pub team_id: String,
 }
 
 impl Gateway {
@@ -152,7 +151,6 @@ impl Gateway {
         assert_eq!(status, 201, "{member}");
         Tenancy {
             user_id: admin["user_id"].as_str().unwrap().to_owned(),
-            team_id,
         }
     }
 }
