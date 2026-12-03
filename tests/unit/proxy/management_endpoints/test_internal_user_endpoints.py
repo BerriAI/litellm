@@ -2807,6 +2807,7 @@ async def test_bulk_all_users_role_resend_gives_budget_defaults_only_to_users_jo
 ) -> None:
     import litellm
     from litellm.proxy._types import LiteLLM_UserTable
+    from litellm.proxy.hooks.user_management_event_hooks import UserManagementEventHooks
     from litellm.proxy.management_endpoints.internal_user_endpoints import bulk_user_update
     from litellm.types.proxy.management_endpoints.internal_user_endpoints import BulkUpdateUserRequest
 
@@ -2830,6 +2831,8 @@ async def test_bulk_all_users_role_resend_gives_budget_defaults_only_to_users_jo
         new_callable=mocker.AsyncMock,
     )
 
+    audit_log: Final = mocker.spy(UserManagementEventHooks, "create_internal_user_audit_log")
+
     response: Final = await bulk_user_update(
         data=BulkUpdateUserRequest(all_users=True, user_updates={"user_role": LitellmUserRoles.INTERNAL_USER}),
         user_api_key_dict=UserAPIKeyAuth(user_id="admin-spruce", user_role=LitellmUserRoles.PROXY_ADMIN),
@@ -2849,6 +2852,14 @@ async def test_bulk_all_users_role_resend_gives_budget_defaults_only_to_users_jo
     assert {result.user_id: (result.updated_user or {}).get("max_budget") for result in response.results} == {
         "user-spruce": None,
         "user-fir": 10.0,
+    }
+    audited: Final = json.loads(audit_log.call_args.kwargs["after_value"])
+    assert {
+        key: audited["internal_user_role_defaults"][key] for key in ("user_ids", "max_budget", "budget_duration")
+    } == {
+        "user_ids": ["user-fir"],
+        "max_budget": 10.0,
+        "budget_duration": "30d",
     }
 
 

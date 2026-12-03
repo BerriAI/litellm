@@ -1779,9 +1779,9 @@ async def _update_single_user_helper(
     )
 
     data_json: Final[dict[str, object]] = user_request.model_dump(exclude_unset=True)
-    non_default_values = _update_internal_user_params(data_json=data_json, data=user_request)
+    requested_values: Final = _update_internal_user_params(data_json=data_json, data=user_request)
     await _hash_password_in_dict(
-        non_default_values,
+        requested_values,
         general_settings,
         password_prevalidated=password_prevalidated,
         hibp_client=hibp_client,
@@ -1793,11 +1793,12 @@ async def _update_single_user_helper(
     elif user_request.user_email:
         existing_user_row = await _user_table(prisma_client).find_first(where={"user_email": user_request.user_email})
 
-    non_default_values.update(
-        _internal_user_role_defaults(
-            user_request, non_default_values, attribute_or_none(existing_user_row, "user_role")
-        )
-    )
+    non_default_values = {
+        **requested_values,
+        **_internal_user_role_defaults(
+            user_request, requested_values, attribute_or_none(existing_user_row, "user_role")
+        ),
+    }
 
     _check_user_update_authz(user_request, user_api_key_dict, existing_user_row)
 
@@ -2412,7 +2413,22 @@ async def bulk_user_update(
                         user_api_key_dict=user_api_key_dict,
                         litellm_proxy_admin_name=litellm_proxy_admin_name,
                         before_value=f"Updated {len(results)} users",
-                        after_value=json.dumps(non_default_values),
+                        after_value=json.dumps(
+                            {
+                                **non_default_values,
+                                **(
+                                    {
+                                        "internal_user_role_defaults": {
+                                            **role_defaults,
+                                            "user_ids": sorted(joins_internal_role),
+                                        }
+                                    }
+                                    if role_defaults and joins_internal_role
+                                    else {}
+                                ),
+                            },
+                            default=str,
+                        ),
                     )
                 )
             except Exception as audit_error:
