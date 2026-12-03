@@ -34,16 +34,6 @@ def expected_response_for_deployment(
     }
 
 
-def expected_response_with_billed_cost(
-    expected: Mapping[str, JsonValue], headers: Mapping[str, str]
-) -> Mapping[str, JsonValue]:
-    usage: Final = expected.get("usage")
-    bill: Final = float(headers.get("x-litellm-response-cost", "0"))
-    if not isinstance(usage, dict) or "cost" not in usage or usage["cost"] is not None or bill <= 0:
-        return expected
-    return {**expected, "usage": {**usage, "cost": bill}}
-
-
 def assert_translation(
     case: TranslationTestCase,
     gateway: Gateway,
@@ -73,7 +63,7 @@ def assert_translation(
             and deployment["model_info"].get("id") == model_id
             for deployment in deployments
         ), "The encoded response ID must match the configured deployment"
-    assert response.json() == expected_response_with_billed_cost(expected, response.headers)
+    assert response.json() == expected
     return JSON_OBJECT.validate_json(response.content)
 
 
