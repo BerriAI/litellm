@@ -118,7 +118,7 @@ class BaseTranslation(ABC):
         transformed: Final[dict[str, object]] = {}
         for key, value in user_dict.items():
             # Skip None values and internal fields
-            if value is None or key.startswith("_"):
+            if value is None or key.startswith("_") or key.removeprefix("user_api_key_") == "parent_otel_span":
                 continue
 
             # If key already has the prefix, use as-is, otherwise add prefix
