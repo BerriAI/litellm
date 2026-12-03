@@ -21,7 +21,7 @@ use litellm_llms_types::formats::messages::{
     streaming::{MessagesStreamEvent, MessagesStreamUsage},
 };
 use litellm_llms_types::headers::{ProviderSpecificHeader, ProviderSpecificHeaders};
-use litellm_model_catalog::Catalog;
+use litellm_model_catalog::{Catalog, DeploymentModel};
 use litellm_python_compat::{flags::lax_bool, json::from_json};
 use litellm_router_core::{Attempt, Deployment, Op};
 use serde::Deserialize;
@@ -182,8 +182,10 @@ impl<H: Host> RouteAttempt for MessagesAttempt<'_, H> {
     async fn run(&self, attempt: &Attempt) -> Result<Self::Output, Error> {
         let deployment = &attempt.deployment;
         let cost_map = self.gateway.cost_map();
+        let model = self.gateway.deployment_models.get(deployment, &cost_map);
         let mut shaping = shaping(
             deployment,
+            &model,
             cost_map.catalog(),
             &self.gateway.messages_settings,
         );
@@ -254,11 +256,12 @@ fn is_set(flag: Option<&Spelled<bool>>) -> bool {
 }
 
 /// How the messages route shapes a call to `deployment`: the `configured` settings under its own
-/// `drop_params` and `additional_drop_params`, the capabilities `catalog` and its `model_info`
+/// `drop_params` and `additional_drop_params`, the capabilities `catalog` and its `model`
 /// declare, and for Claude on Vertex AI the model's `supported_regions`, which route the call as
 /// they route it in Python.
 fn shaping(
     deployment: &Deployment,
+    model: &DeploymentModel,
     catalog: &Catalog,
     configured: &MessagesSettings,
 ) -> MessagesShaping {
@@ -282,13 +285,7 @@ fn shaping(
             &params.model,
             params.custom_llm_provider.as_deref(),
             base_model,
-            &|capability| {
-                deployment
-                    .model_info
-                    .raw
-                    .get(capability)
-                    .and_then(Value::as_bool)
-            },
+            &|capability| model.declared_flag(capability),
         ),
         vertex: match deployment.provider() {
             VERTEX_AI => VertexShaping {
@@ -596,6 +593,15 @@ mod tests {
         );
     }
 
+    fn shaped(
+        deployment: &Deployment,
+        catalog: &Catalog,
+        configured: &MessagesSettings,
+    ) -> MessagesShaping {
+        let model = crate::deployment_models::resolve(deployment, catalog);
+        shaping(deployment, &model, catalog, configured)
+    }
+
     fn catalog() -> Catalog {
         Catalog::parse(br#"{"provider-model": {"litellm_provider": "provider"}}"#)
             .unwrap()
@@ -631,7 +637,7 @@ mod tests {
             ..MessagesSettings::default()
         };
 
-        let settings = shaping(&deployment, &catalog(), &configured).settings;
+        let settings = shaped(&deployment, &catalog(), &configured).settings;
 
         assert_eq!(
             (settings.drop_params, settings.drops_unsupported_params),
@@ -647,7 +653,7 @@ mod tests {
         let deployment = deployment(json!({"model": "anthropic/claude-unlisted-9"}), model_info);
 
         let capabilities =
-            shaping(&deployment, &catalog(), &MessagesSettings::default()).capabilities;
+            shaped(&deployment, &catalog(), &MessagesSettings::default()).capabilities;
 
         assert_eq!(capabilities.supports_reasoning, expected);
     }
@@ -665,7 +671,7 @@ mod tests {
             ..MessagesSettings::default()
         };
 
-        let settings = shaping(&deployment, &catalog(), &configured).settings;
+        let settings = shaped(&deployment, &catalog(), &configured).settings;
 
         assert_eq!(
             (
@@ -690,7 +696,7 @@ mod tests {
             json!({}),
         );
 
-        let settings = shaping(&deployment, &catalog(), &MessagesSettings::default()).settings;
+        let settings = shaped(&deployment, &catalog(), &MessagesSettings::default()).settings;
 
         assert_eq!(settings.additional_drop_params, expected);
     }

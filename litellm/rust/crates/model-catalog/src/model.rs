@@ -6,7 +6,7 @@ use crate::error::Error;
 use crate::wire::{Attributes, EntryWire, Fields};
 
 /// One catalog entry read into types.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct Model {
     pub attributes: Attributes,
     pub prices: Prices,

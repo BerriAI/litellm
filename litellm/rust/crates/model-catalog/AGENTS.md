@@ -56,6 +56,8 @@ Every price in a row lowers to one `Price { meter, channel, when }` and its `Uni
 
 Catalog errors use one opaque `Error` with typed causes and JSON Pointer accessors (`path`, `key`, `field`). `Error::rejects` alone decides whether an error fails the document, rejects its row or neither, and `ErrorKind` is the stable name hosts report it by
 
+`deployment.rs` is a deployment's row as Python's router registers it: its `model_info` written over the cost map row its model resolves to, lowered strictly. A `model_info` that does not lower is left out whole. Finding the row is the caller's job, since which names a model is looked up under depends on the route
+
 `model_info.rs` holds types only. The functions over it land with its first caller
 
 `resolve/` holds the catalog's general lookups. Each file is a port of named Python functions and says which. Which rows a call bills, and in which order, is completion_cost's rule and lives in litellm-cost's `candidates`, never here

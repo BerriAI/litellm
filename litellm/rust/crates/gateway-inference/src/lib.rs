@@ -6,6 +6,7 @@
 
 mod caching;
 mod checked;
+mod deployment_models;
 mod error;
 mod group_usage;
 mod headers;
@@ -64,6 +65,8 @@ pub struct Gateway<H> {
     cost_map: Arc<ArcSwap<CostMap>>,
     /// What the messages route prices its calls with, over `cost_map`.
     pricing: Arc<pricing::CostMapPricing>,
+    /// Each deployment's model over `cost_map`, resolved once per cost map.
+    deployment_models: Arc<deployment_models::DeploymentModels>,
     /// What `litellm_settings` sets for a messages call to any deployment.
     messages_settings: MessagesSettings,
     pub messages: MessagesRoute,
@@ -188,6 +191,7 @@ impl<H: Host> Gateway<H> {
                 .with_pricing(pricing.clone()),
             cost_map,
             pricing,
+            deployment_models: Arc::default(),
             ocr: OcrRoute::new(OcrClient::new(
                 &resources.pool,
                 &http,

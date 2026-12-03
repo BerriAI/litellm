@@ -12,7 +12,7 @@ use litellm_llms_types::formats::messages::EffortLevel;
 use litellm_llms_types::providers::bedrock::{
     bedrock_base_model, is_bedrock_region, strip_bedrock_routing_prefix,
 };
-use litellm_model_catalog::{Catalog, wire::Fields};
+use litellm_model_catalog::{Catalog, DeploymentModel, wire::Fields};
 use litellm_python_compat::{json::from_json, truthy::truthy};
 use serde::Deserialize;
 use serde_json::Value;
@@ -181,6 +181,27 @@ pub fn messages_route_capabilities(
         &invoke,
         invoke.bedrock,
     )
+}
+
+/// A deployment of `model` as a messages call reads it: its `model_info` over the cost map row
+/// the model's capabilities are read from.
+pub fn deployment_model(
+    catalog: &Catalog,
+    model: &str,
+    custom_llm_provider: Option<&str>,
+    model_info: &Fields,
+) -> DeploymentModel {
+    let (name, provider) = get_custom_llm_provider(model, custom_llm_provider)
+        .map_or((model, "anthropic"), |resolved| {
+            (resolved.model, resolved.custom_llm_provider)
+        });
+    let row = catalog.model_info(
+        &candidate_names(name, provider)
+            .each_ref()
+            .map(String::as_str),
+        provider,
+    );
+    DeploymentModel::registered(row.as_ref(), model_info, provider)
 }
 
 pub fn bedrock_model_capabilities(
