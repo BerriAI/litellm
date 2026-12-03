@@ -2559,9 +2559,9 @@ async def token_endpoint(
     3. Return the token
     4. Return a virtual key in this response
     """
-    from litellm.proxy.auth.connected_app_oauth import authenticated_protocol, reserved_value
+    from litellm.proxy.auth.connected_app_oauth import authenticated_protocol, has_protocol_proof, reserved_value
 
-    if any(reserved_value(value) for value in (client_id, code, refresh_token)):
+    if any(reserved_value(value) for value in (client_id, code, refresh_token)) or has_protocol_proof(request):
         if mcp_server_name is not None:
             return JSONResponse({"error": "invalid_request"}, status_code=400)
         return await authenticated_protocol(request, await request.form(), "token")
@@ -2698,9 +2698,9 @@ async def revoke_endpoint(request: Request, token: str = Form(...), client_id: s
     """RFC 7009 revocation for the gateway's refresh tokens (``lite logout``): 200 for a known
     client whatever the token's state, 503 when the shared single-use record cannot be written;
     access tokens expire on their own."""
-    from litellm.proxy.auth.connected_app_oauth import authenticated_protocol, reserved_value
+    from litellm.proxy.auth.connected_app_oauth import authenticated_protocol, has_protocol_proof, reserved_value
 
-    if reserved_value(client_id) or reserved_value(token):
+    if reserved_value(client_id) or reserved_value(token) or has_protocol_proof(request):
         return await authenticated_protocol(request, await request.form(), "revoke")
     from litellm.proxy.proxy_server import (  # noqa: PLC0415  # circular import at module load
         master_key,

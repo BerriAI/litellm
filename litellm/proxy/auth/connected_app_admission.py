@@ -1,0 +1,173 @@
+from collections.abc import Callable, Mapping
+from dataclasses import dataclass
+from enum import Enum
+from typing import Final
+from urllib.parse import urlsplit
+
+from fastapi import Request
+from starlette.types import ASGIApp, Message, Receive, Scope, Send
+
+from litellm.proxy.auth.auth_utils import get_request_route
+from litellm.proxy.auth.connected_app_oauth import (
+    configured_issuer,
+    repository,
+    reserved_value,
+    resource_error,
+)
+from litellm.proxy.auth.connected_app_proofs import InvalidProof
+from litellm.proxy.db.connected_app_tokens import InvalidGrant, check_access_revision, read_access_identity
+from litellm.proxy.db.connected_apps import ConnectedAppPolicyUnavailable
+from litellm.types.proxy.auth.special_headers import SpecialHeaders
+
+
+class ConnectedRoute(Enum):
+    IDENTITY = ("GET", "/connected_apps/me", "identity:read")
+    MODELS = ("GET", "/v1/models", "models:read")
+    CHAT = ("POST", "/v1/chat/completions", "models:invoke")
+    RESPONSES = ("POST", "/v1/responses", "models:invoke")
+    COMPACT = ("POST", "/v1/responses/compact", "models:invoke")
+
+    @property
+    def required_scope(self) -> str:
+        return self.value[2]
+
+
+_ROUTES: Final = {(method, path): route for route in ConnectedRoute for method, path, _ in (route.value,)}
+_ALTERNATE_HEADERS: Final = SpecialHeaders.litellm_credential_header_names() - {"authorization"}
+_PROTOCOL_PATHS: Final = frozenset({"/connected_apps/pairing/verify", "/token", "/revoke"})
+_RESERVED_RESPONSE_HEADERS: Final = frozenset({b"x-litellm-connected-app-admission", b"dpop-nonce"})
+
+
+class ConnectedScopeDenied(ValueError):
+    def __init__(self, required_scope: str) -> None:
+        super().__init__("Connected grant does not cover the requested route")
+        self.required_scope = required_scope
+
+
+@dataclass(frozen=True, slots=True)
+class ConnectedDecision:
+    record: Mapping[str, object]
+    gateway_id: str
+    authorization_revision: int
+    validated_at: str
+    admission_expires_at: str
+
+    async def verify_current(self) -> None:
+        async with repository().transaction() as tx:
+            await check_access_revision(
+                tx,
+                gateway_id=self.gateway_id,
+                authorization_revision=self.authorization_revision,
+                validated_at=self.validated_at,
+                admission_expires_at=self.admission_expires_at,
+            )
+
+
+def connected_route(request: Request) -> ConnectedRoute | None:
+    return _ROUTES.get((request.method, get_request_route(request)))
+
+
+def _carrier_names(custom_header: str | None) -> frozenset[str]:
+    return _ALTERNATE_HEADERS | ({custom_header.lower()} - {"authorization"} if custom_header else set())
+
+
+def is_connected_attempt(request: Request, custom_header: str | None = None) -> bool:
+    for name in _carrier_names(custom_header) | {"authorization"}:
+        for raw in request.headers.getlist(name):
+            parts: Final = raw.replace(",", " ").split()
+            if (name == "authorization" and any(part.lower() == "dpop" for part in parts)) or any(
+                map(reserved_value, parts)
+            ):
+                return True
+    return bool(request.headers.getlist("dpop"))
+
+
+def _disallowed_response_header(name: bytes, value: bytes) -> bool:
+    return name.lower() in _RESERVED_RESPONSE_HEADERS or (
+        name.lower() == b"www-authenticate"
+        and any(challenge.lstrip().lower().split()[:1] == [b"dpop"] for challenge in value.split(b","))
+    )
+
+
+class ConnectedAppBoundary:
+    def __init__(self, app: ASGIApp, get_custom_header: Callable[[], str | None]) -> None:
+        self.app = app
+        self.get_custom_header = get_custom_header
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        if scope["type"] != "http":
+            await self.app(scope, receive, send)
+            return
+        request: Final = Request(scope)
+        custom_header: Final = self.get_custom_header()
+        if not is_connected_attempt(request, custom_header):
+            await self.app(scope, receive, send)
+            return
+
+        carriers: Final = _carrier_names(custom_header) | {"authorization"}
+        protocol: Final = request.method == "POST" and get_request_route(request) in _PROTOCOL_PATHS
+        if protocol and not any(request.headers.getlist(name) for name in carriers):
+            await self.app(scope, receive, send)
+            return
+        if connected_route(request) is not ConnectedRoute.IDENTITY:
+            await resource_error(request, "gateway_capability_unsupported", 404)(scope, receive, send)
+            return
+
+        async def send_connected(message: Message) -> None:
+            if message["type"] != "http.response.start":
+                await send(message)
+                return
+            trusted: Final = getattr(request.state, "connected_app_admission_headers", ())
+            await send(
+                {
+                    **message,
+                    "headers": [
+                        (name, value)
+                        for name, value in message.get("headers", [])
+                        if not _disallowed_response_header(name, value)
+                    ]
+                    + list(trusted),
+                }
+            )
+
+        await self.app(scope, receive, send_connected)
+
+
+async def admit_connected_request(
+    request: Request, route: ConnectedRoute, custom_header: str | None
+) -> ConnectedDecision:
+    if connected_route(request) is not route:
+        raise InvalidGrant("Connected credential is not accepted on this route")
+    authorization = request.headers.getlist("authorization")
+    if len(authorization) != 1 or any(request.headers.getlist(name) for name in _carrier_names(custom_header)):
+        raise InvalidGrant("Exactly one Authorization credential is required")
+    scheme, _, token = authorization[0].partition(" ")
+    if scheme.lower() != "dpop" or not token.startswith("llmca_at_"):
+        raise InvalidGrant("DPoP authorization is required")
+    proofs = request.headers.getlist("dpop")
+    if len(proofs) != 1 or not proofs[0]:
+        raise InvalidProof("Exactly one DPoP proof is required")
+    issuer = configured_issuer()
+    mount = str(request.scope.get("app_root_path", request.scope.get("root_path", ""))).rstrip("/")
+    if mount != urlsplit(issuer).path:
+        raise InvalidGrant("Request mount does not match the connected Gateway issuer")
+    async with repository().transaction(issuance=True) as tx:
+        record = await read_access_identity(
+            tx, access_token=token, dpop=proofs[0], method=request.method, uri=issuer + get_request_route(request)
+        )
+        if record["issuer"] != issuer or record["resource"] != issuer:
+            raise InvalidGrant("Issuer or resource does not match")
+    if not isinstance(record["scopes"], list) or route.required_scope not in record["scopes"]:
+        raise ConnectedScopeDenied(route.required_scope)
+    gateway_id: Final = record["gateway_id"]
+    revision: Final = record["authorization_revision"]
+    validated_at: Final = record["validated_at"]
+    deadline: Final = record["admission_expires_at"]
+    if (
+        not isinstance(gateway_id, str)
+        or not isinstance(revision, int)
+        or not isinstance(validated_at, str)
+        or not isinstance(deadline, str)
+    ):
+        raise ConnectedAppPolicyUnavailable("No authoritative authorization decision timestamp or revision")
+    return ConnectedDecision(record, gateway_id, revision, validated_at, deadline)

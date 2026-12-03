@@ -133,7 +133,9 @@ async def read_access_identity(
     identity = await tx.query_first(
         """SELECT c.gateway_id::text, g.grant_id::text, g.subject_id::text, s.user_id, t.team_id,
                   g.team_incarnation_id::text, g.issuer, g.resource, g.expires_at::text, g.dpop_jkt,
-                  to_json(g.scopes) AS scopes, gw.authorization_revision, u.user_alias AS display_name
+                  to_json(g.scopes) AS scopes, gw.authorization_revision, u.user_alias AS display_name,
+                  transaction_timestamp()::text AS validated_at,
+                  LEAST(a.expires_at, g.expires_at, g.idle_expires_at)::text AS admission_expires_at
            FROM "LiteLLM_ConnectedAppAccessToken" a
            JOIN "LiteLLM_ConnectedAppGrant" g USING (grant_id)
            JOIN "LiteLLM_ConnectedAppSubject" s USING (subject_id)
@@ -147,14 +149,16 @@ async def read_access_identity(
              AND g.idle_expires_at > clock_timestamp() AND g.revoked_at IS NULL
              AND c.disabled_at IS NULL AND c.dpop_jkt = g.dpop_jkt AND g.security_epoch = gw.security_epoch
              AND u.metadata->'scim_active' IS DISTINCT FROM 'false'::jsonb
-             AND CASE WHEN t.team_id IS NULL THEN
+             AND u.password_reset_required IS NOT TRUE
+             AND CASE WHEN g.team_incarnation_id IS NULL THEN
                  c.allow_personal_context AND NOT EXISTS (
                      SELECT 1 FROM unnest(u.teams) member_id
                      LEFT JOIN "LiteLLM_TeamTable" member_team ON member_team.team_id = member_id
                      WHERE connected_app_roster_member(member_team.members_with_roles, u.user_id) IS NOT TRUE
                         OR c.allowed_team_ids = 'null'::jsonb OR c.allowed_team_ids ? member_id
                  )
-             ELSE t.team_id = ANY(u.teams) AND connected_app_roster_member(team.members_with_roles, s.user_id)
+             ELSE team.blocked IS FALSE AND t.team_id = ANY(u.teams)
+                 AND connected_app_roster_member(team.members_with_roles, s.user_id)
                  AND (c.allowed_team_ids = 'null'::jsonb OR c.allowed_team_ids ? t.team_id) END""",
         credential_digest("llmca_at_", access_token),
     )
@@ -170,6 +174,30 @@ async def read_access_identity(
     )
     await claim_proofs(tx, str(identity["gateway_id"]), proof)
     return identity
+
+
+async def check_access_revision(
+    tx: "PrismaTransaction",
+    *,
+    gateway_id: str,
+    authorization_revision: int,
+    validated_at: str,
+    admission_expires_at: str,
+) -> None:
+    row = await tx.query_first(
+        """SELECT authorization_revision = $2
+                  AND now_at >= $3::text::timestamptz
+                  AND now_at < LEAST($4::text::timestamptz, $3::text::timestamptz + interval '30 seconds') AS fresh
+           FROM "LiteLLM_ConnectedAppGateway"
+           CROSS JOIN (SELECT clock_timestamp() AS now_at) clock
+           WHERE instance_id = $1::text::uuid""",
+        gateway_id,
+        authorization_revision,
+        validated_at,
+        admission_expires_at,
+    )
+    if row is None or row["fresh"] is not True:
+        raise ConnectedAppPolicyUnavailable("Connected application authorization decision is stale")
 
 
 async def revoke_grant(tx: "PrismaTransaction", client_id: str, token: str) -> None:

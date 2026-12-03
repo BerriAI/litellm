@@ -17,6 +17,7 @@ from litellm.proxy.auth.connected_app_proofs import sha256_b64
 from litellm.proxy.db.connected_app_tokens import (
     InvalidGrant,
     authenticate_client,
+    check_access_revision,
     credential_digest,
     exchange_code,
     new_secret,
@@ -24,7 +25,12 @@ from litellm.proxy.db.connected_app_tokens import (
     refresh_grant,
     revoke_grant,
 )
-from litellm.proxy.db.connected_apps import ConnectedAppMembershipDenied, ConnectedAppRepository, PublicKey
+from litellm.proxy.db.connected_apps import (
+    ConnectedAppMembershipDenied,
+    ConnectedAppPolicyUnavailable,
+    ConnectedAppRepository,
+    PublicKey,
+)
 from litellm.proxy.utils import PrismaClient
 from tests.integration._support.database import scratch_database
 
@@ -49,8 +55,9 @@ def database() -> Iterator[str]:
         with psycopg.connect(dsn) as conn:
             conn.execute(
                 """CREATE TABLE "LiteLLM_UserTable" (user_id text PRIMARY KEY, teams text[], metadata jsonb, spend float,
-                                                      user_alias text);
-                   CREATE TABLE "LiteLLM_TeamTable" (team_id text PRIMARY KEY, members_with_roles jsonb, spend float);
+                                                      user_alias text, models text[], password_reset_required boolean);
+                   CREATE TABLE "LiteLLM_TeamTable" (team_id text PRIMARY KEY, members_with_roles jsonb, spend float,
+                                                      models text[], blocked boolean NOT NULL DEFAULT false);
                    CREATE TABLE "LiteLLM_TeamMembership" (user_id text, team_id text, budget_id text, spend float,
                                                           PRIMARY KEY (user_id, team_id));"""
             )
@@ -67,8 +74,44 @@ def database() -> Iterator[str]:
         yield dsn
 
 
+def test_policy_revisions_commit_with_changes_and_ignore_spend(database: str) -> None:
+    with psycopg.connect(database) as conn:
+        conn.execute(
+            """CREATE TABLE "LiteLLM_OrganizationTable" (spend float);
+               CREATE TABLE "LiteLLM_BudgetTable" (max_budget float);
+               CREATE TABLE "LiteLLM_ModelAccessGroupBudgetTable" (spend float);
+               CREATE TABLE "LiteLLM_ObjectPermissionTable" (models text[]);
+               CREATE TABLE "LiteLLM_AccessGroupTable" (access_model_names text[]);
+               CREATE TABLE "LiteLLM_ModelTable" (aliases jsonb);
+               CREATE TABLE "LiteLLM_ProxyModelTable" (model_name text, litellm_params jsonb);
+               CREATE TABLE "LiteLLM_CredentialsTable" (credential_values jsonb);
+               CREATE TABLE "LiteLLM_PolicyTable" (policy_name text);
+               CREATE TABLE "LiteLLM_PolicyAttachmentTable" (models text[]);
+               CREATE TABLE "LiteLLM_Config" (param_name text, param_value jsonb, reload_revision bigint);
+               CREATE TABLE "LiteLLM_ConfigOverrides" (config_type text, config_value jsonb);
+               INSERT INTO "LiteLLM_ConnectedAppGateway" (instance_id) VALUES (gen_random_uuid());"""
+        )
+        conn.execute(
+            (_MIGRATION.parent.parent / "20261204000000_connected_app_policy_revisions/migration.sql").read_text(),
+            prepare=False,
+        )
+        conn.commit()
+        revision = 'SELECT authorization_revision FROM "LiteLLM_ConnectedAppGateway"'
+        conn.execute('UPDATE "LiteLLM_UserTable" SET spend = 10')
+        conn.execute('UPDATE "LiteLLM_TeamTable" SET spend = 5')
+        conn.execute("UPDATE \"LiteLLM_UserTable\" SET models = ARRAY['test-model']")
+        assert conn.execute(revision).fetchone() == (1,)
+        conn.rollback()
+        assert conn.execute(revision).fetchone() == (0,)
+        conn.execute("INSERT INTO \"LiteLLM_AccessGroupTable\" VALUES (ARRAY['test-model'])")
+        conn.execute("""INSERT INTO "LiteLLM_ProxyModelTable" VALUES ('test-model', '{}')""")
+        conn.execute("""UPDATE "LiteLLM_ProxyModelTable" SET litellm_params = '{}'""")
+        conn.commit()
+        assert conn.execute(revision).fetchone() == (2,)
+
+
 @pytest.mark.asyncio
-async def test_sender_bound_code_refresh_and_revocation_on_primary(repo: ConnectedAppRepository) -> None:
+async def test_sender_bound_code_refresh_and_revocation_on_primary(database: str, repo: ConnectedAppRepository) -> None:
     sender = ec.generate_private_key(ec.SECP256R1())
     assertion_key = ec.generate_private_key(ec.SECP256R1())
     sender_jwk = jwt.algorithms.ECAlgorithm.to_jwk(sender.public_key(), as_dict=True)
@@ -150,8 +193,32 @@ async def test_sender_bound_code_refresh_and_revocation_on_primary(repo: Connect
             tx, access_token=access_token, dpop=proof("GET", uri, access_token), method="GET", uri=uri
         )
     assert (record["subject_id"], record["team_incarnation_id"]) == (identity.subject_id, identity.team_incarnation_id)
+    stamp = {
+        "gateway_id": str(record["gateway_id"]),
+        "authorization_revision": int(str(record["authorization_revision"])),
+        "validated_at": str(record["validated_at"]),
+        "admission_expires_at": str(record["admission_expires_at"]),
+    }
+    async with repo.transaction() as tx:
+        await check_access_revision(tx, **stamp)
+    with psycopg.connect(database) as conn:
+        conn.execute('UPDATE "LiteLLM_TeamTable" SET blocked = true')
+    with pytest.raises(InvalidGrant, match="Access grant is unavailable"):
+        async with repo.transaction() as tx:
+            await read_access_identity(
+                tx, access_token=access_token, dpop=proof("GET", uri, access_token), method="GET", uri=uri
+            )
+    with psycopg.connect(database) as conn:
+        conn.execute('UPDATE "LiteLLM_TeamTable" SET blocked = false')
+    stale = datetime.fromisoformat(stamp["validated_at"]) - timedelta(seconds=31)
+    with pytest.raises(ConnectedAppPolicyUnavailable, match="decision is stale"):
+        async with repo.transaction() as tx:
+            await check_access_revision(tx, **{**stamp, "validated_at": stale.isoformat()})
     async with repo.transaction() as tx:
         await revoke_grant(tx, _CLIENT, str(token["refresh_token"]))
+    with pytest.raises(ConnectedAppPolicyUnavailable, match="decision is stale"):
+        async with repo.transaction() as tx:
+            await check_access_revision(tx, **stamp)
     with pytest.raises(InvalidGrant, match="Access grant is unavailable"):
         async with repo.transaction() as tx:
             await read_access_identity(

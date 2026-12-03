@@ -15,7 +15,6 @@ from litellm.proxy.db.connected_app_tokens import (
     InvalidGrant,
     authenticate_client,
     exchange_code,
-    read_access_identity,
     refresh_grant,
     revoke_grant,
 )
@@ -42,6 +41,10 @@ class InvalidRequest(ValueError):
 
 def reserved_value(value: object) -> bool:
     return isinstance(value, str) and value.startswith(_RESERVED_PREFIXES)
+
+
+def has_protocol_proof(request: Request) -> bool:
+    return any(name == b"dpop" for name, _ in getattr(request, "scope", {}).get("headers", ()))
 
 
 def feature_enabled() -> bool:
@@ -248,65 +251,62 @@ async def verify_pairing(request: Request) -> Response:
     return await authenticated_protocol(request, await request.form(), "verify")
 
 
-def _resource_error(code: str, status: int, challenge: str | None = None) -> JSONResponse:
-    headers = {**_NO_STORE, **_MARKER}
-    if challenge is not None:
-        headers["WWW-Authenticate"] = challenge
+def resource_error(request: Request, code: str, status: int, challenge: str | None = None) -> JSONResponse:
+    admission_headers = {**_MARKER, **({"WWW-Authenticate": challenge} if challenge is not None else {})}
+    request.state.connected_app_admission_headers = tuple(
+        (name.lower().encode("ascii"), value.encode("ascii")) for name, value in admission_headers.items()
+    )
     error = {"code": code, "message": code.replace("_", " "), "retryable": status == 503}
-    return JSONResponse({"error": error}, status_code=status, headers=headers)
+    return JSONResponse({"error": error}, status_code=status, headers={**_NO_STORE, **admission_headers})
 
 
 @router.get("/me")
 async def connected_me(request: Request) -> Response:
+    from litellm.proxy.auth.connected_app_admission import (
+        ConnectedRoute,
+        ConnectedScopeDenied,
+        admit_connected_request,
+    )
+    from litellm.proxy.proxy_server import general_settings
+
     if not feature_enabled():
-        return _resource_error("gateway_capability_unsupported", 404)
+        return resource_error(request, "gateway_capability_unsupported", 404)
     try:
         if request.query_params:
-            return _resource_error("invalid_request", 400)
-        auth = request.headers.getlist("authorization")
-        if len(auth) != 1:
-            raise InvalidGrant("One Authorization header is required")
-        scheme, _, credential = auth[0].partition(" ")
-        if scheme.lower() != "dpop":
-            raise InvalidGrant("DPoP authorization is required")
-        issuer = configured_issuer()
-        async with repository().transaction(issuance=True) as tx:
-            record = await read_access_identity(
-                tx,
-                access_token=credential,
-                dpop=_single_proof(request),
-                method="GET",
-                uri=issuer + "/connected_apps/me",
-            )
-            if record["issuer"] != issuer or record["resource"] != issuer:
-                raise InvalidGrant("Issuer or resource does not match")
-            if not isinstance(record["scopes"], list) or "identity:read" not in record["scopes"]:
-                return _resource_error(
-                    "gateway_permission_denied", 403, 'DPoP error="insufficient_scope", scope="identity:read"'
-                )
-            deadline = record["expires_at"]
-            if not isinstance(deadline, str):
-                raise ConnectedAppPolicyUnavailable("No authoritative grant deadline")
-            identity = {
-                "issuer": issuer,
-                "gateway_instance_id": record["gateway_id"],
-                "grant_id": record["grant_id"],
-                "sub": record["subject_id"],
-                "team_id": record["team_id"],
-                "team_incarnation_id": record["team_incarnation_id"],
-                "context_kind": "personal" if record["team_id"] is None else "team",
-                "grant_expires_at": datetime.fromisoformat(deadline).isoformat(),
-            }
-            if record["display_name"]:
-                identity["display_name"] = record["display_name"]
+            return resource_error(request, "invalid_request", 400)
+        custom_header = general_settings.get("litellm_key_header_name")
+        decision = await admit_connected_request(
+            request, ConnectedRoute.IDENTITY, custom_header if isinstance(custom_header, str) else None
+        )
+        record = decision.record
+        deadline = record["expires_at"]
+        if not isinstance(deadline, str):
+            raise ConnectedAppPolicyUnavailable("No authoritative grant deadline")
+        identity = {
+            "issuer": record["issuer"],
+            "gateway_instance_id": record["gateway_id"],
+            "grant_id": record["grant_id"],
+            "sub": record["subject_id"],
+            "team_id": record["team_id"],
+            "team_incarnation_id": record["team_incarnation_id"],
+            "context_kind": "personal" if record["team_id"] is None else "team",
+            "grant_expires_at": datetime.fromisoformat(deadline).isoformat(),
+        }
+        if record["display_name"]:
+            identity["display_name"] = record["display_name"]
+        await decision.verify_current()
         return JSONResponse(identity, headers=_NO_STORE)
+    except ConnectedScopeDenied as exc:
+        return resource_error(
+            request, "gateway_permission_denied", 403, f'DPoP error="insufficient_scope", scope="{exc.required_scope}"'
+        )
     except InvalidGrant:
-        return _resource_error("reauthorization_required", 401, 'DPoP error="invalid_token", algs="ES256"')
+        return resource_error(request, "reauthorization_required", 401, 'DPoP error="invalid_token", algs="ES256"')
     except InvalidProof:
-        return _resource_error("invalid_dpop_proof", 401, 'DPoP error="invalid_dpop_proof", algs="ES256"')
+        return resource_error(request, "invalid_dpop_proof", 401, 'DPoP error="invalid_dpop_proof", algs="ES256"')
     except ConnectedAppPolicyUnavailable:
-        return _resource_error("gateway_policy_unavailable", 503)
+        return resource_error(request, "gateway_policy_unavailable", 503)
     except Exception as exc:
         if PrismaDBExceptionHandler.is_database_outage_in_chain(exc):
-            return _resource_error("gateway_policy_unavailable", 503)
+            return resource_error(request, "gateway_policy_unavailable", 503)
         raise

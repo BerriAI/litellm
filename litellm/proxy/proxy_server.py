@@ -502,6 +502,7 @@ from litellm.proxy.auth.auth_utils import (
     model_name_holds_a_newline,
     warn_once_if_custom_auth_skips_common_checks,
 )
+from litellm.proxy.auth.connected_app_admission import ConnectedAppBoundary
 from litellm.proxy.auth.connected_app_browser import router as connected_app_protocol_router
 from litellm.proxy.auth.fallback_budget import RouterFallbackBudgetCheck, router_fallback_budget_check
 from litellm.proxy.auth.fallback_model_access import router_fallback_access_check
@@ -23523,6 +23524,7 @@ app.add_middleware(
     state=admission_control_state,
 )
 app.add_middleware(LiteLLMResponseHeadersMiddleware, include_litellm_headers=_include_litellm_headers)
+app.add_middleware(ConnectedAppBoundary, get_custom_header=lambda: general_settings.get("litellm_key_header_name"))
 
 # Added last on purpose - last-added is outermost, and the client-visible URL
 # prefix must be resolved into scope["root_path"] before any inner middleware
