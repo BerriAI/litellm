@@ -43,6 +43,8 @@ _URL: Final = "/spend/logs/ui"
 _JSON_OBJECT: Final = TypeAdapter(dict[str, JsonValue])
 _JSON: Final = TypeAdapter(list[JsonValue])
 _TIME_COLUMNS: Final = frozenset({"start_time", "end_time", "completion_start_time"})
+_SESSION_COLUMNS: Final = re.compile(r"FROM \(SELECT (.*?), start_time FROM spend_logs", re.DOTALL)
+_ARRAY_ITEM: Final = re.compile(r"'((?:[^'\\]|\\.)*)'")
 _SELECT_LIST: Final = re.compile(r"^\s*SELECT\s+(.*?)\s+FROM\s", re.IGNORECASE | re.DOTALL)
 _ALIASED: Final = re.compile(r"^(.*)\s+AS\s+`?(\w+)`?$", re.IGNORECASE | re.DOTALL)
 _DAY: Final = datetime(2026, 3, 10, tzinfo=UTC)
@@ -103,6 +105,16 @@ _SEEDS: Final = (
     _Seed(4, _KEY_B, _TEAM_Y, "10.0.0.4", user=_VIEWER),
 )
 _NEWEST_FIRST: Final = tuple(reversed(_SEEDS))
+_CHAT: Final = "lit10593-chat"
+_CHAT_FIRST: Final = _Seed(10, _KEY_A, _TEAM_X, "10.0.1.1", session=_CHAT, day=1)
+_CHAT_LAST: Final = _Seed(11, _KEY_A, _TEAM_X, "10.0.1.2", session=_CHAT, day=1)
+_CHAT_OTHER_KEY: Final = _Seed(12, _KEY_B, _TEAM_X, "10.0.1.3", session=_CHAT, day=1)
+_AFTER_CHAT: Final = _Seed(13, _KEY_A, _TEAM_Y, "10.0.1.4", day=1)
+_NEXT_DAY_SEEDS: Final = (_CHAT_FIRST, _CHAT_LAST, _CHAT_OTHER_KEY, _AFTER_CHAT)
+_THREAD: Final = "lit10593-thread"
+_THREAD_SEEDS: Final = tuple(
+    _Seed(index, _KEY_A, _TEAM_X, "10.0.2.1", session=_THREAD, day=2) for index in (20, 21, 22)
+)
 
 
 def _milliseconds(moment: datetime) -> int:
@@ -187,6 +199,61 @@ def _matches(row: Mapping[str, JsonValue], parameters: Mapping[str, str]) -> boo
     )
 
 
+def _session(row: Mapping[str, JsonValue]) -> tuple[str, str]:
+    return string_value(row["session_id"]) or string_value(row["request_id"]), string_value(row["api_key"])
+
+
+def _picked(parameters: Mapping[str, str]) -> frozenset[tuple[str, str]]:
+    """The ``(session, api key)`` pairs a read of named sessions asks for."""
+    return frozenset(
+        zip(
+            _ARRAY_ITEM.findall(parameters["picked_sessions"]),
+            _ARRAY_ITEM.findall(parameters["picked_api_keys"]),
+            strict=True,
+        )
+    )
+
+
+def _session_page(
+    ordered: Sequence[Mapping[str, JsonValue]], parameters: Mapping[str, str], *, newest_first: bool
+) -> Sequence[Mapping[str, JsonValue]]:
+    cursor: Final = (
+        int(parameters["cursor_ms"]),
+        parameters["cursor_session"],
+        parameters["cursor_api_key"],
+    )
+    after_cursor: Final = tuple(
+        row
+        for row in ordered
+        if parameters["has_cursor"] == "0"
+        or (((_started(row), *_session(row)) < cursor) if newest_first else ((_started(row), *_session(row)) > cursor))
+    )
+    offset: Final = int(parameters["offset"])
+    return after_cursor[offset : offset + int(parameters["limit"])]
+
+
+def _number(row: Mapping[str, JsonValue], name: str) -> float:
+    value: Final = row[name]
+    return float(value) if isinstance(value, (int, float)) else 0.0
+
+
+def _session_totals(requests: Sequence[Mapping[str, JsonValue]]) -> dict[str, JsonValue]:
+    return {
+        "session_total_count": str(len(requests)),
+        "session_total_spend": sum(_number(row, "spend") for row in requests),
+        "session_total_duration_ms": str(round(sum(_number(row, "end_time") - _started(row) for row in requests))),
+        "mcp_tool_call_count": "0",
+        "mcp_tool_call_spend": 0,
+        "session_cache_hit_count": "0",
+        "session_llm_count": str(len(requests)),
+        "session_agent_count": "0",
+        "session_total_prompt_tokens": str(round(sum(_number(row, "prompt_tokens") for row in requests))),
+        "session_total_completion_tokens": str(round(sum(_number(row, "completion_tokens") for row in requests))),
+        "session_total_tokens": str(round(sum(_number(row, "total_tokens") for row in requests))),
+        "session_models": sorted({string_value(row["model"]) for row in requests}),
+    }
+
+
 def _select_items(sql: str) -> tuple[str, ...]:
     found: Final = _SELECT_LIST.match(sql)
     assert found is not None, f"The fake ClickHouse only answers SELECT: {sql!r}"
@@ -254,18 +321,48 @@ class _FakeClickHouse:
         parameters: Final = {
             name.removeprefix("param_"): value for name, value in settings.items() if name.startswith("param_")
         }
-        stored: Final = (*(_clickhouse_row(seed) for seed in _SEEDS), *tuple(self.inserted))
+        stored: Final = (
+            *(_clickhouse_row(seed) for seed in (*_SEEDS, *_NEXT_DAY_SEEDS, *_THREAD_SEEDS)),
+            *tuple(self.inserted),
+        )
         matching: Final = sorted(
             (row for row in stored if _matches(row, parameters)),
             key=lambda row: (_started(row), string_value(row["request_id"])),
-            reverse=" DESC" in sql.upper(),
+            reverse=" DESC" in sql.upper() or "picked_sessions" in parameters,
         )
+        if "GROUP BY" in sql:
+            return self._sessions(sql, matching, parameters)
         items: Final = _select_items(sql)
         if "count()" in sql:
             return [{_name_and_expression(items[0])[0]: str(len(matching))}]
         offset: Final = int(parameters.get(_PARAM["offset"], "0"))
         limit: Final = int(parameters.get(_PARAM["limit"], str(len(matching))))
         return [dict(_cell(item, row) for item in items) for row in matching[offset : offset + limit]]
+
+    def _sessions(
+        self, sql: str, matching: Sequence[Mapping[str, JsonValue]], parameters: Mapping[str, str]
+    ) -> list[dict[str, JsonValue]]:
+        """``matching`` is in page order, so a session's place is that of its first request, which represents it."""
+        representatives: Final = {_session(row): row for row in reversed(matching)}
+        ordered: Final = tuple(row for row in matching if representatives[_session(row)] is row)
+        if sql.startswith("SELECT count()"):
+            return [{"total": str(len(ordered))}]
+        shown: Final = (
+            tuple(row for row in ordered if _session(row) in _picked(parameters))
+            if "picked_sessions" in parameters
+            else _session_page(ordered, parameters, newest_first=" DESC" in sql.upper())
+        )
+        columns: Final = _SESSION_COLUMNS.search(sql)
+        assert columns is not None, f"The fake ClickHouse cannot read the columns of {sql!r}"
+        items: Final = _select_items(f"SELECT {columns.group(1)} FROM spend_logs")
+        return [
+            {
+                **dict(_cell(item, row) for item in items),
+                "last_activity_ms": str(_started(row)),
+                **_session_totals(tuple(member for member in matching if _session(member) == _session(row))),
+            }
+            for row in shown
+        ]
 
     def mark(self) -> int:
         return len(self.queries)
@@ -288,6 +385,8 @@ class _Page(BaseModel):
 
     data: tuple[dict[str, JsonValue], ...]
     total: int
+    has_more: bool
+    next_session_cursor: str | None
 
 
 def _config(directory: Path) -> Path:
@@ -406,7 +505,7 @@ def test_admin_logs_page_lists_requests_stored_only_in_clickhouse(rig: _Rig) -> 
     assert [_shown(row) for row in page.data] == [_stored(seed) for seed in _NEWEST_FIRST], (
         f"The Logs page did not list the requests stored in ClickHouse: {page}"
     )
-    assert page.total == len(_SEEDS), page
+    assert (page.total, page.has_more, page.next_session_cursor) == (len(_SEEDS), False, None), page
 
 
 def test_logs_page_key_and_team_filters_reach_clickhouse_as_query_parameters(rig: _Rig) -> None:
@@ -428,6 +527,26 @@ def test_logs_page_key_and_team_filters_reach_clickhouse_as_query_parameters(rig
     assert by_team.total == 2, by_team
     _assert_read_only_with_bound_values(key_reads, "key", _KEY_A)
     _assert_read_only_with_bound_values(team_reads, "team", _TEAM_X)
+
+
+def test_logs_page_second_page_returns_the_remaining_clickhouse_rows(rig: _Rig) -> None:
+    first: Final = _page(rig, page_size="3")
+
+    assert (_request_ids(first.data), first.total, first.has_more) == (
+        [seed.request_id for seed in _NEWEST_FIRST[:3]],
+        len(_SEEDS),
+        True,
+    ), f"The first Logs page did not hold the three newest ClickHouse rows: {first}"
+    assert first.next_session_cursor is not None, first
+
+    second: Final = _page(rig, page_size="3", page="2", session_cursor=first.next_session_cursor)
+
+    assert (_request_ids(second.data), second.total, second.has_more, second.next_session_cursor) == (
+        [seed.request_id for seed in _NEWEST_FIRST[3:]],
+        len(_SEEDS),
+        False,
+        None,
+    ), second
 
 
 def test_log_detail_returns_messages_and_response_from_clickhouse(rig: _Rig) -> None:
@@ -475,6 +594,71 @@ def test_session_drawer_lists_the_session_stored_only_in_clickhouse(rig: _Rig) -
         "total_pages": 1,
     }, response.text
     _assert_read_only_with_bound_values(rig.clickhouse.reads(mark), "session", session_id)
+
+
+def test_logs_page_groups_a_session_stored_in_clickhouse_into_one_row_with_its_totals(rig: _Rig) -> None:
+    next_day: Final = {
+        "start_date": (_DAY + timedelta(days=1)).strftime("%Y-%m-%d %H:%M:%S"),
+        "end_date": (_DAY + timedelta(days=1, hours=23, minutes=59, seconds=59)).strftime("%Y-%m-%d %H:%M:%S"),
+        "page_size": "2",
+    }
+    mark: Final = rig.clickhouse.mark()
+
+    first: Final = _page(rig, **next_day)
+    reads: Final = rig.clickhouse.reads(mark)
+    assert first.next_session_cursor is not None, first
+    second: Final = _page(rig, page="2", session_cursor=first.next_session_cursor, **next_day)
+
+    assert (_request_ids(first.data), first.total, first.has_more) == (
+        [_AFTER_CHAT.request_id, _CHAT_OTHER_KEY.request_id],
+        3,
+        True,
+    ), f"The Logs page did not list each session once, newest first: {first}"
+    assert (_request_ids(second.data), second.total, second.has_more, second.next_session_cursor) == (
+        [_CHAT_LAST.request_id],
+        3,
+        False,
+        None,
+    ), f"The two requests of one session under one key were not shown as its newest request: {second}"
+    assert {
+        name: second.data[0].get(name)
+        for name in ("session_id", "session_total_count", "session_total_spend", "session_total_tokens")
+    } == {
+        "session_id": _CHAT,
+        "session_total_count": 2,
+        "session_total_spend": _CHAT_FIRST.spend + _CHAT_LAST.spend,
+        "session_total_tokens": 30,
+    }, second
+    assert [row.get("session_total_count") for row in first.data] == [1, 1], (
+        f"The same session id under another key was counted into the session: {first}"
+    )
+    assert [read.settings.get("readonly") for read in reads] == ["1"] * len(reads), reads
+    assert not [read.sql for read in reads if _CHAT in read.sql], f"A session id was written into the SQL: {reads}"
+
+
+def test_search_by_session_id_shows_each_request_with_the_totals_of_its_session(rig: _Rig) -> None:
+    third_day: Final = {
+        "start_date": (_DAY + timedelta(days=2)).strftime("%Y-%m-%d %H:%M:%S"),
+        "end_date": (_DAY + timedelta(days=2, hours=23, minutes=59, seconds=59)).strftime("%Y-%m-%d %H:%M:%S"),
+    }
+    mark: Final = rig.clickhouse.mark()
+
+    response: Final = rig.proxy.request("GET", _URL, params=_dashboard_query(search=_THREAD, **third_day))
+    reads: Final = rig.clickhouse.reads(mark)
+
+    assert response.status_code == 200, response.text
+    body: Final = _JSON_OBJECT.validate_json(response.content)
+    rows: Final = tuple(object_value(row) for row in _JSON.validate_python(body["data"]))
+    assert _request_ids(rows) == [seed.request_id for seed in reversed(_THREAD_SEEDS)], (
+        f"Searching the Logs page for a session id did not list the session's requests: {response.text}"
+    )
+    assert [
+        (row.get("session_total_count"), row.get("session_total_spend"), row.get("session_models")) for row in rows
+    ] == [(3, sum(seed.spend for seed in _THREAD_SEEDS), ["gpt-4o-mini"])] * 3, (
+        f"A request found by its session id did not carry its session's totals: {response.text}"
+    )
+    assert [read.settings.get("readonly") for read in reads] == ["1"] * len(reads), reads
+    assert not [read.sql for read in reads if _THREAD in read.sql], f"A session id was written into the SQL: {reads}"
 
 
 def test_internal_user_is_not_served_clickhouse_rows(rig: _Rig) -> None:

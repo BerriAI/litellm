@@ -2,14 +2,14 @@
 
 import asyncio
 import re
-from collections.abc import Mapping, Sequence
-from dataclasses import dataclass, field
+from collections.abc import Awaitable, Callable, Mapping, Sequence
+from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta, timezone
 from functools import cache
 from itertools import chain
 from math import isfinite
 from types import MappingProxyType
-from typing import Final, Protocol
+from typing import Final, Protocol, TypeVar
 
 from fastapi import status
 from pydantic import TypeAdapter, ValidationError
@@ -19,25 +19,73 @@ from litellm.constants import REDACTED_BY_LITELM_STRING
 from litellm.integrations.clickhouse.clickhouse_batch_logger import clickhouse_storage_from_env
 from litellm.litellm_core_utils.secret_redaction import redact_tokens
 from litellm.proxy._types import ProxyException
-from litellm.rust_bridge.clickhouse import SpendLogCount, SpendLogFilter, SpendLogLookup, SpendLogPage
+from litellm.rust_bridge.clickhouse import (
+    SessionFilter,
+    SpendLogCount,
+    SpendLogFilter,
+    SpendLogLookup,
+    SpendLogPage,
+    SpendLogPickedSessions,
+    SpendLogSessionCount,
+    SpendLogSessionPage,
+)
 
 SETTING: Final = "read_spend_logs_from_clickhouse"
 _TOKEN_MASKING_SETTING: Final = "redact_tokens_in_spend_logs"
 _EPOCH: Final = datetime.fromtimestamp(0, tz=timezone.utc)
 _JSON_OBJECT: Final = TypeAdapter(dict[str, object])
 _JSON: Final = TypeAdapter(object)
+_NAMES: Final = TypeAdapter(tuple[str, ...])
 _QUOTED: Final = re.compile(r"'([^']*)'")
-_STORAGE_ERRORS: Final = (ValueError, RuntimeError, OSError)
+_STORAGE_ERRORS: Final = (ValueError, RuntimeError, OSError, asyncio.TimeoutError)
+_READ_BUDGET_SECONDS: Final = 15.0
+_FIRST_SLICE_MS: Final = 60_000
+_SLICE_GROWTH: Final = 4
+_SLICE_GROWTHS: Final = 7
+_Read = TypeVar("_Read")
 _DATETIME64_MS: Final = (-2_208_988_800_000, 10_413_791_999_999)
 _INT64_MAX: Final = 2**63 - 1
+_SESSION_TOTALS: Final = (
+    "session_total_count",
+    "session_total_spend",
+    "session_total_duration_ms",
+    "mcp_tool_call_count",
+    "mcp_tool_call_spend",
+    "session_cache_hit_count",
+    "session_llm_count",
+    "session_agent_count",
+    "session_total_prompt_tokens",
+    "session_total_completion_tokens",
+    "session_total_tokens",
+    "session_models",
+)
 _NO_PAYLOAD: Final[tuple[object, ...]] = (None, "", {}, [])
 _CREDENTIAL_FILTER: Final[Mapping[bool | None, str]] = MappingProxyType({None: "", True: "true", False: "false"})
+_SESSION_MODELS_LIMIT: Final = 10
+_SESSION_COUNTS: Final = (
+    "session_cache_hit_count",
+    "session_llm_count",
+    "session_agent_count",
+    "session_total_prompt_tokens",
+    "session_total_completion_tokens",
+    "session_total_tokens",
+)
 
 
 class SpendLogReader(Protocol):
     async def list_spend_logs(self, params: SpendLogPage, *, descending: bool) -> Sequence[Mapping[str, object]]: ...
 
     async def count_spend_logs(self, params: SpendLogCount) -> Sequence[Mapping[str, object]]: ...
+
+    async def list_spend_log_sessions(
+        self, params: SpendLogSessionPage, *, descending: bool
+    ) -> Sequence[Mapping[str, object]]: ...
+
+    async def list_picked_spend_log_sessions(
+        self, params: SpendLogPickedSessions
+    ) -> Sequence[Mapping[str, object]]: ...
+
+    async def count_spend_log_sessions(self, params: SpendLogSessionCount) -> Sequence[Mapping[str, object]]: ...
 
     async def spend_log_payload(self, params: SpendLogLookup) -> Sequence[Mapping[str, object]]: ...
 
@@ -80,6 +128,9 @@ class SpendLogListRequest:
     used_client_oauth_token: bool | None = None
     sort_by: str = "startTime"
     sort_order: str | None = None
+    group_by_session: bool = False
+    session_cursor: str | None = None
+    session_totals: bool = False
 
 
 def quoted_literals(sql: str) -> tuple[str, ...]:
@@ -211,6 +262,10 @@ def _integer(value: object) -> int | None:
     return None
 
 
+def _number(value: object) -> float:
+    return float(value) if isinstance(value, (int, float)) and not isinstance(value, bool) else 0.0
+
+
 def _iso(milliseconds: int | None) -> str | None:
     return None if milliseconds is None else (_EPOCH + timedelta(milliseconds=milliseconds)).isoformat()
 
@@ -288,12 +343,87 @@ def page_response(
     total_is_capped: Final = counted > request.count_cap
     total: Final = min(counted, request.count_cap)
     return {
-        "data": [ui_row(row) for row in rows],
+        "data": [session_row(row) if "session_total_count" in row else ui_row(row) for row in rows],
         "total": total,
         "page": request.page,
         "page_size": request.page_size,
         "total_pages": (total + request.page_size - 1) // request.page_size,
         "total_is_capped": total_is_capped,
+    }
+
+
+def session_cursor(value: str | None) -> tuple[int, str, str] | None:
+    """The ``(last activity in unix ms, api key, session key)`` a ``next_session_cursor`` names, or None for any
+    other text, which pages by number instead."""
+    if value is None:
+        return None
+    last_activity, _, rest = value.partition("|")
+    api_key, separator, session_key = rest.partition("|")
+    last_activity_ms: Final = _integer(last_activity)
+    if not separator or not session_key or last_activity_ms is None:
+        return None
+    return (last_activity_ms, api_key, session_key) if abs(last_activity_ms) <= _INT64_MAX else None
+
+
+def pages_by_cursor(request: SpendLogListRequest) -> bool:
+    """Sessions in their default order are paged after the last one shown. Any other sort, or a lookup of one
+    request, is paged by number."""
+    return request.sort_by == "startTime" and request.request_id is None
+
+
+def session_row(row: Mapping[str, object]) -> Mapping[str, object]:
+    """The request that represents a session, with what the session's requests inside the window and the filter
+    add up to. A request with no session counts as one."""
+    if not row.get("session_id"):
+        return ui_row(row)
+    names: Final = _NAMES.validate_python(row.get("session_models") or ())
+    tool_calls: Final = _integer(row.get("mcp_tool_call_count")) or 0
+    return {
+        **ui_row(row),
+        "session_total_count": _integer(row.get("session_total_count")) or 0,
+        "session_total_spend": _number(row.get("session_total_spend")),
+        "session_total_duration_ms": _integer(row.get("session_total_duration_ms")) or 0,
+        **(
+            {"mcp_tool_call_count": tool_calls, "mcp_tool_call_spend": _number(row.get("mcp_tool_call_spend"))}
+            if tool_calls
+            else {}
+        ),
+        **{name: _integer(row.get(name)) or 0 for name in _SESSION_COUNTS},
+        "session_models": list(names[:_SESSION_MODELS_LIMIT]),
+        "session_models_truncated": len(names) > _SESSION_MODELS_LIMIT,
+    }
+
+
+def session_page_response(
+    request: SpendLogListRequest, rows: Sequence[Mapping[str, object]], counted: int
+) -> Mapping[str, object]:
+    """``rows`` is one request per session, read one past the page to tell whether another page follows.
+    ``counted`` is the number of matching sessions, counted no further than one past ``request.count_cap``."""
+    shown: Final = rows[: request.page_size]
+    has_more: Final = len(rows) > request.page_size
+    final: Final = shown[-1] if has_more and shown else None
+    total_is_capped: Final = counted > request.count_cap
+    total: Final = min(counted, request.count_cap)
+    return {
+        "data": [session_row(row) for row in shown],
+        "total": total,
+        "page": request.page,
+        "page_size": request.page_size,
+        "total_pages": (total + request.page_size - 1) // request.page_size,
+        "total_is_capped": total_is_capped,
+        **(
+            {
+                "next_session_cursor": (
+                    f"{_integer(final.get('last_activity_ms'))}|{final.get('api_key')}"
+                    f"|{final.get('session_id') or final.get('request_id')}"
+                    if final
+                    else None
+                ),
+                "has_more": has_more,
+            }
+            if pages_by_cursor(request)
+            else {}
+        ),
     }
 
 
@@ -328,6 +458,51 @@ def _unavailable() -> ProxyException:
     )
 
 
+def reads_in_slices(request: SpendLogListRequest) -> bool:
+    """A page in start time order and a capped count are settled by the part of the window nearest the page, so
+    they are read from that part first. A lookup of one request or of one session at any time reads the whole
+    window at once."""
+    return (
+        request.start is not None
+        and request.request_id is None
+        and not request.session_exact
+        and not (request.search is not None and request.search_all_time)
+    )
+
+
+def slices(start_ms: int, end_ms: int, reach_ms: int, *, newest_first: bool) -> tuple[tuple[int, int], ...]:
+    """
+    The inclusive windows a read grows through: each four times as wide as the one before, the last the whole
+    ``(start_ms, end_ms)``. Newest first they end at ``end_ms`` and are measured back from ``reach_ms``, the
+    newest moment the read expects a row at. Oldest first they start at ``start_ms``.
+    """
+    span: Final = reach_ms - start_ms
+    growths: Final = next(
+        (count for count in range(_SLICE_GROWTHS, 0, -1) if span // _SLICE_GROWTH**count >= _FIRST_SLICE_MS), 0
+    )
+    widths: Final = (span // _SLICE_GROWTH**count for count in range(growths, 0, -1))
+    return (
+        *((reach_ms - width, end_ms) if newest_first else (start_ms, start_ms + width) for width in widths),
+        (start_ms, end_ms),
+    )
+
+
+def _within(request: SpendLogListRequest, start_ms: int, end_ms: int) -> SpendLogListRequest:
+    return replace(
+        request, start=_EPOCH + timedelta(milliseconds=start_ms), end=_EPOCH + timedelta(milliseconds=end_ms)
+    )
+
+
+async def _grown(
+    windows: Sequence[tuple[int, int]],
+    read: Callable[[int, int], Awaitable[_Read]],
+    settled: Callable[[_Read], bool],
+) -> _Read:
+    """What ``read`` returns for the first window that settles it, or for the last window."""
+    found: Final = await read(*windows[0])
+    return found if settled(found) or len(windows) == 1 else await _grown(windows[1:], read, settled)
+
+
 def _counted(counts: Sequence[Mapping[str, object]]) -> int | None:
     return _integer(counts[0].get("total")) if counts else 0
 
@@ -341,23 +516,241 @@ async def _read(
     moment: Final = now or datetime.now(timezone.utc)
     spend_filter: Final = filter_params(request, moment)
     descending: Final = (request.sort_order or "desc").lower() != "asc"
+    start_ms, end_ms = spend_filter["start_ms"], spend_filter["end_ms"]
+    reach_ms: Final = min(end_ms, _unix_ms(moment))
+    whole: Final = ((start_ms, end_ms),)
+    sliced: Final = reads_in_slices(request)
+
+    async def page(slice_start_ms: int, slice_end_ms: int) -> Sequence[Mapping[str, object]]:
+        return await reader.list_spend_logs(
+            SpendLogPage(
+                **filter_params(_within(request, slice_start_ms, slice_end_ms), moment),
+                limit=request.page_size,
+                offset=(request.page - 1) * request.page_size,
+            ),
+            descending=descending,
+        )
+
+    async def count(slice_start_ms: int, slice_end_ms: int) -> int | None:
+        return _counted(
+            await reader.count_spend_logs(
+                SpendLogCount(
+                    **filter_params(_within(request, slice_start_ms, slice_end_ms), moment),
+                    limit=request.count_cap + 1,
+                )
+            )
+        )
+
+    async def page_with_totals() -> Sequence[Mapping[str, object]]:
+        found: Final = await _grown(
+            slices(start_ms, end_ms, reach_ms, newest_first=descending)
+            if sliced and request.sort_by == "startTime"
+            else whole,
+            page,
+            lambda found: len(found) >= request.page_size,
+        )
+        if not request.session_totals:
+            return found
+        return await _with_session_totals(reader, session_filter(_session_scope(request), moment), found)
+
     try:
         reader: Final = storage or process_storage()
-        rows, counts = await asyncio.gather(
-            reader.list_spend_logs(
-                SpendLogPage(
-                    **spend_filter,
-                    limit=request.page_size,
-                    offset=(request.page - 1) * request.page_size,
+        rows, counted = await asyncio.wait_for(
+            asyncio.gather(
+                page_with_totals(),
+                _grown(
+                    slices(start_ms, end_ms, reach_ms, newest_first=True) if sliced else whole,
+                    count,
+                    lambda total: total is None or total > request.count_cap,
                 ),
-                descending=descending,
             ),
-            reader.count_spend_logs(SpendLogCount(**spend_filter, limit=request.count_cap + 1)),
+            _READ_BUDGET_SECONDS,
         )
     except _STORAGE_ERRORS as error:
         verbose_proxy_logger.exception("Could not read spend logs from ClickHouse: %s", error)
         raise _unavailable() from error
-    counted: Final = _counted(counts)
+    if counted is None:
+        raise _unavailable()
+    return rows, counted
+
+
+def session_filter(request: SpendLogListRequest, now: datetime) -> SessionFilter:
+    """The request's filter for a page of sessions: ``status_filter`` names the outcome of a session, read from
+    the request that represents it, so it is not asked of each request."""
+    return SessionFilter(
+        **filter_params(replace(request, status_filter=None), now),
+        session_status=request.status_filter or "",
+        agent_call_types=tuple(request.span_call_types.get("agent", ())),
+        mcp_call_types=tuple(request.span_call_types.get("mcp", ())),
+    )
+
+
+def _session_pair(row: Mapping[str, object]) -> tuple[str, str]:
+    return str(row.get("session_id") or row.get("request_id")), str(row.get("api_key"))
+
+
+async def _whole_sessions(
+    reader: SpendLogReader, sessions: SessionFilter, picked: Sequence[Mapping[str, object]]
+) -> Sequence[Mapping[str, object]]:
+    """The sessions ``picked`` from part of the window, each totalled over the whole window, in the same order."""
+    pairs: Final = tuple(_session_pair(row) for row in picked)
+    whole: Final = await reader.list_picked_spend_log_sessions(
+        SpendLogPickedSessions(
+            **sessions,
+            picked_sessions=tuple(session for session, _ in pairs),
+            picked_api_keys=tuple(api_key for _, api_key in pairs),
+        )
+    )
+    by_pair: Final = {_session_pair(row): row for row in whole}
+    return tuple(by_pair[pair] for pair in pairs if pair in by_pair)
+
+
+def _window_alone(request: SpendLogListRequest) -> SpendLogListRequest:
+    """The request without the filters that keep some requests of a session and drop others."""
+    return SpendLogListRequest(
+        page=request.page,
+        page_size=request.page_size,
+        count_cap=request.count_cap,
+        start=request.start,
+        end=request.end,
+        status_filter=request.status_filter,
+        span_call_types=request.span_call_types,
+        sort_by=request.sort_by,
+    )
+
+
+async def _with_membership(
+    reader: SpendLogReader, unfiltered: SessionFilter, rows: Sequence[Mapping[str, object]]
+) -> Sequence[Mapping[str, object]]:
+    """Each session's row with ``session_total_count`` as the number of its requests inside the window, however
+    few of them the filter keeps. The dashboard opens a row as a session when that number is above one."""
+    pairs: Final = tuple(_session_pair(row) for row in rows if row.get("session_id"))
+    if not pairs:
+        return rows
+    whole: Final = await reader.list_picked_spend_log_sessions(
+        SpendLogPickedSessions(
+            **unfiltered,
+            picked_sessions=tuple(session for session, _ in pairs),
+            picked_api_keys=tuple(api_key for _, api_key in pairs),
+        )
+    )
+    counts: Final = {_session_pair(row): row.get("session_total_count") for row in whole}
+    return tuple(
+        {**row, "session_total_count": counts.get(_session_pair(row), row.get("session_total_count"))}
+        if row.get("session_id")
+        else row
+        for row in rows
+    )
+
+
+def _session_scope(request: SpendLogListRequest) -> SpendLogListRequest:
+    """Where the session of a request on a page of requests is totalled: the page's window with no other filter,
+    or all time for a search that finds a request outside the window."""
+    all_time: Final = request.search is not None and request.search_all_time
+    return replace(
+        _window_alone(request),
+        status_filter=None,
+        start=None if all_time else request.start,
+        end=None if all_time else request.end,
+    )
+
+
+async def _with_session_totals(
+    reader: SpendLogReader, scope: SessionFilter, rows: Sequence[Mapping[str, object]]
+) -> Sequence[Mapping[str, object]]:
+    """Each request that belongs to a session with the totals of that session, which the Postgres Logs page adds to
+    every page of requests. A request without a session, or whose session is gone, is left as it is."""
+    pairs: Final = tuple(dict.fromkeys(_session_pair(row) for row in rows if row.get("session_id")))
+    if not pairs:
+        return rows
+    whole: Final = await reader.list_picked_spend_log_sessions(
+        SpendLogPickedSessions(
+            **scope,
+            picked_sessions=tuple(session for session, _ in pairs),
+            picked_api_keys=tuple(api_key for _, api_key in pairs),
+        )
+    )
+    totals: Final = {_session_pair(row): {name: row.get(name) for name in _SESSION_TOTALS} for row in whole}
+    return tuple({**row, **totals.get(_session_pair(row), {})} if row.get("session_id") else row for row in rows)
+
+
+async def _read_sessions(
+    request: SpendLogListRequest, storage: SpendLogReader | None, now: datetime | None
+) -> tuple[Sequence[Mapping[str, object]], int]:
+    """One request per session with the session's totals, read one past the page, and how many sessions match,
+    counted no further than one past the request's cap.
+
+    Newest first, the sessions with a request in the newest part of the window are the first sessions of the
+    whole window, so the page is picked from that part and its sessions are then totalled over the whole
+    window. A session's outcome and an oldest-first order need every request of every session, so those
+    read the whole window at once.
+
+    The totals add up the requests the filter keeps. ``session_total_count`` counts every request of the
+    session inside the window, so a filter that keeps one request of a session still shows a session."""
+    if matches_nothing(request):
+        return (), 0
+    moment: Final = now or datetime.now(timezone.utc)
+    sessions: Final = session_filter(request, moment)
+    unfiltered: Final = session_filter(_window_alone(request), moment)
+    cursor: Final = session_cursor(request.session_cursor) if pages_by_cursor(request) else None
+    last_activity_ms, cursor_api_key, cursor_session = cursor or (0, "", "")
+    descending: Final = (request.sort_order or "desc").lower() != "asc"
+    start_ms, end_ms = sessions["start_ms"], sessions["end_ms"]
+    reach_ms: Final = min(end_ms, _unix_ms(moment))
+    whole: Final = ((start_ms, end_ms),)
+    sliced: Final = reads_in_slices(request) and request.status_filter is None
+
+    async def pick(slice_start_ms: int, slice_end_ms: int) -> tuple[int, Sequence[Mapping[str, object]]]:
+        return slice_start_ms, await reader.list_spend_log_sessions(
+            SpendLogSessionPage(
+                **session_filter(_within(request, slice_start_ms, slice_end_ms), moment),
+                has_cursor=int(cursor is not None),
+                cursor_ms=last_activity_ms,
+                cursor_session=cursor_session,
+                cursor_api_key=cursor_api_key,
+                limit=request.page_size + 1,
+                offset=0 if cursor else (request.page - 1) * request.page_size,
+            ),
+            descending=descending,
+        )
+
+    async def page() -> Sequence[Mapping[str, object]]:
+        picked_from_ms, picked = await _grown(
+            slices(start_ms, end_ms, min(reach_ms, last_activity_ms) if cursor else reach_ms, newest_first=True)
+            if sliced and descending and pages_by_cursor(request)
+            else whole,
+            pick,
+            lambda found: len(found[1]) > request.page_size,
+        )
+        shown: Final = picked if picked_from_ms == start_ms else await _whole_sessions(reader, sessions, picked)
+        return shown if sessions == unfiltered else await _with_membership(reader, unfiltered, shown)
+
+    async def count(slice_start_ms: int, slice_end_ms: int) -> int | None:
+        return _counted(
+            await reader.count_spend_log_sessions(
+                SpendLogSessionCount(
+                    **session_filter(_within(request, slice_start_ms, slice_end_ms), moment),
+                    limit=request.count_cap + 1,
+                )
+            )
+        )
+
+    try:
+        reader: Final = storage or process_storage()
+        rows, counted = await asyncio.wait_for(
+            asyncio.gather(
+                page(),
+                _grown(
+                    slices(start_ms, end_ms, reach_ms, newest_first=True) if sliced else whole,
+                    count,
+                    lambda total: total is None or total > request.count_cap,
+                ),
+            ),
+            _READ_BUDGET_SECONDS,
+        )
+    except _STORAGE_ERRORS as error:
+        verbose_proxy_logger.exception("Could not read spend log sessions from ClickHouse: %s", error)
+        raise _unavailable() from error
     if counted is None:
         raise _unavailable()
     return rows, counted
@@ -366,7 +759,10 @@ async def _read(
 async def list_spend_logs(
     request: SpendLogListRequest, *, storage: SpendLogReader | None = None, now: datetime | None = None
 ) -> Mapping[str, object]:
-    """One page of requests."""
+    """One page of requests, or with ``group_by_session`` one page of sessions, each shown by one request."""
+    if request.group_by_session:
+        session_rows, session_count = await _read_sessions(request, storage, now)
+        return session_page_response(request, session_rows, session_count)
     rows, counted = await _read(request, storage, now)
     return page_response(request, rows, counted)
 
