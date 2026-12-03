@@ -1,7 +1,7 @@
 import json
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
-from itertools import accumulate
+from itertools import accumulate, chain
 from math import ceil
 from types import MappingProxyType
 from typing import Annotated, ClassVar, Final, Literal, TypeAlias
@@ -150,17 +150,12 @@ def _segments(messages: Sequence[_Message]) -> tuple[_Segment, ...]:
     )
 
 
-def _words(segments: Sequence[_Segment]) -> tuple[Mapping[str, object], ...] | None:
-    if any(len(segment.text.split()) != 1 for segment in segments):
-        return None
-    return tuple({"word": segment.text, "start": segment.start, "end": segment.end} for segment in segments)
+def _segment_words(segment: _Segment) -> tuple[Mapping[str, object], ...]:
+    return tuple({"word": word, "start": segment.start, "end": segment.end} for word in segment.text.split())
 
 
-def _processed_audio(messages: Sequence[_Message]) -> bool:
-    return any(
-        isinstance(message, _Text) or (isinstance(message, _Step) and bool(message.total_duration_s))
-        for message in messages
-    )
+def _words(segments: Sequence[_Segment]) -> tuple[Mapping[str, object], ...]:
+    return tuple(chain.from_iterable(_segment_words(segment) for segment in segments))
 
 
 def _processed_seconds(messages: Sequence[_Message]) -> int | None:
@@ -266,9 +261,12 @@ class GradiumAudioTranscriptionConfig(BaseAudioTranscriptionConfig):
 
     @staticmethod
     def _caller_json_config(model: str, optional_params: Mapping[str, object]) -> Mapping[str, object]:
+        form_config: Final = _json_config_from_form_fields(optional_params)
+        if form_config:
+            return form_config
         raw: Final = caller_json_config(optional_params)
         if raw is None:
-            return _json_config_from_form_fields(optional_params)
+            return MappingProxyType({})
         try:
             return (
                 _JSON_CONFIG.validate_json(raw) if isinstance(raw, str | bytes) else _JSON_CONFIG.validate_python(raw)
@@ -383,20 +381,23 @@ class GradiumAudioTranscriptionConfig(BaseAudioTranscriptionConfig):
                 headers=raw_response.headers,
             ) from error
 
-        failure: Final = next((message for message in messages if isinstance(message, _Error)), None)
-        if failure is not None:
-            raise GradiumException(message=failure.message, status_code=502, headers=raw_response.headers)
-        finished: Final = any(isinstance(message, _EndOfStream) for message in messages)
-        if not finished and not _processed_audio(messages):
+        if not messages:
             raise GradiumException(
                 message=(
-                    "Gradium returned no transcription. Check that the language is one Gradium supports "
+                    "Gradium returned no transcription. Check the language, the json_config settings "
                     "and that the audio matches its declared format."
                 ),
                 status_code=400,
                 headers=raw_response.headers,
             )
-        if not finished:
+        failure: Final = next((message for message in messages if isinstance(message, _Error)), None)
+        if failure is not None:
+            raise GradiumException(
+                message=failure.message,
+                status_code=400 if failure is messages[0] else 502,
+                headers=raw_response.headers,
+            )
+        if not any(isinstance(message, _EndOfStream) for message in messages):
             raise GradiumException(
                 message="Gradium closed the transcription stream before end_of_stream.",
                 status_code=502,
@@ -404,7 +405,6 @@ class GradiumAudioTranscriptionConfig(BaseAudioTranscriptionConfig):
             )
 
         segments: Final = _segments(messages)
-        words: Final = _words(segments)
         audio_seconds: Final = self._raw_audio_seconds(raw_response.request) or calculate_request_duration(
             raw_response.request.content
         )
@@ -412,7 +412,7 @@ class GradiumAudioTranscriptionConfig(BaseAudioTranscriptionConfig):
         return TranscriptionResponse(
             text=" ".join(segment.text for segment in segments),
             segments=tuple(segment.model_dump() for segment in segments),
-            **({"words": words} if words is not None else {}),
+            words=_words(segments),
             duration=audio_seconds,
             usage=(
                 TranscriptionUsageDurationObject(type="duration", seconds=billed_seconds)

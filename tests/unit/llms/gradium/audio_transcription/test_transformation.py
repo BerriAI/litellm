@@ -106,25 +106,33 @@ def test_accepts_word_timestamps_because_gradium_times_every_word(gradium_asr: r
     assert "timestamp_granularities" not in _sent_query(gradium_asr)
 
 
-def test_leaves_out_word_timings_when_gradium_times_whole_phrases(gradium_asr: respx.Route):
-    """The translating model sends one text message per phrase, so its timings are not word timings."""
+def test_gives_every_word_of_a_chunk_gradium_times_as_one_the_chunks_timing(gradium_asr: respx.Route):
+    """Gradium times some numbers and every translated phrase as one chunk, and no word may drop out of `words`."""
     gradium_asr.mock(
         return_value=httpx.Response(
             200,
             text=_ndjson(
                 (
-                    {"type": "text", "text": "Hello, I would like a table", "start_s": 0.0},
-                    {"type": "end_text", "stop_s": 2.4},
+                    {"type": "text", "text": "Meet", "start_s": 0.0},
+                    {"type": "end_text", "stop_s": 0.3},
+                    {"type": "text", "text": " 2026 at", "start_s": 0.4},
+                    {"type": "end_text", "stop_s": 1.2},
+                    {"type": "text", "text": " noon", "start_s": 1.3},
+                    {"type": "end_text", "stop_s": 1.6},
                     {"type": "end_of_stream"},
                 )
             ),
         )
     )
 
-    response: Final = _transcribe(model="gradium/stt-translate", response_format="verbose_json")
+    response: Final = _transcribe(response_format="verbose_json", timestamp_granularities=["word"])
 
-    assert response.get("segments") == ({"id": 0, "start": 0.0, "end": 2.4, "text": "Hello, I would like a table"},)
-    assert response.get("words") is None
+    assert response.get("words") == (
+        {"word": "Meet", "start": 0.0, "end": 0.3},
+        {"word": "2026", "start": 0.4, "end": 1.2},
+        {"word": "at", "start": 0.4, "end": 1.2},
+        {"word": "noon", "start": 1.3, "end": 1.6},
+    )
 
 
 def test_matches_each_segment_end_to_its_own_stream(gradium_asr: respx.Route):
@@ -195,6 +203,17 @@ def test_reads_json_config_from_the_multipart_fields_the_openai_sdk_sends(gradiu
         "keywords": {"words": ["Gradium", "2026"], "boost": 3},
         "language": "any",
     }
+
+
+def test_lets_the_json_config_a_proxy_caller_sends_replace_the_deployments(gradium_asr: respx.Route):
+    """The router passes the deployment's json_config next to the caller's multipart fields; the caller's request wins."""
+    _transcribe(
+        model="gradium/stt-translate",
+        json_config={"target_language": "en", "delay_in_frames": 16},
+        **{"json_config[target_language]": "de"},
+    )
+
+    assert _sent_json_config(gradium_asr) == {"target_language": "de", "language": "any"}
 
 
 def test_prefers_the_openai_language_over_the_one_in_json_config(gradium_asr: respx.Route):
@@ -306,8 +325,21 @@ def test_raises_the_error_gradium_sends_mid_stream(gradium_asr: respx.Route):
         )
     )
 
-    with pytest.raises(GradiumException, match="model overloaded"):
+    with pytest.raises(GradiumException, match="model overloaded") as raised:
         _transcribe()
+
+    assert raised.value.status_code == 502
+
+
+def test_rejects_the_request_when_gradium_refuses_it_before_streaming(gradium_asr: respx.Route):
+    """Gradium refuses an unsupported translate language with an error line before anything else; a retry cannot fix it."""
+    refusal: Final = {"type": "error", "message": "unsupported language xx", "code": 1011}
+    gradium_asr.mock(return_value=httpx.Response(200, text=_ndjson((refusal, refusal))))
+
+    with pytest.raises(GradiumException, match="unsupported language xx") as raised:
+        _transcribe(model="gradium/stt-translate", language="xx")
+
+    assert raised.value.status_code == 400
 
 
 def test_keeps_the_status_and_detail_of_errors_gradium_sends_before_the_stream(gradium_asr: respx.Route):
@@ -320,20 +352,19 @@ def test_keeps_the_status_and_detail_of_errors_gradium_sends_before_the_stream(g
     assert raised.value.status_code == 401
 
 
-def test_raises_a_server_error_when_gradium_stops_before_end_of_stream(gradium_asr: respx.Route):
-    """A stream cut after Gradium started transcribing is an upstream fault the caller may retry."""
-    gradium_asr.mock(
-        return_value=httpx.Response(
-            200,
-            text=_ndjson(
-                (
-                    {"type": "ready"},
-                    {"type": "step", "total_duration_s": 0.4},
-                    {"type": "text", "text": "Hel", "start_s": 0.0},
-                )
-            ),
-        )
-    )
+@pytest.mark.parametrize(
+    "messages",
+    [
+        ({"type": "ready"}, {"type": "step", "total_duration_s": 0.4}, {"type": "text", "text": "Hel", "start_s": 0.0}),
+        ({"type": "ready"}, {"type": "step", "total_duration_s": 0.0}),
+    ],
+    ids=["cut mid transcript", "closed before any audio"],
+)
+def test_raises_a_server_error_when_gradium_stops_before_end_of_stream(
+    gradium_asr: respx.Route, messages: Sequence[Mapping[str, object]]
+):
+    """A stream Gradium opened and then cut is an upstream fault; the same raw PCM bytes sent again come back in full."""
+    gradium_asr.mock(return_value=httpx.Response(200, text=_ndjson(messages)))
 
     with pytest.raises(GradiumException, match="before end_of_stream") as raised:
         _transcribe()
@@ -341,16 +372,9 @@ def test_raises_a_server_error_when_gradium_stops_before_end_of_stream(gradium_a
     assert raised.value.status_code == 502
 
 
-@pytest.mark.parametrize(
-    "messages",
-    [(), ({"type": "ready"}, {"type": "step", "total_duration_s": 0.0})],
-    ids=["empty body", "closed before any audio"],
-)
-def test_rejects_the_request_when_gradium_transcribes_no_audio(
-    gradium_asr: respx.Route, messages: Sequence[Mapping[str, object]]
-):
-    """Gradium answers an unsupported language or misread audio with a 200 that processes nothing; a retry cannot fix it."""
-    gradium_asr.mock(return_value=httpx.Response(200, text=_ndjson(messages)))
+def test_rejects_the_request_when_gradium_answers_an_empty_body(gradium_asr: respx.Route):
+    """Gradium answers an unsupported language or misread audio with an empty 200, which a retry cannot fix."""
+    gradium_asr.mock(return_value=httpx.Response(200, text=""))
 
     with pytest.raises(GradiumException, match="returned no transcription") as raised:
         _transcribe()
