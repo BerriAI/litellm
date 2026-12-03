@@ -182,6 +182,7 @@ class BilledRounds:
     usage: AnthropicUsage | None
     charge: RoundCharge
     chat_usage: Usage | None
+    replaced_reply_id: str | None = None
     rounds: int = 1
 
     def then(self, later: "BilledRounds") -> "BilledRounds":
@@ -190,6 +191,7 @@ class BilledRounds:
             _merged_anthropic_usage(self.usage, later.usage),
             self.charge.then(later.charge),
             _merged_chat_usage(self.chat_usage, later.chat_usage),
+            later.replaced_reply_id,
             self.rounds + 1,
         )
 
@@ -255,7 +257,13 @@ class RoundBilling:
             logging_obj.record_bridged_model_response(own_answer)
         cached: Final = _served_from_the_response_cache(logging_obj, response, before)
         charge: Final = RoundCharge(0.0, None, True) if cached else _uncached_charge(logging_obj, own_answer, before)
-        return BilledRounds(response, response.get("usage"), charge, _own_chat_usage(logging_obj, own_answer, before))
+        return BilledRounds(
+            response,
+            response.get("usage"),
+            charge,
+            _own_chat_usage(logging_obj, own_answer, before),
+            None if own_answer is response else _reply_id(own_answer),
+        )
 
     @contextmanager
     def billed_on_failure(self, billed: BilledRounds) -> Generator[None]:
@@ -281,6 +289,8 @@ class RoundBilling:
 
 
 def _record_rounds(logging_obj: LiteLLMLoggingObj, billed: BilledRounds) -> None:
+    if billed.replaced_reply_id is not None:
+        logging_obj.record_replaced_last_round_reply_id(billed.replaced_reply_id)
     if billed.rounds > 1:
         logging_obj.record_every_round_spend(billed.spend)
         return
@@ -289,6 +299,13 @@ def _record_rounds(logging_obj: LiteLLMLoggingObj, billed: BilledRounds) -> None
         return
     if billed.charge.cost_breakdown is not None:
         logging_obj.record_every_round_breakdown(billed.charge.cost_breakdown)
+
+
+def _reply_id(answer: object) -> str | None:
+    if isinstance(answer, ModelResponse):
+        return answer.id
+    reply_id: Final = _STR_KEYED.validate_python(answer).get("id") if isinstance(answer, Mapping) else None
+    return reply_id if isinstance(reply_id, str) else None
 
 
 def _own_answer(logging_obj: LiteLLMLoggingObj, response: AnthropicMessagesResponse, before: _RoundStart) -> object:

@@ -675,6 +675,7 @@ class Logging(LiteLLMLoggingBaseClass):
     stream_options = None
     litellm_request_debug: bool = False
     streamed_anthropic_message_id: str | None = None
+    replaced_last_round_reply_id: str | None = None
     bridged_model_response: ModelResponse | None = None
     answer_an_agentic_loop_replaced: object = None
     every_round_spend: EveryRoundSpend | None = None
@@ -4855,6 +4856,11 @@ class Logging(LiteLLMLoggingBaseClass):
     def record_streamed_anthropic_message_id(self, message_id: str) -> None:
         self.streamed_anthropic_message_id = message_id
 
+    def record_replaced_last_round_reply_id(self, reply_id: str) -> None:
+        """The request row keeps the last round's own reply id, since the follow-up that replaced it logs its own row
+        under the id the client got."""
+        self.replaced_last_round_reply_id = reply_id
+
     def record_bridged_model_response(self, response: ModelResponse) -> None:
         """The chat completion a /v1/messages response was translated from.
 
@@ -4902,10 +4908,10 @@ class Logging(LiteLLMLoggingBaseClass):
         """
         parsed: Final = self._handle_anthropic_messages_response_logging(result=result)
         logged: Final = parsed if self.every_round_spend is None else self.every_round_spend.billed(parsed)
-        streamed_message_id: Final = self.streamed_anthropic_message_id
-        if streamed_message_id is None:
+        row_id: Final = self.replaced_last_round_reply_id or self.streamed_anthropic_message_id
+        if row_id is None:
             return logged
-        return logged.model_copy(update={"id": streamed_message_id})
+        return logged.model_copy(update={"id": row_id})
 
     def _handle_anthropic_messages_response_logging(self, result: object) -> ModelResponse:
         """

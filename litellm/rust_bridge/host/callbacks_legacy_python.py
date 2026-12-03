@@ -70,7 +70,7 @@ def setup(
 def _claim_budget_reservation(call_setup: CallSetup, asynchronous: bool) -> CallSetup:
     from litellm.litellm_core_utils.core_helpers import bind_budget_reservation_to_callbacks
 
-    if asynchronous and not is_internal_call():
+    if asynchronous and not is_internal_call(call_setup.logger):
         bind_budget_reservation_to_callbacks(call_setup.logger.litellm_params)
     return call_setup
 
@@ -277,7 +277,7 @@ def failure_handler(
 
     trace: Final = "".join(traceback.format_exception(error))
     if asynchronous:
-        if not is_internal_call():
+        if not is_internal_call(logger):
             unbind_budget_reservation_from_callbacks(logger.litellm_params)
         return logger.async_failure_handler(error, trace, start, end)
     logger.failure_handler(error, trace, start, end)
@@ -326,10 +326,10 @@ def custom_pricing_fields() -> tuple[str, ...]:
     return tuple(CustomPricingLiteLLMParams.model_fields)
 
 
-def is_internal_call() -> bool:
-    from litellm._internal_context import is_internal_call as internal
+def is_internal_call(logger: LoggingSurface) -> bool:
+    from litellm._internal_context import logged_by_its_parent
 
-    return internal.get()
+    return logged_by_its_parent(logger.litellm_call_id)
 
 
 def before_deployment_call(kwargs: dict[str, object], call_type: str) -> Awaitable[object]:

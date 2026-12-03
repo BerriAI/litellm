@@ -789,6 +789,43 @@ class TestEmulatedFileSearchHandler:
         assert any(_get(a, "file_id") == "file-xyz" for a in annotations)
 
     @pytest.mark.asyncio
+    async def test_H11_emulated_sub_calls_inside_a_round_are_billed_by_their_caller(self):
+        """A file search run by a callback during an MCP round must not log its sub-calls beside the caller's row."""
+        from litellm._internal_context import internal_sub_call, logged_by_its_parent
+        from litellm.responses.file_search.emulated_handler import (
+            aresponses_with_emulated_file_search,
+        )
+
+        first_resp = self._make_mock_responses_api_response(include_function_call=True)
+        final_resp = self._make_mock_responses_api_response(text="answer")
+        mock_search_response = MagicMock()
+        mock_search_response.data = []
+        hidden_from_own_rows = []
+
+        async def provider_call(**_kwargs):
+            hidden_from_own_rows.append(logged_by_its_parent("file-search-sub-call"))
+            return first_resp if len(hidden_from_own_rows) == 1 else final_resp
+
+        with (
+            patch.object(
+                import_module("litellm.responses.file_search.emulated_handler"), "_call_aresponses",
+                new=provider_call,
+            ),
+            patch(
+                "litellm.vector_stores.main.asearch",
+                new=AsyncMock(return_value=mock_search_response),
+            ),
+            internal_sub_call("mcp-round-call"),
+        ):
+            await aresponses_with_emulated_file_search(
+                input="What is deep research?",
+                model="anthropic/claude-3-5-sonnet",
+                tools=[{"type": "file_search", "vector_store_ids": ["vs_001"]}],
+            )
+
+        assert hidden_from_own_rows == [True, True], "both provider calls must be logged by the file search's caller"
+
+    @pytest.mark.asyncio
     async def test_H11b_emulated_full_flow_primary_queries_schema(self):
         """Primary path: provider returns queries (plural array) as defined in the tool schema."""
         from litellm.responses.file_search.emulated_handler import (

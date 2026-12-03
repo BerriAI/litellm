@@ -19,7 +19,7 @@ from typing import TYPE_CHECKING, Any, Final, TypeAlias, cast  # noqa: TID251  #
 
 from typing_extensions import NotRequired, ReadOnly, TypedDict
 
-from litellm._internal_context import is_internal_call
+from litellm._internal_context import billed_by_its_caller
 from litellm._logging import verbose_logger
 from litellm.types.llms.openai import ResponseOutputItem, ResponsesAPIResponse
 from litellm.types.vector_stores import VectorStoreSearchResult
@@ -534,9 +534,7 @@ async def aresponses_with_emulated_file_search(
     # 2. First provider call — provider will call the file_search function.
     # Mark as an internal sub-call so wrapper_async skips billing callbacks;
     # the parent litellm_logging_obj (propagated via kwargs) fires once at the end.
-    _prev_internal: Final = is_internal_call.get()
-    is_internal_call.set(True)
-    try:
+    with billed_by_its_caller():
         first_response: Final[ResponsesAPIResponse] = cast(
             ResponsesAPIResponse,
             await _call_aresponses(
@@ -546,8 +544,6 @@ async def aresponses_with_emulated_file_search(
                 **call_kwargs,
             ),
         )
-    finally:
-        is_internal_call.set(_prev_internal)
 
     # 3. Look for a file_search function_call in the output
     file_search_calls: Final = [
@@ -599,8 +595,7 @@ async def aresponses_with_emulated_file_search(
 
     # 6. Follow-up call — provider writes the final answer given search results.
     # Also an internal sub-call; billing is suppressed so the outer call fires once.
-    is_internal_call.set(True)
-    try:
+    with billed_by_its_caller():
         final_response: Final[ResponsesAPIResponse] = cast(
             ResponsesAPIResponse,
             await _call_aresponses(
@@ -610,8 +605,6 @@ async def aresponses_with_emulated_file_search(
                 **call_kwargs,
             ),
         )
-    finally:
-        is_internal_call.set(_prev_internal)
 
     # 7. Synthesize OpenAI-format output
     response_text = _extract_text_from_responses_output(final_response)

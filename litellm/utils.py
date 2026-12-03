@@ -1518,9 +1518,8 @@ _OPAQUE_VALUE: Final = TypeAdapter(object)
 
 
 def _logged_by_its_parent_row(logging_obj: object) -> bool:
-    from litellm.litellm_core_utils.litellm_logging import Logging
-
-    return logged_by_its_parent(logging_obj.litellm_call_id if isinstance(logging_obj, Logging) else None)
+    call_id: Final = getattr(logging_obj, "litellm_call_id", None)
+    return logged_by_its_parent(call_id if isinstance(call_id, str) else None)
 
 
 def _get_wrapper_timeout(kwargs: dict[str, object], exception: Exception) -> float | int | httpx.Timeout | None:

@@ -114,6 +114,18 @@ def outside_a_parent_round() -> Generator[None]:
         _restore(is_internal_call, internal_token)
 
 
+@contextmanager
+def billed_by_its_caller() -> Generator[None]:
+    """Nested calls whose cost the caller folds into its own event, so none logs a row of its own, in a round too."""
+    internal_token: Final = is_internal_call.set(True)
+    round_token: Final = _round_of_parent_row.set(None)
+    try:
+        yield
+    finally:
+        _restore(_round_of_parent_row, round_token)
+        _restore(is_internal_call, internal_token)
+
+
 @runtime_checkable
 class _RecordsTheAnswerItsLoopReplaced(Protocol):
     def record_answer_an_agentic_loop_replaced(self, answer: object) -> None: ...

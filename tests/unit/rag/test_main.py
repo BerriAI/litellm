@@ -260,6 +260,30 @@ async def test_aquery_billed_cost_includes_priced_vector_store_search():
 
 
 @pytest.mark.asyncio
+async def test_aquery_inside_an_mcp_round_hides_its_rerank_sub_call():
+    """A RAG query a callback runs during an MCP round must fold its rerank into its own event, not log it apart."""
+    from litellm._internal_context import internal_sub_call, logged_by_its_parent
+    from litellm.types.rerank import RerankResponse
+
+    rerank_logged_by_caller = []
+
+    async def fake_arerank(**kwargs):
+        rerank_logged_by_caller.append(logged_by_its_parent("rerank-sub-call"))
+        return RerankResponse(id="rr_1", results=[{"index": 0, "relevance_score": 0.9}], meta={})
+
+    with patch("litellm.arerank", side_effect=fake_arerank), internal_sub_call("mcp-round-call"):
+        await litellm.aquery(
+            model="gpt-4o-mini",
+            messages=[{"role": "user", "content": "hello"}],
+            retrieval_config={"vector_store_id": "vs_test_123", "custom_llm_provider": "openai"},
+            rerank={"enabled": True, "model": "cohere/rerank-english-v3.0", "top_n": 1},
+            mock_response="hi there",
+        )
+
+    assert rerank_logged_by_caller == [True], "the rerank inside the query must be logged by the query's own event"
+
+
+@pytest.mark.asyncio
 async def test_aquery_with_rerank_bills_once_and_folds_rerank_cost():
     """
     When rerank is enabled, its sub-call must run under the internal-call
