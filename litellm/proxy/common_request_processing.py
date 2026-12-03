@@ -2326,16 +2326,12 @@ _INTERACTION_TOKEN_TOTALS: Final = ("total_input_tokens", "total_output_tokens")
 
 
 def _with_completed_interaction_cost(
-    response: _ResponseT, route_type: str, job_cost: float | str, logging_obj: LiteLLMLoggingObj
+    response: _ResponseT, job_cost: float | str, logging_obj: LiteLLMLoggingObj
 ) -> _ResponseT:
-    if (
-        route_type != "aget_interaction"
-        or not isinstance(response, InteractionsAPIResponse)
-        or response.status != "completed"
-        or not response.usage
-    ):
+    if not isinstance(response, InteractionsAPIResponse) or response.status != "completed" or not response.usage:
         return response
-    cost: Final = finite_cost(job_cost)
+    stamped_cost: Final = finite_cost(response.hidden_params.get("response_cost"))
+    cost: Final = stamped_cost if stamped_cost is not None else finite_cost(job_cost)
     if cost is None or (cost == 0 and not _is_known_zero_interaction_price(response, response.usage, logging_obj)):
         return response
     return response.model_copy(update={"usage": {**response.usage, "cost": cost}})
@@ -4769,9 +4765,10 @@ class ProxyBaseLLMRequestProcessing:
         if callback_headers:
             fastapi_response.headers.update(callback_headers)
 
-        response = _with_completed_interaction_cost(  # rebind-ok: response tail rebinds the copied response
-            response, route_type, computed_cost_for_headers, logging_obj
-        )
+        if route_type == "aget_interaction":
+            response = _with_completed_interaction_cost(  # rebind-ok: the client receives a priced copy
+                response, computed_cost_for_headers, logging_obj
+            )
         await check_response_size_is_safe(response=response)
 
         if route_type in {"aresponses", "aget_responses"}:

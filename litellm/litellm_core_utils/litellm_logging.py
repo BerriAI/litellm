@@ -3112,12 +3112,15 @@ class Logging(LiteLLMLoggingBaseClass):
         return None if arn_source is None else strip_to_bedrock_arn(arn_source)
 
     def is_usage_explicitly_free(self, result: object) -> bool:
-        return self._usage_matches_pricing(result, is_explicitly_free_usage)
+        return self._usage_matches_pricing(result, is_explicitly_free_usage, self.model)
 
     def prices_zero_token_usage(self, result: object) -> bool:
-        return self._usage_matches_pricing(result, is_priced_zero_token_usage)
+        model: Final = self.routed_deployment_model() or self.model
+        return self._usage_matches_pricing(result, is_priced_zero_token_usage, model)
 
-    def _usage_matches_pricing(self, result: object, matches: Callable[[Usage, Mapping[str, object]], bool]) -> bool:
+    def _usage_matches_pricing(
+        self, result: object, matches: Callable[[Usage, Mapping[str, object]], bool], model: str | None
+    ) -> bool:
         usage: Final = get_usage_object(completion_response=result)
         if usage is None or self.model_call_details.get("response_cost_failure_debug_information") is not None:
             return False
@@ -3127,7 +3130,7 @@ class Logging(LiteLLMLoggingBaseClass):
             return matches(usage, per_call_pricing)
         custom_llm_provider: Final = self.model_call_details.get("custom_llm_provider")
         pricing: Final = pricing_entry_for_cost_calc(
-            model=self.model,
+            model=model,
             completion_response=result,
             custom_llm_provider=self.get_router_pricing_provider() or custom_llm_provider,
             custom_pricing=custom_pricing,
@@ -3136,7 +3139,7 @@ class Logging(LiteLLMLoggingBaseClass):
             region_name=_resolve_mantle_region_for_cost(
                 custom_llm_provider=custom_llm_provider,
                 litellm_params=self.model_call_details.get("litellm_params"),
-                model=self.model,
+                model=model,
             ),
             litellm_logging_obj=self,
         )
