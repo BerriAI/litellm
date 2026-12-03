@@ -449,7 +449,7 @@ fn session_write(
 ) -> SessionWrite {
     SessionWrite {
         profile: h.profile,
-        org: h.ids.org,
+        org: OrgId::new(h.ids.org),
         session_hash: "session-1".to_owned(),
         model: model.to_owned(),
         request_type: RequestType::Writing,
