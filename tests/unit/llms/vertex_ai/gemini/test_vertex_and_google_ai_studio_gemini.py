@@ -6728,8 +6728,8 @@ def test_allowed_openai_params_keep_logprobs_on_a_streamed_request_under_drop_pa
     assert body["generationConfig"] == _GEMINI_LOGPROBS_FIELDS
 
 
-# Google answered these with a 400 about logprobs, and the same call without logprobs with a 200, on 2026-11-18.
-# The live proof is in the PR that added this list.
+# Google answered these with a 400 about logprobs, and the same call without logprobs with a 200, on 2026-11-18,
+# and the gemini/gemini-4 rows the same way on 2026-12-02. The live proof is in the PRs that added them.
 _ROWS_GOOGLE_REFUSES_LOGPROBS_ON: Final = (
     "gemini/gemini-2.5-flash-image",
     "gemini/gemini-3-flash-preview",
@@ -6747,6 +6747,10 @@ _ROWS_GOOGLE_REFUSES_LOGPROBS_ON: Final = (
     "gemini/gemini-3.6-flash",
     "gemini/gemini-3.7-flash",
     "gemini/gemini-3.8-flash",
+    "gemini/gemini-4-argon",
+    "gemini/gemini-4-carbon",
+    "gemini/gemini-4-hydrogen",
+    "gemini/gemini-4-neon",
     "gemini/gemini-flash-latest",
     "gemini/gemini-flash-lite-latest",
     "gemini/gemini-nano-banana-2.1",
@@ -6773,12 +6777,8 @@ _ROWS_GOOGLE_REFUSES_LOGPROBS_ON: Final = (
     "vertex_ai/gemini-nano-banana-2.1",
     "vertex_ai/gemini-robotics-er-2-preview",
 )
-# The same live run got a 200 with logprobs on these. The gemini-4 family is refused on Vertex and accepted on AI Studio.
+# The 2026-11-18 run got a 200 with logprobs on these.
 _ROWS_GOOGLE_ACCEPTS_LOGPROBS_ON: Final = (
-    "gemini/gemini-4-argon",
-    "gemini/gemini-4-carbon",
-    "gemini/gemini-4-hydrogen",
-    "gemini/gemini-4-neon",
     "vertex_ai/gemini-2.5-flash",
     "vertex_ai/gemini-2.5-flash-lite",
     "vertex_ai/gemini-2.5-pro",
