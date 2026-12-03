@@ -112,7 +112,20 @@ async def read_model_policy(tx: "PrismaTransaction", *, user_id: str, team_id: s
            WHERE u.user_id = $1 AND ($2::text IS NULL OR t.team_id = $2)
              AND (tm.budget_id IS NULL OR b.budget_id IS NOT NULL)
              AND (t.metadata->>'team_member_budget_id' IS NULL OR default_b.budget_id IS NOT NULL)
-             AND (COALESCE(t.organization_id, u.organization_id) IS NULL OR ob.budget_id IS NOT NULL)""",
+             AND (COALESCE(t.organization_id, u.organization_id) IS NULL OR ob.budget_id IS NOT NULL)
+             AND (t.model_id IS NULL OR a.id IS NOT NULL)
+             AND NOT EXISTS (
+                 SELECT 1
+                 FROM unnest(ARRAY[u.object_permission_id, t.object_permission_id, o.object_permission_id]) permission(id)
+                 WHERE permission.id IS NOT NULL AND NOT EXISTS (
+                     SELECT 1 FROM "LiteLLM_ObjectPermissionTable" op WHERE op.object_permission_id = permission.id
+                 )
+             )
+             AND NOT EXISTS (
+                 SELECT 1 FROM unnest(t.access_group_ids) group_ref(id) WHERE NOT EXISTS (
+                     SELECT 1 FROM "LiteLLM_AccessGroupTable" ag WHERE ag.access_group_id = group_ref.id
+                 )
+             )""",
         user_id,
         team_id,
     )

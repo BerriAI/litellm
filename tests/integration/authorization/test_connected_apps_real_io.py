@@ -163,6 +163,19 @@ async def test_connected_primary_model_policy_reads_selected_team_and_optional_l
             3.0,
         )
         assert changed.registry_generation != original.registry_generation
+        with psycopg.connect(database) as conn:
+            conn.execute("""UPDATE "LiteLLM_TeamTable" SET access_group_ids = ARRAY['missing-group']""")
+        with pytest.raises(ConnectedAppPolicyUnavailable, match="Incomplete primary connected model policy"):
+            async with repository.transaction(issuance=True) as tx:
+                await read_model_policy(tx, user_id="u", team_id="t")
+        with psycopg.connect(database) as conn:
+            conn.execute(
+                """UPDATE "LiteLLM_TeamTable"
+                   SET access_group_ids = ARRAY['group'], object_permission_id = 'missing-permission'"""
+            )
+        with pytest.raises(ConnectedAppPolicyUnavailable, match="Incomplete primary connected model policy"):
+            async with repository.transaction(issuance=True) as tx:
+                await read_model_policy(tx, user_id="u", team_id="t")
 
 
 @pytest.mark.asyncio
