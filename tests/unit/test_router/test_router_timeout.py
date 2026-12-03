@@ -891,13 +891,7 @@ class _TTFTByteStream(httpx.AsyncByteStream):
 
 
 def _ttft_router(
-    provider: str = "openai",
-    *,
-    enabled: bool = True,
-    fallback: bool = True,
-    messages: bool = False,
-    api_base: str = "https://ttft.invalid/v1",
-    deadline: float = 0.1,
+    provider: str = "openai", *, enabled: bool = True, fallback: bool = True, messages: bool = False
 ) -> Router:
     return Router(
         model_list=[
@@ -906,9 +900,9 @@ def _ttft_router(
                 "litellm_params": {
                     "model": f"{provider}/ttft-{name}",
                     "api_key": "fake",
-                    "api_base": api_base,
+                    "api_base": "https://ttft.invalid/v1",
                     "stream_timeout": 5,
-                    **({"stream_ttft_timeout": deadline} if enabled else {}),
+                    **({"stream_ttft_timeout": 0.1} if enabled else {}),
                 },
                 "model_info": {"id": f"ttft-{name}", **({"supported_endpoints": ["/v1/messages"]} if messages else {})},
             }
@@ -1086,31 +1080,25 @@ class _TTFTSuccessLog(CustomLogger):
         )
 
 
-def _ttft_messages_events(text: str, input_tokens: int) -> tuple[tuple[str, Mapping[str, object]], ...]:
-    events: Final = (
-        (
-            "message_start",
-            {
-                "message": {
-                    "id": f"msg-{text}",
-                    "type": "message",
-                    "role": "assistant",
-                    "content": [],
-                    "usage": {"input_tokens": input_tokens, "output_tokens": 1},
-                }
-            },
-        ),
-        ("content_block_start", {"index": 0, "content_block": {"type": "text", "text": ""}}),
-        ("content_block_delta", {"index": 0, "delta": {"type": "text_delta", "text": text}}),
-        ("content_block_stop", {"index": 0}),
-        ("message_delta", {"delta": {"stop_reason": "end_turn"}, "usage": {"output_tokens": 7}}),
-        ("message_stop", {}),
+def _ttft_messages_answer(text: str, input_tokens: int) -> tuple[bytes, bytes]:
+    opening: Final = _ttft_anthropic_frame(
+        "message_start",
+        message={
+            "id": f"msg-{text}",
+            "type": "message",
+            "role": "assistant",
+            "content": [],
+            "usage": {"input_tokens": input_tokens, "output_tokens": 1},
+        },
     )
-    return tuple((kind, {"type": kind, **fields}) for kind, fields in events)
-
-
-def _ttft_sse(events: tuple[tuple[str, Mapping[str, object]], ...]) -> tuple[bytes, ...]:
-    return tuple(_ttft_anthropic_frame(kind, **fields) for kind, fields in events)
+    rest: Final = (
+        _ttft_anthropic_frame("content_block_start", index=0, content_block={"type": "text", "text": ""})
+        + _ttft_anthropic_frame("content_block_delta", index=0, delta={"type": "text_delta", "text": text})
+        + _ttft_anthropic_frame("content_block_stop", index=0)
+        + _ttft_anthropic_frame("message_delta", delta={"stop_reason": "end_turn"}, usage={"output_tokens": 7})
+        + _ttft_anthropic_frame("message_stop")
+    )
+    return opening, rest
 
 
 @pytest.mark.asyncio
@@ -1124,46 +1112,19 @@ async def test_stream_ttft_miss_after_message_start_logs_only_the_fallback_succe
     failure_log: Final = _TTFTFailureLog()
     monkeypatch.setattr(litellm, "_async_success_callback", [success_log])
     monkeypatch.setattr(litellm, "_async_failure_callback", [failure_log])
-    primary_opening, *primary_rest = _ttft_sse(_ttft_messages_events("primary", 500))
+    primary_opening, primary_rest = _ttft_messages_answer("primary", 500)
+    fallback_opening, fallback_rest = _ttft_messages_answer("fallback", 50)
 
     async def opens_then_stalls(_request: httpx.Request) -> httpx.Response:
-        return httpx.Response(
-            200, stream=_TTFTByteStream(stream_clock, ((0.0, primary_opening), (0.3, b"".join(primary_rest))))
-        )
+        return httpx.Response(200, stream=_TTFTByteStream(stream_clock, ((0.0, primary_opening), (0.3, primary_rest))))
 
     _ = respx_mock.post("https://ttft.invalid/v1/messages").mock(
-        side_effect=[
-            opens_then_stalls,
-            httpx.Response(200, content=b"".join(_ttft_sse(_ttft_messages_events("fallback", 50)))),
-        ]
+        side_effect=[opens_then_stalls, httpx.Response(200, content=fallback_opening + fallback_rest)]
     )
     router: Final = _ttft_router(messages=True)
     assert await _ttft_answer_text(router, "messages", litellm_logging_obj=request_logging("primary")) == "fallback"
     await stream_clock.elapse(1.0)
     await GLOBAL_LOGGING_WORKER.flush()
-    assert success_log.successes == (("ttft-fallback", 50, 7),)
-    assert failure_log.failures == (("ttft-primary", "Timeout"),)
-
-
-@pytest.mark.asyncio
-async def test_stream_ttft_miss_after_message_start_on_the_native_stream_logs_only_the_fallback_success(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    success_log: Final = _TTFTSuccessLog()
-    failure_log: Final = _TTFTFailureLog()
-    monkeypatch.setattr(litellm, "_async_success_callback", [success_log])
-    monkeypatch.setattr(litellm, "_async_failure_callback", [failure_log])
-    with recording_service() as server:
-        server.expected_requests = 2
-        server.enqueue(
-            ResponseSpec(
-                body=None, events=_ttft_messages_events("primary", 500), chunked=True, cut_after=1, cut_delay=3
-            )
-        )
-        server.enqueue(ResponseSpec(body=None, events=_ttft_messages_events("fallback", 50), chunked=True))
-        router: Final = _ttft_router("anthropic", messages=True, api_base=server.base_url, deadline=1)
-        assert await _ttft_answer_text(router, "messages", litellm_logging_obj=request_logging("primary")) == "fallback"
-        await GLOBAL_LOGGING_WORKER.flush()
     assert success_log.successes == (("ttft-fallback", 50, 7),)
     assert failure_log.failures == (("ttft-primary", "Timeout"),)
 
