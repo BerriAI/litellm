@@ -45,7 +45,8 @@ from litellm.constants import (
     TAG_REGISTRY_MAX_SIZE,
 )
 from litellm.integrations.lens.config import LensController
-from litellm.litellm_core_utils.core_helpers import as_str_mapping
+from litellm.integrations.lens.policy import LENS_USER_EXCLUDED, LENS_USER_OPTED_OUT, lens_user_opted_out
+from litellm.litellm_core_utils.core_helpers import as_str_mapping, attribute_or_none
 from litellm.litellm_core_utils.dd_tracing import tracer
 from litellm.litellm_core_utils.decisions_pricing import decisions_pricing_fields, decisions_request_price
 from litellm.litellm_core_utils.get_llm_provider_logic import get_llm_provider
@@ -3160,6 +3161,38 @@ async def _backfill_null_user_email(
     return updated_row
 
 
+def _lens_collection_configured() -> bool:
+    from litellm.proxy.proxy_server import general_settings_view
+
+    return LensController.is_lens_setup(general_settings_view().get("tracing")) or bool(
+        os.getenv("LENS_URL") and os.getenv("LENS_TRACING_KEY")
+    )
+
+
+async def lens_owner_allows_collection(owner: LiteLLM_UserTable | None, prisma_client: PrismaClient | None) -> bool:
+    if owner is None:
+        return False
+    if not _lens_collection_configured():
+        return not lens_user_opted_out(attribute_or_none(owner, "metadata"))
+    if prisma_client is None:
+        return False
+    try:
+        rows: Final = await bounded_db_lookup(
+            prisma_client.writer_db.query_raw(
+                "SELECT NOT COALESCE(metadata @> jsonb_build_object($2::text, true) "
+                "OR metadata @> jsonb_build_object($3::text, true), false) AS allowed "
+                'FROM "LiteLLM_UserTable" WHERE user_id = $1',
+                owner.user_id,
+                LENS_USER_EXCLUDED,
+                LENS_USER_OPTED_OUT,
+            ),
+            name="user",
+        )
+    except Exception:  # noqa: BLE001  # an unavailable privacy read disables collection for this request
+        return False
+    return bool(rows) and rows[0].get("allowed") is True
+
+
 @log_db_metrics
 @with_service_target(AUTH_OBJECTS_TARGET)
 async def get_user_object(
@@ -3208,12 +3241,6 @@ async def get_user_object(
         )
 
         if should_check_db:
-            from litellm.proxy import proxy_server
-
-            settings: Final = proxy_server.general_settings_view()
-            lens_configured: Final = LensController.is_lens_setup(settings.get("tracing")) or bool(
-                os.getenv("LENS_URL") and os.getenv("LENS_TRACING_KEY")
-            )
             _response = await bounded_db_lookup(
                 UserRepository(prisma_client).resolve_for_auth(
                     user_id,
@@ -3221,7 +3248,7 @@ async def get_user_object(
                     user_email=user_email,
                     email_verified=email_verified,
                     links_any_user=_email_fallback_links_any_user(),
-                    use_writer=bool(check_db_only) or lens_configured,
+                    use_writer=bool(check_db_only) or _lens_collection_configured(),
                 ),
                 name="user",
             )

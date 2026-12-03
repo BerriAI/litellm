@@ -2836,6 +2836,53 @@ async def test_user_window_write_keeps_a_reset_committed_after_admin_read() -> N
 
 
 @pytest.mark.asyncio
+async def test_bulk_metadata_changes_preserve_each_users_lens_preference(mocker: MockerFixture) -> None:
+    from litellm.proxy.management_endpoints.internal_user_endpoints import bulk_user_update
+    from litellm.types.proxy.management_endpoints.internal_user_endpoints import BulkUpdateUserRequest
+
+    users: Final = (
+        LiteLLM_UserTable(user_id="birch", metadata={"lens_self_opted_out": True}),
+        LiteLLM_UserTable(user_id="cedar", metadata={"lens_admin_excluded": True}),
+        LiteLLM_UserTable(user_id="elm", metadata={"previous": "removed"}),
+    )
+    database: Final = mocker.MagicMock()
+    table: Final = database.db.litellm_usertable
+    table.find_many = mocker.AsyncMock(return_value=users)
+    table.update_many = mocker.AsyncMock(return_value=1)
+    transaction: Final = database.tx.return_value.__aenter__.return_value
+    transaction.litellm_usertable = table
+    transaction.query_raw = mocker.AsyncMock(return_value=[{"user_id": user.user_id} for user in users])
+    mocker.patch("litellm.proxy.proxy_server.prisma_client", database)  # test-quality-ok: substitute the database
+    admin: Final = UserAPIKeyAuth(user_id="admin", user_role=LitellmUserRoles.PROXY_ADMIN)
+    with pytest.raises(HTTPException, match="Lens privacy") as rejected:
+        await bulk_user_update(
+            data=BulkUpdateUserRequest(all_users=True, user_updates={"metadata": {"lens_self_opted_out": False}}),
+            user_api_key_dict=admin,
+            litellm_changed_by=None,
+        )
+    assert rejected.value.status_code == 400
+    table.update_many.assert_not_awaited()
+
+    response: Final = await bulk_user_update(
+        data=BulkUpdateUserRequest(all_users=True, user_updates={"metadata": {"department": "engineering"}}),
+        user_api_key_dict=admin,
+        litellm_changed_by=None,
+    )
+    expected: Final = {
+        "birch": {"department": "engineering", "lens_self_opted_out": True},
+        "cedar": {"department": "engineering", "lens_admin_excluded": True},
+        "elm": {"department": "engineering"},
+    }
+    assert {r.user_id: (r.updated_user or {}).get("metadata") for r in response.results} == expected
+    for write in table.update_many.await_args_list:
+        for user_id in write.kwargs["where"]["user_id"]["in"]:
+            assert json.loads(write.kwargs["data"]["metadata"]) == expected[user_id]
+    assert set(
+        chain.from_iterable(call.kwargs["where"]["user_id"]["in"] for call in table.update_many.await_args_list)
+    ) == set(expected)
+
+
+@pytest.mark.asyncio
 async def test_bulk_user_windows_keep_each_users_resets_inside_the_all_users_transaction(
     mocker: MockerFixture,
 ) -> None:

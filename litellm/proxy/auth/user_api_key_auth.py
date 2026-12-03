@@ -36,7 +36,6 @@ from litellm.constants import (
     LITELLM_PROXY_BUDGET_NAME,
     MODEL_GROUP_ALIAS_RESOLVED_SCOPE_KEY,
 )
-from litellm.integrations.lens.policy import lens_user_opted_out
 from litellm.integrations.otel.model.config import is_otel_v2_enabled
 from litellm.integrations.otel.runtime import (
     phase_event,
@@ -90,6 +89,7 @@ from litellm.proxy.auth.auth_checks import (  # noqa: F401  # legacy module expo
     get_team_object,
     get_team_object_from_cache,
     get_user_object,
+    lens_owner_allows_collection,
     get_user_role,
     is_model_cost_zero,
     is_user_proxy_admin,
@@ -2985,7 +2985,7 @@ async def run_centralized_common_checks(
 
     user_object: LiteLLM_UserTable | None = user_result if isinstance(user_result, LiteLLM_UserTable) else None
     user_api_key_auth_obj.set_lens_user_collection_allowed(
-        user_object is not None and not lens_user_opted_out(attribute_or_none(user_object, "metadata"))
+        await lens_owner_allows_collection(user_object, prisma_client)
     )
     if user_object is not None:
         user_api_key_auth_obj.apply_user_semantic_cache_params(

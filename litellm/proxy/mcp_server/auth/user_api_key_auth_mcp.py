@@ -22,8 +22,6 @@ import litellm
 from litellm._internal_context import with_service_target
 from litellm._logging import verbose_logger
 from litellm.constants import MCP_ALL_TOOLS_WILDCARD, MCP_PEEKED_BODY_SCOPE_KEY
-from litellm.integrations.lens.policy import lens_user_opted_out
-from litellm.litellm_core_utils.core_helpers import attribute_or_none
 from litellm.mcp_client.client import strip_auth_scheme
 from litellm.proxy._types import (
     UI_TEAM_ID,
@@ -1452,7 +1450,7 @@ class MCPRequestHandler:
         ``_raise_503_if_db_unavailable`` walks the cause chain so an outage stays a retryable 503 whichever
         shape it arrives in, while any other failure fails closed as 401, not an opaque 500; the
         object-permission load shares that boundary."""
-        from litellm.proxy.auth.auth_checks import get_object_permission, get_user_object
+        from litellm.proxy.auth.auth_checks import get_object_permission, get_user_object, lens_owner_allows_collection
         from litellm.proxy.proxy_server import prisma_client, user_api_key_cache
 
         if prisma_client is None:
@@ -1501,7 +1499,7 @@ class MCPRequestHandler:
         # Server-only marker, set AFTER construction: the before-validator strips it from any validated
         # input, so caller-supplied data (key metadata, JWT claims) can never forge it.
         admitted.mcp_admitted_user_subject = True
-        admitted.set_lens_user_collection_allowed(not lens_user_opted_out(attribute_or_none(user_object, "metadata")))
+        admitted.set_lens_user_collection_allowed(await lens_owner_allows_collection(user_object, prisma_client))
         admitted.requires_fresh_policy = requires_fresh_policy
         # Carry each granting team's per-server mcp_rpm_limit: this subject reaches servers through
         # several teams under its own identity, so without this a cross-team user outruns every team's

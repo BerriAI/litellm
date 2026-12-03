@@ -30,7 +30,7 @@ import litellm
 from litellm._internal_context import with_service_target
 from litellm._logging import verbose_proxy_logger
 from litellm._uuid import uuid
-from litellm.integrations.lens.policy import LENS_USER_PRIVACY_FIELDS
+from litellm.integrations.lens.policy import LENS_USER_PRIVACY_FIELDS, preserve_lens_privacy_fields
 from litellm.litellm_core_utils.core_helpers import as_str_mapping, attribute_or_none, require_get
 from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler
 from litellm.models.team import BudgetLimitEntry
@@ -155,8 +155,9 @@ _USER_CACHE_INVALIDATION_BATCH_SIZE: Final = 50
 _JSON_VALUE_ADAPTER: Final[TypeAdapter[JsonValue]] = TypeAdapter(JsonValue)
 
 
+_LOCKED_USER_IDS: Final = TypeAdapter(tuple[dict[str, str], ...])
 _LOCK_ALL_USERS_SQL: Final = (
-    'SELECT 1 AS locked FROM "LiteLLM_UserTable" WHERE TRUE ORDER BY user_id COLLATE "C" FOR UPDATE'
+    'SELECT user_id FROM "LiteLLM_UserTable" WHERE TRUE ORDER BY user_id COLLATE "C" FOR UPDATE'
 )
 _LOCK_USER_ROLLOVER_SQL: Final = 'SELECT max_budget, rollover_max_budget, budget_duration FROM "LiteLLM_UserTable" WHERE user_id = $1::text FOR UPDATE'
 _LOCK_USER_METADATA_SQL: Final = 'SELECT metadata FROM "LiteLLM_UserTable" WHERE user_id = $1::text FOR UPDATE'
@@ -1717,6 +1718,11 @@ def reject_user_lens_privacy_metadata(metadata: object, stored_metadata: object 
         raise HTTPException(400, "Use the Lens privacy endpoints to change Lens user privacy settings.")
 
 
+def _bulk_user_metadata(incoming: object, stored: object) -> str:
+    reject_user_lens_privacy_metadata(incoming, stored)
+    return json.dumps(preserve_lens_privacy_fields(incoming, stored))
+
+
 async def _write_user_update(
     prisma_client: "PrismaClient",
     user_id: str,
@@ -1742,23 +1748,12 @@ async def _write_user_update(
             rows: Final = await lock_tx.query_raw(_LOCK_USER_ROLLOVER_SQL, user_id)
             validate_rollover_budget_patch(data, rows[0] if rows else {})
         metadata_rows: Final = await lock_tx.query_raw(_LOCK_USER_METADATA_SQL, user_id) if updates_metadata else ()
-        current_metadata: Final = as_str_mapping(metadata_rows[0].get("metadata")) if metadata_rows else None
-        preserved_privacy: Final = {
-            flag: current_metadata[flag]
-            for flag in LENS_USER_PRIVACY_FIELDS
-            if current_metadata is not None and flag in current_metadata
-        }
         write_data: Final = (
             {
                 **data,
-                "metadata": {
-                    **{
-                        k: v
-                        for k, v in (as_str_mapping(data.get("metadata")) or {}).items()
-                        if k not in LENS_USER_PRIVACY_FIELDS
-                    },
-                    **preserved_privacy,
-                },
+                "metadata": preserve_lens_privacy_fields(
+                    data["metadata"], metadata_rows[0].get("metadata") if metadata_rows else None
+                ),
             }
             if updates_metadata
             else data
@@ -2333,7 +2328,7 @@ async def bulk_user_update(
         non_default_values.pop("user_id", None)
         non_default_values.pop("user_email", None)
 
-        shared_values: Final = MappingProxyType({k: v for k, v in non_default_values.items() if k != "budget_limits"})
+        shared_values: Final = MappingProxyType({k: v for k, v in non_default_values.items() if k not in ("budget_limits", "metadata")})
 
         successful_updates = 0
         failed_updates: Final = 0
@@ -2342,8 +2337,16 @@ async def bulk_user_update(
         try:
             # Perform bulk database update
             async with prisma_client.tx() as transaction:
-                _ = await transaction.query_raw(_LOCK_ALL_USERS_SQL)
-                locked_users: Final = await user_tx_db(transaction).find_many(order={"created_at": "desc"})
+                lock_tx: Final = cast("BudgetLimitsTransaction", transaction)  # cast-ok: Prisma implements raw queries
+                lock_rows: Final = await lock_tx.query_raw(_LOCK_ALL_USERS_SQL)
+                user_filter: Final = (
+                    {"user_id": {"in": [row["user_id"] for row in _LOCKED_USER_IDS.validate_python(lock_rows)]}}
+                    if "metadata" in non_default_values
+                    else {}
+                )
+                locked_users: Final = await user_tx_db(transaction).find_many(
+                    where=user_filter, order={"created_at": "desc"}
+                )
                 if shared_values.keys() & ROLLOVER_BUDGET_FIELDS:
                     for stored_user in locked_users:
                         validate_rollover_budget_patch(
@@ -2359,23 +2362,32 @@ async def bulk_user_update(
                     if "budget_limits" in non_default_values
                     else MappingProxyType({})
                 )
+                metadata_by_user: Final[Mapping[str, str]] = (
+                    {
+                        user.user_id: _bulk_user_metadata(non_default_values["metadata"], user.metadata)
+                        for user in locked_users
+                    }
+                    if "metadata" in non_default_values
+                    else {}
+                )
                 if shared_values:
                     _ = await user_tx_db(transaction).update_many(
-                        where={},
+                        where=user_filter,
                         data=(
                             {**shared_values, "model_max_budget": json.dumps(shared_values["model_max_budget"])}
                             if "model_max_budget" in shared_values
                             else dict(shared_values)
                         ),
                     )
-                for windows_json in frozenset(windows_by_user.values()):
-                    _ = await update_many_in(
-                        user_tx_db(transaction),
-                        "user_id",
-                        (uid for uid, user_windows in windows_by_user.items() if user_windows == windows_json),
-                        data={"budget_limits": windows_json},
-                        atomicity="caller_transaction",
-                    )
+                for field, values_by_user in (("budget_limits", windows_by_user), ("metadata", metadata_by_user)):
+                    for value in frozenset(values_by_user.values()):
+                        _ = await update_many_in(
+                            user_tx_db(transaction),
+                            "user_id",
+                            (uid for uid, original in values_by_user.items() if original == value),
+                            data={field: value},
+                            atomicity="caller_transaction",
+                        )
 
             for start in range(0, len(locked_users), _USER_CACHE_INVALIDATION_BATCH_SIZE):
                 await asyncio.gather(
@@ -2407,6 +2419,11 @@ async def bulk_user_update(
                         updated_user={
                             "user_id": user.user_id,
                             **non_default_values,
+                            **(
+                                {"metadata": _JSON_VALUE_ADAPTER.validate_json(metadata_by_user[user.user_id])}
+                                if user.user_id in metadata_by_user
+                                else {}
+                            ),
                             **(
                                 {"budget_limits": _JSON_VALUE_ADAPTER.validate_json(windows_by_user[user.user_id])}
                                 if user.user_id in windows_by_user
