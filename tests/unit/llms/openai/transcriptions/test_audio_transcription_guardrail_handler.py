@@ -443,6 +443,38 @@ class TestPIIMaskingScenario:
         ]
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize("kept_text", [0, -1])
+    async def test_a_guardrail_returning_one_unchanged_text_keeps_every_copy(
+        self, kept_text: int
+    ):
+        class SingleTextGuardrail(CustomGuardrail):
+            async def apply_guardrail(
+                self, inputs: dict, request_data: dict, input_type: str, **kwargs
+            ) -> dict:
+                return {"texts": [inputs["texts"][kept_text]]}
+
+        response = TranscriptionResponse(text="hello there. how are you")
+        response["polished_text"] = "Hello there. How are you?"
+        response["segments"] = [
+            {"id": 0, "start": 0.0, "end": 1.0, "text": "hello there."},
+            {"id": 1, "start": 1.0, "end": 2.0, "text": "how are you"},
+        ]
+        response["words"] = [
+            {"word": "hello", "start": 0.0, "end": 0.4},
+            {"word": "there", "start": 0.4, "end": 1.0},
+            {"word": "how", "start": 1.0, "end": 1.3},
+            {"word": "are", "start": 1.3, "end": 1.6},
+            {"word": "you", "start": 1.6, "end": 2.0},
+        ]
+        before = response.model_dump_json()
+
+        result = await OpenAIAudioTranscriptionHandler().process_output_response(
+            response, SingleTextGuardrail(guardrail_name="scan_one")
+        )
+
+        assert result.model_dump_json() == before
+
+    @pytest.mark.asyncio
     async def test_a_guardrail_returning_no_texts_leaves_the_transcript_unchanged(self):
         class NoTextsGuardrail(CustomGuardrail):
             async def apply_guardrail(

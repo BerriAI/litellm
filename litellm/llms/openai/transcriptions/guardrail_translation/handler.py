@@ -95,6 +95,12 @@ def _aligned_texts(originals: tuple[str, ...], guardrailed: tuple[str, ...]) -> 
     )
 
 
+def _applied_texts(sent_texts: tuple[str, ...], returned_texts: tuple[str, ...]) -> tuple[str, ...]:
+    if set(returned_texts) <= set(sent_texts):
+        return sent_texts
+    return _aligned_texts(sent_texts, returned_texts)
+
+
 def _entry_line_spans(texts: tuple[str, ...], separator: str) -> tuple[tuple[int, int], ...]:
     ends: Final = tuple(accumulate(text.count(separator) + 1 for text in texts))
     return tuple(zip((0, *ends[:-1]), ends))
@@ -229,8 +235,8 @@ class OpenAIAudioTranscriptionHandler(BaseTranslation):
                 input_type="response",
                 logging_obj=litellm_logging_obj,
             )
-            guardrailed_texts: Final = tuple(guardrailed_inputs.get("texts") or sent_texts)
-            aligned_texts: Final = _aligned_texts(sent_texts, guardrailed_texts)
+            returned_texts: Final = tuple(guardrailed_inputs.get("texts") or ())
+            aligned_texts: Final = _applied_texts(sent_texts, returned_texts)
             for field, value in _guardrailed_fields(response, original_text, iter(aligned_texts)):
                 response[field] = value
 
