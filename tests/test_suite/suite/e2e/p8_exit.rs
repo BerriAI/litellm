@@ -160,6 +160,14 @@ async fn failing_and_poisoned_destinations_do_not_hold_back_the_healthy_one(env:
     let clock = ManualClock::new();
     let running = start(env.worker(Rig::new(WIDE).clock(clock.clone())));
 
+    // The rig runs on a manual clock and a destination holds its lease for `LEASE_TTL` of that
+    // clock. The healthy and the poisoned destination are served to the head first: advancing the
+    // clock by 600 s below while a round is still sending would expire its lease, a second claim
+    // would then send the same range again (the epoch fence only stops the cursor), and each event
+    // would reach the destination twice.
+    env.wait_cursor(ok, 150).await;
+    env.wait_cursor(poison, 150).await;
+
     for failures in 1..=10 {
         env.wait_failures(failing, failures).await;
         if failures < 10 {
@@ -174,8 +182,6 @@ async fn failing_and_poisoned_destinations_do_not_hold_back_the_healthy_one(env:
         micros(clock.now()) + 60_000_000,
         "an open breaker keeps the destination idle until the open period ends"
     );
-    env.wait_cursor(ok, 150).await;
-    env.wait_cursor(poison, 150).await;
 
     let mut accepted = poisoned.accepted_ids();
     accepted.sort();
