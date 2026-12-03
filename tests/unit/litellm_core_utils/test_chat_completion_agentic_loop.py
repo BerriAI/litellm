@@ -896,6 +896,91 @@ class _TwoRoundLogger(CustomLogger):
         )
 
 
+def _gpt_4o_mini_price(rounds: Sequence[tuple[int, int]]) -> float:
+    price: Final = litellm.model_cost["gpt-4o-mini"]
+    return sum(
+        served_input * price["input_cost_per_token"] + served_output * price["output_cost_per_token"]
+        for served_input, served_output in rounds
+    )
+
+
+def _plan_logger(follow_up_kwargs: Dict[str, object], bills_every_round: bool) -> _PlanRecordingLogger:
+    return _PlanRecordingLogger(
+        plan=AgenticLoopPlan(
+            run_agentic_loop=True,
+            request_patch=AgenticLoopRequestPatch(messages=_patched_messages(), kwargs=follow_up_kwargs),
+            bills_every_round=bills_every_round,
+        ),
+        tool_calls={"tool_calls": [{"id": "call_abc"}]},
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("bills_every_round", "billed_rounds"),
+    [(True, ((5, 3), (11, 4))), (False, ((11, 4),))],
+    ids=["plan_bills_every_round", "plan_bills_its_follow_up_alone"],
+)
+async def test_acompletion_bills_the_round_a_follow_up_answers_only_for_a_plan_that_bills_every_round(
+    restore_callbacks, bills_every_round: bool, billed_rounds: tuple[tuple[int, int], ...]
+):
+    mock_client: Final = MagicMock()
+    mock_client.post = AsyncMock(
+        side_effect=[
+            _raw_response_for(_tool_call_turn("call_abc", Usage(prompt_tokens=5, completion_tokens=3, total_tokens=8))),
+            _raw_response_for(
+                ModelResponse(
+                    model="gpt-4o-mini",
+                    choices=_plain_model_response().choices,
+                    usage=Usage(prompt_tokens=11, completion_tokens=4, total_tokens=15),
+                )
+            ),
+        ]
+    )
+    litellm.callbacks = [_plan_logger({"client": mock_client}, bills_every_round)]
+
+    response: Final = await litellm.acompletion(
+        model="openai/gpt-4o-mini",
+        messages=[{"role": "user", "content": "what is 6*7?"}],
+        api_key="sk-test",
+        client=mock_client,
+        num_retries=0,
+    )
+
+    assert mock_client.post.await_count == 2
+    assert response.choices[0].message.content == "The answer is 42"
+    assert (response.usage.prompt_tokens, response.usage.completion_tokens) == (
+        sum(served_input for served_input, _ in billed_rounds),
+        sum(served_output for _, served_output in billed_rounds),
+    )
+    assert response._hidden_params["response_cost"] == pytest.approx(_gpt_4o_mini_price(billed_rounds))
+
+
+@pytest.mark.asyncio
+async def test_acompletion_keeps_a_cached_follow_up_free_when_the_plan_bills_every_round(
+    restore_callbacks, monkeypatch: pytest.MonkeyPatch
+):
+    monkeypatch.setattr(litellm, "cache", Cache(type="local"))
+    await litellm.acompletion(model="openai/gpt-4o-mini", messages=_patched_messages(), mock_response="42")
+    mock_client: Final = MagicMock()
+    mock_client.post = AsyncMock(
+        return_value=_raw_response_for(
+            _tool_call_turn("call_abc", Usage(prompt_tokens=5, completion_tokens=3, total_tokens=8))
+        )
+    )
+    litellm.callbacks = [_plan_logger({"mock_response": "42"}, bills_every_round=True)]
+
+    response: Final = await litellm.acompletion(
+        model="openai/gpt-4o-mini",
+        messages=[{"role": "user", "content": "what is 6*7?"}],
+        api_key="sk-test",
+        client=mock_client,
+        num_retries=0,
+    )
+
+    assert response._hidden_params["response_cost"] == pytest.approx(_gpt_4o_mini_price(((5, 3),)))
+
+
 @pytest.mark.asyncio
 async def test_acompletion_bills_every_served_round_on_the_failure_log_when_a_later_follow_up_fails(
     restore_callbacks, monkeypatch: pytest.MonkeyPatch

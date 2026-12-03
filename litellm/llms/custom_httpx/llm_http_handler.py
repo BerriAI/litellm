@@ -99,6 +99,7 @@ from litellm.litellm_core_utils.audio_utils.subtitle_utils import (
 from litellm.litellm_core_utils.audio_utils.transcription_streaming import litellm_exception_mapper
 from litellm.litellm_core_utils.chat_completion_agentic_loop import (
     bill_first_round_on_failure,
+    billed_responses_follow_up,
     holds_a_call_the_choice_excludes,
     run_chat_completion_agentic_hooks,
     runs_its_own_chat_completion_loop,
@@ -6418,6 +6419,7 @@ class BaseLLMHTTPHandler:
         fingerprints: Sequence[str],
         fingerprint: str,
         callback: Optional["CustomLogger"] = None,
+        first_round: object = None,
     ) -> object:
         patch: Final = plan.request_patch or AgenticLoopRequestPatch()
         if patch.messages is None:
@@ -6461,22 +6463,14 @@ class BaseLLMHTTPHandler:
                     **kwargs_for_followup,
                 )
 
-            if callback is not None:
-                try:
-                    return await callback.async_post_agentic_loop_response_hook(
-                        response=response, plan=plan, kwargs=kwargs
-                    )
-                except Exception as e:
-                    _call_id: Final = getattr(logging_obj, "litellm_call_id", "unknown")
-                    verbose_logger.exception(
-                        "LiteLLM.AgenticHookError: Exception in "
-                        "async_post_agentic_loop_response_hook [call_id=%s model=%s]: %s",
-                        _call_id,
-                        model,
-                        str(e),
-                    )
-
-            return response
+            served: Final = (
+                response
+                if callback is None
+                else await self._responses_post_agentic_loop_response(
+                    callback=callback, response=response, plan=plan, kwargs=kwargs, logging_obj=logging_obj, model=model
+                )
+            )
+            return billed_responses_follow_up(first_round, served, logging_obj, plan)
         finally:
             if callback is not None:
                 await self._run_agentic_loop_cleanup(
@@ -6486,6 +6480,28 @@ class BaseLLMHTTPHandler:
                     logging_obj=logging_obj,
                     model=model,
                 )
+
+    @staticmethod
+    async def _responses_post_agentic_loop_response(
+        callback: "CustomLogger",
+        response: object,
+        plan: AgenticLoopPlan,
+        kwargs: dict[str, object],
+        logging_obj: "LiteLLMLoggingObj",
+        model: str,
+    ) -> object:
+        try:
+            return await callback.async_post_agentic_loop_response_hook(response=response, plan=plan, kwargs=kwargs)
+        except Exception as e:
+            _call_id: Final = getattr(logging_obj, "litellm_call_id", "unknown")
+            verbose_logger.exception(
+                "LiteLLM.AgenticHookError: Exception in "
+                "async_post_agentic_loop_response_hook [call_id=%s model=%s]: %s",
+                _call_id,
+                model,
+                str(e),
+            )
+            return response
 
     @staticmethod
     async def _run_agentic_loop_cleanup(
@@ -6744,6 +6760,7 @@ class BaseLLMHTTPHandler:
                         fingerprints=fingerprints,
                         fingerprint=fingerprint,
                         callback=callback,
+                        first_round=response,
                     ),
                     logging_obj=logging_obj,
                     response=response,
