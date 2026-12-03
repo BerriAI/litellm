@@ -656,8 +656,10 @@ def _prefix_hashes_match_stored_prompt(hashes: Mapping[str, object], prompt_toke
     if isinstance(prompt_tokens, bool) or not isinstance(prompt_tokens, int) or prompt_tokens < 1:
         return False
     block_size: Final = hashes.get("block_size")
+    if isinstance(block_size, bool) or not isinstance(block_size, int) or block_size < 1:
+        return False
     hash_ids: Final = as_object_list(hashes.get("hash_ids"))
-    if isinstance(block_size, bool) or not isinstance(block_size, int) or block_size < 1 or hash_ids is None:
+    if hash_ids is None:
         return False
     return len(hash_ids) == 1 + (prompt_tokens - 1) // block_size and all(isinstance(value, str) for value in hash_ids)
 

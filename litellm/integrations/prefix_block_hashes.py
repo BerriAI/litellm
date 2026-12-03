@@ -9,7 +9,7 @@ from dataclasses import dataclass
 from enum import Enum
 from itertools import accumulate
 from threading import BoundedSemaphore
-from typing import Final
+from typing import Final, TypeAlias
 
 from pydantic import TypeAdapter
 
@@ -71,7 +71,7 @@ class _HashStatus(str, Enum):
     DEADLINE_EXCEEDED = "deadline_exceeded"
 
 
-ChatTokenizer = Callable[[str, Sequence[Mapping[str, object]], object], tuple[int, ...] | None]
+ChatTokenizer: TypeAlias = Callable[[str, Sequence[Mapping[str, object]], object], tuple[int, ...] | None]
 
 
 @dataclass(frozen=True, slots=True)
@@ -273,7 +273,7 @@ def _should_skip_for_redaction(kwargs: Mapping[str, object], litellm_params: Map
     )
 
 
-def _metadata_with_hash_result(value: object, outcome: Mapping[str, object]) -> dict[str, object]:
+def _metadata_with_hash_result(value: object, outcome: Mapping[str, object]) -> Mapping[str, object]:
     metadata: Final = as_str_mapping(value) or {}
     spend_metadata: Final = as_str_mapping(metadata.get("spend_logs_metadata")) or {}
     retained: Final = {key: item for key, item in spend_metadata.items() if key not in _HASH_METADATA_KEYS}
@@ -282,7 +282,7 @@ def _metadata_with_hash_result(value: object, outcome: Mapping[str, object]) -> 
 
 def _with_prefix_hash_result(
     litellm_params: Mapping[str, object], result: _HashResult | _HashStatus, *, report_source: bool
-) -> dict[str, object]:
+) -> Mapping[str, object]:
     outcome: Final = (
         {"prefix_block_hashes_status": result.value}
         if isinstance(result, _HashStatus)
@@ -319,8 +319,11 @@ class PrefixBlockHashes(CustomLogger):
         self._admission: Final = hash_jobs if hash_jobs is not None else _DEFAULT_ADMISSION
 
     async def async_logging_hook(
-        self, kwargs: dict[str, object], result: object, call_type: str
-    ) -> tuple[dict[str, object], object]:
+        self,
+        kwargs: dict[str, object],  # mutable-ok: CustomLogger passes a dictionary to this hook
+        result: object,
+        call_type: str,
+    ) -> tuple[dict[str, object], object]:  # mutable-ok: CustomLogger requires a dictionary return value
         litellm_params: Final = as_str_mapping(kwargs.get("litellm_params"))
         if litellm_params is None or call_type not in _CHAT_CALL_TYPES:
             return kwargs, result
