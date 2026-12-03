@@ -845,10 +845,6 @@ def _has_answer_stream_text(responses_so_far: Sequence[object]) -> bool:
     return any(_carries_stream_text(event) and not _is_reasoning_event(event) for event in responses_so_far)
 
 
-def _reads_like_a_dict(chunk: object) -> bool:
-    return hasattr(chunk, "get")
-
-
 def _envelope_has_reasoning_text(chunk: object) -> bool:
     outputs: Final = stream_item_items(stream_item_field(chunk, "response"), "output")
     return any(_reasoning_output_texts(item, output_index) for output_index, item in enumerate(outputs))
@@ -1088,7 +1084,7 @@ def _tool_output_part_text(part: object) -> str | None:
 
 
 def tool_output_texts(item: object) -> tuple[tuple[int | None, str], ...]:
-    if not stream_item_field(item, "call_id") or stream_item_field(item, "type") == "computer_call_output":
+    if stream_item_field(item, "type") == "computer_call_output":
         return ()
     parts: Final = stream_item_items(item, "output")
     part_texts: Final = tuple(
@@ -1120,12 +1116,12 @@ def _texts_by_tool_row(
     if isinstance(input_data, str):
         return MappingProxyType({})
     output_texts_by_call_id: Final = _grouped_by_call_id(
-        (str(stream_item_field(item, "call_id")), tuple(text for _, text in tool_output_texts(item)))
+        (str(stream_item_field(item, "call_id") or ""), tuple(text for _, text in tool_output_texts(item)))
         for item in input_data
         if stream_item_field(item, "type") in TOOL_CALL_OUTPUT_ITEM_TYPES
     )
     row_indices_by_call_id: Final = _grouped_by_call_id(
-        (str(message.get("tool_call_id")), index)
+        (str(message.get("tool_call_id") or ""), index)
         for index, message in enumerate(messages)
         if message.get("role") == "tool"
     )
@@ -1854,10 +1850,11 @@ class OpenAIResponsesHandler(BaseTranslation):
         if not responses_so_far:
             return responses_so_far
 
-        final_chunk: Final = responses_so_far[-1]
+        unchecked_final_chunk: Final = responses_so_far[-1]
+        final_chunk: Final[object] = unchecked_final_chunk
         # Accept both plain dicts and Pydantic models (BaseLiteLLMOpenAIResponseObject
         # exposes a .get() shim, so all the .get() calls below work for both).
-        if not _reads_like_a_dict(final_chunk):
+        if not has_attributes(final_chunk, _StreamEventFields, "get"):
             return responses_so_far
 
         # ------------------------------------------------------------------ #
@@ -1867,7 +1864,7 @@ class OpenAIResponsesHandler(BaseTranslation):
         # string fallback when the envelope yields nothing to check.          #
         # ------------------------------------------------------------------ #
         if final_chunk.get("type") in _TERMINAL_ENVELOPE_EVENT_TYPES:
-            response_obj: Final[ResponseOutputEnvelope] = final_chunk.get("response") or {}
+            response_obj: Final[ResponseOutputEnvelope] = unchecked_final_chunk.get("response") or {}
             outputs: Final[Sequence[object]] = (
                 (response_obj.get("output") or []) if hasattr(response_obj, "get") else []
             )
@@ -2033,7 +2030,9 @@ class OpenAIResponsesHandler(BaseTranslation):
         if string_so_far:
             fallback_inputs: Final = GenericGuardrailAPIInputs(texts=[string_so_far])
             response_model = (
-                final_chunk.get("response", {}).get("model") if isinstance(final_chunk.get("response"), dict) else None
+                unchecked_final_chunk.get("response", {}).get("model")
+                if isinstance(unchecked_final_chunk.get("response"), dict)
+                else None
             )
             if response_model:
                 fallback_inputs["model"] = response_model
