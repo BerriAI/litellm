@@ -9258,6 +9258,8 @@ P11 已写入的正式 ADR（2026-12-02 补写）：`adr_043`（单一加密 pro
 | GET/POST/PUT/DELETE/PATCH（缺省；配置项 `methods` 可改） | `<配置的 path>`（`general_settings.pass_through_endpoints` 与 DB；`target` 为空则忽略；匹配优先级见 §8.18.9） | `P/pass_through_endpoints/pass_through_endpoints.py:3352-3434`、`:3722-3817` |  | 未开始 |
 | GET/POST/PUT/DELETE/PATCH（缺省；同上） | `<配置的 path>/{subpath:path}`（`include_subpath: true` 时） | `P/pass_through_endpoints/pass_through_endpoints.py:3436-3500`、`:3811-3828` |  | 未开始 |
 
+**实现期回写（P10 收尾，A.2 运行时注册路由的处置，2026-12-03，用户裁定）** **[设计方决定]**：上表 11 行不编 `A2-gNN` 号，也不计入 908 条（`a2_rows` 不改）；P10 以夹具 `tests/test_suite/fixtures/admin/parity/g50-docs.toml` 逐行记处置，专用用例 `p10_closure::runtime_registered_route_rows_have_exactly_one_disposition_each` 把夹具的 (方法, 路径) 多重集与本表逐行比对。处置：`/openapi.json` 转到 `GET /admin/v1/openapi.json`（目前只有服务器 `openapi` 子命令输出该文档，经 HTTP 提供仍待实现）；`/redoc` 与两条 `/` 按已提供的路由（控制台 `crates/api-http/src/console.rs`）；`/docs/oauth2-redirect` 记不适用（FastAPI 框架行为，Rust 无 Swagger UI）；`/admin` 挂载、两处 `/metrics`、独立端口 `/health`、配置式透传的两行归各自阶段，在夹具中只记 `other_phase`。
+
 此外，`/mcp/proxy`、`/mcp`、`/toolset/{name}/mcp`、`/{mcp_server_name}/mcp` 四条 `@app.api_route`（`P/proxy_server.py:21932,21957,21982,22116`）都在 `attach_lazy_features`（:21824）之后注册，优先于所有惰性特性路由（已列入 MCP 表）。
 
 #### 源码中定义但未接入 app 的路由（30 条，不计入总数，状态均为 `不适用`，P0-R R1-c 核实）
