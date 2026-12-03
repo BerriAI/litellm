@@ -1848,6 +1848,29 @@ def test_streamed_interleaved_thinking_that_stays_merged_completes_with_the_item
 
 
 @pytest.mark.parametrize(
+    ("hosted_blocks", "logs_part_lengths"),
+    [((), True), ((_SEARCH_USE, _SEARCH_RESULT), False)],
+    ids=["thinking_only", "after_a_tool_search"],
+)
+def test_a_streamed_turn_logs_part_lengths_only_when_it_ran_no_tool_the_lengths_cannot_place(
+    respx_mock: respx.MockRouter, hosted_blocks: Sequence[Mapping[str, object]], logs_part_lengths: bool
+) -> None:
+    content: Final = (
+        *hosted_blocks,
+        {"type": "thinking", "thinking": "t1", "signature": "s1"},
+        {"type": "text", "text": "a1"},
+        {"type": "thinking", "thinking": "t2", "signature": "s2"},
+        {"type": "text", "text": "a2"},
+    )
+    _story_output(respx_mock, content, stream=True)
+
+    logged: Final = _stored_story_turn(content, stream=True)["response"]
+
+    logged_fields: Final = logged["choices"][0]["message"]["provider_specific_fields"]
+    assert (logged_fields.get(THINKING_TEXT_LAYOUT_KEY) is not None) is logs_part_lengths
+
+
+@pytest.mark.parametrize(
     ("turn_off_message_logging", "logs_part_lengths"),
     [(False, True), (True, False)],
     ids=["message_logging_on", "message_logging_off"],

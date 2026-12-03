@@ -13,6 +13,7 @@ from litellm.litellm_core_utils.core_helpers import (
     attribute_or_none,
     iter_items,
 )
+from litellm.litellm_core_utils.hidden_params import get_or_create_hidden_params
 from litellm.types.utils import ChatCompletionMessageCustomToolCall, ChatCompletionMessageToolCall, Message
 
 THINKING_TEXT_LAYOUT_KEY: Final = "thinking_text_layout"
@@ -164,16 +165,16 @@ def _provider_fields(delta: object) -> Mapping[str, object]:
     return as_str_mapping(_field(delta, "provider_specific_fields")) or {}
 
 
-def _is_plain_delta(delta: object) -> bool:
-    return _provider_fields(delta).keys() <= _PLAIN_DELTA_PROVIDER_FIELDS
+def _is_plain_delta(fields: Mapping[str, object]) -> bool:
+    return fields.keys() <= _PLAIN_DELTA_PROVIDER_FIELDS
 
 
-def _web_search_call_ids(delta: object) -> tuple[str, ...]:
-    return tuple(as_str_mapping(_provider_fields(delta).get(_WEB_SEARCH_CALLS_KEY)) or ())
+def _web_search_call_ids(fields: Mapping[str, object]) -> tuple[str, ...]:
+    return tuple(as_str_mapping(fields.get(_WEB_SEARCH_CALLS_KEY)) or ())
 
 
-def _web_search_result_ids(delta: object) -> frozenset[object]:
-    results: Final = as_object_list(_provider_fields(delta).get(_WEB_SEARCH_RESULTS_KEY)) or ()
+def _web_search_result_ids(fields: Mapping[str, object]) -> frozenset[object]:
+    results: Final = as_object_list(fields.get(_WEB_SEARCH_RESULTS_KEY)) or ()
     return frozenset(_field(result, "tool_use_id") for result in results)
 
 
@@ -189,9 +190,9 @@ def _with_searches(seen: frozenset[str], call_ids: Sequence[str]) -> frozenset[s
     return seen.union(call_ids)
 
 
-def _is_placeable_stream(deltas: Sequence[object], searched: frozenset[str]) -> bool:
-    result_ids: Final = frozenset(chain.from_iterable(map(_web_search_result_ids, deltas)))
-    return all(map(_is_plain_delta, deltas)) and result_ids <= searched
+def _is_placeable_stream(fields_per_delta: Sequence[Mapping[str, object]], searched: frozenset[str]) -> bool:
+    result_ids: Final = frozenset(chain.from_iterable(map(_web_search_result_ids, fields_per_delta)))
+    return all(map(_is_plain_delta, fields_per_delta)) and result_ids <= searched
 
 
 def _first_choice_delta(chunk: object) -> object:
@@ -201,15 +202,37 @@ def _first_choice_delta(chunk: object) -> object:
 
 def streamed_layout(chunks: Iterable[object]) -> ThinkingTextLayout | None:
     deltas: Final = tuple(delta for delta in map(_first_choice_delta, chunks) if delta is not None)
-    search_ids: Final = tuple(map(_web_search_call_ids, deltas))
+    fields_per_delta: Final = tuple(map(_provider_fields, deltas))
+    search_ids: Final = tuple(map(_web_search_call_ids, fields_per_delta))
     seen_before: Final = tuple(accumulate(search_ids, _with_searches, initial=frozenset[str]()))
     searched: Final = seen_before[-1]
-    if not _is_placeable_stream(deltas, searched):
+    if not _is_placeable_stream(fields_per_delta, searched):
         return None
     started: Final = tuple(map(_started_searches, seen_before, search_ids))
     return interleaved_layout(
         chain.from_iterable(_delta_runs(delta, starts, searched) for delta, starts in zip(deltas, started, strict=True))
     )
+
+
+def _delta_text(chunk: object) -> str:
+    content: Final = _field(_first_choice_delta(chunk), "content")
+    return content if isinstance(content, str) else ""
+
+
+def streamed_text(chunks: Iterable[object]) -> str:
+    return "".join(map(_delta_text, chunks))
+
+
+def _assembled_message_thinks(response: object) -> bool:
+    choices: Final = as_object_list(_field(response, "choices"))
+    message: Final = _field(choices[0], "message") if choices else None
+    return bool(_field(message, "reasoning_content") or _field(message, "thinking_blocks"))
+
+
+def record_streamed_layout(response: object, chunks: Iterable[object]) -> None:
+    layout: Final = streamed_layout(chunks) if _assembled_message_thinks(response) else None
+    if layout is not None:
+        get_or_create_hidden_params(response)[THINKING_TEXT_LAYOUT_KEY] = layout_hidden_param(layout)
 
 
 def logged_with_layout(logged: object, hidden_params: Mapping[str, object] | None) -> object:
