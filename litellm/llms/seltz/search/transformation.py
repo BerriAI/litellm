@@ -15,6 +15,7 @@ from typing import TYPE_CHECKING, Final
 import httpx
 from pydantic import BaseModel, ConfigDict, JsonValue, ValidationError
 
+from litellm.litellm_core_utils.url_utils import ensure_api_route
 from litellm.llms.base_llm.chat.transformation import BaseLLMException
 from litellm.llms.base_llm.search.transformation import BaseSearchConfig, SearchResponse, SearchResult
 from litellm.secret_managers.main import get_secret_str
@@ -42,7 +43,7 @@ class _SeltzDocument(BaseModel):
     content: str | None = None
     published_date: str | None = None
     snippets: tuple[_SeltzSnippet, ...] = ()
-    properties: dict[str, JsonValue] | None = None
+    properties: Mapping[str, JsonValue] | None = None
 
 
 class _SeltzSearchResponse(BaseModel):
@@ -55,13 +56,6 @@ class _SeltzSearchResponse(BaseModel):
 def _extra_fields(model: BaseModel, reserved: frozenset[str]) -> MappingProxyType[str, object]:
     extra: Final[Mapping[str, object]] = model.model_extra or {}
     return MappingProxyType({key: value for key, value in extra.items() if key not in reserved})
-
-
-def _complete_search_url(api_base: str) -> str:
-    base: Final = api_base.rstrip("/")
-    if base.endswith(_SEARCH_ROUTE):
-        return base
-    return f"{base}{_SEARCH_ROUTE}"
 
 
 def _mapped_fields(params: Mapping[str, object]) -> tuple[tuple[str, object], ...]:
@@ -106,11 +100,11 @@ class SeltzSearchConfig(BaseSearchConfig):
 
     def validate_environment(
         self,
-        headers: dict[str, str],  # mutable-ok: BaseSearchConfig interface
+        headers: dict[str, object],  # mutable-ok: BaseSearchConfig interface
         api_key: str | None = None,
         api_base: str | None = None,
         **kwargs: object,  # kwargs-ok: BaseSearchConfig interface
-    ) -> dict[str, str]:  # mutable-ok: the http handler passes this straight to httpx
+    ) -> dict[str, object]:  # mutable-ok: the http handler passes this straight to httpx
         resolved_key: Final = self.resolve_server_api_key(
             caller_api_key=api_key,
             caller_api_base=api_base,
@@ -130,7 +124,7 @@ class SeltzSearchConfig(BaseSearchConfig):
         **kwargs: object,  # kwargs-ok: BaseSearchConfig interface
     ) -> str:
         resolved_base: Final = api_base or get_secret_str("SELTZ_API_BASE") or self.SELTZ_API_BASE
-        return _complete_search_url(resolved_base)
+        return ensure_api_route(resolved_base, _SEARCH_ROUTE)
 
     def transform_search_request(
         self,
