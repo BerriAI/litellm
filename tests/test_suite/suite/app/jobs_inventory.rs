@@ -60,7 +60,7 @@ const A3_10: [(u8, Backing); 22] = [
 
 /// Every `JobName` of the code base with the words of the design row that owns it (a part of the
 /// first cell of a section 8.16 table row, or the section that defines it).
-const OWNERSHIP: [(&str, &str); 52] = [
+const OWNERSHIP: [(&str, &str); 53] = [
     ("partition_maintenance", "分区预创建"),
     ("partition_maintenance", "分区清理"),
     ("billing_archive", "billing 归档"),
@@ -113,6 +113,7 @@ const OWNERSHIP: [(&str, &str); 52] = [
     ("openapi_spec_refresh", "OpenAPI 规格刷新"),
     ("prompt_external_sync", "外部配置同步"),
     ("provider_spec_review", "provider spec 复核"),
+    ("platform_retention", "平台数据保留"),
 ];
 
 /// Rows of the section 8.16 table that no `JobName` realises: loops of every instance, work done on

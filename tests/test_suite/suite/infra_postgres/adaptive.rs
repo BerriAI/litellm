@@ -6,7 +6,7 @@ use std::time::Duration;
 
 use jiff::Timestamp;
 use litellm_domain::ids::{
-    ApiKeyId, EventId, ModelGroupId, OrgId, RouterProfileId, TeamId, UserId,
+    ApiKeyId, EventId, InstanceId, ModelGroupId, OrgId, RouterProfileId, TeamId, UserId,
 };
 use litellm_domain::smart_routing::adaptive::bandit::{COLD_START_MASS, SAMPLE_CAP};
 use litellm_domain::smart_routing::adaptive::request_type::RequestType;
@@ -21,6 +21,7 @@ use litellm_infra_postgres::smart_insight::PgSmartInsightRepo;
 use litellm_infra_postgres::smart_rollups::PgSmartRollupStore;
 use litellm_ports::adaptive::{AdaptiveStore, CellDelta};
 use litellm_ports::autorouter_baseline::{AutorouterBaselineStore, NewObservation, RecordOutcome};
+use litellm_ports::jobs::{JobName, LeaderEpoch, LeaderLease};
 use litellm_ports::smart_insight::{RollupPrincipal, SmartInsightRepo};
 use litellm_ports::smart_rollups::{RollupTurn, SmartRollupStore, TurnOutcome};
 use litellm_test_suite::pg::{TestDb, test_pool_sizes};
@@ -199,6 +200,25 @@ async fn session_rollups_are_read_only_under_their_own_principal() {
     h.close().await;
 }
 
+/// The lease of the retention job at epoch 1.
+async fn elect(pool: &PgPool) -> LeaderLease {
+    const JOB: JobName = JobName("platform_retention");
+    sqlx::query!(
+        "INSERT INTO job_runs (job_name, leader_epoch) VALUES ($1, 1)
+         ON CONFLICT (job_name) DO UPDATE SET leader_epoch = EXCLUDED.leader_epoch",
+        JOB.0
+    )
+    .execute(pool)
+    .await
+    .unwrap();
+    LeaderLease {
+        job: JOB,
+        epoch: LeaderEpoch(1),
+        instance: InstanceId::new(Ulid::new()),
+        last_started: None,
+    }
+}
+
 fn observation(
     h: &Harness,
     group: ModelGroupId,
@@ -264,8 +284,9 @@ async fn baseline_observations_raise_the_revision_once_per_request_and_purge_by_
         RecordOutcome::Retired
     );
 
+    let lease = elect(&h.pool).await;
     let purged = store
-        .purge_before(jiff::Timestamp::from_second(1_500).unwrap())
+        .purge_before(&lease, jiff::Timestamp::from_second(1_500).unwrap())
         .await
         .unwrap();
     assert_eq!(purged.observations, 1);

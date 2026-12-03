@@ -600,6 +600,42 @@ async fn body_retention_cap_is_configurable_and_at_least_one_day() {
     );
 }
 
+#[tokio::test(flavor = "multi_thread")]
+#[serial(pg_heavy)]
+async fn smart_router_retention_is_at_least_one_day_and_the_marker_retention_covers_the_event_log()
+{
+    let fx = Fixture::new("server_smart_router_retention");
+    for (case, key, value) in [
+        ("baseline_zero", "retention.autorouter_baseline_days", 0),
+        ("marker_zero", "retention.smart_rollup_event_days", 0),
+    ] {
+        let mut config = fx.config();
+        set(&mut config, key, toml::Value::Integer(value));
+        let (code, stderr) = check_config(
+            &format!("server_smart_router_retention_{case}"),
+            &toml::to_string(&config).unwrap(),
+        );
+        assert_eq!(code, Some(2), "{case}: {stderr}");
+        assert!(stderr.contains(key), "{case}: {stderr}");
+    }
+    let mut short = fx.config();
+    set(
+        &mut short,
+        "retention.smart_rollup_event_days",
+        toml::Value::Integer(1),
+    );
+    set_text(&mut short, "integrations.event_log_retention", "7d");
+    let (code, stderr) = check_config(
+        "server_smart_router_retention_marker_short",
+        &toml::to_string(&short).unwrap(),
+    );
+    assert_eq!(code, Some(2), "{stderr}");
+    assert!(
+        stderr.contains("retention.smart_rollup_event_days"),
+        "{stderr}"
+    );
+}
+
 fn set_text(config: &mut toml::Table, path: &str, value: &str) {
     set(config, path, toml::Value::String(value.to_owned()));
 }

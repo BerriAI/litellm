@@ -54,8 +54,8 @@ use litellm_app::integrations::{
 use litellm_app::jobs::{
     ActiveProbe, BillingArchive, DEFAULT_AHEAD_MONTHS, DEFAULT_ARCHIVE_BATCH, DynJob,
     IdempotencyCleanup, JobScheduler, KeyLifecycle, MODEL_INFO_PERIOD, ModelDiscovery,
-    ModelInfoCache, ModelInfoRefresh, OauthRefreshJob, PartitionMaintenance, PriceBackfill,
-    ProbeServices, PtuAccrual, partitions_ahead,
+    ModelInfoCache, ModelInfoRefresh, OauthRefreshJob, PartitionMaintenance, PlatformRetention,
+    PlatformRetentionDays, PriceBackfill, ProbeServices, PtuAccrual, partitions_ahead,
 };
 use litellm_app::license::{GateCounters, LicenseHandle, RuntimeGate};
 use litellm_app::mcp::semantic_filter::{
@@ -114,6 +114,7 @@ use litellm_infra_postgres::admin_models::PgModelAdminRepo;
 use litellm_infra_postgres::agents::PgAgentRepo;
 use litellm_infra_postgres::audit::PgAuditSink;
 use litellm_infra_postgres::auth::PgPrincipalRepo;
+use litellm_infra_postgres::autorouter_baseline::PgAutorouterBaselineStore;
 use litellm_infra_postgres::beta_headers::PgBetaHeaderRepo;
 use litellm_infra_postgres::billing::PgBillingRepo;
 use litellm_infra_postgres::catalog::PgCatalogStore;
@@ -139,14 +140,15 @@ use litellm_infra_postgres::pricing::PgPricingRepo;
 use litellm_infra_postgres::prompts::PgPromptRepo;
 use litellm_infra_postgres::provider_budgets::PgProviderBudgetRepo;
 use litellm_infra_postgres::responses::PgResponseRepo;
-use litellm_infra_postgres::router_embeddings::PgRouterEmbeddings;
 use litellm_infra_postgres::restore_gate::{Applied, PgRestoreGate, Resource, ResourceState};
+use litellm_infra_postgres::router_embeddings::PgRouterEmbeddings;
 use litellm_infra_postgres::schema::{
     InitError, InitOutcome, SCHEMA_SHA256, SchemaError, init_empty, verify_schema,
 };
 use litellm_infra_postgres::scrape_stats::{PgJobRunStats, PgLedgerStats};
 use litellm_infra_postgres::search_tools::PgSearchToolRepo;
 use litellm_infra_postgres::seed::PgSeedRepo;
+use litellm_infra_postgres::smart_rollups::PgSmartRollupStore;
 use litellm_infra_postgres::snapshot::PgSnapshotSource;
 use litellm_infra_postgres::spec_attestations::PgSpecAttestationRepo;
 use litellm_infra_postgres::spend_exports::PgSpendExports;
@@ -2016,9 +2018,9 @@ fn inference(parts: InferenceParts<'_>) -> Result<Inference, StartupError> {
         pools,
         Arc::clone(&team_sealer) as Arc<dyn litellm_ports::blob::ChunkSealer>,
     );
-    router_embedder.bind(Arc::new(litellm_app::subcall::SubCallRunner::new(Arc::clone(
-        &services,
-    ))));
+    router_embedder.bind(Arc::new(litellm_app::subcall::SubCallRunner::new(
+        Arc::clone(&services),
+    )));
     let drain = DrainState::new();
     let event_log: Arc<dyn EventLogGate> = Arc::new(EventLogThrottle::new(
         Arc::clone(&limiter),
@@ -2811,6 +2813,15 @@ fn scheduler(
     }));
     jobs.register(Box::new(SpendExportCleanup {
         repo: PgSpendExports::new(pools),
+    }));
+    jobs.register(Box::new(PlatformRetention {
+        baseline: PgAutorouterBaselineStore::new(pools),
+        rollups: PgSmartRollupStore::new(pools),
+        clock: SystemClock,
+        days: PlatformRetentionDays {
+            autorouter_baseline: cfg.retention.autorouter_baseline_days,
+            smart_rollup_events: cfg.retention.smart_rollup_event_days,
+        },
     }));
     for job in p4_wiring::leader_jobs(cfg, pools, billing, &upstream.snapshot) {
         jobs.register(job);

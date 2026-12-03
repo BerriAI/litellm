@@ -461,6 +461,28 @@ impl BootstrapConfig {
                 "must be at least 1",
             ));
         }
+        for (key, days) in [
+            (
+                "retention.autorouter_baseline_days",
+                self.retention.autorouter_baseline_days,
+            ),
+            (
+                "retention.smart_rollup_event_days",
+                self.retention.smart_rollup_event_days,
+            ),
+        ] {
+            if days == 0 {
+                return Err(invalid(key, "must be at least 1"));
+            }
+        }
+        if Duration::from_secs(u64::from(self.retention.smart_rollup_event_days) * 86_400)
+            < self.integrations.event_log_retention
+        {
+            return Err(invalid(
+                "retention.smart_rollup_event_days",
+                "must not be shorter than integrations.event_log_retention",
+            ));
+        }
         self.cache.check()?;
         self.request_log.check()?;
         self.license.check()?;
@@ -3503,6 +3525,11 @@ pub(crate) struct PlatformRetentionSection {
     /// The most days a request body may be kept, whatever an organization or team asks for
     /// (design §8.26.4: platform ceiling, default 30).
     pub(crate) body_retention_cap_days: u32,
+    /// Days the autorouter baseline observations are kept (design §8.16, §8.24.7).
+    pub(crate) autorouter_baseline_days: u32,
+    /// Days the folded-event markers of the smart router rollups are kept; at least the event log
+    /// retention, or a replayed event would be folded twice.
+    pub(crate) smart_rollup_event_days: u32,
 }
 
 impl Default for PlatformRetentionSection {
@@ -3511,6 +3538,8 @@ impl Default for PlatformRetentionSection {
             request_log_days: 30,
             body_days: 7,
             body_retention_cap_days: 30,
+            autorouter_baseline_days: 30,
+            smart_rollup_event_days: 30,
         }
     }
 }
