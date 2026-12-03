@@ -125,7 +125,7 @@ const STS_EXCHANGE_FAILED: &str = "failed to exchange token";
 // The SDK's own error text can quote a credential source's whole reply or file, so a token
 // failure reaches the caller only as one of these fixed messages.
 const TOKEN_ENDPOINT_UNREACHABLE: &str = "Vertex: the Google token endpoint could not be reached.";
-pub(crate) const EXCHANGE_REFUSED: &str =
+const EXCHANGE_REFUSED: &str =
     "Vertex: Google's token exchange refused the external account credentials.";
 const KEY_CANNOT_SIGN: &str = "Vertex: the service account private key cannot sign a token.";
 pub(crate) const REFRESH_FAILED: &str =

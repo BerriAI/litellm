@@ -1,63 +1,46 @@
-//! Backwards compatibility only, for the fips build: an external account whose
-//! `credential_source` is AWS. Google's Rust SDK (`google_cloud_auth` 1.16) signs that source's
-//! GetCallerIdentity request with RustCrypto, outside the FIPS module, and takes no other signer.
-//! Here Apache reqsign (`reqsign-google` 4) reads the AWS region and credentials, signs the
-//! request, exchanges it at Google's STS and impersonates the service account the account names,
-//! with AWS-LC computing every digest and HMAC and LiteLLM's HTTP client sending every request.
-//! An impersonated service account file whose source credentials are such an account
-//! impersonates with this login as its source. Delete it once the SDK signs through a FIPS
-//! module.
+//! Backwards compatibility only, for the fips build: the subject token of an external account
+//! whose `credential_source` is AWS. Google's Rust SDK (`google_cloud_auth` 1.16) signs that
+//! token's GetCallerIdentity request with RustCrypto, outside the FIPS module, and takes no other
+//! signer. Here the AWS region and keys are read as the SDK reads them, Apache reqsign's SigV4
+//! signer signs the request with AWS-LC computing every digest and HMAC, and the token is
+//! serialized as the SDK serializes it. The SDK still makes the STS exchange and impersonates.
+//! Delete it once the SDK signs through a FIPS module.
 
-use std::{
-    collections::HashMap,
-    path::PathBuf,
-    sync::{Arc, Mutex, PoisonError},
-};
+use std::{collections::BTreeMap, sync::Arc};
 
 use aws_lc_rs::{digest, hmac};
-use bytes::Bytes;
-use google_cloud_auth::credentials::{Credentials, impersonated};
-use http::header::CONTENT_TYPE;
-use litellm_secret_value::SecretValue;
-use reqsign_core::{
-    Context, Env, HttpSend, ProvideCredential, crypto::CryptoProvider, time::Timestamp,
-};
-use reqsign_google::StaticCredentialProvider;
-use serde::Deserialize;
-use serde_json::{Value, json};
+use google_cloud_auth::credentials::subject_token::{self, SubjectToken, SubjectTokenProvider};
+use reqsign_aws_v4::{Credential, EMPTY_STRING_SHA256, RequestSigner};
+use reqsign_core::{Context, SignRequest, crypto::CryptoProvider};
+use reqwest::Method;
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
 
-use super::{
-    impersonation::{CustomImpersonation, sdk_calls},
-    token::{Compat, CompatLogin, Granted, HeldToken},
-};
+use super::{impersonation::CustomImpersonation, token::Compat};
+use crate::GcpTokenSource;
 use crate::google::{
-    builders::build,
-    credentials::target_principal,
+    builders::{build_sts_exchange, programmatic},
+    credentials::{ExternalAccountInfo, ImpersonationOptions},
     environment::GoogleEnvironment,
-    failure::{EXCHANGE_REFUSED, GoogleLoginFailure, PythonException, REFRESH_FAILED},
+    failure::{GoogleLoginFailure, PythonException, REFRESH_FAILED},
 };
-use crate::{
-    GcpTokenSource,
-    constants::CLOUD_PLATFORM_SCOPE,
-    identity::{SdkCredentials, SdkJson},
-};
+use crate::identity::SdkJson;
 
 /// Google's Rust SDK's default `regional_cred_verification_url`.
 const DEFAULT_VERIFICATION_URL: &str =
     "https://sts.{region}.amazonaws.com?Action=GetCallerIdentity&Version=2011-06-15";
-/// The content type of the STS token exchange, the only form reqsign posts on this path.
-const FORM: &str = "application/x-www-form-urlencoded";
-/// The AWS settings reqsign lists from the environment instead of reading them one by one.
-const AWS_CREDENTIAL_VARIABLES: [&str; 3] = [
-    "AWS_ACCESS_KEY_ID",
-    "AWS_SECRET_ACCESS_KEY",
-    "AWS_SESSION_TOKEN",
-];
+const IMDSV2_TTL_HEADER: &str = "x-aws-ec2-metadata-token-ttl-seconds";
+/// The IMDSv2 session lifetime Google's Rust SDK asks for.
+const IMDSV2_TTL_SECONDS: &str = "21600";
+const IMDSV2_TOKEN_HEADER: &str = "x-aws-ec2-metadata-token";
+const TARGET_RESOURCE_HEADER: &str = "x-goog-cloud-target-resource";
+const PAYLOAD_HASH_HEADER: &str = "x-amz-content-sha256";
 
 /// An AWS `credential_source`, typed as the SDK's `CredentialSourceFile::Aws` types it, so it
 /// parses exactly when the SDK would build an AWS source from it.
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize)]
 struct AwsSource {
+    #[expect(dead_code, reason = "parsed only so it is typed as the SDK types it")]
     environment_id: String,
     region_url: Option<String>,
     url: Option<String>,
@@ -68,17 +51,15 @@ struct AwsSource {
 /// An external account file, typed as the SDK's `ExternalAccountFile` types it, with an AWS
 /// source.
 #[derive(Deserialize)]
-#[expect(
-    dead_code,
-    reason = "fields parsed only so they are typed as the SDK types them"
-)]
 struct AwsAccount {
     audience: String,
     subject_token_type: String,
     service_account_impersonation_url: Option<String>,
+    service_account_impersonation: Option<Value>,
     token_url: String,
     client_id: Option<String>,
     client_secret: Option<String>,
+    #[expect(dead_code, reason = "parsed only so it is typed as the SDK types it")]
     scopes: Option<Vec<String>>,
     credential_source: AwsSource,
     workforce_pool_user_project: Option<String>,
@@ -108,240 +89,298 @@ impl AwsAccount {
             .flatten()
     }
 
-    /// The account as reqsign reads it: the AWS source, with the verification URL the SDK
-    /// defaults to, the STS exchange and the impersonation the SDK makes.
-    fn for_reqsign(&self) -> String {
-        let source = &self.credential_source;
-        json!({
-            "type": "external_account",
-            "audience": self.audience,
-            "subject_token_type": self.subject_token_type,
-            "token_url": self.token_url,
-            "service_account_impersonation_url": self.service_account_impersonation_url,
-            "credential_source": {
-                "environment_id": source.environment_id,
-                "region_url": source.region_url,
-                "url": source.url,
-                "regional_cred_verification_url": source
-                    .regional_cred_verification_url
-                    .as_deref()
-                    .unwrap_or(DEFAULT_VERIFICATION_URL),
-                "imdsv2_session_token_url": source.imdsv2_session_token_url,
-            },
-        })
-        .to_string()
+    /// The account as a credentials file's login reads it.
+    fn info(&self) -> ExternalAccountInfo {
+        ExternalAccountInfo {
+            audience: Some(self.audience.clone()),
+            subject_token_type: Some(self.subject_token_type.clone()),
+            token_url: Some(self.token_url.clone()),
+            service_account_impersonation_url: self.service_account_impersonation_url.clone(),
+            service_account_impersonation: self
+                .service_account_impersonation
+                .clone()
+                .and_then(|options| ImpersonationOptions::deserialize(options).ok()),
+            client_id: self.client_id.clone(),
+            client_secret: self.client_secret.clone(),
+            workforce_pool_user_project: self.workforce_pool_user_project.clone(),
+            universe_domain: self.universe_domain.clone(),
+            ..ExternalAccountInfo::default()
+        }
+    }
+
+    fn subject_token(&self, environment: &Arc<dyn GoogleEnvironment>) -> AwsSubjectToken {
+        AwsSubjectToken {
+            source: self.credential_source.clone(),
+            audience: self.audience.clone(),
+            environment: environment.clone(),
+        }
+    }
+
+    /// The STS exchange and any impersonation the account names, as a credentials file's login
+    /// makes them.
+    fn login(
+        &self,
+        environment: &Arc<dyn GoogleEnvironment>,
+    ) -> Result<Arc<dyn GcpTokenSource>, GoogleLoginFailure> {
+        let info = self.info();
+        let exception = PythonException::DefaultCredentials;
+        let builder = programmatic(&info, self.subject_token(environment), exception)?;
+        build_sts_exchange(&info, builder, environment, exception)
     }
 }
 
-/// The login of the external account `sdk` holds when Google's Rust SDK would build it with an
-/// AWS source.
-pub(super) fn external_account(
+/// The subject token of the external account `sdk` holds when Google's Rust SDK would build it
+/// with an AWS source.
+pub(super) fn subject_token(
     sdk: &SdkJson,
     environment: &Arc<dyn GoogleEnvironment>,
-) -> Option<Arc<dyn GcpTokenSource>> {
+) -> Option<AwsSubjectToken> {
     let account = AwsAccount::deserialize(&Value::Object(sdk.0.clone())).ok()?;
-    Some(Arc::new(Compat(ReqsignLogin::new(
-        &account,
-        environment.clone(),
-    ))))
+    Some(account.subject_token(environment))
 }
 
 /// The login a credentials file (`configured`) names when Google's Rust SDK would sign an AWS
 /// request for it: an external account with an AWS source, or an impersonated service account
-/// whose source credentials are one, impersonated as the SDK impersonates from the file.
+/// whose source credentials are one.
 pub(super) fn shared(
     configured: &Value,
     environment: Arc<dyn GoogleEnvironment>,
 ) -> Option<Result<Arc<dyn GcpTokenSource>, GoogleLoginFailure>> {
     if let Some(account) = AwsAccount::parse_typed(configured) {
-        return Some(Ok(Arc::new(Compat(ReqsignLogin::new(
-            &account,
-            environment,
-        )))));
+        return Some(account.login(&environment));
     }
     if configured.get("type")?.as_str()? != "impersonated_service_account" {
         return None;
     }
     let impersonated = ImpersonatedAccount::deserialize(configured).ok()?;
     let account = AwsAccount::parse_typed(&impersonated.source_credentials)?;
-    let login = ReqsignLogin::new(&account, environment.clone());
-    let url = impersonated.service_account_impersonation_url.as_str();
-    Some(match target_principal(url).filter(|_| sdk_calls(url)) {
-        Some(principal) => {
-            let builder =
-                impersonated::Builder::from_source_credentials(Credentials::from(Compat(login)))
-                    .with_target_principal(principal);
-            let builder = impersonated
-                .delegates
-                .into_iter()
-                .fold(builder, |builder, delegates| {
-                    builder.with_delegates(delegates)
-                });
-            build(
-                SdkCredentials::ImpersonatedFrom(builder),
-                PythonException::DefaultCredentials,
+    Some(account.login(&environment).map(|source| {
+        Arc::new(Compat(Arc::new(
+            CustomImpersonation::new(
+                source,
+                &impersonated.service_account_impersonation_url,
+                None,
+                environment,
             )
-        }
-        None => Ok(Arc::new(Compat(Arc::new(
-            CustomImpersonation::new(Arc::new(Compat(login)), url, None, environment)
-                .with_delegates(impersonated.delegates),
-        )))),
-    })
+            .with_delegates(impersonated.delegates),
+        ))) as Arc<dyn GcpTokenSource>
+    }))
 }
 
-/// An AWS-sourced external account's login through reqsign: the account as reqsign reads it,
-/// the token it granted last, and the machine whose environment and HTTP client it uses.
-struct ReqsignLogin {
-    account: String,
-    held: HeldToken,
+/// An AWS source's subject token: the AWS region and keys from the environment or AWS's metadata
+/// server, and the audience the signed request names.
+pub(crate) struct AwsSubjectToken {
+    source: AwsSource,
+    audience: String,
     environment: Arc<dyn GoogleEnvironment>,
 }
 
-impl ReqsignLogin {
-    fn new(account: &AwsAccount, environment: Arc<dyn GoogleEnvironment>) -> Arc<Self> {
-        Arc::new(Self {
-            account: account.for_reqsign(),
-            held: HeldToken::default(),
-            environment,
-        })
-    }
-
-    /// One login by reqsign, failed as the google-auth exception main's failure maps to: a
-    /// `TransportError` when an endpoint cannot be reached, an `OAuthError` when STS refuses the
-    /// exchange, else a `RefreshError`.
-    async fn exchange(&self) -> Result<Granted, GoogleLoginFailure> {
-        let sender = Sender {
-            environment: self.environment.clone(),
-            failure: Arc::default(),
-        };
-        let context = Context::new()
-            .with_crypto(AwsLc)
-            .with_env(Environment(self.environment.clone()))
-            .with_http_send(sender.clone());
-        let provided = StaticCredentialProvider::new(self.account.as_str())
-            .with_scope(CLOUD_PLATFORM_SCOPE)
-            .provide_credential(&context)
-            .await;
-        let token = provided
-            .ok()
-            .flatten()
-            .and_then(|credential| credential.token);
-        let Some(token) = token else {
-            return Err(sender.first_failure().unwrap_or_else(|| {
-                GoogleLoginFailure::new(PythonException::Refresh, REFRESH_FAILED)
-            }));
-        };
-        let now = Timestamp::now().as_second();
-        Ok(Granted {
-            access_token: token.access_token,
-            expires_in: token
-                .expires_at
-                .map(|at| u64::try_from(at.as_second() - now).unwrap_or_default()),
-            refresh_token: None,
-        })
-    }
-}
-
-impl CompatLogin for ReqsignLogin {
-    async fn fetch_token(&self) -> Result<SecretValue, GoogleLoginFailure> {
-        self.held.get_or_fetch(self.exchange()).await
-    }
-}
-
-/// reqsign's requests, each sent through the client the login's environment configures for its
-/// URL, as google-auth's `requests` sends them. It keeps the failure google-auth would raise when
-/// an endpoint cannot be reached or STS refuses the exchange, since reqsign's errors drop it.
-#[derive(Clone)]
-struct Sender {
-    environment: Arc<dyn GoogleEnvironment>,
-    failure: Arc<Mutex<Option<GoogleLoginFailure>>>,
-}
-
-impl std::fmt::Debug for Sender {
+impl std::fmt::Debug for AwsSubjectToken {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("Sender").finish_non_exhaustive()
+        f.debug_struct("AwsSubjectToken").finish_non_exhaustive()
     }
 }
 
-impl Sender {
-    /// The first failure a request of this login met.
-    fn first_failure(&self) -> Option<GoogleLoginFailure> {
-        self.failure
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .clone()
-    }
+/// AWS's metadata answer for a role's credentials.
+#[derive(Deserialize)]
+#[serde(rename_all = "PascalCase")]
+struct RoleCredentials {
+    access_key_id: String,
+    secret_access_key: String,
+    token: Option<String>,
+}
 
-    async fn send(
+/// The signed GetCallerIdentity request, as the subject token serializes it.
+#[derive(Serialize)]
+struct SignedRequest<'a> {
+    url: &'a str,
+    method: &'a str,
+    headers: Vec<SignedHeader<'a>>,
+    body: &'a str,
+}
+
+#[derive(Serialize)]
+struct SignedHeader<'a> {
+    key: &'a str,
+    value: &'a str,
+}
+
+fn refresh_failed() -> GoogleLoginFailure {
+    GoogleLoginFailure::new(PythonException::Refresh, REFRESH_FAILED)
+}
+
+/// The region an availability zone such as `us-east-1a` is in, read as the SDK reads it.
+fn region_of_zone(zone: &str) -> Option<&str> {
+    let zone = zone.trim();
+    let mut chars = zone.chars();
+    match (chars.next_back(), chars.next_back()) {
+        (None, _) => None,
+        (Some(zone_letter), Some(digit))
+            if zone_letter.is_ascii_alphabetic() && digit.is_ascii_digit() =>
+        {
+            Some(&zone[..zone.len() - 1])
+        }
+        _ => Some(zone),
+    }
+}
+
+impl AwsSubjectToken {
+    /// What AWS's metadata server answers at `url`, sent with `header` when there is one.
+    async fn metadata(
         &self,
-        request: http::Request<Bytes>,
-    ) -> Result<http::Response<Bytes>, GoogleLoginFailure> {
+        method: Method,
+        url: &str,
+        header: Option<(&str, &str)>,
+    ) -> Result<String, GoogleLoginFailure> {
         let unreachable =
             |error: reqwest::Error| GoogleLoginFailure::token(&error, &*self.environment);
-        let exchange = request
-            .headers()
-            .get(CONTENT_TYPE)
-            .is_some_and(|kind| kind == FORM);
-        let client = self
+        let request = self
             .environment
-            .http_client(&request.uri().to_string(), None)?;
-        let request = reqwest::Request::try_from(request).map_err(unreachable)?;
-        let response = client.execute(request).await.map_err(unreachable)?;
-        let status = response.status();
-        if exchange && status != http::StatusCode::OK {
-            return Err(GoogleLoginFailure::new(
-                PythonException::OAuth,
-                EXCHANGE_REFUSED,
-            ));
+            .http_client(url, None)?
+            .request(method, url);
+        let response = header
+            .into_iter()
+            .fold(request, |request, (name, value)| {
+                request.header(name, value)
+            })
+            .send()
+            .await
+            .map_err(unreachable)?;
+        if !response.status().is_success() {
+            return Err(refresh_failed());
         }
-        let headers = response.headers().clone();
-        let mut answer = http::Response::new(response.bytes().await.map_err(unreachable)?);
-        *answer.status_mut() = status;
-        *answer.headers_mut() = headers;
-        Ok(answer)
+        response.text().await.map_err(unreachable)
     }
-}
 
-impl HttpSend for Sender {
-    async fn http_send(
+    async fn region(&self, session: Option<(&str, &str)>) -> Result<String, GoogleLoginFailure> {
+        let env = |name| self.environment.os_env(name);
+        if let Some(region) = env("AWS_REGION").or_else(|| env("AWS_DEFAULT_REGION")) {
+            return Ok(region);
+        }
+        let url = self
+            .source
+            .region_url
+            .as_deref()
+            .ok_or_else(refresh_failed)?;
+        let zone = self.metadata(Method::GET, url, session).await?;
+        region_of_zone(&zone)
+            .map(str::to_owned)
+            .ok_or_else(refresh_failed)
+    }
+
+    async fn credential(
         &self,
-        request: http::Request<Bytes>,
-    ) -> reqsign_core::Result<http::Response<Bytes>> {
-        self.send(request).await.map_err(|failure| {
-            let error = reqsign_core::Error::unexpected(failure.message.clone());
-            self.failure
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .get_or_insert(failure);
-            error
+        session: Option<(&str, &str)>,
+    ) -> Result<Credential, GoogleLoginFailure> {
+        let env = |name| self.environment.os_env(name);
+        if let (Some(access_key_id), Some(secret_access_key)) =
+            (env("AWS_ACCESS_KEY_ID"), env("AWS_SECRET_ACCESS_KEY"))
+        {
+            return Ok(Credential {
+                access_key_id,
+                secret_access_key,
+                session_token: env("AWS_SESSION_TOKEN"),
+                expires_in: None,
+            });
+        }
+        let url = self.source.url.as_deref().ok_or_else(refresh_failed)?;
+        let role = self.metadata(Method::GET, url, session).await?;
+        let role_url = format!("{}/{}", url.trim_end_matches('/'), role.trim());
+        let answer = self.metadata(Method::GET, &role_url, session).await?;
+        let role: RoleCredentials = serde_json::from_str(&answer).map_err(|_| refresh_failed())?;
+        Ok(Credential {
+            access_key_id: role.access_key_id,
+            secret_access_key: role.secret_access_key,
+            session_token: role.token,
+            expires_in: None,
         })
     }
-}
 
-/// The login's environment as reqsign reads it: `os.environ`, which google-auth reads.
-struct Environment(Arc<dyn GoogleEnvironment>);
-
-impl std::fmt::Debug for Environment {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("Environment").finish_non_exhaustive()
+    /// The GetCallerIdentity request for `region`, signed with `credential` by reqsign with
+    /// AWS-LC over the empty body's hash, then serialized and URL-quoted as the SDK does it.
+    async fn signed(
+        &self,
+        region: &str,
+        credential: &Credential,
+    ) -> Result<String, GoogleLoginFailure> {
+        let template = self
+            .source
+            .regional_cred_verification_url
+            .as_deref()
+            .unwrap_or(DEFAULT_VERIFICATION_URL)
+            .replace("{region}", region);
+        let url = match template.starts_with("http") {
+            true => template,
+            false => format!("https://{template}"),
+        };
+        let url = url::Url::parse(&url)
+            .ok()
+            .filter(|url| url.host_str().is_some())
+            .ok_or_else(refresh_failed)?;
+        let (mut parts, ()) = http::Request::post(url.as_str())
+            .header(TARGET_RESOURCE_HEADER, &self.audience)
+            .header(PAYLOAD_HASH_HEADER, EMPTY_STRING_SHA256)
+            .body(())
+            .map_err(|_| refresh_failed())?
+            .into_parts();
+        RequestSigner::new("sts", region)
+            .sign_request(
+                &Context::new().with_crypto(AwsLc),
+                &mut parts,
+                Some(credential),
+                None,
+            )
+            .await
+            .map_err(|_| refresh_failed())?;
+        let headers = parts
+            .headers
+            .iter()
+            .map(|(name, value)| Some((name.as_str(), value.to_str().ok()?)))
+            .collect::<Option<BTreeMap<_, _>>>()
+            .ok_or_else(refresh_failed)?;
+        let authorization = headers
+            .get("authorization")
+            .copied()
+            .ok_or_else(refresh_failed)?;
+        let request = SignedRequest {
+            url: url.as_str(),
+            method: "POST",
+            headers: headers
+                .iter()
+                .filter(|(name, _)| **name != "authorization")
+                .map(|(key, value)| SignedHeader { key, value })
+                .chain([SignedHeader {
+                    key: "Authorization",
+                    value: authorization,
+                }])
+                .collect(),
+            body: "",
+        };
+        let json = serde_json::to_string(&request).map_err(|_| refresh_failed())?;
+        Ok(url::form_urlencoded::byte_serialize(json.as_bytes()).collect())
     }
 }
 
-impl Env for Environment {
-    fn var(&self, key: &str) -> Option<String> {
-        self.0.os_env(key)
-    }
+impl SubjectTokenProvider for AwsSubjectToken {
+    type Error = GoogleLoginFailure;
 
-    /// reqsign lists the environment only to read AWS's credential variables.
-    fn vars(&self) -> HashMap<String, String> {
-        AWS_CREDENTIAL_VARIABLES
-            .into_iter()
-            .filter_map(|name| Some((name.to_owned(), self.0.os_env(name)?)))
-            .collect()
-    }
-
-    fn home_dir(&self) -> Option<PathBuf> {
-        None
+    async fn subject_token(&self) -> Result<SubjectToken, GoogleLoginFailure> {
+        let session = match &self.source.imdsv2_session_token_url {
+            Some(url) => Some(
+                self.metadata(
+                    Method::PUT,
+                    url,
+                    Some((IMDSV2_TTL_HEADER, IMDSV2_TTL_SECONDS)),
+                )
+                .await?,
+            ),
+            None => None,
+        };
+        let session = session.as_deref().map(|token| (IMDSV2_TOKEN_HEADER, token));
+        let region = self.region(session).await?;
+        let credential = self.credential(session).await?;
+        let token = self.signed(&region, &credential).await?;
+        Ok(subject_token::Builder::new(token).build())
     }
 }
 
@@ -381,6 +420,7 @@ impl CryptoProvider for AwsLc {
 #[cfg(test)]
 mod tests {
     use rstest::rstest;
+    use serde_json::json;
 
     use super::*;
     use crate::google::environment::SystemGoogleEnvironment;
@@ -414,6 +454,20 @@ mod tests {
     #[rstest]
     fn the_fips_build_runs_aws_lc_as_its_fips_module() {
         assert!(aws_lc_rs::try_fips_mode().is_ok());
+    }
+
+    #[rstest]
+    #[case::zone("us-east-1a", Some("us-east-1"))]
+    #[case::padded_zone(" us-west-2b\n", Some("us-west-2"))]
+    #[case::region("us-east-1", Some("us-east-1"))]
+    #[case::no_digit_before_the_letter("local", Some("local"))]
+    #[case::one_letter("a", Some("a"))]
+    #[case::empty(" ", None)]
+    fn a_zone_names_its_region_as_the_sdk_reads_it(
+        #[case] zone: &str,
+        #[case] region: Option<&str>,
+    ) {
+        assert_eq!(region_of_zone(zone), region);
     }
 
     const AUDIENCE: &str =
@@ -472,48 +526,5 @@ mod tests {
         let loaded = shared(&configured, Arc::new(SystemGoogleEnvironment));
         assert_eq!(loaded.is_some(), signed);
         assert!(loaded.is_none_or(|loaded| loaded.is_ok()));
-    }
-
-    #[rstest]
-    #[case::sdk_default_verification_url(aws(), DEFAULT_VERIFICATION_URL, Value::Null)]
-    #[case::named_verification_url(
-        {
-            let mut account = aws();
-            account["credential_source"]["regional_cred_verification_url"] = "https://sts.{region}.amazonaws.com".into();
-            account["service_account_impersonation_url"] = "https://iam.example/sa:generateAccessToken".into();
-            account
-        },
-        "https://sts.{region}.amazonaws.com",
-        json!("https://iam.example/sa:generateAccessToken")
-    )]
-    fn reqsign_reads_the_source_the_sdk_would_and_no_client_settings(
-        #[case] configured: Value,
-        #[case] verification_url: &str,
-        #[case] impersonation_url: Value,
-    ) {
-        let mut configured = configured;
-        configured["client_id"] = "client".into();
-        configured["client_secret"] = "secret".into();
-        let account = AwsAccount::parse_typed(&configured).unwrap();
-
-        let read: Value = serde_json::from_str(&account.for_reqsign()).unwrap();
-
-        assert_eq!(
-            read,
-            json!({
-                "type": "external_account",
-                "audience": AUDIENCE,
-                "subject_token_type": "urn:ietf:params:aws:token-type:aws4_request",
-                "token_url": "https://sts.googleapis.com/v1/token",
-                "service_account_impersonation_url": impersonation_url,
-                "credential_source": {
-                    "environment_id": "aws1",
-                    "region_url": "http://169.254.169.254/latest/meta-data/placement/availability-zone",
-                    "url": "http://169.254.169.254/latest/meta-data/iam/security-credentials",
-                    "regional_cred_verification_url": verification_url,
-                    "imdsv2_session_token_url": null,
-                },
-            })
-        );
     }
 }

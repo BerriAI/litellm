@@ -3714,7 +3714,6 @@ dependencies = [
  "aws-lc-rs",
  "axum",
  "base64 0.22.1",
- "bytes",
  "gcp_auth",
  "google-cloud-auth",
  "http 1.4.2",
@@ -3730,8 +3729,8 @@ dependencies = [
  "moka",
  "percent-encoding",
  "rcgen",
+ "reqsign-aws-v4",
  "reqsign-core",
- "reqsign-google",
  "reqwest",
  "rsa",
  "rstest",
@@ -7159,27 +7158,6 @@ dependencies = [
  "log",
  "percent-encoding",
  "windows-sys 0.61.2",
-]
-
-[[package]]
-name = "reqsign-google"
-version = "4.0.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "770d3f8627dfb8a5dc4f46711d48c3fb73fe099e0f48e8652cf450af0e7bf4e0"
-dependencies = [
- "asyncband",
- "base64 0.23.1",
- "bytes",
- "form_urlencoded",
- "hex",
- "http 1.4.2",
- "log",
- "percent-encoding",
- "reqsign-aws-v4",
- "reqsign-core",
- "serde",
- "serde_json",
- "tokio",
 ]
 
 [[package]]

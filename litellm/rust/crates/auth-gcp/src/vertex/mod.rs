@@ -299,6 +299,7 @@ mod tests {
         sync::Mutex,
     };
 
+    use aws_lc_rs::{digest, hmac};
     use axum::{
         Json, Router,
         extract::State,
@@ -333,6 +334,7 @@ mod tests {
     struct Seen {
         path: String,
         authorization: Option<String>,
+        metadata_session: Option<String>,
         body: String,
     }
 
@@ -361,6 +363,10 @@ mod tests {
                 .get("authorization")
                 .and_then(|value| value.to_str().ok())
                 .map(str::to_owned),
+            metadata_session: headers
+                .get("x-aws-ec2-metadata-token")
+                .and_then(|value| value.to_str().ok())
+                .map(str::to_owned),
             body,
         });
         match uri.path() {
@@ -376,6 +382,7 @@ mod tests {
                     .into_response()
             }
             "/subject" => "url-subject".into_response(),
+            "/aws/session" => "imds-session".into_response(),
             "/aws/region" => "us-east-1a".into_response(),
             "/aws/credentials" => "role".into_response(),
             "/aws/credentials/role" => Json(json!({
@@ -771,10 +778,6 @@ mod tests {
     #[rstest]
     #[case::file(file_source, "granted", "subject_token=file-subject")]
     #[case::url(url_source, "granted", "subject_token=url-subject")]
-    #[cfg_attr(
-        feature = "fips",
-        ignore = "the fips build reads AWS metadata only at AWS's hosts, see only_the_standard_build_reads_aws_metadata_off_aws_s_hosts"
-    )]
     #[case::aws_metadata(aws_metadata_source, "granted", "subject_token=%257B")]
     #[case::impersonated(impersonating_source, "impersonated", "subject_token=file-subject")]
     #[case::explicit_aws(explicit_aws, "granted", "subject_token=%257B%2522headers%2522")]
@@ -802,37 +805,6 @@ mod tests {
         assert_eq!(login.token.expose(), token);
         let exchanges = google.sent_to("/token");
         assert!(exchanges[0].body.contains(subject), "{exchanges:?}");
-    }
-
-    #[rstest]
-    #[tokio::test]
-    async fn only_the_standard_build_reads_aws_metadata_off_aws_s_hosts(#[future] google: Google) {
-        let google = google.await;
-        let account = aws_metadata_source(&google, Path::new("/"));
-
-        let login = auth(at(&google))
-            .login(Some(account.to_string()), Some("p".into()))
-            .await;
-
-        let outcome = login
-            .map(|login| login.token.expose().to_owned())
-            .map_err(|error| {
-                let failure = failure(error);
-                (failure.exception, failure.message)
-            });
-        let fips = cfg!(feature = "fips");
-        assert_eq!(
-            outcome,
-            match fips {
-                true => Err((
-                    PythonException::Refresh,
-                    "Vertex: Google refused or could not complete the token refresh.".to_owned()
-                )),
-                false => Ok("granted".to_owned()),
-            }
-        );
-        assert_eq!(google.sent_to("/aws/credentials").is_empty(), fips);
-        assert_eq!(google.sent_to("/token").is_empty(), fips);
     }
 
     #[rstest]
@@ -1708,15 +1680,147 @@ mod tests {
         );
     }
 
-    /// The fips build's AWS source, which reqsign signs with AWS-LC.
+    fn hex(bytes: &[u8]) -> String {
+        bytes.iter().map(|byte| format!("{byte:02x}")).collect()
+    }
+
+    fn mac(key: &[u8], data: &str) -> Vec<u8> {
+        hmac::sign(&hmac::Key::new(hmac::HMAC_SHA256, key), data.as_bytes())
+            .as_ref()
+            .to_vec()
+    }
+
+    /// The fields of the STS exchange's form body.
+    fn form(body: &str) -> BTreeMap<String, String> {
+        url::form_urlencoded::parse(body.as_bytes())
+            .into_owned()
+            .collect()
+    }
+
+    /// The signed request the first STS exchange's subject token carries, which google-auth
+    /// URL-quotes before the form encodes it again.
+    fn subject(google: &Google) -> Value {
+        let token = form(&google.sent_to("/token")[0].body)["subject_token"].clone();
+        assert!(token.starts_with("%7B"), "{token}");
+        let (unquoted, _) = url::form_urlencoded::parse(token.as_bytes())
+            .next()
+            .unwrap();
+        serde_json::from_str(&unquoted).unwrap()
+    }
+
+    fn header(subject: &Value, name: &str) -> Option<String> {
+        subject["headers"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|header| header["key"] == name)
+            .and_then(|header| header["value"].as_str().map(str::to_owned))
+    }
+
+    /// The signature a subject token's Authorization header claims, and the one SigV4 gives
+    /// its request with `secret` over an empty body, computed here with AWS-LC from the
+    /// headers it signed.
+    fn signatures(subject: &Value, secret: &str) -> (String, String) {
+        let headers: BTreeMap<String, String> = subject["headers"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|header| {
+                (
+                    header["key"].as_str().unwrap().to_lowercase(),
+                    header["value"].as_str().unwrap().to_owned(),
+                )
+            })
+            .collect();
+        let (credential, signed) = headers["authorization"]
+            .strip_prefix("AWS4-HMAC-SHA256 Credential=")
+            .unwrap()
+            .split_once(", SignedHeaders=")
+            .unwrap();
+        let (signed, claimed) = signed.split_once(", Signature=").unwrap();
+        let scope = credential.split_once('/').unwrap().1;
+        let url = url::Url::parse(subject["url"].as_str().unwrap()).unwrap();
+        let canonical_headers: String = signed
+            .split(';')
+            .map(|name| format!("{name}:{}\n", headers[name]))
+            .collect();
+        let canonical = format!(
+            "{}\n{}\n{}\n{canonical_headers}\n{signed}\n{}",
+            subject["method"].as_str().unwrap(),
+            url.path(),
+            url.query().unwrap_or_default(),
+            hex(digest::digest(&digest::SHA256, b"").as_ref()),
+        );
+        let to_sign = format!(
+            "AWS4-HMAC-SHA256\n{}\n{scope}\n{}",
+            headers["x-amz-date"],
+            hex(digest::digest(&digest::SHA256, canonical.as_bytes()).as_ref())
+        );
+        let key = scope
+            .split('/')
+            .fold(format!("AWS4{secret}").into_bytes(), |key, part| {
+                mac(&key, part)
+            });
+        (claimed.to_owned(), hex(&mac(&key, &to_sign)))
+    }
+
+    #[rstest]
+    #[case::without_a_session(false)]
+    #[case::through_an_imdsv2_session(true)]
+    #[tokio::test]
+    async fn both_builds_read_the_aws_region_and_keys_from_metadata(
+        #[future] google: Google,
+        #[case] session: bool,
+    ) {
+        let google = google.await;
+        let mut account = aws_metadata_source(&google, Path::new("/"));
+        if session {
+            account["credential_source"]["imdsv2_session_token_url"] =
+                format!("{}/aws/session", google.url).into();
+        }
+
+        let login = auth(at(&google))
+            .login(Some(account.to_string()), Some("p".into()))
+            .await
+            .unwrap();
+
+        assert_eq!(login.token.expose(), "granted");
+        let subject = subject(&google);
+        assert_eq!(
+            subject["url"],
+            "https://sts.us-east-1.amazonaws.com/?Action=GetCallerIdentity&Version=2011-06-15"
+        );
+        assert_eq!(
+            header(&subject, "x-amz-security-token").as_deref(),
+            Some("session")
+        );
+        assert!(
+            header(&subject, "Authorization")
+                .is_some_and(|value| value.contains("Credential=AKIDMETADATA/")
+                    && value.contains("/us-east-1/sts/aws4_request")),
+            "{subject}"
+        );
+        let (claimed, computed) = signatures(&subject, "metadata-secret");
+        assert_eq!(claimed, computed, "{subject}");
+        assert_eq!(google.sent_to("/aws/session").len(), usize::from(session));
+        let sessions: Vec<Option<String>> =
+            ["/aws/region", "/aws/credentials", "/aws/credentials/role"]
+                .into_iter()
+                .map(|path| google.sent_to(path)[0].metadata_session.clone())
+                .collect();
+        assert_eq!(
+            sessions,
+            vec![session.then(|| "imds-session".to_owned()); 3]
+        );
+    }
+
+    /// The fips build's AWS source, whose request reqsign signs with AWS-LC.
     #[cfg(feature = "fips")]
     mod fips_aws_source {
-        use aws_lc_rs::{digest, hmac};
-
         use super::*;
         use crate::constants::CLOUD_PLATFORM_SCOPE;
 
-        /// The machine's AWS settings, which reqsign reads through the login's environment.
+        /// The machine's AWS settings, which the login reads through its environment.
         const AWS_ENV: [(&str, &str); 4] = [
             ("AWS_REGION", "ap-fake-9"),
             ("AWS_ACCESS_KEY_ID", "AKIDFAKEENV"),
@@ -1725,7 +1829,6 @@ mod tests {
         ];
         const REFRESH_FAILED: &str =
             "Vertex: Google refused or could not complete the token refresh.";
-        const IAM_SCOPE: &str = "https://www.googleapis.com/auth/iam";
 
         fn aws_environment(google: &Google, env: &[(&'static str, &str)]) -> FakeEnvironment {
             FakeEnvironment {
@@ -1760,79 +1863,15 @@ mod tests {
             )
         }
 
-        fn hex(bytes: &[u8]) -> String {
-            bytes.iter().map(|byte| format!("{byte:02x}")).collect()
-        }
-
-        fn mac(key: &[u8], data: &str) -> Vec<u8> {
-            hmac::sign(&hmac::Key::new(hmac::HMAC_SHA256, key), data.as_bytes())
-                .as_ref()
-                .to_vec()
-        }
-
-        /// The fields of the STS exchange's form body.
-        fn form(body: &str) -> BTreeMap<String, String> {
-            url::form_urlencoded::parse(body.as_bytes())
-                .into_owned()
-                .collect()
-        }
-
-        /// The signature a subject token's Authorization header claims, and the one SigV4 gives
-        /// its request with `secret`, computed here with AWS-LC from the headers it signed.
-        fn signatures(subject: &Value, secret: &str) -> (String, String) {
-            let headers: BTreeMap<String, String> = subject["headers"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .map(|header| {
-                    (
-                        header["key"].as_str().unwrap().to_lowercase(),
-                        header["value"].as_str().unwrap().to_owned(),
-                    )
-                })
-                .collect();
-            let (credential, signed) = headers["authorization"]
-                .strip_prefix("AWS4-HMAC-SHA256 Credential=")
-                .unwrap()
-                .split_once(", SignedHeaders=")
-                .unwrap();
-            let (signed, claimed) = signed.split_once(", Signature=").unwrap();
-            let scope = credential.split_once('/').unwrap().1;
-            let url = url::Url::parse(subject["url"].as_str().unwrap()).unwrap();
-            let canonical_headers: String = signed
-                .split(';')
-                .map(|name| format!("{name}:{}\n", headers[name]))
-                .collect();
-            let canonical = format!(
-                "{}\n{}\n{}\n{canonical_headers}\n{signed}\n{}",
-                subject["method"].as_str().unwrap(),
-                url.path(),
-                url.query().unwrap_or_default(),
-                headers["x-amz-content-sha256"],
-            );
-            let to_sign = format!(
-                "AWS4-HMAC-SHA256\n{}\n{scope}\n{}",
-                headers["x-amz-date"],
-                hex(digest::digest(&digest::SHA256, canonical.as_bytes()).as_ref())
-            );
-            let key = scope
-                .split('/')
-                .fold(format!("AWS4{secret}").into_bytes(), |key, part| {
-                    mac(&key, part)
-                });
-            (claimed.to_owned(), hex(&mac(&key, &to_sign)))
-        }
-
         #[rstest]
-        #[case::vertex_credentials(false, None, CLOUD_PLATFORM_SCOPE, "granted")]
-        #[case::application_default_file(true, None, CLOUD_PLATFORM_SCOPE, "granted")]
-        #[case::impersonated(false, Some("sa"), IAM_SCOPE, "impersonated")]
+        #[case::vertex_credentials(false, None, "granted")]
+        #[case::application_default_file(true, None, "granted")]
+        #[case::impersonated(false, Some("sa"), "impersonated")]
         #[tokio::test]
         async fn the_fips_build_signs_an_aws_source_through_reqsign(
             #[future] google: Google,
             #[case] from_file: bool,
             #[case] impersonated: Option<&str>,
-            #[case] sts_scope: &str,
             #[case] token: &str,
         ) {
             let google = google.await;
@@ -1859,32 +1898,28 @@ mod tests {
 
             assert_eq!(login.token.expose(), token);
             let exchange = form(&google.sent_to("/token")[0].body);
-            assert_eq!(exchange["scope"], sts_scope);
+            assert_eq!(exchange["scope"], CLOUD_PLATFORM_SCOPE);
             assert_eq!(exchange["audience"], POOL_AUDIENCE);
-            let subject: Value = serde_json::from_str(&exchange["subject_token"]).unwrap();
+            let subject = subject(&google);
             assert_eq!(
-                subject["url"],
-                "https://sts.ap-fake-9.amazonaws.com/?Action=GetCallerIdentity&Version=2011-06-15"
-            );
-            let header = |name: &str| {
-                subject["headers"]
-                    .as_array()
-                    .unwrap()
-                    .iter()
-                    .find(|header| header["key"] == name)
-                    .map(|header| header["value"].clone())
-            };
-            assert_eq!(
-                header("x-amz-security-token"),
-                Some(json!("fake+session/token="))
+                (subject["method"].as_str(), subject["url"].as_str()),
+                (
+                    Some("POST"),
+                    Some(
+                        "https://sts.ap-fake-9.amazonaws.com/?Action=GetCallerIdentity&Version=2011-06-15"
+                    )
+                )
             );
             assert_eq!(
-                header("x-goog-cloud-target-resource"),
-                Some(json!(POOL_AUDIENCE))
+                header(&subject, "x-amz-security-token").as_deref(),
+                Some("fake+session/token=")
+            );
+            assert_eq!(
+                header(&subject, "x-goog-cloud-target-resource").as_deref(),
+                Some(POOL_AUDIENCE)
             );
             assert!(
-                header("Authorization")
-                    .and_then(|value| value.as_str().map(str::to_owned))
+                header(&subject, "Authorization")
                     .is_some_and(|value| value.contains("Credential=AKIDFAKEENV/")
                         && value.contains("/ap-fake-9/sts/aws4_request")),
                 "{subject}"
@@ -1900,39 +1935,25 @@ mod tests {
         }
 
         #[rstest]
-        #[case::aws_ipv4("169.254.169.254", true)]
-        #[case::aws_ipv6("[fd00:ec2::254]", false)]
-        #[case::live_rig("metadata.f5.test", false)]
-        #[case::loopback("127.0.0.1", false)]
-        #[case::localhost("localhost", false)]
         #[tokio::test]
-        async fn the_fips_build_reads_aws_metadata_only_at_169_254_169_254(
+        async fn the_fips_build_sends_the_account_s_client_credentials_to_sts(
             #[future] google: Google,
-            #[case] host: &str,
-            #[case] read: bool,
         ) {
             let google = google.await;
-            let mut account = aws_on_its_hosts(&google);
-            account["credential_source"]["region_url"] =
-                format!("http://{host}/latest/meta-data/placement/availability-zone").into();
-            account["credential_source"]["url"] =
-                format!("http://{host}/latest/meta-data/iam/security-credentials").into();
+            let account = merged(
+                aws_on_its_hosts(&google),
+                json!({"client_id": "c", "client_secret": "s"}),
+            );
 
-            let login = auth(aws_environment(&google, &AWS_ENV))
+            auth(aws_environment(&google, &AWS_ENV))
                 .login(Some(account.to_string()), Some("p".into()))
-                .await;
+                .await
+                .unwrap();
 
-            match read {
-                true => assert_eq!(login.unwrap().token.expose(), "granted"),
-                false => {
-                    let failure = failure(login.unwrap_err());
-                    assert_eq!(
-                        (failure.exception, failure.message.as_str()),
-                        (PythonException::Refresh, REFRESH_FAILED)
-                    );
-                }
-            }
-            assert_eq!(google.sent_to("/token").len(), usize::from(read));
+            assert_eq!(
+                google.sent_to("/token")[0].authorization.as_deref(),
+                Some(format!("Basic {}", STANDARD.encode("c:s")).as_str())
+            );
         }
 
         #[rstest]
@@ -1943,23 +1964,23 @@ mod tests {
             PythonException::Refresh,
             REFRESH_FAILED
         )]
-        #[case::metadata_off_aws_s_hosts(
-            &AWS_ENV[..1],
-            |_: &Google, account: &mut Value| account["credential_source"]["url"] = "http://metadata.f5.test/latest/meta-data/iam/security-credentials".into(),
-            None,
+        #[case::region_refused(
+            &AWS_ENV[1..],
+            |google: &Google, account: &mut Value| account["credential_source"]["region_url"] = format!("{}/aws/missing", google.url).into(),
+            refused(404, json!({})),
             PythonException::Refresh,
             REFRESH_FAILED
         )]
-        #[case::not_an_aws4_request_token_type(
-            &AWS_ENV,
-            |_: &Google, account: &mut Value| account["subject_token_type"] = STS_JWT.into(),
+        #[case::no_keys(
+            &AWS_ENV[..1],
+            |_: &Google, account: &mut Value| account["credential_source"]["url"] = Value::Null,
             None,
             PythonException::Refresh,
             REFRESH_FAILED
         )]
         #[case::sts_unreachable(
             &AWS_ENV,
-            |_: &Google, account: &mut Value| account["token_url"] = "http://127.0.0.1:1/token".into(),
+            |_: &Google, account: &mut Value| account["token_url"] = "http://127.0.0.1:9/token".into(),
             None,
             PythonException::Transport,
             "Vertex: the Google token endpoint could not be reached."
@@ -1976,14 +1997,7 @@ mod tests {
             |google: &Google, account: &mut Value| account["service_account_impersonation_url"] = impersonating_at(google, "refused").into(),
             None,
             PythonException::Refresh,
-            REFRESH_FAILED
-        )]
-        #[case::impersonation_unreachable(
-            &AWS_ENV,
-            |_: &Google, account: &mut Value| account["service_account_impersonation_url"] = "http://127.0.0.1:1/v1/projects/-/serviceAccounts/sa@p.iam.gserviceaccount.com:generateAccessToken".into(),
-            None,
-            PythonException::Transport,
-            "Vertex: the Google token endpoint could not be reached."
+            "Vertex: the service account impersonation endpoint refused the request."
         )]
         #[tokio::test]
         async fn the_fips_build_fails_an_aws_source_as_google_auth_raises_it(

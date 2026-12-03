@@ -724,7 +724,7 @@ mod tests {
         "source_credentials": served_aws_account(url),
     }), "impersonated")]
     #[tokio::test]
-    async fn only_the_standard_build_reads_a_shared_file_s_aws_metadata_off_aws_s_hosts(
+    async fn a_shared_file_with_an_aws_source_logs_in_in_both_builds(
         #[case] configured: fn(&str) -> Value,
         #[case] token: &str,
     ) {
@@ -743,23 +743,10 @@ mod tests {
             loaded.fetch_project_id().await.ok(),
             configured["project_id"].as_str().map(str::to_owned)
         );
-        let fetched = loaded.fetch_token().await;
-        match cfg!(feature = "fips") {
-            true => {
-                let error = fetched.unwrap_err();
-                assert!(
-                    matches!(error, Error::CredentialAcquisition(_)),
-                    "{error:?}"
-                );
-                assert_eq!(
-                    litellm_error::find::<crate::google::GoogleLoginFailure>(&error)
-                        .map(|failure| failure.message.as_str()),
-                    Some("Vertex: Google refused or could not complete the token refresh.")
-                );
-                assert!(posts.lock().unwrap().is_empty());
-            }
-            false => assert_eq!(fetched.unwrap().expose(), token),
-        }
+        assert_eq!(loaded.fetch_token().await.unwrap().expose(), token);
+        let exchange = posts.lock().unwrap()[0].clone();
+        assert_eq!(exchange.0, "/token");
+        assert!(exchange.1.contains("subject_token=%257B"), "{}", exchange.1);
     }
 
     async fn trusted_load_error(configured: &str) -> String {

@@ -85,14 +85,17 @@ pub(crate) fn impersonated_at(
     )))
 }
 
-/// In the fips build, the login of the external account `sdk` holds when its `credential_source`
-/// is AWS, which reqsign signs with AWS-LC, or `None` for any other account.
+/// In the fips build, the subject token of the external account `sdk` holds when its
+/// `credential_source` is AWS, signed by reqsign with AWS-LC, or `None` for any other account.
 #[cfg(feature = "fips")]
-pub(crate) fn aws_source(
+pub(crate) fn aws_subject_token(
     sdk: &crate::identity::SdkJson,
     environment: &Arc<dyn GoogleEnvironment>,
-) -> Option<Arc<dyn GcpTokenSource>> {
-    aws_source::external_account(sdk, environment)
+) -> Option<
+    impl google_cloud_auth::credentials::subject_token::SubjectTokenProvider<Error = GoogleLoginFailure>
+    + 'static,
+> {
+    aws_source::subject_token(sdk, environment)
 }
 
 /// In the fips build, the login a credentials file (`configured`) names when Google's Rust SDK
