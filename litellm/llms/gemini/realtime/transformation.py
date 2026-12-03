@@ -370,7 +370,6 @@ class GeminiRealtimeConfig(BaseRealtimeConfig):
             "input_audio_transcription",
             "turn_detection",
             "voice",
-            "reasoning",
         ]
 
     def map_openai_params(self, optional_params: dict, non_default_params: dict) -> dict:
