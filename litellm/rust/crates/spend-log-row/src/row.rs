@@ -273,8 +273,6 @@ fn first_non_empty(first: Option<&str>, second: impl FnOnce() -> Option<String>)
     }
 }
 
-/// Drops `spend_logs_metadata.prefix_block_hashes` unless `len(hash_ids)` is
-/// `ceil(prompt_tokens / block_size)` for the prompt tokens this row stores.
 fn drop_incoherent_prefix_hashes(clean: &mut Dict, prompt_tokens: i64) {
     let Some(spend @ Value::Dict(entries)) = clean.get("spend_logs_metadata") else {
         return;
@@ -293,7 +291,6 @@ fn drop_incoherent_prefix_hashes(clean: &mut Dict, prompt_tokens: i64) {
     clean.set("spend_logs_metadata", retained.into_value());
 }
 
-/// A positive integer, the only block size the hash count can be checked against.
 fn positive_block_size(value: &Value) -> Option<i64> {
     match value {
         Value::Int(number) => number.to_i64().filter(|size| *size > 0),
@@ -823,12 +820,25 @@ mod tests {
 
     use litellm_python_compat::{Value, json};
     use litellm_redaction::TokenRedactor;
-    use rstest::rstest;
+    use rstest::{fixture, rstest};
 
     use crate::py::{as_str, get};
     use crate::{RowConfig, RowInput, SpendLogRow, SpendLogRowBuilder};
 
-    fn native_row(prompt_tokens: &str, hashes: &str, logging_prompt_tokens: i64) -> SpendLogRow {
+    #[fixture]
+    fn row_builder() -> SpendLogRowBuilder {
+        SpendLogRowBuilder::new(
+            RowConfig::default(),
+            Arc::new(TokenRedactor::new(16, Vec::new())),
+        )
+    }
+
+    fn native_row(
+        row_builder: &SpendLogRowBuilder,
+        prompt_tokens: &str,
+        hashes: &str,
+        logging_prompt_tokens: i64,
+    ) -> SpendLogRow {
         let input = format!(
             r#"{{
                 "now": 1,
@@ -843,12 +853,7 @@ mod tests {
             }}"#
         );
         let parsed = RowInput::from_json(&input).expect("row input");
-        SpendLogRowBuilder::new(
-            RowConfig::default(),
-            Arc::new(TokenRedactor::new(16, Vec::new())),
-        )
-        .build_row(&parsed)
-        .expect("row")
+        row_builder.build_row(&parsed).expect("row")
     }
 
     #[rstest]
@@ -893,11 +898,13 @@ mod tests {
     #[case::malformed(512, r#""nope""#, false)]
     #[case::unavailable_usage(0, r#"{"block_size": 512, "hash_ids": []}"#, false)]
     fn prefix_hashes_follow_the_stored_prompt_tokens(
+        row_builder: SpendLogRowBuilder,
         #[case] prompt_tokens: i64,
         #[case] hashes: &str,
         #[case] kept: bool,
     ) {
         let row = native_row(
+            &row_builder,
             &format!(r#""prompt_tokens": {prompt_tokens}, "completion_tokens": 17"#),
             hashes,
             9999,
@@ -924,10 +931,13 @@ mod tests {
         assert_eq!(get(&metadata, "status").and_then(as_str), Some("success"));
     }
 
-    #[test]
-    fn prefix_hashes_use_response_usage_ahead_of_the_logging_fallback() {
+    #[rstest]
+    fn prefix_hashes_use_response_usage_ahead_of_the_logging_fallback(
+        row_builder: SpendLogRowBuilder,
+    ) {
         let hashes = r#"{"block_size": 512, "hash_ids": ["a"], "status": "ready"}"#;
         let row = native_row(
+            &row_builder,
             r#""prompt_tokens": 512, "completion_tokens": 1"#,
             hashes,
             1000,
@@ -948,10 +958,12 @@ mod tests {
     #[case::string(r#""512""#, 0)]
     #[case::float("512.5", 512)]
     fn invalid_prompt_usage_drops_prefix_hashes_without_changing_billing(
+        row_builder: SpendLogRowBuilder,
         #[case] prompt_usage: &str,
         #[case] stored_prompt_tokens: i64,
     ) {
         let row = native_row(
+            &row_builder,
             &format!(r#""prompt_tokens": {prompt_usage}, "completion_tokens": 1"#),
             r#"{"block_size": 512, "hash_ids": ["a"]}"#,
             512,
