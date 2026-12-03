@@ -62,7 +62,7 @@ _FILES_API_PROBE_TIMEOUT_SECONDS: Final = 5.0
 _COMPLETION_WINDOW_SECONDS: Final = 24 * 60 * 60
 _RUNNER_LOST_MESSAGE: Final = "the proxy replica running this batch stopped before it finished; resubmit the batch"
 _EXPIRED_MESSAGE: Final = "This request could not be executed before the completion window expired."
-_REGION_FIELDS: Final[tuple[str, ...]] = ("placement", "inference_geo")
+_US_PLACEMENT: Final[Mapping[str, str]] = MappingProxyType({"multiRegion": "US"})
 _ROUTER_METHODS: Final[Mapping[BatchEndpoint, str]] = MappingProxyType(
     {
         "/v1/chat/completions": "acompletion",
@@ -153,6 +153,7 @@ class _BatchRun:
     user_api_key_dict: UserAPIKeyAuth
     request_tags: tuple[str, ...]
     deadline: float
+    line_params: Mapping[str, object]
 
 
 @runtime_checkable
@@ -344,22 +345,28 @@ def batch_error(status_code: int, message: str) -> ProxyException:
     return ProxyException(message=message, type=error_type, param=None, code=status_code)
 
 
-def _raise_on_region_field(create_request: Mapping[str, object], configured: Mapping[str, bool | str]) -> None:
-    drop_params_settings: Final = (
-        create_request.get("drop_params"),
-        configured.get("drop_params"),
-        litellm.drop_params,
+def _drops_params(create_request: Mapping[str, object], configured: Mapping[str, bool | str]) -> bool:
+    return any(
+        setting is True
+        for setting in (create_request.get("drop_params"), configured.get("drop_params"), litellm.drop_params)
     )
-    if any(setting is True for setting in drop_params_settings):
-        return
-    region_field: Final = next((field for field in _REGION_FIELDS if field in create_request), None)
-    if region_field is None:
-        return
-    raise batch_error(
-        400,
-        f"{region_field} is not applied to a batch LiteLLM runs itself, because every line runs on the deployment "
-        "the model names. Set the region in that deployment's config, or send drop_params: true to ignore the field",
-    )
+
+
+def _fireworks_region_params(create_request: Mapping[str, object], drops_params: bool) -> Mapping[str, object]:
+    requested_geo: Final = create_request.get("inference_geo")
+    placement: Final = create_request.get("placement")
+    placement_geo: Final = "us" if placement == _US_PLACEMENT else None
+    if placement is not None and placement_geo is None and not drops_params:
+        raise batch_error(
+            400,
+            'A Fireworks batch can only apply placement {"multiRegion": "US"}, which runs every line with '
+            'inference_geo "us". Send inference_geo, set the region in the deployment\'s config, or send '
+            "drop_params: true to ignore placement",
+        )
+    if requested_geo is not None and placement_geo is not None and requested_geo != placement_geo:
+        raise batch_error(400, "placement and inference_geo ask for different regions. Send only one of them")
+    geo: Final = requested_geo if requested_geo is not None else placement_geo
+    return MappingProxyType({} if geo is None else {"inference_geo": geo})
 
 
 def _validate_endpoint(endpoint: object) -> BatchEndpoint:
@@ -481,7 +488,14 @@ class LiteLLMExecutedBatchRunner:
         user_api_key_dict: UserAPIKeyAuth,
         request_tags: Sequence[str] | None,
     ) -> LiteLLMBatch:
-        _raise_on_region_field(create_request, configured_drop_params(self.llm_router, model, create_request))
+        line_params: Final[Mapping[str, object]] = (
+            _fireworks_region_params(
+                create_request,
+                _drops_params(create_request, configured_drop_params(self.llm_router, model, create_request)),
+            )
+            if provider == LlmProviders.FIREWORKS_AI.value
+            else MappingProxyType({})
+        )
         endpoint: Final = _validate_endpoint(create_request.get("endpoint"))
         content: Final = await self._download_input(unified_input_file_id, user_api_key_dict)
         parsed: Final = parse_batch_input(content, endpoint, self._body_rejection(model, user_api_key_dict.team_id))
@@ -526,6 +540,7 @@ class LiteLLMExecutedBatchRunner:
             user_api_key_dict=user_api_key_dict,
             request_tags=tuple(request_tags or ()),
             deadline=now + self.completion_window_seconds,
+            line_params=line_params,
         )
         task: Final = asyncio.create_task(self._run(run))
         _RUNNING_BATCHES.add(task)
@@ -678,7 +693,13 @@ class LiteLLMExecutedBatchRunner:
 
     async def _dispatch(self, run: _BatchRun, line: BatchInputLine) -> Mapping[str, object]:
         params: Final = MappingProxyType(
-            {**line.body, "model": run.model, "metadata": self._row_metadata(run), "disable_fallbacks": True}
+            {
+                **run.line_params,
+                **line.body,
+                "model": run.model,
+                "metadata": self._row_metadata(run),
+                "disable_fallbacks": True,
+            }
         )
         return _dump(await self._router_call(run.endpoint)(**params))
 

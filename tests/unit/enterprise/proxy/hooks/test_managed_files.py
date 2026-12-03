@@ -4860,6 +4860,60 @@ async def _walk_batch_pages(proxy_managed_files, user, limit, max_pages=20):
     return pages
 
 
+def _managed_batch_row_on(index, model_id):
+    row = _managed_batch_row(index)
+    raw = f"litellm_proxy;model_id:{model_id};llm_batch_id:batch_{index:03d}"
+    row.unified_object_id = base64.urlsafe_b64encode(raw.encode()).decode().rstrip("=")
+    return row
+
+
+@pytest.mark.asyncio
+async def test_list_batches_on_a_provider_route_lists_only_that_provider_s_batches():
+    from litellm.proxy._types import UserAPIKeyAuth
+
+    router = Router(
+        model_list=[
+            {
+                "model_name": "fw-model",
+                "litellm_params": {"model": "fireworks_ai/accounts/fireworks/models/deepseek-v4p1-flash"},
+                "model_info": {"id": "fw-deployment"},
+            },
+            {
+                "model_name": "openai-model",
+                "litellm_params": {"model": "openai/gpt-4o-mini"},
+                "model_info": {"id": "openai-deployment"},
+            },
+        ]
+    )
+    rows = [
+        _managed_batch_row_on(0, "openai-deployment"),
+        _managed_batch_row_on(1, "fw-deployment"),
+        _managed_batch_row_on(2, "openai-deployment"),
+        _managed_batch_row_on(3, "fw-deployment"),
+        _managed_batch_row_on(4, "removed-deployment"),
+    ]
+    proxy_managed_files = PROXY_LiteLLMManagedFiles(
+        DualCache(), prisma_client=_fake_managed_object_table(rows)
+    )
+
+    seen = []
+    after = None
+    for _ in range(5):
+        page = await proxy_managed_files.list_user_batches(
+            user_api_key_dict=UserAPIKeyAuth(user_id="test-user"),
+            limit=1,
+            after=after,
+            provider="fireworks_ai",
+            llm_router=router,
+        )
+        seen.extend(batch.id for batch in page["data"])
+        if not page["has_more"]:
+            break
+        after = page["last_id"]
+
+    assert seen == [rows[3].unified_object_id, rows[1].unified_object_id]
+
+
 @pytest.mark.asyncio
 async def test_list_batches_rejects_unknown_after_cursor():
     """An ``after`` that does not resolve to a batch the caller can see is a

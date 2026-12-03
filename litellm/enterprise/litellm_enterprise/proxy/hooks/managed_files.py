@@ -9,6 +9,7 @@ import time
 from collections.abc import Awaitable, Callable, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime, timedelta
+from functools import partial
 from itertools import accumulate, chain, repeat, takewhile
 from types import MappingProxyType
 from typing import (
@@ -167,6 +168,25 @@ def _sanitized_parse_error(e: Exception) -> str:
 
 def _decode_json_blob(blob: object) -> object:
     return json.loads(blob) if isinstance(blob, str) else blob
+
+
+def _batch_row_provider(row: "PrismaManagedObjectRow", llm_router: Router) -> str | None:
+    unified_batch_id: Final = _is_base64_encoded_unified_file_id(row.unified_object_id)
+    model_id: Final = get_model_id_from_unified_batch_id(unified_batch_id) if unified_batch_id else None
+    deployment: Final = llm_router.registry().deployment(model_id) if model_id else None
+    if deployment is None:
+        return None
+    try:
+        return litellm.get_llm_provider(
+            model=deployment.litellm_params.model,
+            custom_llm_provider=deployment.litellm_params.custom_llm_provider,
+        )[1]
+    except Exception:  # noqa: BLE001  # a deployment whose model maps to no provider matches no provider filter
+        return None
+
+
+def _batch_row_on_provider(row: "PrismaManagedObjectRow", provider: str, llm_router: Router) -> bool:
+    return _batch_row_provider(row, llm_router) == provider
 
 
 def _parse_managed_batch_row(row: "PrismaManagedObjectRow") -> Optional[LiteLLMBatch]:
@@ -1680,10 +1700,7 @@ class _PROXY_LiteLLMManagedFiles(CustomLogger, BaseFileEndpoints):
         target_model_names: Optional[str] = None,
         llm_router: Optional[Router] = None,
     ) -> Dict[str, object]:
-        # Provider filtering is not supported for managed batches
-        # This is because the encoded object ids stored in the managed objects table do not contain the provider information
-        # To support provider filtering, we would need to store the provider information in the encoded object ids
-        if provider:
+        if provider and llm_router is None:
             raise ProxyException(
                 message="Filtering by 'provider' is not supported when using managed batches.",
                 type="invalid_request_error",
@@ -1727,6 +1744,9 @@ class _PROXY_LiteLLMManagedFiles(CustomLogger, BaseFileEndpoints):
             after=after,
             wanted=page_size + 1,
             user_api_key_dict=user_api_key_dict,
+            keep_row=partial(_batch_row_on_provider, provider=provider, llm_router=llm_router)
+            if provider and llm_router
+            else None,
         )
         return build_list_page(list(matches[:page_size]), has_more=len(matches) > page_size)
 
@@ -1736,6 +1756,7 @@ class _PROXY_LiteLLMManagedFiles(CustomLogger, BaseFileEndpoints):
         after: Optional[str],
         wanted: int,
         user_api_key_dict: UserAPIKeyAuth,
+        keep_row: Callable[["PrismaManagedObjectRow"], bool] | None = None,
     ) -> tuple[LiteLLMBatch, ...]:
         """Read chunks newest-first until ``wanted`` batches survive parsing and
         file-id resolution or the caller's rows run out, so a run of rows that will
@@ -1756,7 +1777,9 @@ class _PROXY_LiteLLMManagedFiles(CustomLogger, BaseFileEndpoints):
                 **cursor_args,
             )
             matches = matches + await self._resolve_listed_rows(
-                rows=chunk, wanted=wanted - len(matches), user_api_key_dict=user_api_key_dict
+                rows=chunk if keep_row is None else tuple(filter(keep_row, chunk)),
+                wanted=wanted - len(matches),
+                user_api_key_dict=user_api_key_dict,
             )
             if len(chunk) < chunk_size:
                 break
