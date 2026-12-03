@@ -5,11 +5,13 @@
 use std::time::Duration;
 
 use litellm_domain::alerting::{AlertType, Level};
+use litellm_domain::billing::UsageOrigin;
 use litellm_domain::guardrails::Mode;
 use litellm_domain::guardrails::failure::GuardrailStatus;
 use litellm_ports::telemetry::{
     AttemptOutcome, DeliveryOutcome, DeploymentLabel, MEDIA_IMAGES_GENERATED, MEDIA_VIDEO_SECONDS,
-    RequestLabels, ServiceMetrics, StatusClass, Suppressed,
+    PolicyResolutionOutcome, RequestLabels, ServiceMetrics, StatusClass, SubCallOutcome,
+    Suppressed,
 };
 use prometheus::{Counter, CounterVec, GaugeVec, HistogramOpts, HistogramVec, Opts, Registry};
 use rust_decimal::prelude::ToPrimitive;
@@ -163,6 +165,8 @@ pub(crate) struct ServiceFamilies {
     request_log_dropped: CounterVec,
     request_log_written: Counter,
     request_log_stream_body_over_bound: Counter,
+    subcalls: CounterVec,
+    policy_resolutions: CounterVec,
 }
 
 impl ServiceFamilies {
@@ -309,6 +313,18 @@ impl ServiceFamilies {
                 registry,
                 "litellm_request_log_stream_body_over_bound_total",
                 "Streamed response bodies not kept by the request log because they outgrew the body bound.",
+            )?,
+            subcalls: counter(
+                registry,
+                "litellm_subcall_total",
+                "Booked subcalls by the origin of their usage and how they ended.",
+                &["origin", "outcome"],
+            )?,
+            policy_resolutions: counter(
+                registry,
+                "litellm_policy_resolution_total",
+                "Collections of the policies of a request by outcome.",
+                &["outcome"],
             )?,
         })
     }
@@ -544,5 +560,19 @@ impl ServiceMetrics for MetricsRegistry {
 
     fn request_log_stream_body_over_bound(&self) {
         self.service.request_log_stream_body_over_bound.inc();
+    }
+
+    fn subcall(&self, origin: UsageOrigin, outcome: SubCallOutcome) {
+        self.service
+            .subcalls
+            .with_label_values(&[origin.name(), outcome.name()])
+            .inc();
+    }
+
+    fn policy_resolution(&self, outcome: PolicyResolutionOutcome) {
+        self.service
+            .policy_resolutions
+            .with_label_values(&[outcome.name()])
+            .inc();
     }
 }

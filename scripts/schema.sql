@@ -335,6 +335,7 @@ CREATE TABLE harness_sessions (
   FOREIGN KEY (team_id, org_id) REFERENCES teams (id, org_id)
 );
 CREATE INDEX harness_sessions_team ON harness_sessions (team_id, status);
+CREATE INDEX harness_sessions_status ON harness_sessions (status);
 -- P9 智能路由、provider 预算路由与影子评估（§8.24）
 CREATE TABLE router_profile_embeddings (
   profile_id uuid NOT NULL REFERENCES router_profiles (id), version bigint NOT NULL CHECK (version >= 1),

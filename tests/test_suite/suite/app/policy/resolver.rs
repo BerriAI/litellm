@@ -3,6 +3,7 @@
 //! attachments, request-named policies, inheritance, conditions, organization boundaries and the
 //! fail-closed paths.
 
+use std::collections::BTreeSet;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
@@ -22,9 +23,11 @@ use litellm_domain::license::feature::FeatureId;
 use litellm_domain::platform::policy::condition::NoCel;
 use litellm_infra_postgres::ids::to_uuid;
 use litellm_infra_postgres::policies::PgPolicyRepo;
+use litellm_infra_telemetry::metrics::MetricsRegistry;
 use litellm_ports::config::PolicyRow;
 use litellm_ports::guardrail::{PolicyFailure, PolicySource, ResolveCtx};
 use litellm_ports::platform::{PolicyRepo, PolicyRepoError};
+use litellm_ports::telemetry::{PolicyResolutionOutcome, ServiceMetrics};
 use litellm_test_suite::tenant::{
     AttachmentSpec, GuardrailFixture, InstanceSpec, PolicyFixture, PolicySpec,
 };
@@ -1031,6 +1034,78 @@ async fn a_pipeline_step_whose_guardrail_is_gone_fails_closed() {
                 && line.contains("step-only")),
             "{text}"
         );
+        w.close().await;
+    })
+    .await;
+}
+
+/// The value of the `litellm_policy_resolution_total` series of `outcome` in `text`.
+fn resolutions_counted(text: &str, outcome: &str) -> f64 {
+    let series = format!(r#"litellm_policy_resolution_total{{outcome="{outcome}"}} "#);
+    text.lines()
+        .find_map(|line| line.strip_prefix(&series))
+        .map_or(0.0, |value| value.parse().unwrap())
+}
+
+#[tokio::test]
+async fn policy_resolutions_are_counted_by_outcome_under_closed_labels() {
+    bounded(async {
+        let mut w = GuardrailWorld::new("pol_resolution_metric").await;
+        own_guard(&w, "own-guard").await;
+        policy(
+            &w,
+            PolicySpec::production("secret-scan", Some(w.a.org), &["own-guard"]),
+        )
+        .await;
+        attach(&w, AttachmentSpec::new("secret-scan", Some(w.a.org))).await;
+        w.publish().await;
+        let registry = Arc::new(MetricsRegistry::new(BTreeSet::new()).unwrap());
+        let resolver = PolicyResolver::new(
+            PgPolicyRepo::new(&w.pools),
+            Arc::new(NoCel),
+            w.kit.runtime_gate(),
+            DraftCache {
+                capacity: 64,
+                ttl: Duration::from_secs(60),
+            },
+        );
+        let source = SnapshotPolicySource::new(w.handle.clone(), resolver)
+            .with_metrics(Arc::clone(&registry) as Arc<dyn ServiceMetrics>);
+        let engine = engine_over(&w, Arc::new(source));
+
+        engine.resolve(&ask(&w.a.ctx())).await.unwrap();
+        engine.resolve(&ask(&w.b.ctx())).await.unwrap();
+        let mut named = w.a.ctx();
+        named.policy.requested = vec!["no-such-policy".to_owned()];
+        resolve_err(&engine, &named).await;
+        named.policy.requested = vec![version_ref(PolicyId::new(ulid::Ulid::new()))];
+        resolve_err(&engine, &named).await;
+
+        let text = registry.render();
+        for outcome in ["applied", "no_policy", "unknown_policy", "test_forbidden"] {
+            assert!(
+                resolutions_counted(&text, outcome) >= 1.0,
+                "{outcome}: {text}"
+            );
+        }
+        for outcome in ["unresolvable", "license_required"] {
+            assert_eq!(resolutions_counted(&text, outcome), 0.0, "{outcome}");
+        }
+        let closed: BTreeSet<&str> = PolicyResolutionOutcome::ALL
+            .iter()
+            .map(|outcome| outcome.name())
+            .collect();
+        for line in text
+            .lines()
+            .filter(|line| line.starts_with("litellm_policy_resolution_total{"))
+        {
+            let label = line
+                .strip_prefix(r#"litellm_policy_resolution_total{outcome=""#)
+                .and_then(|rest| rest.split_once('"'))
+                .map(|(label, _)| label)
+                .unwrap_or_default();
+            assert!(closed.contains(label), "an open label value in {line}");
+        }
         w.close().await;
     })
     .await;

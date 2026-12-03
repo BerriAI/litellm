@@ -3,12 +3,19 @@
 
 use std::future::Future;
 
+use crate::jobs::{LeaderEpoch, LeaderLease};
 use jiff::Timestamp;
 use litellm_domain::ids::{ApiKeyId, ModelGroupId, TeamId};
 use ulid::Ulid;
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum BaselineStoreError {
+    /// A newer leader was elected; nothing was removed.
+    #[error("leader epoch {mine} is stale, the current epoch is {current}")]
+    Fenced {
+        mine: LeaderEpoch,
+        current: LeaderEpoch,
+    },
     #[error("autorouter baseline storage failed: {0}")]
     Db(String),
     #[error("stored autorouter baseline data is unreadable: {0}")]
@@ -75,9 +82,10 @@ pub trait AutorouterBaselineStore: Send + Sync {
     ) -> impl Future<Output = Result<Vec<Observation>, BaselineStoreError>> + Send;
 
     /// Removes observations that started before `cutoff` and the comparisons that were last
-    /// touched before it and have none left.
+    /// touched before it and have none left, as the leader holding `lease`.
     fn purge_before(
         &self,
+        lease: &LeaderLease,
         cutoff: Timestamp,
     ) -> impl Future<Output = Result<Purged, BaselineStoreError>> + Send;
 }
