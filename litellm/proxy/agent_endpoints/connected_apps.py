@@ -81,9 +81,10 @@ async def connected_agents(decision: ConnectedDecision, agent_id: str | None = N
                               COALESCE(a.agent_id = ANY(g.team_agents)
                                   OR a.agent_access_groups && g.team_groups, false)
                                   OR a.agent_id = ANY(g.unified_team_agents) AS team_allowed,
-                              COALESCE(cardinality(g.user_agents) + cardinality(g.user_groups), 0) > 0 AS user_scoped,
-                              COALESCE(cardinality(g.team_agents) + cardinality(g.team_groups), 0)
-                                  + cardinality(g.unified_team_agents) > 0 AS team_scoped
+                              COALESCE(cardinality(g.user_agents), 0)
+                                  + COALESCE(cardinality(g.user_groups), 0) > 0 AS user_scoped,
+                              COALESCE(cardinality(g.team_agents), 0) + COALESCE(cardinality(g.team_groups), 0)
+                                  + COALESCE(cardinality(g.unified_team_agents), 0) > 0 AS team_scoped
                    ) access
                    WHERE ($3::text IS NULL OR a.agent_id = $3)
                      AND a.enabled AND NOT a.identity_managed

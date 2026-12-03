@@ -37,6 +37,7 @@ class ConnectedLimits(BaseModel):
     model_spend: Mapping[str, float] | None = None
     max_parallel_requests: int | None = None
     policies: tuple[str, ...] = ()
+    metadata: Mapping[str, object] | None = Field(default=None, repr=False)
 
     @field_validator("models", mode="before")
     @classmethod
@@ -128,12 +129,16 @@ async def read_registry_rows(tx: "PrismaTransaction") -> ConnectedRegistryRows:
 async def read_model_policy(tx: "PrismaTransaction", *, user_id: str, team_id: str | None) -> ConnectedModelPolicy:
     row: Final = await tx.query_first(
         """SELECT u.user_id, t.team_id, o.organization_id,
-                  to_jsonb(u) - ARRAY['password', 'user_email', 'sso_user_id', 'metadata'] AS "user",
-                  to_jsonb(t) - ARRAY['metadata', 'members_with_roles'] AS team,
+                  (to_jsonb(u) - ARRAY['password', 'user_email', 'sso_user_id', 'metadata'])
+                      || jsonb_build_object('metadata', jsonb_build_object(
+                          'cache_params', to_jsonb(u)->'metadata'->'cache_params')) AS "user",
+                  to_jsonb(t) - 'members_with_roles' AS team,
                   CASE WHEN tm.user_id IS NOT NULL OR default_b.budget_id IS NOT NULL THEN
                       COALESCE(to_jsonb(b), '{}'::jsonb) || jsonb_build_object(
                           'spend', COALESCE(tm.spend, 0),
                           'models', b.allowed_models,
+                          'model_max_budget', COALESCE(NULLIF(to_jsonb(b)->'model_max_budget', '{}'::jsonb),
+                                                      to_jsonb(default_b)->'model_max_budget'),
                           'rollover_credit', to_jsonb(tm)->'rollover_credit',
                           'max_budget', COALESCE(b.max_budget, default_b.max_budget))
                   END AS member,

@@ -10,7 +10,7 @@ import litellm
 from litellm._internal_context import provider_attempt_guard
 from litellm.litellm_core_utils.access_windows import is_window_active
 from litellm.litellm_core_utils.routing_common_utils import resolve_model_group_alias
-from litellm.proxy._types import ProxyException
+from litellm.proxy._types import Litellm_EntityType, ProxyException
 from litellm.proxy.auth.auth_checks import check_model_access_helper
 from litellm.proxy.auth.connected_app_admission import (
     ConnectedAdmissionError,
@@ -27,15 +27,18 @@ from litellm.proxy.auth.connected_app_model_request import (
 from litellm.proxy.auth.connected_app_oauth import connected_execution_enabled
 from litellm.proxy.common_utils.http_parsing_utils import read_request_body, safe_set_request_parsed_body
 from litellm.proxy.db.connected_apps import ConnectedAppPolicyUnavailable
+from litellm.proxy.hooks.model_max_budget_limiter import team_member_budget_entity_id
 from litellm.proxy.route_llm_request import route_request
 from litellm.router_strategy.auto_router.auto_router_model_naming import classify_strategy_router_model
 from litellm.types.proxy.auth.user_api_key_auth import UserAPIKeyAuth
 from litellm.types.proxy.auth.user_roles import LitellmUserRoles
 from litellm.types.proxy.model_listing import ModelInfoResponse
 from litellm.types.router import Deployment
+from litellm.types.semantic_cache import semantic_cache_params
 
 if TYPE_CHECKING:
     from litellm.proxy.db.connected_app_model_policy import ConnectedModelPolicy
+    from litellm.proxy.hooks.model_max_budget_limiter import PROXY_VirtualKeyModelMaxBudgetLimiter
     from litellm.proxy.route_llm_request import RouteType
 
 
@@ -119,6 +122,9 @@ def resolve_connected_model(
 
 def connected_model_auth(policy: "ConnectedModelPolicy", route: str) -> UserAPIKeyAuth:
     team, member, org = policy.team, policy.member, policy.organization
+    team_metadata: Final = team.metadata if team else None
+    if team_metadata and team_metadata.get("model_config"):
+        raise ConnectedAppPolicyUnavailable("Team credential overrides are not supported for connected models")
     return UserAPIKeyAuth(
         user_id=policy.user_id,
         user_role=LitellmUserRoles.INTERNAL_USER,
@@ -130,11 +136,58 @@ def connected_model_auth(policy: "ConnectedModelPolicy", route: str) -> UserAPIK
         team_rpm_limit=team.rpm_limit if team else None,
         team_tpm_limit=team.tpm_limit if team else None,
         team_tpd_limit=team.tpd_limit if team else None,
+        team_metadata={
+            key: team_metadata[key]
+            for key in (
+                "guardrails",
+                "policies",
+                "zguard_policy_id",
+                "cache_params",
+                "tags",
+                "priority",
+                "model_rpm_limit",
+                "model_tpm_limit",
+            )
+            if key in team_metadata
+        }
+        if team_metadata is not None
+        else None,
+        user_semantic_cache_params=semantic_cache_params(policy.user.metadata),
+        user_model_max_budget=policy.user.model_max_budget,
+        team_model_max_budget=dict(team.model_max_budget) if team and team.model_max_budget is not None else None,
+        team_member_model_max_budget=member.model_max_budget if member else None,
         team_member_rpm_limit=member.rpm_limit if member else None,
         team_member_tpm_limit=member.tpm_limit if member else None,
         organization_rpm_limit=org.rpm_limit if org else None,
         organization_tpm_limit=org.tpm_limit if org else None,
     )
+
+
+async def enforce_connected_model_budgets(
+    policy: "ConnectedModelPolicy", model: str, limiter: "PROXY_VirtualKeyModelMaxBudgetLimiter"
+) -> None:
+    team_id: Final = policy.team_id
+    if policy.organization and policy.organization.model_max_budget:
+        raise ConnectedAppPolicyUnavailable("Organization per-model budgets are not supported for connected models")
+    scopes: Final = (
+        (Litellm_EntityType.USER, policy.user_id, policy.user),
+        (Litellm_EntityType.TEAM, team_id, policy.team),
+        (
+            Litellm_EntityType.TEAM_MEMBER,
+            team_member_budget_entity_id(user_id=policy.user_id, team_id=team_id) if team_id else None,
+            policy.member,
+        ),
+    )
+    try:
+        for entity_type, entity_id, limits in scopes:
+            if entity_id is not None and limits and limits.model_max_budget:
+                await limiter.require_primary_model_budget(
+                    entity_type, entity_id, team_id, limits.model_max_budget, model
+                )
+    except litellm.BudgetExceededError:
+        raise
+    except Exception as exc:
+        raise ConnectedAppPolicyUnavailable("Cannot enforce connected per-model budget") from exc
 
 
 def connected_model_processing_request(request: Request) -> Request:
@@ -197,6 +250,7 @@ async def _authenticate_connected_model(request: Request, custom_header: str | N
     if not isinstance(requested, str):
         raise InvalidConnectedModelRequest("Missing connected model")
     model, ids = resolve_connected_model(policy, router, requested)
+    await enforce_connected_model_budgets(policy, model, proxy.model_max_budget_limiter)
     body.update(model=model, disable_fallbacks=True, num_retries=0)
     state: Final = request.state
     state.connected_model = model

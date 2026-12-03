@@ -1,13 +1,47 @@
 import pytest
 
 import litellm
+from litellm.caching.caching import DualCache
 from litellm.proxy.auth.connected_app_admission import ConnectedRoute
 from litellm.proxy.auth.connected_app_model_request import (
     InvalidConnectedModelRequest,
     validate_connected_model_request,
 )
-from litellm.proxy.auth.connected_app_models import ConnectedModelDenied, resolve_connected_model
+from litellm.proxy.auth.connected_app_models import (
+    ConnectedModelDenied,
+    connected_model_auth,
+    enforce_connected_model_budgets,
+    resolve_connected_model,
+)
 from litellm.proxy.db.connected_app_model_policy import ConnectedLimits, ConnectedModelPolicy
+from litellm.proxy.hooks.model_max_budget_limiter import PROXY_VirtualKeyModelMaxBudgetLimiter
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("scope", ["user", "team", "member"])
+async def test_connected_per_model_budgets_deny_a_zero_cap_and_carry_spend_tracking_fields(scope: str):
+    budget = {"served": {"max_budget": 0, "budget_duration": "1d"}}
+    limits = ConnectedLimits(model_max_budget=budget)
+    policy = ConnectedModelPolicy(
+        user_id="u",
+        team_id="t",
+        organization_id=None,
+        user=limits if scope == "user" else ConnectedLimits(),
+        team=limits if scope == "team" else ConnectedLimits(),
+        member=limits if scope == "member" else None,
+        organization=None,
+        aliases={},
+        registry_generation="revision",
+    )
+    auth = connected_model_auth(policy, "/v1/chat/completions")
+    assert (auth.user_model_max_budget, auth.team_model_max_budget, auth.team_member_model_max_budget) == (
+        budget if scope == "user" else None,
+        budget if scope == "team" else None,
+        budget if scope == "member" else None,
+    )
+    assert (auth.token, auth.model_max_budget) == (None, {})
+    with pytest.raises(litellm.BudgetExceededError):
+        await enforce_connected_model_budgets(policy, "served", PROXY_VirtualKeyModelMaxBudgetLimiter(DualCache()))
 
 
 @pytest.mark.parametrize(

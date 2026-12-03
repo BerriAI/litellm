@@ -4,6 +4,7 @@ from collections.abc import AsyncIterator, Iterator
 from datetime import datetime, timedelta, timezone
 from hashlib import sha256
 from pathlib import Path
+from time import monotonic
 from typing import TYPE_CHECKING, cast
 from uuid import uuid4
 
@@ -88,6 +89,52 @@ def test_connected_storage_migrations_can_be_replayed(database: str) -> None:
 
 
 @pytest.mark.asyncio
+async def test_connected_agent_scopes_survive_nullable_grant_arrays(
+    database: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from prisma import Prisma
+
+    from litellm.proxy import proxy_server
+    from litellm.proxy.agent_endpoints.connected_apps import connected_agents
+    from litellm.proxy.auth.connected_app_admission import ConnectedDecision
+
+    gateway_id = str(uuid4())
+    with psycopg.connect(database) as conn:
+        conn.execute(
+            """ALTER TABLE "LiteLLM_TeamTable" ADD COLUMN object_permission_id text, ADD COLUMN access_group_ids text[];
+               CREATE TABLE "LiteLLM_ObjectPermissionTable" (
+                   object_permission_id text, agents text[], agent_access_groups text[]);
+               CREATE TABLE "LiteLLM_AccessGroupTable" (
+                   access_group_id text, access_agent_ids text[], assigned_team_ids text[]);
+               CREATE TABLE "LiteLLM_AgentsTable" (
+                   agent_id text, agent_name text, agent_card_params jsonb, agent_access_groups text[],
+                   enabled boolean DEFAULT true, identity_managed boolean DEFAULT false);
+               INSERT INTO "LiteLLM_AgentsTable" (agent_id, agent_name, agent_card_params, agent_access_groups)
+               VALUES ('shared', 'Shared', '{}', ARRAY['shared-group']),
+                      ('team-only', 'Team', '{}', ARRAY['shared-group']),
+                      ('user-only', 'User', '{}', ARRAY['user-group']);
+               INSERT INTO "LiteLLM_ObjectPermissionTable" VALUES
+                   ('user', ARRAY['shared', 'user-only'], NULL), ('team', NULL, ARRAY['shared-group']);
+               UPDATE "LiteLLM_UserTable" SET object_permission_id = 'user';
+               UPDATE "LiteLLM_TeamTable" SET object_permission_id = 'team';"""
+        )
+        conn.execute('INSERT INTO "LiteLLM_ConnectedAppGateway" (instance_id) VALUES (%s)', (gateway_id,))
+    async with Prisma(datasource={"url": database}) as db:
+        monkeypatch.setattr(proxy_server, "prisma_client", Writer(db))
+        now = datetime.now(timezone.utc)
+        decision = ConnectedDecision(
+            {"user_id": "u", "team_id": "t"},
+            gateway_id,
+            0,
+            now.isoformat(),
+            (now + timedelta(seconds=25)).isoformat(),
+            None,
+            monotonic() + 25,
+        )
+        assert tuple(agent.agent_id for agent in await connected_agents(decision)) == ("shared",)
+
+
+@pytest.mark.asyncio
 async def test_local_qualification_pins_the_startup_digest(database: str, monkeypatch: pytest.MonkeyPatch) -> None:
     from prisma import Prisma
 
@@ -154,9 +201,13 @@ async def test_connected_primary_model_policy_reads_selected_team_and_optional_l
     from prisma import Prisma
 
     import litellm
+    from litellm.proxy import proxy_server
+    from litellm.proxy.auth.connected_app_models import connected_model_auth
+    from litellm.proxy.litellm_pre_call_utils import add_guardrails_from_auth_metadata
     from litellm.proxy.proxy_server import ProxyConfig
     from litellm.router_api import ChangeSet
 
+    monkeypatch.setattr(proxy_server, "premium_user", True)
     with psycopg.connect(database) as conn:
         conn.execute(
             """ALTER TABLE "LiteLLM_TeamTable"
@@ -181,7 +232,9 @@ async def test_connected_primary_model_policy_reads_selected_team_and_optional_l
                INSERT INTO "LiteLLM_AccessGroupTable" VALUES ('group', ARRAY['group-model'], ARRAY['t']);
                INSERT INTO "LiteLLM_ModelTable" VALUES (1, '{"alias": "allowed-model"}');
                INSERT INTO "LiteLLM_ObjectPermissionTable" VALUES ('permission', ARRAY['allowed-model']);
-               UPDATE "LiteLLM_TeamTable" SET model_id = 1, object_permission_id = 'permission';"""
+               UPDATE "LiteLLM_TeamTable" SET model_id = 1, object_permission_id = 'permission',
+                    metadata = '{"guardrails": ["team_guardrail"], "unrelated": "private"}';
+               UPDATE "LiteLLM_UserTable" SET metadata = '{"cache_params": {"enabled": false}, "unrelated": "private"}';"""
         )
     async with Prisma(datasource={"url": database}) as db:
         repository = ConnectedAppRepository(cast(PrismaClient, Writer(db)))
@@ -192,6 +245,14 @@ async def test_connected_primary_model_policy_reads_selected_team_and_optional_l
         assert original.aliases == {"alias": "allowed-model"}
         assert original.access_group_models == ("group-model",)
         assert original.object_permission_models == (("allowed-model",),)
+        data = {"metadata": {}}
+        auth = connected_model_auth(original, "/v1/chat/completions")
+        assert auth.team_metadata == {"guardrails": ["team_guardrail"]}
+        assert original.user.metadata == {"cache_params": {"enabled": False}}
+        assert auth.user_semantic_cache_params is not None
+        assert auth.user_semantic_cache_params.enabled is False
+        add_guardrails_from_auth_metadata(auth, data, "metadata")
+        assert data == {"metadata": {"guardrails": ["team_guardrail"]}}
         with psycopg.connect(database) as conn:
             conn.execute(
                 """INSERT INTO "LiteLLM_BudgetTable" VALUES ('member-budget', 25.0, ARRAY['allowed-model'], 6);

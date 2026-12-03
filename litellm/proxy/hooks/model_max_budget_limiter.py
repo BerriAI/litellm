@@ -2,6 +2,7 @@ import asyncio
 import functools
 import itertools
 import json
+import math
 import re
 import time
 from collections.abc import Callable, Collection, Iterable, Iterator, Mapping, Sequence
@@ -37,6 +38,7 @@ from litellm.llms.bedrock.common_utils import get_bedrock_base_model, get_bedroc
 from litellm.proxy._types import Litellm_EntityType, UserAPIKeyAuth
 from litellm.proxy.hooks.model_budget_shared_windows import (
     PROXY_SHARED_WINDOWS,
+    DatabaseSharedWindows,
     LocalTTLCache,
     SharedWindow,
     SharedWindows,
@@ -819,6 +821,17 @@ def _as_spend(current_spend: object) -> float:
         return 0.0
 
 
+def _primary_spend(current_spend: object) -> float:
+    if current_spend is None:
+        return 0.0
+    if not isinstance(current_spend, (float, int, str)):
+        raise TypeError("Invalid connected per-model spend")
+    spend: Final = float(current_spend)
+    if not math.isfinite(spend) or spend < 0:
+        raise ValueError("Invalid connected per-model spend")
+    return spend
+
+
 def _as_float(value: object) -> float | None:
     if value is None:
         return None
@@ -1142,6 +1155,8 @@ class _PROXY_VirtualKeyModelMaxBudgetLimiter(RouterBudgetLimiting):
         model_max_budget: Mapping[str, object] | None,
         model: str,
         exceeded_message: str,
+        *,
+        strict: bool = False,
     ) -> bool:
         for candidate in expand_model_latest_alias(model):
             await self._is_single_entity_within_model_budget(
@@ -1151,6 +1166,7 @@ class _PROXY_VirtualKeyModelMaxBudgetLimiter(RouterBudgetLimiting):
                 model_max_budget=model_max_budget,
                 model=candidate,
                 exceeded_message=exceeded_message,
+                strict=strict,
             )
         return True
 
@@ -1162,6 +1178,8 @@ class _PROXY_VirtualKeyModelMaxBudgetLimiter(RouterBudgetLimiting):
         model_max_budget: Mapping[str, object] | None,
         model: str,
         exceeded_message: str,
+        *,
+        strict: bool = False,
     ) -> bool:
         if not model_max_budget:
             return True
@@ -1179,17 +1197,19 @@ class _PROXY_VirtualKeyModelMaxBudgetLimiter(RouterBudgetLimiting):
         if max_budget is None or max_budget < 0:
             return True
 
+        spend_params: Final = {"strict": True} if strict else {}
         local_spend: Final = await self._get_spend_for_model_budget(
             entity_type=entity_type,
             entity_id=entity_id,
             model=model,
             resolved=resolved,
+            **spend_params,
         )
         current_spend: Final = (
             local_spend
             if local_spend >= max_budget
             else await self._with_shared_spend(
-                entity_type=entity_type, entity_id=entity_id, resolved=resolved, local_spend=local_spend
+                entity_type=entity_type, entity_id=entity_id, resolved=resolved, local_spend=local_spend, strict=strict
             )
         )
         if current_spend >= max_budget:
@@ -1206,12 +1226,35 @@ class _PROXY_VirtualKeyModelMaxBudgetLimiter(RouterBudgetLimiting):
             )
         return True
 
+    async def require_primary_model_budget(
+        self,
+        entity_type: Litellm_EntityType,
+        entity_id: str,
+        team_id: str | None,
+        model_max_budget: Mapping[str, object],
+        model: str,
+    ) -> None:
+        for value in model_max_budget.values():
+            if BudgetConfig.model_validate(value).max_budget is not None and not is_enforced_budget_entry(value):
+                raise ValueError("Invalid connected per-model budget")
+        await self._is_entity_within_model_budget(
+            entity_type=entity_type,
+            entity_id=entity_id,
+            team_id=team_id,
+            model_max_budget=model_max_budget,
+            model=model,
+            exceeded_message=f"Connected model budget exceeded for {model}",
+            strict=True,
+        )
+
     async def _get_spend_for_model_budget(
         self,
         entity_type: Litellm_EntityType,
         entity_id: str | None,
         model: str,
         resolved: ResolvedModelBudget,
+        *,
+        strict: bool = False,
     ) -> float:
         """Spend charged to this budget in the current window, legacy counter included.
 
@@ -1231,10 +1274,11 @@ class _PROXY_VirtualKeyModelMaxBudgetLimiter(RouterBudgetLimiting):
             model=model,
             resolved=resolved,
         )
-        current_spend: Final = _as_spend(await self._cached_spend(spend_key))
+        parse_spend: Final = _primary_spend if strict else _as_spend
+        current_spend: Final = parse_spend(await self._cached_spend(spend_key, strict=strict))
         if legacy_spend_key is None or legacy_spend_key == spend_key:
             return current_spend
-        return current_spend + _as_spend(await self._cached_spend(legacy_spend_key))
+        return current_spend + parse_spend(await self._cached_spend(legacy_spend_key, strict=strict))
 
     async def _with_shared_spend(
         self,
@@ -1242,11 +1286,31 @@ class _PROXY_VirtualKeyModelMaxBudgetLimiter(RouterBudgetLimiting):
         entity_id: str | None,
         resolved: ResolvedModelBudget,
         local_spend: float,
+        *,
+        strict: bool = False,
     ) -> float:
         """Without Redis each replica's counter holds only its own share, so the window every replica adds to
         in the database is the floor."""
         if not self._shares_windows_in_database(entity_type):
             return local_spend
+        if strict:
+            duration: Final = resolved.budget_config.budget_duration
+            if duration is None:
+                raise ValueError("Missing connected per-model budget duration")
+            key: Final = model_budget_spend_cache_key(
+                entity_type=entity_type,
+                entity_id=entity_id,
+                budget_model=resolved.budget_model,
+                budget_duration=duration,
+            )
+            if not isinstance(self._shared_windows, DatabaseSharedWindows):
+                raise RuntimeError("Primary model budget storage is unavailable")
+            primary: Final = await self._shared_windows.read_primary(key, duration)
+            return (
+                max(local_spend, _primary_spend(primary.spend))
+                if primary and primary.is_open(duration, self._clock())
+                else local_spend
+            )
         shared: Final = await _open_shared_window(
             shared_windows=self._shared_windows,
             spend_key=model_budget_spend_cache_key(
@@ -1260,11 +1324,13 @@ class _PROXY_VirtualKeyModelMaxBudgetLimiter(RouterBudgetLimiting):
         )
         return local_spend if shared is None else max(local_spend, shared.spend)
 
-    async def _cached_spend(self, spend_key: str) -> float | None:
+    async def _cached_spend(self, spend_key: str, *, strict: bool = False) -> float | None:
         redis_cache: Final = self.dual_cache.redis_cache
         if redis_cache is None:
+            if strict:
+                return await self.dual_cache.in_memory_cache.async_get_cache(key=spend_key)
             return await self.dual_cache.async_get_cache(key=spend_key)
-        return await redis_cache.async_get_cache(key=spend_key)
+        return await redis_cache.async_get_cache(key=spend_key, raise_on_error=strict)
 
     @with_service_target("model_budgets")
     async def async_filter_deployments(
