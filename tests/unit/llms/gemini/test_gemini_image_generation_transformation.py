@@ -1,3 +1,4 @@
+from typing import Final
 from unittest.mock import Mock
 
 import httpx
@@ -342,21 +343,21 @@ def test_gemini_image_generation_response_without_grounding_has_no_web_search_re
 
 
 def test_image_model_without_gemini_in_its_name_uses_the_generate_content_api():
-    config = GoogleImageGenConfig()
-    model = "next-image-model"
+    config: Final = GoogleImageGenConfig()
+    model: Final = "next-image-model"
 
-    url = config.get_complete_url(
+    url: Final = config.get_complete_url(
         api_base="https://generativelanguage.test/v1beta",
         api_key="test-key",
         model=model,
         optional_params={},
         litellm_params={},
     )
-    params = config.map_openai_params({"n": 2, "size": "1024x1024"}, {}, model, drop_params=False)
-    request = config.transform_image_generation_request(
+    params: Final = config.map_openai_params({"n": 2, "size": "1024x1024"}, {}, model, drop_params=False)
+    request: Final = config.transform_image_generation_request(
         model=model, prompt="a lighthouse", optional_params=params, litellm_params={}, headers={}
     )
-    response = _transform_response(
+    response: Final = _transform_response(
         model, {"candidates": [{"content": {"parts": [{"inlineData": {"mimeType": "image/png", "data": "aW1n"}}]}}]}
     )
 
