@@ -596,7 +596,7 @@ def _system_string_after_guardrail(system: str, guardrail_response: str) -> str:
 def _string_system_keeping_billing_header(
     system: object, converted_rows: Sequence[Mapping[str, object] | None]
 ) -> str | None:
-    if not isinstance(system, str) or claude_code_billing_header_text(system, only_claude_code_fields=True) is None:
+    if not isinstance(system, str) or claude_code_billing_header_text(system) is None:
         return None
     contents: Final = tuple(row["content"] for row in converted_rows if row is not None)
     if len(contents) != 1 or not isinstance(only_content := contents[0], str):
