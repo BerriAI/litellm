@@ -540,28 +540,36 @@ def test_responses_input_image_audio_slice_reaches_gemini() -> None:
 
 
 @pytest.mark.parametrize(
-    "file",
+    "media",
     [
-        pytest.param({"file_data": _SOUND_DATA_URL}, id="file"),
-        pytest.param(None, id="input_file"),
+        pytest.param(
+            {
+                "type": "file",
+                "file": {"file_data": _SOUND_DATA_URL, "format": "audio/mpeg", "audio_metadata": _AUDIO_SLICE},
+            },
+            id="file",
+        ),
+        pytest.param(
+            {
+                "type": "input_file",
+                "file_data": _SOUND_DATA_URL,
+                "format": "audio/mpeg",
+                "audio_metadata": _AUDIO_SLICE,
+            },
+            id="input_file",
+        ),
+        pytest.param(
+            {"type": "image_url", "image_url": {"url": _SOUND_DATA_URL, "audio_metadata": _AUDIO_SLICE}},
+            id="image_url",
+        ),
     ],
 )
 @pytest.mark.parametrize(
     ("provider", "drop_params", "forwarded"), [("gemini", False, True), ("vertex_ai", True, False)]
 )
 def test_tool_result_audio_slice_reaches_gemini_and_is_dropped_on_vertex_under_drop_params(
-    file: dict[str, str] | None, provider: str, drop_params: bool, forwarded: bool
+    media: Mapping[str, object], provider: str, drop_params: bool, forwarded: bool
 ) -> None:
-    media: Final = (
-        {"type": "file", "file": {**file, "format": "audio/mpeg", "audio_metadata": _AUDIO_SLICE}}
-        if file is not None
-        else {
-            "type": "input_file",
-            "file_data": _SOUND_DATA_URL,
-            "format": "audio/mpeg",
-            "audio_metadata": _AUDIO_SLICE,
-        }
-    )
     messages: Final = cast(
         list[AllMessageValues],
         [_MEDIA_TOOL_CALL, {"role": "tool", "tool_call_id": "call_media", "content": [media]}],

@@ -46671,6 +46671,9 @@
               "title": "Audio Metadata",
               "type": "object"
             },
+            "cache_control": {
+              "$ref": "#/components/schemas/ChatCompletionCachedContent"
+            },
             "input_audio": {
               "$ref": "#/components/schemas/ChatCompletionInputAudio"
             },
@@ -46944,10 +46947,6 @@
               "type": "string"
             },
             "format": {
-              "enum": [
-                "wav",
-                "mp3"
-              ],
               "title": "Format",
               "type": "string"
             }

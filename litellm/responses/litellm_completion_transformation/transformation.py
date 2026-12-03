@@ -41,7 +41,7 @@ from typing_extensions import ReadOnly, TypedDict
 import litellm
 from litellm._logging import verbose_logger
 from litellm.caching import InMemoryCache
-from litellm.constants import REDACTED_BY_LITELLM, REDACTED_TOOL_CALL_ARGUMENTS_PLACEHOLDER
+from litellm.constants import GEMINI_FILE_INSPECTION_KEYS, REDACTED_BY_LITELLM, REDACTED_TOOL_CALL_ARGUMENTS_PLACEHOLDER
 from litellm.exceptions import (
     UnknownPreviousResponseError,
     UnresolvablePreviousResponseError,
@@ -250,8 +250,8 @@ _ANY_KEY_DICT_ADAPTER: Final = TypeAdapter(dict[object, object])
 _STR_KEY_DICT_ADAPTER: Final = TypeAdapter(dict[str, object])
 _OBJECT_LIST_ADAPTER: Final = TypeAdapter(list[object])
 _OBJECT_ADAPTER: Final = TypeAdapter(object)
-_GEMINI_SLICE_KEYS: Final = frozenset({"document_metadata", "spreadsheet_metadata", "audio_metadata"})
-_RESPONSES_FILE_INSPECTION_KEYS: Final = ("video_metadata", *sorted(_GEMINI_SLICE_KEYS))
+_GEMINI_ONLY_MEDIA_KEYS: Final = frozenset({"video_metadata", *GEMINI_FILE_INSPECTION_KEYS})
+_RESPONSES_FILE_INSPECTION_KEYS: Final = ("video_metadata", *sorted(GEMINI_FILE_INSPECTION_KEYS))
 _AUDIO_PART_ADAPTER: Final = TypeAdapter(ChatCompletionAudioObject)
 
 
@@ -281,7 +281,7 @@ def _without_malformed_slices(fields: Mapping[str, object]) -> Mapping[str, obje
     return {
         key: value
         for key, value in fields.items()
-        if key not in _GEMINI_SLICE_KEYS or as_str_mapping(value) is not None
+        if key not in GEMINI_FILE_INSPECTION_KEYS or as_str_mapping(value) is not None
     }
 
 
@@ -296,7 +296,7 @@ def _responses_audio_part(item: Mapping[str, object]) -> ChatCompletionAudioObje
         )
     except ValidationError as exc:
         raise litellm.BadRequestError(
-            message="Invalid Responses input_audio part: send input_audio.data and input_audio.format (wav or mp3).",
+            message="Invalid Responses input_audio part: send input_audio.data and input_audio.format.",
             model="",
             llm_provider="",
         ) from exc
@@ -679,7 +679,7 @@ def _chat_config_reads_gemini_slices(chat_config: object) -> bool:
 
 
 def _without_slice_keys(fields: Mapping[str, object]) -> Mapping[str, object]:
-    return {key: value for key, value in fields.items() if key not in _GEMINI_SLICE_KEYS}
+    return {key: value for key, value in fields.items() if key not in _GEMINI_ONLY_MEDIA_KEYS}
 
 
 def _media_without_gemini_slices(media: object) -> object:

@@ -29,7 +29,6 @@ from openai.types.beta.threads.message_content import MessageContent
 from openai.types.beta.threads.run import Run
 from openai.types.chat import ChatCompletionChunk
 from openai.types.chat.chat_completion_audio_param import ChatCompletionAudioParam
-from openai.types.chat.chat_completion_content_part_input_audio_param import InputAudio
 from openai.types.chat.chat_completion_modality import ChatCompletionModality
 from openai.types.chat.chat_completion_prediction_content_param import (
     ChatCompletionPredictionContentParam,
@@ -820,7 +819,9 @@ class ChatCompletionVideoObject(TypedDict):
     video_url: str | ChatCompletionVideoUrlObject
 
 
-class ChatCompletionInputAudio(InputAudio):
+class ChatCompletionInputAudio(TypedDict):
+    data: ReadOnly[str]
+    format: ReadOnly[str]
     audio_metadata: NotRequired[ReadOnly[Mapping[str, object]]]
 
 
@@ -828,6 +829,7 @@ class ChatCompletionAudioObject(TypedDict):
     type: ReadOnly[Literal["input_audio"]]
     input_audio: ReadOnly[ChatCompletionInputAudio]
     audio_metadata: NotRequired[ReadOnly[Mapping[str, object]]]
+    cache_control: NotRequired[ChatCompletionCachedContent]  # writable-ok: [LIT012] cache hook mutates blocks
 
 
 class DocumentObject(TypedDict):

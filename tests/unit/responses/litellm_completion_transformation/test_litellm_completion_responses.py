@@ -2,6 +2,7 @@ import asyncio
 import json
 from collections.abc import Mapping, Sequence
 from copy import deepcopy
+from pathlib import Path
 from types import MappingProxyType
 from typing import Final, Literal, cast
 
@@ -111,14 +112,16 @@ class TestLiteLLMCompletionResponsesConfig:
                 headers={},
             )
 
-    def test_responses_input_audio_reaches_chat_as_input_audio_with_its_slice(self) -> None:
+    @pytest.mark.parametrize("audio_format", ["mp3", "flac"])
+    def test_responses_input_audio_reaches_chat_as_input_audio_with_its_slice(self, audio_format: str) -> None:
         audio: Final = {
             "type": "input_audio",
             "input_audio": {
                 "data": "c291bmQ=",
-                "format": "mp3",
+                "format": audio_format,
                 "audio_metadata": {"start_offset": "60s", "end_offset": "90s"},
             },
+            "cache_control": {"type": "ephemeral"},
         }
         messages: Final = LiteLLMCompletionResponsesConfig.transform_responses_api_input_to_messages(
             input=[{"role": "user", "content": [{"type": "input_text", "text": "Transcribe this"}, audio]}],
@@ -7487,6 +7490,7 @@ _SLICED_RESPONSES_INPUT: Final = cast(
                     "type": "input_file",
                     "file_data": "data:application/pdf;base64,JVBERg==",
                     "document_metadata": {"start_page": 2, "end_page": 3},
+                    "video_metadata": {"start_offset": "1s"},
                 },
                 {
                     "type": "input_image",
@@ -7533,10 +7537,27 @@ def test_responses_bridge_sends_gemini_slice_fields_only_to_gemini_models(
     assert audio_part["input_audio"]["data"] == "c291bmQ="
     assert (
         "document_metadata" in file_part["file"],
+        "video_metadata" in file_part["file"],
         "audio_metadata" in image_part["image_url"],
         "audio_metadata" in audio_part["input_audio"],
         "audio_metadata" in audio_part,
-    ) == (keeps_slices,) * 4
+    ) == (keeps_slices,) * 5
+
+
+def test_responses_bridge_media_input_for_github_copilot_starts_no_device_login(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, respx_mock: respx.MockRouter
+) -> None:
+    monkeypatch.setenv("GITHUB_COPILOT_TOKEN_DIR", str(tmp_path))
+    device_login: Final = respx_mock.post("https://github.com/login/device/code").respond(500)
+    request: Final = LiteLLMCompletionResponsesConfig.transform_responses_api_request_to_chat_completion_request(
+        model="gpt-5.5",
+        input=_SLICED_RESPONSES_INPUT,
+        responses_api_request={},
+        custom_llm_provider="github_copilot",
+    )
+
+    assert not device_login.called
+    assert request["messages"][0]["content"][0]["file"] == {"file_data": "data:application/pdf;base64,JVBERg=="}
 
 
 @pytest.mark.parametrize(

@@ -28650,6 +28650,7 @@ export interface components {
             audio_metadata?: {
                 [key: string]: unknown;
             };
+            cache_control?: components["schemas"]["ChatCompletionCachedContent"];
             input_audio: components["schemas"]["ChatCompletionInputAudio"];
             /**
              * Type
@@ -28792,11 +28793,8 @@ export interface components {
             };
             /** Data */
             data: string;
-            /**
-             * Format
-             * @enum {string}
-             */
-            format: "wav" | "mp3";
+            /** Format */
+            format: string;
         };
         /** ChatCompletionMessageCustomToolCall */
         ChatCompletionMessageCustomToolCall: {

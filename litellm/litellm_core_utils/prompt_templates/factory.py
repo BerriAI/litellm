@@ -1562,7 +1562,11 @@ def _gemini_tool_file_options(
         refuse_vertex_ignored_media_fields,
     )
 
-    fields: Final = {**content, **(as_str_mapping(content.get("file")) or {})}
+    fields: Final = {
+        **content,
+        **(as_str_mapping(content.get("file")) or {}),
+        **(as_str_mapping(content.get("image_url")) or {}),
+    }
     if not allow_gemini_file_references:
         refuse_vertex_ignored_media_fields(
             fields, in_tool_result=True, model=model, custom_llm_provider=custom_llm_provider, drop_params=drop_params
@@ -1767,6 +1771,13 @@ def convert_to_gemini_tool_call_result(
                     # Extract image for inline_data (for Computer Use screenshots and tool results)
                     image_url_data = content.get("image_url", "")
                     image_url = image_url_data.get("url", "") if isinstance(image_url_data, dict) else image_url_data
+                    _, image_metadata = _gemini_tool_file_options(
+                        content,
+                        allow_gemini_file_references=allow_gemini_file_references,
+                        model=model,
+                        custom_llm_provider=custom_llm_provider,
+                        drop_params=drop_params,
+                    )
 
                     if image_url:
                         # Convert image to base64 blob format for Gemini
@@ -1777,7 +1788,8 @@ def convert_to_gemini_tool_call_result(
                                     "inline_data": BlobType(
                                         data=image_obj["data"],
                                         mime_type=image_obj["media_type"],
-                                    )
+                                    ),
+                                    **image_metadata,
                                 }
                             )
                         except Exception as e:
