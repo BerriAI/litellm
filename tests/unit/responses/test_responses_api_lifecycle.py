@@ -79,6 +79,35 @@ def test_unsupported_response_lifecycle_operation_fails_before_http(provider: Pr
     assert calls == ()
 
 
+def _invoke_azure_ai_claude_response_operation(operation: Operation) -> object:
+    call_kwargs: Final[dict[str, object]] = {
+        "response_id": "chatcmpl-unsupported",
+        "custom_llm_provider": "azure_ai",
+        "api_base": "https://example-resource.services.ai.azure.com",
+        "api_key": "sk-test",
+        "model": "azure_ai/claude-sonnet-4-6",
+    }
+    match operation:
+        case "delete":
+            return litellm.delete_responses(**call_kwargs)
+        case "get":
+            return litellm.get_responses(**call_kwargs)
+        case "cancel":
+            return litellm.cancel_responses(**call_kwargs)
+
+
+@pytest.mark.parametrize("operation", ("delete", "get", "cancel"))
+def test_azure_ai_claude_response_lifecycle_operation_fails_before_http(operation: Operation) -> None:
+    with respx.mock() as mock_router:
+        with pytest.raises(litellm.APIConnectionError) as exc_info:
+            _invoke_azure_ai_claude_response_operation(operation)
+        calls: Final = tuple(mock_router.calls)
+
+    assert exc_info.value.status_code == 500
+    assert "not supported for azure_ai" in str(exc_info.value)
+    assert calls == ()
+
+
 @pytest.mark.parametrize(
     ("provider", "sync_mode"),
     (("openai", True), ("openai", False), ("azure", True), ("azure", False)),
