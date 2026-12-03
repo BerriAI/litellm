@@ -5832,6 +5832,7 @@ def test_team_byok_wildcard_is_served_before_a_proxy_wide_wildcard_of_the_same_n
         pytest.param("or/google/*", "or/*", None, "team-a", "team", id="narrower-team-pattern"),
         pytest.param("or/*", "or/google/*", "team-b", "team-a", "team", id="narrower-pattern-of-another-team"),
         pytest.param("or/*", "or/google/*", None, None, "shared", id="no-team"),
+        pytest.param("or/google/*", "or/*", None, "team-b", "shared", id="another-team"),
     ],
 )
 def test_the_more_specific_wildcard_serves_a_team_and_its_own_wins_a_tie(

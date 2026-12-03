@@ -823,6 +823,7 @@ mod tests {
     #[case::narrower_team_pattern("or/google/*", "or/*", None, Some("T"), "team")]
     #[case::narrower_pattern_of_another_team("or/*", "or/google/*", Some("U"), Some("T"), "team")]
     #[case::no_team("or/*", "or/google/*", None, None, "shared")]
+    #[case::another_team("or/google/*", "or/*", None, Some("U"), "shared")]
     fn the_more_specific_wildcard_routes_a_team_and_its_own_wins_a_tie(
         #[case] team_pattern: &str,
         #[case] other_pattern: &str,

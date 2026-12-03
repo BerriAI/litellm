@@ -2962,7 +2962,8 @@ def test_team_key_listing_skips_only_ids_a_team_wildcard_at_least_as_specific_ro
         stolen_route: Final = router.registry().names(stolen_id, kind="wildcard", team_id="team-1")
 
     assert stolen_id in listed_without_team
-    assert (named_model in stolen_route, stolen_id in listed_for_team) == (not team_takes_id, not team_takes_id)
+    assert (named_model in stolen_route) is not team_takes_id
+    assert (stolen_id in listed_for_team) is not team_takes_id
     assert set(kept_ids) <= set(listed_for_team)
 
 
@@ -3029,7 +3030,7 @@ def test_team_copy_of_a_partial_alias_lists_ids_a_global_sibling_would_take(monk
         listed_for_team: Final = listed_for("team-1")
         team_route: Final = router.registry().names(sibling_taken_id, kind="wildcard", team_id="team-1")
 
-    assert team_route == {f"openai/{_ROUTE_OPENAI_CHAT_ID.removeprefix('partial-')}"}
+    assert team_route == {"openai/route-9-chat"}
     assert sibling_taken_id not in listed_without_team
     assert sibling_taken_id in listed_for_team
     assert f"team-partial-route/gpt-{_ROUTE_OPENAI_ID}" in listed_for_team
