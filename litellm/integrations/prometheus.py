@@ -1184,7 +1184,8 @@ class PrometheusLogger(CustomLogger):
                 name="litellm_zero_cost_requests_total",
                 documentation=(
                     "Requests that carried usage but were logged at $0 on a model whose pricing entry "
-                    "has a non-zero rate, by reason (missing_pricing_key, pricing_not_applied, cost_calculation_error)"
+                    "has a non-zero rate, or on a Bedrock ARN that names no priced model, by reason "
+                    "(missing_pricing_key, pricing_not_applied, cost_calculation_error, unpriced_bedrock_arn)"
                 ),
                 labelnames=self.get_labels_for_metric("litellm_zero_cost_requests_total"),
             )

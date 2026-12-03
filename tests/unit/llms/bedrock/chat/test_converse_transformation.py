@@ -18,6 +18,7 @@ import litellm
 from litellm._logging import verbose_logger
 from litellm import ModelResponse, Router, completion
 from litellm.constants import RESPONSE_FORMAT_UNFORCED_TOOL_DESCRIPTION
+from litellm.exceptions import BadRequestError
 from litellm.litellm_core_utils.prompt_templates.factory import (
     _bedrock_converse_messages_pt,
     _bedrock_tools_pt,
@@ -37,6 +38,48 @@ from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler, HTTPHandler
 from litellm.types.llms.bedrock import ContentBlock, ConverseTokenUsageBlock, RequestObject
 from litellm.types.llms.openai import AllMessageValues
 from tests.unit.conftest import NativeStructuredOutputKey
+
+
+@pytest.mark.parametrize(
+    ("model", "sent_thinking"),
+    [
+        pytest.param("us.anthropic.claude-sonnet-5-5", {"type": "between_tools"}, id="between_tools"),
+        pytest.param("us.anthropic.claude-haiku-5-5", {"type": "disabled"}, id="disabled"),
+    ],
+)
+@pytest.mark.parametrize("modify_params", [False, True])
+def test_none_thinking_mode_survives_tool_results_without_thinking_blocks(
+    monkeypatch: pytest.MonkeyPatch, modify_params: bool, model: str, sent_thinking: dict[str, str]
+) -> None:
+    monkeypatch.setattr(litellm, "modify_params", modify_params)
+    config: Final = AmazonConverseConfig()
+    optional_params: Final = config.map_openai_params(
+        {
+            "reasoning_effort": "none",
+            "tools": [{"type": "function", "function": {"name": "weather", "parameters": {"type": "object"}}}],
+        },
+        {},
+        model,
+        False,
+    )
+    result: Final = config._transform_request(
+        model=model,
+        messages=[
+            {"role": "user", "content": "Get the weather"},
+            {
+                "role": "assistant",
+                "tool_calls": [
+                    {"id": "call_weather", "type": "function", "function": {"name": "weather", "arguments": "{}"}}
+                ],
+            },
+            {"role": "tool", "tool_call_id": "call_weather", "content": "Sunny"},
+        ],
+        optional_params=optional_params,
+        litellm_params={},
+        headers={},
+    )
+    assert result["additionalModelRequestFields"]["thinking"] == sent_thinking
+    assert "output_config" not in result["additionalModelRequestFields"]
 
 
 def test_transform_usage():
@@ -2119,6 +2162,42 @@ def test_output_config_effort_normalized_for_bedrock_converse_opus(model, expect
 
 
 @pytest.mark.parametrize(
+    "model",
+    [
+        "bedrock/converse/us.anthropic.claude-newfamily-7-v1:0",
+        "bedrock/converse/global.anthropic.claude-newfamily-7-1",
+    ],
+)
+def test_unmapped_claude_5_and_later_forwards_reasoning_effort_xhigh_converse(
+    local_model_cost_map: None, model: str
+) -> None:
+    config: Final = AmazonConverseConfig()
+    optional_params: Final = config.map_openai_params(
+        non_default_params={"reasoning_effort": "xhigh"}, optional_params={}, model=model, drop_params=False
+    )
+
+    result: Final = config._transform_request(
+        model=model,
+        messages=[{"role": "user", "content": "hi"}],
+        optional_params=optional_params,
+        litellm_params={},
+        headers={},
+    )
+
+    assert result["additionalModelRequestFields"]["output_config"] == {"effort": "xhigh"}
+
+
+def test_unmapped_claude_4_6_still_rejects_reasoning_effort_xhigh_converse(local_model_cost_map: None) -> None:
+    with pytest.raises(litellm.exceptions.BadRequestError, match="effort='xhigh' is not supported"):
+        AmazonConverseConfig().map_openai_params(
+            non_default_params={"reasoning_effort": "xhigh"},
+            optional_params={},
+            model="bedrock/converse/us.anthropic.claude-newfamily-4-6-v1:0",
+            drop_params=False,
+        )
+
+
+@pytest.mark.parametrize(
     "effort",
     ["disabled", "invalid", ""],
 )
@@ -2396,6 +2475,12 @@ def test_get_supported_openai_params_bedrock_converse():
             "global.openai.gpt-6-astra",
             None,
             id="openai-family-implicit-caching-only",
+        ),
+        pytest.param(
+            [{"type": "function", "function": {"name": "f", "parameters": {"type": "object", "properties": {}}}}],
+            "us.amazon.nova-2-lite-v1:0",
+            None,
+            id="nova-rejects-cachepoints-in-tool-config",
         ),
     ],
 )
@@ -6085,7 +6170,7 @@ def test_json_tool_is_forced_only_when_the_model_will_not_think(
         non_default_params={"response_format": response_format, **thinking_params},
         optional_params={},
         model=model,
-        drop_params=False,
+        drop_params=True,
         model_info=model_info,
     )
     request: Final = config._transform_request(
@@ -6258,8 +6343,12 @@ def test_native_output_follows_model_cost_map_for_bedrock_profiles(
         ("us.anthropic.claude-opus-4-8", None, True),
         ("us.anthropic.claude-opus-4-8", {"thinking": {"type": "adaptive"}}, True),
         ("us.anthropic.claude-opus-4-8", {"thinking": {"type": "disabled"}}, True),
-        ("us-gov.anthropic.claude-opus-5", None, False),
-        ("us-gov.anthropic.claude-opus-4-8", None, False),
+        ("us-gov.anthropic.claude-opus-5", None, True),
+        ("us-gov.anthropic.claude-opus-5", {"thinking": {"type": "adaptive"}}, True),
+        ("us-gov.anthropic.claude-opus-5", {"thinking": {"type": "disabled"}}, True),
+        ("us-gov.anthropic.claude-opus-4-8", None, True),
+        ("us-gov.anthropic.claude-opus-4-8", {"thinking": {"type": "adaptive"}}, True),
+        ("us-gov.anthropic.claude-opus-4-8", {"thinking": {"type": "disabled"}}, True),
     ],
     ids=[
         "opus-5-5-disabled",
@@ -6279,8 +6368,12 @@ def test_native_output_follows_model_cost_map_for_bedrock_profiles(
         "opus-4-8-unset",
         "opus-4-8-adaptive",
         "opus-4-8-disabled",
-        "opus-5-us-gov",
-        "opus-4-8-us-gov",
+        "opus-5-us-gov-unset",
+        "opus-5-us-gov-adaptive",
+        "opus-5-us-gov-disabled",
+        "opus-4-8-us-gov-unset",
+        "opus-4-8-us-gov-adaptive",
+        "opus-4-8-us-gov-disabled",
     ],
 )
 def test_model_cost_native_output_defaults_hold_across_thinking_modes(
@@ -7860,6 +7953,84 @@ def test_cache_control_injection_tool_config():
     assert tools[-1] == {"cachePoint": {"type": "default"}}
     # First element should be the actual tool
     assert "toolSpec" in tools[0]
+
+
+@pytest.mark.parametrize(
+    "model", ["amazon.nova-lite-v1:0", "us.amazon.nova-2-lite-v1:0", "us-east-1/amazon.nova-pro-v1:0"]
+)
+def test_nova_caches_marked_system_and_messages_but_never_tools(model):
+    cache_control = {"type": "ephemeral"}
+    request = AmazonConverseConfig()._transform_request(
+        model=model,
+        messages=[
+            {"role": "system", "content": [{"type": "text", "text": "notes", "cache_control": cache_control}]},
+            {"role": "user", "content": [{"type": "text", "text": "hi", "cache_control": cache_control}]},
+        ],
+        optional_params={
+            "tools": [
+                {
+                    "type": "function",
+                    "function": {"name": "f", "parameters": {"type": "object", "properties": {}}},
+                    "cache_control": cache_control,
+                }
+            ]
+        },
+        litellm_params={},
+    )
+
+    cache_point = {"cachePoint": {"type": "default"}}
+    assert request["system"] == [{"text": "notes"}, cache_point]
+    assert request["messages"] == [{"role": "user", "content": [{"text": "hi"}, cache_point]}]
+    assert [tuple(tool) for tool in request["toolConfig"]["tools"]] == [("toolSpec",)]
+
+
+@pytest.mark.parametrize(
+    ("model", "model_info", "expected_tool_keys"),
+    [
+        pytest.param("xx.amazon.nova-9-test-v1:0", None, [("toolSpec",)], id="nova-missing-from-the-cost-map"),
+        pytest.param(
+            "nova/arn:aws:bedrock:us-east-1:123456789012:custom-model-deployment/abc",
+            None,
+            [("toolSpec",)],
+            id="custom-nova-route",
+        ),
+        pytest.param(
+            "nova-2/arn:aws:bedrock:us-east-1:123456789012:custom-model-deployment/abc",
+            None,
+            [("toolSpec",)],
+            id="custom-nova-2-route",
+        ),
+        pytest.param(
+            "arn:aws:bedrock:us-east-1:123456789012:application-inference-profile/abc",
+            {"supports_bedrock_tool_cache_point": False},
+            [("toolSpec",)],
+            id="deployment-declares-no-tool-cache-points",
+        ),
+        pytest.param(
+            "arn:aws:bedrock:us-east-1:123456789012:application-inference-profile/abc",
+            None,
+            [("toolSpec",), ("cachePoint",)],
+            id="undeclared-profile-keeps-tool-cache-points",
+        ),
+    ],
+)
+def test_tool_cache_point_follows_the_declared_flag_before_the_model_name(model, model_info, expected_tool_keys):
+    request = AmazonConverseConfig()._transform_request(
+        model=model,
+        messages=[{"role": "user", "content": "hi"}],
+        optional_params={
+            "tools": [
+                {
+                    "type": "function",
+                    "function": {"name": "f", "parameters": {"type": "object", "properties": {}}},
+                    "cache_control": {"type": "ephemeral"},
+                }
+            ]
+        },
+        litellm_params={} if model_info is None else {"model_info": model_info},
+    )
+
+    assert [tuple(tool) for tool in request["toolConfig"]["tools"]] == expected_tool_keys
 
 
 def test_cache_control_injection_tool_config_no_tools():
@@ -9876,19 +10047,20 @@ def test_update_optional_params_with_thinking_tokens_bool_thinking_does_not_cras
 
 
 @pytest.mark.parametrize(
-    "model, expected_dropped",
+    "model, expected",
     [
-        ("anthropic.claude-fable-5", True),
-        ("us.anthropic.claude-fable-5", True),
-        ("us.anthropic.claude-opus-4-8", False),
+        ("anthropic.claude-fable-5", None),
+        ("us.anthropic.claude-fable-5", None),
+        ("us.anthropic.claude-opus-5-5", None),
+        ("us.anthropic.claude-sonnet-5-5", {"type": "between_tools"}),
+        ("us.anthropic.claude-opus-4-8", {"type": "disabled"}),
     ],
 )
-def test_disabled_thinking_omitted_for_always_on_models_converse(local_model_cost_map, model, expected_dropped):
-    """Bedrock Converse: ``thinking={"type": "disabled"}`` is omitted for always-on-thinking
-    models and forwarded verbatim for models that accept it."""
-    config = AmazonConverseConfig()
-
-    result = config._transform_request(
+def test_disabled_thinking_becomes_between_tools_or_is_omitted_converse(
+    local_model_cost_map, model, expected, monkeypatch
+):
+    monkeypatch.setattr(litellm, "drop_params", False)
+    result = AmazonConverseConfig()._transform_request(
         model=model,
         messages=[{"role": "user", "content": "hi"}],
         optional_params={"maxTokens": 64, "thinking": {"type": "disabled"}},
@@ -9896,11 +10068,7 @@ def test_disabled_thinking_omitted_for_always_on_models_converse(local_model_cos
         headers={},
     )
 
-    additional = result.get("additionalModelRequestFields", {})
-    if expected_dropped:
-        assert "thinking" not in additional
-    else:
-        assert additional.get("thinking") == {"type": "disabled"}
+    assert result.get("additionalModelRequestFields", {}).get("thinking") == expected
 
 
 @pytest.mark.parametrize(
@@ -13347,14 +13515,30 @@ def test_converse_claude_request_over_the_cache_control_cap_drops_the_oldest_hin
     [
         ("us.anthropic.claude-sonnet-5", {"type": "disabled"}),
         ("us.anthropic.claude-haiku-4-5", None),
-        ("us.anthropic.claude-sonnet-5-5", None),
+        ("us.anthropic.claude-sonnet-5-5", {"type": "between_tools"}),
     ],
 )
-def test_none_disables_only_optional_default_thinking(model: str, expected: dict[str, str] | None) -> None:
+@pytest.mark.parametrize("drop_params", [False, True])
+def test_none_disables_only_optional_default_thinking(model: str, expected: dict[str, str] | None, drop_params: bool) -> None:
     params: Final[dict[str, object]] = {}
-    AmazonConverseConfig()._handle_reasoning_effort_parameter(model, "none", params)
+    AmazonConverseConfig()._handle_reasoning_effort_parameter(model, "none", params, drop_params)
     assert params.get("thinking") == expected
     assert "output_config" not in params
+
+
+@pytest.mark.parametrize("drop_params", [False, True])
+def test_always_on_none_requires_drop_params(drop_params: bool) -> None:
+    if not drop_params:
+        with pytest.raises(BadRequestError, match=r"cannot disable thinking.*drop_params") as error:
+            AmazonConverseConfig().map_openai_params(
+                {"reasoning_effort": "none"}, {}, "us.anthropic.claude-fable-5-1", drop_params
+            )
+        assert error.value.status_code == 400
+        return
+    params: Final = AmazonConverseConfig().map_openai_params(
+        {"reasoning_effort": "none"}, {}, "us.anthropic.claude-fable-5-1", drop_params
+    )
+    assert "thinking" not in params
 
 
 def test_converse_claude_tool_message_with_several_marked_blocks_counts_as_one_cache_point_against_the_cap(

@@ -1555,6 +1555,113 @@ async def test_invoke_stream_with_empty_generation_assembles_a_complete_response
     assert (response.choices[0].finish_reason, response.choices[0].message.content) == ("stop", "")
 
 
+async def _completed_llama_invoke_stream(
+    events: Sequence[Mapping[str, object]], async_mode: bool
+) -> litellm.ModelResponse:
+    stream: Final = b"".join(_bedrock_event_stream_frame(event) for event in events)
+
+    def handle_request(_request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, content=stream, headers=_event_stream_headers())
+
+    request: Final = {
+        "model": "bedrock/invoke/meta.llama4-maverick-17b-instruct-v1:0",
+        "messages": [{"role": "user", "content": "Say hi in one word"}],
+        "aws_region_name": "us-east-1",
+        "stream": True,
+        "complete_response": True,
+    }
+    transport: Final = httpx.MockTransport(handle_request)
+    response: Final = (
+        await litellm.acompletion(**request, client=AsyncHTTPHandler(transport=transport))
+        if async_mode
+        else litellm.completion(**request, client=HTTPHandler(client=httpx.Client(transport=transport)))
+    )
+    assert isinstance(response, litellm.ModelResponse), response
+    return response
+
+
+@pytest.mark.parametrize("stop_reason", ["stop", "length"])
+@pytest.mark.parametrize("async_mode", [False, True])
+@pytest.mark.asyncio
+async def test_llama_invoke_stream_reports_the_provider_counts_and_stop_reason(
+    _aws_test_credentials: None, async_mode: bool, stop_reason: str
+) -> None:
+    response: Final = await _completed_llama_invoke_stream(
+        (
+            {"generation": "", "prompt_token_count": 25, "generation_token_count": 0, "stop_reason": None},
+            {"generation": "Hi", "prompt_token_count": None, "generation_token_count": 1, "stop_reason": None},
+            {"generation": "", "prompt_token_count": None, "generation_token_count": 2, "stop_reason": stop_reason},
+        ),
+        async_mode,
+    )
+
+    assert (
+        response.choices[0].message.content,
+        response.choices[0].finish_reason,
+        response.usage.prompt_tokens,
+        response.usage.completion_tokens,
+        response.usage.total_tokens,
+    ) == ("Hi", stop_reason, 25, 2, 27)
+
+
+@pytest.mark.parametrize(
+    "unreported_counts",
+    [
+        pytest.param({}, id="omitted"),
+        pytest.param({"prompt_token_count": None, "generation_token_count": None}, id="null"),
+    ],
+)
+@pytest.mark.parametrize("async_mode", [False, True])
+@pytest.mark.asyncio
+async def test_llama_invoke_stream_without_provider_counts_still_estimates_usage(
+    _aws_test_credentials: None, async_mode: bool, unreported_counts: Mapping[str, object]
+) -> None:
+    response: Final = await _completed_llama_invoke_stream(
+        (
+            {"generation": "Hi", **unreported_counts},
+            {"generation": "", "stop_reason": "stop", **unreported_counts},
+        ),
+        async_mode,
+    )
+
+    assert response.choices[0].message.content == "Hi"
+    assert response.usage.prompt_tokens > 0, response.usage
+    assert response.usage.completion_tokens > 0, response.usage
+
+
+def _llama_client_chunks(events: Sequence[Mapping[str, object]]) -> list[object]:
+    stream: Final = b"".join(_bedrock_event_stream_frame(event) for event in events)
+    reply: Final = httpx.Response(200, content=stream, headers=_event_stream_headers())
+    chunks: Final = litellm.completion(
+        model="bedrock/invoke/meta.llama4-maverick-17b-instruct-v1:0",
+        messages=[{"role": "user", "content": "Say hi in one word"}],
+        aws_region_name="us-east-1",
+        stream=True,
+        stream_options={"include_usage": True},
+        client=HTTPHandler(client=httpx.Client(transport=httpx.MockTransport(lambda _request: reply))),
+    )
+    assert isinstance(chunks, CustomStreamWrapper)
+    return [
+        ([(choice.delta.content, choice.finish_reason) for choice in chunk.choices], _usage_counts(chunk))
+        for chunk in chunks
+    ]
+
+
+def _usage_counts(chunk: ModelResponseStream) -> tuple[int, int] | None:
+    usage: Final = chunk.get("usage")
+    assert usage is None or isinstance(usage, litellm.Usage), usage
+    return None if usage is None else (usage.prompt_tokens, usage.completion_tokens)
+
+
+@pytest.mark.parametrize("generation", ["", "Hi"])
+def test_llama_invoke_stream_reporting_stop_streams_like_one_that_reports_no_reason(
+    _aws_test_credentials: None, generation: str
+) -> None:
+    assert _llama_client_chunks([{"generation": generation, "stop_reason": "stop"}]) == _llama_client_chunks(
+        [{"generation": generation, "stop_reason": None}]
+    )
+
+
 def _unknown_event_frame() -> bytes:
     return _converse_event_frame("somethingBedrockAddedLater", {"message": _UPSTREAM_REJECTION})
 

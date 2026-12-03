@@ -9,6 +9,7 @@ LAZY_ATTRIBUTES: Final[Mapping[str, Mapping[str, tuple[str, str]]]] = MappingPro
         "litellm": MappingProxyType(
             {
                 "completion_cost": (".cost_calculator", "completion_cost"),
+                "Router": (".router", "Router"),
                 "anthropic_messages": (".messages.dispatch", "anthropic_messages"),
                 "anthropic_messages_handler": (".messages.dispatch", "anthropic_messages_handler"),
                 "_arealtime": (".realtime_api.main", "_arealtime"),
@@ -622,6 +623,10 @@ LAZY_ATTRIBUTES: Final[Mapping[str, Mapping[str, tuple[str, str]]]] = MappingPro
                 "SonioxAudioTranscriptionConfig": (
                     ".llms.soniox.audio_transcription.transformation",
                     "SonioxAudioTranscriptionConfig",
+                ),
+                "ZoomAIAudioTranscriptionConfig": (
+                    ".llms.zoom_ai.audio_transcription.transformation",
+                    "ZoomAIAudioTranscriptionConfig",
                 ),
                 "GuardrailItem": ("litellm.types.guardrails", "GuardrailItem"),
                 "DefaultTeamSSOParams": ("litellm.types.proxy.management_endpoints.ui_sso", "DefaultTeamSSOParams"),
