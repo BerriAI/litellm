@@ -21589,6 +21589,7 @@ _GENERAL_SETTINGS_CONFIG_LIST_FIELD_TYPES: Final[Mapping[str, str]] = MappingPro
         "return_wildcard_routes": "Boolean",
         "disable_spend_logs": "Boolean",
         "disable_error_logs": "Boolean",
+        "read_spend_logs_from_clickhouse": "Boolean",
         "store_prompts_in_spend_logs": "Boolean",
         "disable_requester_ip_address_logging": "Boolean",
         "disable_fallbacks_on_per_model_rate_limits": "Boolean",
