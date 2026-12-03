@@ -6019,8 +6019,22 @@ def _openai_choice_chunk(index: int, content: str | None, finish_reason: str | N
     }
 
 
+def _text_completion_choice_chunk(index: int, text: str, finish_reason: str | None) -> Mapping[str, object]:
+    return {
+        "id": "cmpl-cut",
+        "object": "text_completion",
+        "created": 1,
+        "model": "gpt-5.4-mini",
+        "choices": [{"index": index, "text": text, "finish_reason": finish_reason, "logprobs": None}],
+    }
+
+
 async def _drain_openai_stream_cut_after(
-    chunks: Sequence[Mapping[str, object]], logging_obj: Logging, sync_stream: bool
+    chunks: Sequence[Mapping[str, object]],
+    logging_obj: Logging,
+    sync_stream: bool,
+    custom_llm_provider: str = "openai",
+    cast_to: type[ChatCompletionChunk] | type[Completion] = ChatCompletionChunk,
 ) -> list[ModelResponseStream]:
     response: Final = httpx.Response(
         200,
@@ -6032,18 +6046,18 @@ async def _drain_openai_stream_cut_after(
         with OpenAI(api_key="unused") as client:
             return list(
                 CustomStreamWrapper(
-                    completion_stream=Stream(cast_to=ChatCompletionChunk, response=response, client=client),
+                    completion_stream=Stream(cast_to=cast_to, response=response, client=client),
                     model="gpt-5.4-mini",
                     logging_obj=logging_obj,
-                    custom_llm_provider="openai",
+                    custom_llm_provider=custom_llm_provider,
                 )
             )
     async with AsyncOpenAI(api_key="unused") as async_client:
         wrapper: Final = CustomStreamWrapper(
-            completion_stream=AsyncStream(cast_to=ChatCompletionChunk, response=response, client=async_client),
+            completion_stream=AsyncStream(cast_to=cast_to, response=response, client=async_client),
             model="gpt-5.4-mini",
             logging_obj=logging_obj,
-            custom_llm_provider="openai",
+            custom_llm_provider=custom_llm_provider,
         )
         return [chunk async for chunk in wrapper]
 
@@ -6085,6 +6099,40 @@ async def test_openai_two_choice_stream_reset_after_both_finish_ends_cleanly(
     }
     assert received[-1].choices[0].finish_reason == "stop"
 
+
+_TWO_TEXT_COMPLETION_CHOICES: Final = (
+    _text_completion_choice_chunk(0, "A", None),
+    _text_completion_choice_chunk(1, "B", None),
+    _text_completion_choice_chunk(0, "", "stop"),
+)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("sync_stream", [True, False], ids=["sync", "async"])
+@pytest.mark.parametrize("custom_llm_provider", ["text-completion-openai", "azure_text"])
+async def test_text_completion_stream_reset_before_second_choice_finishes_still_fails(
+    custom_llm_provider: str, sync_stream: bool, logging_obj: Logging
+) -> None:
+    with pytest.raises(MidStreamFallbackError):
+        _ = await _drain_openai_stream_cut_after(
+            _TWO_TEXT_COMPLETION_CHOICES, logging_obj, sync_stream, custom_llm_provider, Completion
+        )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("sync_stream", [True, False], ids=["sync", "async"])
+@pytest.mark.parametrize("custom_llm_provider", ["text-completion-openai", "azure_text"])
+async def test_text_completion_stream_reset_after_both_choices_finish_ends_cleanly(
+    custom_llm_provider: str, sync_stream: bool, logging_obj: Logging
+) -> None:
+    chunks: Final = (*_TWO_TEXT_COMPLETION_CHOICES, _text_completion_choice_chunk(1, "", "stop"))
+
+    received: Final = await _drain_openai_stream_cut_after(
+        chunks, logging_obj, sync_stream, custom_llm_provider, Completion
+    )
+
+    assert "".join(chunk.choices[0].delta.content or "" for chunk in received if chunk.choices) == "AB"
+    assert received[-1].choices[0].finish_reason == "stop"
 
 def test_openai_custom_tool_call_stream_deltas_survive_conversion(logging_obj: Logging):
     """
