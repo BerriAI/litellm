@@ -3433,6 +3433,7 @@ version = "11.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e75fe14a82d81e5f5af639997db37d8b96045938a7ac6ab18cdbe1c7467e05e1"
 dependencies = [
+ "aws-lc-rs",
  "base64 0.22.1",
  "ed25519-dalek",
  "getrandom 0.2.17",
@@ -3539,6 +3540,7 @@ version = "0.1.0"
 dependencies = [
  "aws-config",
  "aws-credential-types",
+ "aws-lc-rs",
  "aws-runtime",
  "aws-sdk-sts",
  "aws-sigv4",
@@ -3559,7 +3561,6 @@ dependencies = [
  "rstest",
  "serde",
  "serde_json",
- "sha2 0.10.9",
  "tempfile",
  "thiserror 2.0.21",
  "tokio",
@@ -3786,6 +3787,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "litellm-cache-redis"
+version = "0.1.0"
+dependencies = [
+ "litellm-cache",
+ "litellm-cache-response",
+ "litellm-redis-client",
+ "litellm-redis-testing",
+ "litellm-redis-types",
+ "rstest",
+ "serde_json",
+ "tokio",
+]
+
+[[package]]
 name = "litellm-cache-response"
 version = "0.1.0"
 dependencies = [
@@ -3978,6 +3993,7 @@ dependencies = [
 name = "litellm-callbacks-s3-log"
 version = "0.1.0"
 dependencies = [
+ "aws-lc-rs",
  "base64 0.22.1",
  "bytes",
  "futures-util",
@@ -4241,6 +4257,8 @@ dependencies = [
  "litellm-auth",
  "litellm-auth-aws",
  "litellm-auth-store",
+ "litellm-cache-redis",
+ "litellm-cache-response",
  "litellm-call-scope",
  "litellm-callbacks",
  "litellm-callbacks-budgets",

@@ -318,11 +318,18 @@ impl Sent {
 #[rstest]
 #[case::mixed_groups("mixed_groups")]
 #[case::honored_settings("honored_settings")]
+#[case::forward_client_headers("forward_client_headers")]
+#[case::forward_client_headers_with_provider_auth("forward_client_headers_with_provider_auth")]
+#[case::python_enforced_settings("python_enforced_settings")]
 #[case::allowed_routes("allowed_routes")]
 #[case::allowed_routes_unwritten("allowed_routes_unwritten")]
 #[case::allowed_ips("allowed_ips")]
 #[case::setting_for_every_request("setting_for_every_request")]
 #[case::setting_for_messages_only("setting_for_messages_only")]
+#[case::response_cache_redis("response_cache_redis")]
+#[case::response_cache_redis_unread("response_cache_redis_unread")]
+#[case::response_cache_other_types("response_cache_other_types")]
+#[case::response_cache_from_environment("response_cache_from_environment")]
 #[case::fallback_shapes("fallback_shapes")]
 #[case::drop_params_set("drop_params_set")]
 #[case::database("database")]
@@ -442,6 +449,7 @@ async fn admit_answers_each_request_as_its_scenario_says(#[case] name: &str) {
         &config,
         &state,
         stored_config(scenario.stored, scenario.held),
+        litellm_gateway::Companion::Python,
     ));
 
     let mut responses = Vec::with_capacity(scenario.requests.len());
@@ -522,6 +530,7 @@ general_settings:
         &config,
         &state,
         StoredConfig::Unused,
+        litellm_gateway::Companion::Python,
     ));
     let over = || {
         let admit = admit.clone();

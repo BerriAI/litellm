@@ -167,8 +167,8 @@ class AuthCacheStore:
     def has_local_team(self, key: AuthObject) -> bool:
         return self._handle.local_team_fields(key, (), None) is not None
 
-    def add_local_team_spend(self, key: AuthObject, delta: float) -> bool:
-        return self._handle.add_local_team_spend(key, delta)
+    def add_local_spend(self, key: AuthObject, delta: float) -> bool:
+        return self._handle.add_local_spend(key, delta)
 
     def get_local_by_key(self, key: str) -> object:
         return self._handle.get_local_by_key(key)

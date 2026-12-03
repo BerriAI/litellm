@@ -6,7 +6,7 @@ from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from types import MappingProxyType, SimpleNamespace
-from typing import Final
+from typing import Final, cast
 
 import pytest
 
@@ -165,6 +165,26 @@ async def test_a_failure_the_provider_billed_uses_up_the_key_model_budget():
         await limiter.is_key_within_model_budget(
             _key({MODEL_GROUP: {"max_budget": 0.0001, "budget_duration": "1d"}}), MODEL_GROUP
         )
+
+
+@pytest.mark.asyncio
+async def test_key_model_budget_is_charged_when_metadata_is_excluded_from_the_logging_payload():
+    limiter: Final = PROXY_VirtualKeyModelMaxBudgetLimiter(dual_cache=DualCache())
+    event: Final = _event("acompletion", CHAT_COST)
+    payload: Final = cast(Mapping[str, object], event["standard_logging_object"])
+    request_metadata: Final = cast(Mapping[str, Mapping[str, object]], event["litellm_params"])["metadata"]
+
+    await _log_success(
+        limiter,
+        {
+            **event,
+            "standard_logging_object": {key: value for key, value in payload.items() if key != "metadata"},
+            "litellm_params": {"metadata": {**request_metadata, **cast(Mapping[str, object], payload["metadata"])}},
+        },
+    )
+
+    assert await _spend(limiter, KEY_SPEND_KEY) == CHAT_COST
+    assert await _spend(limiter, USER_SPEND_KEY) == CHAT_COST
 
 
 @pytest.mark.asyncio

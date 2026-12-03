@@ -95,7 +95,11 @@ from litellm.llms.deepgram.common_utils import (
     deepgram_speak_requested_model,
     deepgram_speak_websocket_target,
 )
-from litellm.llms.fal_ai.cost_calculator import fal_ai_passthrough_cost, fal_ai_queue_base
+from litellm.llms.fal_ai.cost_calculator import (
+    fal_ai_passthrough_bills_from_result,
+    fal_ai_passthrough_cost,
+    fal_ai_queue_base,
+)
 from litellm.llms.nvidia_nim.passthrough.transformation import nvidia_nim_model_group_in_path
 from litellm.llms.openai.common_utils import OpenAIError as LiteLLMOpenAIError
 from litellm.llms.openai.common_utils import is_openai_agents_api_path, openai_api_resource
@@ -675,6 +679,29 @@ async def _enforce_gemini_passthrough_file_ownership(
     return hook if isinstance(hook, _ProviderFileListGuard) and lists_files else None
 
 
+def _is_batch_create(method: str, target_url: str) -> bool:
+    decoded_path: Final = _fully_decoded_path(httpx.URL(target_url).path)
+    return (
+        method.upper() == "POST"
+        and decoded_path is not None
+        and posixpath.normpath(decoded_path).lower().endswith("/batches")
+    )
+
+
+async def _enforce_batch_input_file_ownership(
+    request: Request, target_url: str, user_api_key_dict: UserAPIKeyAuth
+) -> None:
+    from litellm.proxy.proxy_server import proxy_logging_obj
+
+    hook: Final = proxy_logging_obj.get_proxy_hook("managed_files")
+    if not isinstance(hook, _ProviderFileAccessGuard) or not _is_batch_create(request.method, target_url):
+        return
+    body: Final = TypeAdapter(dict[str, object]).validate_python(await read_request_body(request))
+    input_file_id: Final = body.get("input_file_id")
+    if isinstance(input_file_id, str):
+        await hook.enforce_provider_file_access(input_file_id, user_api_key_dict)
+
+
 @router.api_route(
     "/gemini/{endpoint:path}",
     methods=["GET", "POST", "PUT", "DELETE", "PATCH"],
@@ -843,6 +870,7 @@ async def fal_ai_proxy_route(
     upstream_endpoint: Final = _fal_upstream_endpoint(updated_url)
     if (
         "/requests/" not in upstream_endpoint
+        and not fal_ai_passthrough_bills_from_result(upstream_endpoint)
         and fal_ai_passthrough_cost(upstream_endpoint, await read_request_body(request)) is None
     ):
         raise HTTPException(
@@ -4021,6 +4049,52 @@ async def openai_passthrough_poll_headers(base_target_url: str) -> Mapping[str, 
     return None if api_key is None else openai_api_key_headers(api_key)
 
 
+async def fal_ai_passthrough_poll_headers(base_target_url: str) -> Mapping[str, str] | None:
+    api_key: Final = passthrough_endpoint_router.get_credentials(custom_llm_provider="fal_ai", region_name=None)
+    return None if api_key is None else {"Authorization": f"Key {api_key}"}
+
+
+_VERTEX_INTERACTIONS_TARGET: Final = re.compile(
+    r"/projects/(?P<project>[^/]+)/locations/(?P<location>[^/]+)/interactions"
+)
+
+
+def _same_origin(url: httpx.URL, base_url: str) -> bool:
+    base: Final = httpx.URL(base_url)
+    return (url.scheme, url.host, url.port) == (base.scheme, base.host, base.port)
+
+
+def _is_vertex_interactions_host(url: httpx.URL, location: str) -> bool:
+    try:
+        return _same_origin(url, get_vertex_base_url(location))
+    except ValueError:
+        return False
+
+
+async def interactions_passthrough_poll_headers(url: httpx.URL) -> Mapping[str, str] | None:
+    vertex_target: Final = _VERTEX_INTERACTIONS_TARGET.search(url.path)
+    if vertex_target is None:
+        if not _same_origin(url, os.getenv("GEMINI_API_BASE") or "https://generativelanguage.googleapis.com"):
+            return None
+        gemini_api_key: Final = passthrough_endpoint_router.get_credentials(
+            custom_llm_provider=litellm.LlmProviders.GEMINI.value, region_name=None
+        )
+        return None if gemini_api_key is None else {"x-goog-api-key": gemini_api_key}
+    if not _is_vertex_interactions_host(url, vertex_target["location"]):
+        return None
+    vertex_credentials: Final = passthrough_endpoint_router.get_vertex_credentials(
+        project_id=vertex_target["project"], location=vertex_target["location"]
+    )
+    if vertex_credentials is None or vertex_credentials.vertex_project is None:
+        return None
+    access_token, _ = await VertexBase().ensure_access_token_async(
+        credentials=vertex_credentials.vertex_credentials,
+        project_id=vertex_credentials.vertex_project,
+        custom_llm_provider="vertex_ai_beta",
+    )
+    return {"authorization": f"Bearer {access_token}"}
+
+
 async def openai_passthrough_credential(base_target_url: str) -> str | None:
     static_api_key: Final = normalize_nonempty_secret_str(
         passthrough_endpoint_router.get_credentials(
@@ -4483,6 +4557,7 @@ class BaseOpenAIPassThroughHandler:
         extra_headers: Mapping[str, str] | None = None,
     ):
         updated_url: Final = BaseOpenAIPassThroughHandler.target_url(endpoint, base_target_url, custom_llm_provider)
+        await _enforce_batch_input_file_ownership(request, updated_url, user_api_key_dict)
 
         ## check for streaming
         is_streaming_request = False
