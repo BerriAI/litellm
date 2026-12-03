@@ -89,7 +89,7 @@ def test_fal_queue_submit_charges_and_polls_pass_through_free(gateway: Gateway, 
         ]
 
 
-def test_fal_queue_unit_priced_model_is_charged_on_the_result_from_reported_units(
+def test_fal_queue_unit_priced_job_is_settled_once_for_the_key_that_submitted_it(
     gateway: Gateway, tmp_path: Path
 ) -> None:
     model: Final = "tripo3d/h3.1/text-to-3d"
@@ -104,10 +104,10 @@ def test_fal_queue_unit_priced_model_is_charged_on_the_result_from_reported_unit
         if request.method == "POST":
             assert request.target == f"/{model}"
             assert json.loads(request.body) == request_body
-            return Reply(body=json.dumps({"request_id": "req-1", "status": "IN_QUEUE"}).encode())
-        if request.target == "/tripo3d/h3.1/requests/req-1/status":
+            return Reply(body=json.dumps({"request_id": "req-settle-1", "status": "IN_QUEUE"}).encode())
+        if request.target == "/tripo3d/h3.1/requests/req-settle-1/status":
             return Reply(body=json.dumps({"status": "COMPLETED"}).encode())
-        assert request.target == "/tripo3d/h3.1/requests/req-1"
+        assert request.target == "/tripo3d/h3.1/requests/req-settle-1"
         return Reply(body=json.dumps(result_body).encode(), headers={"x-fal-billable-units": str(units)})
 
     config: Final = tmp_path / "proxy_config.yaml"
@@ -129,47 +129,43 @@ def test_fal_queue_unit_priced_model_is_charged_on_the_result_from_reported_unit
             {"FAL_AI_QUEUE_API_BASE": wire.url, "FAL_AI_API_KEY": "synthetic-fal-key"},
             config=config,
         ) as candidate:
-            submit: Final = candidate.request("POST", f"/fal_ai/{model}", request_body)
+            submitter: Final = str(candidate.post("/key/generate", {})["key"])
+            fetcher: Final = str(candidate.post("/key/generate", {})["key"])
+            submit: Final = candidate.request("POST", f"/fal_ai/{model}", request_body, key=submitter)
             assert submit.status_code == 200, submit.text
-            status_response: Final = candidate.request("GET", "/fal_ai/tripo3d/h3.1/requests/req-1/status")
-            assert status_response.status_code == 200, status_response.text
-            result_response: Final = candidate.request("GET", "/fal_ai/tripo3d/h3.1/requests/req-1")
-            assert result_response.status_code == 200, result_response.text
-            assert json.loads(result_response.content) == result_body
-            free_rows: Final = eventually(
+            submit_call_id: Final = submit.headers["x-litellm-call-id"]
+            settled_rows: Final = eventually(
                 lambda: read_rows(
-                    'SELECT spend FROM "LiteLLM_SpendLogs" WHERE request_id=ANY(%s)',
-                    ([submit.headers["x-litellm-call-id"], status_response.headers["x-litellm-call-id"]],),
-                ),
-                lambda values: len(values) == 2,
-                seconds=70,
-            )
-            assert [float(row["spend"]) for row in free_rows] == [0.0, 0.0]
-            result_rows: Final = eventually(
-                lambda: read_rows(
-                    'SELECT spend FROM "LiteLLM_SpendLogs" WHERE request_id=%s',
-                    (result_response.headers["x-litellm-call-id"],),
+                    'SELECT spend, api_key, model FROM "LiteLLM_SpendLogs" WHERE request_id=%s',
+                    (f"{submit_call_id}_background_cost",),
                 ),
                 lambda values: len(values) == 1,
                 seconds=70,
             )
-            assert float(result_rows[0]["spend"]) == pytest.approx(units * unit_rate)
-            refetch_response: Final = candidate.request("GET", "/fal_ai/tripo3d/h3.1/requests/req-1")
-            assert refetch_response.status_code == 200, refetch_response.text
-            refetch_rows: Final = eventually(
+            assert float(settled_rows[0]["spend"]) == pytest.approx(units * unit_rate)
+            assert settled_rows[0]["model"] == model
+            fetches: Final = [
+                candidate.request("GET", "/fal_ai/tripo3d/h3.1/requests/req-settle-1", key=fetcher) for _ in range(2)
+            ]
+            assert [fetch.status_code for fetch in fetches] == [200, 200]
+            assert [json.loads(fetch.content) for fetch in fetches] == [result_body, result_body]
+            unbilled_rows: Final = eventually(
                 lambda: read_rows(
-                    'SELECT spend FROM "LiteLLM_SpendLogs" WHERE request_id=%s',
-                    (refetch_response.headers["x-litellm-call-id"],),
+                    'SELECT spend, api_key FROM "LiteLLM_SpendLogs" WHERE request_id=ANY(%s)',
+                    ([submit_call_id, *(fetch.headers["x-litellm-call-id"] for fetch in fetches)],),
                 ),
-                lambda values: len(values) == 1,
+                lambda values: len(values) == 3,
                 seconds=70,
             )
-            assert float(refetch_rows[0]["spend"]) == 0.0
+            assert [float(row["spend"]) for row in unbilled_rows] == [0.0, 0.0, 0.0]
+            submit_row: Final = next(row for row in unbilled_rows if row["api_key"] == settled_rows[0]["api_key"])
+            assert sum(row["api_key"] != submit_row["api_key"] for row in unbilled_rows) == 2
         assert [(request.method, request.target) for request in wire.drain()] == [
             ("POST", f"/{model}"),
-            ("GET", "/tripo3d/h3.1/requests/req-1/status"),
-            ("GET", "/tripo3d/h3.1/requests/req-1"),
-            ("GET", "/tripo3d/h3.1/requests/req-1"),
+            ("GET", "/tripo3d/h3.1/requests/req-settle-1/status"),
+            ("GET", "/tripo3d/h3.1/requests/req-settle-1"),
+            ("GET", "/tripo3d/h3.1/requests/req-settle-1"),
+            ("GET", "/tripo3d/h3.1/requests/req-settle-1"),
         ]
 
 

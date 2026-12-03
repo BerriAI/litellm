@@ -329,18 +329,11 @@ class TurnClaimStore(Protocol):
 
 
 class TurnClaims:
-    def __init__(
-        self,
-        shared_store: Callable[[], TurnClaimStore | None],
-        key_prefix: str = _TURN_CLAIM_KEY_PREFIX,
-        ttl_seconds: int = int(OPENAI_AGENTS_TURN_POLL_TIMEOUT_SECONDS),
-    ) -> None:
+    def __init__(self, shared_store: Callable[[], TurnClaimStore | None]) -> None:
         self._shared_store: Final = shared_store
-        self._key_prefix: Final = key_prefix
-        self._ttl_seconds: Final = ttl_seconds
         self._local: Final = InMemoryCache(
             max_size_in_memory=OPENAI_AGENTS_TURN_CLAIMS_MAX_SIZE,
-            default_ttl=ttl_seconds,
+            default_ttl=int(OPENAI_AGENTS_TURN_POLL_TIMEOUT_SECONDS),
         )
 
     async def claim(self, turn_id: str, claimant: str) -> bool:
@@ -370,7 +363,7 @@ class TurnClaims:
         if store is None:
             return None
         try:
-            return await store.async_get_cache(f"{self._key_prefix}{turn_id}")
+            return await store.async_get_cache(_claim_key(turn_id))
         except Exception as e:  # noqa: BLE001  # a Redis outage leaves the turn to claim(), which falls back to this worker
             verbose_proxy_logger.warning("OpenAI Agents passthrough: reading a shared turn claim failed: %s", e)
             return None
@@ -380,14 +373,18 @@ class TurnClaims:
         store: Final = self._shared_store()
         if store is None:
             return claimant
-        key: Final = f"{self._key_prefix}{turn_id}"
+        key: Final = _claim_key(turn_id)
         try:
-            _ = await store.async_set_cache(key, claimant, nx=True, ttl=self._ttl_seconds)
+            _ = await store.async_set_cache(key, claimant, nx=True, ttl=int(OPENAI_AGENTS_TURN_POLL_TIMEOUT_SECONDS))
             stored: Final = await store.async_get_cache(key)
         except Exception as e:  # noqa: BLE001  # a Redis outage keeps the claim in this worker, as DualCache's writes do
             verbose_proxy_logger.warning("OpenAI Agents passthrough: shared turn claim failed, claiming locally: %s", e)
             return claimant
         return claimant if stored is None else stored
+
+
+def _claim_key(turn_id: str) -> str:
+    return f"{_TURN_CLAIM_KEY_PREFIX}{turn_id}"
 
 
 def _coordination_redis() -> TurnClaimStore | None:

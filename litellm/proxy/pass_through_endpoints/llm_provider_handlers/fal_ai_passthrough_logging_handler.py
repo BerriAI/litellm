@@ -7,7 +7,6 @@ import httpx
 
 import litellm
 from litellm._logging import verbose_proxy_logger
-from litellm.constants import FAL_AI_RESULT_CLAIM_TTL_SECONDS
 from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
 from litellm.llms.fal_ai.cost_calculator import (
     fal_ai_passthrough_cost,
@@ -15,10 +14,6 @@ from litellm.llms.fal_ai.cost_calculator import (
     fal_ai_queue_base,
 )
 from litellm.proxy._types import PassThroughEndpointLoggingTypedDict
-from litellm.proxy.pass_through_endpoints.llm_provider_handlers.openai_agents_turn_billing import (
-    TurnClaims,
-    TurnClaimStore,
-)
 from litellm.types.utils import ImageObject, ImageResponse
 
 FAL_AI_PROVIDER: Final[str] = litellm.LlmProviders.FAL_AI.value
@@ -43,27 +38,6 @@ def _is_result_path(upstream_path: str) -> bool:
     return bool(request_path) and "/" not in request_path
 
 
-def _coordination_redis() -> TurnClaimStore | None:
-    from litellm.proxy.proxy_server import redis_usage_cache
-
-    return redis_usage_cache
-
-
-_result_claims: Final = TurnClaims(
-    shared_store=_coordination_redis, key_prefix="fal_ai_result_claim:", ttl_seconds=FAL_AI_RESULT_CLAIM_TTL_SECONDS
-)
-
-
-async def fal_ai_result_billed_before(url_route: str, response_headers: Mapping[str, str], call_id: str) -> bool:
-    """Fal repeats the billable units on every fetch of a result it charged once, so only the first fetch bills."""
-    upstream_path: Final = _upstream_path(url_route)
-    if not _is_result_path(upstream_path):
-        return False
-    if fal_ai_passthrough_result_cost(upstream_path.partition("/requests/")[0], response_headers) is None:
-        return False
-    return not await _result_claims.claim(upstream_path, call_id)
-
-
 class FalAIPassthroughLoggingHandler:
     @staticmethod
     def is_fal_ai_route(url_route: str, custom_llm_provider: str | None) -> bool:
@@ -77,12 +51,14 @@ class FalAIPassthroughLoggingHandler:
         url_route: str,
         kwargs: Mapping[str, object],
         response_headers: Mapping[str, str] = MappingProxyType({}),
-        result_billed_before: bool = False,
+        settles_job: bool = False,
     ) -> PassThroughEndpointLoggingTypedDict:
         upstream_path: Final = _upstream_path(url_route)
-        model: Final = upstream_path.partition("/requests/")[0]
+        app: Final = upstream_path.partition("/requests/")[0]
+        submitted_model: Final = request_body.get("model")
+        model: Final = submitted_model if settles_job and isinstance(submitted_model, str) else app
         is_submit: Final = "/requests/" not in upstream_path
-        is_result: Final = _is_result_path(upstream_path) and not result_billed_before
+        is_result: Final = settles_job and _is_result_path(upstream_path)
         response: Final = ImageResponse(
             data=tuple(
                 ImageObject(url=url)
@@ -94,7 +70,7 @@ class FalAIPassthroughLoggingHandler:
         response_cost: Final = (
             fal_ai_passthrough_cost(model, request_body)
             if is_submit
-            else fal_ai_passthrough_result_cost(model, response_headers)
+            else fal_ai_passthrough_result_cost(app, response_headers)
             if is_result
             else None
         )

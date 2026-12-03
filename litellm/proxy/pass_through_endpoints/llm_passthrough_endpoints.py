@@ -4026,6 +4026,11 @@ async def openai_passthrough_poll_headers(base_target_url: str) -> Mapping[str, 
     return None if api_key is None else openai_api_key_headers(api_key)
 
 
+async def fal_ai_passthrough_poll_headers(base_target_url: str) -> Mapping[str, str] | None:
+    api_key: Final = passthrough_endpoint_router.get_credentials(custom_llm_provider="fal_ai", region_name=None)
+    return None if api_key is None else {"Authorization": f"Key {api_key}"}
+
+
 _VERTEX_INTERACTIONS_TARGET: Final = re.compile(
     r"/projects/(?P<project>[^/]+)/locations/(?P<location>[^/]+)/interactions"
 )
