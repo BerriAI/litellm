@@ -2676,10 +2676,6 @@ if MCP_AVAILABLE:
                     await forbidden_response(scope, receive, send)
                     return
 
-            # The standalone stream only carries list_changed from the legacy listener: progress
-            # and relayed elicitation name their originating request and travel on its POST
-            # stream, and without an event store there is nothing to resume. Refusing it frees the
-            # connection each pre-2026-07-28 session would otherwise hold per mounted server.
             if not MCP_STANDALONE_SSE_ENABLED and (scope.get("method") or "").upper() == "GET":
                 await JSONResponse(
                     status_code=405,
