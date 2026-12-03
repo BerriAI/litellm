@@ -4816,18 +4816,6 @@ fresh = "hours72"
 [[evidence]]
 id = "g07-03"
 rows = [
-  "A2-g07:POST [/v1]/rag/query",
-]
-tests = [
-  "api_http::rag_routes::a_query_without_a_key_is_401_on_both_paths",
-  "api_http::rag_routes::a_body_that_is_not_a_retrieval_query_is_400_on_both_paths_before_the_pipeline_runs",
-]
-kind = "local"
-fresh = "hours72"
-
-[[evidence]]
-id = "g07-04"
-rows = [
   "A2-g07:POST /search_tools",
   "A2-g07:GET /search_tools/list",
   "A2-g07:DELETE /search_tools/{search_tool_id}",
@@ -4841,7 +4829,7 @@ kind = "local"
 fresh = "hours72"
 
 [[evidence]]
-id = "g07-05"
+id = "g07-04"
 rows = [
   "A2-g07:POST /search_tools/test_connection",
 ]
@@ -4852,7 +4840,7 @@ kind = "local"
 fresh = "hours72"
 
 [[evidence]]
-id = "g07-06"
+id = "g07-05"
 rows = [
   "A2-g07:GET /search_tools/ui/available_providers",
 ]
@@ -4866,14 +4854,10 @@ fresh = "hours72"
 id = "g08-01"
 rows = [
   "A2-g08:GET [/v1]/assistants",
-  "A2-g08:POST [/v1]/assistants",
   "A2-g08:GET [/v1]/containers",
-  "A2-g08:POST [/v1]/containers",
   "A2-g08:GET /v1/evals",
-  "A2-g08:POST /v1/evals",
   "A2-g08:POST /v1/evals/{eval_id}",
   "A2-g08:POST /v1/evals/{eval_id}/runs",
-  "A2-g08:POST [/v1]/threads",
   "A2-g08:POST [/v1]/threads/{thread_id}/messages",
 ]
 tests = [
@@ -4898,17 +4882,6 @@ rows = [
 ]
 tests = [
   "api_http::resources_routes::legacy_per_provider_alias_routes_resolve_to_same_handler",
-]
-kind = "local"
-fresh = "hours72"
-
-[[evidence]]
-id = "g08-03"
-rows = [
-  "A2-g08:POST [/v1]/threads/{thread_id}/runs",
-]
-tests = [
-  "server::p4_wiring::interaction_and_run_routes_authenticate_refuse_bad_bodies_and_hide_unknown_ids",
 ]
 kind = "local"
 fresh = "hours72"
