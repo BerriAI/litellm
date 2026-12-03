@@ -1715,6 +1715,55 @@ def test_streamed_logprobs_on_a_chunk_without_text_still_reach_the_done_events()
     assert [logprob["token"] for logprob in completed["response"]["output"][0]["content"][0]["logprobs"]] == tokens
 
 
+def test_streamed_logprobs_on_chat_chunks_without_text_reach_the_done_events_through_the_chat_stream() -> None:
+    logging_obj: Final = Logging(
+        model="qwen4-max",
+        messages=[{"role": "user", "content": "Reply with three different emoji and nothing else."}],
+        stream=True,
+        call_type="completion",
+        start_time=1.0,
+        litellm_call_id="logprobs-without-text",
+        function_id="test",
+    )
+    logging_obj.update_environment_variables(
+        litellm_params={}, optional_params={}, model="qwen4-max", custom_llm_provider="fireworks_ai"
+    )
+    chat_stream: Final = CustomStreamWrapper(
+        completion_stream=ModelResponseListIterator(
+            model_responses=[
+                _logprobs_chunk("", -0.75, token="bytes:\\xf0\\x9f"),
+                _logprobs_chunk("", -0.5, token="bytes:\\x8c\\x9f"),
+                _logprobs_chunk("\U0001f31f", -0.25),
+                _logprobs_chunk("", -0.75, token="bytes:\\xf0\\x9f"),
+                _logprobs_chunk("\U0001f388", -0.25, finish_reason="stop"),
+            ]
+        ),
+        model="qwen4-max",
+        logging_obj=logging_obj,
+        custom_llm_provider="fireworks_ai",
+    )
+    events: Final = [
+        event.model_dump(mode="json")
+        for event in LiteLLMCompletionStreamingIterator(
+            model="qwen4-max",
+            litellm_custom_stream_wrapper=chat_stream,
+            request_input="Reply with three different emoji and nothing else.",
+            responses_api_request={},
+            custom_llm_provider="fireworks_ai",
+        )
+    ]
+    tokens: Final = ["bytes:\\xf0\\x9f", "bytes:\\x8c\\x9f", "\U0001f31f", "bytes:\\xf0\\x9f", "\U0001f388"]
+
+    done: Final = next(event for event in events if event["type"] == "response.output_text.done")
+    part_done: Final = next(event for event in events if event["type"] == "response.content_part.done")
+    completed: Final = next(event for event in events if event["type"] == "response.completed")
+
+    assert done["text"] == "\U0001f31f\U0001f388"
+    assert [logprob["token"] for logprob in done["logprobs"]] == tokens
+    assert [logprob["token"] for logprob in part_done["part"]["logprobs"]] == tokens
+    assert [logprob["token"] for logprob in completed["response"]["output"][0]["content"][0]["logprobs"]] == tokens
+
+
 def test_streamed_answer_logprobs_stay_off_the_reasoning_item_in_the_completed_snapshot() -> None:
     events: Final = [
         event.model_dump(mode="json")

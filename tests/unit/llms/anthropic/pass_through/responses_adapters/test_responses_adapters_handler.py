@@ -1527,7 +1527,11 @@ def test_a_sync_streamed_create_on_an_openai_model_is_read_with_a_plain_for_loop
         "event: message_delta",
         "event: message_stop",
     ]
-    assert json.loads(frames[1].split("data: ", 1)[1])["usage"] == {"input_tokens": 3, "output_tokens": 4}
+    assert json.loads(frames[1].split("data: ", 1)[1])["usage"] == {
+        "input_tokens": 3,
+        "output_tokens": 4,
+        "output_tokens_details": {"thinking_tokens": 0},
+    }
 
 
 @pytest.mark.parametrize(

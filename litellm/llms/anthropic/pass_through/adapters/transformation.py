@@ -1872,12 +1872,8 @@ class LiteLLMAnthropicMessagesAdapter:
             usage_delta["cache_creation_input_tokens"] = cache_creation_input_tokens
         if cache_read_input_tokens > 0:
             usage_delta["cache_read_input_tokens"] = cache_read_input_tokens
-        reasoning_tokens: Final = cls._get_reasoning_tokens(usage)
-        usage_with_thinking: Final = (
-            usage_delta
-            | UsageDelta(output_tokens_details=UsageDeltaOutputTokensDetails(thinking_tokens=reasoning_tokens))
-            if reasoning_tokens > 0
-            else usage_delta
+        usage_with_thinking: Final = usage_delta | UsageDelta(
+            output_tokens_details=UsageDeltaOutputTokensDetails(thinking_tokens=cls._get_reasoning_tokens(usage))
         )
         if web_search_requests > 0:
             return UsageDelta(
