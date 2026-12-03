@@ -3011,6 +3011,81 @@ async def test_aggregate_step_up_requires_the_upstream_grant_without_narrowing_g
 
 
 @pytest.mark.asyncio
+async def test_aggregate_step_up_combines_existing_vendor_scopes_with_challenged_scopes():
+    from unittest.mock import AsyncMock, patch
+
+    from litellm.proxy.mcp_server.gateway_dcr_flow import describe_connect_flow
+
+    client_id = (await _register([REDIRECT_URI]))["client_id"]
+    server = _scoped_mcp_server()
+    encoded = f"litellm:mcp_scope:{server.server_id.encode().hex()}:{b'tools.write'.hex()}"
+    response = _scoped_authorize(client_id, "https://llm.example.com/mcp", scope=encoded)
+    handle = parse_qs(urlparse(response.headers["location"]).query)["connect_flow"][0]
+    cookie_header = response.headers["set-cookie"].split(";", 1)[0]
+    page_request = Request(
+        {
+            "type": "http",
+            "method": "GET",
+            "path": "/authorize/flow",
+            "headers": [(b"cookie", cookie_header.encode())],
+            "query_string": f"flow={handle}".encode(),
+            "scheme": "https",
+            "server": ("llm.example.com", 443),
+        }
+    )
+    with patch(_MANAGER_PATCH) as manager:
+        manager.get_mcp_server_by_id.return_value = server
+        described = await describe_connect_flow(
+            request=page_request,
+            flow_handle=handle,
+            session_user_id="u1",
+            lookup_vendor_credential=AsyncMock(return_value="absent"),
+            lookup_server_reachability=AsyncMock(return_value=True),
+            lookup_vendor_scopes=AsyncMock(return_value=("tools.read",)),
+        )
+    assert json.loads(described.body)["connected"] is False
+    assert json.loads(described.body)["requested_scopes"] == ["tools.read", "tools.write"]
+
+
+@pytest.mark.asyncio
+async def test_aggregate_step_up_wildcard_skips_existing_vendor_scopes() -> None:
+    from unittest.mock import AsyncMock, patch
+
+    from litellm.proxy.mcp_server.gateway_dcr_flow import describe_connect_flow
+
+    client_id = (await _register([REDIRECT_URI]))["client_id"]
+    server = _scoped_mcp_server()
+    encoded = f"litellm:mcp_scope:{server.server_id.encode().hex()}:{b'mcp_all'.hex()}"
+    response = _scoped_authorize(client_id, "https://llm.example.com/mcp", scope=encoded)
+    handle = parse_qs(urlparse(response.headers["location"]).query)["connect_flow"][0]
+    cookie_header = response.headers["set-cookie"].split(";", 1)[0]
+    page_request = Request(
+        {
+            "type": "http",
+            "method": "GET",
+            "path": "/authorize/flow",
+            "headers": [(b"cookie", cookie_header.encode())],
+            "query_string": f"flow={handle}".encode(),
+            "scheme": "https",
+            "server": ("llm.example.com", 443),
+        }
+    )
+    lookup_scopes = AsyncMock(return_value=("tools.read", "tools.admin"))
+    with patch(_MANAGER_PATCH) as manager:
+        manager.get_mcp_server_by_id.return_value = server
+        described = await describe_connect_flow(
+            request=page_request,
+            flow_handle=handle,
+            session_user_id="u1",
+            lookup_vendor_credential=AsyncMock(return_value="absent"),
+            lookup_server_reachability=AsyncMock(return_value=True),
+            lookup_vendor_scopes=lookup_scopes,
+        )
+    assert json.loads(described.body)["requested_scopes"] == ["mcp_all"]
+    lookup_scopes.assert_not_awaited()
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize(
     "scope",
     [
