@@ -651,13 +651,23 @@ def test_openai_gpt_4_series_aliases_retire_with_their_snapshots(path: Path, ali
     assert snapshot_dates == {_ShutdownRow.model_validate(prices[alias]).deprecation_date}
 
 
-# Mistral's 2026-11-30 retirement notice, aliases from https://api.mistral.ai/v1/models read 2026-12-02,
-# mistral-large-3 being Mistral Large 3 per its row's source card
+# Mistral's 2026-11-30 retirement notice, aliases from https://api.mistral.ai/v1/models read 2026-12-03
 MISTRAL_RETIRING_MODEL_ALIASES: Final = MappingProxyType(
     {
-        "mistral/mistral-large-2512": ("mistral/mistral-large-3",),
-        "mistral/mistral-medium-3-5": ("mistral/mistral-medium-3.5", "mistral/mistral-medium-2604"),
-        "mistral/voxtral-mini-transcribe-realtime-2602": ("mistral/voxtral-mini-realtime-2602",),
+        "mistral/mistral-medium-3-5": (
+            "mistral/mistral-medium-latest",
+            "mistral/mistral-medium",
+            "mistral/mistral-medium-3.5",
+            "mistral/mistral-medium-3",
+            "mistral/mistral-medium-2604",
+            "mistral/mistral-vibe-cli-latest",
+            "mistral/mistral-vibe-cli-with-tools",
+            "mistral/magistral-medium-latest",
+        ),
+        "mistral/voxtral-mini-transcribe-realtime-2602": (
+            "mistral/voxtral-mini-realtime-2602",
+            "mistral/voxtral-mini-realtime-latest",
+        ),
     }
 )
 
