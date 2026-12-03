@@ -203,7 +203,7 @@ async def _call_azure_job_api(operation: str, is_async: bool, call_kwargs: Mappi
 @pytest.mark.parametrize("credentials, bearer_token", _AZURE_ENTRA_ONLY_CREDENTIALS)
 @pytest.mark.parametrize("operation, method, path, answer", _AZURE_JOB_CALLS)
 @pytest.mark.parametrize("is_async", [True, False], ids=["async", "sync"])
-async def test_azure_fine_tuning_job_calls_authenticate_with_entra_credentials_passed_as_kwargs(
+async def test_azure_fine_tuning_job_calls_authenticate_with_entra_credentials_over_an_env_api_key(
     is_async: bool,
     operation: str,
     method: str,
@@ -217,6 +217,7 @@ async def test_azure_fine_tuning_job_calls_authenticate_with_entra_credentials_p
 ) -> None:
     for env_var in _AZURE_CREDENTIAL_ENV_VARS:
         monkeypatch.delenv(env_var, raising=False)
+    monkeypatch.setenv("AZURE_API_KEY", "stale-env-key")
     monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
     monkeypatch.setattr("azure.identity.ClientSecretCredential", _EntraClientSecretCredential)
     api_base: Final = f"https://{request.node.callspec.id.lower()}.openai.azure.test"
@@ -231,4 +232,6 @@ async def test_azure_fine_tuning_job_calls_authenticate_with_entra_credentials_p
     )
 
     assert job_ids == ("ftjob-abc123",)
-    assert {call.request.headers["authorization"] for call in azure_route.calls} == {f"Bearer {bearer_token}"}
+    assert {
+        (call.request.headers.get("authorization"), call.request.headers.get("api-key")) for call in azure_route.calls
+    } == {(f"Bearer {bearer_token}", None)}

@@ -23,6 +23,7 @@ import litellm
 from litellm._logging import verbose_logger
 from litellm.litellm_core_utils.core_helpers import as_str_mapping, float_of, require_attributes
 from litellm.litellm_core_utils.get_litellm_params import get_litellm_params
+from litellm.llms.azure.common_utils import get_azure_credentials
 from litellm.llms.azure.fine_tuning.handler import AzureOpenAIFineTuningAPI
 from litellm.llms.openai.fine_tuning.handler import OpenAIFineTuningAPI
 from litellm.llms.vertex_ai.fine_tuning.handler import VertexFineTuningAPI
@@ -255,16 +256,12 @@ def create_fine_tuning_job(
             )
         # Azure OpenAI
         elif custom_llm_provider == "azure":
-            api_base = optional_params.api_base or litellm.api_base or get_secret_str("AZURE_API_BASE")
-
-            api_version = optional_params.api_version or litellm.api_version or get_secret_str("AZURE_API_VERSION")
-
-            api_key = (
-                optional_params.api_key
-                or litellm.api_key
-                or litellm.azure_key
-                or get_secret_str("AZURE_OPENAI_API_KEY")
-                or get_secret_str("AZURE_API_KEY")
+            azure_litellm_params: Final = _LITELLM_PARAMS.validate_python(get_litellm_params(**kwargs))
+            azure_creds: Final = get_azure_credentials(
+                api_base=optional_params.api_base,
+                api_key=optional_params.api_key,
+                api_version=optional_params.api_version,
+                litellm_params=azure_litellm_params,
             )
 
             stored_extra_body: Final = optional_params.get("extra_body", {})
@@ -291,15 +288,15 @@ def create_fine_tuning_job(
                 create_fine_tuning_job_data_dict["extra_body"] = azure_extra_body
 
             response = azure_fine_tuning_apis_instance.create_fine_tuning_job(
-                api_base=api_base,
-                api_key=api_key,
-                api_version=api_version,
+                api_base=azure_creds.api_base,
+                api_key=azure_creds.api_key,
+                api_version=azure_creds.api_version,
                 create_fine_tuning_job_data=create_fine_tuning_job_data_dict,
                 timeout=timeout,
                 max_retries=optional_params.max_retries,
                 _is_async=_is_async,
                 organization=optional_params.organization,
-                litellm_params=_LITELLM_PARAMS.validate_python(get_litellm_params(**kwargs)),
+                litellm_params=azure_litellm_params,
             )
         elif custom_llm_provider == "vertex_ai":
             api_base = optional_params.api_base or ""
@@ -456,16 +453,12 @@ def cancel_fine_tuning_job(
             )
         # Azure OpenAI
         elif custom_llm_provider == "azure":
-            api_base = optional_params.api_base or litellm.api_base or get_secret_str("AZURE_API_BASE")
-
-            api_version = optional_params.api_version or litellm.api_version or get_secret_str("AZURE_API_VERSION")
-
-            api_key = (
-                optional_params.api_key
-                or litellm.api_key
-                or litellm.azure_key
-                or get_secret_str("AZURE_OPENAI_API_KEY")
-                or get_secret_str("AZURE_API_KEY")
+            azure_litellm_params: Final = _LITELLM_PARAMS.validate_python(get_litellm_params(**kwargs))
+            azure_creds: Final = get_azure_credentials(
+                api_base=optional_params.api_base,
+                api_key=optional_params.api_key,
+                api_version=optional_params.api_version,
+                litellm_params=azure_litellm_params,
             )
 
             stored_extra_body: Final = optional_params.get("extra_body", {})
@@ -473,15 +466,15 @@ def cancel_fine_tuning_job(
                 require_attributes(stored_extra_body, _PopsKeys, "pop").pop("azure_ad_token", None)
 
             response = azure_fine_tuning_apis_instance.cancel_fine_tuning_job(
-                api_base=api_base,
-                api_key=api_key,
-                api_version=api_version,
+                api_base=azure_creds.api_base,
+                api_key=azure_creds.api_key,
+                api_version=azure_creds.api_version,
                 fine_tuning_job_id=fine_tuning_job_id,
                 timeout=timeout,
                 max_retries=optional_params.max_retries,
                 _is_async=_is_async,
                 organization=optional_params.organization,
-                litellm_params=_LITELLM_PARAMS.validate_python(get_litellm_params(**kwargs)),
+                litellm_params=azure_litellm_params,
             )
         else:
             raise litellm.exceptions.BadRequestError(
@@ -614,16 +607,12 @@ def list_fine_tuning_jobs(
             )
         # Azure OpenAI
         elif custom_llm_provider == "azure":
-            api_base = optional_params.api_base or litellm.api_base or get_secret_str("AZURE_API_BASE")
-
-            api_version = optional_params.api_version or litellm.api_version or get_secret_str("AZURE_API_VERSION")
-
-            api_key = (
-                optional_params.api_key
-                or litellm.api_key
-                or litellm.azure_key
-                or get_secret_str("AZURE_OPENAI_API_KEY")
-                or get_secret_str("AZURE_API_KEY")
+            azure_litellm_params: Final = _LITELLM_PARAMS.validate_python(get_litellm_params(**kwargs))
+            azure_creds: Final = get_azure_credentials(
+                api_base=optional_params.api_base,
+                api_key=optional_params.api_key,
+                api_version=optional_params.api_version,
+                litellm_params=azure_litellm_params,
             )
 
             stored_extra_body: Final = optional_params.get("extra_body", {})
@@ -631,16 +620,16 @@ def list_fine_tuning_jobs(
                 require_attributes(stored_extra_body, _PopsKeys, "pop").pop("azure_ad_token", None)
 
             response = azure_fine_tuning_apis_instance.list_fine_tuning_jobs(
-                api_base=api_base,
-                api_key=api_key,
-                api_version=api_version,
+                api_base=azure_creds.api_base,
+                api_key=azure_creds.api_key,
+                api_version=azure_creds.api_version,
                 after=after,
                 limit=limit,
                 timeout=timeout,
                 max_retries=optional_params.max_retries,
                 _is_async=_is_async,
                 organization=optional_params.organization,
-                litellm_params=_LITELLM_PARAMS.validate_python(get_litellm_params(**kwargs)),
+                litellm_params=azure_litellm_params,
             )
         else:
             raise litellm.exceptions.BadRequestError(
@@ -755,16 +744,12 @@ def retrieve_fine_tuning_job(
             )
         # Azure OpenAI
         elif custom_llm_provider == "azure":
-            api_base = optional_params.api_base or litellm.api_base or get_secret_str("AZURE_API_BASE")
-
-            api_version = optional_params.api_version or litellm.api_version or get_secret_str("AZURE_API_VERSION")
-
-            api_key = (
-                optional_params.api_key
-                or litellm.api_key
-                or litellm.azure_key
-                or get_secret_str("AZURE_OPENAI_API_KEY")
-                or get_secret_str("AZURE_API_KEY")
+            azure_litellm_params: Final = _LITELLM_PARAMS.validate_python(get_litellm_params(**kwargs))
+            azure_creds: Final = get_azure_credentials(
+                api_base=optional_params.api_base,
+                api_key=optional_params.api_key,
+                api_version=optional_params.api_version,
+                litellm_params=azure_litellm_params,
             )
 
             stored_extra_body: Final = optional_params.get("extra_body", {})
@@ -772,15 +757,15 @@ def retrieve_fine_tuning_job(
                 require_attributes(stored_extra_body, _PopsKeys, "pop").pop("azure_ad_token", None)
 
             response = azure_fine_tuning_apis_instance.retrieve_fine_tuning_job(
-                api_base=api_base,
-                api_key=api_key,
-                api_version=api_version,
+                api_base=azure_creds.api_base,
+                api_key=azure_creds.api_key,
+                api_version=azure_creds.api_version,
                 fine_tuning_job_id=fine_tuning_job_id,
                 timeout=timeout,
                 max_retries=optional_params.max_retries,
                 _is_async=_is_async,
                 organization=optional_params.organization,
-                litellm_params=_LITELLM_PARAMS.validate_python(get_litellm_params(**kwargs)),
+                litellm_params=azure_litellm_params,
             )
         else:
             raise litellm.exceptions.BadRequestError(

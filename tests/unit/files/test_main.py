@@ -523,14 +523,68 @@ async def _read_azure_files(operation: str, sync_mode: bool, call_kwargs: Mappin
             return tuple(file.id for file in (await litellm.afile_list(**call_kwargs)).data)
 
 
+_AZURE_FILE_CALLS: Final = (
+    pytest.param(
+        "create", "POST", "/openai/files", lambda: httpx.Response(200, json=dict(_FINE_TUNE_FILE_JSON)), id="create"
+    ),
+    pytest.param(
+        "retrieve",
+        "GET",
+        "/openai/files/file-abc123",
+        lambda: httpx.Response(200, json=dict(_FINE_TUNE_FILE_JSON)),
+        id="retrieve",
+    ),
+    pytest.param(
+        "delete",
+        "DELETE",
+        "/openai/files/file-abc123",
+        lambda: httpx.Response(200, json={"id": "file-abc123", "object": "file", "deleted": True}),
+        id="delete",
+    ),
+    pytest.param(
+        "list",
+        "GET",
+        "/openai/files",
+        lambda: httpx.Response(200, json={"object": "list", "data": [dict(_FINE_TUNE_FILE_JSON)]}),
+        id="list",
+    ),
+    pytest.param(
+        "content",
+        "GET",
+        "/openai/files/file-abc123/content",
+        lambda: httpx.Response(200, content=_FILE_BODY),
+        id="content",
+    ),
+)
+
+
+async def _call_azure_files(operation: str, sync_mode: bool, call_kwargs: Mapping[str, object]) -> None:
+    match operation, sync_mode:
+        case "create", True:
+            litellm.create_file(file=("mydata.jsonl", _FILE_BODY), purpose="fine-tune", **call_kwargs)
+        case "create", False:
+            await litellm.acreate_file(file=("mydata.jsonl", _FILE_BODY), purpose="fine-tune", **call_kwargs)
+        case "delete", True:
+            litellm.file_delete(file_id="file-abc123", **call_kwargs)
+        case "delete", False:
+            await litellm.afile_delete(file_id="file-abc123", **call_kwargs)
+        case "content", True:
+            litellm.file_content(file_id="file-abc123", **call_kwargs)
+        case "content", False:
+            await litellm.afile_content(file_id="file-abc123", **call_kwargs)
+        case _:
+            await _read_azure_files(operation, sync_mode, call_kwargs)
+
+
 @pytest.mark.parametrize("credentials, bearer_token", _AZURE_ENTRA_ONLY_CREDENTIALS)
-@pytest.mark.parametrize("operation, path, answer", _AZURE_FILE_READS)
+@pytest.mark.parametrize("operation, method, path, answer", _AZURE_FILE_CALLS)
 @pytest.mark.parametrize("sync_mode", [True, False], ids=["sync", "async"])
-async def test_azure_file_reads_authenticate_with_entra_credentials_passed_as_kwargs(
+async def test_azure_file_calls_authenticate_with_entra_credentials_over_an_env_api_key(
     sync_mode: bool,
     operation: str,
+    method: str,
     path: str,
-    answer: Mapping[str, object],
+    answer: Callable[[], httpx.Response],
     credentials: Mapping[str, str],
     bearer_token: str,
     request: pytest.FixtureRequest,
@@ -539,26 +593,28 @@ async def test_azure_file_reads_authenticate_with_entra_credentials_passed_as_kw
 ):
     for env_var in _AZURE_CREDENTIAL_ENV_VARS:
         monkeypatch.delenv(env_var, raising=False)
+    monkeypatch.setenv("AZURE_API_KEY", "stale-env-key")
     monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
     monkeypatch.setattr("azure.identity.ClientSecretCredential", _EntraClientSecretCredential)
     api_base: Final = f"https://{request.node.callspec.id.lower()}.openai.azure.test"
-    azure_route: Final = respx_mock.get(f"{api_base}{path}", params={"api-version": _AZURE_FILES_API_VERSION}).respond(
-        200, json=answer
-    )
+    azure_route: Final = respx_mock.route(
+        method=method, url=f"{api_base}{path}", params={"api-version": _AZURE_FILES_API_VERSION}
+    ).mock(side_effect=lambda _: answer())
 
-    file_ids: Final = await _read_azure_files(
+    await _call_azure_files(
         operation,
         sync_mode,
         {"custom_llm_provider": "azure", "api_base": api_base, "api_version": _AZURE_FILES_API_VERSION, **credentials},
     )
 
-    assert file_ids == ("file-abc123",)
-    assert {call.request.headers["authorization"] for call in azure_route.calls} == {f"Bearer {bearer_token}"}
+    assert {
+        (call.request.headers.get("authorization"), call.request.headers.get("api-key")) for call in azure_route.calls
+    } == {(f"Bearer {bearer_token}", None)}
 
 
 @pytest.mark.parametrize("operation, path, answer", _AZURE_FILE_READS)
 @pytest.mark.parametrize("sync_mode", [True, False], ids=["sync", "async"])
-async def test_azure_file_reads_go_through_the_client_the_caller_passed(
+async def test_azure_file_reads_use_the_callers_client_for_that_call_only(
     sync_mode: bool,
     operation: str,
     path: str,
@@ -578,18 +634,22 @@ async def test_azure_file_reads_go_through_the_client_the_caller_passed(
     caller_client: Final = client_class(
         api_key="caller-client-key", api_version=_AZURE_FILES_API_VERSION, azure_endpoint=api_base
     )
-
-    file_ids: Final = await _read_azure_files(
-        operation,
-        sync_mode,
+    call_kwargs: Final = MappingProxyType(
         {
             "custom_llm_provider": "azure",
             "api_base": api_base,
             "api_version": _AZURE_FILES_API_VERSION,
             "api_key": "litellm-built-client-key",
-            "client": caller_client,
-        },
+        }
     )
 
-    assert file_ids == ("file-abc123",)
-    assert {call.request.headers["api-key"] for call in azure_route.calls} == {"caller-client-key"}
+    file_ids_through_callers_client: Final = await _read_azure_files(
+        operation, sync_mode, {**call_kwargs, "client": caller_client}
+    )
+    file_ids_without_a_client: Final = await _read_azure_files(operation, sync_mode, call_kwargs)
+
+    assert file_ids_through_callers_client == file_ids_without_a_client == ("file-abc123",)
+    assert [call.request.headers["api-key"] for call in azure_route.calls] == [
+        "caller-client-key",
+        "litellm-built-client-key",
+    ]

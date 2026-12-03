@@ -276,6 +276,7 @@ def create_file(
                 api_base=optional_params.api_base,
                 api_key=optional_params.api_key,
                 api_version=optional_params.api_version,
+                litellm_params=litellm_params_dict,
             )
             response = azure_files_instance.create_file(
                 _is_async=_is_async,
@@ -415,6 +416,7 @@ def file_retrieve(
                 api_base=optional_params.api_base,
                 api_key=optional_params.api_key,
                 api_version=optional_params.api_version,
+                litellm_params=litellm_params_dict,
             )
             response = azure_files_instance.retrieve_file(
                 _is_async=_is_async,
@@ -552,7 +554,7 @@ def file_delete(
         except Exception:
             pass
         optional_params: Final = GenericLiteLLMParams(**kwargs)
-        litellm_params_dict: Final = get_litellm_params(**kwargs)
+        litellm_params_dict: Final = _LITELLM_PARAMS.validate_python(get_litellm_params(**kwargs))
         ### TIMEOUT LOGIC ###
         timeout = optional_params.timeout or kwargs.get("request_timeout", 600) or 600
         # set timeout for 10 minutes by default
@@ -591,6 +593,7 @@ def file_delete(
                 api_base=optional_params.api_base,
                 api_key=optional_params.api_key,
                 api_version=optional_params.api_version,
+                litellm_params=litellm_params_dict,
             )
             response = azure_files_instance.delete_file(
                 _is_async=_is_async,
@@ -796,6 +799,7 @@ def file_list(
                 api_base=optional_params.api_base,
                 api_key=optional_params.api_key,
                 api_version=optional_params.api_version,
+                litellm_params=litellm_params_dict,
             )
             response = azure_files_instance.list_files(
                 _is_async=_is_async,
@@ -894,7 +898,7 @@ def file_content(
     """
     try:
         optional_params: Final = GenericLiteLLMParams(**kwargs)
-        litellm_params_dict: Final = get_litellm_params(**kwargs)
+        litellm_params_dict: Final = _LITELLM_PARAMS.validate_python(get_litellm_params(**kwargs))
         ### TIMEOUT LOGIC ###
         timeout = optional_params.timeout or kwargs.get("request_timeout", 600) or 600
         client: Final = kwargs.get("client")
@@ -992,6 +996,7 @@ def file_content(
                 api_base=optional_params.api_base,
                 api_key=optional_params.api_key,
                 api_version=optional_params.api_version,
+                litellm_params=litellm_params_dict,
             )
             response = azure_files_instance.file_content(
                 _is_async=_is_async,
