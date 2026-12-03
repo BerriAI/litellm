@@ -36,7 +36,7 @@ from litellm.integrations.otel.logger import (
     fan_out_provider,
     publish_global_otel_v2_provider,
 )
-from litellm.integrations.otel.mappers import resolve_mappers
+from litellm.integrations.otel.mappers import OpenInferenceMapper, resolve_mappers
 from litellm.integrations.otel.mappers.langfuse import LANGFUSE_REQUEST_METADATA_ATTRIBUTES, LangfuseMapper
 from litellm.integrations.otel.model.config import (
     CaptureMessageContent,
@@ -4068,6 +4068,32 @@ class TestLangfuseDestinationFields:
         assert received["langfuse.observation.input"] == REDACTED_BY_LITELLM
         assert received["langfuse.observation.output"] == REDACTED_BY_LITELLM
         assert not [key for key, value in received.items() if _SECRET in str(value)]
+
+    def test_a_masked_call_reaches_the_operators_langfuse_masked_at_every_attribute_limit(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setenv("LANGFUSE_PUBLIC_KEY", "pk-operator")
+        monkeypatch.setenv("LANGFUSE_SECRET_KEY", "sk-operator")
+        call: Final = replace(_MODEL_CALL_WITH_CONTENT, trace=TraceControls(mask_input=True, mask_output=True))
+        config: Final = langfuse_preset(
+            config_overrides=OpenTelemetryV2Config(mapper_names=["langfuse", "openinference"])
+        )
+        emitted: Final = len(self._attributes((), None, call)) + len(OpenInferenceMapper().map(call))
+
+        def exported(limit: int) -> dict[str, object]:
+            monkeypatch.setenv("OTEL_SPAN_ATTRIBUTE_COUNT_LIMIT", str(limit))
+            capture: Final = _ExporterCapture()
+            monkeypatch.setitem(otel_providers._EXPORTER_FACTORIES, "otlp_http", capture.build)  # pyright: ignore[reportPrivateUsage]  # the factory table is the seam for capturing each exporter
+            provider: Final = build_tracer_provider(config)
+            SpanEmitter(get_tracer(provider, "litellm"), config).emit(SpanRole.LLM_CALL, call)
+            provider.force_flush()
+            return dict(capture.built[0][1].get_finished_spans()[0].attributes or {})
+
+        assert [
+            limit
+            for limit in range(1, emitted + 1)
+            if any(_SECRET in str(value) for value in exported(limit).values())
+        ] == []
 
 
 class TestContextIsolation:

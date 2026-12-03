@@ -618,7 +618,8 @@ class _NamedTraceFilter(SpanProcessor):
         self._inner.on_start(span, parent_context)
 
     def on_end(self, span: ReadableSpan) -> None:
-        self._inner.on_end(as_exported_to(span, self._langfuse))
+        ended: Final = with_masked_observations(span, ending_span_masked_observations()) if self._langfuse else span
+        self._inner.on_end(as_exported_to(ended, self._langfuse))
 
     def shutdown(self) -> None:
         self._inner.shutdown()
