@@ -214,7 +214,23 @@ mod sessions {
         }
     }
 
+    /// The audit port at the boundary of the service: the rows it is asked to write.
+    #[derive(Clone, Default)]
+    struct RecordingAudit(Arc<std::sync::Mutex<Vec<litellm_ports::audit::AuditEntry>>>);
+
+    impl litellm_ports::audit::AuditSink for RecordingAudit {
+        fn record(
+            &self,
+            entry: litellm_ports::audit::AuditEntry,
+        ) -> futures_util::future::BoxFuture<'_, Result<(), litellm_ports::audit::AuditError>>
+        {
+            self.0.lock().unwrap().push(entry);
+            Box::pin(async { Ok(()) })
+        }
+    }
+
     struct World {
+        audited: RecordingAudit,
         app: axum::Router,
         store: Arc<RedisMcpSessions>,
         org_a: OrgId,
@@ -229,6 +245,7 @@ mod sessions {
         let keys = KeySpace::new(redis.prefix());
         let store = Arc::new(RedisMcpSessions::new(client.clone(), keys.clone(), cfg()));
         let admin_store = RedisMcpSessions::new(client, keys, cfg());
+        let audited = RecordingAudit::default();
         let org_a = OrgId::new(ulid::Ulid::new());
         let roles = Roles {
             home: org_a,
@@ -240,7 +257,11 @@ mod sessions {
         };
         let app = router(
             MasterOnly(proxies.clone()),
-            Arc::new(SessionAdminService::new(admin_store, roles.clone())),
+            Arc::new(SessionAdminService::new(
+                admin_store,
+                roles.clone(),
+                audited.clone(),
+            )),
             PublicEdge {
                 trusted_proxies: proxies,
                 cookies: CookieConfig {
@@ -255,6 +276,7 @@ mod sessions {
             org_a,
             org_b: OrgId::new(ulid::Ulid::new()),
             roles,
+            audited,
             _redis: redis,
         }
     }
@@ -386,6 +408,37 @@ mod sessions {
     }
 
     #[tokio::test]
+    async fn ending_a_session_writes_one_audit_row_naming_actor_action_and_organization() {
+        let w = world("http_mcp_sessions_audit").await;
+        let first = w.open(w.org_a).await;
+        let org = w.org_a;
+        let (status, body) = w
+            .call(
+                "DELETE",
+                &format!("org_id={org}&session_id_prefix={}", first.as_str()),
+                "platform",
+            )
+            .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let rows = w.audited.0.lock().unwrap().clone();
+        assert_eq!(rows.len(), 1, "{rows:?}");
+        assert_eq!(rows[0].action, "mcp_session.terminate");
+        assert_eq!(rows[0].target_kind, "mcp_session");
+        assert_eq!(rows[0].target_id, org.to_string());
+        assert_eq!(rows[0].org, Some(org));
+        assert_eq!(
+            rows[0].actor_kind,
+            litellm_ports::tenancy::AuditActorKind::User
+        );
+        assert!(!rows[0].actor_id.is_empty());
+        assert_eq!(rows[0].details["ended"].as_array().unwrap().len(), 1);
+        // A refused request writes no row.
+        let (status, _) = w.call("DELETE", &format!("org_id={org}"), "platform").await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(w.audited.0.lock().unwrap().len(), 1);
+    }
+
+    #[tokio::test]
     async fn org_admin_cannot_end_sessions_of_users_whose_roles_also_lie_elsewhere() {
         let w = world("http_mcp_sessions_reach").await;
         let local = UserId::new(ulid::Ulid::new());
@@ -447,6 +500,7 @@ pub(crate) fn sessions_routes<Au: litellm_api_http::admin::extract::AdminAuthori
         Arc::new(litellm_app::mcp::sessions::SessionAdminService::new(
             store,
             litellm_infra_postgres::mcp_directory::PgMcpDirectory::new(&base.pools),
+            litellm_infra_postgres::audit::PgAuditSink::new(&base.pools),
         )),
         edge,
     )

@@ -70,7 +70,11 @@ pub(crate) fn admin_routes(parts: McpAdminParts<'_>) -> Router {
         .iter()
         .filter_map(|cidr| cidr.parse().ok())
         .collect();
-    let admin = SessionAdminService::new(sessions.clone(), PgMcpDirectory::new(pools));
+    let admin = SessionAdminService::new(
+        sessions.clone(),
+        PgMcpDirectory::new(pools),
+        litellm_infra_postgres::audit::PgAuditSink::new(pools),
+    );
     let admin = match revoker(cfg, identity, redis, keys, sessions) {
         Some(revoker) => admin.with_revoker(revoker),
         None => admin,

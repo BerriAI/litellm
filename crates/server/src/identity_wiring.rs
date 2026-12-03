@@ -275,7 +275,10 @@ pub(crate) async fn build(
             directory.clone(),
             SystemClock,
         )
-        .with_logout_hook(Arc::clone(&parts.logout_hook)),
+        .with_logout_hook(Arc::clone(&parts.logout_hook))
+        .with_audit(Arc::new(litellm_infra_postgres::audit::PgAuditSink::new(
+            parts.pools,
+        ))),
     );
     let orchestrator = |sessions: &Arc<PgSessions>| {
         LoginOrchestrator::new(

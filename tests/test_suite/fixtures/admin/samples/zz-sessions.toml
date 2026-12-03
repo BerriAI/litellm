@@ -1,6 +1,6 @@
 # Revoking a session ends it, so this file runs last: the platform administrator revokes the
-# session it is signed in with, and no step after it can sign in. A revoked session is an entry of
-# the session store, not a database row: the revoke writes no audit row.
+# session it is signed in with, and no step after it can sign in. The revoke writes one
+# `session.revoke` audit row (design §8.9).
 
 [[step]]
 method = "GET"
@@ -15,4 +15,4 @@ method = "DELETE"
 path = "/admin/v1/sessions/${ses_session}"
 caller = "platform"
 status = 204
-audit_rows = 0
+audit_rows = 1
