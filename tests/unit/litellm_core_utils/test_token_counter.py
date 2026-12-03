@@ -457,11 +457,37 @@ def test_token_counter_custom_tool_call_counts_input_like_function_arguments(cus
     assert custom_tokens > 300, f"custom tool call input must contribute real tokens, got {custom_tokens}"
 
 
-def test_token_counter_function_tool_call_with_stray_custom_key_counts_its_arguments():
-    function_call = {"id": "call_1", "type": "function", "function": {"name": "code_exec", "arguments": _CUSTOM_CODE}}
+_FUNCTION_CALL: Final = {"id": "call_1", "type": "function", "function": {"name": "code_exec", "arguments": _CUSTOM_CODE}}
 
-    assert token_counter(model="gpt-4o", messages=_tool_call_turn({**function_call, "custom": {}})) == token_counter(
-        model="gpt-4o", messages=_tool_call_turn(function_call)
+
+@pytest.mark.parametrize(
+    "call_with_function_payload",
+    (
+        {**_FUNCTION_CALL, "custom": {}},
+        {"id": "call_1", "function": _FUNCTION_CALL["function"], "custom": {}},
+        {"id": "call_1", "type": "custom", "function": _FUNCTION_CALL["function"], "custom": {"name": "code_exec"}},
+    ),
+    ids=("function-typed-stray-custom", "typeless-stray-custom", "custom-typed-with-function"),
+)
+def test_token_counter_tool_call_carrying_a_function_payload_counts_its_arguments(
+    call_with_function_payload: dict[str, object],
+):
+    assert token_counter(model="gpt-4o", messages=_tool_call_turn(call_with_function_payload)) == token_counter(
+        model="gpt-4o", messages=_tool_call_turn(_FUNCTION_CALL)
+    )
+
+
+@pytest.mark.parametrize(
+    "text_call",
+    (
+        {"id": "call_1", "type": "function", "function": _CUSTOM_CODE},
+        {"id": "call_1", "type": "custom", "custom": _CUSTOM_CODE},
+    ),
+    ids=("function", "custom"),
+)
+def test_token_counter_counts_a_plain_text_tool_call_payload_by_its_text(text_call: dict[str, object]):
+    assert token_counter(model="gpt-4o", messages=_tool_call_turn(text_call)) == token_counter(
+        model="gpt-4o", messages=_tool_call_turn(_FUNCTION_CALL)
     )
 
 
@@ -545,6 +571,23 @@ def test_token_counter_counts_custom_tool_definition_description_and_grammar():
 
     assert bare > no_tools, f"a custom tool's name must count, got {bare} vs {no_tools} without tools"
     assert described - bare > 300, f"description and grammar must count, got {described} vs {bare} bare"
+
+
+def test_token_counter_counts_a_flat_function_tool_with_a_stray_custom_key_like_without_it():
+    messages = [{"role": "user", "content": "run the code"}]
+    flat_tool = {
+        "type": "function",
+        "name": "code_exec",
+        "description": "Runs one shell command",
+        "parameters": {
+            "type": "object",
+            "properties": {f"arg_{index}": {"type": "string", "description": "A command flag"} for index in range(40)},
+        },
+    }
+
+    assert token_counter(model="gpt-4o", messages=messages, tools=[{**flat_tool, "custom": {}}]) == token_counter(
+        model="gpt-4o", messages=messages, tools=[flat_tool]
+    )
 
 
 def test_token_counter_counts_responses_shaped_custom_tool_like_the_chat_shape():

@@ -292,13 +292,27 @@ def test_messages_to_responses_input_maps_null_tool_call_payloads_to_empty_calls
     assert input_items[1:] == [expected]
 
 
-def test_messages_to_responses_input_keeps_a_function_typed_call_with_a_stray_custom_key_as_a_function_call():
-    function_call: Final = {"id": "call_fn", "type": "function", "function": {"name": "lookup", "arguments": "{}"}}
-
+@pytest.mark.parametrize(
+    "call_with_function_payload",
+    (
+        {"id": "call_fn", "type": "function", "function": {"name": "lookup", "arguments": "{}"}, "custom": {}},
+        {"id": "call_fn", "function": {"name": "lookup", "arguments": "{}"}, "custom": {}},
+        {
+            "id": "call_fn",
+            "type": "custom",
+            "function": {"name": "lookup", "arguments": "{}"},
+            "custom": {"name": "lookup", "input": ""},
+        },
+    ),
+    ids=("function-typed-stray-custom", "typeless-stray-custom", "custom-typed-with-function"),
+)
+def test_messages_to_responses_input_maps_a_call_carrying_a_function_payload_to_a_function_call(
+    call_with_function_payload: dict[str, object],
+):
     input_items, _ = OpenAICountTokensConfig.messages_to_responses_input(
         [
             {"role": "user", "content": "Run it"},
-            {"role": "assistant", "content": None, "tool_calls": [{**function_call, "custom": {}}]},
+            {"role": "assistant", "content": None, "tool_calls": [call_with_function_payload]},
             {"role": "tool", "tool_call_id": "call_fn", "content": "found"},
         ]
     )

@@ -90,7 +90,7 @@ from litellm.types.llms.openai import (
     ChatCompletionToolParam,
     OpenAIMessageContentListBlock,
 )
-from litellm.types.utils import Message, SelectTokenizerResponse, is_custom_tool_call_fields
+from litellm.types.utils import Message, SelectTokenizerResponse, is_custom_tool_fields
 
 
 class UnsupportedContentTypeError(ValueError):
@@ -1123,11 +1123,12 @@ def _tool_call_fields(value: object) -> _ToolCallFields | None:
 
 
 def _tool_call_text(tool_call: _ToolCallFields) -> str:
-    is_custom: Final = is_custom_tool_call_fields(tool_call.get("type"), tool_call.get("custom"))
-    payload: Final = _tool_call_fields(tool_call.get("custom" if is_custom else "function"))
-    if payload is None:
-        return ""
-    return str(payload.get("input" if is_custom else "arguments", ""))
+    is_custom: Final = is_custom_tool_fields(tool_call.get("type"), tool_call.get("function"), tool_call.get("custom"))
+    payload: Final = tool_call.get("custom" if is_custom else "function")
+    fields: Final = _tool_call_fields(payload)
+    if fields is None:
+        return "" if payload is None else str(payload)
+    return str(fields.get("input" if is_custom else "arguments", ""))
 
 
 def _count_messages(
@@ -2373,8 +2374,8 @@ def _function_definitions_for_tool(tool: Mapping[str, object]) -> Iterable[Mappi
     if isinstance(function, Mapping):
         yield function
         return
-    custom: Final = as_str_mapping(tool.get("custom"))
-    if "input_schema" not in tool and (custom is not None or tool.get("type") == "custom"):
+    if "input_schema" not in tool and is_custom_tool_fields(tool.get("type"), function, tool.get("custom")):
+        custom: Final = as_str_mapping(tool.get("custom"))
         yield _custom_tool_definition(custom if custom is not None else tool)
         return
     declarations: Final = tool.get("function_declarations") or tool.get("functionDeclarations")

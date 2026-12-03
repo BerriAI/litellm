@@ -26,7 +26,7 @@ from litellm.llms.anthropic.messages.responses_adapters.transformation import (
 from litellm.responses.utils import ResponsesAPIRequestUtils
 from litellm.types.llms.anthropic import AnthropicMessagesRequest, AnthropicOutputSchema
 from litellm.types.llms.openai import ResponsesAPIRequestParams, replayable_responses_input
-from litellm.types.utils import LlmProviders, all_litellm_params, is_custom_tool_call_fields
+from litellm.types.utils import LlmProviders, all_litellm_params, is_custom_tool_fields
 from litellm.utils import responses_input_without_foreign_thought_signatures
 
 
@@ -87,7 +87,7 @@ def _function_fields(value: object) -> _FunctionFields:
 
 
 def _is_custom_tool_call(tool_call: _FieldReader) -> bool:
-    return is_custom_tool_call_fields(tool_call.get("type"), tool_call.get("custom"))
+    return is_custom_tool_fields(tool_call.get("type"), tool_call.get("function"), tool_call.get("custom"))
 
 
 def _assistant_tool_calls(messages: Sequence[Mapping[str, object]]) -> Iterable[_FieldReader]:
