@@ -1755,26 +1755,36 @@ async fn mcp_session_operations_are_refused_while_redis_is_down() {
     )
     .await;
     // A key that may use MCP at all: without the scope the gateway refuses it as forbidden, which
-    // says nothing about the session store.
+    // says nothing about the session store. `Live::open` already authenticated the key (it waits
+    // until the group is served), so the gateway holds the principal with its old scopes; the
+    // change is published as the product does, an organization invalidation committed with the
+    // write, and the first request that matters waits until the gateway has applied it.
+    let mut tx = live.pool.begin().await.unwrap();
     sqlx::query!(
         "UPDATE api_keys SET scopes = $2 WHERE id = $1",
         litellm_infra_postgres::ids::to_uuid(live.ids.key),
         &["inference".to_owned(), "mcp".to_owned()]
     )
-    .execute(&live.pool)
+    .execute(&mut *tx)
     .await
     .unwrap();
+    bump(&mut tx, &ConfigScope::Org(OrgId::new(live.ids.org)))
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
     let initialize = r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"suite","version":"1"}}}"#;
-    let reply = send(
-        live.port(),
-        &post_request(
-            "/mcp",
-            Some(live.key()),
-            &[("Accept", "application/json, text/event-stream")],
-            initialize,
-        ),
-    )
-    .await;
+    let request = post_request(
+        "/mcp",
+        Some(live.key()),
+        &[("Accept", "application/json, text/event-stream")],
+        initialize,
+    );
+    let deadline = Instant::now() + Duration::from_secs(20);
+    let mut reply = send(live.port(), &request).await;
+    while reply.status == 403 && Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        reply = send(live.port(), &request).await;
+    }
     assert_eq!(reply.status, 503, "{}", reply.body);
     assert!(
         !reply

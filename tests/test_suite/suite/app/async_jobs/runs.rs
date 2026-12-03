@@ -267,6 +267,13 @@ fn background(extra: Value) -> interactions::CreateRequest {
     serde_json::from_value(body).unwrap()
 }
 
+/// A background interaction whose admitted bound (one token per input byte) covers `tokens` of
+/// input: usage settled beyond the bound is a contract overage that pauses the deployment for hard
+/// budgets, which is not what the cases using it are about.
+fn background_covering(tokens: usize) -> interactions::CreateRequest {
+    background(json!({ "input": "x".repeat(tokens) }))
+}
+
 impl Runs {
     async fn resource(&self, p: &Principal, kind: &str, prefix: &str, provider: &str) -> ManagedId {
         let repo = &self.w.rig.resources_repo;
@@ -1424,7 +1431,7 @@ async fn interactions_background_requires_action_is_terminal_with_usage() {
         for status in ["requires_action", "completed"] {
             let made = r
                 .interactions
-                .create(&owner, rid(), background(json!({})))
+                .create(&owner, rid(), background_covering(1000))
                 .await
                 .unwrap();
             locked(&r.stub.interaction_polls).push_back(interaction(status, Some(&usage)));
@@ -1442,7 +1449,7 @@ async fn interactions_background_requires_action_is_terminal_with_usage() {
 
         let silent = r
             .interactions
-            .create(&owner, rid(), background(json!({})))
+            .create(&owner, rid(), background_covering(1000))
             .await
             .unwrap();
         locked(&r.stub.interaction_polls).push_back(interaction("completed", None));
@@ -1465,7 +1472,7 @@ async fn interactions_get_and_delete_are_not_billed() {
         let usage = locked(&r.stub.usage).clone();
         let made = r
             .interactions
-            .create(&owner, rid(), background(json!({})))
+            .create(&owner, rid(), background_covering(100))
             .await
             .unwrap();
         locked(&r.stub.interaction_polls).push_back(interaction("completed", Some(&usage)));
@@ -1506,7 +1513,7 @@ async fn interactions_get_and_delete_are_not_billed() {
 
         let running = r
             .interactions
-            .create(&owner, rid(), background(json!({})))
+            .create(&owner, rid(), background_covering(100))
             .await
             .unwrap();
         let busy = r
