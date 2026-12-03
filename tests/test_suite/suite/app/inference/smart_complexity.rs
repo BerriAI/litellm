@@ -126,7 +126,7 @@ async fn a_pool_tier_serves_from_its_first_model_the_caller_may_use() {
 }
 
 #[tokio::test]
-async fn a_profile_with_a_classifier_this_strategy_does_not_run_is_unavailable() {
+async fn a_model_classifier_profile_on_a_strategy_without_classifier_calls_is_unavailable() {
     bounded(async {
         let rig = open(
             "inf_complexity_other_classifier",
@@ -134,7 +134,8 @@ async fn a_profile_with_a_classifier_this_strategy_does_not_run_is_unavailable()
                 "tiers": {
                     "SIMPLE": "cheap", "MEDIUM": "cheap", "COMPLEX": "cheap", "REASONING": "cheap"
                 },
-                "classifier_type": "heuristic_v2"
+                "classifier_type": "llm",
+                "classifier_llm_config": { "model": "cheap" }
             }),
             &[("cheap", true)],
         )
