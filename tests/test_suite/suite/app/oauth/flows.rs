@@ -932,3 +932,162 @@ async fn a_bridged_authorization_can_name_only_a_team_of_the_user() {
         );
     }
 }
+
+#[tokio::test]
+async fn auth_code_and_state_never_in_logs_spans_or_debug() {
+    let logs = litellm_test_suite::spans::LogCapture::install();
+    let rig = rig();
+    let client = register(&rig).await;
+    let user = UserId::new(Ulid::new());
+    let server = litellm_domain::ids::McpServerId::new(Ulid::new());
+    rig.upstream.needs.lock().unwrap().push(server);
+    let AuthorizeStep::Flow { handle } = rig
+        .authorize
+        .start(request(&client), Some(user))
+        .await
+        .unwrap()
+    else {
+        panic!("a logged in user gets a flow");
+    };
+    let started = rig.authorize.connect(&handle, user, server).await.unwrap();
+    let upstream_state = started
+        .query_pairs()
+        .find(|(k, _)| k == "state")
+        .unwrap()
+        .1
+        .into_owned();
+    let forged = rig
+        .authorize
+        .upstream_callback(
+            &handle,
+            user,
+            UpstreamResult::Code {
+                code: "upstream-code-secret",
+                state: "forged-state-secret",
+                issuer: Some("https://idp.example.test"),
+            },
+        )
+        .await
+        .unwrap_err();
+    rig.authorize
+        .upstream_callback(
+            &handle,
+            user,
+            UpstreamResult::Code {
+                code: "upstream-code-secret",
+                state: &upstream_state,
+                issuer: Some("https://idp.example.test"),
+            },
+        )
+        .await
+        .unwrap();
+    let to = rig.authorize.complete(&handle, user, None).await.unwrap();
+    let burned = SecretValue::new(
+        Url::parse(&to)
+            .unwrap()
+            .query_pairs()
+            .find(|(k, _)| k == "code")
+            .unwrap()
+            .1
+            .into_owned(),
+    );
+    let tokens = token_service(&rig);
+    let wrong_verifier = exchange(
+        &tokens,
+        &client,
+        &burned,
+        Some(REDIRECT),
+        &"x".repeat(43),
+    )
+    .await
+    .unwrap_err();
+    let replayed = exchange(&tokens, &client, &burned, Some(REDIRECT), VERIFIER)
+        .await
+        .unwrap_err();
+
+    let (code, _) = code_for(&rig, &client, user).await;
+    let issued = exchange(&tokens, &client, &code, Some(REDIRECT), VERIFIER)
+        .await
+        .unwrap();
+    let reused = exchange(&tokens, &client, &code, Some(REDIRECT), VERIFIER)
+        .await
+        .unwrap_err();
+
+    let text = logs.text();
+    assert!(
+        text.contains("oauth_authorization_code_issued"),
+        "the capture sees the flow's own log lines"
+    );
+    let rendered = [
+        text,
+        format!("{forged:?} {forged}"),
+        format!("{wrong_verifier:?} {wrong_verifier}"),
+        format!("{replayed:?} {replayed}"),
+        format!("{reused:?} {reused}"),
+        format!("{issued:?}"),
+        format!("{handle:?}"),
+    ]
+    .join("\n");
+    for secret in [
+        burned.expose(),
+        code.expose(),
+        upstream_state.as_str(),
+        "forged-state-secret",
+        "upstream-code-secret",
+        "client-state",
+        handle.expose(),
+        VERIFIER,
+    ] {
+        assert!(!rendered.contains(secret), "`{secret}` leaked");
+    }
+}
+
+#[tokio::test]
+async fn refresh_tokens_and_access_tokens_never_in_logs_spans_or_debug() {
+    let logs = litellm_test_suite::spans::LogCapture::install();
+    let rig = rig();
+    let client = register(&rig).await;
+    let user = UserId::new(Ulid::new());
+    let tokens = token_service(&rig);
+    let (code, _) = code_for(&rig, &client, user).await;
+    let first = exchange(&tokens, &client, &code, Some(REDIRECT), VERIFIER)
+        .await
+        .unwrap();
+    let second = tokens
+        .refresh_token(&client, &first.refresh_token)
+        .await
+        .unwrap();
+    let introspected = rig
+        .grants
+        .introspect(&second.access_token, Some(user), false)
+        .await
+        .unwrap();
+    // The retired token is replayed: the family is revoked and the attempt is logged.
+    let replay = tokens
+        .refresh_token(&client, &first.refresh_token)
+        .await
+        .unwrap_err();
+    rig.grants.revoke_token(&second.refresh_token).await.unwrap();
+
+    let text = logs.text();
+    assert!(
+        text.contains("oauth_refresh_reuse_revoked_family") && text.contains(&first.grant.to_string()),
+        "the log names the grant, which is all it may name"
+    );
+    let rendered = [
+        text,
+        format!("{first:?}"),
+        format!("{second:?}"),
+        format!("{introspected:?}"),
+        format!("{replay:?} {replay}"),
+    ]
+    .join("\n");
+    for secret in [
+        first.access_token.expose(),
+        first.refresh_token.expose(),
+        second.access_token.expose(),
+        second.refresh_token.expose(),
+    ] {
+        assert!(!rendered.contains(secret), "`{secret}` leaked");
+    }
+}

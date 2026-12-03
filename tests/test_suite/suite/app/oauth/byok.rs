@@ -306,3 +306,74 @@ async fn byok_code_expires_after_five_minutes() {
     );
     assert!(servers.stored.lock().unwrap().is_empty());
 }
+
+#[tokio::test]
+async fn byok_key_and_code_never_in_logs_spans_or_debug() {
+    let logs = litellm_test_suite::spans::LogCapture::install();
+    let rig = rig();
+    let servers = MemByok::default();
+    let (user, server) = (UserId::new(Ulid::new()), McpServerId::new(Ulid::new()));
+    servers.allowed.lock().unwrap().insert((user, server));
+    let client = client(&rig, REDIRECT).await;
+    let service = service(&rig, &servers);
+
+    // A code redeemed with the wrong verifier is burned, with the key inside it.
+    let burned_to = service
+        .submit(
+            user,
+            &request(&client, server, REDIRECT),
+            SecretValue::new(API_KEY),
+        )
+        .await
+        .unwrap();
+    let burned = code_of(&burned_to);
+    let wrong_verifier = exchange(&service, &client, &burned, &"x".repeat(43))
+        .await
+        .unwrap_err();
+
+    let to = service
+        .submit(
+            user,
+            &request(&client, server, REDIRECT),
+            SecretValue::new(API_KEY),
+        )
+        .await
+        .unwrap();
+    let code = code_of(&to);
+    let issued = exchange(&service, &client, &code, VERIFIER).await.unwrap();
+    let replayed = exchange(&service, &client, &code, VERIFIER)
+        .await
+        .unwrap_err();
+    let stranger = service
+        .submit(
+            UserId::new(Ulid::new()),
+            &request(&client, server, REDIRECT),
+            SecretValue::new(API_KEY),
+        )
+        .await
+        .unwrap_err();
+
+    let text = logs.text();
+    assert!(
+        text.contains("oauth_byok_code_issued"),
+        "the capture sees the flow's own log lines"
+    );
+    let rendered = [
+        text,
+        format!("{issued:?}"),
+        format!("{wrong_verifier:?} {wrong_verifier}"),
+        format!("{replayed:?} {replayed}"),
+        format!("{stranger:?} {stranger}"),
+    ]
+    .join("\n");
+    for secret in [
+        API_KEY,
+        burned.expose(),
+        code.expose(),
+        VERIFIER,
+        issued.access_token.expose(),
+        issued.refresh_token.expose(),
+    ] {
+        assert!(!rendered.contains(secret), "`{secret}` leaked");
+    }
+}
