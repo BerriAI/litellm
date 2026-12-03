@@ -4,10 +4,11 @@ from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from pydantic import BaseModel, ConfigDict, StrictBool
 
 from litellm.integrations.lens.policy import LENS_USER_EXCLUDED, LENS_USER_OPTED_OUT
-from litellm.integrations.lens.proxy.pages import dashboard_session, same_origin
+from litellm.integrations.lens.proxy.pages import dashboard_session, has_key_header, page_auth, same_origin
 from litellm.litellm_core_utils.core_helpers import as_str_mapping, attribute_or_none
 from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
 from litellm.proxy.common_utils.cache_invalidation_pubsub import evict_and_broadcast
+from litellm.proxy.mcp_server.ui_session_utils import is_ui_session_credential
 from litellm.proxy.ui_crud_endpoints.proxy_setting_endpoints import lens_self_opt_out_allowed
 from litellm.repositories.user_repository import UserRepository
 from litellm.types.proxy.auth.user_api_key_auth import UserAPIKeyAuth
@@ -45,10 +46,13 @@ class LensExclusion(BaseModel):
 
 
 async def _dashboard_user(request: Request) -> str:
-    auth: Final = await dashboard_session(request)
+    explicit_key: Final = has_key_header(request)
+    auth: Final = await page_auth(request) if explicit_key else await dashboard_session(request)
     if auth is None or not auth.user_id:
         raise HTTPException(401, "A dashboard session is required.")
-    if request.method == "PATCH" and not same_origin(request):
+    if explicit_key and not is_ui_session_credential(auth):
+        raise HTTPException(401, "A dashboard session is required.")
+    if not explicit_key and request.method == "PATCH" and not same_origin(request):
         raise HTTPException(403, "A same-origin dashboard request is required.")
     return auth.user_id
 

@@ -1,4 +1,4 @@
-import { registerBaseUrlGetter } from "@/lib/http/runtime";
+import { registerAuthHeaderNameGetter, registerAuthTokenGetter, registerBaseUrlGetter } from "@/lib/http/runtime";
 import { fireEvent, renderWithProviders, screen, testQueryClient, waitFor } from "@/../tests/test-utils";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { LensExclusions } from "./LensExclusions";
@@ -18,6 +18,8 @@ beforeEach(() => {
 
 afterEach(() => {
   testQueryClient.clear();
+  registerAuthHeaderNameGetter(() => "Authorization");
+  registerAuthTokenGetter(() => null);
   registerBaseUrlGetter(() => "");
   vi.unstubAllGlobals();
 });
@@ -45,6 +47,10 @@ describe("Lens privacy preference", () => {
   });
 
   it("changes the user's preference independently of an admin exclusion", async () => {
+    const session = "dashboard-session";
+    registerAuthTokenGetter(() => session);
+    registerAuthHeaderNameGetter(() => "X-Dashboard-Key");
+    registerBaseUrlGetter(() => "https://proxy.example.test");
     network.mockResolvedValueOnce(preference(true, true, false)).mockResolvedValueOnce(preference(true, true, true));
     renderWithProviders(<LensPrivacyPreference userId="member" />);
 
@@ -58,7 +64,9 @@ describe("Lens privacy preference", () => {
     const [request] = network.mock.calls[1];
     const patch = new Request(request);
     expect(patch.method).toBe("PATCH");
-    expect(new URL(patch.url).pathname).toBe("/lens/privacy/me");
+    expect(patch.url).toBe("https://proxy.example.test/lens/privacy/me");
+    expect(new Request(network.mock.calls[0][0]).headers.get("X-Dashboard-Key")).toBe(`Bearer ${session}`);
+    expect(patch.headers.get("X-Dashboard-Key")).toBe(`Bearer ${session}`);
     expect(patch.credentials).toBe("same-origin");
     expect(await patch.json()).toEqual({ opted_out: true });
   });
