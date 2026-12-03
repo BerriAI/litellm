@@ -1520,7 +1520,7 @@ async def test_add_server_does_not_double_decrypt_global_env_vars(env_vars_salt_
 @pytest.mark.asyncio
 async def test_create_mcp_server_decrypts_env_vars_when_prisma_returns_json_string(
     env_vars_salt_key,
-):
+) -> None:
     """Regression for the reload-reuse path: Prisma can hand back ``env_vars`` on
     a write as the raw JSON string that was persisted, not a parsed list. The
     create/update wrappers must still decrypt globals on the returned row, else
@@ -1546,16 +1546,17 @@ async def test_create_mcp_server_decrypts_env_vars_when_prisma_returns_json_stri
     encrypted_env_vars_str = _prepare_mcp_server_data(req)["env_vars"]
     assert "s3cr3t-p@ss" not in encrypted_env_vars_str
 
-    def _prisma_row_with_json_string_env_vars():
-        import json
+    from prisma.models import LiteLLM_MCPServerTable
 
-        from prisma.models import LiteLLM_MCPServerTable
+    def _prisma_row_with_json_string_env_vars() -> LiteLLM_MCPServerTable:
+        import json
 
         return LiteLLM_MCPServerTable.model_validate({
             "server_id": "srv-returned", "transport": "http", "mcp_access_groups": [], "allowed_tools": [],
             "extra_headers": [], "args": [], "allow_all_keys": False, "available_on_public_internet": True,
             "delegate_auth_to_upstream": False, "oauth_passthrough": False, "per_server_oauth_discovery": False,
             "is_byok": False, "byok_description": [], "env_vars": json.dumps(encrypted_env_vars_str),
+            "accepted_audiences": [], "accepted_scopes": [],
         })
 
     mock_prisma = MagicMock()

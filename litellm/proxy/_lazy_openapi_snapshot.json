@@ -39709,6 +39709,20 @@
         },
         "NewMCPServerRequest": {
           "properties": {
+            "accepted_audiences": {
+              "items": {
+                "type": "string"
+              },
+              "title": "Accepted Audiences",
+              "type": "array"
+            },
+            "accepted_scopes": {
+              "items": {
+                "type": "string"
+              },
+              "title": "Accepted Scopes",
+              "type": "array"
+            },
             "alias": {
               "anyOf": [
                 {
@@ -41527,6 +41541,20 @@
         "LiteLLM_MCPServerTable": {
           "description": "Represents a LiteLLM_MCPServerTable record",
           "properties": {
+            "accepted_audiences": {
+              "items": {
+                "type": "string"
+              },
+              "title": "Accepted Audiences",
+              "type": "array"
+            },
+            "accepted_scopes": {
+              "items": {
+                "type": "string"
+              },
+              "title": "Accepted Scopes",
+              "type": "array"
+            },
             "alias": {
               "anyOf": [
                 {
@@ -42604,6 +42632,20 @@
         },
         "NewMCPServerRequest": {
           "properties": {
+            "accepted_audiences": {
+              "items": {
+                "type": "string"
+              },
+              "title": "Accepted Audiences",
+              "type": "array"
+            },
+            "accepted_scopes": {
+              "items": {
+                "type": "string"
+              },
+              "title": "Accepted Scopes",
+              "type": "array"
+            },
             "alias": {
               "anyOf": [
                 {
@@ -44785,6 +44827,20 @@
         "LiteLLM_MCPServerTable": {
           "description": "Represents a LiteLLM_MCPServerTable record",
           "properties": {
+            "accepted_audiences": {
+              "items": {
+                "type": "string"
+              },
+              "title": "Accepted Audiences",
+              "type": "array"
+            },
+            "accepted_scopes": {
+              "items": {
+                "type": "string"
+              },
+              "title": "Accepted Scopes",
+              "type": "array"
+            },
             "alias": {
               "anyOf": [
                 {
@@ -46706,6 +46762,20 @@
         },
         "NewMCPServerRequest": {
           "properties": {
+            "accepted_audiences": {
+              "items": {
+                "type": "string"
+              },
+              "title": "Accepted Audiences",
+              "type": "array"
+            },
+            "accepted_scopes": {
+              "items": {
+                "type": "string"
+              },
+              "title": "Accepted Scopes",
+              "type": "array"
+            },
             "alias": {
               "anyOf": [
                 {
@@ -47283,6 +47353,20 @@
         },
         "UpdateMCPServerRequest": {
           "properties": {
+            "accepted_audiences": {
+              "items": {
+                "type": "string"
+              },
+              "title": "Accepted Audiences",
+              "type": "array"
+            },
+            "accepted_scopes": {
+              "items": {
+                "type": "string"
+              },
+              "title": "Accepted Scopes",
+              "type": "array"
+            },
             "alias": {
               "anyOf": [
                 {
@@ -50235,6 +50319,20 @@
         },
         "NewMCPServerRequest": {
           "properties": {
+            "accepted_audiences": {
+              "items": {
+                "type": "string"
+              },
+              "title": "Accepted Audiences",
+              "type": "array"
+            },
+            "accepted_scopes": {
+              "items": {
+                "type": "string"
+              },
+              "title": "Accepted Scopes",
+              "type": "array"
+            },
             "alias": {
               "anyOf": [
                 {
