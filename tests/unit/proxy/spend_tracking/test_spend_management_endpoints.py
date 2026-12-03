@@ -10,8 +10,9 @@ from collections.abc import AsyncIterator, Awaitable, Callable, Mapping, Sequenc
 from datetime import timezone
 from functools import partial
 from types import SimpleNamespace
-from typing import Final, Literal, Protocol, TypeAlias
-from unittest.mock import DEFAULT, AsyncMock, MagicMock, patch
+from typing import Final, Literal, Protocol, TypeAlias, cast
+from unittest import mock
+from unittest.mock import AsyncMock, MagicMock, patch
 
 import prisma
 import pytest
@@ -4123,18 +4124,6 @@ async def test_ui_view_spend_logs_with_key_hash(client, monkeypatch):
         app.dependency_overrides.pop(ps.user_api_key_auth, None)
 
 
-async def _wait_for_mock_call(mock, timeout=10, interval=0.1):
-    """Poll until mock has been called at least once, or timeout."""
-    import time
-
-    deadline = time.monotonic() + timeout
-    while time.monotonic() < deadline:
-        if mock.call_count > 0:
-            return
-        await asyncio.sleep(interval)
-    mock.assert_called_once()  # will raise with a clear message
-
-
 class TestSpendLogsPayload:
     def setup_method(self):
         self._original_callbacks = litellm.callbacks[:]
@@ -4149,22 +4138,22 @@ class TestSpendLogsPayload:
     async def test_spend_logs_payload_e2e(self):
         litellm.callbacks = [ProxyDBLogger(message_logging=False)]
         # litellm.turn_on_debug()
+        loop: Final = asyncio.get_running_loop()
+        inserted: Final = asyncio.Event()
+        use_mock_return_value: Final = cast(object, mock.DEFAULT)
+
+        def _signal_insert(*_args: object, **_kwargs: object) -> object:
+            loop.call_soon_threadsafe(inserted.set)
+            return use_mock_return_value
 
         with (
             patch.object(
                 litellm.proxy.db.db_spend_update_writer.DBSpendUpdateWriter,
                 "_insert_spend_log_to_db",
+                side_effect=_signal_insert,
             ) as mock_client,
             patch.object(litellm.proxy.proxy_server, "prisma_client"),
         ):
-            loop: Final = asyncio.get_running_loop()
-            inserted: Final = asyncio.Event()
-
-            def _signal_insert(*_args: object, **_kwargs: object) -> object:
-                loop.call_soon_threadsafe(inserted.set)
-                return DEFAULT
-
-            mock_client.side_effect = _signal_insert
             response = await litellm.acompletion(
                 model="gpt-4o",
                 messages=[{"role": "user", "content": "Hello, world!"}],
