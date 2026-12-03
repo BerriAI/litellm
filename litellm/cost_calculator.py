@@ -202,6 +202,17 @@ _SEARCH_CALL_TYPES: Final = frozenset(
     }
 )
 
+_CALL_TYPES_WITH_DEDICATED_PRICING: Final = frozenset(
+    {
+        CallTypes.ocr.value,
+        CallTypes.aocr.value,
+        CallTypes.retrieve_batch.value,
+        CallTypes.aretrieve_batch.value,
+        CallTypes.vector_store_search.value,
+        CallTypes.avector_store_search.value,
+    }
+)
+
 _AREALTIME_CALL_TYPE: Final = CallTypes.arealtime.value
 _RUST_PRICED_CALL_TYPES: Final = frozenset(
     {
@@ -448,7 +459,7 @@ def _per_second_pricing_cost_from_info(
 
     seconds: Final = (
         audio_seconds
-        if audio_seconds > 0 and (bills_audio_seconds or model_info.get("mode") == "audio_transcription")
+        if bills_audio_seconds or (audio_seconds > 0 and model_info.get("mode") == "audio_transcription")
         else (response_time_ms or 0.0) / 1000
     )
     verbose_logger.debug(
@@ -2373,8 +2384,12 @@ def completion_cost(
         requested_model: Final = model
         request_pricing_provider: Final = custom_llm_provider if isinstance(custom_llm_provider, str) else None
         deployment_model_info: Final = (
-            foreign_deployment_model_info(router_model_id, custom_pricing, request_pricing_provider)
-            if requested_model_info_override is None
+            foreign_deployment_model_info(
+                router_model_id,
+                custom_pricing,
+                request_pricing_provider or _serving_provider(completion_response, model),
+            )
+            if requested_model_info_override is None and call_type not in _CALL_TYPES_WITH_DEDICATED_PRICING
             else None
         )
         model_info_override: Final = requested_model_info_override or deployment_model_info
@@ -3240,6 +3255,12 @@ def _priced_candidates_before_unpriced_rules(candidates: tuple[_CostCandidate, .
 def _raw_cost_map_entry(key: str) -> Mapping[str, object] | None:
     raw_entry: Final = litellm.model_cost.get(key)
     return raw_entry if isinstance(raw_entry, Mapping) else None
+
+
+def _serving_provider(completion_response: object, model: str | None) -> str | None:
+    return _get_hidden_str_for_cost_calc(
+        getattr(completion_response, "_hidden_params", None), "custom_llm_provider"
+    ) or _get_provider_for_cost_calc(model or _get_response_model(completion_response))
 
 
 def foreign_deployment_model_info(

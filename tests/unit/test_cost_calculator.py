@@ -2362,9 +2362,10 @@ def _cross_provider_priced_deployment_id(
     )
 
 
-def _transcription_lasting(seconds: float) -> TranscriptionResponse:
+def _transcription_lasting(seconds: float | None, response_ms: float = 2000) -> TranscriptionResponse:
     transcription: Final = TranscriptionResponse(text="hello")
     setattr(transcription, "duration", seconds)
+    setattr(transcription, "_response_ms", response_ms)
     return transcription
 
 
@@ -2380,6 +2381,15 @@ def _transcription_lasting(seconds: float) -> TranscriptionResponse:
             "",
             5 * 0.0007,
             id="transcription-per-second",
+        ),
+        pytest.param(
+            "openai/whisper-1",
+            {"input_cost_per_second": 0.0007},
+            "transcription",
+            lambda: _transcription_lasting(None, response_ms=4000),
+            "",
+            0.0,
+            id="transcription-without-audio-duration",
         ),
         pytest.param(
             "openai/tts-1",
@@ -2399,13 +2409,22 @@ def _transcription_lasting(seconds: float) -> TranscriptionResponse:
             2 * 0.0125,
             id="rerank-per-query",
         ),
+        pytest.param(
+            "mistral/mistral-ocr-latest",
+            {"ocr_cost_per_page": 0.01, "input_cost_per_token": 1e-6},
+            "ocr",
+            lambda: _ocr_response("mistral-ocr-latest", pages_processed=4),
+            "",
+            4 * 0.01,
+            id="ocr-page-and-token-prices",
+        ),
     ),
 )
-def test_deployment_audio_and_rerank_prices_apply_whatever_provider_it_declares(
+def test_non_chat_deployment_prices_apply_whatever_provider_it_declares(
     declared_provider: str | None,
     model: str,
     prices: Mapping[str, float],
-    call_type: Literal["transcription", "speech", "rerank"],
+    call_type: Literal["transcription", "speech", "rerank", "ocr"],
     response: Callable[[], object],
     prompt: str,
     expected_cost: float,
@@ -2453,6 +2472,19 @@ def test_deployment_prices_apply_when_its_declared_provider_differs_from_the_cal
     )
 
     assert cost == pytest.approx(1000 * input_cost_per_token + 200 * output_cost_per_token)
+
+
+def test_deployment_prices_apply_when_the_caller_names_no_provider() -> None:
+    deployment_id: Final = _cross_provider_priced_deployment_id("anthropic/deepseek-v4-flash", "deepseek", 2.1e-6, 8.4e-6)
+
+    cost: Final = completion_cost(
+        completion_response=ModelResponse(usage=Usage(prompt_tokens=1000, completion_tokens=200, total_tokens=1200)),
+        model="anthropic/deepseek-v4-flash",
+        custom_pricing=True,
+        router_model_id=deployment_id,
+    )
+
+    assert cost == pytest.approx(1000 * 2.1e-6 + 200 * 8.4e-6)
 
 
 def test_cross_provider_deployment_takes_the_discount_of_the_provider_serving_the_call(
