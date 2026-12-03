@@ -1,7 +1,7 @@
 import codecs
 import ssl
 from collections.abc import AsyncIterable, AsyncIterator, Callable, Iterable, Mapping, Sequence
-from typing import TYPE_CHECKING, Any, Final, cast
+from typing import TYPE_CHECKING, Any, Final, Protocol, cast, runtime_checkable
 
 import aiohttp
 import httpx
@@ -48,6 +48,26 @@ async def _aiter_text_then_close(response: aiohttp.ClientResponse) -> AsyncItera
         yield decoder.decode(b"", final=True)
     finally:
         response.close()
+
+
+@runtime_checkable
+class _AsyncChunks(Protocol):
+    def __aiter__(self) -> AsyncIterator[object]: ...
+
+
+class _ChunksThatCloseTheirResponse:
+    def __init__(self, chunks: _AsyncChunks, response: aiohttp.ClientResponse) -> None:
+        self._chunks: Final = chunks.__aiter__()
+        self._response: Final = response
+
+    def __aiter__(self) -> "_ChunksThatCloseTheirResponse":
+        return self
+
+    async def __anext__(self) -> object:
+        return await self._chunks.__anext__()
+
+    async def aclose(self) -> None:
+        self._response.close()
 
 
 class BaseLLMAIOHTTPHandler:
@@ -333,9 +353,12 @@ class BaseLLMAIOHTTPHandler:
             litellm_params=litellm_params,
             stream=True,
         )
-        completion_stream: Final = provider_config.get_model_response_iterator(
+        chunks: Final = provider_config.get_model_response_iterator(
             streaming_response=aiter_sse_lines(_aiter_text_then_close(response)), sync_stream=False
         )
+        if not isinstance(chunks, _AsyncChunks):
+            response.close()
+            raise TypeError(f"{custom_llm_provider} returned a stream iterator that is not async")
         logging_obj.post_call(
             input=messages,
             api_key="",
@@ -343,7 +366,7 @@ class BaseLLMAIOHTTPHandler:
             additional_args={"complete_input_dict": data},
         )
         return CustomStreamWrapper(
-            completion_stream=completion_stream,
+            completion_stream=_ChunksThatCloseTheirResponse(chunks, response),
             model=model,
             custom_llm_provider=custom_llm_provider,
             logging_obj=logging_obj,

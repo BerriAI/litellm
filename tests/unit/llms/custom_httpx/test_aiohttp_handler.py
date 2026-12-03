@@ -1,3 +1,4 @@
+import asyncio
 import json
 from typing import Final
 from unittest.mock import AsyncMock, Mock, patch
@@ -515,3 +516,43 @@ async def test_acompletion_stream_yields_upstream_sse_deltas_split_across_networ
 
     assert [content for content in contents if content] == [text]
     assert [received.get("stream") for received in received_bodies] == [True]
+
+
+@pytest.mark.asyncio
+async def test_acompletion_stream_closed_early_drops_the_upstream_connection() -> None:
+    chunk: Final = {
+        "id": "c1",
+        "object": "chat.completion.chunk",
+        "created": 1,
+        "model": "gpt-5.5",
+        "choices": [{"index": 0, "delta": {"content": "first"}, "finish_reason": None}],
+    }
+    upstream_saw_disconnect: Final = asyncio.Event()
+
+    async def chat_completions(request: web.Request) -> web.StreamResponse:
+        response: Final = web.StreamResponse(headers={"Content-Type": "text/event-stream"})
+        await response.prepare(request)
+        await response.write(f"data: {json.dumps(chunk)}\n\n".encode())
+        try:
+            while request.transport is not None and not request.transport.is_closing():
+                await asyncio.sleep(0.01)
+        finally:
+            upstream_saw_disconnect.set()
+        return response
+
+    app: Final = web.Application()
+    app.router.add_post("/v1/chat/completions", chat_completions)
+    async with TestServer(app) as server, aiohttp.ClientSession() as session:
+        stream: Final = await litellm.acompletion(
+            model="aiohttp_openai/gpt-5.5",
+            messages=[{"role": "user", "content": "hi"}],
+            api_base=str(server.make_url("/v1")),
+            api_key="sk-test",
+            stream=True,
+            client=session,
+        )
+        first: Final = await stream.__anext__()
+        await stream.aclose()
+        await asyncio.wait_for(upstream_saw_disconnect.wait(), timeout=10)
+
+    assert first.choices[0].delta.content in ("", "first")
