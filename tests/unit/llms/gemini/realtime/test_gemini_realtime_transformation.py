@@ -3047,7 +3047,6 @@ def test_gemini_live_sends_a_declared_reasoning_effort_as_the_thinking_level(
     assert config.setup_session_update_rejection(_THINKING_LIVE_MODEL, session, setup_sent=False) is None
     generation_config: Final = _setup_generation_config(config, _THINKING_LIVE_MODEL, session)
     assert generation_config["thinkingConfig"] == {"thinkingLevel": thinking_level}
-    assert "reasoning" in config.get_supported_openai_params(_THINKING_LIVE_MODEL)
 
 
 def test_gemini_live_levels_on_one_router_deployment_do_not_gate_its_siblings(
@@ -3114,7 +3113,6 @@ def test_gemini_live_rejects_a_reasoning_effort_when_the_cost_map_lists_no_level
 
     assert rejection is not None
     assert (rejection.code, rejection.param) == ("invalid_value", "session.reasoning.effort")
-    assert "reasoning" not in config.get_supported_openai_params(_THINKING_LIVE_MODEL)
 
 
 def test_gemini_live_drops_a_reasoning_effort_with_drop_params_when_the_cost_map_lists_no_levels() -> None:

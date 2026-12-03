@@ -506,7 +506,6 @@ class GeminiRealtimeConfig(BaseRealtimeConfig):
             "voice",
             "avatar",
             "avatar_video_bitrate_bps",
-            *(("reasoning",) if self._declared_reasoning_levels(model) is not None else ()),
         ]
 
     def map_openai_params(self, optional_params: dict, non_default_params: dict, *, model: str) -> dict:

@@ -1033,4 +1033,3 @@ def test_vertex_session_ignores_thinking_levels_listed_only_for_google_ai_studio
     )
 
     assert "thinkingConfig" not in json.loads(messages[0])["setup"]["generationConfig"]
-    assert "reasoning" not in cfg.get_supported_openai_params(_SYNTHETIC_LIVE_MODEL)
