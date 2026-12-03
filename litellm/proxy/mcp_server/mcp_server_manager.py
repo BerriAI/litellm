@@ -19,8 +19,8 @@ from collections.abc import (
     Awaitable,
     Callable,
     Container,
+    Generator,
     Iterable,
-    Iterator,
     Mapping,
     MutableMapping,
     Sequence,
@@ -2742,7 +2742,7 @@ class MCPServerManager:
         return self.catalog.registry()
 
     @contextmanager
-    def lens_server(self) -> Iterator[None]:
+    def lens_server(self) -> Generator[None, None, None]:
         server: Final = configured_lens_server()
         if server is None:
             yield
