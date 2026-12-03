@@ -1059,18 +1059,54 @@ async def test_failed_reconcile_charges_a_missing_kept_counter_in_full_when_sett
     assert redis.values == {_HELD_KEY_COUNTER: 12.0}, "a counter no reseed charged must take the cost as before"
 
 
-@pytest.mark.asyncio
-async def test_failed_reseed_charges_each_missing_counter_once_whether_or_not_the_reseed_reached_it(
-    monkeypatch: pytest.MonkeyPatch, native_budgets_on: None
-) -> None:
-    """The key counter holds 10.0 plus the 5.0 reservation. The user and team counters are missing, so the settlement
-    reseeds them in that order from their 10.0 stored spend. The user counter's charge is refused, so the reseed stops
-    before the team counter. Redis refuses every delete, and the request cost 8.0."""
-    redis: Final = RespRedis(
+@dataclass
+class _ChargeReplyLostRedis(RespRedis):
+    """Applies the first ``INCRBYFLOAT`` of ``counter`` and answers it with an error, as when the reply is lost after
+    Redis already wrote the charge."""
+
+    counter: str = ""
+    armed: bool = True
+
+    def answer(self, command: tuple[str, ...]) -> bytes:
+        reply: Final = super().answer(command)
+        if self.armed and command[0].upper() == "INCRBYFLOAT" and command[1:2] == (self.counter,):
+            self.armed = False
+            return b"-ERR the reply was lost after the write\r\n"
+        return reply
+
+
+def _user_charge_refused() -> RespRedis:
+    return RespRedis(
         values={_HELD_KEY_COUNTER: 15.0},
         failing=frozenset({"DEL"}),
         fail_once=[_refusing("INCRBYFLOAT", _HELD_USER_COUNTER)],
     )
+
+
+def _user_charge_reply_lost() -> RespRedis:
+    return _ChargeReplyLostRedis(
+        values={_HELD_KEY_COUNTER: 15.0}, failing=frozenset({"DEL"}), counter=_HELD_USER_COUNTER
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("scripted_redis", "user_spend"),
+    [
+        pytest.param(_user_charge_refused, 10.0, id="the_user_charge_is_refused_before_it_is_written"),
+        pytest.param(_user_charge_reply_lost, 18.0, id="the_user_charge_is_written_and_its_reply_lost"),
+    ],
+)
+async def test_failed_reseed_charges_each_missing_counter_once_whether_or_not_the_reseed_reached_it(
+    monkeypatch: pytest.MonkeyPatch,
+    native_budgets_on: None,
+    scripted_redis: Callable[[], RespRedis],
+    user_spend: float,
+) -> None:
+    """The key counter holds 10.0 plus the 5.0 reservation. The user and team counters are missing, so the settlement
+    reseeds them in that order from their 10.0 stored spend. The user counter's charge fails, so the reseed stops
+    before the team counter. Redis refuses every delete, and the request cost 8.0."""
+    redis: Final = scripted_redis()
     monkeypatch.setattr(ps, "user_api_key_cache", _CachedSpendUserCache())
     monkeypatch.setattr(ps, "prisma_client", _prisma_with_stored_spend())
     reservation: Final = _held_reservation(
@@ -1086,9 +1122,12 @@ async def test_failed_reseed_charges_each_missing_counter_once_whether_or_not_th
 
     assert redis.values == {
         _HELD_KEY_COUNTER: 18.0,
-        _HELD_USER_COUNTER: 10.0,
+        _HELD_USER_COUNTER: user_spend,
         _HELD_TEAM_COUNTER: 18.0,
-    }, "the reseed's refused charge is not sent again, and the counter it never reached is charged as before"
+    }, "a reseed charge already sent is never sent again, and the counter it never reached is charged as before"
+    assert [command[:2] for command in redis.commands if command[:2] == ("INCRBYFLOAT", _HELD_USER_COUNTER)] == [
+        ("INCRBYFLOAT", _HELD_USER_COUNTER)
+    ], "the user counter's charge goes out exactly once"
 
 
 @pytest.mark.asyncio
