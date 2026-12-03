@@ -13,7 +13,7 @@ use aws_lc_rs::{
 };
 use pkcs8::{
     EncryptedPrivateKeyInfo, SecretDocument,
-    der::zeroize::Zeroizing,
+    der::{Reader, SliceReader, Tag, zeroize::Zeroizing},
     pkcs5::{
         self,
         pbes2::{EncryptionScheme, Pbkdf2Prf},
@@ -68,19 +68,19 @@ pub(crate) fn decrypt(der: &[u8], password: &str) -> Result<SecretDocument, KeyE
         .ok_or(KeyError::WeakPbkdf2)?;
     let mut key = Zeroizing::new(vec![0; key_size]);
     pbkdf2::derive(prf, iterations, kdf.salt, password.as_bytes(), &mut key);
-    let mut plaintext = info.encrypted_data.to_vec();
-    let length = UnboundCipherKey::new(cipher, &key)
+    let decrypting = UnboundCipherKey::new(cipher, &key)
         .and_then(PaddedBlockDecryptingKey::cbc_pkcs7)
-        .and_then(|decrypting| {
-            let iv = DecryptionContext::Iv128(FixedLength::from(iv));
-            decrypting
-                .decrypt(&mut plaintext, iv)
-                .map(|unpadded| unpadded.len())
-        })
+        .map_err(|_| refused(params.encryption.to_alg_params_invalid()))?;
+    let mut buffer = Zeroizing::new(info.encrypted_data.to_vec());
+    let plaintext: &[u8] = decrypting
+        .decrypt(&mut buffer, DecryptionContext::Iv128(FixedLength::from(iv)))
         // The error `pkcs5`'s own decrypt returns for a wrong ssl_password
         .map_err(|_| refused(pkcs5::Error::EncryptFailed))?;
-    plaintext.truncate(length);
-    // From the `Vec`, as `pkcs8`'s own decrypt does, which requires the plaintext to be one DER SEQUENCE. The
-    // `SecretDocument` zeroizes it on drop
-    SecretDocument::try_from(plaintext).map_err(|error| KeyError::Decrypt(error.into()))
+    // `pkcs8`'s own decrypt builds the document from a `Vec`, which also requires one DER SEQUENCE. Checking that on
+    // the slice keeps the plaintext in the zeroized buffer when it is refused
+    SliceReader::new(plaintext)
+        .and_then(|reader| reader.peek_header())
+        .and_then(|header| header.tag.assert_eq(Tag::Sequence))
+        .and_then(|_| SecretDocument::try_from(plaintext))
+        .map_err(|error| KeyError::Decrypt(error.into()))
 }
