@@ -4962,7 +4962,7 @@ def register_model(
 
 
 _MAX_DROPPED_PARAM_WARNINGS: Final = 1000
-_warned_dropped_params: Final[set[tuple[tuple[str, ...], str | None, str | None]]] = set()
+_warned_dropped_params: Final[set[tuple[object, ...]]] = set()  # mutable-ok: capped dedup set
 
 
 def _warn_dropped_params(param_names: Iterable[str], model: str | None, custom_llm_provider: str | None) -> None:
