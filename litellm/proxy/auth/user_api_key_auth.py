@@ -56,6 +56,7 @@ from litellm.proxy.auth import denial as auth_denial
 from litellm.proxy.auth.access_group_rules import access_group_ids_for_identity
 from litellm.proxy.auth.app_auth import resolve_app_hierarchy
 from litellm.proxy.auth.auth_checks import (  # noqa: F401  # legacy module exports
+    AccessGroupNotFoundError,
     TeamNotFoundError,
     _cache_key_object,  # pyright: ignore[reportPrivateUsage,reportUnusedImport]  # backwards-compatible package export
     _can_object_call_model,  # pyright: ignore[reportPrivateUsage,reportUnusedImport]  # backwards-compatible package export
@@ -3405,13 +3406,18 @@ async def _load_strict_principal_permissions(
         auth.apply_object_permission(
             await get_object_permission(auth.object_permission_id, prisma_client, cache, check_db_only=True)
         )
-    await get_access_group_tables(
-        tuple(dict.fromkeys([*(auth.access_group_ids or ()), *((team.access_group_ids or ()) if team else ())])),
-        prisma_client=prisma_client,
-        user_api_key_cache=cache,
-        check_db_only=True,
-        missing="raise",
-    )
+    try:
+        await get_access_group_tables(
+            tuple(dict.fromkeys([*(auth.access_group_ids or ()), *((team.access_group_ids or ()) if team else ())])),
+            prisma_client=prisma_client,
+            user_api_key_cache=cache,
+            check_db_only=True,
+            missing="raise",
+        )
+    except AccessGroupNotFoundError as exc:
+        if auth.is_delegated:
+            raise HTTPException(status_code=503, detail="Referenced access group policy is unavailable") from exc
+        raise
     if user is None or user.object_permission_id is None:
         return user
     permission: Final = await get_object_permission(user.object_permission_id, prisma_client, cache, check_db_only=True)

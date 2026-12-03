@@ -5856,6 +5856,46 @@ async def test_delegated_finalizer_denies_unsupported_policy(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("method", "route", "body"),
+    [("GET", "/v1/models", {}), ("POST", "/v1/chat/completions", {"model": "allowed"})],
+)
+async def test_delegated_finalizer_denies_missing_team_group_even_with_direct_model_grant(
+    method: str,
+    route: str,
+    body: dict[str, object],
+    monkeypatch: pytest.MonkeyPatch,
+    rust_auth_stores: RustAuthStores,
+) -> None:
+    from litellm.proxy._types import LiteLLM_AccessGroupTable
+
+    auth = UserAPIKeyAuth(user_id="delegate", team_id="selected", request_route=route)
+    auth.requires_fresh_policy = True
+    auth.is_delegated = True
+    rust_auth_stores.user.writer = {"delegate": {"user_id": "delegate"}}
+    rust_auth_stores.team.writer = {
+        "selected": {"team_id": "selected", "models": ["allowed"], "access_group_ids": ["removed-group"]}
+    }
+    group = LiteLLM_AccessGroupTable(access_group_id="removed-group", access_group_name="Removed group")
+    rust_auth_stores.access_group.reader["removed-group"] = group
+    cache = UserApiKeyCache()
+    cache.set_cache(key=AuthObject.access_group("removed-group"), value=group, model_type=LiteLLM_AccessGroupTable)
+    for name, value in {
+        **_proxy_attrs_for_centralized_checks(),
+        "prisma_client": prisma_with_empty_config(),
+        "user_api_key_cache": cache,
+    }.items():
+        monkeypatch.setattr(litellm.proxy.proxy_server, name, value)
+
+    request = Request(scope={"type": "http", "method": method, "path": route, "headers": []})
+    with pytest.raises(HTTPException) as denied:
+        await run_centralized_common_checks(auth, request, body, route)
+
+    assert (denied.value.status_code, denied.value.detail) == (503, "Referenced access group policy is unavailable")
+    assert rust_auth_stores.access_group.lookups == [("removed-group", True)]
+
+
+@pytest.mark.asyncio
 async def test_delegated_finalizer_does_not_apply_model_credential_guard_to_mcp(
     monkeypatch: pytest.MonkeyPatch,
     rust_auth_stores: RustAuthStores,
