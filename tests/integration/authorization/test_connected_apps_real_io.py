@@ -1,4 +1,5 @@
 import asyncio
+import json
 from collections.abc import AsyncIterator, Iterator
 from datetime import datetime, timedelta, timezone
 from hashlib import sha256
@@ -6,10 +7,23 @@ from pathlib import Path
 from typing import TYPE_CHECKING, cast
 from uuid import uuid4
 
+import jwt
 import psycopg
 import pytest
 import pytest_asyncio
+from cryptography.hazmat.primitives.asymmetric import ec
 
+from litellm.proxy.auth.connected_app_proofs import sha256_b64
+from litellm.proxy.db.connected_app_tokens import (
+    InvalidGrant,
+    authenticate_client,
+    credential_digest,
+    exchange_code,
+    new_secret,
+    read_access_identity,
+    refresh_grant,
+    revoke_grant,
+)
 from litellm.proxy.db.connected_apps import ConnectedAppMembershipDenied, ConnectedAppRepository, PublicKey
 from litellm.proxy.utils import PrismaClient
 from tests.integration._support.database import scratch_database
@@ -34,18 +48,115 @@ def database() -> Iterator[str]:
     with scratch_database("connected_apps") as dsn:
         with psycopg.connect(dsn) as conn:
             conn.execute(
-                """CREATE TABLE "LiteLLM_UserTable" (user_id text PRIMARY KEY, teams text[], metadata jsonb, spend float);
+                """CREATE TABLE "LiteLLM_UserTable" (user_id text PRIMARY KEY, teams text[], metadata jsonb, spend float,
+                                                      user_alias text);
                    CREATE TABLE "LiteLLM_TeamTable" (team_id text PRIMARY KEY, members_with_roles jsonb, spend float);
                    CREATE TABLE "LiteLLM_TeamMembership" (user_id text, team_id text, budget_id text, spend float,
                                                           PRIMARY KEY (user_id, team_id));"""
             )
             conn.execute(_MIGRATION.read_text(), prepare=False)
             conn.execute(
+                (_MIGRATION.parent.parent / "20261203000000_connected_app_browser/migration.sql").read_text(),
+                prepare=False,
+            )
+            conn.execute(
                 """INSERT INTO "LiteLLM_UserTable" VALUES ('u', ARRAY['t'], '{}', 0);
                    INSERT INTO "LiteLLM_TeamTable" VALUES ('t', '[{"user_id":"u","role":"user"}]', 0);"""
             )
             assert conn.execute('SELECT count(*) FROM "LiteLLM_ConnectedAppGateway"').fetchone() == (0,)
         yield dsn
+
+
+@pytest.mark.asyncio
+async def test_sender_bound_code_refresh_and_revocation_on_primary(repo: ConnectedAppRepository) -> None:
+    sender = ec.generate_private_key(ec.SECP256R1())
+    assertion_key = ec.generate_private_key(ec.SECP256R1())
+    sender_jwk = jwt.algorithms.ECAlgorithm.to_jwk(sender.public_key(), as_dict=True)
+    sender_jkt = sha256_b64(json.dumps(sender_jwk, sort_keys=True, separators=(",", ":")).encode())
+    issuer = "https://gw.example"
+    callback = "https://app.example/callback"
+    verifier = "v" * 43
+    code = new_secret("llmca_code_")
+    async with repo.transaction(issuance=True) as tx:
+        await tx.execute_raw('UPDATE "LiteLLM_ConnectedAppClient" SET dpop_jkt = $1', sender_jkt)
+        await tx.execute_raw(
+            'UPDATE "LiteLLM_ConnectedAppClientKey" SET jwk = $1::text::jsonb',
+            jwt.algorithms.ECAlgorithm.to_jwk(assertion_key.public_key()),
+        )
+        identity = await repo.lock_identity(tx, _CLIENT, "u", "t")
+        await tx.execute_raw(
+            """INSERT INTO "LiteLLM_ConnectedAppCode"
+                   (code_hash, client_id, subject_id, team_incarnation_id, scopes, redirect_uri, issuer, resource,
+                    dpop_jkt, pkce_challenge, security_epoch, expires_at, grant_deadline)
+               VALUES (decode($1, 'hex'), $2, $3::text::uuid, $4::text::uuid, ARRAY['identity:read'],
+                       $5, $6, $6, $7, $8, $9::bigint, now() + interval '60 seconds', now() + interval '1 hour')""",
+            credential_digest("llmca_code_", code),
+            _CLIENT,
+            identity.subject_id,
+            identity.team_incarnation_id,
+            callback,
+            issuer,
+            sender_jkt,
+            sha256_b64(verifier.encode()),
+            identity.security_epoch,
+        )
+
+    now = int(datetime.now(timezone.utc).timestamp())
+
+    def proof(method: str, target: str, token: str | None = None) -> str:
+        return jwt.encode(
+            {
+                "htm": method,
+                "htu": target,
+                "iat": now,
+                "jti": str(uuid4()),
+                **({"ath": sha256_b64(token.encode())} if token else {}),
+            },
+            sender,
+            algorithm="ES256",
+            headers={"typ": "dpop+jwt", "jwk": sender_jwk},
+        )
+
+    endpoint = issuer + "/token"
+    assertion = jwt.encode(
+        {"iss": _CLIENT, "sub": _CLIENT, "aud": endpoint, "iat": now, "exp": now + 60, "jti": str(uuid4())},
+        assertion_key,
+        algorithm="ES256",
+    )
+    async with repo.transaction(issuance=True) as tx:
+        client = await authenticate_client(
+            tx, client_id=_CLIENT, assertion=assertion, dpop=proof("POST", endpoint), endpoint=endpoint
+        )
+        token = await exchange_code(
+            tx, client=client, code=code, redirect_uri=callback, resource=issuer, verifier=verifier, issuer=issuer
+        )
+    with pytest.raises(InvalidGrant, match="code is unavailable"):
+        async with repo.transaction(issuance=True) as tx:
+            await exchange_code(
+                tx, client=client, code=code, redirect_uri=callback, resource=issuer, verifier=verifier, issuer=issuer
+            )
+    async with repo.transaction(issuance=True) as tx:
+        renewed = await refresh_grant(
+            tx, client=client, refresh_token=str(token["refresh_token"]), resource=issuer, issuer=issuer
+        )
+    assert (renewed["refresh_token"], renewed["grant_expires_at"]) == (
+        token["refresh_token"],
+        token["grant_expires_at"],
+    )
+    access_token = str(renewed["access_token"])
+    uri = issuer + "/connected_apps/me"
+    async with repo.transaction(issuance=True) as tx:
+        record = await read_access_identity(
+            tx, access_token=access_token, dpop=proof("GET", uri, access_token), method="GET", uri=uri
+        )
+    assert (record["subject_id"], record["team_incarnation_id"]) == (identity.subject_id, identity.team_incarnation_id)
+    async with repo.transaction() as tx:
+        await revoke_grant(tx, _CLIENT, str(token["refresh_token"]))
+    with pytest.raises(InvalidGrant, match="Access grant is unavailable"):
+        async with repo.transaction() as tx:
+            await read_access_identity(
+                tx, access_token=access_token, dpop=proof("GET", uri, access_token), method="GET", uri=uri
+            )
 
 
 @pytest_asyncio.fixture(loop_scope="function")

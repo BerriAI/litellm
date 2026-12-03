@@ -1,12 +1,13 @@
 import json
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from datetime import datetime
-from typing import TYPE_CHECKING, Literal
+from typing import TYPE_CHECKING, Literal, TypeVar
 from uuid import uuid4
 
 from litellm.constants import LITELLM_PROXY_ADMIN_NAME
+from litellm.proxy.db.exception_handler import PrismaDBExceptionHandler
 
 if TYPE_CHECKING:
     from litellm.proxy.db.prisma_client import PrismaTransaction
@@ -34,6 +35,9 @@ class ConnectedAppMembershipDenied(RuntimeError):
     pass
 
 
+_T = TypeVar("_T")
+
+
 class ConnectedAppRepository:
     def __init__(self, prisma: "PrismaClient") -> None:
         self._writer = prisma.writer_db
@@ -49,6 +53,21 @@ class ConnectedAppRepository:
             if primary is None or primary["durable_primary"] is not True:
                 raise ConnectedAppPolicyUnavailable("Connected apps require a PostgreSQL primary with durable commits")
             yield tx
+
+    async def issue(self, operation: Callable[["PrismaTransaction"], Awaitable[_T]]) -> _T:
+        for attempt in range(3):
+            try:
+                async with self.transaction(issuance=True) as tx:
+                    return await operation(tx)
+            except Exception as exc:
+                if not (
+                    PrismaDBExceptionHandler.postgres_sqlstate(exc) == "40001"
+                    or PrismaDBExceptionHandler.is_deadlock_error(exc)
+                ):
+                    raise
+                if attempt == 2:
+                    raise ConnectedAppPolicyUnavailable("Connected application issuance is busy") from exc
+        raise AssertionError("Unreachable")
 
     async def register(
         self,
@@ -158,7 +177,7 @@ class ConnectedAppRepository:
     ) -> ConnectedIdentity:
         # Issuance locks client -> team -> user -> optional limits -> revision before storing a code/grant.
         client = await tx.query_first(
-            """SELECT 1 FROM "LiteLLM_ConnectedAppClient"
+            """SELECT allowed_team_ids FROM "LiteLLM_ConnectedAppClient"
                WHERE client_id = $1 AND disabled_at IS NULL AND CASE WHEN $2::text IS NULL
                 THEN allow_personal_context ELSE allowed_team_ids = 'null'::jsonb OR allowed_team_ids ? $2::text END
                FOR SHARE""",
@@ -177,6 +196,7 @@ class ConnectedAppRepository:
         )
         user = await tx.query_first(
             """SELECT $2::text = ANY(teams) AS member,
+                      to_json(teams) AS teams,
                       coalesce(metadata->'scim_active' = 'false'::jsonb, false) AS inactive
                FROM "LiteLLM_UserTable" WHERE user_id = $1 FOR SHARE""",
             user_id,
@@ -190,6 +210,27 @@ class ConnectedAppRepository:
             or (team_id is not None and (team is None or team["member"] is not True or user["member"] is not True))
         ):
             raise ConnectedAppMembershipDenied("Connected-app identity or membership evidence did not agree")
+        if team_id is None:
+            teams = user["teams"]
+            others = await tx.query_raw(
+                """SELECT team_id, connected_app_roster_member(members_with_roles, $2) AS member
+                   FROM "LiteLLM_TeamTable"
+                   WHERE team_id = ANY(ARRAY(SELECT jsonb_array_elements_text($1::text::jsonb)))""",
+                json.dumps(teams),
+                user_id,
+            )
+            ceiling = client["allowed_team_ids"]
+            if (
+                not isinstance(teams, list)
+                or len(others) != len(set(teams))
+                or any(
+                    row["member"] is not True
+                    or ceiling is None
+                    or (isinstance(ceiling, list) and row["team_id"] in ceiling)
+                    for row in others
+                )
+            ):
+                raise ConnectedAppMembershipDenied("Personal context requires no eligible team")
         if team_id is not None:
             await tx.query_first(
                 """SELECT budget_id FROM "LiteLLM_TeamMembership"

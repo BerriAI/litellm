@@ -2460,6 +2460,13 @@ async def authorize(
     scope: str | None = None,
     resource: str | None = None,
 ):
+    from litellm.proxy.auth.connected_app_browser import begin_authorization
+    from litellm.proxy.auth.connected_app_oauth import reserved_value
+
+    if reserved_value(client_id):
+        if mcp_server_name is not None:
+            return HTMLResponse("Invalid connected authorization endpoint", status_code=400)
+        return await begin_authorization(request)
     # Redirect to real OAuth provider with PKCE support
     if mcp_server_name is None and client_id and is_gateway_dcr_client_id(client_id):
         if is_proxy_api_resource(request, resource):
@@ -2552,6 +2559,12 @@ async def token_endpoint(
     3. Return the token
     4. Return a virtual key in this response
     """
+    from litellm.proxy.auth.connected_app_oauth import authenticated_protocol, reserved_value
+
+    if any(reserved_value(value) for value in (client_id, code, refresh_token)):
+        if mcp_server_name is not None:
+            return JSONResponse({"error": "invalid_request"}, status_code=400)
+        return await authenticated_protocol(request, await request.form(), "token")
     presented_client_id: Final = client_id or basic_client_id(request.headers.get("authorization"))
     if presented_client_id is None:
         raise HTTPException(
@@ -2685,6 +2698,10 @@ async def revoke_endpoint(request: Request, token: str = Form(...), client_id: s
     """RFC 7009 revocation for the gateway's refresh tokens (``lite logout``): 200 for a known
     client whatever the token's state, 503 when the shared single-use record cannot be written;
     access tokens expire on their own."""
+    from litellm.proxy.auth.connected_app_oauth import authenticated_protocol, reserved_value
+
+    if reserved_value(client_id) or reserved_value(token):
+        return await authenticated_protocol(request, await request.form(), "revoke")
     from litellm.proxy.proxy_server import (  # noqa: PLC0415  # circular import at module load
         master_key,
         mcp_state_cache,
@@ -3482,9 +3499,23 @@ async def oauth_authorization_server_mcp(request: Request, mcp_server_name: str 
 
     Supports both legacy pattern (/{server_name}) and root endpoint.
     """
-    return _build_oauth_authorization_server_response(
+    from litellm.proxy.auth.connected_app_oauth import advertised_capability
+
+    metadata = _build_oauth_authorization_server_response(
         request=request,
         mcp_server_name=mcp_server_name,
+    )
+    if mcp_server_name is None and (connected := await advertised_capability()) is not None:
+        metadata["connected_apps"] = connected
+    return metadata
+
+
+if well_known_root_suffix():
+    router.add_api_route(
+        f"/.well-known/oauth-authorization-server{well_known_root_suffix()}",
+        oauth_authorization_server_mcp,
+        methods=["GET"],
+        include_in_schema=False,
     )
 
 

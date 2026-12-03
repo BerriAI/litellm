@@ -502,6 +502,7 @@ from litellm.proxy.auth.auth_utils import (
     model_name_holds_a_newline,
     warn_once_if_custom_auth_skips_common_checks,
 )
+from litellm.proxy.auth.connected_app_browser import router as connected_app_protocol_router
 from litellm.proxy.auth.fallback_budget import RouterFallbackBudgetCheck, router_fallback_budget_check
 from litellm.proxy.auth.fallback_model_access import router_fallback_access_check
 from litellm.proxy.auth.fallback_rate_limit import RouterFallbackRateLimitCheck
@@ -23474,6 +23475,7 @@ app.include_router(rust_control_plane_router)
 app.include_router(ui_crud_endpoints_router)
 app.include_router(moyai_router)
 app.include_router(connected_apps_router)
+app.include_router(connected_app_protocol_router)
 app.include_router(user_banner_endpoints_router)
 app.include_router(latest_release_endpoints_router)
 app.include_router(reference_rates_endpoints_router)
