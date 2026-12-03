@@ -65,6 +65,35 @@ fn leg_account(leg: ShadowEvalJobId) -> Uuid {
     }))
 }
 
+/// The active legs whose hard budget account has nothing left. The account names its leg by the
+/// ULID text every scope id is written with, not by the UUID text of the job row.
+async fn spent_legs(tx: &mut sqlx::PgConnection) -> Result<Vec<Uuid>, ShadowEvalStoreError> {
+    let active =
+        sqlx::query_scalar!(r#"SELECT id AS "id!" FROM shadow_eval_jobs WHERE stopped_at IS NULL"#)
+            .fetch_all(&mut *tx)
+            .await
+            .map_err(db)?;
+    let scopes: Vec<String> = active.iter().map(|id| from_uuid(*id).to_string()).collect();
+    let spent = sqlx::query_scalar!(
+        r#"SELECT scope_id AS "scope_id!" FROM budget_accounts
+           WHERE scope_kind = 'shadow_eval_job' AND scope_id = ANY($1)
+             AND hard_limit IS NOT NULL AND hard_limit - settled - reserved + adjustments <= 0"#,
+        &scopes
+    )
+    .fetch_all(&mut *tx)
+    .await
+    .map_err(db)?;
+    spent
+        .iter()
+        .map(|scope| {
+            scope
+                .parse::<Ulid>()
+                .map(to_uuid)
+                .map_err(|_| corrupt("budget_accounts.scope_id"))
+        })
+        .collect()
+}
+
 /// A router group that may be chosen for a name.
 struct Candidate {
     id: Uuid,
@@ -173,14 +202,11 @@ impl ShadowEvalAdminRepo for PgShadowEvalAdminRepo {
 
     async fn start(&self, audit: &AuditEntry, job: &NewJob) -> Result<(), ShadowEvalStoreError> {
         let mut tx = self.pool.begin().await.map_err(db)?;
+        let spent = spent_legs(&mut tx).await?;
         sqlx::query!(
             "UPDATE shadow_eval_jobs j SET stopped_at = now()
-             WHERE j.stopped_at IS NULL
-               AND (j.ends_at <= now()
-                    OR EXISTS (SELECT 1 FROM budget_accounts b
-                               WHERE b.scope_kind = 'shadow_eval_job' AND b.scope_id = j.id::text
-                                 AND b.hard_limit IS NOT NULL
-                                 AND b.hard_limit - b.settled - b.reserved + b.adjustments <= 0))"
+             WHERE j.stopped_at IS NULL AND (j.ends_at <= now() OR j.id = ANY($1))",
+            &spent
         )
         .execute(&mut *tx)
         .await
@@ -566,16 +592,15 @@ impl ShadowEvalRunRepo for PgShadowEvalRunRepo {
     ) -> Result<Vec<ShadowEvalJobId>, ShadowEvalStoreError> {
         let mut tx = self.jobs.begin().await.map_err(db)?;
         crate::jobs::fence(&mut tx, lease).await.map_err(fenced)?;
+        let spent = spent_legs(&mut tx).await?;
         let closed = sqlx::query_scalar!(
             r#"UPDATE shadow_eval_jobs j SET stopped_at = now()
                WHERE j.stopped_at IS NULL
                  AND (j.ends_at <= now()
                       OR (SELECT count(*) FROM shadow_eval_attempts a WHERE a.job_id = j.id) >= j.max_turns
-                      OR EXISTS (SELECT 1 FROM budget_accounts b
-                                 WHERE b.scope_kind = 'shadow_eval_job' AND b.scope_id = j.id::text
-                                   AND b.hard_limit IS NOT NULL
-                                   AND b.hard_limit - b.settled - b.reserved + b.adjustments <= 0))
-               RETURNING j.id AS "id!""#
+                      OR j.id = ANY($1))
+               RETURNING j.id AS "id!""#,
+            &spent
         )
         .fetch_all(&mut *tx)
         .await
