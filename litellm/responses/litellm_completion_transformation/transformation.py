@@ -173,6 +173,7 @@ from .tool_search import (
     is_anthropic_tool_search_use,
     is_server_tool_search_tool,
     provider_builds_anthropic_request,
+    provider_replays_thinking_in_order,
     request_runs_tool_search,
     route_runs_tool_search,
     tool_search_call_ids,
@@ -815,6 +816,20 @@ def _instruction_messages(messages: Sequence[SessionMessage]) -> tuple[SessionMe
     return tuple(filter(_is_instruction_message, messages))
 
 
+def _builds_anthropic_request(model: str, custom_llm_provider: str | None) -> bool:
+    try:
+        return provider_builds_anthropic_request(model, custom_llm_provider)
+    except litellm.BadRequestError:
+        return False
+
+
+def _replays_runs_in_order(model: str, custom_llm_provider: str | None) -> bool:
+    try:
+        return provider_replays_thinking_in_order(model, custom_llm_provider)
+    except litellm.BadRequestError:
+        return False
+
+
 class LiteLLMCompletionResponsesConfig:
     @staticmethod
     def get_supported_openai_params(model: str) -> list:
@@ -1112,6 +1127,7 @@ class LiteLLMCompletionResponsesConfig:
         keeps_item_marks: Final = _target_keeps_item_marks(
             model, custom_llm_provider, drops_unsupported_params(request_kwargs.get("drop_params"))
         )
+        builds_anthropic_request: Final = _builds_anthropic_request(model, custom_llm_provider)
         input_messages: Final = LiteLLMCompletionResponsesConfig.transform_responses_api_input_to_messages(
             input=input,
             responses_api_request=responses_api_request,
@@ -1119,8 +1135,8 @@ class LiteLLMCompletionResponsesConfig:
             item_cache_control=keeps_item_marks,
             replay_tool_search=holds_tool_search_items(input)
             and request_runs_tool_search(request_tools or (), model, custom_llm_provider),
-            replay_claude_code_runs=holds_claude_code_runs(input)
-            and provider_builds_anthropic_request(model, custom_llm_provider),
+            replay_claude_code_runs=holds_claude_code_runs(input) and builds_anthropic_request,
+            keeps_assistant_block_order=builds_anthropic_request,
         )
         converted_messages: Final = (
             input_messages
@@ -1200,6 +1216,7 @@ class LiteLLMCompletionResponsesConfig:
         replay_tool_search: bool = False,
         replay_claude_code_runs: bool = False,
         member_name: Callable[[str, str], str] = chat_member_name,
+        keeps_assistant_block_order: bool = False,
     ) -> list[
         AllMessageValues
         | GenericChatCompletionMessage
@@ -1250,6 +1267,7 @@ class LiteLLMCompletionResponsesConfig:
                 member_name,
             ),
             member_name=member_name,
+            keeps_assistant_block_order=keeps_assistant_block_order,
         )
         convert: Final = (
             partial(converted_with_code_runs_replayed, convert=convert_items)
@@ -1299,6 +1317,7 @@ class LiteLLMCompletionResponsesConfig:
             ResponsesSessionHandler.get_chat_completion_message_history_for_previous_response_id,
             item_cache_control=keeps_item_marks,
             client_response_ids=previous_response_client_ids,
+            replays_runs_in_order=_replays_runs_in_order(model, provider),
         )
         chat_completion_session: Final = (
             await lookup(previous_response_id)
@@ -1402,6 +1421,7 @@ class LiteLLMCompletionResponsesConfig:
         replay_reasoning: bool = False,
         member_chat_names: Mapping[str, str] = MappingProxyType({}),
         member_name: Callable[[str, str], str] = chat_member_name,
+        keeps_assistant_block_order: bool = False,
     ) -> list[
         AllMessageValues | GenericChatCompletionMessage | ChatCompletionMessageToolCall | ChatCompletionResponseMessage
     ]:
@@ -1519,6 +1539,7 @@ class LiteLLMCompletionResponsesConfig:
                     messages=messages,
                     chat_completion_messages=chat_completion_messages,
                     hosted_search=_input.get("type") == "web_search_call",
+                    keeps_assistant_block_order=keeps_assistant_block_order,
                 )
                 if merged_assistant is not None:
                     messages[-1] = merged_assistant
@@ -1684,6 +1705,7 @@ class LiteLLMCompletionResponsesConfig:
             AllMessageValues | GenericChatCompletionMessage | ChatCompletionResponseMessage
         ],
         hosted_search: bool = False,
+        keeps_assistant_block_order: bool = False,
     ) -> ChatCompletionAssistantMessage | None:
         """Keep replayed search context on the assistant turn so client tool results
         still immediately follow the assistant that requested them."""
@@ -1695,7 +1717,8 @@ class LiteLLMCompletionResponsesConfig:
         new_message: Final = _STR_KEY_DICT_ADAPTER.validate_python(chat_completion_messages[0])
         if last_message.get("role") != "assistant" or new_message.get("role") != "assistant":
             return None
-        if not (last_message.get("tool_calls") or hosted_search) or new_message.get("tool_calls"):
+        follows_tool_calls: Final = bool(last_message.get("tool_calls")) and not keeps_assistant_block_order
+        if not (follows_tool_calls or hosted_search) or new_message.get("tool_calls"):
             return None
         new_content: Final = new_message.get("content")
         if new_content is None:

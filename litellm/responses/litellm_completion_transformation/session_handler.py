@@ -228,6 +228,7 @@ class ResponsesSessionHandler:
         previous_response_id: str,
         item_cache_control: bool = False,
         client_response_ids: tuple[str, ...] = (),
+        replays_runs_in_order: bool = False,
     ) -> ChatCompletionSession:
         """
         Return the chat completion message history for a previous response id
@@ -275,6 +276,7 @@ class ResponsesSessionHandler:
                     proxy_server_request_dict=proxy_server_request_dict,
                     chat_completion_message_history=chat_completion_message_history,
                     item_cache_control=item_cache_control,
+                    replays_runs_in_order=replays_runs_in_order,
                 )
             )
 
@@ -311,6 +313,7 @@ class ResponsesSessionHandler:
             | Message
         ],
         item_cache_control: bool = False,
+        replays_runs_in_order: bool = False,
     ):
         """
         Extend the chat completion message history with the spend log payload
@@ -381,7 +384,9 @@ class ResponsesSessionHandler:
             )
             replayed_messages: Final = tuple(
                 chain.from_iterable(
-                    replay_messages(choice.message) for choice in model_response.choices if hasattr(choice, "message")
+                    replay_messages(choice.message) if replays_runs_in_order else (choice.message,)
+                    for choice in model_response.choices
+                    if hasattr(choice, "message")
                 )
             )
             for message in replayed_messages:
