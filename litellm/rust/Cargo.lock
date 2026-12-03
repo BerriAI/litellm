@@ -3540,6 +3540,7 @@ version = "0.1.0"
 dependencies = [
  "aws-config",
  "aws-credential-types",
+ "aws-lc-rs",
  "aws-runtime",
  "aws-sdk-sts",
  "aws-sigv4",
@@ -3560,7 +3561,6 @@ dependencies = [
  "rstest",
  "serde",
  "serde_json",
- "sha2 0.10.9",
  "tempfile",
  "thiserror 2.0.21",
  "tokio",
@@ -3993,6 +3993,7 @@ dependencies = [
 name = "litellm-callbacks-s3-log"
 version = "0.1.0"
 dependencies = [
+ "aws-lc-rs",
  "base64 0.22.1",
  "bytes",
  "futures-util",
