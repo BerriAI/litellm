@@ -49,13 +49,11 @@ def fal_ai_job_submitted(
     """The (model, request id, requests collection URL) of a submit whose price fal only reports once it finishes."""
     model: Final = _queue_path(create_request.url)
     request_id: Final = None if response_body is None else response_body.get("request_id")
-    if (
-        create_request.method != "POST"
-        or "/requests/" in f"/{model}/"
-        or not isinstance(request_id, str)
-        or not is_pollable_response_id(request_id)
-        or not fal_ai_passthrough_bills_from_result(model)
-    ):
+    if create_request.method != "POST" or "/requests/" in f"/{model}/":
+        return None
+    if not isinstance(request_id, str) or not is_pollable_response_id(request_id):
+        return None
+    if not fal_ai_passthrough_bills_from_result(model):
         return None
     app: Final = "/".join(model.split("/")[:2])
     return model, request_id, httpx.URL(f"{fal_ai_queue_base().rstrip('/')}/{app}/requests")
@@ -95,9 +93,7 @@ class FalAIJobFetch:
             return RetryLater(reason=f"{type(e).__name__}: {e}")
         if _retryable(result):
             return RetryLater(reason=f"fal answered {result.status_code} for the job result")
-        units: Final = (
-            result.headers[FAL_BILLABLE_UNITS_HEADER] if FAL_BILLABLE_UNITS_HEADER in result.headers else None
-        )
+        units: Final = dict(result.headers).get(FAL_BILLABLE_UNITS_HEADER)
         return Fetched(
             body={"status": FAL_AI_JOB_COMPLETED, **({} if units is None else {FAL_BILLABLE_UNITS_HEADER: units})}
         )
