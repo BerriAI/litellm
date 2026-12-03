@@ -6,7 +6,9 @@ import base64
 import io
 import os
 import struct
+import sys
 import tempfile
+import wave
 from pathlib import Path
 from typing import Final
 from unittest.mock import mock_open, patch
@@ -70,6 +72,18 @@ def test_audio_estimate_prefers_each_backend_rate_over_the_requested_model(
 @pytest.mark.parametrize("data", [None, "", "invalid-base64!", base64.b64encode(b"unreadable audio").decode()])
 def test_audio_estimate_retains_nonzero_fallback_for_unreadable_audio(data: str | None) -> None:
     assert estimate_audio_tokens(data) == DEFAULT_AUDIO_TOKEN_ESTIMATE
+
+
+def test_audio_estimate_reads_a_wav_clip_length_without_soundfile(monkeypatch: pytest.MonkeyPatch) -> None:
+    buffer: Final = io.BytesIO()
+    with wave.open(buffer, "wb") as wav:
+        wav.setnchannels(2)
+        wav.setsampwidth(2)
+        wav.setframerate(44100)
+        wav.writeframes(b"\0" * (31 * 44100 * 2 * 2))
+    monkeypatch.setitem(sys.modules, "soundfile", None)
+
+    assert estimate_audio_tokens(base64.b64encode(buffer.getvalue()).decode()) == 31 * AUDIO_TOKENS_PER_SECOND
 
 
 def test_audio_estimate_retains_size_based_fallback_for_large_unreadable_audio() -> None:

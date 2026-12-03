@@ -425,7 +425,8 @@ def audio_duration_tokens(data: str, models: Sequence[str], fallback_model: str 
     if len(data) * 3 // 4 - padding > _MAX_AUDIO_ESTIMATE_BYTES:
         return None
     try:
-        duration: Final = calculate_request_duration(base64.b64decode(data, validate=True))
+        audio: Final = base64.b64decode(data, validate=True)
+        duration: Final = calculate_request_duration(audio) or _wav_duration(audio)
     except (ValueError, binascii.Error):
         return None
     if duration is None or not math.isfinite(duration) or duration <= 0:
@@ -519,6 +520,14 @@ def _strict_b64decode(data: str) -> bytes | None:
     try:
         return base64.b64decode(data, validate=True)
     except ValueError:
+        return None
+
+
+def _wav_duration(audio: bytes) -> float | None:
+    try:
+        with wave.open(io.BytesIO(audio), "rb") as wav:
+            return wav.getnframes() / wav.getframerate()
+    except (wave.Error, EOFError, RuntimeError, ZeroDivisionError):
         return None
 
 

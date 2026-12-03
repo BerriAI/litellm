@@ -26,7 +26,7 @@ from litellm.integrations.custom_logger import CustomLogger
 from litellm.litellm_core_utils.batch_utils import is_batch_retrieve_call_type
 from litellm.litellm_core_utils.core_helpers import as_str_mapping
 from litellm.litellm_core_utils.deployment_pricing import deployment_backend_models
-from litellm.litellm_core_utils.token_counter import embedding_aware_token_count
+from litellm.litellm_core_utils.token_counter import embedding_aware_token_count, offload_token_count
 from litellm.llms.gemini.empty_image_response import (
     billed_deployment_tokens,
     is_answer_without_an_image,
@@ -617,17 +617,20 @@ class LowestTPMLoggingHandler_v2(BaseRoutingStrategy, CustomLogger):
             tpm_values = None
             rpm_values = None
 
-        deployment: Final = self._common_checks_available_deployment(
-            model_group=model_group,
-            healthy_deployments=healthy_deployments,
-            tpm_counters=tpm_counters,
-            tpm_values=tpm_values,
-            rpm_counters=rpm_counters,
-            rpm_values=rpm_values,
-            messages=messages,
-            input=input,
-            routable_group=routable_group,
-        )
+        def pick() -> Mapping[str, object] | None:
+            return self._common_checks_available_deployment(
+                model_group=model_group,
+                healthy_deployments=healthy_deployments,
+                tpm_counters=tpm_counters,
+                tpm_values=tpm_values,
+                rpm_counters=rpm_counters,
+                rpm_values=rpm_values,
+                messages=messages,
+                input=input,
+                routable_group=routable_group,
+            )
+
+        deployment: Final = await offload_token_count(pick)()
 
         try:
             assert deployment is not None

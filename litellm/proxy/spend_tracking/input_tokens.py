@@ -289,8 +289,7 @@ def count_input_tokens_for_model(request_body: dict, model: str, served_models: 
                 )
             except ValueError:
                 return _count_text_tokens(model=model, text=messages)
-            # token_counter counts input_audio at a default audio rate and this reservation prices it at the text
-            # rate, so keep the serialised-messages reservation these requests had before the block was countable.
+            # this reservation prices audio tokens at the text rate, so audio keeps the larger serialized reservation
             if messages_contain_input_audio_content_blocks(messages):
                 return max(counted, _count_text_tokens(model=model, text=messages))
             return counted

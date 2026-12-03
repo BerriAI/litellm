@@ -890,6 +890,10 @@ class _MessageCountParams:
     def pdf_pricing(self) -> PdfPagePricing:
         return pdf_page_pricing(self._model)
 
+    @cached_property
+    def media_models(self) -> tuple[str, ...]:
+        return (self._model,) if self._model else ()
+
 
 def _tool_choice_tokens(
     model: str, tool_section: ChatTemplateToolSection | None, bills_no_tool_choice: bool
@@ -1144,6 +1148,7 @@ def _count_messages(
                     use_default_image_token_count,
                     default_token_count,
                     params.pdf_pricing,
+                    media_models=params.media_models,
                 )
             elif key == "provider_specific_fields":
                 num_tokens += sum(map(params.count_function, _compaction_summaries(value)))
@@ -1951,6 +1956,16 @@ def inline_pdf_token_delta(model: str, messages: object, pdf_pricing: PdfDocumen
     return inline_pdf_token_deltas(model, messages, (pdf_pricing,))[pdf_pricing]
 
 
+def input_audio_tokens(messages: object, models: Sequence[str]) -> int:
+    return sum(estimate_media_block_tokens(block, models, None) for block in _input_audio_blocks(messages))
+
+
+def _input_audio_blocks(messages: object) -> Iterator[Mapping[str, object]]:
+    parts: Final = chain.from_iterable(map(_message_parts, as_object_list(messages) or ()))
+    blocks: Final = (as_str_mapping(part) for part, _ in parts)
+    return (block for block in blocks if block is not None and block.get("type") == "input_audio")
+
+
 def _inline_pdf_data_urls(messages: object) -> Iterator[str]:
     """Each inline PDF the message counter prices, once per occurrence, read through the content the counter reads.
     A container inside itself is skipped, and the same document repeated elsewhere counts every time."""
@@ -2255,6 +2270,8 @@ def _count_content_list(
     use_default_image_token_count: bool,
     default_token_count: int | None,
     pdf_pricing: PdfPagePricing = "claude",
+    *,
+    media_models: Sequence[str] = (),
 ) -> int:
     """Recursively count tokens from a list of content blocks."""
     try:
@@ -2305,7 +2322,7 @@ def _count_content_list(
             elif (change := as_str_mapping(c)) is not None and change.get("type") in ("tool_addition", "tool_removal"):
                 num_tokens += _tool_change_tokens(count_function, as_str_mapping(change.get("tool")))
             elif c["type"] == "input_audio":
-                num_tokens += estimate_media_block_tokens(c, (), None)
+                num_tokens += estimate_media_block_tokens(c, media_models, None)
             else:
                 content_type = c.get("type", type(c).__name__) if isinstance(c, dict) else type(c).__name__
                 raise UnsupportedContentTypeError(

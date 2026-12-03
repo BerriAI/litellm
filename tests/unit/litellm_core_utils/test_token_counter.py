@@ -4338,7 +4338,8 @@ def test_token_counter_with_input_audio_content_block():
 
 
 
-def test_token_counter_counts_input_audio_like_the_tpm_limiter():
+@pytest.mark.parametrize("model", ["gpt-4o-audio-preview", "gemini/gemini-3.8-flash"])
+def test_token_counter_counts_input_audio_like_the_tpm_limiter(model: str):
     buffer: Final = io.BytesIO()
     with wave.open(buffer, "wb") as wav:
         wav.setnchannels(1)
@@ -4350,7 +4351,6 @@ def test_token_counter_counts_input_audio_like_the_tpm_limiter():
         "input_audio": {"data": base64.b64encode(buffer.getvalue()).decode(), "format": "wav"},
     }
     prompt: Final = {"type": "text", "text": "Transcribe this recording."}
-    model: Final = "gpt-4o-audio-preview"
 
     with_audio: Final = token_counter_new(model=model, messages=[{"role": "user", "content": [prompt, audio]}])
     text_only: Final = token_counter_new(model=model, messages=[{"role": "user", "content": [prompt]}])

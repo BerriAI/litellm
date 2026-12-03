@@ -12,6 +12,8 @@ import litellm
 from litellm._uuid import uuid
 from litellm.litellm_core_utils.allowed_tools_tool_choice import HostedMcpToolHandling
 from litellm.litellm_core_utils.core_helpers import (
+    as_object_list,
+    as_str_mapping,
     decoded_json_object,
     json_contains,
     json_loaded,
@@ -113,6 +115,16 @@ def _to_ollama_tool_call_function(model: str, tool_call: ChatCompletionAssistant
             llm_provider="ollama_chat",
         ) from None
     return OllamaToolCallFunction(name=name, arguments=arguments)
+
+
+def _drops_params(litellm_params: Mapping[str, object]) -> bool:
+    return litellm.drop_params is True or litellm_params.get("drop_params") is True
+
+
+def _carries_input_audio(message: object) -> bool:
+    fields: Final = as_str_mapping(message.model_dump() if isinstance(message, BaseModel) else message) or {}
+    parts: Final = as_object_list(fields.get("content")) or ()
+    return any((as_str_mapping(part) or {}).get("type") == "input_audio" for part in parts)
 
 
 class OllamaChatConfig(BaseConfig):
@@ -318,6 +330,15 @@ class OllamaChatConfig(BaseConfig):
         function_name: Final = optional_params.pop("function_name", None)
         litellm_params["function_name"] = function_name
         tools: Final = optional_params.pop("tools", None)
+        if not _drops_params(litellm_params) and any(map(_carries_input_audio, messages)):
+            raise OllamaError(
+                status_code=400,
+                message=(
+                    "ollama_chat sends text and images only; remove input_audio from the message, "
+                    "or set drop_params: true to drop it"
+                ),
+                headers={},
+            )
 
         def transform_tool_call(typed_tool: ChatCompletionAssistantToolCall) -> OllamaToolCall:
             function: Final = _to_ollama_tool_call_function(model, typed_tool)
