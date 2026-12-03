@@ -609,9 +609,9 @@ def resolve_oci_schema_anyof(obj: JsonValue) -> JsonValue:
 
 
 _NAMED_SCHEMA_KEYWORDS: Final = frozenset(
-    {"properties", "patternProperties", "$defs", "definitions", "dependentSchemas"}
+    {"properties", "patternProperties", "$defs", "definitions", "dependentSchemas", "dependencies"}
 )
-_DATA_KEYWORDS: Final = frozenset({"default", "const", "enum", "examples", "dependentRequired"})
+_DATA_KEYWORDS: Final = frozenset({"default", "const", "enum", "examples", "example", "dependentRequired"})
 
 
 def sanitize_oci_schema(schema: JsonValue) -> JsonValue:
