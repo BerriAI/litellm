@@ -180,6 +180,7 @@ mod tests {
                     data_residency: None,
                     vertex_location: None,
                     at: jiff::Timestamp::UNIX_EPOCH,
+                    started_at: None,
                 },
                 adjustments: AdjustmentPolicy::Apply {
                     provider: Some("anthropic".into()),
@@ -346,6 +347,7 @@ mod tests {
                 data_residency: None,
                 vertex_location: None,
                 at: jiff::Timestamp::UNIX_EPOCH,
+                started_at: None,
                 adjust: Some(AdjustFacts {
                     provider: Some(provider.into()),
                     ..AdjustFacts::default()

@@ -1092,6 +1092,63 @@ def test_get_token_base_cost_off_peak_wins_over_threshold():
     assert peak.output_cost_per_token == 4e-6
 
 
+_OFF_PEAK_OPEN: Final = datetime(2026, 1, 1, 18, 0, tzinfo=timezone.utc)
+_OFF_PEAK_CLOSED: Final = datetime(2026, 1, 1, 12, 0, tzinfo=timezone.utc)
+_FLAT_OFF_PEAK: Final = {"input_cost_per_token": 5e-7}
+_OFF_PEAK_200K: Final = {"input_cost_per_token_above_200k_tokens": 7e-7}
+_OFF_PEAK_240K: Final = {"input_cost_per_token_above_240k_tokens": 8e-7}
+
+
+@pytest.mark.parametrize(
+    ("block", "prompt_tokens", "current_time", "threshold_is_inclusive", "expected_input_rate"),
+    (
+        (_FLAT_OFF_PEAK, 250_000, _OFF_PEAK_OPEN, False, 5e-7),
+        ({**_FLAT_OFF_PEAK, **_OFF_PEAK_200K}, 250_000, _OFF_PEAK_OPEN, False, 7e-7),
+        ({**_FLAT_OFF_PEAK, **_OFF_PEAK_200K, **_OFF_PEAK_240K}, 250_000, _OFF_PEAK_OPEN, False, 8e-7),
+        ({**_FLAT_OFF_PEAK, **_OFF_PEAK_200K, **_OFF_PEAK_240K}, 220_000, _OFF_PEAK_OPEN, False, 7e-7),
+        ({**_FLAT_OFF_PEAK, **_OFF_PEAK_200K}, 150_000, _OFF_PEAK_OPEN, False, 5e-7),
+        (_OFF_PEAK_200K, 150_000, _OFF_PEAK_OPEN, False, 1e-6),
+        ({**_FLAT_OFF_PEAK, **_OFF_PEAK_200K}, 200_000, _OFF_PEAK_OPEN, False, 5e-7),
+        ({**_FLAT_OFF_PEAK, **_OFF_PEAK_200K}, 200_000, _OFF_PEAK_OPEN, True, 7e-7),
+        ({**_FLAT_OFF_PEAK, **_OFF_PEAK_200K}, 250_000, _OFF_PEAK_CLOSED, False, 3e-6),
+    ),
+    ids=(
+        "no band in the block keeps the flat rate past a top-level band",
+        "a crossed band",
+        "the highest crossed band",
+        "only the bands the prompt crosses",
+        "below the band, the flat rate",
+        "below the band with no flat rate, the standard rate",
+        "at an exclusive floor, the flat rate",
+        "at an inclusive floor, the band",
+        "a closed window, the top-level band",
+    ),
+)
+def test_an_open_off_peak_window_bills_the_highest_crossed_band_then_the_flat_rate_then_the_standard_rate(
+    block: Mapping[str, float],
+    prompt_tokens: int,
+    current_time: datetime,
+    threshold_is_inclusive: bool,
+    expected_input_rate: float,
+) -> None:
+    model_info: Final = cast(
+        ModelInfo,
+        {
+            "input_cost_per_token": 1e-6,
+            "output_cost_per_token": 2e-6,
+            "input_cost_per_token_above_200k_tokens": 3e-6,
+            "off_peak_pricing": {"hours_utc": "16:30-00:30", **block},
+        },
+    )
+    usage: Final = Usage(prompt_tokens=prompt_tokens, completion_tokens=10, total_tokens=prompt_tokens + 10)
+
+    rates: Final = _billed_rates(
+        model_info, usage, current_time=current_time, threshold_is_inclusive=threshold_is_inclusive
+    )
+
+    assert rates.input_cost_per_token == pytest.approx(expected_input_rate)
+
+
 def test_get_model_info_propagates_off_peak_fields():
     model_name = "test-off-peak-model"
     off_peak_pricing = {

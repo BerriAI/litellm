@@ -158,6 +158,9 @@ pub struct Basis {
     pub vertex_location: Option<Box<str>>,
     /// When the call was billed, for off-peak windows
     pub at: jiff::Timestamp,
+    /// When the call started, for off-peak windows priced at request start
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub started_at: Option<jiff::Timestamp>,
 }
 
 /// `data_residency`, lowercased by the caller
@@ -456,6 +459,7 @@ mod tests {
             data_residency: None,
             vertex_location: location.map(Into::into),
             at: jiff::Timestamp::UNIX_EPOCH,
+            started_at: None,
         };
         assert_eq!(basis.non_global_endpoint(), expected);
     }

@@ -545,6 +545,9 @@ def create_responses_config_class(provider: SimpleProviderConfig) -> "type[OpenA
                 drop_params,
             )
 
+        def stores_responses(self) -> bool:
+            return not provider.special_handling.get("force_store_false")
+
         def transform_responses_api_request(
             self,
             model: str,
@@ -553,7 +556,7 @@ def create_responses_config_class(provider: SimpleProviderConfig) -> "type[OpenA
             litellm_params: GenericLiteLLMParams,
             headers: dict[str, object],
         ) -> dict[str, object]:
-            if provider.special_handling.get("force_store_false"):
+            if not self.stores_responses():
                 response_api_optional_request_params["store"] = False
             return super().transform_responses_api_request(
                 model=model,

@@ -83,6 +83,7 @@ pub(crate) fn tier_call(tier: ServiceTier) -> CallContext {
         speed: None,
         inference_geo: None,
         at: "2026-08-26T07:00:00Z".parse().unwrap(),
+        started_at: None,
         overlay: None,
     }
 }
@@ -105,6 +106,7 @@ pub(crate) fn basis() -> Basis {
         data_residency: None,
         vertex_location: None,
         at: call().at,
+        started_at: None,
     }
 }
 

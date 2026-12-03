@@ -33,9 +33,9 @@ from typing_extensions import TypedDict
 
 import litellm
 from litellm._internal_context import (
+    call_started_at,
     in_mirrored_call,
     outside_mirrored_call,
-    pinned_billing_time,
     post_response_phase,
     request_parent_otel_span,
 )
@@ -1061,7 +1061,7 @@ def _cache_hit(value: object) -> bool | None:
 
 def _billed_at_call_start(start_time: object) -> AbstractContextManager[None]:
     if isinstance(start_time, datetime.datetime):
-        return pinned_billing_time(start_time.astimezone(datetime.timezone.utc))
+        return call_started_at(start_time.astimezone(datetime.timezone.utc))
     return nullcontext()
 
 

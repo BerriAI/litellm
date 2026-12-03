@@ -26637,8 +26637,10 @@
         "mode": "chat",
         "off_peak_pricing": {
             "cache_read_input_token_cost": 4.5e-09,
+            "cache_read_input_token_cost_above_262144_tokens": 1.8e-08,
             "input_cost_per_token": 1.65e-07,
             "output_cost_per_token": 6.6e-07,
+            "priced_at": "request_start",
             "weekday_timezone": "Europe/Amsterdam",
             "windows": [
                 {
@@ -26692,6 +26694,7 @@
             "cache_read_input_token_cost": 2e-08,
             "input_cost_per_token": 2e-08,
             "output_cost_per_token": 0.0,
+            "priced_at": "request_start",
             "weekday_timezone": "Europe/Amsterdam",
             "windows": [
                 {

@@ -1,5 +1,5 @@
 import json
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Final
 
@@ -9,7 +9,7 @@ from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
 import litellm
-from litellm._internal_context import pinned_billing_time
+from litellm._internal_context import call_started_at, pinned_billing_time
 from litellm.caching.llm_caching_handler import LLMClientCache
 from litellm.litellm_core_utils.get_llm_provider_logic import get_llm_provider
 from litellm.proxy.public_endpoints import router as public_router
@@ -50,10 +50,14 @@ _LONG_PROMPT_FLOOR: Final = 262_144
 _SHORT_PROMPT: Final = 200_000
 _CACHED: Final = 80_000
 _COMPLETION: Final = 100_000
+_CYBER_WEEKDAY_SHORT_CACHED: Final = 9e-09
+_CYBER_WEEKDAY_LONG_CACHED: Final = 3.6e-08
+_CYBER_WEEKEND_SHORT_CACHED: Final = 4.5e-09
+_CYBER_WEEKEND_LONG_CACHED: Final = 1.8e-08
 
 
-def _cost(model: str, moment: datetime, prompt_tokens: int) -> float:
-    with pinned_billing_time(moment):
+def _cost(model: str, started: datetime, prompt_tokens: int, completed: datetime | None = None) -> float:
+    with call_started_at(started), pinned_billing_time(started if completed is None else completed):
         return litellm.completion_cost(
             completion_response=ModelResponse(
                 model=model,
@@ -222,6 +226,49 @@ def test_nodecode_cyber_bills_cached_input_over_262144_prompt_tokens_at_the_long
 
     assert row[f"cache_read_input_token_cost_above_{_LONG_PROMPT_FLOOR}_tokens"] > row["cache_read_input_token_cost"]
     assert _cost(_MODEL, moment, prompt_tokens) == pytest.approx(_expected_cost(row, prompt_tokens, cache_read_key))
+
+
+@pytest.mark.parametrize(
+    ("moment", "prompt_tokens", "off_peak", "cached_rate"),
+    (
+        (_WEEKDAY_MOMENTS["thu 23:59 cet"], _SHORT_PROMPT, False, _CYBER_WEEKDAY_SHORT_CACHED),
+        (_WEEKDAY_MOMENTS["thu 23:59 cet"], _LONG_PROMPT_FLOOR + 1, False, _CYBER_WEEKDAY_LONG_CACHED),
+        (_WEEKEND_MOMENTS["fri 00:00 cet"], _SHORT_PROMPT, True, _CYBER_WEEKEND_SHORT_CACHED),
+        (_WEEKEND_MOMENTS["fri 00:00 cet"], _LONG_PROMPT_FLOOR + 1, True, _CYBER_WEEKEND_LONG_CACHED),
+        (_WEEKEND_MOMENTS["sun 23:59 cet"], _LONG_PROMPT_FLOOR + 1, True, _CYBER_WEEKEND_LONG_CACHED),
+    ),
+    ids=("weekday short", "weekday long", "weekend short", "weekend long", "sunday long"),
+)
+def test_nodecode_cyber_bills_cached_input_at_the_listed_rate_for_its_day_and_prompt_size(
+    moment: datetime, prompt_tokens: int, off_peak: bool, cached_rate: float
+):
+    row: Final = litellm.model_cost[_MODEL]
+    rates: Final = row["off_peak_pricing"] if off_peak else row
+
+    assert _cost(_MODEL, moment, prompt_tokens) == pytest.approx(
+        (prompt_tokens - _CACHED) * rates["input_cost_per_token"]
+        + _CACHED * cached_rate
+        + _COMPLETION * rates["output_cost_per_token"]
+    )
+
+
+@pytest.mark.parametrize("model", NODECODE_MODELS)
+@pytest.mark.parametrize(
+    ("started", "completed", "off_peak"),
+    (
+        (_WEEKEND_MOMENTS["sun 23:59 cet"], _WEEKDAY_MOMENTS["mon 00:00 cet"] + timedelta(minutes=5), True),
+        (_WEEKDAY_MOMENTS["thu 23:59 cet"], _WEEKEND_MOMENTS["fri 00:00 cet"] + timedelta(minutes=5), False),
+    ),
+    ids=("starts on the weekend, completes on monday", "starts on thursday, completes on the weekend"),
+)
+def test_nodecode_bills_a_call_at_the_rate_in_force_when_it_started(
+    model: str, started: datetime, completed: datetime, off_peak: bool
+):
+    row: Final = litellm.model_cost[model]
+
+    assert _cost(model, started, _SHORT_PROMPT, completed) == pytest.approx(
+        _expected_cost(row["off_peak_pricing"] if off_peak else row, _SHORT_PROMPT)
+    )
 
 
 @pytest.mark.usefixtures("local_model_cost_map")

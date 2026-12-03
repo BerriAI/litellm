@@ -79,9 +79,12 @@ pub(crate) enum Repr {
     #[error("{first} and {second} price the same meter under the same conditions")]
     #[strum_discriminants(strum(serialize = "duplicate_price"))]
     DuplicatePrice { first: String, second: String },
-    #[error("a price inside {block} takes no band or tier suffix")]
+    #[error("a price inside {block} takes no {suffix} suffix")]
     #[strum_discriminants(strum(serialize = "suffix_inside_block"))]
-    SuffixInsideBlock { block: &'static str },
+    SuffixInsideBlock {
+        block: &'static str,
+        suffix: &'static str,
+    },
     #[error("a tier needs exactly one of range and max_results_range")]
     #[strum_discriminants(strum(serialize = "tier_range"))]
     TierRange,
@@ -414,7 +417,10 @@ mod tests {
     #[case::alias_target_missing(Repr::AliasTargetMissing { target: "owner".into() }, Rejects::Row)]
     #[case::alias_row_field(Repr::AliasRowField, Rejects::Row)]
     #[case::duplicate_price(Repr::DuplicatePrice { first: "a".into(), second: "b".into() }, Rejects::Row)]
-    #[case::suffix_inside_block(Repr::SuffixInsideBlock { block: "tiered_pricing" }, Rejects::Row)]
+    #[case::suffix_inside_block(
+        Repr::SuffixInsideBlock { block: "tiered_pricing", suffix: "band or tier" },
+        Rejects::Row
+    )]
     #[case::tier_range(Repr::TierRange, Rejects::Row)]
     #[case::tier_reversed(Repr::TierReversed, Rejects::Row)]
     #[case::tier_gap(Repr::TierGap { start: 1, expected: 0 }, Rejects::Row)]
