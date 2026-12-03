@@ -1,0 +1,39 @@
+# Local connected-app qualification
+
+Use a disposable primary PostgreSQL database. The client writes a named login and enrolls one installation through the admin API. Delete the database after qualification. Do not point the harness at a shared database. The local fixture enables the protocol only; it does not set the release gate or advertise connected-app capability.
+
+From the repository root, use the proxy development environment with its Prisma client and Rust extension built. The client also needs `psycopg`, `playwright` and Chromium (`python -m playwright install chromium`). Set `DATABASE_URL` to your disposable database, `LITELLM_MASTER_KEY` to a randomly generated local admin key, and `OPENAI_API_KEY` to your provider key. Keep those values outside the checkout. The CLI applies migrations on startup.
+
+The source dashboard can be used if built. To use the tested packaged dashboard from the published LiteLLM 1.112.0 wheel instead, extract only its UI assets; do not replace the branch's proxy code:
+
+```bash
+export QUAL_DIR="$HOME/litellm-connected-qualification"
+mkdir -p "$QUAL_DIR/wheel" "$QUAL_DIR/evidence"
+uvx --from pip pip download --only-binary=:all: --no-deps litellm==1.112.0 -d "$QUAL_DIR/wheel"
+unzip -o "$QUAL_DIR"/wheel/litellm-1.112.0-*.whl 'litellm/proxy/_experimental/out/*' -d "$QUAL_DIR"
+export LITELLM_UI_PATH="$QUAL_DIR/litellm/proxy/_experimental/out"
+export PROXY_BASE_URL=https://localhost:45443
+export LITELLM_MIGRATION_DIR="$PWD/litellm/proxy-extras/litellm_proxy_extras"
+openssl req -x509 -nodes -newkey rsa:2048 -days 2 -subj /CN=localhost \
+  -addext subjectAltName=DNS:localhost,IP:127.0.0.1 \
+  -keyout "$QUAL_DIR/localhost.key" -out "$QUAL_DIR/localhost.crt"
+```
+
+Launch the proxy from the checkout:
+
+```bash
+litellm --config tests/e2e/gateway/connected_apps_local.yaml \
+  --host 127.0.0.1 --port 45443 \
+  --ssl_certfile_path "$QUAL_DIR/localhost.crt" --ssl_keyfile_path "$QUAL_DIR/localhost.key"
+```
+
+From a second shell with the same environment, run:
+
+```bash
+PYTHONPATH=. python tests/e2e/access_control/connected_apps_client.py \
+  --certificate "$QUAL_DIR/localhost.crt" --screenshots "$QUAL_DIR/evidence"
+```
+
+The client checks admin approval, pairing, browser DB login and resume, personal context, the issuer and state in the callback, code exchange, bearer downgrade, proof replay, refresh, and revocation. Chromium ignores the self-signed certificate only in its isolated local context; the HTTP client validates it against the provided certificate. Chromium intercepts only the registered callback, so this does not qualify the Moyai callback handler or live IdP SSO. To run against the real Moyai application, trust the local certificate in the browser and Moyai broker, and use Moyai's registered callback instead of this client.
+
+After connected model dispatch is implemented, add `--model qualification-openai` to require real list, chat, Responses and compact results. This mode performs paid provider calls and fails if any route is not implemented. The setup does not yet qualify membership-removal or two-process freshness, MCP, skills, or agent dispatch.
