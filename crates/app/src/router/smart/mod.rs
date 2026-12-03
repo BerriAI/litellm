@@ -7,6 +7,7 @@ pub mod embeddings_job;
 pub mod hook;
 pub mod insight;
 pub mod params;
+pub mod quality;
 pub mod rollup;
 pub mod semantic;
 pub mod shadow_evals;

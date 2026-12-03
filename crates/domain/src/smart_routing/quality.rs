@@ -5,9 +5,27 @@
 use std::cmp::Ordering;
 use std::collections::BTreeMap;
 
+use serde::{Deserialize, Serialize};
+
 use super::complexity::heuristic_v1::{self, HeuristicCfg};
 use super::decision::Cause;
 use super::profile::{ComplexityTier, QualityCfg};
+
+/// What a model group declares about itself in its `routing_preferences` (§8.23.17): the quality
+/// router reads the tier, the keywords and the order; the adaptive router reads the tier and the
+/// request types the model is good at.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct GroupPreferences {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub quality_tier: Option<u32>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub keywords: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub order: Option<i64>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub strengths: Vec<String>,
+}
 
 /// One candidate: what its group declares and what it costs per input token (unknown costs rank
 /// last).

@@ -1846,6 +1846,7 @@ pub(crate) fn smart_routing(
     parts: SmartRoutingParts<'_>,
 ) -> Arc<dyn litellm_app::router::smart::hook::SmartRouting> {
     use litellm_app::router::smart::hook::{NoSmartRouting, SmartRuntime, SmartStrategy};
+    use litellm_app::router::smart::quality::QualityStrategy;
     use litellm_app::router::smart::semantic::{SemanticRouter, SemanticStrategy};
     use litellm_domain::smart_routing::profile::RouterKind;
     let SmartRoutingParts {
@@ -1871,6 +1872,12 @@ pub(crate) fn smart_routing(
             cfg.smart_routing.semantic_query_timeout,
         )),
     );
+    match QualityStrategy::new() {
+        Ok(strategy) => {
+            strategies.insert(RouterKind::Quality, Arc::new(strategy));
+        }
+        Err(error) => tracing::error!(%error, "the quality router scorer does not build"),
+    }
     Arc::new(SmartRuntime::new(strategies).with_affinity(Arc::new(
         litellm_infra_redis::RedisSmartAffinity::new(redis, keys),
     )))
