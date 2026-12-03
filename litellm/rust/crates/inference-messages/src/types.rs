@@ -137,6 +137,7 @@ impl MessagesSettings {
         MessagesShapeOptions {
             reasoning_auto_summary: self.reasoning_auto_summary,
             presanitized: self.presanitized,
+            drops_unsupported_params: self.drops_unsupported_params,
         }
     }
 
@@ -232,12 +233,14 @@ mod tests {
                 supports_reasoning: true,
                 supports_adaptive_thinking: true,
                 thinking_always_on: false,
+                supports_between_tools_thinking: false,
                 thinking_on_by_default: false,
                 supports_legacy_thinking: false,
                 supports_output_config: true,
                 supports_sampling_params: false,
                 supports_speed: true,
                 supports_mid_conversation_system: false,
+                supports_per_turn_effort: false,
                 bedrock: Default::default(),
                 effort_tiers: SupportedEffortTiers {
                     minimal: false,

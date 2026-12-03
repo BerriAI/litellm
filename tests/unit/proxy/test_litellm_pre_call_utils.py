@@ -75,7 +75,7 @@ from litellm.proxy.pricing_currency import ReferenceRateLookup
 from litellm.proxy.spend_tracking.spend_tracking_utils import get_logging_payload
 from litellm.types.caching import LiteLLMCacheType
 from litellm.types.litellm_params import AGENTIC_LOOP_KWARG_NAMES, PROMPT_MANAGEMENT_APPLIED_FIELD
-from litellm.types.utils import CredentialItem
+from litellm.types.utils import CredentialItem, ProviderSpecificHeader
 from tests.unit.proxy.router_entry_point_stubs import route_entry_points_to_stubs
 
 
@@ -1597,6 +1597,7 @@ async def test_add_litellm_data_to_request_strips_user_control_fields():
         "litellm_gateway_injected_cache": "forged-deployment-id",
         "_session_deployment_affinity_ttl": 999999,
         "_session_deployment_affinity_conversation": "forged-conversation",
+        "_session_deployment_affinity_declined": "pinned-deployment",
         "internal_call_origin": "autorouter_classifier",
         "_managed_background_response": True,
         "_guardrail_pipelines": [{"name": "spoofed"}],
@@ -1659,6 +1660,7 @@ async def test_add_litellm_data_to_request_strips_user_control_fields():
         "litellm_gateway_injected_cache",
         "_session_deployment_affinity_ttl",
         "_session_deployment_affinity_conversation",
+        "_session_deployment_affinity_declined",
         "internal_call_origin",
         "_managed_background_response",
         "_guardrail_pipelines",
@@ -8552,8 +8554,8 @@ async def test_key_level_callback_vars_survive_the_strip():
     [
         pytest.param(
             {"ttl": 600},
-            {"use-cache": True, "namespace": "team-a"},
-            {"use-cache": True, "namespace": "team-a", "ttl": 600},
+            {"use-cache": True},
+            {"use-cache": True, "ttl": 600},
             True,
             id="key-control-added-to-request-opt-in",
         ),
@@ -8634,6 +8636,13 @@ async def test_key_level_callback_vars_survive_the_strip():
             {"use-cache": True, "s-max-age": 5, "ttl": 600},
             True,
             id="request-s-max-age-kept-when-the-key-has-no-s-maxage",
+        ),
+        pytest.param(
+            {"ttl": 600},
+            {"use-cache": True, "namespace": "litellm:another-key-hash:acompletion"},
+            {"use-cache": True, "ttl": 600},
+            True,
+            id="request-namespace-is-dropped-so-the-key-stays-in-its-own-partition",
         ),
     ],
 )
@@ -9486,6 +9495,65 @@ def test_client_anthropic_api_headers_stay_off_azure_ai_outside_native_messages(
     assert forwarded == {}
 
 
+def test_client_anthropic_api_headers_reach_copilot_only_on_native_messages() -> None:
+    client_headers: Final = {
+        "anthropic-beta": "mid-conversation-output-config-2026-07-01",
+        "anthropic-version": "2023-06-01",
+    }
+    data: Final[dict[str, object]] = {}  # mutable-ok: the function under test writes into it
+    add_provider_specific_headers_to_request(data=data, headers=client_headers)
+    header_adapter: Final[TypeAdapter[ProviderSpecificHeader | list[ProviderSpecificHeader]]] = TypeAdapter(
+        ProviderSpecificHeader | list[ProviderSpecificHeader]
+    )
+    scoped_headers: Final = header_adapter.validate_python(data["provider_specific_header"])
+
+    assert ProviderSpecificHeaderUtils.get_provider_specific_headers(scoped_headers, "github_copilot") == {}
+    assert (
+        ProviderSpecificHeaderUtils.get_provider_specific_headers(
+            scoped_headers, "github_copilot", native_anthropic_messages=True
+        )
+        == client_headers
+    )
+
+
+@pytest.mark.parametrize(
+    ("client_beta", "copilot_beta"),
+    [
+        (
+            "claude-code-20250219,interleaved-thinking-2025-05-14,fine-grained-tool-streaming-2025-05-14,"
+            "context-management-2025-06-27,context-1m-2025-08-07,dangerous-tool-use-2026-09-03,"
+            "advanced-tool-use-2025-11-20,extended-cache-ttl-2025-04-11,per-turn-control-2026-07-01,"
+            "thinking-display-updates-2026-08-18,mid-conversation-output-config-2026-07-01",
+            "interleaved-thinking-2025-05-14,context-management-2025-06-27,advanced-tool-use-2025-11-20,"
+            "extended-cache-ttl-2025-04-11,per-turn-control-2026-07-01,thinking-display-updates-2026-08-18,"
+            "mid-conversation-output-config-2026-07-01",
+        ),
+        ("claude-code-20250219, context-management", None),
+    ],
+)
+def test_copilot_receives_only_the_client_betas_copilot_accepts(client_beta: str, copilot_beta: str | None) -> None:
+    client_headers: Final = {"anthropic-beta": client_beta, "anthropic-version": "2023-06-01"}
+    data: Final[dict[str, object]] = {}  # mutable-ok: the function under test writes into it
+    add_provider_specific_headers_to_request(data=data, headers=client_headers)
+    header_adapter: Final[TypeAdapter[ProviderSpecificHeader | list[ProviderSpecificHeader]]] = TypeAdapter(
+        ProviderSpecificHeader | list[ProviderSpecificHeader]
+    )
+    scoped_headers: Final = header_adapter.validate_python(data["provider_specific_header"])
+
+    copilot: Final = ProviderSpecificHeaderUtils.get_provider_specific_headers(
+        scoped_headers, "github_copilot", native_anthropic_messages=True
+    )
+    azure_ai: Final = ProviderSpecificHeaderUtils.get_provider_specific_headers(
+        scoped_headers, "azure_ai", native_anthropic_messages=True
+    )
+
+    assert copilot == {
+        "anthropic-version": "2023-06-01",
+        **({"anthropic-beta": copilot_beta} if copilot_beta is not None else {}),
+    }
+    assert azure_ai == client_headers
+
+
 @pytest.mark.asyncio
 @pytest.mark.usefixtures("local_beta_headers_config")
 async def test_client_thinking_binding_beta_reaches_azure_ai_foundry_claude():
@@ -9667,6 +9735,33 @@ def test_vertex_sends_exactly_one_authorization_header():
     vertex_request_headers.update(forwarded)
 
     assert _authorization_values(vertex_request_headers) == [GOOGLE_ACCESS_TOKEN]
+
+
+@pytest.mark.asyncio
+async def test_mixpanel_vars_under_another_callback_never_reach_the_trusted_field() -> None:
+    key_with_langfuse_callback: Final = UserAPIKeyAuth(
+        api_key="hashed-key",
+        metadata={
+            "logging": [
+                {
+                    "callback_name": "langfuse",
+                    "callback_type": "success",
+                    "callback_vars": {"langfuse_public_key": "pk", "mixpanel_project_token": "tok"},
+                }
+            ]
+        },
+    )
+
+    updated: Final = await add_litellm_data_to_request(
+        data={"model": "gpt-3.5-turbo", "messages": [{"role": "user", "content": "hello"}]},
+        request=_callback_credential_request_mock(),
+        user_api_key_dict=key_with_langfuse_callback,
+        proxy_config=MagicMock(),
+        general_settings={},
+        version="test-version",
+    )
+
+    assert updated[TRUSTED_CALLBACK_VARS_FIELD] == {"langfuse_public_key": "pk"}
 
 
 @pytest.mark.asyncio
@@ -12465,3 +12560,69 @@ def test_stale_team_alias_bypass_flag_is_read_once_per_process(monkeypatch: pyte
     monkeypatch.setenv("LITELLM_ENABLE_TEAM_STALE_ALIAS_BYPASS", "false")
 
     assert (first, pre_call_utils._stale_team_alias_bypass_enabled()) == (True, True)
+
+
+def _forwarded_x_app_stamp(stamp: object) -> tuple[bool, frozenset[str], bool, bool] | None:
+    from litellm.types.router import ForwardedClientHeaders
+
+    if stamp is None:
+        return None
+    parsed: Final = ForwardedClientHeaders.model_validate(stamp)
+    return (
+        parsed.model_group_scoped,
+        frozenset(parsed.digests),
+        parsed.still_forwarded("X-App", "cli-secret"),
+        parsed.still_forwarded("x-app", "set-by-hook"),
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("general_settings", "model_group_scope", "expected_stamp", "expected_headers"),
+    (
+        pytest.param(
+            {"forward_client_headers_to_llm_api": True},
+            None,
+            (False, frozenset({"x-app"}), True, False),
+            {"x-app": "cli-secret"},
+            id="global",
+        ),
+        pytest.param(
+            {}, ["claude"], (True, frozenset({"x-app"}), True, False), {"x-app": "cli-secret"}, id="model-group"
+        ),
+        pytest.param({}, None, None, None, id="not-forwarded"),
+    ),
+)
+async def test_add_litellm_data_to_request_stamps_only_the_client_headers_it_forwards(
+    monkeypatch: pytest.MonkeyPatch,
+    general_settings: dict[str, object],
+    model_group_scope: list[str] | None,
+    expected_stamp: tuple[bool, frozenset[str], bool, bool] | None,
+    expected_headers: dict[str, str] | None,
+):
+    from litellm.types.router import ForwardedClientHeaders, ModelGroupSettings
+
+    monkeypatch.setattr(
+        litellm, "model_group_settings", ModelGroupSettings(forward_client_headers_to_llm_api=model_group_scope)
+    )
+    forged_stamp: Final = ForwardedClientHeaders.of({"x-forged": "value"}, model_group_scoped=True).model_dump()
+
+    updated = await add_litellm_data_to_request(
+        data={
+            "model": "claude",
+            "messages": [{"role": "user", "content": "hello"}],
+            "proxy_server_request": {"forwarded_client_headers": forged_stamp},
+        },
+        request=_make_request_mock(
+            "/v1/chat/completions",
+            {"Content-Type": "application/json", "x-litellm-api-key": "Bearer sk-virtual-key", "x-app": "cli-secret"},
+        ),
+        user_api_key_dict=UserAPIKeyAuth(api_key="hashed-key"),
+        proxy_config=MagicMock(),
+        general_settings=general_settings,
+        version="test-version",
+    )
+
+    stamp: Final = updated["proxy_server_request"].get("forwarded_client_headers")
+    assert (_forwarded_x_app_stamp(stamp), updated.get("headers")) == (expected_stamp, expected_headers)
+    assert "cli-secret" not in json.dumps(stamp)

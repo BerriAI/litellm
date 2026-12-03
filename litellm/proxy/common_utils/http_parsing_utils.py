@@ -2,7 +2,7 @@ import json
 import re
 from collections.abc import Collection, Mapping
 from types import MappingProxyType, UnionType
-from typing import Annotated, Any, Final, Literal, Protocol, Union, get_args, get_origin
+from typing import Annotated, Any, Final, Literal, Protocol, TypeAlias, Union, get_args, get_origin
 
 import orjson
 from fastapi import HTTPException, Request, UploadFile, status
@@ -120,6 +120,17 @@ def _is_form_content_type(content_type: str) -> bool:
     return _normalize_media_type(content_type) in _FORM_CONTENT_TYPES
 
 
+RequestBodyKind: TypeAlias = Literal["binary", "form", "json"]
+
+
+def request_body_kind(content_type: str) -> RequestBodyKind:
+    """How the proxy parses a request body with this ``Content-Type``: binary bodies as bytes, forms with
+    ``request.form()``, and anything else, a missing type included, as JSON."""
+    if _normalize_media_type(content_type) in _BINARY_CONTENT_TYPES:
+        return "binary"
+    return "form" if _is_form_content_type(content_type) else "json"
+
+
 def is_json_content_type(content_type: str) -> bool:
     """True iff the body should be parsed as JSON."""
     return _normalize_media_type(content_type) == "application/json"
@@ -196,10 +207,42 @@ def coerce_numeric_form_fields(
     }
 
 
+_DIGIT: Final = 1
+_MINUS: Final = 2
+_BEFORE_A_VALUE: Final = 3
+_NUMBER_MASK: Final = bytes(
+    _DIGIT if 48 <= byte <= 57 else _MINUS if byte == 45 else _BEFORE_A_VALUE if byte in b"[,: \t\n\r" else 0
+    for byte in range(256)
+)
+_SHORTEST_DIGIT_RUN_ORJSON_ROUNDS: Final = bytes((_DIGIT,)) * 19
+_INTEGER_ABOVE_ORJSON_RANGE: Final = bytes((_BEFORE_A_VALUE,)) + bytes((_DIGIT,)) * 20
+_INTEGER_BELOW_ORJSON_RANGE: Final = bytes((_MINUS,)) + _SHORTEST_DIGIT_RUN_ORJSON_ROUNDS
+
+
+def _may_hold_an_integer_orjson_rounds(body: bytes) -> bool:
+    """``orjson`` reads an integer above 2**64-1 or below -2**63 as a float. The first is at least 20 digits right
+    after ``[``, ``,``, ``:`` or whitespace, the second a minus sign then at least 19."""
+    mask: Final = body.translate(_NUMBER_MASK)
+    if _SHORTEST_DIGIT_RUN_ORJSON_ROUNDS not in mask:
+        return False
+    return _INTEGER_ABOVE_ORJSON_RANGE in mask or _INTEGER_BELOW_ORJSON_RANGE in mask
+
+
+def _decode_json_object(body: bytes) -> Mapping[str, object]:
+    """Only a body that may hold an integer ``orjson`` rounds is decoded a second time, by the exact stdlib parser."""
+    decoded: Final = _JSON_REQUEST_BODY.validate_python(orjson.loads(body))
+    if not _may_hold_an_integer_orjson_rounds(body):
+        return decoded
+    try:
+        return _JSON_REQUEST_BODY.validate_python(json.loads(body))
+    except (ValueError, RecursionError):
+        return decoded
+
+
 def _parse_binary_body(body: bytes) -> dict[str, object]:
     """JSON sent under a binary content type still parses; real binary (protobuf) carries no params -> {}."""
     try:
-        return dict(_JSON_REQUEST_BODY.validate_python(orjson.loads(body)))
+        return dict(_decode_json_object(body))
     except (orjson.JSONDecodeError, ValidationError):
         pass
     return {}
@@ -251,7 +294,7 @@ def is_otlp_trace_request(request: HTTPConnection) -> bool:
     return request.scope.get("method") == "POST" and get_route_path(request.scope) in {"/v1/traces", "/v1/logs"}
 
 
-def _parse_form_metadata(raw_metadata: str) -> object:
+def parse_form_metadata(raw_metadata: str) -> object:
     """The JSON body path rejects a lone surrogate escape (``"\\ud800"``) with a
     400 because no provider or database can encode it. ``json.loads`` accepts
     the escape, so the multipart ``metadata`` field gets the same check."""
@@ -322,14 +365,15 @@ async def read_request_body(request: Request | None) -> dict:
         _request_headers: Final[Mapping[str, object]] = safe_get_request_headers(request=request)
         content_type: Final = _request_headers.get("content-type", "")
 
-        if _normalize_media_type(content_type) in _BINARY_CONTENT_TYPES:
+        kind: Final = request_body_kind(content_type)
+        if kind == "binary":
             binary_body: Final = await _receive_body(request)
             parsed_body = _parse_binary_body(binary_body)
-        elif _is_form_content_type(content_type):
+        elif kind == "form":
             form_body: Final[dict[str, object]] = dict(await _read_form_data(request))
             raw_metadata: Final = form_body.get("metadata")
             parsed_body = (
-                {**form_body, "metadata": _parse_form_metadata(raw_metadata)}
+                {**form_body, "metadata": parse_form_metadata(raw_metadata)}
                 if isinstance(raw_metadata, str)
                 else form_body
             )
@@ -342,7 +386,7 @@ async def read_request_body(request: Request | None) -> dict:
                 parsed_body = {}
             else:
                 try:
-                    parsed_body = dict(_JSON_REQUEST_BODY.validate_python(orjson.loads(body)))
+                    parsed_body = dict(_decode_json_object(body))
                 except orjson.JSONDecodeError as e:
                     # The surrogate-repair fallback below runs two full-body re.sub
                     # passes, which block the event loop on multi-MB malformed bodies.
@@ -536,7 +580,11 @@ def rewrite_request_model(
     )
     safe_set_request_parsed_body(request=request, parsed_body=body)
     request._json = body  # pyright: ignore[reportPrivateUsage]  # Starlette JSON cache
-    request._body = orjson.dumps(body)  # pyright: ignore[reportPrivateUsage]  # Starlette body cache
+    try:
+        request._body = orjson.dumps(body)  # pyright: ignore[reportPrivateUsage]  # Starlette body cache
+    except orjson.JSONEncodeError:
+        exact_body: Final = json.dumps(body, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+        request._body = exact_body  # pyright: ignore[reportPrivateUsage]  # rebind-ok: orjson cannot encode this body
 
 
 def safe_get_request_headers(request: Request | None) -> dict:
@@ -840,7 +888,7 @@ def get_tags_from_request_body(request_body: Mapping[str, object]) -> list[str]:
     return [tag for tag in combined_tags if isinstance(tag, str)]
 
 
-def populate_request_with_path_params(request_data: dict[str, object], request: Request) -> dict:
+def populate_request_with_path_params(request_data: dict[str, object], request: Request) -> dict[str, object]:
     """
     Copy FastAPI path params and query params into the request payload so downstream checks
     (e.g. vector store RBAC, organization RBAC) see them the same way as body params.
