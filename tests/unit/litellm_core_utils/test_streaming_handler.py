@@ -11909,3 +11909,66 @@ def test_text_completion_stream_carries_the_finish_chunks_choice_fields_only_on_
         (choice.finish_reason, getattr(choice, "provider_specific_fields", None))
         for choice in chain.from_iterable(chunk.choices for chunk in emitted)
     ] == [(None, None), *([(None, None)] if final_text else []), ("stop", _UPSTREAM_REASON_FIELDS)]
+
+
+def _chunk_with_list_content(text: str, chunk_id: str, created: int) -> ModelResponseStream:
+    return ModelResponseStream(
+        id=chunk_id,
+        object="chat.completion.chunk",
+        created=created,
+        model="gpt-5.6",
+        choices=[
+            StreamingChoices(
+                index=0,
+                delta=Delta(role="assistant", content=[{"type": "text", "text": text}]),
+                finish_reason=None,
+            )
+        ],
+    )
+
+def test_streaming_delta_content_list_accumulates_as_str():
+    """A provider streaming delta.content as a content-part list must still accumulate as text."""
+    chunks: Final = [
+        _chunk_with_list_content("hello ", "chunk1", 1741037890),
+        _chunk_with_list_content("world", "chunk2", 1741037891),
+    ]
+
+    response: Final = CustomStreamWrapper(
+        completion_stream=iter(chunks),
+        model="gpt-5.6",
+        logging_obj=MagicMock(),
+        custom_llm_provider="openai",
+    )
+
+    for _ in response:
+        pass
+
+    assert response.response_uptil_now == "hello world"
+
+def test_streaming_accumulates_content_part_with_null_text():
+    """A content part carrying a null value must not abort the accumulated stream."""
+    chunk: Final = ModelResponseStream(
+        id="chunk-null",
+        object="chat.completion.chunk",
+        created=1741037892,
+        model="gpt-5.6",
+        choices=[
+            StreamingChoices(
+                index=0,
+                delta=Delta(role="assistant", content=[{"type": "text", "text": None}]),
+                finish_reason=None,
+            )
+        ],
+    )
+
+    response: Final = CustomStreamWrapper(
+        completion_stream=iter([chunk]),
+        model="gpt-5.6",
+        logging_obj=MagicMock(),
+        custom_llm_provider="openai",
+    )
+
+    for _ in response:
+        pass
+
+    assert response.response_uptil_now == ""
