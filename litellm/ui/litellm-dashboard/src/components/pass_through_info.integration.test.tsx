@@ -74,7 +74,7 @@ describe("pass_through_info update payload", () => {
       timeout: 600,
       auth: false,
       methods: ["GET"],
-      guardrails: null,
+      guardrails: undefined,
       display_name: "",
       show_in_model_hub: false,
     });
@@ -124,7 +124,7 @@ describe("pass_through_info update payload", () => {
 
     await waitFor(() => expect(updatePassThroughEndpoint).toHaveBeenCalled());
     expect(screen.queryByText("Invalid input")).not.toBeInTheDocument();
-    expect(lastPayload().timeout).toBeNull();
+    expect(lastPayload().timeout).toBeUndefined();
   });
 
   it("sends timeout null when the stored timeout is cleared", async () => {
@@ -203,7 +203,7 @@ describe("pass_through_info update payload", () => {
     }
   });
 
-  it("sends methods null when the endpoint has none", async () => {
+  it("leaves methods out when the endpoint has none", async () => {
     const user = setup();
     renderView({ ...endpoint, methods: [] });
     await openEditForm(user);
@@ -211,7 +211,7 @@ describe("pass_through_info update payload", () => {
     await save(user);
 
     await waitFor(() => expect(updatePassThroughEndpoint).toHaveBeenCalled());
-    expect(lastPayload().methods).toBeNull();
+    expect(lastPayload().methods).toBeUndefined();
   });
 
   it("sends methods null when every stored method is deselected", async () => {
@@ -238,6 +238,27 @@ describe("pass_through_info update payload", () => {
 
     await waitFor(() => expect(updatePassThroughEndpoint).toHaveBeenCalled());
     expect(lastPayload().guardrails).toBeNull();
+  });
+
+  it("keeps the stored guardrails and methods after a cancelled edit", async () => {
+    const user = setup();
+    renderView({ ...endpoint, methods: ["GET", "POST"], guardrails: { "pii-mask": null } });
+    await openEditForm(user);
+
+    await user.click(await screen.findByRole("button", { name: "Clear all" }));
+    await chooseSelectOption(user, screen.getByLabelText("HTTP Methods (Optional)"), "GET");
+    await user.click(screen.getByRole("option", { name: "POST" }));
+    await user.keyboard("{Escape}");
+    await user.click(screen.getByRole("button", { name: "Cancel" }));
+
+    await openEditForm(user);
+    await user.clear(screen.getByLabelText("Target URL"));
+    await user.type(screen.getByLabelText("Target URL"), "https://new.example.com");
+    await save(user);
+
+    await waitFor(() => expect(updatePassThroughEndpoint).toHaveBeenCalled());
+    expect(lastPayload().guardrails).toStrictEqual({ "pii-mask": null });
+    expect(lastPayload().methods).toStrictEqual(["GET", "POST"]);
   });
 
   it("rounds cost_per_request to two decimals", async () => {
