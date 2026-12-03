@@ -129705,7 +129705,7 @@
         },
         "supports_output_config": true,
         "supports_max_reasoning_effort": true,
-        "supports_speed": true,
+        "supports_speed": false,
         "prompt_cache_min_tokens": 4096,
         "source": "https://platform.claude.com/docs/en/build-with-claude/claude-models-on-google-cloud/anthropic-managed"
     },
