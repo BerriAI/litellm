@@ -18,7 +18,10 @@ from litellm.litellm_core_utils.hidden_params import (
 )
 from litellm.litellm_core_utils.litellm_logging import BilledRoundsSpend
 from litellm.litellm_core_utils.prompt_templates.mid_conversation_system import parts_of
-from litellm.litellm_core_utils.streaming_chunk_builder_utils import should_skip_partial_stream_rebuild
+from litellm.litellm_core_utils.streaming_chunk_builder_utils import (
+    should_skip_partial_stream_rebuild,
+    skipped_partial_responses_usage,
+)
 from litellm.llms.anthropic.common_utils import anthropic_server_call_fields, anthropic_server_tool_calls
 from litellm.llms.anthropic.messages.native.utils import openai_chat_refusal_text
 from litellm.main import stream_chunk_builder
@@ -1758,7 +1761,9 @@ class LiteLLMCompletionStreamingIterator(ResponsesAPIStreamingIterator):
             created: Final = self.create_response_created_event().response
             return ResponseIncompleteEvent(
                 type=ResponsesAPIStreamEvents.RESPONSE_INCOMPLETE,
-                response=created.model_copy(update={"status": "incomplete", "usage": None}),
+                response=created.model_copy(
+                    update={"status": "incomplete", "usage": skipped_partial_responses_usage()}
+                ),
             )
         messages: Final = LiteLLMCompletionResponsesConfig.transform_responses_api_input_to_messages(  # pyright: ignore[reportUnknownMemberType]  # the transformer's signature is partially untyped
             input=self.request_input,

@@ -149,6 +149,7 @@ from litellm.litellm_core_utils.stream_cost_injection import (
 from litellm.litellm_core_utils.streaming_chunk_builder_utils import (
     ChunkProcessor,
     should_skip_partial_stream_rebuild,
+    skipped_partial_chat_usage,
 )
 from litellm.litellm_core_utils.streaming_handler import (
     CustomStreamWrapper,
@@ -670,7 +671,7 @@ async def _bill_partial_streamed_spend_on_disconnect(request_data: Mapping[str, 
             created=created if isinstance(created, int) and not isinstance(created, bool) else None,
             model=partial_model if isinstance(partial_model, str) and partial_model else logging_obj.model,
             choices=[],
-            usage=Usage(prompt_tokens=0, completion_tokens=0, total_tokens=0),
+            usage=skipped_partial_chat_usage(),
             hidden_params=dict(get_hidden_params(first_chunk) or {}),
         )
         return await _dispatch_disconnect_billing_event(logging_obj, empty_partial)

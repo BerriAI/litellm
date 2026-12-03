@@ -702,11 +702,9 @@ def test_native_responses_disconnect_without_local_counting_has_no_estimated_usa
     incomplete: Final = iterator.partial_response_on_disconnect()
 
     assert incomplete is not None
-    assert (incomplete.response.id, incomplete.response.status, incomplete.response.usage) == (
-        created.response.id,
-        "incomplete",
-        None,
-    )
+    assert (incomplete.response.id, incomplete.response.status) == (created.response.id, "incomplete")
+    assert incomplete.response.usage is not None
+    assert incomplete.response.usage.total_tokens == 0
 
 
 @pytest.mark.parametrize(("reported", "expected"), ((None, (0, 0, 0)), ((5, 7, 12), (5, 7, 12))))

@@ -6952,10 +6952,8 @@ def test_interrupted_chat_stream_only_recovers_available_usage_when_counting_is_
     wrapper._record_partial_usage_for_failure()
 
     recovered: Final[object] = logging_obj.model_call_details.get("combined_usage_object")
-    assert (getattr(recovered, "completion_tokens", None), recovered is None) == (
-        expected_tokens,
-        expected_tokens is None,
-    )
+    assert isinstance(recovered, Usage)
+    assert recovered.completion_tokens == (expected_tokens or 0)
 
 
 @pytest.mark.parametrize("has_placeholder", (False, True))
@@ -7006,7 +7004,9 @@ def test_interrupted_chat_skips_rebuild_for_reasoning_and_tool_streams_when_coun
     monkeypatch.setattr(litellm, "stream_chunk_builder", fail_builder)
     wrapper._record_partial_usage_for_failure()
 
-    assert logging_obj.model_call_details.get("combined_usage_object") is None
+    recovered: Final[object] = logging_obj.model_call_details.get("combined_usage_object")
+    assert isinstance(recovered, Usage)
+    assert recovered.total_tokens == 0
 
 
 @pytest.mark.parametrize("margin_scope", ("openai", "anthropic", "global"))
@@ -7019,7 +7019,10 @@ def test_interrupted_chat_skips_partial_usage_with_only_a_fixed_margin(
 
     wrapper._record_partial_usage_for_failure()
 
-    assert logging_obj.model_call_details.get("combined_usage_object") is None
+    recovered: Final[object] = logging_obj.model_call_details.get("combined_usage_object")
+    assert isinstance(recovered, Usage)
+    assert recovered.total_tokens == 0
+    assert logging_obj.model_call_details.get("response_cost") == 0.0
 
 
 @pytest.mark.parametrize(
@@ -7064,7 +7067,7 @@ def test_interrupted_chat_preserves_per_second_model_pricing_when_counting_disab
     if expects_cost:
         assert isinstance(cost, float) and cost > 0
     else:
-        assert cost is None
+        assert cost == 0.0
 
 
 @pytest.mark.parametrize("as_dict_chunk", (False, True))
@@ -7130,7 +7133,9 @@ def test_interrupted_chat_uses_local_pricing_for_a_catalog_model(
 
     wrapper._record_partial_usage_for_failure()
 
-    assert logging_obj.model_call_details.get("combined_usage_object") is None
+    recovered: Final[object] = logging_obj.model_call_details.get("combined_usage_object")
+    assert isinstance(recovered, Usage)
+    assert recovered.total_tokens == 0
     assert not remote_config.called
 
 

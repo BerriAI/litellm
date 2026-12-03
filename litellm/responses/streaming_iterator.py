@@ -69,7 +69,10 @@ from litellm.litellm_core_utils.llm_response_utils.response_metadata import (
     update_response_metadata,
 )
 from litellm.litellm_core_utils.socket_logging import track_socket_logging
-from litellm.litellm_core_utils.streaming_chunk_builder_utils import has_stream_cost_without_token_usage
+from litellm.litellm_core_utils.streaming_chunk_builder_utils import (
+    has_stream_cost_without_token_usage,
+    skipped_partial_responses_usage,
+)
 from litellm.litellm_core_utils.thread_pool_executor import executor
 from litellm.llms.azure_ai.common_utils import AZURE_MODEL_ROUTER_SELECTED_MODEL_KEY
 from litellm.llms.base_llm.responses.transformation import BaseResponsesAPIConfig
@@ -1225,7 +1228,9 @@ class BaseResponsesAPIStreamingIterator:
         ):
             return ResponseIncompleteEvent(
                 type=ResponsesAPIStreamEvents.RESPONSE_INCOMPLETE,
-                response=created.model_copy(update={"status": "incomplete", "usage": None, "output": []}),
+                response=created.model_copy(
+                    update={"status": "incomplete", "usage": skipped_partial_responses_usage(), "output": []}
+                ),
             )
         usage: Final = reported or _estimate_usage_safely(
             self.model or "",
@@ -2137,7 +2142,7 @@ def _estimate_usage_safely(
     use_default_image_token_count: bool,
 ) -> ResponseAPIUsage | None:
     if litellm.disable_token_counter is True:
-        return ResponseAPIUsage(input_tokens=0, output_tokens=0, total_tokens=0)
+        return skipped_partial_responses_usage()
     try:
         return _estimate_usage_from_text(
             model=model,
