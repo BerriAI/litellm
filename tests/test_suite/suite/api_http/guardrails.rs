@@ -226,7 +226,9 @@ where
         StaticGuardrailRegistry::new()
             .register(
                 &["block_code_execution"],
-                Arc::new(litellm_infra_guardrails_local::block_code::BlockCodeExecutionDriver::new()),
+                Arc::new(
+                    litellm_infra_guardrails_local::block_code::BlockCodeExecutionDriver::new(),
+                ),
             )
             .unwrap(),
     );

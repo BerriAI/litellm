@@ -117,7 +117,9 @@ pub(super) fn rig_routes<Au: litellm_api_http::admin::extract::AdminAuthority>(
     );
     let runner = std::sync::Arc::new(litellm_app::guardrails::runner::GuardrailRunner::new(
         registry as std::sync::Arc<dyn litellm_ports::egress::GuardrailRegistry>,
-        std::sync::Arc::new(litellm_test_suite::fake_guardrail_vendor::LoopbackEgressProvider::new()),
+        std::sync::Arc::new(
+            litellm_test_suite::fake_guardrail_vendor::LoopbackEgressProvider::new(),
+        ),
         std::sync::Arc::new(litellm_infra_postgres::integrations::PgOpsAlertWriter::new(
             &base.pools,
             std::sync::Arc::new(litellm_app::SystemClock),

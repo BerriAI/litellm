@@ -313,7 +313,11 @@ pub(super) fn routes<Au: AdminAuthority>(
         UlidGen,
     ));
     search_tools::router(auth.clone(), tools, edge.clone())
-        .merge(search_tools::probe_router(auth.clone(), probe, edge.clone()))
+        .merge(search_tools::probe_router(
+            auth.clone(),
+            probe,
+            edge.clone(),
+        ))
         .merge(search_tools::allowances_router(auth, allowances, edge))
 }
 

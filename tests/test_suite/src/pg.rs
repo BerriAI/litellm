@@ -251,10 +251,7 @@ impl Prefetch {
                     .unwrap_or_else(PoisonError::into_inner)
                     .push_back(target),
                 Err(err) => {
-                    eprintln!(
-                        "background clone of {} failed: {err}",
-                        self.template.name
-                    );
+                    eprintln!("background clone of {} failed: {err}", self.template.name);
                     thread::sleep(CLONE_RETRY);
                 }
             }

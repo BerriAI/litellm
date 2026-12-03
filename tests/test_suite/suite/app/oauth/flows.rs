@@ -992,15 +992,9 @@ async fn auth_code_and_state_never_in_logs_spans_or_debug() {
             .into_owned(),
     );
     let tokens = token_service(&rig);
-    let wrong_verifier = exchange(
-        &tokens,
-        &client,
-        &burned,
-        Some(REDIRECT),
-        &"x".repeat(43),
-    )
-    .await
-    .unwrap_err();
+    let wrong_verifier = exchange(&tokens, &client, &burned, Some(REDIRECT), &"x".repeat(43))
+        .await
+        .unwrap_err();
     let replayed = exchange(&tokens, &client, &burned, Some(REDIRECT), VERIFIER)
         .await
         .unwrap_err();
@@ -1067,11 +1061,15 @@ async fn refresh_tokens_and_access_tokens_never_in_logs_spans_or_debug() {
         .refresh_token(&client, &first.refresh_token)
         .await
         .unwrap_err();
-    rig.grants.revoke_token(&second.refresh_token).await.unwrap();
+    rig.grants
+        .revoke_token(&second.refresh_token)
+        .await
+        .unwrap();
 
     let text = logs.text();
     assert!(
-        text.contains("oauth_refresh_reuse_revoked_family") && text.contains(&first.grant.to_string()),
+        text.contains("oauth_refresh_reuse_revoked_family")
+            && text.contains(&first.grant.to_string()),
         "the log names the grant, which is all it may name"
     );
     let rendered = [
