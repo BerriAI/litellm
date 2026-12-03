@@ -149,6 +149,8 @@ def redacted_response_obj_for_custom_logger(response_obj: object, custom_logger:
 
 
 def _is_redactable_response(response_obj: object) -> bool:
+    from litellm.types.decisions import DecisionsResponse
+
     return isinstance(
         response_obj,
         (
@@ -156,6 +158,7 @@ def _is_redactable_response(response_obj: object) -> bool:
             litellm.TextCompletionResponse,
             litellm.ResponsesAPIResponse,
             litellm.EmbeddingResponse,
+            DecisionsResponse,
         ),
     ) or (isinstance(response_obj, dict) and ("choices" in response_obj or "output" in response_obj))
 
