@@ -8640,11 +8640,13 @@ async def test_bridge_partial_response_on_disconnect_bills_the_relayed_chat_chun
     assert incomplete_event.type == "response.incomplete"
     assert incomplete_event.response.status == "incomplete"
     expected: Final = (
-        (buffered_usage or 0) if disable_counting else litellm.token_counter(model="gpt-4o-mini", text=relayed_text)
+        buffered_usage if disable_counting else litellm.token_counter(model="gpt-4o-mini", text=relayed_text)
     )
     usage: Final = incomplete_event.response.usage
-    assert usage is not None
-    assert (usage.output_tokens, bool(incomplete_event.response.output)) == (expected, expected > 0)
+    assert (None if usage is None else usage.output_tokens, bool(incomplete_event.response.output)) == (
+        expected,
+        expected is not None,
+    )
 
 
 async def _input_tokens_billed_on_disconnect(request_input: ResponseInputParam) -> int:

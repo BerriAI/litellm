@@ -81,7 +81,6 @@ if TYPE_CHECKING:
     from litellm.types.llms.openai import (
         ChatCompletionRedactedThinkingBlock,
         ChatCompletionThinkingBlock,
-        ResponseAPIUsage,
     )
 
 
@@ -204,17 +203,6 @@ def should_skip_partial_stream_rebuild(chunks: Iterable[object], logging_obj: "L
         and not any(map(chunk_has_reported_spend, chunks))
         and not has_stream_cost_without_token_usage(logging_obj)
     )
-
-
-def skipped_partial_chat_usage() -> Usage:
-    """The zero-token usage an interrupted stream records when its rebuild is skipped."""
-    return Usage(prompt_tokens=0, completion_tokens=0, total_tokens=0)
-
-
-def skipped_partial_responses_usage() -> "ResponseAPIUsage":
-    from litellm.types.llms.openai import ResponseAPIUsage
-
-    return ResponseAPIUsage(input_tokens=0, output_tokens=0, total_tokens=0)
 
 
 class _UsageFields(ExtraItemsTypedDict, total=False, extra_items=object):

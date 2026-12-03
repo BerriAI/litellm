@@ -3208,17 +3208,13 @@ class CustomStreamWrapper:
         if self.logging_obj is None or not self.chunks:
             return
         try:
-            from litellm.litellm_core_utils.streaming_chunk_builder_utils import (
-                should_skip_partial_stream_rebuild,
-                skipped_partial_chat_usage,
-            )
+            from litellm.litellm_core_utils.streaming_chunk_builder_utils import should_skip_partial_stream_rebuild
 
             if (
                 self._earlier_rounds_spend is None
                 and self.logging_obj.call_type in ("completion", "acompletion")
                 and should_skip_partial_stream_rebuild(self.chunks, self.logging_obj)
             ):
-                self.logging_obj.record_partial_usage_for_failure(skipped_partial_chat_usage(), 0.0)
                 return
             partial_response: Final = self.partial_response()
             if partial_response is None:
