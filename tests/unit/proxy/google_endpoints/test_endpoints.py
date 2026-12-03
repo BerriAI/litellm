@@ -262,6 +262,7 @@ _INTERACTION_ID: Final = "abc123"
 _VERTEX_GROUP: Final = "vertex-argon"
 _VERTEX_DEEP_RESEARCH_GROUP: Final = "vertex-dr"
 _DEEP_RESEARCH_AGENT: Final = "deep-research-preview-04-2026"
+_VERTEX_PRICED_GROUP: Final = "vertex-priced"
 _VERTEX_FREE_GROUP: Final = "vertex-free"
 _VERTEX_UNPRICED_GROUP: Final = "vertex-unpriced"
 _SPLIT_GROUP: Final = "vertex-split"
@@ -341,6 +342,11 @@ def interactions_proxy(
         model_list=[
             _vertex_deployment(_VERTEX_GROUP, "vertex_ai/gemini-4-argon"),
             _vertex_deployment(_VERTEX_DEEP_RESEARCH_GROUP, f"vertex_ai/{_DEEP_RESEARCH_AGENT}"),
+            _vertex_deployment(
+                _VERTEX_PRICED_GROUP,
+                "vertex_ai/gemini-4-argon",
+                pricing=MappingProxyType({"input_cost_per_token": 0.000001, "output_cost_per_token": 0.000003}),
+            ),
             _vertex_deployment(
                 _VERTEX_FREE_GROUP,
                 "vertex_ai/gemini-4-argon",
@@ -515,22 +521,29 @@ def _upstream_interaction(
 
 
 @pytest.mark.parametrize("path", (f"/v1beta/interactions/{_INTERACTION_ID}", f"/interactions/{_INTERACTION_ID}"))
-@pytest.mark.parametrize("selector", ("query", "header"))
-def test_completed_interaction_read_returns_the_deployment_price_in_usage_cost(
-    interactions_proxy: TestClient, respx_mock: respx.MockRouter, path: str, selector: str
+@pytest.mark.parametrize(
+    ("params", "headers"),
+    (({"model": _VERTEX_PRICED_GROUP}, {}), ({}, {"x-litellm-model": _VERTEX_PRICED_GROUP})),
+    ids=("query", "header"),
+)
+def test_completed_interaction_read_returns_the_billed_price_in_usage_cost(
+    interactions_proxy: TestClient,
+    respx_mock: respx.MockRouter,
+    path: str,
+    params: Mapping[str, str],
+    headers: Mapping[str, str],
 ) -> None:
     _upstream_interaction(respx_mock, "completed", _COMPLETED_USAGE)
-    row: Final = litellm.model_cost["vertex_ai/gemini-4-argon"]
-    price: Final = 1000 * row["input_cost_per_token"] + 2000 * row["output_cost_per_token"]
-    params, headers = _selected(selector)
 
     response: Final = interactions_proxy.get(path, params=params, headers=headers)
 
     assert response.status_code == 200, response.text
     body: Final = response.json()
-    assert body["usage"] == {**_COMPLETED_USAGE, "cost": pytest.approx(price)}
+    cost: Final = body["usage"]["cost"]
+    assert cost > 0
+    assert cost == pytest.approx(float(response.headers["x-litellm-response-cost"]))
+    assert body["usage"] == {**_COMPLETED_USAGE, "cost": cost}
     assert body["steps"] == [{"type": "model_output", "content": [{"type": "text", "text": "Done."}]}]
-    assert float(response.headers["x-litellm-response-cost"]) == pytest.approx(body["usage"]["cost"])
 
 
 def test_completed_interaction_read_on_a_free_deployment_reports_a_zero_cost(

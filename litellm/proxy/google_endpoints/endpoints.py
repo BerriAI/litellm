@@ -1,7 +1,7 @@
 from collections.abc import Mapping
 from itertools import chain
 from types import MappingProxyType
-from typing import Annotated, Final
+from typing import Annotated, Final, Protocol
 
 from fastapi import APIRouter, Depends, HTTPException, Request, Response
 from fastapi.responses import JSONResponse, ORJSONResponse
@@ -692,24 +692,24 @@ async def get_interaction(
             proxy_logging_obj=proxy_logging_obj,
             version=version,
         )
-    logging_obj: Final = _DECODED_JSON.validate_python(processor.data.get("litellm_logging_obj"))
-    return _with_completed_interaction_cost(response, logging_obj)
+    return _with_completed_interaction_cost(response, processor)
 
 
-def _with_completed_interaction_cost(response: object, logging_obj: object) -> object:
+class _ProcessedRequest(Protocol):
+    @property
+    def data(self) -> Mapping[str, object]: ...
+
+
+def _with_completed_interaction_cost(response: object, processed: _ProcessedRequest) -> object:
     if not isinstance(response, InteractionsAPIResponse) or response.status != "completed" or not response.usage:
         return response
-    cost: Final = _interaction_cost(response, logging_obj)
-    if cost is None:
+    logging_obj: Final = processed.data.get("litellm_logging_obj")
+    if not isinstance(logging_obj, LiteLLMLoggingObj):
+        return response
+    cost: Final = finite_cost(logging_obj.response_cost_calculator(result=response))
+    if cost is None or (cost == 0 and not logging_obj.is_usage_explicitly_free(response)):
         return response
     return response.model_copy(update={"usage": {**response.usage, "cost": cost}})
-
-
-def _interaction_cost(response: InteractionsAPIResponse, logging_obj: object) -> float | None:
-    stamped: Final = finite_cost(response.hidden_params.get("response_cost"))
-    if stamped is not None or not isinstance(logging_obj, LiteLLMLoggingObj):
-        return stamped
-    return finite_cost(logging_obj.uncached_price(response).cost)
 
 
 @router.delete(
