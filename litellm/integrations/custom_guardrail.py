@@ -19,6 +19,8 @@ from litellm._logging import verbose_logger
 from litellm.caching import DualCache
 from litellm.integrations.custom_logger import CustomLogger
 from litellm.litellm_core_utils.core_helpers import (
+    as_str_mapping,
+    attribute_or_none,
     get_metadata_variable_name_from_kwargs,
     get_or_create_metadata_bucket,
     redact_nested_match_and_regex_keys,
@@ -1973,6 +1975,59 @@ def _append_slg_to_litellm_params(lp: object, entries: Sequence[object]) -> None
     for entry in entries:
         if id(entry) not in already_logged and entry not in existing:
             existing.append(entry)
+
+
+def _guardrail_log_in(metadata: object) -> list[object] | None:
+    fields: Final = as_str_mapping(metadata)
+    log: Final = None if fields is None else fields.get("standard_logging_guardrail_information")
+    return cast("list[object]", log) if isinstance(log, list) else None  # cast-ok: list items are untyped
+
+
+def _metadata_in(litellm_params: object) -> object:
+    fields: Final = as_str_mapping(litellm_params)
+    return None if fields is None else fields.get("metadata")
+
+
+def guardrail_log_entries(request_data: Mapping[str, object]) -> tuple[StandardLoggingGuardrailInformation, ...]:
+    log: Final = _guardrail_log_in(request_data.get(get_metadata_variable_name_from_kwargs(request_data)))
+    if log is None:
+        return ()
+    return tuple(
+        cast(  # cast-ok: only the guardrail logging helpers write this metadata key
+            "list[StandardLoggingGuardrailInformation]", log
+        )
+    )
+
+
+def _summed_duration(
+    earlier: StandardLoggingGuardrailInformation, later: StandardLoggingGuardrailInformation
+) -> float | None:
+    durations: Final = tuple(
+        duration for duration in (earlier.get("duration"), later.get("duration")) if duration is not None
+    )
+    return sum(durations) if durations else None
+
+
+def fold_guardrail_log_entries(
+    request_data: Mapping[str, object],
+    earlier: StandardLoggingGuardrailInformation,
+    later: StandardLoggingGuardrailInformation,
+) -> StandardLoggingGuardrailInformation:
+    folded: Final = later | StandardLoggingGuardrailInformation(
+        start_time=earlier.get("start_time"), duration=_summed_duration(earlier, later)
+    )
+    logging_obj: Final = request_data.get("litellm_logging_obj")
+    model_call_details: Final = as_str_mapping(attribute_or_none(logging_obj, "model_call_details"))
+    metadata_dicts: Final = (
+        request_data.get(get_metadata_variable_name_from_kwargs(request_data)),
+        _metadata_in(attribute_or_none(logging_obj, "litellm_params")),
+        _metadata_in(None if model_call_details is None else model_call_details.get("litellm_params")),
+    )
+    logs: Final = tuple(_guardrail_log_in(metadata) for metadata in metadata_dicts)
+    for log in logs:
+        if log is not None:
+            log[:] = tuple(folded if entry is later else entry for entry in log if entry is not earlier)
+    return folded
 
 
 def _sync_guardrail_info_to_logging_obj(request_data: dict, logging_obj: object) -> None:

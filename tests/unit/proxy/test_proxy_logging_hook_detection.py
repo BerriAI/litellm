@@ -1,4 +1,5 @@
 import asyncio
+import copy
 import logging
 from collections import Counter
 
@@ -369,7 +370,11 @@ class _ZebraBlockingGuardrail(CustomGuardrail):
 
 
 async def _served_a2a_stream(
-    monkeypatch, events: list, route: str = "/a2a/agent-1", guardrail: CustomGuardrail | None = None
+    monkeypatch,
+    events: list,
+    route: str = "/a2a/agent-1",
+    guardrail: CustomGuardrail | None = None,
+    request_data: dict | None = None,
 ) -> list:
     from litellm.caching.caching import DualCache
 
@@ -384,7 +389,8 @@ async def _served_a2a_stream(
         async for chunk in ProxyLogging(user_api_key_cache=DualCache()).async_post_call_streaming_iterator_hook(
             response=agent_stream(),
             user_api_key_dict=UserAPIKeyAuth(api_key="sk-9876", request_route=route),
-            request_data={"jsonrpc": "2.0", "id": "req-9", "method": "message/stream", "params": {}, "metadata": {}},
+            request_data=request_data
+            or {"jsonrpc": "2.0", "id": "req-9", "method": "message/stream", "params": {}, "metadata": {}},
         )
     ]
 
@@ -517,6 +523,142 @@ async def test_a2a_message_stream_warns_once_when_a_guardrail_change_cannot_reac
         "A2A: guardrail mask-phone changed the text of a streamed reply whose events cannot be rewritten, "
         "so the client gets the original text. Use a blocking guardrail action on A2A streams."
     ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("guardrail", "events"),
+    [
+        (
+            _LivePhoneMaskingGuardrail(guardrail_name="mask-phone", event_hook="post_call", default_on=True),
+            [_a2a_v1_stream_event(text) for text in ("Call 555-0100", " now", " please")],
+        ),
+        (
+            _content_filter_guardrail("MASK"),
+            [_a2a_v1_stream_event(text) for text in ("the ", "zebra ", "runs")],
+        ),
+    ],
+    ids=["custom-code-mask", "content-filter-mask"],
+)
+async def test_a2a_resubscribe_warns_once_when_a_mask_cannot_reach_the_client(monkeypatch, caplog, guardrail, events):
+    sent = copy.deepcopy(events)
+
+    with caplog.at_level(logging.WARNING, logger="LiteLLM Proxy"):
+        served = await _served_a2a_stream(monkeypatch, events, guardrail=guardrail)
+
+    assert served == sent
+    assert [record.getMessage() for record in caplog.records if "changed the text" in record.getMessage()] == [
+        f"UnifiedLLMGuardrails: {guardrail.guardrail_name} changed the text of an A2A stream, but each event is sent "
+        "as soon as it is scanned, so the client gets the original text. Use a blocking guardrail action on A2A "
+        "streams."
+    ]
+
+
+class _TimedCleanGuardrail(CustomGuardrail):
+    def __init__(self, failed_scans: frozenset[int] = frozenset(), **kwargs) -> None:
+        super().__init__(**kwargs)
+        self.scans = 0
+        self.failed_scans = failed_scans
+
+    async def apply_guardrail(self, inputs, request_data, input_type, logging_obj=None):
+        self.scans += 1
+        self.add_standard_logging_guardrail_information_to_request_data(
+            guardrail_json_response={"scan": self.scans},
+            request_data=request_data,
+            guardrail_status="guardrail_failed_to_respond" if self.scans in self.failed_scans else "success",
+            start_time=float(self.scans),
+            end_time=self.scans + 0.5,
+            duration=0.5,
+        )
+        return inputs
+
+
+class _LoggingWithItsOwnParams:
+    def __init__(self) -> None:
+        self.litellm_params = {"metadata": {}}
+        self.model_call_details = {"litellm_params": {"metadata": {}}}
+
+
+def _guardrail_logs(request_data: dict) -> list[list[dict]]:
+    from litellm.litellm_core_utils.core_helpers import get_metadata_variable_name_from_kwargs
+
+    logging_obj = request_data["litellm_logging_obj"]
+    return [
+        request_data[get_metadata_variable_name_from_kwargs(request_data)]["standard_logging_guardrail_information"],
+        logging_obj.litellm_params["metadata"]["standard_logging_guardrail_information"],
+        logging_obj.model_call_details["litellm_params"]["metadata"]["standard_logging_guardrail_information"],
+    ]
+
+
+def _a2a_stream_request() -> dict:
+    return {
+        "jsonrpc": "2.0",
+        "id": "req-9",
+        "method": "message/stream",
+        "params": {},
+        "metadata": {},
+        "litellm_logging_obj": _LoggingWithItsOwnParams(),
+    }
+
+
+@pytest.mark.asyncio
+async def test_a_clean_a2a_stream_logs_one_guardrail_entry_covering_every_scan(monkeypatch):
+    guardrail = _TimedCleanGuardrail(guardrail_name="clean-check", event_hook="post_call", default_on=True)
+    request_data = _a2a_stream_request()
+
+    await _served_a2a_stream(
+        monkeypatch,
+        [_a2a_v1_stream_event(text) for text in ("hello ", "big ", "wide ", "world")],
+        guardrail=guardrail,
+        request_data=request_data,
+    )
+
+    expected = {
+        "guardrail_name": "clean-check",
+        "guardrail_status": "success",
+        "guardrail_response": {"scan": guardrail.scans},
+        "start_time": 1.0,
+        "end_time": guardrail.scans + 0.5,
+        "duration": guardrail.scans * 0.5,
+    }
+    assert guardrail.scans > 1
+    assert [[{key: entry.get(key) for key in expected} for entry in log] for log in _guardrail_logs(request_data)] == [
+        [expected]
+    ] * 3
+
+
+@pytest.mark.asyncio
+async def test_a_failed_scan_a_fail_open_guardrail_logs_mid_stream_keeps_its_own_entry(monkeypatch):
+    guardrail = _TimedCleanGuardrail(
+        failed_scans=frozenset({2}), guardrail_name="clean-check", event_hook="post_call", default_on=True
+    )
+    request_data = _a2a_stream_request()
+
+    await _served_a2a_stream(
+        monkeypatch,
+        [_a2a_v1_stream_event(text) for text in ("hello ", "big ", "wide ", "world")],
+        guardrail=guardrail,
+        request_data=request_data,
+    )
+
+    assert [
+        [(entry["guardrail_status"], entry["start_time"]) for entry in log] for log in _guardrail_logs(request_data)
+    ] == [[("success", 1.0), ("guardrail_failed_to_respond", 2.0), ("success", 3.0)]] * 3
+
+
+@pytest.mark.asyncio
+async def test_an_a2a_stream_block_is_logged_apart_from_the_clean_scans_before_it(monkeypatch):
+    request_data = _a2a_stream_request()
+
+    await _served_a2a_stream(
+        monkeypatch,
+        [_a2a_v1_stream_event(text) for text in ("the ", "big ", "red ", "zebra")],
+        request_data=request_data,
+    )
+
+    assert [[entry["guardrail_status"] for entry in log] for log in _guardrail_logs(request_data)] == [
+        ["success", "guardrail_intervened"]
+    ] * 3
 
 
 class _GuardrailServiceDown(CustomGuardrail):

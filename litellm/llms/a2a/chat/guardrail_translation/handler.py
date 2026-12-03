@@ -19,6 +19,7 @@ from types import MappingProxyType
 from typing import TYPE_CHECKING, Final, Optional, Protocol, runtime_checkable
 
 from litellm._logging import verbose_proxy_logger
+from litellm.integrations.custom_guardrail import fold_guardrail_log_entries, guardrail_log_entries
 from litellm.litellm_core_utils.core_helpers import (
     as_object_list,
     as_str_mapping,
@@ -33,7 +34,7 @@ from litellm.llms.base_llm.guardrail_translation.base_translation import (
     BaseTranslation,
     StreamingScanKey,
 )
-from litellm.types.utils import GenericGuardrailAPIInputs
+from litellm.types.utils import GenericGuardrailAPIInputs, StandardLoggingGuardrailInformation
 
 if TYPE_CHECKING:
     from litellm.integrations.custom_guardrail import CustomGuardrail
@@ -139,7 +140,8 @@ def _containers(text_parts: tuple[_TextPart, ...]) -> tuple[tuple[_TextPart, ...
 
 
 def _joined_text(text_parts: Sequence[_TextPart]) -> str:
-    return "".join(text_part.text for text_part in text_parts)
+    separator: Final = "" if text_parts and text_parts[0].stream_key[0] == "artifact" else "\n"
+    return separator.join(text_part.text for text_part in text_parts)
 
 
 def _set_part_text(result: Mapping[str, object], text_part: _TextPart, text: str) -> None:
@@ -185,10 +187,18 @@ class _ParsedStream:
 _UNPARSED_STREAM: Final = _ParsedStream(items=(), groups=MappingProxyType({}))
 
 
-def _extended_group(group: _StreamedGroup, new_parts: Sequence[_StreamedTextPart]) -> _StreamedGroup:
+def _event_text(event_parts: Sequence[_StreamedTextPart], key: tuple[str, ...]) -> str:
+    keyed: Final = tuple(streamed_part.part for streamed_part in event_parts if streamed_part.part.stream_key == key)
+    return "".join(_joined_text(container) for container in _containers(keyed))
+
+
+def _extended_group(
+    group: _StreamedGroup, new_parts_by_event: Sequence[Sequence[_StreamedTextPart]], key: tuple[str, ...]
+) -> _StreamedGroup:
+    new_parts: Final = chain.from_iterable(new_parts_by_event)
     return _StreamedGroup(
-        parts=(*group.parts, *new_parts),
-        text=group.text + _joined_text(tuple(streamed_part.part for streamed_part in new_parts)),
+        parts=(*group.parts, *(streamed_part for streamed_part in new_parts if streamed_part.part.stream_key == key)),
+        text=group.text + "".join(_event_text(event_parts, key) for event_parts in new_parts_by_event),
     )
 
 
@@ -200,18 +210,13 @@ def _extended_stream(parsed: _ParsedStream, responses_so_far: Sequence[object]) 
     new_items: Final = tuple(responses_so_far[len(known.items) :])
     if not new_items:
         return known
-    new_parts: Final = tuple(chain.from_iterable(_streamed_text_parts(item) for item in new_items))
-    keys: Final = tuple(dict.fromkeys((*known.groups, *(streamed_part.part.stream_key for streamed_part in new_parts))))
+    new_parts_by_event: Final = tuple(_streamed_text_parts(item) for item in new_items)
+    new_keys: Final = (streamed_part.part.stream_key for streamed_part in chain.from_iterable(new_parts_by_event))
+    keys: Final = tuple(dict.fromkeys((*known.groups, *new_keys)))
     return _ParsedStream(
         items=(*known.items, *new_items),
         groups=MappingProxyType(
-            {
-                key: _extended_group(
-                    known.groups.get(key, _EMPTY_GROUP),
-                    tuple(streamed_part for streamed_part in new_parts if streamed_part.part.stream_key == key),
-                )
-                for key in keys
-            }
+            {key: _extended_group(known.groups.get(key, _EMPTY_GROUP), new_parts_by_event, key) for key in keys}
         ),
     )
 
@@ -232,6 +237,28 @@ class A2AGuardrailHandler(BaseTranslation):
     def __init__(self) -> None:
         self._parsed_stream: _ParsedStream = _UNPARSED_STREAM
         self._reported_unapplied_rewrite = False
+        self._stream_log_entry: StandardLoggingGuardrailInformation | None = None
+
+    def _fold_scan_log_entry(
+        self,
+        request_data: Mapping[str, object],
+        logged_before: Sequence[StandardLoggingGuardrailInformation],
+        guardrail_name: str | None,
+    ) -> None:
+        earlier_ids: Final = frozenset(map(id, logged_before))
+        logged_by_scan: Final = tuple(
+            entry
+            for entry in guardrail_log_entries(request_data)
+            if id(entry) not in earlier_ids and entry.get("guardrail_name") == guardrail_name
+        )
+        if len(logged_by_scan) != 1 or logged_by_scan[0].get("guardrail_status") != "success":
+            self._stream_log_entry = None
+            return
+        self._stream_log_entry = (
+            logged_by_scan[0]
+            if self._stream_log_entry is None
+            else fold_guardrail_log_entries(request_data, self._stream_log_entry, logged_by_scan[0])
+        )
 
     def _streamed_groups(self, responses_so_far: Sequence[object]) -> tuple[_StreamedGroup, ...]:
         self._parsed_stream = _extended_stream(self._parsed_stream, responses_so_far)
@@ -391,12 +418,14 @@ class A2AGuardrailHandler(BaseTranslation):
             if user_metadata:
                 request_data["litellm_metadata"] = user_metadata
 
+        logged_before: Final = guardrail_log_entries(request_data)
         guardrailed_inputs: Final = await guardrail_to_apply.apply_guardrail(
             inputs=GenericGuardrailAPIInputs(texts=list(group_texts)),
             request_data=request_data,
             input_type="response",
             logging_obj=litellm_logging_obj,
         )
+        self._fold_scan_log_entry(request_data, logged_before, guardrail_to_apply.guardrail_name)
         guardrailed_texts: Final = guardrailed_inputs.get("texts", [])
         rewrites: Final = (
             tuple(

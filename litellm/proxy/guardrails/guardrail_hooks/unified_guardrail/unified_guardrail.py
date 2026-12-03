@@ -193,6 +193,16 @@ def _is_redundant_scan(scan_key: "StreamingScanKey | None", last_scan_key: "Stre
     return scan_key == last_scan_key or scan_key.has_nothing_to_scan
 
 
+def _scan_changed_the_text(
+    endpoint_translation: _EndpointTranslation,
+    responses_so_far: Sequence[object],
+    scan_key: "StreamingScanKey | None",
+) -> bool:
+    if scan_key is None:
+        return False
+    return endpoint_translation.get_streaming_scan_key(responses_so_far) != scan_key
+
+
 def _owes_ended_scan(
     endpoint_translation: _EndpointTranslation,
     guardrail: CustomGuardrail,
@@ -1338,6 +1348,7 @@ class UnifiedLLMGuardrails(CustomLogger):
         last_scan_key: StreamingScanKey | None = None  # rebind-ok: replaced after every scan round
         tool_calls_in_flight = False  # rebind-ok: tracks the latest scan key's unscanned tool calls
         verdict_settled = False  # rebind-ok: set once the end-of-stream scan or a block owns the verdict
+        reported_dropped_rewrite = False  # rebind-ok: the dropped-rewrite warning is logged once per stream
         pending_scan: asyncio.Task[object] | None = None  # rebind-ok: the one background scan in flight
         # Background scans read copies, because the translation rewrites the chunks it scans in place.
         # Each chunk is copied once, when a scan first covers it.
@@ -1525,6 +1536,18 @@ class UnifiedLLMGuardrails(CustomLogger):
                         return
                     if scan_key is not None:
                         last_scan_key = scan_key
+                    if (
+                        moderate_each_chunk_default
+                        and not reported_dropped_rewrite
+                        and _scan_changed_the_text(endpoint_translation, responses_so_far, scan_key)
+                    ):
+                        reported_dropped_rewrite = True
+                        verbose_proxy_logger.warning(
+                            "UnifiedLLMGuardrails: %s changed the text of an A2A stream, but each event is sent "
+                            "as soon as it is scanned, so the client gets the original text. Use a blocking "
+                            "guardrail action on A2A streams.",
+                            guardrail_to_apply.guardrail_name,
+                        )
                     if hold_window:
                         verbose_proxy_logger.debug(
                             "Holding %s buffered chunks for guardrail %s: this round could not scan the whole window",

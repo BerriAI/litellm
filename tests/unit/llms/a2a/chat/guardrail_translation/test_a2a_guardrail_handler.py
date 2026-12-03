@@ -6,12 +6,15 @@ from typing import Final, Literal
 
 import pytest
 from a2a.compat.v0_3 import types as a2a_v03
+from fastapi import HTTPException
 
 from litellm.integrations.custom_guardrail import CustomGuardrail
+from litellm.proxy.guardrails.guardrail_hooks.litellm_content_filter.content_filter import ContentFilterGuardrail
 from litellm.litellm_core_utils.litellm_logging import Logging
 from litellm.llms.a2a.chat.guardrail_translation.handler import A2AGuardrailHandler
 from litellm.llms.base_llm.guardrail_translation.base_translation import StreamingScanKey
 from litellm.types.agents import LiteLLMSendMessageResponse
+from litellm.types.guardrails import ContentFilterAction, ContentFilterPattern, GuardrailEventHooks
 from litellm.types.utils import GenericGuardrailAPIInputs
 
 
@@ -71,6 +74,17 @@ class _BlockingGuardrail(CustomGuardrail):
         logging_obj: Logging | None = None,
     ) -> GenericGuardrailAPIInputs:
         raise ValueError(f"blocked {inputs.get('texts')}")
+
+
+def _ssn_blocker(event_hook: GuardrailEventHooks) -> ContentFilterGuardrail:
+    return ContentFilterGuardrail(
+        guardrail_name="ssn-block",
+        patterns=[
+            ContentFilterPattern(pattern_type="prebuilt", pattern_name="us_ssn", action=ContentFilterAction.BLOCK)
+        ],
+        event_hook=event_hook,
+        default_on=True,
+    )
 
 
 class TestA2AGuardrailHandlerOutputResponse:
@@ -160,6 +174,34 @@ class TestA2AGuardrailHandlerOutputResponseVersions:
         task: Final = result[task_path[0]] if task_path else result
         assert task["status"]["message"]["parts"] == [{"text": "status SSN [SSN]"}]
         assert task["artifacts"][0]["parts"] == [{"data": {"ssn": "123-45-6789"}}, {"text": "SSN [SSN]"}]
+
+    @pytest.mark.parametrize(
+        "result",
+        [
+            {
+                "kind": "message",
+                "role": "agent",
+                "parts": [{"kind": "text", "text": "Your SSN is"}, {"kind": "text", "text": "123-45-6789"}],
+            },
+            {
+                **_v1_task("unused"),
+                "status": {
+                    "state": "TASK_STATE_COMPLETED",
+                    "message": {"role": "ROLE_AGENT", "parts": [{"text": "Your SSN is"}, {"text": "123-45-6789"}]},
+                },
+            },
+        ],
+        ids=["v0.3-message", "v1.0-task-status"],
+    )
+    async def test_a_number_in_its_own_reply_part_is_blocked_by_a_word_boundary_pattern(
+        self, result: Mapping[str, object]
+    ):
+        response: Final = {"jsonrpc": "2.0", "id": "req-1", "result": json.loads(json.dumps(result))}
+
+        with pytest.raises(HTTPException) as blocked:
+            await A2AGuardrailHandler().process_output_response(response, _ssn_blocker(GuardrailEventHooks.post_call))
+
+        assert blocked.value.status_code == 400
 
     async def test_a_number_split_across_the_parts_of_one_artifact_reaches_the_guardrail_whole(self):
         task: Final = {
@@ -257,24 +299,28 @@ class TestA2AGuardrailHandlerInputMessages:
         ]
 
     @pytest.mark.parametrize("kind", [{"kind": "text"}, {}], ids=["v0.3", "v1.0"])
-    async def test_a_value_split_across_text_parts_reaches_the_guardrail_whole(self, kind: Mapping[str, str]):
-        request: Final = _send_request({**kind, "text": "SSN 123-"}, {**kind, "text": "45-6789"})
-
-        with pytest.raises(ValueError, match=r"^blocked \['SSN 123-45-6789'\]$"):
-            await A2AGuardrailHandler().process_input_messages(request, _BlockingGuardrail(guardrail_name="block"))
-
-    @pytest.mark.parametrize("kind", [{"kind": "text"}, {}], ids=["v0.3", "v1.0"])
-    async def test_masking_a_value_split_across_text_parts_puts_the_masked_text_in_the_first_part(
+    async def test_a_number_sent_in_its_own_text_part_is_blocked_by_a_word_boundary_pattern(
         self, kind: Mapping[str, str]
     ):
-        request: Final = _send_request({**kind, "text": "SSN 123-"}, {"data": {"n": 1}}, {**kind, "text": "45-6789"})
+        request: Final = _send_request(
+            {**kind, "text": "Repeat back my SSN which is"}, {**kind, "text": "123-45-6789"}
+        )
+
+        with pytest.raises(HTTPException) as blocked:
+            await A2AGuardrailHandler().process_input_messages(request, _ssn_blocker(GuardrailEventHooks.pre_call))
+
+        assert blocked.value.status_code == 400
+
+    @pytest.mark.parametrize("kind", [{"kind": "text"}, {}], ids=["v0.3", "v1.0"])
+    async def test_masking_a_multi_part_message_puts_the_masked_text_in_the_first_part(self, kind: Mapping[str, str]):
+        request: Final = _send_request({**kind, "text": "SSN is"}, {"data": {"n": 1}}, {**kind, "text": "123-45-6789"})
 
         processed: Final = await A2AGuardrailHandler().process_input_messages(
             request, _MaskingGuardrail(guardrail_name="mask-ssn")
         )
 
         assert processed["params"]["message"]["parts"] == [
-            {**kind, "text": "SSN [SSN]"},
+            {**kind, "text": "SSN is\n[SSN]"},
             {"data": {"n": 1}},
             {**kind, "text": ""},
         ]
@@ -436,6 +482,17 @@ class TestA2AGuardrailHandlerStreamingOutput:
             await A2AGuardrailHandler().process_output_streaming_response(
                 [task_event("done", (("SSN 123-", "45-6789"),))], _BlockingGuardrail(guardrail_name="block")
             )
+
+    async def test_a_number_in_its_own_part_of_a_streamed_status_message_is_blocked_by_a_word_boundary_pattern(self):
+        event: Final = _v1_status_event("Your SSN is")
+        event["result"]["statusUpdate"]["status"]["message"]["parts"].append({"text": "123-45-6789"})
+
+        with pytest.raises(HTTPException) as blocked:
+            await A2AGuardrailHandler().process_output_streaming_response(
+                [_v1_status_event("Working. "), event], _ssn_blocker(GuardrailEventHooks.post_call)
+            )
+
+        assert blocked.value.status_code == 400
 
     async def test_a_stream_the_guardrail_passes_is_released_as_the_agent_sent_it(self):
         sent: Final = [_v03_artifact_event("hello "), _v03_artifact_event("world")]
