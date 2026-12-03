@@ -235,7 +235,7 @@ class TestImageEditRequestUtilsDropParams:
 def test_image_edit_accepts_b64_json_from_providers_that_only_return_base64(
     custom_llm_provider: str, model: str
 ) -> None:
-    provider_config = litellm.ProviderConfigManager.get_provider_image_edit_config(
+    provider_config: Final = litellm.ProviderConfigManager.get_provider_image_edit_config(
         model=model, provider=litellm.LlmProviders(custom_llm_provider)
     )
     assert provider_config is not None
@@ -248,7 +248,7 @@ def test_image_edit_accepts_b64_json_from_providers_that_only_return_base64(
             drop_params=drop_params,
         )
 
-    without_response_format = optional_params({"n": 2})
+    without_response_format: Final = optional_params({"n": 2})
     assert optional_params({"n": 2, "response_format": "b64_json"}) == without_response_format
 
     with pytest.raises(litellm.UnsupportedParamsError, match="response_format"):

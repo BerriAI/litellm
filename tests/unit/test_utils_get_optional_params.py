@@ -1890,8 +1890,8 @@ def test_image_gen_accepts_b64_json_from_providers_that_only_return_base64(
 
 
 def test_azure_ai_flux2_image_gen_still_rejects_response_format() -> None:
-    model = "FLUX.2-pro"
-    provider_config = litellm.ProviderConfigManager.get_provider_image_generation_config(
+    model: Final = "FLUX.2-pro"
+    provider_config: Final = litellm.ProviderConfigManager.get_provider_image_generation_config(
         model=model, provider=litellm.LlmProviders.AZURE_AI
     )
     with pytest.raises(UnsupportedParamsError, match="response_format"):
@@ -1910,7 +1910,7 @@ def test_azure_ai_flux2_image_gen_still_rejects_response_format() -> None:
     ],
 )
 def test_bedrock_image_gen_accepts_b64_json_and_still_rejects_url(model: str) -> None:
-    without_response_format = get_optional_params_image_gen(model=model, custom_llm_provider="bedrock")
+    without_response_format: Final = get_optional_params_image_gen(model=model, custom_llm_provider="bedrock")
     assert (
         get_optional_params_image_gen(model=model, response_format="b64_json", custom_llm_provider="bedrock")
         == without_response_format
