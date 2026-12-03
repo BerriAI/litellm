@@ -405,7 +405,7 @@ def test_turn_off_message_logging_keeps_the_prompt_and_reply_off_the_root_observ
     chunks: Final = (_chat_chunk("po"), _chat_chunk("ng"), _chat_chunk(None, finish_reason="stop"))
 
     if stream:
-        relayed = _run_stream(logger, CHAT_DATA, chunks)
+        relayed: Final = _run_stream(logger, CHAT_DATA, chunks)
         assert [id(chunk) for chunk in relayed] == [id(chunk) for chunk in chunks]
     else:
         _run_request(
@@ -415,7 +415,7 @@ def test_turn_off_message_logging_keeps_the_prompt_and_reply_off_the_root_observ
             ModelResponse(choices=[Choices(message=Message(role="assistant", content="pong"))]),
         )
 
-    attrs = _root_attrs(exporter)
+    attrs: Final = _root_attrs(exporter)
     assert INPUT_ATTR not in attrs and OUTPUT_ATTR not in attrs
 
 
@@ -439,7 +439,7 @@ def test_the_request_redaction_headers_decide_the_root_observation_content(
         ModelResponse(choices=[Choices(message=Message(role="assistant", content="pong"))]),
     )
 
-    attrs = _root_attrs(exporter)
+    attrs: Final = _root_attrs(exporter)
     assert (INPUT_ATTR in attrs, OUTPUT_ATTR in attrs) == (stamped, stamped)
 
 
@@ -480,7 +480,7 @@ def test_mask_flags_redact_the_root_observation_input_and_output(
             ModelResponse(choices=[Choices(message=Message(role="assistant", content="pong"))]),
         )
 
-    attrs = _root_attrs(exporter)
+    attrs: Final = _root_attrs(exporter)
     assert (attrs[INPUT_ATTR] == REDACTED_BY_LITELLM, attrs[OUTPUT_ATTR] == REDACTED_BY_LITELLM) == masked
     assert ("ping" in attrs[INPUT_ATTR], "pong" in attrs[OUTPUT_ATTR]) == (not masked[0], not masked[1])
 
@@ -514,7 +514,7 @@ def test_a_root_another_logger_started_gets_root_observation_io_only_when_that_l
         )
     root.end()
 
-    attrs = _root_attrs(other_exporter)
+    attrs: Final = _root_attrs(other_exporter)
     assert (INPUT_ATTR in attrs, OUTPUT_ATTR in attrs) == (stamped, stamped)
     assert not langfuse_exporter.get_finished_spans()
 

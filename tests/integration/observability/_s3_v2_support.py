@@ -278,7 +278,7 @@ def call_surface(
         return reply.id, None
 
     async def chat_stream() -> str:
-        stream = await openai.AsyncOpenAI(
+        stream: Final = await openai.AsyncOpenAI(
             base_url=f"{base}/v1", api_key=key, default_headers=dict(extra_headers)
         ).chat.completions.create(
             model=openai_model,
