@@ -11,14 +11,15 @@ _WRITTEN_FOR: Final = re.compile(r"^# litellm-admin-agent ([0-9a-f]{40})$", re.M
 _COPIED_TO: Final = re.compile(rf"^COPY {re.escape(OVERRIDES)} (\S+)$", re.MULTILINE)
 
 
-def _instructions(dockerfile: str) -> tuple[str, ...]:
-    return tuple(" ".join(line.split()) for line in dockerfile.replace("\\\n", " ").splitlines())
+def _commands(dockerfile: str) -> tuple[str, ...]:
+    joined: Final = dockerfile.replace("\\\n", " ").replace("&&", "\n")
+    return tuple(" ".join(line.split()) for line in joined.splitlines())
 
 
 def test_bundled_agent_install_applies_the_overrides():
     dockerfile: Final = DOCKERFILE.read_text()
     copied_to: Final = _COPIED_TO.findall(dockerfile)
-    agent_installs: Final = tuple(i for i in _instructions(dockerfile) if "/tmp/liteadmin/requirements.txt" in i)
+    agent_installs: Final = tuple(c for c in _commands(dockerfile) if "-r /tmp/liteadmin/requirements.txt" in c)
 
     assert len(copied_to) == 1
     assert agent_installs
@@ -30,6 +31,6 @@ def test_overrides_were_written_for_the_bundled_agent_commit():
     written_for: Final = _WRITTEN_FOR.findall((ROOT / OVERRIDES).read_text())
 
     assert bundled == written_for, (
-        "The bundled litellm-admin-agent commit changed. Compare liteadmin-overrides.txt with that commit's "
-        "requirements.txt, drop every pin the new lock already meets, and put the new commit on the file's first line"
+        "The bundled litellm-admin-agent commit changed. Keep each pin in liteadmin-overrides.txt unless that "
+        "commit's requirements.txt already has the same version or newer, then put the new commit on the first line"
     )
