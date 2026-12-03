@@ -10,7 +10,7 @@ from datetime import datetime, timedelta, timezone
 from functools import lru_cache, partial
 from itertools import accumulate, chain, product
 from types import MappingProxyType
-from typing import TYPE_CHECKING, Final, Literal, NoReturn, SupportsFloat, SupportsIndex, SupportsInt, TypeAlias, cast
+from typing import TYPE_CHECKING, Final, Literal, NoReturn, SupportsFloat, SupportsIndex, SupportsInt, TypeAlias
 
 from fastapi import HTTPException, Request, status
 from pydantic import ConfigDict, TypeAdapter
@@ -285,6 +285,8 @@ async def reserve_budget_for_request(
     path_params: Mapping[str, object] | None = None,
     request: Request | None = None,
     connected_policy: ConnectedModelPolicy | None = None,
+    team_membership: LiteLLM_TeamMembership | None = None,
+    team_membership_loaded: bool = False,
 ) -> dict[str, object] | None:
     if valid_token is None or not RouteChecks.runs_inference_checks(route=route):
         return None
@@ -316,8 +318,11 @@ async def reserve_budget_for_request(
         apply_user_budget_to_team_keys=apply_user_budget_to_team_keys,
         connected_policy=connected_policy,
         strict_policy=valid_token.requires_fresh_policy,
+        team_membership=team_membership,
+        team_membership_loaded=team_membership_loaded,
     )
     if not counters:
+        # No active cap needs a reservation. Unavailable policy and failed holds raise instead.
         return None
 
     sent_bodies: Final = _sent_generate_content_bodies(_WINDOW_OBJECT.validate_python(request_body), route)
@@ -703,6 +708,8 @@ async def _get_budget_counters(
     apply_user_budget_to_team_keys: bool = False,
     connected_policy: ConnectedModelPolicy | None = None,
     strict_policy: bool = False,
+    team_membership: LiteLLM_TeamMembership | None = None,
+    team_membership_loaded: bool = False,
 ) -> list[_BudgetCounter]:
     if connected_policy is not None:
         return list(_connected_budget_counters(connected_policy))
@@ -823,6 +830,8 @@ async def _get_budget_counters(
         user_api_key_cache=user_api_key_cache,
         prisma_client=prisma_client,
         strict_policy=strict_policy,
+        team_membership=team_membership,
+        team_membership_loaded=team_membership_loaded,
     )
     if team_member_counter is not None:
         counters.append(team_member_counter)
@@ -1020,6 +1029,8 @@ async def _get_team_member_budget_counter(
     *,
     prisma_client: PrismaClient | None = None,
     strict_policy: bool = False,
+    team_membership: LiteLLM_TeamMembership | None = None,
+    team_membership_loaded: bool = False,
 ) -> _BudgetCounter | None:
     if team_object is None or team_object.team_id is None or user_object is None or valid_token.user_id is None:
         return None
@@ -1029,24 +1040,30 @@ async def _get_team_member_budget_counter(
     )
     from litellm.proxy.auth.auth_checks import get_team_member_default_budget, get_team_membership
 
-    cached_team_membership: Final = (
-        await get_team_membership(
-            valid_token.user_id, team_object.team_id, prisma_client, user_api_key_cache, check_db_only=True
+    membership_value: Final = (
+        team_membership
+        if team_membership_loaded
+        else (
+            await get_team_membership(
+                valid_token.user_id, team_object.team_id, prisma_client, user_api_key_cache, check_db_only=True
+            )
+            if strict_policy
+            else _CACHED_VALUE.validate_python(await user_api_key_cache.async_get_cache(key=membership_cache_key))
         )
-        if strict_policy
-        else _CACHED_VALUE.validate_python(await user_api_key_cache.async_get_cache(key=membership_cache_key))
     )
-    team_membership: LiteLLM_TeamMembership | None = None
-    if isinstance(cached_team_membership, LiteLLM_TeamMembership):
-        team_membership = cached_team_membership
-    elif isinstance(cached_team_membership, dict):
-        team_membership = LiteLLM_TeamMembership.model_validate(cached_team_membership)
+    membership: Final = (
+        LiteLLM_TeamMembership.model_validate(membership_value)
+        if isinstance(membership_value, dict)
+        else membership_value
+        if isinstance(membership_value, LiteLLM_TeamMembership)
+        else None
+    )
 
-    member_budget_row: Final = team_membership.litellm_budget_table if team_membership is not None else None
+    member_budget_row: Final = membership.litellm_budget_table if membership is not None else None
     now: Final = datetime.now(timezone.utc)
     team_member_budget: float | None = None
-    if team_membership is not None and member_budget_row is not None and member_budget_row.max_budget is not None:
-        team_member_budget = team_membership.effective_budget_with_rollover(now=now)
+    if membership is not None and member_budget_row is not None and member_budget_row.max_budget is not None:
+        team_member_budget = membership.effective_budget_with_rollover(now=now)
     else:
         default_budget_id: Final = (team_object.metadata or {}).get("team_member_budget_id")
         default_cap: float | None = None
@@ -1070,7 +1087,7 @@ async def _get_team_member_budget_counter(
     if team_member_budget is None or team_member_budget <= 0:
         return None
 
-    team_member_spend = cast(LiteLLM_TeamMembership, team_membership).spend if team_membership is not None else 0.0
+    team_member_spend: Final = membership.spend if membership is not None else 0.0
     return _BudgetCounter(
         counter_key=team_member_counter(valid_token.user_id, team_object.team_id),
         source_cache_key=membership_cache_key,

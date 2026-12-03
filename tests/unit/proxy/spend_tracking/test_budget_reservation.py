@@ -352,14 +352,15 @@ async def _reserve(route: str) -> dict | None:
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("outcome", ["no estimate", "failed hold", "held", "model listing"])
+@pytest.mark.parametrize("outcome", ["no estimate", "failed hold", "held", "model listing", "no caps"])
 async def test_shared_delegated_reservation_is_required(outcome: str, monkeypatch: pytest.MonkeyPatch) -> None:
-    auth: Final = _budgeted_token()
+    auth: Final = UserAPIKeyAuth(user_id="uncapped-user") if outcome == "no caps" else _budgeted_token()
     auth.is_delegated = True
+    auth.requires_fresh_policy = True
     reservation: Final = {"reserved_cost": 1.0}
     hold: Final = AsyncMock(return_value=reservation if outcome == "held" else None)
     monkeypatch.setattr(budget_reservation, "_native_budget_plan", hold)
-    model: Final = "unpriced-delegated-model" if outcome == "no estimate" else "gpt-4o"
+    model: Final = "unpriced-delegated-model" if outcome in {"no estimate", "no caps"} else "gpt-4o"
 
     async def reserve() -> None:
         await reserve_budget_after_common_checks(
@@ -380,7 +381,7 @@ async def test_shared_delegated_reservation_is_required(outcome: str, monkeypatc
         await reserve()
         await reserve()
         assert auth.budget_reservation is reservation
-    elif outcome == "model listing":
+    elif outcome in {"model listing", "no caps"}:
         await reserve()
         assert auth.budget_reservation is None
     else:
@@ -388,7 +389,7 @@ async def test_shared_delegated_reservation_is_required(outcome: str, monkeypatc
             await reserve()
         assert unavailable.value.status_code == 503
         assert auth.budget_reservation is None
-    assert hold.await_count == (0 if outcome in {"model listing", "no estimate"} else 1)
+    assert hold.await_count == (1 if outcome in {"held", "failed hold"} else 0)
 
 
 ANTHROPIC_MESSAGES: Final = [{"role": "user", "content": "hello!!!"}]

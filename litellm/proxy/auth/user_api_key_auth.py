@@ -3410,6 +3410,8 @@ async def run_centralized_common_checks(
             proxy_logging_obj=proxy_logging_obj,
             skip_budget_checks=skip_budget_checks or sub_call,
             general_settings=general_settings,
+            team_membership=delegated_membership,
+            team_membership_loaded=delegated_membership_loaded,
         )
     finally:
         release_spend_counter_batch()
@@ -3524,6 +3526,8 @@ async def reserve_budget_after_common_checks(
     end_user_object: LiteLLM_EndUserTable | None = None,
     request: Request | None = None,
     connected_policy: "ConnectedModelPolicy | None" = None,
+    team_membership: LiteLLM_TeamMembership | None = None,
+    team_membership_loaded: bool = False,
 ) -> None:
     delegated: Final = user_api_key_auth_obj.is_delegated
     if not delegated:
@@ -3563,6 +3567,8 @@ async def reserve_budget_after_common_checks(
             path_params=reservation_path_params,
             request=request,
             connected_policy=connected_policy,
+            team_membership=team_membership,
+            team_membership_loaded=team_membership_loaded,
         )
     if request is not None:
         reservation: Final = user_api_key_auth_obj.budget_reservation

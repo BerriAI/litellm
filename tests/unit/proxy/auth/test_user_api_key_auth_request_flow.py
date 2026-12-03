@@ -5797,7 +5797,6 @@ async def test_delegated_model_checks_intersect_organization_and_object_permissi
     assert rust_auth_stores.team_membership.lookups == [
         ("delegate", "selected", True),
         ("delegate", "selected", True),
-        ("delegate", "selected", True),
     ]
 
 
