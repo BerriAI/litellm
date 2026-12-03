@@ -233,7 +233,7 @@ fn import_args(batch: &std::path::Path, out: &std::path::Path) -> ImportArgs {
 }
 
 fn frame_file(request_id: &str, ext: &str, batch: &std::path::Path) -> std::path::PathBuf {
-    batch.join(format!("exchange-{request_id}-0.{ext}"))
+    batch.join(format!("exchange-{request_id}-0-000000.{ext}"))
 }
 
 #[tokio::test]
@@ -334,6 +334,7 @@ fn scan_decodes_hex_bodies() {
     let record = ExchangeRecord {
         request_id: "req_x".to_owned(),
         attempt_index: 0,
+        sequence: 0,
         deployment: "dep_x".to_owned(),
         request: RecordedRequest {
             method: "POST".to_owned(),
