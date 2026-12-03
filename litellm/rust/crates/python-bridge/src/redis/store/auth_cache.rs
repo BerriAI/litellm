@@ -552,10 +552,8 @@ impl PyAuthCache {
         .map(|row| row.map(PyValue))
     }
 
-    fn add_local_team_spend(&self, key: PyRef<'_, PyAuthObject>, delta: f64) -> PyResult<bool> {
-        self.0
-            .add_local_team_spend(&key.0, delta)
-            .map_err(kind_error)
+    fn add_local_spend(&self, key: PyRef<'_, PyAuthObject>, delta: f64) -> PyResult<bool> {
+        self.0.add_local_spend(&key.0, delta).map_err(kind_error)
     }
 
     fn get_local_by_key(&self, key: &str) -> PyResult<Option<PyValue>> {

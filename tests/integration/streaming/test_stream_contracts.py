@@ -1070,7 +1070,7 @@ def test_native_messages_and_responses_routes_fall_back_and_bill_the_fallback(
                             "output_tokens": 4,
                             "output_tokens_details": None,
                             "total_tokens": 15,
-                            "cost": None,
+                            "cost": pytest.approx(11 * 0.001 + 4 * 0.002),
                         },
                         "user": None,
                         "store": None,

@@ -54,6 +54,7 @@ A translation or cost fix is proven on every request shape that reaches the chan
 
 If you ever write any human-facing text (pull requests, issues, commit messages, discussion posts, github comments, release notes, docs, etc.), always follow these guidelines to sound less AI-y:
 - don't use emojis
+- always use the Oxford comma: "keys, teams, and budgets", never "keys, teams and budgets"
 - don't use "—". Don't use ";" or ":" unless it would be nonsensical not to. Instead, reach for ",", ".", conjunction words, etc. in descending order of preference: vary among them, weighted toward the front of the list, and skip "," where it would cause a comma splice or the sentence is getting long. Overusing any one of them also feels AI-y. A word cap does not penalize you for adding more sentences
 - don't use the pattern "It's not X, it's Y", "You're not X, you're Y", etc.
 - unless explicitly asked, don't use bulleted or numbered lists unless it would be nonsensical not to. Instead, prefer prose
@@ -61,6 +62,8 @@ If you ever write any human-facing text (pull requests, issues, commit messages,
 - use plain, simple, everyday engineering language: the common phrase engineers actually say over rare compact phrasing, in grammatically complete sentences. When explicitly asked to use bullets or ordered lists and structure legitimately helps the reader, prefer nested bullets (any depth is fine) over dense lines in a flat structure
 
 Don't hesitate to use values in .env to get needed API keys and other secrets, as long as you never add them to conversation history, commit them, or include them in GitHub issues / PRs
+
+Never commit a literal that looks like a credential, even a fake or placeholder one, in code, tests, docs, PR titles, PR descriptions, or comments. That covers API keys, bearer and basic auth headers, JWTs, private key blocks, and connection strings that carry a password. Secret scanners match on format and cannot tell a placeholder from a real secret, so each one pages the on-call engineer like a real leak. When the value only has to be present, write an obvious non-secret such as `<API_KEY>` or read it from an environment variable. When a test needs secret-shaped input, as redaction and secret detection tests do, build it at runtime by joining parts or generating the key inside the test, so the full literal never sits in a file
 
 Python max line length is 120, not 88
 

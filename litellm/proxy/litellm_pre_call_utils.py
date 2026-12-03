@@ -67,6 +67,7 @@ from litellm.litellm_core_utils.core_helpers import (
     decoded_json_object,
     is_codex_user_agent,
     is_github_copilot_chat_user_agent,
+    is_opencode_user_agent,
     iter_items,
     keyword_arguments,
     normalize_drop_params,
@@ -1384,7 +1385,7 @@ def should_auto_drop_params_for_agentic_cli(
 ) -> bool:
     """drop_params defaults to on for agentic coding clients so their client-specific
     params (e.g. Claude Code's thinking, Codex's service_tier, Copilot Chat's cot_id
-    on old assistant turns) don't fail requests routed to providers that reject them.
+    on old assistant turns, opencode's configured model options) don't fail requests routed to providers that reject them.
     A drop_params from the caller wins over this default, and the operator's
     ``litellm_settings`` turns it off only with a value that reads as false."""
     from litellm.llms.anthropic.common_utils import is_claude_code_user_agent
@@ -1393,6 +1394,7 @@ def should_auto_drop_params_for_agentic_cli(
         is_claude_code_user_agent(user_agent)
         or is_codex_user_agent(user_agent)
         or is_github_copilot_chat_user_agent(user_agent)
+        or is_opencode_user_agent(user_agent)
     ):
         return False
     if caller_set_drop_params:
@@ -1406,7 +1408,7 @@ def parse_litellm_settings_drop_params(value: object) -> bool:
     if normalized is None and value is not None:
         verbose_proxy_logger.warning(
             "litellm_settings.drop_params=%r is not a flag value, treating it as off, except for Claude Code, "
-            "Codex, and VS Code Copilot Chat requests, which keep their drop_params default on. "
+            "Codex, VS Code Copilot Chat, and opencode requests, which keep their drop_params default on. "
             "Set it to true or false",
             value,
         )
@@ -3038,6 +3040,61 @@ def refresh_proxy_server_request_body_snapshot(
         )
 
 
+def _forwards_llm_provider_auth_headers(general_settings: Mapping[str, object] | None) -> bool:
+    general_settings_view: Final = as_str_mapping(general_settings)
+    return bool(
+        (general_settings_view.get("forward_llm_provider_auth_headers", False) if general_settings_view else False)
+        or attribute_or_none(litellm, "forward_llm_provider_auth_headers")
+    )
+
+
+def _cleaned_request_headers(
+    request: Request,
+    general_settings: Mapping[str, object] | None,
+    *,
+    allow_client_message_redaction_opt_out: bool,
+) -> Mapping[str, str]:
+    headers: Final = clean_headers(
+        request.headers,
+        litellm_key_header_name=(
+            general_settings.get("litellm_key_header_name") if general_settings is not None else None
+        ),
+        forward_llm_provider_auth_headers=_forwards_llm_provider_auth_headers(general_settings),
+        authenticated_with_header=litellm_auth_header_name(request.headers),
+    )
+    _strip_untrusted_request_header_controls(
+        headers,
+        allow_client_message_redaction_opt_out=allow_client_message_redaction_opt_out,
+    )
+    return headers
+
+
+def _logging_safe_headers_from(headers: Mapping[str, str]) -> Mapping[str, str]:
+    from litellm.proxy.mcp_server.utils import upstream_credential_headers
+
+    mcp_credential_headers: Final = upstream_credential_headers(headers)
+    return redact_credential_headers(
+        MappingProxyType({name: value for name, value in headers.items() if name.lower() not in mcp_credential_headers})
+    )
+
+
+def logging_safe_request_headers(
+    request: Request,
+    general_settings: Mapping[str, object] | None,
+    user_api_key_dict: UserAPIKeyAuth,
+) -> Mapping[str, str]:
+    """The caller's headers as logging callbacks may see them, with proxy and provider credentials removed or masked."""
+    return _logging_safe_headers_from(
+        _cleaned_request_headers(
+            request,
+            general_settings,
+            allow_client_message_redaction_opt_out=_key_or_team_allows_client_message_redaction_opt_out(
+                user_api_key_dict
+            ),
+        )
+    )
+
+
 async def add_litellm_data_to_request(
     data: dict,
     request: Request,
@@ -3096,30 +3153,15 @@ async def add_litellm_data_to_request(
     _raw_headers: Final[dict[str, str]] = RedactedDict(safe_get_request_headers(request))
 
     general_settings_view: Final = as_str_mapping(general_settings)
-    forward_llm_auth: Final = bool(
-        (general_settings_view.get("forward_llm_provider_auth_headers", False) if general_settings_view else False)
-        or attribute_or_none(litellm, "forward_llm_provider_auth_headers")
-    )
-    _headers: Final[dict[str, str]] = clean_headers(
-        request.headers,
-        litellm_key_header_name=(
-            general_settings.get("litellm_key_header_name") if general_settings is not None else None
-        ),
-        forward_llm_provider_auth_headers=forward_llm_auth,
-        authenticated_with_header=litellm_auth_header_name(request.headers),
-    )
-    _strip_untrusted_request_header_controls(
-        _headers,
-        allow_client_message_redaction_opt_out=_allow_client_message_redaction_opt_out,
-    )
-    from litellm.proxy.mcp_server.utils import upstream_credential_headers
-
-    _mcp_credential_headers: Final = upstream_credential_headers(_headers)
-    _logging_safe_headers: Final = redact_credential_headers(
-        MappingProxyType(
-            {name: value for name, value in _headers.items() if name.lower() not in _mcp_credential_headers}
+    forward_llm_auth: Final = _forwards_llm_provider_auth_headers(general_settings)
+    _headers: Final[dict[str, str]] = dict(
+        _cleaned_request_headers(
+            request,
+            general_settings,
+            allow_client_message_redaction_opt_out=_allow_client_message_redaction_opt_out,
         )
     )
+    _logging_safe_headers: Final = _logging_safe_headers_from(_headers)
     verbose_proxy_logger.debug("Request Headers: %s", _logging_safe_headers)
     verbose_proxy_logger.debug("Raw Headers: %s", _raw_headers)
 

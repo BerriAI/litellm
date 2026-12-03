@@ -16,7 +16,7 @@
 
 [insert handwritten description here]
 
-## Caveats (if any)
+## Caveats
 
 <!-- Group caveats under severity subheadings (### Severe, ### High, ### Medium, ### Low), with
      short bullet points inside each, just like the TLDR: one line per bullet, roughly 10 words max
