@@ -5001,6 +5001,100 @@ pub struct SettingsBody {
     #[serde(skip_serializing_if = "::std::option::Option::is_none")]
     pub timeout_ms: ::std::option::Option<i64>,
 }
+#[doc = "`ShadowEvalFunnelView`"]
+#[derive(:: serde :: Deserialize, :: serde :: Serialize, Clone, Debug)]
+pub struct ShadowEvalFunnelView {
+    pub not_sampled: i64,
+    pub shed: i64,
+    pub unjudgeable: i64,
+    pub withheld: i64,
+}
+#[doc = "One target of a job, with its own budget and stop state."]
+#[derive(:: serde :: Deserialize, :: serde :: Serialize, Clone, Debug)]
+pub struct ShadowEvalLegView {
+    pub ends_at: ::std::string::String,
+    pub funnel: ShadowEvalFunnelView,
+    pub id: ::std::string::String,
+    #[serde(skip_serializing_if = "::std::option::Option::is_none")]
+    pub max_budget: ::std::option::Option<::std::string::String>,
+    pub outcomes: ShadowEvalOutcomesView,
+    #[serde(skip_serializing_if = "::std::option::Option::is_none")]
+    pub stopped_at: ::std::option::Option<::std::string::String>,
+    pub target_id: ::std::string::String,
+    #[doc = "`key`, `team` or `user`."]
+    pub target_type: ::std::string::String,
+}
+#[doc = "`ShadowEvalOutcomesView`"]
+#[derive(:: serde :: Deserialize, :: serde :: Serialize, Clone, Debug)]
+pub struct ShadowEvalOutcomesView {
+    pub error: i64,
+    pub judge_cost: ::std::string::String,
+    pub real: i64,
+    pub shadow: i64,
+    pub shadow_cost: ::std::string::String,
+    pub tie: i64,
+}
+#[doc = "`ShadowEvalPage`"]
+#[derive(:: serde :: Deserialize, :: serde :: Serialize, Clone, Debug)]
+pub struct ShadowEvalPage {
+    pub items: ::std::vec::Vec<ShadowEvalView>,
+    #[serde(skip_serializing_if = "::std::option::Option::is_none")]
+    pub next_cursor: ::std::option::Option<::std::string::String>,
+}
+#[doc = "`ShadowEvalStartBody`"]
+#[derive(:: serde :: Deserialize, :: serde :: Serialize, Clone, Debug)]
+pub struct ShadowEvalStartBody {
+    #[doc = "A reverse job's fixed comparison model."]
+    #[serde(skip_serializing_if = "::std::option::Option::is_none")]
+    pub baseline_model: ::std::option::Option<::std::string::String>,
+    #[doc = "`forward` (default) or `reverse`."]
+    #[serde(skip_serializing_if = "::std::option::Option::is_none")]
+    pub direction: ::std::option::Option<::std::string::String>,
+    #[serde(skip_serializing_if = "::std::option::Option::is_none")]
+    pub duration_days: ::std::option::Option<i32>,
+    #[serde(skip_serializing_if = "::std::option::Option::is_none")]
+    pub judge_model: ::std::option::Option<::std::string::String>,
+    #[serde(default, skip_serializing_if = "::std::vec::Vec::is_empty")]
+    pub key_ids: ::std::vec::Vec<::std::string::String>,
+    #[doc = "Per target, 0.01 to 10000; a hard limit."]
+    #[serde(skip_serializing_if = "::std::option::Option::is_none")]
+    pub max_budget: ::std::option::Option<::std::string::String>,
+    #[doc = "Refused: the attempts of a job are capped internally."]
+    #[serde(skip_serializing_if = "::std::option::Option::is_none")]
+    pub max_turns:
+        ::std::option::Option<::serde_json::Map<::std::string::String, ::serde_json::Value>>,
+    #[doc = "Limits the sampling to these requested model groups; a forward job only."]
+    #[serde(default, skip_serializing_if = "::std::vec::Vec::is_empty")]
+    pub models: ::std::vec::Vec<::std::string::String>,
+    #[doc = "The organization whose routers the names resolve to; absent for gateway-wide routers."]
+    #[serde(skip_serializing_if = "::std::option::Option::is_none")]
+    pub org_id: ::std::option::Option<::std::string::String>,
+    pub router_names: ::std::vec::Vec<::std::string::String>,
+    #[doc = "0.1 to 100, at most two decimals."]
+    pub shadow_percentage: ::std::string::String,
+    #[serde(default, skip_serializing_if = "::std::vec::Vec::is_empty")]
+    pub team_ids: ::std::vec::Vec<::std::string::String>,
+    #[serde(default, skip_serializing_if = "::std::vec::Vec::is_empty")]
+    pub user_ids: ::std::vec::Vec<::std::string::String>,
+}
+#[doc = "`ShadowEvalView`"]
+#[derive(:: serde :: Deserialize, :: serde :: Serialize, Clone, Debug)]
+pub struct ShadowEvalView {
+    pub active: bool,
+    #[serde(skip_serializing_if = "::std::option::Option::is_none")]
+    pub baseline_model: ::std::option::Option<::std::string::String>,
+    pub created_at: ::std::string::String,
+    #[doc = "`forward` or `reverse`."]
+    pub direction: ::std::string::String,
+    pub id: ::std::string::String,
+    pub judge_model: ::std::string::String,
+    pub legs: ::std::vec::Vec<ShadowEvalLegView>,
+    pub models: ::std::vec::Vec<::std::string::String>,
+    #[serde(skip_serializing_if = "::std::option::Option::is_none")]
+    pub org_id: ::std::option::Option<::std::string::String>,
+    pub router_group_ids: ::std::vec::Vec<::std::string::String>,
+    pub shadow_percentage: ::std::string::String,
+}
 #[doc = "A hosted skill as listed and shown."]
 #[derive(:: serde :: Deserialize, :: serde :: Serialize, Clone, Debug)]
 pub struct SkillAdminView {

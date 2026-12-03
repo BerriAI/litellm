@@ -5456,6 +5456,54 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/admin/v1/shadow-evals": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["shadow_evals_list"];
+        put?: never;
+        post: operations["shadow_evals_start"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/admin/v1/shadow-evals/{id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["shadow_evals_read"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/admin/v1/shadow-evals/{id}/stop": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post: operations["shadow_evals_stop"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/admin/v1/skills": {
         parameters: {
             query?: never;
@@ -10383,6 +10431,81 @@ export interface components {
             sampling_default_model_group?: string | null;
             /** Format: int64 */
             timeout_ms?: number | null;
+        };
+        ShadowEvalFunnelView: {
+            /** Format: int64 */
+            not_sampled: number;
+            /** Format: int64 */
+            shed: number;
+            /** Format: int64 */
+            unjudgeable: number;
+            /** Format: int64 */
+            withheld: number;
+        };
+        /** @description One target of a job, with its own budget and stop state. */
+        ShadowEvalLegView: {
+            ends_at: string;
+            funnel: components["schemas"]["ShadowEvalFunnelView"];
+            id: string;
+            max_budget?: string | null;
+            outcomes: components["schemas"]["ShadowEvalOutcomesView"];
+            stopped_at?: string | null;
+            target_id: string;
+            /** @description `key`, `team` or `user`. */
+            target_type: string;
+        };
+        ShadowEvalOutcomesView: {
+            /** Format: int64 */
+            error: number;
+            judge_cost: string;
+            /** Format: int64 */
+            real: number;
+            /** Format: int64 */
+            shadow: number;
+            shadow_cost: string;
+            /** Format: int64 */
+            tie: number;
+        };
+        ShadowEvalPage: {
+            items: components["schemas"]["ShadowEvalView"][];
+            next_cursor?: string | null;
+        };
+        ShadowEvalStartBody: {
+            /** @description A reverse job's fixed comparison model. */
+            baseline_model?: string | null;
+            /** @description `forward` (default) or `reverse`. */
+            direction?: string | null;
+            /** Format: int32 */
+            duration_days?: number | null;
+            judge_model?: string | null;
+            key_ids?: string[];
+            /** @description Per target, 0.01 to 10000; a hard limit. */
+            max_budget?: string | null;
+            /** @description Refused: the attempts of a job are capped internally. */
+            max_turns?: Record<string, never> | null;
+            /** @description Limits the sampling to these requested model groups; a forward job only. */
+            models?: string[];
+            /** @description The organization whose routers the names resolve to; absent for gateway-wide routers. */
+            org_id?: string | null;
+            router_names: string[];
+            /** @description 0.1 to 100, at most two decimals. */
+            shadow_percentage: string;
+            team_ids?: string[];
+            user_ids?: string[];
+        };
+        ShadowEvalView: {
+            active: boolean;
+            baseline_model?: string | null;
+            created_at: string;
+            /** @description `forward` or `reverse`. */
+            direction: string;
+            id: string;
+            judge_model: string;
+            legs: components["schemas"]["ShadowEvalLegView"][];
+            models: string[];
+            org_id?: string | null;
+            router_group_ids: string[];
+            shadow_percentage: string;
         };
         /** @description A hosted skill as listed and shown. */
         SkillAdminView: {
@@ -26664,6 +26787,150 @@ export interface operations {
                 };
             };
             428: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+        };
+    };
+    shadow_evals_list: {
+        parameters: {
+            query?: {
+                cursor?: string;
+                limit?: number;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ShadowEvalPage"];
+                };
+            };
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+        };
+    };
+    shadow_evals_start: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["ShadowEvalStartBody"];
+            };
+        };
+        responses: {
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ShadowEvalView"];
+                };
+            };
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description A target already has an active leg of this direction */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+        };
+    };
+    shadow_evals_read: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ShadowEvalView"];
+                };
+            };
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+        };
+    };
+    shadow_evals_stop: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ShadowEvalView"];
+                };
+            };
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            404: {
                 headers: {
                     [name: string]: unknown;
                 };
