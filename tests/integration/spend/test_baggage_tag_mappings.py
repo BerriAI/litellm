@@ -597,7 +597,7 @@ def test_provider_prefixed_batch_spend_row_carries_the_mapped_tags(mapped: Rig) 
     with mapped.proxy.scenario() as scenario:
         key: Final = scenario.key(allowed_routes=[route])
         admitted: Final = mapped.proxy.request(
-            "POST", route, _batch_body(mapped), key=key, headers={"baggage": f"entrypoint=a,tenant={tenant}"}
+            "POST", route, _batch_body(mapped), key=key, headers={"baggage": f"service=a,tenant={tenant}"}
         )
         assert admitted.status_code == 200, admitted.text
         assert _spend_tags(mapped.proxy, key) == {mapped.exact_tag, mapped.tenant_tag(tenant)}
@@ -606,8 +606,8 @@ def test_provider_prefixed_batch_spend_row_carries_the_mapped_tags(mapped: Rig) 
 @pytest.mark.parametrize("route", ["/litellm_proxy/v1/batches", "/hosted_vllm/v1/batches"])
 def test_spent_mapped_tag_budget_rejects_a_provider_prefixed_batch_before_the_provider(mapped: Rig, route: str) -> None:
     entry: Final = uuid.uuid4().hex
-    tag: Final = mapped.usecase_tag(entry)
-    baggage: Final = f"entrypoint={entry},tenant={entry}"
+    tag: Final = mapped.app_tag(entry)
+    baggage: Final = f"service={entry},tenant={entry}"
     with mapped.proxy.scenario() as scenario:
         key: Final = scenario.key(allowed_routes=["/v1/chat/completions", route])
         mapped.proxy.post("/tag/new", {"name": tag, "max_budget": 0.0001})
@@ -629,7 +629,7 @@ def test_spent_mapped_tag_budget_rejects_a_provider_prefixed_batch_before_the_pr
 @pytest.mark.parametrize("route", ["/litellm_proxy/v1/batches", "/hosted_vllm/v1/batches"])
 def test_spent_key_budget_rejects_a_provider_prefixed_batch_before_the_provider(mapped: Rig, route: str) -> None:
     entry: Final = uuid.uuid4().hex
-    baggage: Final = f"entrypoint={entry},tenant={entry}"
+    baggage: Final = f"service={entry},tenant={entry}"
     with mapped.proxy.scenario() as scenario:
         key: Final = scenario.key(allowed_routes=["/v1/chat/completions", route], max_budget=0.0001)
 
