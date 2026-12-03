@@ -36,6 +36,20 @@ struct PriceBlocks {
     search_context_cost_per_query: Option<SearchContextCostPerQuery>,
     /// Context-length or result-count tiered rates; each tier's costs apply within its range.
     tiered_pricing: Option<Vec<TieredRate>>,
+    /// Price changes the provider announced for a date. Once an hour, every entry whose time has passed replaces the prices it names on the row, oldest first.
+    scheduled_pricing: Option<Vec<ScheduledPriceChange>>,
+}
+
+/// The prices that replace the row's same-named prices from `effective_at` on. A null price removes the row's.
+#[derive(JsonSchema)]
+#[allow(dead_code)]
+struct ScheduledPriceChange {
+    /// A calendar date (YYYY-MM-DD, read as 00:00 UTC) or a timestamp to the second with Z or a UTC offset (YYYY-MM-DDTHH:MM:SSZ).
+    effective_at: String,
+    /// Where the provider announced the change.
+    source: Option<String>,
+    search_context_cost_per_query: Option<SearchContextCostPerQuery>,
+    tiered_pricing: Option<Vec<TieredRate>>,
 }
 
 /// Rates that replace the same-named base fields inside the stated UTC windows.
@@ -73,6 +87,12 @@ pub(crate) const FLAT_KEY_PATTERN: &str = concat!(
     r"|google_maps_grounding_cost_per_query|ocr_cost_per_credit|ocr_cost_per_page|cost_per_second",
     r"|browser_open_cost_per_request|cost_per_additional_result",
     r")(_above_\d+k?_tokens)?(_(priority|flex|ultrafast|balanced|batches|decisions))?$",
+);
+
+/// A leap day in a year that has none passes the pattern, and that entry is never applied.
+const EFFECTIVE_AT_PATTERN: &str = concat!(
+    r"^\d{4}-((0[13578]|1[02])-(0[1-9]|[12]\d|3[01])|(0[469]|11)-(0[1-9]|[12]\d|30)|02-(0[1-9]|[12]\d))",
+    r"(T([01]\d|2[0-3]):[0-5]\d:[0-5]\d(Z|[+-]\d{2}:\d{2}))?$",
 );
 
 /// JSON Schema for one model entry, including registry validation constraints.
@@ -177,6 +197,18 @@ fn decorate_model_entry(schema: &mut Value) {
         definitions[definition]["patternProperties"] = rates.clone();
         definitions[definition]["additionalProperties"] = Value::Bool(false);
     }
+    definitions["ScheduledPriceChange"]["patternProperties"] =
+        json!({FLAT_KEY_PATTERN: {"type": ["number", "null"], "minimum": 0}});
+    for block in ["tiered_pricing", "search_context_cost_per_query"] {
+        let written = definitions["ScheduledPriceChange"]["properties"][block].take();
+        definitions["ScheduledPriceChange"]["properties"][block] =
+            json!({"anyOf": [written, {"type": "null"}]});
+    }
+    definitions["ScheduledPriceChange"]["additionalProperties"] = Value::Bool(false);
+    definitions["ScheduledPriceChange"]["not"] =
+        json!({"propertyNames": {"enum": ["effective_at", "source"]}});
+    definitions["ScheduledPriceChange"]["properties"]["effective_at"]["pattern"] =
+        json!(EFFECTIVE_AT_PATTERN);
     definitions["OffPeakPricing"]["anyOf"] = json!([
         {"required": ["hours_utc"]},
         {"required": ["windows"]}
@@ -190,8 +222,56 @@ fn decorate_model_entry(schema: &mut Value) {
 mod tests {
     use rstest::rstest;
 
-    use super::FLAT_KEY_PATTERN;
+    use super::{FLAT_KEY_PATTERN, model_entry_json_schema};
     use crate::wire::FlatKey;
+
+    #[rstest]
+    #[case::calendar_date("2026-12-01", true)]
+    #[case::zulu("2026-12-01T00:00:00Z", true)]
+    #[case::offset("2026-12-01T00:00:00-08:00", true)]
+    #[case::leap_day("2028-02-29", true)]
+    #[case::no_offset("2026-12-01T00:00:00", false)]
+    #[case::a_day_the_month_lacks("2026-02-30", false)]
+    #[case::month_thirteen("2026-13-01", false)]
+    #[case::day_thirty_one_of_april("2026-04-31", false)]
+    #[case::hour_twenty_five("2026-12-01T25:00:00Z", false)]
+    #[case::no_seconds("2026-12-01T00:00Z", false)]
+    #[case::words("next tuesday", false)]
+    #[case::us_order("12/01/2026", false)]
+    fn the_schema_checks_how_effective_at_is_written(#[case] written: &str, #[case] valid: bool) {
+        let validator = jsonschema::validator_for(model_entry_json_schema().as_value()).unwrap();
+        let row = serde_json::json!({
+            "litellm_provider": "openai",
+            "scheduled_pricing": [{"effective_at": written, "input_cost_per_token": 1e-6}],
+        });
+
+        assert_eq!(validator.is_valid(&row), valid);
+    }
+
+    #[rstest]
+    #[case::a_price_and_a_block(serde_json::json!({
+        "effective_at": "2026-12-01", "source": "https://example.com", "input_cost_per_token": null,
+        "tiered_pricing": [{"range": [0, 1000], "input_cost_per_token": 1e-6}]
+    }), true)]
+    #[case::a_removed_tier_block(serde_json::json!({"effective_at": "2026-12-01", "tiered_pricing": null}), true)]
+    #[case::a_removed_search_block(
+        serde_json::json!({"effective_at": "2026-12-01", "search_context_cost_per_query": null}),
+        true
+    )]
+    #[case::no_price(serde_json::json!({"effective_at": "2026-12-01"}), false)]
+    #[case::a_source_and_no_price(
+        serde_json::json!({"effective_at": "2026-12-01", "source": "https://example.com"}),
+        false
+    )]
+    #[case::no_date(serde_json::json!({"input_cost_per_token": 1e-6}), false)]
+    #[case::not_a_price(serde_json::json!({"effective_at": "2026-12-01", "max_tokens": 5}), false)]
+    #[case::negative_price(serde_json::json!({"effective_at": "2026-12-01", "input_cost_per_token": -1}), false)]
+    fn the_schema_checks_a_scheduled_entry(#[case] entry: serde_json::Value, #[case] valid: bool) {
+        let validator = jsonschema::validator_for(model_entry_json_schema().as_value()).unwrap();
+        let row = serde_json::json!({"litellm_provider": "openai", "scheduled_pricing": [entry]});
+
+        assert_eq!(validator.is_valid(&row), valid);
+    }
 
     #[rstest]
     #[case::input_token("input_cost_per_token")]
