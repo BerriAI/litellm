@@ -3,7 +3,7 @@ import functools
 import json
 import logging
 import re
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from contextlib import nullcontext
 from types import MappingProxyType
 from typing import Any, Final, cast
@@ -19,6 +19,7 @@ from litellm.constants import (
     DEFAULT_REASONING_EFFORT_MEDIUM_THINKING_BUDGET,
 )
 from litellm.integrations.custom_logger import CustomLogger
+from litellm.litellm_core_utils.litellm_logging import Logging
 from litellm.litellm_core_utils.prompt_templates.common_utils import (
     TOOL_RESULT_IMAGE_PLACEHOLDER,
 )
@@ -30,10 +31,12 @@ from litellm.litellm_core_utils.prompt_templates.reasoning_utils import (
     encrypted_reasoning_signature,
 )
 from litellm.litellm_core_utils.reasoning_effort_utils import reasoning_effort_level
+from litellm.litellm_core_utils.streaming_handler import CustomStreamWrapper
 from litellm.litellm_core_utils.tool_fields import OPENAI_MAX_TOOL_NAME_LENGTH
 from litellm.llms.anthropic.messages.adapters.handler import (
     LiteLLMMessagesToCompletionTransformationHandler,
 )
+from litellm.llms.anthropic.messages.adapters.streaming_iterator import AnthropicStreamWrapper
 from litellm.llms.anthropic.messages.adapters.transformation import (
     AnthropicAdapter,
     LiteLLMAnthropicMessagesAdapter,
@@ -62,7 +65,7 @@ from litellm.types.utils import (
     StreamingChoices,
     Usage,
 )
-from litellm.utils import remove_additional_properties, remove_strict_from_schema
+from litellm.utils import ModelResponseListIterator, remove_additional_properties, remove_strict_from_schema
 
 
 def test_translate_openai_response_to_anthropic_empty_choices() -> None:
@@ -4105,26 +4108,73 @@ def test_translate_openai_usage_to_anthropic_cache_tokens_from_dict_details_with
     assert anthropic_usage["cache_creation_input_tokens"] == 20
 
 
-def test_translate_openai_usage_to_anthropic_maps_reasoning_tokens_to_thinking_tokens():
-    usage: Final = Usage(
+def _target_usage(reasoning_tokens: int | None) -> Usage:
+    return Usage(
         prompt_tokens=19,
         completion_tokens=30,
         total_tokens=49,
-        completion_tokens_details=CompletionTokensDetailsWrapper(reasoning_tokens=25),
+        completion_tokens_details=(
+            None if reasoning_tokens is None else CompletionTokensDetailsWrapper(reasoning_tokens=reasoning_tokens)
+        ),
     )
 
-    anthropic_usage: Final = LiteLLMAnthropicMessagesAdapter.translate_openai_usage_to_anthropic_usage_delta(usage)
 
-    assert anthropic_usage["output_tokens"] == 30
-    assert anthropic_usage["output_tokens_details"] == {"thinking_tokens": 25}
+def _non_streamed_messages_usage(usage: Usage) -> Mapping[str, object]:
+    response: Final = ModelResponse(
+        choices=[Choices(index=0, finish_reason="stop", message=Message(role="assistant", content="391"))],
+        usage=usage,
+    )
+    return LiteLLMAnthropicMessagesAdapter().translate_openai_response_to_anthropic(response=response)["usage"]
 
 
-def test_translate_openai_usage_to_anthropic_omits_output_tokens_details_without_reasoning_tokens():
-    usage: Final = Usage(prompt_tokens=19, completion_tokens=5, total_tokens=24)
+def _streamed_messages_usage(usage: Usage) -> Mapping[str, object]:
+    logging_obj: Final = Logging(
+        model="gpt-5.5",
+        messages=[{"role": "user", "content": "What is 17 * 23? Answer with the number only."}],
+        stream=True,
+        call_type="completion",
+        start_time=1.0,
+        litellm_call_id="streamed-thinking-tokens",
+        function_id="test",
+    )
+    logging_obj.update_environment_variables(
+        litellm_params={}, optional_params={}, model="gpt-5.5", custom_llm_provider="openai"
+    )
+    chat_stream: Final = CustomStreamWrapper(
+        completion_stream=ModelResponseListIterator(
+            model_responses=[
+                ModelResponseStream(choices=[StreamingChoices(index=0, delta=Delta(content="391"))]),
+                ModelResponseStream(choices=[StreamingChoices(index=0, delta=Delta(), finish_reason="stop")]),
+                ModelResponseStream(choices=[], usage=usage),
+            ]
+        ),
+        model="gpt-5.5",
+        logging_obj=logging_obj,
+        custom_llm_provider="openai",
+        stream_options={"include_usage": True},
+    )
+    events: Final = AnthropicStreamWrapper(completion_stream=chat_stream, model="gpt-5.5")
+    return next(event["usage"] for event in events if event.get("type") == "message_delta")
 
-    anthropic_usage: Final = LiteLLMAnthropicMessagesAdapter.translate_openai_usage_to_anthropic_usage_delta(usage)
 
-    assert "output_tokens_details" not in anthropic_usage
+@pytest.mark.parametrize("messages_usage", [_non_streamed_messages_usage, _streamed_messages_usage])
+@pytest.mark.parametrize(
+    ("reasoning_tokens", "expected_details"),
+    [
+        pytest.param(25, {"thinking_tokens": 25}, id="reasoned"),
+        pytest.param(0, {"thinking_tokens": 0}, id="reported-zero"),
+        pytest.param(None, {"thinking_tokens": 0}, id="not-reported"),
+    ],
+)
+def test_messages_usage_always_reports_thinking_tokens_with_zero_when_the_target_reported_none(
+    messages_usage: Callable[[Usage], Mapping[str, object]],
+    reasoning_tokens: int | None,
+    expected_details: dict[str, int],
+) -> None:
+    usage: Final = messages_usage(_target_usage(reasoning_tokens))
+
+    assert usage["output_tokens"] == 30
+    assert usage.get("output_tokens_details") == expected_details
 
 
 def test_translate_openai_usage_to_anthropic_ignores_fractional_cache_tokens():
