@@ -3645,6 +3645,10 @@ pub(crate) struct SmartRoutingSection {
     /// asked again.
     #[serde(deserialize_with = "de_duration")]
     pub(crate) embeddings_pending_recheck: Duration,
+    /// How long the adaptive router keeps the cells it read for a profile before it reads them
+    /// again; the instances flush their updates every 10 seconds, so more often reads nothing new.
+    #[serde(deserialize_with = "de_duration")]
+    pub(crate) adaptive_cells_refresh: Duration,
     /// How long the session state of the adaptive and complexity routers is kept after its last
     /// use (design §8.24.3, §8.24.4: 24 hours).
     #[serde(deserialize_with = "de_duration")]
@@ -3656,6 +3660,7 @@ impl Default for SmartRoutingSection {
         SmartRoutingSection {
             semantic_query_timeout: Duration::from_secs(3),
             embeddings_pending_recheck: Duration::from_secs(15),
+            adaptive_cells_refresh: Duration::from_secs(10),
             session_state_ttl: Duration::from_secs(24 * 3600),
         }
     }
@@ -3672,6 +3677,12 @@ impl SmartRoutingSection {
         within(
             "smart_routing.embeddings_pending_recheck",
             self.embeddings_pending_recheck.as_secs(),
+            1,
+            3600,
+        )?;
+        within(
+            "smart_routing.adaptive_cells_refresh",
+            self.adaptive_cells_refresh.as_secs(),
             1,
             3600,
         )?;

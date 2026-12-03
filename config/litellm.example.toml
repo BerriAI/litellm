@@ -744,6 +744,9 @@ default_timeout = "10s"
 # How long a profile whose utterance vectors are not computed yet is left alone before the store
 # is asked again (1 second to 1 hour).
 # embeddings_pending_recheck = "15s"
+# How long the adaptive router keeps the cells it read for a profile before it reads them again
+# (1 second to 1 hour; instances flush their updates every 10 seconds).
+# adaptive_cells_refresh = "10s"
 # How long the session state of the adaptive and complexity routers is kept after its last use
 # (1 minute to 30 days).
 # session_state_ttl = "24h"

@@ -1845,6 +1845,7 @@ pub(crate) struct SmartRoutingParts<'a> {
 pub(crate) fn smart_routing(
     parts: SmartRoutingParts<'_>,
 ) -> Arc<dyn litellm_app::router::smart::hook::SmartRouting> {
+    use litellm_app::router::smart::adaptive::AdaptiveStrategy;
     use litellm_app::router::smart::hook::{NoSmartRouting, SmartRuntime, SmartStrategy};
     use litellm_app::router::smart::quality::QualityStrategy;
     use litellm_app::router::smart::semantic::{SemanticRouter, SemanticStrategy};
@@ -1870,6 +1871,13 @@ pub(crate) fn smart_routing(
                 cfg.smart_routing.embeddings_pending_recheck,
             ),
             cfg.smart_routing.semantic_query_timeout,
+        )),
+    );
+    strategies.insert(
+        RouterKind::Adaptive,
+        Arc::new(AdaptiveStrategy::new(
+            litellm_infra_postgres::adaptive::PgAdaptiveStore::new(pools),
+            cfg.smart_routing.adaptive_cells_refresh,
         )),
     );
     match QualityStrategy::new() {
