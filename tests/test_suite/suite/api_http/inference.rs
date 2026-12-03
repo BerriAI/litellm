@@ -1059,6 +1059,51 @@ async fn models_list_only_accessible_and_get_hides_existence() {
 }
 
 #[tokio::test]
+async fn openapi_document_needs_a_gateway_credential_and_is_the_subcommand_document() {
+    bounded(async {
+        let site = Site::open("http_openapi_auth", Setup::default(), 100).await;
+        let key = site.key();
+
+        let (status, _, _) = send(
+            &site.app,
+            request("GET", "/v1/openapi.json", None, Body::empty()),
+        )
+        .await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED, "no credential is refused");
+        let (status, _, _) = send(
+            &site.app,
+            request(
+                "GET",
+                "/v1/openapi.json",
+                Some("sk-not-a-key"),
+                Body::empty(),
+            ),
+        )
+        .await;
+        assert_eq!(
+            status,
+            StatusCode::UNAUTHORIZED,
+            "an unknown credential is refused"
+        );
+
+        let (status, headers, body) = send(
+            &site.app,
+            request("GET", "/v1/openapi.json", Some(key), Body::empty()),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(header_of(&headers, "content-type"), "application/json");
+        let built = litellm_api_http::data_plane_openapi::data_plane_document().unwrap();
+        assert_eq!(
+            json_of(&body),
+            serde_json::from_str::<Value>(&built).unwrap()
+        );
+        site.close().await;
+    })
+    .await;
+}
+
+#[tokio::test]
 async fn embeddings_and_count_tokens_routes_answer() {
     bounded(async {
         let mut site = Site::open("http_embeddings", Setup::default(), 100).await;

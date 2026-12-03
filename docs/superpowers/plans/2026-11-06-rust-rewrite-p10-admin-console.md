@@ -458,7 +458,7 @@
 - Consumes: Task 4 的 `RouteTable`、`registry::all_specs()`，P6 路由，P7、P8、P9 路由（未合入则按入口矩阵豁免）。
 - Produces:
   - `api_http::admin::openapi::{ApiDoc, admin_document() -> serde_json::Value}`（`openapi = "3.1.0"`，每个 operation 有唯一 `operationId`，响应体 schema 不含 secret 字段名，创建 key 的响应是唯一例外并在 schema 描述里标明"仅此一次"），`GET /admin/v1/openapi.json`（需任一管理主体）。
-  - `api_http::docs::{data_plane_document() -> serde_json::Value}`（OD-3：由数据面路由表生成），`GET /v1/openapi.json`（公开，只含路径、方法、摘要与认证要求）。
+  - `api_http::docs::{data_plane_document() -> serde_json::Value}`（OD-3：由数据面路由表生成），`GET /v1/openapi.json`（需任一有效网关凭证，匿名 401，用户裁定（按推荐方案，2026-12-03）；只含路径、方法、摘要与认证要求）。
   - 重定向：`GET /swagger`、`GET /redoc` 为 302 到 `/ui/api-reference`，`GET /`（`ROOT_REDIRECT_URL` 等价项为 `[console] root_redirect`，默认 `/ui`）。
   - `litellm-server openapi [--data-plane]`，`xtask openapi [--check]`（运行构建好的 server 二进制取文档，写入 `console/openapi/admin.json` 与 `data_plane.json`，`--check` 只比较）。
 
@@ -471,7 +471,7 @@
   - `docs::swagger_redoc_and_root_redirect`、`docs::admin_cors_is_closed_by_default`（带 `Origin` 的预检在默认配置下不返回 `access-control-allow-origin`）。
   - `xtask_openapi::generated_files_match_the_server_documents`（`--check` 通过，改动一个 handler 注解后失败）。
   - `openapi::legacy_docs_and_ops_rows_parity`（A.2-g50 文档行与 g49 中归 P10 的行，OD-8 的处置逐行写入 fixture）。
-  - **裁定（2026-12-03，协调方按推荐方案裁定，待用户确认）**：`g50-docs.toml` 逐行记设计表（A.2 运行时注册路由，11 行）的处置，`a2_rows` 与 908 条不变；专用用例 `p10_closure::runtime_registered_route_rows_have_exactly_one_disposition_each` 取代上一条中"A.2-g50 文档行"的集合相等检查。`/openapi.json` 转 `GET /admin/v1/openapi.json`（HTTP 路由已实现，与 `openapi` 子命令同一构造器），`/redoc` 与 `/` 按已提供路由，`/docs/oauth2-redirect` 不适用，挂载与透传行只记 `other_phase`。
+  - **裁定（用户裁定（按推荐方案，2026-12-03））**：`g50-docs.toml` 逐行记设计表（A.2 运行时注册路由，11 行）的处置，`a2_rows` 与 908 条不变；专用用例 `p10_closure::runtime_registered_route_rows_have_exactly_one_disposition_each` 取代上一条中"A.2-g50 文档行"的集合相等检查。`/openapi.json` 转 `GET /admin/v1/openapi.json`（HTTP 路由已实现，与 `openapi` 子命令同一构造器），`/redoc` 与 `/` 按已提供路由，`/docs/oauth2-redirect` 不适用，挂载与透传行只记 `other_phase`。
 - [ ] **Step 2: 红灯。** **Step 3: 实现。** **Step 4: 绿灯** `http_admin::openapi::`、`http_admin::csrf::`、`http_admin::docs::`、`xtask::openapi::`，`cargo build --profile release-fast -p litellm-server`（子命令需要二进制）。**Step 5: 提交** 两个，`feat(api): utoipa document, docs routes and openapi subcommand` 与 `feat(xtask): openapi generate and check`。
 
 ---
