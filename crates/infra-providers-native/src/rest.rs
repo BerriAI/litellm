@@ -258,6 +258,7 @@ impl Rest {
             self.deps.http.clone(),
             self.deps.global_policy.clone(),
             attempt.deployment,
+            attempt.route.attempt_index,
             &request.url,
         )?;
         let sent = transport.send(outgoing, &attempt.timeouts).await?;

@@ -13,7 +13,7 @@ use litellm_infra_http::{
     ClientTimeouts, Egress, HttpClients, HttpError, OutboundClient, OutboundResponse,
     PolicyViolation, PoolKey, TlsProfile, UploadBody, UrlPolicy,
 };
-use litellm_ports::provider::{Call, DeploymentView, UpstreamError, request_in_scope};
+use litellm_ports::provider::{Call, DeploymentView, UpstreamError, recording_request};
 
 use crate::error::transport_error;
 
@@ -108,9 +108,8 @@ enum Route {
 pub struct Transport {
     http: HttpClients,
     route: Route,
-    /// The deployment and attempt index the exchanges of this transport are recorded under. `None`
-    /// for a vendor URL, whose exchange would overwrite the attempt's own.
-    attempt: Option<(DeploymentId, u16)>,
+    /// The deployment and attempt index the exchanges of this transport are recorded under.
+    attempt: (DeploymentId, u16),
 }
 
 impl Transport {
@@ -142,7 +141,7 @@ impl Transport {
             return Ok(Transport {
                 http,
                 route,
-                attempt: Some((d.row.id, pod_route.attempt_index)),
+                attempt: (d.row.id, pod_route.attempt_index),
             });
         }
         let origin = PoolKey::origin_of(d.base_url).ok_or(UpstreamError {
@@ -175,7 +174,7 @@ impl Transport {
         Ok(Transport {
             http,
             route,
-            attempt: Some((d.row.id, pod_route.attempt_index)),
+            attempt: (d.row.id, pod_route.attempt_index),
         })
     }
 
@@ -186,6 +185,7 @@ impl Transport {
         http: HttpClients,
         global_policy: UrlPolicy,
         d: &DeploymentView<'_>,
+        attempt_index: u16,
         url: &url::Url,
     ) -> Result<Transport, UpstreamError> {
         let origin = PoolKey::origin_of(url).ok_or(UpstreamError {
@@ -215,7 +215,7 @@ impl Transport {
                 policy,
                 egress,
             },
-            attempt: None,
+            attempt: (d.row.id, attempt_index),
         })
     }
 
@@ -257,14 +257,14 @@ impl Transport {
         Ok(Sent { response, k8s })
     }
 
-    /// The recording of this attempt: only while recording is on, for a call that runs within a
-    /// gateway request (`within_request`) and for a buffered body (an upload streams and is not
-    /// recorded).
+    /// The recording of one send: only while recording is on and for a buffered body (an upload
+    /// streams and is not recorded). It is tagged with the gateway request the call runs within
+    /// (`within_request`), or a fresh id when it belongs to none; every send of an attempt
+    /// (polls, vendor URLs) gets a name of its own.
     fn recording(&self) -> Option<AttemptRecording> {
-        let (deployment, attempt_index) = self.attempt?;
-        let request_id = request_in_scope()?;
+        let (deployment, attempt_index) = self.attempt;
         self.http.recording(AttemptTag {
-            request_id,
+            request_id: recording_request(),
             attempt_index: u32::from(attempt_index),
             deployment,
         })
