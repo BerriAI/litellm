@@ -238,11 +238,15 @@ def _litellm_params_ssl_verify(litellm_params: Mapping[str, object] | None) -> b
 
 
 def _deployment_headers(litellm_params: Mapping[str, object] | None) -> Mapping[str, object] | None:
-    headers: Final = _litellm_params_mapping(litellm_params, "headers")
-    extra_headers: Final = _litellm_params_mapping(litellm_params, "extra_headers")
-    if headers is None and extra_headers is None:
+    headers: Final = _litellm_params_mapping(litellm_params, "headers") or _OBJECT_MAPPING.validate_python(
+        litellm.headers or {}
+    )
+    extra_headers: Final = _litellm_params_mapping(litellm_params, "extra_headers") or {}
+    if not headers and not extra_headers:
         return None
-    return MappingProxyType({**(headers or {}), **(extra_headers or {})})
+    overridden: Final = frozenset(name.lower() for name in extra_headers)
+    kept: Final = {name: value for name, value in headers.items() if name.lower() not in overridden}
+    return MappingProxyType({**kept, **extra_headers})
 
 
 def _discovery_headers(
@@ -1077,7 +1081,7 @@ class OpenAIGPTConfig(BaseLLMModelInfo, BaseConfig):
             )
         oauth_token: Final = provider_oauth_token(
             litellm_params or {},
-            api_base=resolved_api_base,
+            api_base=api_base,
             provider="openai",
             model=_litellm_params_str(litellm_params, "model") or "openai",
         )

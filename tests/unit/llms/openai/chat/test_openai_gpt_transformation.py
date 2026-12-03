@@ -3235,6 +3235,60 @@ def test_openai_discover_models_sends_the_global_api_key_like_chat(
     assert route.calls.last.request.headers["authorization"] == "Bearer proxy-global-key"
 
 
+def test_openai_discover_models_lets_extra_headers_override_headers_of_any_case(respx_mock: respx.MockRouter) -> None:
+    route: Final = respx_mock.get("http://gw.test:8317/gw/v1/models").mock(
+        return_value=Response(200, json={"data": [{"id": "gemini-4-example"}]})
+    )
+
+    OpenAIGPTConfig().discover_models(
+        {
+            "api_base": "http://gw.test:8317/gw/v1",
+            "headers": {"Authorization": "Bearer stale-token", "X-Tenant": "t1"},
+            "extra_headers": {"authorization": "Bearer gw-token"},
+        }
+    )
+
+    sent: Final = route.calls.last.request.headers
+    assert (sent.get_list("authorization"), sent["x-tenant"]) == (["Bearer gw-token"], "t1")
+
+
+def test_openai_discover_models_sends_the_global_headers_like_chat(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(litellm, "headers", {"X-Tenant": "global-tenant"})
+    route: Final = respx_mock.get("http://gw.test:8317/gw/v1/models").mock(
+        return_value=Response(200, json={"data": [{"id": "gemini-4-example"}]})
+    )
+
+    OpenAIGPTConfig().discover_models({"api_base": "http://gw.test:8317/gw/v1", "api_key": "gw-key"})
+
+    assert route.calls.last.request.headers["x-tenant"] == "global-tenant"
+
+
+def test_openai_discover_models_sends_no_oauth_token_without_an_explicit_api_base(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("OPENAI_BASE_URL", "https://gw.example.com/openai/v1")
+    token_route: Final = respx_mock.post("https://idp.example.com/oauth/token").mock(
+        return_value=Response(200, json={"access_token": "oauth-access-token", "expires_in": 300})
+    )
+    models_route: Final = respx_mock.get("https://gw.example.com/openai/v1/models").mock(
+        return_value=Response(200, json={"data": [{"id": "gemini-4-example"}]})
+    )
+
+    with pytest.raises(litellm.AuthenticationError):
+        OpenAIGPTConfig().discover_models(
+            {
+                "oauth_client_credentials": True,
+                "oauth_token_url": "https://idp.example.com/oauth/token",
+                "oauth_client_id": "discovery-client",
+                "oauth_client_secret": "discovery-secret",
+            }
+        )
+
+    assert (token_route.called, models_route.called) == (False, False)
+
+
 @pytest.mark.parametrize("env_var", ["OPENAI_BASE_URL", "OPENAI_API_BASE"])
 def test_openai_discover_models_asks_the_gateway_set_in_the_env(
     respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch, env_var: str
