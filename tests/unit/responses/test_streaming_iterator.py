@@ -18,6 +18,7 @@ from datetime import datetime
 from typing import Final, Literal, Optional
 from unittest.mock import AsyncMock, MagicMock, Mock, patch
 
+import httpcore
 import httpx
 import pytest
 import websockets.exceptions
@@ -42,6 +43,7 @@ from litellm.responses.streaming_iterator import (
     _UPSTREAM_RELEASE_GRACE_SECONDS,
     _UPSTREAM_RELEASE_TIMEOUT_SECONDS,
     _estimate_usage_from_text,
+    _release_upstream_after_terminal_event_sync,
 )
 from litellm.types.llms.openai import (
     ResponseAPIUsage,
@@ -630,6 +632,52 @@ def test_sync_failed_event_on_a_socket_the_upstream_holds_open_raises_for_fallba
 
     assert waited[-1] < _UPSTREAM_RELEASE_GRACE_SECONDS
     assert upstream_closed
+
+
+def test_sync_stream_that_cannot_start_its_deadline_thread_closes_the_held_open_upstream_without_raising():
+    def refuse(deadline: threading.Timer) -> None:
+        raise RuntimeError("can't start new thread")
+
+    upstream: Final = _LocalSseUpstream(tuple(_COMPLETE_STREAM_EVENTS), ends_body=False)
+
+    with httpx.Client(timeout=30) as client:
+        response: Final = client.send(client.build_request("POST", upstream.url, content=b"{}"), stream=True)
+        _release_upstream_after_terminal_event_sync(response.iter_bytes(), response, start_deadline=refuse)
+        upstream_closed: Final = upstream.closed_by_client.wait(timeout=5)
+
+    assert upstream_closed
+
+
+class _SocketNetworkStream(httpcore.NetworkStream):
+    def __init__(self, connection: socket.socket) -> None:
+        self._connection: Final = connection
+
+    def read(self, max_bytes: int, timeout: float | None = None) -> bytes:
+        return self._connection.recv(max_bytes)
+
+    def write(self, buffer: bytes, timeout: float | None = None) -> None:
+        self._connection.sendall(buffer)
+
+    def close(self) -> None:
+        pass
+
+    def get_extra_info(self, info: str) -> object:
+        return self._connection if info == "socket" else None
+
+
+def test_sync_stream_end_leaves_its_shared_http2_connection_usable():
+    proxy_side, upstream_side = socket.socketpair()
+    with proxy_side, upstream_side:
+        response: Final = httpx.Response(
+            200,
+            content=iter(functools.partial(proxy_side.recv, 65536), b""),
+            extensions={"network_stream": _SocketNetworkStream(proxy_side), "http_version": b"HTTP/2"},
+        )
+
+        _release_upstream_after_terminal_event_sync(response.iter_bytes(), response)
+        proxy_side.sendall(b"ping")
+
+        assert upstream_side.recv(4) == b"ping"
 
 
 @pytest.mark.asyncio

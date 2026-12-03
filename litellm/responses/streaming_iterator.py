@@ -363,7 +363,11 @@ def _shut_down_unless_closed(upstream_socket: socket.socket, response: httpx.Res
         upstream_socket.shutdown(socket.SHUT_RDWR)
 
 
-def _release_upstream_after_terminal_event_sync(upstream_bytes: Iterator[bytes], response: httpx.Response) -> None:
+def _release_upstream_after_terminal_event_sync(
+    upstream_bytes: Iterator[bytes],
+    response: httpx.Response,
+    start_deadline: Callable[[threading.Timer], None] = threading.Timer.start,
+) -> None:
     upstream_socket: Final = None if response.is_closed else _abortable_upstream_socket(response)
     if upstream_socket is None:
         _close_upstream_now(response)
@@ -371,7 +375,12 @@ def _release_upstream_after_terminal_event_sync(upstream_bytes: Iterator[bytes],
     deadline: Final = threading.Timer(
         _UPSTREAM_RELEASE_GRACE_SECONDS, partial(_shut_down_unless_closed, upstream_socket, response)
     )
-    deadline.start()
+    try:
+        start_deadline(deadline)
+    except RuntimeError as e:
+        verbose_logger.debug("Could not start the upstream Responses stream deadline, closing it now: %s", e)
+        _close_upstream_now(response)
+        return
     try:
         for _ in itertools.islice(upstream_bytes, _MAX_CHUNKS_READ_AFTER_TERMINAL_EVENT):
             pass
