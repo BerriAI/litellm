@@ -2500,14 +2500,6 @@ CONTEXT_WINDOW_CLAMP_BETA: Final = "model-context-window-exceeded-2025-08-26"
         pytest.param(
             f"invoke/us.{BEDROCK_OPUS_41_BASE_ID}", {"max_tokens": 1024}, {}, {}, None, id="caller_max_tokens"
         ),
-        pytest.param(
-            f"invoke/us.{BEDROCK_OPUS_41_BASE_ID}",
-            {"extra_body": {"max_tokens": 1024}},
-            {},
-            {},
-            None,
-            id="caller_max_tokens_in_extra_body",
-        ),
         pytest.param(f"invoke/us.{BEDROCK_HAIKU_45_BASE_ID}", {}, {}, {}, None, id="haiku_4_5"),
         pytest.param("invoke/us.anthropic.claude-sonnet-4-5-20250929-v1:0", {}, {}, {}, None, id="sonnet_4_5"),
         pytest.param("invoke/us.anthropic.claude-opus-4-5-20251101-v1:0", {}, {}, {}, None, id="opus_4_5"),
@@ -2560,6 +2552,53 @@ def test_bedrock_invoke_claude_context_window_clamp_beta_follows_the_cost_map_fl
         messages=[{"role": "user", "content": "hi"}],
         optional_params={},
         litellm_params={},
+        headers={},
+    )
+
+    assert body.get("anthropic_beta") == expected_betas, f"got {body.get('anthropic_beta')}"
+
+
+@pytest.mark.usefixtures("local_beta_headers_config")
+@pytest.mark.parametrize(
+    ("extra_body", "clamps"),
+    [
+        pytest.param({"max_tokens": 1024}, False, id="caller_max_tokens_in_extra_body"),
+        pytest.param({"top_k": 5}, True, id="extra_body_without_max_tokens"),
+    ],
+)
+def test_bedrock_invoke_claude_skips_the_clamp_beta_when_extra_body_sets_max_tokens(
+    local_model_cost_map: None, extra_body: dict[str, object], clamps: bool
+) -> None:
+    requests: Final = _bedrock_invoke_claude_with_extra_body(
+        extra_body, drop_params=False, model=f"us.{BEDROCK_OPUS_41_BASE_ID}", max_tokens=None
+    )
+
+    request_body: Final = json.loads(requests[0].content)
+    assert (CONTEXT_WINDOW_CLAMP_BETA in request_body.get("anthropic_beta", [])) is clamps, request_body
+    assert {**request_body, **extra_body} == request_body, "extra_body fields should reach Bedrock top level"
+
+
+@pytest.mark.usefixtures("local_beta_headers_config")
+@pytest.mark.parametrize(
+    ("model", "declared", "expected_betas"),
+    [
+        pytest.param(f"invoke/us.{BEDROCK_OPUS_41_BASE_ID}", False, None, id="deployment_turns_it_off_on_opus_4_1"),
+        pytest.param(
+            "invoke/us.anthropic.claude-sonnet-4-20250514-v1:0",
+            True,
+            [CONTEXT_WINDOW_CLAMP_BETA],
+            id="deployment_turns_it_on_for_sonnet_4",
+        ),
+    ],
+)
+def test_bedrock_invoke_claude_context_window_clamp_beta_follows_the_deployments_model_info(
+    local_model_cost_map: None, model: str, declared: bool, expected_betas: list[str] | None
+) -> None:
+    body: Final = AmazonAnthropicClaudeConfig().transform_request(
+        model=model,
+        messages=[{"role": "user", "content": "hi"}],
+        optional_params={},
+        litellm_params={"model_info": {"supports_model_context_window_exceeded_beta": declared}},
         headers={},
     )
 
@@ -2640,7 +2679,10 @@ def test_bedrock_chat_invoke_adds_the_binding_beta_so_block_binding_is_kept(
 
 
 def _bedrock_invoke_claude_with_extra_body(
-    extra_body: Mapping[str, object] | str, drop_params: bool
+    extra_body: Mapping[str, object] | str,
+    drop_params: bool,
+    model: str = "us.anthropic.claude-sonnet-5",
+    max_tokens: int | None = 16,
 ) -> tuple[httpx.Request, ...]:
     captured_requests: Final[list[httpx.Request]] = []
 
@@ -2662,13 +2704,13 @@ def _bedrock_invoke_claude_with_extra_body(
     client: Final = HTTPHandler(client=httpx.Client(transport=httpx.MockTransport(respond)))
     try:
         litellm.completion(
-            model="bedrock/invoke/us.anthropic.claude-sonnet-5",
+            model=f"bedrock/invoke/{model}",
             messages=[{"role": "user", "content": "Hello"}],
             aws_access_key_id="AKIAEXAMPLE",
             aws_secret_access_key="fake-secret",
             aws_region_name="us-east-1",
             client=client,
-            max_tokens=16,
+            **({} if max_tokens is None else {"max_tokens": max_tokens}),
             drop_params=drop_params,
             extra_body=dict(extra_body) if isinstance(extra_body, Mapping) else extra_body,
         )

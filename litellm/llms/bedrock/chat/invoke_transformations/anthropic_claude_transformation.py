@@ -18,7 +18,7 @@ from litellm.litellm_core_utils.prompt_templates.image_handling import (
     convert_url_to_base64,
     inline_every_remote_url,
 )
-from litellm.llms.anthropic.chat.transformation import AnthropicConfig, mapped_max_output_tokens, with_extra_body_fields
+from litellm.llms.anthropic.chat.transformation import AnthropicConfig, mapped_max_output_tokens
 from litellm.llms.anthropic.common_utils import (
     OBJECT_MAPPING_ADAPTER,
     AnthropicModelInfo,
@@ -69,6 +69,7 @@ else:
 _NON_DEFAULT_PARAMS: Final = TypeAdapter(Mapping[str, object])
 _LITELLM_PARAMS: Final = TypeAdapter(Mapping[str, object])
 _DECODED_JSON: Final = TypeAdapter(object)
+_BETA_LIST: Final = TypeAdapter(tuple[str, ...])
 
 
 def _anthropic_config_max_tokens() -> int | None:
@@ -79,6 +80,13 @@ def _bedrock_capability_base_model(model: str, litellm_params: Mapping[str, obje
     return BedrockModelInfo.get_base_model(
         bedrock_capability_model(strip_bedrock_routing_prefix(model), litellm_params.get("base_model"))
     )
+
+
+def _without_context_window_clamp_beta(request: Mapping[str, object]) -> Mapping[str, object]:
+    betas: Final = _BETA_LIST.validate_python(request.get("anthropic_beta", ()))
+    if ANTHROPIC_MODEL_CONTEXT_WINDOW_EXCEEDED_BETA_HEADER not in betas:
+        return {}
+    return {"anthropic_beta": [beta for beta in betas if beta != ANTHROPIC_MODEL_CONTEXT_WINDOW_EXCEEDED_BETA_HEADER]}
 
 
 def _bedrock_tool_search_tool(tool: Mapping[str, object]) -> Mapping[str, object]:
@@ -290,12 +298,8 @@ class AmazonAnthropicClaudeConfig(AmazonInvokeConfig, AnthropicConfig):
         )
 
         self._convert_document_url_sources_to_base64(_anthropic_request)
-        needs_context_window_clamp: Final = "max_tokens" not in with_extra_body_fields(optional_params) and (
-            AnthropicModelInfo._get_exact_model_capability(
-                _bedrock_capability_base_model(model, _LITELLM_PARAMS.validate_python(litellm_params)),
-                "supports_model_context_window_exceeded_beta",
-            )
-            is True
+        needs_context_window_clamp: Final = "max_tokens" not in optional_params and self._supports_context_window_clamp(
+            model, _LITELLM_PARAMS.validate_python(litellm_params)
         )
         beta_list: Final = self._compute_bedrock_invoke_beta_headers(
             model=model,
@@ -322,6 +326,21 @@ class AmazonAnthropicClaudeConfig(AmazonInvokeConfig, AnthropicConfig):
             )
         )
 
+    def _supports_context_window_clamp(self, model: str, litellm_params: Mapping[str, object]) -> bool:
+        from litellm.utils import deployment_model_info
+
+        match deployment_model_info(litellm_params):
+            case {"supports_model_context_window_exceeded_beta": bool(declared)}:
+                return declared
+            case _:
+                return (
+                    self._get_exact_model_capability(
+                        _bedrock_capability_base_model(model, litellm_params),
+                        "supports_model_context_window_exceeded_beta",
+                    )
+                    is True
+                )
+
     def transform_extra_body(
         self,
         extra_body: Mapping[str, object],
@@ -340,7 +359,8 @@ class AmazonAnthropicClaudeConfig(AmazonInvokeConfig, AnthropicConfig):
             provider="bedrock_invoke",
             supports_per_turn_effort=bedrock_supports_per_turn_effort(model, litellm_params),
         )
-        return {key: stripped[key] for key in unguarded if key in stripped}
+        sent: Final = {key: stripped[key] for key in unguarded if key in stripped}
+        return {**sent, **_without_context_window_clamp_beta(request)} if "max_tokens" in sent else sent
 
     @property
     def uses_async_transform_request(self) -> bool:
