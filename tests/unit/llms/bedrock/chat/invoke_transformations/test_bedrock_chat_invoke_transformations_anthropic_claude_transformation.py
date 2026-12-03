@@ -2604,11 +2604,23 @@ def test_bedrock_invoke_claude_skips_the_clamp_beta_when_extra_body_sets_max_tok
             [INTERLEAVED_THINKING_BETA],
             id="body_beta_and_extra_body_max_tokens",
         ),
+        pytest.param(
+            [1, None, {"a": 1}, "", INTERLEAVED_THINKING_BETA],
+            {},
+            [INTERLEAVED_THINKING_BETA, CONTEXT_WINDOW_CLAMP_BETA],
+            id="body_beta_with_non_string_entries",
+        ),
+        pytest.param(
+            None,
+            {"anthropic_beta": [1, INTERLEAVED_THINKING_BETA]},
+            [INTERLEAVED_THINKING_BETA, CONTEXT_WINDOW_CLAMP_BETA],
+            id="extra_body_beta_with_non_string_entries",
+        ),
     ],
 )
 def test_bedrock_invoke_claude_keeps_the_callers_betas_beside_the_clamp_beta(
     local_model_cost_map: None,
-    body_betas: list[str] | None,
+    body_betas: list[object] | None,
     extra_body: dict[str, object],
     expected_betas: list[str],
 ) -> None:
@@ -2728,7 +2740,7 @@ def _bedrock_invoke_claude_with_extra_body(
     drop_params: bool,
     model: str = "us.anthropic.claude-sonnet-5",
     max_tokens: int | None = 16,
-    anthropic_beta: list[str] | None = None,
+    anthropic_beta: list[object] | None = None,
 ) -> tuple[httpx.Request, ...]:
     captured_requests: Final[list[httpx.Request]] = []
 

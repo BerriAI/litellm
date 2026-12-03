@@ -69,6 +69,7 @@ else:
 _NON_DEFAULT_PARAMS: Final = TypeAdapter(Mapping[str, object])
 _LITELLM_PARAMS: Final = TypeAdapter(Mapping[str, object])
 _DECODED_JSON: Final = TypeAdapter(object)
+_BETA_ENTRIES: Final = TypeAdapter(tuple[object, ...])
 
 
 def _anthropic_config_max_tokens() -> int | None:
@@ -82,7 +83,8 @@ def _bedrock_capability_base_model(model: str, litellm_params: Mapping[str, obje
 
 
 def _body_betas(anthropic_beta: object) -> frozenset[str]:
-    return frozenset(get_anthropic_beta_from_headers({"anthropic-beta": anthropic_beta}))
+    entries: Final = _BETA_ENTRIES.validate_python(get_anthropic_beta_from_headers({"anthropic-beta": anthropic_beta}))
+    return frozenset(entry for entry in entries if isinstance(entry, str) and entry)
 
 
 def _with_extra_body_betas(request: Mapping[str, object], sent: Mapping[str, object]) -> Mapping[str, object]:
