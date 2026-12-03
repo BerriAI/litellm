@@ -7,7 +7,7 @@ from pydantic import TypeAdapter
 import litellm
 from litellm.anthropic_beta_gated_fields import strip_beta_gated_request_body
 from litellm.anthropic_beta_headers_manager import filter_and_transform_beta_headers
-from litellm.constants import DEFAULT_ANTHROPIC_CHAT_MAX_TOKENS
+from litellm.constants import DEFAULT_ANTHROPIC_CHAT_MAX_TOKENS, DEFAULT_MAX_TOKENS
 from litellm.litellm_core_utils.llm_cost_calc.guardrail_cost import object_mapping
 from litellm.litellm_core_utils.prompt_templates.factory import (
     convert_to_anthropic_image_obj,
@@ -240,6 +240,18 @@ class AmazonAnthropicClaudeConfig(AmazonInvokeConfig, AnthropicConfig):
 
         return mapped_params
 
+    def update_optional_params_with_thinking_tokens(
+        self, non_default_params: Mapping[str, object], optional_params: Mapping[str, object]
+    ) -> None:
+        return None
+
+    def _thinking_default_max_tokens(self, params: Mapping[str, object]) -> int | None:
+        match params:
+            case {"thinking": {"budget_tokens": int() as budget_tokens}} if self.is_thinking_enabled(params):
+                return budget_tokens + DEFAULT_MAX_TOKENS
+            case _:
+                return None
+
     @staticmethod
     def _clamp_adaptive_reasoning_effort_for_bedrock(model: str, params: dict[str, object]) -> None:
         """Lower ``reasoning_effort`` to the Bedrock effort ceiling before mapping.
@@ -353,7 +365,12 @@ class AmazonAnthropicClaudeConfig(AmazonInvokeConfig, AnthropicConfig):
     def _default_max_tokens_models(self, model: str, litellm_params: Mapping[str, object]) -> tuple[str, ...]:
         return (_bedrock_capability_base_model(model, litellm_params),)
 
-    def _default_max_tokens(self, model: str, litellm_params: Mapping[str, object]) -> int:
+    def _default_max_tokens(
+        self, model: str, params: Mapping[str, object], litellm_params: Mapping[str, object]
+    ) -> int:
+        thinking_default_max_tokens: Final = self._thinking_default_max_tokens(params)
+        if thinking_default_max_tokens is not None:
+            return thinking_default_max_tokens
         configured_max_tokens: Final = self._read_configured_max_tokens()
         match deployment_model_info(litellm_params).get("max_output_tokens"):
             case int() as deployment_max_tokens:
@@ -396,7 +413,7 @@ class AmazonAnthropicClaudeConfig(AmazonInvokeConfig, AnthropicConfig):
         default_max_tokens: Final = (
             None
             if "max_tokens" in normalized_params
-            else self._default_max_tokens(model, _LITELLM_PARAMS.validate_python(litellm_params))
+            else self._default_max_tokens(model, normalized_params, _LITELLM_PARAMS.validate_python(litellm_params))
         )
         request_params: Final = (
             normalized_params if default_max_tokens is None else {**normalized_params, "max_tokens": default_max_tokens}

@@ -14,7 +14,7 @@ from pydantic import BaseModel, ConfigDict
 # Ensure the project root is on the import path so `litellm` can be imported when
 # tests are executed from any working directory.
 import litellm
-from litellm.constants import DEFAULT_ANTHROPIC_CHAT_MAX_TOKENS
+from litellm.constants import DEFAULT_ANTHROPIC_CHAT_MAX_TOKENS, DEFAULT_MAX_TOKENS
 from litellm.llms.bedrock.chat.invoke_transformations.anthropic_claude_transformation import (
     AmazonAnthropicClaudeConfig,
 )
@@ -2565,6 +2565,57 @@ def test_bedrock_invoke_claude_context_window_clamp_beta_follows_the_cost_map_fl
     )
 
     assert body.get("anthropic_beta") == expected_betas, f"got {body.get('anthropic_beta')}"
+
+
+def _mapped_and_transformed(model: str, non_default_params: dict[str, object]) -> dict[str, object]:
+    config: Final = AmazonAnthropicClaudeConfig()
+    return config.transform_request(
+        model=model,
+        messages=[{"role": "user", "content": "hi"}],
+        optional_params=config.map_openai_params(
+            non_default_params=non_default_params, optional_params={}, model=model, drop_params=False
+        ),
+        litellm_params={},
+        headers={},
+    )
+
+
+@pytest.mark.usefixtures("local_model_cost_map", "local_beta_headers_config")
+@pytest.mark.parametrize(
+    ("non_default_params", "asks_to_clamp"),
+    [
+        pytest.param({"reasoning_effort": "low"}, True, id="reasoning_effort"),
+        pytest.param({"thinking": {"type": "enabled", "budget_tokens": 2048}}, True, id="thinking_budget"),
+        pytest.param(
+            {"thinking": {"type": "enabled", "budget_tokens": 2048}, "max_tokens": 8192},
+            False,
+            id="thinking_with_caller_max_tokens",
+        ),
+    ],
+)
+def test_bedrock_invoke_claude_asks_opus_4_1_to_clamp_thinking_requests_without_max_tokens(
+    non_default_params: dict[str, object], asks_to_clamp: bool
+) -> None:
+    body: Final = _mapped_and_transformed(f"invoke/us.{BEDROCK_OPUS_41_BASE_ID}", non_default_params)
+
+    betas: Final = body.get("anthropic_beta") or []
+    assert (CONTEXT_WINDOW_CLAMP_BETA in betas) is asks_to_clamp, f"got {betas}"
+
+
+@pytest.mark.usefixtures("local_model_cost_map", "local_beta_headers_config")
+@pytest.mark.parametrize(
+    "model",
+    [
+        pytest.param(f"invoke/us.{BEDROCK_OPUS_41_BASE_ID}", id="opus_4_1"),
+        pytest.param("invoke/us.anthropic.claude-opus-4-6-v1", id="opus_4_6_keeps_the_legacy_budget"),
+    ],
+)
+def test_bedrock_invoke_claude_thinking_without_max_tokens_sends_the_budget_plus_the_default(model: str) -> None:
+    budget_tokens: Final = 2048
+
+    body: Final = _mapped_and_transformed(model, {"thinking": {"type": "enabled", "budget_tokens": budget_tokens}})
+
+    assert body["max_tokens"] == budget_tokens + DEFAULT_MAX_TOKENS, f"got {body['max_tokens']}"
 
 
 @pytest.mark.usefixtures("local_model_cost_map", "local_beta_headers_config")
