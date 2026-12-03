@@ -5,6 +5,8 @@ import pytest
 
 import litellm
 from litellm.llms.anthropic_google_cloud.chat.transformation import AnthropicGoogleCloudConfig
+from litellm.llms.anthropic_google_cloud.common_utils import GoogleCloudDeployment
+from litellm.llms.vertex_ai.credentials_source import VertexCredentialsJson, load_vertex_credentials_source
 from tests.unit.llms.anthropic_google_cloud.gateway import GoogleTokens
 
 URL_TEMPLATE: Final = (
@@ -69,3 +71,17 @@ def test_the_workspace_comes_from_workspace_id_then_the_env(
 def test_no_workspace_anywhere_is_an_authentication_error(monkeypatch: pytest.MonkeyPatch) -> None:
     with pytest.raises(litellm.AuthenticationError):
         _url(monkeypatch, {"vertex_project": "param-project"}, {})
+
+
+def test_a_nested_credentials_dict_reaches_google_auth_whole() -> None:
+    workload_identity_config: Final = {
+        "type": "external_account",
+        "audience": "//iam.googleapis.com/projects/1/locations/global/workloadIdentityPools/pool/providers/aws",
+        "credential_source": {"environment_id": "aws1", "regional_cred_verification_url": "https://sts.amazonaws.com"},
+    }
+
+    credentials: Final = GoogleCloudDeployment.from_params({"vertex_credentials": workload_identity_config}).credentials
+    loaded: Final = load_vertex_credentials_source(credentials if isinstance(credentials, str) else "")
+
+    assert isinstance(loaded, VertexCredentialsJson)
+    assert loaded.value == workload_identity_config

@@ -1,9 +1,8 @@
+import json
 from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import Final, Protocol, TypeVar
 from urllib.parse import urlsplit
-
-from pydantic import TypeAdapter, ValidationError
 
 import litellm
 from litellm.litellm_core_utils.url_utils import join_api_base
@@ -18,7 +17,6 @@ ANTHROPIC_GOOGLE_CLOUD_NON_REQUEST_PARAMS: Final = frozenset({"workspace_id"})
 GOOGLE_CLOUD_DEPLOYMENT_KWARGS: Final = ("vertex_credentials", "vertex_project")
 _HEADERS_THE_ROUTE_OWNS: Final = frozenset({"x-api-key", "authorization", "anthropic-workspace-id"})
 _MESSAGES_ROUTE: Final = "v1/messages"
-_CREDENTIALS_DICT: Final = TypeAdapter(dict[str, str])
 
 _HeaderValue: Final = TypeVar("_HeaderValue")
 
@@ -45,10 +43,7 @@ def _credentials_of(value: object) -> VERTEX_CREDENTIALS_TYPES | None:
         return value or None
     if not isinstance(value, Mapping):
         return None
-    try:
-        return _CREDENTIALS_DICT.validate_python(value)
-    except ValidationError:
-        return None
+    return json.dumps(value) if value else None
 
 
 def _messages_route(invoke_base: str) -> str:
