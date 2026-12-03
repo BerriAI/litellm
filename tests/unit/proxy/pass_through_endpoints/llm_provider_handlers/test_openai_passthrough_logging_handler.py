@@ -5401,6 +5401,10 @@ def _fal_settling_passthrough_logging(
     )
 
 
+def _fal_unit_rate() -> float:
+    return float(litellm.model_cost[f"fal_ai/{FAL_MODEL}"]["output_cost_per_billable_unit"])
+
+
 async def _fal_submit(passthrough_logging: PassThroughEndpointLogging) -> None:
     url: Final = f"https://queue.fal.run/{FAL_MODEL}"
     request_body: Final = {"prompt": "a small wooden chair"}
@@ -5456,7 +5460,7 @@ class TestFalAIJobSettlement:
         assert billed.spend_row["team_id"] == CREATOR_METADATA["user_api_key_team_id"]
         assert billed.spend_row["request_id"] == f"{CREATE_CALL_ID}_background_cost"
         assert billed.spend_row["model"] == FAL_MODEL
-        assert billed.spend_row["spend"] == pytest.approx(FAL_UNITS * 0.01)
+        assert billed.spend_row["spend"] == pytest.approx(FAL_UNITS * _fal_unit_rate())
         assert [str(request.url) for request in fetch.requests] == [f"{FAL_REQUESTS_URL}/{FAL_JOB_ID}"] * 2
         assert ("authorization", "Key upstream-fal-key") in fetch.requests[0].headers
 
@@ -5496,4 +5500,24 @@ class TestFalAIJobSettlement:
 
         assert await second_worker.settle_polled_fal_ai_job(creator, polled) is True
 
-        assert [row.spend_row["spend"] for row in rows.billed()] == [pytest.approx(FAL_UNITS * 0.01)]
+        assert [row.spend_row["spend"] for row in rows.billed()] == [pytest.approx(FAL_UNITS * _fal_unit_rate())]
+
+    @pytest.mark.asyncio
+    async def test_reading_a_fal_result_the_polls_never_settled_bills_the_key_that_submitted_it_once(
+        self, local_model_cost_map
+    ):
+        rows: Final = _DispatchedSpendRows()
+        creators: Final = _CreatorTable()
+        passthrough_logging: Final = _fal_settling_passthrough_logging(
+            rows, _SettlementTable(), creators, _ScriptedFetch()
+        )
+        await _fal_submit(passthrough_logging)
+
+        await _fal_result_read(passthrough_logging)
+        await _fal_result_read(passthrough_logging)
+
+        reads: Final = rows.logged_for(READER_METADATA["user_api_key_team_id"])
+        assert len(reads) == 2 and not any(row["spend"] for row in reads)
+        (billed,) = rows.billed()
+        assert billed.spend_row["team_id"] == CREATOR_METADATA["user_api_key_team_id"]
+        assert billed.spend_row["spend"] == pytest.approx(FAL_UNITS * _fal_unit_rate())

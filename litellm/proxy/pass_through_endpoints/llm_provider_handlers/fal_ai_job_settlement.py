@@ -63,6 +63,17 @@ def is_fal_ai_job(creator: BackgroundResponseCreator) -> bool:
     return creator.context.custom_llm_provider == "fal_ai"
 
 
+def fal_ai_job_result_read(response: httpx.Response) -> tuple[str, Mapping[str, object]] | None:
+    """The (request id, settlement body) of a finished result a client read, which bills a job the polls gave up on."""
+    app, _, request_id = _queue_path(response.request.url).partition("/requests/")
+    units: Final = dict(response.headers).get(FAL_BILLABLE_UNITS_HEADER)
+    if response.request.method != "GET" or not response.is_success or units is None:
+        return None
+    if not app or not is_pollable_response_id(request_id):
+        return None
+    return request_id, {"status": FAL_AI_JOB_COMPLETED, FAL_BILLABLE_UNITS_HEADER: units}
+
+
 def fal_ai_settlement_headers(creator: BackgroundResponseCreator, polled: Mapping[str, object]) -> Mapping[str, str]:
     units: Final = polled.get(FAL_BILLABLE_UNITS_HEADER)
     return {FAL_BILLABLE_UNITS_HEADER: units} if is_fal_ai_job(creator) and isinstance(units, str) else {}

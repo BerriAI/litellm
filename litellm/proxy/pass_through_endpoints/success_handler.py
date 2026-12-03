@@ -87,6 +87,7 @@ from .llm_provider_handlers.deepgram_listen_passthrough_logging_handler import (
 )
 from .llm_provider_handlers.fal_ai_job_settlement import (
     fal_ai_job_poller,
+    fal_ai_job_result_read,
     fal_ai_job_submitted,
     fal_ai_settlement_headers,
     is_fal_ai_job,
@@ -586,6 +587,20 @@ class PassThroughEndpointLogging:
             self.settle_polled_fal_ai_job,
             self.background_response_creators,
         )
+
+    async def settle_read_fal_ai_job(self, httpx_response: httpx.Response, custom_llm_provider: str | None) -> None:
+        """Bills the submitting key when a client reads a finished job the polls have not settled, such as a late one."""
+        if not FalAIPassthroughLoggingHandler.is_fal_ai_route(str(httpx_response.request.url), custom_llm_provider):
+            return
+        read: Final = fal_ai_job_result_read(httpx_response)
+        if read is None:
+            return
+        request_id, polled = read
+        creator: Final = await self.background_response_creators.creator(request_id)
+        if not isinstance(creator, BackgroundResponseCreator) or not is_fal_ai_job(creator):
+            return
+        if await self.settle_polled_fal_ai_job(creator, polled):
+            await self.background_response_creators.forget(request_id)
 
     async def sweep_fal_ai_jobs_periodically(self, api_base: str, poll_headers: PollHeaders) -> None:
         await sweep_periodically(
@@ -1184,6 +1199,7 @@ class PassThroughEndpointLogging:
                 start_time=start_time,
                 custom_llm_provider=custom_llm_provider,
             )
+            await self.settle_read_fal_ai_job(httpx_response, custom_llm_provider)
 
     async def _log_llm_pass_through(
         self,
