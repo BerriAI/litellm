@@ -89,11 +89,9 @@ def _custom_llm_provider_of(litellm_logging_obj: LiteLLMLoggingObj) -> str | Non
 def _interactions_provider(
     url_route: str, litellm_logging_obj: LiteLLMLoggingObj
 ) -> Literal["vertex_ai", "gemini"] | None:
-    if not VertexPassthroughLoggingHandler.is_interactions_route(url_route):
-        return None
-    if _custom_llm_provider_of(litellm_logging_obj) == "gemini":
-        return "gemini"
-    return "vertex_ai" if VertexPassthroughLoggingHandler.is_vertex_interactions_route(url_route) else None
+    return VertexPassthroughLoggingHandler.interactions_provider(
+        url_route, _custom_llm_provider_of(litellm_logging_obj)
+    )
 
 
 class PassThroughStreamingHandler:
@@ -372,9 +370,14 @@ class PassThroughStreamingHandler:
         url_route: str,
         start_time: datetime,
     ) -> None:
-        if endpoint_type != EndpointType.OPENAI or response.status_code >= 400 or not raw_bytes:
+        if response.status_code >= 400 or not raw_bytes:
             return
-        if not OpenAIPassthroughLoggingHandler.creates_in_background(url_route, request_body):
+        if not (
+            OpenAIPassthroughLoggingHandler.creates_in_background(url_route, request_body)
+            if endpoint_type == EndpointType.OPENAI
+            else _interactions_provider(url_route, litellm_logging_obj) is not None
+            and request_body.get("background") is True
+        ):
             return
         GLOBAL_LOGGING_WORKER.ensure_initialized_and_enqueue(
             async_coroutine=PassThroughStreamingHandler._register_background_create_left_unfinished(
@@ -398,14 +401,14 @@ class PassThroughStreamingHandler:
         url_route: str,
         start_time: datetime,
     ) -> None:
-        created: Final = await asyncify(PassThroughStreamingHandler._background_response_left_unfinished_by_stream)(
-            raw_bytes
+        created: Final = await asyncify(PassThroughStreamingHandler._background_create_left_unfinished_by_stream)(
+            raw_bytes, _interactions_provider(url_route, litellm_logging_obj) is not None
         )
         if created is None:
             return
         await passthrough_success_handler_obj.register_background_response_create(
             create_request=create_request,
-            response_fields=_REQUEST_FIELDS.validate_python(created.model_dump(mode="json")),
+            response_fields=created,
             request_body=request_body,
             logging_obj=litellm_logging_obj,
             url_route=url_route,
@@ -414,10 +417,14 @@ class PassThroughStreamingHandler:
         )
 
     @staticmethod
-    def _background_response_left_unfinished_by_stream(raw_bytes: Sequence[bytes]) -> ResponsesAPIResponse | None:
-        return OpenAIPassthroughLoggingHandler.background_response_left_unfinished_by_stream(
-            PassThroughStreamingHandler._convert_raw_bytes_to_str_lines(raw_bytes)
-        )
+    def _background_create_left_unfinished_by_stream(
+        raw_bytes: Sequence[bytes], is_interaction: bool
+    ) -> Mapping[str, object] | None:
+        all_chunks: Final = PassThroughStreamingHandler._convert_raw_bytes_to_str_lines(raw_bytes)
+        if is_interaction:
+            return VertexPassthroughLoggingHandler.background_interaction_left_unfinished_by_stream(all_chunks)
+        created: Final = OpenAIPassthroughLoggingHandler.background_response_left_unfinished_by_stream(all_chunks)
+        return None if created is None else _REQUEST_FIELDS.validate_python(created.model_dump(mode="json"))
 
     @staticmethod
     def _retain_anthropic_response_headers(

@@ -1,7 +1,7 @@
 import asyncio
 import os
 from collections.abc import AsyncIterator, Iterator, Mapping, Sequence
-from contextlib import AbstractAsyncContextManager
+from contextlib import AbstractAsyncContextManager, contextmanager
 from datetime import timedelta
 from itertools import count
 from pathlib import Path
@@ -227,8 +227,11 @@ async def test_worker_rolls_back_destinations_and_parks_only_isolated_failure(
 
 
 @pytest.mark.asyncio
-async def test_a_locked_database_never_parks_a_valid_delivery(delivery_database, delivery_client):
-    _insert(delivery_database, (_row("valid"),))
+async def test_a_locked_database_leaves_new_deliveries_untouched_and_never_parks_a_retried_one(
+    delivery_database, delivery_client
+):
+    _insert(delivery_database, (_row("new"), _row("retried")))
+    delivery_database.execute("""UPDATE "LiteLLM_SpendLogDelivery" SET attempts = 1 WHERE delivery_id = 'retried'""")
 
     async def apply(transaction, deliveries):
         await transaction.execute_raw("SET LOCAL lock_timeout = '50ms'")
@@ -241,15 +244,135 @@ async def test_a_locked_database_never_parks_a_valid_delivery(delivery_database,
         urlunsplit(urlsplit(os.environ["DATABASE_URL"])._replace(path=f"/{delivery_database.info.dbname}"))
     ) as locker:
         locker.execute("LOCK TABLE totals IN ACCESS EXCLUSIVE MODE")
-        for _ in range(4):
-            result = await repository.apply_pending(apply, max_attempts=2)
-            assert result.failed == 1 and result.parked == ()
+        for _ in range(3):
+            new = await repository.apply_pending(apply, max_attempts=2, retry_only=False)
+            assert (new.applied, new.failed, new.deferred, new.parked) == (0, 0, 1, ())
+            retried = await repository.apply_pending(apply, max_attempts=2, retry_only=True)
+            assert (retried.applied, retried.failed, retried.deferred, retried.parked) == (0, 1, 0, ())
             delivery_database.execute('UPDATE "LiteLLM_SpendLogDelivery" SET next_attempt_at = CURRENT_TIMESTAMP')
-    assert delivery_database.execute('SELECT state::text, attempts FROM "LiteLLM_SpendLogDelivery"').fetchall() == [
-        ("pending", 4)
+    assert delivery_database.execute(
+        'SELECT delivery_id, state::text, attempts FROM "LiteLLM_SpendLogDelivery" ORDER BY delivery_id'
+    ).fetchall() == [("new", "pending", 0), ("retried", "pending", 4)]
+    assert (await repository.apply_pending(apply, max_attempts=2, retry_only=False)).applied == 1
+    assert (await repository.apply_pending(apply, max_attempts=2, retry_only=True)).applied == 1
+    assert delivery_database.execute("SELECT spend FROM totals").fetchone() == (1.0,)
+
+
+def _team(delivery: DeliveryProjection) -> tuple[str, ...]:
+    return (str(delivery.row["request_id"]).split("-")[0],)
+
+
+async def _charge_teams(transaction: LedgerTransaction, deliveries: tuple[DeliveryProjection, ...]) -> None:
+    await transaction.execute_raw("SET LOCAL lock_timeout = '50ms'")
+    for delivery in deliveries:
+        await transaction.execute_raw(
+            "UPDATE team_totals SET spend = spend + $1::float8 WHERE team = $2",
+            float(str(delivery.row["spend"])),
+            _team(delivery)[0],
+        )
+
+
+def _team_totals(connection: psycopg.Connection[tuple[object, ...]], teams: Sequence[str]) -> None:
+    connection.execute("CREATE TABLE team_totals (team text PRIMARY KEY, spend float8 NOT NULL DEFAULT 0)")
+    connection.execute("INSERT INTO team_totals (team) SELECT unnest(%s::text[])", (list(teams),))
+
+
+@contextmanager
+def _teams_locked_elsewhere(connection: psycopg.Connection[tuple[object, ...]], teams: Sequence[str]) -> Iterator[None]:
+    url: Final = urlunsplit(urlsplit(os.environ["DATABASE_URL"])._replace(path=f"/{connection.info.dbname}"))
+    with psycopg.connect(url) as locker:
+        locker.execute("SELECT team FROM team_totals WHERE team = ANY(%s) FOR UPDATE", (list(teams),))
+        yield
+
+
+def _utc_now(connection: psycopg.Connection[tuple[object, ...]]) -> object:
+    return connection.execute("SELECT NOW() AT TIME ZONE 'UTC'").fetchall()[0][0]
+
+
+def _deliveries(connection: psycopg.Connection[tuple[object, ...]], since: object) -> list[tuple[object, ...]]:
+    return connection.execute(
+        """SELECT delivery_id, state::text, attempts, next_attempt_at > %s
+        FROM "LiteLLM_SpendLogDelivery" ORDER BY delivery_id""",
+        (since,),
+    ).fetchall()
+
+
+@pytest.mark.asyncio
+async def test_a_lock_held_on_one_team_leaves_only_that_teams_deliveries_for_a_later_flush(
+    delivery_database: psycopg.Connection[tuple[object, ...]], delivery_client: Prisma
+) -> None:
+    _team_totals(delivery_database, ("free", "held"))
+    _insert(delivery_database, tuple(_row(name) for name in ("free-1", "held-1", "free-2", "held-2")))
+    before: Final = _utc_now(delivery_database)
+    repository: Final = AccountingDeliveryRepository(delivery_client)
+
+    with _teams_locked_elsewhere(delivery_database, ("held",)):
+        result: Final = await repository.apply_pending(_charge_teams, lock_group=_team)
+
+    assert (result.applied, result.failed, result.deferred, result.parked) == (2, 0, 2, ())
+    assert _deliveries(delivery_database, before) == [
+        ("free-1", "applied", 0, False),
+        ("free-2", "applied", 0, False),
+        ("held-1", "pending", 0, True),
+        ("held-2", "pending", 0, True),
+    ], "the free team's deliveries apply while the held team's wait at attempt 0 for a later flush"
+    assert delivery_database.execute("SELECT team, spend FROM team_totals ORDER BY team").fetchall() == [
+        ("free", 1.0),
+        ("held", 0.0),
     ]
-    assert (await repository.apply_pending(apply, max_attempts=2)).applied == 1
-    assert delivery_database.execute("SELECT spend FROM totals").fetchone() == (0.5,)
+
+
+@pytest.mark.asyncio
+async def test_a_deferred_batch_steps_aside_so_newer_deliveries_apply_on_the_next_call(
+    delivery_database: psycopg.Connection[tuple[object, ...]], delivery_client: Prisma
+) -> None:
+    _team_totals(delivery_database, ("free", "held"))
+    _insert(delivery_database, tuple(_row(name) for name in ("held-1", "held-2", "free-1")))
+    delivery_database.execute(
+        """UPDATE "LiteLLM_SpendLogDelivery" SET next_attempt_at = (NOW() AT TIME ZONE 'UTC') - interval '1 minute'
+        WHERE delivery_id LIKE 'held-%'"""
+    )
+    repository: Final = AccountingDeliveryRepository(delivery_client)
+
+    with _teams_locked_elsewhere(delivery_database, ("held",)):
+        first: Final = await repository.apply_pending(_charge_teams, batch_size=2, lock_group=_team)
+        second: Final = await repository.apply_pending(_charge_teams, batch_size=2, lock_group=_team)
+
+    assert (first.applied, first.deferred) == (0, 2)
+    assert (second.applied, second.deferred) == (1, 0)
+    assert delivery_database.execute("SELECT team, spend FROM team_totals ORDER BY team").fetchall() == [
+        ("free", 0.5),
+        ("held", 0.0),
+    ]
+
+
+@pytest.mark.asyncio
+async def test_after_two_locked_teams_the_rest_of_the_batch_waits_untried_at_the_head_of_the_queue(
+    delivery_database: psycopg.Connection[tuple[object, ...]], delivery_client: Prisma
+) -> None:
+    _team_totals(delivery_database, ("t1", "t2", "t3", "t4"))
+    _insert(delivery_database, tuple(_row(f"{team}-1") for team in ("t1", "t2", "t3", "t4")))
+    before: Final = _utc_now(delivery_database)
+    repository: Final = AccountingDeliveryRepository(delivery_client)
+
+    with _teams_locked_elsewhere(delivery_database, ("t1", "t2", "t3")):
+        first: Final = await repository.apply_pending(_charge_teams, lock_group=_team)
+        assert (first.applied, first.failed, first.deferred) == (0, 0, 4)
+        assert _deliveries(delivery_database, before) == [
+            ("t1-1", "pending", 0, True),
+            ("t2-1", "pending", 0, True),
+            ("t3-1", "pending", 0, False),
+            ("t4-1", "pending", 0, False),
+        ], "only the two teams that timed out step aside, and the untried rest stay due"
+        second: Final = await repository.apply_pending(_charge_teams, lock_group=_team)
+
+    assert (second.applied, second.deferred) == (1, 1)
+    assert _deliveries(delivery_database, before) == [
+        ("t1-1", "pending", 0, True),
+        ("t2-1", "pending", 0, True),
+        ("t3-1", "pending", 0, True),
+        ("t4-1", "applied", 0, False),
+    ]
 
 
 @pytest.mark.asyncio

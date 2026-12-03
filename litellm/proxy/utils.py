@@ -92,6 +92,7 @@ from litellm.proxy._types import (
     SpendLogsMetadata,
     SpendLogsPayload,
 )
+from litellm.proxy.auth.auth_utils import model_name_holds_a_newline
 from litellm.proxy.auth.password_policy import MIN_ALLOWED_LENGTH
 from litellm.proxy.bug_report_config import build_proxy_bug_report
 from litellm.proxy.common_utils.fips import fips_mode_active
@@ -1685,12 +1686,18 @@ def _priced_input_cost(pricing_model: str, custom_llm_provider: str | None, prom
 def _cost_map_knows(model: str, custom_llm_provider: str | None) -> bool:
     """The router registers every deployment model in the cost map with no rates, and ``get_model_info``
     fills absent rates with 0, so only a raw entry that declares an input rate counts as known."""
-    try:
-        resolved_key: Final = litellm.get_model_info(model=model, custom_llm_provider=custom_llm_provider)["key"]
-    except Exception:  # noqa: BLE001  # get_model_info raises for a model the cost map does not know
+    model_info: Final = _published_model_info(model, custom_llm_provider)
+    if model_info is None:
         return False
-    registered: Final = _as_str_mapping(model_cost_table.published().get(resolved_key))
+    registered: Final = _as_str_mapping(model_cost_table.published().get(model_info["key"]))
     return registered.get("input_cost_per_token") is not None
+
+
+def _published_model_info(model: str, custom_llm_provider: str | None) -> ModelInfo | None:
+    try:
+        return litellm.get_model_info(model=model, custom_llm_provider=custom_llm_provider)
+    except Exception:  # noqa: BLE001  # get_model_info raises for a model the cost map does not know
+        return None
 
 
 def _estimated_input_cost(
@@ -1823,11 +1830,8 @@ def _cost_per_query(model_cost_key: str) -> float | None:
 
 
 def _published_cost_per_query(model: str, custom_llm_provider: str | None) -> float | None:
-    try:
-        model_info: Final = litellm.get_model_info(model=model, custom_llm_provider=custom_llm_provider)
-    except Exception:  # noqa: BLE001  # get_model_info raises for a model the cost map does not know
-        return None
-    return model_info.get("input_cost_per_query")
+    model_info: Final = _published_model_info(model, custom_llm_provider)
+    return None if model_info is None else model_info.get("input_cost_per_query")
 
 
 def _estimated_token_input_cost(
@@ -1947,7 +1951,7 @@ def _deployment_attribution_for_model_group(model_group: object, team_id: str | 
     ``custom_llm_provider`` when every deployment in the group resolves to the same
     provider, plus ``model_info`` and ``deployment`` when the group has exactly one.
     ``team_id`` picks the key's team deployments over a global group of the same public name."""
-    if not isinstance(model_group, str):
+    if not isinstance(model_group, str) or model_name_holds_a_newline(model_group):
         return _EMPTY_LIFT
 
     from litellm.proxy.proxy_server import llm_router
@@ -5617,13 +5621,11 @@ class ProxyLogging:
                         _callback = callback
                     if _callback is not None and isinstance(_callback, CustomLogger):
                         _drop_token_ids_ahead_of_chunk_check(_callback, response, data)
-                        if str_so_far is not None:
-                            complete_response = str_so_far + response_str
-                        else:
-                            complete_response = response_str
+                        if not response_str:
+                            continue
                         callback_response = await _callback.async_post_call_streaming_hook(
                             user_api_key_dict=user_api_key_dict,
-                            response=complete_response,
+                            response=(str_so_far or "") + response_str,
                         )
                         if callback_response is not None:
                             response = callback_response
@@ -6884,7 +6886,7 @@ class PrismaClient:
         self,
         key: str,
         value: object,
-        table_name: Literal["users", "keys", "config", "spend"],
+        table_name: Literal["users", "keys", "config"],
     ):
         """
         Generic implementation of get data.
@@ -6907,8 +6909,6 @@ class PrismaClient:
                     "TableActions[prisma_models.LiteLLM_Config]", ConfigRepository(self).table
                 )
                 return await config_table.find_first(where={key: value})
-            elif table_name == "spend":
-                return await self.db.l.find_first(where={key: value})
             return None
 
         try:

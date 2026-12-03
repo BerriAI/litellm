@@ -68,7 +68,12 @@ general_settings:
         let state = AppState::over(&config, &Environment::default(), &resources)
             .await
             .unwrap();
-        let admit = Arc::new(Admit::new(&config, &state, StoredConfig::Unused));
+        let admit = Arc::new(Admit::new(
+            &config,
+            &state,
+            StoredConfig::Unused,
+            litellm_gateway::Companion::Python,
+        ));
         Self {
             config,
             state,

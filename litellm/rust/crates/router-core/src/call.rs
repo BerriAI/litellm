@@ -14,7 +14,7 @@ use crate::{
     Call, FailureReport, RouterStateSnapshot,
     config::Op,
     error::{AttemptError, Error, FailureKind, RaisedBy},
-    fallback::{FallbackKeys, FallbackTarget, Fallbacks},
+    fallback::{FallbackKeys, FallbackTarget, Fallbacks, fallback_lookup_groups},
     health::{GroupShape, should_retry_status, team_model_has_alternatives},
     host::{
         Attempt, Blocked, PickError, RetryCause, RouterEvent, RouterHost, RouterRequest, Served,
@@ -184,6 +184,7 @@ fn unattempted_chain(
     served: (Option<&str>, Option<&str>),
 ) -> bool {
     let Level {
+        snapshot,
         request,
         target,
         at,
@@ -192,16 +193,7 @@ fn unattempted_chain(
     } = level;
     let attempted = &chain.attempted;
     let (routed, served_as) = served;
-    let mut lookup: Vec<&str> = Vec::new();
-    for group in routed
-        .into_iter()
-        .chain(served_as)
-        .chain([target.group.as_str(), request.model.as_str()])
-    {
-        if !lookup.contains(&group) {
-            lookup.push(group);
-        }
-    }
+    let lookup = fallback_lookup(snapshot, routed, served_as, target, request);
     list.lookup_groups(&lookup, lists.keys)
         .is_some_and(|targets| {
             at.level == 0
@@ -235,17 +227,7 @@ fn context_window_fallback_resolves(level: &Level<'_>) -> bool {
     }
     let lists = Lists::of(snapshot, request);
     let failed = target.routed.as_deref().unwrap_or(&target.group);
-    let mut lookup: Vec<&str> = Vec::new();
-    for group in target
-        .routed
-        .as_deref()
-        .into_iter()
-        .chain([target.group.as_str(), request.model.as_str()])
-    {
-        if !lookup.contains(&group) {
-            lookup.push(group);
-        }
-    }
+    let lookup = fallback_lookup(snapshot, target.routed.as_deref(), None, target, request);
     lists
         .context_window
         .and_then(|list| list.lookup_groups(&lookup, lists.keys))
@@ -423,21 +405,19 @@ fn blocked_by_guardrail(error: &Error) -> bool {
 /// `fallback_lookup_groups`: the group a pre-routing hook selected, the group being served, then
 /// the group the request was for.
 fn fallback_lookup<'a>(
+    snapshot: &'a RouterStateSnapshot,
     routed: Option<&'a str>,
     served_as: Option<&'a str>,
     target: &'a Target,
     request: &'a RouterRequest,
 ) -> Vec<&'a str> {
-    let mut lookup: Vec<&str> = routed.into_iter().collect();
-    for group in served_as
-        .into_iter()
-        .chain([target.group.as_str(), request.model.as_str()])
-    {
-        if !lookup.contains(&group) {
-            lookup.push(group);
-        }
-    }
-    lookup
+    fallback_lookup_groups(
+        routed
+            .into_iter()
+            .chain(served_as)
+            .chain([target.group.as_str(), request.model.as_str()]),
+        (!request.specific_deployment).then_some(&snapshot.registry),
+    )
 }
 
 /// The host refused an attempt, the dynamic queue did, or a follow-up names a response no provider
@@ -956,7 +936,7 @@ impl<H: RouterHost> Call<'_, H> {
         let failure = retried_failure(error);
         let is_a = |name: &str| failure.as_ref().is_some_and(|f| f.is_a(name));
         let lists = Lists::of(snapshot, request);
-        let lookup = fallback_lookup(routed, served_as, target, request);
+        let lookup = fallback_lookup(snapshot, routed, served_as, target, request);
         // `order_model_group`: the pre-routing selection's order levels, else the level's own.
         let order_group = routed.unwrap_or(target.group.as_str());
         let chain = |list: &Fallbacks| {
@@ -1166,6 +1146,7 @@ impl<H: RouterHost> Call<'_, H> {
                 _ => 0,
             };
             let lookup = fallback_lookup(
+                snapshot,
                 failed.routed.as_deref(),
                 failed.served_as.as_deref(),
                 target,
