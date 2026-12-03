@@ -1,5 +1,8 @@
+import asyncio
+import binascii
 import json
-from collections.abc import Mapping, Sequence
+import struct
+from collections.abc import Awaitable, Callable, Mapping, Sequence
 from itertools import chain
 from typing import Final, cast
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -12,7 +15,8 @@ from pydantic import BaseModel
 
 import litellm
 from litellm import CustomLLM
-from litellm.constants import REDACTED_BY_LITELLM
+from litellm.constants import REDACTED_BY_LITELLM, RESPONSE_FORMAT_TOOL_NAME
+from litellm.integrations.custom_logger import CustomLogger
 from litellm.litellm_core_utils.litellm_logging import Logging, StandardLoggingPayloadSetup
 from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler
 from litellm.litellm_core_utils.thinking_text_layout import THINKING_TEXT_LAYOUT_KEY
@@ -2732,6 +2736,7 @@ _STORY_WEATHER_CALL: Final = {
     "name": "get_weather",
     "input": {"city": "Paris"},
 }
+_SECOND_WEATHER_CALL: Final = {**_STORY_WEATHER_CALL, "id": "toolu_02Weather", "input": {"city": "Rome"}}
 _STORY_WEATHER_TOOL: Final = {
     "type": "function",
     "name": "get_weather",
@@ -2796,6 +2801,10 @@ _INTERLEAVED_TURNS: Final = pytest.mark.parametrize(
         tuple(map(_omitted, _INTERLEAVED_SUMMARIZED)),
         (_FIRST_THINKING, _FIRST_TEXT, _REDACTED_TWIST, _TWIST_TEXT, _ENDING_THINKING, _ENDING_TEXT),
         (_FIRST_THINKING, _FIRST_TEXT, _TWIST_THINKING, _TWIST_TEXT, _STORY_WEATHER_CALL),
+        (_FIRST_THINKING, _STORY_WEATHER_CALL, _TWIST_THINKING, _SECOND_WEATHER_CALL),
+        (_FIRST_THINKING, _FIRST_TEXT, _STORY_WEATHER_CALL, _TWIST_THINKING, _SECOND_WEATHER_CALL),
+        (_STORY_WEATHER_CALL, _TWIST_THINKING, _SECOND_WEATHER_CALL),
+        (_FIRST_THINKING, _FIRST_TEXT, _STORY_WEATHER_CALL, _TWIST_THINKING, _TWIST_TEXT),
         (_FIRST_TEXT, _TWIST_THINKING, _TWIST_TEXT),
         (_FIRST_THINKING, _CITED_FIRST_TEXT, _TWIST_THINKING, _TWIST_TEXT),
         (_FIRST_THINKING, _FIRST_TEXT, _STORY_SEARCH, _STORY_SEARCH_RESULT, _TWIST_THINKING, _SEARCH_CITED_TWIST_TEXT),
@@ -2817,6 +2826,10 @@ _INTERLEAVED_TURNS: Final = pytest.mark.parametrize(
         "display_omitted",
         "redacted_thinking",
         "trailing_client_tool_call",
+        "thinking_between_tool_calls",
+        "text_then_thinking_between_tool_calls",
+        "tool_call_first",
+        "tool_call_between_runs",
         "text_first",
         "cited_text",
         "text_search_thinking",
@@ -3029,6 +3042,12 @@ def _item_events(
     return tuple((position, event) for position, event in enumerate(events) if event.type == event_type)
 
 
+def _earlier_items_closed(
+    opened_at: Mapping[str, tuple[int, int]], closed_at: Mapping[str, int], position: int, output_index: int
+) -> bool:
+    return all(closed_at[item_id] < position for item_id, (_, index) in opened_at.items() if index < output_index)
+
+
 @_INTERLEAVED_TURNS
 def test_streamed_interleaved_thinking_opens_one_item_per_run_and_completes_with_the_streamed_items(
     respx_mock: respx.MockRouter, content: Sequence[Mapping[str, object]]
@@ -3059,6 +3078,11 @@ def test_streamed_interleaved_thinking_opens_one_item_per_run_and_completes_with
     assert sorted((event.output_index, event.item.id) for _, event in done) == [
         (event.output_index, event.item.id) for _, event in added
     ]
+    assert all(
+        _earlier_items_closed(opened_at, closed_at, position, event.output_index)
+        for position, event in added
+        if event.item.type == "reasoning"
+    )
     assert all(
         opened_at[event.item_id][0] < position < closed_at[event.item_id]
         and event.output_index == opened_at[event.item_id][1]
@@ -3114,16 +3138,11 @@ _PLAIN_TURNS: Final = pytest.mark.parametrize(
         ((_FIRST_THINKING, _TWIST_THINKING, _FIRST_TEXT, _TWIST_TEXT), ["reasoning", "message"]),
         ((_FIRST_TEXT,), ["message"]),
         ((_FIRST_THINKING, _FIRST_TEXT, _STORY_WEATHER_CALL), ["reasoning", "message", "function_call"]),
-        (
-            (_FIRST_THINKING, _FIRST_TEXT, _STORY_WEATHER_CALL, _TWIST_THINKING, _TWIST_TEXT),
-            ["reasoning", "message", "function_call"],
-        ),
     ],
     ids=[
         "thinking_then_text",
         "no_thinking",
         "thinking_text_then_tool_call",
-        "tool_call_between_runs",
     ],
 )
 
@@ -3146,44 +3165,77 @@ def test_responses_over_anthropic_keep_one_reasoning_and_one_message_item_when_r
     assert [item.content[0].text for item in output if item.type == "message"] == ["".join(texts)]
 
 
+_STORY_JSON_HALVES: Final = ('{"title": "The Mark",', ' "ending": "She opened her mouth to apologize."}')
+_STORY_FORMAT: Final = {
+    "format": {
+        "type": "json_schema",
+        "name": "story",
+        "schema": {
+            "type": "object",
+            "properties": {"title": {"type": "string"}, "ending": {"type": "string"}},
+            "required": ["title", "ending"],
+            "additionalProperties": False,
+        },
+    }
+}
+
+
+def _structured_story(model: str, stream: bool, reasoning: Mapping[str, object] | None = None) -> Sequence[BaseModel]:
+    result: Final = litellm.responses(
+        model=model,
+        input=list(_STORY_REQUEST),
+        text=_STORY_FORMAT,
+        stream=stream,
+        api_key="mock_api_key",
+        **({} if reasoning is None else {"reasoning": reasoning}),
+    )
+    return tuple(result)[-1].response.output if stream else result.output
+
+
 @pytest.mark.parametrize("stream", [False, True], ids=["non_streaming", "streaming"])
-def test_responses_over_anthropic_keep_structured_output_in_one_message_when_thinking_interleaves(
+def test_responses_over_anthropic_split_native_structured_output_and_send_it_back_in_order(
     respx_mock: respx.MockRouter, stream: bool
 ) -> None:
-    json_halves: Final = ('{"title": "The Mark",', ' "ending": "She opened her mouth to apologize."}')
+    content: Final = (
+        _FIRST_THINKING,
+        {"type": "text", "text": _STORY_JSON_HALVES[0]},
+        _TWIST_THINKING,
+        {"type": "text", "text": _STORY_JSON_HALVES[1]},
+    )
+    route: Final = _story_output(respx_mock, content, stream)
+
+    output: Final = _structured_story(_MODEL, stream)
+    first_request: Final = json.loads(route.calls[0].request.content)
+    litellm.responses(model=_MODEL, input=_replayed_story(output), text=_STORY_FORMAT, api_key="mock_api_key")
+
+    assert "tools" not in first_request
+    assert [item.type for item in output] == ["reasoning", "message", "reasoning", "message"]
+    assert "".join(item.content[0].text for item in output if item.type == "message") == "".join(_STORY_JSON_HALVES)
+    assert _sent_assistant_content(route) == list(content)
+
+
+@pytest.mark.parametrize("stream", [False, True], ids=["non_streaming", "streaming"])
+def test_responses_over_anthropic_keep_json_tool_output_in_one_message_when_thinking_interleaves(
+    respx_mock: respx.MockRouter, stream: bool
+) -> None:
+    story: Final = json.loads("".join(_STORY_JSON_HALVES))
     _story_output(
         respx_mock,
         (
             _FIRST_THINKING,
-            {"type": "text", "text": json_halves[0]},
+            _FIRST_TEXT,
             _TWIST_THINKING,
-            {"type": "text", "text": json_halves[1]},
+            {"type": "tool_use", "id": "toolu_01Story", "name": RESPONSE_FORMAT_TOOL_NAME, "input": story},
         ),
         stream,
     )
 
-    result: Final = litellm.responses(
-        model=_MODEL,
-        input=list(_STORY_REQUEST),
-        text={
-            "format": {
-                "type": "json_schema",
-                "name": "story",
-                "schema": {
-                    "type": "object",
-                    "properties": {"title": {"type": "string"}, "ending": {"type": "string"}},
-                    "required": ["title", "ending"],
-                    "additionalProperties": False,
-                },
-            }
-        },
-        stream=stream,
-        api_key="mock_api_key",
-    )
-    output: Final = tuple(result)[-1].response.output if stream else result.output
+    output: Final = _structured_story("anthropic/claude-sonnet-4-20250514", stream, {"effort": "high"})
+    first_request: Final = json.loads(respx_mock.calls[0].request.content)
 
+    assert [tool["name"] for tool in first_request["tools"]] == [RESPONSE_FORMAT_TOOL_NAME]
     assert [item.type for item in output] == ["reasoning", "message"]
-    assert json.loads(output[1].content[0].text) == json.loads("".join(json_halves))
+    assert json.loads(output[-1].content[0].text) == story
 
 
 def _stored_story_turn(content: Sequence[Mapping[str, object]], stream: bool) -> Mapping[str, object]:
@@ -3201,14 +3253,20 @@ def _stored_story_turn(content: Sequence[Mapping[str, object]], stream: bool) ->
         "session_id": "session-story",
         "proxy_server_request": {"model": _MODEL, "input": list(_STORY_REQUEST), "tools": [_STORY_WEATHER_TOOL]},
         "response": StandardLoggingPayloadSetup.get_final_response_obj(
-            response_obj=chat_completion.model_dump(), init_response_obj=chat_completion, kwargs={}
+            response_obj=chat_completion.model_dump(),
+            init_response_obj=chat_completion,
+            kwargs={"call_type": "aresponses"},
         ),
     }
 
 
 def _story_follow_up(content: Sequence[Mapping[str, object]]) -> list[object]:
     if content[-1]["type"] == "tool_use":
-        return [{"type": "function_call_output", "call_id": content[-1]["id"], "output": "Sunny"}]
+        return [
+            {"type": "function_call_output", "call_id": block["id"], "output": "Sunny"}
+            for block in content
+            if block["type"] == "tool_use"
+        ]
     return list(_STORY_FOLLOW_UP)
 
 
@@ -3349,6 +3407,219 @@ async def test_previous_response_id_sends_each_hosted_tool_of_a_stored_turn_back
     assert _sent_assistant_content(route) == list(content)
 
 
+_CONVERSE_MODEL: Final = "bedrock/us.anthropic.claude-opus-5-5"
+_CONVERSE_URL: Final = "https://bedrock-runtime.us-east-1.amazonaws.com/model/us.anthropic.claude-opus-5-5"
+_CONVERSE_CREDENTIALS: Final = {
+    "aws_access_key_id": "AKIACONVERSE",
+    "aws_secret_access_key": "converse-secret",
+    "aws_region_name": "us-east-1",
+}
+
+
+def _converse_thinking(text: str, signature: str) -> Mapping[str, object]:
+    return {"reasoningContent": {"reasoningText": {"text": text, "signature": signature}}}
+
+
+def _converse_tool_use(call_id: str) -> Mapping[str, object]:
+    return {"toolUse": {"toolUseId": call_id, "name": "get_weather", "input": {"city": "c1"}}}
+
+
+_CONVERSE_REDACTED: Final = {"reasoningContent": {"redactedContent": "RW5JeA=="}}
+_CONVERSE_INTERLEAVED_TURNS: Final = pytest.mark.parametrize(
+    "content",
+    [
+        (_converse_thinking("t1", "s1"), {"text": "a1"}, _converse_thinking("t2", "s2"), {"text": "a2"}),
+        (_converse_thinking("t1", "s1"), {"text": "a1"}, _CONVERSE_REDACTED, {"text": "a2"}),
+        (
+            _converse_thinking("t1", "s1"),
+            _converse_tool_use("tooluse_1"),
+            _converse_thinking("t2", "s2"),
+            _converse_tool_use("tooluse_2"),
+        ),
+        (
+            _converse_thinking("t1", "s1"),
+            {"text": "a1"},
+            _converse_tool_use("tooluse_1"),
+            _converse_thinking("t2", "s2"),
+            {"text": "a2"},
+        ),
+    ],
+    ids=["text_between_thinking", "redacted_thinking", "thinking_between_tool_calls", "tool_call_between_runs"],
+)
+
+
+def _converse_output_types(content: Sequence[Mapping[str, object]]) -> list[str]:
+    output_types: Final = {"reasoningContent": "reasoning", "text": "message", "toolUse": "function_call"}
+    return [output_types[next(iter(block))] for block in content]
+
+
+def _converse_stop_reason(content: Sequence[Mapping[str, object]]) -> str:
+    return "tool_use" if "toolUse" in content[-1] else "end_turn"
+
+
+def _converse_turn(content: Sequence[Mapping[str, object]]) -> Mapping[str, object]:
+    return {
+        "output": {"message": {"role": "assistant", "content": list(content)}},
+        "stopReason": _converse_stop_reason(content),
+        "usage": {"inputTokens": 3, "outputTokens": 2, "totalTokens": 5},
+        "metrics": {"latencyMs": 1},
+    }
+
+
+def _event_stream_frame(event_type: str, body: Mapping[str, object]) -> bytes:
+    payload: Final = json.dumps(body).encode()
+    frame_headers: Final = {":event-type": event_type, ":content-type": "application/json", ":message-type": "event"}
+    headers: Final = b"".join(
+        bytes([len(name)]) + name.encode() + bytes([7]) + struct.pack(">H", len(value)) + value.encode()
+        for name, value in frame_headers.items()
+    )
+    prelude: Final = struct.pack(">II", 12 + len(headers) + len(payload) + 4, len(headers))
+    frame: Final = prelude + struct.pack(">I", binascii.crc32(prelude)) + headers + payload
+    return frame + struct.pack(">I", binascii.crc32(frame))
+
+
+def _converse_block_deltas(block: Mapping[str, object]) -> tuple[Mapping[str, object], ...]:
+    match block:
+        case {"reasoningContent": {"reasoningText": {"text": text, "signature": signature}}}:
+            return ({"reasoningContent": {"text": text}}, {"reasoningContent": {"signature": signature}})
+        case {"toolUse": {"input": tool_input}}:
+            return ({"toolUse": {"input": json.dumps(tool_input)}},)
+        case _:
+            return (block,)
+
+
+def _converse_block_events(index: int, block: Mapping[str, object]) -> tuple[tuple[str, Mapping[str, object]], ...]:
+    start: Final = (
+        (
+            (
+                "contentBlockStart",
+                {"start": {"toolUse": {**block["toolUse"], "input": None}}, "contentBlockIndex": index},
+            ),
+        )
+        if "toolUse" in block
+        else ()
+    )
+    return (
+        *start,
+        *(
+            ("contentBlockDelta", {"delta": delta, "contentBlockIndex": index})
+            for delta in _converse_block_deltas(block)
+        ),
+        ("contentBlockStop", {"contentBlockIndex": index}),
+    )
+
+
+def _streamed_converse_turn(content: Sequence[Mapping[str, object]]) -> httpx.Response:
+    events: Final = (
+        ("messageStart", {"role": "assistant"}),
+        *chain.from_iterable(map(_converse_block_events, range(len(content)), content)),
+        ("messageStop", {"stopReason": _converse_stop_reason(content)}),
+        ("metadata", {"usage": {"inputTokens": 3, "outputTokens": 2, "totalTokens": 5}, "metrics": {"latencyMs": 1}}),
+    )
+    return httpx.Response(
+        200,
+        content=b"".join(_event_stream_frame(event_type, body) for event_type, body in events),
+        headers={"content-type": "application/vnd.amazon.eventstream"},
+    )
+
+
+def _converse_story_output(
+    respx_mock: respx.MockRouter, content: Sequence[Mapping[str, object]], stream: bool
+) -> respx.Route:
+    respx_mock.post(f"{_CONVERSE_URL}/converse-stream").mock(return_value=_streamed_converse_turn(content))
+    return respx_mock.post(f"{_CONVERSE_URL}/converse").mock(
+        side_effect=[
+            httpx.Response(200, json=_converse_turn(content)),
+            httpx.Response(200, json=_converse_turn(({"text": "The Mark"},))),
+        ]
+    )
+
+
+def _sent_converse_assistant_content(route: respx.Route) -> list[object]:
+    sent: Final = json.loads(route.calls.last.request.content)
+    return next(message["content"] for message in sent["messages"] if message["role"] == "assistant")
+
+
+@_CONVERSE_INTERLEAVED_TURNS
+@pytest.mark.parametrize("stream", [False, True], ids=["non_streaming", "streaming"])
+def test_responses_over_bedrock_converse_send_interleaved_thinking_back_in_its_original_order(
+    respx_mock: respx.MockRouter, content: Sequence[Mapping[str, object]], stream: bool
+) -> None:
+    route: Final = _converse_story_output(respx_mock, content, stream)
+
+    result: Final = litellm.responses(
+        model=_CONVERSE_MODEL,
+        input=list(_STORY_REQUEST),
+        tools=[_STORY_WEATHER_TOOL],
+        stream=stream,
+        **_CONVERSE_CREDENTIALS,
+    )
+    output: Final = tuple(result)[-1].response.output if stream else result.output
+    litellm.responses(
+        model=_CONVERSE_MODEL, input=_replayed_story(output), tools=[_STORY_WEATHER_TOOL], **_CONVERSE_CREDENTIALS
+    )
+
+    assert [item.type for item in output] == _converse_output_types(content)
+    assert _sent_converse_assistant_content(route) == list(content)
+
+
+def _stored_converse_turn(stream: bool) -> Mapping[str, object]:
+    completion: Final = litellm.completion(
+        model=_CONVERSE_MODEL,
+        messages=list(_STORY_REQUEST),
+        tools=[{"type": "function", "function": {k: v for k, v in _STORY_WEATHER_TOOL.items() if k != "type"}}],
+        stream=stream,
+        **_CONVERSE_CREDENTIALS,
+    )
+    chat_completion: Final = litellm.stream_chunk_builder(list(completion)) if stream else completion
+    return {
+        "request_id": "chatcmpl-converse-turn",
+        "call_type": "aresponses",
+        "session_id": "session-converse",
+        "proxy_server_request": {
+            "model": _CONVERSE_MODEL,
+            "input": list(_STORY_REQUEST),
+            "tools": [_STORY_WEATHER_TOOL],
+        },
+        "response": StandardLoggingPayloadSetup.get_final_response_obj(
+            response_obj=chat_completion.model_dump(),
+            init_response_obj=chat_completion,
+            kwargs={"call_type": "aresponses"},
+        ),
+    }
+
+
+def _converse_follow_up(content: Sequence[Mapping[str, object]]) -> list[object]:
+    tool_outputs: Final = [
+        {"type": "function_call_output", "call_id": block["toolUse"]["toolUseId"], "output": "Sunny"}
+        for block in content
+        if "toolUse" in block
+    ]
+    return [*tool_outputs, *_STORY_FOLLOW_UP]
+
+
+@_CONVERSE_INTERLEAVED_TURNS
+@pytest.mark.parametrize("stream", [False, True], ids=["non_streaming", "streaming"])
+@pytest.mark.asyncio
+async def test_previous_response_id_sends_a_stored_converse_interleaved_turn_back_in_its_original_order(
+    respx_mock: respx.MockRouter, content: Sequence[Mapping[str, object]], stream: bool
+) -> None:
+    route: Final = _converse_story_output(respx_mock, content, stream)
+    stored_turn: Final = _stored_converse_turn(stream)
+
+    with patch("litellm.proxy.proxy_server.prisma_client", _FakePrismaClient([stored_turn])):
+        await litellm.aresponses(
+            model=_CONVERSE_MODEL,
+            previous_response_id="chatcmpl-converse-turn",
+            input=_converse_follow_up(content),
+            tools=[_STORY_WEATHER_TOOL],
+            client=AsyncHTTPHandler(transport=httpx.AsyncHTTPTransport()),
+            **_CONVERSE_CREDENTIALS,
+        )
+
+    assert _sent_converse_assistant_content(route) == list(content)
+
+
 def test_streamed_interleaved_thinking_that_stays_merged_completes_with_the_items_it_streamed(
     respx_mock: respx.MockRouter,
 ) -> None:
@@ -3374,12 +3645,24 @@ def test_streamed_interleaved_thinking_that_stays_merged_completes_with_the_item
 
 
 @pytest.mark.parametrize(
-    ("turn_off_message_logging", "logs_part_lengths"),
-    [(False, True), (True, False)],
-    ids=["message_logging_on", "message_logging_off"],
+    ("call_type", "turn_off_message_logging", "logs_part_lengths"),
+    [
+        ("aresponses", False, True),
+        ("responses", False, True),
+        ("aresponses", True, False),
+        ("acompletion", False, False),
+        ("completion", False, False),
+    ],
+    ids=[
+        "async_responses_with_message_logging",
+        "sync_responses_with_message_logging",
+        "responses_without_message_logging",
+        "async_chat_completion",
+        "sync_chat_completion",
+    ],
 )
-def test_a_logged_interleaved_turn_shows_its_part_lengths_only_while_message_logging_is_on(
-    respx_mock: respx.MockRouter, turn_off_message_logging: bool, logs_part_lengths: bool
+def test_a_logged_interleaved_turn_shows_its_part_lengths_only_for_responses_calls_with_message_logging(
+    respx_mock: respx.MockRouter, call_type: str, turn_off_message_logging: bool, logs_part_lengths: bool
 ) -> None:
     _story_output(respx_mock, _INTERLEAVED_SUMMARIZED, stream=False)
     completion: Final = litellm.completion(model=_MODEL, messages=list(_STORY_REQUEST), api_key="mock_api_key")
@@ -3387,11 +3670,56 @@ def test_a_logged_interleaved_turn_shows_its_part_lengths_only_while_message_log
     logged: Final = StandardLoggingPayloadSetup.get_final_response_obj(
         response_obj=completion.model_dump(),
         init_response_obj=completion,
-        kwargs={"standard_callback_dynamic_params": {"turn_off_message_logging": turn_off_message_logging}},
+        kwargs={
+            "call_type": call_type,
+            "standard_callback_dynamic_params": {"turn_off_message_logging": turn_off_message_logging},
+        },
     )
 
     logged_fields: Final = logged["choices"][0]["message"]["provider_specific_fields"]
     assert (logged_fields.get(THINKING_TEXT_LAYOUT_KEY) is not None) is logs_part_lengths
+
+
+class _LoggedPayloads(CustomLogger):
+    def __init__(self) -> None:
+        super().__init__()
+        self.payloads: Final = asyncio.Queue[Mapping[str, object]]()
+
+    async def async_log_success_event(
+        self, kwargs: Mapping[str, object], response_obj: object, start_time: object, end_time: object
+    ) -> None:
+        await self.payloads.put(cast(Mapping[str, object], kwargs["standard_logging_object"]))
+
+
+def _story_responses_call() -> Awaitable[object]:
+    return litellm.aresponses(model=_MODEL, input=list(_STORY_REQUEST), api_key="mock_api_key")
+
+
+def _story_chat_completion_call() -> Awaitable[object]:
+    return litellm.acompletion(model=_MODEL, messages=list(_STORY_REQUEST), api_key="mock_api_key")
+
+
+@pytest.mark.parametrize(
+    ("call", "logs_part_lengths"),
+    [(_story_responses_call, True), (_story_chat_completion_call, False)],
+    ids=["responses_bridge", "chat_completion"],
+)
+@pytest.mark.usefixtures(httpx_transport.__name__)
+async def test_only_a_responses_bridge_call_logs_the_part_lengths_that_previous_response_id_replays(
+    respx_mock: respx.MockRouter,
+    monkeypatch: pytest.MonkeyPatch,
+    call: Callable[[], Awaitable[object]],
+    logs_part_lengths: bool,
+) -> None:
+    _story_output(respx_mock, _INTERLEAVED_SUMMARIZED, stream=False)
+    logger: Final = _LoggedPayloads()
+    monkeypatch.setattr(litellm, "callbacks", [logger])
+
+    await call()
+    payload: Final = await asyncio.wait_for(logger.payloads.get(), timeout=10)
+
+    message: Final = payload["response"]["choices"][0]["message"]
+    assert (THINKING_TEXT_LAYOUT_KEY in (message["provider_specific_fields"] or {})) is logs_part_lengths
 
 
 def test_logging_a_responses_api_turn_with_interleaved_thinking_keeps_its_output_items(

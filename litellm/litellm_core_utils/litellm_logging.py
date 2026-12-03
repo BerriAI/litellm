@@ -812,6 +812,7 @@ class UsageObservation(Enum):
 
 
 _CHAT_CALL_TYPES: Final = frozenset({CallTypes.completion.value, CallTypes.acompletion.value})
+_RESPONSES_CALL_TYPES: Final = frozenset({CallTypes.responses.value, CallTypes.aresponses.value})
 
 
 class _UsageFields(TypedDict, total=False, extra_items=object):
@@ -8654,7 +8655,7 @@ class StandardLoggingPayloadSetup:
                 model_call_details=kwargs,
                 result=logged_with_layout(
                     overlay_served_output_texts(final_response_obj, kwargs.get(SERVED_OUTPUT_TEXTS_KEY)),
-                    get_hidden_params(init_response_obj),
+                    get_hidden_params(init_response_obj) if kwargs.get("call_type") in _RESPONSES_CALL_TYPES else None,
                 ),
             )
         )

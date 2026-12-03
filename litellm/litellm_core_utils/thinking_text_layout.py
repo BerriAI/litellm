@@ -14,7 +14,8 @@ from litellm.litellm_core_utils.core_helpers import (
     attribute_or_none,
     iter_items,
 )
-from litellm.types.utils import Message
+from litellm.litellm_core_utils.hidden_params import get_or_create_hidden_params
+from litellm.types.utils import ChatCompletionMessageCustomToolCall, ChatCompletionMessageToolCall, Message
 
 THINKING_TEXT_LAYOUT_KEY: Final = "thinking_text_layout"
 
@@ -25,6 +26,7 @@ _TOOL_RESULTS_KEY: Final = "tool_results"
 _PLAIN_DELTA_PROVIDER_FIELDS: Final = frozenset(
     {
         "thinking_blocks",
+        "reasoningContent",
         "citation",
         "input_transformations",
         "stop_reason",
@@ -58,7 +60,13 @@ class SearchRun:
     type: Literal["search"] = "search"
 
 
-LayoutRun: TypeAlias = ThinkingRun | TextRun | SearchRun
+@dataclass(frozen=True, slots=True)
+class ToolCallRun:
+    call_id: str
+    type: Literal["tool_call"] = "tool_call"
+
+
+LayoutRun: TypeAlias = ThinkingRun | TextRun | SearchRun | ToolCallRun
 ThinkingTextLayout: TypeAlias = tuple[LayoutRun, ...]
 
 _LAYOUT_ADAPTER: Final = TypeAdapter(tuple[Annotated[LayoutRun, Field(discriminator="type")], ...])
@@ -70,7 +78,7 @@ def _is_empty(run: LayoutRun) -> bool:
             return blocks == 0 and chars == 0
         case TextRun(chars=chars):
             return chars == 0
-        case SearchRun():
+        case SearchRun() | ToolCallRun():
             return False
 
 
@@ -109,7 +117,7 @@ def _run_json(run: LayoutRun) -> Mapping[str, str | int]:
             return {"type": run.type, "blocks": blocks, "chars": chars}
         case TextRun(chars=chars):
             return {"type": run.type, "chars": chars}
-        case SearchRun(call_id=call_id):
+        case SearchRun(call_id=call_id) | ToolCallRun(call_id=call_id):
             return {"type": run.type, "call_id": call_id}
 
 
@@ -146,38 +154,40 @@ def delta_thinking_run(delta: object) -> ThinkingRun:
     )
 
 
-def _delta_runs(delta: object, started_searches: Sequence[str] = ()) -> tuple[LayoutRun, ...]:
+def _started_tool_call_ids(delta: object) -> tuple[str, ...]:
+    calls: Final = as_object_list(_field(delta, "tool_calls")) or ()
+    return tuple(call_id for call_id in (_field(call, "id") for call in calls) if isinstance(call_id, str) and call_id)
+
+
+def _delta_runs(delta: object, started_searches: Sequence[str]) -> tuple[LayoutRun, ...]:
     content: Final = _field(delta, "content")
     return (
         delta_thinking_run(delta),
         TextRun(chars=len(content) if isinstance(content, str) else 0),
         *map(SearchRun, started_searches),
+        *map(ToolCallRun, _started_tool_call_ids(delta)),
     )
-
-
-def _carries_thinking_or_text(delta: object) -> bool:
-    return not all(map(_is_empty, _delta_runs(delta)))
 
 
 def _provider_fields(delta: object) -> Mapping[str, object]:
     return as_str_mapping(_field(delta, "provider_specific_fields")) or {}
 
 
-def _is_plain_delta(delta: object) -> bool:
-    return _provider_fields(delta).keys() <= _PLAIN_DELTA_PROVIDER_FIELDS
+def _is_plain_delta(fields: Mapping[str, object]) -> bool:
+    return fields.keys() <= _PLAIN_DELTA_PROVIDER_FIELDS
 
 
-def _web_search_call_ids(delta: object) -> tuple[str, ...]:
-    return tuple(as_str_mapping(_provider_fields(delta).get(_WEB_SEARCH_CALLS_KEY)) or ())
+def _web_search_call_ids(fields: Mapping[str, object]) -> tuple[str, ...]:
+    return tuple(as_str_mapping(fields.get(_WEB_SEARCH_CALLS_KEY)) or ())
 
 
-def _server_tool_call_ids(delta: object) -> tuple[str, ...]:
-    calls: Final = as_object_list(_provider_fields(delta).get(_SERVER_TOOL_CALLS_KEY)) or ()
+def _server_tool_call_ids(fields: Mapping[str, object]) -> tuple[str, ...]:
+    calls: Final = as_object_list(fields.get(_SERVER_TOOL_CALLS_KEY)) or ()
     return tuple(call_id for call_id in (_field(call, "id") for call in calls) if isinstance(call_id, str))
 
 
-def _hosted_tool_call_ids(delta: object) -> tuple[str, ...]:
-    return (*_web_search_call_ids(delta), *_server_tool_call_ids(delta))
+def _hosted_tool_call_ids(fields: Mapping[str, object]) -> tuple[str, ...]:
+    return (*_web_search_call_ids(fields), *_server_tool_call_ids(fields))
 
 
 def _started_searches(seen: frozenset[str], call_ids: Sequence[str]) -> tuple[str, ...]:
@@ -188,10 +198,6 @@ def _with_searches(seen: frozenset[str], call_ids: Sequence[str]) -> frozenset[s
     return seen.union(call_ids)
 
 
-def _runs_after_tool_calls(deltas: Sequence[object], started: Sequence[Sequence[str]]) -> bool:
-    return any(map(_carries_thinking_or_text, deltas)) or any(started)
-
-
 def _first_choice_delta(chunk: object) -> object:
     choices: Final = as_object_list(_field(chunk, "choices"))
     return _field(choices[0], "delta") if choices else None
@@ -199,17 +205,34 @@ def _first_choice_delta(chunk: object) -> object:
 
 def streamed_layout(chunks: Iterable[object]) -> ThinkingTextLayout | None:
     deltas: Final = tuple(delta for delta in map(_first_choice_delta, chunks) if delta is not None)
-    first_tool_call: Final = next(
-        (index for index, delta in enumerate(deltas) if _field(delta, "tool_calls")), len(deltas)
-    )
-    search_ids: Final = tuple(map(_hosted_tool_call_ids, deltas))
+    fields_per_delta: Final = tuple(map(_provider_fields, deltas))
+    if not all(map(_is_plain_delta, fields_per_delta)):
+        return None
+    search_ids: Final = tuple(map(_hosted_tool_call_ids, fields_per_delta))
     seen_before: Final = tuple(accumulate(search_ids, _with_searches, initial=frozenset[str]()))
     started: Final = tuple(map(_started_searches, seen_before, search_ids))
-    if not all(map(_is_plain_delta, deltas)) or _runs_after_tool_calls(
-        deltas[first_tool_call:], started[first_tool_call:]
-    ):
-        return None
-    return interleaved_layout(chain.from_iterable(map(_delta_runs, deltas[:first_tool_call], started)))
+    return interleaved_layout(chain.from_iterable(map(_delta_runs, deltas, started)))
+
+
+def _delta_text(chunk: object) -> str:
+    content: Final = _field(_first_choice_delta(chunk), "content")
+    return content if isinstance(content, str) else ""
+
+
+def streamed_text(chunks: Iterable[object]) -> str:
+    return "".join(map(_delta_text, chunks))
+
+
+def _assembled_message_thinks(response: object) -> bool:
+    choices: Final = as_object_list(_field(response, "choices"))
+    message: Final = _field(choices[0], "message") if choices else None
+    return bool(_field(message, "reasoning_content") or _field(message, "thinking_blocks"))
+
+
+def record_streamed_layout(response: object, chunks: Iterable[object]) -> None:
+    layout: Final = streamed_layout(chunks) if _assembled_message_thinks(response) else None
+    if layout is not None:
+        get_or_create_hidden_params(response)[THINKING_TEXT_LAYOUT_KEY] = layout_hidden_param(layout)
 
 
 def logged_with_layout(logged: object, hidden_params: Mapping[str, object] | None) -> object:
@@ -238,18 +261,23 @@ def logged_with_layout(logged: object, hidden_params: Mapping[str, object] | Non
     }
 
 
-def _run_sizes(run: LayoutRun) -> tuple[int, int, int]:
+_RunSizes: TypeAlias = tuple[int, int, int, int]
+
+
+def _run_sizes(run: LayoutRun) -> _RunSizes:
     match run:
         case ThinkingRun(blocks=blocks, chars=chars):
-            return blocks, chars, 0
+            return blocks, chars, 0, 0
         case TextRun(chars=chars):
-            return 0, 0, chars
+            return 0, 0, chars, 0
         case SearchRun():
-            return 0, 0, 0
+            return 0, 0, 0, 0
+        case ToolCallRun():
+            return 0, 0, 0, 1
 
 
-def _summed(first: tuple[int, int, int], second: tuple[int, int, int]) -> tuple[int, int, int]:
-    return first[0] + second[0], first[1] + second[1], first[2] + second[2]
+def _summed(first: _RunSizes, second: _RunSizes) -> _RunSizes:
+    return first[0] + second[0], first[1] + second[1], first[2] + second[2], first[3] + second[3]
 
 
 def _thinking_text(blocks: Sequence[Mapping[str, object]]) -> str:
@@ -261,9 +289,10 @@ class _MessageParts:
     thinking_blocks: tuple[Mapping[str, object], ...]
     reasoning: str
     content: str
+    tool_calls: tuple[ChatCompletionMessageToolCall | ChatCompletionMessageCustomToolCall, ...]
 
-    def sizes(self) -> tuple[int, int, int]:
-        return len(self.thinking_blocks), len(self.reasoning), len(self.content)
+    def sizes(self) -> _RunSizes:
+        return len(self.thinking_blocks), len(self.reasoning), len(self.content), len(self.tool_calls)
 
 
 def _message_parts(message: Message) -> _MessageParts | None:
@@ -272,14 +301,19 @@ def _message_parts(message: Message) -> _MessageParts | None:
     blocks: Final = tuple(map(as_str_mapping, attribute_items(message, "thinking_blocks")))
     thinking_blocks: Final = tuple(block for block in blocks if block is not None)
     return (
-        _MessageParts(thinking_blocks=thinking_blocks, reasoning=reasoning, content=content)
+        _MessageParts(
+            thinking_blocks=thinking_blocks,
+            reasoning=reasoning,
+            content=content,
+            tool_calls=tuple(message.tool_calls or ()),
+        )
         if isinstance(reasoning, str) and len(thinking_blocks) == len(blocks)
         else None
     )
 
 
-def _run_message(message: Message, parts: _MessageParts, run: LayoutRun, end: tuple[int, int, int]) -> Message | None:
-    blocks_end, reasoning_end, content_end = end
+def _run_message(message: Message, parts: _MessageParts, run: LayoutRun, end: _RunSizes) -> Message | None:
+    blocks_end, reasoning_end, content_end, tool_calls_end = end
     match run:
         case ThinkingRun(blocks=blocks, chars=chars):
             run_blocks: Final = parts.thinking_blocks[blocks_end - blocks : blocks_end]
@@ -291,6 +325,9 @@ def _run_message(message: Message, parts: _MessageParts, run: LayoutRun, end: tu
             return message.model_copy(update={"content": parts.content[content_end - chars : content_end]})
         case SearchRun():
             return message
+        case ToolCallRun(call_id=call_id):
+            tool_call: Final = parts.tool_calls[tool_calls_end - 1]
+            return message.model_copy(update={"tool_calls": [tool_call]}) if tool_call.id == call_id else None
 
 
 def split_message_by_layout(
@@ -328,6 +365,9 @@ def _turn_message(message: Message, turn: Sequence[tuple[LayoutRun, Message]], i
     thinking_blocks: Final = thinking.thinking_blocks if thinking is not None else None
     reasoning: Final = thinking.reasoning_content if thinking is not None else None
     content: Final = text.content if text is not None else None
+    tool_calls: Final = list(
+        chain.from_iterable(run_message.tool_calls or () for run, run_message in turn if isinstance(run, ToolCallRun))
+    )
     fields: Final = as_str_mapping(attribute_or_none(message, "provider_specific_fields")) or {}
     call_ids: Final = frozenset(run.call_id for run, _ in turn if isinstance(run, SearchRun))
     searches: Final = {name: list(items) for name, items in _search_fields(fields, call_ids).items()}
@@ -336,6 +376,7 @@ def _turn_message(message: Message, turn: Sequence[tuple[LayoutRun, Message]], i
             content=content,
             thinking_blocks=thinking_blocks,
             reasoning_content=reasoning,
+            tool_calls=tool_calls or None,
             provider_specific_fields=searches or None,
         )
     return message.model_copy(
@@ -343,6 +384,7 @@ def _turn_message(message: Message, turn: Sequence[tuple[LayoutRun, Message]], i
             "thinking_blocks": thinking_blocks,
             "reasoning_content": reasoning,
             "content": content,
+            "tool_calls": tool_calls or None,
             "provider_specific_fields": {
                 **{name: value for name, value in fields.items() if name not in _SEARCH_ITEM_ID_KEYS},
                 **searches,
@@ -352,7 +394,7 @@ def _turn_message(message: Message, turn: Sequence[tuple[LayoutRun, Message]], i
 
 
 def _starts_turn(previous: LayoutRun | None, run: LayoutRun) -> bool:
-    return previous is None or isinstance(previous, SearchRun) or isinstance(run, ThinkingRun | SearchRun)
+    return previous is None or isinstance(run, ThinkingRun | SearchRun) or isinstance(previous, SearchRun)
 
 
 def replay_messages(message: Message) -> tuple[Message, ...]:

@@ -2,6 +2,7 @@ import time
 import uuid
 from collections.abc import Mapping, Sequence
 from functools import reduce
+from itertools import chain, islice
 from operator import itemgetter
 from types import MappingProxyType
 from typing import Any, Final, Protocol, cast
@@ -30,10 +31,12 @@ from litellm.litellm_core_utils.thinking_text_layout import (
     TextRun,
     ThinkingRun,
     ThinkingTextLayout,
+    ToolCallRun,
     delta_thinking_run,
     extend_layout,
     interleaved_layout,
     layout_hidden_param,
+    streamed_text,
 )
 from litellm.llms.anthropic.common_utils import anthropic_server_call_fields, anthropic_server_tool_calls
 from litellm.llms.anthropic.messages.native.utils import openai_chat_refusal_text
@@ -50,7 +53,7 @@ from litellm.responses.litellm_completion_transformation.reasoning_items import 
 from litellm.responses.litellm_completion_transformation.tool_search import (
     ToolSearchExecution,
     build_tool_search_call,
-    provider_builds_anthropic_request,
+    provider_replays_thinking_in_order,
     tool_search_routing,
 )
 from litellm.responses.litellm_completion_transformation.tool_search_results import (
@@ -59,7 +62,6 @@ from litellm.responses.litellm_completion_transformation.tool_search_results imp
 )
 from litellm.responses.litellm_completion_transformation.transformation import (
     LiteLLMCompletionResponsesConfig,
-    asks_for_structured_output,
 )
 from litellm.responses.streaming_iterator import (
     SEQUENCE_NUMBER_STAMPED_ON_EMISSION,
@@ -187,9 +189,9 @@ def _web_search_status(web_search_call: object) -> object:
     return fields.get("status") if fields is not None else attribute_or_none(web_search_call, "status")
 
 
-def _builds_anthropic_request(model: str, custom_llm_provider: str | None) -> bool:
+def _replays_thinking_in_order(model: str, custom_llm_provider: str | None) -> bool:
     try:
-        return provider_builds_anthropic_request(model, custom_llm_provider)
+        return provider_replays_thinking_in_order(model, custom_llm_provider)
     except litellm.exceptions.BadRequestError:
         return False
 
@@ -287,10 +289,8 @@ class LiteLLMCompletionStreamingIterator(ResponsesAPIStreamingIterator):
         self._tool_search_executions: Mapping[str, ToolSearchExecution] = MappingProxyType({})
         self._tool_search_output_index_by_call_id: Mapping[str, int] = MappingProxyType({})
         self._done_tool_search_call_ids: frozenset[str] = frozenset()
-        self._splits_interleaved_runs: Final = compaction_summary is None and not asks_for_structured_output(
-            responses_api_request
-        )
-        self._route_builds_anthropic_request: bool | None = None
+        self._splits_interleaved_runs: Final = compaction_summary is None
+        self._route_replays_thinking_in_order: bool | None = None
         self._rolled_message_slots: tuple[tuple[str, int], ...] = ()
         self._rolled_reasoning_slots: tuple[tuple[str, int], ...] = ()
         self._rolled_runs: ThinkingTextLayout = ()
@@ -299,7 +299,10 @@ class LiteLLMCompletionStreamingIterator(ResponsesAPIStreamingIterator):
         self._deferred_web_search_ids: tuple[str, ...] = ()
         self._deferred_at_text_chars: int = 0
         self._segment_thinking: ThinkingRun = ThinkingRun(blocks=0, chars=0)
-        self._segment_text: str = ""
+        self._segment_text_chars: int = 0
+        self._segment_first_chunk: int = 0
+        self._function_call_names: Mapping[str, str] = MappingProxyType({})
+        self._rolled_function_calls: int = 0
 
     def close(self) -> None:
         self.litellm_custom_stream_wrapper.close()
@@ -605,6 +608,7 @@ class LiteLLMCompletionStreamingIterator(ResponsesAPIStreamingIterator):
                 self._tool_args_by_call_id[call_id] = ""
                 item_kwargs = self._tool_call_item_kwargs(call_id, fn_name, "", "in_progress")
                 self._tool_item_id_by_call_id[call_id] = item_kwargs["id"]
+                self._function_call_names = MappingProxyType({**self._function_call_names, call_id: fn_name})
                 self._queue_output_item_added(output_index, BaseLiteLLMOpenAIResponseObject(**item_kwargs))
 
             if fn_args_delta:
@@ -642,10 +646,11 @@ class LiteLLMCompletionStreamingIterator(ResponsesAPIStreamingIterator):
             return
 
         server_tool_call_ids: Final = frozenset(tool_call.id for tool_call in server_tool_calls)
+        closed_function_call_ids: Final = frozenset(self._rolled_function_call_ids())
 
         for tc in tool_calls:
             call_id_raw = tc.get("id") if isinstance(tc, dict) else getattr(tc, "id", None)
-            if not call_id_raw:
+            if not call_id_raw or call_id_raw in closed_function_call_ids:
                 continue
             call_id = str(call_id_raw)
             output_index = self._get_or_assign_tool_output_index(call_id)
@@ -701,25 +706,34 @@ class LiteLLMCompletionStreamingIterator(ResponsesAPIStreamingIterator):
                     )
                     self._pending_tool_events.append(delta_event)
 
-            done_event = FunctionCallArgumentsDoneEvent(
-                type=ResponsesAPIStreamEvents.FUNCTION_CALL_ARGUMENTS_DONE,
-                item_id=self._tool_item_id_by_call_id.get(call_id, call_id),
-                output_index=output_index,
-                arguments=final_args,
+            self._pending_tool_events.extend(
+                self._tool_call_done_events(
+                    call_id,
+                    fn_name,
+                    final_args,
+                    _tool_call_provider_specific_fields(tc) if self.tool_call_provider_fields else {},
+                )
             )
-            self._pending_tool_events.append(done_event)
 
-            item_kwargs = self._tool_call_item_kwargs(call_id, fn_name, final_args, "completed")
-            item_kwargs["id"] = self._tool_item_id_by_call_id.setdefault(call_id, item_kwargs["id"])
-            item_done_event = OutputItemDoneEvent(
+    def _tool_call_done_events(
+        self, call_id: str, fn_name: str, arguments: str, provider_fields: Mapping[str, object]
+    ) -> tuple[FunctionCallArgumentsDoneEvent, OutputItemDoneEvent]:
+        output_index: Final = self._get_or_assign_tool_output_index(call_id)
+        item_kwargs: Final = self._tool_call_item_kwargs(call_id, fn_name, arguments, "completed")
+        item_id: Final = self._tool_item_id_by_call_id.setdefault(call_id, item_kwargs["id"])
+        return (
+            FunctionCallArgumentsDoneEvent(
+                type=ResponsesAPIStreamEvents.FUNCTION_CALL_ARGUMENTS_DONE,
+                item_id=item_id,
+                output_index=output_index,
+                arguments=arguments,
+            ),
+            OutputItemDoneEvent(
                 type=ResponsesAPIStreamEvents.OUTPUT_ITEM_DONE,
                 output_index=output_index,
-                item=BaseLiteLLMOpenAIResponseObject(
-                    **item_kwargs,
-                    **(_tool_call_provider_specific_fields(tc) if self.tool_call_provider_fields else {}),
-                ),
-            )
-            self._pending_tool_events.append(item_done_event)
+                item=BaseLiteLLMOpenAIResponseObject(**{**item_kwargs, "id": item_id}, **provider_fields),
+            ),
+        )
 
     def _queue_web_search_events(self, call_id: str, web_search_call: object) -> None:
         self._pending_tool_events.extend(self._web_search_events(call_id, web_search_call))
@@ -1414,24 +1428,38 @@ class LiteLLMCompletionStreamingIterator(ResponsesAPIStreamingIterator):
 
     def _follow_thinking_text_runs(self, chunk: ModelResponseStream) -> None:
         delta: Final = _first_delta(chunk)
-        if delta is None or not self._splits_interleaved_runs:
+        if delta is None or not self._splits_interleaved_runs or not self._replays_runs_in_order():
             return
-        self._follow_web_searches(delta)
-        if (
-            _delta_opens_reasoning(delta)
-            and self._opens_another_reasoning_item()
-            and self._rolls_over_in_plain_stream()
-        ):
+        opens_reasoning: Final = _delta_opens_reasoning(delta)
+        if self._web_search_calls:
+            self._follow_web_searches(opens_reasoning, bool(delta.content))
+        if opens_reasoning and self._opens_another_reasoning_item() and self._rolls_over_in_plain_stream():
             self._roll_over_to_next_reasoning_item()
-        run: Final = delta_thinking_run(delta)
-        self._segment_thinking = ThinkingRun(
-            blocks=self._segment_thinking.blocks + run.blocks, chars=self._segment_thinking.chars + run.chars
-        )
-        self._segment_text = self._segment_text + (delta.content or "")
+        if opens_reasoning:
+            run: Final = delta_thinking_run(delta)
+            self._segment_thinking = ThinkingRun(
+                blocks=self._segment_thinking.blocks + run.blocks, chars=self._segment_thinking.chars + run.chars
+            )
+        self._segment_text_chars += len(delta.content or "")
+
+    def _segment_text(self) -> str:
+        return streamed_text(islice(self.collected_chat_completion_chunks, self._segment_first_chunk, None))[
+            : self._segment_text_chars
+        ]
 
     def _opens_another_reasoning_item(self) -> bool:
         follows_web_search: Final = bool(self._rolled_runs) and isinstance(self._rolled_runs[-1], SearchRun)
-        return bool(self._segment_text) or (follows_web_search and self._reasoning_output_index is None)
+        return (
+            self._segment_text_chars > 0
+            or len(self._function_call_names) > self._rolled_function_calls
+            or (follows_web_search and self._reasoning_output_index is None)
+        )
+
+    def _rolled_function_call_ids(self) -> tuple[str, ...]:
+        return tuple(self._function_call_names)[: self._rolled_function_calls]
+
+    def _segment_function_call_ids(self) -> tuple[str, ...]:
+        return tuple(self._function_call_names)[self._rolled_function_calls :]
 
     def _placed_web_search_ids(self) -> tuple[str, ...]:
         return tuple(run.call_id for run in self._rolled_runs if isinstance(run, SearchRun))
@@ -1441,29 +1469,26 @@ class LiteLLMCompletionStreamingIterator(ResponsesAPIStreamingIterator):
             blocks=0, chars=0
         )
 
-    def _follow_web_searches(self, delta: ChatCompletionDelta) -> None:
+    def _follow_web_searches(self, opens_reasoning: bool, carries_text: bool) -> None:
         started: Final = tuple(
             call_id for call_id in self._web_search_calls if call_id not in self._followed_web_search_ids
         )
-        carries_thinking_or_text: Final = bool(delta.content) or delta_thinking_run(delta) != ThinkingRun(
-            blocks=0, chars=0
-        )
         for call_id in started:
-            if not carries_thinking_or_text:
+            if not (opens_reasoning or carries_text):
                 self._place_or_defer_web_search(call_id)
             self._followed_web_search_ids = (*self._followed_web_search_ids, call_id)
-        if _delta_opens_reasoning(delta) and self._places_deferred_web_searches():
+        if opens_reasoning and self._places_deferred_web_searches():
             self._roll_over_to_web_searches(*self._deferred_web_search_ids)
             self._deferred_web_search_ids = ()
         self._queue_finished_web_searches()
 
     def _place_or_defer_web_search(self, call_id: str) -> None:
-        if self._rolls_over_in_plain_stream() and (self._saw_thinking() or not self._segment_text):
+        if self._rolls_over_in_plain_stream() and (self._saw_thinking() or self._segment_text_chars == 0):
             self._roll_over_to_web_searches(call_id)
             return
         if self._defers_web_search():
             self._deferred_web_search_ids = (*self._deferred_web_search_ids, call_id)
-            self._deferred_at_text_chars = len(self._segment_text)
+            self._deferred_at_text_chars = self._segment_text_chars
 
     def _unplaced_web_search_ids(self) -> tuple[str, ...]:
         placed: Final = self._placed_web_search_ids()
@@ -1474,7 +1499,7 @@ class LiteLLMCompletionStreamingIterator(ResponsesAPIStreamingIterator):
             self._plain_stream()
             and not self._saw_thinking()
             and self._unplaced_web_search_ids() == self._deferred_web_search_ids
-            and (not self._deferred_web_search_ids or len(self._segment_text) == self._deferred_at_text_chars)
+            and (not self._deferred_web_search_ids or self._segment_text_chars == self._deferred_at_text_chars)
         )
 
     def _places_deferred_web_searches(self) -> bool:
@@ -1482,7 +1507,7 @@ class LiteLLMCompletionStreamingIterator(ResponsesAPIStreamingIterator):
             bool(self._deferred_web_search_ids)
             and self._plain_stream()
             and self._unplaced_web_search_ids() == self._deferred_web_search_ids
-            and len(self._segment_text) == self._deferred_at_text_chars
+            and self._segment_text_chars == self._deferred_at_text_chars
         )
 
     def _queue_finished_web_searches(self) -> None:
@@ -1503,20 +1528,22 @@ class LiteLLMCompletionStreamingIterator(ResponsesAPIStreamingIterator):
         return (
             self._compaction_output_index is None
             and not self._tool_calls_held_behind_text
-            and self._tool_output_index_by_call_id.keys() <= self._web_search_calls.keys()
-            and not self._tool_call_id_by_index
+            and self._tool_output_index_by_call_id.keys()
+            <= self._web_search_calls.keys() | self._function_call_names.keys()
+            and not self._ambiguous_tool_call_indexes
+            and not (self.tool_call_provider_fields and self._function_call_names)
             and not self._annotations_awaiting_message
             and self._annotation_index == 0
             and self._replays_runs_in_order()
         )
 
     def _replays_runs_in_order(self) -> bool:
-        if self._route_builds_anthropic_request is None:
-            self._route_builds_anthropic_request = _builds_anthropic_request(self.model, self.custom_llm_provider)
-        return self._route_builds_anthropic_request
+        if self._route_replays_thinking_in_order is None:
+            self._route_replays_thinking_in_order = _replays_thinking_in_order(self.model, self.custom_llm_provider)
+        return self._route_replays_thinking_in_order
 
     def _close_segment(self, *web_searches: SearchRun) -> None:
-        segment_text: Final = self._segment_text
+        segment_text: Final = self._segment_text()
         if self.sent_message_item_added_event:
             self._pending_response_events.extend(
                 (
@@ -1529,17 +1556,35 @@ class LiteLLMCompletionStreamingIterator(ResponsesAPIStreamingIterator):
                 *self._rolled_message_slots,
                 (self._message_item_id(), self._message_index()),
             )
+        function_call_ids: Final = self._segment_function_call_ids()
+        self._pending_response_events.extend(
+            chain.from_iterable(
+                self._tool_call_done_events(
+                    call_id, self._function_call_names[call_id], self._tool_args_by_call_id.get(call_id, ""), {}
+                )
+                for call_id in function_call_ids
+            )
+        )
         if self._cached_reasoning_item_id is not None and self._reasoning_output_index is not None:
             self._rolled_reasoning_slots = (
                 *self._rolled_reasoning_slots,
                 (self._cached_reasoning_item_id, self._reasoning_output_index),
             )
         self._rolled_runs = reduce(
-            extend_layout, (self._segment_thinking, TextRun(chars=len(segment_text)), *web_searches), self._rolled_runs
+            extend_layout,
+            (
+                self._segment_thinking,
+                TextRun(chars=len(segment_text)),
+                *map(ToolCallRun, function_call_ids),
+                *web_searches,
+            ),
+            self._rolled_runs,
         )
+        self._rolled_function_calls += len(function_call_ids)
         self._rolled_text_chars += len(segment_text)
         self._segment_thinking = ThinkingRun(blocks=0, chars=0)
-        self._segment_text = ""
+        self._segment_text_chars = 0
+        self._segment_first_chunk = len(self.collected_chat_completion_chunks) - 1
         self._cached_item_id = None
         self._message_output_index = None
         self.sent_message_item_added_event = False
@@ -1567,7 +1612,14 @@ class LiteLLMCompletionStreamingIterator(ResponsesAPIStreamingIterator):
     def _emitted_layout(self) -> ThinkingTextLayout | None:
         if not self._rolled_runs:
             return None
-        return interleaved_layout((*self._rolled_runs, self._segment_thinking, TextRun(chars=len(self._segment_text))))
+        return interleaved_layout(
+            (
+                *self._rolled_runs,
+                self._segment_thinking,
+                TextRun(chars=self._segment_text_chars),
+                *map(ToolCallRun, self._segment_function_call_ids()),
+            )
+        )
 
     def _streamed_layout(self) -> ThinkingTextLayout | None:
         if not frozenset(self._web_search_calls).issubset(self._placed_web_search_ids()):

@@ -93,6 +93,7 @@ from litellm.litellm_core_utils.thinking_text_layout import (
     TextRun,
     ThinkingRun,
     ThinkingTextLayout,
+    ToolCallRun,
     read_thinking_text_layout,
     split_message_by_layout,
 )
@@ -244,6 +245,14 @@ NamespaceNameMap: TypeAlias = Mapping[str, BridgedTool]
 NamespaceTool: TypeAlias = Mapping[str, object]
 ResponseTools: TypeAlias = Sequence[Mapping[str, object]] | None
 ChatToolParam: TypeAlias = ChatCompletionToolParam | OpenAIMcpServerTool | AnthropicToolSearchToolRegex
+_ToolOutputItem: TypeAlias = (
+    ResponseFunctionToolCall
+    | ResponseFunctionWebSearch
+    | CustomToolCallOutputItem
+    | OutputToolSearchCall
+    | OutputToolSearchOutput
+)
+_RunOutputItem: TypeAlias = GenericResponseOutputItem | OutputImageGenerationCall | _ToolOutputItem
 NAMESPACE_DESCRIPTION_SEPARATOR: Final = "\n\n"
 NAMESPACE_MEMBER_TYPES_WITH_CHAT_TOOLS: Final = frozenset({"function", "custom"})
 RESPONSES_WEB_SEARCH_TOOL_TYPES: Final = frozenset({"web_search", "web_search_preview"})
@@ -293,14 +302,6 @@ def _echoable_request_params(request: Mapping[str, object]) -> _EchoedResponsesR
 
 class _ToolCallStatusField(Protocol):
     def get(self, key: Literal["status"], /) -> Literal["in_progress", "completed", "incomplete"] | None: ...
-
-
-def asks_for_structured_output(responses_api_request: Mapping[str, object] | None) -> bool:
-    match responses_api_request:
-        case {"text": {"format": {"type": str() as format_type}}}:
-            return format_type != "text"
-        case _:
-            return False
 
 
 def _tool_call_status(function_definition: object) -> Literal["in_progress", "completed", "incomplete"]:
@@ -1380,12 +1381,17 @@ def _refusal_after_last_run(
     match last_run:
         case TextRun():
             return (*earlier, (last_run, last_message))
-        case ThinkingRun() | SearchRun():
+        case ThinkingRun() | SearchRun() | ToolCallRun():
             return (
                 *earlier,
                 (last_run, last_message),
                 (TextRun(chars=0), message.model_copy(update={"content": None})),
             )
+
+
+def _output_call_id(item: object) -> str | None:
+    call_id: Final = attribute_or_none(item, "call_id")
+    return call_id if isinstance(call_id, str) else None
 
 
 class LiteLLMCompletionResponsesConfig:
@@ -4171,25 +4177,27 @@ class LiteLLMCompletionResponsesConfig:
             | ResponseCompactionItem
         ] = []
 
-        reasoning_and_message_items: Final = LiteLLMCompletionResponsesConfig._reasoning_and_message_output_items(
-            chat_completion_response,
-            choices,
-            asks_for_structured_output(responses_api_request),
-            emitted_layout,
-        )
-        placed_web_search_ids: Final = frozenset(
-            item.id for item in reasoning_and_message_items if isinstance(item, ResponseFunctionWebSearch)
-        )
-        responses_output.extend(LiteLLMCompletionResponsesConfig._extract_compaction_output_items(choices))
-        responses_output.extend(reasoning_and_message_items)
-        responses_output.extend(
-            item
-            for item in LiteLLMCompletionResponsesConfig.transform_chat_completion_tools_to_responses_tools(
+        tool_items: Final = tuple(
+            LiteLLMCompletionResponsesConfig.transform_chat_completion_tools_to_responses_tools(
                 chat_completion_response=chat_completion_response,
                 responses_api_request=responses_api_request,
                 request_input=request_input,
             )
+        )
+        reasoning_and_message_items: Final = LiteLLMCompletionResponsesConfig._reasoning_and_message_output_items(
+            chat_completion_response, choices, tool_items, emitted_layout
+        )
+        placed_web_search_ids: Final = frozenset(
+            item.id for item in reasoning_and_message_items if isinstance(item, ResponseFunctionWebSearch)
+        )
+        placed_call_ids: Final = frozenset(filter(None, map(_output_call_id, reasoning_and_message_items)))
+        responses_output.extend(LiteLLMCompletionResponsesConfig._extract_compaction_output_items(choices))
+        responses_output.extend(reasoning_and_message_items)
+        responses_output.extend(
+            item
+            for item in tool_items
             if not (isinstance(item, ResponseFunctionWebSearch) and item.id in placed_web_search_ids)
+            and _output_call_id(item) not in placed_call_ids
         )
 
         # Convert server-side tool results (e.g. Anthropic code execution)
@@ -4225,15 +4233,11 @@ class LiteLLMCompletionResponsesConfig:
     def _reasoning_and_message_output_items(
         chat_completion_response: ModelResponse,
         choices: Sequence[Choices],
-        keeps_one_message: bool,
+        tool_items: Sequence[_ToolOutputItem],
         emitted_layout: ThinkingTextLayout | None,
-    ) -> Sequence[GenericResponseOutputItem | OutputImageGenerationCall | ResponseFunctionWebSearch]:
-        interleaved: Final = (
-            None
-            if keeps_one_message
-            else LiteLLMCompletionResponsesConfig._interleaved_output_items(
-                chat_completion_response, choices, emitted_layout
-            )
+    ) -> Sequence[_RunOutputItem]:
+        interleaved: Final = LiteLLMCompletionResponsesConfig._interleaved_output_items(
+            chat_completion_response, choices, tool_items, emitted_layout
         )
         if interleaved is not None:
             return interleaved
@@ -4247,8 +4251,9 @@ class LiteLLMCompletionResponsesConfig:
     def _interleaved_output_items(
         chat_completion_response: ModelResponse,
         choices: Sequence[Choices],
+        tool_items: Sequence[_ToolOutputItem],
         emitted_layout: ThinkingTextLayout | None,
-    ) -> tuple[GenericResponseOutputItem | OutputImageGenerationCall | ResponseFunctionWebSearch, ...] | None:
+    ) -> tuple[_RunOutputItem, ...] | None:
         layout: Final = (
             read_thinking_text_layout(get_hidden_params(chat_completion_response))
             if emitted_layout is None
@@ -4260,8 +4265,16 @@ class LiteLLMCompletionResponsesConfig:
         web_search_calls: Final = LiteLLMCompletionResponsesConfig._web_search_calls_by_call_id(
             chat_completion_response
         )
-        if emitted_layout is None and not LiteLLMCompletionResponsesConfig._splits_into_runs(
-            choice, layout, web_search_calls
+        tool_call_items: Final = MappingProxyType(
+            {
+                run.call_id: tuple(item for item in tool_items if _output_call_id(item) == run.call_id)
+                for run in layout
+                if isinstance(run, ToolCallRun)
+            }
+        )
+        if emitted_layout is None and (
+            not LiteLLMCompletionResponsesConfig._splits_into_runs(choice, layout, web_search_calls)
+            or not all(tool_call_items.values())
         ):
             return None
         run_messages: Final = split_message_by_layout(choice.message, layout)
@@ -4270,7 +4283,11 @@ class LiteLLMCompletionResponsesConfig:
         return tuple(
             chain.from_iterable(
                 LiteLLMCompletionResponsesConfig._run_output_items(
-                    chat_completion_response, choice.model_copy(update={"message": message}), run, web_search_calls
+                    chat_completion_response,
+                    choice.model_copy(update={"message": message}),
+                    run,
+                    web_search_calls,
+                    tool_call_items,
                 )
                 for run, message in _refusal_after_last_run(run_messages, choice.message)
             )
@@ -4296,7 +4313,8 @@ class LiteLLMCompletionResponsesConfig:
         run_choice: Choices,
         run: LayoutRun,
         web_search_calls: Mapping[str, ResponseFunctionWebSearch],
-    ) -> Sequence[GenericResponseOutputItem | OutputImageGenerationCall | ResponseFunctionWebSearch]:
+        tool_call_items: Mapping[str, Sequence[_ToolOutputItem]],
+    ) -> Sequence[_RunOutputItem]:
         match run:
             case ThinkingRun():
                 return LiteLLMCompletionResponsesConfig._extract_reasoning_output_items(
@@ -4308,6 +4326,8 @@ class LiteLLMCompletionResponsesConfig:
                 )
             case SearchRun(call_id=call_id):
                 return (web_search_calls[call_id],)
+            case ToolCallRun(call_id=call_id):
+                return tool_call_items[call_id]
 
     @staticmethod
     def _unclaimed_web_search_calls(

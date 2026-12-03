@@ -41,6 +41,7 @@ __all__ = [
     "is_server_tool_search_tool",
     "provider_builds_anthropic_request",
     "provider_chat_config",
+    "provider_replays_thinking_in_order",
     "request_runs_tool_search",
     "route_runs_tool_search",
     "runs_tool_search_on_the_server",
@@ -217,6 +218,13 @@ def provider_chat_config(model: str, custom_llm_provider: str | None) -> "BaseCo
 
 def provider_builds_anthropic_request(model: str, custom_llm_provider: str | None) -> bool:
     return chat_config_builds_anthropic_request(provider_chat_config(model, custom_llm_provider))
+
+
+def provider_replays_thinking_in_order(model: str, custom_llm_provider: str | None) -> bool:
+    from litellm.llms.bedrock.chat.converse_transformation import AmazonConverseConfig
+
+    chat_config: Final = provider_chat_config(model, custom_llm_provider)
+    return isinstance(chat_config, AmazonConverseConfig) or chat_config_builds_anthropic_request(chat_config)
 
 
 def route_runs_tool_search(model: str, custom_llm_provider: str | None) -> bool:
