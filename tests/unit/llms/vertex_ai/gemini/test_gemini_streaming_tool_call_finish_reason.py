@@ -10,6 +10,7 @@ Ref: https://github.com/BerriAI/litellm/issues/21041
 """
 
 import json
+from collections.abc import Mapping, Sequence
 from itertools import chain
 from typing import Final
 from unittest.mock import MagicMock
@@ -22,6 +23,7 @@ import litellm
 from litellm.llms.vertex_ai.gemini.vertex_and_google_ai_studio_gemini import (
     ModelResponseIterator,
 )
+from litellm.types.utils import ChatCompletionDeltaToolCall
 
 
 def _make_logging_obj(**kwargs):
@@ -352,12 +354,14 @@ def _iterator() -> ModelResponseIterator:
     return ModelResponseIterator(streaming_response=iter([]), sync_stream=True, logging_obj=_make_logging_obj())
 
 
-def _parts_chunk(*parts: dict, candidate_index: int = 0, finish_reason: str | None = None) -> dict:
+def _parts_chunk(
+    *parts: Mapping[str, object], candidate_index: int = 0, finish_reason: str | None = None
+) -> dict[str, object]:
     candidate: Final = {"content": {"role": "model", "parts": list(parts)}, "index": candidate_index}
     return {"candidates": [{**candidate, **({"finishReason": finish_reason} if finish_reason else {})}]}
 
 
-def _partial(path: str, value: str, will_continue: bool = False) -> dict:
+def _partial(path: str, value: str, will_continue: bool = False) -> dict[str, object]:
     return {
         "functionCall": {
             "partialArgs": [
@@ -368,8 +372,15 @@ def _partial(path: str, value: str, will_continue: bool = False) -> dict:
     }
 
 
-def _tool_deltas(iterator: ModelResponseIterator, chunks: list[dict]) -> list:
-    return list(chain.from_iterable(iterator.chunk_parser(chunk).choices[0].delta.tool_calls or [] for chunk in chunks))
+def _tool_deltas(
+    iterator: ModelResponseIterator, chunks: Sequence[dict[str, object]]
+) -> list[ChatCompletionDeltaToolCall]:
+    deltas: Final = tuple(
+        chain.from_iterable(iterator.chunk_parser(chunk).choices[0].delta.tool_calls or [] for chunk in chunks)
+    )
+    function_deltas: Final = [delta for delta in deltas if isinstance(delta, ChatCompletionDeltaToolCall)]
+    assert len(function_deltas) == len(deltas)
+    return function_deltas
 
 
 _STREAMED_WEATHER_CALL: Final = [
@@ -530,7 +541,7 @@ _EMPTY_CONTAINERS_WHOLE: Final = _parts_chunk(
 )
 
 
-def _arguments(chunks: list[dict]) -> str:
+def _arguments(chunks: Sequence[dict[str, object]]) -> str:
     joined: Final = "".join(delta.function.arguments for delta in _tool_deltas(_iterator(), chunks))
     return json.dumps(json.loads(joined), sort_keys=True)
 
@@ -564,7 +575,7 @@ _STREAMED_WEATHER_EVENTS: Final = (
 )
 
 
-def _sse(*events: dict) -> httpx.Response:
+def _sse(*events: Mapping[str, object]) -> httpx.Response:
     return httpx.Response(
         200,
         content="".join(f"data: {json.dumps(event)}\r\n\r\n" for event in events).encode(),

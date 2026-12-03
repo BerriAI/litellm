@@ -1367,10 +1367,29 @@ _gemini_convert_messages_with_history = gemini_convert_messages_with_history
 _LITELLM_INTERNAL_EXTRA_BODY_KEYS: Final[frozenset[str]] = frozenset({"cache", "tags"})
 
 
+_CALLER_PICKS_FUNCTIONS: Final = frozenset(("mode", "allowedFunctionNames", "allowed_function_names"))
+
+
+def _tool_config_keeping_tool_choice(built: object, caller: object) -> Mapping[str, object] | None:
+    built_fields: Final = as_str_mapping(built)
+    caller_fields: Final = as_str_mapping(caller)
+    if built_fields is None or caller_fields is None:
+        return None
+    built_calling: Final = as_str_mapping(built_fields.get("functionCallingConfig"))
+    caller_calling: Final = as_str_mapping(caller_fields.get("functionCallingConfig"))
+    if built_calling is None or caller_calling is None or not _CALLER_PICKS_FUNCTIONS.isdisjoint(caller_calling):
+        return None
+    return {**built_fields, **caller_fields, "functionCallingConfig": {**built_calling, **caller_calling}}
+
+
 def _pop_and_merge_extra_body(data: RequestBody, optional_params: dict) -> None:
     """Pop extra_body from optional_params and shallow-merge into data, deep-merging dict values."""
     extra_body: Final[dict | None] = optional_params.pop("extra_body", None)
     if extra_body is not None:
+        tool_config: Final = _tool_config_keeping_tool_choice(
+            data.get("toolConfig"),
+            cast(Mapping[str, object], extra_body).get("toolConfig"),  # cast-ok: untyped shared signature
+        )
         data_dict: Final[dict] = data
         for k, v in extra_body.items():
             if k in _LITELLM_INTERNAL_EXTRA_BODY_KEYS:
@@ -1379,6 +1398,8 @@ def _pop_and_merge_extra_body(data: RequestBody, optional_params: dict) -> None:
                 data_dict[k].update(v)
             else:
                 data_dict[k] = v
+        if tool_config is not None:
+            data_dict["toolConfig"] = tool_config
 
 
 class _CallerToolConfig(TypedDict, total=False):

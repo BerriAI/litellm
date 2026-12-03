@@ -1216,6 +1216,54 @@ def test_gemini_serializes_schema_constrained_tool_choice(
     assert "parameters" in body["tools"][0]["function_declarations"][0]
 
 
+@pytest.mark.parametrize(
+    ("tool_choice", "caller_calling", "expected"),
+    [
+        (
+            "required",
+            {"streamFunctionCallArguments": True},
+            {"mode": "ANY", "streamFunctionCallArguments": True},
+        ),
+        (
+            {"type": "function", "function": {"name": "lookup"}},
+            {"streamFunctionCallArguments": True},
+            {"mode": "ANY", "allowed_function_names": ["lookup"], "streamFunctionCallArguments": True},
+        ),
+        (
+            "required",
+            {"mode": "AUTO", "streamFunctionCallArguments": True},
+            {"mode": "AUTO", "streamFunctionCallArguments": True},
+        ),
+        (
+            {"type": "function", "function": {"name": "lookup"}},
+            {"allowedFunctionNames": ["weather"]},
+            {"allowedFunctionNames": ["weather"]},
+        ),
+    ],
+    ids=["flag-only-keeps-required", "flag-only-keeps-named-function", "caller-mode-wins", "caller-names-win"],
+)
+def test_an_extra_body_function_calling_config_keeps_the_tool_choice_it_does_not_override(
+    tool_choice: str | dict[str, object], caller_calling: dict[str, object], expected: dict[str, object]
+) -> None:
+    model: Final = "gemini-3.8-flash"
+    params: Final = VertexGeminiConfig().map_openai_params(
+        non_default_params={"tools": [_LOOKUP_TOOL], "tool_choice": tool_choice},
+        optional_params={},
+        model=model,
+        drop_params=False,
+    )
+    body: Final = transformation.transform_request_body(
+        messages=[{"role": "user", "content": "Find the record named Atlas"}],
+        model=model,
+        optional_params={**params, "extra_body": {"toolConfig": {"functionCallingConfig": caller_calling}}},
+        custom_llm_provider="vertex_ai",
+        litellm_params={},
+        cached_content=None,
+    )
+
+    assert body["toolConfig"]["functionCallingConfig"] == expected
+
+
 def test_gemini_rejects_unknown_tool_choice_even_with_dropping_enabled() -> None:
     with pytest.raises(litellm.UnsupportedParamsError, match="validatd") as error:
         VertexGeminiConfig().map_openai_params(
