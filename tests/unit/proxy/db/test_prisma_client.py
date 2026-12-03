@@ -402,21 +402,91 @@ async def test_respawned_worker_connects_with_a_fresh_token_instead_of_the_inher
 
 @pytest.mark.asyncio
 async def test_respawned_worker_connecting_logs_no_expired_token_warning(azure_env, monkeypatch, caplog):
+    from litellm.proxy.utils import PrismaClient
+
+    client = PrismaClient(
+        database_url="postgresql://user:pass@localhost:5432/db",
+        proxy_logging_obj=MagicMock(failure_handler=AsyncMock()),
+    )
     monkeypatch.setenv("DATABASE_URL", _db_url_with_token(_entra_jwt(-60)))
     wrapper = _azure_wrapper(_entra_jwt(3600))
     wrapper._original_prisma.is_connected = Mock(return_value=False)
     _record_db_url_at_connect(wrapper)
+    client.db = wrapper
 
     verbose_proxy_logger.addHandler(caplog.handler)
     try:
         with caplog.at_level(logging.WARNING, logger=verbose_proxy_logger.name):
-            if wrapper.is_connected() is False:
-                await wrapper.connect()
+            await client.connect()
             await asyncio.sleep(0)
     finally:
         verbose_proxy_logger.removeHandler(caplog.handler)
 
     assert [r.getMessage() for r in caplog.records if r.levelno >= logging.WARNING] == []
+
+
+async def _main_client_left_on_a_stale_token_by_a_second_client(mock_prisma_binary: MagicMock) -> PrismaWrapper:
+    """POST /global/spend/refresh connects a second client inside a running worker. When the main
+    client's own mint has been failing, that connect writes a fresh token into DATABASE_URL while
+    the main engine still holds the expired one."""
+    from litellm.proxy.db.token_auth import AzureEntraTokenAuth
+
+    mint_attempts: list[str] = []
+
+    def _entra_recovers_after_one_failure() -> str:
+        mint_attempts.append("mint")
+        if len(mint_attempts) == 1:
+            raise RuntimeError("IMDS unreachable")
+        return _entra_jwt(3600)
+
+    main = PrismaWrapper(
+        original_prisma=MagicMock(), token_auth=AzureEntraTokenAuth(token_provider=_entra_recovers_after_one_failure)
+    )
+    _record_db_url_at_connect(main)
+    await main.connect()
+    second = _azure_wrapper(_entra_jwt(3600))
+    _record_db_url_at_connect(second)
+    await second.connect()
+    mock_prisma_binary.Prisma.return_value = MagicMock(connect=AsyncMock())
+    return main
+
+
+@pytest.mark.asyncio
+async def test_refresh_loop_still_replaces_the_main_engine_after_a_second_client_minted(
+    azure_env, monkeypatch, mock_prisma_binary
+):
+    monkeypatch.setenv("DATABASE_URL", _db_url_with_token(_entra_jwt(-60)))
+    main = await _main_client_left_on_a_stale_token_by_a_second_client(mock_prisma_binary)
+    sleeps: list[float] = []
+
+    async def _record_sleep_then_stop(seconds: float) -> None:
+        sleeps.append(seconds)
+        if len(sleeps) > 1:
+            raise asyncio.CancelledError
+
+    with patch("asyncio.sleep", _record_sleep_then_stop):
+        await main._token_refresh_loop()
+
+    assert sleeps[0] == PrismaWrapper.TOKEN_REFRESH_MIN_SLEEP_SECONDS
+    assert main._original_prisma is mock_prisma_binary.Prisma.return_value
+
+
+@pytest.mark.asyncio
+async def test_query_on_the_main_client_still_refreshes_its_engine_after_a_second_client_minted(
+    azure_env, monkeypatch, mock_prisma_binary
+):
+    monkeypatch.setenv("DATABASE_URL", _db_url_with_token(_entra_jwt(-60)))
+    main = await _main_client_left_on_a_stale_token_by_a_second_client(mock_prisma_binary)
+
+    _ = main.litellm_usertable
+    refreshes = [
+        task
+        for task in asyncio.all_tasks()
+        if getattr(task.get_coro(), "__qualname__", "") == "PrismaWrapper._safe_refresh_token"
+    ]
+    await asyncio.gather(*refreshes)
+
+    assert main._original_prisma is mock_prisma_binary.Prisma.return_value
 
 
 @pytest.mark.asyncio

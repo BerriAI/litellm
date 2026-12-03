@@ -444,6 +444,7 @@ class PrismaWrapper:
             )
         )
         self._original_prisma = original_prisma
+        self._engine_db_url: str | None = None
 
         # Per-connection knobs so the same wrapper can be used for the writer
         # (defaults: DATABASE_URL env, IAM endpoint from DATABASE_HOST/etc.,
@@ -582,13 +583,26 @@ class PrismaWrapper:
                 self.token_label,
                 e,
             )
+            return
+        verbose_proxy_logger.info(
+            "%sMinted a fresh %s before connecting, since the inherited one was about to expire",
+            self._log_prefix,
+            self.token_label,
+        )
+
+    def _engine_token_url(self) -> str | None:
+        # Another client in this worker (POST /global/spend/refresh builds one) can write a fresh token
+        # into the shared env var while this engine still holds the old one.
+        return self._engine_db_url if self._engine_db_url is not None else os.getenv(self._db_url_env_var)
 
     def is_connected(self) -> bool:
         return self._original_prisma.is_connected()
 
     async def connect(self, timeout: int | timedelta | None = None) -> None:
         self._refresh_inherited_token()
+        db_url: Final = os.getenv(self._db_url_env_var)
         await self._connect_prisma(self._original_prisma, timeout)
+        self._engine_db_url = db_url
         self._active_drain_tracker = self._instrument_prisma_client(self._original_prisma)
 
     @staticmethod
@@ -686,7 +700,7 @@ class PrismaWrapper:
             cannot spin the loop.
             Returns FALLBACK_REFRESH_INTERVAL_SECONDS if parsing fails.
         """
-        db_url: Final = os.getenv(self._db_url_env_var)
+        db_url: Final = self._engine_token_url()
         token: Final = self._extract_token_from_db_url(db_url)
         expiration_time: Final = self._parse_token_expiration(token)
 
@@ -893,6 +907,7 @@ class PrismaWrapper:
             self._original_prisma = Prisma()
 
         await self._connect_prisma(self._original_prisma)
+        self._engine_db_url = new_db_url
         self._active_drain_tracker = self._instrument_prisma_client(self._original_prisma)
         self._engine_generation += 1
 
@@ -935,6 +950,7 @@ class PrismaWrapper:
             self._expected_engine_deaths.add(old_engine_pid)
 
         self._original_prisma = replacement_prisma
+        self._engine_db_url = new_db_url
         self._active_drain_tracker = replacement_drain_tracker
         self._engine_generation += 1
 
@@ -1056,7 +1072,7 @@ class PrismaWrapper:
             # refreshed while we waited. Recreating again would needlessly kill
             # the engine that refresh just spawned (issue #29176), so coalesce
             # by skipping when the current token still has comfortable runway.
-            if self._token_refresh_not_needed(os.getenv(self._db_url_env_var)):
+            if self._token_refresh_not_needed(self._engine_token_url()):
                 verbose_proxy_logger.debug(
                     "%s%s still fresh; skipping redundant refresh.",
                     self._log_prefix,
@@ -1155,7 +1171,7 @@ class PrismaWrapper:
         original_attr = getattr(self._original_prisma, name)
 
         if self.iam_token_db_auth:
-            db_url: Final = os.getenv(self._db_url_env_var)
+            db_url: Final = self._engine_token_url()
 
             # Check if token is expired (should be rare if background task is running)
             if self.is_token_expired(db_url):
