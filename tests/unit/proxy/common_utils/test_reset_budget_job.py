@@ -790,6 +790,50 @@ def test_an_expiring_tier_leaves_unlinked_customers_alone(
     }
 
 
+def test_key_default_tiers_are_read_from_the_writer_not_the_replica(
+    reset_budget_job, mock_prisma_client, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A replica that has not yet seen a new key would report no key default, and the tier would
+    advance past the customers it should have reset."""
+    monkeypatch.setattr("litellm.max_end_user_budget_id", None)
+    mock_prisma_client.data["budget"] = [_budget_row(budget_id="key-tier", budget_duration="1d")]
+    writer: Final = MockDB()
+    writer.key_default_tiers = ["key-tier"]
+    mock_prisma_client.writer_db = writer
+
+    asyncio.run(reset_budget_job.reset_budget_for_litellm_budget_table())
+
+    assert mock_prisma_client.db.litellm_endusertable.find_many_calls[0]["where"]["OR"] == [
+        {"budget_id": {"in": ["key-tier"]}},
+        {"budget_id": None},
+    ]
+
+
+@pytest.mark.parametrize("fetch_order", [("tier-a", "tier-b"), ("tier-b", "tier-a")])
+def test_unlinked_customers_ride_the_same_key_default_tier_whatever_order_the_tiers_are_fetched_in(
+    rollover_enabled,
+    reset_budget_job,
+    mock_prisma_client,
+    monkeypatch: pytest.MonkeyPatch,
+    fetch_order: tuple[str, str],
+) -> None:
+    """A retried sweep that picked another tier would stamp another window and reset the same customers twice."""
+    monkeypatch.setattr("litellm.max_end_user_budget_id", None)
+    caps: Final = {"tier-a": 10.0, "tier-b": 20.0}
+    mock_prisma_client.data["budget"] = [
+        _budget_row(budget_id=tier, budget_duration="1d", max_budget=caps[tier]) for tier in fetch_order
+    ]
+    mock_prisma_client.db.key_default_tiers = ["tier-a", "tier-b"]
+    mock_prisma_client.db.litellm_endusertable.set_find_many_results([_unlinked_enduser("customer-spruce")])
+
+    asyncio.run(reset_budget_job.reset_budget_for_litellm_budget_table())
+
+    assert [write["where"]["spend"] for write in _enduser_writes(mock_prisma_client)] == [
+        {"gt": 0, "lte": 10.0},
+        {"gt": 10.0},
+    ]
+
+
 def test_enduser_reset_commits_in_pages_before_the_window_advances(reset_budget_job, mock_prisma_client):
     """Regression for #46404: one statement over every end user a tier gates
     reads the whole table and outlives the prisma client's 30s request timeout
@@ -5712,7 +5756,7 @@ async def test_reset_budget_endusers_are_zeroed_with_the_budget_window_advance(f
     )
 
     prisma_client: Final = MagicMock()
-    prisma_client.db.query_raw = AsyncMock(return_value=[])  # no key names a default end-user tier
+    prisma_client.writer_db.query_raw = AsyncMock(return_value=[])  # no key names a default end-user tier
 
     async def get_data_mock(
         *, table_name: str, query_type: str, reset_at: datetime, limit: int, expires: datetime | None = None
@@ -5775,7 +5819,7 @@ async def test_reset_budget_continues_other_categories_on_failure(frozen_reset_c
     )
 
     prisma_client: Final = MagicMock()
-    prisma_client.db.query_raw = AsyncMock(return_value=[])  # no key names a default end-user tier
+    prisma_client.writer_db.query_raw = AsyncMock(return_value=[])  # no key names a default end-user tier
 
     async def fake_get_data(
         *, table_name: str, query_type: str, reset_at: datetime, limit: int, expires: datetime | None = None
@@ -6233,7 +6277,7 @@ async def test_service_logger_endusers_success():
         return []
 
     prisma_client = MagicMock()
-    prisma_client.db.query_raw = AsyncMock(return_value=[])  # no key names a default end-user tier
+    prisma_client.writer_db.query_raw = AsyncMock(return_value=[])  # no key names a default end-user tier
     prisma_client.get_data = AsyncMock(side_effect=fake_get_data)
     prisma_client.update_data = AsyncMock()
     batch_calls = _wire_batcher_for_test(prisma_client)
@@ -6297,7 +6341,7 @@ async def test_service_logger_endusers_failure():
         return []
 
     prisma_client = MagicMock()
-    prisma_client.db.query_raw = AsyncMock(return_value=[])  # no key names a default end-user tier
+    prisma_client.writer_db.query_raw = AsyncMock(return_value=[])  # no key names a default end-user tier
     prisma_client.get_data = AsyncMock(side_effect=fake_get_data)
     prisma_client.update_data = AsyncMock()
     _wire_batcher_for_test(prisma_client, fail_commit=True)
@@ -6364,7 +6408,7 @@ async def test_reset_budget_for_litellm_team_members_called():
     prisma_client.get_data = AsyncMock(side_effect=fake_get_data)
     prisma_client.update_data = AsyncMock()
     prisma_client.db = MagicMock()
-    prisma_client.db.query_raw = AsyncMock(return_value=[])  # no key names a default end-user tier
+    prisma_client.writer_db.query_raw = AsyncMock(return_value=[])  # no key names a default end-user tier
     batch_calls = _wire_batcher_for_test(prisma_client)
     _wire_cascade_reads_for_test(prisma_client)
 

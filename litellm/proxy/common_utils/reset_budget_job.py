@@ -447,12 +447,13 @@ def _unlinked_enduser_tier(budget_ids: Sequence[str], key_default_tiers: frozens
     The proxy-wide default (litellm.max_end_user_budget_id) owns them whenever it is set, so a key's
     default tier resets them only on a proxy with no proxy-wide default or with the same tier as it.
     A key default is applied at request time and never stored on the customer, so its expiry resets
-    every unlinked customer, whichever key they spent through.
+    every unlinked customer, whichever key they spent through. Several due at once resolve to the
+    lowest id, not fetch order, so a retried sweep stamps the same window and skips the rows already reset.
     """
     proxy_default: Final = litellm.max_end_user_budget_id
     if proxy_default is not None:
         return proxy_default if proxy_default in budget_ids else None
-    return next((budget_id for budget_id in budget_ids if budget_id in key_default_tiers), None)
+    return min((budget_id for budget_id in budget_ids if budget_id in key_default_tiers), default=None)
 
 
 def _enduser_invalidation_where(budget_ids: Sequence[str], unlinked_tier: str | None) -> dict[str, object]:
@@ -1026,11 +1027,14 @@ class ResetBudgetJob:
         """The expiring tiers some key names as its ``end_user_budget_id``.
 
         Not read when a proxy-wide default is set, which owns the unlinked customers then.
+        Read from the writer like ``_closing_windows``: a replica lagging behind a new key would
+        let the tier advance past its customers.
         Raises on a failed read so the tiers stay due rather than advance past customers left unreset.
         """
         if litellm.max_end_user_budget_id is not None:
             return frozenset()
-        database: Final = cast("BudgetLimitsTransaction", self.prisma_client.db)  # cast-ok: typed raw query boundary
+        # cast-ok: typed raw query boundary
+        database: Final = cast("BudgetLimitsTransaction", self.prisma_client.writer_db)
         rows: Final = await self._with_db_retry(
             lambda: db_spanned(
                 "reset_budget_key_default_tiers",
