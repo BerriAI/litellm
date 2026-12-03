@@ -19,8 +19,8 @@ import queue
 import re
 import sys
 import threading
-from datetime import datetime, timedelta, timezone
 from collections.abc import Awaitable, Callable, Iterator, Mapping
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from types import MappingProxyType
 from typing import Final, cast
