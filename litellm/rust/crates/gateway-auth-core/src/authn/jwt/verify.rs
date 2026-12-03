@@ -760,18 +760,14 @@ fn malformed_key(error: jsonwebtoken::errors::Error) -> KeyError {
     }
 }
 
-/// Installs the provider jsonwebtoken verifies with for the whole process: AWS-LC's FIPS module in the fips build,
-/// where jsonwebtoken has two providers and picks neither. Err when another provider was installed first. The first
-/// call decides, and later calls return its result.
+/// Installs AWS-LC's FIPS module as the provider jsonwebtoken verifies with for the whole process, since the fips
+/// build has two providers and jsonwebtoken picks neither. The host calls it once at startup. Err when a provider was
+/// already installed.
 #[cfg(feature = "fips")]
 pub fn install_crypto_provider() -> Result<(), OtherJwtCryptoProvider> {
-    static INSTALLED: std::sync::OnceLock<Result<(), OtherJwtCryptoProvider>> =
-        std::sync::OnceLock::new();
-    *INSTALLED.get_or_init(|| {
-        jsonwebtoken::crypto::aws_lc::DEFAULT_PROVIDER
-            .install_default()
-            .map_err(|_| OtherJwtCryptoProvider)
-    })
+    jsonwebtoken::crypto::aws_lc::DEFAULT_PROVIDER
+        .install_default()
+        .map_err(|_| OtherJwtCryptoProvider)
 }
 
 /// Installs nothing: the default build has one provider, which jsonwebtoken picks itself.
@@ -812,7 +808,10 @@ fn without_leading_zeros(bytes: &[u8]) -> &[u8] {
 
 #[cfg(test)]
 mod tests {
-    use std::{collections::HashMap, sync::Mutex};
+    use std::{
+        collections::HashMap,
+        sync::{Mutex, Once},
+    };
 
     use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
     use jsonwebtoken::{EncodingKey, Header, crypto::rust_crypto, errors::ErrorKind};
@@ -1080,7 +1079,8 @@ z3POqharHd7mXhrNdEhmcRexhPXJqAeTnpACXtV2PeBXXVfQqzK+ApDygw81M7yf
     /// when Python imports it.
     #[fixture]
     fn settings() -> JwtSettings {
-        install_crypto_provider().unwrap();
+        static PROVIDER: Once = Once::new();
+        PROVIDER.call_once(|| install_crypto_provider().unwrap());
         JwtSettings {
             public_key_urls: vec![JWKS.to_owned()],
             ..JwtSettings::default()
