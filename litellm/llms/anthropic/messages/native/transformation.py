@@ -62,6 +62,7 @@ from ...common_utils import (
     strip_advisor_blocks_from_messages,
     strip_encrypted_reasoning_blocks_from_anthropic_messages,
     strip_unsignable_thinking_blocks_for_claude,
+    supports_per_turn_effort,
     tools_without_custom_field,
 )
 from .mid_conversation_system import (
@@ -299,7 +300,9 @@ class AnthropicMessagesConfig(BaseAnthropicMessagesConfig):
     ) -> Sequence[Mapping[str, object]]:
         if not has_beta_headers_config(self._resolved_provider):
             return messages
-        gated: Final = strip_beta_gated_system_messages(messages, frozenset(), drop_params=drop_params)
+        gated: Final = strip_beta_gated_system_messages(
+            messages, frozenset(), drop_params=drop_params, supports_per_turn_effort=False
+        )
         log_beta_gated_strips(gated.stripped, model=model, provider=self._resolved_provider)
         return _MESSAGE_MAPPINGS.validate_python(gated.messages) if gated.stripped else messages
 
@@ -516,7 +519,12 @@ class AnthropicMessagesConfig(BaseAnthropicMessagesConfig):
         )
 
     def _translate_reasoning_effort_to_anthropic(
-        self, model: str, optional_params: dict[str, object], max_tokens: int | None, custom_llm_provider: str
+        self,
+        model: str,
+        optional_params: dict[str, object],
+        max_tokens: int | None,
+        custom_llm_provider: str,
+        drop_params: bool = False,
     ) -> None:
         """Map OpenAI-style ``reasoning_effort`` to native Anthropic params.
 
@@ -544,6 +552,7 @@ class AnthropicMessagesConfig(BaseAnthropicMessagesConfig):
                 reasoning_effort=reasoning_effort,
                 model=model,
                 custom_llm_provider=custom_llm_provider,
+                drop_params=drop_params,
             )
         except _BadRequestError as e:
             raise AnthropicError(message=str(e.message), status_code=400)
@@ -560,7 +569,7 @@ class AnthropicMessagesConfig(BaseAnthropicMessagesConfig):
             return
 
         optional_params.setdefault("thinking", fitted_thinking)
-        if fitted_thinking.get("type") == "disabled":
+        if fitted_thinking.get("type") in ("disabled", "between_tools"):
             self._drop_clear_thinking_edits(optional_params, model, custom_llm_provider, max_tokens)
             return
         if AnthropicModelInfo.is_adaptive_thinking_model(model, custom_llm_provider):
@@ -769,15 +778,24 @@ class AnthropicMessagesConfig(BaseAnthropicMessagesConfig):
             optional_params=anthropic_messages_optional_request_params,  # pyright: ignore[reportUnknownArgumentType]  # the request params arrive as a bare dict
             max_tokens=max_tokens,
             custom_llm_provider=self._resolved_provider,
+            drop_params=getattr(litellm_params, "drop_params", None) is True,
         )
         if self._report_reasoning_drops:
             warn_non_string_reasoning_effort(requested_reasoning_effort, model)
 
-        AnthropicModelInfo.maybe_drop_disabled_thinking(
+        requested_thinking: Final = anthropic_messages_optional_request_params.get("thinking")  # pyright: ignore[reportUnknownMemberType, reportUnknownVariableType]  # the request params arrive as a bare dict
+        AnthropicModelInfo.map_disabled_thinking(
             model=model,
             optional_params=anthropic_messages_optional_request_params,
             custom_llm_provider=self._resolved_provider,
         )
+        if anthropic_messages_optional_request_params.get("thinking") != requested_thinking:  # pyright: ignore[reportUnknownMemberType]  # the request params arrive as a bare dict
+            self._drop_clear_thinking_edits(
+                optional_params=anthropic_messages_optional_request_params,  # pyright: ignore[reportUnknownArgumentType]  # the request params arrive as a bare dict
+                model=model,
+                custom_llm_provider=self._resolved_provider,
+                max_tokens=max_tokens,  # pyright: ignore[reportUnknownArgumentType]  # max_tokens is popped from the bare request dict
+            )
 
         dropped_budget: Final = AnthropicModelInfo.translate_legacy_thinking_for_adaptive_model_silently(
             model=model,
@@ -848,7 +866,7 @@ class AnthropicMessagesConfig(BaseAnthropicMessagesConfig):
             anthropic_messages_optional_request_params.get("thread")  # pyright: ignore[reportUnknownMemberType, reportUnknownArgumentType]  # the request params arrive as a bare dict
         ):
             messages = strip_advisor_blocks_from_messages(
-                messages, drop_params=getattr(litellm_params, "drop_params", None)
+                messages, drop_params=getattr(litellm_params, "drop_params", None), model=model
             )
 
         gated: Final = (
@@ -857,6 +875,7 @@ class AnthropicMessagesConfig(BaseAnthropicMessagesConfig):
                 anthropic_messages_optional_request_params,  # pyright: ignore[reportUnknownArgumentType]  # the base signature types this as a bare dict
                 messages,  # pyright: ignore[reportUnknownArgumentType]  # the base signature types this as a bare list
                 drop_params=getattr(litellm_params, "drop_params", None),
+                supports_per_turn_effort=supports_per_turn_effort(model, self._resolved_provider, litellm_params),
             )
             if self.strips_beta_gated_fields_from_final_headers()
             else unstripped_native_request(anthropic_messages_optional_request_params, messages)  # pyright: ignore[reportUnknownArgumentType]  # the base signature types these as bare dicts

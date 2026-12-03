@@ -16,6 +16,7 @@ from litellm.llms.openai_like.json_loader import SimpleProviderConfig
 from litellm.llms.openai_like.messages.transformation import (
     JSONProviderAnthropicMessagesConfig,
 )
+from litellm.types.router import GenericLiteLLMParams
 
 
 def _claude_code_payload(effort="medium", max_tokens=8192, **output_config_extra):
@@ -402,7 +403,25 @@ def test_reasoning_effort_none_keeps_clear_thinking_edit_exactly_when_the_model_
     result: Final = _transform(
         model,
         {"max_tokens": 8192, "reasoning_effort": "none", "context_management": {"edits": [CLEAR_THINKING_EDIT]}},
+        GenericLiteLLMParams(drop_params=True),
     )
 
     assert (result.get("thinking") == {"type": "disabled"}) is not keeps_edit
     assert result.get("context_management") == ({"edits": [CLEAR_THINKING_EDIT]} if keeps_edit else None)
+
+
+@pytest.mark.parametrize(
+    "params",
+    [
+        pytest.param({"reasoning_effort": "none"}, id="reasoning-effort-none"),
+        pytest.param({"thinking": {"type": "disabled"}}, id="disabled-thinking"),
+    ],
+)
+def test_between_tools_thinking_drops_clear_thinking_edit(params: dict[str, object]) -> None:
+    result: Final = _transform(
+        "claude-sonnet-5-5",
+        {"max_tokens": 8192, **params, "context_management": {"edits": [CLEAR_THINKING_EDIT, CLEAR_TOOL_USES_EDIT]}},
+    )
+
+    assert result["thinking"] == {"type": "between_tools"}
+    assert result["context_management"] == {"edits": [CLEAR_TOOL_USES_EDIT]}

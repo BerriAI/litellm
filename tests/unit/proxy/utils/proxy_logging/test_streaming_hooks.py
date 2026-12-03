@@ -10,6 +10,7 @@ Covers ``_wrap_streaming_iterator_with_enrichment``,
 from __future__ import annotations
 
 import asyncio
+import json
 from collections.abc import AsyncGenerator, AsyncIterator
 from datetime import datetime
 from typing import Any, Dict, Final, List
@@ -391,14 +392,13 @@ async def test_async_post_call_streaming_hook_invokes_per_chunk_callback(proxy_l
     cb = _Per()
     monkeypatch.setattr(litellm, "callbacks", [cb])
 
-    from litellm import ModelResponse
+    from litellm.types.utils import ModelResponseStream
 
-    fake_resp = ModelResponse(
+    fake_resp = ModelResponseStream(
         id="rid",
         choices=[{"index": 0, "delta": {"role": "assistant", "content": "hi"}, "finish_reason": None}],
         created=0,
         model="gpt-4o-mini",
-        object="chat.completion.chunk",
     )
     out = await proxy_logging.async_post_call_streaming_hook(
         data={},
@@ -417,14 +417,13 @@ async def test_async_post_call_streaming_hook_callback_error_raises(proxy_loggin
 
     monkeypatch.setattr(litellm, "callbacks", [_Per()])
 
-    from litellm import ModelResponse
+    from litellm.types.utils import ModelResponseStream
 
-    fake_resp = ModelResponse(
+    fake_resp = ModelResponseStream(
         id="rid",
         choices=[{"index": 0, "delta": {"role": "assistant", "content": "hi"}, "finish_reason": None}],
         created=0,
         model="gpt-4o-mini",
-        object="chat.completion.chunk",
     )
     with pytest.raises(RuntimeError):
         await proxy_logging.async_post_call_streaming_hook(
@@ -432,6 +431,49 @@ async def test_async_post_call_streaming_hook_callback_error_raises(proxy_loggin
             response=fake_resp,
             user_api_key_dict=make_user_api_key_auth(),
         )
+
+
+class _RecordsCheckedText(CustomLogger):
+    checked: tuple[str, ...] = ()
+
+    async def async_post_call_streaming_hook(self, user_api_key_dict: UserAPIKeyAuth, response: str) -> object:
+        self.checked = (*self.checked, response)
+        return None
+
+
+@pytest.mark.asyncio
+async def test_tool_call_chunks_after_text_do_not_ask_the_streaming_hook_about_the_same_text_again(
+    make_user_api_key_auth, monkeypatch
+):
+    from litellm.proxy.proxy_server import async_data_generator
+    from litellm.types.utils import Delta, ModelResponseStream, StreamingChoices
+
+    hook: Final = _RecordsCheckedText()
+    monkeypatch.setattr(litellm, "callbacks", [hook])
+    arguments: Final = ('{"city": ', '"Paris"', "}")
+
+    async def upstream() -> AsyncIterator[ModelResponseStream]:
+        yield ModelResponseStream(
+            choices=[StreamingChoices(index=0, delta=Delta(content="Let me look that up.", role="assistant"))]
+        )
+        for part in arguments:
+            yield ModelResponseStream(
+                choices=[
+                    StreamingChoices(
+                        index=0,
+                        delta=Delta(tool_calls=[{"index": 0, "type": "function", "function": {"arguments": part}}]),
+                    )
+                ]
+            )
+
+    served: Final = async_data_generator(upstream(), make_user_api_key_auth(), {})
+    frames: Final = [frame.decode() if isinstance(frame, bytes) else str(frame) async for frame in served]
+    events: Final = [json.loads(frame.removeprefix("data: ")) for frame in frames if frame.startswith("data: {")]
+
+    assert hook.checked == ("Let me look that up.",)
+    assert "".join(event["choices"][0]["delta"]["tool_calls"][0]["function"]["arguments"] for event in events[1:]) == (
+        "".join(arguments)
+    )
 
 
 # ---------------------------------------------------------------------------

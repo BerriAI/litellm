@@ -1667,7 +1667,7 @@ mod tests {
     struct Warnings(std::sync::mpsc::Sender<String>);
 
     impl litellm_tracing::Sink for Warnings {
-        fn enabled(&self, metadata: &litellm_tracing::Metadata<'_>) -> bool {
+        fn is_enabled(&self, metadata: &litellm_tracing::Metadata<'_>) -> bool {
             *metadata.level() == litellm_tracing::Level::WARN
         }
 
@@ -2057,7 +2057,7 @@ mod tests {
             body.params
                 .temperature
                 .as_ref()
-                .and_then(Recognized::known)
+                .and_then(Recognized::as_known)
                 .copied(),
             temperature
         );

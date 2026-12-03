@@ -170,7 +170,7 @@ async fn local_team_spend_preserves_the_roster_and_deadline_without_recreating_a
         Some(row(vec![member.clone(), peer], 2.5))
     );
     let Some(Value::Dict(compact)) = cache
-        .team_fields(None, &key, None, Some("a"))
+        .get_team_fields(None, &key, None, Some("a"))
         .await
         .unwrap()
     else {
@@ -683,7 +683,7 @@ async fn an_eviction_broadcast_drops_only_this_pods_copy_and_the_next_read_refil
     assert!(!this_pod.add_local_team_spend(&team_id("t1"), 1.0).unwrap());
     assert_eq!(
         this_pod
-            .team_fields(None, &team_id("t1"), None, None)
+            .get_team_fields(None, &team_id("t1"), None, None)
             .await
             .unwrap(),
         Some(team("new"))

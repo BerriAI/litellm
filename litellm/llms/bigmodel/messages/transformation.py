@@ -155,7 +155,12 @@ class BigModelMessagesConfig(OpenAILikeAnthropicMessagesConfig):
         )
 
     def _translate_reasoning_effort_to_anthropic(
-        self, model: str, optional_params: Mapping[str, object], max_tokens: int | None, custom_llm_provider: str
+        self,
+        model: str,
+        optional_params: Mapping[str, object],
+        max_tokens: int | None,
+        custom_llm_provider: str,
+        drop_params: bool = False,
     ) -> None:
         return None
 

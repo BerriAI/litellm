@@ -46,7 +46,7 @@ from litellm.proxy.spend_tracking.rust_spend_log_inputs import SpendLogCall, spe
 from litellm.proxy.spend_tracking.spend_tracking_utils import get_request_model_access_groups
 from litellm.redis.stores._route import post_call_request
 from litellm.responses.streaming_iterator import spawn_logging_task
-from litellm.rust_bridge._native import NativeSpendCounters, RustSpendLog, RustSpendLogWriter
+from litellm.rust_bridge._rust import RustSpendLog, RustSpendLogWriter, SpendCounters
 from litellm.rust_bridge.execution import Execution
 from litellm.types.proxy.auth.customer_hierarchy import (
     customer_budget_scopes_from_request,
@@ -246,18 +246,24 @@ class SpendLogHost:
             "chains_through_db": row is not None and _turn_chains_through_the_db(row, router),
         }
 
-    def after_write(self, request: Mapping[str, object]) -> None:
+    async def after_write(self, request: Mapping[str, object]) -> None:
         from litellm.proxy.proxy_server import prisma_client, proxy_logging_obj
 
+        writer: Final = proxy_logging_obj.db_spend_update_writer
+        row: Final = _written_row(request)
+        kwargs: Final = _row_kwargs(request.get("position"))
+        team_id: Final = _text(request.get("team_id"))
+        billable_cost: Final = _cost(request.get("billable_cost"))
+        await writer.record_ai_tool_spend(prisma_client, team_id, _text(row.get("user")), billable_cost, kwargs)
         _spawn(
-            proxy_logging_obj.db_spend_update_writer.record_after_ledger_row(
-                payload=_payload(_written_row(request)),
+            writer.record_after_ledger_row(
+                payload=_payload(row),
                 prisma_client=prisma_client,
-                kwargs=_row_kwargs(request.get("position")),
+                kwargs=kwargs,
                 completion_response=_response(),
                 hashed_token=_text(request.get("token")),
-                team_id=_text(request.get("team_id")),
-                billable_cost=_cost(request.get("billable_cost")),
+                team_id=team_id,
+                billable_cost=billable_cost,
                 spend_logs_kept=request.get("spend_logs_kept") is True,
                 claimed=request.get("claimed") is True,
             ),
@@ -270,15 +276,17 @@ class SpendLogHost:
         token: Final = _text(request.get("token"))
         end_user_id: Final = _text(request.get("end_user_id"))
         response_cost: Final = _cost(request.get("response_cost"))
+        user_id: Final = _text(request.get("user_id"))
+        team_id: Final = _text(request.get("team_id"))
         tags: Final = request.get("tags")
         max_budget: Final = request.get("end_user_max_budget")
         _spawn(
             update_cache(
                 token=token,
-                user_id=_text(request.get("user_id")),
+                user_id=user_id,
                 end_user_id=end_user_id,
                 response_cost=response_cost,
-                team_id=_text(request.get("team_id")),
+                team_id=team_id,
                 parent_otel_span=get_parent_otel_span_from_kwargs(dict(_row_kwargs(0))),
                 tags=None if tags is None else list(_texts(tags)),
             ),
@@ -412,7 +420,7 @@ class _OnRequestBatch:
         )
 
 
-def spend_logger(writer: RustSpendLogWriter, spend_counters: NativeSpendCounters) -> RustLogger:
+def spend_logger(writer: RustSpendLogWriter, spend_counters: SpendCounters) -> RustLogger:
     spend_log: Final = RustSpendLog(writer, spend_counters, _token_redactor())
     return rust_logger(
         _OnRequestBatch(spend_log, spend_log.callback()),
@@ -427,7 +435,7 @@ def rust_spend_loggers(prisma_client: object) -> RustLogger | None:
 
     writer: Final = rust_spend_log_writer(prisma_client)
     handle: Final = spend_counter_store.handle
-    if writer is None or not isinstance(handle, NativeSpendCounters):
+    if writer is None or not isinstance(handle, SpendCounters):
         verbose_proxy_logger.debug("Spend tracking - no Rust spend log writer, keeping the Python cost callback")
         return None
     return spend_logger(writer, handle)

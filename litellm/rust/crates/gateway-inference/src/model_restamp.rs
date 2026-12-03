@@ -73,16 +73,16 @@ impl<'a> ReportedModel<'a> {
         }
     }
 
-    /// `answer` naming the model. A complete answer names it unless a fallback served it. A
+    /// `output` naming the model. A complete answer names it unless a fallback served it. A
     /// stream names it in the event `stamp` picks, whether or not a fallback served it.
-    pub(crate) fn answer<A: NamesModel, H, E: Send + 'static>(
+    pub(crate) fn restamp<A: NamesModel, H, E: Send + 'static>(
         &self,
-        answer: RouteOutput<A, H, E>,
+        output: RouteOutput<A, H, E>,
         stamp: StampEvent,
     ) -> RouteOutput<A, H, E> {
-        match answer {
-            RouteOutput::Complete(answer) if self.fell_back => RouteOutput::Complete(answer),
-            RouteOutput::Complete(answer) => RouteOutput::Complete(answer.naming(self.requested)),
+        match output {
+            RouteOutput::Complete(body) if self.fell_back => RouteOutput::Complete(body),
+            RouteOutput::Complete(body) => RouteOutput::Complete(body.naming(self.requested)),
             RouteOutput::Stream { head, mut chunks } => {
                 chunks.push_stage(Stamping {
                     requested: self.requested.to_owned(),
@@ -196,15 +196,15 @@ mod tests {
         #[case] sent: Value,
         #[case] expected: Value,
     ) {
-        let answer: RouteOutput<MessagesBody, (), Broke> =
+        let output: RouteOutput<MessagesBody, (), Broke> =
             RouteOutput::Complete(MessagesBody::Unchecked(sent.as_object().cloned().unwrap()));
 
-        let answered = ReportedModel::of("public", &reported(fallbacks)).answer(answer, stamp);
+        let restamped = ReportedModel::of("public", &reported(fallbacks)).restamp(output, stamp);
 
-        let RouteOutput::Complete(answered) = answered else {
+        let RouteOutput::Complete(restamped) = restamped else {
             panic!("a complete answer came back as a stream");
         };
-        assert_eq!(serde_json::to_value(answered).unwrap(), expected);
+        assert_eq!(serde_json::to_value(restamped).unwrap(), expected);
     }
 
     #[derive(Debug, PartialEq)]
@@ -235,7 +235,7 @@ mod tests {
             )),
         };
         let RouteOutput::Stream { chunks, .. } =
-            ReportedModel::of("public", &reported(0)).answer(streamed, stamp)
+            ReportedModel::of("public", &reported(0)).restamp(streamed, stamp)
         else {
             panic!("a stream came back complete");
         };

@@ -16,7 +16,7 @@ use litellm_core_utils::exception_mapping_utils::{
 };
 use litellm_gateway_auth_core::{AuthzDenial, DeniedList};
 use litellm_inference::Error as InferenceError;
-use litellm_llms::base_llm::ocr::error::Error as OcrError;
+use litellm_llms::base_llm::ocr::error::{Error as OcrError, UpstreamResponse};
 use litellm_python_compat::{Value as PyValue, repr::repr};
 use litellm_router_core::{AttemptError, FailureKind};
 use litellm_standard_logging::{
@@ -54,14 +54,18 @@ impl CallFailure {
     /// The exception Python raises for a call that ended on `error`. `provider` is the provider
     /// of the deployment whose attempt raised it, else the one the call's model resolves to;
     /// `timeout` is that attempt's timeout.
-    pub(crate) fn raised(error: &Error, provider: Option<&str>, timeout: Option<Duration>) -> Self {
+    pub(crate) fn from_error(
+        error: &Error,
+        provider: Option<&str>,
+        timeout: Option<Duration>,
+    ) -> Self {
         let traceback = litellm_error::Report::new(error).to_string();
         let raised = Raised::of(error, provider, timeout, &traceback);
         let headers = match error {
             Error::Refused(refusal) => refusal.headers.clone(),
             other => other.provider_headers(),
         };
-        raised.logged(traceback, headers)
+        raised.into_call_failure(traceback, headers)
     }
 
     /// The exception a stream that was served raises when it breaks with `error` part way:
@@ -89,24 +93,24 @@ impl CallFailure {
             exception,
             error_str: None,
         };
-        raised.logged(traceback, headers)
+        raised.into_call_failure(traceback, headers)
     }
 
     /// The exception `anthropic_error_frame_exception` makes of a stream's `error` event, whose
-    /// `data` is `answer` and whose type answers with `status`: what `exception_type` maps an
+    /// data is `data` and whose type answers with `status`: what `exception_type` maps an
     /// Anthropic answer of that status to, its body the frame `json.dumps` writes again, raised
     /// with no traceback.
-    pub(crate) fn error_event(status: u16, answer: &str) -> Self {
+    pub(crate) fn error_event(status: u16, data: &str) -> Self {
         let original = OriginalException::Http {
             status,
-            body: error_frame_body(answer),
+            body: error_frame_body(data),
             headers: Vec::new(),
         };
         let raised = Raised {
             exception: provider_failure(&original, None, Some(ANTHROPIC), &[]),
             error_str: None,
         };
-        raised.logged(String::new(), Vec::new())
+        raised.into_call_failure(String::new(), Vec::new())
     }
 
     /// The payload's `error_information`, with `redact` (Python's `redact_string`) over what it
@@ -134,7 +138,7 @@ struct Raised {
 }
 
 impl Raised {
-    fn logged(self, traceback: String, headers: Vec<(String, String)>) -> CallFailure {
+    fn into_call_failure(self, traceback: String, headers: Vec<(String, String)>) -> CallFailure {
         let error_str = self
             .error_str
             .unwrap_or_else(|| self.exception.message.clone());
@@ -171,7 +175,7 @@ impl Raised {
                 raised_as(ExceptionClass::RouterRateLimit, "429", &refused.to_string())
             }
             Error::Routing(routing) => routing_failure(routing, provider, report),
-            Error::Refused(refusal) => return refused(refusal, provider),
+            Error::Refused(refusal) => return exception_for_refusal(refusal, provider),
             Error::InvalidBody(_) | Error::BodyTooLarge => raised_as(
                 ExceptionClass::ProxyException,
                 error.status().as_str(),
@@ -194,14 +198,14 @@ impl Raised {
 }
 
 /// `json.dumps({"type": "error", "error": {"type": error_type, "message": message}})` of the
-/// event `parse_anthropic_error_event` reads `answer` as, its message the type when it has none.
-fn error_frame_body(answer: &str) -> String {
-    let event: serde_json::Value = serde_json::from_str(answer).unwrap_or_default();
+/// event `parse_anthropic_error_event` reads `data` as, its message the type when it has none.
+fn error_frame_body(data: &str) -> String {
+    let event: serde_json::Value = serde_json::from_str(data).unwrap_or_default();
     let Some(error_type) = event
         .pointer("/error/type")
         .and_then(serde_json::Value::as_str)
     else {
-        return answer.to_owned();
+        return data.to_owned();
     };
     let message = event
         .pointer("/error/message")
@@ -218,7 +222,7 @@ fn error_frame_body(answer: &str) -> String {
             ]),
         ),
     ]);
-    litellm_python_compat::json::dumps(&frame).unwrap_or_else(|_| answer.to_owned())
+    litellm_python_compat::json::dumps(&frame).unwrap_or_else(|_| data.to_owned())
 }
 
 /// `ProxyErrorTypes.get_model_access_error_type_for_object` for the list that refused.
@@ -332,7 +336,7 @@ fn route_failure(
         },
     };
     let class = match &original {
-        OriginalException::Plain { .. } if route.declined().is_some() => classify_status(501),
+        OriginalException::Plain { .. } if route.as_declined().is_some() => classify_status(501),
         OriginalException::Plain { .. } if route.is_missing_credential() => {
             Some(PublicError::Authentication)
         }
@@ -344,7 +348,11 @@ fn route_failure(
 
 fn ocr_failure(ocr: &OcrError, provider: Option<&str>, report: &str) -> LoggedException {
     let (original, headers) = match ocr.upstream_response() {
-        Some((status, body, headers)) => {
+        Some(UpstreamResponse {
+            status,
+            body,
+            headers,
+        }) => {
             let headers: Vec<(String, String)> = headers
                 .iter()
                 .filter_map(|(name, value)| {
@@ -385,7 +393,7 @@ fn routing_failure(
     report: &str,
 ) -> LoggedException {
     if let Some(failure) = routing.attempt() {
-        let refused = routing.refused().is_some() && failure.kind == FailureKind::RateLimit;
+        let refused = routing.as_refused().is_some() && failure.kind == FailureKind::RateLimit;
         let names = (failure.names_provider && !refused)
             .then_some(provider)
             .flatten();
@@ -406,7 +414,7 @@ fn attempt_exception(
         .class_names()
         .first()
         .map_or(ExceptionClass::Exception, |name| {
-            ExceptionClass::named(name)
+            ExceptionClass::from_name(name)
         });
     let code = match failure.status_absent {
         true => String::new(),
@@ -425,7 +433,7 @@ fn attempt_exception(
 /// the call's model (`resolve_llm_provider_for_rate_limit`) and the limit that refused it, one
 /// that names its own `type` is the `ProxyException` the callback raised, and any other is the
 /// `HTTPException` it raised.
-fn refused(refusal: &Refusal, provider: Option<&str>) -> Raised {
+fn exception_for_refusal(refusal: &Refusal, provider: Option<&str>) -> Raised {
     let status = refusal.status.as_str();
     match refusal.kind.as_deref() {
         Some(PROXY_RATE_LIMIT_TYPE) => {
@@ -476,7 +484,7 @@ mod tests {
     }
 
     fn logged(error: &Error, provider: Option<&str>) -> (LoggedException, String) {
-        match CallFailure::raised(error, provider, None) {
+        match CallFailure::from_error(error, provider, None) {
             CallFailure::Raised {
                 exception,
                 error_str,
@@ -487,7 +495,7 @@ mod tests {
     }
 
     fn information(error: &Error, provider: Option<&str>) -> ErrorInformation {
-        CallFailure::raised(error, provider, None).error_information(str::to_owned)
+        CallFailure::from_error(error, provider, None).error_information(str::to_owned)
     }
 
     #[rstest]
@@ -634,7 +642,7 @@ mod tests {
         #[case] provider: Option<&str>,
         #[case] llm_provider: &str,
     ) {
-        let failure = CallFailure::raised(&limiter_refusal(), provider, None);
+        let failure = CallFailure::from_error(&limiter_refusal(), provider, None);
         assert_eq!(
             failure.error_information(str::to_owned),
             ErrorInformation {

@@ -61,7 +61,13 @@ from litellm._logging import verbose_router_logger
 from litellm.caching.dual_cache import DualCache
 from litellm.caching.in_memory_cache import InMemoryCache
 from litellm.constants import DEFAULT_MAX_LRU_CACHE_SIZE
-from litellm.cost_calculator import base_model_for_pricing, bedrock_profile_pricing, cost_map_key_declared_prices
+from litellm.cost_calculator import (
+    base_model_declares_rates,
+    base_model_for_pricing,
+    bedrock_profile_pricing,
+    cost_map_entry_prices_anything,
+    cost_map_key_declared_prices,
+)
 from litellm.litellm_core_utils.access_windows import access_windows_config_error
 from litellm.litellm_core_utils.aws_partition import contains_bedrock_arn
 from litellm.litellm_core_utils.core_helpers import (
@@ -101,6 +107,7 @@ from litellm.litellm_core_utils.routing_common_utils import (
     without_model_capability_flags,
 )
 from litellm.litellm_core_utils.routing_groups import apply_routing_group_priority
+from litellm.llms.bedrock.common_utils import is_bedrock_application_inference_profile_arn
 from litellm.llms.openai_like.json_loader import JSONProviderRegistry
 from litellm.llms.openai_like.model_info import MODEL_INFO_REFRESH_SECONDS
 from litellm.redis.stores.connection import connect
@@ -132,6 +139,7 @@ from litellm.types.router import (
     validate_litellm_params_strictly,
 )
 from litellm.types.utils import (
+    ABOVE_THRESHOLD_COST_KEY_PATTERN,
     DEPLOYMENT_SCOPED_TOKEN_LIMIT_FIELDS,
     SHARED_ONLY_WHEN_TRUE_CAPABILITY_FIELDS,
     CustomPricingLiteLLMParams,
@@ -156,7 +164,7 @@ if TYPE_CHECKING:
     from litellm.router_rust.steps.callbacks import OptionalChecks
     from litellm.router_rust.steps.prerouting import PreRoutingStrategies
     from litellm.router_strategy.budget_limiter import RouterBudgetLimiting
-    from litellm.rust_bridge._native import RouterCoreHandle
+    from litellm.rust_bridge._rust import RouterCoreHandle
     from litellm.types.utils import ModelInfo as ModelMapInfo
 
 # The PTU share teams and the team ceilings read so far.
@@ -454,6 +462,10 @@ def cost_map_backend_model(deployment: Deployment) -> str:
     params_base_model: Final = base_model_for_pricing(params.get("base_model"))
     if params_base_model:
         return params_base_model
+    return _invoked_cost_map_model(deployment, params)
+
+
+def _invoked_cost_map_model(deployment: Deployment, params: Mapping[str, object]) -> str:
     model: Final = deployment.litellm_params.model
     invoked_model: Final = params.get("model_id")
     if isinstance(invoked_model, str) and invoked_model and _bedrock_profile(params, model):
@@ -466,18 +478,62 @@ def cost_map_backend_model(deployment: Deployment) -> str:
     return model
 
 
+def warn_on_unpriced_bedrock_application_profile(deployment: Deployment) -> str | None:
+    model: Final = deployment.litellm_params.model
+    extra_params: Final = _LITELLM_PARAMS_ADAPTER.validate_python(deployment.litellm_params.model_extra or {})
+    profile_arn: Final = next(
+        (
+            candidate
+            for candidate in (model, extra_params.get("model_id"))
+            if isinstance(candidate, str) and is_bedrock_application_inference_profile_arn(candidate)
+        ),
+        None,
+    )
+    if profile_arn is None:
+        return None
+    params: Final = _LITELLM_PARAMS_ADAPTER.validate_python(deployment.litellm_params.model_dump(exclude_none=True))
+    if not _bedrock_profile(params, model):
+        return None
+    params_base_model: Final = params.get("base_model")
+    base_model_field, billed_base_model = (
+        ("litellm_params.base_model", params_base_model)
+        if isinstance(params_base_model, str) and params_base_model
+        else ("model_info.base_model", deployment.model_info.base_model)
+    )
+    billed_model: Final = base_model_for_pricing(billed_base_model) or _invoked_cost_map_model(deployment, params)
+    if base_model_declares_rates(billed_model, "bedrock"):
+        return None
+    custom_pricing: Final = {
+        field: value
+        for field in CustomPricingLiteLLMParams.model_fields
+        if (value := params.get(field, deployment.model_info.get(field))) is not None
+    }
+    if cost_map_entry_prices_anything(custom_pricing):
+        return None
+    model_name: Final = deployment.model_info.team_public_model_name or deployment.model_name
+    warning: Final = (
+        f"Deployment '{model_name}' calls the Bedrock application inference profile '{profile_arn}' with no "
+        f"{base_model_field} that litellm can price. The profile ARN does not name a model, so litellm records $0 "
+        f"spend for these calls. Set {base_model_field} to the cost map id of the model the profile was copied "
+        "from, such as us.<model id> for a copy of a cross-region inference profile, to track their cost. "
+        "base_model also decides which request params litellm sends for that model."
+    )
+    verbose_router_logger.warning(warning)
+    return warning
+
+
 def deployment_model_cost_payload(host: "PythonHost", deployment: Deployment) -> Mapping[str, object]:
     """The ``model_info`` a deployment contributes to ``litellm.model_cost``
     (``_deployment_model_cost_payload``): its model_info, its custom pricing, then the inherited rates."""
     declared: Final = dict(_MODEL_INFO_ADAPTER.validate_python(deployment.model_info.model_dump(exclude_none=True)))
+    params: Final = _LITELLM_PARAMS_ADAPTER.validate_python(deployment.litellm_params.model_dump(exclude_none=True))
     custom_pricing: Final = {
         field: value
-        for field in CustomPricingLiteLLMParams.model_fields
-        if (value := deployment.litellm_params.get(field)) is not None
+        for field, value in params.items()
+        if field in CustomPricingLiteLLMParams.model_fields or ABOVE_THRESHOLD_COST_KEY_PATTERN.search(field)
     }
     backend_model: Final = cost_map_backend_model(deployment)
     provider: Final = deployment.model_info.pricing_provider or deployment.litellm_params.custom_llm_provider
-    params: Final = _LITELLM_PARAMS_ADAPTER.validate_python(deployment.litellm_params.model_dump(exclude_none=True))
     priced: Final = {**declared, **custom_pricing}
     profile_backend: Final = bool(
         params.get("model_id")
@@ -764,6 +820,16 @@ def _duplicate_of(step: Mapping[str, object], entry: _BuildEntry) -> bool:
     """Whether the entry's declared id is declared twice in its list: a retried entry keeps the
     answer its first build had."""
     return entry.duplicate if entry.duplicate is not None else step.get("duplicate_id") is True
+
+
+def escaped_lone_surrogate_name(name: object) -> str | None:
+    if not isinstance(name, str) or name.isascii():
+        return None
+    try:
+        _ = name.encode()
+    except UnicodeEncodeError:
+        return name.encode(errors="backslashreplace").decode()
+    return None
 
 
 def _index_key(value: object) -> str | None:
@@ -1381,6 +1447,7 @@ class HostRegistry(HostModelInfo):
                 deployment.model_info["supported_environments"],
             )
             return None
+        warn_on_unpriced_bedrock_application_profile(deployment)
         for pattern in deployment.litellm_params.tag_regex or []:
             try:
                 re.compile(pattern)
@@ -1407,6 +1474,7 @@ class HostRegistry(HostModelInfo):
         warn_on_unenforced_endpoint_flag(
             model_name=deployment.model_name, model_info=deployment.model_info.model_dump()
         )
+        warn_on_unpriced_bedrock_application_profile(deployment)
         served: Final = with_admin_api_key_secret_reference(without_model_capability_flags(deployment))
         build.pending = served  # rebind-ok: the build's state, which each step advances
         build.stored = served.to_json(exclude_none=True)  # rebind-ok: the build's state, which each step advances
@@ -2108,6 +2176,8 @@ class HostRegistry(HostModelInfo):
     def _core_get_model_list(
         self, model_name: str | None = None, team_id: str | None = None
     ) -> list[UntypedEntry] | None:  # mutable-ok: a fresh list, as get_model_list returns
+        if escaped_lone_surrogate_name(model_name) is not None:
+            return []
         with self._deployment_index_lock:
             if model_name is not None and _index_key(model_name) is None:
                 # No index holds it, so `_get_wildcard_deployments` reads it: what the pattern routers raise.
@@ -2203,12 +2273,12 @@ class HostRegistry(HostModelInfo):
             if deployment is not None and deployment.model_name:
                 return deployment.model_name
             return model_id
-        listed, serving, raw = handle.lookup_name_serving(model_id, self._list_scope(None))
+        serving, raw = handle.lookup_name_serving(model_id, self._list_scope(None))
         self._raise_at(raw)
-        if not listed:
+        if not serving.listed:
             return None
-        if serving is not None:
-            return serving
+        if serving.name is not None:
+            return serving.name
         if self._core_is_recognized_model(model_id):
             return model_id
         if custom_llm_provider is None:
