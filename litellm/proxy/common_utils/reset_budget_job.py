@@ -1033,8 +1033,8 @@ class ResetBudgetJob:
         """
         if litellm.max_end_user_budget_id is not None:
             return frozenset()
-        # cast-ok: typed raw query boundary
-        database: Final = cast("BudgetLimitsTransaction", self.prisma_client.writer_db)
+        writer: Final = self.prisma_client.writer_db
+        database: Final = cast("BudgetLimitsTransaction", writer)  # cast-ok: typed raw query boundary
         rows: Final = await self._with_db_retry(
             lambda: db_spanned(
                 "reset_budget_key_default_tiers",
