@@ -802,24 +802,24 @@ async fn settled_guardrail_cost(
     resource: Ulid,
     (attached_role, cost): (&str, &str),
 ) {
-    sqlx::query(
+    sqlx::query!(
         "INSERT INTO spend_events
            (event_at, event_id, operation_id, request_id, attempt_index, part_index, slot, role,
             attached_role, origin, org_id, team_id, resource_kind, resource_id, charge_policy,
             status, catalog_version_id, overrides_revision, cost, price_missing, detail,
             cost_breakdown)
          VALUES (now(), $1, $2, $3, 0, 0, 1, 'attached', $4, 'user', $5, $6, 'guardrail', $7,
-                 'billable', 'settled', $8, 0, $9::numeric, false, '{}', '{}')",
+                 'billable', 'settled', $8, 0, $9::text::numeric, false, '{}', '{}')",
+        Uuid::from(Ulid::new()),
+        Uuid::from(Ulid::new()),
+        Uuid::from(request.ulid()),
+        attached_role,
+        Uuid::from(site.a.org),
+        Uuid::from(site.a.team),
+        Uuid::from(resource),
+        Uuid::from(Ulid::new()),
+        cost,
     )
-    .bind(Uuid::from(Ulid::new()))
-    .bind(Uuid::from(Ulid::new()))
-    .bind(Uuid::from(request.ulid()))
-    .bind(attached_role)
-    .bind(Uuid::from(site.a.org))
-    .bind(Uuid::from(site.a.team))
-    .bind(Uuid::from(resource))
-    .bind(Uuid::from(Ulid::new()))
-    .bind(cost)
     .execute(&site.pool)
     .await
     .unwrap();
@@ -854,10 +854,10 @@ async fn result_rows_carry_what_the_ledger_settled_for_the_check() {
         let cost = |request: RequestId| {
             let pool = site.pool.clone();
             async move {
-                sqlx::query_scalar::<_, rust_decimal::Decimal>(
-                    "SELECT cost FROM guardrail_results WHERE request_id = $1",
+                sqlx::query_scalar!(
+                    r#"SELECT cost AS "cost!: rust_decimal::Decimal" FROM guardrail_results WHERE request_id = $1"#,
+                    Uuid::from(request.ulid()),
                 )
-                .bind(Uuid::from(request.ulid()))
                 .fetch_one(&pool)
                 .await
                 .unwrap()
