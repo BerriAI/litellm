@@ -232,7 +232,8 @@ RUN mkdir /tmp/liteadmin && tar xzf /tmp/liteadmin.tar.gz --strip-components=1 -
     uv venv /opt/liteadmin --python python3.13 && \
     uv pip install --python /opt/liteadmin/bin/python --require-hashes -r /tmp/liteadmin/requirements.txt \
         --override /tmp/liteadmin-overrides.txt && \
-    uv pip install --python /opt/liteadmin/bin/python --no-deps /tmp/liteadmin
+    uv pip install --python /opt/liteadmin/bin/python --no-deps /tmp/liteadmin && \
+    uv pip check --python /opt/liteadmin/bin/python
 
 # Runtime stage
 FROM $LITELLM_RUNTIME_IMAGE AS runtime-os-standard
