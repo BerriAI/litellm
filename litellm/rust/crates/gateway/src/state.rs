@@ -99,16 +99,18 @@ impl AppState {
         let database_unread = matches!(connected, db::Connected::Unread);
         let connected = connected.pools();
         let auth_cache = Arc::new(auth_cache(config, &redis, system_clock()));
+        let batch_write_at = periodic::batch_write_at(&config.general_settings, environment);
         let spend_logs = connected.as_ref().map(|(_, repositories)| {
             Arc::new(SpendLog::start(
                 repositories,
                 &redis,
                 &variables,
+                batch_write_at,
                 auth_cache.clone(),
             ))
         });
         let flushes = FlushSupervisor::default();
-        let metrics = Metrics::new(&*resources.environment, &variables)?;
+        let metrics = Metrics::new(&*resources.environment, &variables, config)?;
         let mcp_servers = match &connected {
             Some((_, repositories)) => {
                 Box::pin(McpServers::read(
@@ -142,7 +144,7 @@ impl AppState {
                 let flush = gateway_requests_flush(
                     requests.clone(),
                     GatewayRequestRepository::new(repositories.clone()),
-                    environment,
+                    batch_write_at,
                 );
                 let spend_counters = spend_logs.spend_counters().clone();
                 let auth_store =
@@ -260,10 +262,10 @@ impl AppState {
 fn gateway_requests_flush(
     requests: Arc<GatewayRequests>,
     repository: GatewayRequestRepository,
-    environment: &Environment,
+    batch_write_at: Duration,
 ) -> PeriodicJob {
     let repository = Arc::new(repository);
-    PeriodicJob::start(periodic::batch_write_interval(environment), move || {
+    PeriodicJob::start(periodic::batch_write_interval(batch_write_at), move || {
         let (requests, repository) = (requests.clone(), repository.clone());
         async move { requests.flush(&repository).await }
     })
@@ -550,6 +552,52 @@ mod tests {
             (held == (Some(Number::Float(0.0)), Some(Number::Float(0.0)))).then_some(())
         })
         .await;
+        state.close().await;
+    }
+
+    #[rstest]
+    #[case::default("", 90)]
+    #[case::configured("  proxy_batch_write_at: 60\n", 190)]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_committed_spend_counter_outlives_the_batch_write_that_holds_its_charges(
+        #[case] batch_write_at: &str,
+        #[case] ttl_seconds: u64,
+    ) {
+        let held = Held::start().await;
+        let redis = RedisServer::start().await.unwrap();
+        let config = Config::from_yaml(&format!(
+            "general_settings:\n  database_url: {}\n{batch_write_at}  coordination_redis:\n    host: 127.0.0.1\n    port: {}\n",
+            held.url(),
+            redis.port()
+        ))
+        .unwrap();
+        let state = AppState::build(&config, &Environment::default())
+            .await
+            .unwrap();
+        let counters = state.spend_logs.as_ref().unwrap().spend_counters().clone();
+        let committed = SpendCounter::Team {
+            team_id: "t".to_owned(),
+            window: None,
+        }
+        .committed_twin()
+        .unwrap();
+
+        counters
+            .increment(&committed, Number::Float(1.0))
+            .await
+            .unwrap();
+
+        let remaining: u64 = redis
+            .cli(&["TTL", &committed.key()])
+            .await
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        assert!(
+            (ttl_seconds - 5..=ttl_seconds).contains(&remaining),
+            "{remaining}s left"
+        );
         state.close().await;
     }
 }

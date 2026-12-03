@@ -1129,7 +1129,7 @@ def test_spec_client_discovers_the_aggregate_authorization_server_and_signs_in_t
         assert started.status_code == 303, started.text
         connect_location: Final = urlsplit(started.headers["location"])
         assert (
-            connect_location.scheme + "://" + connect_location.netloc + connect_location.path == f"{base}/ui/connect"
+            connect_location.scheme + "://" + connect_location.netloc + connect_location.path == f"{base}/ui/connect/"
         ), started.headers["location"]
         connect_flow: Final = parse_qs(connect_location.query)["connect_flow"][0]
         flow_cookie: Final = f"mcp_connect_flow_{connect_flow}"
@@ -1239,7 +1239,7 @@ def test_per_server_resource_scopes_the_session_bearer_to_the_named_server(gatew
         assert started.status_code == 303, started.text
         connect_location: Final = urlsplit(started.headers["location"])
         assert (
-            connect_location.scheme + "://" + connect_location.netloc + connect_location.path == f"{base}/ui/connect"
+            connect_location.scheme + "://" + connect_location.netloc + connect_location.path == f"{base}/ui/connect/"
         ), started.headers["location"]
         connect_flow: Final = parse_qs(connect_location.query)["connect_flow"][0]
         flow_cookie: Final = f"mcp_connect_flow_{connect_flow}"
