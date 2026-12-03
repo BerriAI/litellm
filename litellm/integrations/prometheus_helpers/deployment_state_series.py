@@ -76,11 +76,12 @@ def known_cooldown_running(history: SeriesHistory, now: float) -> bool:
 
 class DeploymentStateSeriesTracker:
     """
-    A cooldown marks each series written since the last success, as its config labels can differ from the request
-    labels. Until the cooldown's known length has passed, a success leaves them at 2 and a failure reads 2. After it,
-    a failure reads 1 and the next success clears them. A cooldown with no known length lasts until the next success.
-    A series pushed out of a cooldown's marks reads 1, like a failure outside one. Serving deployments are capped, and
-    a cooling deployment is kept until its next success.
+    A cooldown marks the series it is reported on, labeled from the config with the model group name, and each
+    series written since the last success, as the request labels can differ from the config labels. Until the
+    cooldown's known length has passed, a success leaves them at 2 and a failure reads 2. After it, a failure reads
+    1 and the next success clears them. A cooldown with no known length lasts until the next success. A series
+    pushed out of a cooldown's marks reads 1, like a failure outside one. Serving deployments are capped, and a
+    cooling deployment is kept until its next success.
     """
 
     def __init__(
@@ -126,7 +127,7 @@ class DeploymentStateSeriesTracker:
     def complete_outage(self, derived_from_config: DeploymentStateSeries) -> None:
         with self._lock:
             history: Final = self._history(derived_from_config.model_id)
-            marked: Final = history.written or (derived_from_config,)
+            marked: Final = including(history.written, derived_from_config)
             self._write_all(DeploymentState.COMPLETE_OUTAGE, marked)
             self._remember(derived_from_config.model_id, CoolingDown(written=marked, ends_at=math.inf))
 

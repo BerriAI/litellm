@@ -75,6 +75,7 @@ def test_a_deployment_is_remembered_until_more_than_the_cap_of_deployments_were_
     assert gauge == {
         **{request_series(f"dep-{index}"): HEALTHY for index in range(1, MAX_TRACKED_DEPLOYMENTS)},
         request_series("dep-0"): COMPLETE_OUTAGE,
+        config_series("dep-0"): COMPLETE_OUTAGE,
     }
 
 
@@ -92,6 +93,7 @@ def test_the_deployment_unused_for_longest_is_forgotten_first() -> None:
     assert gauge == {
         **{request_series(f"dep-{index}"): HEALTHY for index in range(MAX_TRACKED_DEPLOYMENTS - 1)},
         request_series("busy"): COMPLETE_OUTAGE,
+        config_series("busy"): COMPLETE_OUTAGE,
         request_series("newest"): HEALTHY,
         config_series("dep-0"): COMPLETE_OUTAGE,
     }
@@ -108,6 +110,7 @@ def test_a_cooldown_marks_only_the_most_recent_series_of_a_deployment() -> None:
     assert gauge == {
         **{series: PARTIAL_OUTAGE for series in failing[:-MAX_SERIES_PER_DEPLOYMENT]},
         **{series: COMPLETE_OUTAGE for series in failing[-MAX_SERIES_PER_DEPLOYMENT:]},
+        config_series("dep-1"): COMPLETE_OUTAGE,
     }
 
 
@@ -120,7 +123,7 @@ def test_repeated_failures_of_one_series_do_not_push_another_series_out_of_the_c
 
     tracker.complete_outage(config_series("dep-1"))
 
-    assert gauge == {first: COMPLETE_OUTAGE, repeating: COMPLETE_OUTAGE}
+    assert gauge == {first: COMPLETE_OUTAGE, repeating: COMPLETE_OUTAGE, config_series("dep-1"): COMPLETE_OUTAGE}
 
 
 def test_a_success_under_a_new_label_clears_every_series_a_full_cooldown_marked() -> None:
@@ -133,7 +136,7 @@ def test_a_success_under_a_new_label_clears_every_series_a_full_cooldown_marked(
 
     tracker.healthy(recovered)
 
-    assert gauge == {**{series: HEALTHY for series in failing}, recovered: HEALTHY}
+    assert gauge == {**{series: HEALTHY for series in failing}, recovered: HEALTHY, config_series("dep-1"): HEALTHY}
 
 
 def test_no_series_stays_at_two_after_recovery_when_a_cooldown_saw_more_labels_than_it_tracks() -> None:
@@ -146,7 +149,11 @@ def test_no_series_stays_at_two_after_recovery_when_a_cooldown_saw_more_labels_t
 
     tracker.healthy(labels[-1])
 
-    assert gauge == {labels[0]: PARTIAL_OUTAGE, **{series: HEALTHY for series in labels[1:]}}
+    assert gauge == {
+        **{series: PARTIAL_OUTAGE for series in labels[:2]},
+        **{series: HEALTHY for series in labels[2:]},
+        config_series("dep-1"): HEALTHY,
+    }
 
 
 def test_a_series_dropped_during_a_cooldown_stays_at_one_through_a_second_cooldown() -> None:
@@ -159,7 +166,11 @@ def test_a_series_dropped_during_a_cooldown_stays_at_one_through_a_second_cooldo
 
     tracker.complete_outage(config_series("dep-1"))
 
-    assert gauge == {labels[0]: PARTIAL_OUTAGE, **{series: COMPLETE_OUTAGE for series in labels[1:]}}
+    assert gauge == {
+        **{series: PARTIAL_OUTAGE for series in labels[:2]},
+        **{series: COMPLETE_OUTAGE for series in labels[2:]},
+        config_series("dep-1"): COMPLETE_OUTAGE,
+    }
 
 
 def test_failures_beyond_the_series_cap_outside_a_cooldown_leave_the_older_series_at_one() -> None:
@@ -228,7 +239,7 @@ def test_the_oldest_cooldown_still_clears_every_series_it_marked_after_more_than
             request_series("dep-1"),
             DeploymentStateSeriesTracker.complete_outage,
             config_series("dep-1"),
-            {request_series("dep-1"): COMPLETE_OUTAGE},
+            {request_series("dep-1"): COMPLETE_OUTAGE, config_series("dep-1"): COMPLETE_OUTAGE},
             id="cooldown_waits_for_a_success_write",
         ),
         pytest.param(
@@ -246,7 +257,7 @@ def test_the_oldest_cooldown_still_clears_every_series_it_marked_after_more_than
             request_series("dep-1"),
             DeploymentStateSeriesTracker.complete_outage,
             config_series("dep-1"),
-            {request_series("dep-1"): COMPLETE_OUTAGE},
+            {request_series("dep-1"): COMPLETE_OUTAGE, config_series("dep-1"): COMPLETE_OUTAGE},
             id="cooldown_waits_for_a_failure_write",
         ),
         pytest.param(
@@ -333,11 +344,11 @@ def test_a_failure_after_the_cooldown_ended_is_a_partial_outage_on_every_series_
 
     tracker.partial_outage(chat)
 
-    assert gauge == {chat: PARTIAL_OUTAGE, streaming: PARTIAL_OUTAGE}
+    assert gauge == {chat: PARTIAL_OUTAGE, streaming: PARTIAL_OUTAGE, config_series("dep-1"): PARTIAL_OUTAGE}
 
     tracker.healthy(chat)
 
-    assert gauge == {chat: HEALTHY, streaming: HEALTHY}
+    assert gauge == {chat: HEALTHY, streaming: HEALTHY, config_series("dep-1"): HEALTHY}
 
 
 @pytest.mark.parametrize(
@@ -362,7 +373,11 @@ def test_a_series_pushed_out_of_a_cooldowns_marks_reads_one(
 
     tracker.partial_outage(labels[-1])
 
-    assert gauge == {labels[0]: PARTIAL_OUTAGE, **{series: still_marked for series in labels[1:]}}
+    assert gauge == {
+        **{series: PARTIAL_OUTAGE for series in labels[:2]},
+        **{series: still_marked for series in labels[2:]},
+        config_series("dep-1"): still_marked,
+    }
 
 
 def test_a_failure_before_the_cooldown_ended_keeps_every_series_the_cooldown_marked_at_two() -> None:
@@ -371,7 +386,7 @@ def test_a_failure_before_the_cooldown_ended_keeps_every_series_the_cooldown_mar
 
     tracker.partial_outage(chat)
 
-    assert gauge == {chat: COMPLETE_OUTAGE, streaming: COMPLETE_OUTAGE}
+    assert gauge == {chat: COMPLETE_OUTAGE, streaming: COMPLETE_OUTAGE, config_series("dep-1"): COMPLETE_OUTAGE}
 
 
 def test_a_success_before_the_cooldown_ended_leaves_every_series_the_cooldown_marked_at_two() -> None:
@@ -380,12 +395,12 @@ def test_a_success_before_the_cooldown_ended_leaves_every_series_the_cooldown_ma
 
     tracker.healthy(chat)
 
-    assert gauge == {chat: COMPLETE_OUTAGE, streaming: COMPLETE_OUTAGE}
+    assert gauge == {chat: COMPLETE_OUTAGE, streaming: COMPLETE_OUTAGE, config_series("dep-1"): COMPLETE_OUTAGE}
 
     clock.now = 5.0
     tracker.healthy(chat)
 
-    assert gauge == {chat: HEALTHY, streaming: HEALTHY}
+    assert gauge == {chat: HEALTHY, streaming: HEALTHY, config_series("dep-1"): HEALTHY}
 
 
 def test_a_success_under_a_new_label_before_the_cooldown_ended_writes_nothing() -> None:
@@ -395,7 +410,7 @@ def test_a_success_under_a_new_label_before_the_cooldown_ended_writes_nothing() 
 
     tracker.healthy(cached)
 
-    assert gauge == {chat: COMPLETE_OUTAGE, streaming: COMPLETE_OUTAGE}
+    assert gauge == {chat: COMPLETE_OUTAGE, streaming: COMPLETE_OUTAGE, config_series("dep-1"): COMPLETE_OUTAGE}
 
 
 def test_a_success_clears_a_cooldown_with_no_known_length() -> None:
@@ -403,7 +418,7 @@ def test_a_success_clears_a_cooldown_with_no_known_length() -> None:
 
     tracker.healthy(chat)
 
-    assert gauge == {chat: HEALTHY, streaming: HEALTHY}
+    assert gauge == {chat: HEALTHY, streaming: HEALTHY, config_series("dep-1"): HEALTHY}
 
 
 def test_a_cooldown_with_no_known_length_lasts_until_the_next_success() -> None:
@@ -412,7 +427,7 @@ def test_a_cooldown_with_no_known_length_lasts_until_the_next_success() -> None:
 
     tracker.partial_outage(chat)
 
-    assert gauge == {chat: COMPLETE_OUTAGE, streaming: COMPLETE_OUTAGE}
+    assert gauge == {chat: COMPLETE_OUTAGE, streaming: COMPLETE_OUTAGE, config_series("dep-1"): COMPLETE_OUTAGE}
 
 
 def test_a_new_cooldown_after_an_ended_one_marks_the_same_series_again() -> None:
@@ -424,12 +439,12 @@ def test_a_new_cooldown_after_an_ended_one_marks_the_same_series_again() -> None
     tracker.cooldown_lasts("dep-1", 5.0)
     tracker.partial_outage(chat)
 
-    assert gauge == {chat: COMPLETE_OUTAGE, streaming: COMPLETE_OUTAGE}
+    assert gauge == {chat: COMPLETE_OUTAGE, streaming: COMPLETE_OUTAGE, config_series("dep-1"): COMPLETE_OUTAGE}
 
     clock.now = 10.0
     tracker.healthy(chat)
 
-    assert gauge == {chat: HEALTHY, streaming: HEALTHY}
+    assert gauge == {chat: HEALTHY, streaming: HEALTHY, config_series("dep-1"): HEALTHY}
 
 
 def test_a_cooldown_length_for_a_deployment_that_is_not_cooling_down_changes_nothing() -> None:

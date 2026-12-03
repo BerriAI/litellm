@@ -30,7 +30,7 @@ from litellm.redis.stores.router_cooldowns import RouterCooldowns, RouterCooldow
 from litellm.router_api import RoutingContext
 from litellm.router_utils import cooldown_callbacks
 from litellm.router_utils.cooldown_cache import CooldownCache, CooldownCacheValue
-from litellm.router_utils.cooldown_callbacks import resolved_model_and_provider, router_cooldown_event_callback
+from litellm.router_utils.cooldown_callbacks import router_cooldown_event_callback
 from litellm.router_utils.cooldown_handlers import (
     _get_deployment_cooldown_policy,
     _has_explicit_allowed_fails_policy_for_exception,
@@ -1387,7 +1387,7 @@ async def test_deployment_state_returns_to_healthy_after_cooldown_when_group_nam
     await fire_cooldown_event_with_the_router_cooldown_stored(
         router, monkeypatch, exception_status=404, cooldown_time=5.0, stored_length=5.0
     )
-    assert deployment_state_values("dep-1") == [2.0]
+    assert deployment_state_values("dep-1") == [2.0, 2.0]
 
     clock.now = 4.9
     await router.acompletion(model="prod-chat", messages=[{"role": "user", "content": "hi"}], **request_params)
@@ -1397,26 +1397,21 @@ async def test_deployment_state_returns_to_healthy_after_cooldown_when_group_nam
     await router.acompletion(model="prod-chat", messages=[{"role": "user", "content": "hi"}], **request_params)
     await await_scheduled_success_logging()
 
-    assert during_cooldown == [2.0]
-    assert deployment_state_values("dep-1") == [0.0]
+    assert during_cooldown == [2.0, 2.0]
+    assert deployment_state_values("dep-1") == [0.0, 0.0]
 
 
 @pytest.mark.parametrize(
-    ("model_params", "expected_model_and_provider"),
+    "model_params",
     [
-        pytest.param({"model": "openai/gpt-5.4-mini"}, ("gpt-5.4-mini", "openai"), id="provider_prefix_is_stripped"),
-        pytest.param(
-            {"model": "private-model", "custom_llm_provider": "openai"},
-            ("private-model", "openai"),
-            id="explicit_provider",
-        ),
+        pytest.param({"model": "openai/gpt-5.4-mini"}, id="provider_prefix"),
+        pytest.param({"model": "private-model", "custom_llm_provider": "openai"}, id="explicit_provider"),
     ],
 )
 @pytest.mark.usefixtures("_vcr_outcome_gate", "setup_and_teardown", "isolated_prometheus_registry")
 @pytest.mark.asyncio
-async def test_cooldown_without_request_history_labels_the_state_with_the_resolved_model_and_provider(
+async def test_cooldown_without_request_history_labels_the_state_with_the_model_group_and_provider(
     model_params: dict[str, str],
-    expected_model_and_provider: tuple[str, str],
     monkeypatch: pytest.MonkeyPatch,
     deployment_state_samples: Callable[[str], list[Sample]],
 ) -> None:
@@ -1439,11 +1434,7 @@ async def test_cooldown_without_request_history_labels_the_state_with_the_resolv
         (sample.labels["litellm_model_name"], sample.labels["api_provider"])
         for sample in deployment_state_samples("dep-1")
     }
-    assert labelled == {expected_model_and_provider}
-
-
-def test_a_model_litellm_cannot_resolve_keeps_its_configured_name_and_has_no_provider() -> None:
-    assert resolved_model_and_provider("private-model", None) == ("private-model", "")
+    assert labelled == {("prod-chat", "openai")}
 
 
 class ManualClock:
@@ -1500,8 +1491,8 @@ async def test_a_provider_error_reads_as_a_partial_outage_once_the_router_cooldo
         await router.acompletion(model="prod-chat", messages=[{"role": "user", "content": "hi"}])
     await await_scheduled_success_logging()
 
-    assert during_cooldown == [2.0]
-    assert deployment_state_values("dep-1") == [1.0]
+    assert during_cooldown == [2.0, 2.0]
+    assert deployment_state_values("dep-1") == [1.0, 1.0]
 
 
 @pytest.mark.usefixtures("_vcr_outcome_gate", "setup_and_teardown", "isolated_prometheus_registry")
