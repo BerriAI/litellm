@@ -66,8 +66,14 @@ async def bind_chatgpt_bearer(request: Request, gateway_token: str, key: UserAPI
                     RETURNING bearer_hash
                 )
                 DELETE FROM "LiteLLM_ChatGPTBearerBinding"
-                WHERE (key_hash = $2 OR key_hash IS NULL) AND expires_at <= NOW()
-                  AND bearer_hash <> $1 AND EXISTS (SELECT 1 FROM refreshed)""",
+                WHERE bearer_hash IN (
+                    SELECT bearer_hash FROM "LiteLLM_ChatGPTBearerBinding"
+                    WHERE expires_at <= NOW() AND bearer_hash <> $1
+                      AND EXISTS (SELECT 1 FROM refreshed)
+                    ORDER BY expires_at
+                    LIMIT 100
+                    FOR UPDATE SKIP LOCKED
+                )""",
                 hash_token(bearer),
                 key_hash,
                 expiry,

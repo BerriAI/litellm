@@ -10,3 +10,6 @@ CREATE TABLE IF NOT EXISTS "LiteLLM_ChatGPTBearerBinding" (
 
 CREATE INDEX IF NOT EXISTS "LiteLLM_ChatGPTBearerBinding_key_hash_idx"
     ON "LiteLLM_ChatGPTBearerBinding"("key_hash");
+
+CREATE INDEX IF NOT EXISTS "LiteLLM_ChatGPTBearerBinding_expires_at_idx"
+    ON "LiteLLM_ChatGPTBearerBinding"("expires_at");

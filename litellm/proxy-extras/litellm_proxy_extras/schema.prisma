@@ -782,6 +782,7 @@ model LiteLLM_ChatGPTBearerBinding {
     virtual_key LiteLLM_VerificationToken? @relation(fields: [key_hash], references: [token], onDelete: Cascade, onUpdate: SetNull)
 
     @@index([key_hash])
+    @@index([expires_at])
 }
 
 model LiteLLM_JWTKeyMapping {

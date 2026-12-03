@@ -296,6 +296,7 @@ _PRISMA_MODELS: Final[frozenset[str]] = frozenset(
         "LiteLLM_MCPServerOAuthClient",
         "LiteLLM_SSOIdentityAssertion",
         "LiteLLM_VerificationToken",
+        "LiteLLM_ChatGPTBearerBinding",
         "LiteLLM_JWTKeyMapping",
         "LiteLLM_DeprecatedVerificationToken",
         "LiteLLM_DeletedVerificationToken",

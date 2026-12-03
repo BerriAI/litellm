@@ -146,6 +146,46 @@ def test_rotated_bearer_resolves_while_stale_binding_expires(codex: tuple[Gatewa
         ]
 
 
+def test_bind_prunes_expired_bearer_for_an_idle_key(codex: tuple[Gateway, ControlPlane]) -> None:
+    gateway, upstream = codex
+    idle_bearer: Final = f"{BEARER}-idle"
+    active_bearer: Final = f"{BEARER}-active"
+    idle_hash: Final = sha256(idle_bearer.encode()).hexdigest()
+    binding_query: Final = 'SELECT key_hash FROM "LiteLLM_ChatGPTBearerBinding" WHERE bearer_hash = %s'
+    with gateway.scenario() as scenario:
+        idle_key: Final = scenario.key()
+        active_key: Final = scenario.key()
+        with upstream.answering(idle_bearer, lambda _: json_reply(200, MODELS)):
+            response = gateway.request(
+                "GET", "/backend-api/codex/models", key=idle_bearer, headers={"x-litellm-api-key": idle_key}
+            )
+            assert response.status_code == 200, response.text
+        idle_binding: Final = [{"key_hash": sha256(idle_key.encode()).hexdigest()}]
+        assert gateway.rows(binding_query, (idle_hash,)) == idle_binding
+        write_rows(
+            """UPDATE "LiteLLM_ChatGPTBearerBinding" SET expires_at = NOW() - INTERVAL '1 second'
+            WHERE bearer_hash = %s""",
+            (idle_hash,),
+            database_url=gateway.database_url,
+        )
+        assert gateway.request("GET", AUTH_ROUTE, key=idle_bearer).status_code == 401
+        assert gateway.rows(binding_query, (idle_hash,)) == idle_binding
+        with upstream.answering(active_bearer, lambda _: json_reply(200, MODELS)):
+            response = gateway.request(
+                "POST",
+                "/backend-api/codex/responses",
+                {"model": "scripted-subscription-model", "input": []},
+                key=active_bearer,
+                headers={"x-litellm-api-key": active_key},
+            )
+            assert response.status_code == 200, response.text
+        upstream.drain()
+        assert gateway.request("GET", AUTH_ROUTE, key=active_bearer).json() == {
+            "key_hash": sha256(active_key.encode()).hexdigest()
+        }
+        assert gateway.rows(binding_query, (idle_hash,)) == []
+
+
 @pytest.mark.parametrize("state", ("blocked", "expired", "revoked", "team-blocked", "regenerated"))
 def test_bearer_resolver_reads_current_key_state(codex: tuple[Gateway, ControlPlane], state: str) -> None:
     gateway, upstream = codex
