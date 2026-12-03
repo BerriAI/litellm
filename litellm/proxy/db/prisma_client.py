@@ -583,6 +583,9 @@ class PrismaWrapper:
                 e,
             )
 
+    def is_connected(self) -> bool:
+        return self._original_prisma.is_connected()
+
     async def connect(self, timeout: int | timedelta | None = None) -> None:
         self._refresh_inherited_token()
         await self._connect_prisma(self._original_prisma, timeout)
@@ -1103,8 +1106,6 @@ class PrismaWrapper:
         return seconds_left > self.TOKEN_REFRESH_BUFFER_SECONDS
 
     if TYPE_CHECKING:
-
-        def is_connected(self) -> bool: ...
 
         async def disconnect(self, timeout: float | timedelta | None = None) -> None: ...
 

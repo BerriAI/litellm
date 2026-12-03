@@ -1,6 +1,7 @@
 import asyncio
 import importlib.resources
 import json
+import logging
 import os
 import signal
 import sys
@@ -13,6 +14,7 @@ from fastapi.testclient import TestClient
 
 
 
+from litellm._logging import verbose_proxy_logger
 from litellm.proxy.db.prisma_client import (
     PrismaManager,
     PrismaWrapper,
@@ -396,6 +398,25 @@ async def test_respawned_worker_connects_with_a_fresh_token_instead_of_the_inher
     assert len(seen) == 1
     assert urllib.parse.quote(new_token, safe="") in seen[0]
     assert urllib.parse.parse_qs(urllib.parse.urlsplit(seen[0]).query) == {"connection_limit": ["10"]}
+
+
+@pytest.mark.asyncio
+async def test_respawned_worker_connecting_logs_no_expired_token_warning(azure_env, monkeypatch, caplog):
+    monkeypatch.setenv("DATABASE_URL", _db_url_with_token(_entra_jwt(-60)))
+    wrapper = _azure_wrapper(_entra_jwt(3600))
+    wrapper._original_prisma.is_connected = Mock(return_value=False)
+    _record_db_url_at_connect(wrapper)
+
+    verbose_proxy_logger.addHandler(caplog.handler)
+    try:
+        with caplog.at_level(logging.WARNING, logger=verbose_proxy_logger.name):
+            if wrapper.is_connected() is False:
+                await wrapper.connect()
+            await asyncio.sleep(0)
+    finally:
+        verbose_proxy_logger.removeHandler(caplog.handler)
+
+    assert [r.getMessage() for r in caplog.records if r.levelno >= logging.WARNING] == []
 
 
 @pytest.mark.asyncio
