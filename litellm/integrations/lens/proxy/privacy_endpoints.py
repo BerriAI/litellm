@@ -5,7 +5,7 @@ from pydantic import BaseModel, ConfigDict, StrictBool
 
 from litellm.integrations.lens.policy import LENS_USER_EXCLUDED, LENS_USER_OPTED_OUT
 from litellm.integrations.lens.proxy.pages import dashboard_session, same_origin
-from litellm.litellm_core_utils.core_helpers import as_str_mapping
+from litellm.litellm_core_utils.core_helpers import as_str_mapping, attribute_or_none
 from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
 from litellm.proxy.common_utils.cache_invalidation_pubsub import evict_and_broadcast
 from litellm.proxy.ui_crud_endpoints.proxy_setting_endpoints import lens_self_opt_out_allowed
@@ -69,9 +69,9 @@ async def _preference(user_id: str, opted_out: bool | None = None) -> LensPrivac
     users: Final = UserRepository(prisma_client, use_writer=True)
     if opted_out is None:
         user: Final = await users.find_by_id(user_id)
-        metadata: Final = as_str_mapping(user.metadata) if user is not None else None
         if user is None:
             raise HTTPException(404, "User not found.")
+        metadata: Final = as_str_mapping(attribute_or_none(user, "metadata"))
         return LensPrivacyStatus(
             opted_out=metadata is not None and metadata.get(LENS_USER_OPTED_OUT) is True,
             excluded=metadata is not None and metadata.get(LENS_USER_EXCLUDED) is True,
