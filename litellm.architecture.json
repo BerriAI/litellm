@@ -1,0 +1,384 @@
+{
+  "schema_version": 1,
+  "diagram_type": "architecture",
+  "meta": {
+    "title": "LiteLLM 软件架构",
+    "locale": "zh-CN",
+    "quality_profile": "showcase",
+    "viewBox": [
+      1120,
+      640
+    ],
+    "repository": {
+      "url": "https://github.com/BerriAI/litellm",
+      "revision": "a713ed6bab40bac7a12d6ab5f52550aa82663cac"
+    }
+  },
+  "components": [
+    {
+      "id": "clients",
+      "type": "external",
+      "label": "客户端",
+      "sublabel": "OpenAI / Anthropic SDK",
+      "pos": [
+        30,
+        90
+      ],
+      "size": [
+        140,
+        64
+      ]
+    },
+    {
+      "id": "ui",
+      "type": "frontend",
+      "label": "Admin UI",
+      "sublabel": "ui/litellm-dashboard",
+      "pos": [
+        260,
+        90
+      ],
+      "size": [
+        140,
+        64
+      ]
+    },
+    {
+      "id": "proxy",
+      "type": "backend",
+      "label": "AI Gateway",
+      "sublabel": "proxy/proxy_server.py",
+      "pos": [
+        30,
+        280
+      ],
+      "size": [
+        140,
+        64
+      ],
+      "tag": "proxy/",
+      "sources": [
+        {
+          "path": "litellm/proxy/proxy_server.py"
+        }
+      ]
+    },
+    {
+      "id": "guard",
+      "type": "security",
+      "label": "鉴权 · Hooks",
+      "sublabel": "auth · hooks · guardrails",
+      "pos": [
+        260,
+        280
+      ],
+      "size": [
+        140,
+        64
+      ],
+      "sources": [
+        {
+          "path": "litellm/proxy/auth/user_api_key_auth.py"
+        }
+      ]
+    },
+    {
+      "id": "router",
+      "type": "backend",
+      "label": "Router",
+      "sublabel": "负载均衡 · fallback",
+      "pos": [
+        490,
+        280
+      ],
+      "size": [
+        140,
+        64
+      ],
+      "tag": "SDK",
+      "sources": [
+        {
+          "path": "litellm/router.py"
+        }
+      ]
+    },
+    {
+      "id": "sdk",
+      "type": "backend",
+      "label": "SDK 核心",
+      "sublabel": "main.py · utils.py",
+      "pos": [
+        720,
+        280
+      ],
+      "size": [
+        140,
+        64
+      ],
+      "tag": "SDK",
+      "sources": [
+        {
+          "path": "litellm/main.py"
+        }
+      ]
+    },
+    {
+      "id": "rust",
+      "type": "backend",
+      "label": "Rust Core",
+      "sublabel": "litellm-rust",
+      "pos": [
+        720,
+        90
+      ],
+      "size": [
+        140,
+        64
+      ],
+      "tag": "native",
+      "sources": [
+        {
+          "path": "litellm/rust_bridge/dispatch.py"
+        }
+      ]
+    },
+    {
+      "id": "llms",
+      "type": "backend",
+      "label": "Provider 转换",
+      "sublabel": "llms/{provider}",
+      "pos": [
+        950,
+        280
+      ],
+      "size": [
+        140,
+        64
+      ],
+      "tag": "SDK",
+      "sources": [
+        {
+          "path": "litellm/llms/custom_httpx/llm_http_handler.py"
+        }
+      ]
+    },
+    {
+      "id": "providers",
+      "type": "cloud",
+      "label": "LLM Providers",
+      "sublabel": "100+ 家 LLM API",
+      "pos": [
+        950,
+        90
+      ],
+      "size": [
+        140,
+        64
+      ]
+    },
+    {
+      "id": "postgres",
+      "type": "database",
+      "label": "PostgreSQL",
+      "sublabel": "keys · teams · spend logs",
+      "pos": [
+        30,
+        470
+      ],
+      "size": [
+        140,
+        64
+      ],
+      "sources": [
+        {
+          "path": "litellm/proxy/schema.prisma"
+        }
+      ]
+    },
+    {
+      "id": "redis",
+      "type": "database",
+      "label": "Redis",
+      "sublabel": "DualCache",
+      "pos": [
+        375,
+        470
+      ],
+      "size": [
+        140,
+        64
+      ],
+      "sources": [
+        {
+          "path": "litellm/caching/dual_cache.py"
+        }
+      ]
+    },
+    {
+      "id": "logging",
+      "type": "messagebus",
+      "label": "日志与计费",
+      "sublabel": "logging · cost · integrations",
+      "pos": [
+        710,
+        470
+      ],
+      "size": [
+        160,
+        64
+      ],
+      "sources": [
+        {
+          "path": "litellm/litellm_core_utils/litellm_logging.py"
+        }
+      ]
+    }
+  ],
+  "connections": [
+    {
+      "from": "clients",
+      "to": "proxy",
+      "label": "/v1/*",
+      "variant": "emphasis",
+      "fromSide": "bottom",
+      "toSide": "top",
+      "labelAt": [
+        100,
+        217
+      ]
+    },
+    {
+      "from": "ui",
+      "to": "proxy",
+      "label": "管理 API",
+      "fromSide": "left",
+      "toSide": "top"
+    },
+    {
+      "from": "proxy",
+      "to": "guard",
+      "label": "pre-call",
+      "variant": "emphasis"
+    },
+    {
+      "from": "guard",
+      "to": "router",
+      "label": "route",
+      "variant": "emphasis"
+    },
+    {
+      "from": "router",
+      "to": "sdk",
+      "label": "acompletion",
+      "variant": "emphasis"
+    },
+    {
+      "from": "sdk",
+      "to": "llms",
+      "label": "transform",
+      "variant": "emphasis"
+    },
+    {
+      "from": "llms",
+      "to": "providers",
+      "label": "HTTPS",
+      "variant": "emphasis",
+      "fromSide": "top",
+      "toSide": "bottom"
+    },
+    {
+      "from": "sdk",
+      "to": "rust",
+      "label": "native dispatch",
+      "variant": "dashed",
+      "fromSide": "top",
+      "toSide": "bottom"
+    },
+    {
+      "from": "rust",
+      "to": "providers",
+      "label": "HTTPS",
+      "variant": "dashed",
+      "fromSide": "right",
+      "toSide": "left"
+    },
+    {
+      "from": "proxy",
+      "to": "postgres",
+      "label": "Prisma",
+      "fromSide": "bottom",
+      "toSide": "top",
+      "labelAt": [
+        100,
+        407
+      ]
+    },
+    {
+      "from": "guard",
+      "to": "redis",
+      "label": "key 缓存 / RPM",
+      "fromSide": "bottom",
+      "toSide": "top"
+    },
+    {
+      "from": "router",
+      "to": "redis",
+      "label": "TPM / cooldown",
+      "fromSide": "bottom",
+      "toSide": "top"
+    },
+    {
+      "from": "sdk",
+      "to": "logging",
+      "label": "async 回调",
+      "fromSide": "bottom",
+      "toSide": "top",
+      "labelAt": [
+        790,
+        407
+      ]
+    },
+    {
+      "from": "logging",
+      "to": "redis",
+      "label": "spend 入队",
+      "variant": "dashed"
+    },
+    {
+      "from": "redis",
+      "to": "postgres",
+      "label": "60s 批量写入",
+      "variant": "dashed"
+    }
+  ],
+  "cards": [
+    {
+      "dot": "cyan",
+      "title": "AI Gateway（litellm/proxy）",
+      "items": [
+        "proxy_server.py 暴露 /v1/chat、/v1/messages、/v1/responses 等端点",
+        "auth/ 处理 API key、JWT、OAuth2；hooks/ 做限流与缓存控制",
+        "guardrails/、policy_engine/、mcp_server/、management_endpoints/ 提供治理与管理"
+      ]
+    },
+    {
+      "dot": "violet",
+      "title": "SDK（litellm/）",
+      "items": [
+        "router.py + router_strategy/ 负责部署选择、重试与 fallback",
+        "main.py 入口，get_llm_provider() 解析 provider",
+        "llms/{provider}/transformation.py 双向转换，BaseLLMHTTPHandler 统一发送",
+        "rust_bridge/ 按 catalog 规则把调用分发到 litellm-rust，否则回退 Python"
+      ]
+    },
+    {
+      "dot": "emerald",
+      "title": "状态与可观测",
+      "items": [
+        "Redis：限流计数、key 缓存、TPM/RPM、冷却、响应缓存、spend 队列",
+        "PostgreSQL（schema.prisma）：keys、teams、users、spend logs",
+        "cost_calculator.py 计费，integrations/ 推送 Langfuse、Datadog 等"
+      ]
+    }
+  ]
+}
