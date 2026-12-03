@@ -15,6 +15,7 @@ from litellm.litellm_core_utils.prompt_templates.common_utils import (
     extract_images_from_message,
     extract_reasoning_content,
     parse_tool_call_arguments,
+    tool_reference_parts_as_text_in_tool_messages,
 )
 from litellm.litellm_core_utils.tool_fields import tool_params_without_hosted_mcp
 from litellm.llms.base_llm.base_model_iterator import BaseModelResponseIterator
@@ -276,7 +277,7 @@ class OllamaChatConfig(BaseConfig):
         tools: Final = optional_params.pop("tools", None)
 
         new_messages: Final = []
-        for m in messages:
+        for m in tool_reference_parts_as_text_in_tool_messages(messages):
             if isinstance(
                 m, BaseModel
             ):  # avoid message serialization issues - https://github.com/BerriAI/litellm/issues/5319

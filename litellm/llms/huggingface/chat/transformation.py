@@ -4,6 +4,7 @@ from typing import TYPE_CHECKING, Any, Final
 
 import httpx
 
+from litellm.litellm_core_utils.prompt_templates.common_utils import tool_reference_parts_as_text_in_tool_messages
 from litellm.types.llms.openai import AllMessageValues, ChatCompletionRequest
 
 if TYPE_CHECKING:
@@ -129,7 +130,11 @@ class HuggingFaceChatConfig(OpenAIGPTConfig):
         headers: dict,
     ) -> dict:
         if litellm_params.get("api_base"):
-            return dict(ChatCompletionRequest(model=model, messages=messages, **optional_params))
+            return dict(
+                ChatCompletionRequest(
+                    model=model, messages=tool_reference_parts_as_text_in_tool_messages(messages), **optional_params
+                )
+            )
         if "max_retries" in optional_params:
             logger.warning("`max_retries` is not supported. It will be ignored.")
             optional_params.pop("max_retries", None)

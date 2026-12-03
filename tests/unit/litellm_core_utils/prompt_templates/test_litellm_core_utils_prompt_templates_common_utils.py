@@ -1263,10 +1263,7 @@ def test_tool_reference_parts_become_text_after_the_text_parts_they_followed():
 
     result = tool_reference_parts_as_text_in_tool_messages(messages)
 
-    assert result[1]["content"] == [
-        {"type": "text", "text": "WebFetch tool loaded successfully."},
-        {"type": "text", "text": "Loaded tool WebFetch."},
-    ]
+    assert result[1]["content"] == "WebFetch tool loaded successfully.\nLoaded tool WebFetch."
     assert result[1]["tool_call_id"] == "call_1"
 
 
@@ -1290,11 +1287,28 @@ def test_reference_only_tool_result_names_each_loaded_tool():
     assert result[1] == {
         "role": "tool",
         "tool_call_id": "call_1",
-        "content": [
-            {"type": "text", "text": "Loaded tool WebFetch."},
-            {"type": "text", "text": "Loaded tool WebSearch."},
-        ],
+        "content": "Loaded tool WebFetch.\nLoaded tool WebSearch.",
     }
+
+
+def test_tool_reference_result_is_one_line_per_part_only_when_every_part_is_plain_text():
+    from litellm.litellm_core_utils.prompt_templates.common_utils import (
+        tool_reference_parts_as_text_in_tool_messages,
+    )
+
+    cached_text: Final = {"type": "text", "text": "loaded", "cache_control": {"type": "ephemeral"}}
+    messages: Final = [
+        _assistant_tool_call_msg("call_1", "call_2"),
+        _tool_msg([{"type": "tool_reference", "tool_name": "WebFetch"}, {"type": "text", "text": "loaded"}], "call_1"),
+        _tool_msg([{"type": "tool_reference", "tool_name": "WebFetch"}, cached_text], "call_2"),
+    ]
+
+    result: Final = tool_reference_parts_as_text_in_tool_messages(messages)
+
+    assert [message["content"] for message in result[1:]] == [
+        "Loaded tool WebFetch.\nloaded",
+        [{"type": "text", "text": "Loaded tool WebFetch."}, cached_text],
+    ]
 
 
 def test_nameless_tool_references_leave_an_empty_tool_result():
@@ -1340,7 +1354,7 @@ def test_tool_reference_rewrite_leaves_non_tool_messages_alone():
     result = tool_reference_parts_as_text_in_tool_messages(messages)
 
     assert result[0] == user_message
-    assert result[2]["content"] == [{"type": "text", "text": "Loaded tool WebFetch."}]
+    assert result[2]["content"] == "Loaded tool WebFetch."
 
 
 class TestSystemMessagesFirst:
