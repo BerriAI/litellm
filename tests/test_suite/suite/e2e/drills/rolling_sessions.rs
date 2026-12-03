@@ -76,13 +76,13 @@ fn allow_mcp_host(config: &mut toml::Table) {
     set(config, "mcp.allowed_hosts", vec!["127.0.0.1"].into());
 }
 
-async fn exits_cleanly(server: &mut ServerProcess) {
+pub(super) async fn exits_cleanly(server: &mut ServerProcess) {
     server.sigterm().unwrap();
     let exit = server.wait_exit(WORST_SHUTDOWN).await.unwrap();
     assert_eq!(exit.code(), Some(0), "{}", server.output_text());
 }
 
-async fn open_operations(gateway: &Gateway) -> i64 {
+pub(super) async fn open_operations(gateway: &Gateway) -> i64 {
     sqlx::query_scalar!(
         r#"SELECT count(*) AS "n!" FROM billing_operations WHERE state IN ('reserved', 'dispatched')"#
     )
