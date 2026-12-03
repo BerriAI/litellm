@@ -210,9 +210,13 @@ fn is_write(method: &str) -> bool {
     matches!(method, "POST" | "PUT" | "PATCH" | "DELETE")
 }
 
-/// Path templates compare by shape: a `{name}` or `${name}` segment is one wildcard.
+/// Path templates compare by shape: a `{name}` or `${name}` segment is one wildcard, and a query
+/// string is not part of the path.
 fn shape(path: &str) -> String {
-    path.split('/')
+    path.split('?')
+        .next()
+        .unwrap_or_default()
+        .split('/')
         .map(|segment| {
             if segment.contains('{') && segment.contains('}') && !segment.contains(':') {
                 "{}".to_owned()

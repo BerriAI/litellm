@@ -1,0 +1,11 @@
+# The master key creates the first platform administrator (design §8.1). Every step with
+# `caller = "platform"` of a file that sorts after this one signs in as that administrator
+# (`first-admin@example.test`), so this file runs first.
+
+[[step]]
+method = "POST"
+path = "/admin/v1/bootstrap"
+caller = "master"
+body = { email = "first-admin@example.test", password = "initial-admin-password" }
+status = 201
+audit_rows = 1
