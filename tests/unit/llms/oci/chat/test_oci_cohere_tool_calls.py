@@ -120,8 +120,8 @@ class TestOCICohereToolCalls:
         assert expression_param.isRequired == True
 
     def test_cohere_array_parameters_carry_their_item_type(self):
-        """OCI answered a bare ``List`` parameter type with a 500 and accepted ``List[str]``
-        and ``List[List[int]]`` (checked 2026-12-02)."""
+        """OCI answered a bare ``List`` parameter type with a 500 and accepted ``List[str]``,
+        ``List[List[int]]`` (checked 2026-12-02) and ``List[Any]`` (checked 2026-12-03)."""
         tools: Final = [
             {
                 "type": "function",
@@ -134,6 +134,8 @@ class TestOCICohereToolCalls:
                             "extensions": {"type": "array", "items": {"type": "string"}},
                             "grid": {"type": "array", "items": {"type": "array", "items": {"type": "integer"}}},
                             "anything": {"type": "array"},
+                            "untyped": {"type": "array", "items": {}},
+                            "untyped_rows": {"type": "array", "items": {"type": "array", "items": {}}},
                         },
                     },
                 },
@@ -145,6 +147,8 @@ class TestOCICohereToolCalls:
         assert params["extensions"].type == "List[str]"
         assert params["grid"].type == "List[List[int]]"
         assert params["anything"].type == "List[Dict]"
+        assert params["untyped"].type == "List[Any]"
+        assert params["untyped_rows"].type == "List[List[Any]]"
 
     def test_cohere_tool_keeps_parameters_named_title(self):
         tools: Final = [

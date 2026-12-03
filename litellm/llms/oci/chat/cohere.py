@@ -217,7 +217,7 @@ def _cohere_parameter_type(param_schema: Mapping[str, JsonValue]) -> str:
     if json_type != "array":
         return OCI_JSON_TO_PYTHON_TYPES.get(json_type, json_type)
     items: Final = _json_dict(param_schema.get("items"))
-    return f"List[{_cohere_parameter_type(items) if _json_str(items.get('type')) else 'Dict'}]"
+    return f"List[{_cohere_parameter_type(items) if _json_str(items.get('type')) else 'Any'}]"
 
 
 def _cohere_parameter_definition(param_schema: dict[str, JsonValue], is_required: bool) -> CohereParameterDefinition:
