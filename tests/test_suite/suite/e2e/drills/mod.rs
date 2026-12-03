@@ -13,4 +13,5 @@ mod redis_loss;
 mod rollback;
 mod rolling;
 mod rolling_sessions;
+mod shutdown_platform;
 mod support;

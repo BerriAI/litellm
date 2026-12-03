@@ -28,6 +28,7 @@ use litellm_domain::sandbox::harness::{Harness, Permission};
 use litellm_domain::sandbox::harness_wire::{HarnessEventWire, StopReason};
 use litellm_domain::sandbox::session::HarnessSessionState;
 use serde_json::{Value, json};
+use tokio_util::sync::CancellationToken;
 use tokio_util::task::TaskTracker;
 use ulid::Ulid;
 
@@ -235,6 +236,7 @@ fn app(site: &Site, stub: &Arc<Stub>, max_body: usize) -> Router {
         webhook_header_names: Vec::new(),
         max_body_bytes: max_body,
         tasks: TaskTracker::new(),
+        shutdown: CancellationToken::new(),
     });
     site.app.clone().merge(harness)
 }
