@@ -1,0 +1,166 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT j.id AS \"id!\", j.group_id AS \"group_id!\", j.owner_org, j.target_type AS \"target_type!\",\n                      j.target_id AS \"target_id!\", j.router_group_ids AS \"routers!\", j.models AS \"models!\",\n                      j.direction AS \"direction!\", j.baseline_model, j.judge_model AS \"judge_model!\",\n                      j.shadow_percentage AS \"percentage!\", j.max_budget,\n                      (extract(epoch from j.created_at) * 1000000)::bigint AS \"created!\",\n                      (extract(epoch from j.ends_at) * 1000000)::bigint AS \"ends!\",\n                      (extract(epoch from j.stopped_at) * 1000000)::bigint AS stopped,\n                      COALESCE(f.not_sampled, 0) AS \"not_sampled!\", COALESCE(f.unjudgeable, 0) AS \"unjudgeable!\",\n                      COALESCE(f.shed, 0) AS \"shed!\", COALESCE(f.withheld, 0) AS \"withheld!\",\n                      COALESCE(a.n_real, 0)::bigint AS \"real!\", COALESCE(a.n_shadow, 0)::bigint AS \"shadow!\",\n                      COALESCE(a.n_tie, 0)::bigint AS \"tie!\", COALESCE(a.n_error, 0)::bigint AS \"error!\",\n                      COALESCE(a.judge_cost, 0) AS \"judge_cost!\", COALESCE(a.shadow_cost, 0) AS \"shadow_cost!\"\n               FROM shadow_eval_jobs j\n               LEFT JOIN shadow_eval_funnel f ON f.job_id = j.id\n               LEFT JOIN LATERAL (\n                 SELECT count(*) FILTER (WHERE outcome = 'real') AS n_real,\n                        count(*) FILTER (WHERE outcome = 'shadow') AS n_shadow,\n                        count(*) FILTER (WHERE outcome = 'tie') AS n_tie,\n                        count(*) FILTER (WHERE outcome = 'error') AS n_error,\n                        sum(judge_cost) AS judge_cost, sum(shadow_cost) AS shadow_cost\n                 FROM shadow_eval_attempts WHERE job_id = j.id) a ON true\n               WHERE j.group_id = ANY($1)\n               ORDER BY j.group_id, j.id",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "id!",
+        "type_info": "Uuid"
+      },
+      {
+        "ordinal": 1,
+        "name": "group_id!",
+        "type_info": "Uuid"
+      },
+      {
+        "ordinal": 2,
+        "name": "owner_org",
+        "type_info": "Uuid"
+      },
+      {
+        "ordinal": 3,
+        "name": "target_type!",
+        "type_info": "Text"
+      },
+      {
+        "ordinal": 4,
+        "name": "target_id!",
+        "type_info": "Uuid"
+      },
+      {
+        "ordinal": 5,
+        "name": "routers!",
+        "type_info": "UuidArray"
+      },
+      {
+        "ordinal": 6,
+        "name": "models!",
+        "type_info": "TextArray"
+      },
+      {
+        "ordinal": 7,
+        "name": "direction!",
+        "type_info": "Text"
+      },
+      {
+        "ordinal": 8,
+        "name": "baseline_model",
+        "type_info": "Text"
+      },
+      {
+        "ordinal": 9,
+        "name": "judge_model!",
+        "type_info": "Text"
+      },
+      {
+        "ordinal": 10,
+        "name": "percentage!",
+        "type_info": "Numeric"
+      },
+      {
+        "ordinal": 11,
+        "name": "max_budget",
+        "type_info": "Numeric"
+      },
+      {
+        "ordinal": 12,
+        "name": "created!",
+        "type_info": "Int8"
+      },
+      {
+        "ordinal": 13,
+        "name": "ends!",
+        "type_info": "Int8"
+      },
+      {
+        "ordinal": 14,
+        "name": "stopped",
+        "type_info": "Int8"
+      },
+      {
+        "ordinal": 15,
+        "name": "not_sampled!",
+        "type_info": "Int8"
+      },
+      {
+        "ordinal": 16,
+        "name": "unjudgeable!",
+        "type_info": "Int8"
+      },
+      {
+        "ordinal": 17,
+        "name": "shed!",
+        "type_info": "Int8"
+      },
+      {
+        "ordinal": 18,
+        "name": "withheld!",
+        "type_info": "Int8"
+      },
+      {
+        "ordinal": 19,
+        "name": "real!",
+        "type_info": "Int8"
+      },
+      {
+        "ordinal": 20,
+        "name": "shadow!",
+        "type_info": "Int8"
+      },
+      {
+        "ordinal": 21,
+        "name": "tie!",
+        "type_info": "Int8"
+      },
+      {
+        "ordinal": 22,
+        "name": "error!",
+        "type_info": "Int8"
+      },
+      {
+        "ordinal": 23,
+        "name": "judge_cost!",
+        "type_info": "Numeric"
+      },
+      {
+        "ordinal": 24,
+        "name": "shadow_cost!",
+        "type_info": "Numeric"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "UuidArray"
+      ]
+    },
+    "nullable": [
+      false,
+      false,
+      true,
+      false,
+      false,
+      false,
+      false,
+      false,
+      true,
+      false,
+      false,
+      true,
+      null,
+      null,
+      null,
+      null,
+      null,
+      null,
+      null,
+      null,
+      null,
+      null,
+      null,
+      null,
+      null
+    ]
+  },
+  "hash": "f1baf4d0cecb6e58bad2e923f0e00861cd61e0f7765a0d56f9ceebc0a3aea5a3"
+}

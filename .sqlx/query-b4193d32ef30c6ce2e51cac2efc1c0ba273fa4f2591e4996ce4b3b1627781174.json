@@ -1,0 +1,14 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO job_runs (job_name, leader_epoch) VALUES ($1, 1)\n         ON CONFLICT (job_name) DO UPDATE SET leader_epoch = EXCLUDED.leader_epoch",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Text"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "b4193d32ef30c6ce2e51cac2efc1c0ba273fa4f2591e4996ce4b3b1627781174"
+}

@@ -1,0 +1,47 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT g.id AS \"id!\", g.name AS \"name!\", g.owner_org, rp.kind AS \"kind!\",\n                      rp.config AS \"config!\"\n               FROM model_groups g\n               JOIN router_profiles rp ON rp.id = g.router_profile_id\n               WHERE g.kind = 'smart_router' AND g.deleted_at IS NULL AND rp.deleted_at IS NULL\n                 AND g.name = ANY($1) AND (g.owner_org IS NULL OR g.owner_org = $2)",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "id!",
+        "type_info": "Uuid"
+      },
+      {
+        "ordinal": 1,
+        "name": "name!",
+        "type_info": "Text"
+      },
+      {
+        "ordinal": 2,
+        "name": "owner_org",
+        "type_info": "Uuid"
+      },
+      {
+        "ordinal": 3,
+        "name": "kind!",
+        "type_info": "Text"
+      },
+      {
+        "ordinal": 4,
+        "name": "config!",
+        "type_info": "Jsonb"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "TextArray",
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      false,
+      false,
+      true,
+      false,
+      false
+    ]
+  },
+  "hash": "28b4dbdbd8b0c25c6321aac73503c9042c3b9cae55c3bacb054279da7a661270"
+}
