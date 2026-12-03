@@ -183,6 +183,7 @@ from litellm.proxy._types import (
     TokenCountRequest,
     TransformRequestBody,
     UserAPIKeyAuth,
+    user_api_key_has_uncapped_admin_view,
 )
 from litellm.proxy.common_utils.callback_utils import (
     is_sensitive_callback_key,
@@ -12964,7 +12965,7 @@ async def model_list(
 
     # Check if scope=expand is requested and user has admin privileges
     should_expand_scope = False
-    if scope == "expand":
+    if scope == "expand" and user_api_key_dict.allowed_scope is None:
         should_expand_scope = user_api_key_has_admin_view(  # rebind-ok: pre-existing rebinding on a rename-only line
             user_api_key_dict
         ) or await user_has_admin_privileges(
@@ -17404,7 +17405,7 @@ async def _populate_team_access_on_models(
     """
     user_teams: list[str] | Literal["*"] | None = None
     direct_access_models: Sequence[str] = ()
-    if user_api_key_has_admin_view(user_api_key_dict):
+    if user_api_key_has_uncapped_admin_view(user_api_key_dict):
         user_teams = "*"
         direct_access_models = tuple(
             llm_router.registry().names(kind="ids", exclude_team_models=True)
@@ -17609,10 +17610,7 @@ async def _get_caller_byok_team_scope(
     """
     if user_api_key_dict is None:
         return None
-    if user_api_key_dict.user_role in (
-        LitellmUserRoles.PROXY_ADMIN,
-        LitellmUserRoles.PROXY_ADMIN_VIEW_ONLY,
-    ):
+    if user_api_key_has_uncapped_admin_view(user_api_key_dict):
         return None
     key_team_scope: Final[set[str]] = {user_api_key_dict.team_id} if user_api_key_dict.team_id else set()
     user_id: Final = user_api_key_dict.user_id
@@ -18225,10 +18223,7 @@ async def _authorize_team_id_query(
     team's id could enumerate that team's BYOK model metadata. Allow only
     proxy admins or members of the requested team.
     """
-    if user_api_key_dict.user_role in (
-        LitellmUserRoles.PROXY_ADMIN,
-        LitellmUserRoles.PROXY_ADMIN_VIEW_ONLY,
-    ):
+    if user_api_key_has_uncapped_admin_view(user_api_key_dict):
         return
 
     user_id: Final = user_api_key_dict.user_id
@@ -19745,10 +19740,7 @@ async def model_group_info(
     from litellm.proxy.utils import get_available_models_for_user
 
     # Get available models for the user
-    is_proxy_admin: Final = user_api_key_dict.user_role in (
-        LitellmUserRoles.PROXY_ADMIN,
-        LitellmUserRoles.PROXY_ADMIN_VIEW_ONLY,
-    )
+    is_proxy_admin: Final = user_api_key_has_uncapped_admin_view(user_api_key_dict)
     all_models_str: Final = (
         await run_model_listing(
             partial(

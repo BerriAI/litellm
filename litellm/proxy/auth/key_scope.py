@@ -1,5 +1,6 @@
 import re
 from collections.abc import Mapping
+from itertools import product
 from typing import Final
 
 from fastapi import status
@@ -14,16 +15,13 @@ PERSONAL_KEY_SCOPE: Final = "personal"
 
 _MODEL_CALL_MOUNTS: Final = ("", "/v1", "/engines/{model}", "/openai/deployments/{model}")
 _MODEL_CALLS: Final = ("/chat/completions", "/completions", "/embeddings", "/responses")
-_MODEL_INVOCATION_ROUTES: Final = tuple(
-    pattern
-    for pattern in LiteLLMRoutes.openai_routes.value
-    if any(pattern == mount + call for mount in _MODEL_CALL_MOUNTS for call in _MODEL_CALLS)
-) + tuple(
-    pattern
-    for pattern in LiteLLMRoutes.anthropic_routes.value
-    if pattern in ("/v1/messages", "/v1/messages/count_tokens")
+_MODEL_INVOCATION_ROUTES: Final = (
+    frozenset(LiteLLMRoutes.openai_routes.value)
+    & frozenset(mount + call for mount, call in product(_MODEL_CALL_MOUNTS, _MODEL_CALLS))
+) | (frozenset(LiteLLMRoutes.anthropic_routes.value) & {"/v1/messages", "/v1/messages/count_tokens"})
+_MODEL_DISCOVERY_ROUTES: Final = frozenset(
+    {"/models", "/v1/models", "/model/info", "/v1/model/info", "/model_group/info"}
 )
-_MODEL_DISCOVERY_ROUTES: Final = frozenset({"/models", "/v1/models"})
 _MODEL_RETRIEVE_ROUTE: Final = re.compile(r"/(?:v1/)?models/[^/]+")
 _OWN_KEY_ROUTE: Final = "/key/info"
 _OWN_ACTIVITY_ROUTE: Final = "/user/daily/activity"
@@ -31,7 +29,7 @@ _OWN_ACTIVITY_ROUTE: Final = "/user/daily/activity"
 
 def is_personal_model_route(route: str, method: str | None) -> bool:
     if method == "POST":
-        return any(RouteChecks._route_matches_pattern(route, pattern) for pattern in _MODEL_INVOCATION_ROUTES)
+        return RouteChecks.check_route_access(route, _MODEL_INVOCATION_ROUTES)
     if method == "GET":
         return route in _MODEL_DISCOVERY_ROUTES or _MODEL_RETRIEVE_ROUTE.fullmatch(route) is not None
     return False

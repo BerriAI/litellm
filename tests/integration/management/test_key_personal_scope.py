@@ -48,9 +48,6 @@ def _daily_row(user_id: str, spend: float) -> DailyRow:
         ("GET", "/v1/mcp/server"),
         ("POST", "/mcp/"),
         ("POST", "/vertex_ai/v1/projects/p/locations/l/publishers/google/models/m:generateContent"),
-        ("GET", "/model_group/info"),
-        ("GET", "/model/info"),
-        ("GET", "/v1/model/info"),
         ("POST", "/model/new"),
     ),
 )
@@ -124,6 +121,62 @@ def test_personal_key_calls_models_through_the_deployment_and_engine_aliases(gat
         assert embeddings["personal"].status_code == embeddings["uncapped"].status_code, embeddings["personal"].text
         assert not _denied_by_scope(embeddings["personal"]), embeddings["personal"].text
         assert _denied_by_scope(gateway.request("POST", "/v1/rerank", {"model": model}, key=personal))
+
+
+def test_personal_key_of_an_admin_lists_only_the_models_it_can_call(gateway: Gateway) -> None:
+    with gateway.scenario() as scenario:
+        callable_model: Final = scenario.model()
+        other_model: Final = scenario.model()
+        admin: Final = scenario.user(user_role="proxy_admin")
+        keys: Final = {
+            "unscoped": scenario.key(user_id=admin, models=[callable_model]),
+            "personal": scenario.key(user_id=admin, models=[callable_model], allowed_scope="personal"),
+        }
+
+        listings: Final = {
+            name: gateway.request("GET", "/v1/models", params={"scope": "expand"}, key=key)
+            for name, key in keys.items()
+        }
+        assert {name: response.status_code for name, response in listings.items()} == {
+            "unscoped": 200,
+            "personal": 200,
+        }, {name: response.text for name, response in listings.items()}
+        listed: Final = {
+            name: {model["id"] for model in response.json()["data"]} for name, response in listings.items()
+        }
+        assert listed["personal"] == {callable_model}
+        assert {callable_model, other_model} <= listed["unscoped"]
+
+
+@pytest.mark.parametrize(
+    ("route", "name_field"),
+    [("/model/info", "model_name"), ("/v1/model/info", "model_name"), ("/model_group/info", "model_group")],
+)
+def test_personal_key_reads_model_info_as_an_internal_user_would(gateway: Gateway, route: str, name_field: str) -> None:
+    with gateway.scenario() as scenario:
+        callable_model: Final = scenario.model()
+        other_model: Final = scenario.model()
+        admin: Final = scenario.user(user_role="proxy_admin")
+        keys: Final = {
+            "internal_user": scenario.key(user_id=scenario.user(user_role="internal_user"), models=[callable_model]),
+            "admin_personal": scenario.key(user_id=admin, models=[callable_model], allowed_scope="personal"),
+            "viewer_personal": scenario.key(
+                user_id=scenario.user(user_role="proxy_admin_viewer"), models=[callable_model], allowed_scope="personal"
+            ),
+            "admin_unscoped": scenario.key(user_id=admin),
+        }
+
+        responses: Final = {name: gateway.request("GET", route, key=key) for name, key in keys.items()}
+        assert {name: response.status_code for name, response in responses.items()} == dict.fromkeys(keys, 200), {
+            name: response.text[:300] for name, response in responses.items()
+        }
+        listed: Final = {
+            name: {row[name_field] for row in response.json()["data"]} for name, response in responses.items()
+        }
+        assert listed["internal_user"] == {callable_model}
+        assert listed["admin_personal"] == listed["internal_user"]
+        assert listed["viewer_personal"] == listed["internal_user"]
+        assert {callable_model, other_model} <= listed["admin_unscoped"]
 
 
 def test_personal_key_keeps_its_narrower_allowed_routes(gateway: Gateway) -> None:

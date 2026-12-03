@@ -32,6 +32,9 @@ def _key(allowed_scope: str | None = None, is_session_token: bool = False) -> Us
         ("GET", "/models"),
         ("GET", "/v1/models/gpt-4o"),
         ("GET", "/models/gpt-4o"),
+        ("GET", "/model/info"),
+        ("GET", "/v1/model/info"),
+        ("GET", "/model_group/info"),
     ],
 )
 def test_model_invocation_and_discovery_are_personal_model_routes(method: str, route: str):
@@ -45,8 +48,6 @@ def test_model_invocation_and_discovery_are_personal_model_routes(method: str, r
         ("POST", "/v1/models"),
         ("POST", "/models/gemini-pro:generateContent"),
         ("DELETE", "/v1/models/gpt-4o"),
-        ("GET", "/model/info"),
-        ("GET", "/v1/model/info"),
         ("GET", "/v1/models/gpt-4o/versions"),
         ("GET", "/models/team/gpt-4o"),
         ("GET", "/v1/models/"),
@@ -59,8 +60,10 @@ def test_model_invocation_and_discovery_are_personal_model_routes(method: str, r
         ("POST", "/v1/batches"),
         ("POST", "/v1/vector_stores"),
         ("POST", "/a2a/agent-1"),
-        ("GET", "/model_group/info"),
         ("POST", "/model/new"),
+        ("POST", "/model/info"),
+        ("GET", "/v2/model/info"),
+        ("GET", "/model_group/info/extra"),
         (None, "/v1/realtime"),
     ],
 )
