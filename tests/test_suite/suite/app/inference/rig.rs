@@ -12,7 +12,7 @@ use std::time::{Duration, Instant};
 use bytes::Bytes;
 use futures_util::future::BoxFuture;
 use litellm_app::admission::{
-    AdmissionFailure, AdmissionShape, CallPlan, SessionLimits, SettleError, SettleRetry, Ticket,
+    AdmissionFailure, AdmissionShape, CallPlan, JobBudget, SessionLimits, SettleError, SettleRetry, Ticket,
 };
 use litellm_app::auth::{Credentials, Principal, RequestContext};
 use litellm_app::cache::semantic::{
@@ -347,6 +347,20 @@ impl CallAdmission for Admission {
         session: &'a SessionLimits,
     ) -> BoxFuture<'a, Result<Ticket, AdmissionFailure>> {
         self.inner.admit_session(p, shape, plan, session)
+    }
+
+    fn admit_job<'a>(
+        &'a self,
+        p: &'a Principal,
+        shape: AdmissionShape,
+        plan: CallPlan,
+        job: &'a JobBudget,
+    ) -> BoxFuture<'a, Result<Ticket, AdmissionFailure>> {
+        self.plans
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push(plan.clone());
+        self.inner.admit_job(p, shape, plan, job)
     }
 
     fn dispatch<'a>(

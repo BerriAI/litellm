@@ -54,7 +54,7 @@ use litellm_domain::cost::bound::{Unboundable, UpperBound, output_cap};
 use litellm_domain::error::DomainError;
 use litellm_domain::ids::{
     DeploymentId, EndUserId, InstanceId, McpServerId, McpToolId, ModelGroupId, OperationId, OrgId,
-    TagId,
+    ShadowEvalJobId, TagId,
 };
 use litellm_domain::license::feature::FeatureId;
 use litellm_domain::limits::{Budget, BudgetPeriod, LimitScope, RateLimits, ScopeKind, TpmBasis};
@@ -247,6 +247,27 @@ fn session_scope(org: OrgId, session: &SessionLimits) -> Option<EffectiveScope> 
         rate: None,
         policy_version: 0,
     })
+}
+
+/// The hard budget of one shadow evaluation leg (design §8.24.7): one account for the life of the
+/// leg, shared by its replays and its judge calls whoever they are booked to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct JobBudget {
+    pub leg: ShadowEvalJobId,
+    pub hard_limit: Money,
+}
+
+fn job_scope(job: &JobBudget) -> EffectiveScope {
+    EffectiveScope {
+        scope: LimitScope::owner(ScopeKind::ShadowEvalJob, job.leg.to_string()),
+        budget: Some(Budget {
+            hard_limit: Some(job.hard_limit),
+            soft_limit: None,
+            period: BudgetPeriod::Total,
+        }),
+        rate: None,
+        policy_version: 0,
+    }
 }
 
 /// One operation of a call plan (§8.18.8: the main call, its attached operations, fan-out parts).
@@ -1192,7 +1213,7 @@ where
         shape: AdmissionShape,
         plan: CallPlan,
     ) -> Result<Ticket, AdmissionFailure> {
-        let pending = self.pending(p, shape, plan, None).await?;
+        let pending = self.pending(p, shape, plan, (None, None)).await?;
         self.write(pending).await
     }
 
@@ -1206,7 +1227,20 @@ where
         plan: CallPlan,
         session: &SessionLimits,
     ) -> Result<Ticket, AdmissionFailure> {
-        let pending = self.pending(p, shape, plan, Some(session)).await?;
+        let pending = self.pending(p, shape, plan, (Some(session), None)).await?;
+        self.write(pending).await
+    }
+
+    /// [`admit`](Self::admit) for a call made for a shadow evaluation: the hard budget of its leg is
+    /// one more scope the operations reserve against, so the leg can never be taken past its limit.
+    pub async fn admit_job(
+        &self,
+        p: &Principal,
+        shape: AdmissionShape,
+        plan: CallPlan,
+        job: &JobBudget,
+    ) -> Result<Ticket, AdmissionFailure> {
+        let pending = self.pending(p, shape, plan, (None, Some(job))).await?;
         self.write(pending).await
     }
 
@@ -1320,7 +1354,7 @@ where
         p: &Principal,
         shape: AdmissionShape,
         plan: CallPlan,
-        session: Option<&SessionLimits>,
+        (session, job): (Option<&SessionLimits>, Option<&JobBudget>),
     ) -> Result<Pending, AdmissionFailure> {
         let snap = self.ready(p, &Action::Inference)?;
         self.refuse_in_maintenance()?;
@@ -1341,6 +1375,7 @@ where
                 .and_then(|session| session_scope(p.org, session))
                 .into_iter()
                 .collect(),
+            job.map(job_scope).into_iter().collect(),
         ]
         .concat();
         if let Some(reason) = &plan.unboundable
@@ -1518,7 +1553,7 @@ where
         shape: AdmissionShape,
         plan: CallPlan,
     ) -> Result<Ticket, AdmissionFailure> {
-        let pending = self.pending(p, shape, plan, None).await?;
+        let pending = self.pending(p, shape, plan, (None, None)).await?;
         let Some(batch) = pending.batch.clone() else {
             return Err(AdmissionFailure::InvalidPlan(
                 "a turn to arm has billable operations".to_owned(),
@@ -1554,7 +1589,7 @@ where
         next: CallPlan,
         actual_tokens: u64,
     ) -> Result<Ticket, Box<NotArmed>> {
-        let pending = match self.pending(p, shape, next, None).await {
+        let pending = match self.pending(p, shape, next, (None, None)).await {
             Ok(pending) => pending,
             Err(failure) => return Err(Box::new(NotArmed { prev, failure })),
         };
