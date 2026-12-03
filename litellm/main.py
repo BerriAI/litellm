@@ -7013,7 +7013,7 @@ def embedding(
                 client=client,
                 aembedding=aembedding,
                 max_retries=max_retries,
-                headers=headers or extra_headers,
+                headers=headers,
                 litellm_params=litellm_params_dict,
             )
         elif custom_llm_provider == "github_copilot":

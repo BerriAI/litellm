@@ -5006,7 +5006,7 @@ def test_anthropic_oauth_credential_does_not_persist_into_next_provider_hop():
 
 
 _LYCEUM_EMBEDDINGS_URL: Final = "https://api.lyceum.technology/openai/v1/embeddings"
-_LYCEUM_EMBEDDING_BODY: Final = {
+_EMBEDDING_RESPONSE_BODY: Final = {
     "object": "list",
     "data": [{"object": "embedding", "index": 0, "embedding": [0.1]}],
     "model": "qwen/qwen3-embedding-8b",
@@ -5029,7 +5029,7 @@ def test_embedding_keeps_one_calls_extra_headers_off_a_router_deployments_later_
             }
         ]
     )
-    route: Final = respx_mock.post(_LYCEUM_EMBEDDINGS_URL).respond(json=_LYCEUM_EMBEDDING_BODY)
+    route: Final = respx_mock.post(_LYCEUM_EMBEDDINGS_URL).respond(json=_EMBEDDING_RESPONSE_BODY)
 
     router.embedding(model="lyceum-embedding", input=["first"], extra_headers={"X-Req": "a", "X-Org-Id": "org-2"})
     router.embedding(model="lyceum-embedding", input=["second"])
@@ -5043,7 +5043,7 @@ def test_embedding_keeps_one_calls_extra_headers_off_a_router_deployments_later_
 
 @pytest.mark.parametrize("param", ["headers", "extra_headers"])
 def test_embedding_sends_headers_given_as_name_value_pairs(respx_mock: respx.MockRouter, param: str):
-    route: Final = respx_mock.post(_LYCEUM_EMBEDDINGS_URL).respond(json=_LYCEUM_EMBEDDING_BODY)
+    route: Final = respx_mock.post(_LYCEUM_EMBEDDINGS_URL).respond(json=_EMBEDDING_RESPONSE_BODY)
 
     litellm.embedding(
         model="lyceum/qwen/qwen3-embedding-8b",
@@ -5057,7 +5057,7 @@ def test_embedding_sends_headers_given_as_name_value_pairs(respx_mock: respx.Moc
 
 @pytest.mark.parametrize("param", ["headers", "extra_headers"])
 def test_embedding_refuses_headers_that_are_not_an_object(respx_mock: respx.MockRouter, param: str):
-    route: Final = respx_mock.post(_LYCEUM_EMBEDDINGS_URL).respond(json=_LYCEUM_EMBEDDING_BODY)
+    route: Final = respx_mock.post(_LYCEUM_EMBEDDINGS_URL).respond(json=_EMBEDDING_RESPONSE_BODY)
 
     with pytest.raises(litellm.UnsupportedParamsError, match=rf"\b{param} must be a JSON object") as refused:
         litellm.embedding(
@@ -5073,7 +5073,7 @@ def test_embedding_refuses_headers_that_are_not_an_object(respx_mock: respx.Mock
 
 @pytest.mark.parametrize("param", ["headers", "extra_headers"])
 def test_embedding_drops_headers_that_are_not_an_object_under_drop_params(respx_mock: respx.MockRouter, param: str):
-    route: Final = respx_mock.post(_LYCEUM_EMBEDDINGS_URL).respond(json=_LYCEUM_EMBEDDING_BODY)
+    route: Final = respx_mock.post(_LYCEUM_EMBEDDINGS_URL).respond(json=_EMBEDDING_RESPONSE_BODY)
 
     litellm.embedding(
         model="lyceum/qwen/qwen3-embedding-8b",
@@ -5086,6 +5086,27 @@ def test_embedding_drops_headers_that_are_not_an_object_under_drop_params(respx_
     request: Final = route.calls.last.request
     assert "x-trace-id" not in request.headers
     assert request.headers.get_list("authorization") == ["Bearer lyceum-test-key"]
+
+
+def test_azure_embedding_drops_extra_headers_that_are_not_an_object_under_drop_params(respx_mock: respx.MockRouter):
+    litellm.in_memory_llm_clients_cache.flush_cache()
+    route: Final = respx_mock.post(
+        "https://example.openai.azure.com/openai/deployments/text-embedding-3-small/embeddings"
+    ).respond(json=_EMBEDDING_RESPONSE_BODY)
+
+    litellm.embedding(
+        model="azure/text-embedding-3-small",
+        input=["Say hello"],
+        api_base="https://example.openai.azure.com",
+        api_version="2024-02-01",
+        api_key="azure-test-key",
+        drop_params=True,
+        extra_headers="X-Trace-Id: trace-1",
+    )
+
+    request: Final = route.calls.last.request
+    assert "x-trace-id" not in request.headers
+    assert request.headers.get_list("api-key") == ["azure-test-key"]
 
 
 STREAM_COST_MODEL = "gpt-4o"
