@@ -13,6 +13,7 @@ from pathlib import Path
 from typing import Final
 from unittest.mock import mock_open, patch
 
+import numpy as np
 import pytest
 import soundfile as sf
 
@@ -101,6 +102,42 @@ def test_audio_estimate_reads_a_streamed_wav_with_unknown_length_headers_without
     monkeypatch.setitem(sys.modules, "soundfile", None)
 
     assert estimate_audio_tokens(base64.b64encode(streamed).decode()) == 6 * AUDIO_TOKENS_PER_SECOND
+
+
+_ID3_TAG_OF_1000_BYTES: Final = b"ID3\x04\x00\x00\x00\x00\x07\x68" + b"\x00" * 1000
+_MPEG1_LAYER3_32KBPS_44KHZ_MONO_HEADER: Final = b"\xff\xfb\x10\xc4"
+
+
+def _encoded_mp3(seconds: int, sample_rate: int) -> bytes:
+    buffer: Final = io.BytesIO()
+    sf.write(buffer, np.zeros(seconds * sample_rate, dtype="float32"), sample_rate, format="MP3")
+    return buffer.getvalue()
+
+
+@pytest.mark.parametrize(
+    ("seconds", "sample_rate", "prefix"),
+    [(60, 44100, b""), (23, 16000, b""), (10, 8000, b""), (60, 44100, _ID3_TAG_OF_1000_BYTES)],
+    ids=["mpeg1", "mpeg2", "mpeg2.5", "id3-tagged"],
+)
+def test_audio_estimate_reads_an_mp3_clip_length_without_soundfile(
+    monkeypatch: pytest.MonkeyPatch, seconds: int, sample_rate: int, prefix: bytes
+) -> None:
+    clip: Final = prefix + _encoded_mp3(seconds, sample_rate)
+    monkeypatch.setitem(sys.modules, "soundfile", None)
+
+    estimate: Final = estimate_audio_tokens(base64.b64encode(clip).decode())
+
+    assert abs(estimate - seconds * AUDIO_TOKENS_PER_SECOND) <= AUDIO_TOKENS_PER_SECOND
+
+
+def test_audio_estimate_reads_a_constant_bitrate_mp3_length_without_soundfile(monkeypatch: pytest.MonkeyPatch) -> None:
+    frame: Final = _MPEG1_LAYER3_32KBPS_44KHZ_MONO_HEADER + b"\x00" * 100
+    clip: Final = frame * (60 * 32000 // 8 // len(frame))
+    monkeypatch.setitem(sys.modules, "soundfile", None)
+
+    estimate: Final = estimate_audio_tokens(base64.b64encode(clip).decode())
+
+    assert abs(estimate - 60 * AUDIO_TOKENS_PER_SECOND) <= AUDIO_TOKENS_PER_SECOND
 
 
 def test_audio_estimate_retains_size_based_fallback_for_large_unreadable_audio() -> None:
