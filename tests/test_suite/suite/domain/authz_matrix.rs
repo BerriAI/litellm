@@ -104,6 +104,7 @@ fn action_of(subject_or_action: &str, action: &str) -> Action {
         ("update_org_profile", _) => Action::UpdateOrgProfile,
         (resource, "read") => Action::Read(resource_named(resource)),
         (resource, "write") => Action::Write(resource_named(resource)),
+        (resource, "test") => Action::Test(resource_named(resource)),
         other => panic!("unknown action {other:?}"),
     }
 }
