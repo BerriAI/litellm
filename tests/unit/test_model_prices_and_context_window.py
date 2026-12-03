@@ -1652,3 +1652,12 @@ def test_region_pinned_bedrock_converse_rows_carry_their_base_rows_capabilities(
     assert {base for _, base in rows} >= set(BEDROCK_CONVERSE_MISTRAL_TOOL_CHOICE_MODELS)
 
     assert list(chain.from_iterable(_capabilities_missing_from_one_side(prices, key, base) for key, base in rows)) == []
+
+
+def test_vertex_deepseek_maas_rows_leave_room_for_input_in_the_shared_context_window(prices: CostMap) -> None:
+    rows: Final = {
+        key: row for key, row in prices.items() if row.get("litellm_provider") == "vertex_ai-deepseek_models"
+    }
+    assert rows
+
+    assert [key for key, row in rows.items() if not row["max_output_tokens"] < row["max_input_tokens"]] == []
