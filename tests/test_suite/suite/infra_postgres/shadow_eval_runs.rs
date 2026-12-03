@@ -66,7 +66,8 @@ impl Harness {
         self.pools.close().await.unwrap();
     }
 
-    /// A forward leg for the team of the fixture, ending in `ends_in_seconds` seconds (negative:
+    /// A forward leg for a target of its own (a target has one active leg), ending in
+    /// `ends_in_seconds` seconds (negative:
     /// already over), with a hard budget account holding `settled` of 10.
     async fn leg(&self, ends_in_seconds: i64, settled: i64, max_turns: i32) -> ShadowEvalJobId {
         let id = Ulid::new();
@@ -77,7 +78,7 @@ impl Harness {
              VALUES ($1, $1, 'team', $2, ARRAY[$3]::uuid[], 'forward', 'judge', 50, $4, 10,
                      now() + $5::bigint * interval '1 second')",
             to_uuid(id),
-            to_uuid(self.ids.team),
+            to_uuid(Ulid::new()),
             to_uuid(self.router.ulid()),
             max_turns,
             ends_in_seconds,
