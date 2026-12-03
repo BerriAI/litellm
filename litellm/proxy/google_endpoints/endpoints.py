@@ -7,7 +7,9 @@ from fastapi import APIRouter, Depends, HTTPException, Request, Response
 from fastapi.responses import JSONResponse, ORJSONResponse
 from pydantic import BaseModel, BeforeValidator, ConfigDict, Field, JsonValue, TypeAdapter, ValidationError
 
+from litellm.litellm_core_utils.core_helpers import finite_cost
 from litellm.litellm_core_utils.json_validation_rule import normalize_json_schema_types
+from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
 from litellm.proxy._types import *
 from litellm.proxy._types import ProxyException, TokenCountRequest
 from litellm.proxy.auth.auth_utils import MODEL_ROUTING_HEADER_NAME
@@ -25,6 +27,7 @@ from litellm.proxy.common_utils.http_parsing_utils import (  # noqa: F401  # leg
 from litellm.proxy.common_utils.openai_error_payload import LITELLM_CALL_ID_HEADER
 from litellm.proxy.common_utils.token_count_log import answered_with_litellm_call_id, rejected_token_count
 from litellm.proxy.common_utils.token_count_settings import count_source_fields
+from litellm.types.interactions import InteractionsAPIResponse
 from litellm.types.llms.vertex_ai import TokenCountDetailsResponse
 
 _DECODED_JSON: Final = TypeAdapter(object)
@@ -664,7 +667,7 @@ async def get_interaction(
 
     processor: Final = ProxyBaseLLMRequestProcessing(data=data)
     try:
-        return await processor.base_process_llm_request(
+        response: Final = await processor.base_process_llm_request(
             request=request,
             fastapi_response=fastapi_response,
             user_api_key_dict=user_api_key_dict,
@@ -689,6 +692,24 @@ async def get_interaction(
             proxy_logging_obj=proxy_logging_obj,
             version=version,
         )
+    logging_obj: Final = _DECODED_JSON.validate_python(processor.data.get("litellm_logging_obj"))
+    return _with_completed_interaction_cost(response, logging_obj)
+
+
+def _with_completed_interaction_cost(response: object, logging_obj: object) -> object:
+    if not isinstance(response, InteractionsAPIResponse) or response.status != "completed" or not response.usage:
+        return response
+    cost: Final = _interaction_cost(response, logging_obj)
+    if cost is None:
+        return response
+    return response.model_copy(update={"usage": {**response.usage, "cost": cost}})
+
+
+def _interaction_cost(response: InteractionsAPIResponse, logging_obj: object) -> float | None:
+    stamped: Final = finite_cost(response.hidden_params.get("response_cost"))
+    if stamped is not None or not isinstance(logging_obj, LiteLLMLoggingObj):
+        return stamped
+    return finite_cost(logging_obj.uncached_price(response).cost)
 
 
 @router.delete(
