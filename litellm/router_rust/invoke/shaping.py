@@ -31,7 +31,12 @@ from litellm.litellm_core_utils.clientside_credential_handler import (
     is_clientside_credential,  # pyright: ignore[reportUnknownVariableType]  # litellm's untyped helpers and request values
 )
 from litellm.litellm_core_utils.completion_timeout import CompletionTimeout
-from litellm.litellm_core_utils.core_helpers import allowed_openai_param_names, as_str_mapping, without
+from litellm.litellm_core_utils.core_helpers import (
+    allowed_openai_param_names,
+    as_str_mapping,
+    drop_params_defers_to_deployment,
+    without,
+)
 from litellm.litellm_core_utils.get_litellm_params import SUPPLEMENTAL_KWARGS_KEYS
 from litellm.litellm_core_utils.get_llm_provider_logic import declared_authenticating_provider, inferred_provider
 from litellm.litellm_core_utils.reasoning_effort_capability import deployment_reasoning_effort_levels
@@ -708,6 +713,8 @@ def update_kwargs_with_deployment(
         deployment_params, kwargs.pop(_ALIAS_MARKER_FORWARDED_PARAMS_KWARG, ())
     ):
         kwargs.pop(key, None)
+    if drop_params_defers_to_deployment(kwargs, deployment_params):
+        kwargs.pop("drop_params", None)
     kwargs.pop("daily_reset_time", None)
     defaults: Final = shaping.default_litellm_params
     merge_tools_from_deployment(deployment_params, kwargs, defaults)

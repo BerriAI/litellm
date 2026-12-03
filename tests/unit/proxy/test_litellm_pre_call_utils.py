@@ -13,6 +13,7 @@ from typing import Final
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
+import respx
 from botocore.credentials import Credentials
 from fastapi import Request
 from fastapi.routing import APIRoute
@@ -7692,6 +7693,74 @@ async def test_add_litellm_data_to_request_agentic_cli_drop_params(
     )
 
     assert updated.get("drop_params") == expected_drop_params
+
+
+_CLAUDE_CODE_API_BASE: Final = "https://anthropic.test"
+_CLAUDE_CODE_REPLY: Final = {
+    "id": "msg_test",
+    "type": "message",
+    "role": "assistant",
+    "model": "claude-sonnet-5-5",
+    "content": [{"type": "text", "text": "ok"}],
+    "stop_reason": "end_turn",
+    "usage": {"input_tokens": 3, "output_tokens": 1},
+}
+
+
+async def _claude_code_request_through_router(
+    deployment_params: Mapping[str, object], route: str = "/v1/chat/completions"
+) -> object:
+    from litellm.proxy.proxy_server import ProxyConfig
+
+    router: Final = litellm.Router(
+        model_list=[
+            {
+                "model_name": "claude",
+                "litellm_params": {
+                    "model": "anthropic/claude-sonnet-5-5",
+                    "api_base": _CLAUDE_CODE_API_BASE,
+                    "api_key": "test-key",
+                    **deployment_params,
+                },
+            }
+        ]
+    )
+    data: Final = await add_litellm_data_to_request(
+        data={"model": "claude", "messages": [{"role": "user", "content": "hi"}], "logit_bias": {"1": 1}},
+        request=_make_request_mock(route, {"user-agent": "claude-cli/2.1.0 (external, cli)"}),
+        user_api_key_dict=UserAPIKeyAuth(api_key="hashed-key"),
+        proxy_config=ProxyConfig(),
+        general_settings={},
+        version="test-version",
+    )
+    return await router.acompletion(**data)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("route", ["/v1/chat/completions", "/v1/messages"])
+async def test_agentic_cli_drop_params_default_yields_to_a_deployment_that_turns_drop_params_off(
+    httpx_transport: None, respx_mock: respx.MockRouter, route: str
+) -> None:
+    provider: Final = respx_mock.post(f"{_CLAUDE_CODE_API_BASE}/v1/messages").respond(json=_CLAUDE_CODE_REPLY)
+    with pytest.raises(litellm.UnsupportedParamsError):
+        await _claude_code_request_through_router({"drop_params": False}, route)
+    assert not provider.called
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "deployment_params",
+    [
+        pytest.param({}, id="a deployment that sets nothing keeps the default"),
+        pytest.param({"drop_params": True}, id="a deployment that turns it on"),
+    ],
+)
+async def test_agentic_cli_drop_params_default_drops_unsupported_params_unless_the_deployment_turns_it_off(
+    httpx_transport: None, respx_mock: respx.MockRouter, deployment_params: Mapping[str, object]
+) -> None:
+    provider: Final = respx_mock.post(f"{_CLAUDE_CODE_API_BASE}/v1/messages").respond(json=_CLAUDE_CODE_REPLY)
+    await _claude_code_request_through_router(deployment_params)
+    assert "logit_bias" not in json.loads(provider.calls.last.request.content)
 
 
 @pytest.mark.asyncio

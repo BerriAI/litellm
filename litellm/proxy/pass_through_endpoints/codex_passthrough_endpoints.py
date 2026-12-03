@@ -392,12 +392,20 @@ def _as_litellm_responses_request(request: Request, body: bytes, parsed_body: Ma
     )
 
 
-def _drops_params(body: Mapping[str, object], model: str, llm_router: "Router", team_id: str | None) -> bool:
+def _deployment_drops_params(deployment: Deployment, agent_default: bool) -> bool:
+    configured: Final = normalize_drop_params(deployment.litellm_params.drop_params)
+    return agent_default if configured is None else configured
+
+
+def _drops_params(
+    body: Mapping[str, object], model: str, llm_router: "Router", team_id: str | None, agent_default: bool = False
+) -> bool:
+    if drops_unsupported_params(body.get("drop_params")):
+        return True
     deployments: Final = _candidate_deployments(model, llm_router, team_id)
-    return drops_unsupported_params(body.get("drop_params")) or (
-        bool(deployments)
-        and all(normalize_drop_params(deployment.litellm_params.drop_params) is True for deployment in deployments)
-    )
+    if not deployments:
+        return agent_default
+    return all(_deployment_drops_params(deployment, agent_default) for deployment in deployments)
 
 
 def _deployment_supports_no_effort(deployment: Deployment) -> bool:
@@ -506,8 +514,12 @@ def _drops_params_for_client(
 ) -> bool:
     from litellm.proxy.proxy_server import proxy_config
 
-    return _drops_params(body, model, llm_router, team_id) or should_auto_drop_params_for_agentic_cli(
-        user_agent, "drop_params" in body, proxy_config
+    return _drops_params(
+        body,
+        model,
+        llm_router,
+        team_id,
+        should_auto_drop_params_for_agentic_cli(user_agent, "drop_params" in body, proxy_config),
     )
 
 

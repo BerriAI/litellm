@@ -1910,6 +1910,26 @@ def test_codex_tool_list_repeated_on_every_turn_reaches_fireworks_merged_only_un
     assert response.status_code == 200, response.text
     assert json.loads(provider.calls.last.request.content)["tools"] == expected_tools
 
+
+def test_codex_tool_list_repeated_on_every_turn_reaches_fireworks_unmerged_when_the_deployment_turns_drop_params_off(
+    client: TestClient, respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    open_weights: Final = _open_weights("open-weights")
+    monkeypatch.setattr(
+        proxy_server,
+        "llm_router",
+        Router(model_list=[{**open_weights, "litellm_params": {**open_weights["litellm_params"], "drop_params": False}}]),
+    )
+    _account_catalog(respx_mock)
+    provider: Final = _open_weights_provider(respx_mock)
+    response: Final = client.post(
+        "/backend-api/codex/responses",
+        json={"model": "open-weights", "input": [_CLOCK_TOOLS, _USER_TURN, _CLOCK_TOOLS], "stream": False, "store": False},
+        headers=_ACCOUNT_HEADERS,
+    )
+    assert response.status_code == 200, response.text
+    assert json.loads(provider.calls.last.request.content)["tools"] == [_CLOCK_NAMESPACE, _CLOCK_NAMESPACE]
+
 _CUSTOM_EXEC_TOOL: Final = {"type": "custom", "name": "exec", "description": "Run a command", "format": {"type": "text"}}
 _XAI_SEARCH_CALL: Final = {
     "id": "call_search",
