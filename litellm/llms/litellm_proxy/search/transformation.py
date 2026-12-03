@@ -7,7 +7,7 @@ for a name holding a "/", since the proxy decodes %2F before matching the one-se
 from __future__ import annotations
 
 from typing import Annotated, Final
-from urllib.parse import urlsplit
+from urllib.parse import urlsplit, urlunsplit
 
 import httpx
 from pydantic import Field, TypeAdapter, ValidationError
@@ -24,7 +24,9 @@ _SEARCH_TOOL_NAME: Final = "search_tool_name"
 _FORWARDED_LITELLM_PARAMS: Final = frozenset((_SEARCH_TOOL_NAME,))
 _UNROUTABLE_TOOL_NAMES: Final = frozenset(("", ".", ".."))
 _COST_HEADER: Final = "x-litellm-response-cost"
-_PROXY_KEY_HEADERS: Final = SpecialHeaders.litellm_credential_header_names()
+_HEADERS_REPLACING_THE_TOOL_KEY: Final = frozenset(
+    (SpecialHeaders.openai_authorization.value.lower(), SpecialHeaders.custom_litellm_api_key.value.lower())
+)
 _REPORTED_COST: Final[TypeAdapter[float]] = TypeAdapter(Annotated[float, Field(ge=0, allow_inf_nan=False)])
 
 
@@ -55,7 +57,9 @@ class LiteLLMProxySearchConfig(BaseSearchConfig):
         )
         auth: Final = {"Authorization": f"Bearer {resolved_key}"} if resolved_key else {}
         caller_headers: Final = {
-            name: value for name, value in headers.items() if not (auth and name.lower() in _PROXY_KEY_HEADERS)
+            name: value
+            for name, value in headers.items()
+            if not (auth and name.lower() in _HEADERS_REPLACING_THE_TOOL_KEY)
         }
         return {**caller_headers, "Content-Type": "application/json", **auth}
 
@@ -77,14 +81,9 @@ class LiteLLMProxySearchConfig(BaseSearchConfig):
                 "Set search_tool_name to the name of a search tool registered on the LiteLLM proxy, "
                 "in the call or in the litellm_params of a litellm_proxy search tool."
             )
-        if _names_tool_in_body(tool_name):
-            return ensure_api_route(resolved_base, "search")
-        tool_segment: Final = encode_url_path_segment(tool_name, field_name=_SEARCH_TOOL_NAME)
-        tool_route: Final = f"search/{tool_segment}"
-        base_path: Final = urlsplit(resolved_base.rstrip("/")).path
-        if base_path.endswith("/search") and not base_path.endswith(f"/{tool_route}"):
-            return join_api_base(resolved_base, tool_segment)
-        return ensure_api_route(resolved_base, tool_route)
+        base: Final = urlsplit(resolved_base)
+        tool_url: Final = _tool_url(urlunsplit(base._replace(query="", fragment="")), tool_name)
+        return urlunsplit(urlsplit(tool_url)._replace(query=base.query, fragment=base.fragment))
 
     def transform_search_request(
         self,
@@ -116,6 +115,17 @@ def _reported_cost(raw_response: httpx.Response) -> float | None:
         return _REPORTED_COST.validate_python(raw_response.headers.get(_COST_HEADER))
     except ValidationError:
         return None
+
+
+def _tool_url(base_url: str, tool_name: str) -> str:
+    if _names_tool_in_body(tool_name):
+        return ensure_api_route(base_url, "search")
+    tool_segment: Final = encode_url_path_segment(tool_name, field_name=_SEARCH_TOOL_NAME)
+    tool_route: Final = f"search/{tool_segment}"
+    base_path: Final = urlsplit(base_url.rstrip("/")).path
+    if base_path.endswith("/search") and not base_path.endswith(f"/{tool_route}"):
+        return join_api_base(base_url, tool_segment)
+    return ensure_api_route(base_url, tool_route)
 
 
 def _names_tool_in_body(tool_name: object) -> bool:
