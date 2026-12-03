@@ -628,6 +628,9 @@ async def test_watsonx_route_sends_each_space_to_its_own_deployment(monkeypatch,
     ("body", "named"),
     [
         pytest.param({"model_id": "ibm/other-model", "project_id": "project-a"}, "ibm/other-model", id="model-id"),
+        pytest.param(
+            {"model_id": f"{_GRANITE}-v2", "project_id": "project-a"}, f"{_GRANITE}-v2", id="model-id-extends-exact"
+        ),
         pytest.param(_generation(project_id="project-c"), "project-c", id="project-id"),
         pytest.param(_generation(space_id="space-9"), "space-9", id="space-id"),
     ],
@@ -737,6 +740,54 @@ async def test_watsonx_route_skips_a_flagged_deployment_whose_provider_comes_fro
     )
 
     assert (target, iam_apikey) == (f"{_EU_DE}/ml/v1/text/generation", "key-a")
+
+
+@pytest.mark.asyncio
+async def test_watsonx_route_serves_any_model_id_from_a_single_wildcard_deployment(monkeypatch):
+    llm_router = litellm.Router(model_list=[_flagged("wx-any", _EU_DE, "key-any", model="watsonx/*")])
+
+    target, _, iam_apikey = await _route_target_and_iam_apikey(
+        monkeypatch, llm_router, env={}, body={"model_id": "meta-llama/llama-3-3-70b-instruct", "input": "hi"}
+    )
+
+    assert (target, iam_apikey) == (f"{_EU_DE}/ml/v1/text/generation", "key-any")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("body", "expected_base", "expected_key"),
+    [
+        pytest.param(_generation(), _US_SOUTH, "key-granite", id="exact-model-over-wildcard"),
+        pytest.param({"model_id": "ibm/other-model", "input": "hi"}, _EU_DE, "key-any", id="wildcard-serves-other"),
+        pytest.param(_generation(project_id="project-a"), _JP_TOK, "key-a-any", id="scope-before-model"),
+    ],
+)
+async def test_watsonx_route_ranks_scope_first_then_an_exact_model_over_a_wildcard(
+    monkeypatch, body, expected_base, expected_key
+):
+    llm_router = litellm.Router(
+        model_list=[
+            _flagged("wx-any", _EU_DE, "key-any", model="watsonx/*"),
+            _flagged("wx-granite", _US_SOUTH, "key-granite"),
+            _flagged("wx-project-a-any", _JP_TOK, "key-a-any", model="watsonx/*", project_id="project-a"),
+        ]
+    )
+
+    target, _, iam_apikey = await _route_target_and_iam_apikey(monkeypatch, llm_router, env={}, body=body)
+
+    assert (target, iam_apikey) == (f"{expected_base}/ml/v1/text/generation", expected_key)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("field", ["model_id", "project_id", "space_id"])
+async def test_watsonx_route_refuses_a_selector_value_that_is_not_a_string(monkeypatch, field):
+    llm_router = litellm.Router(model_list=[_flagged("wx-any", _EU_DE, "key-any", model="watsonx/*")])
+
+    with pytest.raises(HTTPException) as refused:
+        await _route_target_and_iam_apikey(monkeypatch, llm_router, env={}, body={"input": "hi", field: 7})
+
+    assert refused.value.status_code == 400
+    assert f"{field}=7" in refused.value.detail
 
 
 def _tag_filtering_key(tag: str) -> UserAPIKeyAuth:

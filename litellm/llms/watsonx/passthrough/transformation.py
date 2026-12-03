@@ -1,3 +1,4 @@
+import re
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
 from operator import itemgetter
@@ -6,6 +7,7 @@ from typing import TYPE_CHECKING, Final, TypeAlias
 from litellm.exceptions import BadRequestError
 from litellm.litellm_core_utils.core_helpers import as_str_mapping
 from litellm.litellm_core_utils.get_llm_provider_logic import get_llm_provider
+from litellm.litellm_core_utils.pattern_match_deployments import PatternMatchRouter
 from litellm.litellm_core_utils.routing_common_utils import team_may_use_deployment
 from litellm.llms.base_llm.passthrough.transformation import BasePassthroughConfig
 from litellm.llms.watsonx.common_utils import IBMWatsonXMixin
@@ -18,9 +20,9 @@ if TYPE_CHECKING:
 
 @dataclass(frozen=True, slots=True)
 class WatsonxSelector:
-    model_id: str | None
-    project_id: str | None
-    space_id: str | None
+    model_id: object
+    project_id: object
+    space_id: object
 
 
 @dataclass(frozen=True, slots=True)
@@ -43,6 +45,9 @@ WatsonxPassThroughSelection: TypeAlias = (
 )
 _EXACT_SCOPE: Final = 0
 _UNSCOPED: Final = 1
+_EXACT_MODEL: Final = 0
+_WILDCARD_MODEL: Final = 1
+_WILDCARDS: Final = PatternMatchRouter()
 
 
 def _str_field(values: Mapping[str, object], key: str) -> str | None:
@@ -76,18 +81,38 @@ def _scope_rank(litellm_params: Mapping[str, object], selector: WatsonxSelector)
     return _UNSCOPED if wanted == (None, None) else _EXACT_SCOPE
 
 
+def _model_rank(upstream_model: str, model_id: object) -> int | None:
+    if model_id is None or model_id == upstream_model:
+        return _EXACT_MODEL
+    if (
+        "*" in upstream_model
+        and isinstance(model_id, str)
+        and re.match(_WILDCARDS.pattern_to_regex(upstream_model), model_id)
+    ):
+        return _WILDCARD_MODEL
+    return None
+
+
 def _owner_team_id(deployment: Mapping[str, object]) -> object:
     return (as_str_mapping(deployment.get("model_info")) or {}).get("team_id")
 
 
 def _match_rank(
     deployment: DeploymentTypedDict, upstream_model: str, selector: WatsonxSelector, team_id: str | None
-) -> int | None:
+) -> tuple[int, int] | None:
     if not team_may_use_deployment(_owner_team_id(deployment), team_id):
         return None
-    if selector.model_id is not None and selector.model_id != upstream_model:
+    model_rank: Final = _model_rank(upstream_model, selector.model_id)
+    scope_rank: Final = _scope_rank(deployment["litellm_params"], selector)
+    if model_rank is None or scope_rank is None:
         return None
-    return _scope_rank(deployment["litellm_params"], selector)
+    return scope_rank, model_rank
+
+
+def _has_malformed_value(selector: WatsonxSelector) -> bool:
+    return any(
+        not isinstance(value, str | None) for value in (selector.model_id, selector.project_id, selector.space_id)
+    )
 
 
 def select_watsonx_pass_through_deployment(
@@ -105,10 +130,12 @@ def select_watsonx_pass_through_deployment(
         return NoWatsonxPassThroughDeployment()
     request_fields: Final = {**query_params, **request_body}
     selector: Final = WatsonxSelector(
-        model_id=_str_field(request_fields, "model_id"),
-        project_id=_str_field(request_fields, "project_id"),
-        space_id=_str_field(request_fields, "space_id"),
+        model_id=request_fields.get("model_id"),
+        project_id=request_fields.get("project_id"),
+        space_id=request_fields.get("space_id"),
     )
+    if _has_malformed_value(selector):
+        return NoMatchingWatsonxPassThroughDeployment(selector=selector)
     ranked: Final = tuple(
         (rank, deployment)
         for deployment, upstream_model in flagged

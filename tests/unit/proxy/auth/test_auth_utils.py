@@ -2137,12 +2137,12 @@ def test_get_model_from_request_nvidia_nim_relay_without_a_router_has_no_model()
 def _watsonx_pass_through_router():
     from litellm.router import Router
 
-    def flagged(model_name: str, api_base: str, **params) -> dict:
+    def flagged(model_name: str, api_base: str, model: str = "watsonx/ibm/granite-4-h-small", **params) -> dict:
         model_info = {"team_id": params.pop("team_id")} if "team_id" in params else {}
         return {
             "model_name": model_name,
             "litellm_params": {
-                "model": "watsonx/ibm/granite-4-h-small",
+                "model": model,
                 "api_key": "k",
                 "api_base": api_base,
                 "use_in_pass_through": True,
@@ -2156,6 +2156,7 @@ def _watsonx_pass_through_router():
             flagged("wx-project-a", "https://eu-de.ml.cloud.ibm.com", project_id="project-a"),
             flagged("wx-project-b", "https://us-south.ml.cloud.ibm.com", project_id="project-b"),
             flagged("wx-team", "https://jp-tok.ml.cloud.ibm.com", project_id="project-t", team_id="team-t"),
+            flagged("wx-meta-any", "https://au-syd.ml.cloud.ibm.com", "watsonx/meta-llama/*", project_id="project-m"),
         ]
     )
 
@@ -2170,6 +2171,15 @@ def _watsonx_pass_through_router():
         pytest.param({"project_id": "project-t"}, {}, "team-other", None, id="other-team"),
         pytest.param({}, {"project_id": "project-b"}, None, "wx-project-b", id="query-project"),
         pytest.param({"project_id": "project-a"}, {"project_id": "project-b"}, None, "wx-project-a", id="body-over-query"),
+        pytest.param(
+            {"model_id": "meta-llama/llama-3-3-70b-instruct", "project_id": "project-m"},
+            {},
+            None,
+            "wx-meta-any",
+            id="wildcard",
+        ),
+        pytest.param({"project_id": 7}, {}, None, None, id="malformed-project"),
+        pytest.param({"project_id": None}, {}, None, "wx-project-a", id="null-project"),
     ],
 )
 def test_get_model_from_request_watsonx_routes_resolve_the_deployment_the_handler_uses(
