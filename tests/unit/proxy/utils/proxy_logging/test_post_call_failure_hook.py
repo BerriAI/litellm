@@ -275,6 +275,43 @@ async def test_post_call_failure_hook_attributes_single_router_deployment(
 
 
 @pytest.mark.asyncio
+async def test_post_call_failure_hook_attributes_no_deployment_to_a_model_name_holding_a_newline(
+    proxy_logging, make_user_api_key_auth, monkeypatch
+):
+    from litellm.proxy import proxy_server
+
+    recorded: list[dict] = []
+
+    class _RecordingLogger(CustomLogger):
+        async def async_log_failure_event(self, kwargs, response_obj, start_time, end_time):
+            recorded.append(kwargs)
+
+    monkeypatch.setattr(
+        proxy_server,
+        "llm_router",
+        litellm.Router(model_list=[{"model_name": "openai/*", "litellm_params": {"model": "openai/*", "api_key": "k"}}]),
+    )
+    monkeypatch.setattr(litellm, "callbacks", [_RecordingLogger()])
+    proxy_logging.alert_types = []
+
+    async def reject(model: str) -> None:
+        await proxy_logging.post_call_failure_hook(
+            request_data={"model": model, "messages": [{"role": "user", "content": "hi"}]},
+            original_exception=HTTPException(status_code=400, detail="rejected"),
+            user_api_key_dict=make_user_api_key_auth(request_route="/chat/completions"),
+            route="/chat/completions",
+        )
+
+    await reject("openai/gpt-4.1")
+    await reject("openai/gpt-4.1\nfoo")
+
+    assert [(kwargs["litellm_params"].get("metadata") or {}).get("deployment") for kwargs in recorded] == [
+        "openai/gpt-4.1",
+        None,
+    ]
+
+
+@pytest.mark.asyncio
 async def test_pre_routing_reject_spend_log_keeps_public_model_group(
     proxy_logging, make_user_api_key_auth, monkeypatch
 ):

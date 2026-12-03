@@ -21,7 +21,9 @@ mod state;
 mod stored;
 #[cfg(test)]
 mod test_support;
-pub use admit::{Admit, Reason, Refused};
+pub use admit::{
+    Admit, Companion, Enforcement, PythonEnforced, PythonEnforcedSettings, Reason, Refused,
+};
 pub use callbacks::{
     Callbacks, Registered, Unregistrable,
     budget_check::BudgetCheck,
@@ -185,7 +187,12 @@ pub(crate) async fn inference_over(
                     .filter(|_| {
                         callbacks::registration::PROMETHEUS.count_served_spellings(config) > 0
                     })
-                    .map(|metrics| (prometheus::NAME, metrics.to_registered(router.clone()))),
+                    .map(|metrics| {
+                        (
+                            prometheus::NAME,
+                            metrics.to_registered(router.clone(), config),
+                        )
+                    }),
             )
             .collect(),
     );
@@ -220,6 +227,10 @@ pub(crate) async fn inference_over(
         discounts: Discounts::new(config.litellm_settings.cost_discount_config.iter().cloned()),
         ..CostConfig::default()
     });
+    let gateway = match redis::response_caching(config, redis) {
+        Some(caching) => gateway.with_cache(caching),
+        None => gateway,
+    };
     Ok(Inference {
         gateway: Arc::new(gateway),
         key_limiter,
@@ -318,6 +329,7 @@ mod tests {
             &held.database(),
             &RedisClients::default(),
             &Environment::default(),
+            std::time::Duration::from_secs(10),
             crate::host::auth::keys::memory_cache(),
         );
         let inference = build_inference(

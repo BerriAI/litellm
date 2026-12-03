@@ -105,11 +105,11 @@ struct MessagesAttempt<'a, H> {
 impl<'a, H: Host> MessagesAttempt<'a, H> {
     fn new(call: &'a Call<H>, body: Map<String, Value>) -> Result<Self, Error> {
         let gateway = &*call.gateway;
-        let (body, cache_options) = crate::caching::prepare(&call.identity, body)?;
+        let (body, cache_options) = crate::caching::prepare(&call.identity, &call.headers, body)?;
         let route = gateway.messages.clone();
-        let route = match &gateway.cache {
+        let route = match gateway.cache.as_ref().filter(|cache| cache.takes(&body)) {
             Some(cache) => route.with_cache(litellm_cache_response::ScopedCache::new(
-                cache.clone(),
+                cache.service.clone(),
                 cache_options.scope,
             )),
             None => route,

@@ -940,8 +940,14 @@ async def _cancel_pending_gather_tasks(tasks: Sequence["asyncio.Task[object]"]) 
             pass
 
 
-def _encodes_as_latin1(value: str) -> bool:
-    return all(ord(character) < 256 for character in value)
+_UNSENDABLE_HEADER_CHARACTERS: Final = frozenset("\x00\n\v\f\r")
+
+
+def _sendable_header_value(value: str) -> str | None:
+    field_value: Final = value.strip(" \t")
+    if any(ord(character) > 0xFF or character in _UNSENDABLE_HEADER_CHARACTERS for character in field_value):
+        return None
+    return field_value
 
 
 @lru_cache(maxsize=512)
@@ -3330,7 +3336,9 @@ class ProxyBaseLLMRequestProcessing:
         except Exception as e:
             verbose_proxy_logger.error("Error setting custom headers: %s", e)
             return {}
-        return {key: value for key, value in present.items() if _encodes_as_latin1(value)}
+        return {
+            key: sendable for key, value in present.items() if (sendable := _sendable_header_value(value)) is not None
+        }
 
     @staticmethod
     async def build_litellm_proxy_success_headers_from_llm_response(

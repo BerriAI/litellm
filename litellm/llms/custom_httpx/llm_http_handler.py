@@ -3135,6 +3135,9 @@ class BaseLLMHTTPHandler:
                 hidden_params=stream_hidden_params,
             )
         else:
+            logging_obj.record_native_messages_logging_override(
+                response, anthropic_messages_provider_config.get_anthropic_messages_logging_config()
+            )
             initial_response = anthropic_messages_provider_config.transform_anthropic_messages_response(
                 model=model,
                 raw_response=response,

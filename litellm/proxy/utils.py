@@ -92,6 +92,7 @@ from litellm.proxy._types import (
     SpendLogsMetadata,
     SpendLogsPayload,
 )
+from litellm.proxy.auth.auth_utils import model_name_holds_a_newline
 from litellm.proxy.auth.password_policy import MIN_ALLOWED_LENGTH
 from litellm.proxy.bug_report_config import build_proxy_bug_report
 from litellm.proxy.common_utils.fips import fips_mode_active
@@ -1950,7 +1951,7 @@ def _deployment_attribution_for_model_group(model_group: object, team_id: str | 
     ``custom_llm_provider`` when every deployment in the group resolves to the same
     provider, plus ``model_info`` and ``deployment`` when the group has exactly one.
     ``team_id`` picks the key's team deployments over a global group of the same public name."""
-    if not isinstance(model_group, str):
+    if not isinstance(model_group, str) or model_name_holds_a_newline(model_group):
         return _EMPTY_LIFT
 
     from litellm.proxy.proxy_server import llm_router
@@ -5620,13 +5621,11 @@ class ProxyLogging:
                         _callback = callback
                     if _callback is not None and isinstance(_callback, CustomLogger):
                         _drop_token_ids_ahead_of_chunk_check(_callback, response, data)
-                        if str_so_far is not None:
-                            complete_response = str_so_far + response_str
-                        else:
-                            complete_response = response_str
+                        if not response_str:
+                            continue
                         callback_response = await _callback.async_post_call_streaming_hook(
                             user_api_key_dict=user_api_key_dict,
-                            response=complete_response,
+                            response=(str_so_far or "") + response_str,
                         )
                         if callback_response is not None:
                             response = callback_response

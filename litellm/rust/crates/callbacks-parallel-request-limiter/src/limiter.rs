@@ -585,7 +585,7 @@ impl ParallelRequestLimiter {
     }
 
     pub fn with_monotonic(engine: Engine, monotonic: Now) -> Self {
-        let enqueued = EnqueuedTokens::new(Arc::clone(engine.store()), monotonic);
+        let enqueued = EnqueuedTokens::new(Arc::clone(engine.store()), engine.clock(), monotonic);
         Self {
             manifest: manifest(),
             engine,

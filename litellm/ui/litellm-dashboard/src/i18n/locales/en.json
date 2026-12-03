@@ -3060,6 +3060,9 @@
       "ownership": "Key Ownership",
       "details": "Key Details",
       "optional": "Optional Settings",
+      "budget": "Budget Settings",
+      "rateLimit": "Rate Limit Settings",
+      "advancedBudget": "Advanced Budget Settings",
       "mcp": "MCP Settings",
       "agent": "Agent Settings",
       "skill": "Skill Settings",
@@ -3805,7 +3808,7 @@
     },
     "panel": {
       "title": "Budgets",
-      "description": "Spend, TPM and RPM limits you can assign to customers.",
+      "description": "Spend, TPM and RPM limits you can assign to keys, customers, organizations, projects and tags.",
       "createButton": "Create Budget",
       "tabs": {
         "budgets": "Budgets",
@@ -3826,11 +3829,24 @@
         "tpd": "TPD (batch)"
       },
       "examples": {
-        "intro": "How to use budget id",
+        "intro": "How to assign a budget, using its budget id",
         "tabs": {
-          "assignBudget": "Assign Budget to Customer",
-          "curl": "Test it (Curl)",
-          "openaiSdk": "Test it (OpenAI SDK)"
+          "key": "Keys",
+          "customer": "Customers",
+          "organization": "Organizations",
+          "project": "Projects",
+          "tag": "Tags"
+        },
+        "existing": {
+          "key": "Assign the budget to an existing key",
+          "customer": "Assign the budget to an existing customer"
+        },
+        "create": {
+          "key": "Or assign it when you create a key",
+          "customer": "Or assign it when you create a customer",
+          "organization": "Assign the budget when you create an organization",
+          "project": "Assign the budget when you create a project",
+          "tag": "Assign the budget when you create a tag"
         }
       }
     },
@@ -3844,7 +3860,7 @@
       "searchPlaceholder": "Search by budget ID…",
       "emptyState": {
         "title": "No budgets yet",
-        "description": "Create a budget to set spend, TPM and RPM limits for customers.",
+        "description": "Create a budget to set spend, TPM and RPM limits for keys, customers, organizations, projects and tags.",
         "noMatchTitle": "No matching budgets",
         "noMatchDescription": "No budget matches your search or filters."
       },
@@ -17883,6 +17899,61 @@
         "title": "Model Scope",
         "tooltip": "Models you can access within this team.",
         "allTeamModels": "All Team Models"
+      }
+    },
+    "bulkAddMembers": {
+      "open": "Bulk add members",
+      "title": "Add many members to this team",
+      "description": "Paste email addresses or upload a CSV. Everyone in the list gets the same role and budget, and anyone without an account gets one created. Long lists are added 50 at a time.",
+      "cancel": "Cancel",
+      "add_one": "Add {{count}} member",
+      "add_other": "Add {{count}} members",
+      "adding": "Adding members, {{processed}} of {{total}} done",
+      "preview_one": "{{count}} member will be added",
+      "preview_other": "{{count}} members will be added",
+      "overLimit": "At most {{limit}} members can be added at once. Split the list and add it in parts.",
+      "skippedTitle_one": "{{count}} entry will be skipped",
+      "skippedTitle_other": "{{count}} entries will be skipped",
+      "skipReason": {
+        "invalid": "not a valid email address",
+        "duplicate": "listed more than once",
+        "existing": "already a member of this team"
+      },
+      "roles": {
+        "user": "User",
+        "admin": "Admin"
+      },
+      "fields": {
+        "emails": {
+          "label": "Email addresses",
+          "description": "One per line, or separated by commas. A pasted CSV with an email column also works."
+        },
+        "file": {
+          "label": "Or upload a CSV file"
+        },
+        "role": {
+          "label": "Role for everyone in the list"
+        },
+        "budget": {
+          "label": "Member budget (USD)",
+          "description": "Leave empty to use the team's default member budget.",
+          "invalid": "Enter a number that is 0 or more."
+        }
+      },
+      "results": {
+        "summary": "{{added}} added, {{existing}} already a member",
+        "added": "Added",
+        "existing": "Already a member",
+        "failed": "Not added",
+        "failedTitle_one": "{{count}} member was not added",
+        "failedTitle_other": "{{count}} members were not added",
+        "failedDescription": "Go back to the list to try again. Members who were added are skipped the next time.",
+        "back": "Back to the list",
+        "done": "Done",
+        "columns": {
+          "email": "Email",
+          "result": "Result"
+        }
       }
     },
     "bulkGenerateKeys": {

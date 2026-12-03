@@ -83,8 +83,12 @@ fn without_stores(inference: Inference) -> AppState {
         gateway_requests: None,
         gateway_requests_flush: None,
         flushes: litellm_gateway::FlushSupervisor::default(),
-        metrics: litellm_gateway::Metrics::new(&|_: &str| None::<String>, &Environment::default())
-            .unwrap(),
+        metrics: litellm_gateway::Metrics::new(
+            &|_: &str| None::<String>,
+            &Environment::default(),
+            &Config::default(),
+        )
+        .unwrap(),
         mcp_servers: litellm_gateway::McpServers::default(),
     }
 }
