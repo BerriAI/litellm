@@ -20523,6 +20523,194 @@
         }
       }
     },
+    "/admin/v1/shadow-evals": {
+      "get": {
+        "tags": [
+          "shadow-evals"
+        ],
+        "operationId": "shadow_evals_list",
+        "parameters": [
+          {
+            "name": "cursor",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "format": "int32",
+              "minimum": 0
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ShadowEvalPage"
+                }
+              }
+            }
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          }
+        }
+      },
+      "post": {
+        "tags": [
+          "shadow-evals"
+        ],
+        "operationId": "shadow_evals_start",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ShadowEvalStartBody"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "201": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ShadowEvalView"
+                }
+              }
+            }
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "A target already has an active leg of this direction",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/admin/v1/shadow-evals/{id}": {
+      "get": {
+        "tags": [
+          "shadow-evals"
+        ],
+        "operationId": "shadow_evals_read",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ShadowEvalView"
+                }
+              }
+            }
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/admin/v1/shadow-evals/{id}/stop": {
+      "post": {
+        "tags": [
+          "shadow-evals"
+        ],
+        "operationId": "shadow_evals_stop",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ShadowEvalView"
+                }
+              }
+            }
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/admin/v1/skills": {
       "get": {
         "tags": [
@@ -39779,6 +39967,300 @@
           }
         },
         "additionalProperties": false
+      },
+      "ShadowEvalFunnelView": {
+        "type": "object",
+        "required": [
+          "not_sampled",
+          "unjudgeable",
+          "shed",
+          "withheld"
+        ],
+        "properties": {
+          "not_sampled": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "shed": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "unjudgeable": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "withheld": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          }
+        }
+      },
+      "ShadowEvalLegView": {
+        "type": "object",
+        "description": "One target of a job, with its own budget and stop state.",
+        "required": [
+          "id",
+          "target_type",
+          "target_id",
+          "ends_at",
+          "funnel",
+          "outcomes"
+        ],
+        "properties": {
+          "ends_at": {
+            "type": "string"
+          },
+          "funnel": {
+            "$ref": "#/components/schemas/ShadowEvalFunnelView"
+          },
+          "id": {
+            "type": "string"
+          },
+          "max_budget": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "outcomes": {
+            "$ref": "#/components/schemas/ShadowEvalOutcomesView"
+          },
+          "stopped_at": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "target_id": {
+            "type": "string"
+          },
+          "target_type": {
+            "type": "string",
+            "description": "`key`, `team` or `user`."
+          }
+        }
+      },
+      "ShadowEvalOutcomesView": {
+        "type": "object",
+        "required": [
+          "real",
+          "shadow",
+          "tie",
+          "error",
+          "judge_cost",
+          "shadow_cost"
+        ],
+        "properties": {
+          "error": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "judge_cost": {
+            "type": "string"
+          },
+          "real": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "shadow": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "shadow_cost": {
+            "type": "string"
+          },
+          "tie": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          }
+        }
+      },
+      "ShadowEvalPage": {
+        "type": "object",
+        "required": [
+          "items"
+        ],
+        "properties": {
+          "items": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/ShadowEvalView"
+            }
+          },
+          "next_cursor": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        }
+      },
+      "ShadowEvalStartBody": {
+        "type": "object",
+        "required": [
+          "router_names",
+          "shadow_percentage"
+        ],
+        "properties": {
+          "baseline_model": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "A reverse job's fixed comparison model."
+          },
+          "direction": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "`forward` (default) or `reverse`."
+          },
+          "duration_days": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "minimum": 0
+          },
+          "judge_model": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "key_ids": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "max_budget": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Per target, 0.01 to 10000; a hard limit."
+          },
+          "max_turns": {
+            "type": [
+              "object",
+              "null"
+            ],
+            "description": "Refused: the attempts of a job are capped internally."
+          },
+          "models": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Limits the sampling to these requested model groups; a forward job only."
+          },
+          "org_id": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The organization whose routers the names resolve to; absent for gateway-wide routers."
+          },
+          "router_names": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "shadow_percentage": {
+            "type": "string",
+            "description": "0.1 to 100, at most two decimals."
+          },
+          "team_ids": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "user_ids": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          }
+        },
+        "additionalProperties": false
+      },
+      "ShadowEvalView": {
+        "type": "object",
+        "required": [
+          "id",
+          "direction",
+          "router_group_ids",
+          "models",
+          "judge_model",
+          "shadow_percentage",
+          "created_at",
+          "active",
+          "legs"
+        ],
+        "properties": {
+          "active": {
+            "type": "boolean"
+          },
+          "baseline_model": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "created_at": {
+            "type": "string"
+          },
+          "direction": {
+            "type": "string",
+            "description": "`forward` or `reverse`."
+          },
+          "id": {
+            "type": "string"
+          },
+          "judge_model": {
+            "type": "string"
+          },
+          "legs": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/ShadowEvalLegView"
+            }
+          },
+          "models": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "org_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "router_group_ids": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "shadow_percentage": {
+            "type": "string"
+          }
+        }
       },
       "SkillAdminView": {
         "type": "object",
