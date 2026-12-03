@@ -1,6 +1,9 @@
 import asyncio
 import json
+import os
+import subprocess
 import sys
+import time
 from collections.abc import Iterator
 from dataclasses import dataclass
 from threading import Thread
@@ -194,6 +197,31 @@ def registered_collection_models() -> Iterator[None]:
     model_cost_inputs.restore(original_inputs)
     unit_harness.live_router_registries.discard(collection_router._core._hosted)
     unit_harness.live_router_registries.update(original_routers)
+
+
+def test_the_session_clock_reads_utc() -> None:
+    assert time.localtime().tm_gmtoff == 0
+
+
+def test_a_host_in_another_time_zone_still_runs_unit_tests_in_utc() -> None:
+    result: Final = subprocess.run(
+        (
+            sys.executable,
+            "-I",
+            "-m",
+            "pytest",
+            f"{__file__}::test_the_session_clock_reads_utc",
+            "-p",
+            "no:cacheprovider",
+            "-q",
+        ),
+        env={**os.environ, "TZ": "America/Los_Angeles"},
+        capture_output=True,
+        text=True,
+        timeout=110,
+        check=False,
+    )
+    assert result.returncode == 0, result.stdout
 
 
 def test_collection_model_metadata_is_not_replayed_into_a_test_catalog(monkeypatch: pytest.MonkeyPatch) -> None:
