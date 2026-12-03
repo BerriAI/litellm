@@ -9,5 +9,6 @@
 /litellm/deploy/docker/Dockerfile @yuneng-berri @yucheng-berri @yassin-berriai @ojensen-berri
 /litellm/deploy/docker/Dockerfile.dockerignore @yuneng-berri @yucheng-berri @yassin-berriai @ojensen-berri
 /litellm/deploy/docker/fips_elf_inventory.txt @yuneng-berri @yucheng-berri @yassin-berriai @ojensen-berri
+/litellm/deploy/docker/liteadmin-overrides.txt @yuneng-berri @yucheng-berri @yassin-berriai @ojensen-berri
 /litellm/deploy/docker/scan_bundled_crypto.sh @yuneng-berri @yucheng-berri @yassin-berriai @ojensen-berri
 /.github/workflows/fips-scan.yml @yuneng-berri @yucheng-berri @yassin-berriai @ojensen-berri
