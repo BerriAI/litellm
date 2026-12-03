@@ -31,3 +31,4 @@ tokio-util.workspace = true
 flate2.workspace = true
 aws-smithy-eventstream.workspace = true
 aws-smithy-types.workspace = true
+toml.workspace = true

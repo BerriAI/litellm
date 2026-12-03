@@ -100,6 +100,7 @@ pub fn apply_claude(ctx: &Ctx, record: &str, patch: &ClaudePatch) -> Result<(), 
     // nothing written and no backup made.
     let (text, touched) =
         merge(&file, &existing, earlier.as_ref(), patch).map_err(settings_error)?;
+    undo::ensure_writable(&file).map_err(settings_error)?;
     let now = now_seconds();
     undo::backup(&file, now).map_err(settings_error)?;
     let original = keep_original(dir, record, &file, earlier.as_ref())?;
@@ -170,6 +171,7 @@ pub async fn configure(ctx: &Ctx, args: &ConfigureArgs) -> Result<(), CliError> 
             };
             let (text, touched) =
                 edit(&existing, earlier.as_ref(), &patch).map_err(settings_error)?;
+            undo::ensure_writable(&file).map_err(settings_error)?;
             let now = now_seconds();
             undo::backup(&file, now).map_err(settings_error)?;
             let original = keep_original(dir, "codex", &file, earlier.as_ref())?;
