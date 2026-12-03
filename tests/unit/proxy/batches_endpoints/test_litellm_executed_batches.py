@@ -262,6 +262,12 @@ class FakeRouter:
     def registry(self) -> "FakeRegistry":
         return FakeRegistry(self.deployment_drop_params, self.deployment_params)
 
+    def sent_chat_requests(self) -> list[dict[str, object]]:
+        return [
+            {key: value for key, value in {**self.deployment_params, **call.kwargs}.items() if value is not None}
+            for call in self.acompletion.await_args_list
+        ]
+
     def settings(self) -> "FakeSettings":
         return FakeSettings(self.default_litellm_params)
 
@@ -963,6 +969,24 @@ async def test_fireworks_batch_runs_every_line_in_the_region_from_the_model_conf
 
     assert finished.status == "completed"
     assert dispatched_geos(harness.router) == {"hi 1": "us", "hi 2": "us"}
+
+
+@pytest.mark.parametrize(
+    ("configured", "drop_params"),
+    [({"multiRegion": "US"}, None), ({"region": "US_VIRGINIA_1"}, True)],
+    ids=["applied placement", "dropped placement"],
+)
+async def test_fireworks_batch_never_sends_the_model_config_placement_to_fireworks(
+    configured: Mapping[str, str], drop_params: bool | None
+) -> None:
+    harness = make_runner(
+        router=FakeRouter(deployment_drop_params=drop_params, deployment_params={"placement": configured})
+    )
+
+    finished = await run_fireworks_batch(harness, {})
+
+    assert finished.status == "completed"
+    assert [request.get("placement") for request in harness.router.sent_chat_requests()] == [None, None]
 
 
 async def test_fireworks_batch_region_from_the_create_body_wins_over_the_model_config() -> None:

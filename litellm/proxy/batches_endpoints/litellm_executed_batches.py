@@ -72,6 +72,7 @@ _SHUTDOWN_DRAIN_SECONDS: Final = 10.0
 _SHUTDOWN_LINE_GRACE_SECONDS: Final = 7.0
 _REGION_FIELDS: Final = ("inference_geo", "placement")
 _US_PLACEMENT: Final[Mapping[str, str]] = MappingProxyType({"multiRegion": "US"})
+_FIREWORKS_WITHHELD_CONFIG: Final[Mapping[str, object]] = MappingProxyType({"placement": None})
 _ROUTER_METHODS: Final[Mapping[BatchEndpoint, str]] = MappingProxyType(
     {
         "/v1/chat/completions": "acompletion",
@@ -164,6 +165,7 @@ class _BatchRun:
     request_tags: tuple[str, ...]
     deadline: float
     line_params: Mapping[str, object]
+    withheld_config: Mapping[str, object]
     draining: asyncio.Event
     interrupt: asyncio.Event
 
@@ -566,12 +568,13 @@ class LiteLLMExecutedBatchRunner:
         user_api_key_dict: UserAPIKeyAuth,
         request_tags: Sequence[str] | None,
     ) -> LiteLLMBatch:
+        runs_on_fireworks: Final = provider == LlmProviders.FIREWORKS_AI.value
         line_params: Final[Mapping[str, object]] = (
             _fireworks_region_params(
                 _region_fields(create_request) or _configured_region(self.llm_router, model, user_api_key_dict.team_id),
                 _drops_params(create_request, configured_drop_params(self.llm_router, model, create_request)),
             )
-            if provider == LlmProviders.FIREWORKS_AI.value
+            if runs_on_fireworks
             else MappingProxyType({})
         )
         endpoint: Final = _validate_endpoint(create_request.get("endpoint"))
@@ -622,6 +625,7 @@ class LiteLLMExecutedBatchRunner:
             request_tags=tuple(request_tags or ()),
             deadline=now + self.completion_window_seconds,
             line_params=line_params,
+            withheld_config=_FIREWORKS_WITHHELD_CONFIG if runs_on_fireworks else _NO_FIELDS,
             draining=asyncio.Event(),
             interrupt=asyncio.Event(),
         )
@@ -789,6 +793,7 @@ class LiteLLMExecutedBatchRunner:
     async def _dispatch(self, run: _BatchRun, line: BatchInputLine) -> Mapping[str, object]:
         params: Final = MappingProxyType(
             {
+                **run.withheld_config,
                 **_with_region(run.endpoint, line.body, run.line_params),
                 "model": run.model,
                 "metadata": self._row_metadata(run),
