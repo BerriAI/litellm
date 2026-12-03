@@ -952,6 +952,7 @@ async def _is_within_every_model_budget(
     model_max_budget_limiter: _EveryModelBudgetLimiter,
     model: str,
 ) -> bool:
+    strict: Final = valid_token.requires_fresh_policy
     budget_fields: Final = _token_model_budget_fields(valid_token)
     key_model_max_budget: Final = budget_fields.model_max_budget
     user_model_max_budget: Final = valid_token.user_model_max_budget
@@ -970,6 +971,7 @@ async def _is_within_every_model_budget(
                 user_model_max_budget=user_model_max_budget,
                 model=model,
                 team_id=valid_token.team_id,
+                strict=strict,
             )
         if (
             valid_token.end_user_id is not None
@@ -981,6 +983,7 @@ async def _is_within_every_model_budget(
                 end_user_model_max_budget=end_user_model_max_budget,
                 model=model,
                 team_id=valid_token.team_id,
+                strict=strict,
             )
         if valid_token.team_id is not None and isinstance(team_model_max_budget, Mapping) and team_model_max_budget:
             await model_max_budget_limiter.is_team_within_model_budget(
@@ -988,6 +991,7 @@ async def _is_within_every_model_budget(
                 team_model_max_budget=team_model_max_budget,
                 key_model_max_budget=key_model_max_budget,
                 model=model,
+                strict=strict,
             )
         if (
             valid_token.user_id is not None
@@ -1000,6 +1004,7 @@ async def _is_within_every_model_budget(
                 team_id=valid_token.team_id,
                 team_member_model_max_budget=team_member_model_max_budget,
                 model=model,
+                strict=strict,
             )
     except litellm.BudgetExceededError:
         return False
@@ -1183,9 +1188,12 @@ async def _check_team_member_model_budget_for_model(
             strict=strict,
         )
     except litellm.BudgetExceededError:
-        if strict:
-            raise
-        if request_data.get("model") != model_name or llm_router is None or fallbacks_disabled(request_data):
+        if (
+            valid_token.requires_delegated_budget_reservation
+            or request_data.get("model") != model_name
+            or llm_router is None
+            or fallbacks_disabled(request_data)
+        ):
             raise
         fallback_succeeded: Final = await _try_team_member_model_budget_fallback(
             user_id=user_id,
@@ -1300,6 +1308,7 @@ async def _try_team_member_model_budget_fallback(
             prisma_client=resolved_prisma_client,
             user_api_key_cache=resolved_user_api_key_cache,
             proxy_logging_obj=resolved_proxy_logging_obj,
+            check_db_only=valid_token.requires_fresh_policy,
         )
     except Exception:  # noqa: BLE001  # membership lookup failures must not authorize a fallback
         return False
@@ -1347,9 +1356,18 @@ async def _try_team_member_model_budget_fallback(
                 team_object=team_object,
                 team_membership=team_membership,
                 project_object=project_object,
-                refuse_agent_keys=True,
+                refuse_agent_keys=valid_token.managed_agent_policy is None,
             ):
                 continue
+            if valid_token.managed_agent_policy is not None:
+                await can_agent_call_model(
+                    model=fallback_model,
+                    valid_token=valid_token,
+                    llm_router=llm_router,
+                    prisma_client=resolved_prisma_client,
+                    user_api_key_cache=resolved_user_api_key_cache,
+                    proxy_logging_obj=resolved_proxy_logging_obj,
+                )
             valid_token.matched_model_access_groups = []  # rebind-ok: clear prior groups before evaluating this candidate
             matched_groups = await stamp_matched_model_access_groups(
                 model=fallback_model,
@@ -1362,6 +1380,7 @@ async def _try_team_member_model_budget_fallback(
                 proxy_logging_obj=resolved_proxy_logging_obj,
                 team_membership=team_membership,
                 team_membership_loaded=True,
+                check_db_only=valid_token.requires_fresh_policy,
             )
             valid_token.matched_model_access_groups = list(matched_groups)  # rebind-ok: spend uses the candidate groups
             if matched_groups:
@@ -1369,6 +1388,7 @@ async def _try_team_member_model_budget_fallback(
                     matched_model_access_groups=list(matched_groups),
                     prisma_client=resolved_prisma_client,
                     user_api_key_cache=resolved_user_api_key_cache,
+                    check_db_only=valid_token.requires_fresh_policy,
                 )
         except Exception:  # noqa: BLE001  # A candidate check failure must not escape the fail-closed walk.
             verbose_proxy_logger.warning(
