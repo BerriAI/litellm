@@ -1652,3 +1652,20 @@ def test_region_pinned_bedrock_converse_rows_carry_their_base_rows_capabilities(
     assert {base for _, base in rows} >= set(BEDROCK_CONVERSE_MISTRAL_TOOL_CHOICE_MODELS)
 
     assert list(chain.from_iterable(_capabilities_missing_from_one_side(prices, key, base) for key, base in rows)) == []
+
+
+@pytest.mark.parametrize(
+    "model",
+    (
+        "vertex_ai/deepseek-ai/deepseek-v4.1-flash-maas",
+        "vertex_ai/deepseek-ai/deepseek-v4.1-flash-1017-maas",
+    ),
+)
+def test_vertex_deepseek_v41_flash_output_limit_below_context_window(prices: CostMap, model: str) -> None:
+    backup: Final = json.loads(BACKUP_PRICES_PATH.read_text(encoding="utf-8"))
+    for catalog in (prices, backup):
+        row = catalog[model]
+        assert isinstance(row, dict)
+        assert row["max_input_tokens"] == 1048576
+        assert row["max_output_tokens"] == 384000
+        assert row["max_output_tokens"] < row["max_input_tokens"]
