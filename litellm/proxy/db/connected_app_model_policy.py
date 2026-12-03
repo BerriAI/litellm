@@ -5,6 +5,7 @@ from typing import TYPE_CHECKING, Final
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator
 
+from litellm.models.budget import BudgetLimits
 from litellm.proxy.db.connected_apps import ConnectedAppPolicyUnavailable
 
 if TYPE_CHECKING:
@@ -24,7 +25,7 @@ class ConnectedLimits(BaseModel):
     rpm_limit: int | None = None
     tpm_limit: int | None = None
     tpd_limit: int | None = None
-    budget_limits: object = None
+    budget_limits: BudgetLimits | None = None
     model_max_budget: dict[str, object] | None = None
     model_spend: dict[str, float] | None = None
     max_parallel_requests: int | None = None

@@ -10,7 +10,7 @@ from datetime import datetime, timedelta, timezone
 from functools import lru_cache, partial
 from itertools import accumulate, chain, product
 from types import MappingProxyType
-from typing import Final, Literal, NoReturn, SupportsFloat, SupportsIndex, SupportsInt, TypeAlias, cast
+from typing import TYPE_CHECKING, Final, Literal, NoReturn, SupportsFloat, SupportsIndex, SupportsInt, TypeAlias, cast
 
 from fastapi import HTTPException, Request, status
 from pydantic import ConfigDict, TypeAdapter
@@ -102,6 +102,9 @@ from litellm.types.proxy.model_access_group_budget import ModelAccessGroupBudget
 from litellm.types.router import DeploymentPricing, DeploymentTypedDict, ModelGroupInfo
 from litellm.types.utils import CallTypes, LlmProviders
 from litellm.utils import ProviderConfigManager
+
+if TYPE_CHECKING:
+    from litellm.proxy.db.connected_app_model_policy import ConnectedModelPolicy
 
 
 @dataclass
@@ -281,6 +284,7 @@ async def reserve_budget_for_request(
     raw_body: bytes | None = None,
     path_params: Mapping[str, object] | None = None,
     request: Request | None = None,
+    connected_policy: ConnectedModelPolicy | None = None,
 ) -> dict[str, object] | None:
     if valid_token is None or not RouteChecks.runs_inference_checks(route=route):
         return None
@@ -289,8 +293,12 @@ async def reserve_budget_for_request(
     model: Final = get_model_from_request(request_body, route, llm_router=llm_router, path_params=path_params)
     if model is None:
         return None
-    if isinstance(model, str) and await _forwards_subscription_oauth(
-        request, model, route, llm_router, valid_token, _WINDOW_OBJECT.validate_python(request_body)
+    if (
+        connected_policy is None
+        and isinstance(model, str)
+        and await _forwards_subscription_oauth(
+            request, model, route, llm_router, valid_token, _WINDOW_OBJECT.validate_python(request_body)
+        )
     ):
         return None
 
@@ -305,6 +313,7 @@ async def reserve_budget_for_request(
         end_user_id=end_user_id,
         end_user_object=end_user_object,
         apply_user_budget_to_team_keys=apply_user_budget_to_team_keys,
+        connected_policy=connected_policy,
     )
     if not counters:
         return None
@@ -331,8 +340,10 @@ async def reserve_budget_for_request(
     # to the cost map (no token-priced cost fields, e.g. image/audio routes).
     # In that case we fall back to read-time enforcement only.
     if reservation_cost is None or reservation_cost <= 0:
+        if connected_policy is not None:
+            _raise_reservation_unavailable(counter_key=counters[0].counter_key)
         return None
-    return await _native_budget_plan(
+    reservation: Final = await _native_budget_plan(
         counters=counters,
         valid_token=valid_token,
         reservation_cost=reservation_cost,
@@ -340,8 +351,11 @@ async def reserve_budget_for_request(
         input_cost=apply_customer_cost_margin_to_estimate(
             hold.input_cost, key_customer_cost_margin(valid_token, valid_token.customer_hierarchy)
         ),
-        fail_closed_budget_enforcement=fail_closed_budget_enforcement,
+        fail_closed_budget_enforcement=fail_closed_budget_enforcement or connected_policy is not None,
     )
+    if reservation is None and connected_policy is not None:
+        _raise_reservation_unavailable(counter_key=counters[0].counter_key)
+    return reservation
 
 
 def _sent_generate_content_bodies(request_body: Mapping[str, object], route: str) -> tuple[Mapping[str, object], ...]:
@@ -685,7 +699,11 @@ async def _get_budget_counters(
     end_user_id: str | None = None,
     end_user_object: object = None,
     apply_user_budget_to_team_keys: bool = False,
+    connected_policy: ConnectedModelPolicy | None = None,
 ) -> list[_BudgetCounter]:
+    if connected_policy is not None:
+        return _connected_budget_counters(connected_policy)
+
     counters: Final[list[_BudgetCounter]] = []
 
     if valid_token.customer_hierarchy is not None:
@@ -817,6 +835,37 @@ async def _get_budget_counters(
         counters.append(project_counter)
 
     return counters
+
+
+def _connected_budget_counters(policy: ConnectedModelPolicy) -> list[_BudgetCounter]:
+    user_id, team_id, org_id = policy.user_id, policy.team_id, policy.organization_id
+    scopes: Final = (
+        ("User", user_id, user_counter(user_id), policy.user),
+        ("Team", team_id, team_counter(team_id), policy.team) if team_id is not None else None,
+        ("TeamMember", f"{user_id}:{team_id}", team_member_counter(user_id, team_id), policy.member)
+        if team_id is not None
+        else None,
+        ("Organization", org_id, org_counter(org_id), policy.organization) if org_id is not None else None,
+    )
+    caps: Final = [
+        _BudgetCounter(key, limits.max_budget, limits.spend, entity_type, entity_id)
+        for scope in scopes
+        if scope is not None
+        for entity_type, entity_id, key, limits in (scope,)
+        if limits is not None and limits.max_budget is not None and limits.max_budget > 0
+    ]
+    caps.extend(
+        _get_budget_limit_counters(
+            partial(user_window_counter, user_id), "User", user_id, policy.user.budget_limits, 0.0
+        )
+    )
+    if team_id is not None and policy.team is not None:
+        caps.extend(
+            _get_budget_limit_counters(
+                partial(team_window_counter, team_id), "Team", team_id, policy.team.budget_limits, policy.team.spend
+            )
+        )
+    return caps
 
 
 async def _get_end_user_budget_counter(
