@@ -3270,7 +3270,7 @@ async def test_azure_messages_replay_encrypted_reasoning_only_to_responses(
             }
         ]
         assert [item for item in body["input"] if item.get("type") == "function_call_output"] == [
-            {"type": "function_call_output", "call_id": "call_1", "output": [{"type": "input_text", "text": "391"}]}
+            {"type": "function_call_output", "call_id": "call_1", "output": "391"}
         ]
     else:
         assert route.calls.last.request.url.path.endswith("/chat/completions")

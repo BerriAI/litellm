@@ -2013,7 +2013,9 @@ def sanitize_anthropic_tool_use_id(tool_use_id: str) -> str:
     return _replace_invalid_tool_use_id_chars(tool_use_id, _ANTHROPIC_TOOL_USE_ID_INVALID_CHARS)
 
 
-def _callers_tool_use_id(tool_use_id: str) -> str:
+def _callers_tool_use_id(tool_use_id: object) -> str:
+    if not isinstance(tool_use_id, str):
+        raise TypeError(f"expected a string tool_use_id, got {type(tool_use_id).__name__}")
     return tool_use_id or _TOOL_USE_ID_FALLBACK
 
 
@@ -6647,11 +6649,11 @@ def add_cache_point_tool_block(
 ) -> BedrockToolBlock | None:
     from litellm.llms.bedrock.common_utils import (
         bedrock_cache_point_ttl_supported,
-        bedrock_model_accepts_cache_points,
+        bedrock_model_accepts_tool_cache_points,
     )
 
     cache_control: Final = tool.get("cache_control", None)
-    if cache_control is not None and bedrock_model_accepts_cache_points(model, deployment_model, model_info):
+    if cache_control is not None and bedrock_model_accepts_tool_cache_points(model, deployment_model, model_info):
         cache_point: Final = cache_control.get("type", "ephemeral")
         if cache_point == "ephemeral":
             cache_point_block: Final[CachePointBlock] = {"type": "default"}
