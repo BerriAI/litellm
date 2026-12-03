@@ -213,6 +213,7 @@ from .llm_provider_handlers.tinyfish_passthrough_logging_handler import (
     is_tinyfish_agent_url,
 )
 from .llm_provider_handlers.vertex_passthrough_logging_handler import VertexPassthroughLoggingHandler
+from .origin_bound_redirects import follow_redirects_keeping_headers_on_origin
 from .streaming_handler import PassThroughStreamingHandler
 from .success_handler import PassThroughEndpointLogging
 from .upstream_usage_headers import (
@@ -1446,51 +1447,6 @@ def _upstream_client_params(
     return {"timeout": timeout, "follow_redirects": False} if origin_bound_headers else {"timeout": timeout}
 
 
-def _effective_port(url: httpx.URL) -> int | None:
-    return url.port or {"http": 80, "https": 443}.get(url.scheme)
-
-
-def _keeps_origin_bound_headers(url: httpx.URL, location: httpx.URL) -> bool:
-    source: Final = (url.scheme, _effective_port(url))
-    target: Final = (location.scheme, _effective_port(location))
-    return url.host == location.host and (source == target or (source, target) == (("http", 80), ("https", 443)))
-
-
-def _without_headers(request: httpx.Request, names: Collection[str]) -> httpx.Request:
-    dropped: Final = frozenset(name.lower() for name in names)
-    return httpx.Request(
-        request.method,
-        request.url,
-        headers=[(key, value) for key, value in request.headers.multi_items() if key.lower() not in dropped],
-        stream=request.stream,
-        extensions=request.extensions,
-    )
-
-
-async def _follow_redirects_keeping_headers_on_origin(
-    async_client: httpx.AsyncClient,
-    origin_bound_headers: Collection[str],
-    response: httpx.Response,
-    redirects_left: int | None = None,
-) -> httpx.Response:
-    remaining: Final = async_client.max_redirects if redirects_left is None else redirects_left
-    redirect: Final = response.next_request
-    if not origin_bound_headers or redirect is None or remaining == 0:
-        return response
-    await response.aclose()
-    hop: Final = (
-        redirect
-        if _keeps_origin_bound_headers(response.request.url, redirect.url)
-        else _without_headers(redirect, origin_bound_headers)
-    )
-    return await _follow_redirects_keeping_headers_on_origin(
-        async_client,
-        origin_bound_headers,
-        await async_client.send(hop, stream=True, follow_redirects=False),
-        remaining - 1,
-    )
-
-
 def _json_object(value: object) -> Mapping[str, object]:
     return cast("Mapping[str, object]", value) if isinstance(value, Mapping) else MappingProxyType({})  # cast-ok: json
 
@@ -2125,7 +2081,7 @@ async def pass_through_request(
             logging_obj.model_call_details["stream"] = True
 
             if is_multipart:
-                response = await _follow_redirects_keeping_headers_on_origin(
+                response = await follow_redirects_keeping_headers_on_origin(
                     async_client,
                     origin_bound_headers,
                     await HttpPassThroughEndpointHelpers.make_multipart_http_request(
@@ -2158,7 +2114,7 @@ async def pass_through_request(
                     )
                 )
 
-                response = await _follow_redirects_keeping_headers_on_origin(
+                response = await follow_redirects_keeping_headers_on_origin(
                     async_client, origin_bound_headers, await async_client.send(req, stream=stream)
                 )
 
@@ -2237,7 +2193,7 @@ async def pass_through_request(
                 status_code=relay_response.status_code,
             )
 
-        response = await _follow_redirects_keeping_headers_on_origin(
+        response = await follow_redirects_keeping_headers_on_origin(
             async_client,
             origin_bound_headers,
             await HttpPassThroughEndpointHelpers.non_streaming_http_request_handler(

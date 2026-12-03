@@ -14,6 +14,7 @@ from starlette.types import Message
 
 import litellm
 from litellm import Router
+from litellm.proxy._types import ProxyException
 from litellm.router import Deployment, LiteLLM_Params
 from tests._vcr_conftest_common import install_live_call_probe, record_vcr_outcome
 
@@ -1371,9 +1372,11 @@ async def test_gemini_pass_through_stops_following_a_redirect_loop(
         return_value=httpx.Response(302, headers={"location": f"/{endpoint}"})
     )
 
-    response: Final = await _call_gemini_pass_through("GET", endpoint)
+    with pytest.raises(ProxyException) as raised:
+        await _call_gemini_pass_through("GET", endpoint)
 
-    assert response.status_code == 302
+    assert raised.value.code == "500"
+    assert raised.value.message == "Exceeded maximum allowed redirects."
     assert loop.call_count == httpx.AsyncClient().max_redirects + 1
 
 
