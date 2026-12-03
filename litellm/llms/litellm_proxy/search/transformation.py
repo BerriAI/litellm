@@ -80,9 +80,11 @@ class LiteLLMProxySearchConfig(BaseSearchConfig):
         if _names_tool_in_body(tool_name):
             return ensure_api_route(resolved_base, "search")
         tool_segment: Final = encode_url_path_segment(tool_name, field_name=_SEARCH_TOOL_NAME)
-        if urlsplit(resolved_base.rstrip("/")).path.endswith("/search"):
+        tool_route: Final = f"search/{tool_segment}"
+        base_path: Final = urlsplit(resolved_base.rstrip("/")).path
+        if base_path.endswith("/search") and not base_path.endswith(f"/{tool_route}"):
             return join_api_base(resolved_base, tool_segment)
-        return ensure_api_route(resolved_base, f"search/{tool_segment}")
+        return ensure_api_route(resolved_base, tool_route)
 
     def transform_search_request(
         self,
