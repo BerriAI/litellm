@@ -702,6 +702,42 @@ class TestFanOut:
         assert dict(exported.attributes or {}) == {"litellm.metadata.correlation_id": "corr-1"}
         assert exported.dropped_attributes == 0
 
+    def test_langfuse_types_no_span_whose_count_limit_dropped_the_operation_name(self):
+        team: Final = InMemorySpanExporter()
+        provider: Final = TracerProvider(span_limits=SpanLimits(max_span_attributes=2))
+        provider.add_span_processor(TenantFanOutSpanProcessor(processor_factory=lambda _: SimpleSpanProcessor(team)))
+
+        def run():
+            set_request_destinations((LANGFUSE_DEST,))
+            with get_tracer(provider, "litellm").start_as_current_span("chat gpt-4") as span:
+                span.set_attributes(
+                    {"gen_ai.operation.name": "chat", "gen_ai.response.model": "gpt-4", "gen_ai.usage.input_tokens": 3}
+                )
+
+        in_fresh_context(run)
+
+        assert (team.get_finished_spans()[0].attributes or {}).get(LANGFUSE_OBSERVATION_TYPE) is None
+
+    def test_langfuse_type_never_takes_the_room_of_a_destination_metadata_key(self):
+        team: Final = InMemorySpanExporter()
+        provider: Final = TracerProvider(span_limits=SpanLimits(max_span_attributes=2))
+        provider.add_span_processor(TenantFanOutSpanProcessor(processor_factory=lambda _: SimpleSpanProcessor(team)))
+        metadata: Final = {"requester_metadata.tenant_id": "tenant-a"}
+
+        def run():
+            set_request_destinations((LANGFUSE_DEST.model_copy(update={"metadata_keys": tuple(metadata)}),))
+            set_request_metadata(MappingProxyType(metadata))
+            with get_tracer(provider, "litellm").start_as_current_span("route gpt-4") as span:
+                span.set_attribute("gen_ai.request.model", "gpt-4")
+
+        in_fresh_context(run)
+
+        assert dict(team.get_finished_spans()[0].attributes or {}) == {
+            "gen_ai.request.model": "gpt-4",
+            "litellm.metadata.tenant_id": "tenant-a",
+            LANGFUSE_OBSERVATION_TYPE: "span",
+        }
+
     def test_sampled_destination_keeps_the_metadata_of_the_request_that_ended_its_spans(self):
         team: Final = InMemorySpanExporter()
         provider: Final = TracerProvider()

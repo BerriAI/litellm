@@ -567,22 +567,36 @@ _LANGFUSE_TYPED_BY: Final = frozenset(
 _LITELLM_WRITTEN_SCOPES: Final = frozenset((LITELLM_TRACER_NAME, "opentelemetry.instrumentation.fastapi"))
 
 
-def _typed_for_langfuse(span: ReadableSpan) -> ReadableSpan:
-    """``span`` typed as a guardrail or a plain span when LiteLLM wrote it and nothing else types it, since Langfuse
-    calls any span carrying a model (which baggage puts on every span of a request) a generation. Application and
-    third-party spans keep whatever type Langfuse gives them."""
-    scope: Final = span.instrumentation_scope
-    if scope is None or scope.name not in _LITELLM_WRITTEN_SCOPES:
-        return span
-    attributes: Final = span.attributes or _NO_ATTRIBUTES
+def _langfuse_observation_type(ended: ReadableSpan) -> str | None:
+    """``guardrail`` or ``span`` for a span LiteLLM wrote that nothing else types, since Langfuse calls any span
+    carrying a model (which baggage puts on every span of a request) a generation. Application and third-party spans,
+    and a span whose count limit dropped attributes that may have typed it, keep whatever type Langfuse gives them."""
+    scope: Final = ended.instrumentation_scope
+    if scope is None or scope.name not in _LITELLM_WRITTEN_SCOPES or ended.dropped_attributes:
+        return None
+    attributes: Final = ended.attributes or _NO_ATTRIBUTES
     if not attributes.keys().isdisjoint(_LANGFUSE_TYPED_BY):
-        return span
-    observation_type: Final = "guardrail" if LiteLLM.GUARDRAIL_NAME in attributes else "span"
-    return _CountedSpanView(span, MappingProxyType({**attributes, LANGFUSE_OBSERVATION_TYPE: observation_type}))
+        return None
+    return "guardrail" if LiteLLM.GUARDRAIL_NAME in attributes else "span"
+
+
+def _typed_for_langfuse(ended: ReadableSpan, exported: ReadableSpan) -> ReadableSpan:
+    """``exported`` carrying the Langfuse type of ``ended``, added last so it never takes the room of an attribute the
+    destination asked for."""
+    observation_type: Final = _langfuse_observation_type(ended)
+    if observation_type is None:
+        return exported
+    attributes: Final = exported.attributes or _NO_ATTRIBUTES
+    return _CountedSpanView(exported, MappingProxyType({**attributes, LANGFUSE_OBSERVATION_TYPE: observation_type}))
+
+
+def _in_exported_trace(span: ReadableSpan, langfuse: bool) -> ReadableSpan:
+    return in_named_trace(span) if langfuse else without_named_trace_marks(span)
 
 
 def as_exported_to(span: ReadableSpan, langfuse: bool) -> ReadableSpan:
-    return _typed_for_langfuse(in_named_trace(span)) if langfuse else without_named_trace_marks(span)
+    exported: Final = _in_exported_trace(span, langfuse)
+    return _typed_for_langfuse(span, exported) if langfuse else exported
 
 
 class _NamedTraceFilter(SpanProcessor):
@@ -1044,16 +1058,20 @@ class TenantFanOutSpanProcessor(SpanProcessor):
         if processor is None:
             return
         try:
-            exported: Final = _scoped(
-                _for_destination(
-                    as_exported_to(span, destination.callback_name == ExporterOwner.LANGFUSE_OTEL),
-                    destination,
-                    self._default_capture_for(destination),
-                    self._langfuse_mapped,
+            langfuse: Final = destination.callback_name == ExporterOwner.LANGFUSE_OTEL
+            exported: Final = with_pending_metadata(
+                span,
+                _scoped(
+                    _for_destination(
+                        _in_exported_trace(span, langfuse),
+                        destination,
+                        self._default_capture_for(destination),
+                        self._langfuse_mapped,
+                    ),
+                    destination.span_scope,
                 ),
-                destination.span_scope,
             )
-            processor.on_end(with_pending_metadata(span, exported))
+            processor.on_end(_typed_for_langfuse(span, exported) if langfuse else exported)
         except Exception as exc:  # noqa: BLE001  # one destination's failure must not cost the others their span
             verbose_logger.debug("OTel V2 fan-out: forwarding to %s failed: %s", destination.endpoint, exc)
         finally:
