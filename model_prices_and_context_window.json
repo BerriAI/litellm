@@ -34980,18 +34980,6 @@
         "supports_vision": true,
         "source": "https://ai.google.dev/gemini-api/docs/pricing"
     },
-    "gemini/imagen-3.0-fast-generate-001": {
-        "litellm_provider": "gemini",
-        "mode": "image_generation",
-        "output_cost_per_image": 0.02,
-        "source": "https://cloud.google.com/vertex-ai/generative-ai/pricing"
-    },
-    "gemini/imagen-3.0-generate-001": {
-        "litellm_provider": "gemini",
-        "mode": "image_generation",
-        "output_cost_per_image": 0.04,
-        "source": "https://cloud.google.com/vertex-ai/generative-ai/pricing"
-    },
     "gemini/learnlm-1.5-pro-experimental": {
         "input_cost_per_audio_per_second": 0,
         "input_cost_per_audio_per_second_above_128k_tokens": 0,
