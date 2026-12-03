@@ -71,6 +71,7 @@ from litellm.litellm_core_utils.thinking_text_layout import (
     TextRun,
     ThinkingRun,
     ThinkingTextLayout,
+    ToolCallRun,
     read_thinking_text_layout,
     split_message_by_layout,
 )
@@ -188,6 +189,14 @@ NamespaceNameMap: TypeAlias = Mapping[str, tuple[str, str]]
 NamespaceTool: TypeAlias = Mapping[str, object]
 ResponseTools: TypeAlias = Sequence[Mapping[str, object]] | None
 ChatToolParam: TypeAlias = ChatCompletionToolParam | OpenAIMcpServerTool | AnthropicToolSearchToolRegex
+_ToolOutputItem: TypeAlias = (
+    ResponseFunctionToolCall
+    | ResponseFunctionWebSearch
+    | CustomToolCallOutputItem
+    | OutputToolSearchCall
+    | OutputToolSearchOutput
+)
+_RunOutputItem: TypeAlias = GenericResponseOutputItem | OutputImageGenerationCall | _ToolOutputItem
 NAMESPACE_DESCRIPTION_SEPARATOR: Final = "\n\n"
 NAMESPACE_MEMBER_TYPES_WITH_CHAT_TOOLS: Final = frozenset({"function", "custom"})
 _INCOMPLETE_REASON_BY_FINISH_REASON: Final[Mapping[str, Literal["max_output_tokens", "content_filter"]]] = (
@@ -788,6 +797,11 @@ def _redacted_history_error(
 def _is_instruction_message(message: SessionMessage) -> bool:
     fields: Final = _message_fields(message)
     return fields is not None and fields.get("role") in ("system", "developer")
+
+
+def _output_call_id(item: object) -> str | None:
+    call_id: Final = attribute_or_none(item, "call_id")
+    return call_id if isinstance(call_id, str) else None
 
 
 def _instruction_messages(messages: Sequence[SessionMessage]) -> tuple[SessionMessage, ...]:
@@ -3352,20 +3366,25 @@ class LiteLLMCompletionResponsesConfig:
             | OutputToolSearchOutput
         ] = []
 
+        tool_items: Final = tuple(
+            LiteLLMCompletionResponsesConfig.transform_chat_completion_tools_to_responses_tools(
+                chat_completion_response=chat_completion_response,
+                responses_api_request=responses_api_request,
+            )
+        )
         reasoning_and_message_items: Final = LiteLLMCompletionResponsesConfig._reasoning_and_message_output_items(
-            chat_completion_response, choices
+            chat_completion_response, choices, tool_items
         )
         placed_web_search_ids: Final = frozenset(
             item.id for item in reasoning_and_message_items if isinstance(item, ResponseFunctionWebSearch)
         )
+        placed_call_ids: Final = frozenset(filter(None, map(_output_call_id, reasoning_and_message_items)))
         responses_output.extend(reasoning_and_message_items)
         responses_output.extend(
             item
-            for item in LiteLLMCompletionResponsesConfig.transform_chat_completion_tools_to_responses_tools(
-                chat_completion_response=chat_completion_response,
-                responses_api_request=responses_api_request,
-            )
+            for item in tool_items
             if not (isinstance(item, ResponseFunctionWebSearch) and item.id in placed_web_search_ids)
+            and _output_call_id(item) not in placed_call_ids
         )
 
         # Convert server-side tool results (e.g. Anthropic code execution)
@@ -3391,9 +3410,11 @@ class LiteLLMCompletionResponsesConfig:
 
     @staticmethod
     def _reasoning_and_message_output_items(
-        chat_completion_response: ModelResponse, choices: Sequence[Choices]
-    ) -> Sequence[GenericResponseOutputItem | OutputImageGenerationCall | ResponseFunctionWebSearch]:
-        interleaved: Final = LiteLLMCompletionResponsesConfig._interleaved_output_items(chat_completion_response, choices)
+        chat_completion_response: ModelResponse, choices: Sequence[Choices], tool_items: Sequence[_ToolOutputItem]
+    ) -> Sequence[_RunOutputItem]:
+        interleaved: Final = LiteLLMCompletionResponsesConfig._interleaved_output_items(
+            chat_completion_response, choices, tool_items
+        )
         if interleaved is not None:
             return interleaved
         return (
@@ -3404,8 +3425,8 @@ class LiteLLMCompletionResponsesConfig:
 
     @staticmethod
     def _interleaved_output_items(
-        chat_completion_response: ModelResponse, choices: Sequence[Choices]
-    ) -> tuple[GenericResponseOutputItem | OutputImageGenerationCall | ResponseFunctionWebSearch, ...] | None:
+        chat_completion_response: ModelResponse, choices: Sequence[Choices], tool_items: Sequence[_ToolOutputItem]
+    ) -> tuple[_RunOutputItem, ...] | None:
         layout: Final = read_thinking_text_layout(get_hidden_params(chat_completion_response))
         if layout is None or len(choices) != 1:
             return None
@@ -3413,7 +3434,16 @@ class LiteLLMCompletionResponsesConfig:
         web_search_calls: Final = LiteLLMCompletionResponsesConfig._web_search_calls_by_call_id(
             chat_completion_response
         )
-        if not LiteLLMCompletionResponsesConfig._splits_into_runs(choice, layout, web_search_calls):
+        tool_call_items: Final = MappingProxyType(
+            {
+                run.call_id: tuple(item for item in tool_items if _output_call_id(item) == run.call_id)
+                for run in layout
+                if isinstance(run, ToolCallRun)
+            }
+        )
+        if not LiteLLMCompletionResponsesConfig._splits_into_runs(choice, layout, web_search_calls) or not all(
+            tool_call_items.values()
+        ):
             return None
         run_messages: Final = split_message_by_layout(choice.message, layout)
         if run_messages is None:
@@ -3421,7 +3451,11 @@ class LiteLLMCompletionResponsesConfig:
         return tuple(
             chain.from_iterable(
                 LiteLLMCompletionResponsesConfig._run_output_items(
-                    chat_completion_response, choice.model_copy(update={"message": message}), run, web_search_calls
+                    chat_completion_response,
+                    choice.model_copy(update={"message": message}),
+                    run,
+                    web_search_calls,
+                    tool_call_items,
                 )
                 for run, message in run_messages
             )
@@ -3445,7 +3479,8 @@ class LiteLLMCompletionResponsesConfig:
         run_choice: Choices,
         run: LayoutRun,
         web_search_calls: Mapping[str, ResponseFunctionWebSearch],
-    ) -> Sequence[GenericResponseOutputItem | OutputImageGenerationCall | ResponseFunctionWebSearch]:
+        tool_call_items: Mapping[str, Sequence[_ToolOutputItem]],
+    ) -> Sequence[_RunOutputItem]:
         match run:
             case ThinkingRun():
                 return LiteLLMCompletionResponsesConfig._extract_reasoning_output_items(
@@ -3457,6 +3492,8 @@ class LiteLLMCompletionResponsesConfig:
                 )
             case SearchRun(call_id=call_id):
                 return (web_search_calls[call_id],)
+            case ToolCallRun(call_id=call_id):
+                return tool_call_items[call_id]
 
     @staticmethod
     def _unclaimed_web_search_calls(

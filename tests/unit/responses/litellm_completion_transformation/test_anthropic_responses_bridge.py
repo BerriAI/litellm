@@ -1239,6 +1239,7 @@ _STORY_WEATHER_CALL: Final = {
     "name": "get_weather",
     "input": {"city": "Paris"},
 }
+_SECOND_WEATHER_CALL: Final = {**_STORY_WEATHER_CALL, "id": "toolu_02Weather", "input": {"city": "Rome"}}
 _STORY_WEATHER_TOOL: Final = {
     "type": "function",
     "name": "get_weather",
@@ -1303,6 +1304,10 @@ _INTERLEAVED_TURNS: Final = pytest.mark.parametrize(
         tuple(map(_omitted, _INTERLEAVED_SUMMARIZED)),
         (_FIRST_THINKING, _FIRST_TEXT, _REDACTED_TWIST, _TWIST_TEXT, _ENDING_THINKING, _ENDING_TEXT),
         (_FIRST_THINKING, _FIRST_TEXT, _TWIST_THINKING, _TWIST_TEXT, _STORY_WEATHER_CALL),
+        (_FIRST_THINKING, _STORY_WEATHER_CALL, _TWIST_THINKING, _SECOND_WEATHER_CALL),
+        (_FIRST_THINKING, _FIRST_TEXT, _STORY_WEATHER_CALL, _TWIST_THINKING, _SECOND_WEATHER_CALL),
+        (_STORY_WEATHER_CALL, _TWIST_THINKING, _SECOND_WEATHER_CALL),
+        (_FIRST_THINKING, _FIRST_TEXT, _STORY_WEATHER_CALL, _TWIST_THINKING, _TWIST_TEXT),
         (_FIRST_TEXT, _TWIST_THINKING, _TWIST_TEXT),
         (_FIRST_THINKING, _CITED_FIRST_TEXT, _TWIST_THINKING, _TWIST_TEXT),
         (_FIRST_THINKING, _FIRST_TEXT, _STORY_SEARCH, _STORY_SEARCH_RESULT, _TWIST_THINKING, _SEARCH_CITED_TWIST_TEXT),
@@ -1324,6 +1329,10 @@ _INTERLEAVED_TURNS: Final = pytest.mark.parametrize(
         "display_omitted",
         "redacted_thinking",
         "trailing_client_tool_call",
+        "thinking_between_tool_calls",
+        "text_then_thinking_between_tool_calls",
+        "tool_call_first",
+        "tool_call_between_runs",
         "text_first",
         "cited_text",
         "text_search_thinking",
@@ -1534,6 +1543,12 @@ def _item_events(
     return tuple((position, event) for position, event in enumerate(events) if event.type == event_type)
 
 
+def _earlier_items_closed(
+    opened_at: Mapping[str, tuple[int, int]], closed_at: Mapping[str, int], position: int, output_index: int
+) -> bool:
+    return all(closed_at[item_id] < position for item_id, (_, index) in opened_at.items() if index < output_index)
+
+
 @_INTERLEAVED_TURNS
 @pytest.mark.usefixtures(httpx_transport.__name__)
 async def test_streamed_interleaved_thinking_opens_one_item_per_run_and_completes_with_the_streamed_items(
@@ -1569,6 +1584,11 @@ async def test_streamed_interleaved_thinking_opens_one_item_per_run_and_complete
     assert sorted((event.output_index, event.item.id) for _, event in done) == [
         (event.output_index, event.item.id) for _, event in added
     ]
+    assert all(
+        _earlier_items_closed(opened_at, closed_at, position, event.output_index)
+        for position, event in added
+        if event.item.type == "reasoning"
+    )
     assert all(
         opened_at[event.item_id][0] < position < closed_at[event.item_id]
         and event.output_index == opened_at[event.item_id][1]
@@ -1625,16 +1645,11 @@ _PLAIN_TURNS: Final = pytest.mark.parametrize(
         ((_FIRST_THINKING, _TWIST_THINKING, _FIRST_TEXT, _TWIST_TEXT), ["reasoning", "message"]),
         ((_FIRST_TEXT,), ["message"]),
         ((_FIRST_THINKING, _FIRST_TEXT, _STORY_WEATHER_CALL), ["reasoning", "message", "function_call"]),
-        (
-            (_FIRST_THINKING, _FIRST_TEXT, _STORY_WEATHER_CALL, _TWIST_THINKING, _TWIST_TEXT),
-            ["reasoning", "message", "function_call"],
-        ),
     ],
     ids=[
         "thinking_then_text",
         "no_thinking",
         "thinking_text_then_tool_call",
-        "tool_call_between_runs",
     ],
 )
 
@@ -1756,7 +1771,11 @@ def _stored_story_turn(content: Sequence[Mapping[str, object]], stream: bool) ->
 
 def _story_follow_up(content: Sequence[Mapping[str, object]]) -> list[object]:
     if content[-1]["type"] == "tool_use":
-        return [{"type": "function_call_output", "call_id": content[-1]["id"], "output": "Sunny"}]
+        return [
+            {"type": "function_call_output", "call_id": block["id"], "output": "Sunny"}
+            for block in content
+            if block["type"] == "tool_use"
+        ]
     return list(_STORY_FOLLOW_UP)
 
 
