@@ -5,6 +5,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 from fastapi import HTTPException
+from pydantic import BaseModel
 
 from litellm.proxy._types import (
     LiteLLM_AccessGroupTable,
@@ -1640,6 +1641,12 @@ async def test_a_non_admin_cannot_create_an_object_permission_that_grants_apps()
     prisma.db.litellm_objectpermissiontable.create.assert_not_called()
 
 
+class _StoredPermission(BaseModel, frozen=True):
+    object_permission_id: str
+    apps: tuple[str, ...]
+    mcp_tool_permissions: str
+
+
 @pytest.mark.asyncio
 async def test_a_non_admin_cannot_unlink_an_object_permission_that_grants_apps(
     rust_auth_stores: RustAuthStores,
@@ -1647,10 +1654,13 @@ async def test_a_non_admin_cannot_unlink_an_object_permission_that_grants_apps(
     rust_auth_stores.object_permission.reader["granting"] = LiteLLM_ObjectPermissionTable(
         object_permission_id="granting"
     )
-    rust_auth_stores.object_permission.writer["granting"] = LiteLLM_ObjectPermissionTable(
-        object_permission_id="granting", apps=["chat"]
+    stored_tools: Final = json.dumps({"server": ["tool"]})
+    rust_auth_stores.object_permission.writer["granting"] = _StoredPermission(
+        object_permission_id="granting", apps=("chat",), mcp_tool_permissions=stored_tools
     )
-    rust_auth_stores.object_permission.seed("plain", LiteLLM_ObjectPermissionTable(object_permission_id="plain"))
+    rust_auth_stores.object_permission.seed(
+        "plain", _StoredPermission(object_permission_id="plain", apps=(), mcp_tool_permissions=stored_tools)
+    )
     prisma: Final = MagicMock()
     with pytest.raises(HTTPException) as denied:
         await reject_clearing_app_grants("granting", False, prisma)
