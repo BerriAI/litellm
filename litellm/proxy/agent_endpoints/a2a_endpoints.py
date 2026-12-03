@@ -10,6 +10,7 @@ Allows clients to invoke agents through LiteLLM using the A2A protocol.
 The A2A SDK can point to LiteLLM's URL and invoke agents registered with LiteLLM.
 """
 
+import hashlib
 import json
 from collections.abc import AsyncGenerator, Callable, Coroutine, Mapping
 from types import MappingProxyType
@@ -221,6 +222,22 @@ def _caller_identity_headers(user_api_key_dict: UserAPIKeyAuth) -> Mapping[str, 
             if value
         }
     )
+
+
+def _bridge_session_principal(auth: UserAPIKeyAuth, method: str | None, provider: object, model: object) -> str | None:
+    from litellm.a2a_protocol.providers.config_manager import is_bedrock_agentcore
+
+    key: Final = auth.api_key
+    user_id: Final = auth.user_id if auth.authenticated_by_custom_auth else None
+    if method in ("message/send", "message/stream") and user_id and is_bedrock_agentcore(provider, model):
+        principal: Final = json.dumps(["custom_auth", key or None, user_id]).encode("utf-8")
+        digest: Final = hashlib.sha256(principal).hexdigest()
+        if not key:
+            from litellm.a2a_protocol.providers.bedrock_agentcore.transformation import KeylessAgentCoreSessionPrincipal
+
+            return KeylessAgentCoreSessionPrincipal(digest)
+        return digest
+    return key
 
 
 async def _resolve_backend_auth(
@@ -920,18 +937,16 @@ async def invoke_agent_a2a(
         litellm_params: dict[str, object] = agent.litellm_params or {}
         custom_llm_provider: Final = litellm_params.get("custom_llm_provider")
 
-        # Hand the authenticated key hash to the completion bridge so provider
-        # configs can scope provider-side session state per key (e.g. LangFlow
-        # session memory) instead of trusting the client-supplied A2A contextId.
-        if custom_llm_provider and user_api_key_dict.api_key:
+        if custom_llm_provider:
             from litellm.a2a_protocol.litellm_completion_bridge.handler import (
                 A2A_USER_API_KEY_HASH_PARAM,
             )
 
-            litellm_params = {
-                **litellm_params,
-                A2A_USER_API_KEY_HASH_PARAM: user_api_key_dict.api_key,
-            }
+            session_principal: Final = _bridge_session_principal(
+                user_api_key_dict, method, custom_llm_provider, litellm_params.get("model")
+            )
+            if session_principal:
+                litellm_params = {**litellm_params, A2A_USER_API_KEY_HASH_PARAM: session_principal}
 
         # URL is required unless using completion bridge with a provider that derives endpoint from model
         # (e.g., bedrock/agentcore derives endpoint from ARN in model string)

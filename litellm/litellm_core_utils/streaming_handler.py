@@ -509,6 +509,10 @@ class _IdentifiedChunkLike(Protocol):
     id: str
 
 
+class _ModelNamedChunkLike(Protocol):
+    model: str | None
+
+
 class _Decodable(Protocol):
     def decode(self, encoding: str, /) -> str: ...
 
@@ -2093,7 +2097,11 @@ class CustomStreamWrapper:
                 LlmProviders.AZURE.value,
                 LlmProviders.AZURE_AI.value,
             ]:
-                upstream_model: Final = getattr(chunk, "model", None) if isinstance(chunk, BaseModel) else None
+                upstream_model: Final = (
+                    chunk.model
+                    if isinstance(chunk, BaseModel) and has_attributes(chunk, _ModelNamedChunkLike, "model")
+                    else None
+                )
                 if upstream_model is not None:
                     self.model = upstream_model
             response_obj = self.handle_openai_chat_completion_chunk(chunk)

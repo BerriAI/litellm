@@ -847,7 +847,7 @@ def _key_generation_required_param_check(data: GenerateKeyRequest, required_para
 
     data_dict: Final = data.model_dump(exclude_unset=True)
     for param in required_params:
-        if param not in data_dict:
+        if data_dict.get(param) is None:
             raise HTTPException(
                 status_code=400,
                 detail=f"Required param {param} not in data",
@@ -9279,6 +9279,22 @@ async def _enforce_unique_key_alias(
                 param="key_alias",
                 code=status.HTTP_400_BAD_REQUEST,
             )
+
+
+def require_model_max_budget_license(model_max_budget: object) -> None:
+    """Refuse a non-empty model_max_budget on a proxy without an enterprise license."""
+    if not model_max_budget:
+        return
+    from litellm.proxy.proxy_server import CommonProxyErrors, premium_user
+
+    if premium_user is not True:
+        raise HTTPException(
+            status_code=400,
+            detail={
+                "error": "Invalid model_max_budget: You must have an enterprise license to set model_max_budget. "
+                + CommonProxyErrors.not_premium_user.value
+            },
+        )
 
 
 def validate_model_max_budget(model_max_budget: dict | None) -> None:
