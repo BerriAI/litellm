@@ -327,8 +327,8 @@ pub struct InternalCall {
 
 impl InternalCall {
     /// Whether the call is a round after the first of a tool loop (only loop rounds are guarded).
-    /// The loop counts once in the request metrics, with its first round; the ledger holds every
-    /// round's tokens and cost.
+    /// The loop counts once in the request metrics, with its first round; every round's tokens
+    /// and cost are counted in the token and spend counters.
     fn later_round(&self) -> bool {
         self.guarded && self.part_index > 0
     }
@@ -377,15 +377,18 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
         let result = Box::pin(self.execute(inbound, staged, started, &mut seen))
             .instrument(span)
             .await;
-        self.record(&seen, &result, started);
+        self.record(&seen, &result, started, false);
         result
     }
 
+    /// Counts the call in the request metrics; a later round of a tool loop adds only its tokens
+    /// and spend to the loop's request, which its first round counted.
     fn record(
         &self,
         seen: &Observed,
         result: &Result<CallResponse<E>, AppError>,
         started: Instant,
+        later_round: bool,
     ) {
         if let Err(AppError::Admission(AdmissionFailure::RateLimited(rejection))) = result {
             self.svc
@@ -416,20 +419,22 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
         };
         let e2e = started.elapsed();
         let spent = seen.spent.lock().unwrap_or_else(PoisonError::into_inner);
-        self.svc.metrics.request(
-            &labels,
-            &RequestOutcome {
-                status_class,
-                e2e,
-                upstream: seen.upstream,
-                ttft: None,
-                overhead: e2e.saturating_sub(seen.upstream.unwrap_or_default()),
-                tokens_in: seen.tokens_in.saturating_add(spent.tokens_in),
-                tokens_out: seen.tokens_out.saturating_add(spent.tokens_out),
-                cost: seen.cost.checked_add(spent.cost).unwrap_or(Decimal::MAX),
-                extra_tokens: seen.extra_tokens.plus(spent.extra_tokens),
-            },
-        );
+        let outcome = RequestOutcome {
+            status_class,
+            e2e,
+            upstream: seen.upstream,
+            ttft: None,
+            overhead: e2e.saturating_sub(seen.upstream.unwrap_or_default()),
+            tokens_in: seen.tokens_in.saturating_add(spent.tokens_in),
+            tokens_out: seen.tokens_out.saturating_add(spent.tokens_out),
+            cost: seen.cost.checked_add(spent.cost).unwrap_or(Decimal::MAX),
+            extra_tokens: seen.extra_tokens.plus(spent.extra_tokens),
+        };
+        if later_round {
+            self.svc.metrics.loop_round(&labels, &outcome);
+        } else {
+            self.svc.metrics.request(&labels, &outcome);
+        }
     }
 
     async fn execute(
@@ -471,9 +476,7 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
         ))
         .instrument(span)
         .await;
-        if !call.later_round() {
-            self.record(&seen, &result, started);
-        }
+        self.record(&seen, &result, started, call.later_round());
         result
     }
 
