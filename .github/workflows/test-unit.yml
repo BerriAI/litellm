@@ -233,6 +233,7 @@ jobs:
 
           - shard: llms-vertex-ai
             test-path: >-
+              tests/unit/llms/specstream
               tests/unit/llms/vertex_ai
             python-version: "3.12"
             workers: 4
