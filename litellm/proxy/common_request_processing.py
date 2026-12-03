@@ -241,6 +241,7 @@ from litellm.responses.streaming_iterator import (
 from litellm.router import Router
 from litellm.router_api import RoutingContext
 from litellm.router_strategy.auto_router.auto_router_model_naming import AUTO_ROUTER_MODEL_PREFIX
+from litellm.types.decisions import DecisionsResponse
 from litellm.types.extraction import ExtractionResponse
 from litellm.types.guardrails import GuardrailEventHooks
 from litellm.types.router import RouterRateLimitError
@@ -2420,7 +2421,7 @@ def _override_openai_response_model(
             downstream_model,
         )
 
-    if isinstance(response_obj, ExtractionResponse):
+    if isinstance(response_obj, (ExtractionResponse, DecisionsResponse)):
         return response_obj.model_copy(update={"model": requested_model})
 
     try:
