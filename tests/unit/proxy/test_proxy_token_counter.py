@@ -7986,6 +7986,51 @@ async def test_deployments_sharing_a_custom_tokenizer_download_it_once(monkeypat
     assert downloads == [shared["identifier"]]
 
 
+@pytest.mark.usefixtures("no_huggingface_tokenizer_loaded")
+def test_loaded_custom_tokenizer_keeps_counting_after_the_retry_window_while_other_downloads_fill_every_slot(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    loaded: Final = "lit-tests/loaded-custom-tokenizer"
+    stuck: Final = "lit-tests/stuck-custom-tokenizer"
+    monkeypatch.setattr(
+        litellm.proxy.proxy_server,
+        "llm_router",
+        _self_hosted_router(
+            ("loaded", "my-chat-a", {"identifier": loaded, "revision": "main", "auth_token": None}),
+            ("stuck", "my-chat-b", {"identifier": stuck, "revision": "main", "auth_token": None}),
+        ),
+    )
+    stuck_download_started: Final = threading.Event()
+    hub_released: Final = threading.Event()
+
+    def stuck_download(identifier: str) -> None:
+        if identifier == stuck:
+            stuck_download_started.set()
+            hub_released.wait(10)
+
+    _stub_hub_downloads(monkeypatch, stuck_download)
+    monkeypatch.setattr(litellm.proxy.proxy_server, "TOKENIZER_LOAD_MAX_RUNNING", 1)
+    monkeypatch.setattr(litellm.proxy.proxy_server, "TOKENIZER_LOAD_WAIT_SECONDS", 30)
+    monkeypatch.setattr(litellm.proxy.proxy_server, "TOKENIZER_LOAD_REUSE_SECONDS", 60)
+
+    async def count_past_the_window_while_the_slot_is_held(loop: _SkippableClockLoop) -> tuple[str, ...]:
+        first: Final = await _counted_by("loaded")
+        holding_the_slot: Final = asyncio.ensure_future(_counted_by("stuck"))
+        try:
+            await asyncio.to_thread(stuck_download_started.wait, 10)
+            loop.skip(61)
+            past_the_window: Final = await asyncio.wait_for(_counted_by("loaded"), 8)
+        finally:
+            hub_released.set()
+        await asyncio.wait_for(holding_the_slot, 8)
+        return first, past_the_window
+
+    first, past_the_window = _run_on_skippable_clock(count_past_the_window_while_the_slot_is_held)
+
+    assert first.startswith("huggingface_tokenizer ")
+    assert past_the_window == first
+
+
 _COUNTED_HELLO: Final[Mapping[str, JsonValue]] = MappingProxyType(
     {"model": "count-log-gpt", "messages": [{"role": "user", "content": "Hello, how many tokens is this?"}]}
 )

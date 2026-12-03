@@ -15805,6 +15805,12 @@ class _TokenizerLoadOutcome:
     tokenizer: SelectTokenizerResponse | BaseException
     finished_at: float
 
+    def reusable(self, now: float) -> bool:
+        huggingface_loaded: Final = (
+            not isinstance(self.tokenizer, BaseException) and self.tokenizer["type"] == "huggingface_tokenizer"
+        )
+        return huggingface_loaded or now - self.finished_at < TOKENIZER_LOAD_REUSE_SECONDS
+
 
 @dataclass(frozen=True, slots=True)
 class _SharedTokenizerLoad:
@@ -15812,7 +15818,7 @@ class _SharedTokenizerLoad:
     started_at: float
 
     def reusable(self, now: float) -> bool:
-        return not self.outcome.done() or now - self.outcome.result().finished_at < TOKENIZER_LOAD_REUSE_SECONDS
+        return not self.outcome.done() or self.outcome.result().reusable(now)
 
 
 async def _loaded_tokenizer(
