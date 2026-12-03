@@ -1,4 +1,5 @@
 import datetime
+from typing import Final
 import httpx
 import pytest
 import json
@@ -120,7 +121,7 @@ class TestOCICohereToolCalls:
 
     def test_cohere_array_parameters_carry_their_item_type(self):
         """OCI answered a bare ``List`` parameter type with a 500 and accepted ``List[str]`` (checked 2026-12-02)."""
-        tools = [
+        tools: Final = [
             {
                 "type": "function",
                 "function": {
@@ -138,7 +139,7 @@ class TestOCICohereToolCalls:
             }
         ]
 
-        params = adapt_tool_definitions_to_cohere_standard(tools)[0].parameterDefinitions
+        params: Final = adapt_tool_definitions_to_cohere_standard(tools)[0].parameterDefinitions
 
         assert params["extensions"].type == "List[str]"
         assert params["grid"].type == "List[list]"
@@ -351,18 +352,16 @@ class TestOCICohereToolCalls:
 
         chat_history = adapt_messages_to_cohere_standard(messages)
 
-        # The converter keeps every message; splitting it into the request's
-        # top-level `message`/`toolResults` is the caller's job.
         assert [msg.role for msg in chat_history] == ["USER", "CHATBOT", "TOOL"]
 
-        assistant_msg = chat_history[1]
+        assistant_msg: Final = chat_history[1]
         assert assistant_msg.role == "CHATBOT"
         assert assistant_msg.message is None or assistant_msg.message == ""
         assert assistant_msg.toolCalls is not None
         assert len(assistant_msg.toolCalls) == 1
         assert assistant_msg.toolCalls[0].name == "get_weather"
 
-        tool_msg = chat_history[2]
+        tool_msg: Final = chat_history[2]
         assert tool_msg.role == "TOOL"
         assert tool_msg.toolResults[0].call.name == "get_weather"
         assert tool_msg.toolResults[0].outputs[0]["output"] == "Sunny, 25C"
@@ -396,11 +395,9 @@ class TestOCICohereToolCalls:
 
         chat_history = adapt_messages_to_cohere_standard(messages)
 
-        # The converter keeps every message in order, including the last user
-        # turn and the trailing tool result.
         assert [msg.role for msg in chat_history] == ["USER", "CHATBOT", "TOOL"]
 
-        assistant_msg = chat_history[1]
+        assistant_msg: Final = chat_history[1]
         assert assistant_msg.role == "CHATBOT"
         assert assistant_msg.message == "I will look up the weather in Tokyo."
         assert assistant_msg.toolCalls is not None
@@ -408,7 +405,7 @@ class TestOCICohereToolCalls:
         assert assistant_msg.toolCalls[0].name == "get_weather"
         assert assistant_msg.toolCalls[0].parameters == {"location": "Tokyo"}
 
-        tool_msg = chat_history[2]
+        tool_msg: Final = chat_history[2]
         assert tool_msg.role == "TOOL"
         assert tool_msg.toolResults[0].call.name == "get_weather"
         assert tool_msg.toolResults[0].call.parameters == {"location": "Tokyo"}
@@ -423,8 +420,8 @@ class TestOCICohereToolCalls:
         ``chatHistory``. OCI rejects ``message`` set next to trailing tool results
         (issue #46157).
         """
-        config = OCIChatConfig()
-        messages = [
+        config: Final = OCIChatConfig()
+        messages: Final = [
             {"role": "user", "content": "How is support ticket priority decided?"},
             {
                 "role": "assistant",
@@ -446,9 +443,9 @@ class TestOCICohereToolCalls:
                 "content": "P1 for an outage, P2 for degraded service, P3 for questions.",
             },
         ]
-        optional_params = {"oci_compartment_id": TEST_COMPARTMENT_ID}
+        optional_params: Final = {"oci_compartment_id": TEST_COMPARTMENT_ID}
 
-        chat_request = config.transform_request(
+        chat_request: Final = config.transform_request(
             model="cohere.command-a-03-2025",
             messages=messages,
             optional_params=optional_params,
@@ -464,8 +461,6 @@ class TestOCICohereToolCalls:
                 "outputs": [{"output": "P1 for an outage, P2 for degraded service, P3 for questions."}],
             }
         ]
-        # The user question and the assistant tool call stay in history so the
-        # model still has the turn the tool result answers.
         assert [msg["role"] for msg in chat_request["chatHistory"]] == ["USER", "CHATBOT"]
         assert chat_request["chatHistory"][0]["message"] == "How is support ticket priority decided?"
         assert chat_request["chatHistory"][1]["toolCalls"][0]["name"] == "lookup_policy"
@@ -473,8 +468,8 @@ class TestOCICohereToolCalls:
     def test_cohere_parallel_tool_result_turn_uses_top_level_tool_results(self):
         """Parallel tool results trailing the turn are all lifted into the
         top-level ``toolResults`` in call order."""
-        config = OCIChatConfig()
-        messages = [
+        config: Final = OCIChatConfig()
+        messages: Final = [
             {"role": "user", "content": "Compare the weather in Paris and London"},
             {
                 "role": "assistant",
@@ -495,9 +490,9 @@ class TestOCICohereToolCalls:
             {"role": "tool", "tool_call_id": "call_1", "content": "Paris: 18C"},
             {"role": "tool", "tool_call_id": "call_2", "content": "London: 15C"},
         ]
-        optional_params = {"oci_compartment_id": TEST_COMPARTMENT_ID}
+        optional_params: Final = {"oci_compartment_id": TEST_COMPARTMENT_ID}
 
-        chat_request = config.transform_request(
+        chat_request: Final = config.transform_request(
             model="cohere.command-a-03-2025",
             messages=messages,
             optional_params=optional_params,
@@ -513,8 +508,8 @@ class TestOCICohereToolCalls:
         assert [msg["role"] for msg in chat_request["chatHistory"]] == ["USER", "CHATBOT"]
 
     def test_cohere_turn_ending_in_assistant_after_tool_result_keeps_every_message(self):
-        config = OCIChatConfig()
-        messages = [
+        config: Final = OCIChatConfig()
+        messages: Final = [
             {"role": "user", "content": "What's the weather in Tokyo?"},
             {
                 "role": "assistant",
@@ -531,7 +526,7 @@ class TestOCICohereToolCalls:
             {"role": "assistant", "content": "It is 22C in Tokyo."},
         ]
 
-        chat_request = config.transform_request(
+        chat_request: Final = config.transform_request(
             model="cohere.command-a-03-2025",
             messages=messages,
             optional_params={"oci_compartment_id": TEST_COMPARTMENT_ID},
@@ -546,8 +541,8 @@ class TestOCICohereToolCalls:
         assert chat_request["chatHistory"][-1]["message"] == "It is 22C in Tokyo."
 
     def test_cohere_user_message_right_after_tool_result_sends_single_step_tool_results(self):
-        config = OCIChatConfig()
-        messages = [
+        config: Final = OCIChatConfig()
+        messages: Final = [
             {"role": "user", "content": "How is support ticket priority decided?"},
             {
                 "role": "assistant",
@@ -564,7 +559,7 @@ class TestOCICohereToolCalls:
             {"role": "user", "content": "Which priority is a full outage?"},
         ]
 
-        chat_request = config.transform_request(
+        chat_request: Final = config.transform_request(
             model="cohere.command-a-03-2025",
             messages=messages,
             optional_params={"oci_compartment_id": TEST_COMPARTMENT_ID},
@@ -587,7 +582,7 @@ class TestOCICohereToolCalls:
         accept that wire name (issue #46157)."""
         from litellm.types.llms.oci import CohereChatResult
 
-        payload = {
+        payload: Final = {
             "modelId": "cohere.command-a-03-2025",
             "modelVersion": "1.0",
             "chatResponse": {
@@ -606,7 +601,7 @@ class TestOCICohereToolCalls:
             },
         }
 
-        result = CohereChatResult.model_validate(payload)
+        result: Final = CohereChatResult.model_validate(payload)
 
         assert result.chatResponse.citations is not None
         assert result.chatResponse.citations[0].document_ids == ["lookup_policy:0:1:0"]
@@ -614,8 +609,8 @@ class TestOCICohereToolCalls:
     def test_cohere_response_with_citations_parses(self):
         """A tool-answer response whose citations use ``documentIds`` must not
         raise in transform_response (issue #46157)."""
-        config = OCIChatConfig()
-        mock_response = {
+        config: Final = OCIChatConfig()
+        mock_response: Final = {
             "modelId": "cohere.command-a-03-2025",
             "modelVersion": "1.0",
             "chatResponse": {
@@ -633,13 +628,13 @@ class TestOCICohereToolCalls:
                 "usage": {"promptTokens": 20, "completionTokens": 8, "totalTokens": 28},
             },
         }
-        response = httpx.Response(
+        response: Final = httpx.Response(
             status_code=200,
             json=mock_response,
             headers={"Content-Type": "application/json"},
         )
 
-        result = config.transform_response(
+        result: Final = config.transform_response(
             model="cohere.command-a-03-2025",
             raw_response=response,
             model_response=ModelResponse(),
