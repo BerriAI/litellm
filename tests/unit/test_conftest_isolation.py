@@ -1,8 +1,10 @@
 import asyncio
 import json
+import subprocess
 import sys
 from collections.abc import Iterator
 from dataclasses import dataclass
+from pathlib import Path
 from threading import Thread
 from typing import Final, Literal
 
@@ -206,3 +208,28 @@ def test_collection_model_metadata_is_not_replayed_into_a_test_catalog(monkeypat
     assert "collection-isolation-ledger" not in litellm.model_cost
     assert "collection-isolation-router" not in litellm.model_cost
     assert "unit-test-catalog-model" in litellm.model_cost
+
+
+def test_a_mistyped_path_among_real_ones_fails_the_xdist_run_with_a_usage_error() -> None:
+    mistyped: Final = Path(__file__).with_name("no_such_test_directory")
+    result: Final = subprocess.run(
+        (
+            sys.executable,
+            "-I",
+            "-m",
+            "pytest",
+            f"{__file__}::test_register_model_ledger_entry_is_scoped_to_this_test",
+            str(mistyped),
+            "-n",
+            "1",
+            "-p",
+            "no:cacheprovider",
+            "-q",
+        ),
+        capture_output=True,
+        text=True,
+        timeout=110,
+        check=False,
+    )
+    assert result.returncode == pytest.ExitCode.USAGE_ERROR, result.stdout
+    assert f"file or directory not found: {mistyped}" in result.stderr

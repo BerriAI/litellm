@@ -263,6 +263,16 @@ def _allow_loopback_only() -> None:
 _allow_loopback_only()
 
 
+def pytest_configure(config: pytest.Config) -> None:
+    missing: Final = tuple(
+        argument
+        for argument in config.args
+        if not (config.invocation_params.dir / argument.partition("::")[0]).exists()
+    )
+    if missing:
+        raise pytest.UsageError(f"file or directory not found: {' '.join(missing)}")
+
+
 def pytest_collectstart() -> None:
     _allow_loopback_only()
 
