@@ -17,6 +17,7 @@ export function LensExclusions({ adminId }: { adminId: string }) {
   const { t } = useTranslation();
   const queryClient = useQueryClient();
   const [userId, setUserId] = useState("");
+  const [addedUserId, setAddedUserId] = useState<string | null>(null);
   const queryKey = ["lens-privacy", "exclusions", adminId];
   const loadPage = async ({ pageParam, signal }: { pageParam: string | undefined; signal: AbortSignal }) => {
     const { data } = await backgroundFetchClient.GET(exclusionsPath, {
@@ -40,8 +41,11 @@ export function LensExclusions({ adminId }: { adminId: string }) {
         ? backgroundFetchClient.PUT(exclusionPath, { params })
         : backgroundFetchClient.DELETE(exclusionPath, { params });
     },
-    onSuccess: async (_, { excluded }) => {
-      if (excluded) setUserId("");
+    onSuccess: async (_, { excluded, targetId }) => {
+      if (excluded) {
+        setUserId("");
+        setAddedUserId(targetId);
+      }
       await queryClient.invalidateQueries({ queryKey });
     },
     onError: (error) => toast.fromError(error),
@@ -59,7 +63,10 @@ export function LensExclusions({ adminId }: { adminId: string }) {
           className="flex flex-wrap items-end gap-2"
           onSubmit={(event) => {
             event.preventDefault();
-            if (userId.trim() && !save.isPending) save.mutate({ targetId: userId.trim(), excluded: true });
+            if (userId.trim() && !save.isPending) {
+              setAddedUserId(null);
+              save.mutate({ targetId: userId.trim(), excluded: true });
+            }
           }}
         >
           <div className="space-y-1">
@@ -75,6 +82,7 @@ export function LensExclusions({ adminId }: { adminId: string }) {
             {t("lensPrivacy.addExclusion")}
           </Button>
         </form>
+        {addedUserId && <p role="status">{t("lensPrivacy.exclusionAdded", { userId: addedUserId })}</p>}
         {exclusions.isPending && <p role="status">{t("lensPrivacy.loadingExclusions")}</p>}
         {exclusions.isError && (
           <div className="flex items-center gap-2">
@@ -114,7 +122,10 @@ export function LensExclusions({ adminId }: { adminId: string }) {
                       size="sm"
                       aria-label={t("lensPrivacy.removeUser", { userId: id })}
                       disabled={save.isPending}
-                      onClick={() => save.mutate({ targetId: id, excluded: false })}
+                      onClick={() => {
+                        setAddedUserId(null);
+                        save.mutate({ targetId: id, excluded: false });
+                      }}
                     >
                       {t("lensPrivacy.remove")}
                     </Button>

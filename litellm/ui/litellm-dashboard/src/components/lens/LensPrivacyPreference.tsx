@@ -1,3 +1,4 @@
+import { Button } from "@/components/ui/button";
 import { Switch } from "@/components/ui/switch";
 import { backgroundFetchClient } from "@/lib/http/api";
 import { toast } from "@/lib/toast";
@@ -10,8 +11,11 @@ export function LensPrivacyPreference({ userId }: { userId: string }) {
   const { t } = useTranslation();
   const queryClient = useQueryClient();
   const queryKey = ["lens-privacy", "preference", userId];
-  const loadStatus = async ({ signal }: { signal: AbortSignal }) =>
-    (await backgroundFetchClient.GET(preferencePath, { signal, credentials: "same-origin" })).data;
+  const loadStatus = async ({ signal }: { signal: AbortSignal }) => {
+    const { data } = await backgroundFetchClient.GET(preferencePath, { signal, credentials: "same-origin" });
+    if (!data) throw new Error(t("lensPrivacy.preferenceLoadFailed"));
+    return data;
+  };
   const queryOptions = {
     queryKey,
     queryFn: loadStatus,
@@ -19,7 +23,7 @@ export function LensPrivacyPreference({ userId }: { userId: string }) {
     gcTime: 0,
     staleTime: 0,
   };
-  const { data } = useQuery(queryOptions);
+  const { data, isError, isFetching, refetch } = useQuery(queryOptions);
   const save = useMutation({
     mutationFn: async (opted_out: boolean) =>
       (await backgroundFetchClient.PATCH(preferencePath, { body: { opted_out }, credentials: "same-origin" })).data,
@@ -29,6 +33,19 @@ export function LensPrivacyPreference({ userId }: { userId: string }) {
       void queryClient.invalidateQueries({ queryKey });
     },
   });
+
+  if (isError) {
+    return (
+      <div className="flex items-center gap-2 px-3 py-2">
+        <p className="text-sm text-foreground" role="alert">
+          {t("lensPrivacy.preferenceLoadFailed")}
+        </p>
+        <Button variant="outline" size="sm" onClick={() => void refetch()} disabled={isFetching}>
+          {t("lensPrivacy.retry")}
+        </Button>
+      </div>
+    );
+  }
 
   if (!data || (!data.allow_lens_self_opt_out && !data.excluded)) return null;
 

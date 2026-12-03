@@ -23,6 +23,20 @@ afterEach(() => {
 });
 
 describe("Lens privacy preference", () => {
+  it("shows a load error and lets the user retry their Lens preference", async () => {
+    network
+      .mockResolvedValueOnce(Response.json({ detail: "Service unavailable" }, { status: 503 }))
+      .mockResolvedValueOnce(preference(true, false, true));
+    renderWithProviders(<LensPrivacyPreference userId="member" />);
+
+    expect(await screen.findByRole("alert")).toHaveTextContent("Could not load your Lens preference.");
+    expect(screen.queryByRole("switch", { name: optOutName })).not.toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "Retry" }));
+
+    expect(await screen.findByRole("switch", { name: optOutName })).toBeChecked();
+    expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+  });
+
   it("shows the admin exclusion without showing a personal switch when self-service is off", async () => {
     network.mockResolvedValueOnce(preference(false, true, false));
     renderWithProviders(<LensPrivacyPreference userId="member" />);
@@ -51,6 +65,22 @@ describe("Lens privacy preference", () => {
 });
 
 describe("Lens exclusions", () => {
+  it("confirms an exclusion even when it sorts beyond the loaded page", async () => {
+    const firstPage = () => Response.json({ user_ids: ["first"], next_cursor: "first" });
+    network
+      .mockResolvedValueOnce(firstPage())
+      .mockResolvedValueOnce(Response.json({ user_id: "last", excluded: true }))
+      .mockResolvedValueOnce(firstPage());
+    renderWithProviders(<LensExclusions adminId="admin" />);
+
+    expect(await screen.findByRole("cell", { name: "first" })).toBeVisible();
+    fireEvent.change(screen.getByRole("textbox", { name: "User ID" }), { target: { value: "last" } });
+    fireEvent.click(screen.getByRole("button", { name: "Add exclusion" }));
+
+    expect(await screen.findByText("Excluded last from Lens collection.")).toBeVisible();
+    expect(screen.queryByRole("cell", { name: "last" })).not.toBeInTheDocument();
+  });
+
   it("adds a user, refreshes the table, and removes that user's exclusion", async () => {
     let users = ["kept-user"];
     const writes: string[] = [];

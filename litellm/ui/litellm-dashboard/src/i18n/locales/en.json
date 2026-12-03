@@ -22142,6 +22142,7 @@
   },
   "lensPrivacy": {
     "preference": "Opt out of Lens collection",
+    "preferenceLoadFailed": "Could not load your Lens preference.",
     "preferenceSaveFailed": "Could not save your Lens preference.",
     "excludedByAdmin": "Excluded by an admin",
     "allowSelfOptOut": "Allow users to opt out of Lens collection",
@@ -22151,6 +22152,7 @@
     "exclusionsDescription": "Stop new Lens collection through the gateway for all keys assigned to these users. Removing an exclusion leaves the user's own choice unchanged.",
     "userId": "User ID",
     "addExclusion": "Add exclusion",
+    "exclusionAdded": "Excluded {{userId}} from Lens collection.",
     "loadingExclusions": "Loading exclusions…",
     "loadExclusionsFailed": "Could not load Lens exclusions.",
     "retry": "Retry",

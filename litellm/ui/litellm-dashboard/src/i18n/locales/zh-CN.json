@@ -22045,6 +22045,7 @@
   },
   "lensPrivacy": {
     "preference": "退出 Lens 数据收集",
+    "preferenceLoadFailed": "无法加载你的 Lens 偏好。",
     "preferenceSaveFailed": "无法保存你的 Lens 偏好。",
     "excludedByAdmin": "已被管理员排除",
     "allowSelfOptOut": "允许用户退出 Lens 数据收集",
@@ -22054,6 +22055,7 @@
     "exclusionsDescription": "停止通过网关收集分配给这些用户的所有密钥的新数据并发送给 Lens。移除排除项不会更改用户自己的选择。",
     "userId": "用户 ID",
     "addExclusion": "添加排除项",
+    "exclusionAdded": "已将 {{userId}} 排除在 Lens 数据收集之外。",
     "loadingExclusions": "正在加载排除项…",
     "loadExclusionsFailed": "无法加载 Lens 排除列表。",
     "retry": "重试",
