@@ -815,6 +815,7 @@ from litellm.proxy.management_endpoints.auto_router_endpoints import (
 from litellm.proxy.management_endpoints.budget_management_endpoints import (
     router as budget_management_router,
 )
+from litellm.proxy.management_endpoints.budget_scope_endpoints import router as budget_scope_router
 from litellm.proxy.management_endpoints.cache_settings_endpoints import (
     router as cache_settings_router,
 )
@@ -4088,7 +4089,7 @@ async def accounting_window_keys(
             **({"reset_at": counter.reset_at.isoformat()} if counter.reset_at is not None else {}),
         }
         for counter in customer_counters
-        if counter.window_start is not None
+        if counter.window_start is not None and counter.entity_type != "scope"
     )
 
 
@@ -23465,6 +23466,7 @@ app.include_router(latest_release_endpoints_router)
 app.include_router(reference_rates_endpoints_router)
 app.include_router(team_callback_router)
 app.include_router(budget_management_router)
+app.include_router(budget_scope_router)
 app.include_router(model_management_router)
 app.include_router(model_access_group_management_router)
 app.include_router(auto_router_management_router)

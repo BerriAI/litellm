@@ -195,6 +195,7 @@ fn team_entry(team: Team) -> Result<TeamEntry, Error> {
         updated_at: time("updated_at", Some(updated_at))?,
         created_at: time("created_at", Some(created_at))?,
         last_refreshed_at: None,
+        budget_scopes: None,
         unread: Vec::new(),
     })
 }

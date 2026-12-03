@@ -253,6 +253,7 @@ impl SpendLogRow {
             ("prompt_tokens", integer(self.prompt_tokens)),
             ("completion_tokens", integer(self.completion_tokens)),
             ("request_tags", text(&self.request_tags)),
+            ("ai_tool", optional_text(self.ai_tool.as_deref())),
             ("end_user", text(&self.end_user)),
             ("model_group", text(&self.model_group)),
             ("agent_id", optional_text(self.agent_id.as_deref())),

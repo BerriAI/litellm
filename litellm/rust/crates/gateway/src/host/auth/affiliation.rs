@@ -64,11 +64,15 @@ pub(super) fn team(team: &TeamEntry) -> Result<Team<TeamRecord>, &'static str> {
         updated_at: _,
         created_at: _,
         last_refreshed_at: _,
+        budget_scopes,
         unread,
     } = team;
     let unread = &newer(unread);
     let unread_models = ModelList::read(models) == ModelList::Unread;
     let held = unread_models.then_some("models").or_else(|| {
+        if !budget_scopes.as_ref().is_some_and(Vec::is_empty) {
+            return Some("budget_scopes");
+        }
         carried![
             budget_limits,
             router_settings,

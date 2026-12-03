@@ -584,3 +584,15 @@ def _forget_email_in_use_checks() -> Iterator[None]:
     auth_checks.email_in_use_checked_at.clear()
     yield
     auth_checks.email_in_use_checked_at.clear()
+
+
+@pytest.fixture(autouse=True)
+def _teams_have_no_budget_scopes(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Team loads and budget edits read LiteLLM_BudgetScope; unit prisma doubles do not model that table."""
+    from litellm.proxy.spend_tracking import budget_scopes
+
+    async def no_scopes(*_args: object) -> tuple[()]:
+        return ()
+
+    monkeypatch.setattr(budget_scopes, "load_team_scopes", no_scopes)
+    monkeypatch.setattr(budget_scopes, "load_budget_scopes", no_scopes)

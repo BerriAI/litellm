@@ -1,0 +1,53 @@
+from typing import Final
+
+from pydantic import JsonValue
+
+from tests.integration._support.client import Gateway, Scenario, eventually, string_value
+from tests.integration._support.database import read_rows
+
+
+def test_claude_code_and_codex_share_one_team_budget(gateway: Gateway, scenario: Scenario) -> None:
+    model: Final = scenario.model(input_cost_per_token=0.001, output_cost_per_token=0.001)
+    team: Final = scenario.team()
+    key: Final = scenario.key(team_id=team)
+    budget: Final = scenario.budget(max_budget=20, budget_duration="1mo")
+    created: Final = gateway.post(
+        "/budget/scope/new", {"match": {"team_id": [team], "ai_tool": ["claude-code", "codex"]}, "budget_id": budget}
+    )
+    scope: Final = string_value(created["scope_id"])
+    try:
+        path: Final = "/v1/chat/completions"
+        body: Final[dict[str, JsonValue]] = {"model": model, "messages": [{"role": "user", "content": "Hello"}]}
+        spoofed: Final[dict[str, JsonValue]] = {**body, "metadata": {"tags": ["litellm:ai-tool:cursor", "mine"]}}
+        first: Final = gateway.request("POST", path, spoofed, key=key, headers={"User-Agent": "claude-code/1.0"})
+        assert first.status_code == 200, first.text
+        cost: Final = float(first.headers["x-litellm-response-cost"])
+        assert cost > 0
+        stored: Final = eventually(
+            lambda: read_rows(
+                'SELECT ai_tool, request_tags FROM "LiteLLM_SpendLogs" WHERE litellm_call_id = %s',
+                (first.headers["x-litellm-call-id"],),
+            ),
+            bool,
+            seconds=70,
+        )
+        assert stored[0]["ai_tool"] == "claude-code"
+        assert "litellm:ai-tool:claude-code" in str(stored[0]["request_tags"])
+        assert "litellm:ai-tool:cursor" not in str(stored[0]["request_tags"])
+        assert "mine" in str(stored[0]["request_tags"])
+        params: Final = {"scope_id": scope}
+        info: Final = eventually(
+            lambda: gateway.get("/budget/scope/info", params),
+            lambda value: value["spend"] == cost,
+            seconds=70,
+        )
+        assert info["spend"] == cost
+        gateway.post("/budget/update", {"budget_id": budget, "max_budget": cost / 2})
+        blocked: Final = gateway.request("POST", path, body, key=key, headers={"User-Agent": "codex_cli_rs/1.0"})
+        assert blocked.status_code == 422, blocked.text
+        assert scope in blocked.text
+        allowed: Final = gateway.request("POST", path, body, key=key, headers={"User-Agent": "cursor/1.0"})
+        assert allowed.status_code == 200, allowed.text
+    finally:
+        deleted: Final = gateway.request("POST", "/budget/scope/delete", {"scope_ids": [scope]})
+        assert deleted.status_code == 200, deleted.text

@@ -60,6 +60,7 @@ import i18n from "@/i18n/i18n";
 import { useFieldArray } from "react-hook-form";
 import { z } from "zod";
 import GuardrailsSelect from "./GuardrailsSelect";
+import AIToolBudgets from "./AIToolBudgets";
 import {
   type CallerEditAccess,
   parseTeamEditAccess,
@@ -1931,6 +1932,7 @@ const TeamInfoView: React.FC<TeamInfoProps> = ({
           </Card>
 
           <LoggingSettingsView loggingConfigs={info.metadata?.logging || []} variant="card" />
+          {canEditAsProxyAdmin && <AIToolBudgets teamId={teamId} />}
         </div>
       ),
     },

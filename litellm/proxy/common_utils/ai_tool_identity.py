@@ -1,5 +1,11 @@
 import re
+from collections.abc import Mapping
 from typing import Final
+
+from litellm.litellm_core_utils.core_helpers import as_str_mapping
+
+SYSTEM_TAG_PREFIX: Final = "litellm:"
+AI_TOOL_TAG_PREFIX: Final = f"{SYSTEM_TAG_PREFIX}ai-tool:"
 
 _TOOL_PATTERNS: Final = (
     ("claude-code", r"^(claude[-_ ]code|claude-user)\b|^claude-cli/\S+\s+\((?:[^)]*,\s*)?cli\s*[,)]"),
@@ -23,3 +29,15 @@ def ai_tool_id(user_agent: str | None) -> str | None:
         return matched
     product: Final = _PRODUCT.match(agent)
     return f"user-agent:{product[0].lower()}" if product is not None else None
+
+
+def proxy_request_ai_tool(kwargs: Mapping[str, object]) -> str | None:
+    params: Final = as_str_mapping(kwargs.get("litellm_params")) or {}
+    request: Final = as_str_mapping(params.get("proxy_server_request")) or {}
+    headers: Final = as_str_mapping(request.get("headers")) or {}
+    user_agent: Final = headers.get("user-agent")
+    return ai_tool_id(user_agent) if isinstance(user_agent, str) else None
+
+
+def is_system_tag(value: object) -> bool:
+    return isinstance(value, str) and value.startswith(SYSTEM_TAG_PREFIX)

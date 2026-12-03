@@ -253,12 +253,7 @@ const UserAgentActivity: React.FC<UserAgentActivityProps> = ({
 
     setSummaryLoading(true);
     try {
-      const summary = await userAgentSummaryCall(
-        accessToken,
-        dateValue.from,
-        dateValue.to,
-        selectedTags.length > 0 ? [...selectedTags] : undefined,
-      );
+      const summary = await userAgentSummaryCall(accessToken, dateValue.from, dateValue.to);
       setSummaryData(summary);
     } catch (error) {
       console.error("Failed to fetch user agent summary data:", error);

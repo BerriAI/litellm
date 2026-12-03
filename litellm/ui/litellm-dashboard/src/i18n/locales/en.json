@@ -17290,6 +17290,20 @@
   },
   "teams": {
     "teamInfo": {
+      "aiToolBudgets": {
+        "title": "AI tool budgets",
+        "tools": "AI tool IDs (comma-separated)",
+        "limit": "Limit (USD)",
+        "duration": "Budget duration (UTC)",
+        "perMember": "Per team member",
+        "create": "Create AI tool budget",
+        "delete": "Delete budget scope",
+        "refresh": "Refresh spend",
+        "loading": "Loading AI tool budgets…",
+        "error": "Could not load AI tool budgets.",
+        "empty": "No AI tool budgets for this team.",
+        "spend": "${{spend}} spent / ${{limit}} limit per {{duration}}"
+      },
       "tabs": {
         "overview": "Overview",
         "myUser": "My User",

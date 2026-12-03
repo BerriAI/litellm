@@ -81,6 +81,7 @@ record! {
         updated_at: Option<IsoDateTime>,
         created_at: Option<IsoDateTime>,
         last_refreshed_at: Option<f64>,
+        budget_scopes: Option<Vec<Bag>>,
     }
 }
 

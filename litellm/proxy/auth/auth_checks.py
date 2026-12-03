@@ -3799,7 +3799,10 @@ async def _get_team_object_from_user_api_key_cache(
     if response is None:
         raise Exception
 
-    _response: Final = response
+    from litellm.proxy.spend_tracking.budget_scopes import load_team_scopes
+
+    scopes: Final = await load_team_scopes(prisma_client, response.team_id, response.organization_id)
+    _response: Final = response.model_copy(update={"budget_scopes": scopes})
 
     # Load object_permission if object_permission_id exists but object_permission is not loaded
     if _response.object_permission_id and not _response.object_permission:

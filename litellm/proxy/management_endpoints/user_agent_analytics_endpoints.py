@@ -27,8 +27,9 @@ if TYPE_CHECKING:
 
     from litellm.proxy.utils import PrismaClient
 
-from litellm.proxy._types import CommonProxyErrors, UserAPIKeyAuth
+from litellm.proxy._types import CommonProxyErrors, LitellmUserRoles, UserAPIKeyAuth
 from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
+from litellm.proxy.spend_tracking.budget_scopes import tool_spend
 from litellm.repositories.table_repositories import DailyTagSpendRepository
 from litellm.repositories.user_repository import UserRepository
 from litellm.repositories.verification_token_repository import (
@@ -565,6 +566,7 @@ async def get_tag_summary(
         default=None,
         description="Filter by multiple specific tags (optional, takes precedence over tag_filter)",
     ),
+    ai_tools: bool = False,
     user_api_key_dict: UserAPIKeyAuth = Depends(user_api_key_auth),
 ):
     """
@@ -586,6 +588,36 @@ async def get_tag_summary(
             status_code=500,
             detail={"error": CommonProxyErrors.db_not_connected_error.value},
         )
+
+    if ai_tools:
+        if user_api_key_dict.user_role not in (LitellmUserRoles.PROXY_ADMIN, LitellmUserRoles.PROXY_ADMIN_VIEW_ONLY):
+            raise HTTPException(status_code=403, detail="Only proxy admins can view AI tool spend across teams.")
+        try:
+            start: Final = datetime.strptime(start_date, "%Y-%m-%d").date()
+            end: Final = datetime.strptime(end_date, "%Y-%m-%d").date() + timedelta(days=1)
+        except ValueError as error:
+            raise HTTPException(status_code=400, detail="Invalid date format. Use YYYY-MM-DD.") from error
+        rows: Final = await tool_spend(
+            prisma_client.read_db,
+            start=start,
+            end=end,
+            ai_tools=tuple(tag_filters) if tag_filters else (tag_filter,) if tag_filter else None,
+        )
+        tools: Final = sorted({row.ai_tool for row in rows})
+
+        def summarize(tool: str) -> TagSummaryMetrics:
+            items: Final = tuple(row for row in rows if row.ai_tool == tool)
+            return TagSummaryMetrics(
+                tag=tool,
+                unique_users=len({row.user_id for row in items if row.user_id}),
+                total_requests=sum(row.total_requests for row in items),
+                successful_requests=sum(row.successful_requests for row in items),
+                failed_requests=sum(row.failed_requests for row in items),
+                total_tokens=sum(row.total_tokens for row in items),
+                total_spend=sum(row.spend for row in items),
+            )
+
+        return TagSummaryResponse(results=sorted(map(summarize, tools), key=lambda row: -row.total_requests))
 
     try:
         # Validate date format
