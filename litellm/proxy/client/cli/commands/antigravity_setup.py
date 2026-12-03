@@ -13,8 +13,8 @@ from .config import normalize_base_url
 from .pi import PiSyncError, fetch_model_listing
 
 _AUTH_CHOICES: Final = (
-    ("subscription", "Keep my Google subscription   \u00b7  Direct to Google, no LiteLLM logs"),
-    ("gateway", "Route through LiteLLM         \u00b7  LiteLLM logs, pay-as-you-go"),
+    ("subscription", "Keep my Google subscription\n   Google sign-in required. Gateway unavailable."),
+    ("gateway", "Route through LiteLLM\n   Spend tracked. Pay-as-you-go, no seat quota."),
 )
 _BACK: Final = "\u2039  Back"
 
@@ -53,12 +53,6 @@ def choose_antigravity_model(url: str, key: str, *, back: bool = False) -> str |
 
 def _valid_model(model: str) -> bool:
     return bool(model) and not any(ord(char) <= 32 or ord(char) == 127 or char == "," for char in model)
-
-
-def launch_direct() -> None:
-    click.echo("Opening Antigravity with Google sign-in. Requests stay direct to Google.")
-    env: Final = {name: value for name, value in os.environ.items() if not name.startswith("AGY_LLM_GATEWAY_")}
-    _run_agy((), env)
 
 
 def launch_antigravity(url: str, key: str, model: str, args: tuple[str, ...]) -> None:

@@ -200,7 +200,7 @@ def configure_antigravity(
     if auth is None and not terminal:
         click.secho("Antigravity setup", fg="bright_cyan", bold=True)
         click.echo("  gateway       Use a LiteLLM key. Subscription quota does not apply.")
-        click.echo("  subscription  Keep Google sign-in and your included quota. Calls stay direct.")
+        click.echo("  subscription  Google sign-in required. Gateway unavailable.")
     mode: Final = auth or (
         choose_antigravity_auth()
         if terminal
@@ -210,7 +210,7 @@ def configure_antigravity(
         click.echo(
             "No settings or credentials changed. Start agy with Google sign-in to keep your Antigravity subscription "
             "and included quota. Google does not support routing signed-in Antigravity requests through a gateway. "
-            "This traffic stays direct to Google and is not logged by LiteLLM."
+            "Choose gateway mode to track spend."
         )
         return
     settings: Final = _connection_settings(ctx, api_key, gateway_url)

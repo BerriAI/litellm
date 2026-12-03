@@ -4,7 +4,7 @@ import click
 
 from ..presentation import select, show_banner
 from .agents import AgentRunError, run_agent
-from .antigravity_setup import choose_antigravity_auth, choose_antigravity_model, launch_antigravity, launch_direct
+from .antigravity_setup import choose_antigravity_auth, choose_antigravity_model, launch_antigravity
 from .config import hidden_command_names, subscription_default
 
 _TOOLS: Final = (
@@ -17,13 +17,13 @@ _TOOLS: Final = (
 
 
 def guide_login(base_url: str, api_key: str, *, stored: bool) -> None:
-    show_banner("Gateway console \u00b7 Launch an AI tool", base_url)
+    show_banner("Tool setup")
     hidden: Final = hidden_command_names()
     options: Final = tuple(
         option for option in _TOOLS if option[0] in ("antigravity", "skip") or option[0] not in hidden
     )
     while True:
-        tool = select("Choose an AI tool", options)
+        tool = select("Choose an AI tool", options, separate_back=True)
         if tool != "antigravity":
             _launch_tool(tool, base_url, api_key, stored=stored)
             return
@@ -37,8 +37,8 @@ def _guide_antigravity(base_url: str, api_key: str) -> bool:
         if auth == "back":
             return False
         if auth == "subscription":
-            launch_direct()
-            return True
+            click.echo("Google sign-in cannot be used with the enterprise gateway. Choose gateway mode to track spend.")
+            continue
         model = choose_antigravity_model(base_url, api_key, back=True)
         if model is not None:
             launch_antigravity(base_url, api_key, model, ())

@@ -118,7 +118,7 @@ def test_antigravity_subscription_keeps_google_sign_in_without_launching_or_chan
         result = runner.invoke(cli, ["configure", "antigravity"], input="subscription\n")
     assert result.exit_code == 0, result.output
     assert "keep your Antigravity subscription and included quota" in result.output
-    assert "not logged by LiteLLM" in result.output
+    assert "Choose gateway mode to track spend." in result.output
     assert settings.read_text() == original
     run.assert_not_called()
 

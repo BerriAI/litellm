@@ -1983,19 +1983,28 @@ class TestPkceLoginCommand:
             patch.object(antigravity_setup.requests, "get", return_value=mock_response) as models,
             patch.object(antigravity_setup.subprocess, "run") as launch,
         ):
-            picker.return_value.execute.side_effect = ["antigravity", "back", "antigravity", "gateway", "0"]
+            picker.return_value.execute.side_effect = [
+                "antigravity",
+                "back",
+                "antigravity",
+                "subscription",
+                "gateway",
+                "0",
+            ]
             launch.return_value.returncode = 0
             result = self.runner.invoke(login, ["--pkce"], obj={"base_url": PKCE_BASE_URL})
 
         assert result.exit_code == 0, result.output
         assert api_key not in result.output
+        assert "Choose gateway mode to track spend." in result.output
         assert [
-            (call.kwargs["message"], [choice.value for choice in call.kwargs["choices"]])
+            (call.kwargs["message"], [choice.value for choice in call.kwargs["choices"] if hasattr(choice, "value")])
             for call in picker.call_args_list
         ] == [
             ("Choose an AI tool", ["claude", "codex", "antigravity", "opencode", "skip"]),
             ("How do you use Antigravity?", ["subscription", "gateway", "back"]),
             ("Choose an AI tool", ["claude", "codex", "antigravity", "opencode", "skip"]),
+            ("How do you use Antigravity?", ["subscription", "gateway", "back"]),
             ("How do you use Antigravity?", ["subscription", "gateway", "back"]),
             ("Choose your Gemini model on the gateway", ["0", "1", "back"]),
         ]
@@ -2007,6 +2016,7 @@ class TestPkceLoginCommand:
             allow_redirects=False,
         )
         assert launch.call_args.args == (("agy",),)
+        assert launch.call_count == 1
         env = launch.call_args.kwargs["env"]
         assert tuple(
             env[name]
