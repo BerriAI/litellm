@@ -167,6 +167,7 @@ pub(crate) struct ServiceFamilies {
     request_log_stream_body_over_bound: Counter,
     subcalls: CounterVec,
     policy_resolutions: CounterVec,
+    smart_routes: CounterVec,
 }
 
 impl ServiceFamilies {
@@ -325,6 +326,12 @@ impl ServiceFamilies {
                 "litellm_policy_resolution_total",
                 "Collections of the policies of a request by outcome.",
                 &["outcome"],
+            )?,
+            smart_routes: counter(
+                registry,
+                "litellm_smart_route_total",
+                "Smart router decisions by router type and cause.",
+                &["router_type", "cause"],
             )?,
         })
     }
@@ -573,6 +580,13 @@ impl ServiceMetrics for MetricsRegistry {
         self.service
             .policy_resolutions
             .with_label_values(&[outcome.name()])
+            .inc();
+    }
+
+    fn smart_route(&self, router_type: &'static str, cause: &'static str) {
+        self.service
+            .smart_routes
+            .with_label_values(&[router_type, cause])
             .inc();
     }
 }

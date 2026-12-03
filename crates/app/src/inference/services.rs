@@ -443,6 +443,8 @@ pub struct PipelineServices<A: ApiAuthentication> {
     /// Records the prompt-cache prefix a completed Anthropic call proved (§8.23); `None` without
     /// a key for the fingerprints.
     pub prompt_cache: Option<Arc<super::PromptCacheObservations>>,
+    /// Step 0: picks the group a smart router group routes to (§8.24.1).
+    pub smart: Arc<dyn crate::router::smart::hook::SmartRouting>,
 }
 
 /// A cache whose lookup ends after `lookup_timeout`: a slow store is a miss (`StoreUnavailable`),

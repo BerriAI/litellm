@@ -943,6 +943,9 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
                 provenance.domain,
             )
             .await?;
+        if frozen.smart.is_some() {
+            return Err(refused("a batch line cannot name a smart router group"));
+        }
         if frozen.streaming {
             return Err(refused("a batch line cannot stream"));
         }

@@ -2017,6 +2017,7 @@ fn inference(parts: InferenceParts<'_>) -> Result<Inference, StartupError> {
             &keys,
             &*identity.subkeys(),
         ),
+        smart: Arc::new(litellm_app::router::smart::hook::NoSmartRouting),
     });
     p8.models().connect(&services);
     rag_attached.connect(&services);

@@ -65,9 +65,11 @@ use crate::config::Snapshot;
 use crate::error::AppError;
 use crate::guardrails::binder::{BindCtx, BoundGuardrails, CallerFacts};
 use crate::identity::api_auth::ApiAuthentication;
+use crate::platform::error::PlatformError;
 use crate::plugins::{PluginBinding, PluginChain};
 use crate::resources::ResourceRefSet;
 use crate::responses::background::{BackgroundRun, Close, Stop, close_generating};
+use crate::router::smart::hook::{SmartFailure, SmartRequest, SmartState, bound_rows, serves};
 use crate::router::{RoutingControls, group_deployments, group_row};
 use litellm_domain::responses::background::is_generating;
 use litellm_ports::billing::EventMeta;
@@ -153,6 +155,10 @@ pub(super) struct Frozen<E: CallEndpoint> {
     pub(super) meta: Option<PreparedMeta>,
     /// The embedding of the final question, made by the semantic lookup and used by the store.
     pub(super) semantic: Arc<Mutex<Option<crate::cache::semantic::QueryEmbedding>>>,
+    /// Set while the request names a smart router group: the group, the candidates its bound
+    /// was taken over, and once step 0 ran, the decision (§8.24.1). `requested` is then the
+    /// group the router chose.
+    pub(super) smart: Option<SmartState>,
 }
 
 impl<E: CallEndpoint> Frozen<E> {
@@ -165,6 +171,14 @@ impl<E: CallEndpoint> Frozen<E> {
     /// The `part_index` the call's own operations are booked under.
     pub(super) fn part(&self) -> u32 {
         self.internal.map_or(0, |call| call.part_index)
+    }
+
+    /// The group the client asked for: the router group of a routed call, `requested` otherwise
+    /// (`requested_group` of the usage event).
+    pub(super) fn requested_group_id(&self) -> ModelGroupId {
+        self.smart
+            .as_ref()
+            .map_or(self.requested.group, |state| state.router.id)
     }
 }
 
@@ -661,7 +675,7 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
             .settings
             .clone()
             .ok_or(AppError::ModelUnavailable { group: row.id })?;
-        if row.kind == ModelGroupKind::SmartRouter {
+        if row.kind == ModelGroupKind::SmartRouter && !serves(E::PROTOCOL) {
             return Err(AppError::ModelUnavailable { group: row.id });
         }
         check_wildcard(&snapshot, &principal, &row, &settings, &requested)?;
@@ -737,13 +751,17 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
         req = prepared;
         let continuity = continuity.or(replayed);
         let price = price_version(&snapshot)?;
-        let rows = group_deployments(&snapshot, &principal, row.id);
+        // A router group has no deployment of its own: its bound and output cap are taken over
+        // the candidate groups the caller may use, never over an empty set (§8.24.1).
+        let smart = self.smart_state(&snapshot, &principal, &row, E::max_tokens(&req))?;
+        let rows = bound_rows(&snapshot, &principal, row.id, smart.as_ref());
         let max_output = if E::GENERATES {
-            let cap = svc.admission.max_output(
+            let cap = self.output_cap_over(
+                &snapshot,
                 &principal,
-                row.id,
+                (row.id, requested.captured.as_deref()),
                 E::max_tokens(&req),
-                context_capacity(&snapshot, &rows, requested.captured.as_deref()),
+                (&rows, smart.as_ref()),
             )?;
             let param = E::output_cap_param(&req);
             E::set_output_cap(&mut req, cap, param);
@@ -781,6 +799,7 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
             .await?;
         let frozen = Frozen {
             attached,
+            smart,
             guardrails: Arc::new(guardrails),
             internal: origin.4,
             spent: Arc::default(),
@@ -1297,7 +1316,22 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
             svc.router.affinity_lookup(&route_request)
         );
         let (f, ticket) = self.run_pre_phase(f, ticket?).await?;
-        self.serve_admitted(f, row, ticket, affinity, seen).await
+        if f.smart.is_none() {
+            return self.serve_admitted(f, row, ticket, affinity, seen).await;
+        }
+        // ⓪ (§8.24.1): the router group was admitted at the bound over its candidates, and the
+        // ticket now carries the call to the group the strategy chose; the difference between
+        // the bound and the target's actual is released when the call settles.
+        match Box::pin(self.route_smart(f, row)).await {
+            Ok((f, target, affinity)) => {
+                self.serve_admitted(f, &target, ticket, affinity, seen)
+                    .await
+            }
+            Err(error) => {
+                svc.admission.abandon(ticket).await;
+                Err(error)
+            }
+        }
     }
 
     /// Steps 5b to 10 of a call whose operations are admitted and whose pre-call operations ran.
@@ -1427,6 +1461,251 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
             .iter()
             .map(|binding| (binding.plugin.id().to_owned(), shaping.clone()))
             .collect()
+    }
+}
+
+/// What a refused step 0 is to the client: an unusable router is an unavailable group, a router
+/// with no target the caller may use is one 403 that names no target.
+fn smart_refusal(failure: SmartFailure, router: ModelGroupId) -> AppError {
+    match failure {
+        SmartFailure::Unavailable => AppError::ModelUnavailable { group: router },
+        SmartFailure::TargetForbidden => {
+            AppError::Platform(PlatformError::SmartRouteTargetForbidden)
+        }
+    }
+}
+
+impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
+    /// The router state of a call that names a smart router group: its candidates, over which
+    /// the bound is taken. `None` for any other group.
+    pub(super) fn smart_state(
+        &self,
+        snapshot: &Snapshot,
+        principal: &Principal,
+        row: &ModelGroupRow,
+        max_tokens: Option<u64>,
+    ) -> Result<Option<SmartState>, AppError> {
+        if row.kind != ModelGroupKind::SmartRouter {
+            return Ok(None);
+        }
+        let candidates = self
+            .svc
+            .smart
+            .candidates(snapshot, principal, row)
+            .map_err(|failure| smart_refusal(failure, row.id))?;
+        Ok(Some(SmartState {
+            router: row.clone(),
+            candidates,
+            max_tokens,
+            decision: None,
+        }))
+    }
+
+    /// The output cap the admission bound of the call is taken at: the group's own cap, and for a
+    /// router group the largest cap over its candidates. A candidate that refuses the request is
+    /// skipped, because the router may not choose it; a capacity the catalog does not know stays
+    /// unknown for that candidate, so the bound is never lower than the candidate's.
+    fn output_cap_over(
+        &self,
+        snapshot: &Snapshot,
+        principal: &Principal,
+        (group, captured): (ModelGroupId, Option<&str>),
+        max_tokens: Option<u64>,
+        (rows, smart): (&[DeploymentRow], Option<&SmartState>),
+    ) -> Result<u64, AppError> {
+        let admission = &self.svc.admission;
+        let Some(state) = smart else {
+            return Ok(admission.max_output(
+                principal,
+                group,
+                max_tokens,
+                context_capacity(snapshot, rows, captured),
+            )?);
+        };
+        let mut largest: Option<u64> = None;
+        let mut refusal = None;
+        for candidate in &state.candidates {
+            let own = group_deployments(snapshot, principal, *candidate);
+            match admission.max_output(
+                principal,
+                *candidate,
+                max_tokens,
+                context_capacity(snapshot, &own, None),
+            ) {
+                Ok(cap) => largest = Some(largest.map_or(cap, |best| best.max(cap))),
+                Err(error) => refusal = refusal.or(Some(error)),
+            }
+        }
+        match (largest, refusal) {
+            (Some(cap), _) => Ok(cap),
+            (None, Some(error)) => Err(error.into()),
+            (None, None) => Err(smart_refusal(SmartFailure::TargetForbidden, group)),
+        }
+    }
+
+    /// ⓪ (§8.24.1): the strategy names the group that serves the call, and the call is carried on
+    /// as if the client had asked for that group by name. The target is authorized again here
+    /// (⓪-c), its controls are judged against it, the tier's parameter overrides are laid over the
+    /// request and the output cap is taken again at the target's own limits. The ticket admitted
+    /// at the router's bound is kept; `requested_group` of the usage event stays the router group.
+    async fn route_smart(
+        &self,
+        mut f: Frozen<E>,
+        router: &ModelGroupRow,
+    ) -> Result<(Frozen<E>, ModelGroupRow, Option<DeploymentId>), AppError> {
+        let svc = &*self.svc;
+        let Some(mut state) = f.smart.clone() else {
+            return Err(AppError::Internal("a call without a router was routed"));
+        };
+        let session = f.controls.session_id.clone().or_else(|| {
+            f.body
+                .pointer("/metadata/session_id")
+                .and_then(Value::as_str)
+                .map(str::to_owned)
+        });
+        let routed = svc
+            .smart
+            .route(SmartRequest {
+                snapshot: &f.snapshot,
+                principal: &f.principal,
+                router,
+                body: &f.body,
+                tags: &f.controls.tags,
+                session_id: session.as_deref(),
+                headers: f
+                    .edge
+                    .as_ref()
+                    .map_or(&[][..], |edge| edge.headers.as_slice()),
+                request_id: f.request_id,
+                cancel: &f.cancel,
+                deadline: f.deadline,
+                dry_run: false,
+            })
+            .await;
+        let outcome = match routed {
+            Ok(outcome) => outcome,
+            Err(SmartFailure::TargetForbidden) => self
+                .router_fallback(&f, router)
+                .ok_or_else(|| smart_refusal(SmartFailure::TargetForbidden, router.id))?,
+            Err(failure) => return Err(smart_refusal(failure, router.id)),
+        };
+        let (row, _, requested, fallbacks, controls_used) = self.smart_target(
+            &f.snapshot,
+            &f.principal,
+            &f.controls,
+            outcome.target.clone(),
+        )?;
+        let mut value =
+            serde_json::to_value(&f.req).map_err(|_| AppError::Internal("request encoding"))?;
+        crate::router::smart::params::overlay(&mut value, &outcome.params, E::PROTOCOL);
+        let mut req: E::Req = serde_json::from_value(value)
+            .map_err(|_| invalid("the router's tier parameters do not fit the request"))?;
+        let max_output = if E::GENERATES {
+            let rows = group_deployments(&f.snapshot, &f.principal, requested.group);
+            let cap = svc.admission.max_output(
+                &f.principal,
+                requested.group,
+                outcome
+                    .params
+                    .max_tokens
+                    .map(u64::from)
+                    .or(state.max_tokens),
+                context_capacity(&f.snapshot, &rows, requested.captured.as_deref()),
+            )?;
+            let param = E::output_cap_param(&req);
+            E::set_output_cap(&mut req, cap, param);
+            cap
+        } else {
+            0
+        };
+        let value =
+            serde_json::to_value(&req).map_err(|_| AppError::Internal("request encoding"))?;
+        f.frozen = frozen_request::<E>(&req, &value, f.input.uncached, f.frozen.priced_at);
+        f.req = req;
+        f.body = value;
+        f.max_output = max_output;
+        f.requested = requested;
+        f.fallbacks = fallbacks;
+        for control in controls_used {
+            if !f.controls_used.contains(&control) {
+                f.controls_used.push(control);
+            }
+        }
+        f.response_headers.extend(outcome.response_headers);
+        svc.service_metrics.smart_route(
+            outcome.decision.router_type.name(),
+            outcome.decision.cause.name(),
+        );
+        state.decision = Some(outcome.decision);
+        f.smart = Some(state);
+        let excluded = BTreeSet::new();
+        let route_request = self.route_request(&f, &f.requested, &excluded);
+        let affinity = svc.router.affinity_lookup(&route_request).await;
+        Ok((f, row, affinity))
+    }
+
+    /// The target ⓪ chose, as a group the caller may use: not a router group, its settings load,
+    /// a wildcard group prices the model, and the request's controls are judged against it. The
+    /// client never learns which target was refused.
+    fn smart_target(
+        &self,
+        snapshot: &Snapshot,
+        principal: &Principal,
+        controls: &RequestControls,
+        target: ResolvedModel,
+    ) -> Result<RouteTarget, AppError> {
+        let refused = || smart_refusal(SmartFailure::TargetForbidden, target.group);
+        let row = group_row(snapshot, principal, target.group)
+            .filter(|row| row.kind != ModelGroupKind::SmartRouter)
+            .cloned()
+            .ok_or_else(refused)?;
+        let settings = row.settings.clone().ok_or_else(refused)?;
+        check_wildcard(snapshot, principal, &row, &settings, &target).map_err(|_| refused())?;
+        let (fallbacks, controls_used) =
+            self.judge_controls(snapshot, principal, &row, controls)?;
+        Ok((row, settings, target, fallbacks, controls_used))
+    }
+
+    /// The router group's own fallback, used when no tier of the profile is available to the
+    /// caller (§8.24.1): the first group of its fallback list that is not a router group.
+    fn router_fallback(
+        &self,
+        f: &Frozen<E>,
+        router: &ModelGroupRow,
+    ) -> Option<crate::router::smart::hook::SmartOutcome> {
+        let profile = crate::router::smart::hook::profile_of(&f.snapshot, router)?;
+        let target = self
+            .svc
+            .router
+            .fallback_targets(
+                &f.principal,
+                router.id,
+                litellm_domain::router::UpstreamErrorClass::Server,
+                None,
+                &[],
+            )
+            .into_iter()
+            .find(|target| {
+                group_row(&f.snapshot, &f.principal, target.group)
+                    .is_some_and(|row| row.kind != ModelGroupKind::SmartRouter)
+            })?;
+        Some(crate::router::smart::hook::SmartOutcome {
+            target,
+            decision: litellm_domain::smart_routing::decision::RoutingDecision {
+                router_group_id: router.id,
+                router_type: profile.kind,
+                profile_version: profile.version,
+                cause: litellm_domain::smart_routing::decision::Cause::DefaultFallback,
+                tier: None,
+                classifier_model: None,
+                classifier_cost: None,
+                savings_baseline_model: None,
+                savings_baseline_deployment_id: None,
+            },
+            params: litellm_domain::smart_routing::tiers::TierParams::default(),
+            affinity_ttl: None,
+            response_headers: Vec::new(),
+        })
     }
 }
 
@@ -1814,7 +2093,7 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
             .operation(&key)
             .ok_or(AppError::Internal("the mock operation was not admitted"))?;
         let detail = llm_detail(
-            f.requested.group,
+            f.requested_group_id(),
             f.requested.group,
             deployment.id,
             &deployment.provider,
@@ -1837,12 +2116,12 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
             mock: true,
             controls_used: f.controls_used.clone(),
             credential_source: None,
-            routing_decision: Some(serde_json::json!({
-                "served_group": served.to_string(),
-                "deployment": deployment.id.to_string(),
-                "attempt": 0,
-                "fallback": false,
-            })),
+            routing_decision: Some(super::attempt::routing_decision_json(
+                f,
+                served,
+                deployment.id,
+                (0, false),
+            )),
             trace: f.trace,
             timeline: None,
             error: None,
