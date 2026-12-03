@@ -103,6 +103,86 @@ def _host(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "cached_spend,counter_spend,threshold,runs_inference_checks,recipients",
+    [
+        (0, 100, "100", True, ("configured@example.test", "owner@example.test", "owner@example.test")),
+        (90, 100, "80", True, ("configured@example.test", "owner@example.test", "owner@example.test")),
+        (0, 85, None, True, ("owner@example.test",)),
+        (0, 79, None, True, ()),
+        (0, 100, None, True, ("owner@example.test",)),
+        (85, 100, None, False, ("owner@example.test",)),
+    ],
+)
+async def test_key_budget_alerts_use_enforced_spend_and_preserve_non_inference_warnings(
+    monkeypatch: pytest.MonkeyPatch,
+    cached_spend: float,
+    counter_spend: float,
+    threshold: str | None,
+    runs_inference_checks: bool,
+    recipients: tuple[str, ...],
+) -> None:
+    import smtplib
+
+    import litellm
+    from litellm_enterprise.enterprise_callbacks.send_emails.smtp_email import SMTPEmailLogger
+
+    from litellm.integrations.SlackAlerting.slack_alerting import SlackAlerting
+    from litellm.redis.stores.connection import connect
+    from litellm.redis.stores.spend_counters import SpendCounterStore, key_counter
+
+    smtp: Final = MagicMock()
+    smtp_send: Final = MagicMock()
+    smtp.return_value.__enter__.return_value.send_message = smtp_send
+    monkeypatch.setattr(smtplib, "SMTP", smtp)
+    monkeypatch.setenv("SMTP_HOST", "smtp.example.test")
+    monkeypatch.setenv("SMTP_SENDER_EMAIL", "alerts@example.test")
+    monkeypatch.setenv("SMTP_TLS", "False")
+    monkeypatch.setattr(litellm, "default_key_max_budget_alert_emails", None)
+    monkeypatch.setattr(proxy_server, "prisma_client", None)
+    monkeypatch.setattr(proxy_server, "general_settings", {})
+    store: Final = SpendCounterStore(connect(None).spend_counters())
+    store.set_local(key_counter("budget-key"), counter_spend)
+    monkeypatch.setattr(proxy_server, "spend_counter_store", store)
+    host: Final = _host()
+    sender: Final = SlackAlerting(alerting=["email"])
+    sender.periodic_started = True
+    host.proxy_logging_obj.alerting = ["email"]
+    host.proxy_logging_obj.slack_alerting_instance = sender
+    host.proxy_logging_obj.email_logging_instance = SMTPEmailLogger()
+    key: Final = UserAPIKeyAuth(
+        token="budget-key",
+        user_id="budget-owner",
+        key_alias="Budget key",
+        spend=cached_spend,
+        max_budget=100,
+        metadata={"max_budget_alert_emails": {threshold: ["configured@example.test"]}} if threshold else {},
+    )
+    owner: Final = LiteLLM_UserTable(user_id="budget-owner", user_email="owner@example.test")
+    refused: Final = runs_inference_checks and counter_spend >= 100
+    if refused:
+        with pytest.raises(litellm.BudgetExceededError) as denial:
+            await host.key_budgets(key, owner, runs_inference_checks)
+        assert denial.value.current_cost == counter_spend
+        assert denial.value.max_budget == 100
+    else:
+        await host.key_budgets(key, owner, runs_inference_checks)
+    await asyncio.gather(
+        *(task for task in asyncio.all_tasks() if task.get_coro().__qualname__ == "ProxyLogging.budget_alerts")
+    )
+    await asyncio.gather(*(task for task in asyncio.all_tasks() if task.get_coro().__qualname__ == "send_email"))
+    messages: Final = smtp_send.call_args_list
+    assert tuple(sorted(call.kwargs["to_addrs"] for call in messages)) == recipients
+    bodies: Final = tuple(call.kwargs["msg"].get_payload()[0].get_payload(decode=True).decode() for call in messages)
+    expected_spend: Final = counter_spend if runs_inference_checks else cached_spend
+    percentage_bodies: Final = tuple(body for body in bodies if "API requests will be rejected until" not in body)
+    assert all(f"<b>Current Spend:</b> ${expected_spend}" in body for body in percentage_bodies)
+    assert sum("API requests will be rejected until" in body for body in bodies) == int(refused)
+    assert key.spend == cached_spend
+    assert store.get_local(key_counter("budget-key")) == counter_spend
+
+
+@pytest.mark.asyncio
 async def test_end_user_row_carries_the_id_it_was_asked_for_not_the_request_bodys() -> None:
     end_user: Final = await _host(request_data={"user": "from-body"}).end_user("from-key")
 

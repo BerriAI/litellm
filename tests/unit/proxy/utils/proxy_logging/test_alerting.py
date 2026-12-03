@@ -7,7 +7,8 @@ Covers ``failed_tracking_alert``, ``budget_alerts``, ``alerting_handler``,
 from __future__ import annotations
 
 from datetime import datetime
-from typing import Any, Dict, Final
+from itertools import product
+from typing import Any, Dict, Final, Literal
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
@@ -138,13 +139,175 @@ async def test_budget_alerts_webhook_only_forwards_to_slack_alerting_instance(pr
 
 
 @pytest.mark.asyncio
-async def test_budget_alerts_email_only_skips_slack_alerting_instance(proxy_logging):
+async def test_budget_alerts_email_only_reaches_hard_budget_sender(proxy_logging):
     proxy_logging.alerting = ["email"]
     proxy_logging.slack_alerting_instance = MagicMock(budget_alerts=AsyncMock())
     proxy_logging.email_logging_instance = MagicMock(budget_alerts=AsyncMock())
     await proxy_logging.budget_alerts(type="user_budget", user_info=_user_info())
-    proxy_logging.slack_alerting_instance.budget_alerts.assert_not_called()
+    proxy_logging.slack_alerting_instance.budget_alerts.assert_called_once()
     proxy_logging.email_logging_instance.budget_alerts.assert_called_once()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "channels,budget_type",
+    [
+        *product(
+            (("email",), ("email", "webhook")),
+            (
+                "user_budget",
+                "soft_budget",
+                "max_budget_alert",
+                "token_budget",
+                "project_budget",
+                "percentage_and_soft",
+                "percentage_then_hard",
+                "percentage_hard_only",
+            ),
+        ),
+        (("email",), "percentage_then_threshold"),
+        (("email",), "soft_below_limit"),
+        (("email",), "soft_at_threshold"),
+        (("email",), "soft_at_hard"),
+        (("email",), "team_soft_without_recipients"),
+    ],
+)
+async def test_budget_email_dispatch_preserves_one_owner_and_configured_recipients(
+    proxy_logging: ProxyLogging,
+    monkeypatch: pytest.MonkeyPatch,
+    channels: tuple[str, ...],
+    budget_type: Literal[
+        "user_budget",
+        "soft_budget",
+        "max_budget_alert",
+        "token_budget",
+        "project_budget",
+        "percentage_and_soft",
+        "percentage_then_hard",
+        "percentage_hard_only",
+        "percentage_then_threshold",
+        "soft_below_limit",
+        "soft_at_threshold",
+        "soft_at_hard",
+        "team_soft_without_recipients",
+    ],
+) -> None:
+    import asyncio
+    import smtplib
+
+    import respx
+    from litellm_enterprise.enterprise_callbacks.send_emails.smtp_email import SMTPEmailLogger
+
+    import litellm
+    from litellm.integrations.SlackAlerting.slack_alerting import SlackAlerting
+
+    smtp: Final = MagicMock()
+    smtp_send: Final = MagicMock()
+    smtp.return_value.__enter__.return_value.send_message = smtp_send
+    monkeypatch.setattr(smtplib, "SMTP", smtp)
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    monkeypatch.setenv("SMTP_HOST", "smtp.example.test")
+    monkeypatch.setenv("SMTP_SENDER_EMAIL", "alerts@example.test")
+    monkeypatch.setenv("SMTP_TLS", "False")
+    monkeypatch.setenv("WEBHOOK_URL", "https://alerts.example.test/budget")
+    sender: Final = SlackAlerting(alerting=list(channels), alert_types=[AlertType.budget_alerts])
+    proxy_logging.alerting = list(channels)
+    proxy_logging.slack_alerting_instance = sender
+    proxy_logging.email_logging_instance = SMTPEmailLogger()
+    hard: Final = budget_type in ("user_budget", "percentage_then_hard", "percentage_hard_only", "soft_at_hard")
+    spend: Final = {
+        "token_budget": 60,
+        "project_budget": 60,
+        "percentage_and_soft": 60,
+        "team_soft_without_recipients": 60,
+        "soft_below_limit": 49,
+        "soft_at_threshold": 85,
+        "soft_at_hard": 100,
+    }.get(budget_type, 110 if hard else 90)
+    info: Final = CallInfo(
+        spend=spend,
+        token="budget-key",
+        max_budget=100,
+        soft_budget=(
+            None if budget_type in (
+                "user_budget", "percentage_then_hard", "percentage_hard_only", "percentage_then_threshold",
+            ) else 50
+        ),
+        user_id="budget-owner",
+        user_email="owner@example.test",
+        team_id="budget-team",
+        team_alias="Budget team",
+        project_id="budget-project" if budget_type == "project_budget" else None,
+        event_group=(
+            Litellm_EntityType.USER if budget_type == "user_budget" else
+            Litellm_EntityType.PROJECT if budget_type == "project_budget" else
+            Litellm_EntityType.TEAM if budget_type in (
+                "soft_budget", "max_budget_alert", "team_soft_without_recipients",
+            ) else Litellm_EntityType.KEY
+        ),
+        alert_emails=None if budget_type == "team_soft_without_recipients" else ["configured@example.test"],
+        max_budget_alert_emails=(
+            None if hard or budget_type == "percentage_then_threshold"
+            else {"50": ["configured@example.test"]} if budget_type == "percentage_and_soft"
+            else {"80": ["configured@example.test"]}
+        ),
+    )
+    with respx.mock:
+        respx.post("https://alerts.example.test/budget").respond(200)
+        if budget_type in ("percentage_then_hard", "percentage_then_threshold"):
+            await proxy_logging.budget_alerts(type="max_budget_alert", user_info=info)
+            await proxy_logging.budget_alerts(type="token_budget", user_info=info)
+        elif budget_type == "percentage_hard_only":
+            await proxy_logging.budget_alerts(type="max_budget_alert", user_info=info)
+        elif budget_type == "percentage_and_soft":
+            await proxy_logging.budget_alerts(type="max_budget_alert", user_info=info)
+            await proxy_logging.budget_alerts(type="max_budget_alert", user_info=info)
+        elif budget_type in ("soft_below_limit", "soft_at_threshold", "soft_at_hard"):
+            await proxy_logging.budget_alerts(type="token_budget", user_info=info)
+        elif budget_type == "team_soft_without_recipients":
+            await proxy_logging.budget_alerts(type="team_budget", user_info=info)
+        else:
+            await proxy_logging.budget_alerts(type=budget_type, user_info=info)
+        if budget_type in ("token_budget", "project_budget"):
+            await proxy_logging.budget_alerts(type=budget_type, user_info=info)
+        pending: Final = tuple(
+            task for task in asyncio.all_tasks()
+            if task.get_coro().__qualname__ == "send_email"
+        )
+        await asyncio.gather(*pending)
+    messages: Final = smtp_send.call_args_list
+    expected: Final = {
+        "user_budget": ("owner@example.test",),
+        "soft_budget": ("configured@example.test",),
+        "max_budget_alert": ("configured@example.test", "configured@example.test", "owner@example.test"),
+        "token_budget": ("owner@example.test",),
+        "project_budget": ("owner@example.test",),
+        "percentage_and_soft": ("configured@example.test", "owner@example.test", "owner@example.test"),
+        "percentage_then_hard": ("owner@example.test",),
+        "percentage_hard_only": ("owner@example.test",),
+        "percentage_then_threshold": ("owner@example.test", "owner@example.test"),
+        "soft_below_limit": (),
+        "soft_at_threshold": ("owner@example.test", "owner@example.test"),
+        "soft_at_hard": ("owner@example.test", "owner@example.test"),
+        "team_soft_without_recipients": (),
+    }
+    assert tuple(sorted(call.kwargs["to_addrs"] for call in messages)) == expected[budget_type]
+    if budget_type in (
+        "max_budget_alert", "percentage_then_threshold", "percentage_and_soft", "soft_at_threshold", "soft_at_hard",
+    ):
+        assert len({call.kwargs["msg"]["Subject"] for call in messages}) == 2
+    bodies: Final = tuple(
+        call.kwargs["msg"].get_payload()[0].get_payload(decode=True).decode() for call in messages
+    )
+    if budget_type in ("percentage_then_threshold", "soft_at_threshold"):
+        assert "Alert from LiteLLM Server" in bodies
+    if budget_type in ("token_budget", "project_budget"):
+        assert f"<b>Current Spend:</b> ${info.spend}" in bodies[0]
+        assert f"<b>Maximum Budget:</b> ${info.max_budget}" in bodies[0]
+    assert sum("API requests will be rejected until" in body for body in bodies) == int(hard)
+    if sender._periodic_flush_task is not None:
+        sender._periodic_flush_task.cancel()
+        await asyncio.gather(sender._periodic_flush_task, return_exceptions=True)
 
 
 @pytest.mark.asyncio

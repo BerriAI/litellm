@@ -37,6 +37,7 @@ from litellm.redis.stores.connection import connect
 from litellm.redis.stores.spend_counters import SpendCounterStore
 from litellm.types.proxy.auth.customer_hierarchy import CustomerHierarchyAuth, CustomerScopeAuth, CustomerScopeKey
 from litellm.types.proxy.model_access_group_budget import ModelAccessGroupBudget
+from litellm.types.proxy.native_budgets import BudgetRefusal
 from tests.unit.proxy.spend_tracking.native_budgets_golden.golden import NATIVE_BUDGETS, Golden
 
 ROUTE: Final = "/chat/completions"
@@ -219,6 +220,79 @@ async def test_a_runtime_change_to_the_budget_exceeded_status_code_reaches_the_n
     assert seen[402][0] != seen[429][0]
     refusals: Final = {code: refusal for code, (refusal, _) in seen.items()}
     assert golden.canonical(refusals) == golden.recorded("python", refusals)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("status_code", (402, 429))
+@pytest.mark.parametrize(
+    "spend,strict,current_cost,max_budget,reservation_cost,observed_spend",
+    (
+        (10.0, False, 12.0, 10.0, 2.0, 10.0),
+        (9.5, True, 9.5, 10.0, 2.0, 9.5),
+        (1e-7, False, 7e-6, 1e-7, 6.9e-6, 9.999999999999989e-8),
+    ),
+    ids=("hard", "estimate_only", "tiny_cap_roundoff"),
+)
+async def test_refusal_callback_observes_exact_counter_facts_without_changing_public_denial(
+    store: SpendCounterStore,
+    monkeypatch: pytest.MonkeyPatch,
+    status_code: int,
+    spend: float,
+    strict: bool,
+    current_cost: float,
+    max_budget: float,
+    reservation_cost: float,
+    observed_spend: float,
+) -> None:
+    counter_key: Final = "spend:team:refused"
+    store.set_local(counter_key, spend)
+    monkeypatch.setattr(litellm, "budget_exceeded_status_code", status_code)
+    observed: Final[list[BudgetRefusal]] = []  # mutable-ok: collect callback observations
+
+    def on_refusal(refusal: BudgetRefusal) -> None:
+        observed.append(refusal)
+        raise RuntimeError("dispatch unavailable")
+
+    with pytest.raises(litellm.BudgetExceededError) as denial:
+        await native_budgets.reserve_native(
+            {
+                "counters": (
+                    {
+                        "counter_key": counter_key,
+                        "max_budget": max_budget,
+                        "fallback_spend": 0.0,
+                        "entity_type": "Team",
+                        "entity_id": "refused",
+                    },
+                ),
+                "reservation_cost": reservation_cost,
+                "input_cost": 0.0,
+                "input_tokens": None,
+                "fail_closed": strict,
+                "status_code": status_code,
+            },
+            UserAPIKeyAuth(),
+            {},
+            on_refusal=on_refusal,
+        )
+
+    estimate_message: Final = f"Estimated request cost: {reservation_cost}, " if strict else ""
+    expected: Final = litellm.BudgetExceededError(
+        current_cost=current_cost,
+        max_budget=max_budget,
+        message=(
+            f"Budget has been exceeded! Team=refused Current cost: {current_cost}, "
+            f"{estimate_message}Max budget: {max_budget}"
+        ),
+        entity_type="team",
+        entity_id="refused",
+    )
+    assert observed == [BudgetRefusal(counter_key=counter_key, observed_spend=observed_spend, estimate_only=strict)]
+    assert type(denial.value) is type(expected)
+    assert denial.value.args == expected.args
+    assert vars(denial.value) == vars(expected)
+    assert denial.value.status_code == status_code
+    assert store.get_local(counter_key) == observed_spend
 
 
 Settle: TypeAlias = Callable[[dict[str, object]], Awaitable[object]]

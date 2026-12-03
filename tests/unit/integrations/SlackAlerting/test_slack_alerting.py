@@ -5,7 +5,7 @@ import json
 import os
 import time
 import unittest
-from typing import Final
+from typing import Final, Literal
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import httpx
@@ -942,30 +942,34 @@ async def test_send_daily_reports_all_zero_or_none():
     ],
 )
 @pytest.mark.asyncio
-async def test_send_token_budget_crossed_alerts(alerting_type):
-    slack_alerting = SlackAlerting()
-
-    with patch.object(slack_alerting, "send_alert", new=AsyncMock()) as mock_send_alert:
-        user_info = {
-            "token": "sk-test-mock-token-606",
-            "spend": 86,
-            "max_budget": 100,
-            "user_id": "ishaan@berri.ai",
-            "user_email": "ishaan@berri.ai",
-            "key_alias": "my-test-key",
-            "projected_exceeded_date": "10/20/2024",
-            "projected_spend": 200,
-            "event_group": Litellm_EntityType.KEY,
-        }
-
-        user_info = CallInfo(**user_info)
-
-        for _ in range(50):
-            await slack_alerting.budget_alerts(
-                type=alerting_type,
-                user_info=user_info,
-            )
-        mock_send_alert.assert_awaited_once()
+async def test_send_token_budget_crossed_alerts(
+    monkeypatch: pytest.MonkeyPatch,
+    alerting_type: Literal[
+        "token_budget", "user_budget", "team_budget", "organization_budget", "proxy_budget", "projected_limit_exceeded"
+    ],
+) -> None:
+    monkeypatch.setenv("SLACK_WEBHOOK_URL", SLACK_WEBHOOK_URL)
+    http_handler: Final = _webhook_accepting_posts()
+    slack_alerting: Final = _slack_alerting_flushing_to(http_handler)
+    user_info: Final = CallInfo(
+        token="budget-key",
+        spend=86,
+        max_budget=100,
+        user_id="budget-owner",
+        user_email="owner@example.test",
+        key_alias="Budget key",
+        projected_exceeded_date="10/20/2024",
+        projected_spend=200,
+        event_group=Litellm_EntityType.KEY,
+    )
+    for _ in range(50):
+        await slack_alerting.budget_alerts(type=alerting_type, user_info=user_info)
+    await slack_alerting.async_send_batch()
+    bodies: Final = _posted_slack_bodies(http_handler)
+    assert len(bodies) == 1
+    assert "Budget key" in bodies[0]["text"]
+    assert "86" in bodies[0]["text"]
+    assert "[Num Alerts" not in bodies[0]["text"]
 
 @pytest.mark.asyncio
 async def test_budget_alert_without_receiver_email_still_reaches_slack(monkeypatch: pytest.MonkeyPatch) -> None:
