@@ -2330,9 +2330,13 @@ class VertexGeminiConfig(VertexAIBaseConfig, BaseConfig):
                 optional_params["include_server_side_tool_invocations"] = True
                 return
 
-    def _drops_logprobs(self, model: str, drop_params: bool, allowed_openai_params: Sequence[str]) -> bool:
+    def _drops_logprobs(
+        self, model: str, drop_params: bool, allowed_openai_params: Sequence[str], *, streams: bool
+    ) -> bool:
         if not drops_unsupported_params(drop_params) or {"logprobs", "top_logprobs"} & set(allowed_openai_params):
             return False
+        if streams:
+            return True
         rows: Final = cast(Mapping[str, Mapping[str, object]], litellm.model_cost)  # cast-ok: JSON rows by model id
         return rows.get(f"{self._route}/{model.split('/')[-1]}", {}).get("supports_logprobs") is False
 
@@ -2448,8 +2452,10 @@ class VertexGeminiConfig(VertexAIBaseConfig, BaseConfig):
             cast(Mapping[str, object], optional_params),  # cast-ok: map_openai_params keys request params by name
         )
         supports_sampling_params: Final = self.supports_sampling_params(model)
-        drops_logprobs: Final = self._drops_logprobs(model, drop_params, allowed_openai_params)
         typed_request_params: Final = _REQUEST_PARAMS.validate_python(request_params)
+        drops_logprobs: Final = self._drops_logprobs(
+            model, drop_params, allowed_openai_params, streams=typed_request_params.get("stream") is True
+        )
         candidate_params: Final = _CANDIDATE_COUNT_PARAMS.validate_python(typed_request_params)
         candidate_count: Final = gemini_image_candidate_count(
             model, candidate_params, drop_params, allowed_openai_params, self._route

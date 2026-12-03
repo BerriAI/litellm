@@ -6669,6 +6669,65 @@ def test_logprobs_flag_applies_only_to_the_route_whose_row_carries_it(
     assert _mapped_logprobs(other_config, "gemini-zeta-9", drop_params=True) == _GEMINI_LOGPROBS_FIELDS
 
 
+def _streamed_logprobs_fields(
+    config_cls: Literal["vertex", "studio"], stream: bool, drop_params: bool
+) -> Mapping[str, object]:
+    mapped: Final = _gemini_config(config_cls).map_openai_params(
+        non_default_params={**_LOGPROBS_PARAMS, "stream": stream},
+        optional_params={},
+        model="gemini-zeta-10",
+        drop_params=drop_params,
+    )
+    return {key: value for key, value in mapped.items() if key in _GEMINI_LOGPROBS_FIELDS}
+
+
+@pytest.mark.parametrize("config_cls", ["vertex", "studio"])
+@pytest.mark.parametrize(
+    ("stream", "drop_params", "sent_fields"),
+    [(True, True, {}), (True, False, _GEMINI_LOGPROBS_FIELDS), (False, True, _GEMINI_LOGPROBS_FIELDS)],
+)
+def test_logprobs_on_a_streamed_request_are_dropped_only_under_drop_params(
+    config_cls: Literal["vertex", "studio"],
+    stream: bool,
+    drop_params: bool,
+    sent_fields: Mapping[str, object],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(litellm, "drop_params", False)
+    monkeypatch.setitem(litellm.model_cost, "vertex_ai/gemini-zeta-10", {})
+    monkeypatch.setitem(litellm.model_cost, "gemini/gemini-zeta-10", {})
+
+    assert _streamed_logprobs_fields(config_cls, stream, drop_params) == sent_fields
+
+
+@pytest.mark.parametrize(
+    ("custom_llm_provider", "model"), [("vertex_ai", "gemini-zeta-10"), ("gemini", "gemini-zeta-10")]
+)
+@pytest.mark.parametrize("allowed", [("logprobs",), ("top_logprobs",)])
+def test_allowed_openai_params_keep_logprobs_on_a_streamed_request_under_drop_params(
+    custom_llm_provider: Literal["vertex_ai", "gemini"],
+    model: str,
+    allowed: Sequence[str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from litellm.utils import get_optional_params
+
+    monkeypatch.setattr(litellm, "drop_params", False)
+    monkeypatch.setitem(litellm.model_cost, f"{custom_llm_provider}/{model}", {})
+
+    optional_params: Final = get_optional_params(
+        model=model,
+        custom_llm_provider=custom_llm_provider,
+        drop_params=True,
+        stream=True,
+        allowed_openai_params=list(allowed),
+        **_LOGPROBS_PARAMS,
+    )
+    body: Final = _gemini_request_body(custom_llm_provider, dict(optional_params), {"drop_params": True})
+
+    assert body["generationConfig"] == _GEMINI_LOGPROBS_FIELDS
+
+
 # Google answered these with a 400 about logprobs, and the same call without logprobs with a 200, on 2026-11-18.
 # The live proof is in the PR that added this list.
 _ROWS_GOOGLE_REFUSES_LOGPROBS_ON: Final = (

@@ -72,6 +72,7 @@ from litellm.llms.base_llm.bridges.completion_transformation import (
 from litellm.llms.custom_httpx.sse_lines import split_sse_lines
 from litellm.llms.vertex_ai.responses.transformation import is_vertex_muse_model
 from litellm.responses.additional_tools import additional_tools_in_input
+from litellm.responses.bridge_check import RESPONSES_WEB_SEARCH_PROVIDERS
 from litellm.responses.instructions_length import with_long_instructions_in_input
 from litellm.responses.litellm_completion_transformation.tool_search import is_anthropic_tool_search_chat_tool
 from litellm.responses.sse_output_recovery import (
@@ -278,6 +279,13 @@ def _vertex_credential_params(
 def _served_provider(litellm_params: Mapping[str, object]) -> str | None:
     custom_llm_provider: Final = litellm_params.get("custom_llm_provider")
     return custom_llm_provider if isinstance(custom_llm_provider, str) else None
+
+
+def _refuses_web_search(
+    responses_api_request: ResponsesAPIOptionalRequestParams, custom_llm_provider: str | None
+) -> bool:
+    reasoning: Final = as_str_mapping(dict(responses_api_request).get("reasoning")) or {}
+    return custom_llm_provider in RESPONSES_WEB_SEARCH_PROVIDERS and reasoning.get("effort") == "minimal"
 
 
 _HISTORY_REPLAY_PROVIDERS: Final = frozenset({"openai", "azure"})
@@ -1481,8 +1489,18 @@ class LiteLLMResponsesTransformationHandler(CompletionTransformationBridge):
                 responses_api_request[key] = value
             elif key == "reasoning_effort":
                 responses_api_request["reasoning"] = self.map_reasoning_effort(value, model, custom_llm_provider)
-            elif key == "web_search_options":
-                self._add_web_search_tool(responses_api_request, value)
+        typed_optional_params: Final = cast("Mapping[str, object]", optional_params)  # cast-ok: untyped dict
+        web_search_options: Final = typed_optional_params.get("web_search_options")
+        if web_search_options is None:
+            return
+        if drop_params and _refuses_web_search(responses_api_request, custom_llm_provider):
+            verbose_logger.warning(
+                "Dropping web_search_options for model=%s (drop_params=True) because the Responses API refuses "
+                + "web search at reasoning effort 'minimal'.",
+                model,
+            )
+            return
+        self._add_web_search_tool(responses_api_request, web_search_options)
 
     @staticmethod
     def _merge_text(

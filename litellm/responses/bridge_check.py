@@ -464,6 +464,16 @@ def serves_only_responses(model: str, custom_llm_provider: str) -> bool:
     return custom_llm_provider == LlmProviders.VERTEX_AI.value and is_vertex_muse_model(model)
 
 
+def _extra_body_as_sent(route_params: Mapping[str, object]) -> Mapping[str, object] | None:
+    extra_body: Final = str_keyed_mapping(route_params.get("extra_body"))
+    sdk_merged: Final = {
+        key: value for key in _SDK_MERGED_REASONING_KEYS if (value := route_params.get(key)) is not None
+    }
+    if not sdk_merged:
+        return extra_body
+    return {**(extra_body or {}), **sdk_merged}
+
+
 def request_responses_api_bridge_check(
     request_params: Mapping[str, object],
     *,
@@ -485,7 +495,7 @@ def request_responses_api_bridge_check(
         tools=tools,
         reasoning_effort=bridge_reasoning_effort(
             reasoning_effort,
-            route_params.get("extra_body"),
+            _extra_body_as_sent(route_params),
             custom_llm_provider=custom_llm_provider,
             api_base=reached_api_base,
         ),

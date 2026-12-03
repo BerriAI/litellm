@@ -27,6 +27,7 @@ from litellm.litellm_core_utils.prompt_templates.reasoning_utils import (
 )
 from litellm.litellm_core_utils.reasoning_effort_utils import reasoning_effort_level
 from litellm.litellm_core_utils.tool_fields import (
+    ROUTES_REFUSING_MCP_SERVERS,
     ROUTES_WITHOUT_MCP_SERVERS,
     drops_mcp_servers,
     tools_without_mcp_servers,
@@ -863,7 +864,12 @@ class LiteLLMMessagesToCompletionTransformationHandler:
         target_provider: Final = custom_llm_provider if isinstance(custom_llm_provider, str) else None
         api_base: Final = provider_kwargs.get("api_base")
         drop_params: Final = drops_unsupported_params(provider_kwargs.get("drop_params"))
-        strips_mcp_servers: Final = target_provider in ROUTES_WITHOUT_MCP_SERVERS
+        routes_stripping_mcp_servers: Final = (
+            ROUTES_WITHOUT_MCP_SERVERS | ROUTES_REFUSING_MCP_SERVERS
+            if drops_mcp_servers(provider_kwargs)
+            else ROUTES_WITHOUT_MCP_SERVERS
+        )
+        strips_mcp_servers: Final = target_provider in routes_stripping_mcp_servers
         drops_inference_geo: Final = (
             drop_params and target_provider != "litellm_proxy" and provider_kwargs.get("inference_geo") is not None
         )

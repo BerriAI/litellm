@@ -3938,6 +3938,39 @@ def test_function_tools_with_a_top_level_effort_bridge_when_extra_body_carries_n
     assert json.loads(openai_responses_route.calls[0].request.content)["reasoning"]["effort"] == "high"
 
 
+@pytest.mark.parametrize("drop_params", [False, True])
+def test_function_tools_with_a_top_level_reasoning_object_bridge_to_the_responses_api(
+    drop_params: bool, openai_chat_route: respx.Route, openai_responses_route: respx.Route
+):
+    litellm.completion(
+        model="openai/gpt-5.4",
+        messages=[{"role": "user", "content": "hello"}],
+        tools=[{"type": "function", "function": {"name": "get_time", "parameters": {"type": "object"}}}],
+        reasoning={"effort": "low"},
+        drop_params=drop_params,
+        api_key="fake-key",
+    )
+
+    assert openai_chat_route.called is False
+    assert json.loads(openai_responses_route.calls[0].request.content)["reasoning"]["effort"] == "low"
+
+
+def test_a_dropped_top_level_reasoning_object_keeps_function_tools_on_chat(
+    openai_chat_route: respx.Route, openai_responses_route: respx.Route
+):
+    litellm.completion(
+        model="openai/gpt-5.4",
+        messages=[{"role": "user", "content": "hello"}],
+        tools=[{"type": "function", "function": {"name": "get_time", "parameters": {"type": "object"}}}],
+        reasoning={"effort": "low"},
+        additional_drop_params=["reasoning"],
+        api_key="fake-key",
+    )
+
+    assert openai_responses_route.called is False
+    assert "reasoning" not in json.loads(openai_chat_route.calls[0].request.content)
+
+
 def test_a_compatible_sdk_client_keeps_the_top_level_effort_for_the_function_tools_bridge(
     openai_chat_route: respx.Route, respx_mock: respx.MockRouter
 ):
@@ -4475,6 +4508,67 @@ def test_azure_responses_bridge_sends_web_search_options_as_the_web_search_tool(
     )
 
     assert json.loads(route.calls[0].request.content)["tools"] == [{"type": "web_search", "search_context_size": "low"}]
+
+
+_WEB_SEARCH_TOOL: Final = {"type": "web_search", "search_context_size": "low"}
+
+
+@pytest.mark.parametrize(
+    ("effort_kwargs", "drop_params", "sent_tools"),
+    [
+        ({"reasoning_effort": "minimal"}, True, None),
+        ({"reasoning_effort": {"effort": "minimal"}}, True, None),
+        ({"reasoning": {"effort": "minimal"}}, True, None),
+        ({"reasoning_effort": "minimal"}, False, [_WEB_SEARCH_TOOL]),
+        ({"reasoning_effort": "low"}, True, [_WEB_SEARCH_TOOL]),
+    ],
+)
+@pytest.mark.parametrize(
+    ("model", "bridge_kwargs"),
+    [("openai/responses/gpt-5-nano", {}), ("openai/gpt-5-nano", {"reasoning_summary": "auto"})],
+    ids=["responses-deployment", "bridged-chat-deployment"],
+)
+def test_openai_responses_routes_drop_web_search_the_effort_refuses_only_under_drop_params(
+    model: str,
+    bridge_kwargs: Mapping[str, str],
+    effort_kwargs: Mapping[str, object],
+    drop_params: bool,
+    sent_tools: list[Mapping[str, str]] | None,
+    openai_responses_route: respx.Route,
+):
+    litellm.completion(
+        model=model,
+        messages=[{"role": "user", "content": "hello"}],
+        web_search_options={"search_context_size": "low"},
+        drop_params=drop_params,
+        api_key="fake-key",
+        **effort_kwargs,
+        **bridge_kwargs,
+    )
+
+    assert json.loads(openai_responses_route.calls[0].request.content).get("tools") == sent_tools
+
+
+@pytest.mark.parametrize(("drop_params", "sent_tools"), [(True, None), (False, [_WEB_SEARCH_TOOL])])
+def test_azure_responses_bridge_drops_web_search_at_minimal_effort_only_under_drop_params(
+    drop_params: bool,
+    sent_tools: list[Mapping[str, str]] | None,
+    non_openai_responses_bridge: Callable[[str], tuple[str, Mapping[str, str], respx.Route]],
+):
+    model, kwargs, route = non_openai_responses_bridge("azure")
+
+    litellm.completion(
+        model=model,
+        messages=[{"role": "user", "content": "hello"}],
+        web_search_options={"search_context_size": "low"},
+        reasoning_effort="minimal",
+        drop_params=drop_params,
+        **kwargs,
+    )
+
+    sent: Final = json.loads(route.calls[0].request.content)
+    assert sent["reasoning"]["effort"] == "minimal"
+    assert sent.get("tools") == sent_tools
 
 
 @pytest.mark.parametrize("backend", ["chatgpt", "github_copilot", "databricks", "azure_ai"])
