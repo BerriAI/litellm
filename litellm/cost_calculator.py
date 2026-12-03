@@ -559,11 +559,6 @@ def cost_per_token(
         )
 
     ## CUSTOM PRICING ##
-    # Normalize cache token counts across providers:
-    #   - OpenAI-compatible: usage.prompt_tokens_details.cached_tokens
-    #     (prompt_tokens already INCLUDES cached_tokens)
-    #   - Anthropic: usage.cache_read_input_tokens / cache_creation_input_tokens
-    #     (prompt_tokens does NOT include these — adjust before calling helper)
     _cache_read_tokens: float = 0
     _cache_creation_tokens: float = 0
     _is_anthropic_style = False
@@ -595,14 +590,21 @@ def cost_per_token(
         _cache_creation_tokens = float(cache_creation_input_tokens)
         _is_anthropic_style = True
 
-    # Anthropic reports prompt_tokens as input_tokens (excluding cache tokens).
-    # Adjust so the helper's "prompt_tokens includes cache tokens" invariant holds.
     copilot_chat_usage: Final = usage_object is not None and (
         custom_llm_provider == "github_copilot"
         or (custom_llm_provider is None and model_is_str and model.startswith("github_copilot/"))
     )
+    # The helper expects prompt_tokens to include cache. Anthropic-style counts are added back unless
+    # text_tokens proves prompt_tokens already includes them; raw or ambiguous counts keep that legacy add-back.
+    _reported_details: Final[object] = getattr(usage_object, "prompt_tokens_details", None)
+    _reported_text_tokens: Final[object] = getattr(_reported_details, "text_tokens", None)
+    _prompt_includes_cache: Final = isinstance(_reported_text_tokens, int) and float(prompt_tokens) == (
+        _reported_text_tokens + _cache_read_tokens + _cache_creation_tokens
+    )
     _normalized_prompt_tokens: Final = float(prompt_tokens) + (
-        _cache_read_tokens + _cache_creation_tokens if _is_anthropic_style and not copilot_chat_usage else 0
+        _cache_read_tokens + _cache_creation_tokens
+        if _is_anthropic_style and not copilot_chat_usage and not _prompt_includes_cache
+        else 0
     )
 
     response_cost: Final = _cost_per_token_custom_pricing_helper(

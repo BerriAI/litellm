@@ -4816,6 +4816,193 @@ def test_custom_pricing_without_cache_keys_preserves_legacy_behavior():
     assert cost == pytest.approx(expected)
 
 
+_CACHE_PRICED_RATES: Final = CostPerToken(
+    input_cost_per_token=1e-6,
+    output_cost_per_token=5e-6,
+    cache_read_input_token_cost=1e-7,
+    cache_creation_input_token_cost=1.25e-6,
+)
+_INPUT_PRICED_RATES: Final = CostPerToken(input_cost_per_token=1e-6, output_cost_per_token=5e-6)
+_ANTHROPIC_SONNET: Final = "anthropic/claude-sonnet-5-5"
+_BEDROCK_SONNET: Final = "bedrock/anthropic.claude-sonnet-5-5"
+_OUTPUT_TOKENS: Final = 40
+
+
+def _billed_once(rates: CostPerToken, fresh: int, cache_read: int, cache_creation: int) -> float:
+    input_rate: Final = rates["input_cost_per_token"]
+    return (
+        fresh * input_rate
+        + cache_read * rates.get("cache_read_input_token_cost", input_rate)
+        + cache_creation * rates.get("cache_creation_input_token_cost", input_rate)
+        + _OUTPUT_TOKENS * rates["output_cost_per_token"]
+    )
+
+
+def _anthropic_usage(fresh: int, cache_read: int, cache_creation: int) -> Usage:
+    return litellm.AnthropicConfig().calculate_usage(
+        usage_object={
+            "input_tokens": fresh,
+            "output_tokens": _OUTPUT_TOKENS,
+            "cache_read_input_tokens": cache_read,
+            "cache_creation_input_tokens": cache_creation,
+        },
+        reasoning_content=None,
+    )
+
+
+def _anthropic_stream_usage(fresh: int, cache_read: int, cache_creation: int) -> Usage:
+    from litellm.llms.anthropic.messages.stream_assembly import build_usage_only_response_from_chunks
+
+    message_start: Final = {
+        "type": "message_start",
+        "message": {
+            "model": "claude-sonnet-5-5",
+            "usage": {
+                "input_tokens": fresh,
+                "cache_read_input_tokens": cache_read,
+                "cache_creation_input_tokens": cache_creation,
+                "output_tokens": 1,
+            },
+        },
+    }
+    message_delta: Final = {
+        "type": "message_delta",
+        "delta": {"stop_reason": "end_turn"},
+        "usage": {"output_tokens": _OUTPUT_TOKENS},
+    }
+    response: Final = build_usage_only_response_from_chunks(
+        all_chunks=(
+            f"event: message_start\ndata: {json.dumps(message_start)}\n\n",
+            f"event: message_delta\ndata: {json.dumps(message_delta)}\n\n",
+        ),
+        model=_ANTHROPIC_SONNET,
+    )
+    assert response is not None
+    usage: Final[object] = getattr(response, "usage", None)
+    assert isinstance(usage, Usage)
+    return usage
+
+
+def _bedrock_converse_usage(fresh: int, cache_read: int, cache_creation: int) -> Usage:
+    from litellm.llms.bedrock.chat.converse_transformation import AmazonConverseConfig
+
+    return AmazonConverseConfig().transform_usage(
+        {
+            "inputTokens": fresh,
+            "outputTokens": _OUTPUT_TOKENS,
+            "cacheReadInputTokens": cache_read,
+            "cacheWriteInputTokens": cache_creation,
+        }
+    )
+
+
+def _custom_cost_via_completion_cost(usage: Usage, model: str, provider: str, rates: CostPerToken) -> float:
+    response: Final = ModelResponse(
+        model=model,
+        choices=[Choices(index=0, message=Message(role="assistant", content=""), finish_reason="stop")],
+        usage=usage,
+    )
+    return completion_cost(
+        completion_response=response, model=model, custom_llm_provider=provider, custom_cost_per_token=rates
+    )
+
+
+def _custom_cost_via_cost_per_token(usage: Usage, model: str, provider: str, rates: CostPerToken) -> float:
+    prompt_cost, completion_cost_usd = cost_per_token(
+        model=model,
+        prompt_tokens=usage.prompt_tokens,
+        completion_tokens=usage.completion_tokens,
+        custom_llm_provider=provider,
+        usage_object=usage,
+        custom_cost_per_token=rates,
+    )
+    return prompt_cost + completion_cost_usd
+
+
+@pytest.mark.parametrize(
+    ("fresh", "cache_read", "cache_creation"),
+    [
+        pytest.param(10, 100_000, 0, id="cache-read"),
+        pytest.param(10, 0, 4_000, id="cache-creation"),
+        pytest.param(25, 3_000, 700, id="mixed"),
+        pytest.param(0, 5_000, 300, id="no-fresh-input"),
+        pytest.param(40, 0, 0, id="no-cache"),
+    ],
+)
+@pytest.mark.parametrize("rates", [_CACHE_PRICED_RATES, _INPUT_PRICED_RATES], ids=["cache-rates", "no-cache-rates"])
+@pytest.mark.parametrize(
+    "price",
+    [_custom_cost_via_completion_cost, _custom_cost_via_cost_per_token],
+    ids=["completion_cost", "cost_per_token"],
+)
+def test_custom_pricing_bills_anthropic_normalized_cache_tokens_once(
+    fresh: int,
+    cache_read: int,
+    cache_creation: int,
+    rates: CostPerToken,
+    price: Callable[[Usage, str, str, CostPerToken], float],
+) -> None:
+    usage: Final = _anthropic_usage(fresh, cache_read, cache_creation)
+
+    assert price(usage, _ANTHROPIC_SONNET, "anthropic", rates) == pytest.approx(
+        _billed_once(rates, fresh, cache_read, cache_creation)
+    )
+
+
+@pytest.mark.parametrize(
+    ("build_usage", "model", "provider"),
+    [
+        pytest.param(_anthropic_stream_usage, _ANTHROPIC_SONNET, "anthropic", id="anthropic-stream-assembly"),
+        pytest.param(_bedrock_converse_usage, _BEDROCK_SONNET, "bedrock", id="bedrock-converse"),
+    ],
+)
+def test_custom_pricing_bills_cache_once_for_other_cache_inclusive_usage_sources(
+    build_usage: Callable[[int, int, int], Usage], model: str, provider: str
+) -> None:
+    usage: Final = build_usage(25, 3_000, 700)
+
+    assert _custom_cost_via_completion_cost(usage, model, provider, _CACHE_PRICED_RATES) == pytest.approx(
+        _billed_once(_CACHE_PRICED_RATES, 25, 3_000, 700)
+    )
+
+
+def _raw_usage(text_tokens: int | None) -> Usage:
+    return Usage(
+        prompt_tokens=2_000,
+        completion_tokens=_OUTPUT_TOKENS,
+        total_tokens=2_000 + _OUTPUT_TOKENS,
+        prompt_tokens_details=PromptTokensDetailsWrapper(text_tokens=text_tokens) if text_tokens is not None else None,
+        cache_read_input_tokens=1_500,
+        cache_creation_input_tokens=300,
+    )
+
+
+@pytest.mark.parametrize(
+    "build_usage",
+    [
+        pytest.param(lambda: _raw_usage(None), id="no-text-tokens"),
+        pytest.param(lambda: _raw_usage(0), id="zero-text-tokens"),
+        pytest.param(lambda: _raw_usage(2_000), id="text-tokens-equal-prompt"),
+        pytest.param(lambda: None, id="direct-kwargs"),
+    ],
+)
+def test_custom_pricing_treats_ambiguous_anthropic_counts_as_excluding_cache(
+    build_usage: Callable[[], Usage | None],
+) -> None:
+    prompt_cost, completion_cost_usd = cost_per_token(
+        model=_ANTHROPIC_SONNET,
+        prompt_tokens=2_000,
+        completion_tokens=_OUTPUT_TOKENS,
+        custom_llm_provider="anthropic",
+        cache_read_input_tokens=1_500,
+        cache_creation_input_tokens=300,
+        usage_object=build_usage(),
+        custom_cost_per_token=_CACHE_PRICED_RATES,
+    )
+
+    assert prompt_cost + completion_cost_usd == pytest.approx(_billed_once(_CACHE_PRICED_RATES, 2_000, 1_500, 300))
+
+
 def test_completion_cost_logs_the_rates_it_billed_at(monkeypatch):
     """A caller reporting the cost lines beside their per-token rates reads both off this one call.
     completion_cost infers the provider, and xai's inclusive tier thresholds put a request sitting
