@@ -1149,7 +1149,7 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
         fallback: bool,
     ) {
         let detail = llm_detail(
-            f.requested.group,
+            f.requested_group_id(),
             target.group,
             deployment.id,
             &deployment.provider,
@@ -1190,7 +1190,7 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
         fallback: bool,
     ) {
         let detail = llm_detail(
-            f.requested.group,
+            f.requested_group_id(),
             target.group,
             deployment.id,
             &deployment.provider,
@@ -1825,12 +1825,12 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
                 }
                 .to_owned(),
             ),
-            routing_decision: Some(serde_json::json!({
-                "served_group": served.to_string(),
-                "deployment": deployment.id.to_string(),
-                "attempt": attempt,
-                "fallback": fallback,
-            })),
+            routing_decision: Some(routing_decision_json(
+                f,
+                served,
+                deployment.id,
+                (attempt, fallback),
+            )),
             trace: f.trace,
             timeline: admitted.dispatched.map(|dispatched| Timeline {
                 received: f.received,
@@ -1880,7 +1880,7 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
             f.requested.captured.as_deref(),
         );
         let detail = llm_detail(
-            f.requested.group,
+            f.requested_group_id(),
             served,
             deployment.id,
             &deployment.provider,
@@ -1904,4 +1904,27 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
             .flatten();
         Ok(item)
     }
+}
+
+/// The `routing_decision` column of an attempt's usage event: where the attempt went and, for a
+/// call a smart router routed, the router's own decision (§8.24.1).
+pub(super) fn routing_decision_json<E: CallEndpoint>(
+    f: &Frozen<E>,
+    served: ModelGroupId,
+    deployment: DeploymentId,
+    (attempt, fallback): (u16, bool),
+) -> serde_json::Value {
+    let mut value = serde_json::json!({
+        "served_group": served.to_string(),
+        "deployment": deployment.to_string(),
+        "attempt": attempt,
+        "fallback": fallback,
+    });
+    let decision = f.smart.as_ref().and_then(|state| state.decision.as_ref());
+    if let (Some(decision), Some(object)) = (decision, value.as_object_mut())
+        && let Ok(serde_json::Value::Object(routed)) = serde_json::to_value(decision)
+    {
+        object.extend(routed);
+    }
+    value
 }

@@ -284,6 +284,8 @@ pub(crate) struct BootstrapConfig {
     #[serde(default)]
     pub(crate) prompts: PromptsSection,
     #[serde(default)]
+    pub(crate) smart_routing: SmartRoutingSection,
+    #[serde(default)]
     pub(crate) a2a: A2aSection,
     #[serde(default)]
     pub(crate) policy: PolicySection,
@@ -496,6 +498,7 @@ impl BootstrapConfig {
         self.uploads.body_limits()?;
         self.rag.check()?;
         self.prompts.check()?;
+        self.smart_routing.check()?;
         self.a2a.check()?;
         self.policy.check()?;
         self.harness.check(self.server.public_base_url())?;
@@ -3628,6 +3631,69 @@ const MIN_PROMPT_OUTPUT_BYTES: usize = 1024;
 const MAX_PROMPT_OUTPUT_BYTES: usize = 16 * 1024 * 1024;
 const MIN_PROMPT_SYNC_SECONDS: u64 = 30;
 const MAX_PROMPT_SYNC_SECONDS: u64 = 86_400;
+
+/// `[smart_routing]` (plan P9 Task 54, design §8.24): the bounds of the router request paths and
+/// the lifetime of the session state a router keeps.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub(crate) struct SmartRoutingSection {
+    /// How long the semantic router waits for the one embedding of the question; later it routes
+    /// to the default target (design §8.24.2).
+    #[serde(deserialize_with = "de_duration")]
+    pub(crate) semantic_query_timeout: Duration,
+    /// How long a profile whose vectors are not computed yet is left alone before the store is
+    /// asked again.
+    #[serde(deserialize_with = "de_duration")]
+    pub(crate) embeddings_pending_recheck: Duration,
+    /// How long the adaptive router keeps the cells it read for a profile before it reads them
+    /// again; the instances flush their updates every 10 seconds, so more often reads nothing new.
+    #[serde(deserialize_with = "de_duration")]
+    pub(crate) adaptive_cells_refresh: Duration,
+    /// How long the session state of the adaptive and complexity routers is kept after its last
+    /// use (design §8.24.3, §8.24.4: 24 hours).
+    #[serde(deserialize_with = "de_duration")]
+    pub(crate) session_state_ttl: Duration,
+}
+
+impl Default for SmartRoutingSection {
+    fn default() -> Self {
+        SmartRoutingSection {
+            semantic_query_timeout: Duration::from_secs(3),
+            embeddings_pending_recheck: Duration::from_secs(15),
+            adaptive_cells_refresh: Duration::from_secs(10),
+            session_state_ttl: Duration::from_secs(24 * 3600),
+        }
+    }
+}
+
+impl SmartRoutingSection {
+    fn check(&self) -> Result<(), ConfigError> {
+        within(
+            "smart_routing.semantic_query_timeout",
+            self.semantic_query_timeout.as_secs(),
+            1,
+            60,
+        )?;
+        within(
+            "smart_routing.embeddings_pending_recheck",
+            self.embeddings_pending_recheck.as_secs(),
+            1,
+            3600,
+        )?;
+        within(
+            "smart_routing.adaptive_cells_refresh",
+            self.adaptive_cells_refresh.as_secs(),
+            1,
+            3600,
+        )?;
+        within(
+            "smart_routing.session_state_ttl",
+            self.session_state_ttl.as_secs(),
+            60,
+            30 * 86_400,
+        )
+    }
+}
 
 /// `[a2a]` (plan P9 Task 54, design §8.23.7): the bounds of the agent-to-agent routes. The routes
 /// need `server.public_base_url`, which the agent cards name; without it they are not mounted.

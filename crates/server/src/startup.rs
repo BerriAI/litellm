@@ -1971,6 +1971,9 @@ fn inference(parts: InferenceParts<'_>) -> Result<Inference, StartupError> {
         billing: &billing,
         runner: code_runner,
     })?;
+    let classifier_caller: litellm_app::plugins::runtime::Late<
+        dyn litellm_app::router::smart::complexity::classifier::ClassifierCaller,
+    > = litellm_app::plugins::runtime::Late::default();
     let services = Arc::new(PipelineServices {
         auth: api,
         admission,
@@ -2017,6 +2020,22 @@ fn inference(parts: InferenceParts<'_>) -> Result<Inference, StartupError> {
             &keys,
             &*identity.subkeys(),
         ),
+        smart: p9_wiring::smart_routing(p9_wiring::SmartRoutingParts {
+            cfg,
+            pools,
+            redis: redis.clone(),
+            keys: keys.clone(),
+            embedder: router_embedder.clone(),
+            classifier: classifier_caller.clone(),
+            health: Arc::clone(&health),
+            tokenizer: loaded_tokenizers.get(ESTIMATE_TOKENIZER).cloned(),
+            sealer: Arc::clone(&team_sealer) as Arc<dyn litellm_ports::blob::ChunkSealer>,
+            snapshot: snapshot.clone(),
+            retention: RetentionDefaults {
+                request_log_days: cfg.retention.request_log_days,
+                body_days: cfg.retention.body_days,
+            },
+        }),
     });
     p8.models().connect(&services);
     rag_attached.connect(&services);
@@ -2029,6 +2048,9 @@ fn inference(parts: InferenceParts<'_>) -> Result<Inference, StartupError> {
         Arc::clone(&team_sealer) as Arc<dyn litellm_ports::blob::ChunkSealer>,
     );
     router_embedder.bind(Arc::new(litellm_app::subcall::SubCallRunner::new(
+        Arc::clone(&services),
+    )));
+    classifier_caller.bind(Arc::new(litellm_app::subcall::SubCallRunner::new(
         Arc::clone(&services),
     )));
     let drain = DrainState::new();
