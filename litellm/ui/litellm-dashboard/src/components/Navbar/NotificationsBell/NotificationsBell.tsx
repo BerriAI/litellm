@@ -13,6 +13,7 @@ import {
 import { Badge } from "@/components/ui/badge";
 import { Button, buttonVariants } from "@/components/ui/button";
 import { DashboardResources } from "@/components/Navbar/DashboardResources";
+import { WrappedButton } from "@/components/Wrapped/Wrapped";
 import { Popover, PopoverContent, PopoverTitle, PopoverTrigger } from "@/components/ui/popover";
 import { Separator } from "@/components/ui/separator";
 import { cn } from "@/lib/cva.config";
@@ -247,6 +248,7 @@ export const NotificationsBellView: React.FC<NotificationsBellViewProps> = ({
                 <AnnouncementItem announcement={announcement} />
               </Fragment>
             ))}
+            <WrappedButton />
           </div>
           <DashboardResources>{deploymentHealthLink}</DashboardResources>
         </div>
