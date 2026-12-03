@@ -251,7 +251,7 @@ def _at(value: object, *path: str) -> object:
 def _custom_key(body: Mapping[str, object], provider: str) -> object:
     match provider:
         case "converse":
-            return _at(body, "additionalModelRequestFields", "extra_body", "custom_provider_key")
+            return _at(body, "additionalModelRequestFields", "custom_provider_key")
     return _at(body, "custom_provider_key")
 
 
@@ -535,8 +535,8 @@ API_BASE_CHAT_PROVIDERS: Final = (
     "cometapi", "compactifai", "coralbricks", "cortecs", "custom", "custom_openai", "darkbloom", "dashscope",
     "databricks", "databricks_agent", "datarobot", "deepinfra", "deepseek", "docker_model_runner", "edenai",
     "empiriolabs", "empower", "featherless_ai", "fireworks_ai", "friendliai", "galadriel", "gemini", "github",
-    "groq", "helicone", "heroku", "hosted_vllm", "hostinger_router", "huggingface", "hyperbolic", "inception",
-    "inferenceapis", "kyma", "lambda_ai", "langflow", "langgraph", "lemonade", "libertai", "litellm_proxy",
+    "groq", "helicone", "heroku", "hosted_vllm", "hostinger_router", "huawei_maas", "huggingface", "hyperbolic",
+    "inception", "inferenceapis", "kyma", "lambda_ai", "langflow", "langgraph", "lemonade", "libertai", "litellm_proxy",
     "llamafile", "lm_studio", "maritalk", "meta", "meta_llama", "minimax", "mistral", "modelscope", "moonshot",
     "morph", "nadir", "nano-gpt", "nebius", "neosantara", "novita", "nscale", "nvidia_nim", "ollama", "ollama_chat",
     "oobabooga", "openai", "opencode_go", "openinfer", "openrouter", "ovhcloud", "parasail", "perplexity",

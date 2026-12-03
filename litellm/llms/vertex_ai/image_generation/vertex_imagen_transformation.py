@@ -1,6 +1,6 @@
 import os
 from collections.abc import Mapping, Sequence
-from typing import TYPE_CHECKING, Any, Final
+from typing import TYPE_CHECKING, Any, Final, Literal
 
 import httpx
 from pydantic import ConfigDict, TypeAdapter
@@ -55,6 +55,9 @@ class VertexAIImagenImageGenerationConfig(BaseImageGenerationConfig, VertexLLM):
         Imagen API supported parameters
         """
         return ["n", "size"]
+
+    def get_native_response_format(self, model: str) -> Literal["b64_json"]:
+        return "b64_json"
 
     def map_openai_params(
         self,

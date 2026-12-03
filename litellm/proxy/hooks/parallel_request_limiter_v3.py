@@ -34,7 +34,7 @@ from typing_extensions import NotRequired, ReadOnly, TypedDict
 
 import litellm
 from litellm import DualCache
-from litellm._internal_context import with_service_target
+from litellm._internal_context import reporting_nested_tool_call_failure, with_service_target
 from litellm._logging import verbose_proxy_logger
 from litellm.caching.redis_batch import Batch
 from litellm.caching.redis_cache import log_redis_failure
@@ -56,7 +56,7 @@ from litellm.litellm_core_utils.add_retry_fallback_headers import (
     response_has_hidden_params,
 )
 from litellm.litellm_core_utils.attempt_settlement import release_in_background
-from litellm.litellm_core_utils.core_helpers import as_str_mapping
+from litellm.litellm_core_utils.core_helpers import as_object_list, as_str_mapping
 from litellm.litellm_core_utils.model_latest_aliases import expand_model_latest_alias
 from litellm.litellm_core_utils.prompt_templates.common_utils import (
     get_str_from_messages,
@@ -72,6 +72,7 @@ from litellm.litellm_core_utils.token_counter import (
     estimate_media_block_tokens,
     split_embedding_input_tokens,
 )
+from litellm.llms.gemini.empty_image_response import is_answer_without_an_image
 from litellm.proxy._types import UserAPIKeyAuth
 from litellm.proxy.auth.auth_utils import (
     get_key_own_model_rate_limit,
@@ -119,10 +120,10 @@ if TYPE_CHECKING:
 
     from litellm.proxy.utils import InternalUsageCache as _InternalUsageCache
     from litellm.router import Router
-    from litellm.rust_bridge._native import (
-        NativeModelCapacityState,
-        NativeParallelRequestLimiter,
-        NativeParallelRequestLimiterState,
+    from litellm.rust_bridge._rust import (
+        ModelCapacityState,
+        ParallelRequestLimiter,
+        ParallelRequestLimiterState,
     )
     from litellm.types.agents import AgentResponse
     from litellm.types.responses.streaming_websocket import ResponsesWsQuotaRefund
@@ -369,7 +370,7 @@ def _resolve_media_models_via_proxy_router(model: str, team_id: str | None) -> t
     return _resolve_media_models(llm_router, model, team_id)
 
 
-def _resolve_model_group_alias_via_proxy_router(model: str) -> str | None:
+def resolve_model_group_alias_via_proxy_router(model: str) -> str | None:
     from litellm.proxy.proxy_server import llm_router
 
     if llm_router is None:
@@ -459,6 +460,7 @@ DEFAULT_CHARS_PER_TOKEN: Final = 4
 # gets misclassified as an embedding and skips output-token reservation/caps.
 RESPONSES_API_CALL_TYPES: Final = ("aresponses", "responses")
 CHAT_COMPLETION_API_CALL_TYPES: Final = (CallTypes.completion.value, CallTypes.acompletion.value)
+ANTHROPIC_MESSAGES_CALL_TYPES: Final = (CallTypes.anthropic_messages.value, CallTypes.aanthropic_messages.value)
 EMBEDDING_API_CALL_TYPES: Final = ("aembedding", "embedding")
 TEXT_COMPLETION_API_CALL_TYPES: Final = ("atext_completion", "text_completion")
 RERANK_API_CALL_TYPES: Final = (CallTypes.rerank.value, CallTypes.arerank.value)
@@ -488,6 +490,8 @@ _AUDIO_BYTES_PER_TOKEN: Final = 1600
 # on the same project+model simultaneously without colliding on cache keys.
 PROJECT_ITPM_DESCRIPTOR_KEY: Final = "model_per_project_itpm"
 PROJECT_OTPM_DESCRIPTOR_KEY: Final = "model_per_project_otpm"
+ITPM_DESCRIPTOR_KEYS: Final = frozenset({PROJECT_ITPM_DESCRIPTOR_KEY, "model_per_key_itpm", "model_per_team_itpm"})
+OTPM_DESCRIPTOR_KEYS: Final = frozenset({PROJECT_OTPM_DESCRIPTOR_KEY, "model_per_key_otpm", "model_per_team_otpm"})
 PTU_TEAM_DESCRIPTOR_KEY: Final = "model_per_team_ptu"
 # How long an acquired slot counts toward the in-flight total before it is
 # considered leaked (worker crashed without any release callback firing) and
@@ -661,7 +665,7 @@ def _window_identities(windows: Sequence[_NativeWindow]) -> frozenset[Reservatio
 
 
 class _MemorySection:
-    def __init__(self, native: "NativeParallelRequestLimiter | None") -> None:
+    def __init__(self, native: "ParallelRequestLimiter | None") -> None:
         self.native: Final = native
 
     def __enter__(self) -> None:
@@ -823,10 +827,10 @@ class RequestRateLimiterStash:
     tpm_limited_tags: frozenset[str] = field(default_factory=frozenset)
     socket_agent_windows: tuple[RateLimitDescriptor, ...] = ()
     socket_turn_owner: Mapping[str, str] = field(default_factory=lambda: MappingProxyType({}))
-    native_state: "NativeParallelRequestLimiterState | None" = None
-    native_capacity_state: "NativeModelCapacityState | None" = None
+    native_state: "ParallelRequestLimiterState | None" = None
+    native_capacity_state: "ModelCapacityState | None" = None
 
-    def native_capacity(self, create: Callable[[], "NativeModelCapacityState"]) -> "NativeModelCapacityState":
+    def native_capacity(self, create: Callable[[], "ModelCapacityState"]) -> "ModelCapacityState":
         if self.native_capacity_state is None:
             self.native_capacity_state = create()
         return self.native_capacity_state
@@ -886,6 +890,12 @@ def claim_request_stash_for_data(data: Mapping[str, object]) -> RequestRateLimit
     if isinstance(owner_call_id, str):
         stash.owner_litellm_call_id = owner_call_id
     return stash
+
+
+def mark_parallel_slot_reused_by_tool_calls() -> None:
+    stash: Final = get_request_stash()
+    if stash is not None:
+        stash.parallel_slot_reused_at = datetime.now()  # noqa: DTZ005  # naive like the logged end_time it is compared with
 
 
 def _ended_before_slot_reuse(ended_at: datetime | None, reused_at: datetime | None) -> bool:
@@ -962,7 +972,7 @@ def request_stash_for_callback(kwargs: Mapping[str, object]) -> RequestRateLimit
 
 
 _SOCKET_TURN_UNCOUNTED_DESCRIPTOR_KEYS: Final = frozenset(
-    {PROJECT_ITPM_DESCRIPTOR_KEY, PROJECT_OTPM_DESCRIPTOR_KEY, PTU_TEAM_DESCRIPTOR_KEY}
+    {*ITPM_DESCRIPTOR_KEYS, *OTPM_DESCRIPTOR_KEYS, PTU_TEAM_DESCRIPTOR_KEY}
 )
 
 
@@ -1097,6 +1107,26 @@ def _embedding_input_type(request: Mapping[str, object] | None) -> str | None:
     return input_type if isinstance(input_type, str) else None
 
 
+def _instruction_text(request: Mapping[str, object], call_type: str | None) -> str:
+    instructions: Final = (
+        request.get("system")
+        if call_type in ANTHROPIC_MESSAGES_CALL_TYPES
+        else request.get("instructions")
+        if call_type in RESPONSES_API_CALL_TYPES
+        else None
+    )
+    if isinstance(instructions, str):
+        return instructions
+    texts: Final = (as_str_mapping(block) for block in as_object_list(instructions) or ())
+    return "".join(text for block in texts if block is not None and isinstance(text := block.get("text"), str))
+
+
+def _with_system_message(messages: object, system: str) -> object:
+    if not system or not isinstance(messages, list):
+        return messages
+    return [{"role": "system", "content": system}, *messages]  # pyright: ignore[reportUnknownVariableType]  # messages are validated runtime JSON
+
+
 def _is_embedding_request(data: object, call_type: str | None) -> bool:
     if call_type in EMBEDDING_API_CALL_TYPES:
         return True
@@ -1158,7 +1188,7 @@ class ParallelRequestLimiterHook(CustomLogger):
         internal_usage_cache: InternalUsageCache,
         time_provider: Callable[[], datetime] | None = None,
         tag_rate_limit_resolver: TagRateLimitResolver = resolve_tag_rate_limits_from_db,
-        model_group_resolver: Callable[[str], str | None] = _resolve_model_group_alias_via_proxy_router,
+        model_group_resolver: Callable[[str], str | None] = resolve_model_group_alias_via_proxy_router,
         counted_models_resolver: Callable[[str, str | None], Sequence[str]] = _resolve_counted_models_via_proxy_router,
         media_model_resolver: Callable[[str, str | None], tuple[str, ...]] = _resolve_media_models_via_proxy_router,
         ptu_team_ceiling_resolver: Callable[
@@ -1211,7 +1241,7 @@ class ParallelRequestLimiterHook(CustomLogger):
             limiter_engine,
         )
 
-        self.native_companion: Final[NativeParallelRequestLimiter] = limiter_engine(self)
+        self.native_companion: Final[ParallelRequestLimiter] = limiter_engine(self)
         self.batch_enqueued_token_store = NativeBatchEnqueuedTokenStore(internal_usage_cache, self.native_companion)
 
     @with_service_target(RATE_LIMITS_TARGET)
@@ -1371,7 +1401,7 @@ class ParallelRequestLimiterHook(CustomLogger):
         """
         from litellm.proxy.hooks.parallel_request_limiter_v3_native import post_call_request
 
-        native_state: NativeParallelRequestLimiterState | None = None
+        native_state: ParallelRequestLimiterState | None = None
         try:
             callback_kwargs: Final = _callback_kwargs_mapping(kwargs)
             stash: Final = get_request_stash_for_call(_call_id_from_callback_kwargs(callback_kwargs))
@@ -1414,6 +1444,9 @@ class ParallelRequestLimiterHook(CustomLogger):
         )
         return kwargs, result
 
+    def logs_failed_attempt(self, exception: BaseException) -> bool:
+        return is_answer_without_an_image(exception)
+
     @with_service_target(RATE_LIMITS_TARGET)
     async def async_log_failure_event(
         self, kwargs: object, response_obj: object, start_time: object, end_time: object
@@ -1432,13 +1465,15 @@ class ParallelRequestLimiterHook(CustomLogger):
             native_state: Final = _native_state(self, get_request_stash() if turn else stash)
             if native_state is None and not turn:
                 return
+            provider_billed: Final = is_answer_without_an_image(failed_call.get("exception"))
             await self.native_companion.log_failure(
                 native_state,
                 failed_call,
-                _settlement_resolved(self, failed_call, native_state) if turn else {},
+                _settlement_resolved(self, failed_call, native_state) if turn or provider_billed else {},
                 token_rate_limit_type(),
                 request=post_call_request() if self.rate_limits.has_redis else None,
                 turn=turn,
+                provider_billed=provider_billed,
             )
         except Exception as e:
             verbose_proxy_logger.exception("Error in rate limit failure event: %s", e)
@@ -1474,7 +1509,7 @@ class ParallelRequestLimiterHook(CustomLogger):
 
     async def _close_finished_responses_websocket(
         self,
-        native_state: "NativeParallelRequestLimiterState",
+        native_state: "ParallelRequestLimiterState",
         turns_logged: Callable[[], Awaitable[bool]] | None,
     ) -> None:
         try:
@@ -1535,10 +1570,17 @@ class ParallelRequestLimiterHook(CustomLogger):
         partial usage settles the reservation at that usage instead of refunding it.
         """
         try:
+            if reporting_nested_tool_call_failure():
+                return
             native_state: Final = _native_state(self, get_request_stash())
             if native_state is None:
                 return
-            await self.native_companion.log_post_call_failure(native_state, request_data, token_rate_limit_type())
+            await self.native_companion.log_post_call_failure(
+                native_state,
+                request_data,
+                token_rate_limit_type(),
+                provider_billed=is_answer_without_an_image(original_exception),
+            )
         except Exception as e:
             verbose_proxy_logger.exception("Error releasing TPM reservation on post-call failure: %s", e)
 
@@ -1562,7 +1604,7 @@ def limiter_post_call(limiter: ParallelRequestLimiterHook) -> "LimiterPostCall":
 
 def _native_state(
     limiter: ParallelRequestLimiterHook, stash: RequestRateLimiterStash | None
-) -> "NativeParallelRequestLimiterState | None":
+) -> "ParallelRequestLimiterState | None":
     return limiter_native_state(limiter_post_call(limiter), stash)
 
 
@@ -2257,6 +2299,13 @@ def estimate_precise_input_tokens(
         if call_type in TEXT_COMPLETION_API_CALL_TYPES
         else (None, _extraction_input_text(_REQUEST_RATE_LIMIT_DATA.validate_python(data)), None, None)
         if call_type in EXTRACTION_API_CALL_TYPES
+        else (
+            _with_system_message(request.get("messages"), _instruction_text(request, call_type)),
+            fallback_text,
+            request.get("tools"),
+            request.get("tool_choice"),
+        )
+        if call_type in ANTHROPIC_MESSAGES_CALL_TYPES
         else (request.get("messages"), fallback_text, request.get("tools"), request.get("tool_choice"))
     )
     messages, selected_text, countable_tools, countable_tool_choice = selected_inputs
@@ -2307,7 +2356,7 @@ async def run_scoped(
     action: Mapping[str, object],
     *,
     call_type: str | None = None,
-    state: "NativeParallelRequestLimiterState | None" = None,
+    state: "ParallelRequestLimiterState | None" = None,
     lookups: bool = True,
     batched: bool = True,
 ) -> _ScopedReply:
@@ -2321,7 +2370,7 @@ async def run_scoped(
     )
 
     inputs: Final = await scoped_inputs(limiter, user_api_key_dict, data, call_type, lookups=lookups)
-    reply: Final = await limiter.native_companion.scoped(
+    reply: Final = await limiter.native_companion.run_scoped(
         {**inputs, "selection": selection, "action": action},
         state=state,
         request=pre_call_request()
@@ -2518,10 +2567,10 @@ def _project_io_refund_operations(
     reserved: Final = MappingProxyType(
         {
             RateLimitScope(descriptor["key"], descriptor["value"]).counter("tokens"): (
-                input_tokens if descriptor["key"] == PROJECT_ITPM_DESCRIPTOR_KEY else output_tokens
+                input_tokens if descriptor["key"] in ITPM_DESCRIPTOR_KEYS else output_tokens
             )
             for descriptor in descriptors
-            if descriptor["key"] in (PROJECT_ITPM_DESCRIPTOR_KEY, PROJECT_OTPM_DESCRIPTOR_KEY)
+            if descriptor["key"] in ITPM_DESCRIPTOR_KEYS | OTPM_DESCRIPTOR_KEYS
         }
     )
     return tuple(
@@ -2585,7 +2634,7 @@ def _team_counts_cached_tokens_from_request_metadata(
 def _settlement_resolved(
     limiter: ParallelRequestLimiterHook,
     kwargs: Mapping[str, object],
-    native_state: "NativeParallelRequestLimiterState | None",
+    native_state: "ParallelRequestLimiterState | None",
     *,
     charges_ptu: bool = True,
 ) -> Mapping[str, object]:
@@ -2801,7 +2850,7 @@ def estimate_tokens_and_unpriced_media(
         estimate_media_block_tokens(block, resolved_models, fallback_model) for block in media
     )
 
-    total_chars: Final = (
+    total_chars: Final = len(_instruction_text(request_data, call_type)) + (
         len(get_str_from_messages(messages))
         if isinstance(messages, list) and messages
         else len(prompt)
@@ -2946,7 +2995,7 @@ def token_rate_limit_type() -> Literal["output", "input", "total"]:
 
 def resolve_rate_limited_model(
     requested_model: str | None,
-    model_group_resolver: Callable[[str], str | None] = _resolve_model_group_alias_via_proxy_router,
+    model_group_resolver: Callable[[str], str | None] = resolve_model_group_alias_via_proxy_router,
 ) -> RateLimitedModel | None:
     if not requested_model:
         return None
@@ -2959,7 +3008,7 @@ def resolve_rate_limited_model(
 @dataclass(frozen=True)
 class LimiterPostCall:
     rate_limits: RateLimitStore
-    native: "NativeParallelRequestLimiter | None"
+    native: "ParallelRequestLimiter | None"
     batch_enqueued_token_store: BatchEnqueuedTokenStore
     memory_lock: asyncio.Lock
 
@@ -2969,7 +3018,7 @@ SlotRelease = Callable[[ParallelSlotAcquisition, "Span | None"], Awaitable[None]
 
 def limiter_native_state(
     limiter: LimiterPostCall, stash: RequestRateLimiterStash | None
-) -> "NativeParallelRequestLimiterState | None":
+) -> "ParallelRequestLimiterState | None":
     if limiter.native is None or stash is None:
         return None
     return stash.native_state

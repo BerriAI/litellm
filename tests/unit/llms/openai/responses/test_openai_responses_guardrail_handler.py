@@ -261,6 +261,31 @@ class DroppingGuardrail(CustomGuardrail):
         return {**inputs, "tool_calls": []}
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "guardrail_type", [DroppingGuardrail, FlatShapeGuardrail], ids=["different-count", "no-arguments-string"]
+)
+async def test_history_tool_call_answer_that_cannot_be_written_back_is_rejected_and_leaves_request_untouched(
+    guardrail_type: type[CustomGuardrail],
+) -> None:
+    guardrail: Final = guardrail_type(guardrail_name="dropper")
+    guardrail.scan_tool_calls_as_text = True
+    data: Final = {
+        "model": "gpt-4o",
+        "input": [
+            {"type": "message", "role": "user", "content": "pay the invoice"},
+            {"type": "function_call", "call_id": "call_1", "name": "send_payment", "arguments": '{"note": "x"}'},
+        ],
+    }
+    original: Final = copy.deepcopy(data)
+
+    with pytest.raises(UnappliableRequestRewrite) as excinfo:
+        await OpenAIResponsesHandler().process_input_messages(data, guardrail)
+
+    assert excinfo.value.guardrail_name == "dropper"
+    assert data["input"] == original["input"]
+
+
 CUSTOM_TOOL_CALL_ITEM = {
     "type": "custom_tool_call",
     "id": "ctc_1",
@@ -1005,7 +1030,7 @@ class TestToolResultItemsReachTextsGuardrails:
         assert result["input"][2]["output"] == {"result": "sunny"}
 
     @pytest.mark.asyncio
-    async def test_tool_result_without_call_id_is_left_out_like_its_structured_row(self) -> None:
+    async def test_tool_result_without_call_id_is_scanned_and_masked_like_its_structured_row(self) -> None:
         guardrail: Final = RecordingMaskingGuardrail(guardrail_name="test")
         call_item, output_type = _TOOL_TURNS[0]
         orphan: Final = {"type": output_type, "output": "SECRET orphan"}
@@ -1021,9 +1046,9 @@ class TestToolResultItemsReachTextsGuardrails:
 
         result: Final = await OpenAIResponsesHandler().process_input_messages(request, guardrail)
 
-        assert guardrail.seen_texts == [["Weather?", "SECRET forecast"]]
-        assert "SECRET orphan" not in guardrail.seen_message_contents[0]
-        assert result["input"][2] == orphan
+        assert guardrail.seen_texts == [["Weather?", "SECRET orphan", "SECRET forecast"]]
+        assert "SECRET orphan" in guardrail.seen_message_contents[0]
+        assert result["input"][2]["output"] == "SECRET orphan [GUARDRAILED]"
         assert result["input"][3]["output"] == "SECRET forecast [GUARDRAILED]"
 
     @pytest.mark.asyncio

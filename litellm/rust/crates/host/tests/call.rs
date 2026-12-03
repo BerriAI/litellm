@@ -14,7 +14,7 @@ use litellm_host::{
     call::{CallOutput, HostedCompletion, hosted_call},
     lifecycle::{CallEvent, CallObserver, observe_call, observe_unary},
     machine::{Machine, MachineFault, MachineStep},
-    protocol::{DetachedDrain, HostRequest, Protocol},
+    protocol::{DetachedDrain, HostRequest, Offered, Protocol},
 };
 use rstest::{fixture, rstest};
 
@@ -62,6 +62,12 @@ async fn delivery_obeys_demand_and_distinguishes_detachment(
                 chunks,
             })
         });
+    let MachineStep::Suspended(HostRequest::Stream(StreamDelivery::Offer(head, chunks, reply))) =
+        machine.resume().await.unwrap()
+    else {
+        panic!("the call offers its stream first")
+    };
+    reply.send(Offered::Declined(head, chunks));
     let MachineStep::Suspended(HostRequest::Stream(StreamDelivery::Open(head, reply))) =
         machine.resume().await.unwrap()
     else {
@@ -93,6 +99,42 @@ async fn delivery_obeys_demand_and_distinguishes_detachment(
     assert_eq!(completed, expected);
     assert_eq!(polls.load(Ordering::SeqCst), expected_polls);
     assert_eq!(delivered, (0..expected_polls).collect::<Vec<_>>());
+}
+
+/// A host that takes the stream it is offered reads all of it itself, and the call ends handed
+/// over without polling the stream.
+#[rstest::rstest]
+#[tokio::test]
+async fn a_stream_the_host_takes_is_read_by_the_host() {
+    let polls = Arc::new(AtomicUsize::new(0));
+    let stream_polls = polls.clone();
+    let mut machine =
+        hosted_call::<TestProtocol, _, _>(3, None, move |count, _, _, _observations| async move {
+            let chunks = stream::iter((0..count).map(Ok))
+                .inspect(move |_| {
+                    stream_polls.fetch_add(1, Ordering::SeqCst);
+                })
+                .boxed();
+            Ok(CallOutput::Stream {
+                head: "headers",
+                chunks,
+            })
+        });
+    let MachineStep::Suspended(HostRequest::Stream(StreamDelivery::Offer(head, chunks, reply))) =
+        machine.resume().await.unwrap()
+    else {
+        panic!("the call offers its stream first")
+    };
+    reply.send(Offered::Taken);
+    let MachineStep::Complete(completed) = machine.resume().await.unwrap() else {
+        panic!("a call whose stream was taken ends")
+    };
+
+    assert_eq!(completed, HostedCompletion::HandedOver);
+    assert_eq!(head, "headers");
+    assert_eq!(polls.load(Ordering::SeqCst), 0);
+    let read: Vec<usize> = chunks.map(|chunk| chunk.unwrap()).collect().await;
+    assert_eq!(read, [0, 1, 2]);
 }
 
 struct DrainingProtocol;
@@ -136,6 +178,11 @@ async fn a_detached_drain_preserves_remaining_chunks_and_the_upstream_outcome(
     let mut delivered = Vec::new();
     let completed = loop {
         match machine.resume().await {
+            Ok(MachineStep::Suspended(HostRequest::Stream(StreamDelivery::Offer(
+                head,
+                chunks,
+                reply,
+            )))) => reply.send(Offered::Declined(head, chunks)),
             Ok(MachineStep::Suspended(HostRequest::Stream(StreamDelivery::Open(_, reply)))) => {
                 reply.send(ControlFlow::Continue(()));
             }
@@ -173,6 +220,11 @@ async fn a_detached_drain_stops_at_its_timeout() {
         });
     let completed = loop {
         match machine.resume().await.unwrap() {
+            MachineStep::Suspended(HostRequest::Stream(StreamDelivery::Offer(
+                head,
+                chunks,
+                reply,
+            ))) => reply.send(Offered::Declined(head, chunks)),
             MachineStep::Suspended(HostRequest::Stream(StreamDelivery::Open(_, reply))) => {
                 reply.send(ControlFlow::Continue(()));
             }
