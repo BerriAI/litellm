@@ -400,8 +400,8 @@
   },
   "0g": {
     "base_url": "https://router-api.0g.ai/v1",
-    "api_key_env": "OG_API_KEY",
-    "api_base_env": "OG_API_BASE",
+    "api_key_env": "ZG_API_KEY",
+    "api_base_env": "ZG_API_BASE",
     "user_agent": "litellm/{version} Python/{python}",
     "provider_info": {
       "supports_function_calling": true,

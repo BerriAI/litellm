@@ -48,8 +48,8 @@ def test_0g_is_a_registered_provider():
 
 
 def test_0g_provider_resolution(monkeypatch: pytest.MonkeyPatch):
-    monkeypatch.setenv("OG_API_KEY", "0g-test-key")
-    monkeypatch.delenv("OG_API_BASE", raising=False)
+    monkeypatch.setenv("ZG_API_KEY", "0g-test-key")
+    monkeypatch.delenv("ZG_API_BASE", raising=False)
 
     model, provider, api_key, api_base = get_llm_provider(
         model="0g/glm-5.3-flash",
@@ -65,8 +65,8 @@ def test_0g_provider_resolution(monkeypatch: pytest.MonkeyPatch):
 
 
 def test_0g_provider_keeps_explicit_credentials(monkeypatch: pytest.MonkeyPatch):
-    monkeypatch.setenv("OG_API_KEY", "0g-env-key")
-    monkeypatch.setenv("OG_API_BASE", "https://0g.env.example/v1")
+    monkeypatch.setenv("ZG_API_KEY", "0g-env-key")
+    monkeypatch.setenv("ZG_API_BASE", "https://0g.env.example/v1")
 
     _, provider, api_key, api_base = get_llm_provider(
         model="0g/glm-5.3-flash",
@@ -81,8 +81,8 @@ def test_0g_provider_keeps_explicit_credentials(monkeypatch: pytest.MonkeyPatch)
 
 
 def test_0g_api_base_env_overrides_default(monkeypatch: pytest.MonkeyPatch):
-    monkeypatch.setenv("OG_API_KEY", "0g-env-key")
-    monkeypatch.setenv("OG_API_BASE", "https://0g.env.example/v1")
+    monkeypatch.setenv("ZG_API_KEY", "0g-env-key")
+    monkeypatch.setenv("ZG_API_BASE", "https://0g.env.example/v1")
 
     _, provider, _, api_base = get_llm_provider(
         model="0g/glm-5.3-flash",
@@ -96,7 +96,7 @@ def test_0g_api_base_env_overrides_default(monkeypatch: pytest.MonkeyPatch):
 
 
 def test_0g_api_base_autodetects_provider(monkeypatch: pytest.MonkeyPatch):
-    monkeypatch.setenv("OG_API_KEY", "0g-env-key")
+    monkeypatch.setenv("ZG_API_KEY", "0g-env-key")
 
     model, provider, api_key, api_base = get_llm_provider(
         model="glm-5.3-flash",
@@ -224,10 +224,12 @@ _MISSING_KEY_CALLS: Final = {
 def test_0g_missing_key_never_falls_back_to_openai_key(
     call: str, openai_key: str | None, monkeypatch: pytest.MonkeyPatch
 ):
-    # Without OG_API_KEY, the OpenAI-compatible path would fall back to OPENAI_API_KEY and
+    # Without ZG_API_KEY, the OpenAI-compatible path would fall back to OPENAI_API_KEY and
     # send that unrelated credential to 0G. The call must fail before any request instead,
-    # and name OG_API_KEY ("0G_API_KEY", the slug upper-cased, is not a valid variable name).
-    monkeypatch.delenv("OG_API_KEY", raising=False)
+    # and name ZG_API_KEY ("0G_API_KEY", the slug upper-cased, is not a valid variable name).
+    # The old name OG_API_KEY is no longer read, so having only it set is still a missing key.
+    monkeypatch.delenv("ZG_API_KEY", raising=False)
+    monkeypatch.setenv("OG_API_KEY", "sk-old-name-not-read")
     monkeypatch.setattr(litellm, "api_key", None)
     monkeypatch.setattr(litellm, "openai_key", None)
     if openai_key is None:
@@ -241,5 +243,5 @@ def test_0g_missing_key_never_falls_back_to_openai_key(
             _MISSING_KEY_CALLS[call]()
 
     assert route.call_count == 0
-    assert "OG_API_KEY" in str(excinfo.value)
+    assert "ZG_API_KEY" in str(excinfo.value)
     assert "0G_API_KEY" not in str(excinfo.value)
