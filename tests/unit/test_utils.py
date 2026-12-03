@@ -9436,7 +9436,8 @@ def test_register_model_over_a_builtin_row_bills_explicit_cache_hits(
     "registered_prices, warns",
     [
         pytest.param({"input_cost_per_token": 1e-06, "output_cost_per_token": 5e-06}, True, id="input-priced"),
-        pytest.param({"output_cost_per_token": 5e-06}, False, id="output-only"),
+        pytest.param({"output_cost_per_token": 5e-06}, True, id="output-only"),
+        pytest.param({"max_tokens": 4096}, False, id="unpriced"),
         pytest.param(
             {
                 "input_cost_per_token": 1e-06,
@@ -9449,7 +9450,7 @@ def test_register_model_over_a_builtin_row_bills_explicit_cache_hits(
         ),
     ],
 )
-def test_register_model_warns_about_unpriced_cache_only_when_cache_bills_from_the_input_price(
+def test_register_model_warns_about_unpriced_cache_only_when_tokens_are_priced_without_cache_prices(
     monkeypatch: pytest.MonkeyPatch,
     caplog: pytest.LogCaptureFixture,
     registered_prices: dict[str, float],
@@ -9468,7 +9469,7 @@ def test_register_model_warns_about_unpriced_cache_only_when_cache_bills_from_th
             if key in record.getMessage() and "cache_read_input_token_cost" in record.getMessage()
         ]
         assert bool(warnings) is warns
-        assert all("billed from this model's input price" in message for message in warnings)
+        assert all("usually this model's input price" in message for message in warnings)
     finally:
         publish(litellm.model_cost)
 
