@@ -16,6 +16,8 @@ from openai.types.responses import CompactedResponse
 from pydantic import JsonValue, TypeAdapter
 
 _MODEL: Final = "gpt-5"
+_INPUT_COST_PER_TOKEN: Final = 0.001
+_OUTPUT_COST_PER_TOKEN: Final = 0.002
 _API_KEY: Final = "synthetic-responses-key"
 _JSON_OBJECT: Final = TypeAdapter(dict[str, JsonValue])
 _PROXY_WORKERS: Final = max(1, int(os.environ.get("INTEGRATION_PROXY_WORKERS", "1")))
@@ -49,6 +51,8 @@ def _deployment(scenario: Scenario, wire: Wire) -> str:
         model=f"openai/{_MODEL}",
         api_key=_API_KEY,
         api_base=f"{wire.url}/v1",
+        input_cost_per_token=_INPUT_COST_PER_TOKEN,
+        output_cost_per_token=_OUTPUT_COST_PER_TOKEN,
     )
     wait_for_worker_readiness(scenario.gateway, model, 1, _PROXY_WORKERS)
     return model
@@ -209,7 +213,7 @@ def test_responses_compact_routes_forward_complete_request_and_typed_items(gatew
                             "text_tokens": None,
                         },
                         "total_tokens": 10,
-                        "cost": None,
+                        "cost": pytest.approx(7 * _INPUT_COST_PER_TOKEN + 3 * _OUTPUT_COST_PER_TOKEN),
                     },
                     "user": None,
                     "store": None,
@@ -286,6 +290,7 @@ def test_sdk_compact_reaches_the_compact_endpoint_with_its_full_body(gateway: Ga
                 "output_tokens": 3,
                 "output_tokens_details": {"reasoning_tokens": 0},
                 "total_tokens": 10,
+                "cost": pytest.approx(7 * _INPUT_COST_PER_TOKEN + 3 * _OUTPUT_COST_PER_TOKEN),
             },
         }, compacted.model_dump_json()
         assert [(request.method, request.target) for request in drain_contract_requests(wire)] == [
