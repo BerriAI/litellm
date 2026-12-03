@@ -5817,7 +5817,10 @@ def original_bedrock_tool_names(tools: Iterable[object], messages: Iterable[obje
     sent_unchanged: Final = frozenset(sent for sent, name in declared if sent == name)
     called: Final = itertools.chain.from_iterable(map(_called_tool_names, messages))
     renames: Final = (*((make_valid_bedrock_tool_name(name), name) for name in called), *declared)
-    return MappingProxyType({sent: name for sent, name in renames if sent != name and sent not in sent_unchanged})
+    latest: Final = dict(renames)
+    return MappingProxyType(
+        {sent: name for sent, name in latest.items() if sent != name and sent not in sent_unchanged}
+    )
 
 
 def add_cache_point_tool_block(
