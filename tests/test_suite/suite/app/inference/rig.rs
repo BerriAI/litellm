@@ -1444,16 +1444,25 @@ impl Rig {
 
     /// A gateway-wide smart router group granted to the caller's organization.
     pub(in crate::app) async fn smart_router_group(&self, name: &str) -> ModelGroupId {
-        let pool = &self.stack.fx.h.pool;
-        let profile = ModelFixture::router_profile(
-            pool,
-            None,
+        self.smart_router_group_of(
             name,
             "quality",
             serde_json::json!({"available_models": ["unused"]}),
         )
         .await
-        .unwrap();
+    }
+
+    /// A gateway-wide smart router group over a profile of `kind` stored as `config`.
+    pub(in crate::app) async fn smart_router_group_of(
+        &self,
+        name: &str,
+        kind: &str,
+        config: serde_json::Value,
+    ) -> ModelGroupId {
+        let pool = &self.stack.fx.h.pool;
+        let profile = ModelFixture::router_profile(pool, None, name, kind, config)
+            .await
+            .unwrap();
         let id = ModelFixture::smart_router_group(pool, None, name, profile)
             .await
             .unwrap();
