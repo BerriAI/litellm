@@ -5881,6 +5881,7 @@ class ProxyConfig:
         self._last_cleanup_schedule_attempt: tuple[object, ...] | None = None
         self._cleanup_reschedule_failed: bool = False
         self._warned_db_mcp_stdio_flag_ignored: bool = False
+        self._warned_db_blocked_env_keys: frozenset[str] = frozenset()
         self._cyberark_boot_env: dict[str, str | None] | None = None  # mutable-ok: deployment env snapshot, set once
         self.worker_registry: list[WorkerRegistryEntry] = []
         self.config_sync_subscriber: ConfigSyncSubscriber | None = None
@@ -6680,6 +6681,12 @@ class ProxyConfig:
         "NO_PROXY",
         "no_proxy",
     }
+
+    _STORED_CONFIG_BLOCKED_ENV_KEYS: Final = frozenset({"GOOGLE_EXTERNAL_ACCOUNT_ALLOW_EXECUTABLES"})
+
+    @classmethod
+    def is_stored_config_blocked_env_key(cls, key: str) -> bool:
+        return key.upper() in cls._STORED_CONFIG_BLOCKED_ENV_KEYS
 
     def _load_environment_variables(self, config: dict):
         ## ENVIRONMENT VARIABLES
@@ -8195,7 +8202,8 @@ class ProxyConfig:
             try:
                 decrypted_value = decrypt_value_helper(value=v, key=k, return_original_value=return_original_value)
                 if decrypted_value is not None:
-                    os.environ[k] = decrypted_value
+                    if not (isinstance(k, str) and self.is_stored_config_blocked_env_key(k)):
+                        os.environ[k] = decrypted_value
                     decrypted_env_vars[k] = decrypted_value
             except Exception as e:
                 verbose_proxy_logger.error("Error setting env variable: %s - %s", k, str(e))
@@ -8724,7 +8732,11 @@ class ProxyConfig:
             return
         self._latest_applied_environment_read = read
         applied_revision: Final = self._db_environment_revision
-        row: Final = _as_settings_mapping(value)
+        stored_row: Final = _as_settings_mapping(value)
+        row: Final = {
+            key: stored for key, stored in stored_row.items() if not self.is_stored_config_blocked_env_key(key)
+        }
+        self._warn_db_blocked_env_keys_ignored(stored_row.keys() - row.keys())
         decrypted: Final = _ENVIRONMENT_VALUES.validate_python(
             self.decrypt_and_set_db_env_variables(dict(row), return_original_value=True)
         )
@@ -8745,6 +8757,14 @@ class ProxyConfig:
             self._db_environment_revision = revision
         self.environment_variables.apply_db_row("environment_variables", _as_settings_mapping(applied))
         self._apply_otel_background_service_spans(applied, previous_keys - self._db_environment_keys)
+
+    def _warn_db_blocked_env_keys_ignored(self, keys: Iterable[str]) -> None:
+        new_names: Final = frozenset(key.upper() for key in keys) - self._warned_db_blocked_env_keys
+        for name in sorted(new_names):
+            verbose_proxy_logger.warning(
+                "Ignoring %s stored in the database. Set it in the proxy's environment instead", name
+            )
+        self._warned_db_blocked_env_keys = self._warned_db_blocked_env_keys | new_names
 
     @staticmethod
     def _apply_otel_background_service_spans(environment: Mapping[str, str], removed: frozenset[str]) -> None:
@@ -21345,12 +21365,13 @@ async def invitation_delete(
     tags=["config.yaml"],
     dependencies=[Depends(user_api_key_auth)],
     include_in_schema=False,
+    response_model=None,
 )
 async def update_config(
     config_info: ConfigYAML,
     request: Request,
     user_api_key_dict: UserAPIKeyAuth = Depends(user_api_key_auth),
-):
+) -> Mapping[str, str]:
     """
     For Admin UI - allows admin to update config via UI.
 
@@ -21367,6 +21388,19 @@ async def update_config(
         request_body: Final[Mapping[str, JsonValue]] = TypeAdapter(Mapping[str, JsonValue]).validate_python(
             await request.json()
         )
+        blocked_environment_variable_keys: Final = sorted(
+            key
+            for key in as_str_mapping(request_body.get("environment_variables")) or ()
+            if proxy_config.is_stored_config_blocked_env_key(key)
+        )
+        if blocked_environment_variable_keys:
+            raise HTTPException(
+                status_code=400,
+                detail=(
+                    f"{', '.join(blocked_environment_variable_keys)} cannot be set through config updates. "
+                    "Set it in the proxy's environment instead."
+                ),
+            )
         raw_general_settings: Final = as_str_mapping(request_body.get("general_settings"))
         _reject_required_customer_headers_update(raw_general_settings or ())
         raw_router_settings: Final = request_body.get("router_settings")
