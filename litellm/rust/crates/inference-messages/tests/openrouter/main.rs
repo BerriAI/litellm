@@ -1,7 +1,7 @@
 use std::{sync::Arc, time::Duration};
 
 use futures_util::TryStreamExt;
-use litellm_inference_messages::{MessagesCall, MessagesCallConfig, MessagesCallResponse};
+use litellm_inference_messages::{MessagesCall, MessagesCallResponse, MessagesShaping};
 use litellm_inference_testing::{RecordingSecrets, no_secrets};
 use rstest::{fixture, rstest};
 use serde_json::json;
@@ -22,7 +22,7 @@ fn call() -> MessagesCall {
         extra_headers: None,
         provider_specific_header: None,
         timeout: Some(Duration::from_secs(5)),
-        call_config: MessagesCallConfig::default(),
+        shaping: MessagesShaping::default(),
     }
 }
 

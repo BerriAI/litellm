@@ -107,7 +107,7 @@ pub(super) fn call(provider: &str, payload: Value) -> MessagesCall {
         extra_headers: None,
         provider_specific_header: None,
         timeout: Some(Duration::from_secs(60)),
-        call_config: Default::default(),
+        shaping: Default::default(),
     }
 }
 
