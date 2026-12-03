@@ -118,6 +118,32 @@ class TestOCICohereToolCalls:
         assert expression_param.type == "str"
         assert expression_param.isRequired == True
 
+    def test_cohere_array_parameters_carry_their_item_type(self):
+        """OCI answered a bare ``List`` parameter type with a 500 and accepted ``List[str]`` (checked 2026-12-02)."""
+        tools = [
+            {
+                "type": "function",
+                "function": {
+                    "name": "delegate",
+                    "description": "Run a subagent",
+                    "parameters": {
+                        "type": "object",
+                        "properties": {
+                            "extensions": {"type": "array", "items": {"type": "string"}},
+                            "grid": {"type": "array", "items": {"type": "array", "items": {"type": "integer"}}},
+                            "anything": {"type": "array"},
+                        },
+                    },
+                },
+            }
+        ]
+
+        params = adapt_tool_definitions_to_cohere_standard(tools)[0].parameterDefinitions
+
+        assert params["extensions"].type == "List[str]"
+        assert params["grid"].type == "List[list]"
+        assert params["anything"].type == "List[Dict]"
+
     def test_cohere_request_with_tools(self):
         """Test request transformation for Cohere models with tools"""
         config = OCIChatConfig()
