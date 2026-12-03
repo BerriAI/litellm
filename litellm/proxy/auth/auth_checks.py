@@ -1334,6 +1334,8 @@ async def common_checks(
     *,
     org_object: LiteLLM_OrganizationTable | None = None,
     strict_policy: bool = False,
+    team_membership: LiteLLM_TeamMembership | None = None,
+    team_membership_loaded: bool = False,
 ) -> bool:
     """
     Common checks across jwt + key-based auth.
@@ -1393,7 +1395,7 @@ async def common_checks(
         if valid_token is not None and (bool(_model) or not skip_all_budget_checks or opaque_cursor or strict_policy)
         else None
     )
-    team_membership_loaded: Final = team_object is not None and membership_user_id is not None
+    should_load_membership: Final = team_object is not None and membership_user_id is not None
     loaded_team_membership: Final = (
         await get_team_membership(
             user_id=membership_user_id,
@@ -1403,9 +1405,10 @@ async def common_checks(
             proxy_logging_obj=proxy_logging_obj,
             check_db_only=strict_policy,
         )
-        if team_object is not None and membership_user_id is not None
-        else None
+        if not team_membership_loaded and team_object is not None and membership_user_id is not None
+        else team_membership
     )
+    membership_available: Final = team_membership_loaded or should_load_membership
 
     if opaque_cursor and valid_token is not None:
         if customer_usage_requested({}, customer_usage_key_fields(valid_token)):
@@ -1526,7 +1529,7 @@ async def common_checks(
                 user_api_key_cache=user_api_key_cache,
                 proxy_logging_obj=proxy_logging_obj,
                 team_membership=loaded_team_membership,
-                team_membership_loaded=team_membership_loaded,
+                team_membership_loaded=membership_available,
                 key_model_aliases=key_model_aliases_for_auth_check(valid_token),
             )
 
@@ -1712,7 +1715,7 @@ async def common_checks(
         user_api_key_cache=user_api_key_cache,
         proxy_logging_obj=proxy_logging_obj,
         team_membership=loaded_team_membership,
-        team_membership_loaded=team_membership_loaded,
+        team_membership_loaded=membership_available,
         check_db_only=strict_policy,
     )
 
@@ -1843,7 +1846,7 @@ async def common_checks(
                     user_api_key_cache=user_api_key_cache,
                     proxy_logging_obj=proxy_logging_obj,
                     team_membership=loaded_team_membership,
-                    team_membership_loaded=team_membership_loaded,
+                    team_membership_loaded=membership_available,
                     check_db_only=strict_policy,
                 ),
                 check_end_user_budget(end_user_obj=end_user_object, route=route)

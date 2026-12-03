@@ -2766,6 +2766,8 @@ async def _load_team_member_default_model_budget(
     proxy_logging_obj: ProxyLogging | None,
     *,
     strict: bool = False,
+    team_membership: LiteLLM_TeamMembership | None = None,
+    team_membership_loaded: bool = False,
 ) -> None:
     team_metadata_value: Final[object] = getattr(team_object, "metadata", None) if team_object is not None else None
     team_metadata: Final[Mapping[str, object] | None] = (
@@ -2786,13 +2788,17 @@ async def _load_team_member_default_model_budget(
         return
 
     try:
-        membership: Final = await get_team_membership(
-            user_id=user_api_key_auth_obj.user_id,
-            team_id=user_api_key_auth_obj.team_id,
-            prisma_client=prisma_client,
-            user_api_key_cache=user_api_key_cache,
-            proxy_logging_obj=proxy_logging_obj,
-            check_db_only=strict,
+        membership: Final = (
+            team_membership
+            if team_membership_loaded
+            else await get_team_membership(
+                user_id=user_api_key_auth_obj.user_id,
+                team_id=user_api_key_auth_obj.team_id,
+                prisma_client=prisma_client,
+                user_api_key_cache=user_api_key_cache,
+                proxy_logging_obj=proxy_logging_obj,
+                check_db_only=strict,
+            )
         )
         member_budget_row: Final = membership.litellm_budget_table if membership is not None else None
         member_budget_value: Final[object] = (
@@ -3106,18 +3112,38 @@ async def run_centralized_common_checks(
         )
 
     user_object: LiteLLM_UserTable | None = user_result if isinstance(user_result, LiteLLM_UserTable) else None
+    delegated_model_path: Final = (
+        user_api_key_auth_obj.is_delegated
+        and (route if route.startswith("/v1/") else f"/v1{route}") in _DELEGATED_MODEL_PATHS
+    )
+    delegated_membership_loaded: Final = (
+        strict and delegated_model_path and team_object is not None and user_api_key_auth_obj.user_id is not None
+    )
+    delegated_membership: Final = (
+        await get_team_membership(
+            user_id=user_api_key_auth_obj.user_id,
+            team_id=team_object.team_id,
+            prisma_client=prisma_client,
+            user_api_key_cache=user_api_key_cache,
+            proxy_logging_obj=proxy_logging_obj,
+            check_db_only=True,
+        )
+        if delegated_membership_loaded and team_object is not None and user_api_key_auth_obj.user_id is not None
+        else None
+    )
     if strict:
         user_object = await _load_strict_principal_permissions(
             user_api_key_auth_obj, team_object, user_object, prisma_client, user_api_key_cache
         )
         if user_api_key_auth_obj.is_delegated and team_object is not None:
             try:
-                grants: Final = team_grants(team_object, None, user_api_key_auth_obj.user_id, strict=True)
+                grants: Final = team_grants(
+                    team_object, delegated_membership, user_api_key_auth_obj.user_id, strict=True
+                )
             except ValueError as exc:
                 raise HTTPException(status_code=503, detail="Invalid delegated team policy") from exc
             metadata: Final = grants.get("team_metadata")
-            model_route: Final = route if route.startswith("/v1/") else f"/v1{route}"
-            if model_route in _DELEGATED_MODEL_PATHS and metadata and metadata.get("model_config"):
+            if delegated_model_path and metadata and metadata.get("model_config"):
                 raise HTTPException(
                     status_code=503, detail="Team credential overrides are not supported for delegated models"
                 )
@@ -3126,6 +3152,10 @@ async def run_centralized_common_checks(
                     team_object.object_permission_id, prisma_client, user_api_key_cache, check_db_only=True
                 )
                 team_object = team_object.model_copy(update={"object_permission": team_permission})
+            if delegated_model_path:
+                user_api_key_auth_obj.apply_delegated_team_grants(
+                    grants, object_permission=team_object.object_permission
+                )
     if user_object is not None:
         if strict:
             user_api_key_auth_obj.apply_user_model_max_budget(user_object.model_max_budget)
@@ -3154,7 +3184,7 @@ async def run_centralized_common_checks(
     )
     if user_api_key_auth_obj.is_delegated and org_object is not None and RouteChecks.runs_inference_checks(route):
         org_budget: Final = org_object.litellm_budget_table
-        if org_budget is not None and org_budget.model_max_budget:
+        if org_budget is not None and org_budget.model_max_budget and not RouteChecks.is_unbilled_route(route):
             raise HTTPException(
                 status_code=503, detail="Organization per-model budgets are not supported for delegated models"
             )
@@ -3242,6 +3272,8 @@ async def run_centralized_common_checks(
         skip_budget_checks=skip_budget_checks or route_skips_budget_checks(route=route),
         proxy_logging_obj=proxy_logging_obj,
         strict=strict,
+        team_membership=delegated_membership,
+        team_membership_loaded=delegated_membership_loaded,
     )
 
     # Pin the metadata variable name (litellm_metadata vs metadata) before
@@ -3281,6 +3313,8 @@ async def run_centralized_common_checks(
             project_object=project_object,
             org_object=org_object,
             strict_policy=strict,
+            team_membership=delegated_membership,
+            team_membership_loaded=delegated_membership_loaded,
         )
         if not skip_budget_checks:
             models: Final = get_model_names_for_budget_checks(

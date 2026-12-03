@@ -30,6 +30,8 @@ from litellm.types.semantic_cache import SemanticCacheParams
 if TYPE_CHECKING:
     from opentelemetry.trace import Span as _Span
 
+    from litellm.proxy.auth.team_grants import TeamGrants
+
     Span: TypeAlias = _Span
 else:
     Span: TypeAlias = Any
@@ -304,6 +306,29 @@ class UserAPIKeyAuth(LiteLLM_VerificationTokenView):  # the expected response ob
     def apply_delegated_role_ceiling(self) -> None:
         if self.is_delegated:
             self.user_role = LitellmUserRoles.INTERNAL_USER
+
+    def apply_delegated_team_grants(
+        self, grants: "TeamGrants", *, object_permission: LiteLLM_ObjectPermissionTable | None
+    ) -> None:
+        self.team_alias = grants.get("team_alias")
+        self.team_tpm_limit = grants.get("team_tpm_limit")
+        self.team_rpm_limit = grants.get("team_rpm_limit")
+        self.team_tpd_limit = grants.get("team_tpd_limit")
+        self.team_max_budget = grants.get("team_max_budget")
+        self.team_soft_budget = grants.get("team_soft_budget")
+        self.team_spend = grants.get("team_spend")
+        self.team_models = list(grants.get("team_models", ()))
+        self.team_blocked = grants.get("team_blocked", False)
+        metadata: Final = grants.get("team_metadata")
+        aliases: Final = grants.get("team_model_aliases")
+        self.team_metadata = dict(metadata) if metadata is not None else None
+        self.team_model_aliases = dict(aliases) if aliases is not None else None
+        self.team_object_permission_id = grants.get("team_object_permission_id")
+        self.team_object_permission = object_permission
+        self.team_member = grants.get("team_member")
+        self.team_member_spend = grants.get("team_member_spend")
+        self.team_member_tpm_limit = grants.get("team_member_tpm_limit")
+        self.team_member_rpm_limit = grants.get("team_member_rpm_limit")
 
     @model_validator(mode="before")
     @classmethod

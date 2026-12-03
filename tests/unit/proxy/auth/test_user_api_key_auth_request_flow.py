@@ -5773,8 +5773,11 @@ async def test_delegated_model_checks_intersect_organization_and_object_permissi
             ("delegate", "selected"): LiteLLM_TeamMembership(
                 user_id="delegate",
                 team_id="selected",
+                spend=2.0,
                 budget_id="member-budget",
-                litellm_budget_table=LiteLLM_BudgetTable(budget_id="member-budget", allowed_models=["allowed"]),
+                litellm_budget_table=LiteLLM_BudgetTable(
+                    budget_id="member-budget", allowed_models=["allowed"], rpm_limit=4, tpm_limit=40
+                ),
             ),
         }
     for name, value in {
@@ -5788,7 +5791,47 @@ async def test_delegated_model_checks_intersect_organization_and_object_permissi
         await run_centralized_common_checks(auth, _chat_request(), {"model": "denied"}, "/chat/completions")
     assert denied.value.code == "403"
     assert auth.user_role == LitellmUserRoles.INTERNAL_USER
+    if scope == "team member":
+        assert (auth.team_member_spend, auth.team_member_rpm_limit, auth.team_member_tpm_limit) == (2.0, 4, 40)
     assert all(writer for _, writer in rust_auth_stores.object_permission.lookups)
+    assert rust_auth_stores.team_membership.lookups == [
+        ("delegate", "selected", True),
+        ("delegate", "selected", True),
+        ("delegate", "selected", True),
+    ]
+
+
+@pytest.mark.asyncio
+async def test_delegated_model_listing_does_not_reject_an_organization_model_budget(
+    monkeypatch: pytest.MonkeyPatch,
+    rust_auth_stores: RustAuthStores,
+) -> None:
+    route = "/v1/models"
+    auth = UserAPIKeyAuth(user_id="delegate", team_id="selected", request_route=route)
+    auth.requires_fresh_policy = True
+    auth.is_delegated = True
+    rust_auth_stores.user.writer = {"delegate": {"user_id": "delegate"}}
+    rust_auth_stores.team.writer = {"selected": {"team_id": "selected", "organization_id": "org"}}
+    rust_auth_stores.organization.rows["org"] = LiteLLM_OrganizationTable(
+        organization_id="org",
+        budget_id="budget",
+        created_by="creator",
+        updated_by="creator",
+        litellm_budget_table=LiteLLM_BudgetTable(
+            budget_id="budget", model_max_budget={"allowed": {"max_budget": 1.0}}
+        ),
+    )
+    for name, value in {
+        **_proxy_attrs_for_centralized_checks(),
+        "prisma_client": prisma_with_empty_config(),
+    }.items():
+        monkeypatch.setattr(litellm.proxy.proxy_server, name, value)
+
+    request = Request(scope={"type": "http", "method": "GET", "path": route, "headers": []})
+    await run_centralized_common_checks(auth, request, {}, route)
+
+    assert auth.org_id == "org"
+    assert rust_auth_stores.team_membership.lookups == [("delegate", "selected", True)]
 
 
 @pytest.mark.asyncio
