@@ -1061,8 +1061,8 @@ class _VendorCredential:
         self.calls = []
         self.state = state
 
-    async def __call__(self, user_id, server_id):
-        self.calls.append((user_id, server_id))
+    async def __call__(self, user_id, server):
+        self.calls.append((user_id, server.server_id))
         return self.state
 
 
@@ -2976,7 +2976,7 @@ async def test_connect_flow_retains_step_up_scope_until_the_vendor_grants_it():
     described = await _describe_page(response, scoped_server=server, vendor=vendor)
     assert json.loads(described.body)["requested_scopes"] == ["tools.write"]
     assert json.loads(described.body)["connected"] is False
-    vendor.assert_awaited_once_with("u1", server.server_id)
+    vendor.assert_awaited_once_with("u1", server)
     premature = await _complete_page(response, scoped_server=server, vendor=vendor)
     assert premature.status_code == 400
     vendor.return_value = "present"
@@ -3056,7 +3056,10 @@ async def test_step_up_validates_every_target_before_credential_reads_and_preser
         pending = await describe_connect_flow(_request(cookies=cookies), handle, "u1", vendor, reachable)
         assert json.loads(pending.body)["server_id"] == second.server_id
         assert json.loads(pending.body)["requested_scopes"] == ["second.write"]
-        assert [call.args for call in vendor.await_args_list] == [("u1", first.server_id), ("u1", second.server_id)]
+        assert [(user, target.server_id) for user, target in (call.args for call in vendor.await_args_list)] == [
+            ("u1", first.server_id),
+            ("u1", second.server_id),
+        ]
         vendor.reset_mock()
         wrong_user = await describe_connect_flow(_request(cookies=cookies), handle, "u2", vendor, reachable)
         assert wrong_user.status_code == 403
@@ -3526,7 +3529,7 @@ async def _finish(
 
     handle, cookies = _flow_cookie_from(authorized)
 
-    async def vendor_credential(user_id: str, server_id: str, requested_scopes: tuple[str, ...] = ()) -> str:
+    async def vendor_credential(user_id: str, server: MCPServer, requested_scopes: tuple[str, ...] = ()) -> str:
         return "present"
 
     with patch(_MANAGER_PATCH) as manager:
@@ -3804,7 +3807,7 @@ async def test_the_page_is_told_which_switches_it_cannot_change(
             client_id, resource, scope=encode_upstream_scope(tracker.server_id, "write") if step_up else None
         )
 
-    async def vendor_credential(user_id: str, server_id: str, requested_scopes: tuple[str, ...] = ()) -> str:
+    async def vendor_credential(user_id: str, server: MCPServer, requested_scopes: tuple[str, ...] = ()) -> str:
         return "present"
 
     described: Final = await _describe_page(authorized, scoped_server=tracker, vendor=vendor_credential)
