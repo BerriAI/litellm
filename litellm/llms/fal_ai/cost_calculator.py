@@ -149,8 +149,8 @@ def _resolution_cost_per_image(entry: Mapping[str, object] | None, resolution: o
     resolution_key: Final = _resolution_key(resolution)
     if entry is None or resolution_key is None:
         return None
-    cost: Final = entry.get(f"output_cost_per_image_{resolution_key}")
-    return float(cost) if isinstance(cost, (int, float)) else None
+    costs: Final = (entry.get(f"output_cost_per_image_{key}") for key in (resolution_key, resolution_key.upper()))
+    return next((float(cost) for cost in costs if isinstance(cost, (int, float))), None)
 
 
 def _billable_units(response: object) -> float | None:

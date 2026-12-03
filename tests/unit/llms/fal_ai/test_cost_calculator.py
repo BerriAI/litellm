@@ -297,6 +297,20 @@ def test_passthrough_trellis_2_resolution_picks_keyed_tier(resolution):
     )
 
 
+@pytest.mark.parametrize(
+    "model",
+    ["blackforestlabs/flux-3.1/text-to-image", "blackforestlabs/flux-3.1/fast/edit-image"],
+)
+@pytest.mark.parametrize("resolution", ["1k", "2k", "4k"])
+def test_passthrough_lowercase_resolution_picks_uppercase_keyed_tier(model, resolution):
+    entry = litellm.model_cost[f"fal_ai/{model}"]
+    assert entry["output_cost_per_image_4K"] > entry["output_cost_per_image_2K"] > entry["output_cost_per_image_1K"]
+    assert (
+        fal_ai_passthrough_cost(model, {"resolution": resolution})
+        == entry[f"output_cost_per_image_{resolution.upper()}"]
+    )
+
+
 def test_passthrough_trellis_2_without_resolution_falls_back_to_default_rate():
     assert (
         fal_ai_passthrough_cost("fal-ai/trellis-2", {"image_url": "https://a"})
