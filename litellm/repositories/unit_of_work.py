@@ -37,6 +37,7 @@ _SPEND_RESET_SET: Final = (
 )
 _SPEND_RESET_WHERE: Final = (
     " AND budget_reset_at IS NOT DISTINCT FROM $4::timestamp"
+    # IS NOT DISTINCT FROM matches a row with no max_budget, which the tolerance compare cannot (NULL <= x is NULL)
     " AND (max_budget IS NOT DISTINCT FROM $6::text::double precision"
     " OR ABS(max_budget - $6::text::double precision) <= $7::text::double precision)"
     " AND budget_duration IS NOT DISTINCT FROM $8::text"
