@@ -22,6 +22,14 @@ pub enum Companion {
 pub enum PythonEnforced {
     #[strum(serialize = "general_settings.maximum_spend_logs_retention_period")]
     SpendLogsRetentionPeriod,
+    #[strum(serialize = "general_settings.maximum_autorouter_session_retention_period")]
+    AutorouterSessionRetentionPeriod,
+    #[strum(serialize = "general_settings.maximum_health_check_retention_period")]
+    HealthCheckRetentionPeriod,
+    #[strum(serialize = "general_settings.maximum_daily_tag_spend_retention_period")]
+    DailyTagSpendRetentionPeriod,
+    #[strum(serialize = "general_settings.maximum_spend_logs_size")]
+    SpendLogsSize,
 }
 
 /// What enforces a [`PythonEnforced`] setting, and how far porting it to Rust has come.
@@ -39,17 +47,35 @@ const SPEND_LOG_CLEANUP: Enforcement = Enforcement {
 impl PythonEnforced {
     pub const fn enforcement(self) -> Enforcement {
         match self {
-            Self::SpendLogsRetentionPeriod => SPEND_LOG_CLEANUP,
+            Self::SpendLogsRetentionPeriod
+            | Self::AutorouterSessionRetentionPeriod
+            | Self::HealthCheckRetentionPeriod
+            | Self::DailyTagSpendRetentionPeriod
+            | Self::SpendLogsSize => SPEND_LOG_CLEANUP,
         }
     }
 
-    /// A `null` retention asks Python for nothing, as `_wants_retention_job` reads it.
+    /// A `null` asks Python for nothing, as `_wants_cleanup_jobs` reads it. A size starts the
+    /// retention job under `maximum_spend_logs_cleanup_cron` and its own size check job without it.
     const fn is_set(self, config: &Config) -> bool {
+        let settings = &config.general_settings;
         match self {
-            Self::SpendLogsRetentionPeriod => matches!(
-                config.general_settings.maximum_spend_logs_retention_period,
+            Self::SpendLogsRetentionPeriod => {
+                matches!(settings.maximum_spend_logs_retention_period, Some(Some(_)))
+            }
+            Self::AutorouterSessionRetentionPeriod => matches!(
+                settings.maximum_autorouter_session_retention_period,
                 Some(Some(_))
             ),
+            Self::HealthCheckRetentionPeriod => matches!(
+                settings.maximum_health_check_retention_period,
+                Some(Some(_))
+            ),
+            Self::DailyTagSpendRetentionPeriod => matches!(
+                settings.maximum_daily_tag_spend_retention_period,
+                Some(Some(_))
+            ),
+            Self::SpendLogsSize => matches!(settings.maximum_spend_logs_size, Some(Some(_))),
         }
     }
 
@@ -132,6 +158,39 @@ mod tests {
     )]
     #[case::null_asks_for_nothing(
         "general_settings:\n  maximum_spend_logs_retention_period: null\n",
+        vec![]
+    )]
+    #[case::the_autorouter_session_period(
+        "general_settings:\n  maximum_autorouter_session_retention_period: 7d\n",
+        vec![PythonEnforced::AutorouterSessionRetentionPeriod]
+    )]
+    #[case::the_health_check_period(
+        "general_settings:\n  maximum_health_check_retention_period: 7\n",
+        vec![PythonEnforced::HealthCheckRetentionPeriod]
+    )]
+    #[case::the_daily_tag_spend_period(
+        "general_settings:\n  maximum_daily_tag_spend_retention_period: 30d\n",
+        vec![PythonEnforced::DailyTagSpendRetentionPeriod]
+    )]
+    #[case::a_size_checked_on_its_own_interval(
+        "general_settings:\n  maximum_spend_logs_size: 10GB\n",
+        vec![PythonEnforced::SpendLogsSize]
+    )]
+    #[case::a_size_checked_on_the_cleanup_cron(
+        "general_settings:\n  maximum_spend_logs_size: 1073741824\n  maximum_spend_logs_cleanup_cron: 0 3 * * *\n",
+        vec![PythonEnforced::SpendLogsSize]
+    )]
+    #[case::every_trigger_null(
+        "general_settings:\n  maximum_autorouter_session_retention_period: null\n  \
+         maximum_health_check_retention_period: null\n  maximum_daily_tag_spend_retention_period: null\n  \
+         maximum_spend_logs_size: null\n",
+        vec![]
+    )]
+    #[case::settings_that_only_tune_a_cleanup_start_none(
+        "general_settings:\n  maximum_spend_logs_cleanup_cron: 0 3 * * *\n  \
+         maximum_spend_logs_cleanup_target_size: 5GB\n  maximum_spend_logs_size_check_interval: 1h\n  \
+         maximum_spend_logs_cleanup_batch_size: 1000\n  maximum_spend_logs_cleanup_batch_timeout: 30\n  \
+         maximum_spend_logs_cleanup_max_batches: 10\n  maximum_spend_logs_cleanup_run_budget: 600\n",
         vec![]
     )]
     #[case::audit_logs_only_routes_python_serves_write(

@@ -165,6 +165,13 @@ pub enum RetentionPeriod {
     Text(String),
 }
 
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq)]
+#[serde(untagged)]
+pub enum StorageSize {
+    Bytes(i64),
+    Text(String),
+}
+
 #[serde_as]
 #[derive(Clone, Debug, Deserialize)]
 #[serde(default)]
@@ -208,6 +215,14 @@ pub struct GeneralSettings {
     pub maximum_spend_logs_retention_period: Option<Option<RetentionPeriod>>,
     #[serde(default, with = "serde_with::rust::double_option")]
     pub maximum_spend_logs_retention_interval: Option<Option<String>>,
+    #[serde(default, with = "serde_with::rust::double_option")]
+    pub maximum_autorouter_session_retention_period: Option<Option<RetentionPeriod>>,
+    #[serde(default, with = "serde_with::rust::double_option")]
+    pub maximum_health_check_retention_period: Option<Option<RetentionPeriod>>,
+    #[serde(default, with = "serde_with::rust::double_option")]
+    pub maximum_daily_tag_spend_retention_period: Option<Option<RetentionPeriod>>,
+    #[serde(default, with = "serde_with::rust::double_option")]
+    pub maximum_spend_logs_size: Option<Option<StorageSize>>,
     pub forward_client_headers_to_llm_api: Option<bool>,
     pub cancel_on_disconnect: Option<bool>,
     pub infer_model_from_keys: Option<bool>,
@@ -295,6 +310,10 @@ impl Default for GeneralSettings {
             store_prompts_in_spend_logs: None,
             maximum_spend_logs_retention_period: None,
             maximum_spend_logs_retention_interval: None,
+            maximum_autorouter_session_retention_period: None,
+            maximum_health_check_retention_period: None,
+            maximum_daily_tag_spend_retention_period: None,
+            maximum_spend_logs_size: None,
             forward_client_headers_to_llm_api: None,
             cancel_on_disconnect: None,
             infer_model_from_keys: None,

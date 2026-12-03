@@ -28,10 +28,18 @@ const STORE_MODEL_IN_DB: &str = "store_model_in_db";
 const UI_SETTINGS: &str = "ui_settings";
 /// The `general_settings` keys the config types do not name that the Rust app honors.
 /// `require_key_mcp_access_defined` only shapes which MCP servers a key reaches, which `admit` never admits.
-const HONORED_GENERAL_SETTINGS: [&str; 3] = [
+/// The spend log cleanup keys only tune the jobs a `PythonEnforced` setting starts.
+const HONORED_GENERAL_SETTINGS: [&str; 10] = [
     "supported_db_objects",
     "encryption_algorithm",
     "require_key_mcp_access_defined",
+    "maximum_spend_logs_cleanup_cron",
+    "maximum_spend_logs_cleanup_target_size",
+    "maximum_spend_logs_size_check_interval",
+    "maximum_spend_logs_cleanup_batch_size",
+    "maximum_spend_logs_cleanup_batch_timeout",
+    "maximum_spend_logs_cleanup_max_batches",
+    "maximum_spend_logs_cleanup_run_budget",
 ];
 
 /// The `litellm_settings` keys a variable can fill, as `Config::with_environment` layers them.
@@ -239,8 +247,8 @@ fn set_by_its_variable(config: &Config) -> bool {
 /// crate reads either format. The JWT settings shape only a caller whose token is a JWT, and the public routes only one
 /// who sends no key. `allowed_ips`, `use_x_forwarded_for` and `allowed_routes` are
 /// `middleware::request_allowlist`, and `head::forwarded_for` names the address the Rust app
-/// cannot resolve as Python does. The spend log retention period is [`unenforced`], and its
-/// interval only times the cleanup the period starts.
+/// cannot resolve as Python does. The settings that start the spend log cleanup jobs are
+/// [`unenforced`], and the interval and the `maximum_spend_logs_cleanup_*` keys only tune those jobs.
 fn general(config: &Config) -> impl Iterator<Item = Box<str>> + '_ {
     let GeneralSettings {
         master_key: _,
@@ -288,6 +296,10 @@ fn general(config: &Config) -> impl Iterator<Item = Box<str>> + '_ {
         store_prompts_in_spend_logs,
         maximum_spend_logs_retention_period: _,
         maximum_spend_logs_retention_interval: _,
+        maximum_autorouter_session_retention_period: _,
+        maximum_health_check_retention_period: _,
+        maximum_daily_tag_spend_retention_period: _,
+        maximum_spend_logs_size: _,
         forward_client_headers_to_llm_api,
         cancel_on_disconnect,
         infer_model_from_keys,
@@ -980,7 +992,9 @@ mod tests {
     const PYTHON_ENFORCED: &str = "general_settings:\n  maximum_spend_logs_retention_period: 0\n  \
                                    maximum_spend_logs_retention_interval: 1d\n";
 
-    const NOTHING_TO_ENFORCE: &str = "general_settings:\n  maximum_spend_logs_retention_interval: 1d\n\
+    const NOTHING_TO_ENFORCE: &str = "general_settings:\n  maximum_spend_logs_retention_interval: 1d\n  \
+                                      maximum_spend_logs_cleanup_cron: 0 3 * * *\n  \
+                                      maximum_spend_logs_cleanup_target_size: 5GB\n\
                                       litellm_settings:\n  store_audit_logs: true\n";
 
     #[rstest]
