@@ -2,8 +2,8 @@
 that fail after auth but before the route handler runs (e.g. /model/new
 TypeError or RequestValidationError)."""
 
-import logging
 import asyncio
+import logging
 from collections.abc import Callable
 from typing import Final
 
@@ -255,18 +255,32 @@ def test_openai_exception_handler_closes_span(
     assert request.state.parent_otel_span is None
 
 
-def test_openai_exception_handler_leaves_a_span_ended_by_the_failure_hook_alone(
+@pytest.mark.parametrize(
+    ("handler", "exc", "status"),
+    [
+        (
+            openai_exception_handler,
+            ProxyException(message="Rejected by pre-call hook", type="bad_request_error", param=None, code=400),
+            400,
+        ),
+        (otel_request_validation_exception_handler, RequestValidationError(errors=[]), 422),
+    ],
+    ids=["proxy_exception", "request_validation"],
+)
+def test_exception_handler_leaves_a_span_ended_by_the_failure_hook_alone(
     wired_otel: InMemorySpanExporter,
     otel_with_exporter,
     server_span_factory: Callable[[str], object],
     user_api_key_dict_factory,
     caplog: pytest.LogCaptureFixture,
+    handler,
+    exc: ProxyException | RequestValidationError,
+    status: int,
 ) -> None:
     otel, _ = otel_with_exporter
     path: Final = "/chat/completions"
     span: Final = server_span_factory(path)
     request: Final = _fake_request(parent_otel_span=span, path=path)
-    exc: Final = ProxyException(message="Rejected by pre-call hook", type="bad_request_error", param=None, code=400)
     asyncio.run(
         otel.async_post_call_failure_hook(
             request_data={}, original_exception=exc, user_api_key_dict=user_api_key_dict_factory(span)
@@ -275,8 +289,8 @@ def test_openai_exception_handler_leaves_a_span_ended_by_the_failure_hook_alone(
     caplog.clear()
 
     with caplog.at_level(logging.WARNING, logger="opentelemetry"):
-        response: Final = asyncio.run(openai_exception_handler(request, exc))
+        response: Final = asyncio.run(handler(request, exc))
 
-    assert response.status_code == 400
+    assert response.status_code == status
     assert [r.getMessage() for r in caplog.records if r.name.startswith("opentelemetry")] == []
     assert request.state.parent_otel_span is None
