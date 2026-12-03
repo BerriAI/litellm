@@ -5810,7 +5810,8 @@ def _called_tool_names(message: object) -> tuple[str, ...]:
 def original_bedrock_tool_names(tools: Iterable[object], messages: Iterable[object]) -> Mapping[str, str]:
     """Bedrock tool name -> caller's tool name, for the names this request's tools and history had to rename.
 
-    A name some declared tool is sent under unchanged is never renamed, and a declared tool wins over history.
+    A name some declared tool is sent under unchanged is never renamed, a declared tool wins over history, and a later
+    history call wins over an earlier one.
     """
     declared: Final = tuple(filter(None, map(_sent_and_declared_tool_name, tools)))
     sent_unchanged: Final = frozenset(sent for sent, name in declared if sent == name)

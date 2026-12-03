@@ -4905,6 +4905,18 @@ def _assistant_calling(name: str) -> ChatCompletionAssistantMessage:
             id="history-replayed-response-message",
         ),
         pytest.param(
+            [],
+            [_assistant_calling("get.weather"), _assistant_calling("get:weather")],
+            {"get_weather": "get:weather"},
+            id="latest-history-call-wins",
+        ),
+        pytest.param(
+            [],
+            [_assistant_calling("get:weather"), _assistant_calling("get.weather")],
+            {"get_weather": "get.weather"},
+            id="latest-history-call-wins-reversed",
+        ),
+        pytest.param(
             [_weather_function("get.weather")],
             [_assistant_calling("get:weather")],
             {"get_weather": "get.weather"},
