@@ -189,7 +189,7 @@ async fn world(case: &str, cause: Cause) -> World {
 async fn causes(rig: &Rig) -> Vec<String> {
     let rows = sqlx::query!(
         r#"SELECT routing_decision AS "decision!" FROM spend_events
-           WHERE kind = 'usage' AND origin = 'user' ORDER BY created_at"#
+           WHERE kind = 'usage' AND origin = 'user' ORDER BY event_at"#
     )
     .fetch_all(&rig.stack.fx.h.pool)
     .await

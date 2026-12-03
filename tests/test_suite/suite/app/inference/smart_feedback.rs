@@ -231,7 +231,7 @@ struct World {
 }
 
 async fn open(case: &str, limits: RetentionLimits) -> World {
-    let rig = Rig::open(case, Setup::default()).await;
+    let mut rig = Rig::open(case, Setup::default()).await;
     for (name, tier) in [("weak", 1), ("strong", 3)] {
         let group = rig
             .group_granted(name, ModelGroupKind::Exact, GroupPolicy::default(), true)

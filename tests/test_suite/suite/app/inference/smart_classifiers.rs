@@ -496,7 +496,7 @@ async fn a_model_classifier_without_classifier_calls_wired_is_unavailable() {
 #[tokio::test]
 async fn classifier_subcall_is_booked_as_router_classifier_with_one_attempt() {
     bounded(async {
-        let rig = open(
+        let mut rig = open(
             "inf_cx_real_subcall",
             profile(json!({ "classifier_type": "llm", "classifier_fallback": "heuristic" })),
             None,
