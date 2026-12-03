@@ -7,10 +7,10 @@ use axum::Router;
 use http::{Method, StatusCode};
 use litellm_api_http::admin::extract::AdminAuthority;
 use litellm_api_http::admin::{
-    agent_identity, router_insight, router_profiles, subscription_accounts,
+    agent_identity, router_insight, router_profiles, shadow_evals, subscription_accounts,
 };
 use litellm_api_http::session::PublicEdge;
-use litellm_app::UlidGen;
+use litellm_app::{SystemClock, UlidGen};
 use litellm_app::agents::identity::{AgentIdentityAdmin, TrustedProviders};
 use litellm_app::identity::directory::LoadedProvider;
 use litellm_app::license::{Gate, GateCounters};
@@ -18,6 +18,7 @@ use litellm_app::platform::subscription_accounts::SubscriptionAccountAdmin;
 use litellm_app::router::smart::adaptive::AdaptiveAccumulator;
 use litellm_app::router::smart::admin::RouterProfileAdmin;
 use litellm_app::router::smart::insight::RouterProfileInsight;
+use litellm_app::router::smart::shadow_evals::ShadowEvalAdmin;
 use litellm_domain::authz::Role;
 use litellm_domain::identity::mapping::RoleSync;
 use litellm_domain::identity::provider::{
@@ -30,6 +31,7 @@ use litellm_infra_postgres::agent_identities::PgAgentIdentityRepo;
 use litellm_infra_postgres::idempotency::PgIdempotencyRepo;
 use litellm_infra_postgres::ids::to_uuid;
 use litellm_infra_postgres::license::PgLicenseRepo;
+use litellm_infra_postgres::shadow_evals::PgShadowEvalAdminRepo;
 use litellm_infra_postgres::smart_insight::PgSmartInsightRepo;
 use litellm_infra_postgres::subscription_accounts::PgSubscriptionAdminRepo;
 use litellm_ports::identity::ProviderRow;
@@ -72,7 +74,13 @@ pub(super) fn routes<Au: AdminAuthority>(base: &Base, auth: Au, edge: PublicEdge
         Arc::new(AdaptiveAccumulator::default()),
         base.license.clone(),
     ));
+    let shadow = Arc::new(ShadowEvalAdmin::new(
+        PgShadowEvalAdminRepo::new(&base.pools),
+        UlidGen,
+        SystemClock,
+    ));
     router_profiles::router(auth.clone(), profiles, edge.clone())
+        .merge(shadow_evals::router(auth.clone(), shadow, edge.clone()))
         .merge(router_insight::router(auth.clone(), insight, edge.clone()))
         .merge(subscription_accounts::router(
             auth.clone(),
@@ -1850,5 +1858,161 @@ async fn benchmarks_sum_the_days_of_the_window_per_router_group() {
     let anonymous = super::Req::new(Method::GET, &format!("{PROFILES}/{mine}/benchmarks"))
         .send(&rig.app)
         .await;
+    assert_eq!(anonymous.status(), StatusCode::UNAUTHORIZED);
+}
+
+const SHADOW: &str = "/admin/v1/shadow-evals";
+
+/// A smart router group of `owner` over a fresh adaptive profile.
+async fn smart_router(rig: &AdminRig, owner: Option<OrgId>, name: &str) -> Ulid {
+    let profile = stored_profile(rig, owner, name, "adaptive").await;
+    let id = Ulid::new();
+    sqlx::query!(
+        "INSERT INTO model_groups (id, owner_org, name, kind, router_profile_id)
+         VALUES ($1, $2, $3, 'smart_router', $4)",
+        to_uuid(id),
+        owner.map(|o| to_uuid(o.ulid())),
+        name,
+        to_uuid(profile),
+    )
+    .execute(&rig.base.pool)
+    .await
+    .unwrap();
+    id
+}
+
+async fn team_of(rig: &AdminRig, org: OrgId) -> litellm_domain::ids::TeamId {
+    let id = Ulid::new();
+    sqlx::query!(
+        "INSERT INTO teams (id, org_id, name) VALUES ($1, $2, 'shadow-team')",
+        to_uuid(id),
+        to_uuid(org.ulid()),
+    )
+    .execute(&rig.base.pool)
+    .await
+    .unwrap();
+    litellm_domain::ids::TeamId::new(id)
+}
+
+fn start_body(router: &str, team: litellm_domain::ids::TeamId) -> Value {
+    json!({
+        "router_names": [router],
+        "team_ids": [team.to_string()],
+        "shadow_percentage": "5",
+    })
+}
+
+/// `POST /auto_router/shadow_eval/start`, `.../{job_id}/stop` at `/admin/v1/shadow-evals`: a leg
+/// holds its target until stopped, its funnel row and its hard budget account exist from the
+/// start, and a second start for the same target and direction is 409.
+#[tokio::test]
+async fn shadow_eval_start_holds_the_target_until_stop_and_creates_the_budget_account() {
+    let rig = AdminRig::new("shadow_start_stop").await;
+    let (admin, _) = platform(&rig).await;
+    smart_router(&rig, None, "auto").await;
+    let team = rig.base.team;
+    let (status, job) = post_plain(&rig, &admin, SHADOW, &start_body("auto", team)).await;
+    assert_eq!(status, StatusCode::CREATED, "{job}");
+    assert_eq!(job["direction"], "forward");
+    assert_eq!(job["legs"][0]["funnel"]["withheld"], 0);
+    assert_eq!(job["legs"][0]["max_budget"], "10");
+    let budget = sqlx::query_scalar!(
+        r#"SELECT hard_limit AS "hard!: rust_decimal::Decimal" FROM budget_accounts
+           WHERE scope_kind = 'shadow_eval_job'"#
+    )
+    .fetch_one(&rig.base.pool)
+    .await
+    .unwrap();
+    assert_eq!(budget, rust_decimal::Decimal::from(10));
+
+    let (status, _) = post_plain(&rig, &admin, SHADOW, &start_body("auto", team)).await;
+    assert_eq!(status, StatusCode::CONFLICT, "the target already has an active leg");
+    let id = job["id"].as_str().unwrap();
+    let (status, stopped) = post_plain(&rig, &admin, &format!("{SHADOW}/{id}/stop"), &json!({})).await;
+    assert_eq!(status, StatusCode::OK, "{stopped}");
+    assert_eq!(stopped["active"], false);
+    let (status, _) = post_plain(&rig, &admin, SHADOW, &start_body("auto", team)).await;
+    assert_eq!(status, StatusCode::CREATED, "a stopped leg frees its target");
+}
+
+/// The start rules: an unknown router, a router as judge, the refused `max_turns`, and a reverse
+/// job without a baseline are 422, and nothing is written.
+#[tokio::test]
+async fn shadow_eval_start_refuses_invalid_requests_without_writing() {
+    let rig = AdminRig::new("shadow_start_invalid").await;
+    let (admin, _) = platform(&rig).await;
+    smart_router(&rig, None, "auto").await;
+    smart_router(&rig, None, "other-router").await;
+    let team = rig.base.team;
+    let base = start_body("auto", team);
+    let with = |key: &str, value: Value| {
+        let mut body = base.clone();
+        body[key] = value;
+        body
+    };
+    for (what, body) in [
+        ("unknown router", with("router_names", json!(["nope"]))),
+        ("judge is a router", with("judge_model", json!("other-router"))),
+        ("max_turns", with("max_turns", json!(5))),
+        ("reverse without baseline", with("direction", json!("reverse"))),
+        ("percentage", with("shadow_percentage", json!("0"))),
+        ("unknown team", with("team_ids", json!([litellm_domain::ids::TeamId::new(Ulid::new()).to_string()]))),
+    ] {
+        let (status, reply) = post_plain(&rig, &admin, SHADOW, &body).await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{what}: {reply}");
+    }
+    let written = sqlx::query_scalar!(r#"SELECT count(*) AS "n!" FROM shadow_eval_jobs"#)
+        .fetch_one(&rig.base.pool)
+        .await
+        .unwrap();
+    assert_eq!(written, 0);
+}
+
+/// RBAC and visible scope: a gateway-wide router is the platform's; an organization's router is
+/// its administrator's and its targets must belong to the organization; another organization's
+/// administrator and the platform's jobs stay out of reach.
+#[tokio::test]
+async fn shadow_eval_access_follows_the_router_owner_and_the_visible_scope() {
+    let rig = AdminRig::new("shadow_rbac").await;
+    let (admin, _) = platform(&rig).await;
+    let oa = org_admin(&rig).await;
+    let org = rig.base.org;
+    let other = second_org(&rig).await;
+    smart_router(&rig, None, "global-auto").await;
+    smart_router(&rig, Some(org), "private-auto").await;
+    let own_team = rig.base.team;
+    let foreign_team = team_of(&rig, other).await;
+
+    let (status, _) = post_plain(&rig, &oa, SHADOW, &start_body("global-auto", own_team)).await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "a gateway-wide router is the platform's");
+    let mut body = start_body("private-auto", foreign_team);
+    body["org_id"] = json!(org.to_string());
+    let (status, _) = post_plain(&rig, &oa, SHADOW, &body).await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "a target of another organization");
+    let mut own = start_body("private-auto", own_team);
+    own["org_id"] = json!(org.to_string());
+    let (status, mine) = post_plain(&rig, &oa, SHADOW, &own).await;
+    assert_eq!(status, StatusCode::CREATED, "{mine}");
+
+    let (status, theirs) =
+        post_plain(&rig, &admin, SHADOW, &start_body("global-auto", foreign_team)).await;
+    assert_eq!(status, StatusCode::CREATED, "{theirs}");
+    let platform_id = theirs["id"].as_str().unwrap();
+    let (status, _, _) = get(&rig, &oa, &format!("{SHADOW}/{platform_id}")).await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "the platform's job is out of the org's reach");
+    let (status, _) =
+        post_plain(&rig, &oa, &format!("{SHADOW}/{platform_id}/stop"), &json!({})).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    let (_, list, _) = get(&rig, &oa, SHADOW).await;
+    let ids: Vec<&str> = list["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|job| job["id"].as_str().unwrap())
+        .collect();
+    assert_eq!(ids, [mine["id"].as_str().unwrap()], "only the organization's own job");
+    let (_, all, _) = get(&rig, &admin, SHADOW).await;
+    assert_eq!(all["items"].as_array().unwrap().len(), 2);
+    let anonymous = super::Req::new(Method::GET, SHADOW).send(&rig.app).await;
     assert_eq!(anonymous.status(), StatusCode::UNAUTHORIZED);
 }

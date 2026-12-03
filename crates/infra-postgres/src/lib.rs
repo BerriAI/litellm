@@ -93,6 +93,7 @@ pub mod search_tools;
 pub mod seed;
 pub mod settings;
 pub mod skills;
+pub mod shadow_evals;
 pub mod smart_insight;
 pub mod smart_rollups;
 pub mod snapshot;

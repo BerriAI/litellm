@@ -67,6 +67,7 @@ pub mod routing;
 pub mod sandbox;
 pub mod search_tools;
 pub mod settings;
+pub mod shadow_evals;
 pub mod skills;
 pub mod spend;
 pub mod subscription_accounts;
