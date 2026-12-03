@@ -30,6 +30,7 @@ import litellm
 from litellm._internal_context import with_service_target
 from litellm._logging import verbose_proxy_logger
 from litellm._uuid import uuid
+from litellm.integrations.lens.policy import LENS_USER_PRIVACY_FIELDS
 from litellm.litellm_core_utils.core_helpers import as_str_mapping, attribute_or_none, require_get
 from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler
 from litellm.models.team import BudgetLimitEntry
@@ -158,6 +159,7 @@ _LOCK_ALL_USERS_SQL: Final = (
     'SELECT 1 AS locked FROM "LiteLLM_UserTable" WHERE TRUE ORDER BY user_id COLLATE "C" FOR UPDATE'
 )
 _LOCK_USER_ROLLOVER_SQL: Final = 'SELECT max_budget, rollover_max_budget, budget_duration FROM "LiteLLM_UserTable" WHERE user_id = $1::text FOR UPDATE'
+_LOCK_USER_METADATA_SQL: Final = 'SELECT metadata FROM "LiteLLM_UserTable" WHERE user_id = $1::text FOR UPDATE'
 
 
 @with_config(ConfigDict(extra="allow", strict=True))
@@ -646,6 +648,7 @@ async def new_user(
     if data.auto_create_key and actor is not None:
         validated_customer_key_metadata(data.metadata, None, actor)
     try:
+        reject_user_lens_privacy_metadata(attribute_or_none(data, "metadata"))
         enforce_user_semantic_cache_admin(user_api_key_dict, attribute_or_none(data, "metadata"), None)
         from litellm.proxy.proxy_server import _license_check, prisma_client
 
@@ -1704,6 +1707,12 @@ async def _invalidate_cached_user_entitlement(user_id: str | None, object_permis
     await evict_and_broadcast(cache_keys=keys, user_api_key_cache=user_api_key_cache)
 
 
+def reject_user_lens_privacy_metadata(metadata: object) -> None:
+    fields: Final = as_str_mapping(metadata)
+    if fields is not None and LENS_USER_PRIVACY_FIELDS.intersection(fields):
+        raise HTTPException(400, "Use the Lens privacy endpoints to change Lens user privacy settings.")
+
+
 async def _write_user_update(
     prisma_client: "PrismaClient",
     user_id: str,
@@ -1711,12 +1720,13 @@ async def _write_user_update(
     original: LiteLLM_UserTable | None,
 ) -> Mapping[str, object] | None:
     changes_rollover: Final = bool(data.keys() & ROLLOVER_BUDGET_FIELDS)
-    if "budget_limits" not in data and not changes_rollover:
+    updates_metadata: Final = "metadata" in data
+    if "budget_limits" not in data and not changes_rollover and not updates_metadata:
         return cast(  # cast-ok: the user branch returns a user_id/data dictionary
             "Mapping[str, object] | None",
             await prisma_client.update_data(user_id=user_id, data=data, table_name="user"),
         )
-    if data.keys() & ROLLOVER_BUDGET_FIELDS == {"max_budget"} and "budget_limits" not in data:
+    if data.keys() & ROLLOVER_BUDGET_FIELDS == {"max_budget"} and "budget_limits" not in data and not updates_metadata:
         uncapped: Final = await _user_table(prisma_client).update(
             where={"user_id": user_id, "rollover_max_budget": None}, data=prisma_client.jsonify_object(data)
         )
@@ -1727,12 +1737,34 @@ async def _write_user_update(
         if changes_rollover:
             rows: Final = await lock_tx.query_raw(_LOCK_USER_ROLLOVER_SQL, user_id)
             validate_rollover_budget_patch(data, rows[0] if rows else {})
+        metadata_rows: Final = await lock_tx.query_raw(_LOCK_USER_METADATA_SQL, user_id) if updates_metadata else ()
+        current_metadata: Final = as_str_mapping(metadata_rows[0].get("metadata")) if metadata_rows else None
+        preserved_privacy: Final = {
+            flag: current_metadata[flag]
+            for flag in LENS_USER_PRIVACY_FIELDS
+            if current_metadata is not None and flag in current_metadata
+        }
+        write_data: Final = (
+            {
+                **data,
+                "metadata": {
+                    **{
+                        k: v
+                        for k, v in (as_str_mapping(data.get("metadata")) or {}).items()
+                        if k not in LENS_USER_PRIVACY_FIELDS
+                    },
+                    **preserved_privacy,
+                },
+            }
+            if updates_metadata
+            else data
+        )
         rebased: Final = await rebase_budget_limits_update(
             lock_tx,
             "LiteLLM_UserTable",
             user_id,
             original.budget_limits if original is not None else None,
-            prisma_client.jsonify_object(data),
+            prisma_client.jsonify_object(write_data),
         )
         row: Final = await user_tx_db(transaction).upsert(
             where={"user_id": user_id}, data={"create": rebased, "update": rebased}
@@ -1782,6 +1814,7 @@ async def _update_single_user_helper(
         existing_user_row = await _user_table(prisma_client).find_first(where={"user_email": user_request.user_email})
 
     _check_user_update_authz(user_request, user_api_key_dict, existing_user_row)
+    reject_user_lens_privacy_metadata(attribute_or_none(user_request, "metadata"))
 
     if existing_user_row is not None:
         existing_user_row = LiteLLM_UserTable.model_validate(existing_user_row.model_dump(exclude_none=True))
@@ -1855,6 +1888,12 @@ async def _update_single_user_helper(
         non_default_values=non_default_values,
         existing_metadata=existing_metadata or {},
     )
+    if (
+        existing_user_row is not None
+        and "metadata" not in user_request.model_fields_set
+        and non_default_values.get("metadata") == existing_metadata
+    ):
+        non_default_values.pop("metadata", None)
 
     # Reject NaN/±inf spend before it can reach the DB / spend counter.
     validate_finite_spend(non_default_values.get("spend"))

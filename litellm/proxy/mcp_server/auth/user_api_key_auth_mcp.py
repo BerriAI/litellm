@@ -22,6 +22,7 @@ import litellm
 from litellm._internal_context import with_service_target
 from litellm._logging import verbose_logger
 from litellm.constants import MCP_ALL_TOOLS_WILDCARD, MCP_PEEKED_BODY_SCOPE_KEY
+from litellm.integrations.lens.policy import lens_user_opted_out
 from litellm.mcp_client.client import strip_auth_scheme
 from litellm.proxy._types import (
     UI_TEAM_ID,
@@ -1499,6 +1500,7 @@ class MCPRequestHandler:
         # Server-only marker, set AFTER construction: the before-validator strips it from any validated
         # input, so caller-supplied data (key metadata, JWT claims) can never forge it.
         admitted.mcp_admitted_user_subject = True
+        admitted.set_lens_user_collection_allowed(not lens_user_opted_out(user_object.metadata))
         admitted.requires_fresh_policy = requires_fresh_policy
         # Carry each granting team's per-server mcp_rpm_limit: this subject reaches servers through
         # several teams under its own identity, so without this a cross-team user outruns every team's

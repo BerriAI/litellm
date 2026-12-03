@@ -17,7 +17,16 @@ from typing import (
 from urllib.parse import urlparse
 
 from fastapi import APIRouter, Body, Depends, File, HTTPException, UploadFile
-from pydantic import BaseModel, ConfigDict, JsonValue, TypeAdapter, ValidationError, create_model, field_validator
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    JsonValue,
+    StrictBool,
+    TypeAdapter,
+    ValidationError,
+    create_model,
+    field_validator,
+)
 from pydantic.fields import FieldInfo, PydanticUndefined
 from typing_extensions import NotRequired, ReadOnly, TypedDict
 
@@ -305,6 +314,11 @@ class UISettings(LiteLLMBaseModel):
         description="Prevents Team Admins from deleting users from the teams they manage. Useful for SCIM provisioning where team membership is defined externally.",
     )
 
+    allow_lens_self_opt_out: StrictBool = Field(
+        default=False,
+        description="Allow dashboard users to change their own Lens collection preference.",
+    )
+
     enabled_ui_pages_internal_users: list[str] | None = Field(
         default=None,
         description="List of page keys that internal users (non-admins) can see in the UI sidebar. If not set, all pages are visible based on role permissions.",
@@ -442,6 +456,7 @@ ALLOWED_UI_SETTINGS_FIELDS: Final = {
     "usage_default_time_range",
     "disable_model_add_for_internal_users",
     "disable_team_admin_delete_team_user",
+    "allow_lens_self_opt_out",
     "enabled_ui_pages_internal_users",
     "require_auth_for_public_ai_hub",
     "allow_public_health_readiness_details",
@@ -1851,6 +1866,18 @@ async def update_mcp_tool_search_settings(
 
 UI_SETTINGS_CACHE_KEY: Final = "ui_settings:settings_dict"
 UI_SETTINGS_CACHE_TTL: Final = 600  # 10 minutes
+
+
+@with_service_target(CONFIG_PARAMS_TARGET)
+async def lens_self_opt_out_allowed(prisma_client: object) -> bool:
+    record: Final = await _ui_settings_db(UISettingsRepository(prisma_client, use_writer=True)).find_unique(
+        where={"id": "ui_settings"}
+    )
+    if record is None:
+        return False
+    stored: Final = record.ui_settings
+    parsed: Final = _UI_SETTINGS_OBJECT.validate_json(stored) if isinstance(stored, str) else stored
+    return parsed is not None and parsed.get("allow_lens_self_opt_out") is True
 
 
 @with_service_target(CONFIG_PARAMS_TARGET)

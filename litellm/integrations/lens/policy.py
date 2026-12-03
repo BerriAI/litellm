@@ -4,11 +4,20 @@ from typing import Final
 
 from pydantic import BaseModel, ConfigDict, StrictBool, ValidationError
 
+from litellm.constants import LITELLM_PROXY_MASTER_KEY_ALIAS
 from litellm.litellm_core_utils.core_helpers import as_str_mapping
 from litellm.types.proxy.auth.user_api_key_auth import UserAPIKeyAuth
 
 LENS_ENABLED_METADATA_KEY: Final = "lens_enabled"
 LENS_LOGGING_POLICY_PARAM: Final = "_lens_logging_policy"
+LENS_USER_EXCLUDED: Final = "lens_admin_excluded"
+LENS_USER_OPTED_OUT: Final = "lens_self_opted_out"
+LENS_USER_PRIVACY_FIELDS: Final = frozenset((LENS_USER_EXCLUDED, LENS_USER_OPTED_OUT))
+
+
+def lens_user_opted_out(metadata: object) -> bool:
+    fields: Final = as_str_mapping(metadata)
+    return fields is not None and any(fields.get(flag) is True for flag in LENS_USER_PRIVACY_FIELDS)
 
 
 @dataclass(frozen=True, slots=True)
@@ -45,6 +54,8 @@ def _enabled_override(metadata: Mapping[str, object] | None) -> bool | None:
 
 
 def lens_logging_enabled(auth: UserAPIKeyAuth) -> bool:
+    if auth.user_id and auth.api_key != LITELLM_PROXY_MASTER_KEY_ALIAS and not auth.lens_user_collection_allowed:
+        return False
     authenticated: Final = _AuthMetadata.model_validate(auth)
     key_override: Final = _enabled_override(authenticated.metadata)
     if key_override is not None:

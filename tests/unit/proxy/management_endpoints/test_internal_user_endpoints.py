@@ -2640,7 +2640,10 @@ async def test_user_status_update_refreshes_cached_user(
     prisma_client: Final = mocker.MagicMock()
     prisma_client.db.litellm_usertable.find_first = mocker.AsyncMock(return_value=saved_user)
     prisma_client.get_data = mocker.AsyncMock(return_value=[saved_user])
-    prisma_client.update_data = mocker.AsyncMock(return_value={"user_id": saved_user.user_id, "data": saved_user})
+    transaction: Final = prisma_client.tx.return_value.__aenter__.return_value
+    transaction.query_raw = mocker.AsyncMock(return_value=[{"metadata": saved_user.metadata}])
+    transaction.litellm_usertable.upsert = mocker.AsyncMock(return_value=saved_user)
+    prisma_client.jsonify_object.side_effect = dict
     mocker.patch(
         "litellm.proxy.proxy_server.prisma_client", prisma_client
     )  # test-quality-ok: substitute the database dependency
@@ -2663,8 +2666,9 @@ async def test_user_status_update_refreshes_cached_user(
         user_api_key_dict=UserAPIKeyAuth(user_id="admin-spruce", user_role=LitellmUserRoles.PROXY_ADMIN),
     )
 
-    assert prisma_client.update_data.call_args.kwargs["user_id"] == saved_user.user_id
-    assert prisma_client.update_data.call_args.kwargs["data"]["metadata"] == (
+    written: Final = transaction.litellm_usertable.upsert.call_args.kwargs
+    assert written["where"] == {"user_id": saved_user.user_id}
+    assert written["data"]["update"]["metadata"] == (
         {"department": "engineering"} if active is None else {"scim_active": active}
     )
     assert await cache.async_get_cache(key=AuthObject.user(saved_user.user_id), model_type=LiteLLM_UserTable) is None

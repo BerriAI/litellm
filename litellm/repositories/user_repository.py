@@ -13,6 +13,7 @@ from typing import TYPE_CHECKING, Final, NamedTuple, Protocol
 
 from pydantic import BaseModel, ConfigDict, Json, JsonValue, TypeAdapter
 
+from litellm.integrations.lens.policy import LENS_USER_EXCLUDED, LENS_USER_PRIVACY_FIELDS
 from litellm.litellm_core_utils.core_helpers import require_attributes
 from litellm.models.user import LiteLLM_UserTable, SCIMPlaceholder
 from litellm.repositories import rust_database
@@ -27,6 +28,16 @@ if TYPE_CHECKING:
     from prisma import models as prisma_models
 
 _JSON_ENCODED_COLUMNS: Final = frozenset({"metadata", "model_spend", "model_max_budget", "budget_limits"})
+_SET_LENS_PRIVACY_FLAG_SQL: Final = """
+UPDATE "LiteLLM_UserTable"
+SET metadata = jsonb_set(
+    CASE WHEN jsonb_typeof(metadata) = 'object' THEN metadata ELSE '{}'::jsonb END,
+    ARRAY[$1::text], to_jsonb($3::boolean)
+), updated_at = NOW()
+WHERE user_id = $2
+RETURNING metadata
+"""
+_LENS_FLAG_ROWS: Final = TypeAdapter(tuple[dict[str, dict[str, JsonValue]], ...])
 
 _SHADOWING_PLACEHOLDERS_SQL: Final = """
 SELECT p.user_id AS placeholder_user_id,
@@ -105,7 +116,7 @@ class _UserDb(Protocol):
 class _UserTransaction(_UserDb, Protocol):
     async def execute_raw(self, query: str) -> int: ...
 
-    async def query_raw(self, query: str) -> object: ...
+    async def query_raw(self, query: str, *args: object) -> object: ...
 
 
 class _PrismaClientView(Protocol):
@@ -153,6 +164,29 @@ class UserRepository(BaseRepository[LiteLLM_UserTable]):
 
     async def find_by_id(self, id_value: str, id_field: str = "user_id") -> LiteLLM_UserTable | None:
         return await super().find_by_id(id_value, id_field)
+
+    async def list_lens_exclusions(self, cursor: str | None, limit: int) -> tuple[str, ...]:
+        from prisma import Json
+
+        rows: Final = await self.table.find_many(
+            take=limit,
+            where={
+                "metadata": {"path": [LENS_USER_EXCLUDED], "equals": Json(True)},
+                **({"user_id": {"gt": cursor}} if cursor is not None else {}),
+            },
+            order={"user_id": "asc"},
+        )
+        return tuple(row.user_id for row in rows)
+
+    async def set_lens_privacy_flag(self, flag: str, user_id: str, enabled: bool) -> Mapping[str, JsonValue] | None:
+        if flag not in LENS_USER_PRIVACY_FIELDS:
+            raise ValueError("Unknown Lens user privacy flag.")
+        client: Final = require_attributes(self._connected_client(), _PrismaClientView, "tx")
+        async with client.tx() as transaction:
+            rows: Final = _LENS_FLAG_ROWS.validate_python(
+                await transaction.query_raw(_SET_LENS_PRIVACY_FLAG_SQL, flag, user_id, enabled)
+            )
+        return rows[0]["metadata"] if rows else None
 
     async def resolve_for_auth(
         self,

@@ -40,6 +40,7 @@ from starlette.datastructures import UploadFile
 import litellm
 import litellm.proxy.proxy_server
 from litellm.integrations.custom_logger import CustomLogger
+from litellm.integrations.lens.policy import lens_logging_enabled
 from litellm._internal_context import current_request_parent_otel_span
 from litellm.proxy import utils as proxy_utils
 from litellm.caching.dual_cache import DualCache
@@ -3679,6 +3680,7 @@ async def test_centralized_common_checks_runs_for_standard_auth():
                 route="/chat/completions",
             )
             mock_checks.assert_awaited_once()
+            assert lens_logging_enabled(token) is False
     finally:
         for k, v in originals.items():
             setattr(_proxy_server_mod, k, v)
@@ -3718,6 +3720,17 @@ async def _run_checks_for_cached_user(db_user: LiteLLM_UserTable, token: UserAPI
     finally:
         for k, v in originals.items():
             setattr(_proxy_server_mod, k, v)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("metadata", "collect"), (({}, True), ({"lens_self_opted_out": True}, False)))
+async def test_centralized_checks_resolve_lens_policy_for_jwt_identity(
+    metadata: dict[str, bool], collect: bool
+) -> None:
+    user: Final = LiteLLM_UserTable(user_id="lens-jwt-owner", metadata=metadata)
+    auth: Final = UserAPIKeyAuth(user_id=user.user_id, jwt_claims={"sub": user.user_id}, metadata={"lens_enabled": True})
+    await _run_checks_for_cached_user(user, auth)
+    assert lens_logging_enabled(auth) is collect
 
 
 @pytest.mark.asyncio

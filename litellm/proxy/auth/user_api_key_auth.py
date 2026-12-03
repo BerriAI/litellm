@@ -36,6 +36,7 @@ from litellm.constants import (
     LITELLM_PROXY_BUDGET_NAME,
     MODEL_GROUP_ALIAS_RESOLVED_SCOPE_KEY,
 )
+from litellm.integrations.lens.policy import lens_user_opted_out
 from litellm.integrations.otel.model.config import is_otel_v2_enabled
 from litellm.integrations.otel.runtime import (
     phase_event,
@@ -2983,6 +2984,9 @@ async def run_centralized_common_checks(
         )
 
     user_object: LiteLLM_UserTable | None = user_result if isinstance(user_result, LiteLLM_UserTable) else None
+    user_api_key_auth_obj.set_lens_user_collection_allowed(
+        user_object is not None and not lens_user_opted_out(attribute_or_none(user_object, "metadata"))
+    )
     if user_object is not None:
         user_api_key_auth_obj.apply_user_semantic_cache_params(
             semantic_cache_params(attribute_or_none(user_object, "metadata"))
@@ -3786,7 +3790,11 @@ async def user_api_key_auth(
         )
 
         settings: Final = _GENERAL_SETTINGS_ADAPTER.validate_python(general_settings)
-        request_auth: Final = authenticated.model_copy() if settings.get("access_group_rules") else authenticated
+        request_auth: Final = (
+            authenticated.model_copy()
+            if settings.get("access_group_rules") or (authenticated.user_id and body_parse_exception is None)
+            else authenticated
+        )
         request_auth.budget_reservation = None
         request_auth.agent_caller = agent_caller_from_headers(safe_get_request_headers(request), request_auth)
         _seed_request_destinations(request_auth, request)
