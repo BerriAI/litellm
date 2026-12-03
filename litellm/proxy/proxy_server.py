@@ -13059,6 +13059,10 @@ async def model_list(
                 ),
             )
 
+        from litellm.proxy.common_utils.models_metadata import check_listing
+
+        check_listing(model_data)
+
         return dict(
             data=model_data,
             object="list",
@@ -13111,6 +13115,10 @@ async def model_list(
                 routing_names,
             ),
         )
+
+    from litellm.proxy.common_utils.models_metadata import check_listing
+
+    check_listing(listing)
 
     return dict(
         data=list(listing),
