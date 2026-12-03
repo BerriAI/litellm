@@ -1932,6 +1932,7 @@ COST_MAP_ENTRIES: Final[dict[str, dict[str, JsonValue]]] = {
         "cache_read_input_token_cost_flex": 6.5e-09,
         "cache_creation_input_token_cost": 1.625e-07,
         "cache_creation_input_token_cost_flex": 8.125e-08,
+        "cache_creation_input_token_cost_above_12hr": 3.25e-07,
         "cache_creation_input_token_cost_above_272k_tokens": 3.25e-07,
         "cache_creation_input_token_cost_above_272k_tokens_flex": 1.625e-07,
         "input_cost_per_token": 1.3e-07,
