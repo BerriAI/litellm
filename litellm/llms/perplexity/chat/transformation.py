@@ -2,9 +2,9 @@
 Translate from OpenAI's `/v1/chat/completions` to Perplexity's `/v1/chat/completions`
 """
 
-from collections.abc import Mapping
+from collections.abc import Coroutine, Mapping
 from types import MappingProxyType
-from typing import TYPE_CHECKING, Final
+from typing import TYPE_CHECKING, Final, Literal, overload
 
 import httpx
 from pydantic import ConfigDict, TypeAdapter
@@ -13,11 +13,25 @@ import litellm
 from litellm._logging import verbose_logger
 from litellm.litellm_core_utils.core_helpers import iter_items
 from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
+from litellm.litellm_core_utils.prompt_templates.common_utils import (
+    fill_empty_content_on_reasoning_only_assistant_messages,
+)
 from litellm.llms.openai.chat.gpt_transformation import OpenAIGPTConfig
 from litellm.secret_managers.main import get_secret_str
-from litellm.types.llms.openai import AllMessageValues, ChatCompletionAnnotation, ChatCompletionAnnotationURLCitation
+from litellm.types.llms.openai import (
+    AllMessageValues,
+    ChatCompletionAnnotation,
+    ChatCompletionAnnotationURLCitation,
+    ChatCompletionAssistantMessage,
+    ChatCompletionTextObject,
+)
 from litellm.types.utils import ModelResponse, PromptTokensDetailsWrapper, Usage
-from litellm.utils import declared_value_factory, is_explicitly_disabled_factory
+from litellm.utils import (
+    ModelInfoLookupMiss,
+    declared_value_factory,
+    is_explicitly_disabled_factory,
+    lookup_catalog_model_info,
+)
 
 if TYPE_CHECKING:
     from litellm.litellm_core_utils.tokenizer import Encoding as Tokenizer
@@ -39,6 +53,17 @@ _BASE_PARAMS: Final = (
 _TOOL_PARAMS: Final = ("tools", "tool_choice", "parallel_tool_calls")
 
 
+def _capability_model(model: str) -> str:
+    """The capability helpers strip one `perplexity/` before their lookup, which also eats the start of Perplexity's
+    own ids (`perplexity/glm-5.3`). When routing matched the row only under `perplexity/<model>`, hand the helpers
+    that id so their strip lands back on the one routing resolved."""
+    qualified: Final = f"perplexity/{model}"
+    routed: Final = lookup_catalog_model_info(model, "perplexity")
+    if isinstance(routed, ModelInfoLookupMiss):
+        return model
+    return qualified if routed.get("key") == qualified else model
+
+
 def _accepts_tools(model: str, provider: str | None) -> bool:
     """Every Agent API (`mode: responses`) model takes function tools, so a row that leaves the flag unset
     defaults to yes. An explicit `supports_function_calling: false` still wins, and Sonar chat rows stay off."""
@@ -47,6 +72,15 @@ def _accepts_tools(model: str, provider: str | None) -> bool:
     return declared_value_factory(model, provider, "mode") == "responses" and not is_explicitly_disabled_factory(
         model, provider, "supports_function_calling"
     )
+
+
+def _with_empty_content_as_text_part(message: AllMessageValues) -> AllMessageValues:
+    """Perplexity rejects an assistant message whose content is "" but accepts one empty text part"""
+    if message["role"] != "assistant" or message.get("content") != "":
+        return message
+    text_part: Final[ChatCompletionTextObject] = {"type": "text", "text": ""}
+    accepted: Final[ChatCompletionAssistantMessage] = {**message, "content": [text_part]}
+    return accepted
 
 
 class PerplexityChatConfig(OpenAIGPTConfig):
@@ -71,14 +105,45 @@ class PerplexityChatConfig(OpenAIGPTConfig):
     ) -> tuple[str | None, str | None]:
         return self._get_openai_compatible_provider_info(api_base, api_key)
 
+    @overload
+    def _transform_messages(
+        self,
+        messages: list[AllMessageValues],  # mutable-ok: overrides the parent signature
+        model: str,
+        is_async: Literal[True],
+    ) -> Coroutine[object, object, list[AllMessageValues]]: ...  # mutable-ok: overrides the parent signature
+
+    @overload
+    def _transform_messages(
+        self,
+        messages: list[AllMessageValues],  # mutable-ok: overrides the parent signature
+        model: str,
+        is_async: Literal[False] = False,
+    ) -> list[AllMessageValues]: ...  # mutable-ok: overrides the parent signature
+
+    def _transform_messages(
+        self,
+        messages: list[AllMessageValues],  # mutable-ok: overrides the parent signature
+        model: str,
+        is_async: bool = False,
+    ) -> list[AllMessageValues] | Coroutine[object, object, list[AllMessageValues]]:  # mutable-ok: parent signature
+        accepted_messages: Final = [
+            _with_empty_content_as_text_part(message)
+            for message in fill_empty_content_on_reasoning_only_assistant_messages(messages)
+        ]
+        if is_async:
+            return super()._transform_messages(accepted_messages, model, is_async=True)
+        return super()._transform_messages(accepted_messages, model, is_async=False)
+
     def get_supported_openai_params(self, model: str) -> list[str]:
         """Ref: https://docs.perplexity.ai/api-reference/chat-completions"""
         provider: Final = self.custom_llm_provider
+        capability_model: Final = _capability_model(model)
         return [
             *_BASE_PARAMS,
-            *(("reasoning_effort",) if litellm.supports_reasoning(model, provider) else ()),
-            *(("web_search_options",) if litellm.supports_web_search(model, provider) else ()),
-            *(_TOOL_PARAMS if _accepts_tools(model, provider) else ()),
+            *(("reasoning_effort",) if litellm.supports_reasoning(capability_model, provider) else ()),
+            *(("web_search_options",) if litellm.supports_web_search(capability_model, provider) else ()),
+            *(_TOOL_PARAMS if _accepts_tools(capability_model, provider) else ()),
         ]
 
     def transform_response(

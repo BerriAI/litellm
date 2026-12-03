@@ -12,6 +12,7 @@ from litellm.types.router import GenericLiteLLMParams
 
 if TYPE_CHECKING:
     from litellm.litellm_core_utils.litellm_logging import Logging as _LiteLLMLoggingObj
+    from litellm.llms.anthropic.chat.transformation import AnthropicConfig
     from litellm.llms.base_llm.chat.transformation import BaseLLMException
 
     LiteLLMLoggingObj = _LiteLLMLoggingObj
@@ -107,6 +108,9 @@ class BaseAnthropicMessagesConfig(ABC):
         logging_obj: LiteLLMLoggingObj,
     ) -> AnthropicMessagesResponse:
         pass
+
+    def get_anthropic_messages_logging_config(self) -> "AnthropicConfig | None":
+        return None
 
     def sign_request(
         self,

@@ -2731,6 +2731,34 @@ def test_cache_control_preserved_in_text_content_for_gemini():
     assert result[0]["content"][0]["cache_control"] == {"type": "ephemeral", "ttl": "1h"}
 
 
+@pytest.mark.parametrize(
+    "model",
+    [
+        "bedrock/amazon.nova-lite-v1:0",
+        "bedrock/us.amazon.nova-2-lite-v1:0",
+        "bedrock/converse/amazon.nova-pro-v1:0",
+        "bedrock/invoke/amazon.nova-micro-v1:0",
+    ],
+)
+def test_cache_control_reaches_bedrock_nova_from_system_and_messages(model):
+    cache_control = {"type": "ephemeral"}
+    result = LiteLLMAnthropicMessagesAdapter().translate_anthropic_to_openai(
+        anthropic_message_request={
+            "model": model,
+            "max_tokens": 16,
+            "system": [{"type": "text", "text": "notes", "cache_control": cache_control}],
+            "messages": [
+                {"role": "user", "content": [{"type": "text", "text": "hi", "cache_control": cache_control}]}
+            ],
+        }
+    )[0]
+
+    assert [message["content"] for message in result["messages"]] == [
+        [{"type": "text", "text": "notes", "cache_control": cache_control}],
+        [{"type": "text", "text": "hi", "cache_control": cache_control}],
+    ]
+
+
 def test_should_not_add_cache_control_when_none():
     """Should not add cache_control when source has None or empty cache_control."""
     adapter = LiteLLMAnthropicMessagesAdapter()
