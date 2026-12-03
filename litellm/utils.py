@@ -3703,6 +3703,12 @@ def _registration_write(
     return _RegistrationWrite(key=base.key, entry=update_dictionary(existing_model, value))
 
 
+def model_cost_registration_key(key: str, litellm_provider: str | None) -> str:
+    return _registration_base(
+        key, {"litellm_provider": litellm_provider}, custom_llm_provider=None, warning_display_name=None
+    ).key
+
+
 def _registration_attempt(
     key: str,
     value: Mapping[str, object],
@@ -6409,6 +6415,13 @@ def _check_provider_match(model_info: dict, custom_llm_provider: str | None) -> 
             return False
 
     return True
+
+
+def cost_map_entry_foreign_provider(entry: Mapping[str, object], custom_llm_provider: str | None) -> str | None:
+    provider: Final = entry.get("litellm_provider")
+    if not isinstance(provider, str) or _check_provider_match(dict(entry), custom_llm_provider):
+        return None
+    return provider
 
 
 from typing_extensions import ReadOnly, TypedDict

@@ -402,6 +402,7 @@ from litellm.utils import (
     ModelResponse,
     ProviderConfigManager,
     Rules,
+    catalog_row_with_runtime_registrations,
     cost_map_key_declared_prices,
     function_setup,
     get_llm_provider,
@@ -411,6 +412,7 @@ from litellm.utils import (
     is_generalized_model_info,
     is_region_allowed,
     lookup_model_info_for_registration,
+    model_cost_registration_key,
     pricing_with_overrides,
     provider_rejectable_params,
     set_live_deployment_replay,
@@ -636,6 +638,20 @@ def _deployment_pick_attributes(model: str, request_kwargs: Mapping[str, object]
 
 def _configured_model_info(deployment: Mapping[str, object]) -> Mapping[str, object]:
     return _MODEL_INFO_ADAPTER.validate_python(deployment.get("model_info") or {})
+
+
+def _keeping_row_provider(backend_key: str, shared_model_info: Mapping[str, object]) -> Mapping[str, object]:
+    declared_provider: Final = shared_model_info.get("litellm_provider")
+    row: Final = (
+        catalog_row_with_runtime_registrations(
+            model_cost_registration_key(backend_key, declared_provider if isinstance(declared_provider, str) else None)
+        )
+        or {}
+    )
+    row_provider: Final = row.get("litellm_provider")
+    if row_provider is None or row_provider == declared_provider:
+        return shared_model_info
+    return {key: value for key, value in shared_model_info.items() if key != "litellm_provider"}
 
 
 def _as_retry_skipped_deployment_ids(value: object) -> tuple[str, ...]:
@@ -11340,7 +11356,7 @@ class Router:
 
         # Always register the (possibly mode-preserved) shared backend info.
         litellm.register_model(
-            model_cost={_key: shared_model_info for _key in backend_keys},
+            model_cost={_key: _keeping_row_provider(_key, shared_model_info) for _key in backend_keys},
             persist_across_reloads=False,
         )
 

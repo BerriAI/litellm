@@ -53,6 +53,7 @@ from litellm.cost_calculator import (
     RealtimeAPITokenUsageProcessor,
     ResponsesWebSocketTokenUsageProcessor,
     billed_flat_cost,
+    foreign_deployment_model_info,
     get_usage_object,
     pricing_entry_for_cost_calc,
     select_model_name_for_cost_calc,
@@ -6690,8 +6691,11 @@ class StandardLoggingPayloadSetup:
             if router_model_id is not None
             else model_cost_name
         )
-        if model_cost_name is not None and custom_model_info is not None:
-            return StandardLoggingModelInformation(model_map_key=model_cost_name, model_map_value=custom_model_info)
+        priced_model_info: Final = custom_model_info or foreign_deployment_model_info(
+            router_model_id, custom_pricing, custom_llm_provider
+        )
+        if model_cost_name is not None and priced_model_info is not None:
+            return StandardLoggingModelInformation(model_map_key=model_cost_name, model_map_value=priced_model_info)
         if model_cost_name is None:
             model_cost_information = StandardLoggingModelInformation(model_map_key="", model_map_value=None)
         else:
