@@ -125,6 +125,19 @@ pub fn human_text(content: Option<&Value>, markers: &[(String, String)]) -> Stri
     strip_reminder_blocks(&message_text(content), markers)
 }
 
+/// The conversation of a chat, Messages or Responses body: its `messages`, or its `input` (a string
+/// is one user message; items without a role carry no text).
+pub fn conversation_of(body: &Value) -> Vec<Value> {
+    if let Some(messages) = body.get("messages").and_then(Value::as_array) {
+        return messages.clone();
+    }
+    match body.get("input") {
+        Some(Value::String(text)) => vec![serde_json::json!({ "role": "user", "content": text })],
+        Some(Value::Array(items)) => items.clone(),
+        _ => Vec::new(),
+    }
+}
+
 fn role_of(message: &Value) -> Option<&str> {
     message.get("role").and_then(Value::as_str)
 }

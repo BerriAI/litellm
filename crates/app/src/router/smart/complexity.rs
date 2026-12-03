@@ -3,32 +3,45 @@
 //! picks the tier's target, and a tier with no target the caller may use goes to the profile's
 //! fallback tier, then to its default target.
 //!
-//! A profile whose `classifier_type` is not `heuristic` is not served by this strategy and its
-//! router group is unavailable; it is never routed by a classifier it was not configured with.
+//! The model classifiers (llm, capability, llm_v2, heuristic_first, hybrid) run only when the strategy
+//! was given [`Classifiers`]; without them, and for `oss_classifier` (no contract in the design), a
+//! profile is unavailable and is never routed by a classifier it was not configured with.
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, PoisonError};
 
 use futures_util::future::BoxFuture;
 use litellm_domain::ids::RouterProfileId;
-use litellm_domain::smart_routing::complexity::heuristic_v1::{self, HeuristicCfg};
-use litellm_domain::smart_routing::decision::Cause;
-use litellm_domain::smart_routing::profile::{
-    ClassifierType, ComplexityCfg, RouterProfileConfig, RouterProfileRow,
+use litellm_domain::smart_routing::complexity::heuristic_v1::HeuristicCfg;
+use litellm_domain::smart_routing::complexity::post::{
+    conversation_of, human_asks_newest_first, reminder_markers,
 };
-use litellm_domain::smart_routing::text::last_user_text;
+use litellm_domain::smart_routing::decision::Cause;
+use litellm_domain::smart_routing::profile::{ComplexityCfg, RouterProfileConfig, RouterProfileRow};
 use litellm_domain::smart_routing::tiers::{TierParams, TierTarget};
 
+use self::classification::{Conversation, classify};
+use self::classifier::Classifiers;
 use super::hook::{SmartCtx, SmartError, SmartStrategy, StrategyDecision};
+
+pub mod classification;
+pub mod classifier;
 
 #[derive(Default)]
 pub struct ComplexityStrategy {
+    classifiers: Option<Classifiers>,
     scorers: Mutex<HashMap<(RouterProfileId, u64), Arc<HeuristicCfg>>>,
 }
 
 impl ComplexityStrategy {
     pub fn new() -> ComplexityStrategy {
         ComplexityStrategy::default()
+    }
+
+    /// Serves the model classifiers through `classifiers`.
+    pub fn with_classifiers(mut self, classifiers: Classifiers) -> ComplexityStrategy {
+        self.classifiers = Some(classifiers);
+        self
     }
 
     /// The scorer a profile version describes, compiled once.
@@ -91,9 +104,6 @@ impl SmartStrategy for ComplexityStrategy {
             let RouterProfileConfig::Complexity(cfg) = cx.config else {
                 return Err(SmartError::Config);
             };
-            if cfg.classifier_type != ClassifierType::Heuristic {
-                return Err(SmartError::Config);
-            }
             let default = || -> Result<StrategyDecision, SmartError> {
                 let name = cx
                     .profile
@@ -102,17 +112,23 @@ impl SmartStrategy for ComplexityStrategy {
                     .ok_or(SmartError::NoDefaultTarget)?;
                 Ok(StrategyDecision::to(name, Cause::DefaultModelFallback))
             };
-            let Some(text) = last_user_text(cx.messages, usize::MAX) else {
+            let messages = conversation_of(cx.body);
+            let Some(text) = human_asks_newest_first(&messages, &reminder_markers(cfg))
+                .into_iter()
+                .next()
+            else {
                 return default();
             };
             let scorer = self.scorer(cx.profile, cfg)?;
-            let (_, classified) = heuristic_v1::classify(&text, &scorer);
-            let cause = if classified.reasoning_override {
-                Cause::ReasoningOverride
-            } else {
-                Cause::HeuristicScorer
+            let conversation = Conversation { text: &text, messages: &messages };
+            let classified =
+                classify(cx, cfg, self.classifiers.as_ref(), &scorer, &conversation).await?;
+            let cause = classified.cause;
+            let Some(tier) = classified.tier.as_deref() else {
+                let mut decision = default()?;
+                decision.classifier_model = classified.classifier_model;
+                return Ok(decision);
             };
-            let tier = classified.tier.name();
             let chosen = [Some(tier), cfg.fallback_tier.as_deref()]
                 .into_iter()
                 .flatten()
@@ -124,6 +140,8 @@ impl SmartStrategy for ComplexityStrategy {
                 return default();
             };
             let mut decision = StrategyDecision::to(model, cause);
+            decision.classifier_model = classified.classifier_model;
+            decision.classifier_cost = classified.classifier_cost;
             decision.tier = Some(used_tier.to_owned());
             decision.params = params;
             Ok(decision)
