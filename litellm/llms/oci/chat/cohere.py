@@ -192,7 +192,9 @@ def build_cohere_request_messages(
     that triggered the call stays in ``chatHistory``.
 
     Any other turn puts the last user message's text in ``message`` and every
-    other message in ``chatHistory``.
+    other message in ``chatHistory``. When tool results sit right before that
+    user message they also move to ``toolResults``, which OCI only accepts
+    alongside a ``message`` in single-step mode.
     """
     non_system_messages: Final = [m for m in messages if m["role"] != "system"]
     converted: Final = adapt_messages_to_cohere_standard(non_system_messages)
@@ -207,10 +209,14 @@ def build_cohere_request_messages(
     )
     if last_user_index is None:
         return "", converted, []
+    history: Final = adapt_messages_to_cohere_standard(
+        [m for i, m in enumerate(non_system_messages) if i != last_user_index]
+    )
+    history_split_index: Final = _trailing_tool_split_index(history)
     return (
         extract_text_content(non_system_messages[last_user_index].get("content")),
-        adapt_messages_to_cohere_standard([m for i, m in enumerate(non_system_messages) if i != last_user_index]),
-        [],
+        history[:history_split_index],
+        _flatten_tool_results(history[history_split_index:]),
     )
 
 
