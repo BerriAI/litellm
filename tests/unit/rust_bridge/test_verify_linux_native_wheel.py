@@ -45,7 +45,7 @@ _SPEC.loader.exec_module(_LOADED_VERIFIER)
 verifier: Final = cast(_VerifierModule, _LOADED_VERIFIER)
 
 _EXPECTED_TAG: Final = "cp310-abi3-linux_x86_64"
-_NATIVE_MEMBER: Final = "litellm/rust_bridge/_native.abi3.so"
+_NATIVE_MEMBER: Final = "litellm/rust_bridge/_rust.abi3.so"
 _DIST_INFO: Final = "litellm-1.100.0.dist-info"
 
 
@@ -93,7 +93,7 @@ def _fake_subprocess_run(
     if "--sections" in command:
         return subprocess.CompletedProcess(command, 0, stdout="[ 1] .text PROGBITS\n", stderr="")
     if "--dyn-syms" in command:
-        return subprocess.CompletedProcess(command, 0, stdout="PyInit__native\n", stderr="")
+        return subprocess.CompletedProcess(command, 0, stdout="PyInit__rust\n", stderr="")
     raise AssertionError(f"unexpected subprocess command: {command}")
 
 
@@ -108,9 +108,9 @@ def _run_verifier(
     exposes_panic: bool = False,
 ) -> int:
     native_module: Final = (
-        _NativeModuleWithPanicHook("litellm.rust_bridge._native")
+        _NativeModuleWithPanicHook("litellm.rust_bridge._rust")
         if exposes_panic
-        else ModuleType("litellm.rust_bridge._native")
+        else ModuleType("litellm.rust_bridge._rust")
     )
 
     def _fake_load_native_module(_: Path) -> ModuleType:
@@ -127,8 +127,38 @@ def _run_verifier(
 
 def test_accepts_expected_release_wheel_tags(tmp_path: Path) -> None:
     wheel: Final = _write_wheel(tmp_path, filename_tag=_EXPECTED_TAG)
+    with zipfile.ZipFile(wheel, "a") as archive:
+        archive.writestr("litellm/proxy/_experimental/out/index.html", "built dashboard")
 
     assert _run_verifier(wheel) == 0
+
+
+@pytest.mark.parametrize(
+    "member",
+    (
+        "litellm/deploy/docker/Dockerfile",
+        "litellm/ui/litellm-dashboard/package.json",
+        "litellm/ui/litellm-dashboard/node_modules/example/index.js",
+        "litellm/vscode-extension/package.json",
+        "litellm/enterprise/litellm_enterprise/__init__.py",
+        "litellm/proxy-extras/litellm_proxy_extras/__init__.py",
+        "litellm/rust/crates/config/src/lib.rs",
+        "litellm/packaging/litellm-core/pyproject.toml",
+        "litellm/scripts/default_branch.py",
+        "litellm/runtime/backend/main.py",
+        "litellm/runtime/gateway/launch.py",
+        "litellm/schema.prisma",
+    ),
+)
+def test_rejects_repository_sources_in_the_wheel(
+    tmp_path: Path, member: str, capsys: pytest.CaptureFixture[str]
+) -> None:
+    wheel: Final = _write_wheel(tmp_path, filename_tag=_EXPECTED_TAG)
+    with zipfile.ZipFile(wheel, "a") as archive:
+        archive.writestr(member, "deployment source")
+
+    assert _run_verifier(wheel) == 1
+    assert member in capsys.readouterr().err
 
 
 def test_rejects_cp312_version_specific_wheel(tmp_path: Path) -> None:

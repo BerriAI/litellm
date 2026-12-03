@@ -9,6 +9,7 @@ Validates:
   WebSocket pair (no real network calls)
 """
 
+import base64
 import json
 from typing import Final
 from unittest.mock import AsyncMock, MagicMock
@@ -18,6 +19,7 @@ import websockets.exceptions  # registers websockets.exceptions on the websocket
 
 import litellm
 from litellm.llms.vertex_ai.common_utils import get_vertex_base_url
+from litellm.llms.vertex_ai.gemini.vertex_and_google_ai_studio_gemini import OPENAI_TO_GEMINI_TTS_VOICES
 from litellm.llms.vertex_ai.realtime.transformation import VertexAIRealtimeConfig
 
 # ---------------------------------------------------------------------------
@@ -179,6 +181,25 @@ def test_vertex_audio_only_live_model_coerces_text_modality_to_audio(
     assert setup["generationConfig"]["responseModalities"] == ["AUDIO"]
 
 
+@pytest.mark.parametrize("drop_params", [False, True])
+def test_vertex_realtime_config_carries_drop_params(drop_params, patch_native_audio_cost_map_entry):
+    from litellm.llms.vertex_ai.realtime.transformation import vertex_realtime_config
+
+    cfg: Final = vertex_realtime_config(
+        _NATIVE_AUDIO_MODEL,
+        access_token="tok",
+        resolve_access_token=AsyncMock(return_value="tok"),
+        project="my-proj",
+        location="us-central1",
+        drop_params=drop_params,
+    )
+
+    rejection: Final = cfg.setup_session_update_rejection(
+        _NATIVE_AUDIO_MODEL, {"modalities": ["text"]}, setup_sent=False
+    )
+    assert (rejection is None) is drop_params
+
+
 def test_vertex_session_update_normalizes_ga_remapped_fields(
     patch_native_audio_cost_map_entry,
 ):
@@ -252,6 +273,26 @@ def test_vertex_keeps_turn_detection_tuning_when_auto_response_is_off():
         "silenceDurationMs": 700,
     }
 
+
+
+@pytest.mark.parametrize(
+    ("session", "disabled"),
+    [
+        ({"turn_detection": None}, True),
+        ({"type": "realtime", "audio": {"input": {"turn_detection": None}}}, True),
+        ({"type": "realtime", "audio": {"input": {}}}, False),
+    ],
+)
+def test_vertex_turns_activity_detection_off_for_null_turn_detection(session, disabled):
+    """OpenAI's turn_detection null is push-to-talk, so Vertex must wait for the client's activity markers."""
+    cfg: Final = VertexAIRealtimeConfig(access_token="tok", project="my-proj", location="us-central1")
+    messages: Final = cfg.transform_realtime_request(
+        json.dumps({"type": "session.update", "session": session}),
+        _NATIVE_AUDIO_MODEL,
+        session_configuration_request=None,
+    )
+    setup: Final = json.loads(messages[0])["setup"]
+    assert setup["realtimeInputConfig"]["automaticActivityDetection"]["disabled"] is disabled
 
 # ---------------------------------------------------------------------------
 # Round-trip test: text-in / text-out via RealTimeStreaming
@@ -607,3 +648,346 @@ def test_vertex_native_audio_unmapped_voice_passes_through(patch_native_audio_co
 
     generation_config = json.loads(messages[0])["setup"]["generationConfig"]
     assert generation_config["speechConfig"]["voiceConfig"]["prebuiltVoiceConfig"]["voiceName"] == "Kore"
+
+
+def test_vertex_session_update_two_output_modalities_collapse_to_audio():
+    """Vertex Live rejects a setup naming two response modalities, so a GA
+    ["text", "audio"] request must be sent as AUDIO only."""
+    cfg = VertexAIRealtimeConfig(access_token="tok", project="my-proj", location="global")
+    session_update = {
+        "type": "session.update",
+        "session": {"output_modalities": ["text", "audio"], "instructions": "Be brief."},
+    }
+
+    messages = cfg.transform_realtime_request(
+        json.dumps(session_update),
+        "gemini-live-2.5-flash",
+        session_configuration_request=None,
+    )
+
+    assert len(messages) == 1
+    assert json.loads(messages[0])["setup"]["generationConfig"]["responseModalities"] == ["AUDIO"]
+
+
+@pytest.mark.parametrize(
+    ("session", "param"),
+    [
+        ({"voice": "Nova"}, "session.voice"),
+        ({"type": "realtime", "audio": {"output": {"voice": "Nova"}}}, "session.audio.output.voice"),
+    ],
+)
+def test_vertex_rejects_an_undocumented_voice_on_the_session_update(session, param):
+    cfg: Final = VertexAIRealtimeConfig(access_token="tok", project="my-proj", location="us-central1")
+
+    rejection: Final = cfg.setup_session_update_rejection("gemini-live-2.5-flash", session, setup_sent=False)
+
+    assert rejection is not None
+    assert (rejection.code, rejection.param) == ("invalid_value", param)
+
+
+@pytest.mark.parametrize("voice", ["Kore", "alloy"])
+def test_vertex_accepts_documented_and_openai_stock_voices_on_the_session_update(voice):
+    cfg: Final = VertexAIRealtimeConfig(access_token="tok", project="my-proj", location="us-central1")
+
+    assert cfg.setup_session_update_rejection("gemini-live-2.5-flash", {"voice": voice}, setup_sent=False) is None
+
+
+def test_vertex_drops_an_undocumented_voice_with_drop_params():
+    cfg: Final = VertexAIRealtimeConfig(access_token="tok", project="my-proj", location="us-central1", drop_params=True)
+    session_update: Final = {"type": "session.update", "session": {"voice": "Nova", "instructions": "Be brief."}}
+
+    assert cfg.setup_session_update_rejection("gemini-live-2.5-flash", session_update["session"], setup_sent=False) is None
+    messages: Final = cfg.transform_realtime_request(
+        json.dumps(session_update), "gemini-live-2.5-flash", session_configuration_request=None
+    )
+    assert "speechConfig" not in json.loads(messages[0])["setup"].get("generationConfig", {})
+
+
+@pytest.mark.parametrize("drop_params", [False, True])
+@pytest.mark.parametrize("voice", ["fable", "onyx"])
+def test_vertex_sends_the_documented_voice_an_openai_tts_voice_maps_to(voice, drop_params):
+    cfg: Final = VertexAIRealtimeConfig(
+        access_token="tok", project="my-proj", location="us-central1", drop_params=drop_params
+    )
+    session_update: Final = {"type": "session.update", "session": {"voice": voice}}
+
+    assert cfg.setup_session_update_rejection("gemini-live-2.5-flash", session_update["session"], setup_sent=False) is None
+    messages: Final = cfg.transform_realtime_request(
+        json.dumps(session_update), "gemini-live-2.5-flash", session_configuration_request=None
+    )
+    assert json.loads(messages[0])["setup"]["generationConfig"]["speechConfig"] == {
+        "voiceConfig": {"prebuiltVoiceConfig": {"voiceName": OPENAI_TO_GEMINI_TTS_VOICES[voice]}}
+    }
+
+
+_AVATAR_SESSION: Final = {"output_modalities": ["video"], "avatar": "Ben", "avatar_video_bitrate_bps": 1_500_000}
+
+
+@pytest.mark.parametrize("audio_only", [False, True])
+def test_vertex_avatar_session_update_sends_video_modality_and_avatar_config(
+    monkeypatch: pytest.MonkeyPatch, audio_only: bool
+) -> None:
+    if audio_only:
+        monkeypatch.setattr(
+            litellm, "model_cost", {"gemini-3.8-live": {"mode": "realtime", "gemini_audio_only_live": True}}
+        )
+    cfg: Final = VertexAIRealtimeConfig(access_token="tok", project="my-proj", location="us-central1")
+
+    assert cfg.setup_session_update_rejection("gemini-3.8-live", _AVATAR_SESSION, setup_sent=False) is None
+    messages: Final = cfg.transform_realtime_request(
+        json.dumps({"type": "session.update", "session": _AVATAR_SESSION}),
+        "gemini-3.8-live",
+        session_configuration_request=None,
+    )
+    setup: Final = json.loads(messages[0])["setup"]
+    assert setup["generationConfig"]["responseModalities"] == ["VIDEO"]
+    assert setup["avatarConfig"] == {"avatarName": "Ben", "videoBitrateBps": 1_500_000}
+    assert cfg.setup_must_complete_before_content(json.loads(messages[0])) is True
+
+
+def test_vertex_rejects_video_output_without_an_avatar() -> None:
+    cfg: Final = VertexAIRealtimeConfig(access_token="tok", project="my-proj", location="us-central1")
+
+    rejection: Final = cfg.setup_session_update_rejection(
+        "gemini-3.8-live", {"output_modalities": ["video"]}, setup_sent=False
+    )
+    assert rejection is not None
+    assert rejection.param == "session.output_modalities"
+    plain_setup: Final = cfg.transform_realtime_request(
+        json.dumps({"type": "session.update", "session": {"modalities": ["audio"]}}),
+        "gemini-3.8-live",
+        session_configuration_request=None,
+    )
+    assert cfg.setup_must_complete_before_content(json.loads(plain_setup[0])) is False
+
+
+_SYNTHETIC_TRANSCRIBE_MODEL: Final = "gemini-synthetic-transcribe-live"
+_SYNTHETIC_LIVE_MODEL: Final = "gemini-synthetic-live"
+
+
+@pytest.fixture
+def vertex_only_transcribe_cost_map(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(
+        litellm, "model_cost", {f"vertex_ai/{_SYNTHETIC_TRANSCRIBE_MODEL}": {"mode": "audio_transcription"}}
+    )
+
+
+def _vertex_config() -> VertexAIRealtimeConfig:
+    return VertexAIRealtimeConfig(access_token="tok", project="my-proj", location="us-central1")
+
+
+def _audio_append_message(pcm_bytes: int) -> str:
+    return json.dumps({"type": "input_audio_buffer.append", "audio": base64.b64encode(b"\x00" * pcm_bytes).decode()})
+
+
+@pytest.mark.parametrize(
+    "cost_map_key",
+    [f"vertex_ai/{_SYNTHETIC_TRANSCRIBE_MODEL}", _SYNTHETIC_TRANSCRIBE_MODEL, f"gemini/{_SYNTHETIC_TRANSCRIBE_MODEL}"],
+)
+def test_vertex_text_only_live_model_default_setup_requests_text(
+    monkeypatch: pytest.MonkeyPatch, cost_map_key: str
+) -> None:
+    monkeypatch.setattr(litellm, "model_cost", {cost_map_key: {"mode": "audio_transcription"}})
+
+    setup: Final = json.loads(_vertex_config().session_configuration_request(_SYNTHETIC_TRANSCRIBE_MODEL))["setup"]
+
+    assert setup["generationConfig"]["responseModalities"] == ["TEXT"]
+
+
+@pytest.mark.parametrize(
+    "gemini_entry, vertex_entry, expected",
+    [
+        ({"mode": "realtime"}, {"mode": "audio_transcription"}, ["TEXT"]),
+        ({"mode": "audio_transcription"}, {"mode": "realtime"}, ["AUDIO"]),
+    ],
+)
+def test_vertex_default_setup_follows_the_vertex_cost_map_row_over_the_ai_studio_row(
+    monkeypatch: pytest.MonkeyPatch,
+    gemini_entry: dict[str, object],
+    vertex_entry: dict[str, object],
+    expected: list[str],
+) -> None:
+    monkeypatch.setattr(
+        litellm,
+        "model_cost",
+        {f"gemini/{_SYNTHETIC_TRANSCRIBE_MODEL}": gemini_entry, f"vertex_ai/{_SYNTHETIC_TRANSCRIBE_MODEL}": vertex_entry},
+    )
+
+    setup: Final = json.loads(_vertex_config().session_configuration_request(_SYNTHETIC_TRANSCRIBE_MODEL))["setup"]
+
+    assert setup["generationConfig"]["responseModalities"] == expected
+
+
+@pytest.mark.parametrize(
+    "entry",
+    [
+        {"mode": "realtime"},
+        {"mode": "realtime", "gemini_native_audio": True},
+        {"mode": "realtime", "supported_endpoints": ["/v1/realtime"], "supported_output_modalities": ["text", "audio"]},
+        {"mode": "chat", "supported_output_modalities": ["text"]},
+    ],
+)
+def test_vertex_audio_live_model_default_setup_keeps_audio_defaults(
+    monkeypatch: pytest.MonkeyPatch, entry: dict[str, object]
+) -> None:
+    monkeypatch.setattr(litellm, "model_cost", {f"vertex_ai/{_SYNTHETIC_LIVE_MODEL}": entry})
+
+    assert json.loads(_vertex_config().session_configuration_request(_SYNTHETIC_LIVE_MODEL)) == {
+        "setup": {
+            "model": f"projects/my-proj/locations/us-central1/publishers/google/models/{_SYNTHETIC_LIVE_MODEL}",
+            "generationConfig": {"responseModalities": ["AUDIO"]},
+            "realtimeInputConfig": {"automaticActivityDetection": {"disabled": False, "silenceDurationMs": 800}},
+            "inputAudioTranscription": {},
+            "outputAudioTranscription": {},
+        }
+    }
+
+
+def test_vertex_text_only_live_model_default_setup_requests_text_when_deployment_declares_realtime_mode(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(
+        litellm,
+        "model_cost",
+        {
+            f"vertex_ai/{_SYNTHETIC_TRANSCRIBE_MODEL}": {
+                "litellm_provider": "vertex_ai",
+                "mode": "audio_transcription",
+                "supported_endpoints": ["/v1/realtime"],
+                "supported_modalities": ["audio"],
+                "supported_output_modalities": ["text"],
+            }
+        },
+    )
+    litellm.Router(
+        model_list=[
+            {
+                "model_name": "transcribe-live",
+                "litellm_params": {
+                    "model": f"vertex_ai/{_SYNTHETIC_TRANSCRIBE_MODEL}",
+                    "vertex_project": "my-proj",
+                    "vertex_location": "global",
+                },
+                "model_info": {"mode": "realtime"},
+            }
+        ]
+    )
+
+    cfg: Final = _vertex_config()
+    setup: Final = json.loads(cfg.session_configuration_request(_SYNTHETIC_TRANSCRIBE_MODEL))["setup"]
+    cfg.transform_realtime_request(_audio_append_message(96000), _SYNTHETIC_TRANSCRIBE_MODEL)
+
+    assert setup["generationConfig"]["responseModalities"] == ["TEXT"]
+    assert cfg.unbilled_usage_on_session_close(_SYNTHETIC_TRANSCRIBE_MODEL) is not None
+
+
+def _register_realtime_mode_vertex_deployment(model: str) -> None:
+    litellm.Router(
+        model_list=[
+            {
+                "model_name": "transcribe-live",
+                "litellm_params": {"model": f"vertex_ai/{model}", "vertex_project": "my-proj"},
+                "model_info": {"mode": "realtime"},
+            }
+        ]
+    )
+
+
+def test_vertex_reads_live_fields_missing_from_the_vertex_row_from_the_ai_studio_row(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(
+        litellm,
+        "model_cost",
+        {
+            f"vertex_ai/{_SYNTHETIC_TRANSCRIBE_MODEL}": {
+                "litellm_provider": "vertex_ai",
+                "mode": "audio_transcription",
+            },
+            f"gemini/{_SYNTHETIC_TRANSCRIBE_MODEL}": {
+                "litellm_provider": "gemini",
+                "mode": "audio_transcription",
+                "supported_endpoints": ["/v1/realtime"],
+                "supported_modalities": ["audio"],
+                "supported_output_modalities": ["text"],
+            },
+        },
+    )
+    _register_realtime_mode_vertex_deployment(_SYNTHETIC_TRANSCRIBE_MODEL)
+
+    cfg: Final = _vertex_config()
+    setup: Final = json.loads(cfg.session_configuration_request(_SYNTHETIC_TRANSCRIBE_MODEL))["setup"]
+    cfg.transform_realtime_request(_audio_append_message(96000), _SYNTHETIC_TRANSCRIBE_MODEL)
+
+    assert setup["generationConfig"]["responseModalities"] == ["TEXT"]
+    assert cfg.unbilled_usage_on_session_close(_SYNTHETIC_TRANSCRIBE_MODEL) is not None
+
+
+@pytest.mark.parametrize("model", ["gemini-3.5-transcribe-live", "gemini-3.5-transcribe-live-preview"])
+def test_vertex_transcribe_live_deployment_in_realtime_mode_requests_text_on_the_bundled_cost_map(
+    local_model_cost_map: None, model: str
+) -> None:
+    _register_realtime_mode_vertex_deployment(model)
+
+    cfg: Final = _vertex_config()
+    setup: Final = json.loads(cfg.session_configuration_request(model))["setup"]
+    cfg.transform_realtime_request(_audio_append_message(96000), model)
+
+    assert setup["generationConfig"]["responseModalities"] == ["TEXT"]
+    assert cfg.unbilled_usage_on_session_close(model) is not None
+
+
+@pytest.mark.parametrize("mode", ["realtime", "chat"])
+def test_vertex_text_output_live_chat_model_requests_text_without_estimated_transcription_usage(
+    monkeypatch: pytest.MonkeyPatch, mode: str
+) -> None:
+    monkeypatch.setattr(
+        litellm,
+        "model_cost",
+        {
+            f"vertex_ai/{_SYNTHETIC_LIVE_MODEL}": {
+                "mode": mode,
+                "supported_endpoints": ["/v1/realtime"],
+                "supported_modalities": ["text", "image", "audio", "video"],
+                "supported_output_modalities": ["text"],
+            }
+        },
+    )
+    cfg: Final = _vertex_config()
+    setup: Final = json.loads(cfg.session_configuration_request(_SYNTHETIC_LIVE_MODEL))["setup"]
+    cfg.transform_realtime_request(_audio_append_message(96000), _SYNTHETIC_LIVE_MODEL)
+
+    assert setup["generationConfig"]["responseModalities"] == ["TEXT"]
+    assert cfg.unbilled_usage_on_session_close(_SYNTHETIC_LIVE_MODEL) is None
+
+
+def test_vertex_text_only_live_model_session_created_reports_text(vertex_only_transcribe_cost_map: None) -> None:
+    session: Final = _vertex_config().transform_session_created_event(
+        _SYNTHETIC_TRANSCRIBE_MODEL, "sess_transcribe", session_configuration_request=None
+    )["session"]
+
+    assert session["modalities"] == ["text"]
+
+
+def test_vertex_only_text_only_live_model_session_update_defaults_to_text(
+    vertex_only_transcribe_cost_map: None,
+) -> None:
+    messages: Final = _vertex_config().transform_realtime_request(
+        json.dumps({"type": "session.update", "session": {"instructions": "Transcribe the audio."}}),
+        _SYNTHETIC_TRANSCRIBE_MODEL,
+        session_configuration_request=None,
+    )
+
+    assert json.loads(messages[0])["setup"]["generationConfig"]["responseModalities"] == ["TEXT"]
+
+
+def test_vertex_only_text_only_live_model_estimates_usage_for_streamed_audio(
+    vertex_only_transcribe_cost_map: None,
+) -> None:
+    cfg: Final = _vertex_config()
+    cfg.transform_realtime_request(_audio_append_message(96000), _SYNTHETIC_TRANSCRIBE_MODEL)
+
+    usage: Final = cfg.unbilled_usage_on_session_close(_SYNTHETIC_TRANSCRIBE_MODEL)
+
+    assert usage is not None
+    assert usage["input_token_details"]["audio_tokens"] > 0

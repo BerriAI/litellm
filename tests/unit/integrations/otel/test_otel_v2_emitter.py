@@ -3,13 +3,15 @@ legacy dual-emit, hierarchy, error status, and idempotency. Needs the OTel SDK."
 
 import json
 from collections.abc import Mapping
+from dataclasses import replace
+from types import MappingProxyType
 from typing import Final
 
 import pytest
 
 pytest.importorskip("opentelemetry")
 
-from opentelemetry.sdk.trace import SpanLimits, TracerProvider  # noqa: E402
+from opentelemetry.sdk.trace import ReadableSpan, SpanLimits, TracerProvider  # noqa: E402
 from opentelemetry.sdk.trace.export import SimpleSpanProcessor  # noqa: E402
 from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter  # noqa: E402
 from opentelemetry.trace import INVALID_SPAN, SpanKind  # noqa: E402
@@ -897,6 +899,44 @@ def test_indexed_messages_follow_the_span_limits_of_a_per_request_tracer_overrid
     _assert_core_intact(span)
     assert 39 <= len(span.attributes) <= 40
     assert span.attributes["llm.output_messages.0.message.content"] == "reply 0"
+
+
+def _team_conversation_span(with_request_metadata: bool, max_span_attributes: int) -> ReadableSpan:
+    cfg = OpenTelemetryV2Config(
+        exporter="in_memory",
+        mapper_names=["genai", "openinference", "langfuse"],
+        capture_message_content="span_only",
+    )
+    provider, exporter = _provider_with_limits(SpanLimits(max_span_attributes=max_span_attributes))
+    data = LLMCallSpanData.from_standard_logging_payload(_conversation_payload(60), capture_content=True)
+    SpanEmitter(providers.get_tracer(provider, "litellm-test"), cfg).emit(
+        SpanRole.LLM_CALL,
+        data if with_request_metadata else replace(data, request_metadata=MappingProxyType({})),
+    )
+    (span,) = exporter.get_finished_spans()
+    return span
+
+
+def test_langfuse_identity_sheds_before_any_attribute_the_span_carries_without_it() -> None:
+    """At its attribute limit a span drops the Langfuse identity keys first, then exactly what it drops without them."""
+    plain = _team_conversation_span(False, SpanLimits.UNSET).attributes
+    full = _team_conversation_span(True, SpanLimits.UNSET).attributes
+    identity_keys = set(full) - set(plain)
+    assert identity_keys == {
+        "langfuse.observation.metadata",
+        "langfuse.trace.metadata.user_api_key_team_id",
+        "langfuse.trace.metadata.user_api_key_team_alias",
+    }
+
+    squeezed_limit = len(plain) - 10
+    squeezed_plain = _team_conversation_span(False, squeezed_limit)
+    squeezed = _team_conversation_span(True, squeezed_limit)
+    assert dict(squeezed.attributes) == dict(squeezed_plain.attributes)
+    assert squeezed.dropped_attributes == squeezed_plain.dropped_attributes == 0
+
+    roomy = _team_conversation_span(True, len(plain) + 2).attributes
+    assert {key: roomy.get(key) for key in plain} == dict(plain)
+    assert len(set(roomy) & identity_keys) == 2
 
 
 def test_span_attribute_limit_falls_back_to_the_environment_for_spans_outside_the_sdk(monkeypatch):
