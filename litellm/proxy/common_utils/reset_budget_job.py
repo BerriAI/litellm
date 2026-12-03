@@ -20,7 +20,7 @@ from typing import (
 )
 
 from pydantic import TypeAdapter
-from typing_extensions import assert_never
+from typing_extensions import ReadOnly, TypedDict, assert_never
 
 import litellm
 from litellm._internal_context import with_service_target
@@ -246,6 +246,20 @@ def _has_personal_rollover(row: object) -> bool:
 
 def _needs_rollover_row_conversion(row: object) -> bool:
     return not isinstance(row, LiteLLM_UserTable) and getattr(row, "rollover_max_budget", None) is not None
+
+
+class _SelectedBudget(TypedDict):
+    expected_max_budget: ReadOnly[float | None]
+    expected_budget_duration: ReadOnly[str | None]
+
+
+def _selected_budget(row: object) -> _SelectedBudget:
+    max_budget: Final[object] = getattr(row, "max_budget", None)
+    budget_duration: Final[object] = getattr(row, "budget_duration", None)
+    return {
+        "expected_max_budget": float(max_budget) if isinstance(max_budget, (int, float)) else None,
+        "expected_budget_duration": budget_duration if isinstance(budget_duration, str) else None,
+    }
 
 
 def _rollover_cap(max_budget: float | None) -> float | None:
@@ -1513,6 +1527,7 @@ class ResetBudgetJob:
                     spend_decrement=k.spend_decrement,
                     expected_reset_at=k.expected_reset_at,
                     spend_after_reset=float(k.row.spend or 0.0),
+                    **_selected_budget(k.row),
                 )
 
     async def _write_user_reset_updates(self, updated_users: Sequence[_RowReset[LiteLLM_UserTable]]) -> None:
@@ -1542,6 +1557,7 @@ class ResetBudgetJob:
                         closed_spend=u.spend_decrement + u.row.spend,
                         spend_decrement=u.spend_decrement,
                         spend_after_reset=u.row.spend,
+                        **_selected_budget(u.row),
                     )
                     continue
                 uow.users.queue_spend_reset(
@@ -1550,6 +1566,7 @@ class ResetBudgetJob:
                     spend_decrement=u.spend_decrement,
                     expected_reset_at=u.expected_reset_at,
                     spend_after_reset=float(u.row.spend or 0.0),
+                    **_selected_budget(u.row),
                 )
 
     async def _write_team_reset_updates(self, updated_teams: Sequence[_RowReset[LiteLLM_TeamTable]]) -> None:
@@ -1577,6 +1594,7 @@ class ResetBudgetJob:
                     spend_decrement=t.spend_decrement,
                     expected_reset_at=t.expected_reset_at,
                     spend_after_reset=float(t.row.spend or 0.0),
+                    **_selected_budget(t.row),
                 )
 
     def _emit_phase_failure(
