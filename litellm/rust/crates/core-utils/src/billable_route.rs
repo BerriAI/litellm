@@ -65,7 +65,7 @@ const OPENSEARCH: &str = "/opensearch";
 /// traffic rather than inference, and `/opensearch`, which counts only an index search. A path
 /// below one of these counts under the prefix. The proxy's tests check this list against the enum.
 pub const PASSTHROUGH_PREFIXES: [&str; 30] = [
-    "/backend-api/codex",
+    "/backend-api",
     "/bedrock",
     "/comprehendmedical",
     "/azure_speech",
@@ -207,6 +207,10 @@ mod tests {
     #[case::comprehend_medical("/comprehendmedical", Some((Category::Llm, "/comprehendmedical")))]
     #[case::eu_jev_decision("/eu_jev/v1/systemone", Some((Category::Llm, "/eu_jev/v1/systemone")))]
     #[case::eu_jev_below_decision("/eu_jev/v1/systemone/extra", None)]
+    #[case::codex_voice(
+        "/backend-api/wham/realtime/calls",
+        Some((Category::Llm, "/backend-api"))
+    )]
     #[case::bedrock_passthrough(
         "/bedrock/model/claude/invoke",
         Some((Category::Llm, "/bedrock"))
