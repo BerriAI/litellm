@@ -305,7 +305,8 @@ const CreateKey: React.FC<CreateKeyProps> = ({ team, teams, data, addKey, autoOp
   const canViewPrompts = useCan("viewPrompts");
   const { data: organizations, isLoading: isOrganizationsLoading } = useOrganizations();
   const { data: projects, isLoading: isProjectsLoading } = useProjects();
-  const { data: uiSettingsData } = useUISettings();
+  const { data: uiSettingsData, refetch: refetchUISettings } = useUISettings({ staleTime: 0 });
+  const projectRequired = uiSettingsData?.require_project_for_virtual_keys === true;
   const { data: tagsData } = useTags();
   const disableCustomApiKeys = Boolean(uiSettingsData?.values?.disable_custom_api_keys);
   const tagOptions = tagsData ? Object.values(tagsData).map((tag) => ({ value: tag.name, label: tag.name })) : [];
@@ -322,9 +323,16 @@ const CreateKey: React.FC<CreateKeyProps> = ({ team, teams, data, addKey, autoOp
   const registry = useMountRegistry();
   const [advancedFields, setAdvancedFields] = useState<readonly OpenAPIFieldValidation[]>([]);
   const schema = useMemo(() => {
-    const validationContext = { keyOwner, ownerRequiresTeam, ownerLimitedToTeamMembers, team, advancedFields };
+    const validationContext = {
+      keyOwner,
+      ownerRequiresTeam,
+      projectRequired,
+      ownerLimitedToTeamMembers,
+      team,
+      advancedFields,
+    };
     return createKeySchema(registry, validationContext, t);
-  }, [registry, keyOwner, ownerRequiresTeam, ownerLimitedToTeamMembers, team, advancedFields, t]);
+  }, [registry, keyOwner, ownerRequiresTeam, projectRequired, ownerLimitedToTeamMembers, team, advancedFields, t]);
   const form = useZodForm(schema, {
     mode: "onChange",
     shouldUnregister: false,
@@ -332,6 +340,9 @@ const CreateKey: React.FC<CreateKeyProps> = ({ team, teams, data, addKey, autoOp
   });
   const mountedForm = useMemo(() => ({ control: form.control, registry }), [form.control, registry]);
   const [isModalVisible, setIsModalVisible] = useState(false);
+  useEffect(() => {
+    if (isModalVisible) void refetchUISettings();
+  }, [isModalVisible, refetchUISettings]);
   const [apiKey, setApiKey] = useState(null);
   const [userModels, setUserModels] = useState<string[]>([]);
   const [modelsToPick, setModelsToPick] = useState<string[]>([]);
@@ -1006,11 +1017,13 @@ const CreateKey: React.FC<CreateKeyProps> = ({ team, teams, data, addKey, autoOp
                     </span>
                   }
                   name="project_id"
+                  required={projectRequired}
                   className="mt-4"
                 >
                   {(control) => (
                     <ProjectDropdown
                       id={control.id}
+                      required={projectRequired}
                       value={typeof control.value === "string" ? control.value : null}
                       projects={eligibleProjects}
                       teamId={selectedCreateKeyTeam?.team_id}

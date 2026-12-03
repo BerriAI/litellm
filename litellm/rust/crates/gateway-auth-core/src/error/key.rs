@@ -17,6 +17,10 @@ pub enum KeyDenial {
     #[error("'allow_user_auth' not set or set to False")]
     UserAuthDisabled,
     #[error(
+        "This virtual key must be assigned to a project before it can make inference requests."
+    )]
+    ProjectRequired,
+    #[error(
         "Authentication Error - Expired Key. Key Expiry time {} and current time {}",
         utc(*expires),
         utc(*now)
@@ -60,6 +64,7 @@ impl KeyDenial {
             Self::MissingKey
             | Self::MalformedKey
             | Self::UserAuthDisabled
+            | Self::ProjectRequired
             | Self::Expired { .. }
             | Self::MasterKeyOnlyRoute { .. }
             | Self::NoDb

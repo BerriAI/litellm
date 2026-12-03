@@ -15,6 +15,7 @@ const state = vi.hoisted(() => ({
   },
   can: {} as Record<string, boolean>,
   uiSettings: {} as Record<string, unknown>,
+  projectRequired: false,
   tags: {} as Record<string, { name: string }>,
   teams: [] as {
     team_id: string;
@@ -56,9 +57,6 @@ vi.mock("@/app/(dashboard)/hooks/organizations/useOrganizations", () => ({
 }));
 vi.mock("@/app/(dashboard)/hooks/projects/useProjects", () => ({
   useProjects: () => ({ data: state.projects, isLoading: false }),
-}));
-vi.mock("@/app/(dashboard)/hooks/uiSettings/useUISettings", () => ({
-  useUISettings: () => ({ data: { values: state.uiSettings } }),
 }));
 vi.mock("@/app/(dashboard)/hooks/tags/useTags", () => ({
   useTags: () => ({ data: state.tags, isLoading: false }),
@@ -257,6 +255,7 @@ describe("CreateKey", () => {
     state.authorized = { accessToken: "test-token", userId: "test-user-id", userRole: "Admin", premiumUser: false };
     state.can = {};
     state.uiSettings = {};
+    state.projectRequired = false;
     state.tags = {};
     state.teams = [];
     state.organizations = [];
@@ -278,6 +277,9 @@ describe("CreateKey", () => {
       "fetch",
       vi.fn(async (input: RequestInfo | URL) => {
         const url = input instanceof Request ? input.url : String(input);
+        if (url.endsWith("/get/ui_settings")) {
+          return Response.json({ values: state.uiSettings, require_project_for_virtual_keys: state.projectRequired });
+        }
         if (url.includes("/lens/service")) {
           if (state.lensServiceError) return Response.json({ error: "Unavailable" }, { status: 503 });
           return Response.json({ configured: true });
@@ -952,6 +954,34 @@ describe("CreateKey", () => {
       await submit();
 
       expect(await createdPayload()).toMatchObject({ team_id: "team-later-page", project_id: "project-later-page" });
+    });
+
+    it("requires a project before sending the create-key request when enforcement is enabled", async () => {
+      state.projectRequired = true;
+      state.projects = [{ project_id: "project-a", project_alias: "Project A", team_id: null }];
+      await openModal();
+      await nameTheKey();
+      await submit();
+
+      expect(await screen.findByText("Select a project for this key")).toBeVisible();
+      expect(keyCreateCall).not.toHaveBeenCalled();
+    });
+
+    it("picks up a newly required project when the same dialog reopens", async () => {
+      state.projects = [{ project_id: "project-a", project_alias: "Project A", team_id: null }];
+      await openModal();
+      expect(await screen.findByLabelText("Project")).not.toHaveAttribute("aria-required");
+      await userEvent.keyboard("{Escape}");
+      await waitFor(() => expect(screen.queryByRole("dialog")).not.toBeInTheDocument());
+
+      state.projectRequired = true;
+      await userEvent.click(screen.getByTestId("create-key-button"));
+      await waitFor(() => expect(screen.getByLabelText(/Project/)).toHaveAttribute("aria-required", "true"));
+      await nameTheKey();
+      await submit();
+
+      expect(await screen.findByText("Select a project for this key")).toBeVisible();
+      expect(keyCreateCall).not.toHaveBeenCalled();
     });
 
     it("offers a proxy admin projects outside the parent's team page", async () => {

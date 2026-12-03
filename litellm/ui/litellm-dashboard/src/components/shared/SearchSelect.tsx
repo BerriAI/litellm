@@ -41,6 +41,7 @@ interface SearchSelectProps {
   onInputChange?: (typed: string) => void;
   reservedValues?: readonly string[];
   "aria-label"?: string;
+  "aria-required"?: boolean;
   id?: string;
 }
 
@@ -70,6 +71,7 @@ export function SearchSelect({
   onInputChange,
   reservedValues = [],
   "aria-label": ariaLabel,
+  "aria-required": ariaRequired,
   id,
 }: SearchSelectProps) {
   const [query, setQuery] = useState("");
@@ -105,6 +107,7 @@ export function SearchSelect({
       <ComboboxInput
         id={id ?? inputId}
         aria-label={ariaLabel}
+        aria-required={ariaRequired}
         placeholder={placeholder}
         showClear={allowClear && value != null && value !== ""}
         className={`h-8 w-full text-sm ${className ?? ""}`}

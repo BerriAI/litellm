@@ -22,6 +22,7 @@ pub struct KeySettings {
     pub db_configured: bool,
     /// [`general_settings.allow_user_auth`](litellm_config::GeneralSettings::allow_user_auth)
     pub allow_user_auth: bool,
+    pub require_project_for_virtual_keys: bool,
     /// [`HostFacts::ui_login`](crate::HostFacts::ui_login)
     pub ui_login: bool,
     /// [`general_settings.enable_jwt_auth`](litellm_config::GeneralSettings::enable_jwt_auth), so a JWT
@@ -43,6 +44,13 @@ pub struct KeyRequest<'a> {
     pub now: Timestamp,
     /// `RouteChecks.runs_inference_checks(route)`, where the key's max budget applies.
     pub runs_inference_checks: bool,
+    pub auth_enforced_pass_through: bool,
+}
+
+impl KeyRequest<'_> {
+    pub(crate) fn is_spend_capable(&self) -> bool {
+        self.runs_inference_checks || self.auth_enforced_pass_through
+    }
 }
 
 /// What the key path authenticates.
@@ -135,10 +143,18 @@ pub(crate) async fn verify<H: AuthHost>(
         hash,
         end_user,
         key,
+        from_ui_session,
     } = found;
     let shown = presented.map_or(Shown::Stored(&hash), Shown::Presented);
     let key = match key {
-        Some(admin) if admin.record.is_proxy_admin => {
+        Some(admin)
+            if admin.record.is_proxy_admin
+                && (!settings.require_project_for_virtual_keys
+                    || !request.is_spend_capable()
+                    || presented.is_some_and(|token| master_key.matches(token))
+                    || (from_ui_session
+                        && admin.record.team_id.as_deref() == Some(UI_TEAM_ID))) =>
+        {
             return match expiry::expiry_denial(&admin.record, request.now, shown, settings) {
                 Some(denial) => {
                     host.evict_key(&hash).await?;

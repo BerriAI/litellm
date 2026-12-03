@@ -2650,6 +2650,11 @@ class ConfigGeneralSettings(LiteLLMPydanticObjectBase):
 
     access_group_rules: tuple[AccessGroupRule, ...] | None = None
 
+    require_project_for_virtual_keys: bool = Field(
+        False,
+        description="Require virtual keys to belong to a project before they can make inference requests.",
+    )
+
     @field_validator("access_group_rules", mode="before")
     @classmethod
     def validate_access_group_rules(cls, value: object) -> tuple[AccessGroupRule, ...] | None:

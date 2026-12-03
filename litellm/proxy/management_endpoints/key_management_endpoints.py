@@ -49,6 +49,7 @@ from litellm.constants import (
     LENGTH_OF_LITELLM_GENERATED_KEY,
     LITELLM_PROXY_ADMIN_NAME,
     MINIMUM_CUSTOM_KEY_LENGTH,
+    REQUIRE_PROJECT_FOR_VIRTUAL_KEYS,
     UI_SESSION_TOKEN_TEAM_ID,
 )
 from litellm.integrations.lens.policy import LENS_ENABLED_METADATA_KEY, lens_logging_metadata_error
@@ -1671,6 +1672,22 @@ def customer_key_actor(value: object) -> UserAPIKeyAuth | None:
     return value if isinstance(value, UserAPIKeyAuth) else None
 
 
+def _key_project_is_required() -> bool:
+    from litellm.proxy.proxy_server import current_general_settings
+
+    return current_general_settings().get(REQUIRE_PROJECT_FOR_VIRTUAL_KEYS) is True
+
+
+def _require_key_project(project_id: str | None) -> None:
+    if project_id is None:
+        raise HTTPException(status_code=400, detail="project_id is required for virtual keys.")
+
+
+def _validate_key_project_update(data: UpdateKeyRequest | RegenerateKeyRequest) -> None:
+    if "project_id" in data.model_fields_set and _key_project_is_required():
+        _require_key_project((data.project_id or "").strip() or None)
+
+
 async def _common_key_generation_helper(
     data: GenerateKeyRequest,
     user_api_key_dict: UserAPIKeyAuth,
@@ -1686,6 +1703,8 @@ async def _common_key_generation_helper(
         prisma_client,
     )
 
+    if _key_project_is_required():
+        _require_key_project(data.project_id)
     validated_customer_key_metadata(data.metadata, None, user_api_key_dict)
 
     acting_as_team_admin: Final = _team_admin_requests_member_key(
@@ -4320,6 +4339,7 @@ async def _validate_update_key_data(
             user_api_key_cache=user_api_key_cache,
             route=("/key/update (max_budget/spend)" if _is_budget_change else "/key/update"),
         )
+    _validate_key_project_update(data)
     await _validate_project_assignment(
         data=data,
         existing_key_row=existing_key_row,
@@ -7036,6 +7056,7 @@ async def _execute_virtual_key_regeneration(
             )
 
     if data is not None:
+        _validate_key_project_update(data)
         _existing_key_metadata: Final = getattr(key_in_db, "metadata", None)
         enforce_output_token_estimates_are_admin_only(
             data=data,
