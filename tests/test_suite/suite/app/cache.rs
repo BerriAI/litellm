@@ -893,8 +893,10 @@ async fn entries_of_different_router_groups_never_mix_and_the_entry_records_its_
             router_group: Some(router),
             ..KeyedControls::default()
         };
-        let by_first = with_controls(group, &body, &routed(first_router));
-        let by_second = with_controls(group, &body, &routed(second_router));
+        let first_controls = routed(first_router);
+        let second_controls = routed(second_router);
+        let by_first = with_controls(group, &body, &first_controls);
+        let by_second = with_controls(group, &body, &second_controls);
         let direct = request(group, &body);
         let mut first_answer = answer(group, group, deployment, &[group]);
         first_answer.provenance.router_group = Some(first_router);

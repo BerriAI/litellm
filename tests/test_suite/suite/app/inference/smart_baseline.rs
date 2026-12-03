@@ -193,6 +193,7 @@ async fn turn(world: &World, text: &str) -> SmartTurn {
             tier: Some("SIMPLE".to_owned()),
             classifier_model: None,
             classifier_cost: None,
+            classifier_failure: None,
             savings_baseline_model: Some(format!("{ANTHROPIC_STUB}/{PRICED_MODEL}")),
             savings_baseline_deployment_id: Some(world.baseline),
         },

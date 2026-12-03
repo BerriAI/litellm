@@ -365,14 +365,14 @@ impl SmartRuntime {
         self
     }
 
-    fn strategy_of(
-        &self,
-        snapshot: &Snapshot,
+    fn strategy_of<'a>(
+        &'a self,
+        snapshot: &'a Snapshot,
         router: &ModelGroupRow,
     ) -> Option<(
-        &Arc<dyn SmartStrategy>,
-        &RouterProfileRow,
-        &RouterProfileConfig,
+        &'a Arc<dyn SmartStrategy>,
+        &'a RouterProfileRow,
+        &'a RouterProfileConfig,
     )> {
         let profile = profile_of(snapshot, router)?;
         let config = profile.config.as_ref()?;

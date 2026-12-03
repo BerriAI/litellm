@@ -12,13 +12,13 @@ use litellm_domain::smart_routing::profile::RouterKind;
 use litellm_test_suite::tenant::GroupPolicy;
 use serde_json::{Value, json};
 
-use super::rig::{Rig, STUB, chat, closed_base};
+use super::rig::{Rig, STUB, closed_base};
 use super::success::PRICED_MODEL;
 use crate::app::admission::e2e::Setup;
 use crate::support::bounded;
 
 async fn open(case: &str, profile: Value, granted: &[(&str, bool)]) -> Rig {
-    let rig = Rig::open(case, Setup::default()).await;
+    let mut rig = Rig::open(case, Setup::default()).await;
     for (name, granted) in granted {
         let group = rig
             .group_granted(

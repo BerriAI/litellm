@@ -40,7 +40,7 @@ async fn model(rig: &Rig, name: &str, granted: bool, prefs: Value) -> ModelGroup
 }
 
 async fn open(case: &str, big_granted: bool) -> Rig {
-    let rig = Rig::open(case, Setup::default()).await;
+    let mut rig = Rig::open(case, Setup::default()).await;
     model(&rig, "small", true, json!({"quality_tier": 1})).await;
     model(
         &rig,

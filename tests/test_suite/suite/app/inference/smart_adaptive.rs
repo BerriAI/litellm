@@ -82,7 +82,7 @@ async fn model(rig: &Rig, name: &str, granted: bool, tier: u32) {
 }
 
 async fn open(case: &str, weak_granted: bool, store: CountingStore) -> Rig {
-    let rig = Rig::open(case, Setup::default()).await;
+    let mut rig = Rig::open(case, Setup::default()).await;
     model(&rig, "weak", weak_granted, 1).await;
     model(&rig, "strong", true, 3).await;
     rig.smart_router_group_of(

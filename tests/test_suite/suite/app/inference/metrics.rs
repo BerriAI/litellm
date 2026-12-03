@@ -846,7 +846,7 @@ async fn a_stream_counts_latency_zero_cost_and_media_units_like_a_plain_call() {
 
 #[tokio::test]
 async fn a_tool_loop_counts_one_request_and_the_tokens_and_spend_of_every_round() {
-    use litellm_app::mcp::round::{ToolLoopReply, ToolWire};
+    use litellm_app::mcp::round::{ToolLoopEntry, ToolLoopReply, ToolWire};
 
     use crate::app::mcp::round::{ScriptedMcp, calling_message, principal_of, service};
     use crate::app::subcall::{drained, stocked};

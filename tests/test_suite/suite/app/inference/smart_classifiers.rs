@@ -144,7 +144,7 @@ fn profile(extra: Value) -> Value {
 }
 
 async fn open(case: &str, profile: Value, classifiers: Option<Classifiers>) -> Rig {
-    let rig = Rig::open(case, Setup::default()).await;
+    let mut rig = Rig::open(case, Setup::default()).await;
     for name in ["cheap", "mid", "strong"] {
         let group = rig
             .group_granted(name, ModelGroupKind::Exact, GroupPolicy::default(), true)
