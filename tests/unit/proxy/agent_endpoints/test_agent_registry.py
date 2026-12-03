@@ -18,7 +18,7 @@ from litellm.proxy.agent_endpoints.agent_registry import (
     _restore_redacted_litellm_params,
     redact_sensitive_agent_litellm_params,
 )
-from litellm.types.agents import PatchAgentRequest
+from litellm.types.agents import PatchAgentRequest, AgentConfig
 
 # Obviously-fake stand-ins for a real AWS credential pair (LIT-6736 regression
 # fixtures) -- never a real key shape, and must never appear in any response.
@@ -165,6 +165,76 @@ def test_load_agents_from_db_and_config_retains_previously_loaded_config_agents(
         "config-agent",
         "db-agent",
     ]
+
+
+@pytest.mark.parametrize("explicit_config", [False, True])
+def test_load_agents_from_db_and_config_skips_a_row_this_version_cannot_read(explicit_config: bool) -> None:
+    registry: Final = AgentRegistry()
+    config: Final[tuple[AgentConfig, ...]] = (
+        {"agent_name": "config-agent", "agent_card_params": _sample_agent_card_params()},
+        {"agent_name": "newer-agent", "agent_card_params": _sample_agent_card_params()},
+    )
+    remembered_config: Final[tuple[AgentConfig, ...]] = (
+        {"agent_name": "remembered-config-agent", "agent_card_params": _sample_agent_card_params()},
+        config[1],
+    )
+    registry.load_agents_from_config(remembered_config if explicit_config else config)
+    unreadable: Final = {
+        "agent_id": "newer-id",
+        "agent_name": "newer-agent",
+        "agent_card_params": _sample_agent_card_params(),
+        "identity_managed": True,
+        "identity": {
+            "agent_id": "newer-id",
+            "provider": "identity_provider_from_a_newer_release",
+            "issuer": "https://idp.example",
+            "tenant_id": "tenant",
+            "client_id": "client",
+            "revision": "r1",
+        },
+    }
+    readable: Final = {"agent_id": "db-id", "agent_name": "db-agent", "agent_card_params": _sample_agent_card_params()}
+
+    registry.load_agents_from_db_and_config(
+        db_agents=[unreadable, readable], agent_config=config if explicit_config else None
+    )
+
+    assert sorted(agent.agent_name for agent in registry.get_agent_list()) == ["config-agent", "db-agent"]
+
+    registry.load_agents_from_config(config)
+    assert sorted(agent.agent_name for agent in registry.get_agent_list()) == ["config-agent", "db-agent"]
+
+    registry.load_agents_from_db_and_config(db_agents=[readable])
+    assert sorted(agent.agent_name for agent in registry.get_agent_list()) == [
+        "config-agent",
+        "db-agent",
+        "newer-agent",
+    ]
+
+
+@pytest.mark.parametrize("readable", (False, True))
+def test_deregister_agent_releases_its_database_name_for_config(readable: bool) -> None:
+    registry: Final = AgentRegistry()
+    config: Final[tuple[AgentConfig, ...]] = (
+        {"agent_name": "shared-agent", "agent_card_params": _sample_agent_card_params()},
+    )
+    registry.load_agents_from_db_and_config(
+        agent_config=config,
+        db_agents=(
+            {
+                "agent_id": "db-id",
+                "agent_name": "shared-agent",
+                "agent_card_params": _sample_agent_card_params() if readable else "future-card-format",
+            },
+        ),
+    )
+
+    registry.deregister_agent(agent_name="shared-agent")
+    registry.load_agents_from_config(config)
+
+    assert tuple((agent.agent_id, agent.agent_name) for agent in registry.get_agent_list()) == (
+        (hashlib.sha256(b"shared-agent").hexdigest(), "shared-agent"),
+    )
 
 
 def test_load_agents_from_db_and_config_skips_incomplete_config_entries():

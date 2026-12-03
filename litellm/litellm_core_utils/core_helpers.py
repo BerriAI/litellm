@@ -71,6 +71,11 @@ def is_github_copilot_chat_user_agent(user_agent: str) -> bool:
     return user_agent.startswith("GitHubCopilotChat/")
 
 
+def is_opencode_user_agent(user_agent: str) -> bool:
+    """The opencode 1.x user agent is `opencode/<version> ai-sdk/...` and 2.x is `opencode/<channel>/<version>/<client>`"""
+    return user_agent.startswith("opencode/")
+
+
 def qualify_provider_stripped_model(model: str, custom_llm_provider: str) -> str:
     """Put the provider prefix back on a provider-stripped model."""
     if not custom_llm_provider or model.startswith(f"{custom_llm_provider}/"):
@@ -1244,6 +1249,9 @@ RESPONSE_COST_HEADER: Final = "llm_provider-x-litellm-response-cost"
 _NO_HEADERS: Final[Mapping[str, object]] = MappingProxyType({})
 
 
+UPSTREAM_BILLS_REFUSALS_HIDDEN_PARAM: Final = "upstream_bills_refusals"
+
+
 class _CarriesHiddenParams(Protocol):
     _hidden_params: dict[str, object]  # mutable-ok: the responses billed here keep hidden params in a plain dict
 
@@ -1300,6 +1308,11 @@ def override_stamped_response_cost(response: _CarriesHiddenParams, cost: float) 
     set_response_cost_in_hidden_params(response, cost)
     hidden_params: Final = response.hidden_params
     hidden_params["response_cost"] = cost
+
+
+def mark_upstream_bills_refusals(response: _CarriesHiddenParams) -> None:
+    hidden_params: Final = response.hidden_params
+    hidden_params[UPSTREAM_BILLS_REFUSALS_HIDDEN_PARAM] = True
 
 
 def chunk_usage(chunk: object) -> object:

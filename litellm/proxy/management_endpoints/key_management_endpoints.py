@@ -847,7 +847,7 @@ def _key_generation_required_param_check(data: GenerateKeyRequest, required_para
 
     data_dict: Final = data.model_dump(exclude_unset=True)
     for param in required_params:
-        if param not in data_dict:
+        if data_dict.get(param) is None:
             raise HTTPException(
                 status_code=400,
                 detail=f"Required param {param} not in data",
@@ -3753,23 +3753,6 @@ def _resolve_token_to_update(data: UpdateKeyRequest, existing_key_row: LiteLLM_V
     return existing_key_row.token
 
 
-async def _check_single_key_update_team_permissions(
-    user_api_key_dict: UserAPIKeyAuth,
-    prisma_client: PrismaClient | None,
-    existing_key_row: LiteLLM_VerificationToken,
-    user_api_key_cache: UserApiKeyCache,
-) -> None:
-    if prisma_client is None:
-        return
-    await TeamMemberPermissionChecks.can_team_member_execute_key_management_endpoint(
-        user_api_key_dict=user_api_key_dict,
-        route=KeyManagementRoutes.KEY_UPDATE,
-        prisma_client=prisma_client,
-        existing_key_row=existing_key_row,
-        user_api_key_cache=user_api_key_cache,
-    )
-
-
 async def _process_single_key_update(
     update_key_request: UpdateKeyRequest,
     user_api_key_dict: UserAPIKeyAuth,
@@ -3808,56 +3791,22 @@ async def _process_single_key_update(
     _validate_max_budget(update_key_request.max_budget)
     validate_budget_duration(update_key_request.budget_duration)
 
-    check_permissions_caller_permission(
-        data=update_key_request,
-        user_api_key_dict=user_api_key_dict,
-    )
-
-    # Get and validate existing key
     if existing_key_row is None:
         existing_key_row = await _get_and_validate_existing_key(
             token=update_key_request.key,
             prisma_client=prisma_client,
         )
 
-    check_disable_global_guardrails_caller_permission(
-        update_key_request.disable_global_guardrails,
-        update_key_request.metadata,  # pyright: ignore[reportUnknownMemberType, reportUnknownArgumentType]  # request models declare `metadata` as bare dict
-        user_api_key_dict,
-        existing_metadata=existing_key_row.metadata,  # pyright: ignore[reportUnknownMemberType, reportUnknownArgumentType]  # LiteLLM_VerificationToken.metadata is a bare dict
-    )
+    from litellm.proxy.proxy_server import premium_user
 
-    enforce_batch_limits_are_admin_only(
+    await _validate_update_key_data(
         data=update_key_request,
-        existing_metadata=existing_key_row.metadata,
-        user_api_key_dict=user_api_key_dict,
-        entity="key",
-    )
-    enforce_vector_store_index_grants_are_admin_only(
-        data=update_key_request,
-        top_level_grants=update_key_request.allowed_vector_store_indexes,
-        existing_metadata=existing_key_row.metadata,  # pyright: ignore[reportUnknownMemberType, reportUnknownArgumentType]  # LiteLLM_VerificationToken.metadata is a bare dict
-        user_api_key_dict=user_api_key_dict,
-        entity="key",
-    )
-
-    await _check_single_key_update_team_permissions(
-        user_api_key_dict=user_api_key_dict,
-        prisma_client=prisma_client,
         existing_key_row=existing_key_row,
+        user_api_key_dict=user_api_key_dict,
+        llm_router=llm_router,
+        premium_user=premium_user,
+        prisma_client=prisma_client,
         user_api_key_cache=user_api_key_cache,
-    )
-    check_denied_passthrough_routes_caller_permission(
-        update_key_request,
-        user_api_key_dict,
-        existing_metadata=existing_key_row.metadata,  # pyright: ignore[reportUnknownMemberType, reportUnknownArgumentType]  # LiteLLM_VerificationToken.metadata is a bare dict
-    )
-    await validate_guardrail_names(
-        update_key_request.guardrails,
-        update_key_request.metadata,  # pyright: ignore[reportUnknownMemberType, reportUnknownArgumentType]  # request models declare `metadata` as bare dict
-        existing_key_row.metadata,  # pyright: ignore[reportUnknownMemberType, reportUnknownArgumentType]  # LiteLLM_VerificationToken.metadata is a bare dict
-        prisma_client,
-        license_first=True,
     )
 
     # Custom key update hook
@@ -3874,56 +3823,9 @@ async def _process_single_key_update(
     # Enforce upperbound key params on update (don't fill defaults)
     _enforce_upperbound_key_params(update_key_request, fill_defaults=False, existing_key_row=existing_key_row)
 
-    # Get team object and check team limits if team_id is provided
-    team_obj: LiteLLM_TeamTableCachedObj | None = None
-    if update_key_request.team_id is not None:
-        team_obj = await get_team_object(
-            team_id=update_key_request.team_id,
-            prisma_client=prisma_client,
-            user_api_key_cache=user_api_key_cache,
-            check_db_only=True,
-        )
-
-        if team_obj is not None and prisma_client is not None:
-            await _check_team_key_limits(
-                team_table=team_obj,
-                data=update_key_request,
-                prisma_client=prisma_client,
-            )
-
-    # Validate team change if team is being changed
-    if is_different_team(data=update_key_request, existing_key_row=existing_key_row):
-        if llm_router is None:
-            raise HTTPException(
-                status_code=400,
-                detail={
-                    "error": "LLM router not found. Please set it up by passing in a valid config.yaml or adding models via the UI."
-                },
-            )
-        if team_obj is None:
-            raise HTTPException(
-                status_code=500,
-                detail={"error": "Team object not found for team change validation"},
-            )
-        await validate_key_team_change(
-            key=existing_key_row,
-            team=team_obj,
-            change_initiated_by=user_api_key_dict,
-            llm_router=llm_router,
-        )
-
-    key_request: Final = await _with_validated_object_permission(
-        update_key_request=update_key_request,
-        team_obj=team_obj,
-        existing_key_row=existing_key_row,
-        prisma_client=prisma_client,
-        user_api_key_cache=user_api_key_cache,
-        user_api_key_dict=user_api_key_dict,
-    )
-
     # Prepare update data
     non_default_values = await prepare_key_update_data(
-        data=key_request,
+        data=update_key_request,
         existing_key_row=existing_key_row,
         prisma_client=prisma_client,
         llm_router=llm_router,
@@ -3936,7 +3838,7 @@ async def _process_single_key_update(
             operation="update",
             existing_key_row=existing_key_row,
             non_default_values=non_default_values,
-            request=key_request,
+            request=update_key_request,
         ),
     )
 
@@ -3956,7 +3858,7 @@ async def _process_single_key_update(
         {field: value for field, value in non_default_values.items() if field != "object_permission"}
     )
     await _check_key_project_team_on_mutation(
-        data=key_request,
+        data=update_key_request,
         existing_key_row=existing_key_row,
         prisma_client=prisma_client,
     )
@@ -3967,7 +3869,7 @@ async def _process_single_key_update(
     )
     response: Final[Mapping[str, object] | None] = await _update_key_row(
         prisma_client,
-        cast("str", key_request.key),  # cast-ok: bulk requests contain the key resolved for this row
+        cast("str", update_key_request.key),  # cast-ok: bulk requests contain the key resolved for this row
         update_values,
         existing_key_row,
     )
@@ -3981,7 +3883,7 @@ async def _process_single_key_update(
         user_api_key_cache=user_api_key_cache,
     )
     await delete_cache_key_object(
-        hashed_token=hash_token_if_needed(key_request.key),
+        hashed_token=hash_token_if_needed(update_key_request.key),
         user_api_key_cache=user_api_key_cache,
         proxy_logging_obj=proxy_logging_obj,
     )
@@ -3990,15 +3892,17 @@ async def _process_single_key_update(
     # authenticating against the access groups it just lost.
     await sync_key_update_access_group_membership(
         prisma_client=prisma_client,
-        key_token=hash_token_if_needed(_resolve_token_to_update(data=key_request, existing_key_row=existing_key_row)),
-        data=key_request,
+        key_token=hash_token_if_needed(
+            _resolve_token_to_update(data=update_key_request, existing_key_row=existing_key_row)
+        ),
+        data=update_key_request,
         existing_key_row=existing_key_row,
     )
 
     # Trigger async hook
     asyncio.create_task(
         KeyManagementEventHooks.async_key_updated_hook(
-            data=key_request,
+            data=update_key_request,
             existing_key_row=existing_key_row,
             response=response,
             user_api_key_dict=user_api_key_dict,
@@ -4019,31 +3923,6 @@ async def _process_single_key_update(
     updated_key_info.pop("token", None)
 
     return updated_key_info
-
-
-async def _with_validated_object_permission(
-    update_key_request: UpdateKeyRequest,
-    team_obj: LiteLLM_TeamTableCachedObj | None,
-    existing_key_row: LiteLLM_VerificationToken,
-    prisma_client: PrismaClient | None,
-    user_api_key_cache: UserApiKeyCache,
-    user_api_key_dict: UserAPIKeyAuth,
-) -> UpdateKeyRequest:
-    if update_key_request.object_permission is None:
-        return update_key_request
-    normalized_object_permission: Final = await _validate_mcp_servers_for_key_update(
-        data=update_key_request,
-        team_obj=team_obj,
-        existing_key_row=existing_key_row,
-        prisma_client=prisma_client,
-        user_api_key_cache=user_api_key_cache,
-        is_proxy_admin=user_api_key_dict.user_role == LitellmUserRoles.PROXY_ADMIN.value,
-    )
-    if normalized_object_permission is None:
-        return update_key_request
-    return update_key_request.model_copy(
-        update=MappingProxyType({"object_permission": LiteLLM_ObjectPermissionBase(**normalized_object_permission)})
-    )
 
 
 async def _validate_mcp_servers_for_key_update(
@@ -9400,6 +9279,22 @@ async def _enforce_unique_key_alias(
                 param="key_alias",
                 code=status.HTTP_400_BAD_REQUEST,
             )
+
+
+def require_model_max_budget_license(model_max_budget: object) -> None:
+    """Refuse a non-empty model_max_budget on a proxy without an enterprise license."""
+    if not model_max_budget:
+        return
+    from litellm.proxy.proxy_server import CommonProxyErrors, premium_user
+
+    if premium_user is not True:
+        raise HTTPException(
+            status_code=400,
+            detail={
+                "error": "Invalid model_max_budget: You must have an enterprise license to set model_max_budget. "
+                + CommonProxyErrors.not_premium_user.value
+            },
+        )
 
 
 def validate_model_max_budget(model_max_budget: dict | None) -> None:

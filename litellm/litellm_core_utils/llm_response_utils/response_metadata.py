@@ -18,6 +18,7 @@ from litellm.litellm_core_utils.llm_response_utils.get_api_base import get_api_b
 from litellm.litellm_core_utils.logging_utils import LiteLLMLoggingObject
 from litellm.types.llms.openai import ResponseAPIUsage, ResponsesAPIResponse
 from litellm.types.utils import (
+    CallTypes,
     EmbeddingResponse,
     HiddenParams,
     ModelResponse,
@@ -303,6 +304,21 @@ class ResponseMetadata:
             self.result._hidden_params = self._hidden_params
 
 
+_RESPONSES_CALL_TYPES: Final = frozenset(
+    call_type.value
+    for call_type in (
+        CallTypes.responses,
+        CallTypes.aresponses,
+        CallTypes.compact_responses,
+        CallTypes.acompact_responses,
+        CallTypes.get_responses,
+        CallTypes.aget_responses,
+        CallTypes.cancel_responses,
+        CallTypes.acancel_responses,
+    )
+)
+
+
 def _stamp_responses_usage_cost(result: object) -> None:
     """A non-streaming Responses body carries in ``usage.cost`` the bill its response-cost header reports, the way
     the streamed terminal event does."""
@@ -351,7 +367,7 @@ def update_response_metadata(
     metadata.set_timing_metrics(start_time, end_time, logging_obj, include_overhead)
     metadata.set_hidden_params(logging_obj, model, kwargs, cache_hit=cache_hit)
     metadata.apply()
-    if logging_obj.stream is not True:
+    if logging_obj.stream is not True and logging_obj.call_type in _RESPONSES_CALL_TYPES:
         _stamp_responses_usage_cost(result)
     if logging_obj.stream is True:
         # the response assembled from the chunks never inherits the stream wrapper's
