@@ -665,6 +665,18 @@ impl litellm_app::router::smart::hook::SmartRouting for SwitchSmart {
         let inner = self.current();
         Box::pin(async move { inner.route(request).await })
     }
+
+    fn learns(&self, kind: litellm_domain::smart_routing::profile::RouterKind) -> bool {
+        self.current().learns(kind)
+    }
+
+    fn observe<'a>(
+        &'a self,
+        turn: litellm_app::router::smart::hook::SmartTurn,
+    ) -> futures_util::future::BoxFuture<'a, ()> {
+        let inner = self.current();
+        Box::pin(async move { inner.observe(turn).await })
+    }
 }
 
 pub(crate) struct Rig {

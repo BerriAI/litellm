@@ -5,6 +5,7 @@ pub mod admin;
 pub mod affinity;
 pub mod complexity;
 pub mod embeddings_job;
+pub mod feedback;
 pub mod hook;
 pub mod insight;
 pub mod params;

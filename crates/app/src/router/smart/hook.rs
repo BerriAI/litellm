@@ -70,6 +70,23 @@ pub struct SmartOutcome {
     pub response_headers: Vec<(String, String)>,
 }
 
+/// What a call a smart router routed leaves for the router to learn from, owned so the learning
+/// runs after the response has left. A failed call has no `response`.
+#[derive(Debug, Clone)]
+pub struct SmartTurn {
+    pub principal: Arc<Principal>,
+    pub router: ModelGroupRow,
+    pub decision: RoutingDecision,
+    /// The name of the group that served the call.
+    pub served_group: String,
+    pub session_id: Option<String>,
+    /// The request as the endpoint's JSON, after the plugins ran.
+    pub body: Value,
+    /// The complete response; `None` for a stream, whose text is not kept, and for a failure.
+    pub response: Option<Value>,
+    pub status: u16,
+}
+
 /// The pipeline's view of smart routing.
 pub trait SmartRouting: Send + Sync {
     /// Every group the router may route to that `principal` may use, the default target included.
@@ -85,6 +102,18 @@ pub trait SmartRouting: Send + Sync {
         &'a self,
         request: SmartRequest<'a>,
     ) -> BoxFuture<'a, Result<SmartOutcome, SmartFailure>>;
+
+    /// Whether routers of `kind` learn from the calls they routed, so the call keeps what the
+    /// learning needs.
+    fn learns(&self, _kind: RouterKind) -> bool {
+        false
+    }
+
+    /// Lets the router learn from a finished call. Nothing it does reaches the client, and a
+    /// failure of the learning is never the call's.
+    fn observe<'a>(&'a self, _turn: SmartTurn) -> BoxFuture<'a, ()> {
+        Box::pin(async {})
+    }
 }
 
 /// Smart routing switched off: every router group is unavailable.
@@ -285,6 +314,12 @@ pub fn serves(protocol: litellm_ports::provider::Protocol) -> bool {
 pub struct SmartRuntime {
     strategies: BTreeMap<RouterKind, Arc<dyn SmartStrategy>>,
     affinity: Option<Arc<dyn SmartAffinity>>,
+    feedback: BTreeMap<RouterKind, Arc<dyn SmartFeedback>>,
+}
+
+/// What learns from the calls a router of one profile kind routed.
+pub trait SmartFeedback: Send + Sync {
+    fn learn<'a>(&'a self, turn: SmartTurn) -> BoxFuture<'a, ()>;
 }
 
 impl SmartRuntime {
@@ -292,12 +327,23 @@ impl SmartRuntime {
         SmartRuntime {
             strategies,
             affinity: None,
+            feedback: BTreeMap::new(),
         }
     }
 
     /// Session pins live in `store`; without it no profile routes with affinity.
     pub fn with_affinity(mut self, store: Arc<dyn SmartAffinity>) -> SmartRuntime {
         self.affinity = Some(store);
+        self
+    }
+
+    /// Calls a router of `kind` routed are learned from by `feedback`.
+    pub fn with_feedback(
+        mut self,
+        kind: RouterKind,
+        feedback: Arc<dyn SmartFeedback>,
+    ) -> SmartRuntime {
+        self.feedback.insert(kind, feedback);
         self
     }
 
@@ -432,5 +478,16 @@ impl SmartRouting for SmartRuntime {
                 response_headers: decided.response_headers,
             })
         })
+    }
+
+    fn learns(&self, kind: RouterKind) -> bool {
+        self.feedback.contains_key(&kind)
+    }
+
+    fn observe<'a>(&'a self, turn: SmartTurn) -> BoxFuture<'a, ()> {
+        match self.feedback.get(&turn.decision.router_type) {
+            Some(feedback) => feedback.learn(turn),
+            None => Box::pin(async {}),
+        }
     }
 }

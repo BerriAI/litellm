@@ -69,7 +69,9 @@ use crate::platform::error::PlatformError;
 use crate::plugins::{PluginBinding, PluginChain};
 use crate::resources::ResourceRefSet;
 use crate::responses::background::{BackgroundRun, Close, Stop, close_generating};
-use crate::router::smart::hook::{SmartFailure, SmartRequest, SmartState, bound_rows, serves};
+use crate::router::smart::hook::{
+    SmartFailure, SmartRequest, SmartState, SmartTurn, bound_rows, serves,
+};
 use crate::router::{RoutingControls, group_deployments, group_row};
 use litellm_domain::responses::background::is_generating;
 use litellm_ports::billing::EventMeta;
@@ -1324,8 +1326,14 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
         // the bound and the target's actual is released when the call settles.
         match Box::pin(self.route_smart(f, row)).await {
             Ok((f, target, affinity)) => {
-                self.serve_admitted(f, &target, ticket, affinity, seen)
-                    .await
+                let turn = self.smart_turn(&f, &target);
+                let served = self
+                    .serve_admitted(f, &target, ticket, affinity, seen)
+                    .await;
+                if let Some(turn) = turn {
+                    self.observe_smart(turn, &served);
+                }
+                served
             }
             Err(error) => {
                 svc.admission.abandon(ticket).await;
@@ -1464,6 +1472,16 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
     }
 }
 
+/// The session a call belongs to: the one its controls name, else the one its metadata does.
+fn smart_session<E: CallEndpoint>(f: &Frozen<E>) -> Option<String> {
+    f.controls.session_id.clone().or_else(|| {
+        f.body
+            .pointer("/metadata/session_id")
+            .and_then(Value::as_str)
+            .map(str::to_owned)
+    })
+}
+
 /// What a refused step 0 is to the client: an unusable router is an unavailable group, a router
 /// with no target the caller may use is one 403 that names no target.
 fn smart_refusal(failure: SmartFailure, router: ModelGroupId) -> AppError {
@@ -1499,6 +1517,49 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
             max_tokens,
             decision: None,
         }))
+    }
+
+    /// What a call routed by a router that learns leaves for it, taken before the call runs because
+    /// the call consumes its request. `None` for a call no router learns from.
+    fn smart_turn(&self, f: &Frozen<E>, served: &ModelGroupRow) -> Option<SmartTurn> {
+        let state = f.smart.as_ref()?;
+        let decision = state.decision.clone()?;
+        if !self.svc.smart.learns(decision.router_type) {
+            return None;
+        }
+        Some(SmartTurn {
+            principal: Arc::clone(&f.principal),
+            router: state.router.clone(),
+            decision,
+            served_group: served.name.clone(),
+            session_id: smart_session(f),
+            body: f.body.clone(),
+            response: None,
+            status: 200,
+        })
+    }
+
+    /// Hands a finished call to its router to learn from, on a task of its own. A call that failed
+    /// at the upstream teaches with the status it failed with; a call the client left, a refusal of
+    /// the gateway and a stream whose text is not kept teach no more than they carry.
+    fn observe_smart(&self, mut turn: SmartTurn, served: &Result<CallResponse<E>, AppError>) {
+        match served {
+            Ok(CallResponse {
+                status,
+                body: ResponseBody::Complete(response),
+                ..
+            }) => {
+                turn.status = *status;
+                turn.response = serde_json::to_value(response).ok();
+            }
+            Ok(CallResponse { status, .. }) => turn.status = *status,
+            Err(AppError::Upstream(error)) => turn.status = error.status.unwrap_or(502),
+            Err(_) => return,
+        }
+        let smart = Arc::clone(&self.svc.smart);
+        self.svc
+            .tasks
+            .spawn(async move { smart.observe(turn).await });
     }
 
     /// The output cap the admission bound of the call is taken at: the group's own cap, and for a
@@ -1557,12 +1618,7 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
         let Some(mut state) = f.smart.clone() else {
             return Err(AppError::Internal("a call without a router was routed"));
         };
-        let session = f.controls.session_id.clone().or_else(|| {
-            f.body
-                .pointer("/metadata/session_id")
-                .and_then(Value::as_str)
-                .map(str::to_owned)
-        });
+        let session = smart_session(&f);
         let routed = svc
             .smart
             .route(SmartRequest {
