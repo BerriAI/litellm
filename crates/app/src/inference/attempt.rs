@@ -381,7 +381,13 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
                         None,
                         Stop {
                             token: &f.cancel,
-                            abort_open: false,
+                            // A background run is stopped by its execution token (shutdown, cancel) with
+                            // no client whose departure would drop the call, so the wait for the
+                            // upstream's answer ends with it (design §8.18.4.1).
+                            abort_open: f
+                                .meta
+                                .as_ref()
+                                .is_some_and(|meta| meta.background.is_some()),
                             upstream: None,
                         },
                     )
@@ -888,8 +894,10 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
         let (mut converted, report) = converted?;
         // The bridge asks for usage in a stream as the gateway always needs it (§6.4); a deployment
         // that does not take `stream_options` takes the call as it is and settles on the estimate (§8.4).
+        // A Responses client always has its usage reported, so `client_usage` is no sign that it
+        // asked for `stream_options`: the option on its bridged request is the bridge's own.
         if let BridgedRequest::Chat(chat) = &mut converted
-            && !f.client_usage
+            && (!f.client_usage || E::PROTOCOL == Protocol::Responses)
             && !self.takes_stream_options(row, base, target)
         {
             chat.stream_options = None;
