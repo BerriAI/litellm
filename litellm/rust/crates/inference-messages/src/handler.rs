@@ -25,8 +25,9 @@ use litellm_tracing::ByteChunk;
 use serde_json::{Map, Value};
 
 use super::{
-    Delivered, Error, HostAnswer, MessagesBody, MessagesCall, MessagesCallResponse, MessagesRoute,
-    Transport, TransportRequest, TransportResponse, UnencodableHeader, UnsendableUrl,
+    Delivered, Error, HostResponder, MessagesBody, MessagesCall, MessagesCallResponse,
+    MessagesRoute, Transport, TransportRequest, TransportResponse, UnencodableHeader,
+    UnsendableUrl,
     common_utils::MessagesProvider,
     constants::{
         MESSAGES_CONNECT_TIMEOUT_SECS, MESSAGES_HTTP_ERROR_ATTEMPTS,
@@ -42,7 +43,7 @@ use litellm_inference::{
     outbound::{raw_leaf_body, serialized_outbound_request},
 };
 
-pub(super) async fn cached(
+pub(super) async fn lookup_cached_response(
     route: &MessagesRoute,
     provider: MessagesProvider,
     model: &str,
@@ -71,7 +72,7 @@ pub(super) async fn cached(
     Ok(Some(output))
 }
 
-pub(super) async fn mocked(
+pub(super) async fn respond_with_mock(
     route: &MessagesRoute,
     provider: MessagesProvider,
     model: String,
@@ -96,19 +97,19 @@ pub(super) async fn mocked(
     .await
 }
 
-pub(super) async fn answered(
+pub(super) async fn respond_through_host(
     route: &MessagesRoute,
-    host_answer: &dyn HostAnswer,
+    host_responder: &dyn HostResponder,
     provider: MessagesProvider,
     model: String,
     stream: bool,
     context: &CallContext<'_, impl Interceptors<Error>>,
 ) -> Result<MessagesCallResponse, Error> {
-    host_answer.answer(stream).await?;
-    deliver_answer(route, provider, model, stream, context).await
+    host_responder.respond(stream).await?;
+    deliver_response(route, provider, model, stream, context).await
 }
 
-pub(super) async fn deliver_answer(
+pub(super) async fn deliver_response(
     route: &MessagesRoute,
     provider: MessagesProvider,
     model: String,
@@ -173,14 +174,15 @@ pub(super) async fn execute(
     )
     .boxed()
     .await?;
-    let cache = CallCache::<Messages>::from_wire(
-        route
-            .cache
-            .as_ref()
-            .filter(|_| caller_keyed || request.cacheable()),
+    let cache = CallCache::<Messages>::new(
+        route.cache.as_ref(),
         context.cache,
-        &request.identity,
-        &request.wire,
+        CacheRequest::from_wire(request.identity.clone(), Some(&request.wire)).signed_as(
+            request
+                .signer
+                .as_ref()
+                .map(litellm_auth_aws::SigV4Signer::access_key_id),
+        ),
     );
     let identity = request.identity.clone();
     let pricing = route
@@ -218,7 +220,7 @@ pub(super) async fn execute(
     context.result_ready(facts).await?;
     let output = match source {
         ResultSource::Provider => {
-            super::safeguards::stamped(route.safeguards.as_ref(), output).await?
+            super::safeguards::apply_safeguards(route.safeguards.as_ref(), output).await?
         }
         ResultSource::Cache { .. } | ResultSource::Host => output,
     };
@@ -325,7 +327,7 @@ async fn call_provider(
         );
         let streamed = draining_after_detach(streamed, config.stream_decoder(), detached_drain);
         return Ok(if whole_sse_frames {
-            framed(streamed)
+            with_whole_sse_frames(streamed)
         } else {
             streamed
         });
@@ -379,7 +381,7 @@ async fn hosted_response(
                 hosted_streaming_response(headers, chunks, config.stream_decoder(), provider_name);
             let streamed = draining_after_detach(streamed, config.stream_decoder(), detached_drain);
             return Ok(if whole_sse_frames {
-                framed(streamed)
+                with_whole_sse_frames(streamed)
             } else {
                 streamed
             });
@@ -515,7 +517,7 @@ async fn send_recovering(
         };
         if let Upstream::Native(response) = &response
             && request.ascii_response_headers
-            && let Some(unencodable) = UnencodableHeader::received(response.headers())
+            && let Some(unencodable) = UnencodableHeader::from_headers(response.headers())
         {
             return Err(Error::transport(unencodable));
         }
@@ -619,7 +621,7 @@ async fn send(
     let request = serialized_outbound_request(authenticated, url, body, None)?;
     litellm_inference::outbound::send_in_phases(request, http, phases, connect_retry)
         .await
-        .map(super::encoding::decoded)
+        .map(super::encoding::decode_response)
         .map_err(Error::from)
 }
 
@@ -842,7 +844,7 @@ fn draining_after_detach(
     }
 }
 
-fn framed(response: MessagesCallResponse) -> MessagesCallResponse {
+fn with_whole_sse_frames(response: MessagesCallResponse) -> MessagesCallResponse {
     let MessagesCallResponse::Stream { head, chunks } = response else {
         return response;
     };
@@ -896,7 +898,7 @@ fn decoded_chunks(
     tail: UnobservedTail,
 ) -> BoxStream<'static, Result<Bytes, Error>> {
     let frames = decode(bytes, headers).map_err(Error::from).boxed();
-    super::relay::relayed(frames, tail)
+    super::relay::relay_frames(frames, tail)
         .inspect_ok(move |chunk| log_chunk(provider, "client_response", chunk))
         .boxed()
 }
@@ -1073,7 +1075,7 @@ mod tests {
         let mut delivered = Vec::new();
         let mut on_tail = Vec::new();
         while let Some(chunk) = chunks.try_next().await.unwrap() {
-            match tail.as_ref().is_some_and(UnobservedTail::begun) {
+            match tail.as_ref().is_some_and(UnobservedTail::has_begun) {
                 true => on_tail.push(chunk),
                 false => delivered.push(chunk),
             }

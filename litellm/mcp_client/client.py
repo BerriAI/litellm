@@ -10,7 +10,7 @@ import json
 import os
 import time
 from collections.abc import AsyncIterator, Awaitable, Callable, Generator, Mapping, Sequence
-from contextlib import AbstractAsyncContextManager, AsyncExitStack, nullcontext
+from contextlib import AbstractAsyncContextManager, AbstractContextManager, AsyncExitStack, nullcontext
 from functools import partial
 from importlib.metadata import version
 from types import MappingProxyType
@@ -297,6 +297,16 @@ class _MCPResponseStream(httpx2.AsyncByteStream):
             raise
 
 
+def _operation_trace_scope(transport: MCPTransport, *, queued: bool) -> AbstractContextManager[None]:
+    if transport == MCPTransport.stdio:
+        return nullcontext()
+    try:
+        from litellm.integrations.otel.plumbing.context import mcp_operation_trace_scope
+    except ImportError:
+        return nullcontext()
+    return mcp_operation_trace_scope(queued=queued)
+
+
 class _MCPHTTPClient(httpx2.AsyncClient):
     cleanup_scope: anyio.CancelScope | None = None
     cleanup_errors: tuple[Exception, ...] = ()
@@ -314,6 +324,12 @@ class _MCPHTTPClient(httpx2.AsyncClient):
         auth: AuthTypes | UseClientDefault | None = httpx2.USE_CLIENT_DEFAULT,
         follow_redirects: bool | UseClientDefault = httpx2.USE_CLIENT_DEFAULT,
     ) -> httpx2.Response:
+        try:
+            from litellm.integrations.otel.plumbing.context import mcp_trace_headers
+        except ImportError:
+            pass
+        else:
+            request.headers.update(mcp_trace_headers(request.headers))
         if request.method == "DELETE" and self.cleanup_scope is not None:
 
             async def terminate() -> httpx2.Response:
@@ -935,7 +951,8 @@ class MCPClient:
                 )
                 else self._execute_session_operation(transport_ctx, operation, http_client=http_client)
             )
-            result: Final = await execution
+            with _operation_trace_scope(self.transport_type, queued=False):
+                result: Final = await execution
         except Exception as e:
             read_timeout: Final = as_mcp_read_timeout(e)
             if read_timeout is not None:
@@ -1935,7 +1952,13 @@ class PersistentMCPSession:
             await asyncio.shield(self._ready)
             raise UpstreamSessionClosedError()
         future: Final[asyncio.Future[object]] = asyncio.get_running_loop().create_future()
-        await self._queue.put((operation, future, callbacks))
+        scope: Final = _operation_trace_scope(self._client.transport_type, queued=True)
+
+        async def run_in_caller_trace(session: ClientSession) -> TSessionResult:
+            with scope:
+                return await operation(session)
+
+        await self._queue.put((run_in_caller_trace, future, callbacks))
         try:
             _ = await asyncio.wait((future, self._task), return_when=asyncio.FIRST_COMPLETED)
         except asyncio.CancelledError:

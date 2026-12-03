@@ -30,7 +30,7 @@ impl AgentIdentityRepository {
     ) -> Result<bool, litellm_db::Error> {
         self.database
             .run(UPDATE_MANY_AGENT_IDENTITIES, || async {
-                let mut session = self.database.session(Side::Writer).await?;
+                let mut session = self.database.open_session(Side::Writer).await?;
                 queries::record_authentication(session.executor(), agent_id, revision).await
             })
             .await

@@ -142,6 +142,7 @@ from litellm.types.utils import (
 from litellm.utils import (
     ProviderConfigManager,
     client,
+    responses_input_without_foreign_thought_signatures,
 )
 
 if TYPE_CHECKING:
@@ -938,6 +939,35 @@ def will_bridge_to_chat_completions(
     )
 
 
+@dataclass(frozen=True, slots=True)
+class NativeResponsesDispatch:
+    provider_config: BaseResponsesAPIConfig
+    model: str
+    custom_llm_provider: str
+    api_base: str | None
+
+    def fakes_stream(self) -> bool:
+        return self.provider_config.should_fake_stream(
+            model=self.model, stream=True, custom_llm_provider=self.custom_llm_provider
+        )
+
+    def starts_background_runs(self) -> bool:
+        return self.provider_config.starts_background_runs(self.model, self.api_base)
+
+
+def native_responses_dispatch(
+    model: str, custom_llm_provider: str, model_info: object, api_base: str | None
+) -> NativeResponsesDispatch | None:
+    normalized_model, use_chat_completions_api = _normalize_openai_chat_completions_responses_model(model)
+    dispatched_model: Final = _dispatched_model_name(normalized_model, custom_llm_provider)
+    provider_config: Final = _resolve_responses_api_provider_config(
+        dispatched_model, custom_llm_provider, model_info, api_base
+    )
+    if provider_config is None or _bridges_to_chat_completions(provider_config, use_chat_completions_api):
+        return None
+    return NativeResponsesDispatch(provider_config, dispatched_model, custom_llm_provider, api_base)
+
+
 def provider_stores_the_conversation(model: str, custom_llm_provider: str | None, kwargs: Mapping[str, object]) -> bool:
     """Whether the provider, not a LiteLLM spend log, holds this turn for a `previous_response_id` follow-up.
 
@@ -1176,6 +1206,7 @@ async def aresponses(
                     merged_input=merged_input,
                 ),
             )
+            litellm_logging_obj.update_messages(input)
             requested_provider: Final = custom_llm_provider
             if model != original_model:
                 custom_llm_provider = _resolve_prompt_swapped_provider(
@@ -1383,6 +1414,7 @@ def _apply_prompt_management_to_responses_call(
                 merged_input=merged_input,
             ),
         )
+        litellm_logging_obj.update_messages(input)
         local_vars["input"] = input
         local_vars["model"] = model
         resolved_provider: Final = (
@@ -2023,7 +2055,13 @@ def responses(
             litellm_logging_obj.custom_cost_per_second = litellm_params.cost_per_second
         # Decode any litellm-encoded encrypted-content item IDs back to their original IDs
         input = with_compaction_items_as_summaries(
-            with_compaction_items_as_params(ResponsesAPIRequestUtils.restore_encrypted_content_item_ids_in_input(input))
+            with_compaction_items_as_params(
+                responses_input_without_foreign_thought_signatures(
+                    ResponsesAPIRequestUtils.restore_encrypted_content_item_ids_in_input(input),
+                    model,
+                    custom_llm_provider,
+                )
+            )
         )
 
         # Call the handler with _is_async flag instead of directly calling the async handler
@@ -3001,7 +3039,13 @@ def compact_responses(
         # Decode any litellm-encoded encrypted-content item IDs back to their original IDs
         # before forwarding to the upstream provider.
         input = with_compaction_items_as_summaries(
-            with_compaction_items_as_params(ResponsesAPIRequestUtils.restore_encrypted_content_item_ids_in_input(input))
+            with_compaction_items_as_params(
+                responses_input_without_foreign_thought_signatures(
+                    ResponsesAPIRequestUtils.restore_encrypted_content_item_ids_in_input(input),
+                    model,
+                    custom_llm_provider,
+                )
+            )
         )
 
         # Call the handler with _is_async flag instead of directly calling the async handler
