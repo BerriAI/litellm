@@ -384,7 +384,9 @@ class _ProxyDBLogger(CustomLogger):
             verbose_proxy_logger.error("collector: discarding undecodable spend event: %s", event.reason)
             return
         args: Final = spend_event_callback_args(event)
-        await self._PROXY_track_cost_callback(args.kwargs, args.response_obj, args.start_time, args.end_time)
+        await self._PROXY_track_cost_callback(
+            args.kwargs, args.response_obj, args.start_time, args.end_time, replayed=True
+        )
 
     async def async_post_call_failure_hook(
         self,
@@ -649,6 +651,8 @@ class _ProxyDBLogger(CustomLogger):
         completion_response: litellm.ModelResponse | object | None,  # response from completion
         start_time=None,
         end_time=None,  # start/end time for completion
+        *,
+        replayed: bool = False,
     ):
         from litellm.proxy.proxy_server import (
             increment_spend_counters,
@@ -768,6 +772,7 @@ class _ProxyDBLogger(CustomLogger):
                         request_tags=tags,
                         model_access_groups=model_access_groups,
                         project_id=project_id,
+                        replayed=replayed,
                     )
                     if not charged:
                         return
@@ -1130,11 +1135,13 @@ async def _update_database_and_spend_counters(
     request_tags: list[str] | None = None,
     model_access_groups: Sequence[str] | None = None,
     project_id: str | None = None,
+    replayed: bool = False,
 ) -> bool:
     """The reservation is reconciled before the spend is persisted, from its own read. One spend counter batch then
     spans the database write and the counter update, so the post-call counters are read with a single MGET after the
     write and their increments leave in a single pipeline."""
-    from litellm.proxy.proxy_server import spend_counter_cache
+    from litellm.proxy.db.spend_counter_reseed import END_USER_COUNTER_PREFIX, SpendCounterReseed
+    from litellm.proxy.proxy_server import prisma_client, spend_counter_cache
     from litellm.proxy.spend_tracking.budget_reservation import get_reserved_counter_keys
 
     if budget_reservation is not None:
@@ -1154,6 +1161,15 @@ async def _update_database_and_spend_counters(
         project_id=project_id,
     )
     with spend_counter_batch_scope(spend_counter_cache.redis_cache, counter_keys=counter_keys):
+        if replayed and end_user_id is not None:
+            end_user_counter: Final = f"{END_USER_COUNTER_PREFIX}{end_user_id}"
+            if end_user_counter not in get_reserved_counter_keys(budget_reservation=budget_reservation):
+                await SpendCounterReseed.coalesced(
+                    prisma_client=prisma_client,
+                    spend_counter_cache=spend_counter_cache,
+                    counter_key=end_user_counter,
+                    read_end_user=True,
+                )
         return await _update_database_and_spend_counters_in_batch(
             proxy_logging_obj=proxy_logging_obj,
             increment_spend_counters=increment_spend_counters,
