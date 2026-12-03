@@ -24,7 +24,7 @@ from litellm.proxy.auth.user_api_key_auth import (
     user_api_key_auth,
 )
 from litellm.proxy.common_request_processing import ProxyBaseLLMRequestProcessing
-from litellm.proxy.common_utils.custom_openapi_spec import inline_request_body
+from litellm.proxy.common_utils.custom_openapi_spec import FormJsonPart, inline_request_body
 from litellm.proxy.common_utils.http_parsing_utils import (
     FORM_JSON_PART,
     cache_form_as_served_body,
@@ -33,6 +33,7 @@ from litellm.proxy.common_utils.http_parsing_utils import (
     read_request_body,
 )
 from litellm.types.decisions import (
+    DecisionsFormRequest,
     DecisionsRequest,
     DecisionsRequestBody,
     DecisionsResponse,
@@ -74,7 +75,7 @@ _SYSTEMONE_REQUEST_BODY: Final = inline_request_body(
             },
         },
     },
-    form_json_part=FORM_JSON_PART,
+    form_json_part=FormJsonPart(FORM_JSON_PART, DecisionsFormRequest),
 )
 _DECISIONS_REQUEST_BODY: Final = inline_request_body(
     OpenAIDecisionRequest,
@@ -230,7 +231,7 @@ def _encoded(text: str, charset: str) -> bytes | None:
 def _decodes(data: bytes, charset: str) -> bool:
     try:
         data.decode(charset)
-    except (UnicodeDecodeError, LookupError):
+    except (UnicodeError, LookupError):
         return False
     return True
 

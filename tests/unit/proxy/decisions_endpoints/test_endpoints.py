@@ -12,6 +12,7 @@ from pathlib import Path
 from typing import Final, Literal
 
 import httpx
+import jsonschema
 import pytest
 import respx
 from fastapi import FastAPI
@@ -1828,9 +1829,15 @@ def test_swagger_documents_the_multipart_form_only_on_the_system_one_routes(
 ) -> None:
     content = decisions_openapi["paths"][path]["post"]["requestBody"]["content"]
     form = content["multipart/form-data"]
+    request_part = form["schema"]["properties"]["request"]
 
     assert form["schema"]["required"] == ["request"]
-    assert form["schema"]["properties"]["request"] == content["application/json"]["schema"]
+    jsonschema.validate(_IMAGE_REQUEST, request_part)
+    jsonschema.validate(_inline_image_request(_IMAGE_REQUEST), request_part)
+    with pytest.raises(jsonschema.ValidationError):
+        jsonschema.validate({**_IMAGE_REQUEST, "assets": {"photo-1": {"type": "image"}}}, request_part)
+    with pytest.raises(jsonschema.ValidationError):
+        jsonschema.validate(_IMAGE_REQUEST, content["application/json"]["schema"])
     assert form["encoding"]["request"]["contentType"] == "application/json"
     assert form["schema"]["additionalProperties"] == {"type": "string", "format": "binary"}
     assert "multipart/form-data" not in decisions_openapi["paths"]["/v1/decisions"]["post"]["requestBody"]["content"]
@@ -2739,6 +2746,38 @@ def test_a_malformed_multipart_body_is_refused_with_its_parse_error_and_logged_a
     assert response.status_code == 400, response.text
     assert "invalid character" in response.json()["error"]["message"]
     assert recorder.key_aliases == ("image-uploads",)
+    assert not upstream.called
+
+
+@pytest.mark.parametrize("authorization", ({}, {"authorization": "Bearer sk-unknown"}), ids=("no-key", "unknown-key"))
+def test_a_multipart_body_whose_parts_break_under_its_declared_charset_still_needs_a_valid_key(
+    client: TestClient,
+    typesafe_router: None,
+    respx_mock: respx.MockRouter,
+    monkeypatch: pytest.MonkeyPatch,
+    authorization: Mapping[str, str],
+) -> None:
+    _serve_cached_key(monkeypatch, "sk-image-uploads", UserAPIKeyAuth(token=hash_token("sk-image-uploads")))
+    recorder: Final = _FailureRecorder()
+    monkeypatch.setattr(litellm, "callbacks", [recorder])
+    upstream: Final = respx_mock.post("https://api.typesafe.ai/v1/systemone").respond(json=_IMAGE_RESPONSE)
+    request: Final = {**_IMAGE_REQUEST, "assets": {"photo-1": {"type": "image", "format": "png", "part": "a"}}}
+    punycode_named_parts: Final = (
+        b'--xyz\r\nContent-Disposition: form-data; name="request-"; filename="r-"\r\n'
+        + b"Content-Type: application/json\r\n\r\n"
+        + json.dumps(request).encode()
+        + b'\r\n--xyz\r\nContent-Disposition: form-data; name="a-"\r\nContent-Type: image/png\r\n\r\n'
+        + b"+2AA-\r\n--xyz--\r\n"
+    )
+
+    response: Final = client.post(
+        "/v1/systemone",
+        content=punycode_named_parts,
+        headers={"content-type": "multipart/form-data; boundary=xyz; charset=punycode", **authorization},
+    )
+
+    assert response.status_code == 401, response.text
+    assert recorder.key_aliases == (None,)
     assert not upstream.called
 
 

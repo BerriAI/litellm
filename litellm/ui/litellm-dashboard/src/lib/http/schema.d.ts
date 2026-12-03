@@ -83716,14 +83716,27 @@ export interface operations {
                     [key: string]: unknown;
                 };
                 "multipart/form-data": {
-                    /** DecisionsRequest */
+                    /** DecisionsFormRequest */
                     request: {
                         /**
                          * Assets
-                         * @description TypeSafe only. Images keyed by a reference string. Write the reference in state, instructions or criteria where the image belongs
+                         * @description TypeSafe only. Images keyed by a reference string, each sent as the multipart part its `part` names or inline. Write the reference in state, instructions or criteria where the image belongs
                          */
                         assets?: {
                             [key: string]: {
+                                /**
+                                 * Format
+                                 * @description The image's format, in lowercase. The proxy reads it from the bytes when they show it
+                                 */
+                                format?: ("png" | "jpg" | "jpeg") | null;
+                                /**
+                                 * Part
+                                 * @description The name of the multipart part holding the image's bytes
+                                 */
+                                part: string;
+                                /** Type */
+                                type?: "image" | null;
+                            } | {
                                 /**
                                  * Data Base64
                                  * @description Base64-encoded image bytes, no data: prefix
@@ -93357,14 +93370,27 @@ export interface operations {
                     [key: string]: unknown;
                 };
                 "multipart/form-data": {
-                    /** DecisionsRequest */
+                    /** DecisionsFormRequest */
                     request: {
                         /**
                          * Assets
-                         * @description TypeSafe only. Images keyed by a reference string. Write the reference in state, instructions or criteria where the image belongs
+                         * @description TypeSafe only. Images keyed by a reference string, each sent as the multipart part its `part` names or inline. Write the reference in state, instructions or criteria where the image belongs
                          */
                         assets?: {
                             [key: string]: {
+                                /**
+                                 * Format
+                                 * @description The image's format, in lowercase. The proxy reads it from the bytes when they show it
+                                 */
+                                format?: ("png" | "jpg" | "jpeg") | null;
+                                /**
+                                 * Part
+                                 * @description The name of the multipart part holding the image's bytes
+                                 */
+                                part: string;
+                                /** Type */
+                                type?: "image" | null;
+                            } | {
                                 /**
                                  * Data Base64
                                  * @description Base64-encoded image bytes, no data: prefix

@@ -13445,43 +13445,91 @@
                             {
                               "patternProperties": {
                                 "\\S": {
-                                  "additionalProperties": false,
-                                  "properties": {
-                                    "data_base64": {
-                                      "description": "Base64-encoded image bytes, no data: prefix",
-                                      "pattern": "^[A-Za-z0-9+/]+={0,2}$",
-                                      "title": "Data Base64",
-                                      "type": "string"
-                                    },
-                                    "format": {
-                                      "description": "The image's format, in lowercase",
-                                      "enum": [
-                                        "png",
-                                        "jpg",
-                                        "jpeg"
-                                      ],
-                                      "title": "Format",
-                                      "type": "string"
-                                    },
-                                    "type": {
-                                      "anyOf": [
-                                        {
-                                          "const": "image",
+                                  "anyOf": [
+                                    {
+                                      "additionalProperties": false,
+                                      "properties": {
+                                        "format": {
+                                          "anyOf": [
+                                            {
+                                              "enum": [
+                                                "png",
+                                                "jpg",
+                                                "jpeg"
+                                              ],
+                                              "type": "string"
+                                            },
+                                            {
+                                              "type": "null"
+                                            }
+                                          ],
+                                          "description": "The image's format, in lowercase. The proxy reads it from the bytes when they show it",
+                                          "title": "Format"
+                                        },
+                                        "part": {
+                                          "description": "The name of the multipart part holding the image's bytes",
+                                          "title": "Part",
                                           "type": "string"
                                         },
-                                        {
-                                          "type": "null"
+                                        "type": {
+                                          "anyOf": [
+                                            {
+                                              "const": "image",
+                                              "type": "string"
+                                            },
+                                            {
+                                              "type": "null"
+                                            }
+                                          ],
+                                          "title": "Type"
                                         }
+                                      },
+                                      "required": [
+                                        "part"
                                       ],
-                                      "title": "Type"
+                                      "title": "DecisionsUploadedAsset",
+                                      "type": "object"
+                                    },
+                                    {
+                                      "additionalProperties": false,
+                                      "properties": {
+                                        "data_base64": {
+                                          "description": "Base64-encoded image bytes, no data: prefix",
+                                          "pattern": "^[A-Za-z0-9+/]+={0,2}$",
+                                          "title": "Data Base64",
+                                          "type": "string"
+                                        },
+                                        "format": {
+                                          "description": "The image's format, in lowercase",
+                                          "enum": [
+                                            "png",
+                                            "jpg",
+                                            "jpeg"
+                                          ],
+                                          "title": "Format",
+                                          "type": "string"
+                                        },
+                                        "type": {
+                                          "anyOf": [
+                                            {
+                                              "const": "image",
+                                              "type": "string"
+                                            },
+                                            {
+                                              "type": "null"
+                                            }
+                                          ],
+                                          "title": "Type"
+                                        }
+                                      },
+                                      "required": [
+                                        "format",
+                                        "data_base64"
+                                      ],
+                                      "title": "DecisionsAsset",
+                                      "type": "object"
                                     }
-                                  },
-                                  "required": [
-                                    "format",
-                                    "data_base64"
-                                  ],
-                                  "title": "DecisionsAsset",
-                                  "type": "object"
+                                  ]
                                 }
                               },
                               "type": "object"
@@ -13490,7 +13538,7 @@
                               "type": "null"
                             }
                           ],
-                          "description": "TypeSafe only. Images keyed by a reference string. Write the reference in state, instructions or criteria where the image belongs",
+                          "description": "TypeSafe only. Images keyed by a reference string, each sent as the multipart part its `part` names or inline. Write the reference in state, instructions or criteria where the image belongs",
                           "title": "Assets"
                         },
                         "audio": {
@@ -13879,7 +13927,7 @@
                         "questions",
                         "model"
                       ],
-                      "title": "DecisionsRequest",
+                      "title": "DecisionsFormRequest",
                       "type": "object"
                     }
                   },
@@ -15465,43 +15513,91 @@
                             {
                               "patternProperties": {
                                 "\\S": {
-                                  "additionalProperties": false,
-                                  "properties": {
-                                    "data_base64": {
-                                      "description": "Base64-encoded image bytes, no data: prefix",
-                                      "pattern": "^[A-Za-z0-9+/]+={0,2}$",
-                                      "title": "Data Base64",
-                                      "type": "string"
-                                    },
-                                    "format": {
-                                      "description": "The image's format, in lowercase",
-                                      "enum": [
-                                        "png",
-                                        "jpg",
-                                        "jpeg"
-                                      ],
-                                      "title": "Format",
-                                      "type": "string"
-                                    },
-                                    "type": {
-                                      "anyOf": [
-                                        {
-                                          "const": "image",
+                                  "anyOf": [
+                                    {
+                                      "additionalProperties": false,
+                                      "properties": {
+                                        "format": {
+                                          "anyOf": [
+                                            {
+                                              "enum": [
+                                                "png",
+                                                "jpg",
+                                                "jpeg"
+                                              ],
+                                              "type": "string"
+                                            },
+                                            {
+                                              "type": "null"
+                                            }
+                                          ],
+                                          "description": "The image's format, in lowercase. The proxy reads it from the bytes when they show it",
+                                          "title": "Format"
+                                        },
+                                        "part": {
+                                          "description": "The name of the multipart part holding the image's bytes",
+                                          "title": "Part",
                                           "type": "string"
                                         },
-                                        {
-                                          "type": "null"
+                                        "type": {
+                                          "anyOf": [
+                                            {
+                                              "const": "image",
+                                              "type": "string"
+                                            },
+                                            {
+                                              "type": "null"
+                                            }
+                                          ],
+                                          "title": "Type"
                                         }
+                                      },
+                                      "required": [
+                                        "part"
                                       ],
-                                      "title": "Type"
+                                      "title": "DecisionsUploadedAsset",
+                                      "type": "object"
+                                    },
+                                    {
+                                      "additionalProperties": false,
+                                      "properties": {
+                                        "data_base64": {
+                                          "description": "Base64-encoded image bytes, no data: prefix",
+                                          "pattern": "^[A-Za-z0-9+/]+={0,2}$",
+                                          "title": "Data Base64",
+                                          "type": "string"
+                                        },
+                                        "format": {
+                                          "description": "The image's format, in lowercase",
+                                          "enum": [
+                                            "png",
+                                            "jpg",
+                                            "jpeg"
+                                          ],
+                                          "title": "Format",
+                                          "type": "string"
+                                        },
+                                        "type": {
+                                          "anyOf": [
+                                            {
+                                              "const": "image",
+                                              "type": "string"
+                                            },
+                                            {
+                                              "type": "null"
+                                            }
+                                          ],
+                                          "title": "Type"
+                                        }
+                                      },
+                                      "required": [
+                                        "format",
+                                        "data_base64"
+                                      ],
+                                      "title": "DecisionsAsset",
+                                      "type": "object"
                                     }
-                                  },
-                                  "required": [
-                                    "format",
-                                    "data_base64"
-                                  ],
-                                  "title": "DecisionsAsset",
-                                  "type": "object"
+                                  ]
                                 }
                               },
                               "type": "object"
@@ -15510,7 +15606,7 @@
                               "type": "null"
                             }
                           ],
-                          "description": "TypeSafe only. Images keyed by a reference string. Write the reference in state, instructions or criteria where the image belongs",
+                          "description": "TypeSafe only. Images keyed by a reference string, each sent as the multipart part its `part` names or inline. Write the reference in state, instructions or criteria where the image belongs",
                           "title": "Assets"
                         },
                         "audio": {
@@ -15899,7 +15995,7 @@
                         "questions",
                         "model"
                       ],
-                      "title": "DecisionsRequest",
+                      "title": "DecisionsFormRequest",
                       "type": "object"
                     }
                   },
