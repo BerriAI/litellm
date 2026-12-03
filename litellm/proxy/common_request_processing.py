@@ -3877,12 +3877,13 @@ class ProxyBaseLLMRequestProcessing:
             attempt_numbers: Final[Iterator[int]] = itertools.count(1)
             requested_groups: Final = user_api_key_dict.matched_model_access_groups
             try:
+                pristine_fields: Final = _REQUEST_FIELDS.validate_python(pristine)
                 for fallback_target in fallback_models or ():
                     if (
                         target := _local_rate_limit_fallback_target(
                             fallback_target,
                             request=request,
-                            request_data=_REQUEST_FIELDS.validate_python(pristine),
+                            request_data=pristine_fields,
                             general_settings=general_settings_view,
                             llm_router=llm_router,
                             original_model=original_model,
@@ -3976,7 +3977,7 @@ class ProxyBaseLLMRequestProcessing:
                     original_model.replace("\r", "").replace("\n", ""),
                 )
                 mark_saturation_fallbacks_exhausted()
-                self.data = independent_snapshot(dict(_REQUEST_FIELDS.validate_python(pristine)))
+                self.data = independent_snapshot(dict(pristine_fields))
                 return await self.common_processing_pre_call_logic(
                     request=request,
                     general_settings=general_settings,
