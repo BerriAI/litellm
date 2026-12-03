@@ -812,11 +812,8 @@ fn runtime_route_rows(design: &str) -> Vec<(String, String)> {
 }
 
 /// Targets of `route` rows that the management document does not list: `GET /redoc` is served by
-/// the console (`crates/api-http/src/console.rs`), and `GET /admin/v1/openapi.json` is the route
-/// the ruling of 2026-12-03 names for `/openapi.json` (the document is printed by the server's
-/// `openapi` subcommand today; serving it over HTTP is owed).
-const RUNTIME_ROUTE_TARGETS: [(&str, &str); 2] =
-    [("GET", "/redoc"), ("GET", "/admin/v1/openapi.json")];
+/// the console (`crates/api-http/src/console.rs`).
+const RUNTIME_ROUTE_TARGETS: [(&str, &str); 1] = [("GET", "/redoc")];
 
 #[test]
 fn runtime_registered_route_rows_have_exactly_one_disposition_each() {

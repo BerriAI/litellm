@@ -3,12 +3,21 @@
 //! of `TABLE_ROUTES`; the reply shapes below document what the handlers build as JSON, and a test
 //! keeps the document's paths and the console's committed copy equal.
 
+use std::sync::{Arc, OnceLock};
+
+use axum::Router;
+use axum::extract::State;
+use axum::response::{IntoResponse, Response};
+use axum::routing::get;
 use serde::Serialize;
 use utoipa::openapi::schema::{Array, Object, ObjectBuilder, SchemaType, Type};
 use utoipa::openapi::{Ref, RefOr, Schema};
 use utoipa::{OpenApi, ToSchema};
 
+use super::error::AdminError;
+use super::extract::{AdminAuthority, AdminCaller, Group};
 use crate::data_plane_openapi::{Body, Headers, Need, RouteDoc, Success, document_routes};
+use crate::session::PublicEdge;
 use Need::{No, Optional, Required};
 
 /// `{"error": {"code", "message", "details"}}`, the one error shape of the API.
@@ -5121,6 +5130,15 @@ const TABLE_ROUTES: &[TableRoute] = &[
         Reply::Ok("ComplianceReportView"),
         NO_HEADERS,
     ),
+    (
+        "GET",
+        "/admin/v1/openapi.json",
+        "console",
+        "serve_document",
+        Request::None,
+        Reply::Raw("application/json"),
+        NO_HEADERS,
+    ),
 ];
 
 /// The list components (`<item>Page`, `<item>DataPage`, `<item>Data`) the table's
@@ -5171,4 +5189,32 @@ pub fn admin_document() -> Result<String, serde_json::Error> {
     let mut text = api.to_pretty_json()?;
     text.push('\n');
     Ok(text)
+}
+
+/// `GET /admin/v1/openapi.json` (design §8.25.1, the `api-reference` page: no permission gate, so
+/// any authenticated caller): the document `admin_document` builds, which the server's `openapi`
+/// subcommand prints. Built once per process.
+pub fn router<Au: AdminAuthority>(auth: Au, edge: PublicEdge) -> Router {
+    Router::new()
+        .route("/admin/v1/openapi.json", get(serve_document::<Au>))
+        .with_state(Group {
+            auth,
+            service: Arc::new(()),
+            edge,
+        })
+}
+
+async fn serve_document<Au: AdminAuthority>(
+    State(_st): State<Group<Au, ()>>,
+    _caller: AdminCaller,
+) -> Result<Response, AdminError> {
+    static DOCUMENT: OnceLock<Result<String, String>> = OnceLock::new();
+    match DOCUMENT.get_or_init(|| admin_document().map_err(|error| error.to_string())) {
+        Ok(text) => Ok((
+            [(http::header::CONTENT_TYPE, "application/json")],
+            text.clone(),
+        )
+            .into_response()),
+        Err(error) => Err(AdminError::internal(error)),
+    }
 }

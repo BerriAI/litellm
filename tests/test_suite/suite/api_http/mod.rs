@@ -354,6 +354,26 @@ async fn live_is_200_until_shutdown() {
 }
 
 #[tokio::test]
+async fn openapi_document_is_public_and_is_the_subcommand_document() {
+    bounded(async {
+        let e = env("ready_openapi").await;
+        let (_writer, handle) = e.readiness(&[]);
+        let app = router(handle);
+
+        let (status, headers, body) = call(&app, "GET", "/v1/openapi.json").await;
+        assert_eq!(status, StatusCode::OK, "no credential is needed");
+        assert_eq!(headers[header::CONTENT_TYPE], "application/json");
+        let built = litellm_api_http::data_plane_openapi::data_plane_document().unwrap();
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&body).unwrap(),
+            serde_json::from_str::<serde_json::Value>(&built).unwrap()
+        );
+        e.close().await;
+    })
+    .await;
+}
+
+#[tokio::test]
 async fn ready_is_503_while_starting_and_200_after_sync() {
     bounded(async {
         let mut e = env("ready_starting").await;

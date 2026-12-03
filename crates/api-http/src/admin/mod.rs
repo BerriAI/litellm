@@ -181,6 +181,7 @@ where
             invitation_creation,
         ))
         .merge(me::router(auth.clone(), local, edge.clone()))
+        .merge(openapi::router(auth.clone(), edge.clone()))
         .merge(diagnostics::router(auth, diagnostics, edge))
 }
 
