@@ -10,6 +10,7 @@ import httpx
 import openai
 import pytest
 import respx
+from azure.core.credentials import AccessToken
 from pydantic import ValidationError
 
 import litellm
@@ -470,3 +471,86 @@ def test_file_retrieve_gives_its_own_logging_object_a_string_call_id(
     )
 
     assert retrieve_file.call_args.kwargs["logging_obj"].litellm_call_id == expected
+
+
+_AZURE_FILES_API_VERSION: Final = "2025-04-01-preview"
+_AZURE_CREDENTIAL_ENV_VARS: Final = (
+    "AZURE_API_KEY",
+    "AZURE_OPENAI_API_KEY",
+    "AZURE_AD_TOKEN",
+    "AZURE_OPENAI_AD_TOKEN",
+    "AZURE_TENANT_ID",
+    "AZURE_CLIENT_ID",
+    "AZURE_CLIENT_SECRET",
+    "AZURE_USERNAME",
+    "AZURE_PASSWORD",
+    "AZURE_FEDERATED_TOKEN_FILE",
+)
+
+
+class _EntraClientSecretCredential:
+    def __init__(self, tenant_id: str, client_id: str, client_secret: str) -> None:
+        self.issued_token: Final = f"entra-token-{tenant_id}-{client_id}-{client_secret}"
+
+    def get_token(self, *scopes: str, **options: object) -> AccessToken:
+        return AccessToken(self.issued_token, 4102444800)
+
+
+_AZURE_ENTRA_ONLY_CREDENTIALS: Final = (
+    pytest.param(MappingProxyType({"azure_ad_token": "static-entra-token"}), "static-entra-token", id="azure-ad-token"),
+    pytest.param(
+        MappingProxyType({"tenant_id": "files-tenant", "client_id": "files-client", "client_secret": "files-secret"}),
+        "entra-token-files-tenant-files-client-files-secret",
+        id="client-secret",
+    ),
+)
+
+_AZURE_FILE_READS: Final = (
+    pytest.param("retrieve", "/openai/files/file-abc123", dict(_FINE_TUNE_FILE_JSON), id="retrieve"),
+    pytest.param("list", "/openai/files", {"object": "list", "data": [dict(_FINE_TUNE_FILE_JSON)]}, id="list"),
+)
+
+
+async def _read_azure_files(operation: str, sync_mode: bool, call_kwargs: Mapping[str, object]) -> tuple[str, ...]:
+    match operation, sync_mode:
+        case "retrieve", True:
+            return (litellm.file_retrieve(file_id="file-abc123", **call_kwargs).id,)
+        case "retrieve", False:
+            return ((await litellm.afile_retrieve(file_id="file-abc123", **call_kwargs)).id,)
+        case "list", True:
+            return tuple(file.id for file in litellm.file_list(**call_kwargs).data)
+        case _:
+            return tuple(file.id for file in (await litellm.afile_list(**call_kwargs)).data)
+
+
+@pytest.mark.parametrize("credentials, bearer_token", _AZURE_ENTRA_ONLY_CREDENTIALS)
+@pytest.mark.parametrize("operation, path, answer", _AZURE_FILE_READS)
+@pytest.mark.parametrize("sync_mode", [True, False], ids=["sync", "async"])
+async def test_azure_file_reads_authenticate_with_entra_credentials_passed_as_kwargs(
+    sync_mode: bool,
+    operation: str,
+    path: str,
+    answer: Mapping[str, object],
+    credentials: Mapping[str, str],
+    bearer_token: str,
+    request: pytest.FixtureRequest,
+    respx_mock: respx.MockRouter,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    for env_var in _AZURE_CREDENTIAL_ENV_VARS:
+        monkeypatch.delenv(env_var, raising=False)
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    monkeypatch.setattr("azure.identity.ClientSecretCredential", _EntraClientSecretCredential)
+    api_base: Final = f"https://{request.node.callspec.id.lower()}.openai.azure.test"
+    azure_route: Final = respx_mock.get(f"{api_base}{path}", params={"api-version": _AZURE_FILES_API_VERSION}).respond(
+        200, json=answer
+    )
+
+    file_ids: Final = await _read_azure_files(
+        operation,
+        sync_mode,
+        {"custom_llm_provider": "azure", "api_base": api_base, "api_version": _AZURE_FILES_API_VERSION, **credentials},
+    )
+
+    assert file_ids == ("file-abc123",)
+    assert {call.request.headers["authorization"] for call in azure_route.calls} == {f"Bearer {bearer_token}"}

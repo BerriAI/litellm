@@ -382,6 +382,9 @@ def file_retrieve(
             timeout = 600.0
 
         _is_async: Final = kwargs.pop("is_async", False) is True
+        litellm_params_dict: Final[dict[str, object]] = get_litellm_params(  # mutable-ok: provider config sets api_key
+            **kwargs
+        )
 
         if custom_llm_provider == LlmProviders.XAI.value and is_xai_batch_results_id(file_id):
             response = xai_batch_results_instance.batch_results_file(  # rebind-ok: shares the result slot with the provider branches below
@@ -421,6 +424,7 @@ def file_retrieve(
                 timeout=timeout,
                 max_retries=optional_params.max_retries,
                 file_id=file_id,
+                litellm_params=litellm_params_dict,
             )
         else:
             # Try using provider config pattern (for Manus, Bedrock, etc.)
@@ -429,7 +433,6 @@ def file_retrieve(
                 provider=LlmProviders(custom_llm_provider),
             )
             if provider_config is not None:
-                litellm_params_dict: Final = get_litellm_params(**kwargs)
                 litellm_params_dict["api_key"] = optional_params.api_key
                 litellm_params_dict["api_base"] = optional_params.api_base
 
@@ -731,6 +734,9 @@ def file_list(
             timeout = 600.0
 
         _is_async: Final = kwargs.pop("is_async", False) is True
+        litellm_params_dict: Final[dict[str, object]] = get_litellm_params(  # mutable-ok: provider config sets api_key
+            **kwargs
+        )
 
         # Check if provider has a custom files config (e.g., Manus, Bedrock, Vertex AI)
         provider_config: Final = ProviderConfigManager.get_provider_files_config(
@@ -738,7 +744,6 @@ def file_list(
             provider=LlmProviders(custom_llm_provider),
         )
         if provider_config is not None:
-            litellm_params_dict: Final = get_litellm_params(**kwargs)
             litellm_params_dict["api_key"] = optional_params.api_key
             litellm_params_dict["api_base"] = optional_params.api_base
 
@@ -801,6 +806,7 @@ def file_list(
                 timeout=timeout,
                 max_retries=optional_params.max_retries,
                 purpose=purpose,
+                litellm_params=litellm_params_dict,
             )
         else:
             raise litellm.exceptions.BadRequestError(
