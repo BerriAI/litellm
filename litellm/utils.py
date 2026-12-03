@@ -4963,14 +4963,17 @@ def register_model(
 
 _MAX_DROPPED_PARAM_WARNINGS: Final = 1000
 _warned_dropped_params: Final[set[tuple[object, ...]]] = set()  # mutable-ok: capped dedup set
+_warned_dropped_params_lock: Final = threading.Lock()
 
 
 def _warn_dropped_params(param_names: Iterable[str], model: str | None, custom_llm_provider: str | None) -> None:
     names: Final = tuple(sorted(param_names))
     key: Final = (names, model, custom_llm_provider)
-    if not names or key in _warned_dropped_params or len(_warned_dropped_params) >= _MAX_DROPPED_PARAM_WARNINGS:
-        return
-    _warned_dropped_params.add(key)
+    with _warned_dropped_params_lock:
+        if not names or key in _warned_dropped_params or len(_warned_dropped_params) >= _MAX_DROPPED_PARAM_WARNINGS:
+            return
+        _warned_dropped_params.add(key)
+        is_last_warning: Final = len(_warned_dropped_params) == _MAX_DROPPED_PARAM_WARNINGS
     verbose_logger.warning(
         "Dropping unsupported params %s for model=%s (drop_params=True) because %s does not support them. "
         "This is logged once per model and set of params.",
@@ -4978,7 +4981,7 @@ def _warn_dropped_params(param_names: Iterable[str], model: str | None, custom_l
         model,
         custom_llm_provider,
     )
-    if len(_warned_dropped_params) == _MAX_DROPPED_PARAM_WARNINGS:
+    if is_last_warning:
         verbose_logger.warning(
             "Logged %d distinct dropped-param warnings, further ones are suppressed for this process.",
             _MAX_DROPPED_PARAM_WARNINGS,
