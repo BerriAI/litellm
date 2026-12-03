@@ -1819,18 +1819,25 @@ async def test_pascal_method_names_normalize_to_wire_format(pascal_method: str, 
         },
     ],
 )
-def test_build_message_send_params_accepts_wire_and_a2a_10(params):
+@pytest.mark.asyncio
+async def test_build_message_send_params_accepts_wire_and_a2a_10(params):
     from litellm.proxy.agent_endpoints.a2a_endpoints import _build_message_send_params
 
-    result = _build_message_send_params(params)
+    from a2a.compat.v0_3.types import MessageSendParams
+
+    result = await _build_message_send_params(params)
+    assert isinstance(result, MessageSendParams)
     assert result.message.role.value == "user"
     assert result.message.parts[0].root.text == "hello"
 
 
-def test_build_message_send_params_proto_fallback_ignores_unknown_fields():
+@pytest.mark.asyncio
+async def test_build_message_send_params_proto_fallback_ignores_unknown_fields():
+    from a2a.compat.v0_3.types import MessageSendParams
+
     from litellm.proxy.agent_endpoints.a2a_endpoints import _build_message_send_params
 
-    result = _build_message_send_params(
+    result = await _build_message_send_params(
         {
             "message": {
                 "messageId": "msg-1",
@@ -1841,7 +1848,145 @@ def test_build_message_send_params_proto_fallback_ignores_unknown_fields():
             "futureField": "ignored",
         }
     )
+    assert isinstance(result, MessageSendParams)
     assert result.message.role.value == "user"
+
+
+_WIRE_MESSAGE: Final = MappingProxyType(
+    {"messageId": "msg-1", "role": "user", "parts": [{"kind": "text", "text": "hello"}]}
+)
+_A2A_10_MESSAGE: Final = MappingProxyType({"messageId": "msg-1", "role": "ROLE_USER", "parts": [{"text": "hello"}]})
+
+
+def _inline_push_params(message: Mapping[str, object], config_key: str, url: str) -> dict[str, object]:
+    return {"message": dict(message), "configuration": {config_key: {"url": url}}}
+
+
+@pytest.mark.parametrize(
+    ("message", "config_key"),
+    [
+        (_WIRE_MESSAGE, "pushNotificationConfig"),
+        (_WIRE_MESSAGE, "push_notification_config"),
+        (_A2A_10_MESSAGE, "taskPushNotificationConfig"),
+    ],
+)
+@pytest.mark.asyncio
+async def test_build_message_send_params_keeps_a_public_https_inline_push_url(message, config_key):
+    from a2a.compat.v0_3.types import MessageSendParams
+
+    from litellm.proxy.agent_endpoints.a2a_endpoints import _build_message_send_params
+
+    result = await _build_message_send_params(_inline_push_params(message, config_key, "https://1.1.1.1/hook"))
+
+    assert isinstance(result, MessageSendParams)
+    assert result.model_dump(by_alias=True)["configuration"]["pushNotificationConfig"]["url"] == "https://1.1.1.1/hook"
+
+
+_UNSAFE_INLINE_PUSH_PARAMS: Final = (
+    _inline_push_params(_WIRE_MESSAGE, "pushNotificationConfig", "http://hooks.example.com/a2a"),
+    _inline_push_params(_WIRE_MESSAGE, "pushNotificationConfig", "https://169.254.169.254/latest/meta-data"),
+    _inline_push_params(_WIRE_MESSAGE, "push_notification_config", "https://10.0.0.5/hook"),
+    _inline_push_params(_A2A_10_MESSAGE, "taskPushNotificationConfig", "https://127.0.0.1/hook"),
+    _inline_push_params(_WIRE_MESSAGE, "pushNotificationConfig", "https://[not-an-ip/hook"),
+)
+
+
+@pytest.mark.asyncio
+async def test_build_message_send_params_resolves_an_inline_push_host_off_the_event_loop():
+    import threading
+
+    from litellm.proxy.agent_endpoints.a2a_endpoints import _build_message_send_params, _InvalidParams
+
+    event_loop_thread: Final = threading.current_thread()
+
+    def resolve_to_a_private_address(*args: object, **kwargs: object) -> list[tuple[object, ...]]:
+        assert threading.current_thread() is not event_loop_thread, "DNS lookup blocked the event loop"
+        return [(socket.AF_INET, socket.SOCK_STREAM, socket.IPPROTO_TCP, "", ("10.0.0.5", 443))]
+
+    with patch(
+        "litellm.litellm_core_utils.url_utils.socket.getaddrinfo",
+        side_effect=resolve_to_a_private_address,
+    ):
+        result = await _build_message_send_params(
+            _inline_push_params(_WIRE_MESSAGE, "pushNotificationConfig", "https://webhook.example.com/hook")
+        )
+
+    assert isinstance(result, _InvalidParams)
+    assert "blocked address" in result.reason
+
+
+async def _jsonrpc_errors(response: object) -> list[_JsonRpcError]:
+    from fastapi.responses import JSONResponse, StreamingResponse
+
+    if isinstance(response, JSONResponse):
+        return [_JsonRpcErrorBody.model_validate_json(bytes(response.body)).error]
+    assert isinstance(response, StreamingResponse)
+    body: Final = "".join(
+        [chunk if isinstance(chunk, str) else bytes(chunk).decode() async for chunk in response.body_iterator]
+    )
+    return [
+        _JsonRpcErrorBody.model_validate_json(event.removeprefix("data: ")).error
+        for event in body.split("\n\n")
+        if event
+    ]
+
+
+class _FailureHookRecorder(CustomLogger):
+    def __init__(self) -> None:
+        super().__init__()
+        self.refusal_statuses: tuple[object, ...] = ()
+
+    async def async_post_call_failure_hook(
+        self,
+        request_data: dict[str, object],  # mutable-ok: the base hook declares this parameter as a dict
+        original_exception: Exception,
+        user_api_key_dict: UserAPIKeyAuth,
+        traceback_str: str | None = None,
+    ) -> None:
+        self.refusal_statuses = (*self.refusal_statuses, getattr(original_exception, "status_code", None))
+
+
+@pytest.mark.parametrize("method", ["message/send", "message/stream"])
+@pytest.mark.parametrize("params", _UNSAFE_INLINE_PUSH_PARAMS)
+@pytest.mark.asyncio
+async def test_an_unsafe_inline_push_url_is_refused_before_the_agent_is_called(
+    method: str, params: dict[str, object], monkeypatch: pytest.MonkeyPatch, respx_mock: respx.MockRouter
+):
+    from litellm.proxy import proxy_server
+    from litellm.proxy.agent_endpoints import agent_registry
+    from litellm.proxy.agent_endpoints.a2a_endpoints import invoke_agent_a2a
+
+    registry: Final = agent_registry.AgentRegistry()
+    registry.register_agent(
+        AgentResponse(
+            agent_id="push-agent-id",
+            agent_name="push-agent",
+            agent_card_params={"name": "Push Agent", "url": "http://backend-agent:10001"},
+        )
+    )
+    monkeypatch.setattr(agent_registry, "global_agent_registry", registry)
+    monkeypatch.setattr(proxy_server, "prisma_client", None)
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    recorder: Final = _FailureHookRecorder()
+    monkeypatch.setattr(litellm, "callbacks", [recorder])
+    upstream: Final = respx_mock.route(host="backend-agent").mock(return_value=httpx.Response(200, json={}))
+
+    response: Final = await invoke_agent_a2a(
+        agent_id="push-agent-id",
+        request=_make_request_mock(method, params),
+        fastapi_response=MagicMock(),
+        user_api_key_dict=UserAPIKeyAuth(
+            api_key="hashed-caller",
+            user_id="caller-user",
+            object_permission=LiteLLM_ObjectPermissionTable(
+                object_permission_id="caller-grants", agents=["push-agent-id"]
+            ),
+        ),
+    )
+
+    assert [error.code for error in await _jsonrpc_errors(response)] == [-32602]
+    assert not upstream.called
+    assert recorder.refusal_statuses == (400,)
 
 
 @pytest.mark.asyncio
