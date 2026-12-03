@@ -1,3 +1,4 @@
+import asyncio
 import json
 import re
 from collections.abc import AsyncIterator, Awaitable, Callable, Mapping
@@ -473,10 +474,11 @@ async def test_a_connection_lost_partway_through_a_split_keeps_the_teams_that_al
 
 
 class _RetryLedger:
-    """Retried deliveries, all due, claimed in the given order."""
+    """Retried deliveries, all due, claimed in the given order. Retaking a delivery in ``lost`` loses the connection."""
 
-    def __init__(self, *delivery_ids: str) -> None:
+    def __init__(self, *delivery_ids: str, lost: frozenset[str] = frozenset()) -> None:
         self.order = delivery_ids
+        self.lost = lost
         self.pending = frozenset(delivery_ids)
         self.parked: frozenset[str] = frozenset()
         self.backed_off: frozenset[str] = frozenset()
@@ -500,6 +502,8 @@ class _RetryLedger:
             )
         if query.startswith("SELECT delivery_id, attempts FROM"):
             retaken: Final = str(args[0])
+            if retaken in self.lost:
+                raise ConnectionError("database connection lost while retaking a retry")
             current: Final = self._due(retaken) and self.attempts[retaken] == args[1]
             return ({"delivery_id": retaken, "attempts": args[1]},) if current else ()
         if "SET attempts = attempts + 1" in query:
@@ -592,6 +596,29 @@ async def test_a_retry_raising_an_os_error_backs_off_alone_while_its_neighbours_
     assert await flush() == (1, 0, 0)
     assert await flush() == (0, 0, 0)
     assert ledger.attempts == {"r1": 1, "r2": 2, "r3": 1}
+    assert ledger.pending == {"r2"}
+
+
+@pytest.mark.asyncio
+async def test_retries_applied_before_a_retake_loses_the_connection_stay_committed_for_cache_refresh() -> None:
+    ledger: Final = _RetryLedger("r1", "r2", "r3", lost=frozenset({"r2"}))
+    repository: Final = AccountingDeliveryRepository(_database_over(ledger), clock=lambda: 0.0)
+    batches: Final[asyncio.Queue[tuple[str, ...]]] = asyncio.Queue()
+
+    async def apply(transaction: LedgerTransaction, deliveries: tuple[DeliveryProjection, ...]) -> tuple[str, ...]:
+        delivery_ids: Final = tuple(str(delivery.row["request_id"]) for delivery in deliveries)
+        await batches.put(delivery_ids)
+        if len(delivery_ids) > 1:
+            raise RuntimeError("the batch failed")
+        return delivery_ids
+
+    result: Final = await repository.apply_pending(apply, retry_only=True, retry_batch_size=3)
+
+    assert result.committed == (("r1",), ("r3",)), "deliveries applied around the lost retake still refresh caches"
+    assert (result.applied, result.failed, result.deferred, result.error) == (2, 0, 1, "ConnectionError")
+    assert [batches.get_nowait() for _ in range(3)] == [("r1", "r2", "r3"), ("r1",), ("r3",)]
+    assert batches.empty(), "the delivery whose retake failed never reached the apply callback"
+    assert ledger.attempts == {"r1": 1, "r2": 1, "r3": 1}
     assert ledger.pending == {"r2"}
 
 
