@@ -9495,6 +9495,43 @@ def test_transform_request_without_tools_keeps_only_the_newest_tool_result_cache
     assert [index for index in range(5) if any(f"result {index}]" in text for text in marked_messages)] == cached_results
 
 
+def test_transform_request_without_tools_keeps_a_tool_result_cache_point_next_to_a_list_message_with_a_message_mark(
+    monkeypatch,
+):
+    monkeypatch.setattr(litellm, "modify_params", False)
+    mark: Final = {"type": "ephemeral"}
+
+    result: Final = AmazonConverseConfig()._transform_request(
+        model="us.anthropic.claude-sonnet-5-5",
+        messages=[
+            {"role": "system", "content": "be brief"},
+            {
+                "role": "user",
+                "cache_control": mark,
+                "content": [{"type": "text", "text": f"part {index}", "cache_control": mark} for index in range(3)],
+            },
+            {
+                "role": "assistant",
+                "content": None,
+                "tool_calls": [{"id": "c0", "type": "function", "function": {"name": "lookup", "arguments": "{}"}}],
+            },
+            {"role": "tool", "tool_call_id": "c0", "content": "result 0", "cache_control": mark},
+        ],
+        optional_params={},
+        litellm_params={},
+        headers={},
+    )
+
+    _assert_no_structured_tool_blocks(result)
+    cache_points: Final = sum(
+        sum(1 for block in message["content"] if "cachePoint" in block) for message in result["messages"]
+    )
+    tool_result: Final = result["messages"][-1]["content"]
+    assert cache_points == 4
+    assert "result 0]" in json.dumps(tool_result)
+    assert any("cachePoint" in block for block in tool_result)
+
+
 @pytest.mark.asyncio
 async def test_async_transform_request_no_tools_with_tool_history(monkeypatch):
     """Async is a separate request assembler; it must neutralize identically."""

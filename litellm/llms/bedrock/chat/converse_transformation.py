@@ -465,7 +465,8 @@ def _system_cache_points(system_content_blocks: Sequence[SystemContentBlock]) ->
 
 
 def _cache_marks_in(message: object) -> int:
-    holders: Final = (message, *parts_of(message_field(message, "content")))
+    content: Final = message_field(message, "content")
+    holders: Final = parts_of(content) if isinstance(content, list) else (message,)
     return sum(1 for holder in holders if message_field(holder, "cache_control") is not None)
 
 
