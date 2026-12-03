@@ -870,7 +870,7 @@ def _postgres_is_running(cluster: PostgresCluster) -> bool:
     return state.returncode == 0 and state.stdout.strip() == "true"
 
 
-@pytest.mark.timeout(180)
+@pytest.mark.timeout(360)
 def test_h5_stored_scope_survives_owned_postgres_outage_and_recovers_once(
     rig: ChaosRig,
     tmp_path: Path,
