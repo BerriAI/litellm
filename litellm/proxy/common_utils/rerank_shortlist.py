@@ -105,6 +105,8 @@ def rerank_model_warning(router: Router | None, model: str) -> str | None:
             f"rerank_model {model} is not a model on this proxy, so tool search keeps "
             "its base order until it is added to the model list"
         )
+    if not router.registry().resolve(model, kind="recognized"):
+        return None
     group: Final = router.registry().group(model, field="info")
     mode: Final = None if group is None else group.mode
     if mode is None or mode == "rerank":

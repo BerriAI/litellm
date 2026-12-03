@@ -3689,11 +3689,12 @@ class TestMcpToolSearchSettingsEndpoints:
         (
             ("rerank-2.5", "rerank-2.5", False),
             ("*", "voyage/rerank-2.5", False),
+            ("*", "voyage/rerank-2.5-typo", False),
             ("rerank-2.5", "rerank-2.5-typo", True),
             ("openai/*", "rerank-2.5-typo", True),
             (None, "rerank-2.5", True),
         ),
-        ids=("known-model", "wildcard-route", "unknown-model", "unmatched-wildcard", "no-model-list"),
+        ids=("known-model", "wildcard-route", "misspelled-wildcard-route", "unknown-model", "unmatched-wildcard", "no-model-list"),
     )
     def test_update_saves_an_unroutable_rerank_model_with_a_warning(
         self, mock_proxy_config, monkeypatch, deployed_model, rerank_model, warned
@@ -3704,7 +3705,12 @@ class TestMcpToolSearchSettingsEndpoints:
             None
             if deployed_model is None
             else litellm.Router(
-                model_list=[{"model_name": deployed_model, "litellm_params": {"model": "voyage/rerank-2.5"}}]
+                model_list=[
+                    {
+                        "model_name": deployed_model,
+                        "litellm_params": {"model": deployed_model if "*" in deployed_model else "voyage/rerank-2.5"},
+                    }
+                ]
             )
         )
         monkeypatch.setattr("litellm.proxy.proxy_server.store_model_in_db", True)
