@@ -224,12 +224,24 @@ fn shape(path: &str) -> String {
         .join("/")
 }
 
+/// The steps of every `samples/*.toml`.
+fn sample_steps() -> Vec<toml::Value> {
+    files_under(
+        &workspace_root().join("tests/test_suite/fixtures/admin/samples"),
+        "toml",
+        &[],
+    )
+    .iter()
+    .flat_map(|file| {
+        let table: toml::Table = std::fs::read_to_string(file).unwrap().parse().unwrap();
+        table["step"].as_array().unwrap().clone()
+    })
+    .collect()
+}
+
 #[test]
 fn every_sample_route_exists_in_the_management_document() {
-    let table: toml::Table = read("tests/test_suite/fixtures/admin/samples/audit.toml")
-        .parse()
-        .unwrap();
-    let steps = table["step"].as_array().unwrap();
+    let steps = sample_steps();
     assert!(steps.len() >= 10, "the sample scenario is not empty");
     let documented: BTreeSet<(String, String)> = documented()
         .into_iter()
@@ -674,5 +686,99 @@ fn no_python_in_console_build_or_tests() {
     assert!(
         lock.contains("\"lockfileVersion\""),
         "the lock file is the npm one"
+    );
+}
+
+/// The write operations of the management document, by `(METHOD, shape)`.
+fn admin_writes() -> BTreeSet<(String, String)> {
+    let doc: Value = serde_json::from_str(&admin_document().unwrap()).unwrap();
+    doc["paths"]
+        .as_object()
+        .unwrap()
+        .iter()
+        .flat_map(|(path, item)| {
+            item.as_object()
+                .unwrap()
+                .keys()
+                .map(|method| (method.to_uppercase(), shape(path)))
+                .filter(|(method, _)| is_write(method))
+                .collect::<Vec<_>>()
+        })
+        .collect()
+}
+
+/// The `METHOD path` strings of `pending` in `samples_pending.toml` as `(METHOD, shape)`.
+fn pending_writes() -> Vec<(String, String)> {
+    let table: toml::Table = read("tests/test_suite/fixtures/admin/samples_pending.toml")
+        .parse()
+        .unwrap();
+    table["pending"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|entry| {
+            let entry = entry.as_str().unwrap();
+            let (method, path) = entry
+                .split_once(' ')
+                .unwrap_or_else(|| panic!("`{entry}` is not `METHOD path`"));
+            (method.to_owned(), shape(path))
+        })
+        .collect()
+}
+
+/// The size `samples_pending.toml` had when it was written; the list only shrinks.
+const PENDING_CEILING: usize = 305;
+
+#[test]
+fn every_write_route_writes_one_audit_row() {
+    // Every write operation of the management document is either exercised by a step of
+    // `samples/*.toml` (which `http_identity::admin_samples` runs and which states the audit rows
+    // the step writes) or still listed as pending; none is in both, and the pending list never
+    // grows. A read step states no audit row.
+    let sampled: BTreeSet<(String, String)> = sample_steps()
+        .iter()
+        .filter(|step| is_write(step["method"].as_str().unwrap()))
+        .map(|step| {
+            (
+                step["method"].as_str().unwrap().to_owned(),
+                shape(step["path"].as_str().unwrap()),
+            )
+        })
+        .collect();
+    let writes = admin_writes();
+    let pending = pending_writes();
+    let pending_set: BTreeSet<(String, String)> = pending.iter().cloned().collect();
+    assert_eq!(
+        pending.len(),
+        pending_set.len(),
+        "a pending route is listed twice"
+    );
+    assert!(
+        pending.len() <= PENDING_CEILING,
+        "the pending list grew to {}; a new write route needs a sample, not a row there",
+        pending.len()
+    );
+    let unknown: Vec<_> = sampled.difference(&writes).collect();
+    assert!(
+        unknown.is_empty(),
+        "samples name no write operation of the document: {unknown:?}"
+    );
+    let stale: Vec<_> = pending_set.difference(&writes).collect();
+    assert!(
+        stale.is_empty(),
+        "pending routes the document no longer has: {stale:?}"
+    );
+    let both: Vec<_> = sampled.intersection(&pending_set).collect();
+    assert!(
+        both.is_empty(),
+        "routes both sampled and pending, drop them from pending: {both:?}"
+    );
+    let unaccounted: Vec<_> = writes
+        .iter()
+        .filter(|route| !sampled.contains(*route) && !pending_set.contains(*route))
+        .collect();
+    assert!(
+        unaccounted.is_empty(),
+        "write routes with neither a sample nor a pending row: {unaccounted:?}"
     );
 }

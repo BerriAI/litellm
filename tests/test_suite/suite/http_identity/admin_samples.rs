@@ -1,5 +1,5 @@
 //! The sample requests of the P10 closure checks (plan Task 48) over a real gateway rig: every
-//! write of `fixtures/admin/samples/audit.toml` writes exactly the audit rows it states, a read
+//! write of `fixtures/admin/samples/*.toml` writes exactly the audit rows it states, a read
 //! writes none, and a secret planted in a credential reaches no response, no audit row and no
 //! request log row. `p10_closure::every_sample_route_exists_in_the_management_document` ties the
 //! same fixture to the management document.
@@ -27,10 +27,20 @@ struct Step {
 }
 
 fn steps() -> Vec<Step> {
-    let text = std::fs::read_to_string(
-        workspace_root().join("tests/test_suite/fixtures/admin/samples/audit.toml"),
-    )
-    .unwrap();
+    let dir = workspace_root().join("tests/test_suite/fixtures/admin/samples");
+    let mut files: Vec<_> = std::fs::read_dir(dir)
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .filter(|path| path.extension().is_some_and(|ext| ext == "toml"))
+        .collect();
+    files.sort();
+    files
+        .iter()
+        .flat_map(|file| steps_of(&std::fs::read_to_string(file).unwrap()))
+        .collect()
+}
+
+fn steps_of(text: &str) -> Vec<Step> {
     let table: toml::Table = text.parse().unwrap();
     table["step"]
         .as_array()
