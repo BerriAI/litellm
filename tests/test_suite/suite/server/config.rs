@@ -648,6 +648,11 @@ async fn smart_routing_durations_are_bounded() {
             "smart_routing.embeddings_pending_recheck",
             "0s",
         ),
+        (
+            "adaptive_zero",
+            "smart_routing.adaptive_cells_refresh",
+            "0s",
+        ),
         ("ttl_short", "smart_routing.session_state_ttl", "30s"),
         ("ttl_long", "smart_routing.session_state_ttl", "31d"),
     ] {

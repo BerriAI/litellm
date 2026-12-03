@@ -3,17 +3,26 @@
 //! commutative, so no leader is elected; an update that would take a cell past the sample cap is
 //! dropped by the store. The state the admin API shows holds counters and deltas, never content.
 
-use std::sync::Mutex;
-use std::sync::PoisonError;
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::Duration;
+use std::sync::{Arc, Mutex, PoisonError};
+use std::time::{Duration, Instant};
 
+use futures_util::future::BoxFuture;
 use litellm_domain::ids::RouterProfileId;
-use litellm_domain::smart_routing::adaptive::request_type::RequestType;
+use litellm_domain::smart_routing::adaptive::bandit::{
+    self, Beta, Candidate, DEFAULT_QUALITY_TIER, Prefs, SplitMix64,
+};
+use litellm_domain::smart_routing::adaptive::request_type::{self, RequestType};
 use litellm_domain::smart_routing::adaptive::signals::{Signals, increments};
-use litellm_ports::adaptive::{AdaptiveStore, CellDelta, FlushReport};
+use litellm_domain::smart_routing::decision::Cause;
+use litellm_domain::smart_routing::profile::RouterProfileConfig;
+use litellm_domain::smart_routing::text::last_user_text;
+use litellm_ports::adaptive::{AdaptiveStore, CellDelta, FlushReport, StoredCell};
+use litellm_ports::config::RouterProfileRow;
 use tokio::time::MissedTickBehavior;
 use tokio_util::sync::CancellationToken;
+use ulid::Ulid;
 
 /// How often an instance adds its updates to the persisted cells.
 pub const FLUSH_PERIOD: Duration = Duration::from_secs(10);
@@ -161,5 +170,146 @@ impl<S: AdaptiveStore> AdaptiveFlusher<S> {
             }
         }
         self.flush_once().await;
+    }
+}
+
+/// The header that carries the caller's floor on the quality tier.
+pub const MIN_TIER_HEADER: &str = "x-litellm-min-quality-tier";
+/// The label-only response header that names the group the router picked.
+pub const MODEL_HEADER: &str = "x-litellm-adaptive-router-model";
+
+/// The adaptive router as a strategy of step 0 (design §8.24.4): a Thompson draw per eligible
+/// model from its cell for the request type, the cell being the model's prior plus what the
+/// persisted updates taught. The cells are read from the store at most once per `refresh` for a
+/// profile; a store that fails leaves the last read, or the priors when there is none.
+pub struct AdaptiveStrategy<S> {
+    store: S,
+    refresh: Duration,
+    cells: Mutex<HashMap<RouterProfileId, (Instant, Arc<Vec<StoredCell>>)>>,
+    draws: Mutex<SplitMix64>,
+}
+
+impl<S: AdaptiveStore> AdaptiveStrategy<S> {
+    pub fn new(store: S, refresh: Duration) -> AdaptiveStrategy<S> {
+        AdaptiveStrategy {
+            store,
+            refresh,
+            cells: Mutex::new(HashMap::new()),
+            draws: Mutex::new(SplitMix64(Ulid::new().random() as u64)),
+        }
+    }
+
+    async fn cells_of(&self, profile: RouterProfileId) -> Arc<Vec<StoredCell>> {
+        let known = self
+            .cells
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(&profile)
+            .cloned();
+        if let Some((read_at, cells)) = &known
+            && read_at.elapsed() < self.refresh
+        {
+            return Arc::clone(cells);
+        }
+        match self.store.cells(profile).await {
+            Ok(cells) => {
+                let cells = Arc::new(cells);
+                self.cells
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .insert(profile, (Instant::now(), Arc::clone(&cells)));
+                cells
+            }
+            Err(error) => {
+                tracing::warn!(%profile, %error, "adaptive cells unavailable; using the last read");
+                known.map_or_else(|| Arc::new(Vec::new()), |(_, cells)| cells)
+            }
+        }
+    }
+}
+
+/// What the group declares, as the bandit reads it: the tier (1 to 3) and the request types the
+/// model is good at. A tier outside 1 to 3 is the default, never a reason to fail the call.
+fn prefs_of(group: Option<&litellm_domain::smart_routing::quality::GroupPreferences>) -> Prefs {
+    let Some(group) = group else {
+        return Prefs::default();
+    };
+    let tier = group
+        .quality_tier
+        .and_then(|tier| u8::try_from(tier).ok())
+        .filter(|tier| (1..=3).contains(tier))
+        .unwrap_or(DEFAULT_QUALITY_TIER);
+    Prefs {
+        quality_tier: tier,
+        strengths: group
+            .strengths
+            .iter()
+            .filter_map(|name| name.parse().ok())
+            .collect(),
+    }
+}
+
+impl<S> super::hook::SmartStrategy for AdaptiveStrategy<S>
+where
+    S: AdaptiveStore + 'static,
+{
+    fn candidate_groups(&self, profile: &RouterProfileRow) -> Vec<String> {
+        match &profile.config {
+            Some(RouterProfileConfig::Adaptive(cfg)) => cfg.available_models.clone(),
+            _ => Vec::new(),
+        }
+    }
+
+    fn route<'a>(
+        &'a self,
+        cx: &'a super::hook::SmartCtx<'a>,
+    ) -> BoxFuture<'a, Result<super::hook::StrategyDecision, super::hook::SmartError>> {
+        use super::hook::{SmartError, StrategyDecision};
+        Box::pin(async move {
+            let RouterProfileConfig::Adaptive(cfg) = cx.config else {
+                return Err(SmartError::Config);
+            };
+            let text = last_user_text(cx.messages, usize::MAX).unwrap_or_default();
+            let kind = request_type::classify(&text);
+            let floor =
+                bandit::min_quality_tier(cx.header(MIN_TIER_HEADER), cx.body.get("metadata"));
+            let models: Vec<(String, Prefs)> = cfg
+                .available_models
+                .iter()
+                .filter_map(|name| {
+                    let resolved = cx.resolve(name)?;
+                    let row = crate::router::group_row(cx.snapshot, cx.principal, resolved.group)?;
+                    Some((name.clone(), prefs_of(row.routing_preferences.as_ref())))
+                })
+                .collect();
+            let eligible = bandit::eligible(&models, |(_, prefs)| prefs.quality_tier, floor);
+            let stored = self.cells_of(cx.profile.id).await;
+            let candidates: Vec<Candidate<'_>> = eligible
+                .iter()
+                .filter_map(|(name, prefs)| {
+                    let prior = bandit::prior(prefs, kind).ok()?;
+                    let learned = stored
+                        .iter()
+                        .find(|cell| cell.request_type == kind && cell.model == *name);
+                    let cell = learned.map_or(prior, |cell| Beta {
+                        alpha: prior.alpha + cell.alpha_delta,
+                        beta: prior.beta + cell.beta_delta,
+                    });
+                    Some(Candidate {
+                        model: name.as_str(),
+                        cell,
+                        cost: 0.0,
+                    })
+                })
+                .collect();
+            let picked = {
+                let mut draws = self.draws.lock().unwrap_or_else(PoisonError::into_inner);
+                bandit::sample_pick(&candidates, &cfg.weights, &mut *draws)
+            }
+            .ok_or(SmartError::Forbidden)?;
+            let mut decision = StrategyDecision::to(picked, Cause::Bandit);
+            decision.response_headers = vec![(MODEL_HEADER.to_owned(), picked.to_owned())];
+            Ok(decision)
+        })
     }
 }
