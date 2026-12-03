@@ -25,6 +25,7 @@ use axum::http::header;
 use axum::response::IntoResponse;
 use axum::routing::{get, post};
 use futures_util::StreamExt;
+use litellm_domain::ids::OrgId;
 use litellm_infra_postgres::ids::to_uuid;
 use litellm_infra_postgres::revision::bump;
 use litellm_ports::config::ConfigScope;
@@ -296,13 +297,23 @@ async fn rolling_restart_resumes_an_mcp_stream_on_another_instance_without_dupli
     )
     .await;
     let key = gateway.key().to_owned();
+    // The gateway already authenticated the key while it came up and holds it with its old
+    // scopes; the grant is published the way the product publishes it, an organization
+    // invalidation committed with the write, and applied before the session is opened.
+    let mut tx = gateway.pool().begin().await.unwrap();
     sqlx::query!(
         "UPDATE api_keys SET scopes = ARRAY['inference', 'mcp']::text[] WHERE id = $1",
         to_uuid(gateway.ids().key)
     )
-    .execute(gateway.pool())
+    .execute(&mut *tx)
     .await
     .unwrap();
+    publish_config_change(
+        &gateway,
+        tx,
+        &ConfigScope::Org(OrgId::new(gateway.ids().org)),
+    )
+    .await;
     let mut second = gateway.spawn_peer("e2e_drills_rolling_mcp_second", allow_mcp_host);
     second.wait_ready(STARTUP).await.unwrap();
     gateway.wait_for_group(&second).await;
