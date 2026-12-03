@@ -11,8 +11,7 @@ use litellm_api_http::admin::{
     agent_identity, agents, beta_headers, claude_code_plugins, compliance as admin_compliance,
     mcp_settings, memories, policies, policy_templates, prompts, provider_budgets, router_insight,
     router_profiles, sandbox, search_tools, shadow_evals, skills, subscription_accounts,
-    vector_stores,
-    workflows as admin_workflows,
+    vector_stores, workflows as admin_workflows,
 };
 use litellm_api_http::claude_code::{self, MarketplaceApi};
 use litellm_api_http::claude_code_gateway::{self, TelemetryApi};
@@ -942,6 +941,7 @@ where
         webhook_header_names: edge.auth_headers.webhook(),
         max_body_bytes: edge.max_body_bytes,
         tasks: services.tasks.clone(),
+        shutdown: edge.shutdown.clone(),
     })
 }
 
