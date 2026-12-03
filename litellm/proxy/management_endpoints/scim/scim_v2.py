@@ -192,15 +192,19 @@ def _table(
 
 
 _LOCK_SCIM_USER_METADATA_SQL: Final = 'SELECT metadata FROM "LiteLLM_UserTable" WHERE user_id = $1::text FOR UPDATE'
-_METADATA_ROWS: Final = TypeAdapter(tuple[dict[str, object], ...])
+
+
+class _ScimMetadataTransaction(Protocol):
+    async def query_raw(self, query: str, *args: object) -> Sequence[Mapping[str, object]]: ...
 
 
 async def _update_scim_user(prisma_client: PrismaClient, user_id: str, data: Mapping[str, object]) -> LiteLLM_UserTable:
     async with prisma_client.tx() as tx:
-        rows: Final = _METADATA_ROWS.validate_python(await tx.query_raw(_LOCK_SCIM_USER_METADATA_SQL, user_id))
-        table: Final = require_attributes(user_tx_db(tx), _UserTableClient, "update")
+        metadata_tx: Final = require_attributes(tx, _ScimMetadataTransaction, "query_raw")
+        rows: Final = await metadata_tx.query_raw(_LOCK_SCIM_USER_METADATA_SQL, user_id)
         if not rows:
             raise HTTPException(status_code=404, detail={"error": f"User not found with ID: {user_id}"})
+        table: Final = require_attributes(user_tx_db(tx), _UserTableClient, "update")
         stored: Final = as_str_mapping(rows[0].get("metadata")) or {}
         incoming: Final = as_str_mapping(data.get("metadata")) or {}
         metadata: Final = {
@@ -2035,18 +2039,19 @@ async def update_user(
             requested_teams=target_teams,
         )
 
-        update_data: Final[dict[str, object]] = {
+        admin_group: Final = await _get_scim_admin_group()
+        role_update: Final = (
+            {"user_role": _resolve_scim_user_role(user.groups or [], admin_group, _default_scim_user_role())}
+            if admin_group is not None and user_data["teams"]
+            else {}
+        )
+        update_data: Final = {
             "user_email": user_data["user_email"],
             "user_alias": user_data["user_alias"],
             "sso_user_id": user_data["sso_user_id"],
             "metadata": metadata,
+            **role_update,
         }
-
-        admin_group: Final = await _get_scim_admin_group()
-        if admin_group is not None and user_data["teams"]:
-            update_data["user_role"] = _resolve_scim_user_role(
-                user.groups or [], admin_group, _default_scim_user_role()
-            )
 
         updated_user: Final = await _update_scim_user(prisma_client, user_id, update_data)
         from litellm.proxy.proxy_server import user_api_key_cache
