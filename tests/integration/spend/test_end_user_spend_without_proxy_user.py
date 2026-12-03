@@ -20,7 +20,7 @@ from integration._support.redis_process import owned_redis
 from integration._support.redis_reply_cut import cut_redis_eval_reply
 from integration._support.upstream import JsonResponse, SseResponse, delete_scenario, register_scenario
 from integration._support.wire import wire_server
-from integration.spend._partial_stream import peer, priced_model, stream
+from integration.spend._partial_stream import DELIVERED_PIECES, PIECE, failure_spend, peer, priced_model, stream
 from pydantic import BaseModel, JsonValue, TypeAdapter
 from redis import Redis, RedisCluster
 from redis.cluster import key_slot
@@ -531,6 +531,41 @@ def _config_with_general_settings(tmp_path: Path, general_settings: Mapping[str,
     path: Final = tmp_path / "config.yaml"
     path.write_text(yaml.safe_dump(config))
     return path
+
+
+def test_partial_stream_failure_charges_a_cold_end_user_counter(gateway: Gateway, tmp_path: Path) -> None:
+    with (
+        owned_redis(tmp_path) as counters,
+        Redis(host=counters.host, port=counters.port) as redis,
+        wire_server(peer(DELIVERED_PIECES)) as upstream,
+    ):
+        config: Final = _config_with_general_settings(
+            tmp_path,
+            {
+                "disable_budget_reservation": True,
+                "coordination_redis": {"host": counters.host, "port": counters.port},
+            },
+        )
+        with (
+            owned_proxy(gateway, tmp_path, {}, config=config, workers=2, state=OwnedState.PRIVATE) as candidate,
+            candidate.scenario() as scenario,
+        ):
+            end_user: Final = f"integration-end-user-{uuid.uuid4().hex}"
+            counter_key: Final = f"spend:end_user:{end_user}"
+            model: Final = priced_model(scenario, upstream)
+            _new_customer(candidate, end_user, spend=6.0, models=[model])
+            key: Final = scenario.key(models=[model])
+            assert redis.mget([counter_key]) == [None]
+            assert redis.acl_setuser("default", enabled=True, commands=["-get"])
+
+            response: Final = stream(candidate, model, key, user=end_user)
+            assert response.status_code == 200, response.text
+            assert PIECE in response.text and 'data: {"error":' in response.text, response.text
+            (charge,) = failure_spend(candidate, key)
+
+            assert charge > 0
+            landed: Final = eventually(lambda: redis.mget([counter_key])[0], lambda value: value is not None)
+            assert float(landed) == pytest.approx(6.0 + charge)
 
 
 def test_cold_end_user_spend_is_charged_when_redis_denies_get(gateway: Gateway, tmp_path: Path) -> None:
