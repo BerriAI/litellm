@@ -61,8 +61,11 @@ Reminders:
                                                                 constructs a RedisClusterCache; the cluster client
                                                                 discovers remaining nodes from CLUSTER SLOTS)
   - Per-component extras (gateway / backend / ui; gateway.* also drives the monolith):
-      - {component}.extraEnv / envConfigMaps / envSecrets      (the latter two are lists of resource names rendered
-                                                                as envFrom configMapRef / secretRef)
+      - {component}.envVars / extraEnv / envConfigMaps / envSecrets
+                                                                (envVars is a KEY: value map that deep-merges across
+                                                                values files; envConfigMaps / envSecrets are lists of
+                                                                resource names rendered as envFrom configMapRef /
+                                                                secretRef)
       - {component}.logLevel                                   (renders as LITELLM_LOG)
       - gateway.config.proxy_config                            (rendered into a ConfigMap and mounted at
                                                                 /app/config/config.yaml; read via CONFIG_FILE_PATH)
