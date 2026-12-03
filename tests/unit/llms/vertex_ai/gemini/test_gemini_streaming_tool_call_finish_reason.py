@@ -502,6 +502,33 @@ def test_stream_cut_off_inside_a_streamed_call_reports_length():
     assert "".join(delta.function.arguments for delta in deltas) == '{"location": "Paris'
 
 
+
+@pytest.mark.parametrize("finish_reason", ["MALFORMED_FUNCTION_CALL", "UNEXPECTED_TOOL_CALL", "STOP"])
+@pytest.mark.parametrize("finish_has_content", [True, False])
+def test_stream_that_ends_inside_a_streamed_call_does_not_report_tool_calls(
+    finish_reason: str, finish_has_content: bool
+):
+    iterator: Final = _iterator()
+    _tool_deltas(iterator, _STREAMED_WEATHER_CALL[:3])
+    finish_chunk: Final = (
+        _parts_chunk({"text": ""}, finish_reason=finish_reason)
+        if finish_has_content
+        else {"candidates": [{"finishReason": finish_reason, "index": 0}]}
+    )
+
+    final: Final = iterator.chunk_parser(finish_chunk)
+
+    assert final.choices[0].finish_reason == "stop"
+
+
+def test_streamed_call_closed_in_the_finishing_chunk_reports_tool_calls():
+    iterator: Final = _iterator()
+    _tool_deltas(iterator, _STREAMED_WEATHER_CALL[:4])
+
+    final: Final = iterator.chunk_parser(_parts_chunk({"functionCall": {}}, finish_reason="STOP"))
+
+    assert final.choices[0].finish_reason == "tool_calls"
+
 # Observed from Vertex with and without streamFunctionCallArguments on gemini-4-hydrogen, 2026-12-02
 _EMPTY_CONTAINERS_STREAMED: Final = [
     _parts_chunk({"functionCall": {"name": "create_event", "id": "ev1", "willContinue": True}}),

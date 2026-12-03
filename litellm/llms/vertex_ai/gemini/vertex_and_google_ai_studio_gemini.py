@@ -4119,6 +4119,9 @@ class ModelResponseIterator:
             message=f"{error_status} - {error_message}",
         )
 
+    def _ends_with_tool_calls(self, choice_index: int) -> bool:
+        return self.has_seen_tool_calls and choice_index not in self._open_function_calls
+
     def _apply_stream_candidates(
         self,
         _candidates: list[Candidates],
@@ -4171,7 +4174,7 @@ class ModelResponseIterator:
                 finish_reason_str = candidate.get("finishReason")
                 mapped_finish_reason = None
                 if finish_reason_str is not None:
-                    if self.has_seen_tool_calls:
+                    if self._ends_with_tool_calls(candidate.get("index", 0)):
                         mapped_finish_reason = "tool_calls"
                     else:
                         mapped_finish_reason = VertexGeminiConfig.check_finish_reason(None, finish_reason_str)
@@ -4189,10 +4192,9 @@ class ModelResponseIterator:
         # _process_candidates DOES create a choice, but maps
         # finishReason="STOP" to "stop" because the current chunk
         # has no tool_calls. Override if we saw tool_calls earlier.
-        if self.has_seen_tool_calls:
-            for choice in model_response.choices:
-                if choice.finish_reason == "stop":
-                    choice.finish_reason = "tool_calls"
+        for choice in model_response.choices:
+            if choice.finish_reason == "stop" and self._ends_with_tool_calls(choice.index):
+                choice.finish_reason = "tool_calls"
 
         VertexGeminiConfig.set_stream_metadata_on_response(
             model_response,
