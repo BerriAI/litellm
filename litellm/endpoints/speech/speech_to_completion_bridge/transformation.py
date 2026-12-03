@@ -132,22 +132,19 @@ class SpeechToCompletionBridgeTransformationHandler:
         return audio
 
     def _user_message(
-        self, model: str, input: str, optional_params: Mapping[str, object], custom_llm_provider: str
+        self, model: str, input: str, optional_params: Mapping[str, object]
     ) -> "ChatCompletionUserMessage":
         """
-        Carry `instructions` to a Vertex AI Gemini TTS model as `speechMetadata.style` on the text part.
+        Carry `instructions` to a Gemini TTS model as `speechMetadata.style` on the text part.
 
-        Vertex follows that field and does not speak it. No chat parameter holds a style direction, so
-        without this the bridge drops `instructions`.
+        Vertex AI and Google AI Studio follow that field and do not speak it. No chat parameter holds a style
+        direction, so without this the bridge drops `instructions`.
         """
         import litellm
 
         instructions: Final = optional_params.get("instructions")
         style: Final = instructions if isinstance(instructions, str) and instructions else None
-        takes_speech_metadata: Final = custom_llm_provider.startswith("vertex_ai") and self._is_gemini_tts_model(
-            litellm.model_alias_map.get(model, model)
-        )
-        if style is None or not takes_speech_metadata:
+        if style is None or not self._is_gemini_tts_model(litellm.model_alias_map.get(model, model)):
             plain_message: Final[ChatCompletionUserMessage] = {"role": "user", "content": input}
             return plain_message
         text_part: Final[ChatCompletionTextObject] = {
@@ -172,7 +169,7 @@ class SpeechToCompletionBridgeTransformationHandler:
         self._validate_response_format(model, custom_llm_provider, optional_params)
         return_kwargs: Final = {
             "model": model,
-            "messages": [self._user_message(model, input, optional_params, custom_llm_provider)],
+            "messages": [self._user_message(model, input, optional_params)],
             "modalities": ["audio"],
             **self._chat_completion_params(optional_params),
             "audio": self._chat_audio_param(
