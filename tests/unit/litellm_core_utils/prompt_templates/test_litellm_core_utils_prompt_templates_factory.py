@@ -2966,22 +2966,13 @@ _VERTEX_IGNORED_SETTINGS: Final = pytest.mark.parametrize(
     ("result", "ignored", "kept"),
     [
         pytest.param(
-            _CLIP_WITH_SETTINGS_RESULT, "detail, video_metadata", _INLINE_CLIP, id="video-detail-and-metadata"
-        ),
-        pytest.param(_CLIP_WITH_CONTENT_LAYERS_RESULT, "video_metadata", _INLINE_CLIP, id="video-content-layers"),
-        pytest.param(
-            _tool_result_with(
-                {
-                    "type": "file",
-                    "file": {
-                        "file_data": "data:video/mp4;base64,AAAAGGZ0eXA=",
-                        "video_metadata": {"start_offset": "5s"},
-                    },
-                }
-            ),
-            "video_metadata",
+            _CLIP_WITH_SETTINGS_RESULT,
+            "detail, video_metadata, video_metadata.content_layers",
             _INLINE_CLIP,
-            id="file-video-offsets",
+            id="video-detail-and-metadata",
+        ),
+        pytest.param(
+            _CLIP_WITH_CONTENT_LAYERS_RESULT, "video_metadata.content_layers", _INLINE_CLIP, id="video-content-layers"
         ),
         pytest.param(
             _tool_result_with(
@@ -3062,8 +3053,8 @@ _MOVE_TO_USER_MESSAGE: Final = "Move the media to a user message, use a gemini/ 
         ),
         pytest.param(
             {
-                "type": "file",
-                "file": {"file_data": "data:video/mp4;base64,AAAAGGZ0eXA=", "video_metadata": {"start_offset": "5s"}},
+                "type": "video_url",
+                "video_url": {"url": "data:video/mp4;base64,AAAAGGZ0eXA=", "video_metadata": {"start_offset": "5s"}},
             },
             _MOVE_TO_USER_MESSAGE,
             id="video-offsets",
@@ -3115,6 +3106,30 @@ def test_vertex_tool_result_refusal_suggests_a_user_message_only_when_vertex_hon
             {"type": "file", "file": {"file_data": "data:application/pdf;base64,JVBERg==", "detail": "high"}},
             _INLINE_PDF,
             id="detail-on-a-document",
+        ),
+        pytest.param(
+            {
+                "type": "file",
+                "file": {"file_data": "data:video/mp4;base64,AAAAGGZ0eXA=", "video_metadata": {"start_offset": "5s"}},
+            },
+            _INLINE_CLIP,
+            id="offsets-on-a-video-file",
+        ),
+        pytest.param(
+            {
+                "type": "image_url",
+                "image_url": {"url": "data:video/mp4;base64,AAAAGGZ0eXA=", "video_metadata": {"start_offset": "5s"}},
+            },
+            _INLINE_CLIP,
+            id="offsets-on-a-video-image-url",
+        ),
+        pytest.param(
+            {
+                "type": "video_url",
+                "video_url": {"url": "data:video/mp4;base64,AAAAGGZ0eXA=", "video_metadata": {"content_layers": []}},
+            },
+            _INLINE_CLIP,
+            id="empty-content-layers",
         ),
     ],
 )

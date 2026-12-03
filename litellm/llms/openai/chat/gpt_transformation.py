@@ -16,7 +16,7 @@ from pydantic import TypeAdapter, ValidationError
 from typing_extensions import TypedDict
 
 import litellm
-from litellm.constants import OPENAI_SYSTEM_MESSAGES_FIRST_PROVIDERS
+from litellm.constants import GEMINI_FILE_INSPECTION_KEYS, OPENAI_SYSTEM_MESSAGES_FIRST_PROVIDERS
 from litellm.litellm_core_utils.core_helpers import (
     as_str_mapping,
     drops_unsupported_params,
@@ -107,6 +107,7 @@ _NO_TOOLS_UPDATE: Final[Mapping[str, object]] = MappingProxyType({})
 _ROLES_WHOSE_FILES_ARE_DOWNLOADED: Final = ("user", "tool")
 _PDF_URL_STARTS: Final = ("https://", "http://", "www.")
 _NOTHING_PREFETCHED: Final[Mapping[str, "str | litellm.ImageFetchError"]] = MappingProxyType({})
+_LITELLM_ONLY_IMAGE_URL_KEYS: Final = frozenset({"format", "video_metadata", *GEMINI_FILE_INSPECTION_KEYS})
 _prefetched_pdf_urls: Final[ContextVar[Mapping[str, "str | litellm.ImageFetchError"]]] = ContextVar(
     "prefetched_pdf_urls"
 )
@@ -406,13 +407,13 @@ class OpenAIGPTConfig(BaseLLMModelInfo, BaseConfig):
             return content_item
         new_image_url_obj: Final = cast(
             ChatCompletionImageUrlObject,
-            {k: v for k, v in image_url.items() if k not in {"format", "video_metadata"}},
+            {k: v for k, v in image_url.items() if k not in _LITELLM_ONLY_IMAGE_URL_KEYS},
         )
         return {**content_item, "image_url": new_image_url_obj}
 
     @staticmethod
     def _file_item_for_openai(content_item: ChatCompletionFileObject) -> ChatCompletionFileObject:
-        litellm_specific_params: Final = {"format", "detail", "video_metadata"}
+        litellm_specific_params: Final = {"format", "detail", "video_metadata", *GEMINI_FILE_INSPECTION_KEYS}
         file_obj: Final = content_item.get("file")
         if file_obj is None:
             raise litellm.BadRequestError(
@@ -425,6 +426,21 @@ class OpenAIGPTConfig(BaseLLMModelInfo, BaseConfig):
         )
         return {**content_item, "file": new_file_obj}
 
+    @staticmethod
+    def _audio_item_for_openai(content_item: OpenAIMessageContentListBlock) -> OpenAIMessageContentListBlock:
+        input_audio: Final = as_str_mapping(content_item.get("input_audio"))
+        return cast(  # cast-ok: the same input_audio part without the Gemini-only audio slice
+            OpenAIMessageContentListBlock,
+            {
+                **{key: value for key, value in content_item.items() if key != "audio_metadata"},
+                **(
+                    {"input_audio": {key: value for key, value in input_audio.items() if key != "audio_metadata"}}
+                    if input_audio is not None
+                    else {}
+                ),
+            },
+        )
+
     def _apply_common_transform_content_item(
         self,
         content_item: OpenAIMessageContentListBlock,
@@ -433,6 +449,8 @@ class OpenAIGPTConfig(BaseLLMModelInfo, BaseConfig):
             return self._image_item_for_openai(cast(ChatCompletionImageObject, content_item))
         if content_item.get("type") == "file":
             return self._file_item_for_openai(cast(ChatCompletionFileObject, content_item))
+        if content_item.get("type") == "input_audio":
+            return self._audio_item_for_openai(content_item)
         return content_item
 
     def _transform_content_item(

@@ -1337,11 +1337,17 @@ async def test_openai_media_download_preserves_supported_chat_fields(
     media_parts: Final = [
         {"type": "file", "file": {
             "file_id": pdf_url, "format": "application/pdf", "detail": "high", "video_metadata": {"fps": 2},
+            "document_metadata": {"start_page": 2, "end_page": 3},
         }},
         {"type": "image_url", "image_url": {
             "url": image_url, "format": "image/png", "detail": "high", "video_metadata": {"fps": 2},
+            "audio_metadata": {"start_offset": "60s"},
         }},
-        audio_part,
+        {
+            "type": "input_audio",
+            "input_audio": {**audio_part["input_audio"], "audio_metadata": {"start_offset": "60s"}},
+            "audio_metadata": {"start_offset": "10s"},
+        },
     ]
     tool_call: Final = {
         "role": "assistant",

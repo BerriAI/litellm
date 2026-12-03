@@ -1469,6 +1469,42 @@ def test_mistral_transform_request_hoists_tool_message_image():
     ]
 
 
+def test_mistral_transform_request_drops_gemini_slices_from_replayed_media():
+    data_uri: Final = "data:audio/wav;base64,c291bmQ="
+    request: Final = MistralConfig().transform_request(
+        model="mistral-medium-2508",
+        messages=cast(
+            List[AllMessageValues],
+            [
+                {
+                    "role": "user",
+                    "content": [
+                        {"type": "image_url", "image_url": {"url": data_uri, "audio_metadata": {"start_offset": "60s"}}},
+                        {
+                            "type": "file",
+                            "file": {"file_id": "file-abc", "document_metadata": {"start_page": 2, "end_page": 3}},
+                        },
+                        {
+                            "type": "input_audio",
+                            "input_audio": {"data": "c291bmQ=", "format": "wav", "audio_metadata": {"start_offset": "60s"}},
+                            "audio_metadata": {"start_offset": "10s"},
+                        },
+                    ],
+                }
+            ],
+        ),
+        optional_params={},
+        litellm_params={},
+        headers={},
+    )
+
+    assert request["messages"][0]["content"] == [
+        {"type": "image_url", "image_url": {"url": data_uri}},
+        {"type": "file", "file_id": "file-abc"},
+        {"type": "input_audio", "input_audio": {"data": "c291bmQ=", "format": "wav"}},
+    ]
+
+
 def test_mistral_transform_request_drops_an_empty_tool_message_for_a_call_already_answered_earlier():
     messages: List[AllMessageValues] = cast(
         List[AllMessageValues],

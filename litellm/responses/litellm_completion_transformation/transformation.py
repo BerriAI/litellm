@@ -37,6 +37,7 @@ from litellm._logging import verbose_logger
 from litellm.caching import InMemoryCache
 from litellm.constants import (
     CALLER_SESSION_ID_METADATA_KEY,
+    GEMINI_FILE_INSPECTION_KEYS,
     PREVIOUS_RESPONSE_IDS_METADATA_KEY,
     REDACTED_BY_LITELLM,
     REDACTED_TOOL_CALL_ARGUMENTS_PLACEHOLDER,
@@ -351,9 +352,14 @@ def _valid_content_type(content_type: str) -> ValidChatCompletionMessageContentT
 _AUDIO_PART_ADAPTER: Final = TypeAdapter(ChatCompletionAudioObject)
 _IMAGE_URL_ADAPTER: Final = TypeAdapter(S3MediaImageUrlObject)
 _FILE_ADAPTER: Final = TypeAdapter(_ResponsesFile)
-_GEMINI_SLICE_KEYS: Final = frozenset({"document_metadata", "spreadsheet_metadata", "audio_metadata"})
-_RESPONSES_FILE_KEYS: Final = ("file_data", "filename", "detail", "video_metadata", *sorted(_GEMINI_SLICE_KEYS))
-_INNER_FIRST_FILE_KEYS: Final = frozenset({"video_metadata", *_GEMINI_SLICE_KEYS})
+_RESPONSES_FILE_KEYS: Final = (
+    "file_data",
+    "filename",
+    "detail",
+    "video_metadata",
+    *sorted(GEMINI_FILE_INSPECTION_KEYS),
+)
+_GEMINI_ONLY_MEDIA_KEYS: Final = frozenset({"video_metadata", *GEMINI_FILE_INSPECTION_KEYS})
 _MessageT = TypeVar("_MessageT")
 _MediaT = TypeVar("_MediaT")
 _InputItemT = TypeVar("_InputItemT")
@@ -393,7 +399,7 @@ def _without_malformed_slices(fields: Mapping[str, object]) -> Mapping[str, obje
     return {
         key: value
         for key, value in fields.items()
-        if key not in _GEMINI_SLICE_KEYS or as_str_mapping(value) is not None
+        if key not in GEMINI_FILE_INSPECTION_KEYS or as_str_mapping(value) is not None
     }
 
 
@@ -441,7 +447,7 @@ def _responses_file_part(item: Mapping[str, object]) -> _ResponsesFilePart:
         {
             **nested,
             **{key: value for key, value in item.items() if key != "file" and value is not None},
-            **{key: value for key, value in nested.items() if key in _INNER_FIRST_FILE_KEYS},
+            **{key: value for key, value in nested.items() if key in GEMINI_FILE_INSPECTION_KEYS},
         }
     )
     file_id: Final = fields.get("file_id") or fields.get("file_url")
@@ -1263,7 +1269,7 @@ def _chat_config_reads_gemini_slices(chat_config: object) -> bool:
 
 
 def _without_slice_keys(fields: Mapping[str, object]) -> Mapping[str, object]:
-    return {key: value for key, value in fields.items() if key not in _GEMINI_SLICE_KEYS}
+    return {key: value for key, value in fields.items() if key not in _GEMINI_ONLY_MEDIA_KEYS}
 
 
 def _media_without_gemini_slices(media: object) -> object:

@@ -175,13 +175,19 @@ def vertex_supported_media_source(
     drop_params: bool,
 ) -> GeminiMediaSource:
     video_metadata: Final = source.video_metadata or {}
+    kept_video_metadata: Final = MappingProxyType(
+        {key: value for key, value in video_metadata.items() if key != "content_layers"}
+    )
     settings: Final = (
         (
             "detail",
             in_tool_result and is_video_url and _convert_detail_to_media_resolution_enum(source.detail) is not None,
         ),
-        ("video_metadata", in_tool_result and bool(gemini_video_metadata_from_openai(video_metadata))),
-        ("video_metadata.content_layers", not in_tool_result and bool(video_metadata.get("content_layers"))),
+        (
+            "video_metadata",
+            in_tool_result and is_video_url and bool(gemini_video_metadata_from_openai(kept_video_metadata)),
+        ),
+        ("video_metadata.content_layers", bool(video_metadata.get("content_layers"))),
         ("document_metadata", bool(source.document_metadata)),
         ("spreadsheet_metadata", bool(source.spreadsheet_metadata)),
         ("audio_metadata", bool(source.audio_metadata)),
@@ -207,9 +213,6 @@ def vertex_supported_media_source(
             model=model or "",
             llm_provider=custom_llm_provider,
         )
-    kept_video_metadata: Final = MappingProxyType(
-        {key: value for key, value in video_metadata.items() if key != "content_layers"}
-    )
     return replace(
         source,
         detail=None if in_tool_result else source.detail,
