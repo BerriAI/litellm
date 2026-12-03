@@ -130,6 +130,7 @@ class CodexStockModel(LiteLLMBaseModel):
     additional_speed_tiers: tuple[str, ...] = ()
     default_service_tier: str | None = None
     supports_search_tool: bool = False
+    use_responses_lite: bool | None = None
     supported_reasoning_levels: tuple[CodexReasoningLevel, ...] = ()
     context_window: int | None = None
     max_context_window: int | None = None
@@ -528,6 +529,7 @@ def _entry(
         "supported_in_api": True,
         "upgrade": upgrade,
         **({} if search_tool is None else {"supports_search_tool": search_tool}),
+        **({"use_responses_lite": False} if stock_model.use_responses_lite else {}),
         **(_deployment_defaults(row, stock_model) if deployment_decides else {}),
         **_configured_window(row, stock_model),
     }
