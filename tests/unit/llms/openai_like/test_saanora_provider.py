@@ -11,6 +11,7 @@ from litellm.litellm_core_utils.get_llm_provider_logic import get_llm_provider
 
 _DEFAULT_API_BASE: Final = "https://api.saanora.com/v1"
 _CHAT_COMPLETIONS_URL: Final = f"{_DEFAULT_API_BASE}/chat/completions"
+_TEST_KEY: Final = "saanora-test-key"
 _CHAT_COMPLETION: Final = {
     "id": "chatcmpl_saanora",
     "object": "chat.completion",
@@ -55,7 +56,7 @@ def test_saanora_is_a_registered_provider():
 
 
 def test_saanora_provider_resolution(monkeypatch: pytest.MonkeyPatch):
-    monkeypatch.setenv("SAANORA_API_KEY", "saanora-test-key")
+    monkeypatch.setenv("SAANORA_API_KEY", _TEST_KEY)
     monkeypatch.delenv("SAANORA_API_BASE", raising=False)
 
     model, provider, api_key, api_base = get_llm_provider(
@@ -67,7 +68,7 @@ def test_saanora_provider_resolution(monkeypatch: pytest.MonkeyPatch):
 
     assert model == "mark-1x-27b"
     assert provider == "saanora"
-    assert api_key == "saanora-test-key"
+    assert api_key == _TEST_KEY
     assert api_base == _DEFAULT_API_BASE
 
 
@@ -208,14 +209,14 @@ def test_saanora_chat_completion_request(reasoning_effort: str):
             messages=[{"role": "user", "content": "Say hello"}],
             max_completion_tokens=64,
             reasoning_effort=reasoning_effort,
-            api_key="saanora-test-key",
+            api_key=_TEST_KEY,
         )
 
     request: Final = route.calls.last.request
     body: Final = json.loads(request.content)
     assert route.call_count == 1
     assert str(request.url) == _CHAT_COMPLETIONS_URL
-    assert request.headers["authorization"] == "Bearer saanora-test-key"
+    assert request.headers["authorization"] == f"Bearer {_TEST_KEY}"
     assert body["model"] == "mark-1x-27b"
     assert body["messages"] == [{"role": "user", "content": "Say hello"}]
     assert body["max_completion_tokens"] == 64
@@ -230,13 +231,13 @@ def test_saanora_responses_request_is_bridged_to_chat_completions():
         response: Final = litellm.responses(
             model="saanora/mark-1x-27b",
             input="Say hello",
-            api_key="saanora-test-key",
+            api_key=_TEST_KEY,
         )
 
     request: Final = route.calls.last.request
     body: Final = json.loads(request.content)
     assert route.call_count == 1
-    assert request.headers["authorization"] == "Bearer saanora-test-key"
+    assert request.headers["authorization"] == f"Bearer {_TEST_KEY}"
     assert body["model"] == "mark-1x-27b"
     assert body["messages"] == [{"role": "user", "content": "Say hello"}]
     message_items: Final = [item for item in response.output if item.type == "message"]
@@ -253,13 +254,13 @@ async def test_saanora_anthropic_messages_request_is_bridged_to_chat_completions
             model="saanora/mark-1x-27b",
             messages=[{"role": "user", "content": "Say hello"}],
             max_tokens=32,
-            api_key="saanora-test-key",
+            api_key=_TEST_KEY,
         )
 
     request: Final = route.calls.last.request
     body: Final = json.loads(request.content)
     assert route.call_count == 1
-    assert request.headers["authorization"] == "Bearer saanora-test-key"
+    assert request.headers["authorization"] == f"Bearer {_TEST_KEY}"
     assert body["model"] == "mark-1x-27b"
     assert body["messages"] == [{"role": "user", "content": "Say hello"}]
     assert body["max_tokens"] == 32
