@@ -1,6 +1,6 @@
 import json
 import re
-from collections.abc import AsyncIterator, Mapping
+from collections.abc import AsyncIterator, Awaitable, Callable, Mapping
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -324,8 +324,16 @@ def _team_of(delivery: DeliveryProjection) -> tuple[str, ...]:
 
 
 class _TeamLedger:
-    def __init__(self, held_team: str, failure: Exception, *delivery_ids: str, lost_team: str | None = None) -> None:
+    def __init__(
+        self,
+        held_team: str,
+        failure: Exception,
+        *delivery_ids: str,
+        lost_team: str | None = None,
+        payloads: Mapping[str, Mapping[str, object]] = MappingProxyType({}),
+    ) -> None:
         self.held_team = held_team
+        self.payloads = payloads
         self.failure = failure
         self.lost_team = lost_team
         self.order = delivery_ids
@@ -342,6 +350,8 @@ class _TeamLedger:
         )
 
     def _payload(self, delivery_id: str) -> str:
+        if delivery_id in self.payloads:
+            return json.dumps({"request_id": delivery_id, "spend": 0.25, **self.payloads[delivery_id]})
         team: Final = delivery_id.split("-")[0]
         entities: Final = {"api_key": f"{team}-key", "team_id": team}
         return json.dumps({"request_id": delivery_id, "spend": 0.25, "metadata": {"accounting_entities": entities}})
@@ -358,6 +368,8 @@ class _TeamLedger:
             if self.lost_team and any(str(delivery_id).startswith(self.lost_team) for delivery_id in _ids(args[0])):
                 raise ConnectionError("database connection lost")
             return tuple({"delivery_id": delivery_id, "attempts": 0} for delivery_id in _ids(args[0]))
+        if query.startswith("SELECT pg_try_advisory_xact_lock"):
+            return ({"locked": args[0] != self.held_team},)
         if "SET attempts = attempts + 1" in query:
             failed: Final = tuple(str(row["delivery_id"]) for row in _CLAIMED_ROWS.validate_json(str(args[0])))
             self.attempts = MappingProxyType(
@@ -373,8 +385,9 @@ class _TeamLedger:
             raise self.failure
         if "SET state = 'applied'" in query:
             self.pending = self.pending - frozenset(_ids(args[0]))
-        if query.lstrip().startswith("WITH deferred"):
+        if "SET next_attempt_at" in query:
             self.deferred = self.deferred | frozenset(_ids(args[0]))
+            return len(_ids(args[0]))
         return 0
 
     def update_key(self, *, where: object, data: object) -> None:
@@ -394,18 +407,9 @@ async def _lock_teams(transaction: LedgerTransaction, deliveries: tuple[Delivery
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize(
-    ("failure", "held_attempts", "held_deferred"),
-    [
-        (_lock_timeout(), 0, True),
-        (TransactionExpiredError("Transaction already closed: the timeout was 60000 ms"), 1, False),
-    ],
-    ids=["lock-timeout", "transaction-expired"],
-)
-async def test_a_team_whose_lock_is_held_does_not_hold_back_another_teams_spend_in_the_same_flush(
-    failure: Exception, held_attempts: int, held_deferred: bool
-) -> None:
-    ledger: Final = _TeamLedger("held", failure, "held-1", "free-1")
+async def test_a_team_whose_lock_is_held_does_not_hold_back_another_teams_spend_in_the_same_flush() -> None:
+    waited: Final = AssertionError("the flush waited on a team lock another worker holds")
+    ledger: Final = _TeamLedger("held", waited, "held-1", "free-1")
     deferred_before: Final = _deferred_total()
 
     await flush_accounting_deliveries(
@@ -416,9 +420,30 @@ async def test_a_team_whose_lock_is_held_does_not_hold_back_another_teams_spend_
 
     assert ledger.pending == {"held-1"}
     assert ledger.spend == {"free-key": 0.25}
-    assert ledger.attempts.get("held-1", 0) == held_attempts
-    assert ("held-1" in ledger.deferred) is held_deferred
-    assert _deferred_total() == deferred_before + int(held_deferred)
+    assert ledger.attempts == {}
+    assert ledger.deferred == {"held-1"}
+    assert _deferred_total() == deferred_before + 1
+
+
+@pytest.mark.asyncio
+async def test_a_member_charge_waits_for_its_accounting_teams_lock_not_the_team_reported_on_the_log() -> None:
+    member_charge: Final = {
+        "metadata": {"accounting_entities": {"api_key": "member-key", "team_id": "held", "user": "member"}},
+        "team_id": "free",
+    }
+    waited: Final = AssertionError("the flush waited on a team lock another worker holds")
+    ledger: Final = _TeamLedger("held", waited, "member-1", "free-1", payloads={"member-1": member_charge})
+
+    await flush_accounting_deliveries(
+        DBSpendUpdateWriter(accounting_clock=lambda: 0.0),
+        _database_over(ledger),
+        ProxyLogging(user_api_key_cache=UserApiKeyCache()),
+    )
+
+    assert ledger.pending == {"member-1"}
+    assert ledger.deferred == {"member-1"}
+    assert ledger.attempts == {}
+    assert ledger.spend == {"free-key": 0.25}
 
 
 @pytest.mark.asyncio
@@ -445,3 +470,162 @@ async def test_a_connection_lost_partway_through_a_split_keeps_the_teams_that_al
     assert result.committed == (("free-1",),)
     assert ledger.pending == {"held-1"}
     assert (ledger.deferred, ledger.attempts) == (frozenset(), {})
+
+
+class _RetryLedger:
+    """Retried deliveries, all due, claimed in the given order."""
+
+    def __init__(self, *delivery_ids: str) -> None:
+        self.order = delivery_ids
+        self.pending = frozenset(delivery_ids)
+        self.parked: frozenset[str] = frozenset()
+        self.backed_off: frozenset[str] = frozenset()
+        self.attempts: Mapping[str, int] = MappingProxyType({delivery_id: 1 for delivery_id in delivery_ids})
+
+    def _due(self, delivery_id: str) -> bool:
+        return delivery_id in self.pending and delivery_id not in self.backed_off
+
+    async def query(self, query: str, *args: object) -> tuple[Mapping[str, object], ...]:
+        if query.startswith("SELECT delivery_id, attempts, accounting_payload"):
+            if args[1] is not True:
+                return ()
+            due: Final = tuple(delivery_id for delivery_id in self.order if self._due(delivery_id))
+            return tuple(
+                {
+                    "delivery_id": delivery_id,
+                    "attempts": self.attempts[delivery_id],
+                    "accounting_payload": json.dumps({"request_id": delivery_id, "spend": 0.25}),
+                }
+                for delivery_id in due[: TypeAdapter(int).validate_python(args[0])]
+            )
+        if query.startswith("SELECT delivery_id, attempts FROM"):
+            retaken: Final = str(args[0])
+            current: Final = self._due(retaken) and self.attempts[retaken] == args[1]
+            return ({"delivery_id": retaken, "attempts": args[1]},) if current else ()
+        if "SET attempts = attempts + 1" in query:
+            failed: Final = tuple(str(row["delivery_id"]) for row in _CLAIMED_ROWS.validate_json(str(args[0])))
+            self.attempts = MappingProxyType(
+                {**self.attempts, **{delivery_id: self.attempts[delivery_id] + 1 for delivery_id in failed}}
+            )
+            self.backed_off = self.backed_off | frozenset(failed)
+            if args[2] == "parked":
+                self.parked = self.parked | frozenset(failed)
+                self.pending = self.pending - frozenset(failed)
+            return tuple({"delivery_id": delivery_id, "attempts": self.attempts[delivery_id]} for delivery_id in failed)
+        raise AssertionError(f"Unexpected ledger query: {query}")
+
+    async def execute(self, query: str, *args: object) -> int:
+        if "SET state = 'applied'" in query:
+            self.pending = self.pending - frozenset(_ids(args[0]))
+            return len(_ids(args[0]))
+        raise AssertionError(f"Unexpected ledger statement: {query}")
+
+    def update_key(self, *, where: object, data: object) -> None:
+        raise AssertionError("Retried deliveries in these tests charge no key")
+
+
+def _raising_for(
+    failing: str, error: Exception
+) -> Callable[[LedgerTransaction, tuple[DeliveryProjection, ...]], Awaitable[tuple[str, ...]]]:
+    async def apply(transaction: LedgerTransaction, deliveries: tuple[DeliveryProjection, ...]) -> tuple[str, ...]:
+        delivery_ids: Final = tuple(str(delivery.row["request_id"]) for delivery in deliveries)
+        if failing in delivery_ids:
+            raise error
+        return delivery_ids
+
+    return apply
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("error", "parks"),
+    [
+        (RuntimeError("the apply callback failed for one delivery"), False),
+        (TransactionExpiredError("Transaction already closed: the timeout was 60000 ms"), False),
+        (_lock_timeout(), False),
+        (ValueError("Invalid projected destination"), True),
+    ],
+    ids=["callback-runtime-error", "transaction-expired", "lock-timeout", "rejected-row"],
+)
+async def test_a_failed_batch_of_retries_applies_the_others_and_fails_only_the_delivery_that_raised(
+    error: Exception, parks: bool
+) -> None:
+    ledger: Final = _RetryLedger("r1", "r2", "r3")
+    repository: Final = AccountingDeliveryRepository(_database_over(ledger), clock=lambda: 0.0)
+
+    result: Final = await repository.apply_pending(
+        _raising_for("r2", error), retry_only=True, max_attempts=2, retry_batch_size=3
+    )
+
+    assert result.committed == (("r1",), ("r3",))
+    assert (result.applied, result.failed, result.parked) == (2, 1, ("r2",) if parks else ())
+    assert ledger.attempts == {"r1": 1, "r2": 2, "r3": 1}
+    assert ledger.pending == (frozenset() if parks else {"r2"})
+
+
+@pytest.mark.asyncio
+async def test_a_batch_of_retries_that_lost_the_database_retries_only_its_first_delivery_alone() -> None:
+    ledger: Final = _RetryLedger("r1", "r2", "r3")
+    repository: Final = AccountingDeliveryRepository(_database_over(ledger), clock=lambda: 0.0)
+
+    result: Final = await repository.apply_pending(
+        _raising_for("r1", ConnectionError("database connection lost")), retry_only=True, retry_batch_size=3
+    )
+
+    assert (result.applied, result.failed, result.deferred, result.parked) == (0, 1, 2, ())
+    assert ledger.attempts == {"r1": 2, "r2": 1, "r3": 1}
+    assert ledger.pending == {"r1", "r2", "r3"}
+
+
+@pytest.mark.asyncio
+async def test_a_retry_raising_an_os_error_backs_off_alone_while_its_neighbours_apply_over_later_flushes() -> None:
+    ledger: Final = _RetryLedger("r1", "r2", "r3")
+    repository: Final = AccountingDeliveryRepository(_database_over(ledger), clock=lambda: 0.0)
+    apply: Final = _raising_for("r2", OSError("the apply callback hit a broken pipe for one delivery"))
+
+    async def flush() -> tuple[int, int, int]:
+        result: Final = await repository.apply_pending(apply, retry_only=True, retry_batch_size=3)
+        return result.applied, result.failed, result.deferred
+
+    assert await flush() == (1, 0, 2), "the first delivery is retried alone and the rest wait untouched"
+    assert await flush() == (0, 1, 1), "the delivery that raised backs off once on its own"
+    assert await flush() == (1, 0, 0)
+    assert await flush() == (0, 0, 0)
+    assert ledger.attempts == {"r1": 1, "r2": 2, "r3": 1}
+    assert ledger.pending == {"r2"}
+
+
+@pytest.mark.asyncio
+async def test_retries_left_when_the_one_at_a_time_pass_runs_out_of_time_stay_untouched() -> None:
+    ledger: Final = _RetryLedger("r1", "r2", "r3")
+    ticks: Final = chain((0.0, 0.0), repeat(10.0))
+    repository: Final = AccountingDeliveryRepository(_database_over(ledger), clock=lambda: next(ticks))
+
+    result: Final = await repository.apply_pending(
+        _raising_for("r3", RuntimeError("the apply callback failed for one delivery")),
+        retry_only=True,
+        retry_batch_size=3,
+    )
+
+    assert (result.applied, result.failed, result.deferred, result.error) == (1, 0, 2, "SplitLimitReached")
+    assert ledger.attempts == {"r1": 1, "r2": 1, "r3": 1}
+    assert ledger.pending == {"r2", "r3"}
+
+
+@pytest.mark.asyncio
+async def test_a_retry_another_worker_changed_after_the_batch_failed_is_left_to_that_worker() -> None:
+    ledger: Final = _RetryLedger("r1", "r2", "r3")
+    repository: Final = AccountingDeliveryRepository(_database_over(ledger), clock=lambda: 0.0)
+
+    async def apply(transaction: LedgerTransaction, deliveries: tuple[DeliveryProjection, ...]) -> tuple[str, ...]:
+        if len(deliveries) > 1:
+            ledger.attempts = MappingProxyType({**ledger.attempts, "r3": 2})
+            raise RuntimeError("the batch failed while another worker retried r3")
+        return tuple(str(delivery.row["request_id"]) for delivery in deliveries)
+
+    result: Final = await repository.apply_pending(apply, retry_only=True, retry_batch_size=3)
+
+    assert result.committed == (("r1",), ("r2",))
+    assert (result.applied, result.failed) == (2, 0)
+    assert ledger.attempts == {"r1": 1, "r2": 1, "r3": 2}
+    assert ledger.pending == {"r3"}

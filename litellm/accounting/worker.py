@@ -8,11 +8,13 @@ from typing import (
     cast,  # noqa: TID251  # generated Prisma transaction signatures cannot express the borrowed transaction protocol
 )
 
+from pydantic import TypeAdapter
+
 from litellm._logging import verbose_proxy_logger
 from litellm.accounting.application import AppliedDeliveries, apply_deliveries
 from litellm.accounting.delivery_projection import entity_transactions, project_deliveries
 from litellm.accounting.metrics import record_backlog, record_deferred, record_storage
-from litellm.proxy.db.db_spend_update_writer import charged_team_ids
+from litellm.proxy.db.db_spend_update_writer import TEAM_ADVISORY_TRY_LOCK_SQL, charged_team_ids
 from litellm.proxy.spend_tracking.customer_budget_alerts import CustomerBudgetAlerting
 from litellm.repositories.accounting_delivery_repository import (
     AccountingDeliveryRepository,
@@ -35,6 +37,7 @@ class _AccountingAlerts(Protocol):
 
 
 _JOB: Final = "accounting_delivery"
+_LOCKED: Final = TypeAdapter(bool)
 
 
 def _filled(result: DeliveryBatchResult[object], batch_size: int) -> bool:
@@ -47,6 +50,10 @@ def _progressed(result: DeliveryBatchResult[object]) -> bool:
 
 def _locked_teams(delivery: DeliveryProjection) -> tuple[str, ...]:
     return charged_team_ids(entity_transactions(project_deliveries((delivery,))))
+
+
+async def _try_lock_team(transaction: LedgerTransaction, team_id: str) -> bool:
+    return _LOCKED.validate_python((await transaction.query_raw(TEAM_ADVISORY_TRY_LOCK_SQL, team_id))[0]["locked"])
 
 
 async def flush_accounting_deliveries(
@@ -66,7 +73,12 @@ async def flush_accounting_deliveries(
 
     async def run_batch(*, retry_only: bool) -> DeliveryBatchResult[AppliedDeliveries]:
         result: Final = await repository.apply_pending(
-            apply, batch_size=batch_size, retry_only=retry_only, lock_group=_locked_teams
+            apply,
+            batch_size=batch_size,
+            retry_only=retry_only,
+            lock_group=_locked_teams,
+            try_lock=_try_lock_team,
+            retry_batch_size=batch_size,
         )
         for applied in result.committed:
             await writer.invalidate_accounting_entities(applied.contributions, proxy_logging_obj)
