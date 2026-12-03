@@ -1704,6 +1704,7 @@ class TestUnmanagedVertexRouting:
         job = MagicMock()
         job.unified_object_id = "8823717160934178816"
         job.file_object = file_object if file_object is not None else _unmanaged_vertex_file_object()
+        job.created_at = datetime.now(timezone.utc)
         return job
 
     def test_flag_off_skips_unmanaged_id_unchanged(self):
@@ -2015,6 +2016,7 @@ class TestUnmanagedBedrockRouting:
         job = MagicMock()
         job.unified_object_id = self._ARN
         job.file_object = file_object if file_object is not None else _unmanaged_bedrock_file_object()
+        job.created_at = datetime.now(timezone.utc)
         return job
 
     def _bedrock_deployment(self):
@@ -2250,10 +2252,12 @@ class TestUnmanagedBatchCostFlagIsGeneralized:
         vertex_job = MagicMock()
         vertex_job.unified_object_id = "8823717160934178816"
         vertex_job.file_object = _unmanaged_vertex_file_object()
+        vertex_job.created_at = datetime.now(timezone.utc)
 
         bedrock_job = MagicMock()
         bedrock_job.unified_object_id = TestUnmanagedBedrockRouting._ARN
         bedrock_job.file_object = _unmanaged_bedrock_file_object()
+        bedrock_job.created_at = datetime.now(timezone.utc)
 
         with patch(_IS_B64, return_value=False):
             vertex_result = instance._resolve_job_routing(vertex_job, MagicMock())
@@ -5025,6 +5029,38 @@ async def test_an_unmanaged_batch_polled_while_tracking_was_off_is_billed_once_t
     assert journal == ["fetch", "claim", "bill"]
     assert row.batch_processed is True
     assert router.aretrieve_batch.await_args.kwargs["batch_id"] == "8823717160934178816"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("db_status", "age", "billing_journal", "after_the_poll"),
+    (
+        ("in_progress", _PAST_THE_GIVE_UP_AGE, ["expire"], ("stale_expired", False)),
+        ("completed", _PAST_THE_GIVE_UP_AGE, ["fetch", "claim", "bill"], ("complete", True)),
+        ("in_progress", _INSIDE_THE_GIVE_UP_AGE, ["fetch", "claim", "bill"], ("complete", True)),
+    ),
+    ids=("unfinished_past_the_give_up_age", "finished_past_the_give_up_age", "unfinished_inside_the_give_up_age"),
+)
+async def test_with_tracking_on_an_unmanaged_batch_saved_unfinished_past_the_give_up_age_is_set_aside_unbilled(
+    db_status: str, age: timedelta, billing_journal: list[str], after_the_poll: tuple[str, bool]
+) -> None:
+    row: Final = _FakeManagedObjectRow()
+    row.created_at = _NOW - age
+    row.status = db_status
+    row.unified_object_id = "8823717160934178816"
+    row.file_object = json.dumps(
+        {**json.loads(_unmanaged_vertex_file_object(status=db_status)), "model_id": "model-123"}
+    )
+    journal: Final = []
+    prisma: Final = TestMultiPodBatchCostClaim._prisma(row, journal)
+    router: Final = TestMultiPodBatchCostClaim._router()
+
+    with TestMultiPodBatchCostClaim._billing_patches(journal):
+        await _unmanaged_tracking_poller(prisma, router, track_unmanaged_batch_cost=True).check_batch_cost()
+
+    assert journal == billing_journal
+    assert (row.status, row.batch_processed) == after_the_poll
+    assert router.aretrieve_batch.await_count == (0 if journal == ["expire"] else 1)
 
 
 async def _a_vertex_job_that_no_longer_exists(

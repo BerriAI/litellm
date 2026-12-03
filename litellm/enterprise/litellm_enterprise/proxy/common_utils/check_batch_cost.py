@@ -274,8 +274,11 @@ class CheckBatchCost:
     def _is_past_give_up_age(self, job: ManagedObjectRow) -> bool:
         return job.created_at < self._clock() - GIVE_UP_POLLING_AFTER
 
+    def _is_unfinished_past_give_up_age(self, job: ManagedObjectRow) -> bool:
+        return job.status not in TERMINAL_MANAGED_OBJECT_STATUSES and self._is_past_give_up_age(job)
+
     async def _expire_if_old_and_unfinished(self, job: ManagedObjectRow) -> None:
-        if job.status in TERMINAL_MANAGED_OBJECT_STATUSES or not self._is_past_give_up_age(job):
+        if not self._is_unfinished_past_give_up_age(job):
             return
         await self._expire_unfinished(job)
 
@@ -548,6 +551,13 @@ class CheckBatchCost:
             self._record_error(prom_logger, "invalid_unified_id")
             return None
 
+        if self._is_unfinished_past_give_up_age(job):
+            verbose_proxy_logger.info(
+                f"Skipping unmanaged batch {unified_object_id}: it is older than {GIVE_UP_POLLING_AFTER.days} days "
+                "and its saved status is unfinished, so it is set aside unbilled"
+            )
+            return None
+
         deployment_id: Final = self._unmanaged_batch_deployment_id(job, unmanaged_model)
         if deployment_id is None:
             verbose_proxy_logger.info(
@@ -563,7 +573,15 @@ class CheckBatchCost:
         if not self.tracks_unmanaged_batch_cost or job.batch_processed or job.status in UNPOLLED_BATCH_STATUSES:
             return False
         unmanaged_model: Final = self._unmanaged_batch_model(job)
-        return unmanaged_model is not None and self._unmanaged_batch_deployment_id(job, unmanaged_model) is not None
+        if unmanaged_model is None or self._is_unfinished_past_give_up_age(job):
+            return False
+        stored_model_id: Final = self._get_stored_model_id(job)
+        if stored_model_id is not None:
+            return self._batch_deployment_exists(stored_model_id)
+        return (
+            self._get_deployment_id_for_bare_model(unmanaged_model.bare_model_name, unmanaged_model.llm_provider)
+            is not None
+        )
 
     def _is_tracked_unmanaged_batch_without_a_model(self, job: "ManagedObjectRow") -> bool:
         return self.tracks_unmanaged_batch_cost and self._unmanaged_batch_model(job) is None

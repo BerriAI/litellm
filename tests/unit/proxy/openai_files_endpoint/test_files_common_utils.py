@@ -1,5 +1,6 @@
+import json
 from collections.abc import Callable, Iterator, Mapping
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from types import MappingProxyType
 from typing import Final
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -12,17 +13,17 @@ from litellm_enterprise.proxy.hooks.managed_files import _PROXY_LiteLLMManagedFi
 
 import litellm
 from litellm import Router
+from litellm.caching.caching import DualCache
 from litellm.litellm_core_utils.fallback_generalizations import (
     get_fallback_generalization_rules,
     set_fallback_generalizations,
 )
-from litellm.caching.caching import DualCache
 from litellm.proxy._types import UserAPIKeyAuth
 from litellm.proxy.openai_files_endpoints.common_utils import (
     apply_team_provider_credentials,
     apply_unified_file_ids,
-    configured_drop_params,
     canonical_provider_file_id,
+    configured_drop_params,
     encode_file_id_with_model,
     get_credentials_for_model,
     is_litellm_executed_batch,
@@ -208,13 +209,16 @@ def test_batch_cost_poller_is_active_is_false_when_no_scheduler_exists(monkeypat
 
 
 class _OneUnmanagedBatchRowTable:
-    def __init__(self, input_file_id: str, batch_processed: bool, status: str):
+    def __init__(
+        self, input_file_id: str, batch_processed: bool, status: str, age: timedelta, stored_model_id: str | None
+    ):
         self.row = MagicMock()
         self.row.unified_object_id = "8823717160934178816"
         self.row.file_purpose = "batch"
         self.row.batch_processed = batch_processed
         self.row.status = status
-        self.row.file_object = LiteLLMBatch(
+        self.row.created_at = datetime.now(timezone.utc) - age
+        stored_batch: Final = LiteLLMBatch(
             id="8823717160934178816",
             completion_window="24h",
             created_at=1,
@@ -222,7 +226,10 @@ class _OneUnmanagedBatchRowTable:
             input_file_id=input_file_id,
             object="batch",
             status="validating",
-        ).model_dump_json()
+        ).model_dump(mode="json")
+        self.row.file_object = json.dumps(
+            stored_batch if stored_model_id is None else {**stored_batch, "model_id": stored_model_id}
+        )
 
     def _matches(self, where: Mapping[str, object]) -> bool:
         return all(getattr(self.row, key) == value for key, value in where.items())
@@ -242,12 +249,15 @@ def _unmanaged_batch_poller_setup(
     batch_processed: bool,
     deployed_model: str,
     status: str = "validating",
+    age: timedelta = timedelta(0),
+    stored_model_id: str | None = None,
 ) -> tuple[MagicMock, _OneUnmanagedBatchRowTable]:
-    import litellm.constants
-    import litellm.proxy.proxy_server as proxy_server_module
     from litellm_enterprise.proxy.common_utils.check_batch_cost import CheckBatchCost
 
-    table: Final = _OneUnmanagedBatchRowTable(input_file_id, batch_processed, status)
+    import litellm.constants
+    import litellm.proxy.proxy_server as proxy_server_module
+
+    table: Final = _OneUnmanagedBatchRowTable(input_file_id, batch_processed, status, age, stored_model_id)
     prisma_client: Final = MagicMock()
     prisma_client.db.litellm_managedobjecttable = table
     poller: Final = CheckBatchCost(
@@ -308,6 +318,51 @@ async def test_the_cost_poller_owns_an_unmanaged_batch_it_can_route_and_has_not_
         batch_processed=batch_processed,
         status=status,
         deployed_model=deployed_model,
+    )
+
+    assert await batch_cost_poller_owns_unmanaged_batch("8823717160934178816", prisma_client) is poller_owns_it
+
+
+_PAST_THE_GIVE_UP_AGE: Final = timedelta(days=15)
+_INSIDE_THE_GIVE_UP_AGE: Final = timedelta(days=13)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("status", "age", "stored_model_id", "poller_owns_it"),
+    (
+        ("validating", _PAST_THE_GIVE_UP_AGE, None, False),
+        ("complete", _PAST_THE_GIVE_UP_AGE, None, True),
+        ("validating", _INSIDE_THE_GIVE_UP_AGE, None, True),
+        ("validating", timedelta(0), "vertex-batch-deployment", True),
+        ("validating", timedelta(0), "a-deployment-that-left-the-router", False),
+    ),
+    ids=(
+        "unfinished_past_the_give_up_age",
+        "finished_past_the_give_up_age",
+        "unfinished_inside_the_give_up_age",
+        "its_own_deployment_is_in_the_router",
+        "its_own_deployment_left_the_router",
+    ),
+)
+async def test_the_retrieve_bills_an_old_unfinished_batch_or_one_whose_own_deployment_left_the_router(
+    monkeypatch: pytest.MonkeyPatch,
+    status: str,
+    age: timedelta,
+    stored_model_id: str | None,
+    poller_owns_it: bool,
+):
+    from litellm.proxy.openai_files_endpoints.common_utils import batch_cost_poller_owns_unmanaged_batch
+
+    prisma_client, _ = _unmanaged_batch_poller_setup(
+        monkeypatch,
+        track_unmanaged_batch_cost=True,
+        input_file_id=_GEMINI_BATCH_INPUT,
+        batch_processed=False,
+        status=status,
+        age=age,
+        stored_model_id=stored_model_id,
+        deployed_model="gemini-3.5-flash-lite",
     )
 
     assert await batch_cost_poller_owns_unmanaged_batch("8823717160934178816", prisma_client) is poller_owns_it
