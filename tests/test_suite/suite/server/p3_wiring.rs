@@ -15,8 +15,9 @@ use axum::body::Bytes;
 use axum::extract::State;
 use axum::http::{HeaderMap, header};
 use axum::routing::post;
-use litellm_domain::ids::OrgId;
+use litellm_domain::ids::{DeploymentId, OrgId};
 use litellm_domain::limits::{LimitPolicy, RateLimits};
+use litellm_infra_http::record::{ExchangeRecord, REDACTED, decode_frames};
 use litellm_infra_postgres::ids::to_uuid;
 use litellm_infra_postgres::revision::bump;
 use litellm_ports::config::ConfigScope;
@@ -850,6 +851,85 @@ async fn the_upstream_receives_only_headers_the_adapter_sets() {
 
 #[tokio::test(flavor = "multi_thread")]
 #[serial(pg_heavy)]
+async fn a_configured_record_dir_receives_the_tagged_exchange_without_credentials() {
+    let dir = dist_dir("server_p3_record").unwrap();
+    let upstream = Upstream::start(Duration::ZERO).await;
+    let gateway = Gateway::open_configured(
+        "server_p3_record_gateway",
+        &upstream.base,
+        DEFAULT_UPSTREAM_MODEL,
+        None,
+        |_, config| set(config, "http.record.dir", text(dir.to_str().unwrap())),
+    )
+    .await;
+    let notice = gateway
+        .server
+        .wait_for_log(
+            |line| str_field(line, "event") == Some("exchange_recording_on"),
+            STARTUP,
+        )
+        .await
+        .unwrap();
+    assert_eq!(notice["level"], "WARN", "{notice}");
+
+    let reply = gateway.chat().await;
+    assert_eq!(reply.status, 200, "{}", reply.body);
+    let request_id = reply.header("x-request-id").unwrap();
+
+    let record: ExchangeRecord = serde_json::from_str(
+        &std::fs::read_to_string(dir.join(format!("exchange-{request_id}-0.json"))).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(record.request_id, request_id);
+    assert_eq!(record.attempt_index, 0);
+    assert!(record.deployment.parse::<DeploymentId>().is_ok());
+    assert_eq!(record.response.map(|response| response.status), Some(200));
+    let authorization = record
+        .request
+        .headers
+        .iter()
+        .find(|(name, _)| name == "authorization")
+        .map(|(_, value)| value.as_str());
+    assert_eq!(authorization, Some(REDACTED));
+
+    let frames =
+        decode_frames(&std::fs::read(dir.join(format!("exchange-{request_id}-0.frames"))).unwrap())
+            .unwrap();
+    let body: Vec<u8> = frames
+        .iter()
+        .flat_map(|frame| frame.bytes.to_vec())
+        .collect();
+    assert!(String::from_utf8_lossy(&body).contains("\"content\":\"ok\""));
+
+    for entry in std::fs::read_dir(&dir).unwrap() {
+        let bytes = std::fs::read(entry.unwrap().path()).unwrap();
+        let text = String::from_utf8_lossy(&bytes);
+        assert!(
+            !text.contains(UPSTREAM_KEY),
+            "the upstream credential was recorded"
+        );
+        assert!(!text.contains(gateway.key()), "the client key was recorded");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[serial(pg_heavy)]
+async fn recording_is_off_by_default_and_the_server_says_nothing_about_it() {
+    let live = Live::open("server_p3_record_off", Setup::default()).await;
+    let reply = live.chat().await;
+    assert_eq!(reply.status, 200, "{}", reply.body);
+    assert!(
+        live.server
+            .log_lines()
+            .iter()
+            .all(|line| str_field(line, "event") != Some("exchange_recording_on")),
+        "{}",
+        live.server.output_text()
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[serial(pg_heavy)]
 async fn a_client_that_disconnects_leaves_no_open_reservation() {
     let live = Live::open(
         "server_p3_disconnect",
@@ -1318,7 +1398,8 @@ async fn inference_sections_reject_unknown_and_out_of_range_values() {
             toml::Value::Boolean(true),
             "unknown",
         ),
-        ("http.record.dir", text("/tmp/recordings"), "not wired"),
+        ("http.record.dir", text(""), "must not be empty"),
+        ("http.record.bogus", toml::Value::Boolean(true), "bogus"),
         (
             "http.egress.allow_private_cidrs",
             cidrs(&["169.254.0.0/16"]),
@@ -1470,6 +1551,11 @@ async fn inference_sections_reject_unknown_and_out_of_range_values() {
             config,
             "http.egress.allow_private_cidrs",
             cidrs(&["127.0.0.0/8", "10.0.0.0/8"]),
+        );
+        set(
+            config,
+            "http.record.dir",
+            text("dist/test_suite/recordings"),
         );
     });
     assert_eq!(code, Some(0), "{stderr}");

@@ -8,11 +8,12 @@ use bytes::Bytes;
 use litellm_domain::ids::DeploymentId;
 use litellm_domain::router::policy::{Endpoint, K8sEndpoint, PodSelection};
 use litellm_domain::router::{Timeouts, UpstreamErrorClass};
+use litellm_infra_http::record::{AttemptRecording, AttemptTag};
 use litellm_infra_http::{
     ClientTimeouts, Egress, HttpClients, HttpError, OutboundClient, OutboundResponse,
     PolicyViolation, PoolKey, TlsProfile, UploadBody, UrlPolicy,
 };
-use litellm_ports::provider::{Call, DeploymentView, UpstreamError};
+use litellm_ports::provider::{Call, DeploymentView, UpstreamError, request_in_scope};
 
 use crate::error::transport_error;
 
@@ -107,6 +108,9 @@ enum Route {
 pub struct Transport {
     http: HttpClients,
     route: Route,
+    /// The deployment and attempt index the exchanges of this transport are recorded under. `None`
+    /// for a vendor URL, whose exchange would overwrite the attempt's own.
+    attempt: Option<(DeploymentId, u16)>,
 }
 
 impl Transport {
@@ -135,7 +139,11 @@ impl Transport {
                 session,
                 attempt_index: pod_route.attempt_index,
             };
-            return Ok(Transport { http, route });
+            return Ok(Transport {
+                http,
+                route,
+                attempt: Some((d.row.id, pod_route.attempt_index)),
+            });
         }
         let origin = PoolKey::origin_of(d.base_url).ok_or(UpstreamError {
             class: UpstreamErrorClass::Server,
@@ -164,7 +172,11 @@ impl Transport {
             policy,
             egress,
         };
-        Ok(Transport { http, route })
+        Ok(Transport {
+            http,
+            route,
+            attempt: Some((d.row.id, pod_route.attempt_index)),
+        })
     }
 
     /// The outbound path to `url`, an address the upstream named (a presigned upload, a result
@@ -203,6 +215,7 @@ impl Transport {
                 policy,
                 egress,
             },
+            attempt: None,
         })
     }
 
@@ -231,16 +244,30 @@ impl Transport {
             .await
             .map_err(|err| transport_error(&err))?;
         let response = match req.into() {
-            Outgoing::Buffered(req) => client
-                .send(req)
-                .await
-                .map_err(|err| transport_error(&err))?,
+            Outgoing::Buffered(req) => match self.recording() {
+                Some(recording) => client.send_recorded(req, recording).await,
+                None => client.send(req).await,
+            }
+            .map_err(|err| transport_error(&err))?,
             Outgoing::Streamed(req) => client
                 .send_stream(req)
                 .await
                 .map_err(|err| upload_error(&err))?,
         };
         Ok(Sent { response, k8s })
+    }
+
+    /// The recording of this attempt: only while recording is on, for a call that runs within a
+    /// gateway request (`within_request`) and for a buffered body (an upload streams and is not
+    /// recorded).
+    fn recording(&self) -> Option<AttemptRecording> {
+        let (deployment, attempt_index) = self.attempt?;
+        let request_id = request_in_scope()?;
+        self.http.recording(AttemptTag {
+            request_id,
+            attempt_index: u32::from(attempt_index),
+            deployment,
+        })
     }
 
     async fn client(
