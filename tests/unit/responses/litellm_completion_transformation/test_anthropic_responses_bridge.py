@@ -1,7 +1,8 @@
+import asyncio
 import binascii
 import json
 import struct
-from collections.abc import Mapping, Sequence
+from collections.abc import Awaitable, Callable, Mapping, Sequence
 from itertools import chain
 from typing import Final, cast
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -15,6 +16,7 @@ from pydantic import BaseModel
 import litellm
 from litellm import CustomLLM
 from litellm.constants import REDACTED_BY_LITELLM, RESPONSE_FORMAT_TOOL_NAME
+from litellm.integrations.custom_logger import CustomLogger
 from litellm.litellm_core_utils.litellm_logging import Logging, StandardLoggingPayloadSetup
 from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler
 from litellm.litellm_core_utils.thinking_text_layout import THINKING_TEXT_LAYOUT_KEY
@@ -3248,7 +3250,9 @@ def _stored_story_turn(content: Sequence[Mapping[str, object]], stream: bool) ->
         "session_id": "session-story",
         "proxy_server_request": {"model": _MODEL, "input": list(_STORY_REQUEST), "tools": [_STORY_WEATHER_TOOL]},
         "response": StandardLoggingPayloadSetup.get_final_response_obj(
-            response_obj=chat_completion.model_dump(), init_response_obj=chat_completion, kwargs={}
+            response_obj=chat_completion.model_dump(),
+            init_response_obj=chat_completion,
+            kwargs={"call_type": "aresponses"},
         ),
     }
 
@@ -3482,7 +3486,9 @@ def _stored_converse_turn(stream: bool) -> Mapping[str, object]:
             "tools": [_STORY_WEATHER_TOOL],
         },
         "response": StandardLoggingPayloadSetup.get_final_response_obj(
-            response_obj=chat_completion.model_dump(), init_response_obj=chat_completion, kwargs={}
+            response_obj=chat_completion.model_dump(),
+            init_response_obj=chat_completion,
+            kwargs={"call_type": "aresponses"},
         ),
     }
 
@@ -3543,12 +3549,24 @@ def test_streamed_interleaved_thinking_that_stays_merged_completes_with_the_item
 
 
 @pytest.mark.parametrize(
-    ("turn_off_message_logging", "logs_part_lengths"),
-    [(False, True), (True, False)],
-    ids=["message_logging_on", "message_logging_off"],
+    ("call_type", "turn_off_message_logging", "logs_part_lengths"),
+    [
+        ("aresponses", False, True),
+        ("responses", False, True),
+        ("aresponses", True, False),
+        ("acompletion", False, False),
+        ("completion", False, False),
+    ],
+    ids=[
+        "async_responses_with_message_logging",
+        "sync_responses_with_message_logging",
+        "responses_without_message_logging",
+        "async_chat_completion",
+        "sync_chat_completion",
+    ],
 )
-def test_a_logged_interleaved_turn_shows_its_part_lengths_only_while_message_logging_is_on(
-    respx_mock: respx.MockRouter, turn_off_message_logging: bool, logs_part_lengths: bool
+def test_a_logged_interleaved_turn_shows_its_part_lengths_only_for_responses_calls_with_message_logging(
+    respx_mock: respx.MockRouter, call_type: str, turn_off_message_logging: bool, logs_part_lengths: bool
 ) -> None:
     _story_output(respx_mock, _INTERLEAVED_SUMMARIZED, stream=False)
     completion: Final = litellm.completion(model=_MODEL, messages=list(_STORY_REQUEST), api_key="mock_api_key")
@@ -3556,11 +3574,56 @@ def test_a_logged_interleaved_turn_shows_its_part_lengths_only_while_message_log
     logged: Final = StandardLoggingPayloadSetup.get_final_response_obj(
         response_obj=completion.model_dump(),
         init_response_obj=completion,
-        kwargs={"standard_callback_dynamic_params": {"turn_off_message_logging": turn_off_message_logging}},
+        kwargs={
+            "call_type": call_type,
+            "standard_callback_dynamic_params": {"turn_off_message_logging": turn_off_message_logging},
+        },
     )
 
     logged_fields: Final = logged["choices"][0]["message"]["provider_specific_fields"]
     assert (logged_fields.get(THINKING_TEXT_LAYOUT_KEY) is not None) is logs_part_lengths
+
+
+class _LoggedPayloads(CustomLogger):
+    def __init__(self) -> None:
+        super().__init__()
+        self.payloads: Final = asyncio.Queue[Mapping[str, object]]()
+
+    async def async_log_success_event(
+        self, kwargs: Mapping[str, object], response_obj: object, start_time: object, end_time: object
+    ) -> None:
+        await self.payloads.put(cast(Mapping[str, object], kwargs["standard_logging_object"]))
+
+
+def _story_responses_call() -> Awaitable[object]:
+    return litellm.aresponses(model=_MODEL, input=list(_STORY_REQUEST), api_key="mock_api_key")
+
+
+def _story_chat_completion_call() -> Awaitable[object]:
+    return litellm.acompletion(model=_MODEL, messages=list(_STORY_REQUEST), api_key="mock_api_key")
+
+
+@pytest.mark.parametrize(
+    ("call", "logs_part_lengths"),
+    [(_story_responses_call, True), (_story_chat_completion_call, False)],
+    ids=["responses_bridge", "chat_completion"],
+)
+@pytest.mark.usefixtures(httpx_transport.__name__)
+async def test_only_a_responses_bridge_call_logs_the_part_lengths_that_previous_response_id_replays(
+    respx_mock: respx.MockRouter,
+    monkeypatch: pytest.MonkeyPatch,
+    call: Callable[[], Awaitable[object]],
+    logs_part_lengths: bool,
+) -> None:
+    _story_output(respx_mock, _INTERLEAVED_SUMMARIZED, stream=False)
+    logger: Final = _LoggedPayloads()
+    monkeypatch.setattr(litellm, "callbacks", [logger])
+
+    await call()
+    payload: Final = await asyncio.wait_for(logger.payloads.get(), timeout=10)
+
+    message: Final = payload["response"]["choices"][0]["message"]
+    assert (THINKING_TEXT_LAYOUT_KEY in (message["provider_specific_fields"] or {})) is logs_part_lengths
 
 
 def test_logging_a_responses_api_turn_with_interleaved_thinking_keeps_its_output_items(
