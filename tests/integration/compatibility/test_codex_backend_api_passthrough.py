@@ -277,6 +277,19 @@ def test_native_and_bound_bearer_requests_share_the_keys_rate_limit(rig: _Rig) -
         assert rig.wire.drain() == ()
 
 
+def test_bound_requests_obey_the_key_owners_request_limit(rig: _Rig) -> None:
+    with rig.gateway.scenario() as scenario:
+        owner: Final = scenario.user(rpm_limit=2)
+        token: Final = _bind_bearer(rig, key=scenario.key(user_id=owner))
+        accepted: Final = _dictation(rig, token)
+        assert accepted.status_code == 200, accepted.text
+        _ = _forwarded(rig, "POST", _TRANSCRIBE, token)
+
+        denied: Final = _dictation(rig, token)
+        assert denied.status_code == 429, denied.text
+        assert rig.wire.drain() == ()
+
+
 def test_bound_voice_call_obeys_its_session_models_request_limit(rig: _Rig) -> None:
     with rig.gateway.scenario() as scenario:
         token: Final = _bind_bearer(rig, key=scenario.key(user_id=rig.user, model_rpm_limit={_VOICE_MODEL: 1}))

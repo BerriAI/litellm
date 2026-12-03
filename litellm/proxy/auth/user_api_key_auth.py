@@ -2975,6 +2975,9 @@ async def run_centralized_common_checks(
         user_api_key_auth_obj.apply_user_semantic_cache_params(
             semantic_cache_params(attribute_or_none(user_object, "metadata"))
         )
+        if force_virtual_key_checks:
+            user_api_key_auth_obj.user_rpm_limit = user_object.rpm_limit  # rebind-ok: request auth
+            user_api_key_auth_obj.user_tpm_limit = user_object.tpm_limit  # rebind-ok: request auth
     project_object: Final[LiteLLM_ProjectTableCachedObj | None] = (
         None if isinstance(project_result, BaseException) else project_result
     )
