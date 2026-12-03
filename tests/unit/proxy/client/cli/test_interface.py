@@ -27,6 +27,19 @@ def credentials_endpoint(requests_mock):
     )
 
 
+def test_welcome_shows_the_configured_gateway_and_keeps_the_command_catalog_behind_help():
+    welcome = _shell()
+    help_screen = _shell("help")
+
+    assert welcome.exit_code == help_screen.exit_code == 0
+    assert "Gateway console" in welcome.output
+    assert GATEWAY in welcome.output
+    assert "models list   |   configure   |   help" in welcome.output
+    assert "lite > " in welcome.output
+    assert "Available commands:" not in welcome.output
+    assert "Set up Claude Code, Codex, or Antigravity" in help_screen.output
+
+
 def test_a_group_typed_alone_prints_its_own_usage_and_opens_a_prompt_inside_it(credentials_endpoint):
     result: Final = _shell("credentials", "list")
 

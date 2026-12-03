@@ -1,4 +1,4 @@
-"""Commands for saved Claude Code and Codex gateway setup."""
+"""Commands for coding agent gateway setup."""
 
 import sys
 from pathlib import Path
@@ -9,6 +9,7 @@ from InquirerPy import inquirer
 
 from litellm.types.llms.base_model import LiteLLMBaseModel
 
+from .antigravity_setup import launch_antigravity
 from .auth import CliContextObj
 from .claude_settings import (
     ClaudeSettingsError,
@@ -176,6 +177,46 @@ def configure_claude(
 def configure_codex(ctx: click.Context, api_key: str | None, gateway_url: str | None, model: str | None) -> None:
     """Apply Codex's saved setup, or save the supplied settings."""
     _configure_target(ctx, "codex", api_key, gateway_url, model)
+
+
+@configure_group.command(name="antigravity")
+@click.option("--auth", type=click.Choice(("gateway", "subscription")), help="Antigravity sign-in mode.")
+@click.option("--api-key", default=None, help="LiteLLM virtual key. Omit to enter it without echo.")
+@click.option("--gateway-url", "--base-url", default=None, help="HTTPS LiteLLM gateway URL.")
+@click.option("--model", default=None, help="Gemini model name as configured on the gateway.")
+@click.argument("agy_args", nargs=-1, type=click.UNPROCESSED)
+@click.pass_context
+def configure_antigravity(
+    ctx: click.Context,
+    auth: str | None,
+    api_key: str | None,
+    gateway_url: str | None,
+    model: str | None,
+    agy_args: tuple[str, ...],
+) -> None:
+    """Choose Antigravity authentication. Pass extra agy arguments after --."""
+    if auth is None:
+        click.secho("Antigravity setup", fg="bright_cyan", bold=True)
+        click.echo("  gateway       Use a LiteLLM key. Subscription quota does not apply.")
+        click.echo("  subscription  Keep Google sign-in and your included quota. Calls stay direct.")
+    mode: Final = auth or click.prompt("Antigravity auth", type=click.Choice(("gateway", "subscription")))
+    if mode == "subscription":
+        click.echo(
+            "No settings or credentials changed. Start agy with Google sign-in to keep your Antigravity subscription "
+            "and included quota. Google does not support routing signed-in Antigravity requests through a gateway. "
+            "This traffic stays direct to Google and is not logged by LiteLLM."
+        )
+        return
+    settings: Final = _connection_settings(ctx, api_key, gateway_url)
+    url: Final = (
+        settings["base_url"]
+        if settings.get("base_url_explicit")
+        else click.prompt("LiteLLM gateway URL", default=settings["base_url"])
+    )
+    supplied_key: Final = settings.get("api_key")
+    key: Final = supplied_key if supplied_key is not None else click.prompt("LiteLLM virtual key", hide_input=True)
+    selected_model: Final = model or click.prompt("Gemini model name on the gateway")
+    launch_antigravity(url, key, selected_model, agy_args)
 
 
 @reconfigure_group.command(name="claude")
