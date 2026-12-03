@@ -52,8 +52,6 @@ pub(crate) enum Repr {
     RequestUrl(#[source] reqwest::Error),
     #[error("invalid request URL")]
     ParseUrl(#[source] url::ParseError),
-    #[error("request forwards the header {0:?}, which the signer computes")]
-    ComputedHeader(String),
     #[error("request signing failed: a streaming body cannot be signed")]
     UnsignableBody,
     #[error("request forwards a header that cannot be signed")]
@@ -61,8 +59,13 @@ pub(crate) enum Repr {
     #[error("request signing failed")]
     Signature(#[source] litellm_error::Source),
 
+    /// `origin` is the `scheme://host:port` the client could not connect to.
     #[error("could not reach the provider")]
-    Connect(#[source] reqwest::Error),
+    Connect {
+        #[source]
+        source: reqwest::Error,
+        origin: Option<String>,
+    },
     #[error("upstream network error")]
     Network(#[source] reqwest::Error),
     #[error("upstream network error")]
@@ -240,15 +243,19 @@ impl Error {
         .into()
     }
 
+    /// The `scheme://host:port` a request that never connected was sent to.
+    pub fn connect_origin(&self) -> Option<&str> {
+        match &*self.0 {
+            Repr::Connect { origin, .. } => origin.as_deref(),
+            _ => None,
+        }
+    }
+
     pub fn body_cut(&self) -> Option<BodyCut> {
         match &*self.0 {
             Repr::BodyCut { cut, .. } => Some(*cut),
             _ => None,
         }
-    }
-
-    pub fn computed_header(name: impl Into<String>) -> Self {
-        Repr::ComputedHeader(name.into()).into()
     }
 
     pub fn request_body(error: serde_json::Error) -> Self {
@@ -273,7 +280,7 @@ impl Error {
 
     /// The request may have reached the provider, so retrying elsewhere could
     /// repeat a billed call.
-    pub fn dispatched(&self) -> bool {
+    pub fn may_have_reached_provider(&self) -> bool {
         match &*self.0 {
             Repr::Network(_)
             | Repr::BodyCut { .. }
@@ -292,11 +299,10 @@ impl Error {
             | Repr::Request(_)
             | Repr::RequestUrl(_)
             | Repr::ParseUrl(_)
-            | Repr::ComputedHeader(_)
             | Repr::UnsignableBody
             | Repr::UnsignableHeader(_)
             | Repr::Signature(_)
-            | Repr::Connect(_)
+            | Repr::Connect { .. }
             | Repr::WebSocketUrl(_)
             | Repr::WebSocketScheme(_)
             | Repr::WebSocketSchemeRewrite(_)
@@ -318,7 +324,6 @@ impl Error {
             Repr::Request(_)
             | Repr::RequestUrl(_)
             | Repr::ParseUrl(_)
-            | Repr::ComputedHeader(_)
             | Repr::UnsignableHeader(_)
             | Repr::WebSocketUrl(_)
             | Repr::WebSocketScheme(_)
@@ -334,7 +339,7 @@ impl Error {
             | Repr::RequestBody(_)
             | Repr::UnsignableBody
             | Repr::Signature(_)
-            | Repr::Connect(_)
+            | Repr::Connect { .. }
             | Repr::Network(_)
             | Repr::BodyCut { .. }
             | Repr::Timeout(_)
@@ -364,11 +369,10 @@ impl Error {
             | Repr::Request(_)
             | Repr::RequestUrl(_)
             | Repr::ParseUrl(_)
-            | Repr::ComputedHeader(_)
             | Repr::UnsignableBody
             | Repr::UnsignableHeader(_)
             | Repr::Signature(_)
-            | Repr::Connect(_)
+            | Repr::Connect { .. }
             | Repr::Network(_)
             | Repr::BodyCut { .. }
             | Repr::Timeout(_)
@@ -392,9 +396,12 @@ impl Error {
         }
     }
 
-    pub fn is_computed_header(&self) -> bool {
+    pub fn is_unreachable_media(&self) -> bool {
         match &*self.0 {
-            Repr::ComputedHeader(_) => true,
+            Repr::Resolve(_)
+            | Repr::MissingRedirectLocation
+            | Repr::InvalidRedirect(_)
+            | Repr::Download(_) => true,
             Repr::Read { .. }
             | Repr::InvalidPem { .. }
             | Repr::Client(_)
@@ -406,7 +413,7 @@ impl Error {
             | Repr::UnsignableBody
             | Repr::UnsignableHeader(_)
             | Repr::Signature(_)
-            | Repr::Connect(_)
+            | Repr::Connect { .. }
             | Repr::Network(_)
             | Repr::BodyCut { .. }
             | Repr::Timeout(_)
@@ -420,23 +427,18 @@ impl Error {
             | Repr::WebSocket(_)
             | Repr::WebSocketClosed
             | Repr::BlockedUrl
-            | Repr::Resolve(_)
             | Repr::DownloadDisabled
             | Repr::DownloadTooLarge
             | Repr::TooManyRedirects
-            | Repr::MissingRedirectLocation
-            | Repr::InvalidRedirect(_)
             | Repr::DownloadStatus(_)
-            | Repr::Download(_)
             | Repr::DownloadTimeout(_) => false,
         }
     }
 
     pub fn is_connect(&self) -> bool {
         match &*self.0 {
-            Repr::Connect(_) => true,
-            Repr::ComputedHeader(_)
-            | Repr::Read { .. }
+            Repr::Connect { .. } => true,
+            Repr::Read { .. }
             | Repr::InvalidPem { .. }
             | Repr::Client(_)
             | Repr::TlsConfig(_)
@@ -486,11 +488,10 @@ impl Error {
             | Repr::Request(_)
             | Repr::RequestUrl(_)
             | Repr::ParseUrl(_)
-            | Repr::ComputedHeader(_)
             | Repr::UnsignableBody
             | Repr::UnsignableHeader(_)
             | Repr::Signature(_)
-            | Repr::Connect(_)
+            | Repr::Connect { .. }
             | Repr::Network(_)
             | Repr::BodyCut { .. }
             | Repr::Status { .. }
@@ -523,11 +524,10 @@ impl Error {
             | Repr::Request(_)
             | Repr::RequestUrl(_)
             | Repr::ParseUrl(_)
-            | Repr::ComputedHeader(_)
             | Repr::UnsignableBody
             | Repr::UnsignableHeader(_)
             | Repr::Signature(_)
-            | Repr::Connect(_)
+            | Repr::Connect { .. }
             | Repr::Network(_)
             | Repr::BodyCut { .. }
             | Repr::Timeout(_)
@@ -564,11 +564,10 @@ impl Error {
             | Repr::Request(_)
             | Repr::RequestUrl(_)
             | Repr::ParseUrl(_)
-            | Repr::ComputedHeader(_)
             | Repr::UnsignableBody
             | Repr::UnsignableHeader(_)
             | Repr::Signature(_)
-            | Repr::Connect(_)
+            | Repr::Connect { .. }
             | Repr::Network(_)
             | Repr::BodyCut { .. }
             | Repr::WebSocketUrl(_)
@@ -600,11 +599,10 @@ impl Error {
             | Repr::Request(_)
             | Repr::RequestUrl(_)
             | Repr::ParseUrl(_)
-            | Repr::ComputedHeader(_)
             | Repr::UnsignableBody
             | Repr::UnsignableHeader(_)
             | Repr::Signature(_)
-            | Repr::Connect(_)
+            | Repr::Connect { .. }
             | Repr::Network(_)
             | Repr::BodyCut { .. }
             | Repr::Timeout(_)
@@ -640,17 +638,17 @@ pub(crate) struct UpstreamBody(String);
 
 impl fmt::Display for UpstreamBody {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        fmt::Display::fmt(&bounded(&self.0), f)
+        fmt::Display::fmt(&truncate_body(&self.0), f)
     }
 }
 
 impl fmt::Debug for UpstreamBody {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        fmt::Debug::fmt(&bounded(&self.0), f)
+        fmt::Debug::fmt(&truncate_body(&self.0), f)
     }
 }
 
-fn bounded(body: &str) -> Cow<'_, str> {
+fn truncate_body(body: &str) -> Cow<'_, str> {
     match body.char_indices().nth(UPSTREAM_BODY_MAX_CHARS) {
         None => Cow::Borrowed(body),
         Some((cut, _)) => Cow::Owned(format!("{}{TRUNCATION_MARKER}", &body[..cut])),
@@ -673,15 +671,29 @@ impl From<Repr> for Error {
 
 impl From<reqwest::Error> for Error {
     fn from(error: reqwest::Error) -> Self {
+        let origin = error.url().and_then(url_origin);
         let error = error.without_url();
         if error.is_timeout() {
             Repr::Timeout(error).into()
         } else if error.is_connect() || error.is_builder() {
-            Repr::Connect(error).into()
+            Repr::Connect {
+                source: error,
+                origin,
+            }
+            .into()
         } else {
             Repr::Network(error).into()
         }
     }
+}
+
+fn url_origin(url: &url::Url) -> Option<String> {
+    Some(format!(
+        "{}://{}:{}",
+        url.scheme(),
+        url.host_str()?,
+        url.port_or_known_default()?
+    ))
 }
 
 impl From<tungstenite::Error> for Error {
@@ -695,7 +707,7 @@ mod tests {
     use litellm_error::Report;
     use rstest::rstest;
 
-    use super::{TRUNCATION_MARKER, UPSTREAM_BODY_MAX_CHARS};
+    use super::{Error, Repr, TRUNCATION_MARKER, UPSTREAM_BODY_MAX_CHARS};
 
     #[tokio::test]
     async fn transport_errors_remove_urls_and_keep_dispatch_context() {
@@ -709,9 +721,85 @@ mod tests {
             .expect_err("invalid port");
         let error = crate::Error::from(error);
         let report = Report::new(&error).to_string();
-        assert!(!error.dispatched());
+        assert!(!error.may_have_reached_provider());
         assert!(!report.contains("secret"), "{report}");
         assert!(!report.contains("private"), "{report}");
+    }
+
+    #[tokio::test]
+    async fn a_refused_connection_names_only_the_origin_it_was_sent_to() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        let address = listener.local_addr().expect("address");
+        drop(listener);
+        let error = reqwest::Client::builder()
+            .no_proxy()
+            .build()
+            .expect("client")
+            .post(format!(
+                "http://{address}/model/private/invoke?api_key=secret"
+            ))
+            .send()
+            .await
+            .expect_err("nothing listens");
+
+        let error = crate::Error::from(error);
+
+        assert_eq!(
+            error.connect_origin(),
+            Some(format!("http://{address}").as_str())
+        );
+    }
+
+    #[rstest]
+    #[case::default_https_port(
+        "https://bedrock-mantle.us-east-1.api.aws/v1/messages",
+        "https://bedrock-mantle.us-east-1.api.aws:443"
+    )]
+    #[case::explicit_port("http://[::1]:8080/v1?x=1", "http://[::1]:8080")]
+    fn an_origin_keeps_the_scheme_host_and_port(#[case] url: &str, #[case] origin: &str) {
+        assert_eq!(
+            super::url_origin(&url::Url::parse(url).unwrap()).as_deref(),
+            Some(origin)
+        );
+    }
+
+    #[rstest]
+    #[case::unresolvable_host(Repr::Resolve(std::io::Error::other("no such host")), true)]
+    #[case::redirect_without_a_location(Repr::MissingRedirectLocation, true)]
+    #[case::redirect_to_an_invalid_url(
+        Repr::InvalidRedirect(url::ParseError::EmptyHost.into()),
+        true
+    )]
+    #[case::not_found(Repr::DownloadStatus(404), false)]
+    #[case::blocked(Repr::BlockedUrl, false)]
+    #[case::disabled(Repr::DownloadDisabled, false)]
+    #[case::too_large(Repr::DownloadTooLarge, false)]
+    #[case::too_many_redirects(Repr::TooManyRedirects, false)]
+    fn unreachable_media_is_neither_an_answer_nor_a_refusal(
+        #[case] repr: Repr,
+        #[case] expected: bool,
+    ) {
+        assert_eq!(Error::from(repr).is_unreachable_media(), expected);
+    }
+
+    #[rstest]
+    #[tokio::test]
+    async fn a_failed_download_is_unreachable_media_and_a_refused_provider_is_not() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        let address = listener.local_addr().expect("address");
+        drop(listener);
+        let refused = || async {
+            reqwest::Client::builder()
+                .no_proxy()
+                .build()
+                .expect("client")
+                .get(format!("http://{address}/"))
+                .send()
+                .await
+                .expect_err("nothing listens")
+        };
+        assert!(Error::from(Repr::download(refused().await)).is_unreachable_media());
+        assert!(!Error::from(refused().await).is_unreachable_media());
     }
 
     fn root_cause<'a>(
@@ -768,7 +856,7 @@ mod tests {
         let error = response.expect_err("server does not respond");
         assert!(error.is_timeout());
         let error = crate::Error::from(error);
-        assert!(error.dispatched());
+        assert!(error.may_have_reached_provider());
         assert!(error.is_timeout());
         assert!(!error.is_connect());
         assert_eq!(error.status(), Some(408));
@@ -847,7 +935,7 @@ mod tests {
                 reset: false,
             })
         );
-        assert!(error.dispatched());
+        assert!(error.may_have_reached_provider());
         assert_eq!(error.to_string(), "upstream network error");
     }
 }

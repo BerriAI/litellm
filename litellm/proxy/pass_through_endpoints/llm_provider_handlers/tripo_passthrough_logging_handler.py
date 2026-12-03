@@ -7,19 +7,25 @@ from urllib.parse import quote
 import httpx
 from pydantic import ValidationError
 
+import litellm
 from litellm._logging import verbose_proxy_logger
 from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
 from litellm.litellm_core_utils.litellm_logging import get_standard_logging_object_payload
+from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler, get_async_httpx_client
 from litellm.proxy.pass_through_endpoints.llm_provider_handlers.transcribe_passthrough_logging_handler import (
     PassThroughLogDispatch,
 )
+from litellm.proxy.pass_through_endpoints.passthrough_endpoint_router import PassthroughEndpointRouter
+from litellm.types.llms.custom_http import httpxSpecialProvider
 from litellm.types.passthrough_endpoints.tripo import (
+    TRIPO_COST_MAP_KEY,
+    TRIPO_MAX_CONSECUTIVE_POLL_FAILURES,
     TRIPO_MAX_POLLING_ATTEMPTS,
     TRIPO_POLLING_INTERVAL,
     TRIPO_TERMINAL_STATUSES,
-    TRIPO_USD_PER_CREDIT,
     TripoResponse,
     TripoTaskData,
+    tripo_region_from_url,
 )
 from litellm.types.utils import StandardPassThroughResponseObject
 
@@ -45,45 +51,67 @@ def submitted_tripo_task(response_body: object) -> TripoTaskData | None:
     return parsed.data
 
 
-def tripo_task_cost(task: TripoTaskData | None) -> float | None:
-    if task is None or task.credits_consumed is None:
+def tripo_task_cost(task: TripoTaskData | None, cost_per_credit: float | None) -> float | None:
+    if task is None or task.credits_consumed is None or cost_per_credit is None:
         return None
-    return float(task.credits_consumed) * TRIPO_USD_PER_CREDIT
+    return float(task.credits_consumed) * cost_per_credit
 
 
-def _tripo_async_client() -> httpx.AsyncClient:
-    return httpx.AsyncClient()
+def _registered_cost_per_credit(model: str) -> float | None:
+    try:
+        return litellm.get_model_info(model=model).get("cost_per_credit")
+    except Exception:  # noqa: BLE001  # get_model_info raises a bare Exception for models it cannot resolve
+        return None
+
+
+def tripo_cost_per_credit(url: httpx.URL, credentials_router: PassthroughEndpointRouter) -> float | None:
+    deployment_id: Final = credentials_router.get_proxy_wide_deployment_id("tripo", tripo_region_from_url(str(url)))
+    deployment_price: Final = _registered_cost_per_credit(deployment_id) if deployment_id else None
+    return deployment_price if deployment_price is not None else _registered_cost_per_credit(TRIPO_COST_MAP_KEY)
+
+
+def _tripo_poll_client() -> AsyncHTTPHandler:
+    return get_async_httpx_client(llm_provider=httpxSpecialProvider.PassThroughEndpoint, params={"timeout": 30.0})
+
+
+async def _fetch_tripo_task(
+    client: AsyncHTTPHandler, target: str, authorization: str, task_id: str
+) -> TripoTaskData | None:
+    try:
+        response: Final = await client.get(target, headers={"Authorization": authorization}, follow_redirects=False)
+        parsed: Final = TripoResponse.model_validate_json(response.content) if response.is_success else None
+    except (httpx.HTTPError, ValidationError):
+        return None
+    if parsed is None or parsed.code != 0 or parsed.data is None:
+        return None
+    if parsed.data.task_id is not None and parsed.data.task_id != task_id:
+        return None
+    return parsed.data
 
 
 async def poll_tripo_task(
     url: httpx.URL,
     authorization: str,
     task_id: str,
-    client_factory: Callable[[], httpx.AsyncClient] = _tripo_async_client,
+    client: AsyncHTTPHandler,
     sleep: Callable[[float], Awaitable[None]] = asyncio.sleep,
     max_attempts: int = TRIPO_MAX_POLLING_ATTEMPTS,
+    max_consecutive_failures: int = TRIPO_MAX_CONSECUTIVE_POLL_FAILURES,
 ) -> TripoTaskData | None:
-    target: Final = url.copy_with(path=f"/v3/tasks/{quote(task_id, safe='')}", query=None, fragment=None)
-    async with client_factory() as client:
-        for attempt in range(max_attempts):
-            try:
-                response: Final = await client.get(
-                    target, headers={"Authorization": authorization}, timeout=30, follow_redirects=False
-                )
-                parsed: Final = TripoResponse.model_validate_json(response.content) if response.is_success else None
-            except (httpx.HTTPError, ValidationError):
-                verbose_proxy_logger.warning("Tripo task polling failed; cost remains unknown")
-                return None
-            if parsed is None or parsed.code != 0 or parsed.data is None:
-                verbose_proxy_logger.warning("Tripo task polling returned an invalid response; cost remains unknown")
-                return None
-            if parsed.data.task_id is not None and parsed.data.task_id != task_id:
-                verbose_proxy_logger.warning("Tripo task polling returned a different task; cost remains unknown")
-                return None
-            if parsed.data.status in TRIPO_TERMINAL_STATUSES:
-                return parsed.data
-            if attempt + 1 < max_attempts:
-                await sleep(TRIPO_POLLING_INTERVAL)
+    target: Final = str(url.copy_with(path=f"/v3/tasks/{quote(task_id, safe='')}", query=None, fragment=None))
+    consecutive_failures = 0  # rebind-ok: poll-loop state
+    for attempt in range(max_attempts):
+        if attempt:
+            await sleep(TRIPO_POLLING_INTERVAL)
+        task = await _fetch_tripo_task(client, target, authorization, task_id)
+        if task is not None and task.status in TRIPO_TERMINAL_STATUSES:
+            return task
+        consecutive_failures = 0 if task is not None else consecutive_failures + 1
+        if consecutive_failures >= max_consecutive_failures:
+            verbose_proxy_logger.warning(
+                "Tripo task polling failed %s times in a row; cost remains unknown", consecutive_failures
+            )
+            return None
     verbose_proxy_logger.warning("Tripo task polling exhausted its attempts; cost remains unknown")
     return None
 
@@ -91,14 +119,14 @@ async def poll_tripo_task(
 class TripoPassthroughLoggingHandler:
     def __init__(
         self,
-        client_factory: Callable[[], httpx.AsyncClient] = _tripo_async_client,
+        client_getter: Callable[[], AsyncHTTPHandler] = _tripo_poll_client,
         sleep: Callable[[float], Awaitable[None]] = asyncio.sleep,
+        credentials_router: PassthroughEndpointRouter | None = None,
     ) -> None:
-        self.client_factory: Final = client_factory
+        self.client_getter: Final = client_getter
         self.sleep: Final = sleep
-        self.pending: Final[set[asyncio.Task[None]]] = (
-            set()
-        )  # mutable-ok: retains running background tasks until completion
+        self.credentials_router: Final = credentials_router or PassthroughEndpointRouter()
+        self.pending: Final[set[asyncio.Task[None]]] = set()  # mutable-ok: holds running poll tasks until done
 
     def schedule(
         self,
@@ -113,15 +141,15 @@ class TripoPassthroughLoggingHandler:
         if not tripo_task_creation(response):
             return False
         task: Final = submitted_tripo_task(response_body)
-        if task is None:
+        if task is None or task.task_id is None:
             return False
         model: Final = request_body.get("model")
         pending: Final = asyncio.create_task(
             self._poll_and_log(
                 response.request.url,
-                response.request.headers.get("authorization", ""),
+                next(iter(response.request.headers.get_list("authorization")), ""),
                 task.task_id,
-                model if isinstance(model, str) else "tripo/task",
+                model if isinstance(model, str) else TRIPO_COST_MAP_KEY,
                 logging_obj,
                 start_time,
                 dispatch,
@@ -144,16 +172,16 @@ class TripoPassthroughLoggingHandler:
         kwargs: Mapping[str, object],
     ) -> None:
         try:
-            task: Final = await poll_tripo_task(url, authorization, task_id, self.client_factory, self.sleep)
-            cost: Final = tripo_task_cost(task)
+            task: Final = await poll_tripo_task(url, authorization, task_id, self.client_getter(), self.sleep)
+            cost: Final = tripo_task_cost(task, tripo_cost_per_credit(url, self.credentials_router))
             if cost is None:
                 verbose_proxy_logger.warning("Tripo task finished without known cost")
-            end_time: Final = datetime.now()
+            end_time: Final = datetime.now()  # noqa: DTZ005  # naive to match the start_time stamped by pass_through_request
             logged: Final = StandardPassThroughResponseObject(
                 response=task.model_dump(mode="json") if task is not None else {"task_id": task_id}
             )
             logging_obj.model_call_details.update(model=model, custom_llm_provider="tripo", response_cost=cost)
-            payload: Final = {
+            payload: Final[dict[str, object]] = {  # mutable-ok: the shared logging dispatch takes a plain dict
                 **kwargs,
                 "model": model,
                 "custom_llm_provider": "tripo",
@@ -183,5 +211,5 @@ class TripoPassthroughLoggingHandler:
         except asyncio.CancelledError:
             verbose_proxy_logger.warning("Tripo billing task cancelled; its cost may be unrecorded")
             raise
-        except Exception:
+        except Exception:  # noqa: BLE001  # billing must never break the relayed request
             verbose_proxy_logger.warning("Tripo background billing failed; its cost may be unrecorded")

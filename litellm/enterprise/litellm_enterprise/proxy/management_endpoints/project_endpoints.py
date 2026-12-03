@@ -23,8 +23,10 @@ from pydantic import TypeAdapter, ValidationError
 
 from litellm._logging import verbose_proxy_logger
 from litellm._uuid import uuid
+from litellm.litellm_core_utils.core_helpers import attribute_or_none
 from litellm.proxy._types import *
 from litellm.proxy.auth.auth_checks import delete_cached_project_object
+from litellm.proxy.auth.auth_utils import BatchLimitRequest, enforce_batch_limits_are_admin_only
 from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
 from litellm.proxy.guardrails.guardrail_helpers import validate_guardrail_names
 from litellm.proxy.management.teams.authz import TEAM_OR_ORG_ADMIN, TeamAccess, is_team_admin, is_team_member
@@ -32,6 +34,7 @@ from litellm.proxy.management.teams.dependencies import get_team_access
 from litellm.proxy.management.users.service import org_admin_org_ids
 from litellm.proxy.management_endpoints.common_utils import _set_object_metadata_field
 from litellm.proxy.management_endpoints.team_admin_field_permissions import team_admin_may_manage_projects
+from litellm.proxy.management_helpers.batch_allocation_guard import reject_batch_allocations_over_proxy_pools
 from litellm.proxy.management_helpers.model_quota_policy import (
     ENFORCE_PROJECT_MODEL_QUOTA_SETTING,
     REQUIRE_BOTH_LIMITS,
@@ -116,6 +119,34 @@ def _user_table(prisma_client: PrismaClient) -> TableActions["prisma_models.Lite
 def _jsonified(prisma_client: PrismaClient, payload: dict[str, object]) -> dict[str, object]:
     jsonified: dict[str, object] = prisma_client.jsonify_object(payload)
     return jsonified
+
+
+async def _check_project_batch_limits(
+    data: BatchLimitRequest,
+    existing_metadata: Mapping[str, object] | None,
+    user_api_key_dict: UserAPIKeyAuth,
+    project_id: str | None,
+    prisma_client: PrismaClient,
+) -> None:
+    enforce_batch_limits_are_admin_only(
+        data=data,
+        existing_metadata=existing_metadata,
+        user_api_key_dict=user_api_key_dict,
+        entity="project",
+    )
+    await reject_batch_allocations_over_proxy_pools(
+        requested_metadata=data.metadata if "metadata" in data.model_fields_set else existing_metadata,
+        stored_metadata=existing_metadata,
+        owner="project",
+        owner_id=project_id,
+        db=prisma_client.writer_db,
+    )
+
+
+def _stored_metadata_with(
+    request: BatchLimitRequest, stored_metadata: Mapping[str, object]
+) -> dict[str, object] | None:
+    return None if request.metadata is None else {**stored_metadata, **request.metadata}
 
 
 async def _check_user_permission_for_project(
@@ -570,7 +601,7 @@ async def new_project(
                 _set_object_metadata_field(
                     object_data=data,
                     field_name=field,
-                    value=getattr(data, field),
+                    value=attribute_or_none(data, field),
                 )
                 delattr(data, field)
 
@@ -606,6 +637,13 @@ async def new_project(
                     "error": f"Only admins or team admins can create projects. Your role is {user_api_key_dict.user_role}"
                 },
             )
+        await _check_project_batch_limits(
+            data=data,
+            existing_metadata=None,
+            user_api_key_dict=user_api_key_dict,
+            project_id=data.project_id,
+            prisma_client=prisma_client,
+        )
         await validate_guardrail_names(
             None,
             data.metadata,  # pyright: ignore[reportUnknownMemberType, reportUnknownArgumentType]  # request models declare `metadata` as bare dict
@@ -669,7 +707,7 @@ async def new_project(
                 _set_object_metadata_field(
                     object_data=project_row,
                     field_name=field,
-                    value=getattr(data, field),
+                    value=attribute_or_none(data, field),
                 )
 
         new_project_row = _jsonified(prisma_client, project_row.model_dump(exclude_none=True))
@@ -776,7 +814,7 @@ async def update_project(
                 _set_object_metadata_field(
                     object_data=data,
                     field_name=field,
-                    value=getattr(data, field),
+                    value=attribute_or_none(data, field),
                 )
                 delattr(data, field)
 
@@ -845,6 +883,20 @@ async def update_project(
                     status_code=403,
                     detail={"error": "Cannot reassign project to a team you are not an admin of"},
                 )
+        stored_metadata: Final[dict[str, object]] = (
+            existing_project.metadata if isinstance(existing_project.metadata, dict) else {}
+        )
+        merged_metadata: Final = None if data.sent_metadata else _stored_metadata_with(data, stored_metadata)
+        merged_request: Final = (
+            data if merged_metadata is None else data.model_copy(update={"metadata": merged_metadata})
+        )
+        await _check_project_batch_limits(
+            data=merged_request,
+            existing_metadata=stored_metadata,
+            user_api_key_dict=user_api_key_dict,
+            project_id=data.project_id,
+            prisma_client=prisma_client,
+        )
         await validate_guardrail_names(
             None,
             data.metadata,  # pyright: ignore[reportUnknownMemberType, reportUnknownArgumentType]  # request models declare `metadata` as bare dict
@@ -863,7 +915,7 @@ async def update_project(
         quota_policy: Final = _project_model_quota_policy(general_settings_view())
         if quota_policy is not None:
             _raise_on_missing_project_model_quota_on_update(
-                data,
+                merged_request,
                 existing_project,
                 _router_access_group_names(llm_router),
                 quota_policy,
@@ -871,14 +923,28 @@ async def update_project(
             )
 
         # Prepare update data
-        await validate_scalar_budget_attachment(prisma_client, data.budget_id)
-        update_data = _jsonified(prisma_client, data.model_dump(exclude_none=True, exclude={"project_id"}))
+        reassigned_budget_id: Final = data.budget_id if data.budget_id != existing_project.budget_id else None
+        if reassigned_budget_id is not None:
+            if user_api_key_dict.user_role != LitellmUserRoles.PROXY_ADMIN:
+                raise HTTPException(
+                    status_code=403,
+                    detail={"error": "Only proxy admins can assign a different budget_id to a project"},
+                )
+            if await validate_scalar_budget_attachment(prisma_client, reassigned_budget_id) is None:
+                raise ProxyException(
+                    message=f"Budget not found, budget_id={reassigned_budget_id}",
+                    type="bad_request",
+                    code=400,
+                    param="budget_id",
+                )
+        target_budget_id: Final = reassigned_budget_id or existing_project.budget_id
+        update_data = _jsonified(prisma_client, merged_request.model_dump(exclude_none=True, exclude={"project_id"}))
         update_data["updated_by"] = user_api_key_dict.user_id or litellm_proxy_admin_name
 
         # Handle budget updates
         budget_fields = LiteLLM_BudgetTable.model_fields.keys()
         budget_updates = {
-            **{k: v for k, v in update_data.items() if k in budget_fields},
+            **{k: v for k, v in update_data.items() if k in budget_fields and k != "budget_id"},
             **({"max_budget": None} if "max_budget" in data.model_fields_set and data.max_budget is None else {}),
         }
 
@@ -914,10 +980,9 @@ async def update_project(
                         param="team_id",
                     )
 
-        if budget_updates and existing_project.budget_id:
-            # Update existing budget
+        if budget_updates and target_budget_id:
             await _budget_table(prisma_client).update(
-                where={"budget_id": existing_project.budget_id},
+                where={"budget_id": target_budget_id},
                 data={
                     **budget_updates,
                     "updated_by": user_api_key_dict.user_id or litellm_proxy_admin_name,

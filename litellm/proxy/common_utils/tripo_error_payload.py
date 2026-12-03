@@ -6,6 +6,7 @@ has no budget, blocked-key, expired-key, model-access, or proxy rate-limit code.
 Other routes keep the envelope they already return.
 """
 
+from collections.abc import Mapping
 from secrets import token_hex
 from typing import Final
 
@@ -87,7 +88,7 @@ _MALFORMED_BODY: Final = _TripoClientFault(
 
 
 def is_tripo_pass_through_route(route: str) -> bool:
-    return route.startswith("/tripo/") or route.startswith("/cn.tripo/")
+    return route.startswith(("/tripo/", "/cn.tripo/"))
 
 
 def tripo_error_content(fault: _TripoClientFault, request_id: str) -> TripoErrorContent:
@@ -100,7 +101,7 @@ def tripo_error_content(fault: _TripoClientFault, request_id: str) -> TripoError
     }
 
 
-def tripo_error_response(fault: _TripoClientFault, headers: dict[str, str] | None = None) -> JSONResponse:
+def tripo_error_response(fault: _TripoClientFault, headers: Mapping[str, str] | None = None) -> JSONResponse:
     return JSONResponse(
         status_code=fault.http_status,
         content=dict(tripo_error_content(fault, token_hex(16))),
@@ -117,14 +118,13 @@ def uses_tripo_rate_limit_envelope(request: Request, exc: StarletteHTTPException
 
 
 def tripo_rate_limit_json_response(request: Request, exc: StarletteHTTPException) -> JSONResponse:
-    detail: Final = exc.detail
     fault: Final = _TripoClientFault(
         http_status=exc.status_code,
         code=_RATE_LIMIT_CODE,
-        message=detail if isinstance(detail, str) else str(detail),
+        message=exc.detail,
         suggestion=_RATE_LIMIT_SUGGESTION,
     )
-    return _answered(request, fault, _string_headers(exc), exc)
+    return _answered(request, fault, exc.headers, exc)
 
 
 def tripo_error_json_response(exc: ProxyException, request: Request) -> JSONResponse:
@@ -172,14 +172,8 @@ def _gate_fault(exc: ProxyException, code: int, suggestion: str) -> _TripoClient
     return _TripoClientFault(http_status=status_code, code=code, message=exc.message, suggestion=suggestion)
 
 
-def _string_headers(exc: StarletteHTTPException) -> dict[str, str] | None:
-    if not exc.headers:
-        return None
-    return {key: value for key, value in exc.headers.items()}
-
-
 def _answered(
-    request: Request, fault: _TripoClientFault, headers: dict[str, str] | None, exc: Exception
+    request: Request, fault: _TripoClientFault, headers: Mapping[str, str] | None, exc: Exception
 ) -> JSONResponse:
     _close_tripo_error_span(request, fault.http_status, exc)
     return tripo_error_response(fault, headers)

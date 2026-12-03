@@ -4,11 +4,11 @@ from urllib.parse import urlsplit
 
 from pydantic import BaseModel, ConfigDict, Field
 
-TRIPO_TERMINAL_STATUSES: Final = frozenset({'success', 'failed', 'cancelled', 'canceled', 'banned', 'expired'})
+TRIPO_COST_MAP_KEY: Final = "tripo/task"
+TRIPO_TERMINAL_STATUSES: Final = frozenset({"success", "failed", "cancelled", "canceled", "banned", "expired"})
 TRIPO_POLLING_INTERVAL: Final = 10.0
 TRIPO_MAX_POLLING_ATTEMPTS: Final = 180
-TRIPO_USD_PER_CREDIT: Final = 0.01
-TRIPO_TASK_FAMILIES: Final = frozenset({'generation', 'models', 'mesh', 'animations'})
+TRIPO_MAX_CONSECUTIVE_POLL_FAILURES: Final = 6
 
 
 class TripoTaskData(BaseModel):
@@ -28,9 +28,9 @@ class TripoResponse(BaseModel):
 
 def tripo_region_from_url(url: str) -> str | None:
     match urlsplit(url).hostname:
-        case 'openapi.tripo3d.com':
-            return 'cn'
-        case 'openapi.tripo3d.ai':
-            return 'global'
+        case "openapi.tripo3d.com":
+            return "cn"
+        case "openapi.tripo3d.ai":
+            return "global"
         case _:
             return None

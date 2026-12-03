@@ -35,6 +35,22 @@ def test_get_model_info_simple_model_name():
     litellm.get_model_info(model)
 
 
+def test_gpt_62_sol_reports_its_minimum_reasoning_effort(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("LITELLM_LOCAL_MODEL_COST_MAP", "True")
+    local_cost_map: Final = litellm.get_model_cost_map(url="")
+    monkeypatch.setattr(litellm, "model_cost", local_cost_map)
+    publish(local_cost_map)
+
+    model_info: Final = litellm.get_model_info("gpt-6.2-sol", custom_llm_provider="openai")
+
+    # OpenAI migration guide, verified 2026-11-27: https://developers.openai.com/api/docs/guides/latest-model#migration-quickstart
+    assert (
+        model_info["supports_none_reasoning_effort"],
+        model_info["supports_minimal_reasoning_effort"],
+        model_info["supports_low_reasoning_effort"],
+    ) == (False, False, True)
+
+
 def test_get_model_info_custom_llm_with_model_name():
     """
     Tests if {custom_llm_provider}/{model_name} name given, and model exists in model info, the object is returned
@@ -161,7 +177,7 @@ def _enforce_bedrock_converse_models(
             info.get("litellm_provider") == "bedrock"
             and info.get("mode") == "chat"
             and model not in whitelist_models
-            and BedrockModelInfo.get_bedrock_route(model) != "claude_platform"
+            and BedrockModelInfo.get_bedrock_route(model) not in ("claude_platform", "mantle")
             and not (
                 (base_model := BedrockModelInfo.get_base_model(model)) != model
                 and model_cost.get(base_model, {}).get("litellm_provider") == "bedrock_converse"
@@ -292,7 +308,7 @@ def test_get_model_info_bedrock_models():
                 continue
             base_model_info = litellm.model_cost[base_model_key]
             for base_model_key, base_model_value in base_model_info.items():
-                if "invoke/" in k:
+                if "invoke/" in k or "mantle/" in k:
                     continue
                 if base_model_key.startswith("supports_"):
                     assert (

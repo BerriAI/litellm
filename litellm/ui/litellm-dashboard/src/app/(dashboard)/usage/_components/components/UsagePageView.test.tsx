@@ -30,6 +30,7 @@ vi.mock("./ClientUsagePanel", () => ({
         <button onClick={() => props.onTeamChange?.("design")}>Select Design scope</button>
         <button onClick={() => props.onUserChange("maya")}>Select Maya</button>
         <button onClick={props.onClose}>Close client panel</button>
+        {props.onClearFilters && <button onClick={props.onClearFilters}>Clear filters</button>}
       </section>
     );
   },
@@ -244,7 +245,9 @@ vi.mock("@/components/cloudzero_export_modal", () => ({
 }));
 
 vi.mock("@/components/EntityUsageExport", () => ({
-  default: () => <div>Entity Usage Export Modal</div>,
+  default: ({ canIncludeMetadata }: { canIncludeMetadata: boolean }) => (
+    <div role="dialog" aria-label="Usage export" data-metadata-option={String(canIncludeMetadata)} />
+  ),
 }));
 
 vi.mock("@/components/liteadmin/LiteAdmin", () => ({
@@ -813,7 +816,7 @@ describe("UsagePage", () => {
     const errorsTab = within(await screen.findByTestId("usage-errors-tab"));
     expect(await errorsTab.findByText("10.0%")).toBeInTheDocument();
     expect(errorsTab.getByRole("list", { name: "Failed requests by status code" })).toHaveTextContent("429");
-    const keys = errorsTab.getByRole("table", { name: "Virtual keys ranked by failed requests" });
+    const keys = errorsTab.getByRole("table", { name: "Virtual Keys ranked by failed requests" });
     expect(within(keys).getAllByRole("row")[1]).toHaveTextContent("prod-key");
   });
 
@@ -1447,6 +1450,22 @@ describe("UsagePage", () => {
 
       expect(screen.getByText("Export Data")).toBeInTheDocument();
     });
+
+    it("offers the metadata export option to an admin but not to an internal user", async () => {
+      const { unmount } = renderWithProviders(<UsagePage {...defaultProps} />);
+      expect(await screen.findByRole("dialog", { name: "Usage export" })).toHaveAttribute(
+        "data-metadata-option",
+        "true",
+      );
+      unmount();
+
+      mockUseAuthorized.mockReturnValue(nonAdminSession);
+      renderWithProviders(<UsagePage {...defaultProps} />);
+      expect(await screen.findByRole("dialog", { name: "Usage export" })).toHaveAttribute(
+        "data-metadata-option",
+        "false",
+      );
+    });
   });
 
   describe("Aria Agent", () => {
@@ -1716,6 +1735,25 @@ describe("UsagePage", () => {
       return { ...view, onUrlUpdate };
     };
     const lastPanelProps = (): ComponentProps<typeof ClientUsagePanel> => mockClientUsagePanel.mock.lastCall?.[0];
+
+    it("should open the budget link in the requested team, member, and tool scope and clear those filters", async () => {
+      const user = userEvent.setup();
+      const { onUrlUpdate } = renderClientAt(
+        "?view=team&team=engineering&budget_tool=cursor&client_team=engineering&client_user=alice&range=30d",
+        { ...defaultProps, teams: administeredTeams },
+      );
+      expect(await screen.findByRole("region", { name: "Client usage panel" })).toBeInTheDocument();
+      const expectedBudgetScope = {
+        client: "cursor",
+        teamId: "engineering",
+        userId: "alice",
+        scopeError: null,
+      };
+      expect(lastPanelProps()).toMatchObject(expectedBudgetScope);
+      await user.click(screen.getByRole("button", { name: "Clear filters" }));
+      await waitFor(() => expect(screen.queryByRole("region", { name: "Client usage panel" })).not.toBeInTheDocument());
+      expect(onUrlUpdate.mock.lastCall?.[0].queryString).toBe("?range=30d");
+    });
 
     it("should default a proxy administrator's client panel to all users", async () => {
       renderClientAt("?client=claude-desktop");

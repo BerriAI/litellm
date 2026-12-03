@@ -1,4 +1,3 @@
-from collections.abc import Mapping
 from dataclasses import replace
 from typing import Final
 from unittest.mock import ANY
@@ -8,7 +7,6 @@ from integration.translation.case import (
     SSEFrame,
     StreamingTranslationTestCase,
 )
-from integration.translation.chat_completions.cross_model.contracts import followup_request
 from integration.translation.chat_completions.bases.openai import (
     GPT_5_4_MINI_TEST_CASE,
     GPT_5_6_LUNA_TEST_CASE,
@@ -20,10 +18,11 @@ from integration.translation.chat_completions.bases.openai import (
     GPT_6_LUNA_TEST_CASE,
     GPT_6_SOL_TEST_CASE,
 )
+from integration.translation.chat_completions.cross_model.contracts import followup_request, without_replay_record
 from integration.translation.chat_completions.templates import (
     CODING_AGENT_REQUEST,
-    coding_agent_stream_message,
     CODING_AGENT_RESPONSE,
+    coding_agent_stream_message,
 )
 from integration.translation.templates.openai import (
     OPENAI_CHAT_AGENT_REQUEST,
@@ -31,30 +30,6 @@ from integration.translation.templates.openai import (
     OPENAI_RESPONSES_AGENT_REQUEST,
     OPENAI_RESPONSES_AGENT_RESPONSE,
 )
-from pydantic import JsonValue
-
-
-def _without_replay_record(response: Mapping[str, JsonValue]) -> dict[str, JsonValue]:
-    choices: Final = response["choices"]
-    assert isinstance(choices, list) and isinstance(choices[0], dict), choices
-    message: Final = choices[0]["message"]
-    assert isinstance(message, dict), message
-    fields: Final = message["provider_specific_fields"]
-    assert isinstance(fields, dict), fields
-    kept: Final = {key: value for key, value in fields.items() if key != "openai_responses_replay"}
-    return {
-        **response,
-        "choices": [
-            {
-                **choices[0],
-                "message": {
-                    **{key: value for key, value in message.items() if key != "provider_specific_fields"},
-                    **({"provider_specific_fields": kept} if kept else {}),
-                },
-            }
-        ],
-    }
-
 
 GPT_5_MINI_AGENT_FOLLOWUP_TEST_CASE: Final = replace(
     GPT_5_MINI_TEST_CASE,
@@ -585,7 +560,7 @@ GPT_5_4_MINI_AGENT_FOLLOWUP_TEST_CASE: Final = replace(
     GPT_5_4_MINI_TEST_CASE,
     scenario="agent_followup",
     litellm_request=followup_request(
-        GPT_5_4_MINI_TEST_CASE.litellm_request, _without_replay_record(GPT_5_4_MINI_TEST_CASE.expected_litellm_response)
+        GPT_5_4_MINI_TEST_CASE.litellm_request, without_replay_record(GPT_5_4_MINI_TEST_CASE.expected_litellm_response)
     ),
     expected_provider_endpoint="/responses",
     expected_provider_request={
@@ -620,24 +595,14 @@ GPT_5_4_MINI_AGENT_FOLLOWUP_TEST_CASE: Final = replace(
             {
                 "type": "function_call_output",
                 "call_id": "call_KG0GOlKRaaLKw5nHIZoptT4K",
-                "output": [
-                    {
-                        "type": "input_text",
-                        "text": '{"matches": [{"path": "src/worker.py", "line": 12, "text": "remaining = '
-                        'retries_remaining(3, attempts)"}]}',
-                    }
-                ],
+                "output": '{"matches": [{"path": "src/worker.py", "line": 12, "text": "remaining = '
+                'retries_remaining(3, attempts)"}]}',
             },
             {
                 "type": "function_call_output",
                 "call_id": "call_pMG9sdoFy24PVF4ZP95Mo6ay",
-                "output": [
-                    {
-                        "type": "input_text",
-                        "text": '{"exit_code": 1, "output": "FAILED tests/test_retry.py::test_retries_remaining - '
-                        'assert 4 == 2"}',
-                    }
-                ],
+                "output": '{"exit_code": 1, "output": "FAILED tests/test_retry.py::test_retries_remaining - '
+                'assert 4 == 2"}',
             },
             {
                 "type": "message",
@@ -1373,7 +1338,7 @@ GPT_5_6_LUNA_AGENT_FOLLOWUP_TEST_CASE: Final = replace(
     scenario="agent_followup",
     litellm_request=followup_request(
         GPT_5_6_LUNA_AGENT_TEST_CASE.litellm_request,
-        _without_replay_record(GPT_5_6_LUNA_AGENT_TEST_CASE.expected_litellm_response),
+        without_replay_record(GPT_5_6_LUNA_AGENT_TEST_CASE.expected_litellm_response),
     ),
     expected_provider_endpoint="/responses",
     expected_provider_request={
@@ -1402,24 +1367,14 @@ GPT_5_6_LUNA_AGENT_FOLLOWUP_TEST_CASE: Final = replace(
             {
                 "type": "function_call_output",
                 "call_id": "call_3GVFEuVtRLOckfUM9aGO3BWw",
-                "output": [
-                    {
-                        "type": "input_text",
-                        "text": '{"matches": [{"path": "src/worker.py", "line": 12, "text": "remaining = '
-                        'retries_remaining(3, attempts)"}]}',
-                    }
-                ],
+                "output": '{"matches": [{"path": "src/worker.py", "line": 12, "text": "remaining = '
+                'retries_remaining(3, attempts)"}]}',
             },
             {
                 "type": "function_call_output",
                 "call_id": "call_ZGwThtiIkm6uppdIfybZZyes",
-                "output": [
-                    {
-                        "type": "input_text",
-                        "text": '{"exit_code": 1, "output": "FAILED tests/test_retry.py::test_retries_remaining - '
-                        'assert 4 == 2"}',
-                    }
-                ],
+                "output": '{"exit_code": 1, "output": "FAILED tests/test_retry.py::test_retries_remaining - '
+                'assert 4 == 2"}',
             },
             {
                 "type": "message",
@@ -1885,7 +1840,7 @@ GPT_5_6_SOL_AGENT_FOLLOWUP_TEST_CASE: Final = replace(
     scenario="agent_followup",
     litellm_request=followup_request(
         GPT_5_6_SOL_AGENT_TEST_CASE.litellm_request,
-        _without_replay_record(GPT_5_6_SOL_AGENT_TEST_CASE.expected_litellm_response),
+        without_replay_record(GPT_5_6_SOL_AGENT_TEST_CASE.expected_litellm_response),
     ),
     expected_provider_endpoint="/responses",
     expected_provider_request={
@@ -1908,24 +1863,14 @@ GPT_5_6_SOL_AGENT_FOLLOWUP_TEST_CASE: Final = replace(
             {
                 "type": "function_call_output",
                 "call_id": "call_zImu1qJwA3vjFH9oAm11Hmu9",
-                "output": [
-                    {
-                        "type": "input_text",
-                        "text": '{"matches": [{"path": "src/worker.py", "line": 12, "text": "remaining = '
-                        'retries_remaining(3, attempts)"}]}',
-                    }
-                ],
+                "output": '{"matches": [{"path": "src/worker.py", "line": 12, "text": "remaining = '
+                'retries_remaining(3, attempts)"}]}',
             },
             {
                 "type": "function_call_output",
                 "call_id": "call_D6WIuRv4nU3S9ROhWYxh3e7U",
-                "output": [
-                    {
-                        "type": "input_text",
-                        "text": '{"exit_code": 1, "output": "FAILED tests/test_retry.py::test_retries_remaining - '
-                        'assert 4 == 2"}',
-                    }
-                ],
+                "output": '{"exit_code": 1, "output": "FAILED tests/test_retry.py::test_retries_remaining - '
+                'assert 4 == 2"}',
             },
             {
                 "type": "message",
@@ -2347,7 +2292,7 @@ GPT_5_6_TERRA_AGENT_FOLLOWUP_TEST_CASE: Final = replace(
     scenario="agent_followup",
     litellm_request=followup_request(
         GPT_5_6_TERRA_AGENT_TEST_CASE.litellm_request,
-        _without_replay_record(GPT_5_6_TERRA_AGENT_TEST_CASE.expected_litellm_response),
+        without_replay_record(GPT_5_6_TERRA_AGENT_TEST_CASE.expected_litellm_response),
     ),
     expected_provider_endpoint="/responses",
     expected_provider_request={
@@ -2370,24 +2315,14 @@ GPT_5_6_TERRA_AGENT_FOLLOWUP_TEST_CASE: Final = replace(
             {
                 "type": "function_call_output",
                 "call_id": "call_ouugWUOqgTyW3gYHpwTMK8d9",
-                "output": [
-                    {
-                        "type": "input_text",
-                        "text": '{"matches": [{"path": "src/worker.py", "line": 12, "text": "remaining = '
-                        'retries_remaining(3, attempts)"}]}',
-                    }
-                ],
+                "output": '{"matches": [{"path": "src/worker.py", "line": 12, "text": "remaining = '
+                'retries_remaining(3, attempts)"}]}',
             },
             {
                 "type": "function_call_output",
                 "call_id": "call_8fATNhdv39Db1hljGzU7PHcW",
-                "output": [
-                    {
-                        "type": "input_text",
-                        "text": '{"exit_code": 1, "output": "FAILED tests/test_retry.py::test_retries_remaining - '
-                        'assert 4 == 2"}',
-                    }
-                ],
+                "output": '{"exit_code": 1, "output": "FAILED tests/test_retry.py::test_retries_remaining - '
+                'assert 4 == 2"}',
             },
             {
                 "type": "message",
@@ -2808,7 +2743,7 @@ GPT_6_ASTRA_AGENT_FOLLOWUP_TEST_CASE: Final = replace(
     scenario="agent_followup",
     litellm_request=followup_request(
         GPT_6_ASTRA_AGENT_TEST_CASE.litellm_request,
-        _without_replay_record(GPT_6_ASTRA_AGENT_TEST_CASE.expected_litellm_response),
+        without_replay_record(GPT_6_ASTRA_AGENT_TEST_CASE.expected_litellm_response),
     ),
     expected_provider_endpoint="/responses",
     expected_provider_request={
@@ -2831,24 +2766,14 @@ GPT_6_ASTRA_AGENT_FOLLOWUP_TEST_CASE: Final = replace(
             {
                 "type": "function_call_output",
                 "call_id": "call_zlQhijQRYcsyaid7PMS9OLr8",
-                "output": [
-                    {
-                        "type": "input_text",
-                        "text": '{"matches": [{"path": "src/worker.py", "line": 12, "text": "remaining = '
-                        'retries_remaining(3, attempts)"}]}',
-                    }
-                ],
+                "output": '{"matches": [{"path": "src/worker.py", "line": 12, "text": "remaining = '
+                'retries_remaining(3, attempts)"}]}',
             },
             {
                 "type": "function_call_output",
                 "call_id": "call_HhTD5sPm6PxiPB1xX8sGLZid",
-                "output": [
-                    {
-                        "type": "input_text",
-                        "text": '{"exit_code": 1, "output": "FAILED tests/test_retry.py::test_retries_remaining - '
-                        'assert 4 == 2"}',
-                    }
-                ],
+                "output": '{"exit_code": 1, "output": "FAILED tests/test_retry.py::test_retries_remaining - '
+                'assert 4 == 2"}',
             },
             {
                 "type": "message",
@@ -3269,7 +3194,7 @@ GPT_6_LUNA_AGENT_FOLLOWUP_TEST_CASE: Final = replace(
     scenario="agent_followup",
     litellm_request=followup_request(
         GPT_6_LUNA_AGENT_TEST_CASE.litellm_request,
-        _without_replay_record(GPT_6_LUNA_AGENT_TEST_CASE.expected_litellm_response),
+        without_replay_record(GPT_6_LUNA_AGENT_TEST_CASE.expected_litellm_response),
     ),
     expected_provider_endpoint="/responses",
     expected_provider_request={
@@ -3292,24 +3217,14 @@ GPT_6_LUNA_AGENT_FOLLOWUP_TEST_CASE: Final = replace(
             {
                 "type": "function_call_output",
                 "call_id": "call_UlhZOD1wA0vr4DfyZTAHc8xz",
-                "output": [
-                    {
-                        "type": "input_text",
-                        "text": '{"matches": [{"path": "src/worker.py", "line": 12, "text": "remaining = '
-                        'retries_remaining(3, attempts)"}]}',
-                    }
-                ],
+                "output": '{"matches": [{"path": "src/worker.py", "line": 12, "text": "remaining = '
+                'retries_remaining(3, attempts)"}]}',
             },
             {
                 "type": "function_call_output",
                 "call_id": "call_iVnLyAFnnvoEcpuai2jPibro",
-                "output": [
-                    {
-                        "type": "input_text",
-                        "text": '{"exit_code": 1, "output": "FAILED tests/test_retry.py::test_retries_remaining - '
-                        'assert 4 == 2"}',
-                    }
-                ],
+                "output": '{"exit_code": 1, "output": "FAILED tests/test_retry.py::test_retries_remaining - '
+                'assert 4 == 2"}',
             },
             {
                 "type": "message",
@@ -3630,7 +3545,7 @@ GPT_6_SOL_AGENT_FOLLOWUP_TEST_CASE: Final = replace(
     GPT_6_SOL_TEST_CASE,
     scenario="agent_followup",
     litellm_request=followup_request(
-        GPT_6_SOL_TEST_CASE.litellm_request, _without_replay_record(GPT_6_SOL_TEST_CASE.expected_litellm_response)
+        GPT_6_SOL_TEST_CASE.litellm_request, without_replay_record(GPT_6_SOL_TEST_CASE.expected_litellm_response)
     ),
     expected_provider_endpoint="/responses",
     expected_provider_request={
@@ -3653,24 +3568,14 @@ GPT_6_SOL_AGENT_FOLLOWUP_TEST_CASE: Final = replace(
             {
                 "type": "function_call_output",
                 "call_id": "call_R9OwdkIw3MYvLUzFLkNUgcof",
-                "output": [
-                    {
-                        "type": "input_text",
-                        "text": '{"matches": [{"path": "src/worker.py", "line": 12, "text": "remaining = '
-                        'retries_remaining(3, attempts)"}]}',
-                    }
-                ],
+                "output": '{"matches": [{"path": "src/worker.py", "line": 12, "text": "remaining = '
+                'retries_remaining(3, attempts)"}]}',
             },
             {
                 "type": "function_call_output",
                 "call_id": "call_9jA0N8trabVxGFS04x6FbMQ4",
-                "output": [
-                    {
-                        "type": "input_text",
-                        "text": '{"exit_code": 1, "output": "FAILED tests/test_retry.py::test_retries_remaining - '
-                        'assert 4 == 2"}',
-                    }
-                ],
+                "output": '{"exit_code": 1, "output": "FAILED tests/test_retry.py::test_retries_remaining - '
+                'assert 4 == 2"}',
             },
             {
                 "type": "message",
@@ -4085,7 +3990,7 @@ GPT_6_1_SOL_AGENT_FOLLOWUP_TEST_CASE: Final = replace(
     scenario="agent_followup",
     litellm_request=followup_request(
         GPT_6_1_SOL_AGENT_TEST_CASE.litellm_request,
-        _without_replay_record(GPT_6_1_SOL_AGENT_TEST_CASE.expected_litellm_response),
+        without_replay_record(GPT_6_1_SOL_AGENT_TEST_CASE.expected_litellm_response),
     ),
     expected_provider_endpoint="/responses",
     expected_provider_request={
@@ -4108,24 +4013,14 @@ GPT_6_1_SOL_AGENT_FOLLOWUP_TEST_CASE: Final = replace(
             {
                 "type": "function_call_output",
                 "call_id": "call_oG4NqCvca99WyRvP8UbjOvgO",
-                "output": [
-                    {
-                        "type": "input_text",
-                        "text": '{"matches": [{"path": "src/worker.py", "line": 12, "text": "remaining = '
-                        'retries_remaining(3, attempts)"}]}',
-                    }
-                ],
+                "output": '{"matches": [{"path": "src/worker.py", "line": 12, "text": "remaining = '
+                'retries_remaining(3, attempts)"}]}',
             },
             {
                 "type": "function_call_output",
                 "call_id": "call_TCvHHb4Vi9q7QfL6YkWGcKoT",
-                "output": [
-                    {
-                        "type": "input_text",
-                        "text": '{"exit_code": 1, "output": "FAILED tests/test_retry.py::test_retries_remaining - '
-                        'assert 4 == 2"}',
-                    }
-                ],
+                "output": '{"exit_code": 1, "output": "FAILED tests/test_retry.py::test_retries_remaining - '
+                'assert 4 == 2"}',
             },
             {
                 "type": "message",

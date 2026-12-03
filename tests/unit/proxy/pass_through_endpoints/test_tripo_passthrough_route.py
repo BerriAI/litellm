@@ -104,9 +104,10 @@ async def test_tripo_authorizes_selected_deployment_before_forwarding(
     from litellm.llms.custom_httpx.http_handler import get_async_httpx_client
     from litellm.proxy import proxy_server
     from litellm.proxy._types import LiteLLM_ProjectTableCachedObj, ModelAccessDeniedProxyException, UserAPIKeyAuth
-    from litellm.proxy.common_utils.user_api_key_cache import UserApiKeyCache, project_cache_key
+    from litellm.proxy.common_utils.user_api_key_cache import UserApiKeyCache
     from litellm.proxy.pass_through_endpoints.pass_through_endpoints import resolve_pass_through_request_timeout
     from litellm.proxy.pass_through_endpoints.passthrough_endpoint_router import PassthroughEndpointRouter
+    from litellm.redis.stores.auth_cache import AuthObject
     from litellm.types.llms.custom_http import httpxSpecialProvider
 
     content_type: Final = "application/json; charset=utf-8"
@@ -132,7 +133,7 @@ async def test_tripo_authorizes_selected_deployment_before_forwarding(
     monkeypatch.setattr(proxy_server, "prisma_client", SimpleNamespace())
     if scope == "project":
         await cache.async_set_cache(
-            key=project_cache_key("tripo-project"),
+            key=AuthObject.project("tripo-project"),
             value=LiteLLM_ProjectTableCachedObj(project_id="tripo-project", models=granted),
             model_type=LiteLLM_ProjectTableCachedObj,
         )
@@ -250,6 +251,90 @@ async def test_tripo_forwards_stream_flag_and_returns_the_json_task(
     assert not isinstance(result, StreamingResponse)
     assert result.status_code == 200
     assert json.loads(result.body) == task
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("prefix", ["tripo", "cn.tripo"])
+@pytest.mark.parametrize("stream", [True, False])
+async def test_tripo_non_streaming_guardrail_runs_whatever_the_body_stream_says(
+    monkeypatch: pytest.MonkeyPatch, prefix: str, stream: bool
+) -> None:
+    import json
+    from typing import Final
+
+    import httpx
+    from starlette.requests import Request
+    from starlette.types import Message
+
+    import litellm
+    from litellm.integrations.custom_guardrail import CustomGuardrail
+    from litellm.llms.custom_httpx.http_handler import get_async_httpx_client
+    from litellm.proxy import proxy_server
+    from litellm.proxy.common_utils.user_api_key_cache import UserApiKeyCache
+    from litellm.proxy.pass_through_endpoints.pass_through_endpoints import resolve_pass_through_request_timeout
+    from litellm.proxy.pass_through_endpoints.passthrough_endpoint_router import PassthroughEndpointRouter
+    from litellm.proxy.utils import ProxyLogging
+    from litellm.types.guardrails import GuardrailEventHooks
+    from litellm.types.llms.custom_http import httpxSpecialProvider
+
+    class _NonStreamingRedactor(CustomGuardrail):
+        async def async_pre_call_hook(
+            self,
+            user_api_key_dict: UserAPIKeyAuth,
+            cache: DualCache,
+            data: Mapping[str, object],
+            call_type: CallTypesLiteral,
+        ) -> Mapping[str, object]:
+            return {**data, "prompt": "[REDACTED]"}
+
+    guardrail: Final = _NonStreamingRedactor(
+        guardrail_name="tripo-non-streaming", event_hook=GuardrailEventHooks.pre_call, default_on=True
+    )
+    guardrail.apply_stream_scope("non_streaming")
+    monkeypatch.setattr(litellm, "callbacks", [guardrail])
+    monkeypatch.setattr(proxy_server, "proxy_logging_obj", ProxyLogging(user_api_key_cache=UserApiKeyCache()))
+    domain: Final = "openapi.tripo3d.com" if prefix == "cn.tripo" else "openapi.tripo3d.ai"
+    router: Final = litellm.Router(model_list=[{
+        "model_name": "tripo-guardrail-test",
+        "litellm_params": {
+            "model": "tripo/task", "custom_llm_provider": "tripo", "api_key": "test-key",
+            "api_base": f"https://{domain}/v3", "use_in_pass_through": True,
+        },
+    }])
+    forwarded: Final[list[object]] = []  # mutable-ok: records the upstream body
+
+    async def receive() -> Message:
+        return {
+            "type": "http.request",
+            "body": json.dumps({"prompt": "secret", "stream": stream}).encode(),
+            "more_body": False,
+        }
+
+    def upstream(upstream_request: httpx.Request) -> httpx.Response:
+        forwarded.append(json.loads(upstream_request.content))
+        return httpx.Response(200, json={"code": 0, "data": {"task_id": "t1"}}, request=upstream_request)
+
+    handler: Final = get_async_httpx_client(
+        httpxSpecialProvider.PassThroughEndpoint,
+        params={"timeout": resolve_pass_through_request_timeout(None)},
+    )
+    client_cache: Final = litellm.in_memory_llm_clients_cache.cache_dict
+    cache_key: Final = next(key for key, value in client_cache.items() if value is handler)
+    request: Final = Request({
+        "type": "http", "method": "POST", "path": f"/{prefix}/v3/generation/text-to-model",
+        "headers": [(b"content-type", b"application/json")],
+        "query_string": b"", "scheme": "http", "server": ("test", 80),
+    }, receive=receive)
+    async with httpx.AsyncClient(transport=httpx.MockTransport(upstream)) as client:
+        monkeypatch.setitem(client_cache, cache_key, SimpleNamespace(client=client))
+        response: Final = await endpoints.tripo_proxy_route(
+            endpoint="v3/generation/text-to-model", request=request,
+            user_api_key_dict=UserAPIKeyAuth(models=["tripo-guardrail-test"]),
+            credentials_router=PassthroughEndpointRouter(llm_router_getter=lambda: router),
+        )
+
+    assert response.status_code == 200
+    assert forwarded == [{"prompt": "[REDACTED]", "stream": stream}]
 
 
 class _RejectRateLimit(CustomLogger):
