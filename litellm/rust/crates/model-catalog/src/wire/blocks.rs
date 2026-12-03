@@ -1,6 +1,7 @@
 use std::collections::BTreeMap;
 
 use litellm_cost::money::UnitPrice;
+use litellm_cost::price::OffPeakClock;
 use litellm_cost::schedule::{UtcWindow, Weekday};
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
@@ -33,6 +34,7 @@ pub struct OffPeakBlock {
     pub hours_utc: Option<UtcHours>,
     pub windows: Option<Vec<OffPeakWindow>>,
     pub weekday_timezone: Option<String>,
+    pub priced_at: Option<OffPeakClock>,
     pub prices: Vec<FlatPrice>,
 }
 
@@ -222,6 +224,7 @@ impl Reader<'_> {
                 "hours_utc" => block.hours_utc = self.utc_hours(child_path, value),
                 "windows" => block.windows = self.off_peak_windows(child_path, value),
                 "weekday_timezone" => block.weekday_timezone = self.value(child_path, value),
+                "priced_at" => block.priced_at = self.value(child_path, value),
                 _ => block
                     .prices
                     .extend(self.block_price(name, key, child_path, value)),

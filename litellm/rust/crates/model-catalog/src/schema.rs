@@ -1,6 +1,7 @@
 use std::collections::BTreeMap;
 
 use litellm_cost::money::{Multiplier, UnitPrice};
+use litellm_cost::price::OffPeakClock;
 use schemars::{JsonSchema, Schema};
 use serde_json::{Map, Value, json};
 
@@ -59,6 +60,8 @@ struct OffPeakPricing {
     hours_utc: Option<UtcHours>,
     windows: Option<Vec<OffPeakWindow>>,
     weekday_timezone: Option<String>,
+    /// The moment of a call its windows are read at, its completion unless set to `request_start`.
+    priced_at: Option<OffPeakClock>,
 }
 
 /// One tier of a context-length or result-count tiered rate.

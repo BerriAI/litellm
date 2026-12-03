@@ -92,6 +92,7 @@ impl PricedCall {
             data_residency: identity.data_residency.clone(),
             vertex_location: identity.vertex_location.as_deref().map(Into::into),
             at,
+            started_at: None,
             adjust: Some(AdjustFacts {
                 provider: Some(self.provider.as_str().into()),
                 model: None,

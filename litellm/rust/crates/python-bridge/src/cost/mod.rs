@@ -168,14 +168,15 @@ impl RustTokenUsage {
 
 #[pymethods]
 impl RustCallContext {
-    /// `at` is the aware moment the call is billed at, for off-peak windows
+    /// `at` is the aware moment the call is billed at, and `started_at` the one it started at, for off-peak windows
     #[new]
-    #[pyo3(signature = (*, service_tier, data_residency, vertex_location, at))]
+    #[pyo3(signature = (*, service_tier, data_residency, vertex_location, at, started_at))]
     fn new(
         service_tier: Option<&str>,
         data_residency: Option<&str>,
         vertex_location: Option<&str>,
         at: Timestamp,
+        started_at: Option<Timestamp>,
     ) -> Self {
         let residency = data_residency.map(str::to_lowercase);
         Self(CallContext {
@@ -192,6 +193,7 @@ impl RustCallContext {
             speed: None,
             inference_geo: None,
             at,
+            started_at,
             overlay: None,
         })
     }

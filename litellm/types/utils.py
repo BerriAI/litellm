@@ -315,12 +315,15 @@ class OffPeakPricing(TypedDict, total=False):
     applying on every day of the week; a window may wrap past midnight. windows adds
     day-of-week-qualified rules (e.g. weekend-only whole-day off-peak), matched as a union
     with hours_utc. weekday_timezone names the IANA calendar weekdays are read on, defaulting
-    to UTC. Any rate left unset falls back to the standard rate.
+    to UTC. priced_at picks the moment the windows are read at, the completion unless set to
+    request_start. A rate key may carry a prompt-token band suffix, applied like the top-level
+    bands. Any rate left unset falls back to the block's flat rate, then the standard rate.
     """
 
     hours_utc: ReadOnly[str | Sequence[str]]
     windows: ReadOnly[Sequence[OffPeakWindow]]
     weekday_timezone: ReadOnly[str]
+    priced_at: ReadOnly[Literal["completion", "request_start"]]
     input_cost_per_token: ReadOnly[float]
     output_cost_per_token: ReadOnly[float]
     output_cost_per_reasoning_token: ReadOnly[float]
