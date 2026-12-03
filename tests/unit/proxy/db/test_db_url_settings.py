@@ -1138,6 +1138,7 @@ def test_libpq_verify_ca_becomes_prisma_strict(monkeypatch):
     assert _query(os.environ["DATABASE_URL"]) == {
         "sslmode": ["require"],
         "sslaccept": ["strict"],
+        "libpq_sslmode": ["verify-ca"],
         "max_idle_connection_lifetime": ["60"],
     }
 
@@ -1157,6 +1158,12 @@ def test_sslrootcert_alone_turns_on_strict_verification(monkeypatch):
         "sslaccept": ["strict"],
         "max_idle_connection_lifetime": ["60"],
     }
+
+
+def test_libpq_verify_ca_under_a_pinned_sslaccept_stays_a_hostname_check():
+    url: Final = translate_libpq_ssl_params("postgresql://db.example.com/litellm_db?sslmode=verify-ca&sslaccept=strict")
+
+    assert _query(url) == {"sslmode": ["require"], "sslaccept": ["strict"]}
 
 
 def test_pinned_prisma_ssl_params_win_over_libpq_translation(monkeypatch):

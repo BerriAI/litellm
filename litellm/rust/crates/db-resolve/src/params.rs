@@ -20,6 +20,7 @@ pub(crate) struct Params {
     pub schema: Option<String>,
     pub sslmode: Option<String>,
     pub sslaccept: Option<String>,
+    pub libpq_sslmode: Option<String>,
     pub sslcert: Option<String>,
     pub sslrootcert: Option<String>,
     pub sslidentity: Option<String>,
@@ -53,5 +54,11 @@ impl Params {
         self.sslmode.as_deref().map_or(SslModeText::Prefer, |text| {
             text.parse().unwrap_or(SslModeText::Unknown)
         })
+    }
+
+    pub(crate) fn skips_hostname_check(&self) -> bool {
+        let kept = self.libpq_sslmode.as_deref().map(str::parse);
+        kept == Some(Ok(SslModeText::VerifyCa))
+            || (self.ssl_mode() == SslModeText::VerifyCa && self.sslaccept.is_none())
     }
 }

@@ -231,7 +231,10 @@ def translate_libpq_ssl_params(url: str, resolve_root_cert: RootCertResolver = p
     bundle down to the server's root), and either one turns on
     ``sslaccept=strict`` (chain and hostname), matching libpq where a root
     cert makes ``require`` verify. Prisma params the operator pinned
-    themselves win; anything else is left untouched.
+    themselves win; anything else is left untouched. A ``verify-ca`` the
+    operator did not override with ``sslaccept`` is kept as
+    ``libpq_sslmode=verify-ca``, which Prisma discards and the Rust pool reads
+    to check the chain without the hostname, as libpq does.
     """
     parsed: Final = urllib.parse.urlsplit(url)
     pairs: Final = tuple(urllib.parse.parse_qsl(parsed.query, keep_blank_values=True))
@@ -250,7 +253,12 @@ def translate_libpq_ssl_params(url: str, resolve_root_cert: RootCertResolver = p
         if key == "sslrootcert" and "sslcert" not in keys
     )
     strict: Final = () if "sslaccept" in keys else (("sslaccept", "strict"),)
-    query: Final = urllib.parse.urlencode(translated + root_cert + strict)
+    ca_only: Final = (
+        (("libpq_sslmode", "verify-ca"),)
+        if "sslaccept" not in keys and ("sslmode", "verify-ca") in pairs and "libpq_sslmode" not in keys
+        else ()
+    )
+    query: Final = urllib.parse.urlencode(translated + root_cert + strict + ca_only)
     return urllib.parse.urlunsplit(parsed._replace(query=query))
 
 

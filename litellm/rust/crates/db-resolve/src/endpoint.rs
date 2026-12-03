@@ -59,6 +59,7 @@ macro_rules! pinned {
 struct Tls<'a> {
     mode: SslModeText,
     strict: bool,
+    skips_hostname_check: bool,
     root_cert: Option<&'a str>,
 }
 
@@ -73,6 +74,7 @@ impl<'a> Tls<'a> {
                 .sslaccept
                 .as_deref()
                 .map_or(libpq, |accept| accept == STRICT),
+            skips_hostname_check: params.skips_hostname_check(),
             root_cert: params.sslcert.as_deref().or(params.sslrootcert.as_deref()),
         }
     }
@@ -86,7 +88,12 @@ impl<'a> Tls<'a> {
             return (SslMode::Disable, None);
         }
         if self.strict {
-            return (SslMode::VerifyFull, self.root_cert.map(PathBuf::from));
+            let verified = if self.skips_hostname_check {
+                SslMode::VerifyCa
+            } else {
+                SslMode::VerifyFull
+            };
+            return (verified, self.root_cert.map(PathBuf::from));
         }
         match self.mode {
             SslModeText::Require => (SslMode::Require, None),
