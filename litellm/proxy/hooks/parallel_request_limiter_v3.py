@@ -1164,10 +1164,11 @@ def _merge_ratelimit_statuses_into_additional_headers(
     """
     Return ``additional_headers`` extended with
     ``x-ratelimit-{descriptor_key}-{remaining|limit}-{rate_limit_type}``
-    entries. Non-mutating so callers pick their own target dict.
+    entries, the tightest remaining allowance winning when several counters share
+    a header. Non-mutating so callers pick their own target dict.
     """
     merged: Final[dict[str, object]] = dict(additional_headers)
-    for status in statuses:
+    for status in sorted(statuses, key=lambda status: status["limit_remaining"], reverse=True):
         prefix = f"x-ratelimit-{status['descriptor_key']}"
         merged[f"{prefix}-remaining-{status['rate_limit_type']}"] = status["limit_remaining"]
         merged[f"{prefix}-limit-{status['rate_limit_type']}"] = status["current_limit"]
