@@ -5982,7 +5982,7 @@ def connected_model_entry(monkeypatch: pytest.MonkeyPatch, rust_auth_stores: Rus
                     "approved_config_digest": "startup",
                     "user_id": user["user_id"],
                     "team_id": team["team_id"],
-                    "scopes": ["models:read", "models:invoke"],
+                    "scopes": ["models:read", "models:invoke", "mcp:read"],
                 }
             raise AssertionError(sql)
 
@@ -6035,8 +6035,9 @@ def connected_model_entry(monkeypatch: pytest.MonkeyPatch, rust_auth_stores: Rus
         }
         rust_auth_stores.user.writer = {user["user_id"]: dict(user)}
 
-    def request(model=None):
-        method, path = ("GET", "/v1/models") if model is None else ("POST", "/v1/chat/completions")
+    def request(model=None, *, path=None, query=b""):
+        method = "GET" if model is None else "POST"
+        path = path or ("/v1/models" if model is None else "/v1/chat/completions")
         token = "llmca_at_" + "A" * 43
         proof = jwt.encode(
             {
@@ -6059,7 +6060,7 @@ def connected_model_entry(monkeypatch: pytest.MonkeyPatch, rust_auth_stores: Rus
                 "type": "http",
                 "method": method,
                 "path": path,
-                "query_string": b"",
+                "query_string": query,
                 "headers": [
                     (b"authorization", f"DPoP {token}".encode()),
                     (b"dpop", proof.encode()),
@@ -6225,6 +6226,54 @@ async def test_connected_entry_does_not_inherit_cached_access_group_rule(
     assert {row["id"] for row in listed["data"]} == {"first", "shortcut"}
     with pytest.raises(ConnectedAdmissionError, match="gateway_permission_denied"):
         await user_api_key_auth(entry.request("second"))
+
+
+@pytest.mark.asyncio
+async def test_connected_mcp_listing_uses_live_team_permission_with_model_config(
+    connected_model_entry, monkeypatch: pytest.MonkeyPatch, rust_auth_stores: RustAuthStores
+):
+    from mcp.types import Tool
+
+    from litellm.proxy import proxy_server
+    from litellm.proxy._types import LiteLLM_ObjectPermissionTable
+    from litellm.proxy.auth.connected_app_admission import ConnectedAdmissionError
+    from litellm.proxy.mcp_server import rest_endpoints
+    from litellm.types.mcp import MCPTransport
+    from litellm.types.mcp_server.mcp_server_manager import MCPServer
+
+    entry = connected_model_entry
+    entry.team.update(metadata={"model_config": {"model": "override"}}, object_permission_id="team-grant")
+    entry.publish()
+    rust_auth_stores.object_permission.writer = {
+        "team-grant": LiteLLM_ObjectPermissionTable(object_permission_id="team-grant", mcp_servers=["connected-server"])
+    }
+    monkeypatch.setitem(proxy_server.general_settings, "supported_db_objects", [])
+    manager = rest_endpoints.global_mcp_server_manager
+    server = MCPServer(
+        server_id="connected-server",
+        name="connected-server",
+        server_name="connected-server",
+        transport=MCPTransport.http,
+        available_on_public_internet=True,
+    )
+    monkeypatch.setitem(manager.registry, server.server_id, server)
+    upstream = AsyncMock(return_value=[Tool(name="lookup", inputSchema={"type": "object"})])
+    monkeypatch.setattr(manager, "get_tools_from_server", upstream)
+
+    async def list_tools():
+        request = entry.request(path="/mcp-rest/tools/list", query=b"server_id=connected-server")
+        auth = await user_api_key_auth(request)
+        return await rest_endpoints.list_tool_rest_api(request, auth, server_id=server.server_id)
+
+    listed = await list_tools()
+    assert listed["error"] is None
+    assert [tool["name"] for tool in listed["tools"]] == ["lookup"]
+
+    rust_auth_stores.object_permission.writer.clear()
+    with pytest.raises(ConnectedAdmissionError, match="gateway_policy_unavailable"):
+        await list_tools()
+    upstream.assert_awaited_once()
+    assert len(entry.claims) == 2
 
 
 @pytest.mark.asyncio

@@ -3909,28 +3909,19 @@ class MCPRequestHandler:
 
         # A team's organization_id can point at a deleted or not-yet-synced row; get_org_object raises
         # OrganizationNotFoundError for that. That is a determinate ABSENCE (no ceiling), handled below.
+        strict: Final = user_api_key_auth.mcp_explicit_grants_only and user_api_key_auth.requires_fresh_policy
         try:
-            if user_api_key_auth.mcp_explicit_grants_only and user_api_key_auth.requires_fresh_policy:
-                from litellm.proxy.auth.connected_app_oauth import repository
-
-                async with repository().transaction() as tx:
-                    primary_org: Final = await tx.litellm_organizationtable.find_unique(
-                        where={"organization_id": user_api_key_auth.org_id}
-                    )
-                if primary_org is None:
-                    raise UnloadableEntitlementError("MCP organization policy is unavailable")
-                return await MCPRequestHandler._load_org_permission(
-                    user_api_key_auth, prisma_client, primary_org.object_permission_id
-                )
-            else:
-                org_obj: Final = await get_org_object(
-                    org_id=user_api_key_auth.org_id,
-                    prisma_client=prisma_client,
-                    user_api_key_cache=user_api_key_cache,
-                    parent_otel_span=user_api_key_auth.parent_otel_span,
-                    proxy_logging_obj=proxy_logging_obj,
-                )
+            org_obj: Final = await get_org_object(
+                org_id=user_api_key_auth.org_id,
+                prisma_client=prisma_client,
+                user_api_key_cache=user_api_key_cache,
+                parent_otel_span=user_api_key_auth.parent_otel_span,
+                proxy_logging_obj=proxy_logging_obj,
+                check_db_only=strict,
+            )
         except OrganizationNotFoundError as e:
+            if strict:
+                raise UnloadableEntitlementError("MCP organization policy is unavailable") from e
             # CONFIRMED absent: places no ceiling. Every OTHER exception propagates as an unresolvable
             # ceiling (denies for a keyless source, fail-open for a key); catching bare Exception here
             # would treat a DB outage as "no org" and silently drop a real ceiling for its duration.

@@ -28,7 +28,6 @@ from litellm.exceptions import (
 from litellm.litellm_core_utils.core_helpers import unpackable_mapping
 from litellm.litellm_core_utils.llm_cost_calc.guardrail_cost import is_str_keyed_dict
 from litellm.proxy._types import (
-    LiteLLM_ObjectPermissionTable,
     LitellmUserRoles,
     UserAPIKeyAuth,
     user_api_key_has_admin_view,
@@ -669,20 +668,12 @@ if MCP_AVAILABLE:
 
     async def _rest_allowed_servers(request: Request, auth: UserAPIKeyAuth) -> Collection[str]:
         if connected_resource_decision(request) is not None:
-            if auth.object_permission_id is not None:
-                from litellm.proxy.auth.connected_app_oauth import repository
-
-                async with repository().transaction() as tx:
-                    permission: Final = await tx.litellm_objectpermissiontable.find_unique(
-                        where={"object_permission_id": auth.object_permission_id}
-                    )
-                if permission is None:
-                    raise ConnectedAdmissionError("gateway_policy_unavailable", 503)
-                connected_auth: Final = auth
-                connected_auth.object_permission = LiteLLM_ObjectPermissionTable.model_validate(
-                    permission, from_attributes=True
-                )
             try:
+                if auth.object_permission_id is not None:
+                    permission: Final = await MCPRequestHandler.key_object_permission_hydrated(auth)
+                    if permission is None:
+                        raise ConnectedAdmissionError("gateway_policy_unavailable", 503)
+                    auth.object_permission = permission
                 access: Final = await MCPRequestHandler.get_mcp_server_access(auth, require_readable_team_policy=True)
             except Exception as exc:
                 raise ConnectedAdmissionError("gateway_policy_unavailable", 503) from exc
