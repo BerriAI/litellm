@@ -140,7 +140,7 @@ def test_non_gemini_response_keeps_original_bytes_and_mpeg_content_type() -> Non
     assert response.response.headers["content-type"] == "audio/mpeg"
 
 
-def _bridge_request_with_instructions(instructions: object, custom_llm_provider: str, model: str) -> dict:
+def _bridge_request_with_instructions(instructions: object, custom_llm_provider: str, model: str) -> dict[str, object]:
     return SpeechToCompletionBridgeTransformationHandler().transform_request(
         model=model,
         input="Hello from LiteLLM",
