@@ -51746,6 +51746,22 @@
         "supports_response_schema": true,
         "supports_vision": false
     },
+    "scx-ai/GLM-5.4": {
+        "cache_read_input_token_cost": 2.6e-07,
+        "input_cost_per_token": 1.4e-06,
+        "litellm_provider": "scx-ai",
+        "max_input_tokens": 1048576,
+        "max_output_tokens": 131072,
+        "mode": "chat",
+        "output_cost_per_token": 4.4e-06,
+        "source": "https://scx.ai/models/glm-5-4",
+        "supports_function_calling": true,
+        "supports_prompt_caching": true,
+        "supports_reasoning": true,
+        "supports_response_schema": true,
+        "supports_tool_choice": true,
+        "supports_vision": true
+    },
     "scx-ai/Kimi-K3": {
         "cache_read_input_token_cost": 2.8e-07,
         "input_cost_per_token": 2.83e-06,
