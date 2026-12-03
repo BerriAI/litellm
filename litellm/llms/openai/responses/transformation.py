@@ -478,7 +478,7 @@ class OpenAIResponsesAPIConfig(BaseResponsesAPIConfig):
 
     @staticmethod
     def supports_reasoning_param(model: str) -> bool:
-        from litellm.utils import get_model_info_helper
+        from litellm.utils import catalog_with_runtime_registrations, get_model_info_helper
 
         try:
             info: Final = get_model_info_helper(
@@ -489,7 +489,12 @@ class OpenAIResponsesAPIConfig(BaseResponsesAPIConfig):
         declared: Final = info.get("supports_reasoning")
         if declared is not None:
             return declared
-        return info["key"] in _bundled_openai_reasoning_models()
+        if info["key"] in _bundled_openai_reasoning_models():
+            return True
+        # A Router writes a cost map row for every deployment, so an unlisted custom model resolves here with a
+        # row that says nothing about reasoning. Only a row the catalog or register_model wrote means the model
+        # is known not to reason. A row from the Router alone is still an unknown model, so it is not refused.
+        return info["key"] not in catalog_with_runtime_registrations()
 
     @staticmethod
     def _is_known_non_reasoning_model(model: str) -> bool:

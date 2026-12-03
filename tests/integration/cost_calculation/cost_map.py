@@ -882,11 +882,6 @@ COST_MAP_ENTRIES: Final[dict[str, dict[str, JsonValue]]] = {
         "input_cost_per_image_token": 2.2e-06,
         "output_cost_per_image_token": 5.1e-06,
     },
-    "1024-x-1024/imagen-next": {
-        "litellm_provider": "vertex_ai-image-models",
-        "mode": "image_generation",
-        "output_cost_per_image": 0.05,
-    },
     "amazon.nova-canvas-next": {
         "litellm_provider": "bedrock",
         "mode": "image_generation",
@@ -1937,6 +1932,7 @@ COST_MAP_ENTRIES: Final[dict[str, dict[str, JsonValue]]] = {
         "cache_read_input_token_cost_flex": 6.5e-09,
         "cache_creation_input_token_cost": 1.625e-07,
         "cache_creation_input_token_cost_flex": 8.125e-08,
+        "cache_creation_input_token_cost_above_12hr": 3.25e-07,
         "cache_creation_input_token_cost_above_272k_tokens": 3.25e-07,
         "cache_creation_input_token_cost_above_272k_tokens_flex": 1.625e-07,
         "input_cost_per_token": 1.3e-07,
