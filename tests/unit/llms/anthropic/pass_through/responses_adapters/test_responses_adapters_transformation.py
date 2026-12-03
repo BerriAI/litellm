@@ -1233,6 +1233,10 @@ class TestTranslateThinkingToReasoning:
         assert result == {"effort": "minimal"}
         assert result is not None and "summary" not in result
 
+    def test_nan_budget_reads_like_a_missing_one(self) -> None:
+        nan_budget: Final = _ADAPTER.translate_thinking_to_reasoning({"type": "enabled", "budget_tokens": float("nan")})
+        assert nan_budget == _ADAPTER.translate_thinking_to_reasoning({"type": "enabled"})
+
     def test_summary_added_when_auto_summary_enabled(self):
         """When reasoning_auto_summary is True, summary='detailed' is included."""
         import litellm
@@ -1331,7 +1335,7 @@ _MEDIUM_BUDGET: Final = {"type": "enabled", "budget_tokens": DEFAULT_REASONING_E
             {"type": "between_tools"},
             None,
             _TOOL_CALL_TURNS,
-            {"effort": "medium", "summary": "auto"},
+            {"effort": "high", "summary": "auto"},
             id="between-default",
         ),
         pytest.param(
@@ -1351,8 +1355,10 @@ _MEDIUM_BUDGET: Final = {"type": "enabled", "budget_tokens": DEFAULT_REASONING_E
         pytest.param(None, {"effort": "low"}, _FRESH_TURN, {"effort": "low"}, id="output-effort-alone"),
         pytest.param({"type": "future"}, {"effort": "low"}, _FRESH_TURN, {"effort": "low"}, id="unknown-type-effort"),
         pytest.param({"type": "adaptive"}, {"effort": "xhigh"}, _FRESH_TURN, {"effort": "xhigh"}, id="adaptive-effort"),
-        pytest.param({"type": "adaptive"}, None, _FRESH_TURN, {"effort": "medium"}, id="adaptive-default"),
-        pytest.param(_LOW_BUDGET, {"effort": "high"}, _FRESH_TURN, {"effort": "low"}, id="enabled-budget-wins"),
+        pytest.param({"type": "adaptive"}, None, _FRESH_TURN, {"effort": "high"}, id="adaptive-default"),
+        pytest.param(
+            _LOW_BUDGET, {"effort": "high"}, _FRESH_TURN, {"effort": "high"}, id="enabled-stronger-effort-wins"
+        ),
         pytest.param(_MEDIUM_BUDGET, {"effort": "low"}, _FRESH_TURN, {"effort": "low"}, id="enabled-lower-effort-wins"),
         pytest.param(
             _MEDIUM_BUDGET,
@@ -1385,29 +1391,29 @@ def test_translate_request_turns_thinking_and_output_effort_into_reasoning(
             False,
             {"type": "adaptive", "display": "summarized"},
             None,
-            {"effort": "medium", "summary": "auto"},
+            {"effort": "high", "summary": "auto"},
             id="summarized",
         ),
         pytest.param(
             False,
             {"type": "adaptive", "display": "updates"},
             None,
-            {"effort": "medium", "summary": "auto"},
+            {"effort": "high", "summary": "auto"},
             id="updates",
         ),
         pytest.param(
             False, {**_LOW_BUDGET, "display": "summarized"}, None, {"effort": "low", "summary": "auto"}, id="enabled"
         ),
-        pytest.param(True, {"type": "adaptive", "display": "omitted"}, None, {"effort": "medium"}, id="omitted"),
+        pytest.param(True, {"type": "adaptive", "display": "omitted"}, None, {"effort": "high"}, id="omitted"),
         pytest.param(
             True,
             {"type": "adaptive", "summary": "detailed", "display": "summarized"},
             None,
-            {"effort": "medium", "summary": "detailed"},
+            {"effort": "high", "summary": "detailed"},
             id="summary-beats-display",
         ),
-        pytest.param(True, {"type": "adaptive"}, None, {"effort": "medium", "summary": "detailed"}, id="auto-summary"),
-        pytest.param(False, {"type": "adaptive"}, None, {"effort": "medium"}, id="no-summary-asked"),
+        pytest.param(True, {"type": "adaptive"}, None, {"effort": "high", "summary": "detailed"}, id="auto-summary"),
+        pytest.param(False, {"type": "adaptive"}, None, {"effort": "high"}, id="no-summary-asked"),
         pytest.param(True, None, {"effort": "low"}, {"effort": "low", "summary": "detailed"}, id="output-effort-alone"),
         pytest.param(True, {"type": "disabled", "display": "summarized"}, None, {"effort": "none"}, id="disabled"),
         pytest.param(
