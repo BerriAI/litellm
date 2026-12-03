@@ -123,6 +123,7 @@ from litellm.litellm_core_utils.prompt_templates.chat_template_tools import (
     ChatTemplateToolSection,
     chat_template_tool_choice_tokens,
     chat_template_tool_section,
+    served_by_xai,
 )
 from litellm.litellm_core_utils.routing_common_utils import (
     deployments_the_caller_may_use,
@@ -16442,6 +16443,20 @@ def _xai_tool_choice_off_xai(
     )
 
 
+def _host_omits_tools(
+    tool_section: ChatTemplateToolSection | None, served_model: str | None, tool_choice: object
+) -> bool:
+    if tool_section is None or not tool_section.off_xai_omits_tools_on_tool_choice_none:
+        return False
+    if served_model is None or served_by_xai(served_model):
+        return False
+    match tool_choice:
+        case "none" | {"type": "none"}:
+            return True
+        case _:
+            return False
+
+
 def _serves_native_responses(
     deployment: _TokenCountDeployment, request_model: str, responses_request: Mapping[str, object]
 ) -> bool:
@@ -16865,6 +16880,10 @@ async def _count_request_tokens(
         )
         else None
     )
+    host_omits_tools: Final = _host_omits_tools(
+        tool_section, _deployment_served_model(deployment_view, request.model, responses_request), request.tool_choice
+    )
+    counted_carries_tools: Final = provider_carries_tools and not host_omits_tools
     chat_params: Final[Mapping[str, JsonValue]] = (
         chat_count.params
         if chat_count is not None
@@ -16905,7 +16924,13 @@ async def _count_request_tokens(
                 contents=None if prompt_as_message else contents,
                 deployment=count_deployment,
                 request_model=request.model,
-                tools=request_tools if chat_count is None else [dict(tool) for tool in chat_count.tools or ()] or None,
+                tools=(
+                    None
+                    if host_omits_tools
+                    else request_tools
+                    if chat_count is None
+                    else [dict(tool) for tool in chat_count.tools or ()] or None
+                ),
                 system=(
                     system_without_claude_code_billing_header(inference_system)
                     if messages_format == "anthropic"
@@ -16926,8 +16951,8 @@ async def _count_request_tokens(
             added_framing=(
                 0
                 if provider_counter.includes_framing
-                else settings.hidden_prompt_tokens(carries_tools=provider_carries_tools, responses_api=native_responses)
-                + (chat_template_tool_choice_count(template_model, sent_tool_choice) if provider_carries_tools else 0)
+                else settings.hidden_prompt_tokens(carries_tools=counted_carries_tools, responses_api=native_responses)
+                + (chat_template_tool_choice_count(template_model, sent_tool_choice) if counted_carries_tools else 0)
             ),
             forwards_request_fields=(context_edits is not None and edited_request is None)
             or bool(forwarded_count_options),

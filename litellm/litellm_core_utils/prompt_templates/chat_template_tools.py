@@ -24,6 +24,8 @@ class ChatTemplateToolSection:
     render_tool_schemas: Callable[[Sequence[Mapping[str, object]]], str]
     renders_strict_only_when_true: bool = False
     xai_tool_choice_tokens: ToolChoiceTokens | None = None
+    off_xai_renders_function_call_markup: bool = False
+    off_xai_omits_tools_on_tool_choice_none: bool = False
 
 
 def _json_line_tool_schemas(functions: Sequence[Mapping[str, object]]) -> str:
@@ -60,6 +62,8 @@ _TOOL_SECTIONS: Final = (
             _compact_json_line_tool_schemas,
             renders_strict_only_when_true=True,
             xai_tool_choice_tokens=_XAI_GROK_TOOL_CHOICE_TOKENS,
+            off_xai_renders_function_call_markup=True,
+            off_xai_omits_tools_on_tool_choice_none=True,
         ),
     ),
     (
@@ -81,5 +85,9 @@ def chat_template_tool_section(model: str | None) -> ChatTemplateToolSection | N
     return next((section for pattern, section in _TOOL_SECTIONS if pattern.search(model)), None)
 
 
+def served_by_xai(model: str) -> bool:
+    return _SERVED_BY_XAI.match(model) is not None
+
+
 def chat_template_tool_choice_tokens(model: str, section: ChatTemplateToolSection) -> ToolChoiceTokens | None:
-    return section.xai_tool_choice_tokens if _SERVED_BY_XAI.match(model) else None
+    return section.xai_tool_choice_tokens if served_by_xai(model) else None

@@ -9209,6 +9209,55 @@ async def test_xai_provider_count_adds_the_tool_choice_tokens_only_when_xai_serv
     assert sdk_added > 0
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("route_count", "tool_choice"),
+    [
+        (lambda choice: _utils_route_count(choice, call_endpoint=True), "none"),
+        (_messages_route_count, {"type": "none"}),
+    ],
+    ids=["utils", "messages"],
+)
+@pytest.mark.parametrize(
+    ("deployment", "host_drops_tools"),
+    [
+        (
+            {
+                **_AZURE_GROK,
+                "model_info": {"token_count_model": {"model": "grok-4-1-fast-reasoning", "litellm_provider": "xai"}},
+            },
+            True,
+        ),
+        ({"litellm_params": {"model": "xai/grok-4.3", "api_key": "xai-deployment-key"}}, False),
+    ],
+    ids=["azure", "xai"],
+)
+async def test_tool_choice_none_counts_without_tools_only_where_the_host_drops_them(
+    monkeypatch: pytest.MonkeyPatch,
+    route_count: Callable[[Mapping[str, JsonValue]], Coroutine[None, None, int]],
+    tool_choice: JsonValue,
+    deployment: Mapping[str, object],
+    host_drops_tools: bool,
+) -> None:
+    monkeypatch.setenv("XAI_API_KEY", "xai-env-key")
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    monkeypatch.setattr(
+        litellm.proxy.proxy_server, "llm_router", Router(model_list=[{**deployment, "model_name": "no-count-api"}])
+    )
+    monkeypatch.setattr(litellm.proxy.proxy_server, "proxy_config", litellm.proxy.proxy_server.ProxyConfig())
+    served_model: Final = deployment["litellm_params"]
+    assert isinstance(served_model, dict)
+    framing: Final = _cost_map_framing(served_model["model"])
+
+    with respx.mock:
+        route: Final = respx.post("https://api.x.ai/v1/tokenize-text").mock(return_value=_xai_token_ids(11))
+        counted: Final = await route_count({"tool_choice": tool_choice})
+
+    sent_tools: Final = "get_weather" in json.loads(route.calls.last.request.content)["text"]
+    assert sent_tools is not host_drops_tools
+    assert (counted == 11 + framing) is host_drops_tools
+
+
 def _litellm_warnings(caplog: pytest.LogCaptureFixture) -> tuple[str, ...]:
     return tuple(record.getMessage() for record in caplog.records if record.name == verbose_logger.name)
 

@@ -204,6 +204,63 @@ async def test_tools_go_to_xai_as_the_models_chat_template_renders_them(model: s
     assert xai.texts == (f"{rendered_tool}\nHuman: price?<|separator|>\n\n",)
 
 
+TOOL_CALL_HISTORY: Final = [
+    {"role": "user", "content": "Weather in Paris and Oslo?"},
+    {
+        "role": "assistant",
+        "content": "Checking.",
+        "tool_calls": [
+            {
+                "id": "c1",
+                "type": "function",
+                "function": {"name": "get_weather", "arguments": '{"city": "Paris", "days": [1, 2]}'},
+            },
+            {"id": "c2", "type": "function", "function": {"name": "get_weather", "arguments": "not json"}},
+        ],
+    },
+    {"role": "tool", "tool_call_id": "c1", "content": "18C"},
+    {"role": "tool", "tool_call_id": "c2", "content": "9C"},
+]
+
+
+@pytest.mark.parametrize(
+    ("deployment", "rendered_history"),
+    [
+        (
+            AZURE_DEPLOYMENT,
+            "Assistant: Checking.\n"
+            '<xai:function_call name="get_weather">\n'
+            '<parameter name="city">Paris</parameter>\n'
+            '<parameter name="days">[1,2]</parameter>\n'
+            "</xai:function_call>\n"
+            '<xai:function_call name="get_weather">\n'
+            "</xai:function_call><|separator|>\n\n"
+            "Human: 18C<|separator|>\n\n"
+            "Human: 9C<|separator|>\n\n",
+        ),
+        (
+            {"litellm_params": {"model": "xai/grok-4-1-fast-reasoning", "api_key": "xai-deployment-key"}},
+            'Assistant: Checking.\nget_weather({"city": "Paris", "days": [1, 2]})\n'
+            "get_weather(not json)<|separator|>\n\n"
+            "Human: 18C\n9C<|separator|>\n\n",
+        ),
+    ],
+    ids=["azure_renders_function_call_markup", "xai_renders_plain_calls"],
+)
+@pytest.mark.asyncio
+async def test_tool_call_history_goes_to_xai_as_the_serving_host_renders_it(
+    monkeypatch: pytest.MonkeyPatch, deployment: Mapping[str, object], rendered_history: str
+) -> None:
+    monkeypatch.setenv("XAI_API_KEY", "xai-env-key")
+    xai: Final = _XAI(_tokens(9))
+
+    await _counter(xai).count_tokens(
+        model_to_use="xai/grok-4-1-fast-reasoning", messages=TOOL_CALL_HISTORY, contents=None, deployment=deployment
+    )
+
+    assert xai.texts == ("Human: Weather in Paris and Oslo?<|separator|>\n\n" + rendered_history,)
+
+
 @pytest.mark.parametrize(
     "deployment",
     [

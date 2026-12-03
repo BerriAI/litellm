@@ -1,6 +1,6 @@
 import copy
 import json
-from collections.abc import AsyncIterator, Iterable, Mapping, Sequence
+from collections.abc import AsyncIterator, Callable, Iterable, Mapping, Sequence
 from itertools import groupby
 from types import MappingProxyType
 from typing import ClassVar, Final, Literal, TypeAlias
@@ -64,12 +64,11 @@ class _Message(_Strict):
     def label(self) -> str:
         return _ROLE_LABELS.get(self.role, "Human")
 
-    @property
-    def text(self) -> str:
+    def text(self, render_call: Callable[[_Function], str]) -> str:
         content: Final = (
             self.content if isinstance(self.content, str) else "\n".join(part.text for part in self.content or ())
         )
-        calls: Final = (f"{call.function.name}({call.function.arguments})" for call in self.tool_calls or ())
+        calls: Final = (render_call(call.function) for call in self.tool_calls or ())
         return "\n".join(filter(None, (content.strip(), *calls)))
 
 
@@ -101,10 +100,38 @@ _STRUCTURED_OUTPUT: Final[TypeAdapter[_StructuredOutput]] = TypeAdapter(
     _StructuredOutput, config=ConfigDict(hide_input_in_errors=True)
 )
 _LITELLM_PARAMS: Final = TypeAdapter(Mapping[str, object], config=ConfigDict(hide_input_in_errors=True))
+_CALL_ARGUMENTS: Final = TypeAdapter(Mapping[str, JsonValue], config=ConfigDict(hide_input_in_errors=True))
 
 
-def _turn(label: str, messages: Iterable[_Message]) -> str:
-    return f"{label}: " + "\n".join(message.text for message in messages) + _SEPARATOR
+def _plain_call(function: _Function) -> str:
+    return f"{function.name}({function.arguments})"
+
+
+def _call_arguments(arguments: str) -> Mapping[str, JsonValue]:
+    try:
+        return _CALL_ARGUMENTS.validate_json(arguments)
+    except ValidationError:
+        return {}
+
+
+def _parameter_value(value: JsonValue) -> str:
+    return value if isinstance(value, str) else json.dumps(value, ensure_ascii=False, separators=(",", ":"))
+
+
+def _function_call_markup(function: _Function) -> str:
+    parameters: Final = "".join(
+        f'<parameter name="{name}">{_parameter_value(value)}</parameter>\n'
+        for name, value in _call_arguments(function.arguments).items()
+    )
+    return f'<xai:function_call name="{function.name}">\n{parameters}</xai:function_call>'
+
+
+def _turn(label: str, messages: Iterable[_Message], render_call: Callable[[_Function], str]) -> str:
+    return f"{label}: " + "\n".join(message.text(render_call) for message in messages) + _SEPARATOR
+
+
+def _turn_key(index: int, message: _Message, separate_tool_turns: bool) -> tuple[str, int]:
+    return message.label, index if separate_tool_turns and message.role == "tool" else -1
 
 
 def _tool_text(tools: Sequence[Mapping[str, object]] | None, tool_section: ChatTemplateToolSection | None) -> str:
@@ -120,12 +147,15 @@ def rendered_grok_prompt(
     messages: Sequence[Mapping[str, object]],
     tools: Sequence[Mapping[str, object]] | None,
     tool_section: ChatTemplateToolSection | None = None,
+    function_call_markup: bool = False,
 ) -> str | None:
     try:
         parsed: Final = _MESSAGES.validate_python(messages)
     except ValidationError:
         return None
-    turns: Final = (_turn(label, grouped) for label, grouped in groupby(parsed, key=lambda message: message.label))
+    render_call: Final = _function_call_markup if function_call_markup else _plain_call
+    grouped: Final = groupby(enumerate(parsed), key=lambda item: _turn_key(*item, function_call_markup))
+    turns: Final = (_turn(label, (message for _, message in items), render_call) for (label, _), items in grouped)
     return _tool_text(tools, tool_section) + "".join(turns)
 
 
@@ -245,15 +275,22 @@ class XAITokenCounter(BaseTokenCounter):
         if not messages or contents:
             return None
         model: Final = model_to_use.removeprefix(f"{LlmProviders.XAI.value}/")
+        litellm_params: Final = _LITELLM_PARAMS.validate_python((deployment or {}).get("litellm_params") or {})
+        xai_deployment: Final = _is_xai_deployment(litellm_params)
+        tool_section: Final = chat_template_tool_section(model)
+        function_call_markup: Final = (
+            deployment is not None
+            and not xai_deployment
+            and tool_section is not None
+            and tool_section.off_xai_renders_function_call_markup
+        )
         shaped: Final = _openai_shape(model, messages, tools, system, messages_format)
-        prompt: Final = None if shaped is None else rendered_grok_prompt(*shaped, chat_template_tool_section(model))
+        prompt: Final = None if shaped is None else rendered_grok_prompt(*shaped, tool_section, function_call_markup)
         if not prompt:
             return None
         schema_text, instruction_tokens = _structured_output(
             output_format if output_format is not None else chat_params.get("response_format")
         )
-        litellm_params: Final = _LITELLM_PARAMS.validate_python((deployment or {}).get("litellm_params") or {})
-        xai_deployment: Final = _is_xai_deployment(litellm_params)
         credentials: Final[Mapping[str, object]] = litellm_params if xai_deployment else {}
         api_key: Final = XAIModelInfo.get_api_key(_non_blank(credentials.get("api_key")))
         if api_key is None and xai_deployment:
