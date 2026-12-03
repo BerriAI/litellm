@@ -15,7 +15,7 @@ import httpx
 from pydantic import TypeAdapter, ValidationError
 
 import litellm
-from litellm.constants import GEMINI_FILE_INSPECTION_KEYS, OPENAI_SYSTEM_MESSAGES_FIRST_PROVIDERS
+from litellm.constants import OPENAI_SYSTEM_MESSAGES_FIRST_PROVIDERS
 from litellm.litellm_core_utils.core_helpers import as_str_mapping, map_finish_reason
 from litellm.litellm_core_utils.llm_response_utils.convert_dict_to_response import (
     extract_reasoning_content,
@@ -301,7 +301,7 @@ class OpenAIGPTConfig(BaseLLMModelInfo, BaseConfig):
         self,
         content_item: OpenAIMessageContentListBlock,
     ) -> OpenAIMessageContentListBlock:
-        litellm_specific_params: Final = {"format", "video_metadata", *GEMINI_FILE_INSPECTION_KEYS}
+        litellm_specific_params: Final = {"format"}
         if content_item.get("type") == "image_url":
             content_item = cast(ChatCompletionImageObject, content_item)
             if isinstance(content_item["image_url"], str):
@@ -326,25 +326,8 @@ class OpenAIGPTConfig(BaseLLMModelInfo, BaseConfig):
                 **{k: v for k, v in file_obj.items() if k not in litellm_specific_params}
             )
             content_item["file"] = new_file_obj
-        elif content_item.get("type") == "input_audio":
-            return self._audio_item_for_openai(content_item)
 
         return content_item
-
-    @staticmethod
-    def _audio_item_for_openai(content_item: OpenAIMessageContentListBlock) -> OpenAIMessageContentListBlock:
-        input_audio: Final = as_str_mapping(content_item.get("input_audio"))
-        return cast(  # cast-ok: the same input_audio part without the Gemini-only audio slice
-            OpenAIMessageContentListBlock,
-            {
-                **{key: value for key, value in content_item.items() if key != "audio_metadata"},
-                **(
-                    {"input_audio": {key: value for key, value in input_audio.items() if key != "audio_metadata"}}
-                    if input_audio is not None
-                    else {}
-                ),
-            },
-        )
 
     def _transform_content_item(
         self,
