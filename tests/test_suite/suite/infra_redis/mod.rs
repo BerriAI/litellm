@@ -15,6 +15,7 @@ pub(crate) mod mcp;
 mod p5_oauth_tokens;
 mod sandbox_cache;
 mod session_summary;
+mod shadow_stage;
 mod sessions;
 mod smart_adaptive_session;
 mod smart_affinity;
