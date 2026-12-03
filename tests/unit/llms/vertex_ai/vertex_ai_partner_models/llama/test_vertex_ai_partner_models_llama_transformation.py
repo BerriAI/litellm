@@ -1,4 +1,5 @@
 import json
+from typing import Final
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import httpx
@@ -141,9 +142,11 @@ class TestVertexAILlama3Config:
         ("error_code", "expected_status"),
         [(400, 400), (429, 429), (503, 503), (200, 500), ("400", 500), (None, 500)],
     )
-    def test_transform_response_raises_provider_error_sent_with_http_200(self, error_code, expected_status):
-        provider_message = "Requested token count exceeds the model's maximum context length of 1048576 tokens."
-        raw_response = httpx.Response(
+    def test_transform_response_raises_provider_error_sent_with_http_200(
+        self, error_code: object, expected_status: int
+    ) -> None:
+        provider_message: Final = "Requested token count exceeds the model's maximum context length of 1048576 tokens."
+        raw_response: Final = httpx.Response(
             status_code=200,
             json={
                 "code": error_code,
@@ -175,8 +178,8 @@ class TestVertexAILlama3Config:
         assert provider_message in exc_info.value.message
         assert exc_info.value.headers["x-vertex-ai-llm-request-type"] == "shared"
 
-    def test_transform_response_returns_completion_sent_with_http_200(self):
-        raw_response = httpx.Response(
+    def test_transform_response_returns_completion_sent_with_http_200(self) -> None:
+        raw_response: Final = httpx.Response(
             status_code=200,
             json={
                 "id": "chatcmpl-1",
@@ -189,7 +192,7 @@ class TestVertexAILlama3Config:
             request=httpx.Request("POST", "https://aiplatform.googleapis.com/v1/chat/completions"),
         )
 
-        response = VertexAILlama3Config().transform_response(
+        response: Final = VertexAILlama3Config().transform_response(
             model="deepseek-ai/deepseek-v4.1-flash-maas",
             raw_response=raw_response,
             model_response=ModelResponse(),
