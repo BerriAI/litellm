@@ -38,6 +38,7 @@ mod schema;
 mod schema_admin;
 mod schema_init;
 mod schema_p8;
+mod shadow_eval_runs;
 mod scim;
 mod snapshot;
 mod snapshot_p3;

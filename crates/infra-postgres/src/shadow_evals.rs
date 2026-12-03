@@ -8,12 +8,11 @@ use jiff::civil::Date;
 use litellm_domain::ids::{ModelGroupId, OrgId, ShadowEvalJobId, UserId};
 use litellm_domain::limits::account::{AccountKey, account_id};
 use litellm_domain::limits::{BudgetPeriod, LimitScope, ScopeKind};
-use litellm_domain::smart_routing::profile::{
-    ReferenceRole, RouterKind, RouterProfileConfig,
-};
+use litellm_domain::smart_routing::profile::{ReferenceRole, RouterKind, RouterProfileConfig};
+use litellm_ports::jobs::{JobError, LeaderLease};
 use litellm_ports::shadow_evals::{
-    JobVisibility, LegFunnel, LegOutcomes, LegRow, NewJob, RouterFacts, ShadowEvalAdminRepo,
-    ShadowEvalStoreError, Target, TargetKind,
+    ActiveLeg, JobVisibility, LegFunnel, LegOutcomes, LegRow, NewAttempt, NewJob, RouterFacts,
+    ShadowEvalAdminRepo, ShadowEvalRunRepo, ShadowEvalStoreError, Target, TargetKind,
 };
 use litellm_ports::tenancy::AuditEntry;
 use sqlx::PgPool;
@@ -146,24 +145,27 @@ impl ShadowEvalAdminRepo for PgShadowEvalAdminRepo {
     async fn target_orgs(&self, target: Target) -> Result<Vec<OrgId>, ShadowEvalStoreError> {
         let id = to_uuid(target.id);
         let orgs: Vec<Uuid> = match target.kind {
-            TargetKind::Key => sqlx::query_scalar!(
-                r#"SELECT org_id AS "org_id!" FROM api_keys WHERE id = $1"#,
-                id
-            )
-            .fetch_all(&self.pool)
-            .await,
-            TargetKind::Team => sqlx::query_scalar!(
-                r#"SELECT org_id AS "org_id!" FROM teams WHERE id = $1"#,
-                id
-            )
-            .fetch_all(&self.pool)
-            .await,
-            TargetKind::User => sqlx::query_scalar!(
-                r#"SELECT DISTINCT org_id AS "org_id!" FROM memberships WHERE user_id = $1"#,
-                id
-            )
-            .fetch_all(&self.pool)
-            .await,
+            TargetKind::Key => {
+                sqlx::query_scalar!(
+                    r#"SELECT org_id AS "org_id!" FROM api_keys WHERE id = $1"#,
+                    id
+                )
+                .fetch_all(&self.pool)
+                .await
+            }
+            TargetKind::Team => {
+                sqlx::query_scalar!(r#"SELECT org_id AS "org_id!" FROM teams WHERE id = $1"#, id)
+                    .fetch_all(&self.pool)
+                    .await
+            }
+            TargetKind::User => {
+                sqlx::query_scalar!(
+                    r#"SELECT DISTINCT org_id AS "org_id!" FROM memberships WHERE user_id = $1"#,
+                    id
+                )
+                .fetch_all(&self.pool)
+                .await
+            }
         }
         .map_err(db)?;
         Ok(orgs.into_iter().map(org).collect())
@@ -402,5 +404,172 @@ impl PgShadowEvalAdminRepo {
                 })
             })
             .collect()
+    }
+}
+
+/// The runtime of the jobs through the admin pool; the leader's close runs on the jobs pool.
+#[derive(Debug, Clone)]
+pub struct PgShadowEvalRunRepo {
+    pool: PgPool,
+    jobs: PgPool,
+}
+
+impl PgShadowEvalRunRepo {
+    pub fn new(pools: &PgPools) -> PgShadowEvalRunRepo {
+        PgShadowEvalRunRepo {
+            pool: pools.admin().clone(),
+            jobs: pools.jobs().clone(),
+        }
+    }
+}
+
+fn fenced(error: JobError) -> ShadowEvalStoreError {
+    match error {
+        JobError::Fenced { mine, current } => ShadowEvalStoreError::Fenced { mine, current },
+        other => db(other),
+    }
+}
+
+fn counter(value: u64) -> Result<i64, ShadowEvalStoreError> {
+    i64::try_from(value).map_err(|_| corrupt("funnel"))
+}
+
+impl ShadowEvalRunRepo for PgShadowEvalRunRepo {
+    async fn active_legs(&self) -> Result<Vec<ActiveLeg>, ShadowEvalStoreError> {
+        let rows = sqlx::query!(
+            r#"SELECT j.id AS "id!", j.target_type AS "target_type!", j.target_id AS "target_id!",
+                      j.router_group_ids AS "routers!", j.models AS "models!",
+                      j.direction AS "direction!", j.baseline_model, j.judge_model AS "judge_model!",
+                      j.shadow_percentage AS "percentage!", j.max_budget AS "max_budget!"
+               FROM shadow_eval_jobs j
+               WHERE j.stopped_at IS NULL AND j.ends_at > now() AND j.max_budget IS NOT NULL
+                 AND (SELECT count(*) FROM shadow_eval_attempts a WHERE a.job_id = j.id) < j.max_turns"#
+        )
+        .fetch_all(&self.pool)
+        .await
+        .map_err(db)?;
+        rows.into_iter()
+            .map(|row| {
+                Ok(ActiveLeg {
+                    id: ShadowEvalJobId::new(from_uuid(row.id)),
+                    target: Target {
+                        kind: target_kind(&row.target_type)?,
+                        id: from_uuid(row.target_id),
+                    },
+                    routers: row
+                        .routers
+                        .into_iter()
+                        .map(|id| ModelGroupId::new(from_uuid(id)))
+                        .collect(),
+                    models: row.models,
+                    reverse: row.direction == "reverse",
+                    baseline_model: row.baseline_model,
+                    judge_model: row.judge_model,
+                    shadow_percentage: row.percentage,
+                    max_budget: row.max_budget,
+                })
+            })
+            .collect()
+    }
+
+    async fn attempt_recorded(
+        &self,
+        leg: ShadowEvalJobId,
+        request: Ulid,
+        router: ModelGroupId,
+    ) -> Result<bool, ShadowEvalStoreError> {
+        sqlx::query_scalar!(
+            r#"SELECT EXISTS (SELECT 1 FROM shadow_eval_attempts
+                              WHERE job_id = $1 AND request_id = $2 AND router_group_id = $3) AS "recorded!""#,
+            to_uuid(leg.ulid()),
+            to_uuid(request),
+            to_uuid(router.ulid()),
+        )
+        .fetch_one(&self.pool)
+        .await
+        .map_err(db)
+    }
+
+    async fn record_attempt(&self, attempt: &NewAttempt) -> Result<bool, ShadowEvalStoreError> {
+        let inserted = sqlx::query!(
+            "INSERT INTO shadow_eval_attempts
+               (id, job_id, request_id, outcome, router_group_id, tier, real_model, shadow_model,
+                confidence, judge_cost, shadow_cost, real_cost, real_classifier_cost,
+                shadow_classifier_cost, real_cache_hit, error)
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16)
+             ON CONFLICT (job_id, request_id, router_group_id) DO NOTHING",
+            to_uuid(Ulid::new()),
+            to_uuid(attempt.leg.ulid()),
+            to_uuid(attempt.request),
+            attempt.outcome.name(),
+            to_uuid(attempt.router.ulid()),
+            attempt.tier,
+            attempt.real_model,
+            attempt.shadow_model,
+            attempt.confidence,
+            attempt.judge_cost,
+            attempt.shadow_cost,
+            attempt.real_cost,
+            attempt.real_classifier_cost,
+            attempt.shadow_classifier_cost,
+            attempt.real_cache_hit,
+            attempt.error,
+        )
+        .execute(&self.pool)
+        .await
+        .map_err(db)?
+        .rows_affected();
+        Ok(inserted == 1)
+    }
+
+    async fn add_funnel(
+        &self,
+        deltas: &[(ShadowEvalJobId, LegFunnel)],
+    ) -> Result<(), ShadowEvalStoreError> {
+        let mut tx = self.pool.begin().await.map_err(db)?;
+        for (leg, delta) in deltas {
+            sqlx::query!(
+                "UPDATE shadow_eval_funnel
+                 SET not_sampled = not_sampled + $2, unjudgeable = unjudgeable + $3,
+                     shed = shed + $4, withheld = withheld + $5
+                 WHERE job_id = $1",
+                to_uuid(leg.ulid()),
+                counter(delta.not_sampled)?,
+                counter(delta.unjudgeable)?,
+                counter(delta.shed)?,
+                counter(delta.withheld)?,
+            )
+            .execute(&mut *tx)
+            .await
+            .map_err(db)?;
+        }
+        tx.commit().await.map_err(db)
+    }
+
+    async fn close_due(
+        &self,
+        lease: &LeaderLease,
+    ) -> Result<Vec<ShadowEvalJobId>, ShadowEvalStoreError> {
+        let mut tx = self.jobs.begin().await.map_err(db)?;
+        crate::jobs::fence(&mut tx, lease).await.map_err(fenced)?;
+        let closed = sqlx::query_scalar!(
+            r#"UPDATE shadow_eval_jobs j SET stopped_at = now()
+               WHERE j.stopped_at IS NULL
+                 AND (j.ends_at <= now()
+                      OR (SELECT count(*) FROM shadow_eval_attempts a WHERE a.job_id = j.id) >= j.max_turns
+                      OR EXISTS (SELECT 1 FROM budget_accounts b
+                                 WHERE b.scope_kind = 'shadow_eval_job' AND b.scope_id = j.id::text
+                                   AND b.hard_limit IS NOT NULL
+                                   AND b.hard_limit - b.settled - b.reserved + b.adjustments <= 0))
+               RETURNING j.id AS "id!""#
+        )
+        .fetch_all(&mut *tx)
+        .await
+        .map_err(db)?;
+        tx.commit().await.map_err(db)?;
+        Ok(closed
+            .into_iter()
+            .map(|id| ShadowEvalJobId::new(from_uuid(id)))
+            .collect())
     }
 }

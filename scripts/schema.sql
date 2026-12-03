@@ -428,6 +428,7 @@ CREATE TABLE shadow_eval_attempts (
   real_cache_hit boolean NOT NULL DEFAULT false, error text, created_at timestamptz NOT NULL DEFAULT now()
 );
 CREATE INDEX shadow_eval_attempts_job ON shadow_eval_attempts (job_id);
+CREATE UNIQUE INDEX shadow_eval_attempts_one_per_arm ON shadow_eval_attempts (job_id, request_id, router_group_id);
 CREATE TABLE shadow_eval_funnel (
   job_id uuid PRIMARY KEY REFERENCES shadow_eval_jobs (id), not_sampled bigint NOT NULL DEFAULT 0 CHECK (not_sampled >= 0),
   unjudgeable bigint NOT NULL DEFAULT 0 CHECK (unjudgeable >= 0), shed bigint NOT NULL DEFAULT 0 CHECK (shed >= 0),
