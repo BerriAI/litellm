@@ -1023,7 +1023,6 @@ async def invoke_agent_a2a(
         forwarded_litellm_params: Final = bind_caller_token(
             request,
             backend_auth.litellm_params,
-            user_api_key_dict.authenticated_by_custom_auth,
             proxy_config.agentcore_caller_token_runtime_arns,
         )
 

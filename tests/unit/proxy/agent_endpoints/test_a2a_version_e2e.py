@@ -328,10 +328,11 @@ async def test_proxy_streaming_serves_1_0_envelopes():
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("identity_from_hook", [True, False])
 @pytest.mark.parametrize("approved", [True, False])
 @pytest.mark.parametrize("method", ["message/send", "message/stream"])
 async def test_agentcore_only_receives_verified_token_for_allowed_runtime(
-    approved: bool, method: str, monkeypatch: pytest.MonkeyPatch, httpx_transport: None
+    identity_from_hook: bool, approved: bool, method: str, monkeypatch: pytest.MonkeyPatch, httpx_transport: None
 ) -> None:
     from pydantic import SecretStr
 
@@ -353,7 +354,7 @@ async def test_agentcore_only_receives_verified_token_for_allowed_runtime(
     marker: Final = "synthetic" * 800
     set_agentcore_caller_token(request, SecretStr(marker))
     auth: Final = UserAPIKeyAuth(api_key="shared", user_id="test-user")
-    auth.authenticated_by_custom_auth = True
+    auth.authenticated_by_custom_auth = identity_from_hook
     import respx
 
     def record(outbound: httpx.Request) -> httpx.Response:

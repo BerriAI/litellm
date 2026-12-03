@@ -44,10 +44,9 @@ class CallerTokenParams(dict[str, object]):
 def bind_caller_token(
     request: Request,
     params: dict[str, object],  # mutable-ok: preserve the original SDK params on ordinary calls
-    authenticated_by_custom_auth: bool,
     allowed: frozenset[str],
 ) -> dict[str, object]:  # mutable-ok: the A2A SDK accepts a dict
-    if not allowed or not authenticated_by_custom_auth or params.get("custom_llm_provider") != "bedrock":
+    if not allowed or params.get("custom_llm_provider") != "bedrock":
         return params
     model: Final = params.get("model")
     if not isinstance(model, str):

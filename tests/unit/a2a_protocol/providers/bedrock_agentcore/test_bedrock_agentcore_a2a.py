@@ -702,9 +702,9 @@ class TestStreamingContentType:
         assert events == expected_events
 
 
-@pytest.mark.parametrize("approved,authenticated,parts", [(True, True, 3), (False, True, 0), (True, False, 0)])
+@pytest.mark.parametrize("approved,attached,parts", [(True, True, 3), (False, True, 0), (True, False, 0)])
 def test_only_approved_runtime_receives_signed_verified_token(
-    approved: bool, authenticated: bool, parts: int, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+    approved: bool, attached: bool, parts: int, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
 ) -> None:
     from pydantic import SecretStr
     from starlette.requests import Request
@@ -728,9 +728,10 @@ def test_only_approved_runtime_receives_signed_verified_token(
     }
     request: Final = Request({"type": "http", "headers": []})
     marker: Final = "synthetic-only-" * 600
-    set_agentcore_caller_token(request, SecretStr(marker))
+    if attached:
+        set_agentcore_caller_token(request, SecretStr(marker))
     allowed: Final = validate_runtime_arns([arn] if approved else [arn + "other"])
-    params: Final = bind_caller_token(request, config, authenticated, allowed)
+    params: Final = bind_caller_token(request, config, allowed)
     assert marker not in json.dumps(params)
     caplog.set_level("DEBUG", logger="botocore.auth")
     headers: Final = BedrockAgentCoreA2ATransformation.get_url_and_signed_request(
