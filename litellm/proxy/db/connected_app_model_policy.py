@@ -20,6 +20,8 @@ class ConnectedRegistryRows:
     models: "Sequence[LiteLLM_ProxyModelTable]" = field(repr=False)
     credentials: "Sequence[Mapping[str, object]]" = field(repr=False)
     router_settings: object = field(repr=False)
+    environment: "Mapping[str, object] | None" = field(default=None, repr=False)
+    overrides: "Sequence[Mapping[str, object]]" = field(default=(), repr=False)
 
 
 def registry_input_digest(value: object) -> str:
@@ -60,6 +62,18 @@ async def read_registry_rows(tx: "PrismaTransaction") -> ConnectedRegistryRows:
     settings: Final = await tx.query_first(
         """SELECT param_value FROM "LiteLLM_Config" WHERE param_name = 'router_settings'"""
     )
+    environment: Final = await tx.query_first(
+        """SELECT param_value, to_jsonb(c)->'reload_revision' AS reload_revision
+           FROM "LiteLLM_Config" c WHERE param_name = 'environment_variables'"""
+    )
+    overrides: Final = await tx.query_raw(
+        """SELECT config_type, config_value FROM "LiteLLM_ConfigOverrides" ORDER BY config_type"""
+    )
     return ConnectedRegistryRows(
-        generation, tuple(models), tuple(credentials), settings["param_value"] if settings else None
+        generation,
+        tuple(models),
+        tuple(credentials),
+        settings["param_value"] if settings else None,
+        environment,
+        tuple(overrides),
     )

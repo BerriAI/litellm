@@ -353,14 +353,41 @@ async def test_connected_registry_generation_tracks_primary_rows(
         proxy_config.connected_startup_digest = "startup-digest"
         router = litellm.Router(model_list=[], ignore_invalid_deployments=False)
         monkeypatch.setattr(litellm, "credential_list", litellm.credential_list)
-        try:
-            await proxy_config.reconcile_connected_registry(cast(PrismaClient, Writer(db)), router, load_models=True)
-            assert proxy_config.loaded_connected_generation(router) == registry_generation(
-                registry_after.database_generation, "startup-digest"
+        monkeypatch.setattr(proxy_server, "llm_router", router)
+        monkeypatch.setattr(proxy_server, "llm_model_list", [])
+        monkeypatch.setattr(proxy_server, "general_settings", {"enable_connected_apps": True})
+
+        async def reload_registry():
+            await proxy_config.reload_configured_registry(
+                cast(PrismaClient, Writer(db)), proxy_server.proxy_logging_obj
             )
+            return proxy_config.loaded_connected_generation(router)
+
+        try:
+            initial = await reload_registry()
+            assert initial == registry_generation(registry_after.database_generation, "startup-digest")
             assert router.registry().deployment("deployment") is not None
             assert [credential.credential_name for credential in litellm.credential_list] == ["provider"]
+
+            with psycopg.connect(database) as conn:
+                conn.execute("""UPDATE "LiteLLM_CredentialsTable" SET credential_values = '{"region_name":"test"}'""")
+            rotated = await reload_registry()
+            assert rotated is not None and rotated != initial
+            assert litellm.credential_list[0].credential_values == {"region_name": "test"}
+
+            with psycopg.connect(database) as conn:
+                conn.execute("""UPDATE "LiteLLM_Config" SET param_value = '{"num_retries": 2}'""")
+            configured = await reload_registry()
+            assert configured is not None and configured != rotated
+
             router.apply(ChangeSet(delete=("deployment",)))
+            assert proxy_config.loaded_connected_generation(router) is None
+            assert await reload_registry() == configured
+
+            with psycopg.connect(database) as conn:
+                conn.execute("""UPDATE "LiteLLM_ProxyModelTable" SET litellm_params = '[]'""")
+            with pytest.raises(ConnectedAppPolicyUnavailable, match="Invalid model"):
+                await reload_registry()
             assert proxy_config.loaded_connected_generation(router) is None
         finally:
             router.retire()
