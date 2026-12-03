@@ -16116,14 +16116,17 @@ async def test_process_single_key_update_non_admin_cannot_drop_stored_denied_pas
     fields: dict[str, object],
 ) -> None:
     stored_key: Final = LiteLLM_VerificationToken(
-        token="hashed-key", user_id="key-owner", metadata={"denied_passthrough_routes": ["/svc/admin"]}
+        token="hashed-key",
+        user_id="key-owner",
+        created_by="key-owner",
+        metadata={"denied_passthrough_routes": ["/svc/admin"]},
     )
     prisma_client: Final = AsyncMock()
 
     with pytest.raises(HTTPException) as exc_info:
         await _process_single_key_update(
             update_key_request=UpdateKeyRequest.model_validate({"key": "sk-owned-key", **fields}),
-            user_api_key_dict=UserAPIKeyAuth(user_role=LitellmUserRoles.INTERNAL_USER, user_id="team-admin"),
+            user_api_key_dict=UserAPIKeyAuth(user_role=LitellmUserRoles.INTERNAL_USER, user_id="key-owner"),
             litellm_changed_by=None,
             prisma_client=prisma_client,
             user_api_key_cache=MagicMock(),
@@ -16479,12 +16482,24 @@ async def test_bulk_update_team_keys_team_member_with_permission(monkeypatch):
         KeyUpdateFields,
     )
 
-    key_a = _make_team_key("tok-a")
+    key_a = _make_team_key("tok-a").model_copy(update={"user_id": _internal_user().user_id})
     _setup_team_keys_mocks(
         monkeypatch,
         find_many=[key_a],
         find_unique=AsyncMock(return_value=key_a),
         update_data=AsyncMock(return_value={"data": _updated({"max_budget": 50.0})}),
+    )
+    monkeypatch.setattr(
+        f"{_BULK_PKG}.get_team_object",
+        AsyncMock(
+            return_value=LiteLLM_TeamTableCachedObj(
+                team_id="team-abc",
+                members_with_roles=[
+                    Member(user_id=_internal_user().user_id, role="user"),
+                    Member(user_id="user-123", role="user"),
+                ],
+            )
+        ),
     )
     auth_check = AsyncMock()
     monkeypatch.setattr(
@@ -16496,7 +16511,7 @@ async def test_bulk_update_team_keys_team_member_with_permission(monkeypatch):
         data=BulkUpdateTeamKeysRequest(
             team_id="team-abc",
             all_keys_in_team=True,
-            update_fields=KeyUpdateFields(max_budget=50.0),
+            update_fields=KeyUpdateFields(tpm_limit=10),
         ),
         user_api_key_dict=_internal_user(),
         litellm_changed_by=None,
@@ -16504,6 +16519,51 @@ async def test_bulk_update_team_keys_team_member_with_permission(monkeypatch):
     assert len(response.successful_updates) == 1
     # Upfront check + per-key check inside _process_single_key_update
     assert auth_check.await_count == 2
+
+
+@pytest.mark.asyncio
+async def test_bulk_update_team_keys_member_cannot_change_budget_on_another_members_key(monkeypatch):
+    from litellm.proxy.management_endpoints.key_management_endpoints import (
+        bulk_update_team_keys,
+    )
+    from litellm.types.proxy.management_endpoints.key_management_endpoints import (
+        BulkUpdateTeamKeysRequest,
+        KeyUpdateFields,
+    )
+
+    other_members_key = _make_team_key("tok-a")
+    mock_prisma = _setup_team_keys_mocks(
+        monkeypatch,
+        find_many=[other_members_key],
+        update_data=AsyncMock(return_value={"data": _updated({"max_budget": 5000.0})}),
+    )
+    monkeypatch.setattr(
+        f"{_BULK_PKG}.get_team_object",
+        AsyncMock(
+            return_value=LiteLLM_TeamTableCachedObj(
+                team_id="team-abc",
+                members_with_roles=[
+                    Member(user_id=_internal_user().user_id, role="user"),
+                    Member(user_id="user-123", role="user"),
+                ],
+            )
+        ),
+    )
+
+    response = await bulk_update_team_keys(
+        data=BulkUpdateTeamKeysRequest(
+            team_id="team-abc",
+            all_keys_in_team=True,
+            update_fields=KeyUpdateFields(max_budget=5000.0),
+        ),
+        user_api_key_dict=_internal_user(),
+        litellm_changed_by=None,
+    )
+
+    assert response.successful_updates == []
+    assert [failed.key for failed in response.failed_updates] == ["tok-a"]
+    assert "User can only create keys for themselves" in response.failed_updates[0].failed_reason
+    mock_prisma.update_data.assert_not_called()
 
 
 @pytest.mark.asyncio
@@ -20657,7 +20717,7 @@ async def test_bulk_key_update_protected_metadata_changes_rejected_for_non_admin
                 user_id="internal_user",
             ),
             litellm_changed_by=None,
-            prisma_client=None,
+            prisma_client=AsyncMock(),
             user_api_key_cache=MagicMock(),
             proxy_logging_obj=MagicMock(),
             llm_router=None,
