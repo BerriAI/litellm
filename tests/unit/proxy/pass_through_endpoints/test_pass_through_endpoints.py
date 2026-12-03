@@ -14777,6 +14777,7 @@ async def test_json_overflow_relay_reports_upstream_failure_and_suppresses_succe
     logging_obj: Final = MagicMock()
     logging_obj.model_call_details = {}
     logging_obj.litellm_call_id = "call-overflow-err"
+    logging_obj.dispatch_failure_handlers = AsyncMock()
 
     _, relayed_response, _ = await _read_or_relay_passthrough_response(
         response=response,
@@ -14813,5 +14814,6 @@ async def test_json_overflow_relay_reports_upstream_failure_and_suppresses_succe
         async for _ in relayed_response.body_iterator:
             pass
 
+    assert logging_obj.dispatch_failure_handlers.await_count == 1
     assert failure_hook.await_count == 1
     assert enqueue_mock.call_count == 0

@@ -4372,6 +4372,7 @@ async def _build_relayed_passthrough_response(
                 url=url,
                 builtin_provider_route=False,
             ),
+            logging_obj=logging_obj,
         )
         if report_upstream_failures
         else relay_stream
@@ -4429,6 +4430,7 @@ def _build_streaming_passthrough_response(
                         url=url,
                         builtin_provider_route=builtin_provider_route,
                     ),
+                    logging_obj=logging_obj,
                 ),
                 managed_id_provider=managed_id_provider,
                 request=request,
