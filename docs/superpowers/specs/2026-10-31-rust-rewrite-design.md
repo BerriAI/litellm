@@ -4433,6 +4433,7 @@ provider 创建出的派生资源（batch output file、video content、fine-tun
 
 - `xtask gen-integrations` 读取 manifest 生成：① `crates/server/src/registry_gen.rs`（组合根中的 `match id → Box<dyn IntegrationDriver>` 构造表，§8.6）；② `domain::integrations::IntegrationKind` 枚举与 legacy 名映射表；③ 每个 `config_schema` 的 JSON Schema（管理 API 校验与 console 表单，经 `schemars`）；④ 附录 A.3.1 的验收表（每个旧名称必须映射到一个 manifest 项或 §8.19.2 E 表的显式归属，否则生成失败）。
 - CI 检查生成文件与 manifest 一致（`xtask gen-integrations --check`），并检查每个 driver 有契约测试（录制的 HTTP 夹具，§11）。
+- **[实现期回写，安全缺口，2026-12-03]** manifest 的 `scopes` 是创建时的准入条件：生成器输出 `IntegrationKind::scopes() -> &'static [ScopeLevel]`，`IntegrationKind::allows_scope(&IntegrationScope)` 在 `IntegrationAdmin::create` 里于解析作用域之后、license 门控之前判定，不在清单内的作用域返回 422 `scope_not_allowed`，不落库。此前该字段只被解析与校验非空，cloudzero、vantage 等 finops 种类（`scopes = ["global", "org"]`）可被创建在 team 或 key 作用域，只有导出任务在运行时跳过（`export_scope_unsupported`）。作用域不随 update 改变，所以 update 不需要这条判定。用例：`api_http::integrations::finops_exports::finops_export_at_team_or_key_scope_is_refused_and_stores_nothing`。
 - 驱动 trait（`ports::integration`）：
 
   ```rust
@@ -9263,7 +9264,7 @@ P11 已写入的正式 ADR（2026-12-02 补写）：`adr_043`（单一加密 pro
 | GET | `/health/readiness/details` | `P/health_endpoints/_health_endpoints.py` |  | 已验收（用例 `http_identity::admin_system_dependencies::dependencies_list_status_without_probing_and_the_test_route_probes`） |
 | GET | `/health/services` | `P/health_endpoints/_health_endpoints.py` |  | 已验收（用例 `server::probe_and_unserved_routes::probe_routes_answer_get_and_options_and_the_legacy_names_do_not_exist`；P8，Task 18：新系统不提供旧路径，由 `POST /admin/v1/integrations/{id}/test` 取代，`/health/services` 返回 404） |
 | GET | `/health/shared-status` | `P/health_endpoints/_health_endpoints.py` |  | 已验收（用例 `api_http::ops::shared_status_reports_redis`；P3，D34：返回 `{shared_health_enabled, redis_available, cooling_deployments}`，访问控制同 `/health/backlog`） |
-| POST | `/health/test_connection` | `P/health_endpoints/_health_endpoints.py` | ENT | 未开始 |
+| POST | `/health/test_connection` | `P/health_endpoints/_health_endpoints.py` | ENT | 已验收（用例 `http_identity::admin_models::deployment_test_connection_answers_alike_licensed_and_unlicensed`；P10：由 `POST /admin/v1/deployments/{id}/test-connection` 与草稿路由 `POST /admin/v1/deployments:test-connection` 取代，不受任何 license 特性控制，已授权、社区、过期三种状态答复一致） |
 | POST | `/lazy/warm/{name}` | `P/_lazy_features.py` |  | 待核实（拟不适用，待 waiver：Python lazy route loading, no Rust counterpart (OD-8)；依据 tests/test_suite/fixtures/admin/parity 的 g49 行） |
 | GET | `/memory-usage` | `P/common_utils/debug_utils.py` |  | 待核实（拟不适用，待 waiver：Python interpreter introspection, no Rust counterpart (OD-8)；依据 tests/test_suite/fixtures/admin/parity 的 g49 行） |
 | GET | `/memory-usage-in-mem-cache` | `P/common_utils/debug_utils.py` |  | 待核实（拟不适用，待 waiver：Python interpreter introspection, no Rust counterpart (OD-8)；依据 tests/test_suite/fixtures/admin/parity 的 g49 行） |
