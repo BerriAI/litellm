@@ -87,6 +87,30 @@ def _default_entra_token_provider(scope: str) -> Callable[[], str]:
         ) from e
 
 
+_EntraMintKey = tuple[asyncio.AbstractEventLoop, Callable[[], str]]
+_entra_mints_in_flight: Final[dict[_EntraMintKey, asyncio.Future[str]]] = {}  # mutable-ok: in-flight mints per loop
+
+
+def _forget_entra_mint(key: _EntraMintKey, mint: asyncio.Future[str]) -> None:
+    _entra_mints_in_flight.pop(key, None)
+    if not mint.cancelled():
+        mint.exception()
+
+
+async def _mint_entra_token(minter: Callable[[], str]) -> str:
+    """Requests waiting on the same token provider share one worker thread. A credential chain
+    with no usable identity takes tens of seconds to fail, and a thread held per waiting request
+    empties the default executor that every chat completion also runs on."""
+    key: Final = (asyncio.get_running_loop(), minter)
+    in_flight: Final = _entra_mints_in_flight.get(key)
+    if in_flight is not None:
+        return await asyncio.shield(in_flight)
+    mint: Final = asyncio.ensure_future(asyncio.to_thread(minter))
+    _entra_mints_in_flight[key] = mint
+    mint.add_done_callback(lambda done: _forget_entra_mint(key, done))
+    return await asyncio.shield(mint)
+
+
 class AzureGuardrailBase:
     """
     Base class for Azure guardrails.
@@ -132,7 +156,7 @@ class AzureGuardrailBase:
         _assert_entra_destination_is_azure(self.api_base)
         minter: Final = self._entra_token_provider or _default_entra_token_provider(_entra_scope())
         try:
-            token: Final = await asyncio.to_thread(minter)
+            token: Final = await _mint_entra_token(minter)
         except Exception as e:
             verbose_proxy_logger.exception("Azure Content Safety: Entra token request failed")
             raise ValueError(

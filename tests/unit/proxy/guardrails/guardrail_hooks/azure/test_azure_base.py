@@ -1,3 +1,4 @@
+import asyncio
 import sys
 import threading
 from collections.abc import Callable, Sequence
@@ -159,6 +160,75 @@ async def test_token_is_minted_off_the_event_loop_thread(api_base: str, capturin
 
     assert len(minting_threads) == 1
     assert minting_threads[0] != threading.get_ident()
+
+
+@pytest.mark.asyncio
+async def test_requests_waiting_on_a_failing_credential_share_one_worker_thread(
+    api_base: str, capturing_handler: CapturingHandler
+) -> None:
+    handler, sent = capturing_handler
+    release: Final = threading.Event()
+    minting_threads: Final[list[int]] = []  # mutable-ok: callee-filled thread log
+
+    def _fails_slowly() -> str:
+        minting_threads.append(threading.get_ident())
+        release.wait(timeout=10)
+        raise RuntimeError("no managed identity endpoint found")
+
+    guardrail: Final = AzureContentSafetyPromptShieldGuardrail(
+        guardrail_name="azure-guard",
+        api_base=api_base,
+        entra_token_provider=_fails_slowly,
+    )
+    guardrail.async_handler = handler
+
+    scans: Final = [
+        asyncio.ensure_future(
+            guardrail.apply_guardrail(inputs={"texts": ["hello"]}, request_data={}, input_type="request")
+        )
+        for _ in range(40)
+    ]
+    await asyncio.sleep(0.2)
+    threads_held_while_waiting: Final = len(minting_threads)
+    release.set()
+    outcomes: Final = await asyncio.gather(*scans, return_exceptions=True)
+
+    assert threads_held_while_waiting == 1
+    assert all(isinstance(outcome, ValueError) for outcome in outcomes)
+    assert sent == []
+
+
+@pytest.mark.asyncio
+async def test_a_cancelled_request_does_not_fail_the_others_waiting_on_the_same_token(
+    api_base: str, capturing_handler: CapturingHandler
+) -> None:
+    handler, sent = capturing_handler
+    release: Final = threading.Event()
+
+    def _mints_slowly() -> str:
+        release.wait(timeout=10)
+        return "entra-token"
+
+    guardrail: Final = AzureContentSafetyPromptShieldGuardrail(
+        guardrail_name="azure-guard",
+        api_base=api_base,
+        entra_token_provider=_mints_slowly,
+    )
+    guardrail.async_handler = handler
+
+    first, second = (
+        asyncio.ensure_future(
+            guardrail.apply_guardrail(inputs={"texts": ["hello"]}, request_data={}, input_type="request")
+        )
+        for _ in range(2)
+    )
+    await asyncio.sleep(0.1)
+    first.cancel()
+    release.set()
+    await second
+
+    assert first.cancelled()
+    assert [request.headers["authorization"] for request in sent] == ["Bearer entra-token"]
 
 
 def test_default_credential_is_built_once_per_process(api_base: str, monkeypatch: pytest.MonkeyPatch) -> None:
