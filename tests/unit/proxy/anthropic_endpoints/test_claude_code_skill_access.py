@@ -71,6 +71,17 @@ def test_visibility_enabled_plugin_is_public_for_everyone():
     assert skill_visibility(_key([], ["other"])).allows(public)
 
 
+@pytest.mark.parametrize("unresolved", [False, True])
+def test_delegated_visibility_requires_explicit_grants_even_for_enabled_plugins(unresolved):
+    caller = _key(None, None)
+    caller.is_delegated = True
+    visibility = skill_visibility(caller, AccessGroupSkills(key=frozenset({"granted"}), unresolved=unresolved))
+
+    assert not visibility.allows(_plugin("public-skill", enabled=True))
+    assert visibility.allows(_plugin("granted", enabled=False)) is not unresolved
+    assert visibility.where() == {"name": {"in": [] if unresolved else ["granted"]}}
+
+
 def test_visibility_disabled_plugin_needs_grant_or_admin():
     private = _plugin("private-skill", enabled=False)
     admin = UserAPIKeyAuth(api_key="sk-9876", user_role=LitellmUserRoles.PROXY_ADMIN)

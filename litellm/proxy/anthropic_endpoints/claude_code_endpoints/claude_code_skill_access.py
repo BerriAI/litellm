@@ -70,11 +70,14 @@ def granted_skills(
 class SkillVisibility:
     granted: frozenset[str]
     sees_private: bool
+    explicit_grants_only: bool = False
 
     def allows(self, skill: _SkillRecord) -> bool:
-        return skill.enabled or self.sees_private or skill.name in self.granted
+        return skill.name in self.granted or (not self.explicit_grants_only and (skill.enabled or self.sees_private))
 
     def where(self) -> "LiteLLM_ClaudeCodePluginTableWhereInput":
+        if self.explicit_grants_only:
+            return {"name": {"in": sorted(self.granted)}}
         if self.sees_private:
             return {}
         if not self.granted:
@@ -90,6 +93,12 @@ def skill_visibility(
 ) -> SkillVisibility:
     if user_api_key_dict is None:
         return PUBLIC_ONLY
+    if user_api_key_dict.is_delegated:
+        return SkillVisibility(
+            granted=frozenset() if inherited.unresolved else granted_skills(user_api_key_dict, inherited),
+            sees_private=False,
+            explicit_grants_only=True,
+        )
     if is_proxy_admin(user_api_key_dict):
         return SkillVisibility(granted=frozenset(), sees_private=True)
     if inherited.unresolved:

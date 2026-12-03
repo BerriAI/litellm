@@ -6388,10 +6388,15 @@ async def test_connected_skill_detail_uses_live_assigned_group_with_model_config
     assert (await fetch()).name == "private-skill"
     assigned.assert_awaited_once_with(where={"assigned_team_ids": {"has": "selected"}})
 
+    rust_auth_stores.access_group.writer.clear()
+    with pytest.raises(ConnectedAdmissionError, match="gateway_policy_unavailable"):
+        await fetch()
+
     assigned.return_value = []
+    store.get_metadata.return_value = PluginArchiveMetadata("private-skill", True, {}, None)
     with pytest.raises(ConnectedAdmissionError, match="gateway_permission_denied"):
         await fetch()
-    assert len(entry.claims) == 2
+    assert len(entry.claims) == 3
 
 
 @pytest.mark.asyncio
