@@ -14,8 +14,8 @@ use litellm_domain::sandbox::session::{HarnessSessionState, SessionEvent, transi
 use litellm_domain::state::api_key::ApiKeyEvent;
 use litellm_ports::keys::{IssuedSecret, KeyError, KeyWrite, NewKey};
 use litellm_ports::platform::{
-    DueSession, HarnessRepoError, HarnessSessionRepo, NewHarnessSession, ParentGrants,
-    SessionBillingState, StoredHarnessSession,
+    DueSession, HarnessRepoError, HarnessSessionRepo, HarnessSessionStats, NewHarnessSession,
+    ParentGrants, SessionBillingState, StoredHarnessSession,
 };
 use litellm_ports::tenancy::AuditEntry;
 use sqlx::{PgConnection, PgPool};
@@ -552,5 +552,23 @@ impl HarnessSessionRepo for PgHarnessSessionRepo {
                 )
             })
             .collect())
+    }
+}
+
+impl HarnessSessionStats for PgHarnessSessionRepo {
+    async fn state_counts(&self) -> Result<Vec<(HarnessSessionState, u64)>, HarnessRepoError> {
+        sqlx::query!(
+            r#"SELECT status AS "status!", count(*) AS "sessions!" FROM harness_sessions GROUP BY status"#
+        )
+        .fetch_all(&self.pool)
+        .await
+        .map_err(db)?
+        .into_iter()
+        .map(|row| {
+            let state = HarnessSessionState::from_str(&row.status)
+                .map_err(|()| db(format!("unknown harness session state `{}`", row.status)))?;
+            Ok((state, u64::try_from(row.sessions).map_err(db)?))
+        })
+        .collect()
     }
 }

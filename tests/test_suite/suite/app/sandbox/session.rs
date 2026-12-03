@@ -9,9 +9,10 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use litellm_app::sandbox::{
-    BillingScope, CreateSession, HarnessReaper, RegisterProfile, SandboxBillingError,
-    SandboxProfileService, SandboxTerms, SessionBilling, SessionCaller, SessionConfig, SessionEnd,
-    SessionError, SessionParts, SessionService, TurnReport, TurnSettlement,
+    BillingScope, CreateSession, HarnessReaper, HarnessSessionSource, RegisterProfile,
+    SandboxBillingError, SandboxProfileService, SandboxTerms, SessionBilling, SessionCaller,
+    SessionConfig, SessionEnd, SessionError, SessionParts, SessionService, TurnReport,
+    TurnSettlement,
 };
 use litellm_app::{OsSecretRng, SystemClock, UlidGen};
 use litellm_domain::admission::scopes::{AllowedModels, EntityFacts, PrincipalFacts};
@@ -41,6 +42,7 @@ use litellm_ports::platform::{
 use litellm_ports::sandbox::{
     HarnessCreate, HarnessEventStream, HarnessRunner, HarnessTurnRequest, RunnerError,
 };
+use litellm_ports::telemetry::ScrapeSource;
 use litellm_ports::tenancy::Actor;
 use litellm_ports::tenancy::AuditEntry;
 use litellm_test_suite::pg::{TestDb, test_pool_sizes};
@@ -1446,6 +1448,53 @@ async fn a_silent_session_is_lost_only_when_the_runner_no_longer_holds_it() {
                 status
             );
         }
+        env.close().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn the_harness_session_gauge_reports_every_state_under_the_closed_state_label() {
+    bounded(async {
+        let env = env("harness_session_gauge", session_config()).await;
+        let kept = env
+            .svc
+            .create(&env.caller, env.request(Harness::ClaudeCode, &[]))
+            .await
+            .unwrap();
+        let ended = env
+            .svc
+            .create(&env.caller, env.request(Harness::ClaudeCode, &[]))
+            .await
+            .unwrap();
+        env.svc.delete(&env.caller, ended.id).await.unwrap();
+        assert_eq!(kept.status, HarnessSessionState::Ready);
+
+        let source = HarnessSessionSource::new(PgHarnessSessionRepo::new(&env.pools));
+        let samples = source.collect().await;
+
+        let by_state: Vec<(String, f64)> = samples
+            .iter()
+            .map(|sample| {
+                assert_eq!(sample.name, "litellm_harness_sessions");
+                let [("state", state)] = sample.labels.as_slice() else {
+                    panic!("the state is the only label: {:?}", sample.labels);
+                };
+                (state.clone(), sample.value)
+            })
+            .collect();
+        let expected: Vec<(String, f64)> = HarnessSessionState::ALL
+            .iter()
+            .map(|state| {
+                let count = match state {
+                    HarnessSessionState::Ready | HarnessSessionState::Terminated => 1.0,
+                    _ => 0.0,
+                };
+                (state.name().to_owned(), count)
+            })
+            .collect();
+        assert_eq!(by_state, expected);
         env.close().await;
     })
     .await;

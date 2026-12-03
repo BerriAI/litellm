@@ -609,3 +609,78 @@ fn mcp_families_are_exposed_by_the_registry_with_bounded_labels() {
         .collect();
     assert_eq!(servers, BTreeSet::from(["files", "org_private"]));
 }
+
+#[test]
+fn subcall_and_policy_families_carry_only_closed_label_values() {
+    use litellm_domain::billing::UsageOrigin;
+    use litellm_ports::telemetry::{PolicyResolutionOutcome, ServiceMetrics, SubCallOutcome};
+
+    const ORIGINS: [UsageOrigin; 12] = [
+        UsageOrigin::User,
+        UsageOrigin::RouterClassifier,
+        UsageOrigin::RouterEmbedding,
+        UsageOrigin::Compaction,
+        UsageOrigin::ShadowEval,
+        UsageOrigin::Judge,
+        UsageOrigin::Harness,
+        UsageOrigin::RagSubcall,
+        UsageOrigin::Estimator,
+        UsageOrigin::Probe,
+        UsageOrigin::PolicyTemplateAssist,
+        UsageOrigin::System,
+    ];
+    let registry = MetricsRegistry::new(BTreeSet::new()).unwrap();
+    for origin in ORIGINS {
+        for outcome in SubCallOutcome::ALL {
+            registry.subcall(origin, outcome);
+        }
+    }
+    for outcome in PolicyResolutionOutcome::ALL {
+        registry.policy_resolution(outcome);
+    }
+    let text = registry.render();
+
+    let subcalls: Vec<&str> = text
+        .lines()
+        .filter(|line| line.starts_with("litellm_subcall_total{"))
+        .collect();
+    assert_eq!(
+        subcalls.len(),
+        ORIGINS.len() * SubCallOutcome::ALL.len(),
+        "{text}"
+    );
+    for line in subcalls {
+        let labels = line
+            .strip_prefix("litellm_subcall_total{")
+            .and_then(|rest| rest.split_once('}'))
+            .map(|(labels, _)| labels)
+            .unwrap();
+        let [origin, outcome] = labels.split(',').collect::<Vec<_>>()[..] else {
+            panic!("origin and outcome are the only labels: {line}");
+        };
+        let origin = origin
+            .strip_prefix(r#"origin=""#)
+            .and_then(|value| value.strip_suffix('"'))
+            .unwrap();
+        let outcome = outcome
+            .strip_prefix(r#"outcome=""#)
+            .and_then(|value| value.strip_suffix('"'))
+            .unwrap();
+        assert!(ORIGINS.iter().any(|known| known.name() == origin), "{line}");
+        assert!(
+            SubCallOutcome::ALL
+                .iter()
+                .any(|known| known.name() == outcome),
+            "{line}"
+        );
+    }
+    for outcome in PolicyResolutionOutcome::ALL {
+        assert!(
+            text.contains(&format!(
+                r#"litellm_policy_resolution_total{{outcome="{}"}} 1"#,
+                outcome.name()
+            )),
+            "{text}"
+        );
+    }
+}

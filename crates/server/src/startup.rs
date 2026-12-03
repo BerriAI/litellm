@@ -974,6 +974,12 @@ async fn start(
         jobs.register(Box::new(HarnessReaper {
             service: Arc::clone(service),
         }));
+        metrics.register_source(
+            "harness_sessions",
+            Arc::new(litellm_app::sandbox::HarnessSessionSource::new(
+                litellm_infra_postgres::harness_sessions::PgHarnessSessionRepo::new(&pools),
+            )),
+        );
     }
     // The leader embeds through the inference pipeline, so only roles that serve one register it.
     let router_embedder = PipelineEmbedder::default();
