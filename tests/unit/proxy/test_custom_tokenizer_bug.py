@@ -174,6 +174,10 @@ async def test_custom_tokenizer_written_in_any_documented_shape_counts_with_that
         pytest.param({"revision": "main", "auth_token": "hf_secret_token"}, id="mapping without identifier"),
         pytest.param({"identifier": "", "auth_token": "hf_secret_token"}, id="empty identifier"),
         pytest.param({"identifier": "lit-tests/bad-token", "auth_token": 123}, id="non-string auth_token"),
+        pytest.param(
+            '{"identifier": "lit-tests/json-string", "auth_token": "hf_secret_token"}', id="mapping as a JSON string"
+        ),
+        pytest.param("https://huggingface.co/lit-tests/repo-url", id="repo url"),
     ],
 )
 async def test_invalid_custom_tokenizer_answers_an_error_naming_the_setting_without_leaking_the_token(

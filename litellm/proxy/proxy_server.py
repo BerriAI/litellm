@@ -15800,6 +15800,9 @@ class _TokenizerLoadsBusy(Exception):
     pass
 
 
+_WhenTokenizerLoadsBusy: TypeAlias = Literal["fall_back", "wait_for_a_slot"]
+
+
 @dataclass(frozen=True, slots=True)
 class _TokenizerLoadOutcome:
     tokenizer: SelectTokenizerResponse | BaseException
@@ -15847,9 +15850,13 @@ class _TokenizerLoads:
     running: int = 0
 
     def start(
-        self, model: str, custom_tokenizer: CustomHuggingfaceTokenizer | None, loop: asyncio.AbstractEventLoop
+        self,
+        model: str,
+        custom_tokenizer: CustomHuggingfaceTokenizer | None,
+        loop: asyncio.AbstractEventLoop,
+        when_busy: _WhenTokenizerLoadsBusy,
     ) -> _SharedTokenizerLoad | None:
-        if self.running >= self.threads.total_tokens:
+        if when_busy == "fall_back" and self.running >= self.threads.total_tokens:
             return None
         self.running += 1
         outcome: Final = loop.create_task(_tokenizer_load_outcome(model, custom_tokenizer, self.threads))
@@ -15883,11 +15890,12 @@ class _TokenizerLoadSlot:
         custom_tokenizer: CustomHuggingfaceTokenizer | None,
         loads: _TokenizerLoads,
         loop: asyncio.AbstractEventLoop,
+        when_busy: _WhenTokenizerLoadsBusy,
     ) -> _SharedTokenizerLoad | None:
         current: Final = self.current
         if current is not None and current.reusable(loop.time()):
             return current
-        self.current = loads.start(model, custom_tokenizer, loop)
+        self.current = loads.start(model, custom_tokenizer, loop, when_busy)
         return self.current
 
 
@@ -15923,10 +15931,11 @@ async def _tokenizer_within_load_wait(
     custom_tokenizer: CustomHuggingfaceTokenizer | None,
     loads: _TokenizerLoads,
     slot: Callable[[asyncio.AbstractEventLoop], _TokenizerLoadSlot],
+    when_busy: _WhenTokenizerLoadsBusy,
 ) -> SelectTokenizerResponse | BaseException:
     loop: Final = asyncio.get_running_loop()
     try:
-        load: Final = slot(loop).load(model, custom_tokenizer, loads, loop)
+        load: Final = slot(loop).load(model, custom_tokenizer, loads, loop, when_busy)
         if load is None:
             return _TokenizerLoadsBusy()
         outcome: Final = await asyncio.wait_for(
@@ -15939,13 +15948,14 @@ async def _tokenizer_within_load_wait(
 
 
 async def _model_tokenizer_within_load_wait(
-    model: str, custom_tokenizer: CustomHuggingfaceTokenizer | None
+    model: str, custom_tokenizer: CustomHuggingfaceTokenizer | None, when_busy: _WhenTokenizerLoadsBusy
 ) -> SelectTokenizerResponse | BaseException:
     tokenizer: Final = await _tokenizer_within_load_wait(
         model,
         custom_tokenizer,
         _tokenizer_loads_for_this_loop(_TOKENIZER_LOADS),
         partial(_model_tokenizer_load_slot, model, custom_tokenizer),
+        when_busy,
     )
     if isinstance(tokenizer, BaseException) and not _answers_provider_error(tokenizer):
         raise tokenizer.with_traceback(None)
@@ -15955,21 +15965,21 @@ async def _model_tokenizer_within_load_wait(
 async def _tokenizer_or_provider_error(
     model: str, custom_tokenizer: CustomHuggingfaceTokenizer | None, provider_failure: ProviderCountFailure
 ) -> SelectTokenizerResponse:
-    tokenizer: Final = await _model_tokenizer_within_load_wait(model, custom_tokenizer)
+    tokenizer: Final = await _model_tokenizer_within_load_wait(model, custom_tokenizer, "fall_back")
     if not isinstance(tokenizer, BaseException):
         return tokenizer
     raise _provider_error_after_failed_estimate(provider_failure, tokenizer) from tokenizer
 
 
 async def _loaded_custom_tokenizer(model: str, custom_tokenizer: CustomHuggingfaceTokenizer) -> SelectTokenizerResponse:
-    tokenizer: Final = await _model_tokenizer_within_load_wait(model, custom_tokenizer)
+    tokenizer: Final = await _model_tokenizer_within_load_wait(model, custom_tokenizer, "wait_for_a_slot")
     if not isinstance(tokenizer, BaseException):
         return tokenizer
     verbose_proxy_logger.warning(
         "Custom tokenizer %s is not loaded: %s", custom_tokenizer["identifier"], type(tokenizer).__name__
     )
     raise custom_tokenizer_not_loaded(
-        custom_tokenizer["identifier"], still_loading=isinstance(tokenizer, (TimeoutError, _TokenizerLoadsBusy))
+        custom_tokenizer["identifier"], still_loading=isinstance(tokenizer, asyncio.TimeoutError)
     ) from tokenizer
 
 
@@ -15995,6 +16005,7 @@ async def _tokenizer_model(model: str, base_model: str | None) -> str:
         None,
         _tokenizer_loads_for_this_loop(_BASE_MODEL_TOKENIZER_LOADS),
         partial(_base_model_tokenizer_load_slot, base_kind),
+        "fall_back",
     )
     return model if isinstance(loaded, BaseException) else base_model
 
@@ -16919,7 +16930,7 @@ async def _count_request_tokens(
         None if model_info is None else _with_get(model_info).get("custom_tokenizer"), request.model
     )
     if isinstance(custom_tokenizer, ProxyException):
-        raise custom_tokenizer
+        raise custom_tokenizer if ladder is None else _provider_error_after_failed_estimate(ladder, custom_tokenizer)
     system_message: Final = _system_message(local_system)
     prompt_turn: Final = prompt_as_turn or (prompt_only and not (system_message is None and not tools))
     typed_messages: Final = cast(  # cast-ok: request messages are raw chat-shaped dicts that token_counter normalizes

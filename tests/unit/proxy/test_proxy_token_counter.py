@@ -3660,6 +3660,32 @@ async def test_framed_count_answers_the_provider_error_when_the_tokenizer_panics
     assert await _count_status() == "400"
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("custom_tokenizer", [42, {"revision": "main"}], ids=["number", "mapping without identifier"])
+async def test_framed_count_with_an_invalid_custom_tokenizer_answers_the_provider_error(
+    monkeypatch: pytest.MonkeyPatch, custom_tokenizer: object
+) -> None:
+    counter: Final = _ScriptedCounter({"us.moonshotai.kimi-k3": _provider_reply("kimi", status_code=400)})
+    monkeypatch.setattr(
+        litellm.proxy.proxy_server,
+        "llm_router",
+        Router(
+            model_list=[
+                {
+                    "model_name": "kimi",
+                    "litellm_params": {"model": "bedrock/us.moonshotai.kimi-k3"},
+                    "model_info": {"custom_tokenizer": custom_tokenizer},
+                }
+            ]
+        ),
+    )
+    monkeypatch.setattr(
+        litellm.proxy.proxy_server, "_get_provider_token_counter", lambda deployment, model: (counter, model, "bedrock")
+    )
+
+    assert await _count_status() == "400"
+
+
 def _framed_kimi(monkeypatch: pytest.MonkeyPatch) -> None:
     counter: Final = _ScriptedCounter({"us.moonshotai.kimi-k3": _provider_reply("kimi", status_code=400)})
     monkeypatch.setattr(
@@ -7984,6 +8010,48 @@ async def test_deployments_sharing_a_custom_tokenizer_download_it_once(monkeypat
 
     assert [tokenizer_type for tokenizer_type, _ in map(str.split, counted)] == ["huggingface_tokenizer"] * 2
     assert downloads == [shared["identifier"]]
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("no_huggingface_tokenizer_loaded")
+async def test_custom_tokenizer_past_the_load_cap_counts_once_a_slot_frees_within_the_wait(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    first_tokenizer: Final = "lit-tests/first-custom-tokenizer"
+    second_tokenizer: Final = "lit-tests/second-custom-tokenizer"
+    monkeypatch.setattr(
+        litellm.proxy.proxy_server,
+        "llm_router",
+        _self_hosted_router(
+            ("chat-a", "my-chat-a", {"identifier": first_tokenizer, "revision": "main", "auth_token": None}),
+            ("chat-b", "my-chat-b", {"identifier": second_tokenizer, "revision": "main", "auth_token": None}),
+        ),
+    )
+    first_download_started: Final = threading.Event()
+    hub_released: Final = threading.Event()
+    downloads: Final[list[str]] = []
+
+    def slow_first_download(identifier: str) -> None:
+        downloads.append(identifier)
+        if identifier == first_tokenizer:
+            first_download_started.set()
+            hub_released.wait(10)
+
+    _stub_hub_downloads(monkeypatch, slow_first_download)
+    monkeypatch.setattr(litellm.proxy.proxy_server, "TOKENIZER_LOAD_MAX_RUNNING", 1)
+    monkeypatch.setattr(litellm.proxy.proxy_server, "TOKENIZER_LOAD_WAIT_SECONDS", 30)
+
+    first: Final = asyncio.ensure_future(_counted_by("chat-a"))
+    try:
+        await asyncio.to_thread(first_download_started.wait, 10)
+        second: Final = asyncio.ensure_future(_counted_by("chat-b"))
+        await asyncio.wait((second,), timeout=0.5)
+    finally:
+        hub_released.set()
+    counted: Final = await asyncio.wait_for(asyncio.gather(first, second), 8)
+
+    assert [answer.split()[0] for answer in counted] == ["huggingface_tokenizer"] * 2
+    assert downloads == [first_tokenizer, second_tokenizer]
 
 
 @pytest.mark.usefixtures("no_huggingface_tokenizer_loaded")

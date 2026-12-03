@@ -3,7 +3,7 @@ from dataclasses import dataclass, replace
 from types import MappingProxyType
 from typing import Annotated, Final, Literal, TypeAlias
 
-from pydantic import BaseModel, ConfigDict, StringConstraints, TypeAdapter, ValidationError
+from pydantic import AfterValidator, BaseModel, ConfigDict, StringConstraints, TypeAdapter, ValidationError
 
 import litellm
 from litellm.anthropic_interface.exceptions.exception_mapping_utils import AnthropicExceptionMapping
@@ -218,18 +218,25 @@ def resolve_token_count_settings(
     )
 
 
-_HubName: TypeAlias = Annotated[str, StringConstraints(min_length=1)]
+def _hub_repo_id(value: str) -> str:
+    from huggingface_hub.utils import validate_repo_id
+
+    validate_repo_id(value)
+    return value
+
+
+_HubRepoId: TypeAlias = Annotated[str, AfterValidator(_hub_repo_id)]
 
 
 class _CustomTokenizerFields(BaseModel):
     model_config = ConfigDict(frozen=True)
-    identifier: _HubName
-    revision: _HubName = "main"
+    identifier: _HubRepoId
+    revision: Annotated[str, StringConstraints(min_length=1)] = "main"
     auth_token: str | None = None
 
 
-_CUSTOM_TOKENIZER: Final[TypeAdapter[_HubName | _CustomTokenizerFields | None]] = TypeAdapter(
-    _HubName | _CustomTokenizerFields | None
+_CUSTOM_TOKENIZER: Final[TypeAdapter[_HubRepoId | _CustomTokenizerFields | None]] = TypeAdapter(
+    _HubRepoId | _CustomTokenizerFields | None
 )
 
 
