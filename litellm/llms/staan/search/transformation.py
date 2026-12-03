@@ -93,6 +93,14 @@ def _normalize_domains(*domain_groups: Iterable[str]) -> frozenset[str]:
     return frozenset(domain.lower().removeprefix("www.") for group in domain_groups for domain in group)
 
 
+def _default_market() -> str | None:
+    """Deployment-wide market from `STAAN_MARKET`; without any market Staan searches its French index."""
+    market: Final = (get_secret_str("STAAN_MARKET") or "").strip().lower()
+    if market and market not in _STAAN_MARKETS:
+        raise ValueError("STAAN_MARKET must be one of: fr-fr, en-us, de-de")
+    return market or None
+
+
 def _hostname_matches(hostname: str, domains: Collection[str]) -> bool:
     return any(hostname == domain or hostname.endswith(f".{domain}") for domain in domains)
 
@@ -138,7 +146,7 @@ class StaanSearchConfig(BaseSearchConfig):
         data: dict | list[dict] | None = None,  # mutable-ok: BaseSearchConfig hook requires this signature
         **kwargs: object,  # kwargs-ok: BaseSearchConfig hook accepts provider keyword arguments
     ) -> str:
-        return api_base or get_secret_str("STAAN_API_BASE") or self.STAAN_API_BASE
+        return (api_base or get_secret_str("STAAN_API_BASE") or self.STAAN_API_BASE).rstrip("/")
 
     def transform_search_request(
         self,
@@ -157,7 +165,7 @@ class StaanSearchConfig(BaseSearchConfig):
 
         market: Final = self._resolve_market(search_params)
         offset: Final = search_params.get("offset")
-        if offset is not None and offset not in _STAAN_OFFSETS:
+        if offset is not None and (isinstance(offset, bool) or offset not in _STAAN_OFFSETS):
             raise ValueError("offset must be one of: 0, 10, 20, 30")
         self._validate_count(search_params.get("count"))
 
@@ -173,12 +181,13 @@ class StaanSearchConfig(BaseSearchConfig):
         request_data: Final[StaanSearchRequest] = MappingProxyType(dict(request_fields))
         try:
             validated_request: Final = _STAAN_REQUEST_ADAPTER.validate_python(request_data)
-            return validated_request
         except ValidationError as exc:
             raise ValueError(f"Invalid Staan search parameters: {exc}") from exc
+        return validated_request
 
     @staticmethod
     def _resolve_market(optional_params: Mapping[str, object]) -> str | None:
+        """An explicit `market` wins, then LiteLLM's unified `country`, then the `STAAN_MARKET` default."""
         explicit_market: Final = optional_params.get("market")
         if explicit_market:
             if explicit_market not in _STAAN_MARKETS:
@@ -187,13 +196,15 @@ class StaanSearchConfig(BaseSearchConfig):
 
         country: Final = optional_params.get("country")
         if country is not None:
-            country_market: Final = _COUNTRY_TO_MARKET.get(country.lower())
+            country_market: Final = (
+                _COUNTRY_TO_MARKET.get(country.strip().lower()) if isinstance(country, str) else None
+            )
             if country_market is None and explicit_market is None:
                 raise ValueError("country must map to a supported Staan market: FR, DE, or US")
             if country_market is not None:
                 return country_market
 
-        return None
+        return _default_market()
 
     @staticmethod
     def _validate_count(count: int | None) -> None:
@@ -243,10 +254,10 @@ class StaanSearchConfig(BaseSearchConfig):
                 if exclude_domains
                 else ()
             )
-            domain_params: Final[StaanSearchRequest] = MappingProxyType(dict(domain_entries + excluded_entry))
-            return domain_params
         except ValidationError as exc:
             raise ValueError(f"Invalid Staan domain filters: {exc}") from exc
+        domain_params: Final[StaanSearchRequest] = MappingProxyType(dict(domain_entries + excluded_entry))
+        return domain_params
 
     @staticmethod
     def _validate_domain_group(value: object, name: str) -> tuple[str, ...]:
@@ -270,12 +281,18 @@ class StaanSearchConfig(BaseSearchConfig):
         min_score: Final = optional_params.get("min_score")
         full_content: Final = optional_params.get("full_content")
 
-        if should_fetch_snippets and max_snippets is not None:
-            if isinstance(max_snippets, bool) or not isinstance(max_snippets, int) or not 1 <= max_snippets <= 10:
-                raise ValueError("max_snippets must be between 1 and 10")
-        if should_fetch_snippets and min_score is not None:
-            if isinstance(min_score, bool) or not isinstance(min_score, (int, float)) or not 0 <= min_score <= 1:
-                raise ValueError("min_score must be between 0 and 1")
+        if (
+            should_fetch_snippets
+            and max_snippets is not None
+            and (isinstance(max_snippets, bool) or not isinstance(max_snippets, int) or not 1 <= max_snippets <= 10)
+        ):
+            raise ValueError("max_snippets must be between 1 and 10")
+        if (
+            should_fetch_snippets
+            and min_score is not None
+            and (isinstance(min_score, bool) or not isinstance(min_score, (int, float)) or not 0 <= min_score <= 1)
+        ):
+            raise ValueError("min_score must be between 0 and 1")
 
         enrichment_entries: Final = (("extra_snippets", True),) if should_fetch_snippets else ()
         max_snippet_entry: Final = (
@@ -308,7 +325,10 @@ class StaanSearchConfig(BaseSearchConfig):
         optional_params: dict | None = None,  # mutable-ok: required by the BaseSearchConfig hook
         **kwargs: object,  # kwargs-ok: required by the BaseSearchConfig hook
     ) -> SearchResponse:
-        response: Final = _STAAN_RESPONSE_ADAPTER.validate_python(raw_response.json())
+        try:
+            response: Final = _STAAN_RESPONSE_ADAPTER.validate_python(raw_response.json())
+        except ValueError as exc:  # json.JSONDecodeError and pydantic.ValidationError are ValueErrors
+            raise ValueError(f"Unexpected Staan search response: {exc}") from exc
         search_options: Final = MappingProxyType(optional_params or _EMPTY_MAPPING)
         included_domains: Final = _normalize_domains(
             search_options.get("search_domain_filter", ()),

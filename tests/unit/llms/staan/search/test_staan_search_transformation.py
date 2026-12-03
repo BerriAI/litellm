@@ -1,6 +1,8 @@
 """Tests for the Staan search provider transformation."""
 
+from collections.abc import Mapping
 from types import SimpleNamespace
+from typing import Final
 from unittest.mock import AsyncMock, patch
 
 import httpx
@@ -48,12 +50,39 @@ def test_staan_api_defaults_resolve_from_environment(monkeypatch: pytest.MonkeyP
     assert config.transform_search_request("query", {}) == {"q": "query"}
 
 
-def test_staan_market_is_not_read_from_environment(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_staan_market_defaults_to_environment(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("STAAN_MARKET", " DE-DE ")
+
+    request: Final = StaanSearchConfig().transform_search_request("query", {})
+
+    assert request == {"q": "query", "market": "de-de"}
+
+
+def test_staan_market_is_omitted_without_environment_default(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv("STAAN_MARKET", raising=False)
+
+    assert StaanSearchConfig().transform_search_request("query", {}) == {"q": "query"}
+
+
+@pytest.mark.parametrize(
+    ("optional_params", "expected_market"),
+    [({"market": "fr-fr"}, "fr-fr"), ({"country": "US"}, "en-us")],
+)
+def test_staan_request_market_overrides_environment_default(
+    monkeypatch: pytest.MonkeyPatch, optional_params: Mapping[str, object], expected_market: str
+) -> None:
     monkeypatch.setenv("STAAN_MARKET", "de-de")
 
-    request = StaanSearchConfig().transform_search_request("query", {})
+    request: Final = StaanSearchConfig().transform_search_request("query", dict(optional_params))
 
-    assert request == {"q": "query"}
+    assert request.get("market") == expected_market
+
+
+def test_staan_rejects_unsupported_environment_market(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("STAAN_MARKET", "it-it")
+
+    with pytest.raises(ValueError, match="STAAN_MARKET must be one of"):
+        StaanSearchConfig().transform_search_request("query", {})
 
 
 def test_staan_explicit_api_base_takes_precedence_over_environment(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -526,3 +555,18 @@ async def test_search_tool_enrichment_defaults_reach_provider_call() -> None:
         )
 
         assert post.call_args.kwargs["json"] == {"q": "vector search"}
+
+
+def test_staan_rejects_unsupported_country_type() -> None:
+    with pytest.raises(ValueError, match="country"):
+        StaanSearchConfig().transform_search_request("query", {"country": 49})
+
+
+def test_staan_rejects_boolean_offset() -> None:
+    with pytest.raises(ValueError, match="offset"):
+        StaanSearchConfig().transform_search_request("query", {"offset": False})
+
+
+def test_staan_rejects_non_json_response() -> None:
+    with pytest.raises(ValueError, match="Unexpected Staan search response"):
+        StaanSearchConfig().transform_search_response(httpx.Response(200, text="<html>"), logging_obj=None)
