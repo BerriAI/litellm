@@ -3,6 +3,8 @@
 //! Google's Rust SDK with backwards-compat modules in [`legacy`] for what the SDK lacks.
 
 pub(crate) mod adc;
+pub(crate) mod aws_source;
+pub(crate) mod aws_subject_token;
 pub(crate) mod bounded_file_source;
 pub(crate) mod builders;
 pub(crate) mod credentials;

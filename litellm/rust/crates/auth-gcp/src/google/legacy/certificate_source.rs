@@ -129,6 +129,7 @@ pub(crate) fn load(
         Some(url) if !impersonation::sdk_calls(url) => Ok(super::impersonated_at(
             Arc::new(Compat(login)),
             url,
+            None,
             lifetime,
             environment,
         )),
