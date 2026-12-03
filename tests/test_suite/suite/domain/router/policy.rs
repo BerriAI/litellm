@@ -898,3 +898,133 @@ fn k8s_endpoint_reports_host_then_prefix_then_cidrs() {
         Err(PolicyError::K8sNoCidrs)
     );
 }
+
+#[test]
+fn lar1_strategy_arguments_must_keep_the_confidence_thresholds_ordered() {
+    let lar1 = |args: serde_json::Value| {
+        let mut p = RoutingPolicy {
+            strategy: Strategy::Lar1,
+            ..RoutingPolicy::default()
+        };
+        p.strategy_args = args.as_object().cloned().unwrap_or_default();
+        p.validate()
+    };
+    assert_eq!(lar1(json!({})), Ok(()), "the defaults are ordered");
+    assert_eq!(
+        lar1(json!({
+            "confidence_threshold_low": 0.1,
+            "confidence_threshold_medium": 0.5,
+            "confidence_threshold_high": 0.9
+        })),
+        Ok(())
+    );
+    for bad in [
+        json!({"confidence_threshold_low": 0.0}),
+        json!({"confidence_threshold_low": 0.95}),
+        json!({"confidence_threshold_low": 0.5, "confidence_threshold_medium": 0.5}),
+        json!({"confidence_threshold_high": 1.0}),
+        json!({"confidence_threshold_low": -0.1}),
+    ] {
+        assert_eq!(lar1(bad.clone()), Err(PolicyError::Lar1Thresholds), "{bad}");
+    }
+    let other_strategy = RoutingPolicy {
+        strategy_args: json!({"confidence_threshold_low": 0.95})
+            .as_object()
+            .cloned()
+            .unwrap_or_default(),
+        ..RoutingPolicy::default()
+    };
+    assert_eq!(
+        other_strategy.validate(),
+        Ok(()),
+        "thresholds are only checked for the lar1 strategy"
+    );
+}
+
+#[test]
+fn a_deployment_routing_budget_must_be_positive() {
+    let budget = |max: i64| DeploymentParams {
+        budget: Some(RoutingBudget {
+            max_budget: rust_decimal::Decimal::new(max, 0),
+            period: BudgetPeriod::from_str("1d").unwrap(),
+        }),
+        ..DeploymentParams::default()
+    };
+    assert_eq!(budget(1).validate(), Ok(()));
+    for bad in [0, -3] {
+        assert_eq!(
+            budget(bad).validate(),
+            Err(PolicyError::RoutingBudget),
+            "{bad}"
+        );
+    }
+}
+
+#[test]
+fn a_tag_regex_that_does_not_compile_is_refused_with_its_pattern() {
+    let patterns = |list: &[&str]| DeploymentParams {
+        tag_routing: DeploymentTagRouting {
+            tag_regex: list.iter().map(|p| (*p).to_owned()).collect(),
+            ..DeploymentTagRouting::default()
+        },
+        ..DeploymentParams::default()
+    };
+    assert_eq!(patterns(&["^claude-code", "curl/.*"]).validate(), Ok(()));
+    assert_eq!(
+        patterns(&["^ok", "(unclosed", "[also-bad"]).validate(),
+        Err(PolicyError::TagRegex("(unclosed".to_owned())),
+        "the first pattern that does not compile is named"
+    );
+}
+
+#[test]
+fn deployment_params_check_budget_then_tag_regex_then_credentials() {
+    let mut params = DeploymentParams {
+        budget: Some(RoutingBudget {
+            max_budget: rust_decimal::Decimal::ZERO,
+            period: BudgetPeriod::from_str("1d").unwrap(),
+        }),
+        tag_routing: DeploymentTagRouting {
+            tag_regex: vec!["(".to_owned()],
+            ..DeploymentTagRouting::default()
+        },
+        clientside_credentials: Some(ClientCredentials {
+            mode: ClientCredentialsMode::ApiKeyAndBase,
+            allowed_origins: vec![],
+        }),
+        ..DeploymentParams::default()
+    };
+    assert_eq!(params.validate(), Err(PolicyError::RoutingBudget));
+    params.budget = None;
+    assert_eq!(
+        params.validate(),
+        Err(PolicyError::TagRegex("(".to_owned()))
+    );
+    params.tag_routing.tag_regex.clear();
+    assert_eq!(params.validate(), Err(PolicyError::NoOrigins));
+}
+
+#[test]
+fn the_remaining_policy_errors_name_the_offending_setting() {
+    let table = [
+        (
+            PolicyError::ExtraEndpointUnpriced(EndpointFamily::Rerank),
+            format!("extra endpoint {:?} has no price", EndpointFamily::Rerank),
+        ),
+        (
+            PolicyError::RoutingBudget,
+            "budget.max_budget must be greater than zero".to_owned(),
+        ),
+        (
+            PolicyError::TagRegex("(".to_owned()),
+            "tag_regex `(` is not a valid pattern".to_owned(),
+        ),
+        (
+            PolicyError::Lar1Thresholds,
+            "lar1 thresholds must satisfy 0 < low < medium < high < 1".to_owned(),
+        ),
+    ];
+    for (error, message) in table {
+        assert_eq!(error.to_string(), message);
+    }
+}
