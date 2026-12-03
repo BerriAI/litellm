@@ -586,6 +586,7 @@ def _resolve_mantle_region_for_cost(
 _PER_CALL_LITELLM_PARAM_DICTS: Final = frozenset({"metadata", "litellm_metadata"})
 _LITELLM_PARAMS: Final = TypeAdapter(dict[str, object])
 _CALLBACK_ENTRIES: Final = TypeAdapter(list[object])
+_RESPONSES_CALL_TYPES: Final = frozenset({CallTypes.responses.value, CallTypes.aresponses.value})
 _AGENT_PRICE: Final[TypeAdapter[float]] = TypeAdapter(Annotated[NonNegativeFloat, AllowInfNan(False)])
 
 
@@ -6737,7 +6738,7 @@ class StandardLoggingPayloadSetup:
             model_call_details=kwargs,
             result=logged_with_layout(
                 overlay_served_output_texts(final_response_obj, kwargs.get(SERVED_OUTPUT_TEXTS_KEY)),
-                get_hidden_params(init_response_obj),
+                get_hidden_params(init_response_obj) if kwargs.get("call_type") in _RESPONSES_CALL_TYPES else None,
             ),
         )
 
