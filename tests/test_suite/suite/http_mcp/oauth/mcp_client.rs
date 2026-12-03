@@ -38,7 +38,10 @@ fn assert_page_headers(reply: &Reply, what: &str) {
         .unwrap();
     assert_eq!(policy, PAGE_POLICY, "{what}");
     for loosened in ["script-src", "unsafe-eval", "frame-ancestors *", "*"] {
-        assert!(!policy.contains(loosened), "{what}: `{loosened}` in {policy}");
+        assert!(
+            !policy.contains(loosened),
+            "{what}: `{loosened}` in {policy}"
+        );
     }
     assert_eq!(
         reply.headers.get(CACHE_CONTROL).unwrap(),
@@ -72,7 +75,12 @@ async fn consent_and_connect_pages_escape_all_dynamic_values_and_set_csp() {
         )),
     )
     .await;
-    assert_eq!(registered.status, StatusCode::CREATED, "{}", registered.body);
+    assert_eq!(
+        registered.status,
+        StatusCode::CREATED,
+        "{}",
+        registered.body
+    );
     let client = registered.body["client_id"].as_str().unwrap().to_owned();
 
     let started = call(
@@ -98,7 +106,10 @@ async fn consent_and_connect_pages_escape_all_dynamic_values_and_set_csp() {
     assert_page_headers(&connect, "the connection page");
     let html = String::from_utf8_lossy(&connect.raw).into_owned();
     assert!(!html.contains("<script"), "{html}");
-    assert!(!html.contains("<b>one</b>") && !html.contains("<i>"), "{html}");
+    assert!(
+        !html.contains("<b>one</b>") && !html.contains("<i>"),
+        "{html}"
+    );
     for escaped in [
         "&lt;script&gt;alert(1)&lt;/script&gt;",
         "&lt;b&gt;one&lt;/b&gt;",
@@ -296,9 +307,19 @@ async fn mcp_client_discovers_authorizes_and_calls_tools_end_to_end() {
     );
 
     // 2. The protected resource names its authorization server, which describes its endpoints.
-    let resource: Value = http.get(&metadata_url).send().await.unwrap().json().await.unwrap();
+    let resource: Value = http
+        .get(&metadata_url)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
     assert_eq!(resource["resource"], format!("{base}/mcp"));
-    let issuer = resource["authorization_servers"][0].as_str().unwrap().to_owned();
+    let issuer = resource["authorization_servers"][0]
+        .as_str()
+        .unwrap()
+        .to_owned();
     let server_metadata: Value = http
         .get(format!("{issuer}/.well-known/oauth-authorization-server"))
         .send()
@@ -393,7 +414,13 @@ async fn mcp_client_discovers_authorizes_and_calls_tools_end_to_end() {
         .unwrap();
     let access = tokens["access_token"].as_str().unwrap().to_owned();
     let refresh = tokens["refresh_token"].as_str().unwrap().to_owned();
-    assert_eq!(tokens["token_type"].as_str().map(str::to_lowercase).as_deref(), Some("bearer"));
+    assert_eq!(
+        tokens["token_type"]
+            .as_str()
+            .map(str::to_lowercase)
+            .as_deref(),
+        Some("bearer")
+    );
 
     // 6. The tools of the gateway, with the token.
     let opened = McpSession::open(

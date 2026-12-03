@@ -6,11 +6,11 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use futures_util::future::join_all;
+use litellm_app::OsSecretRng;
 use litellm_app::oauth::OAuthErrorKind;
 use litellm_app::oauth::grants::{GrantService, IssuedTokens, NewGrant};
 use litellm_app::oauth::registration::{ClientRecord, RegistrationService};
 use litellm_app::oauth::token::{CodeExchange, TokenService};
-use litellm_app::OsSecretRng;
 use litellm_domain::ids::{OrgId, TeamId, UserId};
 use litellm_domain::oauth::client::RegistrationRequest;
 use litellm_domain::oauth::grant::GrantKind;
@@ -29,7 +29,8 @@ use url::Url;
 use super::support::{BASE, Ids, NoFetch, REDIRECT, TestClock, rig, scopes_of, shared_keys};
 use crate::support::bounded;
 
-type Tokens = TokenService<RegistrationService<PgOAuthClients, RedisFlowStore>, RedisFlowStore, PgGrants>;
+type Tokens =
+    TokenService<RegistrationService<PgOAuthClients, RedisFlowStore>, RedisFlowStore, PgGrants>;
 
 /// A flow store on a Redis nobody listens on: every operation fails.
 fn redis_down() -> RedisFlowStore {
@@ -268,7 +269,11 @@ async fn concurrent_refresh_of_the_same_token_yields_exactly_one_success() {
             .map(|joined| joined.unwrap())
             .collect();
         let winners: Vec<&IssuedTokens> = outcomes.iter().filter_map(|o| o.as_ref().ok()).collect();
-        assert_eq!(winners.len(), 1, "exactly one presentation rotates the token");
+        assert_eq!(
+            winners.len(),
+            1,
+            "exactly one presentation rotates the token"
+        );
         for loser in outcomes.iter().filter_map(|o| o.as_ref().err()) {
             assert_eq!(loser.kind, OAuthErrorKind::InvalidGrant);
         }
