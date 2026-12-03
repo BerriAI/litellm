@@ -940,9 +940,19 @@ async def test_fireworks_batch_runs_every_line_in_the_requested_region(extra: Ma
     assert dispatched_geos(harness.router) == {"hi 1": "us", "hi 2": "us"}
 
 
-@pytest.mark.parametrize("line_geo", ["eu", None], ids=["another region", "null"])
-async def test_fireworks_batch_rejects_a_line_that_overrides_the_batch_region(line_geo: object) -> None:
-    harness = make_runner(content=jsonl(chat_row("row-1", "hi 1"), chat_row("row-2", "hi 2", inference_geo=line_geo)))
+@pytest.mark.parametrize(
+    ("line_fields", "line_geo"),
+    [
+        ({"inference_geo": "eu"}, "eu"),
+        ({"inference_geo": None}, None),
+        ({"extra_body": {"inference_geo": "eu"}}, "eu"),
+    ],
+    ids=["another region", "null", "another region in extra_body"],
+)
+async def test_fireworks_batch_rejects_a_line_that_overrides_the_batch_region(
+    line_fields: Mapping[str, object], line_geo: object
+) -> None:
+    harness = make_runner(content=jsonl(chat_row("row-1", "hi 1"), chat_row("row-2", "hi 2", **line_fields)))
     with pytest.raises(ProxyException) as raised:
         await harness.create(extra={"placement": {"multiRegion": "US"}}, provider="fireworks_ai")
     assert raised.value.code == "400"
@@ -958,6 +968,21 @@ async def test_fireworks_batch_runs_a_line_that_repeats_the_batch_region() -> No
 
     assert finished.status == "completed"
     assert dispatched_geos(harness.router) == {"hi 1": "us", "hi 2": "us"}
+
+
+async def test_fireworks_responses_batch_sends_the_region_inside_extra_body() -> None:
+    row = {
+        "custom_id": "a",
+        "method": "POST",
+        "url": "/v1/responses",
+        "body": {"model": "row-model", "input": "hi", "extra_body": {"top_k": 5}},
+    }
+    harness = make_runner(content=jsonl(row))
+
+    await harness.create(endpoint="/v1/responses", extra={"inference_geo": "us"}, provider="fireworks_ai")
+    await asyncio.gather(*list(litellm_executed_batches._RUNNING_BATCHES))
+
+    assert harness.router.aresponses.await_args.kwargs["extra_body"] == {"top_k": 5, "inference_geo": "us"}
 
 
 async def test_fireworks_batch_without_a_region_keeps_a_line_s_own_inference_geo() -> None:
@@ -1346,6 +1371,37 @@ async def test_batch_expires_at_the_completion_window_and_keeps_what_finished() 
         error = line["error"]
         assert isinstance(error, dict)
         assert error["code"] == "batch_expired"
+
+
+async def test_shutdown_ends_a_running_batch_with_the_lines_it_finished() -> None:
+    rows = jsonl(chat_row("row-1", "hi 1"), chat_row("row-2", "hi 2"), chat_row("row-3", "hi 3"))
+    harness = make_runner(content=rows, concurrency=1)
+    second_line_started = asyncio.Event()
+
+    async def dispatch(messages: Sequence[Mapping[str, str]], **_: object) -> ModelResponse:
+        if messages[0]["content"] == "hi 1":
+            return chat_response("hi 1")
+        second_line_started.set()
+        await asyncio.Event().wait()
+        raise AssertionError("a line still running at shutdown must be cut off")
+
+    harness.router.acompletion.side_effect = dispatch
+    created = await harness.create()
+    await second_line_started.wait()
+
+    await litellm_executed_batches.drain_litellm_executed_batches()
+
+    finished = harness.store.batch(created.id)
+    assert finished.status == "expired"
+    assert finished.request_counts == BatchRequestCounts(completed=1, failed=2, total=3)
+    assert harness.router.acompletion.await_count == 2
+    assert set(harness.uploads.calls[0].lines()) == {"row-1"}
+    error_lines = harness.uploads.calls[1].lines()
+    assert set(error_lines) == {"row-2", "row-3"}
+    for line in error_lines.values():
+        error = line["error"]
+        assert isinstance(error, dict)
+        assert error["code"] == "proxy_shutdown"
 
 
 async def test_a_provider_timeout_fails_its_row_without_expiring_the_batch() -> None:

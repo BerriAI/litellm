@@ -1,7 +1,7 @@
 import asyncio
 import json
 import time
-from collections.abc import Awaitable, Callable, Mapping, Sequence
+from collections.abc import Awaitable, Callable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from itertools import pairwise
@@ -55,6 +55,7 @@ BatchStatus: TypeAlias = Literal[
 TERMINAL_BATCH_STATUSES: Final[frozenset[str]] = frozenset({"completed", "failed", "cancelled", "expired"})
 _STOP_STATUSES: Final[frozenset[str]] = TERMINAL_BATCH_STATUSES | frozenset({"cancelling"})
 _BATCH_ENDPOINT_ADAPTER: Final[TypeAdapter[BatchEndpoint]] = TypeAdapter(BatchEndpoint)
+_BODY_ADAPTER: Final[TypeAdapter[Mapping[str, object]]] = TypeAdapter(Mapping[str, object])
 _CANCEL_POLL_SECONDS: Final = 1.0
 _HEARTBEAT_SECONDS: Final = 30.0
 _STALE_AFTER_SECONDS: Final = 180.0
@@ -62,6 +63,11 @@ _FILES_API_PROBE_TIMEOUT_SECONDS: Final = 5.0
 _COMPLETION_WINDOW_SECONDS: Final = 24 * 60 * 60
 _RUNNER_LOST_MESSAGE: Final = "the proxy replica running this batch stopped before it finished; resubmit the batch"
 _EXPIRED_MESSAGE: Final = "This request could not be executed before the completion window expired."
+_SHUTDOWN_MESSAGE: Final = "The proxy shut down before this request finished. Send it again in a new batch."
+_UNFINISHED_MESSAGES: Final[Mapping[str, str]] = MappingProxyType(
+    {"batch_expired": _EXPIRED_MESSAGE, "proxy_shutdown": _SHUTDOWN_MESSAGE}
+)
+_SHUTDOWN_DRAIN_SECONDS: Final = 10.0
 _US_PLACEMENT: Final[Mapping[str, str]] = MappingProxyType({"multiRegion": "US"})
 _ROUTER_METHODS: Final[Mapping[BatchEndpoint, str]] = MappingProxyType(
     {
@@ -78,7 +84,7 @@ LITELLM_EXECUTED_BATCH_UPLOAD_GUIDANCE: Final = (
     "upload it through POST /v1/files with purpose=batch and either the x-litellm-model header or the "
     "target_model_names form field naming the model, so LiteLLM keeps the file and runs the batch itself"
 )
-_RUNNING_BATCHES: Final[set[asyncio.Task[None]]] = set()  # mutable-ok: strong references keep running batch tasks alive
+_RUNNING_BATCHES: Final[dict[asyncio.Task[None], asyncio.Event]] = {}  # mutable-ok: holds running batches for shutdown
 _NO_FIELDS: Final[Mapping[str, object]] = MappingProxyType({})
 _NO_HEADERS: Final[Mapping[str, str]] = MappingProxyType({})
 
@@ -139,8 +145,9 @@ class RowOutcome:
 
 
 @dataclass(frozen=True, slots=True)
-class ExpiredRow:
+class UnfinishedRow:
     custom_id: str
+    code: Literal["batch_expired", "proxy_shutdown"] = "batch_expired"
 
 
 @dataclass(frozen=True, slots=True)
@@ -154,6 +161,7 @@ class _BatchRun:
     request_tags: tuple[str, ...]
     deadline: float
     line_params: Mapping[str, object]
+    interrupt: asyncio.Event
 
 
 @runtime_checkable
@@ -369,18 +377,53 @@ def _fireworks_region_params(create_request: Mapping[str, object], drops_params:
     return MappingProxyType({} if geo is None else {"inference_geo": geo})
 
 
+def _extra_body_of(body: Mapping[str, object]) -> Mapping[str, object]:
+    extra_body: Final = body.get("extra_body")
+    return _BODY_ADAPTER.validate_python(extra_body) if isinstance(extra_body, Mapping) else _NO_FIELDS
+
+
+def _line_regions(body: Mapping[str, object]) -> tuple[object, ...]:
+    return tuple(place["inference_geo"] for place in (body, _extra_body_of(body)) if "inference_geo" in place)
+
+
+def _foreign_regions(lines: Sequence[BatchInputLine], batch_geo: object) -> Iterator[tuple[str, object]]:
+    for line in lines:
+        yield from ((line.custom_id, geo) for geo in _line_regions(line.body) if geo != batch_geo)
+
+
 def _line_region_conflict(lines: Sequence[BatchInputLine], line_params: Mapping[str, object]) -> str | None:
     batch_geo: Final = line_params.get("inference_geo")
     if batch_geo is None:
         return None
-    conflicting: Final = next((line for line in lines if line.body.get("inference_geo", batch_geo) != batch_geo), None)
-    if conflicting is None:
+    conflict: Final = next(_foreign_regions(lines, batch_geo), None)
+    if conflict is None:
         return None
+    custom_id, line_geo = conflict
     return (
-        f"Line {json.dumps(conflicting.custom_id)} sets inference_geo {json.dumps(conflicting.body.get('inference_geo'))}, "
-        f"but the batch runs every line with inference_geo {json.dumps(batch_geo)}. Remove it from the line or send the "
-        "same region"
+        f"Line {json.dumps(custom_id)} sets inference_geo {json.dumps(line_geo)}, but the batch runs every line "
+        f"with inference_geo {json.dumps(batch_geo)}. Remove it from the line or send the same region"
     )
+
+
+def _with_region(
+    endpoint: BatchEndpoint, body: Mapping[str, object], region: Mapping[str, object]
+) -> Mapping[str, object]:
+    if endpoint != "/v1/responses" or not region:
+        return {**region, **body}
+    return {**body, "extra_body": {**_extra_body_of(body), **region}}
+
+
+def _forget_batch(task: asyncio.Task[None]) -> None:
+    _RUNNING_BATCHES.pop(task, None)
+
+
+async def drain_litellm_executed_batches(timeout_seconds: float = _SHUTDOWN_DRAIN_SECONDS) -> None:
+    running: Final = tuple(_RUNNING_BATCHES.items())
+    if not running:
+        return
+    for _, interrupt in running:
+        interrupt.set()
+    await asyncio.wait(tuple(task for task, _ in running), timeout=timeout_seconds)
 
 
 def _validate_endpoint(endpoint: object) -> BatchEndpoint:
@@ -402,8 +445,8 @@ def _error_body(error: Exception) -> _ErrorBody:
     return body
 
 
-def _line_response(outcome: RowOutcome | ExpiredRow) -> _ResultResponse | None:
-    if isinstance(outcome, ExpiredRow):
+def _line_response(outcome: RowOutcome | UnfinishedRow) -> _ResultResponse | None:
+    if isinstance(outcome, UnfinishedRow):
         return None
     response: Final[_ResultResponse] = {
         "status_code": outcome.status_code,
@@ -413,14 +456,14 @@ def _line_response(outcome: RowOutcome | ExpiredRow) -> _ResultResponse | None:
     return response
 
 
-def _line_error(outcome: RowOutcome | ExpiredRow) -> _LineError | None:
+def _line_error(outcome: RowOutcome | UnfinishedRow) -> _LineError | None:
     if isinstance(outcome, RowOutcome):
         return None
-    error: Final[_LineError] = {"code": "batch_expired", "message": _EXPIRED_MESSAGE}
+    error: Final[_LineError] = {"code": outcome.code, "message": _UNFINISHED_MESSAGES[outcome.code]}
     return error
 
 
-def _result_line(outcome: RowOutcome | ExpiredRow) -> _ResultLine:
+def _result_line(outcome: RowOutcome | UnfinishedRow) -> _ResultLine:
     line: Final[_ResultLine] = {
         "id": f"batch_req_{uuid_module.uuid4().hex[:24]}",
         "custom_id": outcome.custom_id,
@@ -558,10 +601,11 @@ class LiteLLMExecutedBatchRunner:
             request_tags=tuple(request_tags or ()),
             deadline=now + self.completion_window_seconds,
             line_params=line_params,
+            interrupt=asyncio.Event(),
         )
         task: Final = asyncio.create_task(self._run(run))
-        _RUNNING_BATCHES.add(task)
-        task.add_done_callback(_RUNNING_BATCHES.discard)
+        _RUNNING_BATCHES[task] = run.interrupt
+        task.add_done_callback(_forget_batch)
         return batch
 
     async def cancel(self, unified_batch_id: str, user_api_key_dict: UserAPIKeyAuth) -> LiteLLMBatch:
@@ -669,13 +713,13 @@ class LiteLLMExecutedBatchRunner:
             outcome for outcome in outcomes if isinstance(outcome, RowOutcome) and outcome.succeeded
         )
         failed: Final = tuple(
-            outcome for outcome in outcomes if isinstance(outcome, ExpiredRow) or not outcome.succeeded
+            outcome for outcome in outcomes if isinstance(outcome, UnfinishedRow) or not outcome.succeeded
         )
         output_file_id: Final = await self._upload_results(run, "output", succeeded)
         error_file_id: Final = await self._upload_results(run, "error", failed)
         request_counts: Final = BatchRequestCounts(completed=len(succeeded), failed=len(failed), total=len(run.lines))
         final_status: Final[BatchStatus] = (
-            "expired" if any(isinstance(outcome, ExpiredRow) for outcome in outcomes) else "completed"
+            "expired" if any(isinstance(outcome, UnfinishedRow) for outcome in outcomes) else "completed"
         )
         await self._advance(
             run,
@@ -687,17 +731,29 @@ class LiteLLMExecutedBatchRunner:
 
     async def _run_row(
         self, run: _BatchRun, line: BatchInputLine, watch: _StopWatch, semaphore: asyncio.Semaphore
-    ) -> RowOutcome | ExpiredRow | None:
+    ) -> RowOutcome | UnfinishedRow | None:
         async with semaphore:
             if await watch.stopped():
                 return None
+            if run.interrupt.is_set():
+                return UnfinishedRow(custom_id=line.custom_id, code="proxy_shutdown")
             remaining: Final = run.deadline - time.time()
             if remaining <= 0:
-                return ExpiredRow(custom_id=line.custom_id)
+                return UnfinishedRow(custom_id=line.custom_id)
             try:
-                return await asyncio.wait_for(self._row_outcome(run, line), timeout=remaining)
+                return await asyncio.wait_for(self._row_outcome_until_interrupted(run, line), timeout=remaining)
             except asyncio.TimeoutError:
-                return ExpiredRow(custom_id=line.custom_id)
+                return UnfinishedRow(custom_id=line.custom_id)
+
+    async def _row_outcome_until_interrupted(self, run: _BatchRun, line: BatchInputLine) -> RowOutcome | UnfinishedRow:
+        outcome: Final = asyncio.ensure_future(self._row_outcome(run, line))
+        interrupted: Final = asyncio.ensure_future(run.interrupt.wait())
+        try:
+            done, _ = await asyncio.wait((outcome, interrupted), return_when=asyncio.FIRST_COMPLETED)
+        finally:
+            outcome.cancel()
+            interrupted.cancel()
+        return outcome.result() if outcome in done else UnfinishedRow(custom_id=line.custom_id, code="proxy_shutdown")
 
     async def _row_outcome(self, run: _BatchRun, line: BatchInputLine) -> RowOutcome:
         try:
@@ -711,8 +767,7 @@ class LiteLLMExecutedBatchRunner:
     async def _dispatch(self, run: _BatchRun, line: BatchInputLine) -> Mapping[str, object]:
         params: Final = MappingProxyType(
             {
-                **run.line_params,
-                **line.body,
+                **_with_region(run.endpoint, line.body, run.line_params),
                 "model": run.model,
                 "metadata": self._row_metadata(run),
                 "disable_fallbacks": True,
@@ -738,7 +793,7 @@ class LiteLLMExecutedBatchRunner:
         }
 
     async def _upload_results(
-        self, run: _BatchRun, kind: Literal["output", "error"], outcomes: Sequence[RowOutcome | ExpiredRow]
+        self, run: _BatchRun, kind: Literal["output", "error"], outcomes: Sequence[RowOutcome | UnfinishedRow]
     ) -> str | None:
         if not outcomes:
             return None

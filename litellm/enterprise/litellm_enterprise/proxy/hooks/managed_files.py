@@ -149,6 +149,7 @@ if TYPE_CHECKING:
 
     from litellm.proxy.utils import InternalUsageCache as _InternalUsageCache
     from litellm.proxy.utils import PrismaClient as _PrismaClient
+    from litellm.types.router import Deployment
 
     Span = _Span
     InternalUsageCache = _InternalUsageCache
@@ -171,12 +172,7 @@ def _decode_json_blob(blob: object) -> object:
     return json.loads(blob) if isinstance(blob, str) else blob
 
 
-def _batch_row_provider(row: "PrismaManagedObjectRow", llm_router: Router) -> str | None:
-    unified_batch_id: Final = _is_base64_encoded_unified_file_id(row.unified_object_id)
-    model_id: Final = get_model_id_from_unified_batch_id(unified_batch_id) if unified_batch_id else None
-    deployment: Final = llm_router.registry().deployment(model_id) if model_id else None
-    if deployment is None:
-        return None
+def _deployment_provider(deployment: "Deployment") -> str | None:
     try:
         return litellm.get_llm_provider(
             model=deployment.litellm_params.model,
@@ -184,6 +180,49 @@ def _batch_row_provider(row: "PrismaManagedObjectRow", llm_router: Router) -> st
         )[1]
     except Exception:  # noqa: BLE001  # a deployment whose model maps to no provider matches no provider filter
         return None
+
+
+def _stored_model_deployment(row: "PrismaManagedObjectRow", llm_router: Router) -> "Deployment | None":
+    batch_obj: Final = _parse_managed_batch_row(row)
+    if batch_obj is None or batch_obj.model is None:
+        return None
+    registry: Final = llm_router.registry()
+    return next(
+        (
+            deployment
+            for model_id in registry.names(batch_obj.model, kind="ids")
+            if (deployment := registry.deployment(model_id)) is not None
+        ),
+        None,
+    )
+
+
+def _batch_row_provider(row: "PrismaManagedObjectRow", llm_router: Router) -> str | None:
+    unified_batch_id: Final = _is_base64_encoded_unified_file_id(row.unified_object_id)
+    model_id: Final = get_model_id_from_unified_batch_id(unified_batch_id) if unified_batch_id else None
+    deployment: Final = (llm_router.registry().deployment(model_id) if model_id else None) or _stored_model_deployment(
+        row, llm_router
+    )
+    return None if deployment is None else _deployment_provider(deployment)
+
+
+def _batch_id_prefix(model_id: str) -> str:
+    known: Final = SpecialEnums.LITELLM_MANAGED_BATCH_COMPLETE_STR.value.format(model_id, "").encode()
+    return base64.urlsafe_b64encode(known[: len(known) // 3 * 3]).decode()
+
+
+def _without_other_providers_batches(provider: str, llm_router: Router) -> Mapping[str, object]:
+    registry: Final = llm_router.registry()
+    other_ids: Final = tuple(
+        model_id
+        for model_id in registry.names(kind="ids")
+        if (deployment := registry.deployment(model_id)) is not None and _deployment_provider(deployment) != provider
+    )
+    if not other_ids:
+        return MappingProxyType({})
+    return MappingProxyType(
+        {"NOT": [{"unified_object_id": {"startswith": _batch_id_prefix(model_id)}} for model_id in other_ids]}
+    )
 
 
 def _batch_row_on_provider(row: "PrismaManagedObjectRow", provider: str, llm_router: Router) -> bool:
@@ -1840,7 +1879,9 @@ class _PROXY_LiteLLMManagedFiles(CustomLogger, BaseFileEndpoints):
 
         page_size: Final = min(limit or 20, 100)
         matches: Final = await self._collect_listed_batches(
-            where_clause=where_clause,
+            where_clause={**where_clause, **_without_other_providers_batches(provider, llm_router)}
+            if provider and llm_router
+            else where_clause,
             after=after,
             wanted=page_size + 1,
             user_api_key_dict=user_api_key_dict,

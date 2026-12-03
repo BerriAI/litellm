@@ -547,6 +547,7 @@ from litellm.proxy.auth.user_api_key_auth import (  # noqa: F401, RUF100  # lega
     user_api_key_auth_websocket,
 )
 from litellm.proxy.batches_endpoints.endpoints import router as batches_router
+from litellm.proxy.batches_endpoints.litellm_executed_batches import drain_litellm_executed_batches
 from litellm.proxy.bug_report_config import build_proxy_bug_report
 
 ## Import All Misc routes here ##
@@ -1550,6 +1551,7 @@ async def _flush_request_accumulators(prisma: PrismaClient) -> None:
 async def proxy_shutdown_event(worker_heartbeat: ProxyWorkerHeartbeat | None = None) -> None:
     global prisma_client, master_key, user_custom_auth, user_custom_key_generate, user_custom_key_update
     verbose_proxy_logger.info("Shutting down LiteLLM Proxy Server")
+    await drain_litellm_executed_batches()
     if worker_heartbeat is not None and prisma_client:
         await worker_heartbeat.deregister()
     if prisma_client:

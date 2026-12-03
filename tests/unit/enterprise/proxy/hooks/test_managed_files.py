@@ -4827,8 +4827,11 @@ def _managed_batch_row(index, file_object=None):
 
 def _fake_managed_object_table(rows):
     async def find_many(where, take, order, cursor=None, skip=0):
+        excluded = tuple(clause["unified_object_id"]["startswith"] for clause in where.get("NOT", []))
         result = sorted(
-            rows, key=lambda r: (r.created_at, r.unified_object_id), reverse=True
+            (r for r in rows if not r.unified_object_id.startswith(excluded)),
+            key=lambda r: (r.created_at, r.unified_object_id),
+            reverse=True,
         )
         if cursor is not None:
             (cur_field, cur_val), = cursor.items()
@@ -4839,6 +4842,7 @@ def _fake_managed_object_table(rows):
             if idx is None:
                 return []
             result = result[idx + skip:]
+        prisma_client.rows_read += len(result[:take])
         return result[:take]
 
     async def find_first(where):
@@ -4848,6 +4852,7 @@ def _fake_managed_object_table(rows):
         )
 
     prisma_client = AsyncMock()
+    prisma_client.rows_read = 0
     prisma_client.db.litellm_managedobjecttable.find_many = AsyncMock(
         side_effect=find_many
     )
@@ -4924,6 +4929,79 @@ async def test_list_batches_on_a_provider_route_lists_only_that_provider_s_batch
         after = page["last_id"]
 
     assert seen == [rows[3].unified_object_id, rows[1].unified_object_id]
+
+
+@pytest.mark.asyncio
+async def test_list_batches_on_a_provider_route_reads_only_that_provider_s_rows():
+    from litellm.proxy._types import UserAPIKeyAuth
+
+    router = Router(
+        model_list=[
+            {
+                "model_name": "fw-model",
+                "litellm_params": {"model": "fireworks_ai/accounts/fireworks/models/deepseek-v4p1-flash"},
+                "model_info": {"id": "fw-deployment"},
+            },
+            {
+                "model_name": "openai-model",
+                "litellm_params": {"model": "openai/gpt-4o-mini"},
+                "model_info": {"id": "fw"},
+            },
+        ]
+    )
+    fireworks_rows = [_managed_batch_row_on(0, "fw-deployment"), _managed_batch_row_on(1, "fw-deployment")]
+    openai_rows = [_managed_batch_row_on(index, "fw") for index in range(2, 602)]
+    prisma_client = _fake_managed_object_table(fireworks_rows + openai_rows)
+    proxy_managed_files = PROXY_LiteLLMManagedFiles(DualCache(), prisma_client=prisma_client)
+
+    page = await proxy_managed_files.list_user_batches(
+        user_api_key_dict=UserAPIKeyAuth(user_id="test-user"),
+        limit=20,
+        provider="fireworks_ai",
+        llm_router=router,
+    )
+
+    assert [batch.id for batch in page["data"]] == [row.unified_object_id for row in reversed(fireworks_rows)]
+    assert page["has_more"] is False
+    assert prisma_client.rows_read == len(fireworks_rows)
+
+
+@pytest.mark.asyncio
+async def test_list_batches_on_a_provider_route_keeps_batches_from_an_edited_deployment():
+    from litellm.proxy._types import UserAPIKeyAuth
+
+    router = Router(
+        model_list=[
+            {
+                "model_name": "fw-model",
+                "litellm_params": {"model": "fireworks_ai/accounts/fireworks/models/deepseek-v4p1-flash"},
+                "model_info": {"id": "fw-deployment-after-edit"},
+            },
+            {
+                "model_name": "openai-model",
+                "litellm_params": {"model": "openai/gpt-4o-mini"},
+                "model_info": {"id": "openai-deployment-after-edit"},
+            },
+        ]
+    )
+
+    def row_before_edit(index, model_name):
+        row = _managed_batch_row_on(index, f"{model_name}-before-edit")
+        stored = json.loads(row.file_object)
+        row.file_object = json.dumps({**stored, "model": model_name})
+        return row
+
+    rows = [row_before_edit(0, "fw-model"), row_before_edit(1, "openai-model")]
+    proxy_managed_files = PROXY_LiteLLMManagedFiles(DualCache(), prisma_client=_fake_managed_object_table(rows))
+
+    page = await proxy_managed_files.list_user_batches(
+        user_api_key_dict=UserAPIKeyAuth(user_id="test-user"),
+        limit=20,
+        provider="fireworks_ai",
+        llm_router=router,
+    )
+
+    assert [batch.id for batch in page["data"]] == [rows[0].unified_object_id]
 
 
 @pytest.mark.asyncio
