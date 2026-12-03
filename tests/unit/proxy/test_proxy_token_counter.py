@@ -96,7 +96,7 @@ from litellm.proxy.proxy_server import (
 )
 from litellm.responses.litellm_completion_transformation.session_handler import ResponsesSessionHandler
 from litellm.responses.utils import ResponsesAPIRequestUtils
-from litellm.rust_bridge.fork_guard import ForkedAfterNativeRuntimeStarted
+from litellm.rust_bridge.fork_guard import ForkedAfterRustRuntimeStarted
 from litellm.types.llms.anthropic import ANTHROPIC_BETA_HEADER_VALUES, AnthropicMessagesRequest
 from litellm.types.secret_managers.main import KeyManagementSettings, KeyManagementSystem
 from litellm.types.utils import (
@@ -194,6 +194,24 @@ async def test_token_counting_model_not_in_model_list():
 
     assert response.tokenizer_type == "openai_tokenizer"  # SHOULD use the OpenAI tokenizer
     assert response.model_used == "special-alias"
+
+
+@pytest.mark.asyncio
+async def test_token_counting_runs_a_model_name_holding_a_newline_on_no_deployment(monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.setattr(
+        litellm.proxy.proxy_server,
+        "llm_router",
+        Router(model_list=[{"model_name": "openai/*", "litellm_params": {"model": "openai/*", "api_key": "k"}}]),
+    )
+    messages: Final = [{"role": "user", "content": "hello"}]
+
+    routed: Final = await count_request_tokens(request=TokenCountRequest(model="openai/gpt-4o", messages=messages))
+    newline: Final = await count_request_tokens(
+        request=TokenCountRequest(model="openai/gpt-4o\nfoo", messages=messages)
+    )
+
+    assert routed.model_used == "gpt-4o"
+    assert newline.model_used == "openai/gpt-4o\nfoo"
 
 
 def _team_scoped_router() -> Router:
@@ -2136,8 +2154,9 @@ async def _body_sent_to_anthropic_count(
     monkeypatch.setattr(proxy_server, "proxy_config", proxy_server.ProxyConfig())
     monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
 
+    api_base: Final = deployment_params.get("api_base", "https://api.anthropic.com")
     with respx.mock:
-        route: Final = respx.post("https://api.anthropic.com/v1/messages/count_tokens").mock(
+        route: Final = respx.post(f"{api_base}/v1/messages/count_tokens").mock(
             return_value=httpx.Response(200, json={"input_tokens": 7})
         )
         response: Final = await anthropic_count_tokens(
@@ -2221,8 +2240,13 @@ async def test_anthropic_count_tokens_on_a_claude_deployment_drops_a_non_string_
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "deployment_params",
+    ({}, {"model": "anthropic/sonnet-prod", "api_base": "http://gateway.test"}),
+    ids=("anthropics-own-api", "claude-gateway"),
+)
 async def test_anthropic_count_tokens_on_a_claude_deployment_sends_the_messages_inference_sends(
-    monkeypatch: pytest.MonkeyPatch,
+    monkeypatch: pytest.MonkeyPatch, deployment_params: Mapping[str, JsonValue]
 ) -> None:
     from litellm.llms.anthropic.messages.native.utils import normalize_native_messages
 
@@ -2232,7 +2256,7 @@ async def test_anthropic_count_tokens_on_a_claude_deployment_sends_the_messages_
         {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "functions.Bash:0", "content": "ok"}]},
     ]
 
-    sent: Final = await _messages_sent_to_anthropic_count(monkeypatch, {"messages": history}, {})
+    sent: Final = await _messages_sent_to_anthropic_count(monkeypatch, {"messages": history}, deployment_params)
 
     assert sent == normalize_native_messages(history)
     assert sent != history
@@ -3716,7 +3740,7 @@ async def test_framed_count_loads_the_tokenizer_again_only_after_the_window_of_a
 
 
 async def _fork_guard_traceback_frames() -> int:
-    with pytest.raises(ForkedAfterNativeRuntimeStarted) as raised:
+    with pytest.raises(ForkedAfterRustRuntimeStarted) as raised:
         await count_request_tokens(
             request=TokenCountRequest(model="kimi", messages=[{"role": "user", "content": "What is new?"}]),
             call_endpoint=True,
@@ -3731,7 +3755,7 @@ async def test_fork_guard_error_while_loading_the_tokenizer_is_raised_to_every_c
     _framed_kimi(monkeypatch)
 
     def forked_load(model: str, custom_tokenizer: object = None) -> NoReturn:
-        raise ForkedAfterNativeRuntimeStarted("native runtime started before fork")
+        raise ForkedAfterRustRuntimeStarted("native runtime started before fork")
 
     monkeypatch.setattr(litellm.utils, "select_tokenizer", forked_load)
 
@@ -3777,9 +3801,9 @@ async def test_swallowed_estimate_error_is_logged_by_type_without_the_request_co
 @pytest.mark.asyncio
 async def test_fork_guard_error_in_the_estimate_is_never_answered_as_the_provider_error():
     async def forked_estimate() -> NoReturn:
-        raise ForkedAfterNativeRuntimeStarted("native runtime started before fork")
+        raise ForkedAfterRustRuntimeStarted("native runtime started before fork")
 
-    with pytest.raises(ForkedAfterNativeRuntimeStarted):
+    with pytest.raises(ForkedAfterRustRuntimeStarted):
         await _estimate_or_provider_error(
             forked_estimate(), provider_failure=ProviderCountFailure(status_code=400, message="scripted 400")
         )
@@ -7187,6 +7211,48 @@ async def test_responses_count_on_claude_counts_the_turns_previous_response_id_r
     ]
     assert [sorted(message) for message in messages if isinstance(message, dict)] == [["content", "role"]] * 3
     spend_logs.assert_awaited_once_with("chatcmpl-stored", ("chatcmpl-stored", "resp_client_form"))
+
+
+@pytest.mark.asyncio
+async def test_responses_count_on_claude_refuses_to_count_turns_stored_redacted_naming_previous_response_id(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    redacted_turn: Final = {
+        "request_id": "chatcmpl-stored",
+        "call_type": "aresponses",
+        "session_id": "session-1",
+        "proxy_server_request": {
+            "messages": [{"role": "user", "content": "redacted-by-litellm"}],
+            "prompt": "",
+            "input": "",
+        },
+        "response": {
+            "id": "chatcmpl-stored",
+            "object": "chat.completion",
+            "choices": [
+                {"index": 0, "message": {"role": "assistant", "content": "redacted-by-litellm"}, "finish_reason": "stop"}
+            ],
+        },
+        "status": "success",
+    }
+
+    with (
+        patch.object(
+            ResponsesSessionHandler,
+            "get_all_spend_logs_for_previous_response_id",
+            new_callable=AsyncMock,
+            return_value=[redacted_turn],
+        ),
+        pytest.raises(ProxyException) as refused,
+    ):
+        await _claude_count(monkeypatch, {}, {"input": "And in 1999?", "previous_response_id": "chatcmpl-stored"})
+
+    assert (refused.value.code, refused.value.type, refused.value.param) == (
+        "400",
+        "invalid_request_error",
+        "previous_response_id",
+    )
+    assert "cannot be replayed" in refused.value.message
 
 
 @pytest.mark.asyncio

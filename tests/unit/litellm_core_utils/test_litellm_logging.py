@@ -3,6 +3,7 @@ import base64
 import contextlib
 import copy
 import datetime
+import functools
 import gc
 import importlib.abc
 import io
@@ -104,16 +105,19 @@ from litellm.types.rerank import RerankResponse
 from litellm.types.utils import (
     CallTypes,
     CostBreakdown,
+    Delta,
     ImageResponse,
     ImageUsage,
     ImageUsageInputTokensDetails,
     LiteLLMRealtimeStreamLoggingObject,
     ModelResponse,
+    ModelResponseStream,
     StandardCallbackDynamicParams,
     StandardLoggingHiddenParams,
     StandardLoggingMetadata,
     StandardLoggingModelInformation,
     StandardLoggingPayload,
+    StreamingChoices,
     TextCompletionResponse,
     Usage,
 )
@@ -1613,6 +1617,140 @@ def test_logging_success_path_reads_custom_pydantic_hidden_params() -> None:
         "request_tag": "preserved",
         "hidden_params": {"response_cost": 0.25, "custom_field": "preserved"},
     }
+
+
+UNPRICED_PROFILE_ARN: Final = "arn:aws:bedrock:us-east-1:123456789012:application-inference-profile/a5md7k8bk571"
+
+
+def _unpriced_bedrock_arn_warnings(caplog: pytest.LogCaptureFixture) -> tuple[str, ...]:
+    return tuple(
+        record.getMessage()
+        for record in caplog.records
+        if record.name == "LiteLLM" and "priced at $0" in record.getMessage()
+    )
+
+
+@pytest.mark.parametrize(
+    ("litellm_params", "model_info", "warns"),
+    [
+        ({"model": f"bedrock/converse/{UNPRICED_PROFILE_ARN}"}, {}, True),
+        ({"model": f"bedrock/converse/{UNPRICED_PROFILE_ARN}"}, {"base_model": "anthropic.claude-haiku-5-5-typo"}, True),
+        ({"model": "bedrock/converse/my-claude", "model_id": UNPRICED_PROFILE_ARN}, {}, True),
+        ({"model": f"bedrock/converse/{UNPRICED_PROFILE_ARN}"}, {"base_model": "us.anthropic.claude-haiku-5-5"}, False),
+        (
+            {
+                "model": f"bedrock/converse/{UNPRICED_PROFILE_ARN}",
+                "input_cost_per_token": 0.0,
+                "output_cost_per_token": 0.0,
+            },
+            {},
+            False,
+        ),
+    ],
+    ids=[
+        "no-base_model",
+        "unpriced-base_model",
+        "profile-arn-as-model_id",
+        "priced-base_model",
+        "explicitly-free-custom-pricing",
+    ],
+)
+def test_every_call_logged_at_zero_through_an_unpriced_bedrock_arn_warns_with_its_own_reason(
+    litellm_params: dict[str, object],
+    model_info: dict[str, object],
+    warns: bool,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    router: Final = litellm.Router(
+        model_list=[
+            {
+                "model_name": "claude-arn",
+                "litellm_params": {"aws_region_name": "us-east-1", **litellm_params},
+                "model_info": model_info,
+            }
+        ]
+    )
+
+    with caplog.at_level(logging.WARNING, logger="LiteLLM"):
+        costs: Final = tuple(
+            router.completion(
+                model="claude-arn", messages=[{"role": "user", "content": "hi"}], mock_response="hello there"
+            )._hidden_params["response_cost"]
+            for _ in range(2)
+        )
+
+    warnings: Final = _unpriced_bedrock_arn_warnings(caplog)
+    assert len(warnings) == (len(costs) if warns else 0)
+    assert all(f"Bedrock ARN '{UNPRICED_PROFILE_ARN}'" in warning for warning in warnings)
+    assert all('reason="unpriced_bedrock_arn"' in warning for warning in warnings)
+    assert all(cost == 0.0 for cost in costs) or not warns
+
+
+def test_every_call_through_a_bedrock_arn_registered_with_only_a_multiplier_warns(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    model: Final = f"bedrock/converse/{UNPRICED_PROFILE_ARN}"
+    litellm.register_model(
+        {model: {"regional_processing_uplift_multiplier_us": 1.1, "litellm_provider": "bedrock", "mode": "chat"}}
+    )
+    router: Final = litellm.Router(
+        model_list=[{"model_name": "claude-arn", "litellm_params": {"model": model, "aws_region_name": "us-east-1"}}]
+    )
+
+    with caplog.at_level(logging.WARNING, logger="LiteLLM"):
+        costs: Final = tuple(
+            router.completion(
+                model="claude-arn", messages=[{"role": "user", "content": "hi"}], mock_response="hello there"
+            )._hidden_params["response_cost"]
+            for _ in range(2)
+        )
+
+    warnings: Final = _unpriced_bedrock_arn_warnings(caplog)
+    assert costs == (0.0, 0.0)
+    assert len(warnings) == len(costs)
+    assert all(f"Bedrock ARN '{UNPRICED_PROFILE_ARN}'" in warning for warning in warnings)
+
+
+def test_every_sdk_call_through_an_unpriced_bedrock_arn_warns_though_its_cost_cannot_be_calculated(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    with caplog.at_level(logging.WARNING, logger="LiteLLM"):
+        costs: Final = tuple(
+            litellm.completion(
+                model=f"bedrock/converse/{UNPRICED_PROFILE_ARN}",
+                messages=[{"role": "user", "content": "hi"}],
+                aws_region_name="us-east-1",
+                mock_response=ModelResponse(
+                    model=UNPRICED_PROFILE_ARN, usage=Usage(prompt_tokens=15, completion_tokens=14, total_tokens=29)
+                ),
+            )._hidden_params.get("response_cost")
+            for _ in range(2)
+        )
+
+    warnings: Final = _unpriced_bedrock_arn_warnings(caplog)
+    assert not any(costs)
+    assert len(warnings) == len(costs)
+    assert all(f"Bedrock ARN '{UNPRICED_PROFILE_ARN}'" in warning for warning in warnings)
+    assert all('reason="unpriced_bedrock_arn"' in warning for warning in warnings)
+
+
+def test_an_sdk_call_through_a_bedrock_arn_with_zero_per_call_rates_is_not_flagged(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    with caplog.at_level(logging.WARNING, logger="LiteLLM"):
+        response: Final = litellm.completion(
+            model=f"bedrock/converse/{UNPRICED_PROFILE_ARN}",
+            messages=[{"role": "user", "content": "hi"}],
+            aws_region_name="us-east-1",
+            input_cost_per_token=0,
+            output_cost_per_token=0,
+            mock_response=ModelResponse(
+                model=UNPRICED_PROFILE_ARN, usage=Usage(prompt_tokens=15, completion_tokens=14, total_tokens=29)
+            ),
+        )
+
+    assert response._hidden_params.get("response_cost") == 0.0
+    assert _unpriced_bedrock_arn_warnings(caplog) == ()
 
 
 class TestZeroCostDiagnostic:
@@ -4851,6 +4989,188 @@ async def test_shadow_snapshot_stays_private_and_is_invalidated_before_logging_g
     assert len(other_payloads) == 1
     assert "snapshot-only" not in json.dumps(other_payloads[0], default=str)
     assert "snapshot-only" not in json.dumps(logging_obj.model_call_details, default=str)
+
+
+_VLLM_PHONE: Final = "555-123-4567"
+_VLLM_MASKED_MESSAGES: Final = ({"role": "user", "content": "My phone is [PHONE]"},)
+_VLLM_PROMPT_FIELDS: Final = MappingProxyType(
+    {
+        "prompt_token_ids": [151644, 872],
+        "prompt_text": f"<|im_start|>user\nMy phone is {_VLLM_PHONE}",
+        "prompt_logprobs": [None, {"872": {"logprob": -1.5, "rank": 1, "decoded_token": _VLLM_PHONE}}],
+    }
+)
+
+_VLLM_ASKED_FOR_PROMPT_FIELDS: Final = MappingProxyType(
+    {"extra_body": {"return_token_ids": True, "return_prompt_text": True, "prompt_logprobs": 1}}
+)
+
+
+async def _log_vllm_response_through_a_logging_only_guardrail(
+    is_async: bool,
+    stream: bool,
+    masks: bool,
+    user_message: Mapping[str, object],
+    earlier_chunks: tuple[ModelResponseStream, ...] = (),
+    optional_params: Mapping[str, object] = _VLLM_ASKED_FOR_PROMPT_FIELDS,
+    text_completion: bool = False,
+) -> tuple[Mapping[str, object], object, ModelResponse | TextCompletionResponse]:
+    from litellm.integrations.custom_guardrail import CustomGuardrail
+    from litellm.types.guardrails import GuardrailEventHooks
+
+    logged: Final[list[tuple[Mapping[str, object], object]]] = []
+
+    class RecordingLogger(CustomLogger):
+        def log_success_event(self, kwargs: Mapping[str, object], response_obj: object, start_time, end_time) -> None:
+            logged.append((kwargs, response_obj))
+
+        async def async_log_success_event(
+            self, kwargs: Mapping[str, object], response_obj: object, start_time, end_time
+        ) -> None:
+            logged.append((kwargs, response_obj))
+
+    class LoggingOnlyGuardrail(CustomGuardrail):
+        def logging_hook(self, kwargs: dict[str, object], result: object, call_type: str) -> tuple[dict, object]:
+            return ({**kwargs, "messages": list(_VLLM_MASKED_MESSAGES)} if masks else {**kwargs, "scanned": True}), result
+
+        async def async_logging_hook(
+            self, kwargs: dict[str, object], result: object, call_type: str
+        ) -> tuple[dict[str, object], object]:
+            return self.logging_hook(kwargs, result, call_type)
+
+    callbacks: Final[list[str | Callable[..., object] | CustomLogger]] = [
+        LoggingOnlyGuardrail(guardrail_name="mask", default_on=True, event_hook=GuardrailEventHooks.logging_only),
+        RecordingLogger(),
+    ]
+    client_response: Final = (
+        TextCompletionResponse(choices=[{"text": "ok", "finish_reason": "stop", "index": 0, **_VLLM_PROMPT_FIELDS}])
+        if text_completion
+        else ModelResponse(
+            choices=[{"message": {"role": "assistant", "content": "ok"}, "finish_reason": "stop", "index": 0}],
+            **_VLLM_PROMPT_FIELDS,
+        )
+    )
+    logging_obj: Final = LitellmLogging(
+        model="hosted_vllm/Qwen/Qwen3-0.6B",
+        messages=[dict(user_message)],
+        stream=stream,
+        call_type=("a" if is_async else "") + ("text_completion" if text_completion else "completion"),
+        start_time=datetime.datetime.now(),
+        litellm_call_id="vllm-prompt-fields",
+        function_id="vllm-prompt-fields",
+        dynamic_success_callbacks=None if is_async else callbacks,
+        dynamic_async_success_callbacks=callbacks if is_async else None,
+    )
+    logging_obj.update_environment_variables(
+        litellm_params={"acompletion": is_async}, optional_params=copy.deepcopy(dict(optional_params))
+    )
+
+    for result in (*earlier_chunks, client_response):
+        if is_async:
+            await logging_obj.async_success_handler(result=result)
+        else:
+            logging_obj.success_handler(result=result, cache_hit=False)
+
+    assert len(logged) == 1
+    return logged[0][0], logged[0][1], client_response
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("is_async", [False, True])
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize("masks", [True, False])
+async def test_a_logging_only_guardrail_drops_vllm_prompt_fields_from_the_logs_only_when_it_masks(
+    is_async: bool, stream: bool, masks: bool
+) -> None:
+    logged_kwargs, logged_response, client_response = await _log_vllm_response_through_a_logging_only_guardrail(
+        is_async, stream, masks, {"role": "user", "content": f"My phone is {_VLLM_PHONE}"}
+    )
+
+    assert (logged_kwargs["messages"] == list(_VLLM_MASKED_MESSAGES)) is masks
+    assert (_VLLM_PHONE in json.dumps(logged_response, default=str)) is not masks
+    assert (_VLLM_PHONE in json.dumps(logged_kwargs["standard_logging_object"]["response"], default=str)) is not masks
+    assert client_response.model_dump(include=set(_VLLM_PROMPT_FIELDS)) == dict(_VLLM_PROMPT_FIELDS)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("is_async", [False, True])
+async def test_a_logging_only_guardrail_that_masked_an_earlier_stream_chunk_drops_vllm_prompt_fields_from_the_final_log(
+    is_async: bool,
+) -> None:
+    first_chunk: Final = ModelResponseStream(
+        choices=[StreamingChoices(delta=Delta(role="assistant", content="ok"), index=0)], **_VLLM_PROMPT_FIELDS
+    )
+
+    logged_kwargs, logged_response, client_response = await _log_vllm_response_through_a_logging_only_guardrail(
+        is_async,
+        True,
+        True,
+        {"role": "user", "content": f"My phone is {_VLLM_PHONE}"},
+        earlier_chunks=(first_chunk,),
+    )
+
+    assert logged_kwargs["messages"] == list(_VLLM_MASKED_MESSAGES)
+    assert _VLLM_PHONE not in json.dumps(logged_response, default=str)
+    assert _VLLM_PHONE not in json.dumps(logged_kwargs["standard_logging_object"]["response"], default=str)
+    assert client_response.model_dump(include=set(_VLLM_PROMPT_FIELDS)) == dict(_VLLM_PROMPT_FIELDS)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("is_async", [False, True])
+async def test_a_logging_only_guardrail_still_masks_and_drops_vllm_prompt_fields_when_the_logged_messages_cannot_be_serialized(
+    is_async: bool,
+) -> None:
+    too_deep_to_serialize: Final = functools.reduce(lambda inner, _: {"nested": inner}, range(300), {})
+
+    logged_kwargs, logged_response, client_response = await _log_vllm_response_through_a_logging_only_guardrail(
+        is_async,
+        False,
+        True,
+        {"role": "user", "content": f"My phone is {_VLLM_PHONE}", "metadata": too_deep_to_serialize},
+    )
+
+    assert logged_kwargs["messages"] == list(_VLLM_MASKED_MESSAGES)
+    assert _VLLM_PHONE not in json.dumps(logged_response, default=str)
+    assert _VLLM_PHONE not in json.dumps(logged_kwargs["standard_logging_object"]["response"], default=str)
+    assert client_response.model_dump(include=set(_VLLM_PROMPT_FIELDS)) == dict(_VLLM_PROMPT_FIELDS)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("is_async", [False, True])
+@pytest.mark.parametrize(
+    ("optional_params", "asked"),
+    [
+        ({}, False),
+        ({"extra_body": {"return_token_ids": False}}, False),
+        ({"extra_body": {"prompt_logprobs": 0}}, True),
+        ({"return_prompt_text": True}, True),
+    ],
+)
+async def test_a_logging_only_guardrail_that_does_not_mask_keeps_vllm_prompt_fields_only_when_the_request_asked_for_them(
+    is_async: bool, optional_params: Mapping[str, object], asked: bool
+) -> None:
+    logged_kwargs, logged_response, client_response = await _log_vllm_response_through_a_logging_only_guardrail(
+        is_async, False, False, {"role": "user", "content": "hello"}, optional_params=optional_params
+    )
+
+    assert (_VLLM_PHONE in json.dumps(logged_response, default=str)) is asked
+    assert (_VLLM_PHONE in json.dumps(logged_kwargs["standard_logging_object"]["response"], default=str)) is asked
+    assert client_response.model_dump(include=set(_VLLM_PROMPT_FIELDS)) == dict(_VLLM_PROMPT_FIELDS)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("is_async", [False, True])
+@pytest.mark.parametrize("masks", [True, False])
+async def test_a_logging_only_guardrail_drops_the_vllm_prompt_fields_on_each_text_completion_choice_only_when_it_masks(
+    is_async: bool, masks: bool
+) -> None:
+    logged_kwargs, logged_response, client_response = await _log_vllm_response_through_a_logging_only_guardrail(
+        is_async, False, masks, {"role": "user", "content": f"My phone is {_VLLM_PHONE}"}, text_completion=True
+    )
+
+    assert (_VLLM_PHONE in json.dumps(logged_response, default=str)) is not masks
+    assert (_VLLM_PHONE in json.dumps(logged_kwargs["standard_logging_object"]["response"], default=str)) is not masks
+    assert client_response.choices[0].model_dump(include=set(_VLLM_PROMPT_FIELDS)) == dict(_VLLM_PROMPT_FIELDS)
 
 
 def test_get_user_agent_tags():
@@ -14849,7 +15169,11 @@ def test_get_hidden_params():
     assert result.get("upstream_provider") is None
 
     # assert all fields in StandardLoggingHiddenParams are present
-    assert all(field in result for field in StandardLoggingHiddenParams.__annotations__ if field != "upstream_provider")
+    assert all(
+        field in result
+        for field in StandardLoggingHiddenParams.__annotations__
+        if field not in {"upstream_provider", "provider_response_id"}
+    )
 
     # Test with valid params
     hidden_params = {
@@ -14872,7 +15196,11 @@ def test_get_hidden_params():
     assert result["additional_headers"]["x_ratelimit_limit_requests"] == 2000
     assert result.get("upstream_provider") == "serving-site-a"
     # assert all fields in StandardLoggingHiddenParams are present
-    assert all(field in result for field in StandardLoggingHiddenParams.__annotations__ if field != "upstream_provider")
+    assert all(
+        field in result
+        for field in StandardLoggingHiddenParams.__annotations__
+        if field not in {"upstream_provider", "provider_response_id"}
+    )
 
 
 @pytest.mark.usefixtures("_vcr_outcome_gate", "drain_logging_worker", "isolate_litellm_state", "setup_and_teardown")
@@ -17671,12 +17999,15 @@ async def test_an_unscoped_acompletion_hands_attempt_ended_call_facts_and_derive
 
 
 class _IdentityReader(CustomLoggerV2):
-    def __init__(self) -> None:
+    def __init__(self, call_id: str) -> None:
+        self.call_id = call_id
         self.seen: list[tuple[object, object]] = []
         self.done = threading.Event()
 
     @on(Hook.attempt_ended, reads={Field.logged_key_identity, Field.key_identity}, awaited=True)
     async def attempt_ended(self, view: object, ctx: CallContext[object]) -> None:
+        if ctx.call is None or ctx.call.ids.call_id != self.call_id:
+            return
         self.seen.append((getattr(view, "logged_key_identity", None), getattr(view, "key_identity", None)))
         self.done.set()
 
@@ -17684,7 +18015,7 @@ class _IdentityReader(CustomLoggerV2):
 async def test_an_sdk_call_hands_attempt_ended_the_key_identity_its_logged_metadata_carries(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    reader: Final = _IdentityReader()
+    reader: Final = _IdentityReader("identity-call")
     _plane_lists(monkeypatch)
     monkeypatch.setattr(litellm, "callbacks", [reader])
 
@@ -17692,6 +18023,7 @@ async def test_an_sdk_call_hands_attempt_ended_the_key_identity_its_logged_metad
         model="gpt-4o",
         messages=[{"role": "user", "content": "hi"}],
         mock_response="ok",
+        litellm_call_id="identity-call",
         user="end-user-body",
         metadata={"user_api_key_team_id": 7, "user_api_key_alias": "sdk-key", "user_api_key_end_user_id": "eu-1"},
     )

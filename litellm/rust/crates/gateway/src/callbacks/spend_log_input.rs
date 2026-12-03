@@ -13,10 +13,11 @@ use litellm_gateway_inference::{
     CallType, ServedCall,
     record::{Charged, unix},
 };
+use litellm_host::interceptors::Cost;
 use litellm_llms_types::formats::chat_completions::ChatCompletionsUsage;
 use serde::Serialize;
 
-/// `cache_key` of a request the proxy's cache did not see.
+/// `cache_key` of a call no cached answer served.
 const CACHE_OFF: &str = "Cache OFF";
 
 /// `SpendLogInput::Success`, as the spend log callback reads it.
@@ -24,18 +25,21 @@ const CACHE_OFF: &str = "Cache OFF";
 /// The fields it leaves out are read at their defaults, each held by what the gateway serves:
 /// - `settings`: `Settings::default()`. Every key behind it (`disable_spend_logs`,
 ///   `disable_spend_updates`, `disable_error_logs`, `disable_responses_id_security`,
-///   `store_prompts_in_spend_logs`, `turn_off_message_logging`, the row's redaction and length
-///   settings, a proxy `max_budget`, `apply_search_free_tier`, `spend_logs_metadata_fields`) is
-///   one the config types do not name, and `admit/checks/config.rs` sends any config that sets
-///   one to Python. So no prompt is stored, the row is written, and nothing is charged to a proxy
-///   budget. `BACKGROUND_INTERACTION_COST_POLLING_ENABLED` is a variable `Environment` does not
+///   `turn_off_message_logging`, the row's redaction and length settings, a proxy `max_budget`,
+///   `apply_search_free_tier`, `spend_logs_metadata_fields`) is not honored by the Rust gateway,
+///   and `admit/checks/config.rs` sends any config that sets one to Python. The exception is
+///   `store_prompts_in_spend_logs`, which admit lets through unless it or the
+///   `STORE_PROMPTS_IN_SPEND_LOGS` variable turns prompt storage on, since its default is off. So
+///   no prompt is stored, the row is written, and nothing is charged to a proxy budget. `BACKGROUND_INTERACTION_COST_POLLING_ENABLED` is a variable `Environment` does not
 ///   read, so admit cannot see it, but it only reaches background Responses jobs, which this
 ///   route never serves.
-/// - `end_user_max_budget` and `window_resets`: none. `host/auth` declines any key with a team,
-///   owner, end user, budget or access group, so only the master key or a bare key is served.
+/// - `end_user_max_budget` and `window_resets`: none. `host/auth` and `admit` send to Python any
+///   key with a team, owner, budget or access group, any JWT whose user, team or membership holds
+///   a budget, and any end user whose row holds a budget, so no served caller has a budget window
+///   or an end user that holds a budget.
 /// - `batch_accounting`: false. `/v1/messages` is the only route served, and it runs no batch.
 /// - `response` and `kwargs_response_cost`: none. The gateway builds no logging payload yet, and
-///   the cost comes from `Field::Cost`, which nothing on the native route fills yet.
+///   the cost comes from `Field::Cost`, which the served attempt's settled cost fills.
 #[derive(Serialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 enum SpendLogInput<'a> {
@@ -53,6 +57,10 @@ enum SpendLogInput<'a> {
 struct Identity<'a> {
     token: Option<&'a str>,
     user_id: Option<&'a str>,
+    team_id: Option<&'a str>,
+    org_id: Option<&'a str>,
+    project_id: Option<&'a str>,
+    end_user_id: Option<&'a str>,
     key_alias: Option<&'a str>,
 }
 
@@ -95,16 +103,38 @@ struct Metadata<'a> {
     user_api_key_hash: Option<&'a str>,
     user_api_key_alias: Option<&'a str>,
     user_api_key_user_id: Option<&'a str>,
+    user_api_key_team_id: Option<&'a str>,
+    user_api_key_team_alias: Option<&'a str>,
+    user_api_key_org_id: Option<&'a str>,
+    user_api_key_org_alias: Option<&'a str>,
+    user_api_key_project_id: Option<&'a str>,
+    user_api_key_project_alias: Option<&'a str>,
+    user_api_key_end_user_id: Option<&'a str>,
     user_api_key_request_route: &'static str,
     model_group: &'a str,
     model_info: ModelInfo<'a>,
-    deployment: Option<&'a str>,
+    deployment: &'a str,
+    /// The tags Python logs and charges the call under. A served request names none of its own,
+    /// since `admit` sends one that does to Python, so these are the tags of the deployments it
+    /// was attempted on, which Python adds as it picks each one, and then its user agent's.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    tags: Vec<String>,
     status: &'static str,
+}
+
+/// `_get_user_agent_tags`: the client the header names before a `/`, when it names one, and then
+/// the header whole.
+fn user_agent_tags(user_agent: &str) -> impl Iterator<Item = String> {
+    let client = user_agent.split_once('/').map(|(client, _)| client);
+    client
+        .into_iter()
+        .chain([user_agent])
+        .map(|agent| format!("User-Agent: {agent}"))
 }
 
 #[derive(Serialize)]
 struct ModelInfo<'a> {
-    id: Option<&'a str>,
+    id: &'a str,
 }
 
 #[derive(Serialize)]
@@ -115,7 +145,7 @@ struct LitellmParams<'a> {
 
 #[derive(Serialize)]
 struct Kwargs<'a> {
-    model: Option<&'a str>,
+    model: &'a str,
     custom_llm_provider: Option<&'a str>,
     litellm_call_id: Option<&'a str>,
     litellm_trace_id: &'a str,
@@ -136,7 +166,7 @@ struct Row<'a> {
     metadata: Metadata<'a>,
     litellm_params: LitellmParams<'a>,
     kwargs: Kwargs<'a>,
-    cache_key: &'static str,
+    cache_key: &'a str,
 }
 
 /// What a served call tells its spend log input.
@@ -151,55 +181,75 @@ pub(super) struct Served<'a> {
     pub(super) start: SystemTime,
     pub(super) end: SystemTime,
     pub(super) provider: Option<&'a str>,
+    pub(super) user_agent: Option<&'a str>,
+    pub(super) deployment_tags: &'a [String],
     pub(super) call: &'a ServedCall,
+    /// The key of the cached answer the call was served from.
+    pub(super) cache_key: Option<&'a str>,
 }
 
 /// The `spend_log_input` document of `served`.
 pub(super) fn success(served: &Served<'_>) -> Option<serde_json::Value> {
-    let deployment = served.call.deployment.as_deref();
-    let model = deployment.map(|deployment| deployment.params.model.as_str());
+    let deployment = &served.call.deployment;
+    let model = deployment.params.model.as_str();
     let charged = served.charged;
     let now = SystemTime::now();
     let row = Row {
         call_type: served.call_type.into(),
-        // The gateway serves no cache, so a call is never a cache hit.
-        cache_hit: false,
+        cache_hit: matches!(served.call.charge.cost, Some(Cost::CacheHit)),
         now: unix(now),
         fallback_session_id: uuid::Uuid::new_v4().to_string(),
         start_time: Moment::of(served.start)?,
         end_time: Moment::of(served.end)?,
         completion_start_time: Moment::of(served.call.first_event.unwrap_or(served.end))?,
-        usage: served.call.usage.as_ref(),
+        usage: served.call.charge.usage.as_ref(),
         metadata: Metadata {
             user_api_key: charged.key_hash.as_deref(),
             user_api_key_hash: charged.key_hash.as_deref(),
             user_api_key_alias: charged.key_alias.as_deref(),
             user_api_key_user_id: charged.user_id.as_deref(),
+            user_api_key_team_id: charged.team.as_ref().map(|team| team.id.as_str()),
+            user_api_key_team_alias: charged.team.as_ref().and_then(|team| team.alias.as_deref()),
+            user_api_key_org_id: charged.org.as_ref().map(|org| org.id.as_str()),
+            user_api_key_org_alias: charged.org.as_ref().and_then(|org| org.alias.as_deref()),
+            user_api_key_project_id: charged.project.as_ref().map(|project| project.id.as_str()),
+            user_api_key_project_alias: charged
+                .project
+                .as_ref()
+                .and_then(|project| project.alias.as_deref()),
+            user_api_key_end_user_id: charged.end_user_id.as_deref(),
             user_api_key_request_route: served.route,
             model_group: &served.call.model_group,
-            model_info: ModelInfo {
-                id: deployment.map(|deployment| deployment.id.as_str()),
-            },
+            model_info: ModelInfo { id: &deployment.id },
             deployment: model,
+            tags: served
+                .deployment_tags
+                .iter()
+                .cloned()
+                .chain(served.user_agent.into_iter().flat_map(user_agent_tags))
+                .collect(),
             status: "success",
         },
         litellm_params: LitellmParams {
-            api_base: deployment.and_then(|deployment| deployment.params.api_base.as_deref()),
+            api_base: deployment.params.api_base.as_deref(),
             litellm_call_id: served.call_id,
         },
         kwargs: Kwargs {
-            model,
+            model: deployment.served_model().model,
             custom_llm_provider: served.provider,
             litellm_call_id: served.call_id,
             litellm_trace_id: served.trace_id,
         },
-        // And the proxy's cache never saw the request.
-        cache_key: CACHE_OFF,
+        cache_key: served.cache_key.unwrap_or(CACHE_OFF),
     };
     let input = SpendLogInput::Success {
         identity: Identity {
             token: charged.key_hash.as_deref(),
             user_id: charged.user_id.as_deref(),
+            team_id: charged.team.as_ref().map(|team| team.id.as_str()),
+            org_id: charged.org.as_ref().map(|org| org.id.as_str()),
+            project_id: charged.project.as_ref().map(|project| project.id.as_str()),
+            end_user_id: charged.end_user_id.as_deref(),
             key_alias: charged.key_alias.as_deref(),
         },
         call_type: served.call_type.into(),
@@ -214,15 +264,17 @@ pub(super) fn success(served: &Served<'_>) -> Option<serde_json::Value> {
 mod tests {
     use std::{sync::Arc, time::Duration};
 
-    use litellm_callbacks_spend_log::{RowConfig, RowInput, SpendLogRowBuilder, SpendLogStatus};
-    use litellm_callbacks_spend_logger::SpendLogInput as Parsed;
+    use litellm_callbacks_spend_log::SpendLogInput as Parsed;
+    use litellm_gateway_auth_core::record::Label;
     use litellm_llms_types::formats::chat_completions::PromptTokensDetails;
     use litellm_redaction::TokenRedactor;
     use litellm_router_core::{Deployment, DeploymentSpec};
+    use litellm_spend_log_row::{RowConfig, RowInput, SpendLogRowBuilder, SpendLogStatus};
     use rstest::rstest;
     use serde_json::{Value, json};
 
     use super::*;
+    use litellm_gateway_inference::Charge;
 
     fn deployment() -> Arc<Deployment> {
         let spec = DeploymentSpec {
@@ -245,18 +297,21 @@ mod tests {
     fn call(first_event: Option<SystemTime>) -> ServedCall {
         ServedCall {
             model_group: "claude".to_owned(),
-            deployment: Some(deployment()),
+            deployment: deployment(),
             response_id: Some("msg_1".to_owned()),
-            usage: Some(ChatCompletionsUsage {
-                prompt_tokens: 108,
-                completion_tokens: 14,
-                total_tokens: 122,
-                prompt_tokens_details: Some(PromptTokensDetails {
-                    cached_tokens: Some(100),
-                    ..PromptTokensDetails::default()
+            charge: Charge {
+                usage: Some(ChatCompletionsUsage {
+                    prompt_tokens: 108,
+                    completion_tokens: 14,
+                    total_tokens: 122,
+                    prompt_tokens_details: Some(PromptTokensDetails {
+                        cached_tokens: Some(100),
+                        ..PromptTokensDetails::default()
+                    }),
+                    ..ChatCompletionsUsage::default()
                 }),
-                ..ChatCompletionsUsage::default()
-            }),
+                cost: None,
+            },
             first_event,
         }
     }
@@ -265,11 +320,41 @@ mod tests {
         Charged {
             key_hash: Some("a".repeat(64)),
             key_alias: Some("ci".to_owned()),
-            user_id: None,
+            ..Charged::default()
         }
     }
 
     fn input(charged: &Charged, call: &ServedCall, stream: bool) -> Value {
+        sent_by(None, charged, call, stream)
+    }
+
+    fn sent_by(
+        user_agent: Option<&str>,
+        charged: &Charged,
+        call: &ServedCall,
+        stream: bool,
+    ) -> Value {
+        tagged(&[], user_agent, charged, call, stream)
+    }
+
+    fn tagged(
+        deployment_tags: &[String],
+        user_agent: Option<&str>,
+        charged: &Charged,
+        call: &ServedCall,
+        stream: bool,
+    ) -> Value {
+        served(deployment_tags, user_agent, charged, call, stream, None)
+    }
+
+    fn served(
+        deployment_tags: &[String],
+        user_agent: Option<&str>,
+        charged: &Charged,
+        call: &ServedCall,
+        stream: bool,
+        cache_key: Option<&str>,
+    ) -> Value {
         success(&Served {
             call_type: CallType::AnthropicMessages,
             route: "/v1/messages",
@@ -280,13 +365,16 @@ mod tests {
             start: at(1_795_000_000, 250_000),
             end: at(1_795_000_002, 0),
             provider: Some("anthropic"),
+            user_agent,
+            deployment_tags,
             call,
+            cache_key,
         })
         .unwrap()
     }
 
     /// The row the spend log callback builds from `input`, under the id `spend_log_id` names.
-    fn row(input: &Value) -> litellm_callbacks_spend_log::SpendLogRow {
+    fn row(input: &Value) -> litellm_spend_log_row::SpendLogRow {
         let mut document = input["row"]["row"].clone();
         document["request_id"] = json!("msg_1");
         let builder = SpendLogRowBuilder::new(
@@ -298,6 +386,37 @@ mod tests {
                 &RowInput::from_value(&litellm_python_compat::json::from_json(document)).unwrap(),
             )
             .unwrap()
+    }
+
+    #[rstest]
+    #[case::a_provider_answer(None, None, false, "False", "Cache OFF")]
+    #[case::a_cache_hit(Some(Cost::CacheHit), Some("hit-key"), true, "True", "hit-key")]
+    fn a_cache_hit_is_logged_as_its_own_row_under_the_key_it_was_read_from(
+        #[case] cost: Option<Cost>,
+        #[case] hit_key: Option<&str>,
+        #[case] own_row: bool,
+        #[case] cache_hit: &str,
+        #[case] cache_key: &str,
+    ) {
+        let charged = key();
+        let call = ServedCall {
+            charge: Charge {
+                cost,
+                ..call(None).charge
+            },
+            ..call(None)
+        };
+
+        let row = row(&served(&[], None, &charged, &call, false, hit_key));
+
+        let named = match row.request_id.split_once("_cache_hit") {
+            Some((answer, _)) => (answer, true),
+            None => (row.request_id.as_str(), false),
+        };
+        assert_eq!(
+            (named, row.cache_hit.as_str(), row.cache_key.as_str()),
+            (("msg_1", own_row), cache_hit, cache_key)
+        );
     }
 
     #[rstest]
@@ -320,7 +439,7 @@ mod tests {
                 Some("ci".to_owned()),
                 Some("anthropic_messages"),
                 false,
-                litellm_callbacks_spend_logger::hook_input::Settings::default(),
+                litellm_callbacks_spend_log::hook_input::Settings::default(),
             )
         );
     }
@@ -379,16 +498,94 @@ mod tests {
     }
 
     #[rstest]
+    #[case::that_sent_none(None, "[]")]
+    #[case::that_names_a_client_and_its_version(
+        Some("claude-cli/2.1.0 (external, cli)"),
+        r#"["User-Agent: claude-cli", "User-Agent: claude-cli/2.1.0 (external, cli)"]"#
+    )]
+    #[case::that_names_only_a_client(Some("probe"), r#"["User-Agent: probe"]"#)]
+    fn a_served_calls_row_is_tagged_with_its_user_agent(
+        #[case] user_agent: Option<&str>,
+        #[case] logged: &str,
+    ) {
+        let row = row(&sent_by(user_agent, &key(), &call(None), false));
+        assert_eq!(row.request_tags, logged);
+    }
+
+    #[rstest]
+    #[case::alone(None, r#"["down", "up"]"#)]
+    #[case::before_its_user_agents(Some("probe"), r#"["down", "up", "User-Agent: probe"]"#)]
+    fn a_served_calls_row_carries_the_tags_of_the_deployments_it_was_attempted_on(
+        #[case] user_agent: Option<&str>,
+        #[case] logged: &str,
+    ) {
+        let tags = ["down".to_owned(), "up".to_owned()];
+        let row = row(&tagged(&tags, user_agent, &key(), &call(None), false));
+        assert_eq!(row.request_tags, logged);
+    }
+
+    #[rstest]
     fn the_master_keys_row_is_logged_under_pythons_alias_for_it() {
         let charged = Charged {
             key_hash: Some("litellm_proxy_master_key".to_owned()),
             key_alias: None,
             user_id: Some("default_user_id".to_owned()),
+            ..Charged::default()
         };
         let row = row(&input(&charged, &call(None), false));
         assert_eq!(
             (row.api_key.as_str(), row.user.as_str()),
             ("litellm_proxy_master_key", "default_user_id")
+        );
+    }
+
+    #[rstest]
+    fn a_call_is_logged_and_charged_under_the_team_org_project_and_end_user_it_names() {
+        let charged = Charged {
+            team: Some(Label {
+                id: "t1".to_owned(),
+                alias: Some("team one".to_owned()),
+            }),
+            org: Some(Label {
+                id: "o1".to_owned(),
+                alias: None,
+            }),
+            project: Some(Label {
+                id: "p1".to_owned(),
+                alias: None,
+            }),
+            end_user_id: Some("e1".to_owned()),
+            ..key()
+        };
+        let input = input(&charged, &call(None), false);
+        let Parsed::Success(success) = serde_json::from_value(input.clone()).unwrap() else {
+            panic!("a served call is a success")
+        };
+        let row = row(&input);
+        let metadata: Value = serde_json::from_str(&row.metadata).unwrap();
+        assert_eq!(
+            (
+                (
+                    success.identity.team_id.as_deref(),
+                    success.identity.org_id.as_deref(),
+                    success.identity.project_id.as_deref(),
+                    success.identity.end_user_id.as_deref(),
+                ),
+                (
+                    row.team_id.as_str(),
+                    row.organization_id.as_str(),
+                    row.end_user.as_str(),
+                ),
+                (
+                    metadata["user_api_key_team_alias"].as_str(),
+                    metadata["user_api_key_project_id"].as_str(),
+                ),
+            ),
+            (
+                (Some("t1"), Some("o1"), Some("p1"), Some("e1")),
+                ("t1", "o1", "e1"),
+                (Some("team one"), Some("p1")),
+            )
         );
     }
 }
