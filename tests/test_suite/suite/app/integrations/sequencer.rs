@@ -38,7 +38,7 @@ use uuid::Uuid;
 use crate::support::bounded;
 
 const JOB: JobName = JobName("outbox_sequencer");
-const ELECTION_INTERVAL: Duration = Duration::from_millis(200);
+pub(crate) const ELECTION_INTERVAL: Duration = Duration::from_millis(200);
 
 fn pools_config(db: &TestDb) -> PoolsConfig {
     PoolsConfig {
@@ -131,7 +131,7 @@ fn lease(epoch: i64) -> LeaderLease {
     }
 }
 
-async fn seed(pool: &PgPool, label: &str, count: i64) {
+pub(crate) async fn seed(pool: &PgPool, label: &str, count: i64) {
     sqlx::query!(
         "INSERT INTO event_outbox (event_id, kind, metadata)
          SELECT gen_random_uuid(), 'ops', jsonb_build_object('label', $1::text, 'n', g)
@@ -144,21 +144,21 @@ async fn seed(pool: &PgPool, label: &str, count: i64) {
     .unwrap();
 }
 
-async fn outbox_len(pool: &PgPool) -> i64 {
+pub(crate) async fn outbox_len(pool: &PgPool) -> i64 {
     sqlx::query_scalar!(r#"SELECT count(*) AS "n!" FROM event_outbox"#)
         .fetch_one(pool)
         .await
         .unwrap()
 }
 
-async fn high(pool: &PgPool) -> i64 {
+pub(crate) async fn high(pool: &PgPool) -> i64 {
     sqlx::query_scalar!("SELECT high FROM event_log_watermark")
         .fetch_one(pool)
         .await
         .unwrap()
 }
 
-async fn wait_for_high(pool: &PgPool, target: i64) {
+pub(crate) async fn wait_for_high(pool: &PgPool, target: i64) {
     for _ in 0..500 {
         if high(pool).await >= target {
             return;
@@ -172,7 +172,7 @@ async fn wait_for_high(pool: &PgPool, target: i64) {
 }
 
 /// The log holds exactly seq `1..=count`, each once.
-async fn assert_dense(pool: &PgPool, count: i64) {
+pub(crate) async fn assert_dense(pool: &PgPool, count: i64) {
     let row = sqlx::query!(
         r#"SELECT count(*) AS "rows!", count(DISTINCT seq) AS "distinct!",
                   min(seq) AS "min", max(seq) AS "max"
@@ -333,14 +333,14 @@ impl ServiceMetrics for DepthRecorder {
 }
 
 /// One simulated gateway instance: its own pools, lock session and running scheduler.
-struct Instance {
+pub(crate) struct Instance {
     pools: PgPools,
     lock: PgJobLock,
     shutdown: CancellationToken,
     task: JoinHandle<()>,
 }
 
-async fn start_instance(db: &TestDb, role: Role) -> Instance {
+pub(crate) async fn start_instance(db: &TestDb, role: Role) -> Instance {
     let pools = PgPools::connect(&pools_config(db)).await.unwrap();
     let id = InstanceId::new(Ulid::new());
     let lock = PgJobLock::connect(&SecretValue::new(db.url()), id, &pools, ELECTION_INTERVAL)
@@ -366,7 +366,7 @@ async fn start_instance(db: &TestDb, role: Role) -> Instance {
 }
 
 impl Instance {
-    async fn stop(self) {
+    pub(crate) async fn stop(self) {
         self.shutdown.cancel();
         tokio::time::timeout(Duration::from_secs(10), self.task)
             .await

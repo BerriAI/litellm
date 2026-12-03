@@ -330,14 +330,24 @@ async fn tls_port_built_from_references_serves_https_with_that_certificate() {
     assert!(!server.output_text().contains(issued.key.expose()));
 }
 
-const PRIVATE_GROUP: &str = "tenant-private-g";
+pub(crate) const PRIVATE_GROUP: &str = "tenant-private-g";
 
 /// A gateway whose organization owns the model group `tenant-private-g`, with that organization
 /// on the metrics whitelist when `listed`.
 async fn gateway_with_private_group(case: &str, listed: bool) -> (Gateway, OrgId) {
+    gateway_with_private_group_over(case, listed, "http://127.0.0.1:9/v1").await
+}
+
+/// [`gateway_with_private_group`] whose gateway-wide group `chat-main` is served by the
+/// OpenAI-compatible endpoint at `upstream_base`.
+pub(crate) async fn gateway_with_private_group_over(
+    case: &str,
+    listed: bool,
+    upstream_base: &str,
+) -> (Gateway, OrgId) {
     let gateway = Gateway::open_configured(
         case,
-        "http://127.0.0.1:9/v1",
+        upstream_base,
         "mistral-small-latest",
         None,
         move |ids, config| {
@@ -378,7 +388,7 @@ async fn gateway_with_private_group(case: &str, listed: bool) -> (Gateway, OrgId
 }
 
 /// The metrics body once the request to the organization's group has been counted.
-async fn metrics_after_private_request(gateway: &Gateway) -> String {
+pub(crate) async fn metrics_after_private_request(gateway: &Gateway) -> String {
     gateway.chat_model(PRIVATE_GROUP).await;
     let deadline = Instant::now() + Duration::from_secs(30);
     loop {
