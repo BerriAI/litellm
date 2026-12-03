@@ -1304,6 +1304,7 @@ class LLMCachingHandler:
                     call_type=call_type,
                     logging_obj=logging_obj,
                     model=model,
+                    stored_model_prefix=stored_model_prefix,
                 )
             else:
                 cached_result = convert_to_model_response_object(
@@ -1320,6 +1321,7 @@ class LLMCachingHandler:
                     call_type=call_type,
                     logging_obj=logging_obj,
                     model=model,
+                    stored_model_prefix=stored_model_prefix,
                 )
             else:
                 cached_result = TextCompletionResponse(**cached_result)
@@ -1378,6 +1380,7 @@ class LLMCachingHandler:
                         call_type=bridge_call_type,
                         logging_obj=logging_obj,
                         model=model,
+                        stored_model_prefix=stored_model_prefix,
                     )
                 else:
                     cached_result = convert_to_model_response_object(
@@ -1392,6 +1395,8 @@ class LLMCachingHandler:
 
                 response_obj: Final = ResponsesAPIResponse(**cached_result)
                 _set_cached_hidden_param(response_obj, "cache_hit", True)
+                if stored_model_prefix is not None:
+                    _set_cached_hidden_param(response_obj, LITELLM_MODEL_PREFIX_HIDDEN_PARAM, stored_model_prefix)
 
                 if _stream_replay_requested(kwargs):
                     cached_result = CachedResponsesAPIStreamingIterator(
@@ -1428,6 +1433,7 @@ class LLMCachingHandler:
         call_type: str,
         logging_obj: LiteLLMLoggingObj,
         model: str,
+        stored_model_prefix: str | None,
     ) -> CustomStreamWrapper:
         from litellm.utils import (
             CustomStreamWrapper,
@@ -1450,6 +1456,7 @@ class LLMCachingHandler:
             custom_llm_provider="cached_response",
             logging_obj=logging_obj,
             stored_finish_reason_indices=_stored_finish_reason_indices(cached_result),
+            recorded_model_prefix=stored_model_prefix or "",
         )
 
     async def async_set_cache(
