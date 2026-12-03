@@ -1,0 +1,20 @@
+# Shadow evaluation jobs (design §8.24.7): a gateway-wide smart router group is the platform's, so
+# the platform administrator starts a leg for the fixture team and stops it again. The router group
+# `closure-shadow-auto` is seeded by the sample runner (the admin API creates no router group).
+
+[[step]]
+method = "POST"
+path = "/admin/v1/shadow-evals"
+caller = "platform"
+body = { router_names = ["closure-shadow-auto"], team_ids = ["${team}"], shadow_percentage = "5" }
+status = 201
+audit_rows = 1
+capture = { shadow_job = "id" }
+
+[[step]]
+method = "POST"
+path = "/admin/v1/shadow-evals/${shadow_job}/stop"
+caller = "platform"
+body = {}
+status = 200
+audit_rows = 1

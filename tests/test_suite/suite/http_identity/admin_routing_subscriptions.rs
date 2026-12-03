@@ -1880,7 +1880,7 @@ async fn benchmarks_sum_the_days_of_the_window_per_router_group() {
 const SHADOW: &str = "/admin/v1/shadow-evals";
 
 /// A smart router group of `owner` over a fresh adaptive profile.
-async fn smart_router(rig: &AdminRig, owner: Option<OrgId>, name: &str) -> Ulid {
+pub(super) async fn smart_router(rig: &AdminRig, owner: Option<OrgId>, name: &str) -> Ulid {
     let profile = stored_profile(rig, owner, name, "adaptive").await;
     let id = Ulid::new();
     sqlx::query!(

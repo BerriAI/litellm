@@ -1,5 +1,6 @@
 # Organizations and their members (design §8.11.2). A platform administrator creates, renames,
-# limits and deletes an organization of its own and manages the memberships of that organization.
+# limits and deletes an organization of its own and manages the memberships of that organization;
+# an organization-level membership holds the org_admin role and no other (design §6.1).
 
 [[step]]
 method = "POST"
@@ -50,7 +51,7 @@ capture = { orgs_user = "id" }
 method = "POST"
 path = "/admin/v1/organizations/${orgs_org}/members"
 caller = "platform"
-body = { user_id = "${orgs_user}", role = "member" }
+body = { user_id = "${orgs_user}", role = "org_admin" }
 status = 201
 audit_rows = 1
 capture = { orgs_member = "id" }
@@ -68,7 +69,7 @@ method = "PATCH"
 path = "/admin/v1/organizations/${orgs_org}/members/${orgs_member}"
 caller = "platform"
 headers = { if-match = "${orgs_member_version}" }
-body = { role = "viewer" }
+body = { role = "org_admin" }
 status = 200
 audit_rows = 1
 
