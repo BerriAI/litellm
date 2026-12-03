@@ -7,11 +7,13 @@ import threading
 import time
 from collections import OrderedDict, defaultdict
 from collections.abc import Mapping, Sequence
+from dataclasses import dataclass
 from itertools import chain
 from types import MappingProxyType
 from typing import AsyncIterator, Callable, Final, Iterator, Literal, NoReturn, Optional, cast
 from unittest.mock import AsyncMock, MagicMock, Mock, patch
 
+import anyio
 import httpx
 import pytest
 from openai import AsyncOpenAI, AsyncStream, OpenAI, Stream
@@ -8463,3 +8465,169 @@ def test_chunk_creator_usage_only_chunk_with_dict_usage_keeps_details(
     assert usage.prompt_tokens_details.cached_tokens == 80
     assert usage.completion_tokens_details is not None
     assert usage.completion_tokens_details.reasoning_tokens == 5
+
+
+def _on_event_loop() -> bool:
+    try:
+        asyncio.get_running_loop()
+    except RuntimeError:
+        return False
+    return True
+
+
+class _PricingThreadRecordingLogging(Logging):
+    pricing_on_event_loop: tuple[bool, ...] = ()
+
+    def response_cost_calculator(
+        self,
+        result: object,
+        cache_hit: bool | None = None,
+        litellm_model_name: str | None = None,
+        router_model_id: str | None = None,
+    ) -> float | None:
+        self.pricing_on_event_loop = (*self.pricing_on_event_loop, _on_event_loop())
+        return super().response_cost_calculator(
+            result=result,
+            cache_hit=cache_hit,
+            litellm_model_name=litellm_model_name,
+            router_model_id=router_model_id,
+        )
+
+
+@pytest.mark.asyncio
+async def test_async_stream_end_prices_a_provider_billed_stream_off_the_event_loop() -> None:
+    model: Final = "grok-unpriced-stream-model"
+    logging_obj: Final = _PricingThreadRecordingLogging(
+        model=model,
+        messages=[{"role": "user", "content": "Hey"}],
+        stream=True,
+        call_type="acompletion",
+        start_time=time.time(),
+        litellm_call_id="unpriced-stream-end",
+        function_id="unpriced-stream-end",
+    )
+    logging_obj.update_environment_variables(
+        model=model, optional_params={}, litellm_params={}, custom_llm_provider="xai"
+    )
+    stream: Final = CustomStreamWrapper(
+        completion_stream=ModelResponseListIterator(
+            model_responses=[
+                ModelResponseStream(
+                    id="chatcmpl-unpriced", model=model, choices=[StreamingChoices(delta=Delta(content="hi"))]
+                ),
+                ModelResponseStream(
+                    id="chatcmpl-unpriced",
+                    model=model,
+                    choices=[StreamingChoices(finish_reason="stop", delta=Delta())],
+                    usage=Usage(prompt_tokens=7, completion_tokens=4, total_tokens=11),
+                ),
+            ]
+        ),
+        model=model,
+        custom_llm_provider="xai",
+        logging_obj=logging_obj,
+        stream_options={"include_usage": True},
+    )
+    stream.defer_response_cost_to_stream_end()
+
+    pricing_by_delivered_chunk: Final = [logging_obj.pricing_on_event_loop async for _ in stream]
+
+    assert pricing_by_delivered_chunk[-1], "the stream end never priced the response"
+    assert not any(pricing_by_delivered_chunk[-1])
+    assert stream._hidden_params["response_cost"] is None
+
+
+class _LoggedResponseRecorder(CustomLogger):
+    def __init__(self) -> None:
+        super().__init__()
+        self.responses: list[object] = []
+        self.logged: Final = threading.Event()
+
+    async def async_log_success_event(
+        self, kwargs: object, response_obj: object, start_time: object, end_time: object
+    ) -> None:
+        self.responses.append(response_obj)
+        self.logged.set()
+
+
+@dataclass(frozen=True, slots=True)
+class _ClientDisconnect:
+    loop: asyncio.AbstractEventLoop
+    scope: anyio.CancelScope
+    delivered: threading.Event
+
+    def from_worker_thread(self) -> None:
+        self.loop.call_soon_threadsafe(self._cancel)
+        self.delivered.wait(timeout=5)
+
+    def _cancel(self) -> None:
+        self.scope.cancel()
+        self.delivered.set()
+
+
+class _DisconnectsWhileTheStreamEndIsBuiltLogging(Logging):
+    def __init__(self, disconnect: _ClientDisconnect, recorder: CustomLogger, model: str) -> None:
+        super().__init__(
+            model=model,
+            messages=[{"role": "user", "content": "Hey"}],
+            stream=True,
+            call_type="acompletion",
+            start_time=time.time(),
+            litellm_call_id="disconnect-at-stream-end",
+            function_id="disconnect-at-stream-end",
+            dynamic_async_success_callbacks=[recorder],
+        )
+        self.client_disconnect: Final = disconnect
+
+    def response_cost_calculator(
+        self,
+        result: object,
+        cache_hit: bool | None = None,
+        litellm_model_name: str | None = None,
+        router_model_id: str | None = None,
+    ) -> float | None:
+        if not self.client_disconnect.delivered.is_set():
+            self.client_disconnect.from_worker_thread()
+        return None
+
+
+@pytest.mark.asyncio
+async def test_async_stream_end_logs_a_provider_billed_stream_when_the_client_disconnects_while_it_is_built() -> None:
+    model: Final = "grok-unpriced-stream-model"
+    client_scope: Final = anyio.CancelScope()
+    recorder: Final = _LoggedResponseRecorder()
+    logging_obj: Final = _DisconnectsWhileTheStreamEndIsBuiltLogging(
+        _ClientDisconnect(loop=asyncio.get_running_loop(), scope=client_scope, delivered=threading.Event()),
+        recorder,
+        model,
+    )
+    logging_obj.update_environment_variables(
+        model=model, optional_params={}, litellm_params={}, custom_llm_provider="xai"
+    )
+    stream: Final = CustomStreamWrapper(
+        completion_stream=ModelResponseListIterator(
+            model_responses=[
+                ModelResponseStream(
+                    id="chatcmpl-disconnect", model=model, choices=[StreamingChoices(delta=Delta(content="hi"))]
+                ),
+                ModelResponseStream(
+                    id="chatcmpl-disconnect",
+                    model=model,
+                    choices=[StreamingChoices(finish_reason="stop", delta=Delta())],
+                    usage=Usage(prompt_tokens=7, completion_tokens=4, total_tokens=11),
+                ),
+            ]
+        ),
+        model=model,
+        custom_llm_provider="xai",
+        logging_obj=logging_obj,
+    )
+    stream.defer_response_cost_to_stream_end()
+
+    with client_scope:
+        async for _ in stream:
+            pass
+
+    assert client_scope.cancel_called
+    assert await asyncio.to_thread(recorder.logged.wait, 5)
+    assert len(recorder.responses) == 1

@@ -1,5 +1,7 @@
+import asyncio
 import json
 import sys
+import threading
 import types
 from collections.abc import Mapping, Sequence
 from contextlib import nullcontext
@@ -14,6 +16,8 @@ from mcp.types import Tool as MCPTool
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import litellm
+from litellm.integrations.custom_logger import CustomLogger
+from litellm.litellm_core_utils.logging_worker import GLOBAL_LOGGING_WORKER
 from litellm.proxy._experimental.mcp_server.faults.list_outcomes import AggregateToolListing
 from litellm.types.mcp_server.mcp_server_manager import MCPServer
 from litellm.types.utils import ModelResponse, ModelResponseStream
@@ -1713,6 +1717,48 @@ async def test_a_required_choice_asks_the_follow_up_in_auto_mode_for_the_same_to
     assert first["allowed_tools"]["mode"] == "required"
     assert follow_up == {**first, "allowed_tools": {**first["allowed_tools"], "mode": "auto"}}
 
+
+
+class _LoggedCostRecorder(CustomLogger):
+    def __init__(self) -> None:
+        super().__init__()
+        self.costs: list[object] = []
+        self.logged: Final = threading.Event()
+
+    async def async_log_success_event(
+        self, kwargs: dict[str, object], response_obj: object, start_time: object, end_time: object
+    ) -> None:
+        if kwargs.get("call_type") != "acompletion":
+            return
+        self.costs.append(kwargs.get("response_cost"))
+        self.logged.set()
+
+
+@pytest.mark.asyncio
+async def test_stream_auto_execute_read_to_the_end_reports_the_logged_cost_on_the_stream(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
+):
+    recorder: Final = _LoggedCostRecorder()
+    monkeypatch.setattr(litellm, "_async_success_callback", [recorder])
+    _serve_chat_rounds(respx_mock, monkeypatch, (_streamed(_CHAT_ROUND_ONE), _streamed(_CHAT_ROUND_TWO)))
+    _served_by_a_recording_mcp_server(
+        monkeypatch, AsyncMock(return_value=CallToolResult(content=[TextContent(type="text", text="PING")]))
+    )
+
+    stream: Final = await litellm.acompletion(
+        model="openai/gpt-5.6",
+        messages=[{"role": "user", "content": "Call echo with PING"}],
+        tools=[{"type": "mcp", "server_url": "litellm_proxy/mcp/demo", "require_approval": "never"}],
+        api_key="sk-mcp-chat-rounds",
+        api_base="https://mcp-chat-rounds.example.com/v1",
+        stream=True,
+    )
+    await _read_all(stream)
+    await GLOBAL_LOGGING_WORKER.flush()
+
+    assert await asyncio.to_thread(recorder.logged.wait, 10.0)
+    assert len(recorder.costs) == 1
+    assert stream._hidden_params["response_cost"] == pytest.approx(recorder.costs[0])
 
 def _anthropic_call_to_echo(name: str = "echo") -> Response:
     return Response(
