@@ -2,6 +2,8 @@
 //! g04): the endpoint over the native `GeminiGenerateProvider`, and the gate every Gemini-shaped
 //! entry point applies before a request can reach an upstream that carries gateway credentials.
 
+use futures_util::StreamExt;
+use futures_util::stream::BoxStream;
 use litellm_domain::admission::end_user::RequestIdentities;
 use litellm_domain::controls::MockControls;
 use litellm_domain::router::UpstreamErrorClass;
@@ -10,11 +12,14 @@ use litellm_ports::provider::{Call, CallResult, FrozenBody, Protocol, ProviderPo
 use litellm_protocol::generate_content::{
     self as gc, Candidate, Chunk, Content, GenerationConfig, Invocation, Part, Response, Tool,
 };
+use litellm_protocol::{chat, messages, responses};
 use serde_json::json;
 
 use super::media_gate::pointer_free;
 use super::mock_stream::pieces;
 use super::{CallEndpoint, MOCK_TEXT};
+use crate::bridge::b7::{ReplyCx, ResponseError, StreamFault, Streamed};
+use crate::bridge::{Bridge, BridgeCx, BridgeError, LossyReport, b8};
 
 /// Tokens one inline media part counts as in an estimate: the smallest image Gemini bills
 /// (258 tokens, design §7.3.8 row G3).
@@ -217,6 +222,77 @@ impl CallEndpoint for GenerateContentEndpoint {
 
     fn model(req: &Invocation) -> &str {
         &req.model
+    }
+
+    fn serves_bridge(bridge: Bridge) -> bool {
+        matches!(bridge, Bridge::B8a | Bridge::B8b | Bridge::B8c)
+    }
+
+    fn asks_for_thoughts(req: &Invocation) -> bool {
+        b8::asks_for_thoughts(&req.request)
+    }
+
+    fn to_chat(
+        req: &Invocation,
+        cx: &BridgeCx<'_>,
+    ) -> Option<Result<(chat::Request, LossyReport), BridgeError>> {
+        Some(b8::to_chat(&req.request, req.stream, cx))
+    }
+
+    fn to_messages(
+        req: &Invocation,
+        cx: &BridgeCx<'_>,
+    ) -> Option<Result<(messages::Request, LossyReport), BridgeError>> {
+        Some(b8::to_messages(&req.request, req.stream, cx))
+    }
+
+    fn to_responses(
+        req: &Invocation,
+        cx: &BridgeCx<'_>,
+    ) -> Option<Result<(responses::Request, LossyReport), BridgeError>> {
+        Some(b8::to_responses(&req.request, req.stream, cx))
+    }
+
+    fn from_chat_response(
+        resp: chat::Response,
+        cx: &ReplyCx<'_>,
+    ) -> Option<Result<(Response, LossyReport), ResponseError>> {
+        Some(b8::from_chat(resp, cx))
+    }
+
+    fn from_messages_response(
+        resp: messages::Response,
+        cx: &ReplyCx<'_>,
+    ) -> Option<Result<(Response, LossyReport), ResponseError>> {
+        Some(b8::from_messages(resp, cx))
+    }
+
+    fn from_responses_response(
+        resp: responses::Response,
+        cx: &ReplyCx<'_>,
+    ) -> Option<Result<(Response, LossyReport), ResponseError>> {
+        Some(b8::from_responses(resp, cx))
+    }
+
+    fn from_chat_stream(
+        stream: BoxStream<'static, Result<chat::Chunk, StreamFault>>,
+        cx: &ReplyCx<'_>,
+    ) -> Option<BoxStream<'static, Result<Streamed<Chunk>, StreamFault>>> {
+        Some(b8::stream_from_chat(stream, cx).boxed())
+    }
+
+    fn from_messages_stream(
+        stream: BoxStream<'static, Result<messages::StreamEvent, StreamFault>>,
+        cx: &ReplyCx<'_>,
+    ) -> Option<BoxStream<'static, Result<Streamed<Chunk>, StreamFault>>> {
+        Some(b8::stream_from_messages(stream, cx).boxed())
+    }
+
+    fn from_responses_stream(
+        stream: BoxStream<'static, Result<responses::StreamEvent, StreamFault>>,
+        cx: &ReplyCx<'_>,
+    ) -> Option<BoxStream<'static, Result<Streamed<Chunk>, StreamFault>>> {
+        Some(b8::stream_from_responses(stream, cx).boxed())
     }
 
     fn max_tokens(req: &Invocation) -> Option<u64> {

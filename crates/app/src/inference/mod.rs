@@ -313,7 +313,8 @@ pub trait CallEndpoint: Send + Sync + 'static {
     }
 
     /// Whether the router's choice of `bridge` is one this endpoint serves: its request goes to a
-    /// chat deployment as a chat request and the chat response comes back as its own.
+    /// deployment as a request of the bridge's target protocol (`to_chat`, `to_messages` or
+    /// `to_responses`) and the answer comes back as its own.
     fn serves_bridge(_bridge: Bridge) -> bool {
         false
     }
@@ -339,6 +340,50 @@ pub trait CallEndpoint: Send + Sync + 'static {
     /// A chat stream as this endpoint's events.
     fn from_chat_stream(
         _stream: BoxStream<'static, Result<litellm_protocol::chat::Chunk, StreamFault>>,
+        _cx: &ReplyCx<'_>,
+    ) -> Option<BoxStream<'static, Result<Streamed<Self::Chunk>, StreamFault>>> {
+        None
+    }
+
+    /// The request as a messages request; `None` for an endpoint that has no such bridge.
+    fn to_messages(
+        _req: &Self::Req,
+        _cx: &BridgeCx<'_>,
+    ) -> Option<Result<(litellm_protocol::messages::Request, LossyReport), BridgeError>> {
+        None
+    }
+    /// A messages response as this endpoint's response.
+    fn from_messages_response(
+        _resp: litellm_protocol::messages::Response,
+        _cx: &ReplyCx<'_>,
+    ) -> Option<Result<(Self::Resp, LossyReport), ResponseError>> {
+        None
+    }
+    /// A messages stream as this endpoint's events.
+    fn from_messages_stream(
+        _stream: BoxStream<'static, Result<litellm_protocol::messages::StreamEvent, StreamFault>>,
+        _cx: &ReplyCx<'_>,
+    ) -> Option<BoxStream<'static, Result<Streamed<Self::Chunk>, StreamFault>>> {
+        None
+    }
+
+    /// The request as a responses request; `None` for an endpoint that has no such bridge.
+    fn to_responses(
+        _req: &Self::Req,
+        _cx: &BridgeCx<'_>,
+    ) -> Option<Result<(litellm_protocol::responses::Request, LossyReport), BridgeError>> {
+        None
+    }
+    /// A responses response as this endpoint's response.
+    fn from_responses_response(
+        _resp: litellm_protocol::responses::Response,
+        _cx: &ReplyCx<'_>,
+    ) -> Option<Result<(Self::Resp, LossyReport), ResponseError>> {
+        None
+    }
+    /// A responses stream as this endpoint's events.
+    fn from_responses_stream(
+        _stream: BoxStream<'static, Result<litellm_protocol::responses::StreamEvent, StreamFault>>,
         _cx: &ReplyCx<'_>,
     ) -> Option<BoxStream<'static, Result<Streamed<Self::Chunk>, StreamFault>>> {
         None
