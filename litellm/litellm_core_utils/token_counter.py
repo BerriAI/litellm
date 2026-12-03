@@ -1957,6 +1957,8 @@ def inline_pdf_token_delta(model: str, messages: object, pdf_pricing: PdfDocumen
 
 
 def input_audio_tokens(messages: object, models: Sequence[str]) -> int:
+    if litellm.disable_token_counter is True:
+        return 0
     return sum(estimate_media_block_tokens(block, models, None) for block in _input_audio_blocks(messages))
 
 
@@ -2209,20 +2211,7 @@ def _count_tool_reference_block(c: Mapping[str, object], count_function: TokenCo
 
 
 def messages_contain_input_audio_content_blocks(messages: object) -> bool:
-    """
-    True when any message carries an OpenAI ``input_audio`` content block.
-
-    ``token_counter`` has no deployment to price such a block against, so it counts the audio at the default
-    audio token rate, which some providers exceed. Reservations that must not undercount check this first.
-    """
-    for message in as_object_list(messages) or ():
-        message_mapping = as_str_mapping(message)
-        content = as_object_list(message_mapping.get("content")) if message_mapping is not None else None
-        for content_item in content or ():
-            item_mapping = as_str_mapping(content_item)
-            if item_mapping is not None and item_mapping.get("type") == "input_audio":
-                return True
-    return False
+    return next(_input_audio_blocks(messages), None) is not None
 
 
 def batch_entry_contains_input_audio_content_blocks(entry: Mapping[str, object]) -> bool:

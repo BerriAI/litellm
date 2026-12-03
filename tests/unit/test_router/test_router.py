@@ -4509,6 +4509,16 @@ async def test_gemini_counts_audio_at_its_own_rate_against_its_window(gemini: st
         await overflowing.acompletion(model="docs", messages=_VOICEMAIL_PROMPT)
 
 
+async def test_gemini_audio_is_not_counted_against_its_window_when_token_counting_is_disabled(monkeypatch):
+    monkeypatch.setattr(litellm, "disable_token_counter", True)
+    router: Final = _window_router(1, _GEMINI_MODELS[0])
+
+    assert _kept_models(router, messages=_VOICEMAIL_PROMPT) == [_GEMINI_MODELS[0]]
+    assert (await router.acompletion(model="docs", messages=_VOICEMAIL_PROMPT)).choices[0].message.content == (
+        _GEMINI_MODELS[0]
+    )
+
+
 @pytest.mark.parametrize(
     "served", [*_CLAUDE_MODELS, "mistral/mistral-large-latest", "openrouter/google/gemini-3.5-flash-lite"]
 )
