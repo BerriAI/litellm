@@ -3478,6 +3478,50 @@ class TestReasoningFollowsModelSupport:
         )
         assert "reasoning" not in mapped
 
+    @pytest.mark.parametrize(
+        "deployments",
+        [
+            (("my-custom-reasoning-model", {}),),
+            (("my-custom-reasoning-model", {"model_info": {"max_input_tokens": 200000}}),),
+            (("first-alias", {}), ("second-alias", {})),
+        ],
+    )
+    def test_a_router_deployment_of_an_unlisted_model_keeps_reasoning(
+        self, local_model_cost_map, monkeypatch, deployments
+    ):
+        monkeypatch.setattr(litellm, "drop_params", False)
+        model: Final = "my-custom-reasoning-model"
+        litellm.Router(
+            model_list=[
+                {
+                    "model_name": model_name,
+                    "litellm_params": {"model": f"openai/{model}", "api_key": "x", "api_base": "http://127.0.0.1:9"},
+                    **fields,
+                }
+                for model_name, fields in deployments
+            ]
+        )
+        mapped = OpenAIResponsesAPIConfig().map_openai_params(
+            response_api_optional_params={"reasoning": {"effort": "medium"}},
+            model=model,
+            drop_params=False,
+        )
+        assert mapped["reasoning"] == {"effort": "medium"}
+
+    def test_a_router_deployment_of_a_listed_non_reasoning_model_still_refuses_reasoning(
+        self, local_model_cost_map, monkeypatch
+    ):
+        monkeypatch.setattr(litellm, "drop_params", False)
+        litellm.Router(
+            model_list=[{"model_name": "gpt-4o", "litellm_params": {"model": "openai/gpt-4o", "api_key": "x"}}]
+        )
+        with pytest.raises(litellm.UnsupportedParamsError):
+            OpenAIResponsesAPIConfig().map_openai_params(
+                response_api_optional_params={"reasoning": {"effort": "medium"}},
+                model="gpt-4o",
+                drop_params=False,
+            )
+
     def test_azure_deployments_keep_reasoning_even_on_a_non_reasoning_model_name(self, local_model_cost_map):
         mapped = AzureOpenAIResponsesAPIConfig().map_openai_params(
             response_api_optional_params={"reasoning": {"effort": "medium"}},
