@@ -1,7 +1,8 @@
+import json
 import math
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from types import MappingProxyType
-from typing import TYPE_CHECKING, Any, Final, Optional, Union
+from typing import TYPE_CHECKING, Final, Optional, Union
 
 from fastapi import HTTPException, status
 from pydantic import BaseModel, TypeAdapter, ValidationError
@@ -41,8 +42,11 @@ def validate_budget_duration(budget_duration: str | None, status_code: int = 400
         raise HTTPException(status_code=status_code, detail={"error": error})
 
 
+import litellm
 from litellm._logging import verbose_proxy_logger
-from litellm.caching import DualCache
+from litellm.constants import SEMANTIC_CACHE_PARAMS_KEY
+from litellm.litellm_core_utils.core_helpers import as_str_mapping
+from litellm.models.budget import active_rollover_credit
 from litellm.proxy._types import (  # re-exported
     CommonProxyErrors,
     KeyRequestBase,
@@ -58,13 +62,17 @@ from litellm.proxy._types import (  # re-exported
     UserAPIKeyAuth,
     user_api_key_has_admin_view,
 )
+from litellm.proxy.auth.route_checks import is_proxy_credential_pass_through_route
 from litellm.proxy.common_utils.timezone_utils import get_budget_reset_time
+from litellm.proxy.common_utils.user_api_key_cache import UserApiKeyCache
 from litellm.proxy.management.teams.authz import is_team_admin
 from litellm.proxy.utils import (  # noqa: F401  # legacy module exports
     _premium_user_check,  # pyright: ignore[reportPrivateUsage,reportUnusedImport]  # backwards-compatible package export
     premium_user_check,
 )
 from litellm.repositories.team_repository import TeamRepository
+from litellm.types.caching import LiteLLMCacheType
+from litellm.types.semantic_cache import SemanticCacheParams
 from litellm.types.utils import BudgetConfig
 
 if TYPE_CHECKING:
@@ -75,6 +83,67 @@ _user_has_admin_view: Final = user_api_key_has_admin_view
 
 # TODO: drop once the litellm-enterprise pin moves past 0.1.71, which imports this name
 _is_user_team_admin: Final = is_team_admin
+
+ROLLOVER_BUDGET_FIELDS: Final = frozenset({"max_budget", "budget_duration", "rollover_max_budget"})
+_ROLLOVER_AMOUNT: Final[TypeAdapter[float | None]] = TypeAdapter(float | None)
+_ROLLOVER_DURATION: Final[TypeAdapter[str | None]] = TypeAdapter(str | None)
+
+
+def semantic_cache_metadata_changed(requested: object, stored: object) -> bool:
+    return _cache_params_json(requested) != _cache_params_json(stored)
+
+
+def _cache_params_json(metadata: object) -> str:
+    fields: Final = as_str_mapping(metadata)
+    return json.dumps(
+        {SEMANTIC_CACHE_PARAMS_KEY: fields[SEMANTIC_CACHE_PARAMS_KEY]}
+        if fields is not None and SEMANTIC_CACHE_PARAMS_KEY in fields
+        else {},
+        sort_keys=True,
+    )
+
+
+def validate_semantic_cache_metadata(metadata: object, stored: object = None) -> None:
+    fields: Final = as_str_mapping(metadata)
+    raw: Final = fields.get(SEMANTIC_CACHE_PARAMS_KEY) if fields is not None else None
+    if raw is None:
+        return
+    try:
+        params: Final = SemanticCacheParams.model_validate(raw)
+    except ValidationError as exc:
+        raise HTTPException(status_code=400, detail={"error": "Invalid metadata.cache_params."}) from exc
+    cache: Final = litellm.cache
+    if params.ttl is None or cache is None or cache.type != LiteLLMCacheType.QDRANT_SEMANTIC:
+        return
+    stored_fields: Final = as_str_mapping(stored)
+    stored_params: Final = as_str_mapping(stored_fields.get(SEMANTIC_CACHE_PARAMS_KEY) if stored_fields else None)
+    stored_ttl: Final = stored_params.get("ttl") if stored_params is not None else None
+    if type(stored_ttl) is not int or stored_ttl != params.ttl:
+        raise HTTPException(
+            status_code=400, detail={"error": "Qdrant semantic cache does not support metadata.cache_params.ttl."}
+        )
+
+
+def validate_rollover_budget_patch(
+    patch: Mapping[str, object],
+    stored: Mapping[str, object] = MappingProxyType({}),
+) -> None:
+    if not patch.keys() & ROLLOVER_BUDGET_FIELDS:
+        return
+    merged_cap: Final = _ROLLOVER_AMOUNT.validate_python(
+        patch.get("rollover_max_budget", stored.get("rollover_max_budget"))
+    )
+    if merged_cap is None:
+        return
+    merged_base: Final = _ROLLOVER_AMOUNT.validate_python(patch.get("max_budget", stored.get("max_budget")))
+    merged_duration: Final = _ROLLOVER_DURATION.validate_python(
+        patch.get("budget_duration", stored.get("budget_duration"))
+    )
+    if active_rollover_credit(merged_base, merged_cap, merged_duration, None) is None:
+        raise HTTPException(
+            status_code=400,
+            detail="Budget rollover requires a reset period and a positive base budget below the rollover cap.",
+        )
 
 
 def validate_team_model_max_budget(
@@ -153,7 +222,8 @@ def require_caller_user_id_for_non_admin(
     return user_api_key_dict.user_id
 
 
-_ROUTE_LIST: Final = TypeAdapter(list[str] | None)
+_ROUTE_LIST: Final[TypeAdapter[list[str] | None]] = TypeAdapter(list[str] | None)
+_METADATA_VALUE: Final[TypeAdapter[object]] = TypeAdapter(object)
 
 
 def _passthrough_routes_permission_error(field: str, entity: str) -> HTTPException:
@@ -272,6 +342,29 @@ def check_disable_global_guardrails_caller_permission(
 _check_disable_global_guardrails_caller_permission: Final = check_disable_global_guardrails_caller_permission
 
 
+def check_require_trace_id_caller_permission(
+    require_trace_id: bool | None,
+    metadata: Mapping[str, object] | None,
+    user_api_key_dict: UserAPIKeyAuth,
+    *,
+    metadata_sent: bool,
+    existing_metadata: Mapping[str, object] | None = None,
+) -> None:
+    if user_api_key_dict.user_role == LitellmUserRoles.PROXY_ADMIN.value:
+        return
+    stored: Final = existing_metadata is not None and existing_metadata.get("require_trace_id") is True
+    metadata_value: Final = metadata is not None and metadata.get("require_trace_id") is True
+    requested: Final = (
+        require_trace_id if require_trace_id is not None else (metadata_value if metadata_sent else stored)
+    )
+    if requested is stored:
+        return
+    raise HTTPException(
+        status_code=403,
+        detail={"error": "Only proxy admins can set `require_trace_id` on a team."},
+    )
+
+
 def team_member_has_permission(
     user_api_key_dict: UserAPIKeyAuth,
     team_obj: LiteLLM_TeamTable,
@@ -294,7 +387,7 @@ _team_member_has_permission: Final = team_member_has_permission
 async def user_has_admin_privileges(
     user_api_key_dict: UserAPIKeyAuth,
     prisma_client: Optional["PrismaClient"] = None,
-    user_api_key_cache: Optional["DualCache"] = None,
+    user_api_key_cache: UserApiKeyCache | None = None,
     proxy_logging_obj: Optional["ProxyLogging"] = None,
 ) -> bool:
     """
@@ -318,14 +411,13 @@ async def user_has_admin_privileges(
         return False
 
     # Get user object to check team and org admin status
-    from litellm.caching import DualCache as DualCacheImport
     from litellm.proxy.auth.auth_checks import get_user_object
 
     try:
         user_obj: Final = await get_user_object(
             user_id=user_api_key_dict.user_id,
             prisma_client=prisma_client,
-            user_api_key_cache=user_api_key_cache or DualCacheImport(),
+            user_api_key_cache=user_api_key_cache or UserApiKeyCache(),
             user_id_upsert=False,
             proxy_logging_obj=proxy_logging_obj,
         )
@@ -433,7 +525,7 @@ async def admin_can_invite_user(
     target_user_id: str,
     user_api_key_dict: UserAPIKeyAuth,
     prisma_client: Optional["PrismaClient"] = None,
-    user_api_key_cache: Optional["DualCache"] = None,
+    user_api_key_cache: UserApiKeyCache | None = None,
     proxy_logging_obj: Optional["ProxyLogging"] = None,
 ) -> bool:
     """
@@ -460,11 +552,10 @@ async def admin_can_invite_user(
     if prisma_client is None or user_api_key_dict.user_id is None:
         return False
 
-    from litellm.caching import DualCache as DualCacheImport
     from litellm.proxy.auth.auth_checks import get_user_object
 
     try:
-        cache: Final = user_api_key_cache or DualCacheImport()
+        cache: Final = user_api_key_cache or UserApiKeyCache()
         admin_user_obj: Final = await get_user_object(
             user_id=user_api_key_dict.user_id,
             prisma_client=prisma_client,
@@ -502,6 +593,36 @@ async def admin_can_invite_user(
         return False
 
 
+def _proxy_credential_route(route: str) -> str | None:
+    normalized: Final = route.rstrip("/")
+    return normalized if is_proxy_credential_pass_through_route(normalized) else None
+
+
+def _passthrough_route_grants(value: object) -> Sequence[str] | None:
+    try:
+        return _ROUTE_LIST.validate_python(value, strict=True)
+    except ValidationError:
+        return None
+
+
+def _requires_premium_user(field_name: str, value: object) -> bool:
+    if field_name not in LiteLLM_ManagementEndpoint_MetadataFields_Premium or not value:
+        return False
+    if field_name != "allowed_passthrough_routes":
+        return True
+    routes: Final = _passthrough_route_grants(value)
+    return routes is None or not all(_proxy_credential_route(route) for route in routes)
+
+
+def _stored_metadata_value(field_name: str, value: object) -> object:
+    if field_name != "allowed_passthrough_routes":
+        return value
+    routes: Final = _passthrough_route_grants(value)
+    if routes is None:
+        return value
+    return [_proxy_credential_route(route) or route for route in routes]
+
+
 def set_object_metadata_field(
     object_data: Union[
         LiteLLM_TeamTable,
@@ -512,7 +633,7 @@ def set_object_metadata_field(
         "UpdateProjectRequest",
     ],
     field_name: str,
-    value: Any,
+    value: object,
 ) -> None:
     """
     Helper function to set metadata fields that require premium user checks
@@ -522,11 +643,11 @@ def set_object_metadata_field(
         field_name: Name of the metadata field to set
         value: Value to set for the field
     """
-    if field_name in LiteLLM_ManagementEndpoint_MetadataFields_Premium and value:
+    if _requires_premium_user(field_name, value):
         premium_user_check(field_name)
 
     object_data.metadata = object_data.metadata or {}
-    object_data.metadata[field_name] = value
+    object_data.metadata[field_name] = _stored_metadata_value(field_name, value)
 
 
 _set_object_metadata_field: Final = set_object_metadata_field
@@ -545,8 +666,10 @@ _TEAM_MEMBER_BUDGET_LIMIT_FIELDS: Final = (
     "temp_budget_expiry",
 )
 
-_TEMP_BUDGET_FIELDS: Final = frozenset({"temp_budget_increase", "temp_budget_expiry"})
 
+_TEMP_BUDGET_FIELDS: Final = frozenset({"temp_budget_increase", "temp_budget_expiry"})
+_BUDGET_CAP_FIELDS: Final = frozenset({"max_budget", "rollover_max_budget"})
+_BUDGET_COLUMNS: Final = TypeAdapter(dict[str, object])
 
 MEMBER_BUDGET_PATCH_FIELDS: Final = MappingProxyType(
     {
@@ -557,12 +680,22 @@ MEMBER_BUDGET_PATCH_FIELDS: Final = MappingProxyType(
         "allowed_models": "allowed_models",
         "temp_budget_increase": "temp_budget_increase",
         "temp_budget_expiry": "temp_budget_expiry",
+        "model_max_budget": "model_max_budget",
     }
 )
 
 
-def _prisma_value(value: object) -> object:
+_JSON_BUDGET_COLUMNS: Final = frozenset({"model_max_budget"})
+
+
+def _prisma_value(column: str, value: object) -> object:
+    if column in _JSON_BUDGET_COLUMNS:
+        return json.dumps(value if value is not None else {})
     return list(value) if isinstance(value, tuple) else value
+
+
+def _prisma_payload(data: Mapping[str, object]) -> dict[str, object]:
+    return {column: _prisma_value(column, value) for column, value in data.items()}
 
 
 def member_budget_patch(source: BaseModel) -> Mapping[str, object]:
@@ -571,16 +704,26 @@ def member_budget_patch(source: BaseModel) -> Mapping[str, object]:
     field is left untouched)."""
     provided: Final = source.model_dump(exclude_unset=True)
     return {
-        column: _prisma_value(provided[request_field])
+        column: provided[request_field]
         for request_field, column in MEMBER_BUDGET_PATCH_FIELDS.items()
         if request_field in provided
     }
 
 
+def _follows_live_default_cap(default_budget: Mapping[str, object]) -> bool:
+    cap: Final = default_budget.get("max_budget")
+    return (
+        isinstance(cap, (int, float))
+        and not isinstance(cap, bool)
+        and cap > 0
+        and default_budget.get("rollover_max_budget") is None
+    )
+
+
 def _is_set_budget_value(value: object) -> bool:
     if value is None:
         return False
-    if isinstance(value, list) and len(value) == 0:
+    if isinstance(value, (list, dict)) and len(value) == 0:
         return False
     return True
 
@@ -619,13 +762,31 @@ async def upsert_budget_and_membership(
     ``shared_budget_ids`` extends that protection to any other row more than one
     membership points at, which a caller patching several members at once has
     already counted; a row listed there is cloned rather than written in place.
-    A patch that only touches the temporary budget pair never copies permanent
-    limits into a new row, so the member keeps inheriting the live team default.
+    A patch whose every field already matches the shared row changes nothing and
+    is a no-op rather than a clone.
     """
-    if not budget_patch:
+    from litellm.proxy.management_helpers.utils import reject_budget_windows
+
+    ignore_default_model_budget_clear: Final = (
+        existing_budget_id is not None
+        and existing_budget_id == team_default_budget_id
+        and "model_max_budget" in budget_patch
+        and (
+            budget_patch["model_max_budget"] is None
+            or (isinstance(budget_patch["model_max_budget"], Mapping) and not budget_patch["model_max_budget"])
+        )
+    )
+    effective_patch: Final = MappingProxyType(
+        {
+            field: value
+            for field, value in budget_patch.items()
+            if not (ignore_default_model_budget_clear and field == "model_max_budget")
+        }
+    )
+    if not effective_patch:
         return
 
-    write_data: Final = dict(budget_patch)
+    write_data: Final = dict(effective_patch)
     if "budget_duration" in write_data:
         duration: Final = write_data["budget_duration"]
         write_data["budget_reset_at"] = (
@@ -635,7 +796,6 @@ async def upsert_budget_and_membership(
     is_shared_default: Final = existing_budget_id is not None and (
         existing_budget_id == team_default_budget_id or existing_budget_id in (shared_budget_ids or frozenset())
     )
-    temp_only: Final = frozenset(write_data) <= _TEMP_BUDGET_FIELDS
 
     async def _disconnect():
         await tx.litellm_teammembership.update(
@@ -645,47 +805,74 @@ async def upsert_budget_and_membership(
 
     if existing_budget_id is not None and not is_shared_default:
         existing_budget: Final = await tx.litellm_budgettable.find_unique(where={"budget_id": existing_budget_id})
-        merged: Final = existing_budget.model_dump() if existing_budget is not None else {}
+        merged: Final = (
+            _BUDGET_COLUMNS.validate_python(existing_budget.model_dump()) if existing_budget is not None else {}
+        )
+        reject_budget_windows(merged)
+        validate_rollover_budget_patch(write_data, merged)
         merged.update(write_data)
         if not _has_meaningful_budget_limit(merged):
             await _disconnect()
             return
         await tx.litellm_budgettable.update(
             where={"budget_id": existing_budget_id},
-            data={"updated_by": user_api_key_dict.user_id or "", **write_data},
+            data={"updated_by": user_api_key_dict.user_id or "", **_prisma_payload(write_data)},
         )
         return
 
     source_row: Final = (
-        await tx.litellm_budgettable.find_unique(where={"budget_id": existing_budget_id})
-        if is_shared_default and not temp_only
-        else None
+        await tx.litellm_budgettable.find_unique(where={"budget_id": existing_budget_id}) if is_shared_default else None
     )
-    source: Final[Mapping[str, object]] = source_row.model_dump() if source_row is not None else MappingProxyType({})
+    source: Final[Mapping[str, object]] = (
+        MappingProxyType(_BUDGET_COLUMNS.validate_python(source_row.model_dump()))
+        if source_row is not None
+        else MappingProxyType({})
+    )
+    reject_budget_windows(source)
+    validate_rollover_budget_patch(write_data, source)
+    if is_shared_default and all(source.get(field) == value for field, value in effective_patch.items()):
+        return
 
+    inherits_team_default_cap: Final = (
+        team_default_budget_id is not None
+        and existing_budget_id == team_default_budget_id
+        and frozenset(effective_patch) <= _TEMP_BUDGET_FIELDS
+        and _follows_live_default_cap(source)
+    )
     create_data: Final[dict[str, object]] = {  # mutable-ok: Prisma create payloads are dict-shaped
         "created_by": user_api_key_dict.user_id or "",
         "updated_by": user_api_key_dict.user_id or "",
+        "model_max_budget": {},
         **MappingProxyType(
-            {f: source[f] for f in _TEAM_MEMBER_BUDGET_LIMIT_FIELDS if _is_set_budget_value(source.get(f))}
+            {
+                f: source[f]
+                for f in (*_TEAM_MEMBER_BUDGET_LIMIT_FIELDS, "rollover_max_budget")
+                if (
+                    f != "model_max_budget"
+                    or team_default_budget_id is None
+                    or source.get("budget_id") != team_default_budget_id
+                )
+                and _is_set_budget_value(source.get(f))
+                and not (inherits_team_default_cap and f in _BUDGET_CAP_FIELDS)
+            }
         ),
         **write_data,
     }
 
     # Restarting an inherited window on an unrelated edit hands the member a free period.
-    carried: Final = source.get("budget_reset_at") if "budget_duration" not in budget_patch else None
+    carried: Final = source.get("budget_reset_at") if "budget_duration" not in effective_patch else None
     if carried is not None:
         create_data["budget_reset_at"] = carried
     if create_data.get("budget_reset_at") is None:
         create_data.pop("budget_reset_at", None)
 
     if not _has_meaningful_budget_limit(create_data):
-        if existing_budget_id is not None and not temp_only:
+        if existing_budget_id is not None:
             await _disconnect()
         return
 
     new_budget: Final = await tx.litellm_budgettable.create(
-        data=create_data,
+        data=_prisma_payload(create_data),
         include={"team_membership": True},
     )
     await tx.litellm_teammembership.upsert(
@@ -723,17 +910,17 @@ def _update_metadata_field(updated_kv: dict, field_name: str) -> None:
         updated_kv: The key-value dict being used for the update
         field_name: Name of the metadata field being updated
     """
-    if field_name in LiteLLM_ManagementEndpoint_MetadataFields_Premium:
-        # The UI sends falsy defaults (False, [], {}) even when the user has not
-        # enabled any enterprise feature (see #20304, #30285); require a license
-        # only for a truthy value. The falsy value is still persisted below so a
-        # previously-set field can be cleared.
-        if updated_kv.get(field_name):
-            premium_user_check()
+    # The UI sends falsy defaults (False, [], {}) even when the user has not
+    # enabled any enterprise feature (see #20304, #30285); require a license
+    # only for a truthy value. The falsy value is still persisted below so a
+    # previously-set field can be cleared.
+    value: Final = _METADATA_VALUE.validate_python(updated_kv.get(field_name))
+    if _requires_premium_user(field_name, value):
+        premium_user_check()
 
-    if field_name in updated_kv and updated_kv[field_name] is not None:
-        # remove field from updated_kv
-        _value: Final = updated_kv.pop(field_name)
+    if value is not None:
+        _ = updated_kv.pop(field_name)
+        _value: Final = _stored_metadata_value(field_name, value)
         if "metadata" in updated_kv and updated_kv["metadata"] is not None:
             updated_kv["metadata"][field_name] = _value
         else:

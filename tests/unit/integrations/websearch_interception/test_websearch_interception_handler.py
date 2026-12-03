@@ -4,14 +4,19 @@ Unit tests for WebSearch Interception Handler
 Tests the WebSearchInterceptionLogger class and helper functions.
 """
 
+from collections.abc import Awaitable, Callable
+from types import SimpleNamespace
+from typing import Any, Final
 from unittest.mock import AsyncMock, MagicMock, Mock
 
 import pytest
+import respx
 
 from litellm.constants import LITELLM_WEB_SEARCH_TOOL_NAME
 from litellm.integrations.websearch_interception.handler import (
     WebSearchInterceptionLogger,
 )
+from litellm.integrations.websearch_interception.tools import get_litellm_web_search_tool_openai
 from litellm.llms.base_llm.search.transformation import SearchResponse
 from litellm.proxy._types import (
     LiteLLM_ObjectPermissionTable,
@@ -20,7 +25,17 @@ from litellm.proxy._types import (
     ProxyException,
     UserAPIKeyAuth,
 )
-from litellm.types.utils import LlmProviders
+from litellm.router_api import RouterSettings
+from litellm.types.integrations.websearch_interception import WebSearchInterceptionConfig
+from litellm.types.utils import (
+    CallTypes,
+    ChatCompletionMessageToolCall,
+    Choices,
+    Function,
+    LlmProviders,
+    Message,
+    ModelResponse,
+)
 
 
 def test_initialize_from_proxy_config():
@@ -198,19 +213,21 @@ async def test_execute_search_passes_selected_search_tool_litellm_params(monkeyp
         search_tool_name="ui-tavily",
     )
     router = MagicMock()
-    router.search_tools = [
-        {
-            "search_tool_name": "ui-tavily",
-            "litellm_params": {
-                "search_provider": "tavily",
-                "api_key": "fake-ui-key",
-                "api_base": "https://api.tavily.com",
-                "timeout": 10.0,
-                "max_retries": 2,
-                "country": None,
-            },
-        }
-    ]
+    router.settings.return_value = RouterSettings(
+        search_tools=[
+            {
+                "search_tool_name": "ui-tavily",
+                "litellm_params": {
+                    "search_provider": "tavily",
+                    "api_key": "fake-ui-key",
+                    "api_base": "https://api.tavily.com",
+                    "timeout": 10.0,
+                    "max_retries": 2,
+                    "country": None,
+                },
+            }
+        ]
+    )
     mock_asearch = AsyncMock(return_value=SearchResponse(object="search", results=[]))
     user_api_key_auth = UserAPIKeyAuth(
         object_permission=LiteLLM_ObjectPermissionTable(
@@ -243,12 +260,14 @@ async def test_execute_search_attributes_cli_session_spend_to_the_per_user_alias
 
     logger = WebSearchInterceptionLogger(enabled_providers=["bedrock"], search_tool_name="perplexity-sonar-pro")
     router = MagicMock()
-    router.search_tools = [
-        {
-            "search_tool_name": "perplexity-sonar-pro",
-            "litellm_params": {"search_provider": "perplexity", "api_key": "fake-key"},
-        }
-    ]
+    router.settings.return_value = RouterSettings(
+        search_tools=[
+            {
+                "search_tool_name": "perplexity-sonar-pro",
+                "litellm_params": {"search_provider": "perplexity", "api_key": "fake-key"},
+            }
+        ]
+    )
     mock_asearch = AsyncMock(return_value=SearchResponse(object="search", results=[]))
     session = UserAPIKeyAuth(
         api_key="cli-session-Qm7xJ2kP9sLw4vT1nR8yAa",
@@ -285,12 +304,14 @@ async def test_execute_search_attributes_spend_to_the_calling_key(monkeypatch):
         search_tool_name="perplexity-sonar-pro",
     )
     router = MagicMock()
-    router.search_tools = [
-        {
-            "search_tool_name": "perplexity-sonar-pro",
-            "litellm_params": {"search_provider": "perplexity", "api_key": "fake-key"},
-        }
-    ]
+    router.settings.return_value = RouterSettings(
+        search_tools=[
+            {
+                "search_tool_name": "perplexity-sonar-pro",
+                "litellm_params": {"search_provider": "perplexity", "api_key": "fake-key"},
+            }
+        ]
+    )
     mock_asearch = AsyncMock(return_value=SearchResponse(object="search", results=[]))
     user_api_key_auth = UserAPIKeyAuth(
         api_key="hashed-sk-9876",
@@ -328,12 +349,14 @@ async def test_execute_search_attributes_spend_to_the_calling_key(monkeypatch):
 
 def _perplexity_router() -> MagicMock:
     router = MagicMock()
-    router.search_tools = [
-        {
-            "search_tool_name": "perplexity-sonar-pro",
-            "litellm_params": {"search_provider": "perplexity", "api_key": "fake-key"},
-        }
-    ]
+    router.settings.return_value = RouterSettings(
+        search_tools=[
+            {
+                "search_tool_name": "perplexity-sonar-pro",
+                "litellm_params": {"search_provider": "perplexity", "api_key": "fake-key"},
+            }
+        ]
+    )
     return router
 
 
@@ -493,12 +516,14 @@ async def test_execute_search_without_proxy_auth_context_stays_sdk_only(monkeypa
         search_tool_name="perplexity-sonar-pro",
     )
     router = MagicMock()
-    router.search_tools = [
-        {
-            "search_tool_name": "perplexity-sonar-pro",
-            "litellm_params": {"search_provider": "perplexity", "api_key": "fake-key"},
-        }
-    ]
+    router.settings.return_value = RouterSettings(
+        search_tools=[
+            {
+                "search_tool_name": "perplexity-sonar-pro",
+                "litellm_params": {"search_provider": "perplexity", "api_key": "fake-key"},
+            }
+        ]
+    )
     mock_asearch = AsyncMock(return_value=SearchResponse(object="search", results=[]))
 
     monkeypatch.setattr(proxy_server, "llm_router", router)
@@ -519,15 +544,17 @@ async def test_execute_search_enforces_key_search_tool_permission(monkeypatch):
         search_tool_name="blocked-search",
     )
     router = MagicMock()
-    router.search_tools = [
-        {
-            "search_tool_name": "blocked-search",
-            "litellm_params": {
-                "search_provider": "tavily",
-                "api_key": "fake-ui-key",
-            },
-        }
-    ]
+    router.settings.return_value = RouterSettings(
+        search_tools=[
+            {
+                "search_tool_name": "blocked-search",
+                "litellm_params": {
+                    "search_provider": "tavily",
+                    "api_key": "fake-ui-key",
+                },
+            }
+        ]
+    )
     mock_asearch = AsyncMock(return_value=SearchResponse(object="search", results=[]))
     user_api_key_auth = UserAPIKeyAuth(
         object_permission=LiteLLM_ObjectPermissionTable(
@@ -558,15 +585,17 @@ async def test_execute_search_enforces_team_search_tool_permission(monkeypatch):
         search_tool_name="blocked-search",
     )
     router = MagicMock()
-    router.search_tools = [
-        {
-            "search_tool_name": "blocked-search",
-            "litellm_params": {
-                "search_provider": "tavily",
-                "api_key": "fake-ui-key",
-            },
-        }
-    ]
+    router.settings.return_value = RouterSettings(
+        search_tools=[
+            {
+                "search_tool_name": "blocked-search",
+                "litellm_params": {
+                    "search_provider": "tavily",
+                    "api_key": "fake-ui-key",
+                },
+            }
+        ]
+    )
     mock_asearch = AsyncMock(return_value=SearchResponse(object="search", results=[]))
     team_key_auth = UserAPIKeyAuth(team_id="team-1")
     team_object = LiteLLM_TeamTable(
@@ -665,6 +694,52 @@ async def test_async_pre_call_deployment_hook_returns_full_kwargs():
         t.get("type") == "function" and t.get("function", {}).get("name") == "litellm_web_search"
         for t in result["tools"]
     )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("provider", ["anthropic", "openai"])
+async def test_deployment_hook_intercepts_bare_web_search_type_and_keeps_user_web_search_function(provider: str):
+    user_web_search_function: Final = {
+        "type": "function",
+        "function": {
+            "name": "web_search",
+            "description": "Search a private index",
+            "parameters": {"type": "object", "properties": {"query": {"type": "string"}}},
+        },
+    }
+    logger: Final = WebSearchInterceptionLogger(enabled_providers=[provider])
+
+    result: Final = await logger.async_pre_call_deployment_hook(
+        kwargs={
+            "model": "some-model",
+            "messages": [{"role": "user", "content": "Who won the latest Nobel Prize in Physics?"}],
+            "tools": [{"type": "web_search"}, user_web_search_function],
+            "custom_llm_provider": provider,
+        },
+        call_type=CallTypes.acompletion,
+    )
+
+    assert result is not None
+    assert [t.get("function", {}).get("name") for t in result["tools"]] == [LITELLM_WEB_SEARCH_TOOL_NAME, "web_search"]
+    assert result["tools"][1] == user_web_search_function
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("call_type", [CallTypes.anthropic_messages, CallTypes.aanthropic_messages])
+async def test_deployment_hook_leaves_bare_web_search_type_alone_on_messages(call_type: CallTypes):
+    logger: Final = WebSearchInterceptionLogger(enabled_providers=["openai"])
+
+    result: Final = await logger.async_pre_call_deployment_hook(
+        kwargs={
+            "model": "some-model",
+            "messages": [{"role": "user", "content": "Who won the latest Nobel Prize in Physics?"}],
+            "tools": [{"type": "web_search"}],
+            "custom_llm_provider": "openai",
+        },
+        call_type=call_type,
+    )
+
+    assert result is None
 
 
 @pytest.mark.asyncio
@@ -810,6 +885,70 @@ async def test_deployment_hook_converts_stream_and_logging_obj_syncs():
     assert logging_obj.stream is False
 
 
+_STREAM_USAGE_OPTIONS = {"include_usage": True}
+
+
+_Convert = Callable[[WebSearchInterceptionLogger, dict[str, Any]], Awaitable[dict[str, Any] | None]]
+
+
+async def _convert_via_deployment_hook_chat(
+    logger: WebSearchInterceptionLogger, kwargs: dict[str, Any]
+) -> dict[str, Any] | None:
+    return await logger.async_pre_call_deployment_hook(kwargs=kwargs, call_type=CallTypes.acompletion)
+
+
+async def _convert_via_deployment_hook_responses(
+    logger: WebSearchInterceptionLogger, kwargs: dict[str, Any]
+) -> dict[str, Any] | None:
+    return await logger.async_pre_call_deployment_hook(
+        kwargs={**kwargs, "tools": [{"type": "web_search"}]}, call_type=CallTypes.aresponses
+    )
+
+
+async def _convert_via_pre_request_hook(
+    logger: WebSearchInterceptionLogger, kwargs: dict[str, Any]
+) -> dict[str, Any] | None:
+    return await logger.async_pre_request_hook(model=kwargs["model"], messages=kwargs["messages"], kwargs=kwargs)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "convert",
+    (_convert_via_deployment_hook_chat, _convert_via_deployment_hook_responses, _convert_via_pre_request_hook),
+    ids=("deployment_hook_chat", "deployment_hook_responses", "pre_request_hook"),
+)
+async def test_converted_stream_moves_stream_options_out_of_the_provider_request(convert: _Convert):
+    """Every site that flips a streamed web search request to stream=False must take
+    stream_options with it: a provider that validates its body (Azure chat completions)
+    rejects stream_options on a non-streaming request, so the converted kwargs carry no
+    stream_options and stash the client's value for the replayed stream instead."""
+    logger: Final = WebSearchInterceptionLogger(enabled_providers=["azure"])
+    kwargs: Final = {
+        "model": "azure/gpt-4o",
+        "messages": [{"role": "user", "content": "Search for LiteLLM"}],
+        "custom_llm_provider": "azure",
+        "litellm_params": {"custom_llm_provider": "azure"},
+        "tools": [
+            {
+                "type": "function",
+                "function": {"name": LITELLM_WEB_SEARCH_TOOL_NAME, "parameters": {"type": "object"}},
+            }
+        ],
+        "stream": True,
+        "stream_options": dict(_STREAM_USAGE_OPTIONS),
+    }
+
+    result: Final = await convert(logger, kwargs)
+
+    assert result is not None
+    assert (
+        result["stream"],
+        "stream_options" in result,
+        result["_websearch_interception_converted_stream"],
+        result["_websearch_interception_stream_options"],
+    ) == (False, False, True, _STREAM_USAGE_OPTIONS)
+
+
 def test_sync_forced_tool_choice_repoints_converted_web_search():
     """Regression (tool_choice 400): a forced tool_choice naming the original
     web_search tool must be repointed to litellm_web_search after conversion.
@@ -909,12 +1048,14 @@ async def test_pre_request_hook_syncs_forced_tool_choice():
 
 def _single_search_tool_router(search_tool_name):
     router = MagicMock()
-    router.search_tools = [
-        {
-            "search_tool_name": search_tool_name,
-            "litellm_params": {"search_provider": "tavily", "api_key": "fake-ui-key"},
-        }
-    ]
+    router.settings.return_value = RouterSettings(
+        search_tools=[
+            {
+                "search_tool_name": search_tool_name,
+                "litellm_params": {"search_provider": "tavily", "api_key": "fake-ui-key"},
+            }
+        ]
+    )
     return router
 
 
@@ -1036,7 +1177,7 @@ async def test_execute_search_unregistered_fallback_follows_search_tool_deny_by_
 
     logger = WebSearchInterceptionLogger(enabled_providers=["bedrock"])
     router = MagicMock()
-    router.search_tools = []
+    router.settings.return_value = RouterSettings(search_tools=[])
     mock_asearch = AsyncMock(return_value=SearchResponse(object="search", results=[]))
 
     monkeypatch.setattr(proxy_server, "llm_router", router)
@@ -1069,7 +1210,9 @@ async def test_execute_search_registered_tool_without_provider_follows_unregiste
 
     logger = WebSearchInterceptionLogger(enabled_providers=["bedrock"], search_tool_name="no-provider")
     router = MagicMock()
-    router.search_tools = [{"search_tool_name": "no-provider", "litellm_params": {}}]
+    router.settings.return_value = RouterSettings(
+        search_tools=[{"search_tool_name": "no-provider", "litellm_params": {}}]
+    )
     mock_asearch = AsyncMock(return_value=SearchResponse(object="search", results=[]))
 
     monkeypatch.setattr(proxy_server, "llm_router", router)
@@ -1156,3 +1299,183 @@ def test_is_web_search_tool_detection():
     else:
         print("\n❌ Some detection tests failed")
         return False
+
+
+async def _deployment_hook_converts_web_search(logger: WebSearchInterceptionLogger, provider: str) -> bool:
+    result: Final = await logger.async_pre_call_deployment_hook(
+        kwargs={
+            "model": "some-model",
+            "messages": [{"role": "user", "content": "What shipped in AI this week?"}],
+            "tools": [{"type": "web_search_20250305", "name": "web_search"}],
+            "custom_llm_provider": provider,
+        },
+        call_type=CallTypes.anthropic_messages,
+    )
+    return result is not None and result["tools"] == [get_litellm_web_search_tool_openai()]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("config", "provider", "intercepted"),
+    [
+        ({"enabled_providers": ["*"]}, "bedrock", True),
+        ({"enabled_providers": ["*"]}, "deepseek", True),
+        ({"enabled_providers": ["*"]}, "not_a_known_provider", True),
+        ({"enabled_providers": ["deepseek", "*"]}, "vertex_ai", True),
+        ({"enabled_providers": []}, "bedrock", True),
+        ({"enabled_providers": []}, "deepseek", False),
+        ({}, "bedrock", True),
+        ({}, "deepseek", False),
+        ({"enabled_providers": ["deepseek"]}, "deepseek", True),
+        ({"enabled_providers": ["deepseek"]}, "bedrock", False),
+    ],
+)
+async def test_yaml_enabled_providers_wildcard_and_empty_default(
+    config: WebSearchInterceptionConfig, provider: str, intercepted: bool
+):
+    logger: Final = WebSearchInterceptionLogger.from_config_yaml(config)
+
+    assert await _deployment_hook_converts_web_search(logger, provider) is intercepted
+
+
+_WEB_SEARCH_QUESTION: Final = "What shipped in AI this week?"
+
+
+def _anthropic_web_search_tool() -> dict[str, str]:
+    return {"type": "web_search_20250305", "name": "web_search"}
+
+
+async def _runs_anthropic_messages_loop(logger: WebSearchInterceptionLogger, provider: str) -> bool:
+    should_run, _ = await logger.async_should_run_agentic_loop(
+        response={
+            "content": [
+                {
+                    "type": "tool_use",
+                    "id": "toolu_1",
+                    "name": LITELLM_WEB_SEARCH_TOOL_NAME,
+                    "input": {"query": "LiteLLM"},
+                }
+            ]
+        },
+        model="some-model",
+        messages=[],
+        tools=[{"name": "WebSearch"}],
+        stream=False,
+        custom_llm_provider=provider,
+        kwargs={},
+    )
+    return should_run
+
+
+async def _runs_chat_completion_loop(logger: WebSearchInterceptionLogger, provider: str) -> bool:
+    tool_call: Final = ChatCompletionMessageToolCall(
+        id="call_1",
+        type="function",
+        function=Function(name=LITELLM_WEB_SEARCH_TOOL_NAME, arguments='{"query": "LiteLLM"}'),
+    )
+    response: Final = ModelResponse(
+        choices=[
+            Choices(
+                finish_reason="tool_calls",
+                index=0,
+                message=Message(role="assistant", content=None, tool_calls=[tool_call]),
+            )
+        ]
+    )
+    should_run, _ = await logger.async_should_run_chat_completion_agentic_loop(
+        response=response,
+        model="some-model",
+        messages=[],
+        tools=[{"type": "function", "function": {"name": LITELLM_WEB_SEARCH_TOOL_NAME}}],
+        stream=False,
+        custom_llm_provider=provider,
+        kwargs={},
+    )
+    return should_run
+
+
+async def _runs_responses_loop(logger: WebSearchInterceptionLogger, provider: str) -> bool:
+    function_call: Final = SimpleNamespace(
+        type="function_call",
+        name=LITELLM_WEB_SEARCH_TOOL_NAME,
+        call_id="fc_1",
+        arguments='{"query": "LiteLLM"}',
+    )
+    should_run, _ = await logger.async_should_run_responses_agentic_loop(
+        response=SimpleNamespace(output=[function_call]),
+        model="some-model",
+        messages=[],
+        tools=[{"type": "function", "name": LITELLM_WEB_SEARCH_TOOL_NAME}],
+        stream=False,
+        custom_llm_provider=provider,
+        kwargs={},
+    )
+    return should_run
+
+
+async def _pre_request_hook_converts_web_search(logger: WebSearchInterceptionLogger, provider: str) -> bool:
+    messages: Final = [{"role": "user", "content": _WEB_SEARCH_QUESTION}]
+    result: Final = await logger.async_pre_request_hook(
+        model="some-model",
+        messages=messages,
+        kwargs={
+            "model": "some-model",
+            "messages": messages,
+            "tools": [_anthropic_web_search_tool()],
+            "litellm_params": {"custom_llm_provider": provider},
+        },
+    )
+    return result is not None
+
+
+async def _short_circuits_web_search_only_request(logger: WebSearchInterceptionLogger, provider: str) -> bool:
+    result: Final = await logger.try_short_circuit_search(
+        model=f"{provider}/some-model",
+        messages=[{"role": "user", "content": _WEB_SEARCH_QUESTION}],
+        tools=[_anthropic_web_search_tool()],
+        custom_llm_provider=provider,
+    )
+    return result is not None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "intercepts",
+    [
+        _runs_anthropic_messages_loop,
+        _runs_chat_completion_loop,
+        _runs_responses_loop,
+        _pre_request_hook_converts_web_search,
+        _short_circuits_web_search_only_request,
+    ],
+)
+@pytest.mark.parametrize(("enabled_providers", "intercepted"), [(["*"], True), (["bedrock"], False)])
+async def test_wildcard_reaches_every_interception_point(
+    intercepts: Callable[[WebSearchInterceptionLogger, str], Awaitable[bool]],
+    enabled_providers: list[str],
+    intercepted: bool,
+    perplexity_search: respx.Route,
+):
+    logger: Final = WebSearchInterceptionLogger(enabled_providers=enabled_providers)
+
+    assert await intercepts(logger, "hosted_vllm") is intercepted
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "intercepts",
+    [
+        _deployment_hook_converts_web_search,
+        _pre_request_hook_converts_web_search,
+        _runs_anthropic_messages_loop,
+        _runs_chat_completion_loop,
+        _runs_responses_loop,
+    ],
+)
+async def test_provider_enum_from_the_sdk_is_intercepted_like_its_name(
+    intercepts: Callable[[WebSearchInterceptionLogger, str], Awaitable[bool]],
+    perplexity_search: respx.Route,
+):
+    logger: Final = WebSearchInterceptionLogger(enabled_providers=["bedrock"])
+
+    assert await intercepts(logger, LlmProviders.BEDROCK) is True

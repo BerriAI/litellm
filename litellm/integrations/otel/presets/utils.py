@@ -1,9 +1,9 @@
 """Shared helpers for the integration presets."""
 
-from collections.abc import Iterable
+from collections.abc import Hashable, Iterable, Mapping
 from typing import Final
 
-from litellm.integrations.otel.model.config import ExporterOwner, ExporterSpec
+from litellm.integrations.otel.model.config import ExporterOwner, ExporterSpec, is_unconfigured_placeholder
 
 
 def ensure_mappers(mapper_names: Iterable[str], *names: str) -> list[str]:
@@ -17,6 +17,28 @@ def ensure_mappers(mapper_names: Iterable[str], *names: str) -> list[str]:
         if name not in result:
             result.append(name)
     return result
+
+
+class UnhashableDynamicParamError(TypeError):
+    pass
+
+
+def dynamic_param_text(params: Mapping[str, object], key: str) -> str | None:
+    value: Final = params.get(key)
+    if not value:
+        return None
+    if isinstance(value, Hashable):
+        return str(value)
+    raise UnhashableDynamicParamError(f"{key} must be a hashable value, got {type(value).__name__}")
+
+
+def dynamic_param_str_or_raise(params: Mapping[str, object], key: str) -> str | None:
+    value: Final = params.get(key)
+    if not value:
+        return None
+    if isinstance(value, str):
+        return value
+    raise TypeError(f"{key} must be a string, got {type(value).__name__}")
 
 
 def credential_gated_exporters(
@@ -35,14 +57,3 @@ def credential_gated_exporters(
         *(spec for spec in exporters if not is_unconfigured_placeholder(spec)),
         ExporterSpec(owner=owner, requires_headers=True),
     )
-
-
-def is_unconfigured_placeholder(spec: "ExporterSpec") -> bool:
-    """Whether ``spec`` is the one ``_normalize`` folds in when nothing was configured.
-
-    No field set is what says the operator asked for nothing: an exporter they did
-    configure survives, even ``OTEL_EXPORTER=console`` whose value matches the default,
-    and so does the gated spec this module appends, which would otherwise eat itself
-    when one preset layers onto another.
-    """
-    return not spec.model_fields_set

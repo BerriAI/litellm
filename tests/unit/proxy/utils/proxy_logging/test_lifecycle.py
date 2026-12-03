@@ -9,7 +9,7 @@ because they are direct dependents on the lifecycle state.
 from __future__ import annotations
 
 import asyncio
-from typing import Any, Dict, List
+from typing import Any, Dict, Final, List
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
@@ -19,6 +19,9 @@ from litellm.proxy.common_utils.user_api_key_cache import UserApiKeyCache
 from litellm.proxy.utils import (
     ProxyLogging,
 )
+from litellm.types.integrations.slack_alerting import HangingRequestData
+
+TRACKED_AT: Final = 1000.0
 
 
 # ---------------------------------------------------------------------------
@@ -410,7 +413,7 @@ def test_init_litellm_callbacks_replaces_string_with_instance(proxy_logging, mon
     monkeypatch.setattr(litellm, "callbacks", ["some-string-logger"])
     monkeypatch.setattr(
         litellm.litellm_core_utils.litellm_logging,
-        "_init_custom_logger_compatible_class",
+        "build_custom_logger_compatible_class",
         lambda *a, **kw: sentinel_instance,
     )
 
@@ -434,7 +437,7 @@ def test_init_litellm_callbacks_string_resolution_failure_keeps_string(proxy_log
     monkeypatch.setattr(litellm, "callbacks", ["unknown-logger"])
     monkeypatch.setattr(
         litellm.litellm_core_utils.litellm_logging,
-        "_init_custom_logger_compatible_class",
+        "build_custom_logger_compatible_class",
         lambda *a, **kw: None,
     )
     monkeypatch.setattr(utils_mod, "PROXY_HOOKS", [])
@@ -443,18 +446,38 @@ def test_init_litellm_callbacks_string_resolution_failure_keeps_string(proxy_log
     assert litellm.callbacks[0] == "unknown-logger"
 
 
-def test_init_litellm_callbacks_propagates_resolver_error_raises(proxy_logging, monkeypatch):
+@pytest.mark.parametrize("callback_list", ["callbacks", "success_callback", "failure_callback"])
+def test_init_litellm_callbacks_fails_startup_on_a_configured_callback_with_an_unsupported_sdk(
+    proxy_logging, monkeypatch, callback_list
+):
+    from litellm.integrations.langfuse import langfuse_prompt_management
+    from litellm.integrations.langfuse.langfuse import UNSUPPORTED_LANGFUSE_VERSION
     from litellm.proxy import utils as utils_mod
 
-    monkeypatch.setattr(litellm, "callbacks", ["raises-on-init"])
+    monkeypatch.setattr(litellm.litellm_core_utils.litellm_logging, "_in_memory_loggers", [])
     monkeypatch.setattr(
-        litellm.litellm_core_utils.litellm_logging,
-        "_init_custom_logger_compatible_class",
-        MagicMock(side_effect=RuntimeError("bad init")),
+        langfuse_prompt_management, "installed_langfuse_version", lambda: f"{UNSUPPORTED_LANGFUSE_VERSION}.0.0"
     )
+    monkeypatch.setattr(litellm, callback_list, ["langfuse"])
     monkeypatch.setattr(utils_mod, "PROXY_HOOKS", [])
-    with pytest.raises(RuntimeError):
+    with pytest.raises(ImportError, match="'langfuse' callback configured in litellm_settings"):
         proxy_logging._init_litellm_callbacks(llm_router=None)
+
+
+def test_init_litellm_callbacks_keeps_starting_when_a_configured_callback_fails_for_another_reason(
+    proxy_logging, monkeypatch
+):
+    from litellm.integrations.langfuse import langfuse_prompt_management
+    from litellm.integrations.langfuse.langfuse import MINIMUM_LANGFUSE_VERSION, PROMPT_CACHE_TTL_ENV
+    from litellm.proxy import utils as utils_mod
+
+    monkeypatch.setattr(litellm.litellm_core_utils.litellm_logging, "_in_memory_loggers", [])
+    monkeypatch.setattr(langfuse_prompt_management, "installed_langfuse_version", lambda: MINIMUM_LANGFUSE_VERSION)
+    monkeypatch.setenv(PROMPT_CACHE_TTL_ENV, "not-a-number")
+    monkeypatch.setattr(litellm, "success_callback", ["langfuse"])
+    monkeypatch.setattr(utils_mod, "PROXY_HOOKS", [])
+    proxy_logging._init_litellm_callbacks(llm_router=None)
+    assert "langfuse" in litellm.success_callback
 
 
 # ---------------------------------------------------------------------------
@@ -490,9 +513,53 @@ async def test_update_request_status_when_alerting_set_writes_cache(proxy_loggin
 @pytest.mark.asyncio
 async def test_update_request_status_no_alerting_skips_cache(proxy_logging):
     proxy_logging.alerting = None
+    tracked: Final = proxy_logging.slack_alerting_instance.hanging_request_check.hanging_request_cache
+    await tracked.async_set_cache(
+        key="call-1", value=HangingRequestData(request_id="call-1", model="m", created_at=TRACKED_AT)
+    )
     proxy_logging.internal_usage_cache.async_set_cache = AsyncMock()
     await proxy_logging.update_request_status(litellm_call_id="call-1", status="success")
     proxy_logging.internal_usage_cache.async_set_cache.assert_not_called()
+    assert await tracked.async_get_cache(key="call-1") is not None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("status", ["success", "fail"])
+async def test_update_request_status_stops_tracking_only_that_request_as_hanging(proxy_logging, status):
+    proxy_logging.alerting = ["slack"]
+    tracked: Final = proxy_logging.slack_alerting_instance.hanging_request_check.hanging_request_cache
+    for call_id in ("call-1", "call-2"):
+        await tracked.async_set_cache(
+            key=call_id, value=HangingRequestData(request_id=call_id, model="m", created_at=TRACKED_AT)
+        )
+    await proxy_logging.update_request_status(litellm_call_id="call-1", status=status)
+    assert await tracked.async_get_cache(key="call-1") is None
+    assert await tracked.async_get_cache(key="call-2") is not None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("call_id", [{"id": "call-1"}, ["call-1"], 7], ids=["dict", "list", "int"])
+async def test_update_request_status_still_records_non_string_ids(proxy_logging, call_id):
+    proxy_logging.alerting = ["slack"]
+    await proxy_logging.update_request_status(litellm_call_id=call_id, status="fail")
+    recorded: Final = await proxy_logging.internal_usage_cache.async_get_cache(
+        key=f"request_status:{call_id}", litellm_parent_otel_span=None, local_only=True
+    )
+    assert recorded == "fail"
+
+
+class UnhashableCallId(str):
+    __hash__ = None
+
+
+@pytest.mark.asyncio
+async def test_update_request_status_records_an_unhashable_str_subclass_id_without_raising(proxy_logging):
+    proxy_logging.alerting = ["slack"]
+    await proxy_logging.update_request_status(litellm_call_id=UnhashableCallId("call-1"), status="fail")
+    recorded: Final = await proxy_logging.internal_usage_cache.async_get_cache(
+        key="request_status:call-1", litellm_parent_otel_span=None, local_only=True
+    )
+    assert recorded == "fail"
 
 
 @pytest.mark.asyncio

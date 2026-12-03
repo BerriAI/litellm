@@ -1,20 +1,19 @@
 import asyncio
 import base64
+import hashlib
 import json
-import signal
 import threading
-import time
 import uuid
 from collections.abc import Iterator, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from pathlib import Path
+from queue import SimpleQueue
 from typing import Final
 
 import anthropic
 import httpx
 import openai
-import psutil
 import pytest
 import yaml
 from _s3_v2_support import _chat_stream_frames, _responses_stream_frames
@@ -27,18 +26,22 @@ from integration._support.client import (
     string_value,
 )
 from integration._support.database import read_rows, scratch_database
-from integration._support.process import group_members, owned_proxy, owned_proxy_process
+from integration._support.process import owned_proxy, owned_proxy_process
+from integration._support.timing import assert_cut_short, assert_within_factor_of_control, timed
 from integration._support.wire import Reply, Request, Wire, wire_server
 from opentelemetry.proto.collector.trace.v1.trace_service_pb2 import ExportTraceServiceRequest
 from opentelemetry.proto.common.v1.common_pb2 import KeyValue
 from opentelemetry.proto.trace.v1.trace_pb2 import Span
 from pydantic import BaseModel, JsonValue, TypeAdapter
 
+pytestmark: Final = pytest.mark.shares_worker_state
+
 PUBLIC_KEY: Final = "pk-lf-integration"
 SECRET_KEY: Final = "sk-lf-integration"
 PROJECTS_PATH: Final = "/api/public/projects"
 TRACES_PATH: Final = "/api/public/otel/v1/traces"
 PROMPTS_PATH: Final = "/api/public/v2/prompts/"
+MEDIA_PATH: Final = "/api/public/media"
 STOCK_CONFIG: Final = Path("tests/integration/proxy_config.yaml")
 CONFIG_SECTIONS: Final = ("litellm_settings", "environment_variables")
 LANGFUSE_ENVIRONMENT: Final = ("LANGFUSE_HOST", "LANGFUSE_PUBLIC_KEY", "LANGFUSE_SECRET_KEY")
@@ -239,6 +242,110 @@ def test_langfuse_callback_delivers_the_generation_over_otlp_v4_with_the_caller_
         )
 
 
+def test_langfuse_callback_uploads_a_base64_image_and_exports_only_its_media_reference(
+    gateway: Gateway, tmp_path: Path
+) -> None:
+    marker: Final = "langfusemedia" + uuid.uuid4().hex
+    image: Final = (marker + "-image-bytes").encode() * 64
+    image_uri: Final = "data:image/png;base64," + base64.b64encode(image).decode()
+    image_sha256: Final = base64.b64encode(hashlib.sha256(image).digest()).decode()
+    media_id: Final = image_sha256.replace("+", "-").replace("/", "_")[:22]
+    reference: Final = f"@@@langfuseMedia:type=image/png|id={media_id}|source=base64_data_uri@@@"
+
+    def upstream(request: Request) -> Reply:
+        return _completion(marker + "-answer")
+
+    def store(request: Request) -> Reply:
+        return Reply(body=b"")
+
+    with wire_server(store) as storage:
+
+        def langfuse(request: Request) -> Reply:
+            if request.method == "GET" and request.target.startswith(PROJECTS_PATH):
+                return _projects()
+            if request.method == "POST" and request.target == MEDIA_PATH:
+                return Reply(
+                    status=201,
+                    body=json.dumps({"mediaId": media_id, "uploadUrl": storage.url + "/bucket/" + media_id}).encode(),
+                )
+            if request.method == "PATCH" and request.target.startswith(MEDIA_PATH + "/"):
+                return Reply()
+            return Reply(body=b"", content_type="application/x-protobuf")
+
+        with (
+            wire_server(upstream) as provider,
+            wire_server(langfuse) as destination,
+            owned_proxy(
+                gateway, tmp_path, _langfuse_environment(destination), config=_langfuse_config(tmp_path)
+            ) as candidate,
+            candidate.scenario() as scenario,
+        ):
+            model: Final = scenario.model(api_base=provider.url + "/v1", api_key="synthetic-" + marker)
+            response: Final = candidate.request(
+                "POST",
+                "/v1/chat/completions",
+                {
+                    "model": model,
+                    "messages": [
+                        {
+                            "role": "user",
+                            "content": [
+                                {"type": "text", "text": marker + "-question"},
+                                {"type": "image_url", "image_url": {"url": image_uri}},
+                            ],
+                        }
+                    ],
+                    "metadata": {"generation_name": marker},
+                    "cache": {"no-cache": True},
+                },
+            )
+            assert response.status_code == 200, response.text
+            received: Final[list[Request]] = []  # mutable-ok: drain() consumes the queue, later polls keep earlier ones
+            stored: Final[list[Request]] = []  # mutable-ok: same, for the media storage
+
+            def delivered() -> tuple[tuple[Span, ...], tuple[Request, ...], tuple[Request, ...]]:
+                received.extend(destination.drain())
+                stored.extend(storage.drain())
+                return (
+                    tuple(span for span in _spans(received) if span.name == marker),
+                    tuple(request for request in received if request.target.startswith(MEDIA_PATH + "/")),
+                    tuple(stored),
+                )
+
+            spans, confirmations, uploads = eventually(
+                delivered, lambda values: all(len(value) == 1 for value in values), seconds=20
+            )
+            span: Final = spans[0]
+            exported_input: Final = str(_attribute(span.attributes, "langfuse.observation.input"))
+            assert reference in exported_input
+            assert marker + "-question" in exported_input
+            for request in received:
+                assert base64.b64encode(image) not in request.body, request.target
+
+            registrations: Final = tuple(
+                request for request in received if request.method == "POST" and request.target == MEDIA_PATH
+            )
+            assert registrations
+            basic: Final = "Basic " + base64.b64encode(f"{PUBLIC_KEY}:{SECRET_KEY}".encode()).decode()
+            for registration in registrations:
+                assert registration.headers["authorization"] == basic
+                registered = json.loads(registration.body)
+                assert registered["traceId"] == span.trace_id.hex()
+                assert registered["observationId"] == span.span_id.hex()
+                assert registered["field"] == "input"
+                assert registered["contentType"] == "image/png"
+                assert registered["contentLength"] == len(image)
+                assert registered["sha256Hash"] == image_sha256
+
+            upload: Final = uploads[0]
+            assert (upload.method, upload.target, upload.body) == ("PUT", "/bucket/" + media_id, image)
+            assert upload.headers["content-type"] == "image/png"
+            assert upload.headers["x-amz-checksum-sha256"] == image_sha256
+            confirmation: Final = confirmations[0]
+            assert (confirmation.method, confirmation.target) == ("PATCH", MEDIA_PATH + "/" + media_id)
+            assert json.loads(confirmation.body)["uploadHttpStatus"] == 200
+
+
 def test_langfuse_callback_stored_in_the_db_through_config_update_delivers_the_generation_over_otlp_v4(
     gateway: Gateway, tmp_path: Path
 ) -> None:
@@ -335,7 +442,10 @@ def test_prompt_fetch_encodes_the_name_retries_a_5xx_once_and_keeps_langfuse_hea
     flaky_prompt: Final = f"{marker}/what?"
     encoded_flaky_prompt: Final = f"{marker}%2Fwhat%3F"
     missing_prompt: Final = marker + "-missing"
+    steady_prompt: Final = marker + "-steady"
 
+    retry_after: Final = 30
+    retried_within_control_factor: Final = 3
     seen_prompt_gets: Final[list[str]] = []  # mutable-ok: the double counts attempts across requests
 
     def upstream(request: Request) -> Reply:
@@ -352,8 +462,10 @@ def test_prompt_fetch_encodes_the_name_retries_a_5xx_once_and_keeps_langfuse_hea
             prior: Final = sum(1 for seen in seen_prompt_gets if seen.startswith(PROMPTS_PATH + encoded_flaky_prompt))
             seen_prompt_gets.append(request.target)
             if prior == 0:
-                return Reply(status=503, body=b'{"message":"try later"}', headers={"retry-after": "30"})
+                return Reply(status=503, body=b'{"message":"try later"}', headers={"retry-after": str(retry_after)})
             return _text_prompt(flaky_prompt)
+        if request.target.startswith(PROMPTS_PATH + steady_prompt):
+            return _text_prompt(steady_prompt)
         seen_prompt_gets.append(request.target)
         return Reply(
             status=404,
@@ -375,15 +487,24 @@ def test_prompt_fetch_encodes_the_name_retries_a_5xx_once_and_keeps_langfuse_hea
         missing: Final = scenario.model(
             model="langfuse/gpt-4o-mini", prompt_id=missing_prompt, api_base=provider.url + "/v1", api_key="synthetic"
         )
-        started: Final = time.monotonic()
-        response: Final = candidate.request(
-            "POST",
-            "/v1/chat/completions",
-            {"model": flaky, "messages": [{"role": "user", "content": marker}], "prompt_variables": {"word": marker}},
+        steady: Final = scenario.model(
+            model="langfuse/gpt-4o-mini", prompt_id=steady_prompt, api_base=provider.url + "/v1", api_key="synthetic"
         )
-        elapsed: Final = time.monotonic() - started
+
+        def cold_prompt_chat(model: str) -> httpx.Response:
+            return candidate.request(
+                "POST",
+                "/v1/chat/completions",
+                {"model": model, "messages": [{"role": "user", "content": marker}], "prompt_variables": {"word": marker}},
+            )
+
+        control: Final = timed(lambda: cold_prompt_chat(steady))
+        assert control.value.status_code == 200, control.value.text
+        call: Final = timed(lambda: cold_prompt_chat(flaky))
+        response: Final = call.value
         assert response.status_code == 200, response.text
-        assert elapsed < 5, f"a retried cold prompt miss took {elapsed:.1f}s"
+        assert_cut_short(call.seconds, injected_delay=retry_after)
+        assert_within_factor_of_control(call.seconds, control=control.seconds, factor=retried_within_control_factor)
         attempts: Final = tuple(
             target for target in seen_prompt_gets if target.startswith(PROMPTS_PATH + encoded_flaky_prompt)
         )
@@ -707,19 +828,17 @@ def _audit_upstream(provider_secret: str, marker: str, targets: list[str]):
         assert request.headers["authorization"] == f"Bearer {provider_secret}"
         targets.append(request.target)
         body: Final = TypeAdapter(dict[str, JsonValue]).validate_json(request.body)
-        index: Final = len(targets)
+        reply_id: Final = uuid.uuid4().hex
         if request.target == "/v1/responses":
             if body.get("stream"):
                 return Reply(
-                    content_type="text/event-stream", chunks=_responses_stream_frames(f"resp-{marker}-{index}")
+                    content_type="text/event-stream", chunks=_responses_stream_frames(f"resp-{marker}-{reply_id}")
                 )
-            return _responses_result(f"resp-{marker}-{index}")
+            return _responses_result(f"resp-{marker}-{reply_id}")
         assert request.target == "/v1/chat/completions", request.target
         if body.get("stream"):
-            return Reply(
-                content_type="text/event-stream", chunks=_chat_stream_frames(f"chatcmpl-{marker}-{index}")
-            )
-        return _completion(f"{marker}-{index}-answer")
+            return Reply(content_type="text/event-stream", chunks=_chat_stream_frames(f"chatcmpl-{marker}-{reply_id}"))
+        return _completion(f"{marker}-{reply_id}-answer")
 
     return upstream
 
@@ -1503,6 +1622,180 @@ def test_audit_unauthenticated_call_leaves_no_spend_row(audit_rig: _AuditRig) ->
         ), "an unauthenticated call must not write a spend row"
 
 
+def _prompt_body(endpoint: str, model: str, canary: str) -> dict[str, JsonValue]:
+    image: Final[JsonValue] = {"type": "image_url", "image_url": {"url": "data:image/png;base64," + canary}}
+    if endpoint == "/v1/responses":
+        return {
+            "model": model,
+            "input": [
+                {
+                    "role": "user",
+                    "content": [
+                        {"type": "input_text", "text": "describe"},
+                        {"type": "input_image", "image_url": "data:image/png;base64," + canary},
+                    ],
+                }
+            ],
+        }
+    if endpoint == "/v1/completions":
+        return {"model": model, "prompt": canary}
+    if endpoint == "/v1/embeddings":
+        return {"model": model, "input": [canary]}
+    if endpoint == "/v1/messages":
+        return {
+            "model": model,
+            "max_tokens": 16,
+            "messages": [
+                {
+                    "role": "user",
+                    "content": [
+                        {"type": "text", "text": "describe"},
+                        {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": canary}},
+                    ],
+                }
+            ],
+        }
+    return {
+        "model": model,
+        "messages": [{"role": "user", "content": [{"type": "text", "text": "describe"}, image]}],
+        "cache": {"no-cache": True},
+    }
+
+
+def _refused_key(rejection: str, rig: _AuditRig, model: str) -> str:
+    if rejection == "unknown_key":
+        return "sk-" + uuid.uuid4().hex
+    if rejection == "model_not_allowed":
+        return rig.scenario.key(models=["integration-other-" + uuid.uuid4().hex])
+    if rejection == "budget_exceeded":
+        return rig.scenario.key(models=[model], max_budget=0.000001, spend=1.0)
+    assert rejection == "rate_limited", rejection
+    key: Final = rig.scenario.key(models=[model], rpm_limit=1)
+    primed: Final = rig.candidate.request(
+        "POST", "/v1/chat/completions", {"model": model, "messages": [{"role": "user", "content": "prime"}]}, key=key
+    )
+    assert primed.status_code == 200, primed.text
+    return key
+
+
+@pytest.mark.parametrize(
+    "endpoint", ("/v1/chat/completions", "/v1/messages", "/v1/responses", "/v1/completions", "/v1/embeddings")
+)
+@pytest.mark.parametrize("rejection", ("unknown_key", "model_not_allowed", "budget_exceeded", "rate_limited"))
+def test_refused_request_keeps_the_prompt_out_of_the_generation_model_parameters(
+    audit_rig: _AuditRig, endpoint: str, rejection: str
+) -> None:
+    marker: Final = "refused" + uuid.uuid4().hex
+    provider_secret: Final = "synthetic-provider-secret-" + marker
+    canary: Final = base64.b64encode(uuid.uuid4().bytes * 256).decode()
+    call_id: Final = str(uuid.uuid4())
+    targets: Final[list[str]] = []  # mutable-ok: the upstream records every hit
+
+    with wire_server(_audit_upstream(provider_secret, marker, targets)) as provider:
+        model: Final = audit_rig.scenario.model(api_base=provider.url + "/v1", api_key=provider_secret)
+        key: Final = _refused_key(rejection, audit_rig, model)
+        primed: Final = len(targets)
+        metadata_field: Final = "litellm_metadata" if endpoint == "/v1/messages" else "metadata"
+        refused: Final = audit_rig.candidate.request(
+            "POST",
+            endpoint,
+            {**_prompt_body(endpoint, model, canary), "litellm_call_id": call_id, metadata_field: {"tags": [marker]}},
+            key=key,
+        )
+        assert 400 <= refused.status_code < 500, refused.text
+        assert targets[primed:] == [], targets
+        received: Final[list[Request]] = []  # mutable-ok: drain() consumes the queue, later polls keep earlier ones
+
+        def exported() -> tuple[Span, ...]:
+            received.extend(audit_rig.destination.drain())
+            return tuple(
+                span
+                for span in _spans(received)
+                if _attribute(span.attributes, "langfuse.observation.metadata.litellm_call_id") == call_id
+                or marker in (_attribute(span.attributes, "langfuse.trace.tags") or ())
+            )
+
+        spans: Final = eventually(exported, lambda values: len(values) == 1, seconds=20)
+        attributes: Final = spans[0].attributes
+        assert _attribute(attributes, "langfuse.observation.level") == "ERROR"
+        assert canary not in str(_attribute(attributes, "langfuse.observation.model.parameters"))
+        logged_input: Final = str(_attribute(attributes, "langfuse.observation.input"))
+        image_sha256: Final = base64.b64encode(hashlib.sha256(base64.b64decode(canary)).digest()).decode()
+        media_id: Final = image_sha256.replace("+", "-").replace("/", "_")[:22]
+        reference: Final = f"@@@langfuseMedia:type=image/png|id={media_id}|source=base64_data_uri@@@"
+        sent_as_image: Final = endpoint in ("/v1/chat/completions", "/v1/messages", "/v1/responses")
+        logs_the_prompt: Final = rejection != "rate_limited"
+        assert (reference in logged_input) == (logs_the_prompt and sent_as_image), logged_input
+        assert (canary in logged_input) == (logs_the_prompt and not sent_as_image), logged_input
+
+
+def _refused_prompt(shape: str, canary: str) -> tuple[str, dict[str, JsonValue]]:
+    chat_messages: Final[JsonValue] = [{"role": "user", "content": canary}]
+    return {
+        "chat": ("/v1/chat/completions", {"messages": chat_messages}),
+        "anthropic_messages": ("/v1/messages", {"max_tokens": 16, "messages": chat_messages}),
+        "responses_text": ("/v1/responses", {"input": canary}),
+        "responses_items": (
+            "/v1/responses",
+            {"input": [{"role": "user", "content": [{"type": "input_text", "text": canary}]}]},
+        ),
+        "completions_text": ("/v1/completions", {"prompt": canary}),
+        "completions_list": ("/v1/completions", {"prompt": [canary]}),
+        "embeddings_text": ("/v1/embeddings", {"input": canary}),
+        "embeddings_list": ("/v1/embeddings", {"input": [canary]}),
+    }[shape]
+
+
+@pytest.mark.parametrize(
+    "shape",
+    (
+        "chat",
+        "anthropic_messages",
+        "responses_text",
+        "responses_items",
+        "completions_text",
+        "completions_list",
+        "embeddings_text",
+        "embeddings_list",
+    ),
+)
+@pytest.mark.parametrize("rejection", ("unknown_key", "model_not_allowed", "budget_exceeded"))
+def test_refused_request_logs_the_prompt_as_the_generation_input(
+    audit_rig: _AuditRig, shape: str, rejection: str
+) -> None:
+    marker: Final = "refused" + uuid.uuid4().hex
+    provider_secret: Final = "synthetic-provider-secret-" + marker
+    canary: Final = "prompt-" + uuid.uuid4().hex
+    call_id: Final = str(uuid.uuid4())
+    targets: Final[list[str]] = []  # mutable-ok: the upstream records every hit
+
+    with wire_server(_audit_upstream(provider_secret, marker, targets)) as provider:
+        model: Final = audit_rig.scenario.model(api_base=provider.url + "/v1", api_key=provider_secret)
+        endpoint, prompt = _refused_prompt(shape, canary)
+        refused: Final = audit_rig.candidate.request(
+            "POST",
+            endpoint,
+            {"model": model, **prompt, "litellm_call_id": call_id},
+            key=_refused_key(rejection, audit_rig, model),
+        )
+        assert 400 <= refused.status_code < 500, refused.text
+        assert targets == [], targets
+        received: Final[list[Request]] = []  # mutable-ok: drain() consumes the queue, later polls keep earlier ones
+
+        def exported() -> tuple[Span, ...]:
+            received.extend(audit_rig.destination.drain())
+            return tuple(
+                span
+                for span in _spans(received)
+                if _attribute(span.attributes, "langfuse.observation.metadata.litellm_call_id") == call_id
+            )
+
+        spans: Final = eventually(exported, lambda values: len(values) == 1, seconds=20)
+        attributes: Final = spans[0].attributes
+        assert _attribute(attributes, "langfuse.observation.level") == "ERROR"
+        assert canary in str(_attribute(attributes, "langfuse.observation.input"))
+
+
 @pytest.mark.parametrize(("endpoint", "kind", "expected_target"), _AUDIT_ENDPOINTS[:2])
 @pytest.mark.parametrize("upstream_status", (500, 401), ids=["upstream_500", "upstream_401"])
 def test_audit_upstream_error_still_logs_caller_session(
@@ -1723,12 +2016,17 @@ def test_audit_sink_outage_mid_burst_loses_no_spend_rows(gateway: Gateway, tmp_p
     baggage_session: Final = "baggage-" + marker
     targets: Final[list[str]] = []  # mutable-ok: the upstream records every hit
     outage: Final = threading.Event()
+    rejected_export: Final = threading.Event()
+    accepted: Final[SimpleQueue[Request]] = SimpleQueue()
 
     def langfuse(request: Request) -> Reply:
         if outage.is_set():
+            if request.method == "POST" and request.target == TRACES_PATH:
+                rejected_export.set()
             return Reply(status=503)
         if request.method == "GET" and request.target.startswith(PROJECTS_PATH):
             return _projects()
+        accepted.put(request)
         return Reply(body=b"", content_type="application/x-protobuf")
 
     with (
@@ -1767,6 +2065,7 @@ def test_audit_sink_outage_mid_burst_loses_no_spend_rows(gateway: Gateway, tmp_p
         outage.set()
         with ThreadPoolExecutor(max_workers=30) as pool:
             first_wave: Final = tuple(pool.map(fire, jobs[:10]))
+        assert rejected_export.wait(timeout=10), "the exporter did not reach the scripted outage"
         unhealthy: Final = candidate.request("GET", "/health/services?service=langfuse")
         assert unhealthy.status_code != 200 or "unhealthy" in unhealthy.text, (
             f"langfuse must report unhealthy while the sink 503s: {unhealthy.status_code} {unhealthy.text}"
@@ -1786,7 +2085,7 @@ def test_audit_sink_outage_mid_burst_loses_no_spend_rows(gateway: Gateway, tmp_p
         received: Final[list[Request]] = []  # mutable-ok: drain() consumes the queue, later polls keep earlier ones
         delivered: Final = eventually(
             lambda: (
-                received.extend(destination.drain()) or tuple(
+                received.extend(accepted.get_nowait() for _ in range(accepted.qsize())) or tuple(
                     span
                     for span in _spans(received)
                     if _attribute(span.attributes, "langfuse.observation.metadata.litellm_call_id")
@@ -1848,12 +2147,8 @@ def test_audit_surviving_worker_keeps_serving_after_kill(gateway: Gateway, tmp_p
     ):
         candidate: Final = owned.gateway
         model: Final = scenario.model(api_base=provider.url + "/v1", api_key=provider_secret)
-        workers: Final = tuple(
-            member for member in group_members(owned.process.pid) if member.pid != owned.process.pid
-        )
+        workers: Final = owned.worker_pids()
         assert workers, "expected worker processes under the owned proxy"
-        workers[0].send_signal(signal.SIGKILL)
-        psutil.wait_procs([workers[0]], timeout=5)
 
         def fire(index: int) -> tuple[str, httpx.Response]:
             caller_trace: Final = uuid.uuid4().hex
@@ -1871,7 +2166,8 @@ def test_audit_surviving_worker_keeps_serving_after_kill(gateway: Gateway, tmp_p
             )
             return caller_session, response
 
-        with ThreadPoolExecutor(max_workers=10) as pool:
+        with owned.replacing_worker(min(workers)) as kill, ThreadPoolExecutor(max_workers=10) as pool:
+            kill()
             answered: Final = tuple(pool.map(fire, range(10)))
         received: Final[list[Request]] = []  # mutable-ok: drain() consumes the queue, later polls keep earlier ones
         for caller_session, response in answered:
