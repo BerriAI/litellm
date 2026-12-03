@@ -6011,14 +6011,19 @@ model_list:
     assert recorder.costs == (pytest.approx(usage["input_tokens"] * 0.000004 + usage["output_tokens"] * 0.000020),)
 
 
+def _router_with_default_metadata(metadata: object) -> Router:
+    return Router(model_list=[], default_litellm_params={"metadata": metadata})
+
+
 @pytest.mark.parametrize(
     "load",
     (
         pytest.param(lambda entries: Router(model_list=entries), id="constructor"),
         pytest.param(lambda entries: Router(model_list=[]).set_model_list(entries), id="set_model_list"),
+        pytest.param(_router_with_default_metadata, id="default_litellm_params"),
     ),
 )
-def test_a_model_list_that_contains_itself_is_refused_as_circular(load: Callable[[object], object]) -> None:
+def test_router_input_that_contains_itself_is_refused_as_circular(load: Callable[[object], object]) -> None:
     model_list: Final = yaml.safe_load(
         """
 - model_name: gpt-x
@@ -6030,9 +6035,16 @@ def test_a_model_list_that_contains_itself_is_refused_as_circular(load: Callable
         load(model_list)
 
 
-
-def test_deployments_built_on_one_model_info_object_each_keep_their_own_prices() -> None:
-    shared_info: Final = ModelInfo(mode="chat")
+@pytest.mark.parametrize(
+    "shared_info",
+    (
+        pytest.param(ModelInfo(mode="chat"), id="ModelInfo"),
+        pytest.param(MappingProxyType({"mode": "chat"}), id="read-only mapping"),
+    ),
+)
+def test_deployments_built_on_one_model_info_object_each_keep_their_own_prices(
+    shared_info: ModelInfo | Mapping[str, str],
+) -> None:
     opus: Final = Deployment(
         model_name="claude-opus-5-5",
         litellm_params=LiteLLM_Params(model="anthropic/claude-opus-5-5", api_key="sk-fake", input_cost_per_token=0.000004),

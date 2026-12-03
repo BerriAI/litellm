@@ -71,7 +71,9 @@ def detached(value: object, ancestors: frozenset[int] = frozenset()) -> object:
     caller's own objects can't change the router afterwards. Other objects (clients, caches,
     callbacks, pydantic models) are kept as they are."""
     identity: Final = id(value)
-    if identity in ancestors or not isinstance(value, (dict, list, tuple, set)):
+    if identity in ancestors:
+        raise ValueError("Circular reference detected")
+    if not isinstance(value, (dict, list, tuple, set)):
         return value
     path: Final = ancestors | {identity}
     if isinstance(value, dict):
