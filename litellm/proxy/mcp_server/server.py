@@ -2534,7 +2534,7 @@ if MCP_AVAILABLE:
             self.pending_start: Message | None = None
 
         async def __call__(self, message: Message) -> None:
-            if message["type"] == "http.response.start" and message["status"] == 400:
+            if message["type"] == "http.response.start" and message.get("status") == 400:
                 self.pending_start = message
                 return
             start: Final = self.pending_start
