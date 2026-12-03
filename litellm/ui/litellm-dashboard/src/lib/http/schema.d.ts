@@ -1110,6 +1110,40 @@ export interface paths {
         patch: operations["anthropic_proxy_route_anthropic__endpoint__patch"];
         trace?: never;
     };
+    "/antigravity/code-assist/": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** antigravity_subscription */
+        get: {
+            parameters: {
+                query?: never;
+                header?: never;
+                path?: never;
+                cookie?: never;
+            };
+            requestBody?: never;
+            responses: {
+                /** @description OK */
+                200: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content?: never;
+                };
+            };
+        };
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/event_logging/batch": {
         parameters: {
             query?: never;
@@ -33174,6 +33208,12 @@ export interface components {
              * @description Proxy API Endpoints you want users to be able to access
              */
             allowed_routes?: unknown[] | null;
+            /**
+             * Antigravity Subscription Google Client Ids
+             * @description Allowed Google OAuth client IDs for Antigravity subscription relay. Empty disables the relay.
+             * @default []
+             */
+            antigravity_subscription_google_client_ids: string[];
             /**
              * Apply User Budget To Team Keys
              * @description If True, a user's personal max_budget is enforced on every request they make, including requests made with a team-scoped key. Defaults to False, where a team-scoped key is governed only by the team and team-member budgets and the key owner's personal max_budget does not apply (see GitHub issue #12905).

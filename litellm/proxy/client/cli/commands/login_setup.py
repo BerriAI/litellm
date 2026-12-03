@@ -4,14 +4,19 @@ import click
 
 from ..presentation import select, show_banner
 from .agents import AgentRunError, run_agent
-from .antigravity_setup import choose_antigravity_auth, choose_antigravity_model, launch_antigravity
+from .antigravity_setup import (
+    choose_antigravity_auth,
+    choose_antigravity_model,
+    launch_antigravity,
+    launch_antigravity_subscription,
+)
 from .config import hidden_command_names, subscription_default
 
 _TOOLS: Final = (
     ("claude", "\u273b  Claude Code"),
-    ("codex", "\u25ce  Codex"),
-    ("antigravity", "\u25ed  Antigravity"),
-    ("opencode", "\u25c7  OpenCode"),
+    ("codex", "\u2318  Codex"),
+    ("antigravity", "\u039b  Antigravity"),
+    ("opencode", "\u25a1  OpenCode"),
     ("skip", "\u2039  Back to terminal"),
 )
 
@@ -37,8 +42,12 @@ def _guide_antigravity(base_url: str, api_key: str, *, stored: bool) -> bool:
         if auth == "back":
             return False
         if auth == "subscription":
-            click.echo("Google sign-in cannot be used with the enterprise gateway. Choose gateway mode to track spend.")
-            continue
+            try:
+                launch_antigravity_subscription(base_url, ())
+            except click.ClickException as error:
+                click.echo(error.format_message(), err=True)
+                continue
+            return True
         model = choose_antigravity_model(base_url, api_key, back=True)
         if model is not None:
             if not stored:

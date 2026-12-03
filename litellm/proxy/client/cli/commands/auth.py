@@ -929,7 +929,8 @@ def _finish_login(
     from litellm.proxy.client.cli.interface import show_commands
 
     click.echo("\nLogin successful!")
-    click.echo(storage_notice(stored))
+    if not guided or not isinstance(stored, SecretStored):
+        click.echo(storage_notice(stored))
     if config_claude:
         _configure_claude_code(base_url, _claude_credential(base_url, api_key, renews, stored), renews)
     saved: Final = not isinstance(stored, (CredentialNotSaved, CredentialNotRecorded))

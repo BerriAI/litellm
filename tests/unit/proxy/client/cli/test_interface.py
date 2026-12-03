@@ -45,21 +45,21 @@ def test_welcome_remains_readable_on_a_legacy_windows_encoding():
     result: Final = CliRunner(charset="cp1252").invoke(cli, ["--base-url", GATEWAY], input="quit\n")
 
     assert result.exit_code == 0, result.output
-    assert "##########" in result.output
+    assert "##  LiteLLM   Gateway console" in result.output
     assert f"Connected to LiteLLM server: {GATEWAY}" in result.output
 
 
 def test_tool_mark_colors_preserve_the_selected_row_style():
     assert _color_tool_marks(
-        [("class:pointer", "✻  Claude Code"), ("", "◎  Codex"), ("", "◭  Antigravity"), ("", "◇  OpenCode")]
+        [("class:pointer", "✻  Claude Code"), ("", "⌘  Codex"), ("", "Λ  Antigravity"), ("", "□  OpenCode")]
     ) == [
         ("class:pointer #d97757", "✻"),
         ("class:pointer", "  Claude Code"),
-        (" #e8e8e8", "◎"),
+        (" #e8e8e8", "⌘"),
         ("", "  Codex"),
-        (" #749bff", "◭"),
+        (" #749bff", "Λ"),
         ("", "  Antigravity"),
-        (" #cfcecd", "◇"),
+        (" #cfcecd", "□"),
         ("", "  OpenCode"),
     ]
 

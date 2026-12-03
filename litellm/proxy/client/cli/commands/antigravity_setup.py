@@ -9,12 +9,12 @@ import click
 import requests
 
 from ..presentation import select
-from .antigravity_profile import save_antigravity_profile
+from .antigravity_profile import save_antigravity_profile, save_antigravity_subscription_profile
 from .config import normalize_base_url
 from .pi import PiSyncError, fetch_model_listing
 
 _AUTH_CHOICES: Final = (
-    ("subscription", "Keep my Google subscription\n   Google sign-in required. Gateway unavailable."),
+    ("subscription", "Keep my Google subscription\n   Sign in in agy. Usage tracked in LiteLLM."),
     ("gateway", "Route through LiteLLM\n   Spend tracked. Pay-as-you-go, no seat quota."),
 )
 _BACK: Final = "\u2039  Back"
@@ -69,11 +69,33 @@ def launch_antigravity(url: str, key: str, model: str, args: tuple[str, ...], *,
         "AGY_LLM_GATEWAY_WIRE_PROTOCOL": "genai",
         "AGY_LLM_GATEWAY_MODELS": model,
     }
+    env.pop("CLOUD_CODE_URL", None)
     message: Final = (
         _save_setup_message(url, gateway, model) if save_setup else "Launching agy through LiteLLM for this session."
     )
-    click.echo(f"{message} Antigravity subscription quota is not used.")
+    click.echo(message)
+    click.echo("Antigravity subscription quota is not used.")
     _run_agy(args, env)
+
+
+def launch_antigravity_subscription(url: str, args: tuple[str, ...]) -> None:
+    endpoint: Final = _https_gateway(url) + "/antigravity/code-assist"
+    try:
+        status: Final = requests.get(
+            f"{endpoint}/status",
+            timeout=10,
+            allow_redirects=False,
+            verify=os.environ.get("AGY_CA_CERT") or True,
+        ).status_code
+    except requests.RequestException as error:
+        raise click.ClickException("Could not check Antigravity subscription routing on this proxy.") from error
+    if status != 204:
+        raise click.ClickException("Antigravity subscription routing is not enabled on this proxy.")
+    save_antigravity_subscription_profile(endpoint)
+    click.echo("Setup saved. Run agy in a new terminal.")
+    click.echo("Sign in to Google in agy. Subscription routing is not yet live-verified with a seat.")
+    env: Final = {name: value for name, value in os.environ.items() if not name.startswith("AGY_LLM_GATEWAY_")}
+    _run_agy(args, {**env, "CLOUD_CODE_URL": endpoint})
 
 
 def _save_setup_message(url: str, gateway: str, model: str) -> str:

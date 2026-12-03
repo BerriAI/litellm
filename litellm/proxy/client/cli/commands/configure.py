@@ -11,7 +11,12 @@ from litellm.types.llms.base_model import LiteLLMBaseModel
 
 from ..presentation import interactive_terminal
 from .antigravity_profile import remove_antigravity_profile
-from .antigravity_setup import choose_antigravity_auth, choose_antigravity_model, launch_antigravity
+from .antigravity_setup import (
+    choose_antigravity_auth,
+    choose_antigravity_model,
+    launch_antigravity,
+    launch_antigravity_subscription,
+)
 from .auth import CliContextObj
 from .claude_settings import (
     ClaudeSettingsError,
@@ -201,25 +206,21 @@ def configure_antigravity(
     if auth is None and not terminal:
         click.secho("Antigravity setup", fg="bright_cyan", bold=True)
         click.echo("  gateway       Use a LiteLLM key. Subscription quota does not apply.")
-        click.echo("  subscription  Google sign-in required. Gateway unavailable.")
+        click.echo("  subscription  Sign in to Google in agy. Subscription relay is experimental.")
     mode: Final = auth or (
         choose_antigravity_auth()
         if terminal
         else click.prompt("Antigravity auth", type=click.Choice(("gateway", "subscription")))
     )
-    if mode == "subscription":
-        click.echo(
-            "No settings or credentials changed. Start agy with Google sign-in to keep your Antigravity subscription "
-            "and included quota. Google does not support routing signed-in Antigravity requests through a gateway. "
-            "Choose gateway mode to track spend."
-        )
-        return
     settings: Final = _connection_settings(ctx, api_key, gateway_url)
     url: Final = (
         settings["base_url"]
         if settings.get("base_url_explicit")
         else click.prompt("LiteLLM gateway URL", default=settings["base_url"])
     )
+    if mode == "subscription":
+        launch_antigravity_subscription(url, agy_args)
+        return
     supplied_key: Final = settings.get("api_key")
     key: Final = supplied_key if supplied_key is not None else click.prompt("LiteLLM virtual key", hide_input=True)
     selected_model: Final = model or (
@@ -338,7 +339,7 @@ def unconfigure_codex(ctx: click.Context, forget: bool) -> None:
 def unconfigure_antigravity() -> None:
     """Stop routing plain agy through LiteLLM."""
     remove_antigravity_profile()
-    click.echo("Removed Antigravity gateway setup. Your LiteLLM login was not changed.")
+    click.echo("Removed Antigravity routing setup. Your LiteLLM login was not changed.")
 
 
 def _report_unconfigure(settings_path: Path, state_path: Path, outcome: UnconfigureOutcome) -> None:

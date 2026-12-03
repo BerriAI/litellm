@@ -2643,6 +2643,11 @@ class ConfigGeneralSettings(LiteLLMPydanticObjectBase):
     Documents all the fields supported by `general_settings` in config.yaml
     """
 
+    antigravity_subscription_google_client_ids: tuple[str, ...] = Field(
+        (),
+        description="Allowed Google OAuth client IDs for Antigravity subscription relay. Empty disables the relay.",
+    )
+
     ldap_sync: LDAPSyncSettings | None = Field(
         None,
         description="Periodically synchronize LDAP groups to teams and existing users' memberships. Requires Redis.",

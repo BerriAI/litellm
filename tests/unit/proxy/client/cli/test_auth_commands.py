@@ -1987,7 +1987,9 @@ class TestPkceLoginCommand:
             patch("litellm.proxy.client.cli.commands.auth.run_pkce_login", return_value=_pkce_credential()),
             patch("litellm.proxy.client.cli.commands.auth.save_token", return_value=SecretStored()),
             patch.object(inquirer, "select") as picker,
-            patch.object(antigravity_setup.requests, "get", return_value=mock_response) as models,
+            patch.object(
+                antigravity_setup.requests, "get", side_effect=[requests.Response(), mock_response]
+            ) as models,
             patch.object(antigravity_setup.subprocess, "run") as launch,
         ):
             picker.return_value.execute.side_effect = [
@@ -2003,13 +2005,14 @@ class TestPkceLoginCommand:
 
         assert result.exit_code == 0, result.output
         assert api_key not in result.output
+        assert "Credential stored in your OS keychain." not in result.output
         assert "Setup saved. Run agy in a new terminal." in result.output
-        assert "Choose gateway mode to track spend." in result.output
+        assert "Antigravity subscription routing is not enabled on this proxy." in result.output
         saved_setup = isolated_home / ".litellm" / "antigravity.sh"
         assert saved_setup.stat().st_mode & 0o777 == 0o600
         assert api_key not in saved_setup.read_text()
         assert f"--base-url {PKCE_BASE_URL} auth print-token" in saved_setup.read_text()
-        assert saved_setup.read_text().splitlines()[0] == f"export AGY_LLM_GATEWAY_CA_CERT='{ca_bundle}'"
+        assert f"export AGY_LLM_GATEWAY_CA_CERT='{ca_bundle}'" in saved_setup.read_text().splitlines()
         assert 'REQUESTS_CA_BUNDLE="${REQUESTS_CA_BUNDLE:-$AGY_LLM_GATEWAY_CA_CERT}" ' in saved_setup.read_text()
         assert "AGY_LLM_GATEWAY_MODELS=gemini-team" in saved_setup.read_text()
         assert shell_profile.read_text().startswith("export OTHER_SETTING=keep\n")
@@ -2026,7 +2029,9 @@ class TestPkceLoginCommand:
             ("Choose your Gemini model on the gateway", ["0", "1", "back"]),
         ]
         assert [choice.name for choice in picker.call_args.kwargs["choices"]] == ["gemini-team", "other", "‹  Back"]
-        models.assert_called_once_with(
+        assert models.call_count == 2
+        assert models.call_args_list[0].args == (f"{PKCE_BASE_URL}/antigravity/code-assist/status",)
+        models.assert_called_with(
             f"{PKCE_BASE_URL}/v1/models",
             headers={"Authorization": f"Bearer {api_key}"},
             timeout=10,

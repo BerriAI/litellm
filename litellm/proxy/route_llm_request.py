@@ -259,6 +259,7 @@ GENERATE_CONTENT_SPEND_ENDPOINTS: Final = MappingProxyType(
     {
         "agenerate_content": "/models/{model}:generateContent",
         "agenerate_content_stream": "/models/{model}:streamGenerateContent",
+        "antigravity_subscription_list_price_estimate": "Antigravity subscription (Gemini list-price estimate)",
     }
 )
 _SPEND_ENDPOINT_BY_CALL_TYPE: Final = MappingProxyType({**ROUTE_ENDPOINT_MAPPING, **GENERATE_CONTENT_SPEND_ENDPOINTS})

@@ -106,7 +106,8 @@ def _configure(runner, *args):
     return runner.invoke(cli, ["--base-url", PROXY, "configure", "claude", *args])
 
 
-def test_antigravity_subscription_keeps_google_sign_in_without_launching_or_changing_settings(
+@responses.activate
+def test_disabled_antigravity_subscription_keeps_google_sign_in_without_launching_or_changing_settings(
     runner, tmp_path, monkeypatch
 ):
     monkeypatch.setenv("HOME", str(tmp_path))
@@ -114,11 +115,12 @@ def test_antigravity_subscription_keeps_google_sign_in_without_launching_or_chan
     settings.parent.mkdir(parents=True)
     original = '{"auth":{"type":"oauth-personal"}}'
     settings.write_text(original)
+    gateway = "https://subscription.example.test"
+    responses.get(f"{gateway}/antigravity/code-assist/status", status=404)
     with patch("subprocess.run") as run:
-        result = runner.invoke(cli, ["configure", "antigravity"], input="subscription\n")
-    assert result.exit_code == 0, result.output
-    assert "keep your Antigravity subscription and included quota" in result.output
-    assert "Choose gateway mode to track spend." in result.output
+        result = runner.invoke(cli, ["configure", "antigravity", "--gateway-url", gateway], input="subscription\n")
+    assert result.exit_code == 1, result.output
+    assert "Antigravity subscription routing is not enabled on this proxy." in result.output
     assert settings.read_text() == original
     run.assert_not_called()
 
@@ -611,6 +613,29 @@ class TestConfigureAgents:
         assert not codex_path.exists() and not paths[0].exists()
         assert "Removed" in undone.output
         assert "sk-login" not in missing.output + configured.output + reconfigured.output + undone.output
+
+
+@responses.activate
+def test_configure_antigravity_subscription_saves_cloud_code_url_without_gateway_credentials(
+    runner, monkeypatch, tmp_path
+):
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("SHELL", "/bin/bash")
+    monkeypatch.setenv("AGY_LLM_GATEWAY_URL", "https://payg.example.test")
+    subscription = "https://subscription.example.test"
+    endpoint = f"{subscription}/antigravity/code-assist"
+    responses.get(f"{endpoint}/status", status=204)
+    with patch("litellm.proxy.client.cli.commands.antigravity_setup.subprocess.run") as launch:
+        launch.return_value.returncode = 0
+        result = runner.invoke(cli, ["configure", "antigravity", "--auth", "subscription", "--gateway-url", subscription])
+
+    assert result.exit_code == 0, result.output
+    assert "not yet live-verified with a seat" in result.output
+    profile = tmp_path / ".litellm" / "antigravity.sh"
+    assert profile.stat().st_mode & 0o777 == 0o600
+    assert profile.read_text().endswith(f"export CLOUD_CODE_URL={endpoint}\n")
+    assert launch.call_args.kwargs["env"]["CLOUD_CODE_URL"] == endpoint
+    assert "AGY_LLM_GATEWAY_URL" not in launch.call_args.kwargs["env"]
 
 
 def test_unconfigure_antigravity_removes_saved_routing_without_removing_login(runner, monkeypatch, tmp_path):
