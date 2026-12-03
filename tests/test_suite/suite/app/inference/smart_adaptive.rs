@@ -17,7 +17,8 @@ use litellm_domain::ids::RouterProfileId;
 use litellm_domain::smart_routing::profile::RouterKind;
 use litellm_infra_postgres::ids::to_uuid;
 use litellm_ports::adaptive::{
-    AdaptiveStore, AdaptiveStoreError, CellDelta, FlushReport, SessionTotals, StoredCell,
+    AdaptiveStore, AdaptiveStoreError, CellDelta, FlushReport, SessionTotals, SessionWrite,
+    StoredCell,
 };
 use litellm_test_suite::tenant::GroupPolicy;
 use serde_json::{Value, json};
@@ -57,6 +58,10 @@ impl AdaptiveStore for CountingStore {
         _: RouterProfileId,
     ) -> Result<Vec<SessionTotals>, AdaptiveStoreError> {
         Ok(Vec::new())
+    }
+
+    async fn record_session(&self, _: &SessionWrite) -> Result<bool, AdaptiveStoreError> {
+        Ok(false)
     }
 }
 

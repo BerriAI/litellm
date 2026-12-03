@@ -868,7 +868,8 @@ fn org_admin_allows(action: &Action) -> bool {
         }
         Action::Write(AdminResource::McpUserCredentials) => false,
         Action::Write(r) => org_manages(*r),
-        Action::Test(AdminResource::Policies) => true,
+        // A routing test is a dry run billed to a named team (user ruling 2026-12-03).
+        Action::Test(AdminResource::Policies | AdminResource::RouterProfiles) => true,
         // Claiming issues a key, so it follows `keys:write` (ruling D27-a).
         Action::ClaimKey => org_manages(AdminResource::Keys),
         Action::RotateKey
@@ -932,6 +933,8 @@ fn team_admin_allows(action: &Action) -> bool {
                 | AdminResource::VectorStores
         ),
         Action::RotateKey | Action::ClaimKey | Action::McpSubmit => true,
+        // Its own team's routing test: a dry run billed to the team (user ruling 2026-12-03).
+        Action::Test(AdminResource::RouterProfiles) => true,
         Action::Inference
         | Action::Mcp
         | Action::ResolveBilling

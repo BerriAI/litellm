@@ -140,6 +140,49 @@ pub struct AdminCaller {
     pub network: KeyNetwork,
 }
 
+/// What a routing test is made from: the principal it acts as and the configuration that
+/// principal was assembled from, taken together so the two agree.
+#[derive(Debug, Clone)]
+pub struct DryRunSeat {
+    pub snapshot: Arc<Snapshot>,
+    pub principal: Arc<Principal>,
+}
+
+/// Where a routing test takes its seat (`test-routing`): the caller acting in a named team.
+pub trait DryRunSeats: Send + Sync + 'static {
+    fn seat<'a>(
+        &'a self,
+        actor: &'a Actor,
+        team: TeamId,
+    ) -> futures_util::future::BoxFuture<'a, Result<DryRunSeat, AuthError>>;
+}
+
+impl<P, L, C, G> DryRunSeats for Authenticator<P, L, C, G>
+where
+    P: PrincipalRepo + 'static,
+    L: RateLimiter + 'static,
+    C: Clock + 'static,
+    G: IdGen + 'static,
+{
+    fn seat<'a>(
+        &'a self,
+        actor: &'a Actor,
+        team: TeamId,
+    ) -> futures_util::future::BoxFuture<'a, Result<DryRunSeat, AuthError>> {
+        Box::pin(self.dry_run_seat(actor, team))
+    }
+}
+
+impl<T: DryRunSeats> DryRunSeats for Arc<T> {
+    fn seat<'a>(
+        &'a self,
+        actor: &'a Actor,
+        team: TeamId,
+    ) -> futures_util::future::BoxFuture<'a, Result<DryRunSeat, AuthError>> {
+        (**self).seat(actor, team)
+    }
+}
+
 /// An entity an external authentication method (auth webhook, trusted proxy headers) chose
 /// to act as. The method names an entity only; every role, scope, limit and model comes from
 /// the entity's own rows.
@@ -558,6 +601,64 @@ impl<P: PrincipalRepo, L: RateLimiter, C: Clock, G: IdGen> Authenticator<P, L, C
                 org: Some(org),
                 network: KeyNetwork::default(),
             },
+        })
+    }
+
+    /// The seat a routing test is made from: the user behind `actor` acting in `team` without a
+    /// key, holding only the `inference` scope, with the configuration it was assembled from.
+    /// Unlike a selected member it needs no membership in the team (an administrator tests for
+    /// teams it does not belong to); the caller decides whether `actor` may act for `team`, this
+    /// only refuses what no one may act as: an actor without a user, an inactive user, an
+    /// unknown, blocked or system team.
+    async fn dry_run_seat(&self, actor: &Actor, team: TeamId) -> Result<DryRunSeat, AuthError> {
+        let now = self.clock.now();
+        if !self.snapshot.is_admissible(now, self.cfg.config_deadline) {
+            return Err(AuthError::NotReady);
+        }
+        let user = crate::platform::acting_user(actor).ok_or(AuthError::Forbidden)?;
+        let found = self
+            .repo
+            .external_user(user)
+            .await?
+            .filter(|u| u.active)
+            .ok_or(AuthError::Unauthenticated)?;
+        let snap = self.snapshot.load();
+        let (org, row) = find_team(&snap, team).ok_or(AuthError::Forbidden)?;
+        if row.blocked || row.is_system {
+            return Err(AuthError::Forbidden);
+        }
+        let memberships: Vec<MembershipRecord> = found
+            .memberships
+            .into_iter()
+            .filter(|(member_org, _)| *member_org == org.org.id)
+            .map(|(_, m)| m)
+            .collect();
+        let owner = OwnerRecord::User {
+            id: found.id,
+            active: true,
+            platform_role: found.platform_role,
+            memberships,
+            policies: found.policies,
+            allowed_search_tools: found.allowed_search_tools,
+        };
+        let selection = Selection::inference(
+            AuthMethod::System,
+            Selected::User {
+                user,
+                team: Some(team),
+                email: None,
+            },
+        );
+        let principal = Arc::new(assemble_keyless(
+            &selection,
+            org.org.id,
+            team,
+            &owner,
+            &snap,
+        )?);
+        Ok(DryRunSeat {
+            snapshot: Arc::clone(&snap),
+            principal,
         })
     }
 

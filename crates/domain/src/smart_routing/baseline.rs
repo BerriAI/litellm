@@ -6,6 +6,7 @@
 //! `extra_body` envelope, the capture is bounded, and what is stored about a comparison is a
 //! digest and counts.
 
+use crate::cache::prefix::CountedCachePlan;
 use serde_json::{Map, Value};
 use sha2::{Digest, Sha256};
 
@@ -323,4 +324,192 @@ pub fn scope(
         prices.clone(),
     ]);
     Some(format!("{SCOPE_PREFIX}{}", digest(&identity)))
+}
+
+/// The tokens counted for one comparison run at most this many at a time.
+pub const COUNT_CONCURRENCY: usize = 8;
+/// A token count is remembered this long, in seconds, and at most this many.
+pub const COUNT_TTL_SECONDS: u64 = 3600;
+pub const COUNT_CACHE_ENTRIES: usize = 4096;
+/// The counting of one comparison ends within 3 seconds times this share.
+pub const COUNT_TIMEOUT_MILLIS: u64 = 2250;
+
+/// The fields of a Messages body a token count reads.
+const COUNTED_FIELDS: [&str; 8] = [
+    "messages",
+    "system",
+    "tools",
+    "tool_choice",
+    "thinking",
+    "output_config",
+    "cache_control",
+    "speed",
+];
+
+/// Why a comparison is uncertain or not fully estimated.
+pub mod reason {
+    pub const INCOMPLETE_RESPONSE: &str = "incomplete_response";
+    pub const UNSUPPORTED_PROVIDER: &str = "unsupported_provider";
+    pub const UNSUPPORTED_SETTINGS: &str = "unsupported_baseline_settings";
+    pub const TOKEN_COUNT_TIMEOUT: &str = "token_count_timeout";
+    pub const TOKEN_COUNT_UNAVAILABLE: &str = "token_count_unavailable";
+    pub const FINGERPRINT_KEY_UNAVAILABLE: &str = "cache_fingerprint_key_unavailable";
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Outcome {
+    Complete,
+    Uncertain,
+}
+
+/// The usage the served call reported, in tokens.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+pub struct ObservedUsage {
+    pub input: u64,
+    pub cache_read: u64,
+    pub cache_write: u64,
+    pub output: u64,
+}
+
+impl ObservedUsage {
+    /// The usage block of an Anthropic Messages response; `None` when it names no input or output
+    /// count. Absent cache counts are zero, which the API reports when nothing was cached.
+    pub fn of_response(response: &Value) -> Option<ObservedUsage> {
+        let usage = response.get("usage")?;
+        let count = |name: &str| usage.get(name).and_then(Value::as_u64);
+        Some(ObservedUsage {
+            input: count("input_tokens")?,
+            cache_read: count("cache_read_input_tokens").unwrap_or(0),
+            cache_write: count("cache_creation_input_tokens").unwrap_or(0),
+            output: count("output_tokens")?,
+        })
+    }
+}
+
+/// What is kept about one comparison: outcome, digests and counts, never message content.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct Observation {
+    pub version: u8,
+    pub outcome: Outcome,
+    pub baseline_equivalent: bool,
+    pub reason: Option<&'static str>,
+    pub started_at_micros: i64,
+    pub available_at_micros: i64,
+    pub selected_digest: Option<String>,
+    pub baseline_digest: Option<String>,
+    pub usage: Option<ObservedUsage>,
+    /// The input tokens the baseline request counts to.
+    pub baseline_input_tokens: Option<u64>,
+    /// The cache plan of the baseline request with the token count of the whole request and of
+    /// every breakpoint prefix; `None` when the request has none counted.
+    pub cache_plan: Option<CountedCachePlan>,
+}
+
+impl Observation {
+    pub const VERSION: u8 = 3;
+
+    /// An observation that carries no estimate, with `reason` saying why.
+    pub fn uncertain(
+        started_at_micros: i64,
+        available_at_micros: i64,
+        reason: &'static str,
+    ) -> Self {
+        Observation {
+            version: Self::VERSION,
+            outcome: Outcome::Uncertain,
+            baseline_equivalent: false,
+            reason: Some(reason),
+            started_at_micros,
+            available_at_micros,
+            selected_digest: None,
+            baseline_digest: None,
+            usage: None,
+            baseline_input_tokens: None,
+            cache_plan: None,
+        }
+    }
+
+    /// The stored text: compact JSON.
+    pub fn data(&self) -> String {
+        serde_json::to_string(self).unwrap_or_default()
+    }
+}
+
+/// A call is finalized only when its provider is Anthropic, it answered 200 and its response is
+/// complete (a stream whose end was not seen is not).
+pub fn finalizes(provider: &str, status: u16, complete: bool) -> bool {
+    provider == "anthropic" && status == 200 && complete
+}
+
+/// The body a token count of `projected` is asked with: the fields a count reads, for `model`.
+pub fn count_body(projected: &Map<String, Value>, model: &str) -> Map<String, Value> {
+    let mut body: Map<String, Value> = COUNTED_FIELDS
+        .iter()
+        .filter_map(|name| {
+            projected
+                .get(*name)
+                .map(|value| ((*name).to_owned(), value.clone()))
+        })
+        .collect();
+    body.insert("model".to_owned(), Value::String(model.to_owned()));
+    body
+}
+
+/// Token counts remembered by the digest of what was counted: each lives [`COUNT_TTL_SECONDS`]
+/// and at most [`COUNT_CACHE_ENTRIES`] are kept, the oldest dropped first. The caller supplies a
+/// clock in whole seconds, so the cache itself reads no time.
+#[derive(Debug, Default)]
+pub struct CountCache {
+    entries: std::collections::HashMap<String, CountEntry>,
+    next: u64,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct CountEntry {
+    tokens: u64,
+    expires_at: u64,
+    sequence: u64,
+}
+
+impl CountCache {
+    pub fn get(&self, key: &str, now: u64) -> Option<u64> {
+        self.entries
+            .get(key)
+            .filter(|entry| entry.expires_at > now)
+            .map(|entry| entry.tokens)
+    }
+
+    pub fn put(&mut self, key: String, tokens: u64, now: u64) {
+        self.entries
+            .retain(|name, entry| entry.expires_at > now && *name != key);
+        while self.entries.len() >= COUNT_CACHE_ENTRIES {
+            let Some(oldest) = self
+                .entries
+                .iter()
+                .min_by_key(|(_, entry)| entry.sequence)
+                .map(|(name, _)| name.clone())
+            else {
+                break;
+            };
+            self.entries.remove(&oldest);
+        }
+        self.next += 1;
+        self.entries.insert(
+            key,
+            CountEntry {
+                tokens,
+                expires_at: now + COUNT_TTL_SECONDS,
+                sequence: self.next,
+            },
+        );
+    }
+
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
 }

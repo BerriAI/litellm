@@ -4,8 +4,9 @@
 
 use std::future::Future;
 
-use litellm_domain::ids::RouterProfileId;
+use litellm_domain::ids::{OrgId, RouterProfileId};
 use litellm_domain::smart_routing::adaptive::request_type::RequestType;
+use litellm_domain::smart_routing::adaptive::signals::Signals;
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum AdaptiveStoreError {
@@ -59,6 +60,26 @@ pub struct SessionTotals {
     pub exhaustion: u64,
 }
 
+/// What one turn adds to the counter snapshot of one model in one session. The snapshot never
+/// holds content. `turn` is the index of the turn in the session; the row keeps the highest.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SessionWrite {
+    pub profile: RouterProfileId,
+    pub org: OrgId,
+    pub session_hash: String,
+    /// The model group name, resolved in the owner scope of the profile.
+    pub model: String,
+    pub request_type: RequestType,
+    pub signals: Signals,
+    /// 1 when this model produced the reply of the turn, 0 when the write is only feedback on an
+    /// earlier reply.
+    pub turns: u32,
+    pub turn: u32,
+    pub clean_credit_awarded: bool,
+    /// The status of a call that failed, kept as the last one the session ended with.
+    pub terminal_status: Option<u16>,
+}
+
 pub trait AdaptiveStore: Send + Sync {
     /// Adds the updates, in order, to the cells in one transaction: an add is commutative, so
     /// instances never conflict, and an update past the sample cap is dropped.
@@ -76,4 +97,10 @@ pub trait AdaptiveStore: Send + Sync {
         &self,
         profile: RouterProfileId,
     ) -> impl Future<Output = Result<Vec<SessionTotals>, AdaptiveStoreError>> + Send;
+
+    /// Adds a turn to the session snapshot; `true` when a row was written.
+    fn record_session(
+        &self,
+        write: &SessionWrite,
+    ) -> impl Future<Output = Result<bool, AdaptiveStoreError>> + Send;
 }

@@ -5,7 +5,8 @@ use litellm_domain::ids::RouterProfileId;
 use litellm_domain::smart_routing::adaptive::bandit::{COLD_START_MASS, SAMPLE_CAP};
 use litellm_domain::smart_routing::adaptive::request_type::RequestType;
 use litellm_ports::adaptive::{
-    AdaptiveStore, AdaptiveStoreError, CellDelta, FlushReport, SessionTotals, StoredCell,
+    AdaptiveStore, AdaptiveStoreError, CellDelta, FlushReport, SessionTotals, SessionWrite,
+    StoredCell,
 };
 use sqlx::PgPool;
 
@@ -164,5 +165,62 @@ impl AdaptiveStore for PgAdaptiveStore {
             })
         })
         .collect()
+    }
+
+    async fn record_session(&self, write: &SessionWrite) -> Result<bool, AdaptiveStoreError> {
+        let counter = |value: u32| i32::try_from(value).unwrap_or(i32::MAX);
+        let signals = &write.signals;
+        // The model group is the one of the profile's owner scope, as for the cells.
+        let written = sqlx::query!(
+            r#"INSERT INTO adaptive_router_sessions
+                 (router_profile_id, org_id, session_hash, model_group_id, classified_type,
+                  misalignment_count, stagnation_count, disengagement_count, satisfaction_count,
+                  failure_count, loop_count, exhaustion_count, turn_count, last_processed_turn,
+                  clean_credit_awarded, terminal_status)
+               SELECT $1::uuid, $2::uuid, $3::text, mg.id, $4::text,
+                      $5::int4, $6::int4, $7::int4, $8::int4, $9::int4, $10::int4, $11::int4,
+                      $12::int4, $13::int4, $14::bool, $15::int4
+               FROM model_groups mg JOIN router_profiles rp ON rp.id = $1::uuid
+               WHERE mg.name = $16::text AND mg.deleted_at IS NULL
+                 AND (mg.owner_org IS NOT DISTINCT FROM rp.owner_org
+                      OR (rp.owner_org IS NOT NULL AND mg.owner_org IS NULL))
+               ORDER BY (mg.owner_org IS NULL)
+               LIMIT 1
+               ON CONFLICT (router_profile_id, org_id, session_hash, model_group_id) DO UPDATE SET
+                 classified_type = EXCLUDED.classified_type,
+                 misalignment_count = adaptive_router_sessions.misalignment_count + EXCLUDED.misalignment_count,
+                 stagnation_count = adaptive_router_sessions.stagnation_count + EXCLUDED.stagnation_count,
+                 disengagement_count = adaptive_router_sessions.disengagement_count + EXCLUDED.disengagement_count,
+                 satisfaction_count = adaptive_router_sessions.satisfaction_count + EXCLUDED.satisfaction_count,
+                 failure_count = adaptive_router_sessions.failure_count + EXCLUDED.failure_count,
+                 loop_count = adaptive_router_sessions.loop_count + EXCLUDED.loop_count,
+                 exhaustion_count = adaptive_router_sessions.exhaustion_count + EXCLUDED.exhaustion_count,
+                 turn_count = adaptive_router_sessions.turn_count + EXCLUDED.turn_count,
+                 last_processed_turn = GREATEST(adaptive_router_sessions.last_processed_turn, EXCLUDED.last_processed_turn),
+                 clean_credit_awarded = adaptive_router_sessions.clean_credit_awarded OR EXCLUDED.clean_credit_awarded,
+                 terminal_status = COALESCE(EXCLUDED.terminal_status, adaptive_router_sessions.terminal_status),
+                 last_activity_at = now()"#,
+            to_uuid(write.profile.ulid()),
+            to_uuid(write.org.ulid()),
+            write.session_hash,
+            write.request_type.name(),
+            counter(signals.misalignment),
+            counter(signals.stagnation),
+            counter(signals.disengagement),
+            counter(signals.satisfaction),
+            counter(signals.failure),
+            counter(signals.loop_calls),
+            counter(signals.exhaustion),
+            counter(write.turns),
+            counter(write.turn),
+            write.clean_credit_awarded,
+            write.terminal_status.map(i32::from),
+            write.model,
+        )
+        .execute(&self.pool)
+        .await
+        .map_err(db)?
+        .rows_affected();
+        Ok(written > 0)
     }
 }

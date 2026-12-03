@@ -30,12 +30,15 @@ mod semantic;
 mod services;
 mod session_summary;
 pub(crate) mod smart_adaptive;
+pub(crate) mod smart_baseline;
 pub(crate) mod smart_affinity;
 mod smart_classifiers;
 pub(crate) mod smart_complexity;
+pub(crate) mod smart_feedback;
 pub(crate) mod smart_freeze;
 pub(crate) mod smart_quality;
 mod smart_session_state;
+pub(crate) mod smart_test_routing;
 pub(crate) mod subscription_coverage;
 mod utils;
 

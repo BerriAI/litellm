@@ -750,6 +750,9 @@ default_timeout = "10s"
 # How long the session state of the adaptive and complexity routers is kept after its last use
 # (1 minute to 30 days).
 # session_state_ttl = "24h"
+# How long one routing test (`POST /admin/v1/router-profiles/test-routing`) lets the router take,
+# its classifier and embedding calls included (1 to 120 seconds).
+# test_routing_timeout = "30s"
 
 # Facts about this deployment that the console shows (`GET /admin/v1/system/egress-ips`).
 [system]

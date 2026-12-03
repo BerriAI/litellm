@@ -183,6 +183,7 @@ pub fn keyed_controls(
         fallbacks,
         semantic_filter,
         min_quality_tier: c.headers.min_quality_tier.clone(),
+        router_group: None,
     }
 }
 

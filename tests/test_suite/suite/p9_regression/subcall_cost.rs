@@ -268,6 +268,16 @@ fn the_kinds_of_subcall_that_a_feature_service_makes_are_pinned_by_that_features
             test: "system_subcall_bills_org_system_for_private_resources",
         },
         Cited {
+            family: "agent aggregate",
+            file: "app/agents/call.rs",
+            test: "settlement_total_equals_the_sum_of_events_for_a_bridged_agent",
+        },
+        Cited {
+            family: "smart-routed aggregate",
+            file: "app/inference/smart_complexity.rs",
+            test: "a_smart_routed_request_total_equals_the_sum_of_its_events_and_counts_one_request",
+        },
+        Cited {
             family: "requests counts origin user only",
             file: "app/subcall.rs",
             test: "requests_counter_counts_only_origin_user",

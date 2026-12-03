@@ -15,7 +15,7 @@ use litellm_infra_postgres::admin_pricing::{PgCatalogAdminRepo, PgPricingAdminRe
 use litellm_infra_postgres::catalog::PgCatalogStore;
 use litellm_infra_redis::prompt_cache::RedisPromptCache;
 use litellm_infra_redis::{KeySpace, RedisClient};
-use litellm_ports::secrets::SubkeySource;
+use litellm_ports::secrets::{SubkeyPurpose, SubkeySource};
 
 use crate::identity_wiring::{IdentityParts, PgAdminAuth, PgGate};
 
@@ -74,6 +74,21 @@ pub(crate) fn prompt_cache_observations(
         Ok(observations) => Some(Arc::new(observations)),
         Err(error) => {
             tracing::error!(%error, "prompt_cache_fingerprint_key_unavailable");
+            None
+        }
+    }
+}
+
+/// The newest prompt-cache fingerprint subkey, the key the cache plan of an autorouter baseline
+/// request is fingerprinted under; `None` (the comparison turns uncertain, the gateway runs) when
+/// it cannot be derived.
+pub(crate) fn baseline_fingerprint_key(
+    subkeys: &dyn SubkeySource,
+) -> Option<zeroize::Zeroizing<[u8; 32]>> {
+    match subkeys.subkeys(SubkeyPurpose::PromptCacheFingerprint) {
+        Ok(keys) => keys.into_iter().next(),
+        Err(error) => {
+            tracing::error!(%error, "baseline_fingerprint_key_unavailable");
             None
         }
     }

@@ -1131,6 +1131,7 @@ async fn start(
                 identity: &identity,
                 credential_service: &credential_service,
                 cache_backends,
+                adaptive: Arc::clone(&adaptive),
             })?;
             life.inference = Some(inference.shutdown_handles());
             inference.surface.load_routes().await.map_err(fail(
@@ -1248,6 +1249,15 @@ async fn start(
         team_sealer: Arc::clone(&agents_sealer),
         vector_store_resources,
         adaptive,
+        seats: Arc::clone(&auth),
+        smart: serving.as_ref().map_or_else(
+            || {
+                Arc::new(litellm_app::router::smart::hook::NoSmartRouting)
+                    as Arc<dyn litellm_app::router::smart::hook::SmartRouting>
+            },
+            |serving| Arc::clone(&serving.services.smart),
+        ),
+        test_routing_timeout: cfg.smart_routing.test_routing_timeout,
         beta_headers: p9_wiring::BetaHeadersParts {
             source: boot.beta_headers_source.clone(),
             limits: BetaHeaderLimits {
@@ -1468,6 +1478,8 @@ struct InferenceParts<'a> {
     identity: &'a Identity,
     credential_service: &'a Arc<CredentialService<PgCredentialRepo, Arc<KeyRing>>>,
     cache_backends: p9_wiring::CacheBackends,
+    /// The adaptive router updates of this instance: the feedback of the calls it routed is added to them.
+    adaptive: Arc<AdaptiveAccumulator>,
 }
 
 /// The embedder of the router profile utterances: bound to the pipeline once it exists.
@@ -1729,6 +1741,7 @@ fn inference(parts: InferenceParts<'_>) -> Result<Inference, StartupError> {
         identity,
         credential_service,
         cache_backends,
+        adaptive,
     } = parts;
     let cfg = &boot.loaded.config;
     let clock: Arc<dyn Clock> = Arc::new(SystemClock);
@@ -1974,6 +1987,12 @@ fn inference(parts: InferenceParts<'_>) -> Result<Inference, StartupError> {
     let classifier_caller: litellm_app::plugins::runtime::Late<
         dyn litellm_app::router::smart::complexity::classifier::ClassifierCaller,
     > = litellm_app::plugins::runtime::Late::default();
+    let baseline_counter = Arc::new(
+        litellm_app::router::smart::baseline_recorder::ProviderCounter::new(
+            Arc::clone(&registry),
+            Arc::clone(&credentials) as Arc<dyn CredentialResolver>,
+        ),
+    );
     let services = Arc::new(PipelineServices {
         auth: api,
         admission,
@@ -2035,6 +2054,9 @@ fn inference(parts: InferenceParts<'_>) -> Result<Inference, StartupError> {
                 request_log_days: cfg.retention.request_log_days,
                 body_days: cfg.retention.body_days,
             },
+            adaptive,
+            baseline_counter,
+            fingerprint_key: pricing_wiring::baseline_fingerprint_key(&*identity.subkeys()),
         }),
     });
     p8.models().connect(&services);

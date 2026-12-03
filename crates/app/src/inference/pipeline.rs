@@ -32,7 +32,7 @@ use litellm_ports::billing::{AdmitEffect, OperationKey};
 use litellm_ports::config::{DeploymentRow, GroupSettings, ModelGroupRow};
 use litellm_ports::plugin::{CallContextView, PrincipalSummary, RejectDetail, ResponseView};
 use litellm_ports::provider::{
-    ClientHeaders, DeploymentView, FrozenRequest, ProviderId, upstream_model_of,
+    ClientHeaders, DeploymentView, FrozenRequest, Protocol, ProviderId, upstream_model_of,
 };
 use litellm_ports::telemetry::{
     RequestLabels, RequestOutcome, RoutingEvent, StatusClass, Surface, TenantDims, TokenDirections,
@@ -69,7 +69,9 @@ use crate::platform::error::PlatformError;
 use crate::plugins::{PluginBinding, PluginChain};
 use crate::resources::ResourceRefSet;
 use crate::responses::background::{BackgroundRun, Close, Stop, close_generating};
-use crate::router::smart::hook::{SmartFailure, SmartRequest, SmartState, bound_rows, serves};
+use crate::router::smart::hook::{
+    SmartFailure, SmartRequest, SmartState, SmartTurn, bound_rows, serves,
+};
 use crate::router::{RoutingControls, group_deployments, group_row};
 use litellm_domain::responses::background::is_generating;
 use litellm_ports::billing::EventMeta;
@@ -1327,8 +1329,14 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
         // the bound and the target's actual is released when the call settles.
         match Box::pin(self.route_smart(f, row)).await {
             Ok((f, target, affinity)) => {
-                self.serve_admitted(f, &target, ticket, affinity, seen)
-                    .await
+                let turn = self.smart_turn(&f, &target);
+                let served = self
+                    .serve_admitted(f, &target, ticket, affinity, seen)
+                    .await;
+                if let Some(turn) = turn {
+                    self.observe_smart(turn, &served);
+                }
+                served
             }
             Err(error) => {
                 svc.admission.abandon(ticket).await;
@@ -1447,7 +1455,10 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
         .filter(|(_, groups)| !groups.is_empty())
         .map(|(name, groups)| (name.to_owned(), groups.clone()))
         .collect();
-        keyed_controls(&f.controls, fallbacks)
+        crate::cache::KeyedControls {
+            router_group: f.smart.as_ref().map(|state| state.router.id),
+            ..keyed_controls(&f.controls, fallbacks)
+        }
     }
 
     /// The value of the request attributes a plugin may shape its result with (`user`,
@@ -1465,6 +1476,16 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
             .map(|binding| (binding.plugin.id().to_owned(), shaping.clone()))
             .collect()
     }
+}
+
+/// The session a call belongs to: the one its controls name, else the one its metadata does.
+fn smart_session<E: CallEndpoint>(f: &Frozen<E>) -> Option<String> {
+    f.controls.session_id.clone().or_else(|| {
+        f.body
+            .pointer("/metadata/session_id")
+            .and_then(Value::as_str)
+            .map(str::to_owned)
+    })
 }
 
 /// What a refused step 0 is to the client: an unusable router is an unavailable group, a router
@@ -1501,7 +1522,62 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
             candidates,
             max_tokens,
             decision: None,
+            caller_parameters: None,
         }))
+    }
+
+    /// What a call routed by a router that learns leaves for it, taken before the call runs because
+    /// the call consumes its request. `None` for a call no router learns from.
+    fn smart_turn(&self, f: &Frozen<E>, served: &ModelGroupRow) -> Option<SmartTurn> {
+        let state = f.smart.as_ref()?;
+        let decision = state.decision.clone()?;
+        if !self.svc.smart.learns(decision.router_type) {
+            return None;
+        }
+        Some(SmartTurn {
+            principal: Arc::clone(&f.principal),
+            router: state.router.clone(),
+            decision,
+            served_group: served.name.clone(),
+            session_id: smart_session(f),
+            body: f.body.clone(),
+            response: None,
+            status: 200,
+            request_id: f.request_id,
+            protocol: E::PROTOCOL,
+            started_at: jiff::Timestamp::now(),
+            served_deployment: None,
+            caller_parameters: state.caller_parameters.clone(),
+        })
+    }
+
+    /// Hands a finished call to its router to learn from, on a task of its own. A call that failed
+    /// at the upstream teaches with the status it failed with; a call the client left, a refusal of
+    /// the gateway and a stream whose text is not kept teach no more than they carry.
+    fn observe_smart(&self, mut turn: SmartTurn, served: &Result<CallResponse<E>, AppError>) {
+        match served {
+            Ok(CallResponse {
+                status,
+                headers,
+                body: ResponseBody::Complete(response),
+            }) => {
+                turn.status = *status;
+                turn.served_deployment = headers.deployment;
+                turn.response = serde_json::to_value(response).ok();
+            }
+            Ok(CallResponse {
+                status, headers, ..
+            }) => {
+                turn.status = *status;
+                turn.served_deployment = headers.deployment;
+            }
+            Err(AppError::Upstream(error)) => turn.status = error.status.unwrap_or(502),
+            Err(_) => return,
+        }
+        let smart = Arc::clone(&self.svc.smart);
+        self.svc
+            .tasks
+            .spawn(async move { smart.observe(turn).await });
     }
 
     /// The output cap the admission bound of the call is taken at: the group's own cap, and for a
@@ -1560,12 +1636,7 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
         let Some(mut state) = f.smart.clone() else {
             return Err(AppError::Internal("a call without a router was routed"));
         };
-        let session = f.controls.session_id.clone().or_else(|| {
-            f.body
-                .pointer("/metadata/session_id")
-                .and_then(Value::as_str)
-                .map(str::to_owned)
-        });
+        let session = smart_session(&f);
         let routed = svc
             .smart
             .route(SmartRequest {
@@ -1598,6 +1669,11 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
             &f.controls,
             outcome.target.clone(),
         )?;
+        if E::PROTOCOL == Protocol::Messages && svc.smart.learns(outcome.decision.router_type) {
+            state.caller_parameters = f.body.as_object().and_then(|body| {
+                litellm_domain::smart_routing::baseline::capture_parameters(body, true)
+            });
+        }
         let mut value =
             serde_json::to_value(&f.req).map_err(|_| AppError::Internal("request encoding"))?;
         crate::router::smart::params::overlay(&mut value, &outcome.params, E::PROTOCOL);

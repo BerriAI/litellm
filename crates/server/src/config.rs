@@ -3653,6 +3653,10 @@ pub(crate) struct SmartRoutingSection {
     /// use (design §8.24.3, §8.24.4: 24 hours).
     #[serde(deserialize_with = "de_duration")]
     pub(crate) session_state_ttl: Duration,
+    /// How long one routing test (`router-profiles/test-routing`) lets the router take, its
+    /// classifier and embedding calls included.
+    #[serde(deserialize_with = "de_duration")]
+    pub(crate) test_routing_timeout: Duration,
 }
 
 impl Default for SmartRoutingSection {
@@ -3662,6 +3666,7 @@ impl Default for SmartRoutingSection {
             embeddings_pending_recheck: Duration::from_secs(15),
             adaptive_cells_refresh: Duration::from_secs(10),
             session_state_ttl: Duration::from_secs(24 * 3600),
+            test_routing_timeout: Duration::from_secs(30),
         }
     }
 }
@@ -3691,6 +3696,12 @@ impl SmartRoutingSection {
             self.session_state_ttl.as_secs(),
             60,
             30 * 86_400,
+        )?;
+        within(
+            "smart_routing.test_routing_timeout",
+            self.test_routing_timeout.as_secs(),
+            1,
+            120,
         )
     }
 }

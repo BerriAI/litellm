@@ -10,6 +10,7 @@ use litellm_domain::ids::{
 };
 use litellm_domain::smart_routing::adaptive::bandit::{COLD_START_MASS, SAMPLE_CAP};
 use litellm_domain::smart_routing::adaptive::request_type::RequestType;
+use litellm_domain::smart_routing::adaptive::signals::Signals;
 use litellm_domain::smart_routing::decision::{Cause, RoutingDecision};
 use litellm_domain::smart_routing::profile::RouterKind;
 use litellm_domain::smart_routing::rollup::cache_facts;
@@ -19,7 +20,7 @@ use litellm_infra_postgres::ids::{to_uuid, ts_to_micros};
 use litellm_infra_postgres::pools::{PgPools, PoolsConfig};
 use litellm_infra_postgres::smart_insight::PgSmartInsightRepo;
 use litellm_infra_postgres::smart_rollups::PgSmartRollupStore;
-use litellm_ports::adaptive::{AdaptiveStore, CellDelta};
+use litellm_ports::adaptive::{AdaptiveStore, CellDelta, SessionWrite};
 use litellm_ports::autorouter_baseline::{AutorouterBaselineStore, NewObservation, RecordOutcome};
 use litellm_ports::jobs::{JobName, LeaderEpoch, LeaderLease};
 use litellm_ports::smart_insight::{RollupPrincipal, SmartInsightRepo};
@@ -437,5 +438,115 @@ async fn a_routed_turn_folds_into_the_session_and_daily_rollups_once() {
     assert_eq!(daily.len(), 1, "both turns fall on one UTC day of one key");
     assert_eq!(daily[0].turns, 2);
     assert_eq!(daily[0].cost, "0.75".parse().unwrap());
+    h.close().await;
+}
+
+fn session_write(
+    h: &Harness,
+    model: &str,
+    turn: u32,
+    turns: u32,
+    signals: Signals,
+) -> SessionWrite {
+    SessionWrite {
+        profile: h.profile,
+        org: OrgId::new(h.ids.org),
+        session_hash: "session-1".to_owned(),
+        model: model.to_owned(),
+        request_type: RequestType::Writing,
+        signals,
+        turns,
+        turn,
+        clean_credit_awarded: false,
+        terminal_status: None,
+    }
+}
+
+#[tokio::test]
+async fn session_snapshots_add_per_model_and_keep_the_last_turn_credit_and_status() {
+    let h = harness("adaptive_session_snapshot").await;
+    let store = PgAdaptiveStore::new(&h.pools);
+    let disengaged = Signals {
+        disengagement: 1,
+        ..Signals::default()
+    };
+    let satisfied = Signals {
+        satisfaction: 1,
+        ..Signals::default()
+    };
+
+    assert!(
+        store
+            .record_session(&session_write(&h, "fast", 1, 1, Signals::default()))
+            .await
+            .unwrap()
+    );
+    store
+        .record_session(&session_write(&h, "fast", 2, 0, disengaged))
+        .await
+        .unwrap();
+    store
+        .record_session(&session_write(&h, "strong", 2, 1, disengaged))
+        .await
+        .unwrap();
+    let mut credited = session_write(&h, "fast", 3, 1, satisfied);
+    credited.clean_credit_awarded = true;
+    store.record_session(&credited).await.unwrap();
+    let mut failed = session_write(
+        &h,
+        "fast",
+        0,
+        0,
+        Signals {
+            exhaustion: 1,
+            ..Signals::default()
+        },
+    );
+    failed.terminal_status = Some(503);
+    store.record_session(&failed).await.unwrap();
+
+    let row = sqlx::query!(
+        r#"SELECT s.turn_count, s.disengagement_count, s.satisfaction_count, s.exhaustion_count,
+                  s.last_processed_turn, s.clean_credit_awarded, s.terminal_status, s.classified_type
+           FROM adaptive_router_sessions s JOIN model_groups mg ON mg.id = s.model_group_id
+           WHERE mg.name = 'fast'"#
+    )
+    .fetch_one(&h.pool)
+    .await
+    .unwrap();
+    assert_eq!(row.turn_count, 2);
+    assert_eq!(row.disengagement_count, 1);
+    assert_eq!(row.satisfaction_count, 1);
+    assert_eq!(row.exhaustion_count, 1);
+    assert_eq!(
+        row.last_processed_turn, 3,
+        "a failure write never lowers the turn"
+    );
+    assert!(row.clean_credit_awarded);
+    assert_eq!(row.terminal_status, Some(503));
+    assert_eq!(row.classified_type, "writing");
+    let totals = store.session_totals(h.profile).await.unwrap();
+    assert_eq!(totals.len(), 2, "one row per model: {totals:?}");
+    h.close().await;
+}
+
+#[tokio::test]
+async fn a_session_snapshot_for_a_model_the_profile_cannot_resolve_is_not_written() {
+    let h = harness("adaptive_session_unknown").await;
+    let store = PgAdaptiveStore::new(&h.pools);
+
+    let written = store
+        .record_session(&session_write(
+            &h,
+            "deleted-group",
+            1,
+            1,
+            Signals::default(),
+        ))
+        .await
+        .unwrap();
+
+    assert!(!written);
+    assert!(store.session_totals(h.profile).await.unwrap().is_empty());
     h.close().await;
 }

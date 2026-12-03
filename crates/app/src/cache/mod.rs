@@ -42,6 +42,10 @@ pub struct CacheProvenance {
     pub served_group: ModelGroupId,
     pub deployment: DeploymentId,
     pub authorized_groups: Vec<ModelGroupId>,
+    /// The router group that routed the request to `requested_group`; `None` for a request
+    /// that named its group.
+    #[serde(default)]
+    pub router_group: Option<ModelGroupId>,
 }
 
 /// A reusable inference result before output plugins: the body, the usage of the call that
@@ -116,6 +120,9 @@ pub struct KeyedControls {
     /// Header-only `semantic_filter*` controls by header name.
     pub semantic_filter: BTreeMap<String, String>,
     pub min_quality_tier: Option<String>,
+    /// The smart router group the client asked for, when step 0 routed the request: the entry is
+    /// keyed by the target group, so entries of different router groups never mix.
+    pub router_group: Option<ModelGroupId>,
 }
 
 /// What makes a request ineligible for the cache in both directions: it carries its own upstream

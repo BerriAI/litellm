@@ -157,3 +157,70 @@ fn comparison_scope_binds_key_session_router_deployment_params_and_prices() {
         None
     );
 }
+
+#[test]
+fn only_a_complete_200_answer_of_an_anthropic_provider_is_finalized() {
+    use litellm_domain::smart_routing::baseline::finalizes;
+    assert!(finalizes("anthropic", 200, true));
+    assert!(!finalizes("anthropic", 200, false));
+    assert!(!finalizes("anthropic", 529, true));
+    assert!(!finalizes("openai", 200, true));
+}
+
+#[test]
+fn observed_usage_reads_the_messages_usage_block_and_defaults_absent_cache_counts_to_zero() {
+    use litellm_domain::smart_routing::baseline::ObservedUsage;
+    let usage =
+        ObservedUsage::of_response(&json!({"usage": {"input_tokens": 4, "output_tokens": 2}}))
+            .unwrap();
+    assert_eq!(
+        (
+            usage.input,
+            usage.cache_read,
+            usage.cache_write,
+            usage.output
+        ),
+        (4, 0, 0, 2)
+    );
+    assert!(ObservedUsage::of_response(&json!({"usage": {"input_tokens": 4}})).is_none());
+    assert!(ObservedUsage::of_response(&json!({})).is_none());
+}
+
+#[test]
+fn a_token_count_body_keeps_only_the_fields_a_count_reads_for_the_baseline_model() {
+    use litellm_domain::smart_routing::baseline::count_body;
+    let projected = object(json!({
+        "model": "auto", "messages": [1], "system": "s", "max_tokens": 9, "temperature": 0.1, "stream": true
+    }));
+    let body = count_body(&projected, "claude-x");
+    assert_eq!(
+        Value::Object(body),
+        json!({"model": "claude-x", "messages": [1], "system": "s"})
+    );
+}
+
+#[test]
+fn an_observation_serializes_digests_and_counts_only() {
+    use litellm_domain::smart_routing::baseline::Observation;
+    let data = Observation::uncertain(1, 2, "incomplete_response").data();
+    let parsed: Value = serde_json::from_str(&data).unwrap();
+    assert_eq!(parsed["outcome"], "uncertain");
+    assert_eq!(parsed["reason"], "incomplete_response");
+    assert_eq!(parsed["version"], 3);
+}
+
+#[test]
+fn the_count_cache_expires_after_an_hour_and_keeps_at_most_4096_oldest_dropped_first() {
+    use litellm_domain::smart_routing::baseline::CountCache;
+    let mut cache = CountCache::default();
+    cache.put("a".to_owned(), 5, 0);
+    assert_eq!(cache.get("a", 3599), Some(5));
+    assert_eq!(cache.get("a", 3600), None);
+    let mut cache = CountCache::default();
+    for index in 0..4097 {
+        cache.put(format!("k{index}"), index, 0);
+    }
+    assert_eq!(cache.len(), 4096);
+    assert_eq!(cache.get("k0", 1), None);
+    assert_eq!(cache.get("k4096", 1), Some(4096));
+}
