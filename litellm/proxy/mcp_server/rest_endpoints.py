@@ -1062,41 +1062,12 @@ if MCP_AVAILABLE:
     @catalog_operation(global_manager)
     async def _list_tool_rest_api(
         request: Request,
-        server_id: str | None = Query(None, description="The server id to list tools for"),
-        mcp_server_name: str | None = Query(None, description="Filter tools to a single MCP server by name or alias"),
-        toolset_name: str | None = Query(None, description="Filter tools to a single toolset by name"),
-        include_disabled_tools: bool = Query(
-            False,
-            description=(
-                "Admin only. Return the full server tool catalog without the "
-                "allowed_tools filter or per-key tool permissions, so the MCP "
-                "settings UI can configure the allowlist. Ignored for non-admins."
-            ),
-        ),
-        user_api_key_dict: UserAPIKeyAuth = Depends(user_api_key_auth),
+        server_id: str | None,
+        mcp_server_name: str | None,
+        toolset_name: str | None,
+        include_disabled_tools: bool,
+        user_api_key_dict: UserAPIKeyAuth,
     ) -> dict[str, object]:
-        """
-        List all available tools with information about the server they belong to.
-
-        Example response:
-        {
-            "tools": [
-                {
-                    "name": "create_zap",
-                    "description": "Create a new zap",
-                    "inputSchema": "tool_input_schema",
-                    "mcp_info": {
-                        "server_name": "zapier",
-                        "logo_url": "https://www.zapier.com/logo.png",
-                        "server_id": "a1b2c3d4-...",
-                        "alias": "zapier_prod",
-                    }
-                }
-            ],
-            "error": null,
-            "message": "Successfully retrieved tools"
-        }
-        """
         reject_disallowed_mcp_client(request.headers, user_api_key_dict)
         try:
             mcp_server_name = _as_query_str(mcp_server_name)
@@ -1279,9 +1250,38 @@ if MCP_AVAILABLE:
         server_id: str | None = Query(None, description="The server id to list tools for"),
         mcp_server_name: str | None = Query(None, description="Filter tools to a single MCP server by name or alias"),
         toolset_name: str | None = Query(None, description="Filter tools to a single toolset by name"),
-        include_disabled_tools: bool = Query(False, description="Admin only. Return the full server tool catalog."),
+        include_disabled_tools: bool = Query(
+            False,
+            description=(
+                "Admin only. Return the full server tool catalog without the "
+                "allowed_tools filter or per-key tool permissions, so the MCP "
+                "settings UI can configure the allowlist. Ignored for non-admins."
+            ),
+        ),
         user_api_key_dict: UserAPIKeyAuth = Depends(user_api_key_auth),
     ) -> dict[str, object]:
+        """
+        List all available tools with information about the server they belong to.
+
+        Example response:
+        {
+            "tools": [
+                {
+                    "name": "create_zap",
+                    "description": "Create a new zap",
+                    "inputSchema": "tool_input_schema",
+                    "mcp_info": {
+                        "server_name": "zapier",
+                        "logo_url": "https://www.zapier.com/logo.png",
+                        "server_id": "a1b2c3d4-...",
+                        "alias": "zapier_prod",
+                    }
+                }
+            ],
+            "error": null,
+            "message": "Successfully retrieved tools"
+        }
+        """
         decision: Final = connected_resource_decision(request)
         if decision is not None and set(request.query_params) - {"server_id", "mcp_server_name"}:
             raise ConnectedAdmissionError("invalid_request", 400)
