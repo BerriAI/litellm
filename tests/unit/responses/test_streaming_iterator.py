@@ -37,11 +37,9 @@ from litellm.responses.streaming_iterator import (
     ResponsesAPIStreamingIterator,
     SyncResponsesAPIStreamingIterator,
     _MAX_CHUNKS_READ_AFTER_TERMINAL_EVENT,
-    _MAX_CONCURRENT_SYNC_UPSTREAM_RELEASES,
     _UPSTREAM_RELEASE_GRACE_SECONDS,
     _UPSTREAM_RELEASE_TIMEOUT_SECONDS,
     _estimate_usage_from_text,
-    _start_upstream_release_sync,
 )
 from litellm.types.llms.openai import (
     ResponseAPIUsage,
@@ -374,16 +372,12 @@ async def _event_types(iterator: ResponsesAPIStreamingIterator) -> list[str]:
 
 @pytest.mark.asyncio
 async def test_stream_ends_at_completed_event_while_upstream_holds_the_socket_open():
-    release: Final = asyncio.Event()
-    iterator, closed = _async_stream_over(_async_upstream(None, release))
+    iterator, closed = _async_stream_over(_async_upstream(None, asyncio.Event()))
 
-    seen: Final = await asyncio.wait_for(_event_types(iterator), timeout=5)
-    await iterator.aclose()
+    seen: Final = await asyncio.wait_for(_event_types(iterator), timeout=_UPSTREAM_RELEASE_TIMEOUT_SECONDS)
 
     assert seen[-1] == ResponsesAPIStreamEvents.RESPONSE_COMPLETED
-    assert not closed.is_set(), "closing before the upstream ends drops a connection the pool could reuse"
-    release.set()
-    await asyncio.wait_for(closed.wait(), timeout=5)
+    assert closed.is_set(), "the stream ended with the held-open upstream still open"
 
 
 @pytest.mark.asyncio
@@ -394,13 +388,23 @@ async def test_upstream_is_closed_after_the_stream_ends_at_completed_event(trail
     seen: Final = await asyncio.wait_for(_event_types(iterator), timeout=5)
 
     assert seen[-1] == ResponsesAPIStreamEvents.RESPONSE_COMPLETED
-    await asyncio.wait_for(closed.wait(), timeout=5)
+    assert closed.is_set()
 
 
-async def _upstream_ending_shortly_after(chunks: tuple[bytes, ...]) -> AsyncIterator[bytes]:
+async def _upstream_ending_shortly_after(
+    chunks: tuple[bytes, ...], ended: asyncio.Event | None = None
+) -> AsyncIterator[bytes]:
     for chunk in chunks:
         yield chunk
     await asyncio.sleep(_UPSTREAM_RELEASE_GRACE_SECONDS / 10)
+    if ended is not None:
+        ended.set()
+
+
+async def _upstream_stalling_after(chunks: tuple[bytes, ...]) -> AsyncIterator[bytes]:
+    for chunk in chunks:
+        yield chunk
+    await asyncio.Event().wait()
 
 
 _COMPLETED_SHARING_ITS_CHUNK_WITH_A_LATER_EVENT: Final = (
@@ -410,17 +414,23 @@ _COMPLETED_SHARING_ITS_CHUNK_WITH_A_LATER_EVENT: Final = (
 
 
 @pytest.mark.parametrize(
-    "chunks",
-    (tuple(_COMPLETE_STREAM_EVENTS), _COMPLETED_SHARING_ITS_CHUNK_WITH_A_LATER_EVENT),
-    ids=("one_event_per_chunk", "completed_shares_its_chunk"),
+    ("upstream", "chunks"),
+    (
+        (_upstream_ending_shortly_after, tuple(_COMPLETE_STREAM_EVENTS)),
+        (_upstream_ending_shortly_after, _COMPLETED_SHARING_ITS_CHUNK_WITH_A_LATER_EVENT),
+        (_upstream_stalling_after, tuple(_COMPLETE_STREAM_EVENTS)),
+    ),
+    ids=("one_event_per_chunk", "completed_shares_its_chunk", "upstream_holds_the_socket_open"),
 )
-def test_stream_read_to_the_end_leaves_nothing_running_on_a_loop_the_caller_then_closes(chunks: tuple[bytes, ...]):
+def test_stream_read_to_the_end_leaves_nothing_running_on_a_loop_the_caller_then_closes(
+    upstream: Callable[[tuple[bytes, ...]], AsyncIterator[bytes]], chunks: tuple[bytes, ...]
+):
     loop: Final = asyncio.new_event_loop()
     loop_error_handler: Final = Mock()
     loop.set_exception_handler(loop_error_handler)
 
     async def read_to_the_end() -> tuple[list[str], bool]:
-        iterator, closed = _async_stream_over(_upstream_ending_shortly_after(chunks))
+        iterator, closed = _async_stream_over(upstream(chunks))
         return await _event_types(iterator), closed.is_set()
 
     with warnings.catch_warnings(record=True) as caught:
@@ -435,6 +445,18 @@ def test_stream_read_to_the_end_leaves_nothing_running_on_a_loop_the_caller_then
     assert upstream_closed_by_the_end
     loop_error_handler.assert_not_called()
     assert not [warning for warning in caught if issubclass(warning.category, RuntimeWarning)]
+
+
+@pytest.mark.asyncio
+async def test_upstream_ending_soon_after_completed_event_is_read_to_its_end_so_its_connection_is_reused():
+    ended: Final = asyncio.Event()
+    iterator, closed = _async_stream_over(_upstream_ending_shortly_after(tuple(_COMPLETE_STREAM_EVENTS), ended))
+
+    seen: Final = await asyncio.wait_for(_event_types(iterator), timeout=5)
+
+    assert seen[-1] == ResponsesAPIStreamEvents.RESPONSE_COMPLETED
+    assert ended.is_set(), "the upstream was cut off before its body ended, so its connection cannot go back to the pool"
+    assert closed.is_set()
 
 
 @pytest.mark.asyncio
@@ -454,16 +476,12 @@ async def test_reading_past_the_end_again_does_not_wait_for_a_stalled_upstream_a
 
 
 def test_sync_stream_ends_at_completed_event_while_upstream_holds_the_socket_open():
-    release: Final = threading.Event()
-    iterator, closed = _sync_stream_over(_sync_upstream(None, release))
+    iterator, closed = _sync_stream_over(_sync_upstream(None, threading.Event()))
 
     seen: Final = [event.type for event in iterator]
-    iterator.close()
 
     assert seen[-1] == ResponsesAPIStreamEvents.RESPONSE_COMPLETED
-    assert not closed.is_set(), "closing before the upstream ends drops a connection the pool could reuse"
-    release.set()
-    assert closed.wait(timeout=5)
+    assert closed.is_set(), "the stream ended with the held-open upstream still open"
 
 
 @pytest.mark.parametrize("trailing", _UPSTREAM_TAILS_AFTER_COMPLETED)
@@ -473,18 +491,7 @@ def test_sync_upstream_is_closed_after_the_stream_ends_at_completed_event(traili
     seen: Final = [event.type for event in iterator]
 
     assert seen[-1] == ResponsesAPIStreamEvents.RESPONSE_COMPLETED
-    assert closed.wait(timeout=5)
-
-
-@pytest.mark.asyncio
-async def test_upstream_that_stays_open_after_completed_event_is_closed_in_the_background():
-    iterator, closed = _async_stream_over(_async_upstream(None, asyncio.Event()))
-
-    seen: Final = await asyncio.wait_for(_event_types(iterator), timeout=5)
-    await iterator.aclose()
-
-    assert seen[-1] == ResponsesAPIStreamEvents.RESPONSE_COMPLETED
-    await asyncio.wait_for(closed.wait(), timeout=5)
+    assert closed.is_set()
 
 
 @pytest.mark.asyncio
@@ -517,29 +524,8 @@ def test_sync_upstream_heartbeats_after_completed_event_are_cut_off_and_closed()
     seen: Final = [event.type for event in iterator]
 
     assert seen[-1] == ResponsesAPIStreamEvents.RESPONSE_COMPLETED
-    assert closed.wait(timeout=5)
-    assert _HEARTBEATS_SENT - len(list(heartbeats)) <= _MAX_CHUNKS_READ_AFTER_TERMINAL_EVENT
-
-
-def test_sync_upstreams_held_open_after_completed_event_drain_in_a_bounded_number_of_threads():
-    releases: Final = tuple(threading.Event() for _ in range(_MAX_CONCURRENT_SYNC_UPSTREAM_RELEASES + 1))
-    streams: Final = tuple(_sync_stream_over(_sync_upstream(None, release)) for release in releases)
-
-    last_events: Final = tuple([event.type for event in iterator][-1] for iterator, _ in streams)
-    closed_at_once: Final = tuple(closed.is_set() for _, closed in streams)
-    for release in releases:
-        release.set()
-
-    assert set(last_events) == {ResponsesAPIStreamEvents.RESPONSE_COMPLETED}
-    assert any(closed_at_once), "every held-open upstream got its own draining thread"
-    assert all(closed.wait(timeout=5) for _, closed in streams)
-
-    late_release: Final = threading.Event()
-    late, late_closed = _sync_stream_over(_sync_upstream(None, late_release))
-    assert [event.type for event in late][-1] == ResponsesAPIStreamEvents.RESPONSE_COMPLETED
-    assert not late_closed.is_set(), "a finished drain did not free its thread slot"
-    late_release.set()
-    assert late_closed.wait(timeout=5)
+    assert closed.is_set()
+    assert len(list(heartbeats)) == _HEARTBEATS_SENT, "the stream read the upstream past its terminal event"
 
 
 @pytest.mark.asyncio
@@ -554,10 +540,10 @@ async def test_stream_ends_at_incomplete_event_while_upstream_holds_the_socket_o
     iterator, closed = _async_stream_over(upstream())
 
     seen: Final = await asyncio.wait_for(_event_types(iterator), timeout=5)
+    release.set()
 
     assert seen[-1] == ResponsesAPIStreamEvents.RESPONSE_INCOMPLETE
-    release.set()
-    await asyncio.wait_for(closed.wait(), timeout=5)
+    assert closed.is_set()
 
 
 async def _async_events(events: list[bytes]) -> AsyncIterator[bytes]:
@@ -584,31 +570,6 @@ def test_sync_client_disconnect_before_completed_event_closes_the_upstream():
     assert closed.is_set()
 
 
-def test_sync_closing_the_stream_at_its_completed_event_closes_the_upstream_at_once():
-    release: Final = threading.Event()
-    iterator, closed = _sync_stream_over(_sync_upstream(None, release))
-
-    seen: Final = [next(iterator).type for _ in _COMPLETE_STREAM_EVENTS]
-    iterator.close()
-    release.set()
-
-    assert seen[-1] == ResponsesAPIStreamEvents.RESPONSE_COMPLETED
-    assert closed.is_set()
-
-
-def test_sync_stream_read_again_after_it_ended_keeps_draining_the_upstream_once():
-    release: Final = threading.Event()
-    iterator, closed = _sync_stream_over(_sync_upstream(None, release))
-
-    assert [event.type for event in iterator][-1] == ResponsesAPIStreamEvents.RESPONSE_COMPLETED
-    with pytest.raises(StopIteration):
-        next(iterator)
-
-    assert not closed.wait(timeout=0.5), "a second read started a second drain of the same upstream"
-    release.set()
-    assert closed.wait(timeout=5)
-
-
 def test_sync_stream_ending_in_failed_event_still_closes_the_upstream():
     failed: Final = _sse_event(
         {"type": "response.failed", "response": {"error": {"code": "server_error", "message": "boom"}}}
@@ -619,7 +580,7 @@ def test_sync_stream_ending_in_failed_event_still_closes_the_upstream():
         for _ in iterator:
             pass
 
-    assert closed.wait(timeout=5)
+    assert closed.is_set()
 
 
 @pytest.mark.asyncio
@@ -637,24 +598,25 @@ async def test_stream_ending_in_failed_event_still_closes_the_upstream():
     with pytest.raises(MidStreamFallbackError):
         await _event_types(iterator)
 
-    await asyncio.wait_for(closed.wait(), timeout=5)
+    assert closed.is_set()
 
 
-def test_sync_release_that_cannot_start_a_thread_closes_the_upstream_and_frees_its_slot():
-    def refuse(thread: threading.Thread) -> None:
-        raise RuntimeError("can't start new thread")
+@pytest.mark.asyncio
+async def test_failed_event_on_a_held_open_upstream_raises_for_fallback_without_waiting_on_the_upstream():
+    failed: Final = _sse_event(
+        {"type": "response.failed", "response": {"error": {"code": "server_error", "message": "boom"}}}
+    )
+    iterator, closed = _async_stream_over(_upstream_stalling_after((*_COMPLETE_STREAM_EVENTS[:-1], failed)))
+    for _ in _COMPLETE_STREAM_EVENTS[:-1]:
+        await iterator.__anext__()
 
-    refused: Final = tuple(Mock() for _ in range(_MAX_CONCURRENT_SYNC_UPSTREAM_RELEASES + 1))
-    for response in refused:
-        _start_upstream_release_sync(iter(()), response, start_thread=refuse)
+    started: Final = time.monotonic()
+    with pytest.raises(MidStreamFallbackError):
+        await asyncio.wait_for(iterator.__anext__(), timeout=_UPSTREAM_RELEASE_TIMEOUT_SECONDS)
+    waited: Final = time.monotonic() - started
 
-    assert all(response.close.call_count == 1 for response in refused)
-    release: Final = threading.Event()
-    iterator, closed = _sync_stream_over(_sync_upstream(None, release))
-    assert [event.type for event in iterator][-1] == ResponsesAPIStreamEvents.RESPONSE_COMPLETED
-    assert not closed.is_set(), "a failed thread start kept its slot"
-    release.set()
-    assert closed.wait(timeout=5)
+    assert closed.is_set()
+    assert waited < _UPSTREAM_RELEASE_GRACE_SECONDS
 
 
 _DONE_MARKER: Final = b"data: [DONE]\n\n"
