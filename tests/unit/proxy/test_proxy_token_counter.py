@@ -2408,6 +2408,39 @@ async def test_an_xai_count_adds_the_framing_of_its_request_kind(
 
 
 
+def test_responses_input_tokens_sends_a_json_schema_text_format_to_xai_with_the_prompt(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    deployment: Final[Mapping[str, JsonValue]] = {
+        "model_name": "grok",
+        "litellm_params": {"model": "xai/grok-4.7", "api_key": "xai-deployment-key"},
+    }
+    schema: Final[dict[str, JsonValue]] = {
+        "type": "object",
+        "properties": {"city": {"type": "string"}},
+        "required": ["city"],
+        "additionalProperties": False,
+    }
+
+    def count(fields: Mapping[str, JsonValue]) -> tuple[int, str]:
+        with respx.mock:
+            route: Final = respx.post("https://api.x.ai/v1/tokenize-text").mock(return_value=_xai_token_ids(11))
+            response: Final = _post_count(
+                monkeypatch, "/v1/responses/input_tokens", deployment, {"model": "grok", "input": "hi", **fields}, {}
+            )
+            assert response.status_code == 200, response.text
+            return response.json()["input_tokens"], json.loads(route.calls.last.request.content)["text"]
+
+    plain_tokens, plain_text = count({})
+    schema_tokens, schema_text = count(
+        {"text": {"format": {"type": "json_schema", "name": "city", "schema": schema, "strict": True}}}
+    )
+
+    assert schema_text == plain_text + json.dumps(schema, separators=(",", ":"))
+    assert schema_tokens > plain_tokens
+
+
 async def _xai_text_for_an_azure_responses_tool(monkeypatch: pytest.MonkeyPatch, tool: Mapping[str, object]) -> str:
     import litellm.proxy.proxy_server as proxy_server
 
