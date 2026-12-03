@@ -528,7 +528,7 @@
   - `tenancy_admin::org_admin_cannot_modify_platform_or_multi_org_users`、`tenancy_admin::org_admin_can_modify_a_user_only_in_this_org`。
   - `tenancy_admin::last_platform_admin_cannot_be_removed_or_disabled`（禁用、软删、降级三路径各一次，均 `LastPlatformAdmin`，且有第二个管理员时放行）。
   - `tenancy_admin::bulk_create_is_one_transaction_with_per_item_results`、`tenancy_admin::bulk_over_cap_is_rejected_before_any_write`（`[admin.limits] bulk_max_items`，OD-7）。
-  - `tenancy_admin::user_create_over_max_users_is_refused`（P6 硬点，依赖 P6）。
+  - `app::license::admin_create_over_limit_succeeds_and_enters_grace`、`app::license::bulk_create_users_over_max_users_succeeds_and_enters_grace`（设计 §8.17.9 与 L-1：管理 API 创建用户越过 `max_users` 时允许写入并进入 `over_limit` 宽限，不拒绝；依赖 P6）。
   - `tags::delete_cleans_key_and_team_references_in_one_transaction_and_bumps_revisions`、`tags::default_tags_of_deleted_tag_no_longer_break_admission`（删除后用该 key 发准入请求不再 400）。
   - `end_users_admin::delete_decrements_quota_and_block_is_noop_when_unchanged`、`end_users_admin::org_admin_manages_only_own_org_end_users`。
   - `tenancy_admin::service_account_role_cannot_exceed_creator`、`tenancy_admin::unblock_user_restores_access_and_is_noop_when_unchanged`、`tenancy_admin::unblock_of_an_owner_disabled_key_block_reason_follows_the_cascade_matrix`（`unblock_user` 只清除 `owner_disabled` 阻断原因，`admin` 原因保留）。
@@ -637,7 +637,7 @@
 
 - [ ] **Step 1: 写失败测试**：
   - `users::bulk_above_cap_is_413`、`users::bulk_create_is_atomic_with_per_item_results`、`users::org_admin_cannot_write_platform_or_multi_org_users`、`users::last_platform_admin_cannot_be_removed_or_disabled`。
-  - `users::user_create_over_max_users_is_refused_with_license_limit`（依赖 P6）。
+  - `app::license::bulk_create_users_over_max_users_succeeds_and_enters_grace`（设计 §8.17.9 与 L-1：越线允许并进入 `over_limit`，不拒绝；依赖 P6）。
   - `tenant_objects::tag_delete_cleans_references`、`tenant_objects::end_user_delete_decrements_quota`、`tenant_objects::end_user_alias_customer_routes_answer`。
   - `tenant_objects::tenant_defaults_apply_to_a_new_team_and_a_new_user`（默认 LimitPolicy、角色、模型）、`tenant_objects::tenant_defaults_org_override_is_org_admin_only`。
   - `tenant_objects::limit_template_edit_propagates_and_referenced_delete_is_409`。
@@ -1826,7 +1826,7 @@
 | 3 | done | `RbacCapabilities` 已取代 `PlatformCapabilities`（集成笔记 Second pass 5）；按 key、按 team 的能力列表未做，设计 §8.12 待定（D28）；矩阵含 `oa_body`、`UpdateOrgProfile`、`ProviderConnections` 自助行 |
 | 4（4a、4b）、5、5b、6 | done | `RouteTable` 与 `registry.rs` 被 `#[utoipa::path]` 加 `TABLE_ROUTES` 取代（台账 Task 4）；`confirmed_lockout` 已记审计（台账 Task 6 follow-up） |
 | 7 | done（有欠账） | 三类 OpenAPI 文档与类型已生成并随 `feature/openapi-types`、`feature/openapi-mcp` 并入（台账 OpenAPI 各段）。欠账：数据面文档对 protocol 与 provider 类型仍是通用形、`settings/{namespace}` 等自由形请求体的允许清单、若干 `GENERIC_REPLY_PREFIXES` 回复类型、`Idempotent-Replayed` 头未文档化。集成笔记写 openapi-types "NOT MERGED" 已过时，以台账与 `git log`（`ab27d6c8e4`）为准 |
-| 8、9、9b、10 | done | Task 9 的 `user_create_over_max_users_is_refused` 未单写（走 P6 既有硬点）；Task 8 无 capabilities 补丁（D28） |
+| 8、9、9b、10 | done | Task 9 的超限用例按设计 §8.17.9 与 L-1 改为 over_limit 宽限（单个创建 `admin_create_over_limit_succeeds_and_enters_grace`，批量 `bulk_create_users_over_max_users_succeeds_and_enters_grace`），原名 `user_create_over_max_users_is_refused` 作废；Task 8 无 capabilities 补丁（D28） |
 | 11、12 | done | 含 tenant-defaults、`members/bulk`、`DELETE /projects/{id}`、legacy 路由 parity 夹具（台账 Tenancy remainder） |
 | 13、13b | done | PATCH 不加宽（scopes、有效期、网络控制用 rotate）；bulk-update 逐项版本 CAS 加幂等记录 |
 | 14 | done | `me/provider-connections` 已落地，`me/mcp-servers` 由 mcp-assembly 的 `/admin/v1/me/mcp-servers` 提供；真实 GitHub 设备授权是 live 欠账 |

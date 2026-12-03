@@ -14,6 +14,7 @@ use litellm_api_http::error::status_and_code;
 use litellm_api_http::ops::router as ops_router;
 use litellm_app::admin::keys::OwnerRef;
 use litellm_app::admin::tenancy::Tenancy;
+use litellm_app::admin::users::UserAdmin;
 use litellm_app::admission::{AdmissionFailure, AdmissionShape};
 use litellm_app::auth::AuthError;
 use litellm_app::config::{InvalidationScope, ReloadConfig, Reloader};
@@ -42,6 +43,7 @@ use litellm_domain::license::select::CandidateStatus;
 use litellm_domain::secret_ref::SecretField;
 use litellm_domain::state::license::LicenseState;
 use litellm_infra_license::Ed25519Verifier;
+use litellm_infra_postgres::admin_users::{PgServiceAccountTagRepo, PgUserAdminRepo};
 use litellm_infra_postgres::auth::PgPrincipalRepo;
 use litellm_infra_postgres::catalog::PgCatalogStore;
 use litellm_infra_postgres::credentials::PgCredentialRepo;
@@ -1628,6 +1630,49 @@ async fn admin_create_over_limit_succeeds_and_enters_grace() {
             json!({"counter": "users", "value": 3, "limit": 2, "point": "AdminCreateUser"})
         );
         assert_eq!(audits[1].details["value"], 4);
+        env.close().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn bulk_create_users_over_max_users_succeeds_and_enters_grace() {
+    bounded(async {
+        let env = setup("license_limit_admin_bulk").await;
+        env.count_root_user().await;
+        env.install_limits(json!({"max_users": 2})).await;
+        env.user("a@example.test").await;
+        assert_eq!(env.usage("users").await, 2);
+        assert_eq!(env.over_limit_since().await, None);
+
+        let admin = UserAdmin::new(
+            Tenancy::new(PgTenancyRepo::new(&env.pools), UlidGen, env.handle.clone()),
+            PgUserAdminRepo::new(&env.pools),
+            PgServiceAccountTagRepo::new(&env.pools),
+            3,
+        );
+        let item = |email: &str| NewUser {
+            email: email.to_owned(),
+            platform_role: None,
+        };
+        let created = admin
+            .bulk_create_users(
+                &env.root,
+                vec![item("b@example.test"), item("c@example.test")],
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(created.len(), 2);
+        assert_eq!(env.usage("users").await, 4);
+        assert!(env.over_limit_since().await.is_some());
+        let alerts = env.over_limit_alerts("users").await;
+        assert!(!alerts.is_empty(), "{alerts:?}");
+        assert_eq!(alerts[0].1["counter"], "users");
+        assert_eq!(alerts[0].1["limit"], 2);
+        assert_eq!(env.active_users().await, 4);
+        let evaluation = env.evaluator.evaluate_once().await.unwrap();
+        assert_eq!(evaluation.state, LicenseState::OverLimitGrace);
         env.close().await;
     })
     .await;
