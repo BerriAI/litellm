@@ -28,7 +28,7 @@ use litellm_ports::clock::{Clock, IdGen};
 use litellm_ports::config::DeploymentRow;
 use litellm_ports::platform::{AgentScope, SearchToolRepo, StoredSearchTool};
 use litellm_ports::provider::{
-    Call, ClientHeaders, DeploymentView, PriceLookup, ProviderId, ProviderRegistry,
+    Call, ClientHeaders, DeploymentView, PriceLookup, ProviderId, ProviderRegistry, within_request,
 };
 use litellm_protocol::search::{Request, Response};
 use tokio_util::sync::CancellationToken;
@@ -460,7 +460,7 @@ impl<R: SearchToolRepo + 'static, G: IdGen + 'static> SearchCaller<R, G> {
                 session_id: None,
                 client_headers: ClientHeaders::default(),
             };
-            let answer = port.search(attempt).await;
+            let answer = within_request(request_id, port.search(attempt)).await;
             let detail = |usage: Usage| UsageDetail::Service {
                 family: EndpointFamily::Search,
                 target: TargetRef::SearchTool(tool_id),

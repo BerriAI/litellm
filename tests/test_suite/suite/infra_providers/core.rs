@@ -959,7 +959,9 @@ async fn recorded_exchange_carries_request_deployment_and_attempt_and_no_credent
     let request_id = RequestId::from_ulid(Ulid::new());
     let row = send_credentialed(http, Some(request_id)).await;
 
-    let path = dir.join(format!("exchange-{request_id}-{RECORDED_ATTEMPT}.json"));
+    let path = dir.join(format!(
+        "exchange-{request_id}-{RECORDED_ATTEMPT}-000000.json"
+    ));
     let text = std::fs::read_to_string(&path).unwrap();
     assert!(
         !text.contains(TENANT_SECRET),
@@ -995,12 +997,118 @@ async fn nothing_is_recorded_without_a_recorder() {
     send_credentialed(http, Some(RequestId::from_ulid(Ulid::new()))).await;
 }
 
+/// Every exchange record in `dir`, in file-name order.
+fn recorded_exchanges(dir: &std::path::Path) -> Vec<ExchangeRecord> {
+    let mut names: Vec<_> = std::fs::read_dir(dir)
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .filter(|path| path.extension().is_some_and(|ext| ext == "json"))
+        .collect();
+    names.sort();
+    names
+        .iter()
+        .map(|path| serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap())
+        .collect()
+}
+
 #[tokio::test]
-async fn nothing_is_recorded_outside_a_gateway_request() {
+async fn a_call_outside_a_gateway_request_is_recorded_under_a_fresh_id_each_time() {
     let dir = dist_dir("providers_core_record_unscoped").unwrap();
     let http = HttpClients::new(HttpConfig::default())
         .unwrap()
         .with_recorder(ExchangeRecorder::new(RecordConfig { dir: dir.clone() }));
+    send_credentialed(http.clone(), None).await;
     send_credentialed(http, None).await;
-    assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 0);
+
+    let records = recorded_exchanges(&dir);
+    assert_eq!(records.len(), 2);
+    for record in &records {
+        assert!(record.request_id.parse::<RequestId>().is_ok());
+        assert_eq!(record.attempt_index, u32::from(RECORDED_ATTEMPT));
+        assert_eq!(record.sequence, 0);
+        assert!(
+            !serde_json::to_string(record)
+                .unwrap()
+                .contains(TENANT_SECRET)
+        );
+    }
+    assert_ne!(records[0].request_id, records[1].request_id);
+}
+
+#[tokio::test]
+async fn sends_of_one_request_and_attempt_keep_every_exchange_in_send_order() {
+    let dir = dist_dir("providers_core_record_polls").unwrap();
+    let http = HttpClients::new(HttpConfig::default())
+        .unwrap()
+        .with_recorder(ExchangeRecorder::new(RecordConfig { dir: dir.clone() }));
+    let request_id = RequestId::from_ulid(Ulid::new());
+    for _ in 0..3 {
+        send_credentialed(http.clone(), Some(request_id)).await;
+    }
+
+    let records = recorded_exchanges(&dir);
+    assert_eq!(records.len(), 3, "a later send overwrote an earlier one");
+    let sequences: Vec<u32> = records.iter().map(|record| record.sequence).collect();
+    assert_eq!(sequences, [0, 1, 2]);
+    assert!(
+        records
+            .iter()
+            .all(|record| record.request_id == request_id.to_string())
+    );
+}
+
+/// One GET through the vendor-URL transport of a loopback deployment to `path_and_query`, within
+/// `request_id`.
+async fn send_to_vendor_url(http: HttpClients, request_id: RequestId, path_and_query: &str) {
+    let fixture = HttpFixture::start(None).await.unwrap();
+    let row = row(None, &format!("http://127.0.0.1:{}", fixture.port()));
+    let base = base_url(&row);
+    let view = DeploymentView {
+        row: &row,
+        captured_model: None,
+        base_url: &base,
+        provider_params: &row.params.provider,
+        flags: None,
+    };
+    let url = base.join(path_and_query).unwrap();
+    let transport =
+        Transport::for_vendor_url(http, loopback(), &view, RECORDED_ATTEMPT, &url).unwrap();
+    let req = http::Request::get(url.as_str()).body(Bytes::new()).unwrap();
+    let sent = within_request(request_id, transport.send(req, &Timeouts::default())).await;
+    assert_eq!(sent.unwrap().response.status, 200);
+}
+
+#[tokio::test]
+async fn a_vendor_url_exchange_is_recorded_beside_the_attempt_with_its_signature_redacted() {
+    let dir = dist_dir("providers_core_record_vendor_url").unwrap();
+    let http = HttpClients::new(HttpConfig::default())
+        .unwrap()
+        .with_recorder(ExchangeRecorder::new(RecordConfig { dir: dir.clone() }));
+    let request_id = RequestId::from_ulid(Ulid::new());
+    send_credentialed(http.clone(), Some(request_id)).await;
+    send_to_vendor_url(
+        http,
+        request_id,
+        "/result?uploadType=media&X-Goog-Signature=sig-fff666",
+    )
+    .await;
+
+    let records = recorded_exchanges(&dir);
+    assert_eq!(records.len(), 2);
+    assert_eq!(records[1].sequence, 1);
+    assert_eq!(records[1].request.path, "/result");
+    assert_eq!(
+        records[1].request.query,
+        [
+            ("uploadType".to_owned(), "media".to_owned()),
+            ("X-Goog-Signature".to_owned(), REDACTED.to_owned()),
+        ]
+    );
+    for record in &records {
+        assert!(
+            !serde_json::to_string(record)
+                .unwrap()
+                .contains("sig-fff666")
+        );
+    }
 }

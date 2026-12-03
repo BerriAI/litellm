@@ -877,7 +877,7 @@ async fn a_configured_record_dir_receives_the_tagged_exchange_without_credential
     let request_id = reply.header("x-request-id").unwrap();
 
     let record: ExchangeRecord = serde_json::from_str(
-        &std::fs::read_to_string(dir.join(format!("exchange-{request_id}-0.json"))).unwrap(),
+        &std::fs::read_to_string(dir.join(format!("exchange-{request_id}-0-000000.json"))).unwrap(),
     )
     .unwrap();
     assert_eq!(record.request_id, request_id);
@@ -892,9 +892,10 @@ async fn a_configured_record_dir_receives_the_tagged_exchange_without_credential
         .map(|(_, value)| value.as_str());
     assert_eq!(authorization, Some(REDACTED));
 
-    let frames =
-        decode_frames(&std::fs::read(dir.join(format!("exchange-{request_id}-0.frames"))).unwrap())
-            .unwrap();
+    let frames = decode_frames(
+        &std::fs::read(dir.join(format!("exchange-{request_id}-0-000000.frames"))).unwrap(),
+    )
+    .unwrap();
     let body: Vec<u8> = frames
         .iter()
         .flat_map(|frame| frame.bytes.to_vec())
