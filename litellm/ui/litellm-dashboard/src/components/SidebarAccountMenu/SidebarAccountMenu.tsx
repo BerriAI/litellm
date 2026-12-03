@@ -112,6 +112,7 @@ const SidebarAccountMenu: React.FC<SidebarAccountMenuProps> = ({ onLogout, colla
   const disableShowNewBadge = useDisableShowNewBadge();
   const [disableLiteAdmin, setDisableLiteAdmin] = useDisableLiteAdmin(userId);
   const canUseLiteAdmin = userId && !isViewOnly && isProxyAdminRole(role);
+  const lensPrivacyUserId = open && accessToken ? userId : null;
 
   const setFlag = (key: string, checked: boolean) => {
     if (checked) {
@@ -247,7 +248,7 @@ const SidebarAccountMenu: React.FC<SidebarAccountMenuProps> = ({ onLogout, colla
         <Separator />
 
         <div className="py-1">
-          {open && userId && accessToken && <LensPrivacyPreference key={userId} userId={userId} />}
+          {lensPrivacyUserId && <LensPrivacyPreference key={lensPrivacyUserId} userId={lensPrivacyUserId} />}
           {toggles.map((toggle) => (
             <div key={toggle.key} className="flex h-[38px] items-center justify-between gap-3 px-3">
               <span className="text-[13px] text-foreground">{toggle.label}</span>
