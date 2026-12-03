@@ -202,7 +202,9 @@ export const usageSpecs: Readonly<Record<string, PageSpec>> = {
         },
       ],
     }),
-    router_benchmarks: unavailable('/admin/v1/router-profiles/{id}/benchmarks'),
+    router_benchmarks: report('/admin/v1/router-profiles/{id}/benchmarks', {
+      filters: ['start_date', 'end_date', 'api_key_id', 'user_id'],
+    }),
     shadow_eval: unavailable('/admin/v1/router-profiles/{id}/shadow-evals'),
   },
   'guardrails-monitor': {
