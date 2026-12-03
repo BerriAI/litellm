@@ -1,9 +1,14 @@
 //! Exchange recording (§11, adr_010 §3): the exact outbound request and the raw upstream
 //! response of every attempt, redacted at capture so a secret never reaches a file, a log line
-//! or a `Debug` output. Each attempt writes `exchange-<request_id>-<attempt_index>.json` (request
-//! and response head) and `.frames` (every received body chunk with its arrival offset).
+//! or a `Debug` output. Each send writes `exchange-<request_id>-<attempt_index>-<sequence>.json`
+//! (request and response head) and `.frames` (every received body chunk with its arrival offset).
+//! `sequence` is the position of the send among those of the same request and attempt (the polls
+//! of a job, the sends of a hedge): the first free number is claimed with `create_new`, so an
+//! earlier exchange is never overwritten and names sort in send order.
 
 use std::fmt;
+use std::fs::OpenOptions;
+use std::io::{ErrorKind, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Instant;
@@ -184,13 +189,17 @@ pub struct RecordedResponse {
     pub headers: Vec<(String, String)>,
 }
 
-/// Contents of `exchange-<request_id>-<attempt_index>.json`.
+/// Contents of `exchange-<request_id>-<attempt_index>-<sequence>.json`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ExchangeRecord {
     /// Gateway request id.
     pub request_id: String,
     /// Position of the attempt in the request's attempt sequence.
     pub attempt_index: u32,
+    /// Position of this send among the sends of the same request and attempt; a record written
+    /// before sequences existed reads as 0.
+    #[serde(default)]
+    pub sequence: u32,
     /// The deployment the attempt was sent to.
     pub deployment: String,
     /// The outbound request.
@@ -357,34 +366,47 @@ impl AttemptRecording {
         }
     }
 
-    fn stem(&self) -> String {
+    fn stem(&self, sequence: u32) -> String {
         format!(
-            "exchange-{}-{}",
+            "exchange-{}-{}-{sequence:06}",
             self.tag.request_id, self.tag.attempt_index
         )
     }
 
+    /// Claims the first free sequence number of the attempt with `create_new` (so two sends of
+    /// one attempt, or a run after a restart, never overwrite each other) and writes the record
+    /// into it. Returns the sequence number the exchange got.
     fn write_record(
         &self,
         request: RecordedRequest,
         response: Option<RecordedResponse>,
-    ) -> Result<(), RecordError> {
-        let record = ExchangeRecord {
+    ) -> Result<u32, RecordError> {
+        std::fs::create_dir_all(&self.dir)?;
+        let mut record = ExchangeRecord {
             request_id: self.tag.request_id.to_string(),
             attempt_index: self.tag.attempt_index,
+            sequence: 0,
             deployment: self.tag.deployment.to_string(),
             request,
             response,
         };
-        std::fs::create_dir_all(&self.dir)?;
-        let path = self.dir.join(format!("{}.json", self.stem()));
-        std::fs::write(path, serde_json::to_vec_pretty(&record)?)?;
-        Ok(())
+        for sequence in 0..=u32::MAX {
+            let path = self.dir.join(format!("{}.json", self.stem(sequence)));
+            let mut file = match OpenOptions::new().write(true).create_new(true).open(path) {
+                Ok(file) => file,
+                Err(err) if err.kind() == ErrorKind::AlreadyExists => continue,
+                Err(err) => return Err(err.into()),
+            };
+            record.sequence = sequence;
+            file.write_all(&serde_json::to_vec_pretty(&record)?)?;
+            return Ok(sequence);
+        }
+        Err(RecordError::Frames("no free exchange sequence number"))
     }
 
     /// The attempt failed before any response head arrived.
     pub(crate) fn no_response(self, request: RecordedRequest) -> Result<(), RecordError> {
-        self.write_record(request, None)
+        self.write_record(request, None).map(drop)
     }
 
     /// Writes the exchange head and returns the recorder of the body frames.
@@ -398,9 +420,9 @@ impl AttemptRecording {
             status: status.as_u16(),
             headers: redact_headers(headers),
         };
-        self.write_record(request, Some(response))?;
+        let sequence = self.write_record(request, Some(response))?;
         Ok(FrameRecorder {
-            path: self.dir.join(format!("{}.frames", self.stem())),
+            path: self.dir.join(format!("{}.frames", self.stem(sequence))),
             started: Instant::now(),
             frames: Vec::new(),
             written: false,

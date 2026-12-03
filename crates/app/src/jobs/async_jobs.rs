@@ -44,6 +44,7 @@ use litellm_ports::clock::{Clock, IdGen};
 use litellm_ports::config::DeploymentRow;
 use litellm_ports::provider::{
     CancelAck, JobPoll, ProviderJobRef, ProviderResourceRef, ResolvedCredentials, UpstreamError,
+    within_request,
 };
 use litellm_ports::responses::SealedBytes;
 use serde_json::Value;
@@ -965,7 +966,7 @@ impl AsyncJobService {
             org: owner.org,
             metadata: &admission.metadata,
         };
-        let reference = match endpoint.submit(&target, req).await {
+        let reference = match within_request(request_id, endpoint.submit(&target, req)).await {
             Ok(reference) => reference,
             Err(error) => {
                 tracing::warn!(event = "job_submit_failed", kind = E::KIND.name(),

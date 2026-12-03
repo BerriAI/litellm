@@ -487,8 +487,8 @@ tokio::task_local! {
 }
 
 /// Runs the provider call `work` as part of the gateway request `request_id`, so an exchange
-/// recorder inside the outbound path can tag what it writes. Outside this scope nothing is
-/// recorded.
+/// recorder inside the outbound path can tag what it writes. A call outside this scope is
+/// recorded under a fresh id ([`recording_request`]).
 pub async fn within_request<F: std::future::Future>(request_id: RequestId, work: F) -> F::Output {
     CALL_REQUEST.scope(request_id, work).await
 }
@@ -496,6 +496,13 @@ pub async fn within_request<F: std::future::Future>(request_id: RequestId, work:
 /// The gateway request the running provider call belongs to; `None` outside [`within_request`].
 pub fn request_in_scope() -> Option<RequestId> {
     CALL_REQUEST.try_with(|request_id| *request_id).ok()
+}
+
+/// The id an exchange is recorded under: the request of [`within_request`], or a fresh id for a
+/// call that belongs to no gateway request (a background poll, a probe), so its exchange still
+/// gets a name of its own.
+pub fn recording_request() -> RequestId {
+    request_in_scope().unwrap_or_else(|| RequestId::from_ulid(ulid::Ulid::new()))
 }
 
 pub type CallResult<'a, R, C> = BoxFuture<'a, Result<Outcome<R, C>, UpstreamError>>;
