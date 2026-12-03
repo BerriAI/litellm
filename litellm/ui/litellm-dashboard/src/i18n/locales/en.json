@@ -2565,8 +2565,8 @@
         "enablePromptCaching": "Enable Prompt Caching",
         "enablePromptCachingHint": "Automatically add prompt caching breakpoints (cache_control markers) to requests made with this key, cutting input cost on repeated prompts. Applies to Anthropic and Bedrock Claude models; requests that already set their own cache_control markers are left untouched.",
         "maxParallelRequests": "Max Parallel Requests",
-        "modelTpmLimit": "Model TPM Limit",
-        "modelRpmLimit": "Model RPM Limit",
+        "perModelRateLimits": "Per-Model Rate Limits",
+        "perModelRateLimitsHint": "Set TPM and RPM limits for individual models on this key. A model without a row here only has the key-level limits.",
         "estimatedOutputTokens": "Estimated Output Tokens",
         "estimatedOutputTokensPerModel": "Estimated Output Tokens Per Model",
         "perTagRateLimits": "Per-Tag Rate Limits",
@@ -3190,6 +3190,10 @@
       "help": "TPD cannot exceed team TPD limit: {{limit}}",
       "ceiling": "TPD limit cannot exceed team TPD limit: {{limit}}"
     },
+    "modelRateLimits": {
+      "label": "Per-Model Rate Limits",
+      "tooltip": "Set TPM and RPM limits for individual models on this key. A model without a row here only has the key-level limits."
+    },
     "tagRateLimits": {
       "label": "Per-Tag Rate Limits",
       "tooltip": "Scope rate limits to a request tag so each tag (e.g. a cell or group) gets its own RPM counter. Requests without a matching tag fall back to the key-level limit."
@@ -3359,7 +3363,7 @@
         },
         "weekly": {
           "label": "Weekly",
-          "resetHint": "Resets every Sunday at midnight UTC"
+          "resetHint": "Resets every Monday at midnight UTC"
         },
         "monthly": {
           "label": "Monthly",
@@ -3383,6 +3387,16 @@
       "rpmPlaceholder": "RPM",
       "removeTagLimit": "Remove tag limit",
       "addTagLimit": "+ Add Tag Limit"
+    },
+    "modelRateLimitEditor": {
+      "model": "Model",
+      "modelPlaceholder": "Select model",
+      "tpmLimit": "Model TPM limit",
+      "tpmPlaceholder": "TPM",
+      "rpmLimit": "Model RPM limit",
+      "rpmPlaceholder": "RPM",
+      "removeModelLimit": "Remove model limit",
+      "addModelLimit": "Add Model Limit"
     }
   },
   "permissions": {
@@ -16017,10 +16031,6 @@
       "view": "View user record"
     },
     "clientPanel": {
-      "allAITools": "All AI tools",
-      "toolMemberFilter": "Showing {{tool}} usage for {{member}} in {{team}}",
-      "toolTeamFilter": "Showing {{tool}} usage in {{team}}",
-      "clearFilters": "Clear filters",
       "tokenBreakdown": {
         "unavailable": "Unavailable",
         "cacheReads": "Cache reads",
@@ -16221,8 +16231,6 @@
         "claudeUnspecified": "Client not identified",
         "codex": "OpenAI's coding agent",
         "opencode": "Open-source terminal coding agent",
-        "antigravity": "Google's agentic development platform",
-        "geminiCli": "Google's terminal coding agent",
         "cursor": "AI code editor",
         "copilot": "GitHub's coding assistant",
         "hermes": "Open-source agent",
@@ -17754,48 +17762,6 @@
         "allowAccess": "Allow Access"
       },
       "empty": "No permissions available"
-    },
-    "aiToolBudgets": {
-      "title": "Per AI tool limits",
-      "column": "AI tools",
-      "viewDetails": "View AI tool spend and limits",
-      "setLimits": "Set limits",
-      "addLimit": "Add limit",
-      "emptyDescription": "Limit spend per AI tool, like {{tool1}}, {{tool2}} or {{tool3}}.",
-      "description": "Set a spend limit and optional reset period for each tool.",
-      "teamDescription": "Set shared tool limits and default limits for team members.",
-      "resetPeriod": "Reset period",
-      "lifetime": "Never",
-      "period1d": "Daily",
-      "period7d": "Weekly",
-      "period30d": "Monthly",
-      "resetsAt": "Resets {{date}}",
-      "teamDefault": "Team default",
-      "override": "Member override",
-      "memberDefaultLimit": "Default per member (USD)",
-      "memberDefaultSummary": "{{limit}} default per member",
-      "balance": "{{spend}} of {{limit}}",
-      "withoutLimit": "{{spend}} spent · No limit",
-      "atLimit": "At limit",
-      "nearLimit": "Near limit",
-      "limit": "Limit (USD)",
-      "limitFor": "{{tool}} limit (USD)",
-      "unlimited": "No limit",
-      "set": "Set limit",
-      "setFor": "Set {{tool}} limit",
-      "edit": "Edit limit",
-      "editFor": "Edit {{tool}} limit",
-      "cancel": "Cancel",
-      "save": "Save",
-      "saveFor": "Save {{tool}} limit",
-      "saved": "AI tool budget saved",
-      "saveError": "Could not save the AI tool budget. Please try again.",
-      "moreTools": "Tools with no spend or limit",
-      "allToolsUsage": "View usage for all AI tools",
-      "viewUsage": "View usage",
-      "clientUsage": "View usage for {{tool}}",
-      "loadError": "Could not load AI tool budgets.",
-      "loading": "Loading AI tool budgets…"
     },
     "memberTab": {
       "rolledOver": "${{amount}} carried over",
