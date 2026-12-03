@@ -9462,10 +9462,13 @@ def test_register_model_warns_about_unpriced_cache_only_when_cache_bills_from_th
     try:
         with caplog.at_level(logging.WARNING, logger=verbose_logger.name):
             litellm.register_model({key: registered_prices}, persist_across_reloads=False)
-        assert (
-            any(key in record.getMessage() and "cache_read_input_token_cost" in record.getMessage() for record in caplog.records)
-            is warns
-        )
+        warnings: Final = [
+            record.getMessage()
+            for record in caplog.records
+            if key in record.getMessage() and "cache_read_input_token_cost" in record.getMessage()
+        ]
+        assert bool(warnings) is warns
+        assert all("billed from this model's input price" in message for message in warnings)
     finally:
         publish(litellm.model_cost)
 
