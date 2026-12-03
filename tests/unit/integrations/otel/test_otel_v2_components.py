@@ -57,6 +57,7 @@ from opentelemetry.trace.propagation.tracecontext import (  # noqa: E402
 import litellm  # noqa: E402
 from tests.unit.integrations.conftest import TlsSink  # noqa: E402
 from litellm.integrations.otel.plumbing import context as ctx_mod  # noqa: E402
+from litellm.integrations.otel.plumbing import metric_reader  # noqa: E402  # optional SDK checked above
 from litellm.integrations.otel.plumbing import providers  # noqa: E402
 from litellm.integrations.otel.plumbing.otlp_json import OTLPJsonSpanExporter  # noqa: E402  # optional SDK checked above
 from litellm.integrations.otel.model.config import OpenTelemetryV2Config  # noqa: E402
@@ -1065,29 +1066,40 @@ def test_otlp_metric_exporter_uses_cumulative_histogram_temporality():
     assert temporality[Histogram] is AggregationTemporality.CUMULATIVE
 
 
-def test_metric_export_interval_defaults_to_5s(monkeypatch):
+def test_metric_export_interval_defaults_to_5s(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.delenv("OTEL_METRIC_EXPORT_INTERVAL", raising=False)
-    assert providers.resolve_metric_export_interval_millis() == 5000
+    assert metric_reader.resolve_metric_export_interval_millis() == 5000
 
 
-def test_metric_export_interval_honours_otel_metric_export_interval(monkeypatch):
-    """``OTEL_METRIC_EXPORT_INTERVAL`` is the standard knob for the export period.
-
-    The SDK reads it only when no explicit interval is passed, and litellm
-    passes one, so without this the variable is silently dead — and a 5s
-    cumulative export re-ships every series ever recorded twelve times a
-    minute regardless of traffic, which is what a per-datapoint-billed backend
-    charges for.
-    """
+def test_metric_export_interval_honours_otel_metric_export_interval(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("OTEL_METRIC_EXPORT_INTERVAL", "60000")
-    assert providers.resolve_metric_export_interval_millis() == 60000
+    assert metric_reader.resolve_metric_export_interval_millis() == 60000
 
 
 @pytest.mark.parametrize("raw", ["", "abc", "0", "-5", "nan", "inf", "-inf"])
-def test_metric_export_interval_rejects_bad_values(monkeypatch, raw):
-    """A bad value keeps the 5s default; ``inf`` in particular would start no export worker."""
+def test_metric_export_interval_rejects_bad_values(monkeypatch: pytest.MonkeyPatch, raw: str) -> None:
     monkeypatch.setenv("OTEL_METRIC_EXPORT_INTERVAL", raw)
-    assert providers.resolve_metric_export_interval_millis() == 5000
+    assert metric_reader.resolve_metric_export_interval_millis() == 5000
+
+
+def test_sub_second_metric_export_interval_is_kept_with_a_warning(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    monkeypatch.setenv("OTEL_METRIC_EXPORT_INTERVAL", "60")
+    with caplog.at_level("WARNING"):
+        interval: Final = metric_reader.resolve_metric_export_interval_millis()
+    assert interval == 60
+    assert any("is in milliseconds" in r.getMessage() for r in caplog.records if r.levelname == "WARNING")
+
+
+def test_metric_export_interval_of_a_second_or_more_logs_no_warning(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    monkeypatch.setenv("OTEL_METRIC_EXPORT_INTERVAL", "1000")
+    with caplog.at_level("INFO"):
+        interval: Final = metric_reader.resolve_metric_export_interval_millis()
+    assert interval == 1000
+    assert [r.levelname for r in caplog.records if "OTEL_METRIC_EXPORT_INTERVAL" in r.getMessage()] == ["INFO"]
 
 
 def test_otlp_logs_endpoint_normalization():

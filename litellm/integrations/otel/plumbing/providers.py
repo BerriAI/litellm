@@ -1,7 +1,5 @@
 """Provider / exporter factory + the Baggage span processor."""
 
-import math
-import os
 import queue
 import threading
 import time
@@ -24,7 +22,6 @@ from opentelemetry.sdk._logs.export import (
     LogExporter,
     SimpleLogRecordProcessor,
 )
-from opentelemetry.sdk.environment_variables import OTEL_METRIC_EXPORT_INTERVAL
 from opentelemetry.sdk.metrics import MeterProvider as SDKMeterProvider
 from opentelemetry.sdk.resources import Resource
 from opentelemetry.sdk.trace import Event, ReadableSpan, SpanLimits, SpanProcessor, TracerProvider
@@ -81,6 +78,7 @@ from litellm.integrations.otel.plumbing.context import (
     request_user_id,
     suppressed_backends,
 )
+from litellm.integrations.otel.plumbing.metric_reader import periodic_metric_reader
 from litellm.integrations.otel.plumbing.named_trace import NamedTraceSpanProcessor, named_trace_id_of
 from litellm.integrations.otel.plumbing.otlp_tls import resolve_otlp_http_tls
 
@@ -1540,14 +1538,7 @@ def build_metric_reader(config: OpenTelemetryV2Config) -> "MetricReader":
     """Build a metric reader mirroring v1's exporter selection.
 
     ``console`` (and any unrecognized kind) exports to the console; ``otlp_http``
-    and ``otlp_grpc`` export over OTLP with the configured endpoint/headers. The
-    reader exports on a 5s period, matching v1, unless the operator sets the
-    standard ``OTEL_METRIC_EXPORT_INTERVAL`` (milliseconds). Passing an explicit
-    interval to the SDK reader disables its own reading of that variable, so it
-    is resolved here: a 5s period re-ships every cumulative series the process
-    has ever recorded twelve times a minute, whatever the traffic, and a
-    per-datapoint-billed backend (Azure Monitor, Datadog) has no way to coarsen
-    that from its side.
+    and ``otlp_grpc`` export over OTLP with the configured endpoint/headers.
 
     Histograms keep the SDK's default cumulative temporality. Prometheus-backed
     OTLP receivers (Grafana Cloud / Mimir, and the Prometheus OTLP endpoint)
@@ -1556,10 +1547,7 @@ def build_metric_reader(config: OpenTelemetryV2Config) -> "MetricReader":
     prefer delta still accept cumulative. The enterprise billing exporter
     already relies on the same default.
     """
-    from opentelemetry.sdk.metrics.export import (
-        ConsoleMetricExporter,
-        PeriodicExportingMetricReader,
-    )
+    from opentelemetry.sdk.metrics.export import ConsoleMetricExporter, MetricExporter
 
     kind: Final = (config.exporter or "console").lower()
     if kind in ("otlp_http", "http", "http/protobuf", "http/json"):
@@ -1568,7 +1556,7 @@ def build_metric_reader(config: OpenTelemetryV2Config) -> "MetricReader":
         )
 
         tls: Final = resolve_otlp_http_tls("METRICS")
-        exporter: object = HTTPMetricExporter(
+        exporter: MetricExporter = HTTPMetricExporter(
             endpoint=_otlp_metrics_endpoint(config.endpoint),
             headers=parse_headers(config.headers),
             certificate_file=tls.certificate_file,
@@ -1592,39 +1580,7 @@ def build_metric_reader(config: OpenTelemetryV2Config) -> "MetricReader":
     else:
         exporter = ConsoleMetricExporter()
 
-    return PeriodicExportingMetricReader(exporter, export_interval_millis=resolve_metric_export_interval_millis())
-
-
-DEFAULT_METRIC_EXPORT_INTERVAL_MILLIS: Final = 5000
-
-
-def resolve_metric_export_interval_millis() -> float:
-    """The metric export period: ``OTEL_METRIC_EXPORT_INTERVAL`` if set, else 5s.
-
-    The SDK only consults the variable when no explicit interval is passed, so
-    the fallback to litellm's historical 5s has to live here. An unparseable
-    value keeps the default rather than failing the whole OTel bootstrap.
-    """
-    raw: Final = os.environ.get(OTEL_METRIC_EXPORT_INTERVAL)
-    if not raw:
-        return DEFAULT_METRIC_EXPORT_INTERVAL_MILLIS
-    try:
-        interval: Final = float(raw)
-    except ValueError:
-        verbose_logger.warning(
-            "OTEL_METRIC_EXPORT_INTERVAL=%r is not a number; using %sms",
-            raw,
-            DEFAULT_METRIC_EXPORT_INTERVAL_MILLIS,
-        )
-        return DEFAULT_METRIC_EXPORT_INTERVAL_MILLIS
-    if not math.isfinite(interval) or interval <= 0:
-        verbose_logger.warning(
-            "OTEL_METRIC_EXPORT_INTERVAL=%r must be a positive finite number; using %sms",
-            raw,
-            DEFAULT_METRIC_EXPORT_INTERVAL_MILLIS,
-        )
-        return DEFAULT_METRIC_EXPORT_INTERVAL_MILLIS
-    return interval
+    return periodic_metric_reader(exporter)
 
 
 def _otlp_logs_endpoint(endpoint: str | None) -> str | None:
