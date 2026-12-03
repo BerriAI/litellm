@@ -24,6 +24,7 @@ from litellm.constants import (
     OPENAI_LIVE_TERMINAL_RESPONSE_EVENT_TYPES,
     REALTIME_METERED_USAGE_KEY,
     REALTIME_TRANSCRIPTION_ADDON_MODELS_KEY,
+    TRANSCRIPTION_ADDON_PRICING_MODELS_KEY,
 )
 from litellm.litellm_core_utils.audio_utils.utils import normalized_audio_duration_seconds
 from litellm.litellm_core_utils.aws_partition import contains_bedrock_arn
@@ -378,6 +379,27 @@ def _transcription_duration_for_cost(completion_response: object) -> float:
         hidden_params.get("audio_transcription_duration", attribute_or_none(completion_response, "duration"))
     )
     return measured_duration if measured_duration is not None and measured_duration > 0 else 0.0
+
+
+def _transcription_addon_pricing_models_of(response: object) -> tuple[str, ...]:
+    hidden_params: Final = as_str_mapping(attribute_or_none(response, "_hidden_params")) or {}
+    try:
+        return _ADDON_PRICING_MODELS.validate_python(hidden_params.get(TRANSCRIPTION_ADDON_PRICING_MODELS_KEY, ()))
+    except ValidationError:
+        return ()
+
+
+def _transcription_addon_cost(response: object, custom_llm_provider: str | None, duration: float) -> float:
+    from litellm.llms.openai.cost_calculation import cost_per_second as openai_cost_per_second
+
+    return sum(
+        (
+            openai_cost_per_second(model=addon, custom_llm_provider=custom_llm_provider, duration=duration)[0]
+            for addon in _transcription_addon_pricing_models_of(response)
+            if _raw_cost_map_entry(addon) is not None
+        ),
+        0.0,
+    )
 
 
 OCRPricingField = Literal["ocr_cost_per_page", "ocr_cost_per_credit", "annotation_cost_per_page"]
@@ -786,10 +808,14 @@ def cost_per_token(
         )
         from litellm.llms.openai.cost_calculation import cost_per_second as openai_cost_per_second
 
-        return openai_cost_per_second(
+        transcription_prompt_cost, transcription_completion_cost = openai_cost_per_second(
             model=model_without_prefix,
             custom_llm_provider=transcription_provider,
             duration=billed_duration,
+        )
+        return (
+            transcription_prompt_cost + _transcription_addon_cost(response, transcription_provider, billed_duration),
+            transcription_completion_cost,
         )
     elif call_type == "search" or call_type == "asearch":
         # Search providers use per-query pricing
