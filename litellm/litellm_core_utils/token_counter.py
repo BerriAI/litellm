@@ -1103,7 +1103,7 @@ def _count_function_call_tokens(
                 "function" not in fields and "custom" not in fields
             ):
                 raise ValueError(f"Unsupported tool call {tool_call} must contain a function or custom key")
-            total += count_function(_tool_call_text(fields))
+            total += sum(count_function(text) for text in _tool_call_texts(fields) if text)
         return total
     if key == "function_call":
         if not isinstance(value, Mapping):
@@ -1122,13 +1122,15 @@ def _tool_call_fields(value: object) -> _ToolCallFields | None:
     return value if has_attributes(value, _ToolCallFields, "get", "__contains__") else None
 
 
-def _tool_call_text(tool_call: _ToolCallFields) -> str:
-    is_custom: Final = is_custom_tool_fields(tool_call.get("type"), tool_call.get("function"), tool_call.get("custom"))
-    payload: Final = tool_call.get("custom" if is_custom else "function")
+def _payload_text(payload: object, text_key: str) -> str:
     fields: Final = _tool_call_fields(payload)
     if fields is None:
         return "" if payload is None else str(payload)
-    return str(fields.get("input" if is_custom else "arguments", ""))
+    return str(fields.get(text_key, ""))
+
+
+def _tool_call_texts(tool_call: _ToolCallFields) -> tuple[str, str]:
+    return _payload_text(tool_call.get("function"), "arguments"), _payload_text(tool_call.get("custom"), "input")
 
 
 def _count_messages(

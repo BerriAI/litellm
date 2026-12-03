@@ -12,6 +12,7 @@ from openai.types.responses.input_token_count_params import InputTokenCountParam
 from pydantic import JsonValue, TypeAdapter, ValidationError
 from typing_extensions import ReadOnly, TypedDict
 
+from litellm.litellm_core_utils.attribute_shapes import has_attributes
 from litellm.litellm_core_utils.core_helpers import as_str_mapping, iter_items, require_attributes
 from litellm.litellm_core_utils.prompt_templates.common_utils import (
     convert_custom_tool_format_to_responses_shape,
@@ -97,23 +98,19 @@ def _assistant_tool_calls(messages: Sequence[Mapping[str, object]]) -> Iterable[
             yield from (_field_reader(tool_call) for tool_call in iter_items(tool_calls))
 
 
+def _payload_name_and_text(payload: object, text_key: str) -> tuple[object, object]:
+    if has_attributes(payload, _FieldReader, "get"):
+        return payload.get("name", ""), payload.get(text_key, "")
+    return "", "" if payload is None else str(payload)
+
+
 def _responses_tool_call_item(tool_call: _FieldReader) -> Mapping[str, object]:
     call_id: Final = tool_call.get("id", "")
     if _is_custom_tool_call(tool_call):
-        custom: Final = _field_reader(tool_call.get("custom") or {})
-        return {
-            "type": "custom_tool_call",
-            "call_id": call_id,
-            "name": custom.get("name", ""),
-            "input": custom.get("input", ""),
-        }
-    function: Final = _field_reader(tool_call.get("function") or {})
-    return {
-        "type": "function_call",
-        "call_id": call_id,
-        "name": function.get("name", ""),
-        "arguments": function.get("arguments", ""),
-    }
+        custom_name, tool_input = _payload_name_and_text(tool_call.get("custom"), "input")
+        return {"type": "custom_tool_call", "call_id": call_id, "name": custom_name, "input": tool_input}
+    function_name, arguments = _payload_name_and_text(tool_call.get("function"), "arguments")
+    return {"type": "function_call", "call_id": call_id, "name": function_name, "arguments": arguments}
 
 
 def _responses_custom_tool(custom: Mapping[str, object]) -> Mapping[str, object]:

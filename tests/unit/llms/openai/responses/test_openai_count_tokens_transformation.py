@@ -323,6 +323,37 @@ def test_messages_to_responses_input_maps_a_call_carrying_a_function_payload_to_
     ]
 
 
+@pytest.mark.parametrize(
+    ("tool_call", "expected_item"),
+    (
+        (
+            {"id": "call_fn", "type": "custom", "custom": "print(2+3)"},
+            {"type": "custom_tool_call", "call_id": "call_fn", "name": "", "input": "print(2+3)"},
+        ),
+        (
+            {"id": "call_fn", "type": "function", "function": "print(2+3)"},
+            {"type": "function_call", "call_id": "call_fn", "name": "", "arguments": "print(2+3)"},
+        ),
+        (
+            {"id": "call_fn", "type": "custom", "function": {}, "custom": {"name": "lookup", "input": "print(2+3)"}},
+            {"type": "custom_tool_call", "call_id": "call_fn", "name": "lookup", "input": "print(2+3)"},
+        ),
+    ),
+    ids=("plain-text-custom", "plain-text-function", "custom-typed-empty-function"),
+)
+def test_messages_to_responses_input_keeps_the_text_of_a_tool_call_payload(
+    tool_call: dict[str, object], expected_item: dict[str, object]
+):
+    input_items, _ = OpenAICountTokensConfig.messages_to_responses_input(
+        [
+            {"role": "user", "content": "Run it"},
+            {"role": "assistant", "content": None, "tool_calls": [tool_call]},
+        ]
+    )
+
+    assert input_items[1:] == [expected_item]
+
+
 def test_transform_custom_tool_uses_the_flat_responses_shape():
     tool: Final = {
         "type": "custom",

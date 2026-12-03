@@ -1495,9 +1495,7 @@ def is_custom_tool_call_dict(tool_call: Mapping[str, Any]) -> bool:
 
 
 def is_custom_tool_fields(tool_type: object, function: object, custom: object) -> bool:
-    return (
-        tool_type != "function" and function is None and is_custom_tool_call_dict({"type": tool_type, "custom": custom})
-    )
+    return tool_type != "function" and not function and is_custom_tool_call_dict({"type": tool_type, "custom": custom})
 
 
 def chat_completion_tool_call_from_dict(

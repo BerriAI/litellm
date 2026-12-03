@@ -491,6 +491,26 @@ def test_token_counter_counts_a_plain_text_tool_call_payload_by_its_text(text_ca
     )
 
 
+_CUSTOM_CALL: Final = {"id": "call_1", "type": "custom", "custom": {"name": "code_exec", "input": _CUSTOM_CODE}}
+
+
+@pytest.mark.parametrize(
+    "call_with_custom_input",
+    (
+        {**_CUSTOM_CALL, "function": {}},
+        {**_CUSTOM_CALL, "type": "function"},
+        {**_CUSTOM_CALL, "function": {"name": "code_exec", "arguments": "{}"}},
+    ),
+    ids=("custom-typed-empty-function", "function-typed-custom-only", "custom-typed-short-function"),
+)
+def test_token_counter_counts_the_custom_input_of_a_call_whatever_else_it_carries(
+    call_with_custom_input: dict[str, object],
+):
+    assert token_counter(model="gpt-4o", messages=_tool_call_turn(call_with_custom_input)) >= token_counter(
+        model="gpt-4o", messages=_tool_call_turn(_CUSTOM_CALL)
+    )
+
+
 @pytest.mark.parametrize(
     ("sdk_call", "dict_call"),
     (
