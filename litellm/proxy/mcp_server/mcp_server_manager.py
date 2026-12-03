@@ -20,11 +20,12 @@ from collections.abc import (
     Callable,
     Container,
     Iterable,
+    Iterator,
     Mapping,
     MutableMapping,
     Sequence,
 )
-from contextlib import AbstractAsyncContextManager, ExitStack, asynccontextmanager, nullcontext
+from contextlib import AbstractAsyncContextManager, ExitStack, asynccontextmanager, contextmanager, nullcontext
 from dataclasses import dataclass, replace
 from functools import lru_cache, partial
 from itertools import chain, groupby
@@ -125,6 +126,7 @@ from litellm.proxy.mcp_server.faults.list_outcomes import (
 )
 from litellm.proxy.mcp_server.interactions import bind_target
 from litellm.proxy.mcp_server.legacy_callbacks import get_scope_response, has_active_mcp_request_context
+from litellm.proxy.mcp_server.lens import LENS_MCP_ID, configured_lens_server
 from litellm.proxy.mcp_server.mcp_debug import describe_upstream_http_failure, record_auth_resolution
 from litellm.proxy.mcp_server.oauth2_token_cache import (
     MCPPerUserTokenCache,
@@ -2739,6 +2741,24 @@ class MCPServerManager:
         """
         return self.catalog.registry()
 
+    @contextmanager
+    def lens_server(self) -> Iterator[None]:
+        server: Final = configured_lens_server()
+        if server is None:
+            yield
+            return
+        if self.get_mcp_server_by_identifier(server.name) or self.get_mcp_server_by_id(server.server_id):
+            verbose_logger.warning("Skipping built-in Lens MCP server because its name or ID is already in use")
+            yield
+            return
+        self.assign_unique_short_prefix(server)
+        self.config_mcp_servers[server.server_id] = server
+        try:
+            yield
+        finally:
+            self.config_mcp_servers.pop(server.server_id, None)
+            self.invalidate_server_definition_caches(server.server_id)
+
     @property
     def tool_name_to_mcp_server_name_mapping(
         self,
@@ -4925,6 +4945,8 @@ class MCPServerManager:
         fetch: Callable[[], Awaitable[_UpstreamToolListing]],
         use_cache: bool,
     ) -> _UpstreamToolListing:
+        if server.server_id == LENS_MCP_ID:
+            return await fetch()
         if not use_cache or (params is not None and params.cursor is not None):
             return await fetch()
 
@@ -6802,6 +6824,8 @@ class MCPServerManager:
             ),
             None,
         )
+        if mcp_server.server_id == LENS_MCP_ID:
+            return None
         if (
             not has_active_mcp_request_context()
             or gateway_session_id is None
@@ -7645,7 +7669,7 @@ class MCPServerManager:
         Note: This now handles prefixed tool names
         """
         for server in self.get_registry().values():
-            if self.oauth_discovery_slot(server.server_id) is not None:
+            if server.server_id == LENS_MCP_ID or self.oauth_discovery_slot(server.server_id) is not None:
                 continue
             if server.needs_user_oauth_token:
                 # Skip OAuth2 servers that rely on user-provided tokens
