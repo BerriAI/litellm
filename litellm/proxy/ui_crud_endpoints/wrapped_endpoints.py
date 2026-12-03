@@ -14,6 +14,7 @@ from fastapi import APIRouter, Depends, HTTPException, Query, Response
 from pydantic import ConfigDict, TypeAdapter
 from redis.exceptions import RedisError
 
+from litellm._internal_context import service_target
 from litellm._logging import verbose_proxy_logger
 from litellm.caching.in_memory_cache import InMemoryCache
 from litellm.caching.redis_cache import RedisCache, RedisCircuitBreakerOpenError
@@ -96,6 +97,7 @@ _REFRESH_SECONDS: Final = 240
 _REDIS_SECONDS: Final = 0.5
 _PREPARING: Final = '{"status":"preparing"}'
 _PARTIAL: Final = '{"status":"partial"}'
+_WRAPPED_SUMMARY_TARGET: Final = "wrapped_summary"
 _WEEKDAYS: Final = ("Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday")
 
 
@@ -341,8 +343,9 @@ def _cache_scope() -> str:
 
 async def _cached_summary(database: PrismaClient, key: str, redis: RedisCache | None) -> str | None:
     if redis is not None:
-        async with timeout(_REDIS_SECONDS):
-            body: Final = await _redis_store(redis).async_get_cache(key, raise_on_error=True)
+        with service_target(_WRAPPED_SUMMARY_TARGET):
+            async with timeout(_REDIS_SECONDS):
+                body: Final = await _redis_store(redis).async_get_cache(key, raise_on_error=True)
         return body if isinstance(body, str) else None
     value: Final = _SUMMARY_CACHE.get_cache(key)
     return value.json_body if isinstance(value, _CachedSummary) and value.database() is database else None
@@ -378,8 +381,9 @@ async def _publish_summary(database: PrismaClient, year: int, key: str, redis: R
     if redis is None:
         _SUMMARY_CACHE.set_cache(key, _CachedSummary(database=ref(database), json_body=body), ttl=ttl, replace_ttl=True)
     else:
-        async with timeout(_REDIS_SECONDS):
-            await _redis_store(redis).async_set_cache(key, body, ttl=ttl)
+        with service_target(_WRAPPED_SUMMARY_TARGET):
+            async with timeout(_REDIS_SECONDS):
+                await _redis_store(redis).async_set_cache(key, body, ttl=ttl)
 
 
 def _log_failed_refresh(task: Task[None]) -> None:
