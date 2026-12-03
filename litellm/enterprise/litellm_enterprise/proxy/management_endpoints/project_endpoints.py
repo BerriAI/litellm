@@ -35,6 +35,7 @@ from litellm.proxy.management.users.service import org_admin_org_ids
 from litellm.proxy.management_endpoints.common_utils import _set_object_metadata_field
 from litellm.proxy.management_endpoints.team_admin_field_permissions import team_admin_may_manage_projects
 from litellm.proxy.management_helpers.batch_allocation_guard import reject_batch_allocations_over_proxy_pools
+from litellm.proxy.management_helpers.customer_hierarchy import BUDGET_REFERENCE_FIELDS
 from litellm.proxy.management_helpers.model_quota_policy import (
     ENFORCE_PROJECT_MODEL_QUOTA_SETTING,
     REQUIRE_BOTH_LIMITS,
@@ -45,6 +46,7 @@ from litellm.proxy.management_helpers.model_quota_policy import (
     router_model_routes,
 )
 from litellm.proxy.management_helpers.utils import (
+    budget_is_named_as_default,
     management_endpoint_wrapper,
     validate_scalar_budget_attachment,
 )
@@ -423,6 +425,46 @@ def _raise_on_missing_project_model_quota_on_update(
             "error": f"models would be left on the project without a positive rpm/tpm quota: {describe_missing_quota(missing)}. Set a positive value for each listed limit."
         },
     )
+
+
+_BUDGET_ROW: Final = TypeAdapter(dict[str, object])
+_UNCOPIED_BUDGET_COLUMNS: Final = frozenset(
+    {"budget_id", "name", "created_at", "updated_at", "created_by", "updated_by", "budget_reset_count"}
+)
+
+
+async def _budget_has_other_references(prisma_client: PrismaClient, budget_id: str, project_id: str) -> bool:
+    held_only_by_project: Final = await _budget_table(prisma_client).count(
+        where={
+            "budget_id": budget_id,
+            "projects": {"every": {"project_id": project_id}},
+            **{field: {"none": {}} for field in BUDGET_REFERENCE_FIELDS if field != "projects"},
+        }
+    )
+    return held_only_by_project == 0 or await budget_is_named_as_default(prisma_client.db, budget_id)
+
+
+async def _copy_budget_for_project(
+    prisma_client: PrismaClient,
+    shared_budget_id: str,
+    requested: Mapping[str, object],
+    budget_updates: Mapping[str, object],
+    actor: str,
+) -> str | None:
+    """Create the project's own copy of a shared budget row with the edit applied, or None when nothing changes."""
+    shared_row: Final = await _budget_table(prisma_client).find_unique(where={"budget_id": shared_budget_id})
+    shared: Final = _BUDGET_ROW.validate_python(record_to_dict(shared_row)) if shared_row is not None else {}
+    if all(shared.get(field) == requested.get(field) for field in budget_updates):
+        return None
+    carried: Final = {
+        column: value
+        for column, value in shared.items()
+        if value is not None and column not in _UNCOPIED_BUDGET_COLUMNS and column not in BUDGET_REFERENCE_FIELDS
+    }
+    copied: Final = await _budget_table(prisma_client).create(
+        data={**_jsonified(prisma_client, carried), **budget_updates, "created_by": actor, "updated_by": actor}
+    )
+    return copied.budget_id
 
 
 async def _create_budget_for_project(
@@ -981,13 +1023,18 @@ async def update_project(
                     )
 
         if budget_updates and target_budget_id:
-            await _budget_table(prisma_client).update(
-                where={"budget_id": target_budget_id},
-                data={
-                    **budget_updates,
-                    "updated_by": user_api_key_dict.user_id or litellm_proxy_admin_name,
-                },
-            )
+            budget_actor: Final = user_api_key_dict.user_id or litellm_proxy_admin_name
+            if await _budget_has_other_references(prisma_client, target_budget_id, data.project_id):
+                own_budget_id: Final = await _copy_budget_for_project(
+                    prisma_client, target_budget_id, data.model_dump(exclude_none=True), budget_updates, budget_actor
+                )
+                if own_budget_id is not None:
+                    update_data["budget_id"] = own_budget_id
+            else:
+                await _budget_table(prisma_client).update(
+                    where={"budget_id": target_budget_id},
+                    data={**budget_updates, "updated_by": budget_actor},
+                )
             # Remove budget fields from project update
             for field in budget_updates.keys():
                 update_data.pop(field, None)
