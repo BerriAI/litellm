@@ -502,9 +502,9 @@ from litellm.proxy.auth.auth_utils import (
     model_name_holds_a_newline,
     warn_once_if_custom_auth_skips_common_checks,
 )
-from litellm.proxy.auth.connected_app_admission import ConnectedAppBoundary
+from litellm.proxy.auth.connected_app_admission import ConnectedAdmissionError, ConnectedAppBoundary
 from litellm.proxy.auth.connected_app_browser import router as connected_app_protocol_router
-from litellm.proxy.auth.connected_app_oauth import initialize_local_qualification
+from litellm.proxy.auth.connected_app_oauth import initialize_local_qualification, resource_error
 from litellm.proxy.auth.fallback_budget import RouterFallbackBudgetCheck, router_fallback_budget_check
 from litellm.proxy.auth.fallback_model_access import router_fallback_access_check
 from litellm.proxy.auth.fallback_rate_limit import RouterFallbackRateLimitCheck
@@ -2586,6 +2586,12 @@ else:
 
 class UserAPIKeyCacheTTLEnum(enum.Enum):
     in_memory_cache_ttl = 60  # 1 min ttl ## configure via `general_settings::user_api_key_cache_ttl: <your-value>`
+
+
+@app.exception_handler(ConnectedAdmissionError)
+async def connected_admission_exception_handler(request: Request, exc: ConnectedAdmissionError) -> Response:
+    _close_dangling_otel_server_span(request, exc.status, exc=exc)
+    return resource_error(request, exc.error, exc.status, exc.challenge)
 
 
 @app.exception_handler(ProxyException)
@@ -13054,6 +13060,11 @@ async def model_list(
                     called directly.
     """
     global llm_model_list, general_settings, llm_router, prisma_client, user_api_key_cache, proxy_logging_obj
+
+    if request is not None and getattr(request.state, "connected_app_decision", None) is not None:
+        from litellm.proxy.auth.connected_app_models import connected_models_list
+
+        return await connected_models_list(request, llm_router)
 
     settings: Final = cast(dict[str, object], general_settings)  # any-ok: legacy settings
     include_wildcard_routes: Final = (

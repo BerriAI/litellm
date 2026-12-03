@@ -288,7 +288,13 @@ async def test_user_reservation_includes_each_window_only_when_user_budget_appli
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("member", [None, ConnectedLimits(max_budget=7, spend=3)])
+@pytest.mark.parametrize(
+    "member",
+    [
+        None,
+        ConnectedLimits(max_budget=5, spend=3, budget_duration="1d", rollover_max_budget=8, rollover_credit=2),
+    ],
+)
 async def test_connected_reservation_uses_only_primary_context_limits(member: ConnectedLimits | None) -> None:
     cache: Final = UserApiKeyCache()
     policy: Final = ConnectedModelPolicy(

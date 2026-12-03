@@ -1,11 +1,12 @@
 from dataclasses import dataclass, field
+from datetime import datetime, timezone
 from hashlib import sha256
 from json import dumps
 from typing import TYPE_CHECKING, Final
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator
 
-from litellm.models.budget import BudgetLimits
+from litellm.models.budget import BudgetLimits, active_rollover_credit
 from litellm.proxy.db.connected_apps import ConnectedAppPolicyUnavailable
 
 if TYPE_CHECKING:
@@ -22,6 +23,11 @@ class ConnectedLimits(BaseModel):
     models: tuple[str, ...] = ()
     spend: float = 0
     max_budget: float | None = None
+    budget_duration: str | None = None
+    rollover_max_budget: float | None = None
+    rollover_credit: float | None = None
+    temp_budget_increase: float | None = None
+    temp_budget_expiry: datetime | None = None
     rpm_limit: int | None = None
     tpm_limit: int | None = None
     tpd_limit: int | None = None
@@ -35,6 +41,18 @@ class ConnectedLimits(BaseModel):
     @classmethod
     def normalize_missing_models(cls, value: object) -> object:
         return () if value is None else value
+
+    def effective_max_budget(self, now: datetime) -> float | None:
+        if self.max_budget is None:
+            return None
+        credit = active_rollover_credit(
+            self.max_budget, self.rollover_max_budget, self.budget_duration, self.rollover_credit
+        )
+        expiry = self.temp_budget_expiry
+        increase = self.temp_budget_increase or 0.0
+        if expiry is None or (expiry if expiry.tzinfo else expiry.replace(tzinfo=timezone.utc)) <= now:
+            increase = 0.0
+        return self.max_budget + (credit or 0.0) + increase
 
 
 class ConnectedModelPolicy(BaseModel):
@@ -113,6 +131,7 @@ async def read_model_policy(tx: "PrismaTransaction", *, user_id: str, team_id: s
                       COALESCE(to_jsonb(b), '{}'::jsonb) || jsonb_build_object(
                           'spend', COALESCE(tm.spend, 0),
                           'models', b.allowed_models,
+                          'rollover_credit', to_jsonb(tm)->'rollover_credit',
                           'max_budget', COALESCE(b.max_budget, default_b.max_budget))
                   END AS member,
                   CASE WHEN o.organization_id IS NOT NULL THEN

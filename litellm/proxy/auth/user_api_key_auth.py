@@ -239,6 +239,7 @@ if TYPE_CHECKING:
     from opentelemetry.trace import Span as _Span
 
     from litellm.proxy.auth.host.python import PythonAuthHost
+    from litellm.proxy.db.connected_app_model_policy import ConnectedModelPolicy
     from litellm.rust_bridge._rust import RustAuthOutcome, RustAuthSettings
 
 try:
@@ -3276,9 +3277,12 @@ async def _reserve_budget_after_common_checks(
     end_user_id: str | None = None,
     end_user_object: LiteLLM_EndUserTable | None = None,
     request: Request | None = None,
+    connected_policy: "ConnectedModelPolicy | None" = None,
 ) -> None:
     user_api_key_auth_obj.budget_reservation = None
-    if not skip_budget_checks and general_settings.get("disable_budget_reservation") is not True:
+    if connected_policy is not None or (
+        not skip_budget_checks and general_settings.get("disable_budget_reservation") is not True
+    ):
         from litellm.proxy.spend_tracking.budget_reservation import (
             reserve_budget_for_request,
         )
@@ -3304,6 +3308,7 @@ async def _reserve_budget_after_common_checks(
             raw_body=await read_raw_json_body(request=request),
             path_params=reservation_path_params,
             request=request,
+            connected_policy=connected_policy,
         )
     if request is not None:
         reservation: Final = user_api_key_auth_obj.budget_reservation
@@ -3725,6 +3730,15 @@ async def user_api_key_auth(
     """
     Parent function to authenticate user api key / jwt token.
     """
+
+    from litellm.proxy.auth.connected_app_admission import is_connected_attempt
+    from litellm.proxy.auth.connected_app_models import authenticate_connected_model
+    from litellm.proxy.proxy_server import general_settings as proxy_general_settings
+
+    configured_header: Final = proxy_general_settings.get("litellm_key_header_name")
+    custom_header: Final = configured_header if isinstance(configured_header, str) else None
+    if is_connected_attempt(request, custom_header):
+        return await authenticate_connected_model(request, custom_header)
 
     # Create the SERVER span and stash it on request.state BEFORE reading the
     # body. _read_request_body can raise ProxyException for malformed JSON;

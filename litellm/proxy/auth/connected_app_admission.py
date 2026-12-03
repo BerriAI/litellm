@@ -9,6 +9,7 @@ from urllib.parse import urlsplit
 from fastapi import Request
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
+from litellm.proxy._types import ProxyException
 from litellm.proxy.auth.auth_utils import get_request_route
 from litellm.proxy.auth.connected_app_oauth import (
     configured_issuer,
@@ -20,6 +21,7 @@ from litellm.proxy.auth.connected_app_proofs import InvalidProof
 from litellm.proxy.db.connected_app_model_policy import ConnectedModelPolicy, read_model_policy, registry_generation
 from litellm.proxy.db.connected_app_tokens import InvalidGrant, check_access_revision, read_access_identity
 from litellm.proxy.db.connected_apps import ConnectedAppPolicyUnavailable
+from litellm.proxy.db.exception_handler import PrismaDBExceptionHandler
 from litellm.types.proxy.auth.special_headers import SpecialHeaders
 
 
@@ -46,6 +48,28 @@ class ConnectedScopeDenied(ValueError):
     def __init__(self, required_scope: str) -> None:
         super().__init__("Connected grant does not cover the requested route")
         self.required_scope = required_scope
+
+
+class ConnectedAdmissionError(ProxyException):
+    def __init__(self, error: str, status: int, challenge: str | None = None) -> None:
+        super().__init__(message=error, type=error, param=None, code=status)
+        self.error = error
+        self.status = status
+        self.challenge = challenge
+
+
+def connected_admission_error(exc: Exception) -> ConnectedAdmissionError | None:
+    if isinstance(exc, ConnectedScopeDenied):
+        return ConnectedAdmissionError(
+            "gateway_permission_denied", 403, f'DPoP error="insufficient_scope", scope="{exc.required_scope}"'
+        )
+    if isinstance(exc, InvalidGrant):
+        return ConnectedAdmissionError("reauthorization_required", 401, 'DPoP error="invalid_token", algs="ES256"')
+    if isinstance(exc, InvalidProof):
+        return ConnectedAdmissionError("invalid_dpop_proof", 401, 'DPoP error="invalid_dpop_proof", algs="ES256"')
+    if isinstance(exc, ConnectedAppPolicyUnavailable) or PrismaDBExceptionHandler.is_database_outage_in_chain(exc):
+        return ConnectedAdmissionError("gateway_policy_unavailable", 503)
+    return None
 
 
 @dataclass(frozen=True, slots=True)
@@ -128,7 +152,7 @@ class ConnectedAppBoundary:
         if protocol and not any(request.headers.getlist(name) for name in carriers):
             await self.app(scope, receive, send)
             return
-        if connected_route(request) is not ConnectedRoute.IDENTITY:
+        if connected_route(request) is None:
             await resource_error(request, "gateway_capability_unsupported", 404)(scope, receive, send)
             return
 

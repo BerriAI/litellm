@@ -160,6 +160,8 @@ from litellm.proxy.auth.auth_checks import (
     tag_max_budget_check_for_tags,
 )
 from litellm.proxy.auth.auth_utils import check_response_size_is_safe, client_side_s3_bucket_check, get_request_route
+from litellm.proxy.auth.connected_app_admission import ConnectedAdmissionError
+from litellm.proxy.auth.connected_app_models import connected_model_processing_request, dispatch_connected_model
 from litellm.proxy.auth.route_checks import RouteChecks
 from litellm.proxy.bug_report_config import build_proxy_bug_report
 from litellm.proxy.common_utils.callback_utils import (
@@ -3505,6 +3507,9 @@ class ProxyBaseLLMRequestProcessing:
         logging_auth: UserAPIKeyAuth | None = None,
     ) -> tuple[dict, LiteLLMLoggingObj]:
         start_time: Final = datetime.now()  # start before calling guardrail hooks
+        connected: Final = getattr(request.state, "connected_app_decision", None) is not None
+        if connected:
+            request = connected_model_processing_request(request)
 
         raw_request_fields: Final = _REQUEST_FIELDS.validate_python(self.data)
         requested_model: Final = raw_request_fields.get("model")
@@ -3571,13 +3576,14 @@ class ProxyBaseLLMRequestProcessing:
         if isinstance(model, str):
             reject_url_valued_destination("model", model)
 
-        self.data["model"] = resolve_inference_model(
-            self.data.get("model"),
-            general_settings,
-            user_model,
-            model,
-            kind="image_edit" if route_type == "aimage_edit" else "completion",
-        )
+        if not connected:
+            self.data["model"] = resolve_inference_model(
+                self.data.get("model"),
+                general_settings,
+                user_model,
+                model,
+                kind="image_edit" if route_type == "aimage_edit" else "completion",
+            )
 
         # override with user settings, these are params passed via cli
         if user_temperature:
@@ -3586,17 +3592,17 @@ class ProxyBaseLLMRequestProcessing:
             self.data["request_timeout"] = user_request_timeout
         if user_max_tokens:
             self.data["max_tokens"] = user_max_tokens
-        if user_api_base:
+        if user_api_base and not connected:
             self.data["api_base"] = user_api_base
 
         ### MODEL ALIAS MAPPING ###
         # check if model name in model alias map
         # get the actual model name
         prepared_model: Final = self.data["model"]
-        if isinstance(prepared_model, str):
+        if isinstance(prepared_model, str) and not connected:
             self.data["model"] = global_then_key_alias_target(prepared_model, user_api_key_dict)
 
-        if llm_router is not None and proxy_config is not None:
+        if llm_router is not None and proxy_config is not None and not connected:
             self.data.update(
                 await hierarchical_router_settings_updates(
                     requested_model=self.data.get("model"),
@@ -4324,12 +4330,16 @@ class ProxyBaseLLMRequestProcessing:
         try:
             ### ROUTE THE REQUEST ###
             # Do not change this - it should be a constant time fetch - ALWAYS
-            llm_call: Final = await route_request(
-                data=self.data,
-                route_type=route_type,
-                llm_router=llm_router,
-                user_model=user_model,
-                user_api_key_dict=user_api_key_dict,
+            llm_call: Final = (
+                dispatch_connected_model(request, self.data, route_type, llm_router)
+                if getattr(request.state, "connected_app_decision", None) is not None
+                else await route_request(
+                    data=self.data,
+                    route_type=route_type,
+                    llm_router=llm_router,
+                    user_model=user_model,
+                    user_api_key_dict=user_api_key_dict,
+                )
             )
             llm_call_task: Final = asyncio.create_task(with_proxy_compaction_executor(llm_call, request))
             try:
@@ -5626,6 +5636,8 @@ class ProxyBaseLLMRequestProcessing:
         version: str | None = None,
     ) -> Never:
         """Raises ProxyException (OpenAI API compatible) if an exception is raised"""
+        if isinstance(e, ConnectedAdmissionError):
+            raise e
         answered: Final = with_openai_overload_status(e) if self.route_type in _OPENAI_OVERLOAD_ROUTE_TYPES else e
         log_llm_api_exception(answered, self.litellm_call_id)
         billing_logging_obj: Final = _REQUEST_FIELDS.validate_python(self.data).get("litellm_logging_obj")

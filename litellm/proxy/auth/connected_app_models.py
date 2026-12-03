@@ -1,0 +1,282 @@
+import asyncio
+from collections.abc import Mapping
+from datetime import datetime, timezone
+from time import monotonic
+from typing import TYPE_CHECKING, Final
+
+from fastapi import HTTPException, Request
+
+import litellm
+from litellm._internal_context import provider_attempt_guard
+from litellm.litellm_core_utils.access_windows import is_window_active
+from litellm.litellm_core_utils.routing_common_utils import resolve_model_group_alias
+from litellm.proxy._types import ProxyException
+from litellm.proxy.auth.auth_checks import check_model_access_helper
+from litellm.proxy.auth.connected_app_admission import (
+    ConnectedAdmissionError,
+    ConnectedDecision,
+    ConnectedRoute,
+    admit_connected_request,
+    connected_admission_error,
+    connected_route,
+)
+from litellm.proxy.auth.connected_app_model_request import (
+    InvalidConnectedModelRequest,
+    validate_connected_model_request,
+)
+from litellm.proxy.auth.connected_app_oauth import connected_execution_enabled
+from litellm.proxy.common_utils.http_parsing_utils import read_request_body, safe_set_request_parsed_body
+from litellm.proxy.db.connected_apps import ConnectedAppPolicyUnavailable
+from litellm.proxy.route_llm_request import route_request
+from litellm.router_strategy.auto_router.auto_router_model_naming import classify_strategy_router_model
+from litellm.types.proxy.auth.user_api_key_auth import UserAPIKeyAuth
+from litellm.types.proxy.auth.user_roles import LitellmUserRoles
+from litellm.types.router import Deployment
+
+if TYPE_CHECKING:
+    from litellm.proxy.db.connected_app_model_policy import ConnectedModelPolicy
+    from litellm.proxy.route_llm_request import RouteType
+
+
+class ConnectedModelDenied(ValueError):
+    pass
+
+
+_RELOAD_TASKS: Final[set[asyncio.Task[object]]] = set()
+
+
+def require_connected_router(decision: ConnectedDecision, router: litellm.Router | None) -> litellm.Router:
+    from litellm.proxy import proxy_server as proxy
+
+    decision.require_unexpired(monotonic())
+    if (
+        router is not None
+        and router is proxy.llm_router
+        and (proxy.proxy_config.loaded_connected_generation(router) == decision.registry_generation)
+    ):
+        return router
+    if not _RELOAD_TASKS and proxy.prisma_client is not None:
+        task = asyncio.create_task(proxy.proxy_config.add_deployment(proxy.prisma_client, proxy.proxy_logging_obj))
+        _RELOAD_TASKS.add(task)
+        task.add_done_callback(_RELOAD_TASKS.discard)
+    raise ConnectedAppPolicyUnavailable("Connected model registry is stale")
+
+
+def model_deployment_allowed(
+    policy: "ConnectedModelPolicy", router: litellm.Router, model: str, deployment: Deployment, *, listing: bool = False
+) -> bool:
+    info = deployment.model_info
+    now = datetime.now(timezone.utc)
+    active_windows = tuple(window for window in info.access_windows or () if is_window_active(window, now))
+    if (
+        deployment.blocked
+        or info.blocked
+        or (listing and info.discoverable is False)
+        or (info.team_id is not None and info.team_id != policy.team_id)
+        or (active_windows and not any(policy.team_id in window.team_ids for window in active_windows))
+        or classify_strategy_router_model(deployment.litellm_params.model) is not None
+    ):
+        return False
+    names = {model, deployment.model_name, info.team_public_model_name or deployment.model_name}
+    restrictions = (
+        policy.user.models
+        if policy.team_id is None
+        else tuple(m for m in policy.user.models if m != "no-default-models"),
+        (*policy.team.models, *policy.access_group_models) if policy.team is not None else (),
+        policy.member.models if policy.member is not None else (),
+        policy.organization.models if policy.organization is not None else (),
+        *policy.object_permission_models,
+    )
+    return all(
+        "no-default-models" not in models
+        and any(check_model_access_helper(name, router, list(models), team_id=policy.team_id) for name in names)
+        for models in restrictions
+    )
+
+
+def resolve_connected_model(
+    policy: "ConnectedModelPolicy", router: litellm.Router, requested: str, *, listing: bool = False
+) -> tuple[str, frozenset[str]]:
+    if not requested or any(marker in requested for marker in ("\n", "\r", ",", "://", "*")):
+        raise ConnectedModelDenied
+    registry = router.registry()
+    alias = policy.aliases.get(requested, requested)
+    global_target = litellm.model_alias_map.get(alias, alias)
+    model = resolve_model_group_alias(registry.aliases(), global_target) or global_target
+    ids = registry.names(model, kind="route_candidates", team_id=policy.team_id)
+    if not ids or any(
+        (deployment := registry.deployment(deployment_id)) is None
+        or not model_deployment_allowed(policy, router, model, deployment, listing=listing)
+        for deployment_id in ids
+    ):
+        raise ConnectedModelDenied
+    return model, ids
+
+
+def connected_model_auth(policy: "ConnectedModelPolicy", route: str) -> UserAPIKeyAuth:
+    team, member, org = policy.team, policy.member, policy.organization
+    return UserAPIKeyAuth(
+        user_id=policy.user_id,
+        user_role=LitellmUserRoles.INTERNAL_USER,
+        team_id=policy.team_id,
+        org_id=policy.organization_id,
+        request_route=route,
+        user_rpm_limit=policy.user.rpm_limit,
+        user_tpm_limit=policy.user.tpm_limit,
+        team_rpm_limit=team.rpm_limit if team else None,
+        team_tpm_limit=team.tpm_limit if team else None,
+        team_tpd_limit=team.tpd_limit if team else None,
+        team_member_rpm_limit=member.rpm_limit if member else None,
+        team_member_tpm_limit=member.tpm_limit if member else None,
+        organization_rpm_limit=org.rpm_limit if org else None,
+        organization_tpm_limit=org.tpm_limit if org else None,
+    )
+
+
+def connected_model_processing_request(request: Request) -> Request:
+    headers = [(name, value) for name, value in request.headers.raw if name.lower() in (b"content-type", b"accept")]
+    scope = {**request.scope, "headers": headers}
+    return Request(scope, request.receive)
+
+
+async def authenticate_connected_model(request: Request, custom_header: str | None) -> UserAPIKeyAuth:
+    try:
+        return await _authenticate_connected_model(request, custom_header)
+    except InvalidConnectedModelRequest as exc:
+        raise ConnectedAdmissionError("invalid_request", 400) from exc
+    except ConnectedModelDenied as exc:
+        raise ConnectedAdmissionError("gateway_permission_denied", 403) from exc
+    except litellm.BudgetExceededError as exc:
+        raise ConnectedAdmissionError("rate_limit_exceeded", 429) from exc
+    except HTTPException as exc:
+        if exc.status_code in (404, 429, 503):
+            code = {
+                404: "gateway_capability_unsupported",
+                429: "rate_limit_exceeded",
+                503: "gateway_policy_unavailable",
+            }
+            raise ConnectedAdmissionError(code[exc.status_code], exc.status_code) from exc
+        raise
+    except Exception as exc:
+        error = connected_admission_error(exc)
+        if error is not None:
+            raise error from exc
+        raise
+
+
+async def _authenticate_connected_model(request: Request, custom_header: str | None) -> UserAPIKeyAuth:
+    from litellm.proxy import proxy_server as proxy
+    from litellm.proxy.auth.user_api_key_auth import _reserve_budget_after_common_checks
+
+    route = connected_route(request)
+    if route not in (ConnectedRoute.MODELS, ConnectedRoute.CHAT, ConnectedRoute.RESPONSES, ConnectedRoute.COMPACT):
+        raise HTTPException(404)
+    if not connected_execution_enabled():
+        raise HTTPException(404)
+    if request.query_params:
+        raise InvalidConnectedModelRequest("Connected model routes do not accept query overrides")
+    decision = await admit_connected_request(request, route, custom_header)
+    policy = decision.model_policy
+    if policy is None:
+        raise ConnectedAppPolicyUnavailable("Missing connected model policy")
+    router = require_connected_router(decision, proxy.llm_router)
+    auth = connected_model_auth(policy, route.value[1])
+    if route is ConnectedRoute.MODELS:
+        return auth
+    try:
+        body = validate_connected_model_request(route, await read_request_body(request))
+    except ProxyException as exc:
+        raise InvalidConnectedModelRequest("Invalid connected model request body") from exc
+    requested = body["model"]
+    if not isinstance(requested, str):
+        raise InvalidConnectedModelRequest("Missing connected model")
+    model, ids = resolve_connected_model(policy, router, requested)
+    body.update(model=model, disable_fallbacks=True, num_retries=0)
+    request.state.connected_model = model
+    request.state.connected_deployment_ids = ids
+    safe_set_request_parsed_body(request, body)
+    await _reserve_budget_after_common_checks(
+        request_data=body,
+        route=route.value[1],
+        llm_router=router,
+        user_api_key_auth_obj=auth,
+        team_object=None,
+        user_object=None,
+        prisma_client=proxy.prisma_client,
+        user_api_key_cache=proxy.user_api_key_cache,
+        proxy_logging_obj=proxy.proxy_logging_obj,
+        skip_budget_checks=False,
+        general_settings=proxy.general_settings,
+        request=request,
+        connected_policy=policy,
+    )
+    return auth
+
+
+async def connected_models_list(request: Request, router: litellm.Router | None) -> Mapping[str, object]:
+    from litellm.proxy.utils import create_model_info_response
+
+    decision: ConnectedDecision = request.state.connected_app_decision
+    router = await verify_connected_model_dispatch(request, router)
+    policy = decision.model_policy
+    if policy is None:
+        raise ConnectedAppPolicyUnavailable("Missing connected model policy")
+    registry = router.registry()
+    listing = []
+    public_aliases = {
+        name for name, alias in registry.aliases().items() if not isinstance(alias, Mapping) or not alias.get("hidden")
+    }
+    for name in sorted(set(registry.names(team_id=policy.team_id)) | policy.aliases.keys() | public_aliases):
+        try:
+            resolve_connected_model(policy, router, name, listing=True)
+        except ConnectedModelDenied:
+            continue
+        listing.append(create_model_info_response(name, "openai"))
+    return {"object": "list", "data": listing}
+
+
+async def verify_connected_model_dispatch(request: Request, router: litellm.Router | None) -> litellm.Router:
+    decision: ConnectedDecision = request.state.connected_app_decision
+    try:
+        await decision.verify_current()
+        return require_connected_router(decision, router)
+    except Exception as exc:
+        error = connected_admission_error(exc)
+        if error is not None:
+            raise error from exc
+        raise
+
+
+async def dispatch_connected_model(
+    request: Request, data: dict[str, object], route_type: "RouteType", router: litellm.Router | None
+) -> object:
+    active_router = await verify_connected_model_dispatch(request, router)
+    decision: ConnectedDecision = request.state.connected_app_decision
+    if decision.model_policy is None:
+        raise ConnectedAdmissionError("gateway_policy_unavailable", 503)
+    policy = decision.model_policy
+    model: str = request.state.connected_model
+    deployment_ids: frozenset[str] = request.state.connected_deployment_ids
+    if data.get("model") != model or any(key in data for key in ("api_key", "api_base", "custom_llm_provider")):
+        raise ConnectedAdmissionError("gateway_permission_denied", 403)
+
+    async def guard(deployment_id: object) -> None:
+        await verify_connected_model_dispatch(request, active_router)
+        if not isinstance(deployment_id, str) or deployment_id not in deployment_ids:
+            raise ConnectedAdmissionError("gateway_permission_denied", 403)
+        deployment = active_router.registry().deployment(deployment_id)
+        if deployment is None or not model_deployment_allowed(policy, active_router, model, deployment):
+            raise ConnectedAdmissionError("gateway_permission_denied", 403)
+
+    token = provider_attempt_guard.set(guard)
+    try:
+        call = await route_request(
+            data={**data, "disable_fallbacks": True, "num_retries": 0, "caching": False},
+            route_type=route_type,
+            llm_router=active_router,
+            user_model=None,
+            connected_router_only=True,
+        )
+        return await call
+    finally:
+        provider_attempt_guard.reset(token)

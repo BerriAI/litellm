@@ -39,6 +39,10 @@ async def with_proxy_compaction_executor(call: Awaitable[_ResultT], request: Req
     async def execute(
         protocol: Literal["chat", "messages"], payload: Mapping[str, object], parent_model: str | None = None
     ) -> Mapping[str, object]:
+        if getattr(request.state, "connected_app_decision", None) is not None:
+            from litellm.proxy.auth.connected_app_admission import ConnectedAdmissionError
+
+            raise ConnectedAdmissionError("gateway_permission_denied", 403)
         logging_disabled: Final = initialize_standard_callback_dynamic_params().get("turn_off_message_logging") is True
 
         async def dispatch() -> Mapping[str, object]:

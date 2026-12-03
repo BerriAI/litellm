@@ -46,6 +46,9 @@ _resent_on: Final[ContextVar[Callable[[Exception], bool] | None]] = ContextVar("
 _nested_tool_call_failure: Final[ContextVar[bool]] = ContextVar("nested_tool_call_failure", default=False)
 
 _request_parent_otel_span: Final[ContextVar[Span | None]] = ContextVar("request_parent_otel_span", default=None)
+provider_attempt_guard: Final[ContextVar[Callable[[object], Awaitable[None]] | None]] = ContextVar(
+    "provider_attempt_guard", default=None
+)
 
 
 @contextmanager

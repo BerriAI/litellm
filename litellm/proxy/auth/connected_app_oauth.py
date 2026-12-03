@@ -60,6 +60,12 @@ def feature_enabled() -> bool:
     return general_settings.get("enable_connected_apps") is True
 
 
+def connected_execution_enabled() -> bool:
+    return feature_enabled() and (
+        RELEASE_GATES_PASSED or (_qualification_issuer is not None and configured_issuer() == _qualification_issuer)
+    )
+
+
 def configured_issuer() -> str:
     from litellm.proxy.mcp_server.oauth_utils import configured_proxy_base_url
 
