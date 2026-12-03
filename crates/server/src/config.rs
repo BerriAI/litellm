@@ -58,6 +58,7 @@ use litellm_domain::session::limits::SessionLimits;
 use litellm_infra_a2a::A2aLimits;
 use litellm_infra_catalog::remote::{RefreshSourceConfig, RemoteCatalogSource, RetryPolicy};
 use litellm_infra_guardrails_local::cel::PolicyCelConfig;
+use litellm_infra_http::record::{ExchangeRecorder, RecordConfig};
 use litellm_infra_http::{HttpClients, HttpConfig, OrgHostnameTargets, UrlPolicy};
 use litellm_infra_postgres::billing::BillingConfig;
 use litellm_infra_postgres::durability::Durability;
@@ -362,7 +363,7 @@ impl BootstrapConfig {
                 "`refuse` requires http.proxy",
             ));
         }
-        HttpClients::new(HttpConfig {
+        let clients = HttpClients::new(HttpConfig {
             connect_timeout: http.connect_timeout.unwrap_or(defaults.connect_timeout),
             request_timeout: http.request_timeout.unwrap_or(defaults.request_timeout),
             proxy: http.proxy.clone(),
@@ -370,7 +371,13 @@ impl BootstrapConfig {
             user_agent: http.user_agent.clone().unwrap_or(defaults.user_agent),
             ..defaults
         })
-        .map_err(|error| invalid("http", error))
+        .map_err(|error| invalid("http", error))?;
+        Ok(match http.record_dir() {
+            Some(dir) => clients.with_recorder(ExchangeRecorder::new(RecordConfig {
+                dir: dir.to_path_buf(),
+            })),
+            None => clients,
+        })
     }
 
     /// The remote catalog source when refreshing is enabled (design §8.8: off by default).
@@ -479,12 +486,7 @@ impl BootstrapConfig {
         self.public_catalog.check()?;
         self.oauth.check()?;
         self.router.check()?;
-        if self.http.record.is_some() {
-            return Err(invalid(
-                "http.record",
-                "provider exchange recording is not wired into the adapters yet",
-            ));
-        }
+        self.http.check_record()?;
         self.check_pre_dispatch()?;
         self.check_egress()?;
         self.integrations.check()?;
@@ -1899,8 +1901,8 @@ impl<'de> Deserialize<'de> for Cidr {
 #[derive(Debug, Default, Deserialize)]
 #[serde(deny_unknown_fields, default)]
 pub(crate) struct HttpSection {
-    /// Recording is not wired into the provider adapters yet, so configuring it is refused.
-    record: Option<toml::Table>,
+    /// Provider exchange recording (design D22); absent means off.
+    record: Option<RecordSection>,
     #[serde(deserialize_with = "de_opt_duration")]
     connect_timeout: Option<Duration>,
     #[serde(deserialize_with = "de_opt_duration")]
@@ -1909,6 +1911,14 @@ pub(crate) struct HttpSection {
     proxy: Option<Url>,
     user_agent: Option<String>,
     egress: EgressSection,
+}
+
+/// `[http.record]`: where the exchanges of every provider attempt are written. The files carry the
+/// outbound request and the upstream answer, credentials redacted at capture.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RecordSection {
+    dir: PathBuf,
 }
 
 /// `[http.egress]`: how organization deployments leave the gateway (E-T5-2).
@@ -2109,6 +2119,21 @@ fn de_opt_http_url<'de, D: Deserializer<'de>>(d: D) -> Result<Option<Url>, D::Er
 }
 
 impl HttpSection {
+    /// `[http.record] dir` may not be empty: the recorder would write into the working directory.
+    fn check_record(&self) -> Result<(), ConfigError> {
+        match &self.record {
+            Some(record) if record.dir.as_os_str().is_empty() => {
+                Err(invalid("http.record.dir", "must not be empty"))
+            }
+            _ => Ok(()),
+        }
+    }
+
+    /// The directory provider exchanges are recorded into; `None` while recording is off.
+    pub(crate) fn record_dir(&self) -> Option<&Path> {
+        self.record.as_ref().map(|record| record.dir.as_path())
+    }
+
     /// The connect timeout of the clients and of the WebSocket dialers.
     pub(crate) fn connect_timeout(&self) -> Duration {
         self.connect_timeout

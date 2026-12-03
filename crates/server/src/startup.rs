@@ -571,6 +571,9 @@ enum Startup {
     Interrupted(&'static str),
 }
 
+/// How often the notice that provider exchanges are recorded repeats.
+const EXCHANGE_RECORDING_NOTICE_EVERY: Duration = Duration::from_secs(3600);
+
 /// Reported name of a background task that panicked and is not one of the supervised loops.
 const UNNAMED_TASK: &str = "background_task";
 
@@ -896,6 +899,7 @@ async fn start(
     check_disabled_providers(cfg, &providers.registry, &boot.aliases)?;
     let search_providers = p9_wiring::search_providers(&providers.registry);
     spec_reload_loop(&boot, attestations, life.tasks());
+    exchange_recording_notice(&boot, life.tasks());
     model_info_loop(
         cfg,
         role,
@@ -2918,6 +2922,32 @@ fn spec_reload_loop(boot: &Bootstrap, attestations: PgSpecAttestationRepo, tasks
         attestations,
         stop.clone(),
     ));
+}
+
+/// While `[http.record]` is on, a WARN at start and every hour after it: the recorded files hold
+/// request and response bodies, so an instance left recording is not quiet (design D22).
+fn exchange_recording_notice(boot: &Bootstrap, tasks: Tasks<'_>) {
+    let Some(dir) = boot.loaded.config.http.record_dir() else {
+        return;
+    };
+    let dir = dir.to_path_buf();
+    let Tasks { stop, set } = tasks;
+    let stop = stop.clone();
+    set.spawn(async move {
+        let mut ticker = tokio::time::interval(EXCHANGE_RECORDING_NOTICE_EVERY);
+        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        loop {
+            tokio::select! {
+                () = stop.cancelled() => return,
+                _ = ticker.tick() => {}
+            }
+            tracing::warn!(
+                event = "exchange_recording_on",
+                dir = %dir.display(),
+                "provider exchanges are being recorded: request and response bodies are written to disk"
+            );
+        }
+    });
 }
 
 /// The upstream model info refresh (a local loop of every instance that serves requests, D35).

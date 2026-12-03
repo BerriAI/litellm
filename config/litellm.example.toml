@@ -312,6 +312,11 @@ request_timeout = "600s"
 # Outbound proxy; credentials must not be embedded in the URL. Optional.
 # proxy = "http://proxy.example.com:3128"
 # user_agent = "litellm-rust/0.1.0"                    # optional; defaults to the binary version
+# Provider exchange recording (off by default). Every provider attempt of a request writes
+# exchange-<request_id>-<attempt_index>.json and .frames here, credentials redacted at capture.
+# The server logs a WARN at start and every hour while this is set.
+# [http.record]
+# dir = "dist/recordings"
 
 [http.egress]
 # Internal networks that gateway-wide deployments may reach (an Ollama on the LAN); every other

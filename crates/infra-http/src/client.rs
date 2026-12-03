@@ -20,7 +20,9 @@ use url::{Host, Url};
 use crate::error::{HttpError, PolicyViolation, chain_message, from_reqwest};
 use crate::k8s::{HickoryResolver, K8sDiscovery, K8sObserver, PinnedResolver};
 use crate::policy::UrlPolicy;
-use crate::record::{AttemptRecording, FrameRecorder, record_failure, tee_frames};
+use crate::record::{
+    AttemptRecording, AttemptTag, ExchangeRecorder, FrameRecorder, record_failure, tee_frames,
+};
 use crate::resolver::{NameResolver, PolicyResolver, SystemResolver};
 use crate::upload::UploadBody;
 
@@ -301,6 +303,7 @@ pub struct HttpClients {
     cache: moka::sync::Cache<CacheKey, OutboundClient>,
     k8s: K8sDiscovery,
     k8s_pools: moka::sync::Cache<DeploymentId, K8sPoolSlot>,
+    recorder: Option<ExchangeRecorder>,
 }
 
 impl fmt::Debug for HttpClients {
@@ -361,6 +364,7 @@ impl HttpClients {
             cache: moka::sync::Cache::new(capacity),
             k8s: K8sDiscovery::new(k8s_resolver),
             k8s_pools,
+            recorder: None,
         })
     }
 
@@ -369,6 +373,20 @@ impl HttpClients {
     pub fn with_k8s_observer(mut self, observer: Arc<dyn K8sObserver>) -> Self {
         self.k8s = self.k8s.with_observer(observer);
         self
+    }
+
+    /// The same clients, with provider exchanges written by `recorder` (off by default). Clones
+    /// made before this call do not record.
+    pub fn with_recorder(mut self, recorder: ExchangeRecorder) -> Self {
+        self.recorder = Some(recorder);
+        self
+    }
+
+    /// The recording of one attempt; `None` while recording is off.
+    pub fn recording(&self, attempt: AttemptTag) -> Option<AttemptRecording> {
+        self.recorder
+            .as_ref()
+            .map(|recorder| recorder.attach(attempt))
     }
 
     /// Pod discovery and selection of K8s Service endpoints.
