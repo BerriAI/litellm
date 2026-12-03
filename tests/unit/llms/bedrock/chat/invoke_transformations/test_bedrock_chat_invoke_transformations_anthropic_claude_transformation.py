@@ -2474,6 +2474,7 @@ def test_bedrock_invoke_claude_default_max_tokens_reads_an_inference_profile_arn
 
 BEDROCK_OPUS_41_BASE_ID: Final = "anthropic.claude-opus-4-1-20250805-v1:0"
 CONTEXT_WINDOW_CLAMP_BETA: Final = "model-context-window-exceeded-2025-08-26"
+INTERLEAVED_THINKING_BETA: Final = "interleaved-thinking-2025-05-14"
 
 
 @pytest.mark.usefixtures("local_model_cost_map", "local_beta_headers_config")
@@ -2576,6 +2577,50 @@ def test_bedrock_invoke_claude_skips_the_clamp_beta_when_extra_body_sets_max_tok
     request_body: Final = json.loads(requests[0].content)
     assert (CONTEXT_WINDOW_CLAMP_BETA in request_body.get("anthropic_beta", [])) is clamps, request_body
     assert {**request_body, **extra_body} == request_body, "extra_body fields should reach Bedrock top level"
+
+
+@pytest.mark.usefixtures("local_beta_headers_config")
+@pytest.mark.parametrize(
+    ("body_betas", "extra_body", "expected_betas"),
+    [
+        pytest.param(
+            [INTERLEAVED_THINKING_BETA], {}, [INTERLEAVED_THINKING_BETA, CONTEXT_WINDOW_CLAMP_BETA], id="body_beta"
+        ),
+        pytest.param(
+            None,
+            {"anthropic_beta": [INTERLEAVED_THINKING_BETA]},
+            [INTERLEAVED_THINKING_BETA, CONTEXT_WINDOW_CLAMP_BETA],
+            id="extra_body_beta",
+        ),
+        pytest.param(
+            None,
+            {"anthropic_beta": [INTERLEAVED_THINKING_BETA], "max_tokens": 1024},
+            [INTERLEAVED_THINKING_BETA],
+            id="extra_body_beta_and_max_tokens",
+        ),
+        pytest.param(
+            [INTERLEAVED_THINKING_BETA],
+            {"max_tokens": 1024},
+            [INTERLEAVED_THINKING_BETA],
+            id="body_beta_and_extra_body_max_tokens",
+        ),
+    ],
+)
+def test_bedrock_invoke_claude_keeps_the_callers_betas_beside_the_clamp_beta(
+    local_model_cost_map: None,
+    body_betas: list[str] | None,
+    extra_body: dict[str, object],
+    expected_betas: list[str],
+) -> None:
+    requests: Final = _bedrock_invoke_claude_with_extra_body(
+        extra_body,
+        drop_params=False,
+        model=f"us.{BEDROCK_OPUS_41_BASE_ID}",
+        max_tokens=None,
+        anthropic_beta=body_betas,
+    )
+
+    assert json.loads(requests[0].content).get("anthropic_beta") == expected_betas
 
 
 @pytest.mark.usefixtures("local_beta_headers_config")
@@ -2683,6 +2728,7 @@ def _bedrock_invoke_claude_with_extra_body(
     drop_params: bool,
     model: str = "us.anthropic.claude-sonnet-5",
     max_tokens: int | None = 16,
+    anthropic_beta: list[str] | None = None,
 ) -> tuple[httpx.Request, ...]:
     captured_requests: Final[list[httpx.Request]] = []
 
@@ -2711,6 +2757,7 @@ def _bedrock_invoke_claude_with_extra_body(
             aws_region_name="us-east-1",
             client=client,
             **({} if max_tokens is None else {"max_tokens": max_tokens}),
+            **({} if anthropic_beta is None else {"anthropic_beta": anthropic_beta}),
             drop_params=drop_params,
             extra_body=dict(extra_body) if isinstance(extra_body, Mapping) else extra_body,
         )
