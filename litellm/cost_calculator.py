@@ -478,6 +478,178 @@ def _per_second_pricing_cost_from_info(
     return resolved_cost_per_second * seconds, 0.0
 
 
+def _vertex_ai_cost_per_token(
+    model: str,
+    call_type: CallTypesLiteral,
+    usage_block: Usage,
+    prompt_characters: int | None,
+    completion_characters: int | None,
+    service_tier: str | None,
+    vertex_location: str | None,
+) -> tuple[float, float] | None:
+    from litellm.llms.vertex_ai.cost_calculator import cost_per_character as google_cost_per_character
+    from litellm.llms.vertex_ai.cost_calculator import cost_per_token as google_cost_per_token
+    from litellm.llms.vertex_ai.cost_calculator import cost_router as google_cost_router
+
+    cost_router: Final = google_cost_router(model=model, custom_llm_provider="vertex_ai", call_type=call_type)
+    if cost_router == "cost_per_character":
+        return google_cost_per_character(
+            model=model,
+            custom_llm_provider="vertex_ai",
+            prompt_characters=prompt_characters,
+            completion_characters=completion_characters,
+            usage=usage_block,
+            service_tier=service_tier,
+            vertex_location=vertex_location,
+        )
+    if cost_router == "cost_per_token":
+        return google_cost_per_token(
+            model=model,
+            custom_llm_provider="vertex_ai",
+            usage=usage_block,
+            service_tier=service_tier,
+            vertex_location=vertex_location,
+        )
+    return None
+
+
+def _bedrock_cost_per_token(
+    model: str, usage_block: Usage, service_tier: str | None, bedrock_model_info: ModelInfo | None
+) -> tuple[float, float]:
+    resolved_bedrock_info: Final = bedrock_model_info or _bedrock_pricing_info(model, None, "bedrock", False)
+    if resolved_bedrock_info is not None:
+        return generic_cost_per_token(
+            model=model,
+            usage=usage_block,
+            custom_llm_provider="bedrock",
+            service_tier=service_tier,
+            model_info=resolved_bedrock_info,
+        )
+    from litellm.llms.bedrock.cost_calculation import cost_per_token as bedrock_cost_per_token
+
+    return bedrock_cost_per_token(model=model, usage=usage_block, service_tier=service_tier)
+
+
+def _usage_priced_provider_cost_per_token(
+    model: str, custom_llm_provider: str | None, usage_block: Usage, service_tier: str | None
+) -> tuple[float, float] | None:
+    if custom_llm_provider == "anthropic":
+        from litellm.llms.anthropic.cost_calculation import cost_per_token as anthropic_cost_per_token
+
+        return anthropic_cost_per_token(model=model, usage=usage_block, service_tier=service_tier)
+    if custom_llm_provider == "databricks":
+        from litellm.llms.databricks.cost_calculator import cost_per_token as databricks_cost_per_token
+
+        return databricks_cost_per_token(model=model, usage=usage_block, service_tier=service_tier)
+    if custom_llm_provider == "gemini":
+        from litellm.llms.gemini.cost_calculator import cost_per_token as gemini_cost_per_token
+
+        return gemini_cost_per_token(model=model, usage=usage_block, service_tier=service_tier)
+    if custom_llm_provider == "fireworks_ai":
+        from litellm.llms.fireworks_ai.cost_calculator import cost_per_token as fireworks_ai_cost_per_token
+
+        return fireworks_ai_cost_per_token(model=model, usage=usage_block)
+    if custom_llm_provider == "deepseek":
+        from litellm.llms.deepseek.cost_calculator import cost_per_token as deepseek_cost_per_token
+
+        return deepseek_cost_per_token(model=model, usage=usage_block)
+    if custom_llm_provider == "tencent":
+        from litellm.llms.tencent.cost_calculator import cost_per_token as tencent_cost_per_token
+
+        return tencent_cost_per_token(model=model, usage=usage_block)
+    if custom_llm_provider == "perplexity":
+        from litellm.llms.perplexity.cost_calculator import cost_per_token as perplexity_cost_per_token
+
+        return perplexity_cost_per_token(model=model, usage=usage_block)
+    if custom_llm_provider == "xai":
+        from litellm.llms.xai.cost_calculator import cost_per_token as xai_cost_per_token
+
+        return xai_cost_per_token(model=model, usage=usage_block)
+    if custom_llm_provider == "lemonade":
+        from litellm.llms.lemonade.cost_calculator import cost_per_token as lemonade_cost_per_token
+
+        return lemonade_cost_per_token(model=model, usage=usage_block)
+    return None
+
+
+def _provider_cost_per_token(
+    *,
+    model: str,
+    model_without_prefix: str,
+    request_model: str | None,
+    custom_llm_provider: str,
+    call_type: CallTypesLiteral,
+    usage_block: Usage,
+    prompt_characters: int | None,
+    completion_characters: int | None,
+    response_time_ms: float | None,
+    service_tier: str | None,
+    data_residency: str | None,
+    vertex_location: str | None,
+    bedrock_model_info: ModelInfo | None,
+    api_base: str | None,
+    api_key: str | None,
+) -> tuple[float, float] | None:
+    if custom_llm_provider == "vertex_ai":
+        return _vertex_ai_cost_per_token(
+            model_without_prefix,
+            call_type,
+            usage_block,
+            prompt_characters,
+            completion_characters,
+            service_tier,
+            vertex_location,
+        )
+    if custom_llm_provider == "bedrock":
+        return _bedrock_cost_per_token(model, usage_block, service_tier, bedrock_model_info)
+    if custom_llm_provider == "openai":
+        from litellm.llms.openai.cost_calculation import cost_per_token as openai_cost_per_token
+
+        return openai_cost_per_token(
+            model=model,
+            usage=usage_block,
+            service_tier=service_tier,
+            data_residency=data_residency,
+        )
+    if custom_llm_provider == "azure":
+        from litellm.llms.azure.cost_calculation import cost_per_token as azure_openai_cost_per_token
+
+        return azure_openai_cost_per_token(
+            model=model,
+            usage=usage_block,
+            response_time_ms=response_time_ms,
+            service_tier=service_tier,
+        )
+    if custom_llm_provider == "azure_ai":
+        from litellm.llms.azure_ai.cost_calculator import cost_per_token as azure_ai_cost_per_token
+
+        return azure_ai_cost_per_token(
+            model=model,
+            usage=usage_block,
+            response_time_ms=response_time_ms,
+            request_model=request_model,
+            service_tier=service_tier,
+        )
+    if custom_llm_provider in ("dashscope", "qwencloud", "qwen_ai_platform"):
+        from litellm.llms.dashscope.cost_calculator import cost_per_token as dashscope_cost_per_token
+
+        return dashscope_cost_per_token(model=model, usage=usage_block, custom_llm_provider=custom_llm_provider)
+    if (
+        provider_cost := _usage_priced_provider_cost_per_token(model, custom_llm_provider, usage_block, service_tier)
+    ) is not None:
+        return provider_cost
+    if _has_token_or_tiered_pricing(cached_model_info_for_call(model, custom_llm_provider, api_base, api_key)):
+        return generic_cost_per_token(
+            model=model,
+            usage=usage_block,
+            custom_llm_provider=custom_llm_provider,
+            service_tier=service_tier,
+            data_residency=data_residency,
+        )
+    verbose_logger.debug("No per-token, tiered, or per-second pricing for model=%s; cost is 0", model)
+    return 0.0, 0.0
+
+
 def cost_per_token(
     model: str = "",
     prompt_tokens: int = 0,
@@ -536,7 +708,6 @@ def cost_per_token(
     Returns:
         tuple: A tuple containing the cost in USD dollars for prompt tokens and completion tokens, respectively.
     """
-
     if model is None:
         raise Exception("Invalid arg. Model cannot be none.")
 
@@ -843,129 +1014,23 @@ def cost_per_token(
         )
     ) is not None:
         return per_second_cost
-    elif custom_llm_provider == "vertex_ai":
-        from litellm.llms.vertex_ai.cost_calculator import cost_per_character as google_cost_per_character
-        from litellm.llms.vertex_ai.cost_calculator import cost_per_token as google_cost_per_token
-        from litellm.llms.vertex_ai.cost_calculator import cost_router as google_cost_router
-
-        cost_router: Final = google_cost_router(
-            model=model_without_prefix,
-            custom_llm_provider=custom_llm_provider,
-            call_type=call_type,
-        )
-        if cost_router == "cost_per_character":
-            return google_cost_per_character(
-                model=model_without_prefix,
-                custom_llm_provider=custom_llm_provider,
-                prompt_characters=prompt_characters,
-                completion_characters=completion_characters,
-                usage=usage_block,
-                service_tier=service_tier,
-                vertex_location=vertex_location,
-            )
-        elif cost_router == "cost_per_token":
-            return google_cost_per_token(
-                model=model_without_prefix,
-                custom_llm_provider=custom_llm_provider,
-                usage=usage_block,
-                service_tier=service_tier,
-                vertex_location=vertex_location,
-            )
-    elif custom_llm_provider == "anthropic":
-        from litellm.llms.anthropic.cost_calculation import cost_per_token as anthropic_cost_per_token
-
-        return anthropic_cost_per_token(model=model, usage=usage_block, service_tier=service_tier)
-    elif custom_llm_provider == "bedrock":
-        resolved_bedrock_info: Final = bedrock_model_info or _bedrock_pricing_info(model, None, "bedrock", False)
-        if resolved_bedrock_info is not None:
-            return generic_cost_per_token(
-                model=model,
-                usage=usage_block,
-                custom_llm_provider="bedrock",
-                service_tier=service_tier,
-                model_info=resolved_bedrock_info,
-            )
-        from litellm.llms.bedrock.cost_calculation import cost_per_token as bedrock_cost_per_token
-
-        return bedrock_cost_per_token(model=model, usage=usage_block, service_tier=service_tier)
-    elif custom_llm_provider == "openai":
-        from litellm.llms.openai.cost_calculation import cost_per_token as openai_cost_per_token
-
-        return openai_cost_per_token(
-            model=model,
-            usage=usage_block,
-            service_tier=service_tier,
-            data_residency=data_residency,
-        )
-    elif custom_llm_provider == "databricks":
-        from litellm.llms.databricks.cost_calculator import cost_per_token as databricks_cost_per_token
-
-        return databricks_cost_per_token(model=model, usage=usage_block, service_tier=service_tier)
-    elif custom_llm_provider == "fireworks_ai":
-        from litellm.llms.fireworks_ai.cost_calculator import cost_per_token as fireworks_ai_cost_per_token
-
-        return fireworks_ai_cost_per_token(model=model, usage=usage_block)
-    elif custom_llm_provider == "azure":
-        from litellm.llms.azure.cost_calculation import cost_per_token as azure_openai_cost_per_token
-
-        return azure_openai_cost_per_token(
-            model=model,
-            usage=usage_block,
-            response_time_ms=response_time_ms,
-            service_tier=service_tier,
-        )
-    elif custom_llm_provider == "gemini":
-        from litellm.llms.gemini.cost_calculator import cost_per_token as gemini_cost_per_token
-
-        return gemini_cost_per_token(model=model, usage=usage_block, service_tier=service_tier)
-    elif custom_llm_provider == "deepseek":
-        from litellm.llms.deepseek.cost_calculator import cost_per_token as deepseek_cost_per_token
-
-        return deepseek_cost_per_token(model=model, usage=usage_block)
-    elif custom_llm_provider == "tencent":
-        from litellm.llms.tencent.cost_calculator import cost_per_token as tencent_cost_per_token
-
-        return tencent_cost_per_token(model=model, usage=usage_block)
-    elif custom_llm_provider == "perplexity":
-        from litellm.llms.perplexity.cost_calculator import cost_per_token as perplexity_cost_per_token
-
-        return perplexity_cost_per_token(model=model, usage=usage_block)
-    elif custom_llm_provider == "xai":
-        from litellm.llms.xai.cost_calculator import cost_per_token as xai_cost_per_token
-
-        return xai_cost_per_token(model=model, usage=usage_block)
-    elif custom_llm_provider == "lemonade":
-        from litellm.llms.lemonade.cost_calculator import cost_per_token as lemonade_cost_per_token
-
-        return lemonade_cost_per_token(model=model, usage=usage_block)
-    elif custom_llm_provider in ("dashscope", "qwencloud", "qwen_ai_platform"):
-        from litellm.llms.dashscope.cost_calculator import (
-            cost_per_token as dashscope_cost_per_token,
-        )
-
-        return dashscope_cost_per_token(model=model, usage=usage_block, custom_llm_provider=custom_llm_provider)
-    elif custom_llm_provider == "azure_ai":
-        from litellm.llms.azure_ai.cost_calculator import cost_per_token as azure_ai_cost_per_token
-
-        return azure_ai_cost_per_token(
-            model=model,
-            usage=usage_block,
-            response_time_ms=response_time_ms,
-            request_model=request_model,
-            service_tier=service_tier,
-        )
-    else:
-        model_info: Final = cached_model_info_for_call(model, custom_llm_provider, api_base, api_key)
-        if _has_token_or_tiered_pricing(model_info):
-            return generic_cost_per_token(
-                model=model,
-                usage=usage_block,
-                custom_llm_provider=custom_llm_provider,
-                service_tier=service_tier,
-                data_residency=data_residency,
-            )
-        verbose_logger.debug("No per-token, tiered, or per-second pricing for model=%s; cost is 0", model)
-        return 0.0, 0.0
+    return _provider_cost_per_token(
+        model=model,
+        model_without_prefix=model_without_prefix,
+        request_model=request_model,
+        custom_llm_provider=custom_llm_provider,
+        call_type=call_type,
+        usage_block=usage_block,
+        prompt_characters=prompt_characters,
+        completion_characters=completion_characters,
+        response_time_ms=response_time_ms,
+        service_tier=service_tier,
+        data_residency=data_residency,
+        vertex_location=vertex_location,
+        bedrock_model_info=bedrock_model_info,
+        api_base=api_base,
+        api_key=api_key,
+    )
 
 
 def get_replicate_completion_pricing(completion_response: dict, total_time: float = 0.0):
@@ -1193,7 +1258,6 @@ def select_model_name_for_cost_calc(
     3. If completion response has model set return that, unless only the requested model's cost-map row has rates
     4. Check if model is passed in return that
     """
-
     return_model: str | None = None
     custom_llm_provider = _get_provider_for_cost_calc(model=model, custom_llm_provider=custom_llm_provider)
 
@@ -2235,6 +2299,283 @@ def store_receipt_breakdown(
     )
 
 
+def _search_response_cost(
+    model: str,
+    custom_llm_provider: str | None,
+    completion_response: object,
+    optional_params: Mapping[str, object] | None,
+    configured_cost_per_query: float | None,
+    region_name: object,
+    litellm_logging_obj: LitellmLoggingObject | None,
+    service_tier: str | None,
+    data_residency: str | None,
+) -> float:
+    from litellm.search import search_provider_cost_per_query
+
+    query: Final = optional_params.get("query") if optional_params is not None else None
+    number_of_queries: Final = len(query) if isinstance(query, list) else 1
+    search_model: Final = f"{custom_llm_provider}/search" if custom_llm_provider and "/" not in model else model
+
+    (
+        prompt_cost,
+        completion_cost_result,
+    ) = (
+        (number_of_queries * configured_cost_per_query, 0.0)
+        if configured_cost_per_query is not None
+        else search_provider_cost_per_query(
+            model=search_model,
+            custom_llm_provider=custom_llm_provider,
+            number_of_queries=number_of_queries,
+            optional_params=optional_params,
+            search_response=completion_response if isinstance(completion_response, SearchResponse) else None,
+        )
+    )
+
+    return _adjusted_stored_cost(
+        original_cost=prompt_cost + completion_cost_result,
+        prompt_cost=prompt_cost,
+        completion_cost=completion_cost_result,
+        tool_cost=0.0,
+        additional_costs=None,
+        custom_llm_provider=custom_llm_provider,
+        pricing_provider=custom_llm_provider,
+        model=model,
+        discount_model=model,
+        region_name=region_name if isinstance(region_name, str) else None,
+        litellm_logging_obj=litellm_logging_obj,
+        usage=None,
+        service_tier=service_tier,
+        data_residency=data_residency,
+        vertex_location=None,
+        custom_cost_per_token=None,
+        bedrock_model_info=None,
+        api_base=None,
+        api_key=None,
+    )
+
+
+def _rerank_billed_units(completion_response: object) -> RerankBilledUnits | None:
+    if not isinstance(completion_response, RerankResponse):
+        return None
+    billed_units: Final[RerankBilledUnits] = (
+        (completion_response.meta.get("billed_units") or {}) if completion_response.meta is not None else {}
+    )
+    return RerankBilledUnits(
+        search_units=billed_units.get("search_units"),
+        total_tokens=billed_units.get("total_tokens"),
+    )
+
+
+def _model_for_additional_costs(model: str, request_model: str | None, completion_response: object) -> str:
+    if completion_response is None:
+        return model if request_model is None else request_model
+    hidden_params: Final[Mapping[str, object]] = getattr(completion_response, "_hidden_params", None) or {}
+    hidden_model: Final = hidden_params.get("model") or hidden_params.get("litellm_model_name")
+    if isinstance(hidden_model, str) and (
+        request_model is None or "model_router" in hidden_model.lower() or "model-router" in hidden_model.lower()
+    ):
+        return hidden_model
+    return model if request_model is None else request_model
+
+
+def _speech_response_or_none(completion_response: object) -> HttpxBinaryResponseContent | None:
+    return completion_response if isinstance(completion_response, HttpxBinaryResponseContent) else None
+
+
+def _chat_response_characters(completion_response: object) -> int | None:
+    if not isinstance(completion_response, ModelResponse):
+        return None
+    return litellm.utils.count_characters(text=litellm.utils.get_response_string(response_obj=completion_response))
+
+
+def _token_response_cost(
+    *,
+    model: str,
+    call_type: CallTypesLiteral,
+    custom_llm_provider: str | None,
+    completion_response: object,
+    prompt: str,
+    messages: Sequence[object],
+    prompt_tokens: int,
+    completion_tokens: int,
+    cache_creation_input_tokens: int | None,
+    cache_read_input_tokens: int | None,
+    cost_per_token_usage_object: Usage | None,
+    total_time: float | None,
+    region_name: object,
+    custom_cost_per_token: CostPerToken | None,
+    custom_cost_per_second: float | None,
+    requested_model_info_override: ModelInfo | None,
+    custom_pricing: bool | None,
+    explicit_pricing: bool,
+    caller_set_prices: bool,
+    custom_priced_request_model: str | None,
+    is_ai21_catalog_candidate: bool,
+    candidate_pricing_provider: str | None,
+    candidate_request_provider: str | None,
+    standard_built_in_tools_params: StandardBuiltInToolsParams | None,
+    router_model_id: str | None,
+    litellm_logging_obj: LitellmLoggingObject | None,
+    bedrock_model_info: ModelInfo | None,
+    response_api_base: str | None,
+    service_tier: str | None,
+    data_residency: str | None,
+    vertex_location: str | None,
+) -> float:
+    from litellm.llms.azure_ai.cost_calculator import is_azure_model_router as azure_ai_is_model_router_name
+    from litellm.llms.together_ai.cost_calculator import get_model_params_and_category, has_together_registry_pricing
+
+    speech_characters: Final = (
+        _speech_billed_characters(_speech_response_or_none(completion_response), prompt, custom_llm_provider)
+        if call_type in _SPEECH_CALL_TYPES
+        else None
+    )
+    audio_transcription_file_duration: Final = (
+        _transcription_duration_for_cost(completion_response) if call_type in _TRANSCRIPTION_CALL_TYPES else 0.0
+    )
+    rerank_billed_units: Final = _rerank_billed_units(completion_response) if call_type in _RERANK_CALL_TYPES else None
+    billed_completion_tokens: Final = (
+        completion_tokens if rerank_billed_units is None else rerank_billed_units.get("search_units") or 1
+    )
+    response_time_ms: Final = _response_time_ms_for_cost(
+        completion_response=completion_response,
+        litellm_logging_obj=litellm_logging_obj,
+        total_time=total_time,
+    )
+    model_for_discount: Final = custom_priced_request_model or (
+        model.removeprefix("ai21/") if is_ai21_catalog_candidate else model
+    )
+    if (
+        not caller_set_prices
+        and (reported_cost := billed_usage_cost(completion_response, custom_llm_provider)) is not None
+        and not _has_registered_rerank_price(call_type, model, custom_llm_provider)
+    ):
+        return _adjusted_provider_billed_cost(
+            reported_cost=reported_cost,
+            custom_llm_provider=custom_llm_provider,
+            pricing_provider=_pricing_provider_for_cost_candidate(
+                candidate_provider=candidate_pricing_provider,
+                request_provider=candidate_request_provider,
+                current_provider=custom_llm_provider,
+            ),
+            model=model_for_discount,
+            region_name=region_name if isinstance(region_name, str) else None,
+            litellm_logging_obj=litellm_logging_obj,
+            usage=cost_per_token_usage_object,
+            call_type=call_type,
+            service_tier=service_tier,
+            data_residency=data_residency,
+        )
+    is_unregistered_together_model: Final = (
+        "togethercomputer" in model or "together_ai" in model or custom_llm_provider == "together_ai"
+    ) and not has_together_registry_pricing(model, litellm.model_cost)
+    if (
+        not is_unregistered_together_model
+        and (model in litellm.replicate_models or "replicate" in model)
+        and model not in litellm.model_cost
+    ):
+        return get_replicate_completion_pricing(completion_response, response_time_ms)
+    priced_model: Final = (
+        get_model_params_and_category(model, call_type=CallTypes(call_type))
+        if is_unregistered_together_model
+        else model
+    )
+
+    is_vertex_ai: Final = custom_llm_provider == "vertex_ai"
+    prompt_characters: Final = (
+        litellm.utils.count_characters(
+            text=litellm.utils.get_formatted_prompt(data={"messages": messages}, call_type="completion")
+        )
+        if is_vertex_ai and len(messages) > 0
+        else speech_characters
+    )
+    completion_characters: Final = _chat_response_characters(completion_response) if is_vertex_ai else None
+
+    (
+        prompt_tokens_cost_usd_dollar,
+        completion_tokens_cost_usd_dollar,
+    ) = cost_per_token(
+        model=priced_model,
+        prompt_tokens=prompt_tokens or 0,
+        completion_tokens=billed_completion_tokens or 0,
+        custom_llm_provider=_pricing_provider_for_cost_candidate(
+            candidate_provider=candidate_pricing_provider,
+            request_provider=candidate_request_provider,
+            current_provider=custom_llm_provider,
+        ),
+        response_time_ms=response_time_ms,
+        region_name=None if explicit_pricing else region_name,
+        custom_cost_per_second=custom_cost_per_second,
+        custom_cost_per_token=custom_cost_per_token,
+        requested_model_info_override=requested_model_info_override,
+        prompt_characters=prompt_characters,
+        completion_characters=completion_characters,
+        cache_creation_input_tokens=cache_creation_input_tokens,
+        cache_read_input_tokens=cache_read_input_tokens,
+        usage_object=cost_per_token_usage_object,
+        call_type=call_type,
+        audio_transcription_file_duration=audio_transcription_file_duration,
+        rerank_billed_units=rerank_billed_units,
+        service_tier=service_tier,
+        data_residency=data_residency,
+        vertex_location=vertex_location,
+        response=completion_response,
+        custom_model_info=_ocr_model_info(litellm_logging_obj, custom_pricing, router_model_id),
+        bedrock_model_info=bedrock_model_info,
+        api_base=_request_api_base(litellm_logging_obj, response_api_base),
+        api_key=_request_api_key(litellm_logging_obj),
+    )
+
+    additional_costs: Final = (
+        _get_additional_costs(
+            model=_model_for_additional_costs(
+                priced_model, None if litellm_logging_obj is None else litellm_logging_obj.model, completion_response
+            ),
+            custom_llm_provider=custom_llm_provider,
+            prompt_tokens=prompt_tokens or 0,
+            completion_tokens=billed_completion_tokens or 0,
+        )
+        if custom_llm_provider in ("azure_ai", "azure") and not azure_ai_is_model_router_name(priced_model)
+        else None
+    )
+    cost_for_built_in_tools: Final = StandardBuiltInToolCostTracking.get_cost_for_built_in_tools(
+        model=priced_model,
+        response_object=completion_response,
+        usage=cost_per_token_usage_object,
+        standard_built_in_tools_params=standard_built_in_tools_params,
+        custom_llm_provider=custom_llm_provider,
+    )
+
+    return _adjusted_stored_cost(
+        original_cost=prompt_tokens_cost_usd_dollar
+        + completion_tokens_cost_usd_dollar
+        + cost_for_built_in_tools
+        + (sum(additional_costs.values()) if additional_costs else 0.0),
+        prompt_cost=prompt_tokens_cost_usd_dollar,
+        completion_cost=completion_tokens_cost_usd_dollar,
+        tool_cost=cost_for_built_in_tools,
+        additional_costs=additional_costs,
+        custom_llm_provider=custom_llm_provider,
+        pricing_provider=_pricing_provider_for_cost_candidate(
+            candidate_provider=candidate_pricing_provider,
+            request_provider=candidate_request_provider,
+            current_provider=custom_llm_provider,
+        ),
+        model=priced_model,
+        discount_model=model_for_discount,
+        region_name=region_name if isinstance(region_name, str) else None,
+        litellm_logging_obj=litellm_logging_obj,
+        usage=cost_per_token_usage_object,
+        service_tier=service_tier,
+        data_residency=data_residency,
+        vertex_location=vertex_location,
+        custom_cost_per_token=custom_cost_per_token,
+        bedrock_model_info=bedrock_model_info,
+        api_base=_request_api_base(litellm_logging_obj, response_api_base),
+        api_key=_request_api_key(litellm_logging_obj),
+    )
+
+
 def completion_cost(
     completion_response: object | None = None,
     model: str | None = None,
@@ -2280,9 +2621,6 @@ def completion_cost(
     Raises if no candidate model name resolves to pricing. Register the model via `litellm.register_model`
     or add it to model_prices_and_context_window.json.
     """
-    from litellm.llms.azure_ai.cost_calculator import is_azure_model_router as azure_ai_is_model_router_name
-    from litellm.llms.together_ai.cost_calculator import get_model_params_and_category, has_together_registry_pricing
-
     try:
         response_api_base: Final = _response_api_base(completion_response)
         call_type = infer_call_type(call_type, completion_response) or "completion"
@@ -2331,17 +2669,13 @@ def completion_cost(
 
         # Handle Inputs to completion_cost
         prompt_tokens = 0
-        prompt_characters: int | None = None
         completion_tokens = 0
-        completion_characters: int | None = None
         cache_creation_input_tokens: int | None = None
         cache_read_input_tokens: int | None = None
-        audio_transcription_file_duration: float = 0.0
         provider_usage_object: Final = get_usage_object(completion_response=completion_response)
         cost_per_token_usage_object: Final[Usage | None] = (
             _without_provider_stated_cost(provider_usage_object) if custom_pricing else provider_usage_object
         )
-        rerank_billed_units: RerankBilledUnits | None = None
         if _is_unbilled_anthropic_refusal(completion_response, model, routed_provider, provider_usage_object):
             return 0.0
 
@@ -2442,7 +2776,6 @@ def completion_cost(
         if rust_priced is not None:
             return rust_priced
 
-        priced_response: Final[object] = completion_response
         cost_candidates: Final = (
             *((candidate, request_pricing_provider) for candidate in potential_model_names),
             *(
@@ -2508,8 +2841,6 @@ def completion_cost(
                         _usage = InteractionsUsageObjectTransformation.transform_interactions_usage_object(
                             _usage
                         ).model_dump()
-                    else:
-                        _usage = _usage
 
                     # get input/output tokens from completion_response
                     prompt_tokens = _usage.get("prompt_tokens", 0)
@@ -2579,140 +2910,27 @@ def completion_cost(
                         service_tier=_served_image_service_tier(completion_response, cost_per_token_usage_object),
                         logging_obj=litellm_logging_obj,
                     )
-                elif call_type in _VIDEO_CALL_TYPES:
-                    ### VIDEO GENERATION COST CALCULATION ###
-                    _video_model_info: ModelInfo | None = _deployment_model_info(
-                        litellm_logging_obj, custom_pricing, router_model_id
-                    )
-
-                    _video_usage_obj: object = attribute_or_none(completion_response, "usage")
-                    duration_seconds: float | None = None
-                    video_resolution: str | None = None
-                    provider_reported_cost: float | None = None
-                    if completion_response is not None and _video_usage_obj:
-                        duration_seconds = _VIDEO_USAGE_NUMBER.validate_python(
-                            _video_usage_value(_video_usage_obj, "duration_seconds")
-                        )
-                        provider_reported_cost = _VIDEO_USAGE_NUMBER.validate_python(
-                            _video_usage_value(_video_usage_obj, "provider_reported_cost_usd")
-                        )
-                        if (
-                            video_resolution_value := _video_usage_value(_video_usage_obj, "video_resolution")
-                        ) is not None:
-                            video_resolution = str(video_resolution_value).strip().lower()
-
-                        if _video_model_info is None and provider_reported_cost is not None:
-                            return float(provider_reported_cost)
-
-                        if duration_seconds is not None:
-                            # Calculate cost based on video duration using video-specific cost calculation
-                            from litellm.llms.openai.cost_calculation import (
-                                video_generation_cost,
-                            )
-
-                            return video_generation_cost(
-                                model=model,
-                                duration_seconds=duration_seconds,
-                                custom_llm_provider=custom_llm_provider,
-                                model_info=_video_model_info,
-                                video_resolution=video_resolution,
-                            ) * _video_count(_video_usage_obj) + _video_input_image_cost(
-                                requested_model or model,
-                                custom_llm_provider,
-                                _video_model_info,
-                                getattr(completion_response, "usage", None),
-                            )
-                    # Fallback to default video cost calculation if no duration available
-                    return default_video_cost_calculator(
-                        model=model,
-                        duration_seconds=0.0,  # Default to 0 if no duration available
-                        custom_llm_provider=custom_llm_provider,
-                        model_info=_video_model_info,
-                        video_resolution=video_resolution,
-                    ) * _video_count(_video_usage_obj)
-                elif call_type in _SPEECH_CALL_TYPES:
-                    prompt_characters = _speech_billed_characters(
-                        completion_response if isinstance(completion_response, HttpxBinaryResponseContent) else None,
-                        prompt,
+                if call_type in _VIDEO_CALL_TYPES:
+                    return _video_response_cost(
+                        model,
+                        requested_model,
                         custom_llm_provider,
+                        completion_response,
+                        _deployment_model_info(litellm_logging_obj, custom_pricing, router_model_id),
                     )
-                elif call_type in _TRANSCRIPTION_CALL_TYPES:
-                    audio_transcription_file_duration = _transcription_duration_for_cost(completion_response)
-                elif call_type in _RERANK_CALL_TYPES:
-                    if completion_response is not None and isinstance(completion_response, RerankResponse):
-                        meta_obj = completion_response.meta
-                        if meta_obj is not None:
-                            billed_units: RerankBilledUnits = meta_obj.get("billed_units") or {}
-                        else:
-                            billed_units = {}
-
-                        rerank_billed_units = RerankBilledUnits(
-                            search_units=billed_units.get("search_units"),
-                            total_tokens=billed_units.get("total_tokens"),
-                        )
-
-                        search_units = billed_units.get("search_units") or 1  # cohere charges per request by default.
-                        completion_tokens = search_units
-                elif call_type in _SEARCH_CALL_TYPES:
-                    from litellm.search import search_provider_cost_per_query
-
-                    # Extract number_of_queries from optional_params or default to 1
-                    number_of_queries = 1
-                    if optional_params is not None:
-                        # Check if query is a list (multiple queries)
-                        query = optional_params.get("query")
-                        if isinstance(query, list):
-                            number_of_queries = len(query)
-                        elif query is not None:
-                            number_of_queries = 1
-
-                    search_model = model or ""
-                    if custom_llm_provider and "/" not in search_model:
-                        # If model is like "tavily-search", construct "tavily/search" for cost lookup
-                        search_model = f"{custom_llm_provider}/search"
-
-                    (
-                        prompt_cost,
-                        completion_cost_result,
-                    ) = (
-                        (number_of_queries * configured_cost_per_query, 0.0)
-                        if configured_cost_per_query is not None
-                        else search_provider_cost_per_query(
-                            model=search_model,
-                            custom_llm_provider=custom_llm_provider,
-                            number_of_queries=number_of_queries,
-                            optional_params=optional_params,
-                            search_response=completion_response
-                            if isinstance(completion_response, SearchResponse)
-                            else None,
-                        )
-                    )
-
-                    # Return the total cost (prompt_cost + completion_cost, but for search it's just prompt_cost)
-                    _final_cost = prompt_cost + completion_cost_result
-
-                    return _adjusted_stored_cost(
-                        original_cost=_final_cost,
-                        prompt_cost=prompt_cost,
-                        completion_cost=completion_cost_result,
-                        tool_cost=0.0,
-                        additional_costs=None,
-                        custom_llm_provider=custom_llm_provider,
-                        pricing_provider=custom_llm_provider,
+                if call_type in _SEARCH_CALL_TYPES:
+                    return _search_response_cost(
                         model=model,
-                        discount_model=model,
-                        region_name=region_name if isinstance(region_name, str) else None,
+                        custom_llm_provider=custom_llm_provider,
+                        completion_response=completion_response,
+                        optional_params=optional_params,
+                        configured_cost_per_query=configured_cost_per_query,
+                        region_name=region_name,
                         litellm_logging_obj=litellm_logging_obj,
-                        usage=None,
                         service_tier=service_tier,
                         data_residency=data_residency,
-                        vertex_location=None,
-                        custom_cost_per_token=None,
-                        bedrock_model_info=None,
-                        api_base=None,
-                        api_key=None,
                     )
-                elif call_type == _AREALTIME_CALL_TYPE and isinstance(
+                if call_type == _AREALTIME_CALL_TYPE and isinstance(
                     completion_response, LiteLLMRealtimeStreamLoggingObject
                 ):
                     if cost_per_token_usage_object is None or custom_llm_provider is None:
@@ -2732,170 +2950,44 @@ def completion_cost(
                         ),
                         deployment_models=(priced_base_model, requested_model),
                     )
-                elif call_type == _MCP_CALL_TYPE:
+                if call_type == _MCP_CALL_TYPE:
                     from litellm.proxy.mcp_server.cost_calculator import (
                         MCPCostCalculator,
                     )
 
                     return MCPCostCalculator.calculate_mcp_tool_call_cost(litellm_logging_obj=litellm_logging_obj)
-                response_time_ms = _response_time_ms_for_cost(
-                    completion_response=completion_response,
-                    litellm_logging_obj=litellm_logging_obj,
-                    total_time=total_time,
-                )
-                model_for_discount = custom_priced_request_model or (
-                    model.removeprefix("ai21/") if idx >= len(potential_model_names) else model
-                )
-                if (
-                    not caller_set_prices
-                    and (reported_cost := billed_usage_cost(priced_response, custom_llm_provider)) is not None
-                    and not _has_registered_rerank_price(call_type, model, custom_llm_provider)
-                ):
-                    return _adjusted_provider_billed_cost(
-                        reported_cost=reported_cost,
-                        custom_llm_provider=custom_llm_provider,
-                        pricing_provider=_pricing_provider_for_cost_candidate(
-                            candidate_provider=candidate_pricing_provider,
-                            request_provider=candidate_request_provider,
-                            current_provider=custom_llm_provider,
-                        ),
-                        model=model_for_discount,
-                        region_name=region_name if isinstance(region_name, str) else None,
-                        litellm_logging_obj=litellm_logging_obj,
-                        usage=cost_per_token_usage_object,
-                        call_type=call_type,
-                        service_tier=service_tier,
-                        data_residency=data_residency,
-                    )
-                # Calculate cost based on prompt_tokens, completion_tokens
-                if (
-                    "togethercomputer" in model or "together_ai" in model or custom_llm_provider == "together_ai"
-                ) and not has_together_registry_pricing(model, litellm.model_cost):
-                    model = get_model_params_and_category(model, call_type=CallTypes(call_type))
-
-                # replicate llms are calculate based on time for request running
-                # see https://replicate.com/pricing
-                elif (model in litellm.replicate_models or "replicate" in model) and model not in litellm.model_cost:
-                    # for unmapped replicate model, default to replicate's time tracking logic
-                    return get_replicate_completion_pricing(completion_response, response_time_ms)
-
-                if model is None:
-                    raise _model_is_none_error(f"{completion_response}", litellm_logging_obj)
-
-                if custom_llm_provider is not None and custom_llm_provider == "vertex_ai":
-                    # Calculate the prompt characters + response characters
-                    if len(messages) > 0:
-                        prompt_string = litellm.utils.get_formatted_prompt(
-                            data={"messages": messages}, call_type="completion"
-                        )
-
-                        prompt_characters = litellm.utils.count_characters(text=prompt_string)
-                    if completion_response is not None and isinstance(completion_response, ModelResponse):
-                        completion_string = litellm.utils.get_response_string(response_obj=completion_response)
-                        completion_characters = litellm.utils.count_characters(text=completion_string)
-
-                # Get the original request model for router detection
-                request_model_for_cost = None
-                if litellm_logging_obj is not None:
-                    request_model_for_cost = litellm_logging_obj.model
-
-                (
-                    prompt_tokens_cost_usd_dollar,
-                    completion_tokens_cost_usd_dollar,
-                ) = cost_per_token(
+                return _token_response_cost(
                     model=model,
-                    prompt_tokens=prompt_tokens or 0,
-                    completion_tokens=completion_tokens or 0,
-                    custom_llm_provider=_pricing_provider_for_cost_candidate(
-                        candidate_provider=candidate_pricing_provider,
-                        request_provider=candidate_request_provider,
-                        current_provider=custom_llm_provider,
-                    ),
-                    response_time_ms=response_time_ms,
-                    region_name=None if explicit_pricing else region_name,
-                    custom_cost_per_second=custom_cost_per_second,
-                    custom_cost_per_token=custom_cost_per_token,
-                    requested_model_info_override=requested_model_info_override,
-                    prompt_characters=prompt_characters,
-                    completion_characters=completion_characters,
+                    call_type=call_type,
+                    custom_llm_provider=custom_llm_provider,
+                    completion_response=completion_response,
+                    prompt=prompt,
+                    messages=messages,
+                    prompt_tokens=prompt_tokens,
+                    completion_tokens=completion_tokens,
                     cache_creation_input_tokens=cache_creation_input_tokens,
                     cache_read_input_tokens=cache_read_input_tokens,
-                    usage_object=cost_per_token_usage_object,
-                    call_type=call_type,
-                    audio_transcription_file_duration=audio_transcription_file_duration,
-                    rerank_billed_units=rerank_billed_units,
-                    service_tier=service_tier,
-                    data_residency=data_residency,
-                    vertex_location=vertex_location,
-                    response=completion_response,
-                    custom_model_info=_ocr_model_info(litellm_logging_obj, custom_pricing, router_model_id),
-                    bedrock_model_info=bedrock_model_info,
-                    api_base=_request_api_base(litellm_logging_obj, response_api_base),
-                    api_key=_request_api_key(litellm_logging_obj),
-                )
-
-                # Get additional costs from provider (e.g., routing fees, infrastructure costs)
-                if custom_llm_provider in ("azure_ai", "azure") and not azure_ai_is_model_router_name(model):
-                    model_for_additional_costs = request_model_for_cost
-                    if completion_response is not None:
-                        hidden_params = getattr(completion_response, "_hidden_params", None) or {}
-                        hidden_model = hidden_params.get("model") or hidden_params.get("litellm_model_name")
-                        if (
-                            hidden_model
-                            and (
-                                "model_router" in (hidden_model or "").lower()
-                                or "model-router" in (hidden_model or "").lower()
-                            )
-                            or model_for_additional_costs is None
-                        ):
-                            model_for_additional_costs = hidden_model
-                    if model_for_additional_costs is None:
-                        model_for_additional_costs = model
-                    additional_costs = _get_additional_costs(
-                        model=model_for_additional_costs,
-                        custom_llm_provider=custom_llm_provider,
-                        prompt_tokens=prompt_tokens or 0,
-                        completion_tokens=completion_tokens or 0,
-                    )
-                else:
-                    additional_costs = None
-
-                _final_cost = prompt_tokens_cost_usd_dollar + completion_tokens_cost_usd_dollar
-                cost_for_built_in_tools = StandardBuiltInToolCostTracking.get_cost_for_built_in_tools(
-                    model=model,
-                    response_object=completion_response,
-                    usage=cost_per_token_usage_object,
-                    standard_built_in_tools_params=standard_built_in_tools_params,
-                    custom_llm_provider=custom_llm_provider,
-                )
-                _final_cost += cost_for_built_in_tools
-                if additional_costs:
-                    _final_cost += sum(additional_costs.values())
-
-                return _adjusted_stored_cost(
-                    original_cost=_final_cost,
-                    prompt_cost=prompt_tokens_cost_usd_dollar,
-                    completion_cost=completion_tokens_cost_usd_dollar,
-                    tool_cost=cost_for_built_in_tools,
-                    additional_costs=additional_costs,
-                    custom_llm_provider=custom_llm_provider,
-                    pricing_provider=_pricing_provider_for_cost_candidate(
-                        candidate_provider=candidate_pricing_provider,
-                        request_provider=candidate_request_provider,
-                        current_provider=custom_llm_provider,
-                    ),
-                    model=model,
-                    discount_model=model_for_discount,
-                    region_name=region_name if isinstance(region_name, str) else None,
-                    litellm_logging_obj=litellm_logging_obj,
-                    usage=cost_per_token_usage_object,
-                    service_tier=service_tier,
-                    data_residency=data_residency,
-                    vertex_location=vertex_location,
+                    cost_per_token_usage_object=cost_per_token_usage_object,
+                    total_time=total_time,
+                    region_name=region_name,
                     custom_cost_per_token=custom_cost_per_token,
+                    custom_cost_per_second=custom_cost_per_second,
+                    requested_model_info_override=requested_model_info_override,
+                    custom_pricing=custom_pricing,
+                    explicit_pricing=explicit_pricing,
+                    caller_set_prices=caller_set_prices,
+                    custom_priced_request_model=custom_priced_request_model,
+                    is_ai21_catalog_candidate=idx >= len(potential_model_names),
+                    candidate_pricing_provider=candidate_pricing_provider,
+                    candidate_request_provider=candidate_request_provider,
+                    standard_built_in_tools_params=standard_built_in_tools_params,
+                    router_model_id=router_model_id,
+                    litellm_logging_obj=litellm_logging_obj,
                     bedrock_model_info=bedrock_model_info,
-                    api_base=_request_api_base(litellm_logging_obj, response_api_base),
-                    api_key=_request_api_key(litellm_logging_obj),
+                    response_api_base=response_api_base,
+                    service_tier=service_tier,
+                    data_residency=data_residency,
+                    vertex_location=vertex_location,
                 )
             except Exception as e:
                 verbose_logger.debug(
@@ -3117,6 +3209,55 @@ def _video_input_image_cost(
             return billable_input_images * image_rate if isinstance(image_rate, (int, float)) else 0.0
         case _:
             return 0.0
+
+
+def _video_response_cost(
+    model: str,
+    requested_model: str | None,
+    custom_llm_provider: str | None,
+    completion_response: object,
+    model_info: ModelInfo | None,
+) -> float:
+
+    from litellm.llms.openai.cost_calculation import video_generation_cost
+
+    usage: Final[object] = attribute_or_none(completion_response, "usage")
+    if completion_response is None or not usage:
+        return default_video_cost_calculator(
+            model=model,
+            duration_seconds=0.0,
+            custom_llm_provider=custom_llm_provider,
+            model_info=model_info,
+            video_resolution=None,
+        ) * _video_count(usage)
+    duration_seconds: Final = _VIDEO_USAGE_NUMBER.validate_python(_video_usage_value(usage, "duration_seconds"))
+    provider_reported_cost: Final = _VIDEO_USAGE_NUMBER.validate_python(
+        _video_usage_value(usage, "provider_reported_cost_usd")
+    )
+    resolution_value: Final = _video_usage_value(usage, "video_resolution")
+    video_resolution: Final = str(resolution_value).strip().lower() if resolution_value is not None else None
+    if model_info is None and provider_reported_cost is not None:
+        return float(provider_reported_cost)
+    if duration_seconds is not None:
+        return video_generation_cost(
+            model=model,
+            duration_seconds=duration_seconds,
+            custom_llm_provider=custom_llm_provider,
+            model_info=model_info,
+            video_resolution=video_resolution,
+        ) * _video_count(usage) + _video_input_image_cost(
+            requested_model or model,
+            custom_llm_provider,
+            model_info,
+            getattr(completion_response, "usage", None),
+        )
+    return default_video_cost_calculator(
+        model=model,
+        duration_seconds=0.0,
+        custom_llm_provider=custom_llm_provider,
+        model_info=model_info,
+        video_resolution=video_resolution,
+    ) * _video_count(usage)
 
 
 _LOGGED_LITELLM_PARAMS: Final = TypeAdapter(Mapping[str, object])
@@ -3824,7 +3965,6 @@ def batch_cost_calculator(
             skips the global litellm.get_model_info() lookup so that
             deployment-specific pricing is used.
     """
-
     _, custom_llm_provider, _, _ = litellm.get_llm_provider(model=model, custom_llm_provider=custom_llm_provider)
 
     verbose_logger.debug(
