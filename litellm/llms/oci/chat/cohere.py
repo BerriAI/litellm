@@ -224,11 +224,22 @@ def _resolved_oci_parameter_schema(raw_parameters: dict[str, JsonValue]) -> Json
     return sanitize_oci_schema(resolve_oci_schema_anyof(resolve_oci_schema_refs(raw_parameters)))
 
 
-def _cohere_parameter_definition(param_schema: dict[str, JsonValue], is_required: bool) -> CohereParameterDefinition:
+def _python_type_name(json_type: str) -> str:
+    return OCI_JSON_TO_PYTHON_TYPES.get(json_type, json_type)
+
+
+def _cohere_parameter_type(param_schema: dict[str, JsonValue]) -> str:
     json_type: Final = _json_str(param_schema.get("type")) or "string"
+    if json_type != "array":
+        return _python_type_name(json_type)
+    item_type: Final = _json_str(_json_dict(param_schema.get("items")).get("type")) or "object"
+    return f"List[{_python_type_name(item_type)}]"
+
+
+def _cohere_parameter_definition(param_schema: dict[str, JsonValue], is_required: bool) -> CohereParameterDefinition:
     return CohereParameterDefinition(
         description=enrich_cohere_param_description(_json_str(param_schema.get("description")), param_schema),
-        type=OCI_JSON_TO_PYTHON_TYPES.get(json_type, json_type),
+        type=_cohere_parameter_type(param_schema),
         isRequired=is_required,
     )
 

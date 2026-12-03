@@ -548,7 +548,7 @@ OCI_JSON_TO_PYTHON_TYPES: Final[dict[str, str]] = {
     "number": "float",
     "boolean": "bool",
     "integer": "int",
-    "array": "List",
+    "array": "list",
     "object": "Dict",
     "any": "any",
 }
