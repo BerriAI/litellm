@@ -2029,6 +2029,16 @@ def validate_anthropic_user_profile_id_metadata(
         )
 
 
+def _admin_only_metadata_keys(entity: Literal["key", "team", "project"]) -> tuple[str, ...]:
+    match entity:
+        case "project":
+            return (MODEL_BATCH_ENQUEUED_TOKEN_LIMIT_METADATA_KEY,)
+        case "team":
+            return (*_ADMIN_ONLY_METADATA_KEYS, MODEL_BATCH_ENQUEUED_TOKEN_LIMIT_METADATA_KEY)
+        case "key":
+            return _ADMIN_ONLY_METADATA_KEYS
+
+
 def enforce_batch_limits_are_admin_only(
     data: BatchLimitRequest,
     existing_metadata: Mapping[str, object] | None,
@@ -2042,9 +2052,10 @@ def enforce_batch_limits_are_admin_only(
     own quota, and the S3 bucket list grants access to buckets with the proxy's
     own credentials, and the Anthropic user profile id picks which end user an
     Anthropic safety action applies to. A project only enforces ``model_batch_enqueued_token_limit``,
-    so that is the one key gated there. Gated on the resulting value rather than
-    on presence, so a form resending the stored value stays a no-op. A key or
-    team that sets a non-string Anthropic user profile id answers 400 for every role.
+    so that is the one key gated there, and a team also gates it next to the rest.
+    Gated on the resulting value rather than on presence, so a form resending the
+    stored value stays a no-op. A key or team that sets a non-string Anthropic user
+    profile id answers 400 for every role.
     """
     validate_anthropic_user_profile_id_metadata(data, entity)
     sent_profile_id: Final = data.metadata.get(ANTHROPIC_USER_PROFILE_ID_METADATA_KEY) if data.metadata else None
@@ -2066,9 +2077,7 @@ def enforce_batch_limits_are_admin_only(
     requested: Final[Mapping[str, object]] = (
         (data.metadata or EMPTY_MAPPING) if "metadata" in data.model_fields_set else stored
     )
-    admin_only_keys: Final[tuple[str, ...]] = (
-        (MODEL_BATCH_ENQUEUED_TOKEN_LIMIT_METADATA_KEY,) if entity == "project" else _ADMIN_ONLY_METADATA_KEYS
-    )
+    admin_only_keys: Final[tuple[str, ...]] = _admin_only_metadata_keys(entity)
     changed: Final = next(
         (key for key in admin_only_keys if requested.get(key) != stored.get(key)),
         None,

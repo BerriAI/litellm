@@ -5243,13 +5243,12 @@ def get_optional_params_image_gen(
     optional_params: dict[str, object] = {}
 
     ## raise exception if non-default value passed for non-openai/azure embedding calls
-    def _check_valid_arg(supported_params: Collection[str]):
+    def _check_valid_arg(supported_params: Collection[str], satisfied_params: Collection[str] = ()):
+        can_drop: Final = litellm.drop_params is True or drop_params is True
         if len(non_default_params.keys()) > 0:
             keys: Final = list(non_default_params.keys())
             for k in keys:
-                if (
-                    litellm.drop_params is True or drop_params is True
-                ) and k not in supported_params:  # drop the unsupported non-default values
+                if k in satisfied_params or (can_drop and k not in supported_params):
                     non_default_params.pop(k, None)
                     passed_params.pop(k, None)
                 elif k not in supported_params:
@@ -5261,7 +5260,14 @@ def get_optional_params_image_gen(
 
     if provider_config is not None:
         supported_params = provider_config.get_supported_openai_params(model=model or "")
-        _check_valid_arg(supported_params=supported_params)
+        _check_valid_arg(
+            supported_params=supported_params,
+            satisfied_params=(
+                ("response_format",)
+                if response_format == provider_config.get_native_response_format(model or "")
+                else ()
+            ),
+        )
         optional_params = provider_config.map_openai_params(
             non_default_params=non_default_params,
             optional_params=optional_params,
@@ -8263,6 +8269,7 @@ def _look_up_model_info(
                 supports_adaptive_thinking=_model_info.get("supports_adaptive_thinking", None),
                 supports_legacy_thinking=_model_info.get("supports_legacy_thinking", None),
                 thinking_always_on=_model_info.get("thinking_always_on", None),
+                supports_between_tools_thinking=_model_info.get("supports_between_tools_thinking", None),
                 thinking_on_by_default=_model_info.get("thinking_on_by_default", None),
                 supports_tool_search=_model_info.get("supports_tool_search", None),
                 supports_per_turn_control=_model_info.get("supports_per_turn_control", None),
@@ -10244,7 +10251,7 @@ def last_assistant_with_tool_calls_has_no_thinking_blocks(
 
 def thinking_param_needs_replayed_thinking_blocks(thinking: object) -> bool:
     match thinking:
-        case None | {"type": "adaptive"}:
+        case None | {"type": "adaptive"} | {"type": "between_tools"} | {"type": "disabled"}:
             return False
         case _:
             return True
