@@ -5899,20 +5899,28 @@ def _gemini_stream_cut_after(
 
 
 @pytest.mark.asyncio
-async def test_gemini_stream_reset_after_its_finish_reason_event_ends_with_stop(logging_obj: Logging) -> None:
+async def test_gemini_stream_reset_after_its_finish_reason_event_ends_with_stop(
+    logging_obj: Logging, caplog: pytest.LogCaptureFixture
+) -> None:
     wrapper: Final = _gemini_stream_cut_after((_GEMINI_TEXT_EVENT, _GEMINI_FINISH_EVENT), logging_obj)
-    received: Final = [chunk async for chunk in wrapper]
+    with caplog.at_level(logging.WARNING, logger="LiteLLM"):
+        received: Final = [chunk async for chunk in wrapper]
     assert "".join(c.choices[0].delta.content or "" for c in received if c.choices) == "1\n2\n3"
     assert [c.choices[0].finish_reason for c in received if c.choices and c.choices[0].finish_reason] == ["stop"]
+    assert "gemini stream lost its upstream connection after every choice finished" in caplog.text
 
 
-def test_sync_gemini_stream_closed_after_its_finish_reason_event_ends_with_stop(logging_obj: Logging) -> None:
+def test_sync_gemini_stream_closed_after_its_finish_reason_event_ends_with_stop(
+    logging_obj: Logging, caplog: pytest.LogCaptureFixture
+) -> None:
     wrapper: Final = _gemini_stream_cut_after((_GEMINI_TEXT_EVENT, _GEMINI_FINISH_EVENT), logging_obj, sync_stream=True)
 
-    received: Final = list(wrapper)
+    with caplog.at_level(logging.WARNING, logger="LiteLLM"):
+        received: Final = list(wrapper)
 
     assert "".join(c.choices[0].delta.content or "" for c in received if c.choices) == "1\n2\n3"
     assert [c.choices[0].finish_reason for c in received if c.choices and c.choices[0].finish_reason] == ["stop"]
+    assert "gemini stream lost its upstream connection after every choice finished" in caplog.text
 
 
 _UNFINISHED_GEMINI_STREAMS: Final = (
@@ -5980,6 +5988,101 @@ async def test_gemini_stream_reset_after_both_candidates_finish_ends_cleanly(
 
     choices: Final = tuple(chain.from_iterable(chunk.choices for chunk in received))
     assert {index: "".join(c.delta.content or "" for c in choices if c.index == index) for index in (0, 1)} == contents
+    assert received[-1].choices[0].finish_reason == "stop"
+
+
+_OPENAI_STREAM_REQUEST: Final = httpx.Request("POST", "https://api.openai.com/v1/chat/completions")
+
+
+class _OpenAISseThenConnectionLost(httpx.SyncByteStream, httpx.AsyncByteStream):
+    def __init__(self, chunks: Sequence[Mapping[str, object]]) -> None:
+        self.body: Final = "".join(f"data: {json.dumps(chunk)}\n\n" for chunk in chunks).encode()
+
+    def __iter__(self) -> Iterator[bytes]:
+        yield self.body
+        raise httpx.RemoteProtocolError(
+            "peer closed connection without sending complete message body", request=_OPENAI_STREAM_REQUEST
+        )
+
+    async def __aiter__(self) -> AsyncIterator[bytes]:
+        yield self.body
+        raise httpx.ReadError("Response payload is not completed", request=_OPENAI_STREAM_REQUEST)
+
+
+def _openai_choice_chunk(index: int, content: str | None, finish_reason: str | None) -> Mapping[str, object]:
+    return {
+        "id": "chatcmpl-cut",
+        "object": "chat.completion.chunk",
+        "created": 1,
+        "model": "gpt-5.4-mini",
+        "choices": [{"index": index, "delta": {"content": content}, "finish_reason": finish_reason}],
+    }
+
+
+async def _drain_openai_stream_cut_after(
+    chunks: Sequence[Mapping[str, object]], logging_obj: Logging, sync_stream: bool
+) -> list[ModelResponseStream]:
+    response: Final = httpx.Response(
+        200,
+        headers={"content-type": "text/event-stream"},
+        stream=_OpenAISseThenConnectionLost(chunks),
+        request=_OPENAI_STREAM_REQUEST,
+    )
+    if sync_stream:
+        with OpenAI(api_key="unused") as client:
+            return list(
+                CustomStreamWrapper(
+                    completion_stream=Stream(cast_to=ChatCompletionChunk, response=response, client=client),
+                    model="gpt-5.4-mini",
+                    logging_obj=logging_obj,
+                    custom_llm_provider="openai",
+                )
+            )
+    async with AsyncOpenAI(api_key="unused") as async_client:
+        wrapper: Final = CustomStreamWrapper(
+            completion_stream=AsyncStream(cast_to=ChatCompletionChunk, response=response, client=async_client),
+            model="gpt-5.4-mini",
+            logging_obj=logging_obj,
+            custom_llm_provider="openai",
+        )
+        return [chunk async for chunk in wrapper]
+
+
+_TWO_OPENAI_CHOICES: Final = (_openai_choice_chunk(0, "A", None), _openai_choice_chunk(1, "B", None))
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("sync_stream", [True, False], ids=["sync", "async"])
+@pytest.mark.parametrize(
+    "chunks",
+    [
+        pytest.param((*_TWO_OPENAI_CHOICES, _openai_choice_chunk(0, None, "stop")), id="second-choice-unfinished"),
+        pytest.param(
+            (_openai_choice_chunk(0, "Hello", ""), _openai_choice_chunk(0, " wor", "")), id="empty-finish-reason"
+        ),
+    ],
+)
+async def test_openai_stream_reset_before_every_choice_finishes_still_fails(
+    chunks: Sequence[Mapping[str, object]], sync_stream: bool, logging_obj: Logging
+) -> None:
+    with pytest.raises(MidStreamFallbackError):
+        _ = await _drain_openai_stream_cut_after(chunks, logging_obj, sync_stream)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("sync_stream", [True, False], ids=["sync", "async"])
+async def test_openai_two_choice_stream_reset_after_both_finish_ends_cleanly(
+    sync_stream: bool, logging_obj: Logging
+) -> None:
+    chunks: Final = (*_TWO_OPENAI_CHOICES, _openai_choice_chunk(0, None, "stop"), _openai_choice_chunk(1, None, "stop"))
+
+    received: Final = await _drain_openai_stream_cut_after(chunks, logging_obj, sync_stream)
+
+    choices: Final = tuple(chain.from_iterable(chunk.choices for chunk in received))
+    assert {index: "".join(c.delta.content or "" for c in choices if c.index == index) for index in (0, 1)} == {
+        0: "A",
+        1: "B",
+    }
     assert received[-1].choices[0].finish_reason == "stop"
 
 

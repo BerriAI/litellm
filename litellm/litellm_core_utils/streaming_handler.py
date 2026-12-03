@@ -120,7 +120,8 @@ def _choice_index(choice: object) -> int | None:
 
 
 def _names_a_finish(choice: object) -> bool:
-    return getattr(choice, "finish_reason", None) is not None
+    reason: Final[object] = getattr(choice, "finish_reason", None)
+    return isinstance(reason, str) and bool(reason)
 
 
 def _choice_indices(choices: Iterable[object]) -> frozenset[int]:
@@ -2383,6 +2384,7 @@ class CustomStreamWrapper:
             if not self._upstream_finished_every_choice():
                 await self.aclose()
                 self._log_stream_failure_and_raise(e)
+            self._warn_connection_lost_after_finish(e)
             return await self._finalize_completed_stream(cache_hit=cache_hit)
         except Exception as e:
             await self.aclose()
@@ -2504,8 +2506,16 @@ class CustomStreamWrapper:
         self.finished_choice_indices = self.finished_choice_indices | _choice_indices(filter(_names_a_finish, choices))
 
     def _upstream_finished_every_choice(self) -> bool:
-        return self.received_finish_reason is not None or (
-            bool(self.finished_choice_indices) and self.streamed_choice_indices.issubset(self.finished_choice_indices)
+        if self.streamed_choice_indices:
+            return self.streamed_choice_indices.issubset(self.finished_choice_indices)
+        return self.received_finish_reason is not None
+
+    def _warn_connection_lost_after_finish(self, error: httpx.HTTPError) -> None:
+        verbose_logger.warning(
+            "%s stream lost its upstream connection after every choice finished, ending it normally: %s: %s",
+            self.custom_llm_provider,
+            type(error).__name__,
+            error,
         )
 
     def _next_sync_chunk(self) -> object:
@@ -2514,6 +2524,7 @@ class CustomStreamWrapper:
         except (httpx.ReadError, httpx.RemoteProtocolError) as e:
             if not self._upstream_finished_every_choice():
                 raise
+            self._warn_connection_lost_after_finish(e)
             raise StopIteration from e
 
     def _log_stream_failure_and_raise(self, e: Exception) -> NoReturn:
