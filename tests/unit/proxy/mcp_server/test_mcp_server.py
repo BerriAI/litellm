@@ -2988,7 +2988,7 @@ async def test_get_allowed_mcp_servers_returns_empty_for_non_admin_without_permi
 
 
 @pytest.mark.asyncio
-async def test_call_mcp_tool_uses_manager_permission_lookup():
+async def test_call_mcp_tool_uses_manager_permission_lookup() -> None:
     from litellm.proxy.mcp_server.server import (
         call_mcp_tool,
         global_mcp_server_manager,
@@ -3018,6 +3018,7 @@ async def test_call_mcp_tool_uses_manager_permission_lookup():
             return_value=mock_server,
         ),
         patch.object(global_mcp_server_manager, "server_exposes_tool", return_value=True),
+        patch.dict(global_mcp_server_manager.registry, {mock_server.server_id: mock_server}),
         patch(
             "litellm.proxy.mcp_server.operations.global_mcp_tool_registry"
         ) as mock_tool_registry,
@@ -3050,7 +3051,7 @@ async def test_call_mcp_tool_uses_manager_permission_lookup():
 
 
 @pytest.mark.asyncio
-async def test_call_mcp_tool_resolves_unprefixed_tool_name_and_checks_permissions():
+async def test_call_mcp_tool_resolves_unprefixed_tool_name_and_checks_permissions() -> None:
     """
     Ensure `call_mcp_tool` resolves an unprefixed tool name on a request scoped to
     one server against that server and enforces server-level permissions with it.
@@ -3084,6 +3085,7 @@ async def test_call_mcp_tool_resolves_unprefixed_tool_name_and_checks_permission
             return_value=mock_server,
         ),
         patch.object(global_mcp_server_manager, "server_exposes_tool", return_value=True),
+        patch.dict(global_mcp_server_manager.registry, {mock_server.server_id: mock_server}),
         patch(
             "litellm.proxy.mcp_server.operations.global_mcp_tool_registry"
         ) as mock_tool_registry,
