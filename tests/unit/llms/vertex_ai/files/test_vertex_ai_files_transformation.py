@@ -2924,7 +2924,7 @@ def test_a_json_schema_property_name_bigquery_refuses_answers_400_even_with_drop
     from litellm.llms.vertex_ai.common_utils import VertexAIError
 
     schema: Final = {"type": "object", "properties": {name: {"type": "string"}}, "required": [name]}
-    with pytest.raises(VertexAIError, match=rf"line 1 .*keys \[{re.escape(repr(name))}\]") as exc_info:
+    with pytest.raises(VertexAIError, match=rf"line 1 .*keys \[{re.escape(repr(name[:300]))}") as exc_info:
         _uploaded_rows(config, {**_GEMINI_DEPLOYMENT, "drop_params": True}, [_schema_entry(schema)])
     assert exc_info.value.status_code == 400
 
@@ -3096,6 +3096,66 @@ def test_one_400_names_every_line_with_a_key_bigquery_refuses(config: VertexAIFi
     ]
     assert "keys ['@type']" in problems[0]
     assert "keys ['a.b']" in problems[1]
+
+
+@pytest.mark.parametrize(
+    ("second_line", "refused_keys"),
+    [(("Name",), ()), (("@type", "Name"), ("keys ['@type']",))],
+    ids=["clean_line", "line_with_another_refused_key"],
+)
+def test_a_case_clash_with_a_line_refused_for_another_key_is_in_the_same_400(
+    config: VertexAIFilesConfig, second_line: tuple[str, ...], refused_keys: tuple[str, ...]
+) -> None:
+    from litellm.llms.vertex_ai.common_utils import VertexAIError
+
+    entries: Final = [
+        _schema_entry(_string_properties_schema("@type", "name")),
+        _schema_entry(_string_properties_schema(*second_line)),
+    ]
+
+    with pytest.raises(VertexAIError) as exc_info:
+        _uploaded_rows(config, _GEMINI_DEPLOYMENT, entries)
+    problems: Final = exc_info.value.message.splitlines()
+    assert [problem.split(" could not be converted")[0] for problem in problems] == [
+        "Batch input file line 1",
+        "Batch input file line 2",
+    ]
+    assert "keys ['Name'] cannot go in a Vertex AI batch" in problems[1]
+    assert "earlier lines spell the same columns ['name']" in problems[1]
+    assert all(refused in problems[1] for refused in refused_keys)
+
+
+def test_keys_bigquery_refuses_are_no_case_clash_on_later_lines(config: VertexAIFilesConfig) -> None:
+    from litellm.llms.vertex_ai.common_utils import VertexAIError
+
+    entries: Final = [_schema_entry(_string_properties_schema(name)) for name in ("@Type", "@type")]
+
+    with pytest.raises(VertexAIError) as exc_info:
+        _uploaded_rows(config, _GEMINI_DEPLOYMENT, entries)
+    assert "earlier lines spell" not in exc_info.value.message
+
+
+def test_a_400_lists_at_most_10_refused_keys_of_a_line_and_counts_the_rest(config: VertexAIFilesConfig) -> None:
+    from litellm.llms.vertex_ai.common_utils import VertexAIError
+
+    names: Final = tuple(f"@key{index:02}" for index in range(25))
+
+    with pytest.raises(VertexAIError) as exc_info:
+        _uploaded_rows(config, _GEMINI_DEPLOYMENT, [_schema_entry(_string_properties_schema(*names))])
+    message: Final = exc_info.value.message
+    assert [name for name in names if repr(name) in message] == list(names[:10])
+    assert "and 15 more cannot go in a Vertex AI batch" in message
+
+
+def test_a_400_shows_only_the_start_of_a_key_longer_than_bigquery_allows(config: VertexAIFilesConfig) -> None:
+    from litellm.llms.vertex_ai.common_utils import VertexAIError
+
+    key: Final = "k" * 1_000_000
+
+    with pytest.raises(VertexAIError) as exc_info:
+        _uploaded_rows(config, _GEMINI_DEPLOYMENT, [_schema_entry(_string_properties_schema(key))])
+    assert len(exc_info.value.message) < 2_000
+    assert f"{len(key)} characters" in exc_info.value.message
 
 
 @pytest.mark.parametrize(
