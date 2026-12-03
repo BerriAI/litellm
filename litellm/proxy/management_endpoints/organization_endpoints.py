@@ -32,6 +32,7 @@ from typing_extensions import ReadOnly, TypedDict
 
 from litellm._logging import verbose_proxy_logger
 from litellm._uuid import uuid
+from litellm.litellm_core_utils.core_helpers import attribute_or_none
 from litellm.models.budget import CUSTOMER_ONLY_BUDGET_FIELDS
 from litellm.proxy._types import *
 from litellm.proxy.auth.auth_checks import (
@@ -41,7 +42,7 @@ from litellm.proxy.auth.auth_checks import (
     get_user_object,
 )
 from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
-from litellm.proxy.common_utils.auth_cache_invalidation_pubsub import evict_and_broadcast
+from litellm.proxy.common_utils.cache_invalidation_pubsub import evict_and_broadcast
 from litellm.proxy.common_utils.openai_error_payload import proxy_exception_for
 from litellm.proxy.common_utils.timezone_utils import get_budget_reset_time
 from litellm.proxy.common_utils.user_api_key_cache import UserApiKeyCache
@@ -411,6 +412,7 @@ async def new_organization(
     - budget_id: *Optional[str]* - The id for a budget (tpm/rpm/max budget) for the organization.
     ### IF NO BUDGET ID - CREATE ONE WITH THESE PARAMS ###
     - max_budget: *Optional[float]* - Max budget for org
+    - rollover_max_budget: *Optional[float]* - Does not enable rollover for organization spend. Leave unset for organization budgets.
     - tpm_limit: *Optional[int]* - Max tpm limit for org
     - rpm_limit: *Optional[int]* - Max rpm limit for org
     - tpd_limit: *Optional[int]* - Max tokens per day stored on the org budget. Batch submissions enforce tpd_limit at the key, team and end user scopes only.
@@ -573,7 +575,7 @@ async def new_organization(
             set_object_metadata_field(
                 object_data=organization_row,
                 field_name=field,
-                value=getattr(data, field),
+                value=attribute_or_none(data, field),
             )
 
     new_organization_row: Final = _STR_OBJECT_DICT_ADAPTER.validate_python(
@@ -727,6 +729,20 @@ async def _set_object_permission(
     return None
 
 
+async def _require_assignable_budget(
+    prisma_client: PrismaClient, user_api_key_dict: UserAPIKeyAuth, budget_id: str
+) -> None:
+    from litellm.proxy.management_helpers.utils import validate_scalar_budget_attachment
+
+    if user_api_key_dict.user_role != LitellmUserRoles.PROXY_ADMIN:
+        raise HTTPException(
+            status_code=403,
+            detail={"error": "Only proxy admins can assign a different budget_id to an organization"},
+        )
+    if await validate_scalar_budget_attachment(prisma_client, budget_id) is None:
+        raise HTTPException(status_code=400, detail={"error": f"Budget not found for budget_id={budget_id}"})
+
+
 @router.patch(
     "/organization/update",
     tags=["organization management"],
@@ -800,6 +816,10 @@ async def update_organization(
     if existing_organization_row is None:
         raise ValueError(f"Organization not found for organization_id={data.organization_id}")
 
+    reassigned_budget_id: Final = data.budget_id if data.budget_id != existing_organization_row.budget_id else None
+    if reassigned_budget_id is not None:
+        await _require_assignable_budget(prisma_client, user_api_key_dict, reassigned_budget_id)
+
     updated_organization_row_json: Final = data.model_dump(exclude_none=True)
     # Merge metadata from existing organization with updated metadata
     if updated_organization_row_json.get("metadata") is not None:
@@ -831,17 +851,17 @@ async def update_organization(
         if k in _BUDGET_SETTABLE_FIELDS and k in data.model_fields_set
     }
 
-    if budget_fields and existing_organization_row.budget_id:
+    target_budget_id: Final = reassigned_budget_id or existing_organization_row.budget_id
+    if budget_fields and target_budget_id:
         await update_budget(
-            budget_obj=BudgetNewRequest.model_validate(
-                {"budget_id": existing_organization_row.budget_id, **budget_fields}
-            ),
+            budget_obj=BudgetNewRequest.model_validate({"budget_id": target_budget_id, **budget_fields}),
             user_api_key_dict=user_api_key_dict,
         )
 
-    # Remove budget fields from organization update data
     for field in LiteLLM_BudgetTable.model_fields:
         updated_organization_row.pop(field, None)
+    if reassigned_budget_id is not None:
+        updated_organization_row["budget_id"] = reassigned_budget_id
 
     response: Final = await _table(OrganizationRepository(prisma_client)).update(
         where={"organization_id": data.organization_id},
@@ -1094,7 +1114,7 @@ async def delete_organization(
     team_ids_in_deleted_orgs: Final = tuple(team.team_id for team in teams_in_deleted_orgs)
     raise_if_teams_hold_ptu_shares(team_ids_in_deleted_orgs, llm_router)
 
-    deleted_orgs: Final = []
+    deleted_orgs: Final[list[PrismaOrganizationTable]] = []
     for organization_id in data.organization_ids:
         async with prisma_client.tx() as transaction:
             _ = await transaction.query_raw(_LOCK_ORG_TEAMS_SQL, organization_id)

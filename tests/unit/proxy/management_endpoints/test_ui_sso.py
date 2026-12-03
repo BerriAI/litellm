@@ -6,24 +6,29 @@ from collections.abc import Awaitable, Callable, Mapping, Sequence
 from contextlib import ExitStack, asynccontextmanager
 from types import SimpleNamespace
 from typing import Final
+from urllib.parse import parse_qs, urlparse
 from unittest.mock import AsyncMock, MagicMock, patch
 
+import email_validator
 import httpx
 import pytest
 import respx
-from fastapi import HTTPException, Request
-from pydantic import SecretStr
+from fastapi import HTTPException, Request, Response
+from pydantic import SecretStr, ValidationError
 
 import litellm
 from litellm._logging import verbose_proxy_logger
+from litellm.caching.dual_cache import DualCache
 from litellm._uuid import uuid
 from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler
 from litellm.proxy._types import (
     LiteLLM_JWTAuth,
     LiteLLM_UserTable,
+    LitellmUserRoles,
     NewUserResponse,
     ProxyException,
     SSOUserDefinedValues,
+    UserAPIKeyAuth,
 )
 from litellm.proxy.auth.jwt import ClaimReading
 from litellm.proxy.management_endpoints.sso import CustomMicrosoftSSO
@@ -31,6 +36,7 @@ from litellm.proxy.management_endpoints.types import CustomOpenID
 from litellm.proxy.management_endpoints.ui_sso import (
     GoogleSSOHandler,
     MicrosoftSSOHandler,
+    CliSsoTeamDetail,
     SSOAuthenticationHandler,
     _complete_cli_sso_callback_session,
     _insert_sso_user_or_find_concurrent_insert,
@@ -43,6 +49,7 @@ from litellm.proxy.management_endpoints.ui_sso import (
     read_return_to_cookie,
     sso_lookup_user_ids,
 )
+from litellm.redis.stores.auth_cache import AuthObject
 from litellm.types.proxy.management_endpoints.ui_sso import (
     DefaultTeamSSOParams,
     MicrosoftGraphAPIUserGroupDirectoryObject,
@@ -1218,7 +1225,15 @@ def test_get_sso_user_alias(result: CustomOpenID | dict[str, str | None] | None,
     assert _get_sso_user_alias(result) == expected_alias
 
 
-def test_generic_response_convertor_normalizes_email():
+@pytest.mark.parametrize(
+    ("claim", "expected"),
+    [
+        ("Test.User@Example.COM", "test.user@example.com"),
+        ("Test User <user@example.com>", "user@example.com"),
+        (None, None),
+    ],
+)
+def test_generic_response_convertor_normalizes_email(claim: str | None, expected: str | None) -> None:
     """
     Test that generic_response_convertor normalizes email addresses.
     """
@@ -1226,7 +1241,7 @@ def test_generic_response_convertor_normalizes_email():
 
     mock_response = {
         "preferred_username": "user123",
-        "email": "Test.User@Example.COM",
+        "email": claim,
         "sub": "Test User",
         "first_name": "Test",
         "last_name": "User",
@@ -1244,9 +1259,66 @@ def test_generic_response_convertor_normalizes_email():
     )
 
     # Email should be normalized to lowercase
-    assert result.email == "test.user@example.com"
+    assert result.email == expected
     assert result.id == "user123"
     assert result.display_name == "Test User"
+
+
+@pytest.mark.parametrize("suffix", ["arpa", "invalid", "local", "localhost", "onion", "test"])
+def test_generic_response_convertor_accepts_directory_email(suffix: str) -> None:
+    from litellm.proxy.management_endpoints.ui_sso import generic_response_convertor
+
+    result: Final = generic_response_convertor(
+        response={"email": f"Dan@BÜRO.{suffix.upper()}"},
+        jwt_handler=_claim_reading(),
+        sso_jwt_handler=None,
+        role_mappings=None,
+    )
+    assert result.email == f"dan@büro.{suffix}"
+
+
+@pytest.mark.parametrize("prefix", ["", "büro."])
+def test_generic_response_convertor_follows_library_special_use_domains(
+    monkeypatch: pytest.MonkeyPatch, prefix: str
+) -> None:
+    from litellm.proxy.management_endpoints.ui_sso import generic_response_convertor
+
+    special_use_name: Final = f"{'d' * 32}.{'n' * 32}"
+    monkeypatch.setattr(
+        email_validator, "SPECIAL_USE_DOMAIN_NAMES", [*email_validator.SPECIAL_USE_DOMAIN_NAMES, special_use_name]
+    )
+    email: Final = f"Dan@{prefix.upper()}{special_use_name.upper()}"
+    with pytest.raises(ValidationError, match="email"):
+        CustomOpenID(email=email, team_ids=[])
+
+    result: Final = generic_response_convertor(
+        response={"email": email},
+        jwt_handler=_claim_reading(),
+        sso_jwt_handler=None,
+        role_mappings=None,
+    )
+    assert result.email == f"dan@{prefix}{special_use_name}"
+
+
+@pytest.mark.parametrize(
+    "email",
+    [
+        "",
+        "dan..user@corp.local",
+        "dan@bad-.local",
+        "dan@.local",
+        "Dan <dan@corp.local>",
+        f"dan@{'a' * 64}.local",
+        f"dan@{'a.' * 121}abc.local",
+    ],
+)
+def test_generic_response_convertor_rejects_invalid_directory_email(email: str) -> None:
+    from litellm.proxy.management_endpoints.ui_sso import generic_response_convertor
+
+    with pytest.raises(ValidationError, match="email"):
+        generic_response_convertor(
+            response={"email": email}, jwt_handler=_claim_reading(), sso_jwt_handler=None, role_mappings=None
+        )
 
 
 @pytest.mark.asyncio
@@ -2644,7 +2716,7 @@ async def test_get_generic_sso_response_pkce_merges_token_claims_and_excludes_cr
 
     with (
         patch("litellm.proxy.proxy_server.redis_usage_cache", None),
-        patch("litellm.proxy.proxy_server.user_api_key_cache", pkce_cache),
+        patch("litellm.proxy.proxy_server.sso_flow_cache", pkce_cache),
         patch(
             "litellm.proxy.management_endpoints.ui_sso.get_async_httpx_client",
             side_effect=[token_client, userinfo_client],
@@ -3777,6 +3849,7 @@ class TestCLIKeyRegenerationFlow:
         html = _render_cli_sso_verification_page(
             verify_url="https://proxy.example.com/sso/cli/complete/cli-abc123",
             browser_complete_token="browser-token",
+            account="owner@example.com",
             prefill_user_code='WXYZ-2345"><script>',
         )
 
@@ -3795,6 +3868,7 @@ class TestCLIKeyRegenerationFlow:
         html = _render_cli_sso_verification_page(
             verify_url="https://proxy.example.com/sso/cli/complete/cli-abc123",
             browser_complete_token="browser-token",
+            account="owner@example.com",
         )
 
         input_line = next(
@@ -3802,6 +3876,20 @@ class TestCLIKeyRegenerationFlow:
         )
         assert "value=" not in input_line
         assert "shown in your terminal" in html
+
+    def test_render_cli_sso_verification_page_names_the_signing_in_account_escaped(self):
+        from litellm.proxy.management_endpoints.ui_sso import (
+            _render_cli_sso_verification_page,
+        )
+
+        html = _render_cli_sso_verification_page(
+            verify_url="https://proxy.example.com/sso/cli/complete/cli-abc123",
+            browser_complete_token="browser-token",
+            account='u-1"><script>',
+        )
+
+        assert "Signing in as <strong>u-1&quot;&gt;&lt;script&gt;</strong>" in html
+        assert '"><script>' not in html
 
     @pytest.mark.asyncio
     async def test_cli_sso_callback_prefills_user_code_on_verify_page(self):
@@ -5803,7 +5891,7 @@ class TestPKCEFunctionality:
 
         with (
             patch("litellm.proxy.proxy_server.redis_usage_cache", None),
-            patch("litellm.proxy.proxy_server.user_api_key_cache", mock_cache),
+            patch("litellm.proxy.proxy_server.sso_flow_cache", mock_cache),
             patch.dict(os.environ, {"GENERIC_CLIENT_USE_PKCE": "true"}),
         ):
             # Act
@@ -5852,7 +5940,7 @@ class TestPKCEFunctionality:
         with patch.dict(os.environ, {"GENERIC_CLIENT_USE_PKCE": "true"}):
             with (
                 patch("litellm.proxy.proxy_server.redis_usage_cache", None),
-                patch("litellm.proxy.proxy_server.user_api_key_cache", mock_cache),
+                patch("litellm.proxy.proxy_server.sso_flow_cache", mock_cache),
             ):
                 # Act
                 result = await SSOAuthenticationHandler.get_generic_sso_redirect_response(
@@ -5925,7 +6013,7 @@ class TestPKCEFunctionality:
         with patch.dict(os.environ, {"GENERIC_CLIENT_USE_PKCE": "true"}):
             with patch("litellm.proxy.proxy_server.redis_usage_cache", mock_redis):
                 with patch(
-                    "litellm.proxy.proxy_server.user_api_key_cache", mock_in_memory
+                    "litellm.proxy.proxy_server.sso_flow_cache", mock_in_memory
                 ):
                     # Pod A: start login, store code_verifier in "Redis"
                     await SSOAuthenticationHandler.get_generic_sso_redirect_response(
@@ -5963,13 +6051,13 @@ class TestPKCEFunctionality:
     async def test_pkce_fallback_in_memory_roundtrip_when_redis_none(self):
         """
         Regression: When redis_usage_cache is None (no Redis configured),
-        code_verifier is stored and retrieved via user_api_key_cache.
+        code_verifier is stored and retrieved via sso_flow_cache.
         Roundtrip works when callback hits same pod (same in-memory cache).
         Single-pod or no-Redis deployments must continue to work.
         """
         from litellm.proxy.management_endpoints.ui_sso import SSOAuthenticationHandler
 
-        # In-memory store (simulates user_api_key_cache on one pod)
+        # In-memory store (simulates sso_flow_cache on one pod)
         in_memory_store = {}
 
         async def async_set_cache(key, value, **kwargs):
@@ -5998,7 +6086,7 @@ class TestPKCEFunctionality:
         with patch.dict(os.environ, {"GENERIC_CLIENT_USE_PKCE": "true"}):
             with patch("litellm.proxy.proxy_server.redis_usage_cache", None):
                 with patch(
-                    "litellm.proxy.proxy_server.user_api_key_cache", mock_in_memory
+                    "litellm.proxy.proxy_server.sso_flow_cache", mock_in_memory
                 ):
                     # Pod A: start login, store code_verifier in in-memory cache
                     await SSOAuthenticationHandler.get_generic_sso_redirect_response(
@@ -6048,7 +6136,7 @@ class TestPKCEFunctionality:
 
         with (
             patch("litellm.proxy.proxy_server.redis_usage_cache", mock_redis),
-            patch("litellm.proxy.proxy_server.user_api_key_cache", mock_in_memory),
+            patch("litellm.proxy.proxy_server.sso_flow_cache", mock_in_memory),
             patch.dict(os.environ, {"GENERIC_CLIENT_USE_PKCE": "true"}, clear=False),
         ):
             mock_request = MagicMock(spec=Request)
@@ -6377,7 +6465,7 @@ class TestPKCEFunctionality:
 
         with (
             patch("litellm.proxy.proxy_server.redis_usage_cache", None),
-            patch("litellm.proxy.proxy_server.user_api_key_cache", mock_cache),
+            patch("litellm.proxy.proxy_server.sso_flow_cache", mock_cache),
             patch.dict(
                 os.environ,
                 {"GENERIC_CLIENT_USE_PKCE": "true", "PKCE_STRICT_CACHE_MISS": "true"},
@@ -6471,7 +6559,7 @@ class TestPKCEFunctionality:
         # Should NOT raise even though the underlying cache delete fails
         with (
             patch("litellm.proxy.proxy_server.redis_usage_cache", None),
-            patch("litellm.proxy.proxy_server.user_api_key_cache", failing_cache),
+            patch("litellm.proxy.proxy_server.sso_flow_cache", failing_cache),
         ):
             await SSOAuthenticationHandler._delete_pkce_verifier(
                 "pkce_verifier:test_state"
@@ -6504,7 +6592,7 @@ class TestPKCEFunctionality:
 
         with (
             patch("litellm.proxy.proxy_server.redis_usage_cache", None),
-            patch("litellm.proxy.proxy_server.user_api_key_cache", mock_cache),
+            patch("litellm.proxy.proxy_server.sso_flow_cache", mock_cache),
             patch.dict(
                 os.environ,
                 {"GENERIC_CLIENT_USE_PKCE": "true", "PKCE_STRICT_CACHE_MISS": "true"},
@@ -6549,7 +6637,7 @@ class TestPKCEFunctionality:
         with (
             caplog.at_level(logging.WARNING),
             patch("litellm.proxy.proxy_server.redis_usage_cache", None),
-            patch("litellm.proxy.proxy_server.user_api_key_cache", mock_cache),
+            patch("litellm.proxy.proxy_server.sso_flow_cache", mock_cache),
             patch.dict(
                 os.environ,
                 {"GENERIC_CLIENT_USE_PKCE": "true", "PKCE_STRICT_CACHE_MISS": "false"},
@@ -6638,7 +6726,7 @@ class TestPKCEFunctionality:
         with (
             caplog.at_level(logging.WARNING),
             patch("litellm.proxy.proxy_server.redis_usage_cache", None),
-            patch("litellm.proxy.proxy_server.user_api_key_cache", mock_cache),
+            patch("litellm.proxy.proxy_server.sso_flow_cache", mock_cache),
             patch.dict(
                 os.environ,
                 {"GENERIC_CLIENT_USE_PKCE": "true", "PKCE_STRICT_CACHE_MISS": "false"},
@@ -6685,7 +6773,7 @@ class TestPKCEFunctionality:
 
         with (
             patch("litellm.proxy.proxy_server.redis_usage_cache", None),
-            patch("litellm.proxy.proxy_server.user_api_key_cache", mock_cache),
+            patch("litellm.proxy.proxy_server.sso_flow_cache", mock_cache),
             patch.dict(os.environ, {"GENERIC_CLIENT_USE_PKCE": "true"}, clear=False),
         ):
             result = await SSOAuthenticationHandler.prepare_token_exchange_parameters(
@@ -8494,7 +8582,7 @@ class TestSyncUserRoleFromJwtRoleMap:
     @pytest.mark.asyncio
     async def test_stripped_response_has_no_roles(self):
         """Bug repro: stripped received_response lacks role claims."""
-        from litellm.caching.caching import DualCache
+        from litellm.proxy.common_utils.user_api_key_cache import UserApiKeyCache
 
         handler = self._make_jwt_handler()
         sso_values = self._make_sso_values()
@@ -8504,7 +8592,7 @@ class TestSyncUserRoleFromJwtRoleMap:
             received_response={"token_type": "Bearer", "expires_in": 3600},
             user_info=None,
             prisma_client=AsyncMock(),
-            user_api_key_cache=DualCache(),
+            user_api_key_cache=UserApiKeyCache(),
             user_defined_values=sso_values,
         )
 
@@ -8513,7 +8601,7 @@ class TestSyncUserRoleFromJwtRoleMap:
     @pytest.mark.asyncio
     async def test_decoded_access_token_maps_role(self):
         """Decoded JWT payload with role claims maps correctly."""
-        from litellm.caching.caching import DualCache
+        from litellm.proxy.common_utils.user_api_key_cache import UserApiKeyCache
         from litellm.proxy._types import LitellmUserRoles
 
         handler = self._make_jwt_handler()
@@ -8527,7 +8615,7 @@ class TestSyncUserRoleFromJwtRoleMap:
             },
             user_info=None,
             prisma_client=AsyncMock(),
-            user_api_key_cache=DualCache(),
+            user_api_key_cache=UserApiKeyCache(),
             user_defined_values=sso_values,
         )
 
@@ -8536,11 +8624,11 @@ class TestSyncUserRoleFromJwtRoleMap:
     @pytest.mark.asyncio
     async def test_existing_user_role_updated_in_db_and_cache(self):
         """Existing user with stale role gets updated in DB and cache."""
-        from litellm.caching.caching import DualCache
+        from litellm.proxy.common_utils.user_api_key_cache import UserApiKeyCache
         from litellm.proxy._types import LitellmUserRoles
 
         handler = self._make_jwt_handler()
-        cache = DualCache()
+        cache = UserApiKeyCache()
         prisma = AsyncMock()
         prisma.db.litellm_usertable.update = AsyncMock()
         user_id = "testuser@example.com"
@@ -8549,9 +8637,7 @@ class TestSyncUserRoleFromJwtRoleMap:
             user_id=user_id,
             user_role=LitellmUserRoles.INTERNAL_USER_VIEW_ONLY.value,
         )
-        await cache.async_set_cache(
-            key=user_id, value=existing_user.model_dump(), ttl=60
-        )
+        await cache.async_set_cache(key=AuthObject.user(user_id), value=existing_user.model_dump(), ttl=60)
 
         sso_values = self._make_sso_values(
             user_role=LitellmUserRoles.INTERNAL_USER_VIEW_ONLY.value,
@@ -8572,11 +8658,13 @@ class TestSyncUserRoleFromJwtRoleMap:
         )
         assert existing_user.user_role == LitellmUserRoles.PROXY_ADMIN.value
         assert sso_values["user_role"] == LitellmUserRoles.PROXY_ADMIN.value
+        cached: Final = await cache.async_get_cache(AuthObject.user(user_id), model_type=LiteLLM_UserTable)
+        assert cached is not None and cached.user_role == LitellmUserRoles.PROXY_ADMIN.value
 
     @pytest.mark.asyncio
     async def test_same_role_no_db_write(self):
         """No DB update when the mapped role matches the existing role."""
-        from litellm.caching.caching import DualCache
+        from litellm.proxy.common_utils.user_api_key_cache import UserApiKeyCache
         from litellm.proxy._types import LitellmUserRoles
 
         handler = self._make_jwt_handler()
@@ -8600,7 +8688,7 @@ class TestSyncUserRoleFromJwtRoleMap:
             },
             user_info=existing_user,
             prisma_client=prisma,
-            user_api_key_cache=DualCache(),
+            user_api_key_cache=UserApiKeyCache(),
             user_defined_values=sso_values,
         )
 
@@ -9344,104 +9432,18 @@ async def test_debug_page_survives_a_store_outage(monkeypatch, caplog):
     assert _id_jag_gap_warnings(caplog) == []
 
 
-async def _render_legacy_login_page(env_overrides, general_settings):
-    from litellm.proxy.management_endpoints.ui_sso import google_login
-
-    mock_request = MagicMock(spec=Request)
-    mock_request.base_url = "http://proxy.example.com/"
-
-    with (
-        # snapshot os.environ so the mutations below are reverted on exit
-        patch.dict(os.environ, {}, clear=False),
-        patch("litellm.proxy.proxy_server.master_key", MASTER_KEY),
-        patch("litellm.proxy.proxy_server.prisma_client", MagicMock()),
-        patch("litellm.proxy.proxy_server.premium_user", False),
-        patch("litellm.proxy.proxy_server.general_settings", general_settings),
-        patch("litellm.proxy.proxy_server.user_api_key_cache", MagicMock()),
-        patch("litellm.proxy.proxy_server.user_custom_ui_sso_sign_in_handler", None),
-    ):
-        # No SSO provider configured, so /sso/key/generate renders the legacy
-        # username/password form rather than redirecting to an IdP.
-        for var in (
-            "MICROSOFT_CLIENT_ID",
-            "GOOGLE_CLIENT_ID",
-            "GENERIC_CLIENT_ID",
-            "LITELLM_HIDE_DEFAULT_CREDENTIALS_HINT",
-            "UI_PASSWORD",
-        ):
-            os.environ.pop(var, None)
-        os.environ.update(env_overrides)
-        return await google_login(request=mock_request)
-
-
 @pytest.mark.asyncio
-async def test_legacy_login_page_shows_credentials_hint_by_default():
-    """Control: without the flag, the legacy page still discloses the hint."""
-    response = await _render_legacy_login_page(env_overrides={}, general_settings={})
-
-    body = response.body.decode()
-    assert response.status_code == 200
-    assert "Default Credentials" in body
-    assert "MASTER_KEY" in body
-
-
-@pytest.mark.asyncio
-async def test_legacy_login_page_hides_credentials_hint_via_env_flag():
-    """
-    Regression: an anonymous GET /sso/key/generate must not disclose the
-    'admin / MASTER_KEY' default-credentials hint when
-    LITELLM_HIDE_DEFAULT_CREDENTIALS_HINT is set. The legacy server-rendered
-    page previously ignored this flag while the new UI honored it.
-    """
-    response = await _render_legacy_login_page(
-        env_overrides={"LITELLM_HIDE_DEFAULT_CREDENTIALS_HINT": "true"},
-        general_settings={},
-    )
-
-    body = response.body.decode()
-    assert response.status_code == 200
-    assert "Default Credentials" not in body
-    assert "MASTER_KEY" not in body
-    # the login form itself must still render
-    assert 'name="username"' in body
-
-
-@pytest.mark.asyncio
-async def test_legacy_login_page_hides_credentials_hint_via_general_settings():
-    """The flag is also honored from general_settings, matching the discovery endpoint."""
-    response = await _render_legacy_login_page(
-        env_overrides={},
-        general_settings={"hide_default_credentials_hint": True},
-    )
-
-    body = response.body.decode()
-    assert response.status_code == 200
-    assert "Default Credentials" not in body
-    assert "MASTER_KEY" not in body
-
-
-@pytest.mark.asyncio
-async def test_legacy_login_page_hides_credentials_hint_when_ui_password_set():
-    response = await _render_legacy_login_page(
-        env_overrides={"UI_PASSWORD": "s3cret-pass"},
-        general_settings={},
-    )
-
-    body = response.body.decode()
-    assert response.status_code == 200
-    assert "Default Credentials" not in body
-    assert "MASTER_KEY" not in body
-    assert 'name="username"' in body
-
-
-@pytest.mark.asyncio
-async def test_saml_callback_blocked_when_admin_ui_disabled():
+async def test_saml_callback_blocked_when_admin_ui_disabled() -> None:
     """An IdP-initiated assertion must not mint a UI session when the admin UI is
     disabled; the ACS enforces DISABLE_ADMIN_UI like the SP-initiated login route."""
     from litellm.proxy.management_endpoints.ui_sso import saml_callback
 
+    request: Final = Request(
+        {"type": "http", "headers": [(b"content-type", b"application/x-www-form-urlencoded")]},
+        receive=AsyncMock(return_value={"type": "http.request", "body": b"SAMLResponse=unused", "more_body": False}),
+    )
     with patch.dict(os.environ, {"DISABLE_ADMIN_UI": "true"}):
-        response = await saml_callback(SimpleNamespace(cookies={}))
+        response = await saml_callback(request)
 
     assert response.status_code == 200
     assert "Admin UI is Disabled" in response.body.decode()
@@ -10542,6 +10544,10 @@ def _cli_callback_kwargs(flow):
     }
 
 
+def _stored_cli_callback_flow(kwargs):
+    return json.loads(kwargs["cli_sso_session_cache"].redis_cache.set_cache.call_args.kwargs["value"])
+
+
 def _cli_callback_request():
     mock_request = MagicMock(spec=Request)
     mock_request.scope = {}
@@ -10594,11 +10600,13 @@ async def test_cli_completion_drops_teams_whose_rows_no_longer_exist():
             AsyncMock(),
         ),
     ):
-        response = await _complete_cli_sso_callback_session(**_cli_callback_kwargs(flow))
+        kwargs = _cli_callback_kwargs(flow)
+        response = await _complete_cli_sso_callback_session(**kwargs)
 
     assert response.status_code == 200
-    assert flow["session_data"]["teams"] == ["team-live"]
-    assert [d["team_id"] for d in flow["session_data"]["team_details"]] == ["team-live"]
+    stored = _stored_cli_callback_flow(kwargs)
+    assert stored["session_data"]["teams"] == ["team-live"]
+    assert [d["team_id"] for d in stored["session_data"]["team_details"]] == ["team-live"]
 
 
 @pytest.mark.asyncio
@@ -10687,7 +10695,7 @@ async def test_cli_completion_signs_a_custom_sso_user_in_as_the_matched_account(
 
     assert response.status_code == 200
     get_user_info_mock.assert_awaited_once()
-    assert flow["session_data"]["user_id"] == "cli-user-id"
+    assert _stored_cli_callback_flow(kwargs)["session_data"]["user_id"] == "cli-user-id"
 
 
 def _cli_custom_sso_kwargs(flow: dict, custom_user_id: object) -> dict:
@@ -11109,7 +11117,7 @@ async def test_cli_sign_in_enrolls_only_verified_subjects_before_completing(
         return
     response: Final = await ui_sso._complete_cli_sso_callback_session(**kwargs)
     assert response.status_code == 200
-    assert flow["session_data"]["user_id"] == "cli-user-id"
+    assert _stored_cli_callback_flow(kwargs)["session_data"]["user_id"] == "cli-user-id"
     if trusted:
         table.upsert.assert_awaited_once_with(
             where={"issuer_tenant_id_oid": {"issuer": "issuer", "tenant_id": "tenant", "oid": "subject"}},
@@ -11229,6 +11237,386 @@ async def test_cli_sso_login_never_serves_the_admin_login_form_on_a_ui_disabled_
     body = response.body.decode()
     assert "Admin UI is Disabled" in body
     assert 'name="username"' not in body
+
+
+_CLI_LOGIN_ID: Final = "cli-password-login-session-01"
+_CLI_USER_CODE: Final = "ABCD-EFGH"
+
+
+def _cli_flow_cache() -> DualCache:
+    from litellm.proxy.management_endpoints.ui_sso import _set_cli_sso_flow
+
+    cache: Final = DualCache()
+    _set_cli_sso_flow(
+        login_id=_CLI_LOGIN_ID,
+        cache=cache,
+        flow={
+            "poll_secret_hash": "poll-secret-hash",
+            "user_code_hash": "user-code-hash",
+            "sso_complete": False,
+            "user_code_verified": False,
+            "session_data": None,
+        },
+    )
+    return cache
+
+
+def _dashboard_session_cookie(cookie_user_id: str) -> str:
+    import jwt
+
+    return jwt.encode(
+        {"user_id": cookie_user_id, "key": "sk-ui-session-key", "login_method": "username_password", "exp": 4102444800},
+        MASTER_KEY,
+        algorithm="HS256",
+    )
+
+
+def _team_details_for(**kwargs: object) -> tuple[CliSsoTeamDetail, ...]:
+    teams = kwargs["teams"]
+    assert isinstance(teams, list)
+    return tuple(CliSsoTeamDetail(team_id=team, team_alias=team, team_models=()) for team in teams)
+
+
+async def _cli_sign_in_on_a_proxy_without_sso(
+    *,
+    cli_cache: DualCache,
+    cookies: Mapping[str, str],
+    session_key: UserAPIKeyAuth | None = None,
+    users: UserTable | None = None,
+    general_settings: Mapping[str, object] | None = None,
+    custom_ui_sso_handler: object | None = None,
+    premium_user: bool = True,
+    user_code: str | None = None,
+):
+    from litellm.proxy.management_endpoints.ui_sso import google_login
+
+    async def stored_session_key(*args: object, **kwargs: object) -> UserAPIKeyAuth:
+        if session_key is None:
+            raise ValueError("key not found")
+        return session_key
+
+    env_without_sso_providers = {name: value for name, value in os.environ.items() if name not in _SSO_PROVIDER_ENV_VARS}
+    mock_request = MagicMock(spec=Request)
+    mock_request.base_url = "http://localhost:4000/"
+    mock_request.url.scheme = "http"
+    mock_request.headers = {}
+    mock_request.scope = {}
+    mock_request.client = SimpleNamespace(host="127.0.0.1", port=52000)
+    mock_request.cookies = dict(cookies)
+
+    with (
+        patch.dict(os.environ, env_without_sso_providers, clear=True),
+        patch("litellm.proxy.proxy_server.premium_user", premium_user),
+        patch("litellm.proxy.proxy_server.prisma_client", prisma_over(users or UserTable())),
+        patch("litellm.proxy.proxy_server.master_key", MASTER_KEY),
+        patch("litellm.proxy.proxy_server.general_settings", dict(general_settings or {})),
+        patch("litellm.proxy.proxy_server.user_api_key_cache", MagicMock()),
+        patch("litellm.proxy.proxy_server.cli_sso_session_cache", cli_cache),
+        patch("litellm.proxy.proxy_server.user_custom_ui_sso_sign_in_handler", custom_ui_sso_handler),
+        patch("litellm.proxy.management_endpoints.ui_sso.show_missing_vars_in_env", return_value=None),
+        patch("litellm.proxy.auth.auth_checks.get_key_object", stored_session_key),
+        patch(
+            "litellm.proxy.management_endpoints.ui_sso.fetch_cli_sso_team_details",
+            AsyncMock(side_effect=_team_details_for),
+        ),
+    ):
+        return await google_login(request=mock_request, source="litellm-cli", key=_CLI_LOGIN_ID, user_code=user_code)
+
+
+def _stored_cli_flow(cli_cache: DualCache) -> dict:
+    from litellm.proxy.management_endpoints.ui_sso import _get_cli_sso_flow_or_raise
+
+    return _get_cli_sso_flow_or_raise(login_id=_CLI_LOGIN_ID, cache=cli_cache)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "verification_uri_complete, expected_return_to",
+    [
+        (False, f"/sso/key/generate?source=litellm-cli&key={_CLI_LOGIN_ID}"),
+        (True, f"/sso/key/generate?source=litellm-cli&key={_CLI_LOGIN_ID}&user_code={_CLI_USER_CODE}"),
+    ],
+)
+async def test_cli_login_on_a_password_login_proxy_returns_to_the_cli_login_after_sign_in(
+    verification_uri_complete, expected_return_to
+):
+    """Regression: on a proxy with username/password login, a Claude Code gateway or `lite login`
+    sign-in sent the browser to the login form with nothing to bring it back, so it landed on the
+    dashboard and the CLI waited until it timed out."""
+    response: Final = await _cli_sign_in_on_a_proxy_without_sso(
+        cli_cache=_cli_flow_cache(),
+        cookies={},
+        general_settings={"allow_cli_sso_verification_uri_complete": verification_uri_complete},
+        user_code=_CLI_USER_CODE,
+    )
+
+    assert response.status_code == 303
+    assert _login_form_return_path(response) == expected_return_to
+
+
+@pytest.mark.asyncio
+async def test_abandoned_cli_login_on_a_password_login_proxy_leaves_nothing_for_the_next_dashboard_sign_in():
+    response: Final = await _cli_sign_in_on_a_proxy_without_sso(cli_cache=_cli_flow_cache(), cookies={})
+
+    assert not [
+        cookie for cookie in response.headers.getlist("set-cookie") if cookie.startswith("litellm_cp_return_to=")
+    ]
+
+
+def _login_form_return_path(response: Response) -> str:
+    location: Final = urlparse(response.headers["location"])
+    assert f"{location.scheme}://{location.netloc}{location.path}" == "http://localhost:4000/ui/login"
+    return parse_qs(location.query)["redirect_to"][0]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "cookie_user_id, key_owner",
+    [("u-password", "u-password"), ("admin", "proxy-admin-id")],
+    ids=["internal_user", "master_key_admin_with_proxy_admin_id"],
+)
+async def test_cli_login_on_a_password_login_proxy_completes_from_the_dashboard_session(cookie_user_id, key_owner):
+    """Back from the login form, the signed-in browser gets the CLI code check for the session
+    key's owner instead of the dashboard."""
+    cli_cache: Final = _cli_flow_cache()
+    owner_row: Final = user_row(key_owner, "owner@example.com").model_copy(
+        update={"teams": ["team-a"], "models": ["claude-sonnet-4-6"], "user_role": "proxy_admin"}
+    )
+
+    response: Final = await _cli_sign_in_on_a_proxy_without_sso(
+        cli_cache=cli_cache,
+        cookies={"token": _dashboard_session_cookie(cookie_user_id)},
+        session_key=UserAPIKeyAuth(user_id=key_owner, expires="2099-01-01T00:00:00+00:00"),
+        users=UserTable(owner_row),
+    )
+
+    assert response.status_code == 200
+    page: Final = response.body.decode()
+    assert "Complete CLI Login" in page
+    assert "Signing in as <strong>owner@example.com</strong>" in page
+    stored: Final = _stored_cli_flow(cli_cache)
+    assert stored["sso_complete"] is True
+    assert stored["user_code_verified"] is False
+    session_data: Final = stored["session_data"]
+    assert (session_data["user_id"], session_data["user_email"], session_data["user_role"]) == (
+        key_owner,
+        "owner@example.com",
+        "proxy_admin",
+    )
+    assert (session_data["teams"], session_data["models"]) == (["team-a"], ["claude-sonnet-4-6"])
+
+
+@pytest.mark.asyncio
+async def test_cli_login_link_reopened_by_another_signed_in_account_waits_for_that_accounts_code_check():
+    from litellm.proxy.management_endpoints.ui_sso import _hash_cli_sso_secret, _set_cli_sso_flow, cli_poll_key
+
+    cli_cache: Final = DualCache()
+    _set_cli_sso_flow(
+        login_id=_CLI_LOGIN_ID,
+        cache=cli_cache,
+        flow={
+            "poll_secret_hash": _hash_cli_sso_secret("poll-secret"),
+            "user_code_hash": "user-code-hash",
+            "sso_complete": True,
+            "user_code_verified": True,
+            "browser_complete_token_hash": "first-browser-token-hash",
+            "session_data": {"user_id": "u-first", "user_role": "internal_user", "teams": [], "team_details": []},
+        },
+    )
+
+    response: Final = await _cli_sign_in_on_a_proxy_without_sso(
+        cli_cache=cli_cache,
+        cookies={"token": _dashboard_session_cookie("u-second")},
+        session_key=UserAPIKeyAuth(user_id="u-second", expires="2099-01-01T00:00:00+00:00"),
+        users=UserTable(user_row("u-second", "second@example.com")),
+    )
+
+    assert response.status_code == 200
+    with patch("litellm.proxy.proxy_server.cli_sso_session_cache", cli_cache):
+        poll: Final = await cli_poll_key(key_id=_CLI_LOGIN_ID, team_id=None, x_litellm_cli_poll_secret="poll-secret")
+    assert poll == {"status": "pending"}
+
+
+@pytest.mark.asyncio
+async def test_cli_login_on_a_password_login_proxy_signs_a_user_with_no_role_in_as_a_viewer():
+    """A password user created through the API can have no role in the DB, and the CLI token needs one,
+    so the CLI login takes the viewer role SSO sign-in already assumes for such a user."""
+    cli_cache: Final = _cli_flow_cache()
+    roleless_row: Final = user_row("u-api-created", "api@example.com").model_copy(update={"user_role": None})
+
+    response: Final = await _cli_sign_in_on_a_proxy_without_sso(
+        cli_cache=cli_cache,
+        cookies={"token": _dashboard_session_cookie("u-api-created")},
+        session_key=UserAPIKeyAuth(user_id="u-api-created", expires="2099-01-01T00:00:00+00:00"),
+        users=UserTable(roleless_row),
+    )
+
+    assert response.status_code == 200
+    assert _stored_cli_flow(cli_cache)["session_data"]["user_role"] == LitellmUserRoles.INTERNAL_USER_VIEW_ONLY.value
+
+
+@pytest.mark.asyncio
+async def test_cli_login_on_a_password_login_proxy_sends_a_session_that_must_reset_its_password_to_change_it():
+    cli_cache: Final = _cli_flow_cache()
+
+    response: Final = await _cli_sign_in_on_a_proxy_without_sso(
+        cli_cache=cli_cache,
+        cookies={"token": _dashboard_session_cookie("u-invited")},
+        session_key=UserAPIKeyAuth(
+            user_id="u-invited",
+            expires="2099-01-01T00:00:00+00:00",
+            metadata={"password_reset_required": True},
+        ),
+        users=UserTable(user_row("u-invited", "invited@example.com")),
+    )
+
+    assert response.status_code == 303
+    location: Final = urlparse(response.headers["location"])
+    assert f"{location.scheme}://{location.netloc}{location.path}" == "http://localhost:4000/ui/change-password/"
+    assert parse_qs(location.query)["redirect_to"] == [f"/sso/key/generate?source=litellm-cli&key={_CLI_LOGIN_ID}"]
+    assert _stored_cli_flow(cli_cache)["sso_complete"] is False
+
+
+@pytest.mark.asyncio
+async def test_cli_login_on_a_password_login_proxy_sends_an_expired_session_back_to_the_login_form():
+    cli_cache: Final = _cli_flow_cache()
+
+    response: Final = await _cli_sign_in_on_a_proxy_without_sso(
+        cli_cache=cli_cache,
+        cookies={"token": _dashboard_session_cookie("u-password")},
+        session_key=UserAPIKeyAuth(user_id="u-password", expires="2000-01-01T00:00:00+00:00"),
+        users=UserTable(user_row("u-password", "owner@example.com")),
+    )
+
+    assert response.status_code == 303
+    assert _login_form_return_path(response) == f"/sso/key/generate?source=litellm-cli&key={_CLI_LOGIN_ID}"
+    assert _stored_cli_flow(cli_cache)["sso_complete"] is False
+
+
+@pytest.mark.asyncio
+async def test_cli_login_on_a_password_login_proxy_refuses_a_session_whose_user_was_deleted():
+    cli_cache: Final = _cli_flow_cache()
+
+    with pytest.raises(HTTPException) as exc:
+        await _cli_sign_in_on_a_proxy_without_sso(
+            cli_cache=cli_cache,
+            cookies={"token": _dashboard_session_cookie("u-deleted")},
+            session_key=UserAPIKeyAuth(user_id="u-deleted", expires="2099-01-01T00:00:00+00:00"),
+        )
+
+    assert exc.value.status_code == 401
+    assert _stored_cli_flow(cli_cache)["sso_complete"] is False
+
+
+class _HeaderSSOHandler:
+    def __init__(self) -> None:
+        self.calls = 0
+
+    async def handle_custom_ui_sso_sign_in(self, request: Request) -> CustomOpenID:
+        self.calls += 1
+        return CustomOpenID(id="header-user", email="header-user@example.com", team_ids=[])
+
+
+@pytest.mark.asyncio
+async def test_cli_login_with_a_custom_ui_sso_handler_reaches_the_cli_code_check():
+    """Regression: a custom UI SSO handler signed the browser in to the dashboard and dropped the
+    CLI login id, so Claude Code and `lite login` never got their key."""
+    cli_cache: Final = _cli_flow_cache()
+    handler: Final = _HeaderSSOHandler()
+    header_user: Final = user_row("header-user", "header-user@example.com")
+
+    with patch(
+        "litellm.proxy.management_endpoints.ui_sso.get_user_info_from_db", AsyncMock(return_value=header_user)
+    ):
+        response: Final = await _cli_sign_in_on_a_proxy_without_sso(
+            cli_cache=cli_cache,
+            cookies={},
+            users=UserTable(header_user),
+            general_settings={"trusted_proxy_ranges": ["127.0.0.1/32"]},
+            custom_ui_sso_handler=handler,
+        )
+
+    assert response.status_code == 200
+    assert "Complete CLI Login" in response.body.decode()
+    stored: Final = _stored_cli_flow(cli_cache)
+    assert stored["sso_complete"] is True
+    assert stored["session_data"]["user_id"] == "header-user"
+
+
+@pytest.mark.asyncio
+async def test_cli_login_with_a_custom_ui_sso_handler_signs_a_user_with_no_role_in_as_a_viewer():
+    cli_cache: Final = _cli_flow_cache()
+    roleless_header_user: Final = user_row("header-user", "header-user@example.com").model_copy(
+        update={"user_role": None}
+    )
+
+    with patch(
+        "litellm.proxy.management_endpoints.ui_sso.get_user_info_from_db",
+        AsyncMock(return_value=roleless_header_user),
+    ):
+        response: Final = await _cli_sign_in_on_a_proxy_without_sso(
+            cli_cache=cli_cache,
+            cookies={},
+            users=UserTable(roleless_header_user),
+            general_settings={"trusted_proxy_ranges": ["127.0.0.1/32"]},
+            custom_ui_sso_handler=_HeaderSSOHandler(),
+        )
+
+    assert response.status_code == 200
+    assert _stored_cli_flow(cli_cache)["session_data"]["user_role"] == LitellmUserRoles.INTERNAL_USER_VIEW_ONLY.value
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "general_settings",
+    [{}, {"trusted_proxy_ranges": ["10.0.0.0/8"]}],
+    ids=["no_trusted_ranges", "peer_outside_trusted_ranges"],
+)
+async def test_cli_login_with_a_custom_ui_sso_handler_refuses_an_untrusted_peer(general_settings):
+    """The custom handler reads identity headers, so a CLI login from a peer that is not a trusted
+    reverse proxy must never reach it."""
+    cli_cache: Final = _cli_flow_cache()
+    handler: Final = _HeaderSSOHandler()
+
+    with pytest.raises(ValueError, match="trusted"):
+        await _cli_sign_in_on_a_proxy_without_sso(
+            cli_cache=cli_cache, cookies={}, general_settings=general_settings, custom_ui_sso_handler=handler
+        )
+
+    assert handler.calls == 0
+    assert _stored_cli_flow(cli_cache)["sso_complete"] is False
+
+
+@pytest.mark.asyncio
+async def test_cli_login_with_a_custom_ui_sso_handler_stays_an_enterprise_feature():
+    cli_cache: Final = _cli_flow_cache()
+    handler: Final = _HeaderSSOHandler()
+
+    with pytest.raises(HTTPException) as exc:
+        await _cli_sign_in_on_a_proxy_without_sso(
+            cli_cache=cli_cache, cookies={}, custom_ui_sso_handler=handler, premium_user=False
+        )
+
+    assert exc.value.status_code == 403
+    assert handler.calls == 0
+    assert _stored_cli_flow(cli_cache)["sso_complete"] is False
+
+
+@pytest.mark.asyncio
+async def test_cli_login_with_a_custom_ui_sso_handler_missing_its_sign_in_method_fails_with_a_500():
+    cli_cache: Final = _cli_flow_cache()
+
+    with pytest.raises(HTTPException) as exc:
+        await _cli_sign_in_on_a_proxy_without_sso(
+            cli_cache=cli_cache,
+            cookies={},
+            general_settings={"trusted_proxy_ranges": ["127.0.0.1/32"]},
+            custom_ui_sso_handler=object(),
+        )
+
+    assert exc.value.status_code == 500
+    assert "handle_custom_ui_sso_sign_in" in exc.value.detail
+    assert _stored_cli_flow(cli_cache)["sso_complete"] is False
 
 
 def _upsert_jwt_handler(**jwtauth: object) -> ClaimReading:

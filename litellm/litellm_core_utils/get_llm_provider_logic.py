@@ -169,11 +169,15 @@ def declared_authenticating_provider(model: str | None, custom_llm_provider: str
     return declared if declared in PROVIDERS_THAT_AUTHENTICATE_ON_PROVIDER_INFO else None
 
 
-def resolve_model_and_provider_for_metadata(model: str, custom_llm_provider: str | None = None) -> tuple[str, str]:
+def resolve_model_and_provider_for_metadata(
+    model: str, custom_llm_provider: str | None = None, api_base: str | None = None
+) -> tuple[str, str]:
     declared: Final = declared_authenticating_provider(model, custom_llm_provider)
     if declared is not None:
         return model.removeprefix(f"{declared}/"), declared
-    resolved_model, resolved_provider, _, _ = get_llm_provider(model=model, custom_llm_provider=custom_llm_provider)
+    resolved_model, resolved_provider, _, _ = get_llm_provider(
+        model=model, custom_llm_provider=custom_llm_provider, api_base=api_base
+    )
     return resolved_model, resolved_provider
 
 
@@ -195,9 +199,16 @@ def get_llm_provider(
     api_base: str | None = None,
     api_key: str | None = None,
     litellm_params: GenericLiteLLMParams | None = None,
+    *,
+    azure_chat_has_explicit_entra: bool = False,
 ) -> tuple[str, str, str | None, str | None]:
     resolved_model, provider, dynamic_api_key, resolved_api_base = _get_llm_provider(
-        model, custom_llm_provider, api_base, api_key, litellm_params
+        model,
+        custom_llm_provider,
+        api_base,
+        api_key,
+        litellm_params,
+        azure_chat_has_explicit_entra=azure_chat_has_explicit_entra,
     )
     return resolve_model_latest_alias(resolved_model, provider), provider, dynamic_api_key, resolved_api_base
 
@@ -208,6 +219,8 @@ def _get_llm_provider(
     api_base: str | None = None,
     api_key: str | None = None,
     litellm_params: GenericLiteLLMParams | None = None,
+    *,
+    azure_chat_has_explicit_entra: bool = False,
 ) -> tuple[str, str, str | None, str | None]:
     """
     Returns the provider for a given model name - e.g. 'azure/chatgpt-v-2' -> 'azure'
@@ -276,6 +289,7 @@ def _get_llm_provider(
                 api_key=api_key,
                 dynamic_api_key=dynamic_api_key,
                 litellm_params=litellm_params,
+                azure_chat_has_explicit_entra=azure_chat_has_explicit_entra,
             )
 
         # check if llm provider part of model name
@@ -292,6 +306,7 @@ def _get_llm_provider(
                 api_key=api_key,
                 dynamic_api_key=dynamic_api_key,
                 litellm_params=litellm_params,
+                azure_chat_has_explicit_entra=azure_chat_has_explicit_entra,
             )
         elif model.split("/", 1)[0] in litellm.provider_list:
             custom_llm_provider = model.split("/", 1)[0]
@@ -446,7 +461,7 @@ def _get_llm_provider(
                         dynamic_api_key = get_secret_str("GIGACHAT_API_KEY")
                     elif (json_provider := JSONProviderRegistry.get_by_base_url(endpoint)) is not None:
                         custom_llm_provider = json_provider.slug
-                        dynamic_api_key = api_key if api_key is not None else get_secret_str(json_provider.api_key_env)
+                        dynamic_api_key = api_key if api_key is not None else json_provider.api_key_from(get_secret_str)
 
                     if api_base is not None and not isinstance(api_base, str):
                         raise Exception(f"api base needs to be a string. api_base={api_base}")
@@ -625,6 +640,8 @@ def _get_openai_compatible_provider_info(
     api_key: str | None,
     dynamic_api_key: str | None,
     litellm_params: GenericLiteLLMParams | None = None,
+    *,
+    azure_chat_has_explicit_entra: bool = False,
 ) -> tuple[str, str, str | None, str | None]:
     """
     Returns:
@@ -791,7 +808,11 @@ def _get_openai_compatible_provider_info(
             dynamic_api_key,
             custom_llm_provider,
         ) = litellm.AzureAIStudioConfig().get_openai_compatible_provider_info(
-            model, api_base, api_key, custom_llm_provider
+            model,
+            api_base,
+            api_key,
+            custom_llm_provider,
+            chat_has_explicit_entra=azure_chat_has_explicit_entra,
         )
     elif custom_llm_provider == "github":
         api_base = (
