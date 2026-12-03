@@ -161,7 +161,12 @@ async fn a_document_over_the_byte_limit_is_too_large_and_a_redirect_is_not_follo
         )
         .route(
             "/moved.json",
-            get(|| async { (axum::http::StatusCode::FOUND, [(header::LOCATION, "/a.png")]) }),
+            get(|| async {
+                (
+                    axum::http::StatusCode::FOUND,
+                    [(header::LOCATION, "/a.png")],
+                )
+            }),
         )
         .route("/a.png", get(|| async { BODY }));
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();

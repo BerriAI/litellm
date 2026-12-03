@@ -515,7 +515,10 @@ pub(crate) fn routes<Au: litellm_api_http::admin::extract::AdminAuthority>(
     ));
     litellm_api_http::admin::mcp_servers::router(
         auth.clone(),
-        Arc::new(ServerService::new(PgMcpServerRepo::new(&base.pools), UlidGen)),
+        Arc::new(ServerService::new(
+            PgMcpServerRepo::new(&base.pools),
+            UlidGen,
+        )),
         edge.clone(),
     )
     .merge(litellm_api_http::admin::mcp_server_ops::router(

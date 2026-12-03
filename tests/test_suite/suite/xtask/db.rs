@@ -21,7 +21,11 @@ fn case_databases_are_listed_only_for_their_workspace() {
     let listed = list_case_databases(&env.pg_admin_url, &env.workspace_tag).unwrap();
     assert!(listed.iter().any(|name| name == db.name()));
     assert!(listed.iter().all(|name| name.starts_with(&own)));
-    let other_tag = if env.workspace_tag == "00000000" { "11111111" } else { "00000000" };
+    let other_tag = if env.workspace_tag == "00000000" {
+        "11111111"
+    } else {
+        "00000000"
+    };
     let other = list_case_databases(&env.pg_admin_url, other_tag).unwrap();
     assert!(other.iter().all(|name| !name.starts_with(&own)));
 }
