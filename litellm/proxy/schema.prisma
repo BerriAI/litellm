@@ -1037,8 +1037,19 @@ model LiteLLM_ConnectedAppClient {
   created_at DateTime @default(now()) @client.Timestamptz
   gateway LiteLLM_ConnectedAppGateway @relation(fields: [gateway_id], references: [instance_id], onDelete: Restrict)
   keys LiteLLM_ConnectedAppClientKey[]
+  browser_flows LiteLLM_ConnectedAppBrowserFlow[]
   codes LiteLLM_ConnectedAppCode[]
   grants LiteLLM_ConnectedAppGrant[]
+}
+
+model LiteLLM_ConnectedAppBrowserFlow {
+  nonce_hash Bytes @id
+  client_id String
+  parameters Json
+  expires_at DateTime @client.Timestamptz
+  client LiteLLM_ConnectedAppClient @relation(fields: [client_id], references: [client_id], onDelete: Cascade)
+  @@index([client_id])
+  @@index([expires_at])
 }
 
 model LiteLLM_ConnectedAppClientKey {
@@ -1080,6 +1091,7 @@ model LiteLLM_ConnectedAppCode {
   security_epoch BigInt
   expires_at DateTime @client.Timestamptz
   consumed_at DateTime? @client.Timestamptz
+  grant_deadline DateTime? @client.Timestamptz
   invalidated_at DateTime? @client.Timestamptz
   client LiteLLM_ConnectedAppClient @relation(fields: [client_id], references: [client_id], onDelete: Cascade)
   subject LiteLLM_ConnectedAppSubject @relation(fields: [subject_id], references: [subject_id], onDelete: Cascade, onUpdate: Restrict)
