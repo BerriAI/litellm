@@ -21,7 +21,7 @@ from litellm.proxy.auth.host.facts import (
     with_team,
 )
 from litellm.proxy.auth.jwt import auth_from_result, jwt_result
-from litellm.rust_bridge._native import (
+from litellm.rust_bridge._rust import (
     RustAuthOutcome,
     RustIdentity,
     RustKeyContext,

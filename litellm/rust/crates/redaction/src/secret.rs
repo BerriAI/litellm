@@ -276,7 +276,7 @@ impl Patterns {
     }
 
     /// The units that can match somewhere in `text`.
-    fn opened(&self, text: &str) -> u64 {
+    fn candidate_units(&self, text: &str) -> u64 {
         if !text.is_ascii() && text.contains(FOLDS_TO_ASCII) {
             return u64::MAX;
         }
@@ -292,7 +292,7 @@ impl Patterns {
     }
 
     fn is_match(&self, text: &str) -> fancy_regex::Result<bool> {
-        let open = self.opened(text);
+        let open = self.candidate_units(text);
         for (index, unit) in self.units.iter().enumerate() {
             if open & (1 << index) != 0 && unit.next(text, 0)?.is_some() {
                 return Ok(true);
@@ -304,7 +304,7 @@ impl Patterns {
     /// Every match in `text`, in order and apart, as one alternation of the patterns would find them: the leftmost
     /// match, and of those starting there the one whose pattern comes first.
     fn cuts(&self, text: &str) -> fancy_regex::Result<Vec<Range<usize>>> {
-        let open = self.opened(text);
+        let open = self.candidate_units(text);
         let mut next: Vec<Option<Next>> = (0..self.units.len())
             .map(|unit| (open & (1 << unit) == 0).then_some(None))
             .collect();

@@ -17,7 +17,7 @@ if TYPE_CHECKING:
     from litellm.router_rust.steps.callbacks import OptionalChecks
     from litellm.router_rust.surface.registry import HostRegistry
     from litellm.router_utils.cooldown_cache import CooldownCache
-    from litellm.rust_bridge._native import (
+    from litellm.rust_bridge._rust import (
         RouterCall,
         RouterCoreHandle,
         _FailureReportSteps,  # pyright: ignore[reportPrivateUsage]  # the stub's step shapes
@@ -630,6 +630,25 @@ class RustHealthCallbacks:
             await self._drive_cache_steps(self._handle.count_success(deployment_id))
         except Exception as e:  # noqa: BLE001  # as the Rust call loop treats a success it could not record
             verbose_router_logger.debug("count_realtime_session_success: not recorded. Got - %s", e)
+
+    async def count_realtime_session_refusal(
+        self, kwargs: Mapping[str, object], callbacks: Mapping[str, bool], *, sent: Mapping[str, object]
+    ) -> None:
+        from litellm._logging import verbose_router_logger
+
+        try:
+            call: Final = self._failure_call(kwargs, counts_request=True, callbacks=callbacks, sent=sent)
+            litellm_params: Final = as_str_mapping(kwargs.get("litellm_params")) or {}
+            refusal: Final = kwargs.get("exception")
+            _ = call is not None and self.cooled_down(
+                await self._drive_cache_steps(call),
+                _logged_deployment_id(kwargs),
+                getattr(refusal, "status_code", ""),
+                configured=first_cooldown(as_str_mapping(litellm_params.get("model_info")), litellm_params),
+                error=refusal,
+            )
+        except Exception as e:  # noqa: BLE001  # the refused session already ended, as count_realtime_session_success
+            verbose_router_logger.debug("count_realtime_session_refusal: not recorded. Got - %s", e)
 
 
 __all__ = [

@@ -118,6 +118,7 @@ _PRESIDIO_ANONYMIZE_ADAPTER: Final[TypeAdapter[_PresidioAnonymizeResponse | None
     _PresidioAnonymizeResponse | None
 )
 _DECODED_JSON: Final = TypeAdapter(object)
+_TRANSLATED_RESPONSE: Final = TypeAdapter(object)
 
 
 class _JsonResponse(Protocol):
@@ -1622,10 +1623,12 @@ class _OPTIONAL_PresidioPIIMasking(CustomGuardrail):
             translation: Final = get_guardrail_translation_mapping(CallTypes(call_type))()
         except ValueError:
             return result
-        return await translation.process_output_response(
-            response=copy.deepcopy(result),
-            guardrail_to_apply=self,
-            request_data={"metadata": {}, "litellm_call_id": kwargs.get("litellm_call_id")},
+        return _TRANSLATED_RESPONSE.validate_python(
+            await translation.process_output_response(
+                response=copy.deepcopy(result),
+                guardrail_to_apply=self,
+                request_data={"metadata": {}, "litellm_call_id": kwargs.get("litellm_call_id")},
+            )
         )
 
     async def async_post_call_success_hook(
@@ -2219,7 +2222,8 @@ class _OPTIONAL_PresidioPIIMasking(CustomGuardrail):
         masker: Final = self._pii_masker(self.output_parse_pii, None, request_data)
         scanned: Final[GenericGuardrailAPIInputs] = {**inputs, "texts": [await masker.text(text) for text in texts]}
         tool_calls: Final = inputs.get("tool_calls")
-        if input_type == "request" or not self.mask_tool_calls or not tool_calls:
+        masks_tool_calls: Final = bool(self.pii_entities_config) if input_type == "request" else self.mask_tool_calls
+        if not masks_tool_calls or not tool_calls:
             return scanned
         scanned_tool_calls: Final = [await _processed_tool_call(call, masker.json) for call in tool_calls]
         return {

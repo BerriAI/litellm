@@ -318,18 +318,29 @@ impl Sent {
 #[rstest]
 #[case::mixed_groups("mixed_groups")]
 #[case::honored_settings("honored_settings")]
+#[case::forward_client_headers("forward_client_headers")]
+#[case::forward_client_headers_with_provider_auth("forward_client_headers_with_provider_auth")]
+#[case::python_enforced_settings("python_enforced_settings")]
 #[case::allowed_routes("allowed_routes")]
 #[case::allowed_routes_unwritten("allowed_routes_unwritten")]
 #[case::allowed_ips("allowed_ips")]
 #[case::setting_for_every_request("setting_for_every_request")]
 #[case::setting_for_messages_only("setting_for_messages_only")]
+#[case::response_cache_redis("response_cache_redis")]
+#[case::response_cache_redis_unread("response_cache_redis_unread")]
+#[case::response_cache_other_types("response_cache_other_types")]
+#[case::response_cache_from_environment("response_cache_from_environment")]
 #[case::fallback_shapes("fallback_shapes")]
 #[case::drop_params_set("drop_params_set")]
 #[case::database("database")]
+#[case::mcp_key_access("mcp_key_access")]
 #[case::store_model_in_db("store_model_in_db")]
 #[case::store_model_in_db_unread("store_model_in_db_unread")]
 #[case::ui_settings_unread("ui_settings_unread")]
 #[case::environment_variables("environment_variables")]
+#[case::store_prompts_off("store_prompts_off")]
+#[case::store_prompts_off_beside_its_variable("store_prompts_off_beside_its_variable")]
+#[case::store_prompts_on("store_prompts_on")]
 #[case::store_model_in_db_objects("store_model_in_db_objects")]
 #[case::store_model_in_db_nothing_held("store_model_in_db_nothing_held")]
 #[case::router_settings_by_group("router_settings_by_group")]
@@ -351,6 +362,8 @@ impl Sent {
 )]
 #[case::pre_call_checks("pre_call_checks")]
 #[case::claude_only_providers("claude_only_providers")]
+#[case::claude_code_model_ids("claude_code_model_ids")]
+#[case::claude_code_model_ids_beside_wildcard("claude_code_model_ids_beside_wildcard")]
 #[case::cloud_providers("cloud_providers")]
 #[case::budget_features("budget_features")]
 #[case::proxy_budget("proxy_budget")]
@@ -436,9 +449,10 @@ async fn admit_answers_each_request_as_its_scenario_says(#[case] name: &str) {
         &config,
         &state,
         stored_config(scenario.stored, scenario.held),
+        litellm_gateway::Companion::Python,
     ));
 
-    let mut answered = Vec::with_capacity(scenario.requests.len());
+    let mut responses = Vec::with_capacity(scenario.requests.len());
     for sent in &scenario.requests {
         if let Some(table) = sent.unavailable {
             held.as_ref().unwrap().execute(table.unavailable()).await;
@@ -451,7 +465,7 @@ async fn admit_answers_each_request_as_its_scenario_says(#[case] name: &str) {
                 Some(String::from(reason.over)),
             ),
         };
-        answered.push((
+        responses.push((
             sent.name.as_str(),
             who,
             reason,
@@ -490,7 +504,7 @@ async fn admit_answers_each_request_as_its_scenario_says(#[case] name: &str) {
             )
         })
         .collect();
-    assert_eq!((answered, users_after), (expected, scenario.users_after));
+    assert_eq!((responses, users_after), (expected, scenario.users_after));
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -516,6 +530,7 @@ general_settings:
         &config,
         &state,
         StoredConfig::Unused,
+        litellm_gateway::Companion::Python,
     ));
     let over = || {
         let admit = admit.clone();

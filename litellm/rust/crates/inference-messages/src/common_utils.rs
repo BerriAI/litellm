@@ -37,7 +37,7 @@ impl MessagesProvider {
     }
 
     /// Only Vertex AI refuses a URL holding a control character: every other provider sends it as
-    /// reqwest cleans it, as on main.
+    /// reqwest cleans it, as in Python.
     pub(crate) fn refuses_unsendable_urls(self) -> bool {
         self.provider == LlmProviders::VertexAi
     }

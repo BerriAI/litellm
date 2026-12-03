@@ -26,6 +26,7 @@ pytest.importorskip("opentelemetry")
 
 from opentelemetry import baggage, trace  # noqa: E402  # imported after the importorskip guard so the module skips without opentelemetry
 from opentelemetry.context import attach  # noqa: E402  # imported after the importorskip guard so the module skips without opentelemetry
+from opentelemetry.sdk.trace import ReadableSpan  # noqa: E402  # imported after the importorskip guard so the module skips without opentelemetry
 from opentelemetry.sdk.trace.export.in_memory_span_exporter import (  # noqa: E402
     InMemorySpanExporter,
 )
@@ -42,6 +43,7 @@ from litellm.constants import (  # noqa: E402
     SESSION_ID_GENERATED_METADATA_KEY,
 )
 from litellm.integrations.otel import (  # noqa: E402
+    DEFAULT_BAGGAGE_METADATA_KEYS,
     GenAI,
     LiteLLM,
     OpenTelemetryV2Config,
@@ -1864,6 +1866,94 @@ def test_pre_call_hook_seeds_baggage_onto_server_and_child_spans():
         for s in (redis, srv)
         for k in s.attributes
     )
+
+
+_KEY_IDENTITY_ATTRIBUTES: Final = frozenset(
+    {
+        LiteLLM.TEAM_ID,
+        LiteLLM.TEAM_ALIAS,
+        LiteLLM.TEAM_METADATA,
+        LiteLLM.KEY_HASH,
+        LiteLLM.END_USER,
+        f"{LiteLLM.METADATA_PREFIX}team_id",
+        f"{LiteLLM.METADATA_PREFIX}team_alias",
+    }
+)
+
+
+def _key_identity_attributes(span: ReadableSpan) -> frozenset[str]:
+    return frozenset(
+        key
+        for key in span.attributes
+        if key in _KEY_IDENTITY_ATTRIBUTES or key.startswith(f"{LiteLLM.METADATA_PREFIX}user_api_key")
+    )
+
+
+@pytest.mark.parametrize("opened_at_provider_handoff", [True, False])
+def test_redact_user_api_key_info_keeps_key_identity_off_every_span(
+    monkeypatch: pytest.MonkeyPatch, opened_at_provider_handoff: bool
+) -> None:
+    import litellm
+
+    class _EndUserAuth(_Auth):
+        org_id = "o1"
+        end_user_id = "eu1"
+
+    monkeypatch.setattr(litellm, "redact_user_api_key_info", True)
+    logger, exporter = _logger(
+        config=OpenTelemetryV2Config(
+            exporter="in_memory",
+            baggage_promoted_keys=[
+                LiteLLM.TEAM_ID,
+                LiteLLM.TEAM_ALIAS,
+                LiteLLM.TEAM_METADATA,
+                LiteLLM.KEY_HASH,
+                LiteLLM.END_USER,
+                GenAI.REQUEST_MODEL,
+            ],
+            baggage_team_metadata_keys=["tier"],
+            baggage_metadata_keys=[*DEFAULT_BAGGAGE_METADATA_KEYS, "team_id", "team_alias"],
+        )
+    )
+    server: Final = logger._emitter.start_span(SpanRole.PROXY_REQUEST, LITELLM_PROXY_REQUEST_SPAN_NAME)
+    kwargs: Final = {
+        **_kwargs(
+            payload=_payload(
+                end_user="eu1",
+                metadata={
+                    "team_id": "t1",
+                    "team_alias": "team one",
+                    "user_api_key_team_id": "t1",
+                    "user_api_key_team_alias": "team one",
+                    "user_api_key_hash": "hash1",
+                    "user_api_key_user_id": "u1",
+                    "user_api_key_org_id": "o1",
+                    "user_api_key_alias": "k1",
+                    "user_api_key_end_user_id": "eu1",
+                    "user_api_key_team_metadata": {"tier": "gold"},
+                },
+            )
+        ),
+        "api_call_start_time": datetime(2026, 5, 26, 12, 0, 0, tzinfo=timezone.utc),
+    }
+
+    async def _flow() -> None:
+        await logger.async_pre_call_hook(_EndUserAuth(), None, {"model": "gpt-4o"}, "completion")
+        if opened_at_provider_handoff:
+            logger.log_pre_api_call(model="gpt-4o", messages=[], kwargs=kwargs)
+        await logger.async_log_success_event(kwargs, None, None, None)
+        await logger.async_service_success_hook(payload=_ServicePayload("redis", "set"), parent_otel_span=server)
+
+    with trace.use_span(server, end_on_exit=False):
+        asyncio.run(_flow())
+    server.end()
+
+    spans: Final = exporter.get_finished_spans()
+    assert {span.name for span in spans} == {LITELLM_PROXY_REQUEST_SPAN_NAME, "chat gpt-4o", "redis set"}
+    assert {span.name: _key_identity_attributes(span) for span in spans} == dict.fromkeys(
+        (span.name for span in spans), frozenset()
+    )
+    assert all(span.attributes[GenAI.REQUEST_MODEL] == "gpt-4o" for span in spans)
 
 
 @pytest.mark.parametrize("guardrails_only", [False, True])
