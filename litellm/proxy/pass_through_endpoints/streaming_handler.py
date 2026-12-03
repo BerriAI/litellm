@@ -3,7 +3,7 @@ import re
 import traceback
 from collections.abc import Callable, Coroutine, Mapping, Sequence
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import datetime, timezone, tzinfo
 from typing import Final, Literal, Protocol
 
 import httpx
@@ -410,7 +410,9 @@ class PassThroughStreamingHandler:
         raw_bytes: list[bytes],  # mutable-ok: downstream logging protocol expects list[bytes]
         log_body: bool,
     ) -> Coroutine[None, None, None]:
-        end_time: Final = datetime.now(tz=start_time.tzinfo)
+        raw_tz: Final = start_time.tzinfo
+        tz: Final = raw_tz if isinstance(raw_tz, tzinfo) else None
+        end_time: Final = datetime.now(tz=tz)
         if route_streaming_logging is not None:
             return route_streaming_logging(
                 litellm_logging_obj=litellm_logging_obj,
