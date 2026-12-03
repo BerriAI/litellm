@@ -1297,6 +1297,22 @@ def _payload_headers(payload: object) -> object:
     return hidden.get("additional_headers") if isinstance(hidden, Mapping) else None
 
 
+ROUTER_MINUTE_USAGE_HEADERS: Final = frozenset(
+    {
+        "x-ratelimit-remaining-requests",
+        "x-ratelimit-remaining-tokens",
+        "x_ratelimit_remaining_requests",
+        "x_ratelimit_remaining_tokens",
+    }
+)
+
+
+def _without_router_minute_usage(headers: object) -> object:
+    if not isinstance(headers, Mapping):
+        return headers
+    return {name: value for name, value in headers.items() if name not in ROUTER_MINUTE_USAGE_HEADERS}
+
+
 @dataclass(frozen=True)
 class ProxyRun:
     stashes_created: int
@@ -1344,9 +1360,11 @@ async def _through_the_proxy(
         return ProxyRun(
             stashes_created=len(created),
             model=admitted["model"],
-            response_headers=dict(response._hidden_params.get("additional_headers") or {}),
+            response_headers=_without_router_minute_usage(response._hidden_params.get("additional_headers") or {}),
             header_hook=header_hook,
-            payload_headers=_payload_headers(capture.payloads[-1]) if capture.payloads else None,
+            payload_headers=_without_router_minute_usage(_payload_headers(capture.payloads[-1]))
+            if capture.payloads
+            else None,
             matched_groups=live_auth.matched_model_access_groups,
         )
 

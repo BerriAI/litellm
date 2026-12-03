@@ -499,6 +499,7 @@ from litellm.proxy.auth.auth_utils import (
     is_request_body_safe,
     log_model_access_denial,
     log_once_if_budget_reservation_disabled,
+    model_name_holds_a_newline,
     warn_once_if_custom_auth_skips_common_checks,
 )
 from litellm.proxy.auth.fallback_budget import RouterFallbackBudgetCheck, router_fallback_budget_check
@@ -1016,6 +1017,7 @@ from litellm.proxy.middleware.per_request_root_path_middleware import (
     get_server_root_paths,
 )
 from litellm.proxy.middleware.prometheus_auth_middleware import PrometheusAuthMiddleware
+from litellm.proxy.middleware.relative_slash_redirect_middleware import RelativeSlashRedirectMiddleware
 from litellm.proxy.middleware.request_body_decompression_middleware import RequestBodyDecompressionMiddleware
 from litellm.proxy.middleware.request_size_limit_middleware import (
     RequestSizeLimitMiddleware,
@@ -2088,6 +2090,9 @@ async def _proxy_lifespan(app: FastAPI, resources: AsyncExitStack) -> AsyncGener
         redis_usage_cache=redis_usage_cache,
     )
     register_prompt_cache_alerts(general_settings_view(), prisma_client, resources)
+    from litellm.proxy.common_utils.latest_alias_startup_warning import warn_of_settings_on_latest_aliases
+
+    await warn_of_settings_on_latest_aliases(llm_router, attribute_or_none(prisma_client, "db"))
 
     from litellm.proxy.common_utils.ldap_sync import ldap_sync_settings
 
@@ -3285,6 +3290,7 @@ app.add_middleware(RedisRequestBatchMiddleware)
 app.add_middleware(InFlightRequestsMiddleware)
 app.add_middleware(SecurityHeadersMiddleware)
 app.add_middleware(GZipBufferedResponseMiddleware)
+app.add_middleware(RelativeSlashRedirectMiddleware)
 
 
 root_redirect_url: Final[str | None] = os.getenv("ROOT_REDIRECT_URL")
@@ -16558,7 +16564,7 @@ async def _with_content_errors(
 
 
 def _routable_count_deployments(served: str, select_request: Mapping[str, object]) -> tuple[Mapping[str, object], ...]:
-    if llm_router is None:
+    if llm_router is None or model_name_holds_a_newline(served):
         return ()
     return tuple(llm_router.registry().deployments(served, source="routable", request=select_request))
 

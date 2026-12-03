@@ -380,14 +380,15 @@ def test_get_logging_payload_stores_request_and_response_only_without_no_log(
     assert ("stored prompt" in error["error_message"]) is not no_log, error
 
 
-def test_spend_is_logged_when_model_map_information_is_excluded_with_the_ledger_off(
-    monkeypatch: pytest.MonkeyPatch,
+@pytest.mark.parametrize("excluded_field", ["model_map_information", "metadata"])
+def test_spend_is_logged_when_a_payload_field_is_excluded_with_the_ledger_off(
+    monkeypatch: pytest.MonkeyPatch, excluded_field: str
 ) -> None:
     from litellm.proxy import proxy_server
     from litellm.proxy.hooks.proxy_track_cost_callback import ProxyDBLogger
 
     monkeypatch.setattr(proxy_server, "general_settings", {"use_spend_logs_ledger": False})
-    monkeypatch.setattr(litellm, "standard_logging_payload_excluded_fields", ["model_map_information"])
+    monkeypatch.setattr(litellm, "standard_logging_payload_excluded_fields", [excluded_field])
     now: Final = datetime.datetime(2026, 1, 1, tzinfo=timezone.utc)
     logger: Final = LiteLLMLoggingObj(
         model="gpt-4o-mini",
@@ -399,7 +400,16 @@ def test_spend_is_logged_when_model_map_information_is_excluded_with_the_ledger_
         function_id="excluded-model-map",
     )
     logger.update_environment_variables(optional_params={}, custom_llm_provider="openai", litellm_params={})
-    response: Final = litellm.ModelResponse(id="chatcmpl-excluded-model-map", model="gpt-4o-mini")
+    response: Final = litellm.ModelResponse(
+        id="chatcmpl-excluded-model-map",
+        model="gpt-4o-mini",
+        usage=litellm.Usage(
+            prompt_tokens=2000,
+            completion_tokens=5,
+            total_tokens=2005,
+            prompt_tokens_details={"cached_tokens": 1500},
+        ),
+    )
     standard: Final = get_standard_logging_object_payload(
         kwargs=logger.model_call_details,
         init_response_obj=response,
@@ -411,16 +421,20 @@ def test_spend_is_logged_when_model_map_information_is_excluded_with_the_ledger_
     callback_kwargs: Final = ProxyDBLogger().redact_standard_logging_payload_from_model_call_details(
         {
             **logger.model_call_details,
-            "litellm_params": {"metadata": {}},
+            "litellm_params": {"metadata": {"user_api_key_team_id": "team-1"}},
             "standard_logging_object": standard,
             "response_cost": 0.5,
         }
     )
+    assert excluded_field not in cast(dict, callback_kwargs["standard_logging_object"])
 
     payload: Final = get_logging_payload(kwargs=callback_kwargs, response_obj=response, start_time=now, end_time=now)
 
-    assert payload["spend"] == 0.5
-    assert json.loads(payload["metadata"])["model_map_information"] is None
+    assert (payload["spend"], payload["team_id"]) == (0.5, "team-1"), payload
+    stored_model_map: Final = json.loads(payload["metadata"])["model_map_information"]
+    assert (stored_model_map is None) is (excluded_field == "model_map_information"), stored_model_map
+    stored_usage: Final = json.loads(payload["metadata"])["usage_object"]
+    assert stored_usage["prompt_tokens_details"]["cached_tokens"] == 1500, stored_usage
 
 
 @pytest.mark.parametrize("store_prompts,redact", [(True, False), (False, False), (True, True)])
@@ -6089,24 +6103,19 @@ def test_get_spend_logs_id_prefers_the_response_id_for_batch_and_file_calls(call
     assert get_spend_logs_id(call_type, {"id": "batch_abc123"}, {"litellm_call_id": "call-id-1"}) == expected
 
 
-@pytest.mark.parametrize("status_call_type", ["avideo_status", "video_status"])
 @pytest.mark.parametrize(
-    ("response_cost", "status_id"),
+    ("status_call_type", "response_cost", "status_id"),
     [
-        (0.42, "video_abc_video_cost"),
-        (0.0, "video_abc"),
-        (None, "video_abc"),
-        (float("nan"), "video_abc"),
+        ("avideo_status", 0.42, "video_abc_video_cost"),
+        ("video_status", 0.42, "video_abc_video_cost"),
+        ("avideo_status", 0.0, "video_abc_video_status"),
+        ("video_status", None, "video_abc_video_status"),
+        ("avideo_status", float("nan"), "video_abc_video_status"),
     ],
-    ids=["charged", "free", "unpriced", "non_finite"],
 )
-def test_get_logging_payload_gives_only_a_charged_video_poll_a_row_of_its_own(
-    status_call_type, response_cost, status_id
-):
-    """A custom provider charges the video on the poll that sees it completed, so that poll needs
-    a row apart from the create row, which answers with the same video id and would drop it on the
-    skip_duplicates insert. A poll that charges nothing keeps the bare id, so it still lands on the
-    create row and adds no row of its own."""
+def test_get_logging_payload_keeps_every_video_poll_off_the_create_row(status_call_type, response_cost, status_id):
+    """A poll answers with the create's video id, and the skip_duplicates insert keeps whichever row
+    lands first, so a poll sharing the create's id drops the create row and its spend (#55740)."""
     from litellm.types.videos.main import VideoObject
 
     video = VideoObject(id="video_abc", object="video", status="completed")

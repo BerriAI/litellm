@@ -4739,6 +4739,73 @@ def test_a_delete_with_nothing_finished_to_settle_bills_nobody_and_forwards(
     assert set(creators.rows) == {DELETED_RESPONSE_ID}
 
 
+def test_deleting_a_finished_gemini_interaction_reads_it_with_the_key_the_route_sends(
+    monkeypatch: pytest.MonkeyPatch, local_model_cost_map
+) -> None:
+    from litellm.proxy import proxy_server
+
+    interaction_id: Final = "v1_ChdZ0hPM2ZhYWJwOG8x"
+    interactions_url: Final = "https://generativelanguage.googleapis.com/v1beta/interactions"
+    billed: Final[list[str]] = []
+
+    async def record_creator_bill(*, logging_obj: LiteLLMLoggingObj, **kwargs: object) -> None:
+        billed.append(logging_obj.litellm_call_id)
+
+    creators: Final = _TrackedCreators()
+    creators.rows.clear()
+    creators.rows[interaction_id] = _TrackedCreatorRow(
+        interaction_id,
+        interactions_url,
+        BackgroundResponseCreateContext(
+            model="gemini-3.5-flash",
+            custom_llm_provider="gemini",
+            litellm_call_id=DELETED_RESPONSE_CREATOR_CALL_ID,
+            litellm_trace_id="5f1d2c3b-8e7a-4b69-9c0d-1a2b3c4d5e6f",
+            start_time=datetime(2026, 10, 17, 13, 47, 3, tzinfo=timezone.utc),
+            metadata={"user_api_key_team_id": "team-creator"},
+        ).model_dump(mode="json"),
+    )
+    fetch: Final = _ReadBeforeDelete(
+        Fetched(
+            body={
+                "id": interaction_id,
+                "status": "completed",
+                "model": "gemini-3.5-flash",
+                "usage": {"total_tokens": 21, "total_input_tokens": 12, "total_output_tokens": 9},
+            }
+        )
+    )
+    claims: Final = _SettlementClaims()
+    passthrough_logging: Final = PassThroughEndpointLogging(
+        log_dispatch=record_creator_bill,
+        background_response_settlement=PrismaBackgroundResponseSettlementStore(table=lambda: claims, timeout_seconds=5),
+        background_response_creators=PrismaBackgroundResponseCreatorStore(table=lambda: creators, timeout_seconds=5),
+        background_response_poller=BackgroundResponsePoller(fetch=fetch, database_configured=lambda: True),
+    )
+    monkeypatch.setenv("GEMINI_API_KEY", "upstream-gemini-key")
+    monkeypatch.delenv("SERVER_ROOT_PATH", raising=False)
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    litellm.in_memory_llm_clients_cache.flush_cache()
+
+    with (
+        patch(
+            "litellm.proxy.pass_through_endpoints.pass_through_endpoints.pass_through_endpoint_logging",
+            passthrough_logging,
+        ),
+        respx.mock(assert_all_called=True) as upstream,
+    ):
+        upstream.delete(f"{interactions_url}/{interaction_id}").mock(return_value=httpx.Response(200, json={}))
+        deleted: Final = TestClient(proxy_server.app).delete(
+            f"/gemini/v1beta/interactions/{interaction_id}", headers={"x-goog-api-key": "sk-virtual"}
+        )
+
+    assert deleted.status_code == 200
+    (read,) = fetch.requests
+    assert read.url == httpx.URL(f"{interactions_url}/{interaction_id}", params={"key": "upstream-gemini-key"})
+    assert billed.count(DELETED_RESPONSE_CREATOR_CALL_ID) == 1
+    assert creators.rows == {}
+
+
 @pytest.mark.asyncio
 async def test_a_delete_through_a_configured_openai_route_bills_the_creator_with_that_route_credential(
     local_model_cost_map,
@@ -10994,6 +11061,7 @@ class TestDecisionPassthroughTokenLimits:
         litellm.in_memory_llm_clients_cache.flush_cache()
         monkeypatch.setitem(app.dependency_overrides, user_api_key_auth, lambda: UserAPIKeyAuth(api_key="sk-virtual"))
         yield TestClient(app)
+
     @pytest.mark.parametrize(
         "provider, endpoint, is_decision_request",
         (
@@ -11067,7 +11135,6 @@ class TestDecisionPassthroughTokenLimits:
 
         assert response.status_code == (429 if token_limit == 0 else 200), response.text
         assert route.call_count == (0 if token_limit == 0 else 1)
-
 
 
 class _RecordsPreCallModel(CustomLogger):
