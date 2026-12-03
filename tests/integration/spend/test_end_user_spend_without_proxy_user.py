@@ -1,6 +1,9 @@
 import json
+import shutil
+import subprocess
 import uuid
 from collections.abc import Mapping
+from contextlib import ExitStack
 from pathlib import Path
 from typing import Final, Literal
 
@@ -9,11 +12,75 @@ import pytest
 import yaml
 from integration._support.client import Gateway, eventually, object_value
 from integration._support.database import read_rows
-from integration._support.process import owned_proxy
+from integration._support.process import OwnedState, owned_proxy
+from integration._support.redis_process import owned_redis
 from integration._support.upstream import JsonResponse, SseResponse, delete_scenario, register_scenario
 from pydantic import BaseModel, JsonValue, TypeAdapter
+from redis import Redis
+from redis.cluster import RedisCluster, key_slot
+from redis.exceptions import ResponseError
 
 _JSON_OBJECT: Final = TypeAdapter(dict[str, JsonValue])
+
+
+def test_cold_end_user_charge_survives_ask_during_slot_migration(gateway: Gateway, tmp_path: Path) -> None:
+    with ExitStack() as stack:
+        nodes: Final = tuple(stack.enter_context(owned_redis(tmp_path, cluster=True)) for _ in range(3))
+        clients: Final = tuple(stack.enter_context(Redis(host=node.host, port=node.port)) for node in nodes)
+        cli: Final = (
+            (shutil.which("redis-cli") or "redis-cli",)
+            if nodes[0].host == "127.0.0.1"
+            else ("docker", "exec", "redis-cache", "redis-cli")
+        )
+        subprocess.run(
+            (*cli, "--cluster", "create", *(f"{node.host}:{node.port}" for node in nodes), "--cluster-yes"),
+            check=True,
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+        eventually(
+            lambda: tuple(client.cluster("INFO")["cluster_state"] for client in clients),
+            lambda states: states == ("ok",) * 3,
+        )
+        source, target, _ = clients
+        source_id: Final = source.execute_command("CLUSTER MYID")
+        target_id: Final = target.execute_command("CLUSTER MYID")
+        tag: Final = next(str(i) for i in range(100) if key_slot(str(i).encode()) < 5461)
+        slot: Final = key_slot(tag.encode())
+        config: Final = _config_with_general_settings(
+            tmp_path,
+            {
+                "disable_budget_reservation": True,
+                "coordination_redis": {"startup_nodes": [{"host": node.host, "port": node.port} for node in nodes]},
+            },
+        )
+        candidate: Final = stack.enter_context(
+            owned_proxy(gateway, tmp_path, {}, config=config, workers=2, state=OwnedState.PRIVATE)
+        )
+        observer: Final = stack.enter_context(RedisCluster(host=nodes[0].host, port=nodes[0].port))
+        scenario: Final = stack.enter_context(candidate.scenario())
+        model: Final = scenario.model(input_cost_per_token=0.001, output_cost_per_token=0.002)
+        key: Final = scenario.key(models=[model])
+        target.execute_command("CLUSTER SETSLOT", slot, "IMPORTING", source_id)
+        source.execute_command("CLUSTER SETSLOT", slot, "MIGRATING", target_id)
+        end_user: Final = f"integration-{uuid.uuid4().hex}-{{{tag}}}"
+        counter_key: Final = f"spend:end_user:{end_user}"
+        _new_customer(candidate, end_user, spend=6.0, models=[model])
+        scenario.cleanups.callback(candidate.request, "POST", "/customer/delete", {"user_ids": [end_user]})
+        with pytest.raises(ResponseError, match=rf"^ASK {slot} "):
+            source.get(counter_key)
+        assert observer.get(counter_key) is None
+
+        response: Final = candidate.request(
+            "POST",
+            "/v1/chat/completions",
+            {"model": model, "messages": [{"role": "user", "content": end_user}], "user": end_user},
+            key=key,
+        )
+
+        assert response.status_code == 200, response.text
+        assert eventually(lambda: observer.get(counter_key), lambda value: value is not None) == b"6.06"
 
 
 class _AnthropicTextBlock(BaseModel):
