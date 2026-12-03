@@ -71,6 +71,11 @@ def is_github_copilot_chat_user_agent(user_agent: str) -> bool:
     return user_agent.startswith("GitHubCopilotChat/")
 
 
+def is_opencode_user_agent(user_agent: str) -> bool:
+    """The opencode 1.x user agent is `opencode/<version> ai-sdk/...` and 2.x is `opencode/<channel>/<version>/<client>`"""
+    return user_agent.startswith("opencode/")
+
+
 def qualify_provider_stripped_model(model: str, custom_llm_provider: str) -> str:
     """Put the provider prefix back on a provider-stripped model."""
     if not custom_llm_provider or model.startswith(f"{custom_llm_provider}/"):

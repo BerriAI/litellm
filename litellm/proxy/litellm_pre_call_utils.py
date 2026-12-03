@@ -67,6 +67,7 @@ from litellm.litellm_core_utils.core_helpers import (
     decoded_json_object,
     is_codex_user_agent,
     is_github_copilot_chat_user_agent,
+    is_opencode_user_agent,
     iter_items,
     keyword_arguments,
     normalize_drop_params,
@@ -1384,7 +1385,7 @@ def should_auto_drop_params_for_agentic_cli(
 ) -> bool:
     """drop_params defaults to on for agentic coding clients so their client-specific
     params (e.g. Claude Code's thinking, Codex's service_tier, Copilot Chat's cot_id
-    on old assistant turns) don't fail requests routed to providers that reject them.
+    on old assistant turns, opencode's configured model options) don't fail requests routed to providers that reject them.
     A drop_params from the caller wins over this default, and the operator's
     ``litellm_settings`` turns it off only with a value that reads as false."""
     from litellm.llms.anthropic.common_utils import is_claude_code_user_agent
@@ -1393,6 +1394,7 @@ def should_auto_drop_params_for_agentic_cli(
         is_claude_code_user_agent(user_agent)
         or is_codex_user_agent(user_agent)
         or is_github_copilot_chat_user_agent(user_agent)
+        or is_opencode_user_agent(user_agent)
     ):
         return False
     if caller_set_drop_params:
@@ -1406,7 +1408,7 @@ def parse_litellm_settings_drop_params(value: object) -> bool:
     if normalized is None and value is not None:
         verbose_proxy_logger.warning(
             "litellm_settings.drop_params=%r is not a flag value, treating it as off, except for Claude Code, "
-            "Codex, and VS Code Copilot Chat requests, which keep their drop_params default on. "
+            "Codex, VS Code Copilot Chat, and opencode requests, which keep their drop_params default on. "
             "Set it to true or false",
             value,
         )
