@@ -22,22 +22,25 @@ Design properties (see case 2026-06-24 fix plan):
   every value as ``migrated`` / ``legacy`` / ``plaintext`` / ``undecryptable``.
   A residual ``legacy == 0`` is the compliance attestation.
 
-Coverage. The covered tables (model table, credentials table, MCP credential/env
-tables, config ``environment_variables``) already have a re-encryption path in
-``_rotate_master_key``; this module delegates to it in *same-key* mode and adds
-walkers for the locations that had no rotation path: team / verification-token
+Coverage. This module uses the same-key AES migration helper for the model and
+credential tables, MCP credential/env tables, and config ``environment_variables``.
+It adds walkers for team / verification-token
 ``callback_vars`` metadata, the ``vantage_settings`` / ``cloudzero_settings``
 config rows, and the SSO config table.
 """
 
 import json
+from collections.abc import Iterable, Iterator, Mapping
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Final, Literal, cast
 
-from pydantic import TypeAdapter
+from pydantic import JsonValue, TypeAdapter
 
 from litellm._logging import verbose_proxy_logger
+from litellm.proxy.db.create_views import SupportsRawQueries
 from litellm.proxy.db.db_span import db_span
+from litellm.proxy.db.master_key_migration import stored_auth_profile_sets
+from litellm.types.mcp_server.auth_profile import AUTH_PROFILE_SECRET_FIELDS
 
 if TYPE_CHECKING:
     from litellm.proxy._types import UserAPIKeyAuth
@@ -414,7 +417,7 @@ async def _migrate_callback_vars_table(
     return report
 
 
-def _iter_callback_var_dicts(metadata: dict[str, object]):
+def _iter_callback_var_dicts(metadata: dict[str, object]) -> "Iterator[Mapping[object, object]]":
     """Yield each ``callback_vars`` dict in a metadata structure.
 
     Mirrors ``_transform_callback_vars``: credentials live both under
@@ -459,7 +462,7 @@ def _classify_callback_value(value: object) -> ValueClass:
 # ---------------------------------------------------------------------------
 # Read-only scanner for the rotation-covered tables.
 #
-# ``_rotate_master_key`` re-encrypts these tables but returns no counts, so on
+# The AES migration helper re-encrypts these tables but returns no counts, so on
 # its own it can neither attest residual legacy nor report how many rows it
 # migrated. This scanner reads (never writes) the same encrypted columns the
 # rotation path touches and classifies every value, giving both the attestation
@@ -520,8 +523,8 @@ async def _scan_one_table(
     prisma_client: object,
     location: str,
     db_attr: str,
-    json_columns: tuple,
-    scalar_columns: tuple,
+    json_columns: tuple[str, ...],
+    scalar_columns: tuple[str, ...],
 ) -> LocationReport:
     report: Final = LocationReport(location=location)
     table: Final[TableActions[object] | None] = getattr(prisma_client.db, db_attr, None)
@@ -575,13 +578,45 @@ async def _scan_config_env_vars(prisma_client: object) -> LocationReport:
     return report
 
 
+def _secret_values(profile: Mapping[str, JsonValue]) -> Iterator[str]:
+    return (value for name in AUTH_PROFILE_SECRET_FIELDS if isinstance(value := profile.get(name), str))
+
+
+def _classified_profile_secrets(profile_sets: Iterable[JsonValue]) -> Iterator[ValueClass]:
+    for profiles in profile_sets:
+        if not isinstance(profiles, list):
+            yield "undecryptable"
+            continue
+        for profile in profiles:
+            if not isinstance(profile, dict):
+                yield "undecryptable"
+                continue
+            for value in _secret_values(profile):
+                yield classify_value(value, key="scan")
+
+
+async def _scan_auth_profiles(database: SupportsRawQueries, report: LocationReport) -> None:
+    for classification in _classified_profile_secrets(await stored_auth_profile_sets(database)):
+        report.count(classification)
+
+
 async def _scan_covered_tables(prisma_client: object) -> list[LocationReport]:
     """Read-only classification of every rotation-covered table. No writes."""
     reports: Final[list[LocationReport]] = []
     for location, db_attr, json_cols, scalar_cols in _COVERED_TABLE_SPECS:
-        reports.append(await _scan_one_table(prisma_client, location, db_attr, json_cols, scalar_cols))
+        report = await _scan_one_table(prisma_client, location, db_attr, json_cols, scalar_cols)
+        reports.append(report)
+        if db_attr == "litellm_mcpservertable":
+            await _scan_auth_profiles(_writer_database(prisma_client), report)
     reports.append(await _scan_config_env_vars(prisma_client))
     return reports
+
+
+def _writer_database(prisma_client: object) -> SupportsRawQueries:
+    return cast(  # cast-ok: PrismaWrapper forwards raw queries to the Prisma client dynamically
+        "SupportsRawQueries",
+        cast("PrismaClient", prisma_client).writer_db,  # cast-ok: callers pass the proxy's client
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -594,18 +629,18 @@ _CLOUDZERO_SENSITIVE: Final = ["api_key"]
 
 
 async def _migrate_covered_tables(prisma_client: object, user_api_key_dict: object) -> list[LocationReport]:
-    """Re-encrypt the tables already covered by ``_rotate_master_key`` (model
+    """Re-encrypt the tables covered by the AES migration helper (model
     table, credentials, MCP credential/env tables, config environment_variables)
     by running that orchestrator in *same-key* mode. With the AES gate on, the
     re-encrypt writes land in ``v2:`` format.
 
-    ``_rotate_master_key`` returns no counts, so we bracket it with read-only
+    The helper returns no counts, so we bracket it with read-only
     scans: the pre-scan's legacy total minus the post-scan's gives the number
     actually migrated per location, and the post-scan supplies the residual /
     already-v2 / scanned figures. Returns one report per covered location.
     """
     from litellm.proxy.management_endpoints.key_management_endpoints import (
-        rotate_master_key,
+        reencrypt_credentials_for_aes_migration,
     )
 
     pre: Final = {r.location: r for r in await _scan_covered_tables(prisma_client)}
@@ -615,7 +650,7 @@ async def _migrate_covered_tables(prisma_client: object, user_api_key_dict: obje
         raise RuntimeError(
             "Cannot migrate covered tables: no salt key / master key is set. Set LITELLM_SALT_KEY before migrating."
         )
-    await rotate_master_key(
+    await reencrypt_credentials_for_aes_migration(
         prisma_client=cast("PrismaClient", prisma_client),
         user_api_key_dict=cast("UserAPIKeyAuth", user_api_key_dict),
         current_master_key=current_key,

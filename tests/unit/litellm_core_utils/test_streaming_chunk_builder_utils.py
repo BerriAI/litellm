@@ -10,6 +10,7 @@ import respx
 
 import litellm
 from litellm import ChatCompletionUsageBlock, stream_chunk_builder
+from litellm.litellm_core_utils.litellm_logging import Logging
 from litellm.litellm_core_utils.streaming_chunk_builder_utils import (
     ChunkProcessor,
     stream_chunk_builder_text_completion,
@@ -29,6 +30,84 @@ from litellm.types.utils import (
     TextCompletionResponse,
     Usage,
 )
+
+
+@pytest.mark.parametrize("routed_provider", (False, True))
+@pytest.mark.parametrize(
+    ("profile_rates", "registered_rates", "expected_cost"),
+    [
+        (
+            {"input_cost_per_token": 0.01, "output_cost_per_token": 0.02},
+            {"input_cost_per_token": 0.0, "output_cost_per_token": 0.0},
+            0.0,
+        ),
+        (
+            {"input_cost_per_token": 0.01, "output_cost_per_token": 0.02},
+            {"input_cost_per_token": 0.001, "output_cost_per_token": 0.002},
+            0.02,
+        ),
+        ({"input_cost_per_token": 0.01, "output_cost_per_token": 0.02}, {"input_cost_per_token": 0.0}, 0.1),
+        ({"input_cost_per_token": 0.0}, {"input_cost_per_token": 0.0}, None),
+    ],
+)
+def test_bedrock_stream_cost_uses_registered_rates_over_profile_prices(
+    monkeypatch: pytest.MonkeyPatch,
+    profile_rates: dict[str, float],
+    registered_rates: dict[str, float],
+    expected_cost: float | None,
+    routed_provider: bool,
+) -> None:
+    model: Final = "openai.stream-pricing-test"
+    profile: Final = f"us.{model}"
+    monkeypatch.setattr(
+        litellm,
+        "model_cost",
+        {
+            **litellm.model_cost,
+            profile: {"litellm_provider": "bedrock", "mode": "chat", **profile_rates},
+        },
+    )
+    litellm.register_model({model: registered_rates}, persist_across_reloads=False)
+    logging_obj: Final = Logging(
+        model=model,
+        messages=[],
+        stream=True,
+        call_type="completion",
+        start_time=1.0,
+        litellm_call_id="bedrock-free-stream",
+        function_id="test",
+    )
+    logging_obj.optional_params = {}
+    logging_obj.litellm_params = (
+        {"metadata": {"model_info": {"pricing_provider": "bedrock"}}} if routed_provider else {}
+    )
+    logging_obj.model_call_details.update(
+        custom_llm_provider="openai" if routed_provider else "bedrock", model_id=profile
+    )
+    chunks: Final = [
+        ModelResponseStream(
+            id="bedrock-free-stream",
+            created=1,
+            model=model,
+            choices=[StreamingChoices(index=0, delta=Delta(content="hi"), finish_reason="stop")],
+        ),
+        ModelResponseStream(
+            id="bedrock-free-stream",
+            created=1,
+            model=model,
+            choices=[],
+            usage=Usage(prompt_tokens=10, completion_tokens=5, total_tokens=15),
+        ),
+    ]
+
+    response: Final = stream_chunk_builder(chunks, logging_obj=logging_obj)
+
+    assert response is not None
+    assert response.usage.prompt_tokens == 10
+    assert response.usage.completion_tokens == 5
+    assert getattr(response.usage, "cost", None) == (
+        pytest.approx(expected_cost) if expected_cost is not None else None
+    )
 
 
 def test_get_combined_tool_content():
@@ -1249,27 +1328,53 @@ def test_anthropic_speed_and_geo_survive_stream_assembly():
         return ModelResponseStream(
             id="chatcmpl-1",
             created=1745513206,
-            model="claude-opus-4-8",
+            model="claude-opus-5-5",
             choices=[StreamingChoices(finish_reason="stop", index=0, delta=Delta(content="Hi"))],
             usage=usage,
         )
 
     fast_chunk = _chunk(_usage(speed="fast", inference_geo="global"))
     fast_usage = ChunkProcessor(chunks=[fast_chunk]).calculate_usage(
-        chunks=[fast_chunk], model="claude-opus-4-8", completion_output="Hi"
+        chunks=[fast_chunk], model="claude-opus-5-5", completion_output="Hi"
     )
     standard_chunk = _chunk(_usage(inference_geo="global"))
     standard_usage = ChunkProcessor(chunks=[standard_chunk]).calculate_usage(
-        chunks=[standard_chunk], model="claude-opus-4-8", completion_output="Hi"
+        chunks=[standard_chunk], model="claude-opus-5-5", completion_output="Hi"
     )
 
     assert fast_usage.speed == "fast"
     assert fast_usage.inference_geo == "global"
     assert getattr(standard_usage, "speed", None) is None
 
-    fast_cost = sum(cost_per_token(model="claude-opus-4-8", usage=fast_usage))
-    standard_cost = sum(cost_per_token(model="claude-opus-4-8", usage=standard_usage))
+    fast_cost = sum(cost_per_token(model="claude-opus-5-5", usage=fast_usage))
+    standard_cost = sum(cost_per_token(model="claude-opus-5-5", usage=standard_usage))
     assert fast_cost == pytest.approx(standard_cost * 2.0)
+
+
+def test_pricing_fields_take_last_reported_value_across_stream_chunks():
+    def _chunk(usage: Usage | None) -> ModelResponseStream:
+        return ModelResponseStream(
+            id="chatcmpl-1",
+            created=1745513206,
+            model="claude-opus-4-8",
+            choices=[StreamingChoices(index=0, delta=Delta(content="Hi"))],
+            usage=usage,
+        )
+
+    first_usage: Final = Usage(prompt_tokens=10, completion_tokens=1, total_tokens=11)
+    first_usage.speed = "fast"
+    first_usage.inference_geo = "us"
+    last_usage: Final = Usage(prompt_tokens=10, completion_tokens=5, total_tokens=15)
+    last_usage.inference_geo = "eu"
+    chunks: Final = [_chunk(first_usage), _chunk(None), _chunk(last_usage), _chunk(None)]
+
+    usage: Final = ChunkProcessor(chunks=chunks).calculate_usage(
+        chunks=chunks, model="claude-opus-4-8", completion_output="HiHiHiHi"
+    )
+
+    assert usage.speed == "fast"
+    assert usage.inference_geo == "eu"
+    assert usage.completion_tokens == 5
 
 
 def test_prompt_tokens_details_survive_later_usage_chunk_without_details():
@@ -2880,3 +2985,158 @@ def test_stream_chunk_builder_counts_a_custom_named_deployments_missing_usage_wi
         model="my-gpt-6", messages=messages
     )
     assert built.usage.prompt_tokens == litellm.token_counter(model=counted_as, messages=messages)
+
+
+def _google_reason_stream(final_choice_fields: Mapping[str, object]) -> tuple[ModelResponseStream, ...]:
+    return (
+        ModelResponseStream(
+            id="chatcmpl-google-reason",
+            created=1,
+            model="gemini-3.8-flash",
+            choices=[StreamingChoices(index=0, delta=Delta(content="Waves fold ", role="assistant"))],
+        ),
+        ModelResponseStream(
+            id="chatcmpl-google-reason",
+            created=2,
+            model="gemini-3.8-flash",
+            choices=[StreamingChoices(index=0, delta=Delta(content="silver light."))],
+        ),
+        ModelResponseStream(
+            id="chatcmpl-google-reason",
+            created=3,
+            model="gemini-3.8-flash",
+            choices=[StreamingChoices(index=0, delta=Delta(), finish_reason="content_filter", **final_choice_fields)],
+        ),
+    )
+
+
+def _as_received(chunks: Sequence[ModelResponseStream], over_http: bool) -> tuple[object, ...]:
+    return tuple(chunk.model_dump(exclude_none=True) if over_http else chunk for chunk in chunks)
+
+
+@pytest.mark.parametrize("over_http", [False, True], ids=["chunk_objects", "chunk_dicts"])
+@pytest.mark.parametrize(
+    "reason_fields",
+    [
+        pytest.param({"native_finish_reason": "SAFETY"}, id="finish_reason"),
+        pytest.param({"block_reason": "PROHIBITED_CONTENT"}, id="block_reason"),
+    ],
+)
+def test_stream_chunk_builder_keeps_the_final_choices_provider_specific_fields(
+    over_http: bool, reason_fields: Mapping[str, str]
+) -> None:
+    chunks: Final = _as_received(_google_reason_stream({"provider_specific_fields": dict(reason_fields)}), over_http)
+
+    response: Final = stream_chunk_builder(chunks=list(chunks))
+
+    assert response is not None
+    assert response.choices[0].message.content == "Waves fold silver light."
+    assert response.choices[0].finish_reason == "content_filter"
+    assert getattr(response.choices[0], "provider_specific_fields", None) == reason_fields
+
+
+@pytest.mark.parametrize("over_http", [False, True], ids=["chunk_objects", "chunk_dicts"])
+def test_stream_chunk_builder_adds_no_choice_provider_specific_fields_when_no_chunk_carries_them(
+    over_http: bool,
+) -> None:
+    response: Final = stream_chunk_builder(chunks=list(_as_received(_google_reason_stream({}), over_http)))
+
+    assert response is not None
+    assert response.choices[0].message.content == "Waves fold silver light."
+    assert response.choices[0].finish_reason == "content_filter"
+    assert getattr(response.choices[0], "provider_specific_fields", None) is None
+
+
+_TWO_CHOICE_REASON_FIELDS: Final[Mapping[int, Mapping[str, str]]] = {
+    0: {"native_finish_reason": "STOP"},
+    1: {"native_finish_reason": "SAFETY"},
+}
+
+
+@pytest.mark.parametrize("over_http", [False, True], ids=["chunk_objects", "chunk_dicts"])
+def test_stream_chunk_builder_keeps_each_choices_own_provider_specific_fields(over_http: bool) -> None:
+    chunks: Final = tuple(
+        ModelResponseStream(
+            id="chatcmpl-two-reasons",
+            created=1,
+            model="gemini-3.8-flash",
+            choices=[
+                StreamingChoices(
+                    index=index,
+                    delta=Delta(content=f"choice {index}"),
+                    finish_reason="stop" if index == 0 else "content_filter",
+                    provider_specific_fields=dict(fields),
+                )
+            ],
+        )
+        for index, fields in _TWO_CHOICE_REASON_FIELDS.items()
+    )
+
+    response: Final = stream_chunk_builder(chunks=list(_as_received(chunks, over_http)))
+
+    assert response is not None
+    assert {
+        choice.index: getattr(choice, "provider_specific_fields", None) for choice in response.choices
+    } == _TWO_CHOICE_REASON_FIELDS
+
+
+@pytest.mark.parametrize("over_http", [False, True], ids=["chunk_objects", "chunk_dicts"])
+def test_stream_chunk_builder_keeps_the_last_chunks_provider_specific_fields(over_http: bool) -> None:
+    chunks: Final = (
+        ModelResponseStream(
+            id="chatcmpl-later-reason",
+            created=1,
+            model="gemini-3.8-flash",
+            choices=[
+                StreamingChoices(
+                    index=0,
+                    delta=Delta(content="Waves fold ", role="assistant"),
+                    provider_specific_fields={"native_finish_reason": "CONTINUATION"},
+                )
+            ],
+        ),
+        *_google_reason_stream({"provider_specific_fields": {"native_finish_reason": "SAFETY"}})[1:],
+    )
+
+    response: Final = stream_chunk_builder(chunks=list(_as_received(chunks, over_http)))
+
+    assert response is not None
+    assert getattr(response.choices[0], "provider_specific_fields", None) == {"native_finish_reason": "SAFETY"}
+
+
+def test_anthropic_fallback_attempts_survive_stream_assembly():
+    """Anthropic bills each server-side fallback attempt on its own, so a streamed call that ends in an unbilled
+    refusal is only free when ``usage.iterations`` shows a single attempt. Dropping the list while reassembling
+    the stream would zero the earlier attempts' charges."""
+    from litellm.cost_calculator import completion_cost
+    from litellm.types.utils import Choices, Message, ModelResponse
+
+    attempt: Final = {"type": "message", "input_tokens": 1000, "output_tokens": 0}
+
+    def _refusal_cost(iterations: list[dict[str, object]]) -> float:
+        usage: Final = Usage(completion_tokens=0, prompt_tokens=1000 * len(iterations), total_tokens=1000 * len(iterations))
+        usage.iterations = iterations
+        chunk: Final = ModelResponseStream(
+            id="chatcmpl-1",
+            created=1745513206,
+            model="claude-opus-4-8",
+            choices=[StreamingChoices(finish_reason="content_filter", index=0, delta=Delta(content=None))],
+            usage=usage,
+        )
+        assembled: Final = ChunkProcessor(chunks=[chunk]).calculate_usage(
+            chunks=[chunk], model="claude-opus-4-8", completion_output=""
+        )
+        response: Final = ModelResponse(
+            model="claude-opus-4-8",
+            choices=[
+                Choices(
+                    finish_reason="content_filter",
+                    message=Message(content=None, provider_specific_fields={"stop_reason": "refusal"}),
+                )
+            ],
+            usage=assembled,
+        )
+        return completion_cost(completion_response=response, model="claude-opus-4-8", custom_llm_provider="anthropic")
+
+    assert _refusal_cost([attempt]) == 0
+    assert _refusal_cost([attempt, attempt]) > 0
