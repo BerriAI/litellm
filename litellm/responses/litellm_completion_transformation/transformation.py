@@ -1156,11 +1156,14 @@ def target_fills_empty_user_turns(model: str, custom_llm_provider: str | None, b
     )
 
 
-def target_refuses_blank_text(model: str, custom_llm_provider: str | None) -> bool:
+def _builds_claude_content_blocks(chat_config: "BaseConfig | None") -> bool:
     from litellm.llms.bedrock.chat.converse_transformation import AmazonConverseConfig
 
-    chat_config: Final = _resolved_chat_config(model, custom_llm_provider)
     return isinstance(chat_config, AmazonConverseConfig) or chat_config_builds_anthropic_request(chat_config)
+
+
+def target_refuses_blank_text(model: str, custom_llm_provider: str | None) -> bool:
+    return _builds_claude_content_blocks(_resolved_chat_config(model, custom_llm_provider))
 
 
 def _replays_compaction_block(input: str | ResponseInputParam, context_management: object) -> bool:
@@ -1732,6 +1735,7 @@ class LiteLLMCompletionResponsesConfig:
                 target_fills_empty_user_turns, model, custom_llm_provider, _routed_base_model(request_kwargs)
             ),
             keep_tool_references=builds_anthropic_request,
+            keeps_assistant_block_order=builds_anthropic_request,
         )
         converted_messages: Final = (
             input_messages
@@ -1838,6 +1842,7 @@ class LiteLLMCompletionResponsesConfig:
         tool_names: SentToolNames | None = None,
         route_fills_empty_user_turns: Callable[[], bool] | None = None,
         keep_tool_references: bool = False,
+        keeps_assistant_block_order: bool = False,
     ) -> list[
         AllMessageValues
         | GenericChatCompletionMessage
@@ -1919,6 +1924,7 @@ class LiteLLMCompletionResponsesConfig:
             member_chat_names=names.member_chat_names,
             member_name=member_name,
             keep_tool_references=keep_tool_references,
+            keeps_assistant_block_order=keeps_assistant_block_order,
         )
         convert_input: Final = (
             partial(converted_with_code_runs_replayed, convert=convert_items)
@@ -1993,6 +1999,7 @@ class LiteLLMCompletionResponsesConfig:
         requested_provider: Final = request_fields.get("custom_llm_provider")
         model: Final = str(request_fields.get("model") or "")
         provider: Final = requested_provider if isinstance(requested_provider, str) else None
+        chat_config: Final = _resolved_chat_config(model, provider)
         keeps_item_marks: Final = _target_keeps_item_marks(
             model,
             provider,
@@ -2013,7 +2020,8 @@ class LiteLLMCompletionResponsesConfig:
                 if request_input is None or not target_refuses_blank_text(model, provider)
                 else empty_user_turn_replay_text(request_kwargs.get("user_continue_message"))
             ),
-            keep_tool_references=chat_config_builds_anthropic_request(_resolved_chat_config(model, provider)),
+            keep_tool_references=chat_config_builds_anthropic_request(chat_config),
+            replays_runs_in_order=_builds_claude_content_blocks(chat_config),
         )
         chat_completion_session: Final = (
             await lookup(previous_response_id)
@@ -2154,6 +2162,7 @@ class LiteLLMCompletionResponsesConfig:
         member_chat_names: Mapping[str, str] = MappingProxyType({}),
         member_name: Callable[[str, str], str] = chat_member_name,
         keep_tool_references: bool = False,
+        keeps_assistant_block_order: bool = False,
     ) -> list[
         AllMessageValues | GenericChatCompletionMessage | ChatCompletionMessageToolCall | ChatCompletionResponseMessage
     ]:
@@ -2274,6 +2283,7 @@ class LiteLLMCompletionResponsesConfig:
                     messages=messages,
                     chat_completion_messages=chat_completion_messages,
                     hosted_search=_input.get("type") == "web_search_call",
+                    keeps_assistant_block_order=keeps_assistant_block_order,
                 )
                 if merged_assistant is not None:
                     messages[-1] = merged_assistant
@@ -2439,6 +2449,7 @@ class LiteLLMCompletionResponsesConfig:
             AllMessageValues | GenericChatCompletionMessage | ChatCompletionResponseMessage
         ],
         hosted_search: bool = False,
+        keeps_assistant_block_order: bool = False,
     ) -> ChatCompletionAssistantMessage | None:
         """Keep replayed search context on the assistant turn so client tool results
         still immediately follow the assistant that requested them."""
@@ -2450,7 +2461,8 @@ class LiteLLMCompletionResponsesConfig:
         new_message: Final = _STR_KEY_DICT_ADAPTER.validate_python(chat_completion_messages[0])
         if last_message.get("role") != "assistant" or new_message.get("role") != "assistant":
             return None
-        if not (last_message.get("tool_calls") or hosted_search) or new_message.get("tool_calls"):
+        follows_tool_calls: Final = bool(last_message.get("tool_calls")) and not keeps_assistant_block_order
+        if not (follows_tool_calls or hosted_search) or new_message.get("tool_calls"):
             return None
         new_content: Final = new_message.get("content")
         if new_content is None:

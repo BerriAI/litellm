@@ -12,7 +12,7 @@ from openai.types.responses.response_function_web_search import (
     ResponseFunctionWebSearch,
 )
 from openai.types.responses.response_output_refusal import ResponseOutputRefusal
-from pydantic import ConfigDict, PrivateAttr, TypeAdapter, ValidationError
+from pydantic import BaseModel, ConfigDict, PrivateAttr, TypeAdapter, ValidationError
 from typing_extensions import TypedDict
 
 from litellm.types.llms.base import BaseLiteLLMOpenAIResponseObject
@@ -180,22 +180,75 @@ class OutputCodeInterpreterCall(BaseLiteLLMOpenAIResponseObject):
     outputs: list[OutputCodeInterpreterCallLog] | None
 
 
-def build_code_interpreter_log_outputs(
-    content: object,
-) -> list[OutputCodeInterpreterCallLog] | None:
-    """Convert Anthropic bash_code_execution stdout/stderr to log outputs.
+CODE_RUN_STDERR_PREFIX: Final = "STDERR: "
+CODE_RUN_EXIT_CODE_PREFIX: Final = "Exit code: "
+CODE_RUN_FILES_PREFIX: Final = "Files: "
+CODE_RUN_ERROR_PREFIX: Final = "Error: "
 
-    Shared by streaming (handler.py) and non-streaming (transformation.py) paths.
-    """
-    if not isinstance(content, dict):
+
+class _ClaudeCodeRunFile(BaseModel):
+    model_config = ConfigDict(frozen=True)
+
+    file_id: str
+
+
+class _ClaudeCodeRunResult(BaseModel):
+    model_config = ConfigDict(frozen=True)
+
+    type: Literal["bash_code_execution_result"] = "bash_code_execution_result"
+    stdout: str = ""
+    stderr: str = ""
+    return_code: int = 0
+    content: tuple[_ClaudeCodeRunFile, ...] = ()
+
+
+class _ClaudeCodeRunError(BaseModel):
+    model_config = ConfigDict(frozen=True)
+
+    type: Literal["bash_code_execution_tool_result_error"]
+    error_code: str
+
+
+_CLAUDE_CODE_RUN_CONTENT: Final[TypeAdapter[_ClaudeCodeRunError | _ClaudeCodeRunResult]] = TypeAdapter(
+    _ClaudeCodeRunError | _ClaudeCodeRunResult
+)
+
+
+def _claude_code_run_content(content: object) -> _ClaudeCodeRunResult | _ClaudeCodeRunError | None:
+    try:
+        return _CLAUDE_CODE_RUN_CONTENT.validate_python(content)
+    except ValidationError:
         return None
-    parts: Final = []
-    if content.get("stdout"):
-        parts.append(content["stdout"])
-    if content.get("stderr"):
-        parts.append(f"STDERR: {content['stderr']}")
-    logs: Final = "".join(parts)
-    return [OutputCodeInterpreterCallLog(type="logs", logs=logs)] if logs else None
+
+
+def _code_run_logs(content: _ClaudeCodeRunResult | _ClaudeCodeRunError | None) -> tuple[str, ...]:
+    match content:
+        case None:
+            return ()
+        case _ClaudeCodeRunError(error_code=error_code):
+            return (f"{CODE_RUN_ERROR_PREFIX}{error_code}",)
+        case _ClaudeCodeRunResult(stdout=stdout, stderr="", return_code=0, content=()):
+            return (stdout,) if stdout else ()
+        case _ClaudeCodeRunResult(stdout=stdout, stderr=stderr, return_code=return_code, content=files):
+            listed: Final = (f"{CODE_RUN_FILES_PREFIX}{' '.join(file.file_id for file in files)}",) if files else ()
+            return (stdout, f"{CODE_RUN_STDERR_PREFIX}{stderr}", f"{CODE_RUN_EXIT_CODE_PREFIX}{return_code}", *listed)
+
+
+def build_code_interpreter_call(
+    call_id: str,
+    code: str,
+    container_id: str | None,
+    result_content: object,
+) -> OutputCodeInterpreterCall:
+    content: Final = _claude_code_run_content(result_content)
+    return OutputCodeInterpreterCall(
+        type="code_interpreter_call",
+        id=call_id,
+        code=code,
+        container_id=container_id,
+        status="failed" if isinstance(content, _ClaudeCodeRunError) else "completed",
+        outputs=[OutputCodeInterpreterCallLog(type="logs", logs=entry) for entry in _code_run_logs(content)] or None,
+    )
 
 
 class CustomToolCallOutputItem(BaseLiteLLMOpenAIResponseObject):

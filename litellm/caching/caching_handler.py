@@ -38,6 +38,7 @@ from litellm.litellm_core_utils.llm_response_utils.response_metadata import (
 from litellm.litellm_core_utils.logging_utils import (
     assemble_complete_response_from_streaming_chunks,
 )
+from litellm.litellm_core_utils.thinking_text_layout import read_thinking_text_layout
 from litellm.llms.base_llm.embedding.transformation import extra_body_for_inputs
 from litellm.llms.custom_httpx.sse_lines import split_sse_lines
 from litellm.types.caching import CACHED_STREAM_EVENTS_KEY, EMBEDDING_CACHE_FORMAT_VERSION, CachedEmbedding
@@ -265,6 +266,11 @@ def is_response_without_output(result: object) -> bool:
     if cached.get("type") == "message":
         return not any(_content_block_carries_output(block) for block in as_object_list(cached.get("content")) or ())
     return False
+
+
+def _loses_responses_item_order(result: object, kwargs: Mapping[str, object]) -> bool:
+    bridged: Final = kwargs.get("_skip_responses_api_bridge") is True
+    return bridged and read_thinking_text_layout(get_hidden_params(result)) is not None
 
 
 def _text_choice_carries_output(choice: TextChoices) -> bool:
@@ -1426,6 +1432,9 @@ class LLMCachingHandler:
         if is_response_without_output(result):
             verbose_logger.debug("LiteLLM Cache: not caching a response with no output")
             return
+        if _loses_responses_item_order(result, kwargs):
+            verbose_logger.debug("LiteLLM Cache: not caching a Responses answer whose item order a cached copy loses")
+            return
         cache: Final = litellm.cache
 
         new_kwargs: Final = dict(kwargs)
@@ -1484,6 +1493,9 @@ class LLMCachingHandler:
             return
         if is_response_without_output(result):
             verbose_logger.debug("LiteLLM Cache: not caching a response with no output")
+            return
+        if _loses_responses_item_order(result, kwargs):
+            verbose_logger.debug("LiteLLM Cache: not caching a Responses answer whose item order a cached copy loses")
             return
 
         new_kwargs: Final = kwargs.copy()

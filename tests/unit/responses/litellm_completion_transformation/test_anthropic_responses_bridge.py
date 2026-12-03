@@ -15,6 +15,7 @@ from pydantic import BaseModel
 
 import litellm
 from litellm import CustomLLM
+from litellm.caching.caching import Cache
 from litellm.constants import REDACTED_BY_LITELLM, RESPONSE_FORMAT_TOOL_NAME
 from litellm.integrations.custom_logger import CustomLogger
 from litellm.litellm_core_utils.litellm_logging import Logging, StandardLoggingPayloadSetup
@@ -398,10 +399,11 @@ async def _follow_up_messages_after(
     model: str,
     custom_llm_provider: str,
     tools: Sequence[Mapping[str, object]] = (_ANTHROPIC_SEARCH_TOOL,),
+    previous_response_id: str = "chatcmpl-search-turn",
 ) -> Sequence[object]:
     with patch("litellm.proxy.proxy_server.prisma_client", _FakePrismaClient([spend_log])):
         request: Final = await LiteLLMCompletionResponsesConfig.async_responses_api_session_handler(
-            previous_response_id="chatcmpl-search-turn",
+            previous_response_id=previous_response_id,
             litellm_completion_request={
                 "model": model,
                 "custom_llm_provider": custom_llm_provider,
@@ -2805,6 +2807,7 @@ _INTERLEAVED_TURNS: Final = pytest.mark.parametrize(
         (_FIRST_THINKING, _FIRST_TEXT, _STORY_WEATHER_CALL, _TWIST_THINKING, _SECOND_WEATHER_CALL),
         (_STORY_WEATHER_CALL, _TWIST_THINKING, _SECOND_WEATHER_CALL),
         (_FIRST_THINKING, _FIRST_TEXT, _STORY_WEATHER_CALL, _TWIST_THINKING, _TWIST_TEXT),
+        (_FIRST_THINKING, _FIRST_TEXT, _STORY_WEATHER_CALL, _TWIST_TEXT, _TWIST_THINKING, _SECOND_WEATHER_CALL),
         (_FIRST_TEXT, _TWIST_THINKING, _TWIST_TEXT),
         (_FIRST_THINKING, _CITED_FIRST_TEXT, _TWIST_THINKING, _TWIST_TEXT),
         (_FIRST_THINKING, _FIRST_TEXT, _STORY_SEARCH, _STORY_SEARCH_RESULT, _TWIST_THINKING, _SEARCH_CITED_TWIST_TEXT),
@@ -2820,6 +2823,8 @@ _INTERLEAVED_TURNS: Final = pytest.mark.parametrize(
         ),
         (_FIRST_TEXT, _STORY_SEARCH, _STORY_SEARCH_RESULT, _TWIST_THINKING, _TWIST_TEXT),
         (_STORY_SEARCH, _STORY_SEARCH_RESULT, _TWIST_THINKING, _TWIST_TEXT),
+        (_FIRST_TEXT, _STORY_SEARCH, _STORY_SEARCH_RESULT, _SEARCH_CITED_TWIST_TEXT),
+        (_STORY_SEARCH, _STORY_SEARCH_RESULT, _TWIST_TEXT),
     ],
     ids=[
         "display_summarized",
@@ -2830,12 +2835,15 @@ _INTERLEAVED_TURNS: Final = pytest.mark.parametrize(
         "text_then_thinking_between_tool_calls",
         "tool_call_first",
         "tool_call_between_runs",
+        "text_between_tool_calls",
         "text_first",
         "cited_text",
         "text_search_thinking",
         "thinking_search_thinking",
         "text_first_search_thinking",
         "search_first",
+        "text_search_text_without_thinking",
+        "search_first_without_thinking",
     ],
 )
 
@@ -3036,6 +3044,45 @@ def test_responses_over_anthropic_send_interleaved_thinking_back_in_its_original
     ]
 
 
+async def _story_output_asked_again(stream: bool, asynchronous: bool) -> Sequence[BaseModel]:
+    if not asynchronous:
+        return _first_story_turn(stream)[0]
+    result: Final = await litellm.aresponses(
+        model=_MODEL,
+        input=list(_STORY_REQUEST),
+        tools=[_STORY_WEATHER_TOOL],
+        stream=stream,
+        api_key="mock_api_key",
+        client=AsyncHTTPHandler(transport=httpx.AsyncHTTPTransport()),
+    )
+    if not stream:
+        return result.output
+    events: Final = [event async for event in result]
+    return events[-1].response.output
+
+
+@pytest.mark.parametrize("asynchronous", [False, True], ids=["sync", "async"])
+@pytest.mark.parametrize("stream", [False, True], ids=["non_streaming", "streaming"])
+@pytest.mark.asyncio
+async def test_an_interleaved_turn_asked_again_with_caching_on_keeps_its_runs_split(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch, stream: bool, asynchronous: bool
+) -> None:
+    content: Final = (_FIRST_THINKING, _FIRST_TEXT, _TWIST_THINKING, _TWIST_TEXT)
+    respx_mock.post(_ANTHROPIC_MESSAGES_URL).mock(
+        side_effect=[
+            _streamed_story_turn(content, refused=False) if stream else httpx.Response(200, json=_story_turn(content))
+            for _ in range(2)
+        ]
+    )
+    monkeypatch.setattr(litellm, "cache", Cache(type="local"))
+
+    first: Final = await _story_output_asked_again(stream, asynchronous)
+    await asyncio.sleep(0.1)
+    second: Final = await _story_output_asked_again(stream, asynchronous)
+
+    assert [[item.type for item in output] for output in (first, second)] == [_runs_as_output_types(content)] * 2
+
+
 def _item_events(
     events: Sequence[BaseModel], event_type: ResponsesAPIStreamEvents
 ) -> tuple[tuple[int, BaseModel], ...]:
@@ -3092,6 +3139,49 @@ def test_streamed_interleaved_thinking_opens_one_item_per_run_and_completes_with
     assert [decode_thinking_blocks(item.encrypted_content) for item in reasoning_items] == [
         (block,) for block in content if block["type"] in ("thinking", "redacted_thinking")
     ]
+
+
+def test_streamed_answer_cut_inside_unsigned_thinking_completes_with_the_streamed_items(
+    respx_mock: respx.MockRouter,
+) -> None:
+    content: Final = (_FIRST_THINKING, _FIRST_TEXT, _TWIST_THINKING, _TWIST_TEXT)
+    cut_at: Final = len(content)
+    respx_mock.post(_ANTHROPIC_MESSAGES_URL).mock(
+        return_value=httpx.Response(
+            200,
+            headers={"content-type": "text/event-stream"},
+            content=_anthropic_sse(
+                {
+                    "type": "message_start",
+                    "message": {**_story_turn(content), "content": [], "stop_reason": None, "stop_details": None},
+                },
+                *chain.from_iterable(map(_streamed_block, range(cut_at), content)),
+                {
+                    "type": "content_block_start",
+                    "index": cut_at,
+                    "content_block": {"type": "thinking", "thinking": "", "signature": ""},
+                },
+                {
+                    "type": "content_block_delta",
+                    "index": cut_at,
+                    "delta": {"type": "thinking_delta", "thinking": _ENDING_THINKING["thinking"]},
+                },
+                {"type": "content_block_stop", "index": cut_at},
+                {
+                    "type": "message_delta",
+                    "delta": {"stop_reason": "max_tokens", "stop_sequence": None},
+                    "usage": {"output_tokens": 8688},
+                },
+                {"type": "message_stop"},
+            ),
+        )
+    )
+
+    output, events = _first_story_turn(stream=True)
+
+    added: Final = _item_events(events, ResponsesAPIStreamEvents.OUTPUT_ITEM_ADDED)
+    assert [(item.type, item.id) for item in output] == [(event.item.type, event.item.id) for _, event in added]
+    assert [item.type for item in output] == ["reasoning", "message", "reasoning", "message", "reasoning"]
 
 
 _REFUSED_TURNS: Final = pytest.mark.parametrize(
@@ -3314,6 +3404,31 @@ async def test_previous_response_id_sends_a_stored_refused_interleaved_turn_back
     assert _sent_assistant_content(route) == list(content)
 
 
+@pytest.mark.parametrize(
+    "content",
+    [
+        (_FIRST_THINKING, _FIRST_TEXT, _TWIST_THINKING, _TWIST_TEXT),
+        (_FIRST_THINKING, _FIRST_TEXT, _TWIST_THINKING),
+    ],
+    ids=["text_last", "thinking_last"],
+)
+@pytest.mark.parametrize("stream", [False, True], ids=["non_streaming", "streaming"])
+@pytest.mark.asyncio
+async def test_previous_response_id_sends_a_stored_interleaved_turn_to_another_provider_as_one_message(
+    respx_mock: respx.MockRouter, content: Sequence[Mapping[str, object]], stream: bool
+) -> None:
+    _story_output(respx_mock, content, stream)
+    stored_turn: Final = _stored_story_turn(content, stream)
+
+    messages: Final = await _follow_up_messages_after(
+        stored_turn, "mistral/mistral-small-latest", "mistral", tools=(), previous_response_id="chatcmpl-story-turn"
+    )
+
+    assert [message["content"] for message in messages if message["role"] == "assistant"] == [
+        "".join(str(block["text"]) for block in content if block["type"] == "text")
+    ]
+
+
 def _short_thinking(number: int) -> Mapping[str, object]:
     return {"type": "thinking", "thinking": f"t{number}", "signature": f"s{number}"}
 
@@ -3332,6 +3447,27 @@ _CODE_RUN_RESULT: Final = {
     "type": "bash_code_execution_tool_result",
     "tool_use_id": "srvtoolu_01Run",
     "content": {"type": "bash_code_execution_result", "stdout": "o1", "stderr": "", "return_code": 0, "content": []},
+}
+_FAILED_CODE_RUN_RESULT: Final = {
+    "type": "bash_code_execution_tool_result",
+    "tool_use_id": "srvtoolu_01Run",
+    "content": {
+        "type": "bash_code_execution_result",
+        "stdout": "o1",
+        "stderr": "e1",
+        "return_code": 2,
+        "content": [{"type": "bash_code_execution_output", "file_id": "file_01"}],
+    },
+}
+_SILENT_FAILED_CODE_RUN_RESULT: Final = {
+    "type": "bash_code_execution_tool_result",
+    "tool_use_id": "srvtoolu_01Run",
+    "content": {"type": "bash_code_execution_result", "stdout": "", "stderr": "", "return_code": 1, "content": []},
+}
+_CODE_RUN_ERROR: Final = {
+    "type": "bash_code_execution_tool_result",
+    "tool_use_id": "srvtoolu_01Run",
+    "content": {"type": "bash_code_execution_tool_result_error", "error_code": "execution_time_exceeded"},
 }
 _CODE_CONTAINER: Final = {"id": "container_01", "expires_at": "2026-12-02T00:00:00Z"}
 _LOOKUP: Final = {"type": "server_tool_use", "id": "srvtoolu_01Lookup", "name": "web_search", "input": {"query": "q1"}}
@@ -3383,8 +3519,9 @@ _LOOKUP_RESULT: Final = {
             _short_thinking(3),
             _short_text(3),
         ),
+        (_short_thinking(1), _short_text(1), _CODE_RUN, _FAILED_CODE_RUN_RESULT, _short_thinking(2), _short_text(2)),
     ],
-    ids=["code_execution", "server_tool_search", "web_search_then_code_execution"],
+    ids=["code_execution", "server_tool_search", "web_search_then_code_execution", "failed_command"],
 )
 @pytest.mark.parametrize("stream", [False, True], ids=["non_streaming", "streaming"])
 @pytest.mark.asyncio
@@ -3431,8 +3568,49 @@ _HOSTED_TOOL_TURNS: Final = pytest.mark.parametrize(
             (_CODE_EXECUTION_TOOL,),
             ["code_interpreter_call", "reasoning", "message", "reasoning", "message"],
         ),
+        (
+            (_short_thinking(1), _short_text(1), _CODE_RUN, _FAILED_CODE_RUN_RESULT, _short_thinking(2)),
+            (_CODE_EXECUTION_TOOL,),
+            ["reasoning", "message", "code_interpreter_call", "reasoning"],
+        ),
+        (
+            (_short_thinking(1), _CODE_RUN, _SILENT_FAILED_CODE_RUN_RESULT, _short_thinking(2), _short_text(2)),
+            (_CODE_EXECUTION_TOOL,),
+            ["reasoning", "code_interpreter_call", "reasoning", "message"],
+        ),
+        (
+            (_short_thinking(1), _CODE_RUN, _CODE_RUN_ERROR, _short_thinking(2), _short_text(2)),
+            (_CODE_EXECUTION_TOOL,),
+            ["reasoning", "code_interpreter_call", "reasoning", "message"],
+        ),
+        (
+            (_CODE_RUN, _CODE_RUN_RESULT, _short_text(1)),
+            (_CODE_EXECUTION_TOOL,),
+            ["code_interpreter_call", "message"],
+        ),
+        (
+            (_short_text(1), _CODE_RUN, _CODE_RUN_RESULT, _short_text(2)),
+            (_CODE_EXECUTION_TOOL,),
+            ["message", "code_interpreter_call", "message"],
+        ),
+        (
+            (_short_text(1), _SEARCH_USE, _SEARCH_RESULT, _short_text(2)),
+            _SEARCHABLE_TOOLS,
+            ["message", "tool_search_call", "tool_search_output", "message"],
+        ),
     ],
-    ids=["tool_search_between_runs", "tool_search_first", "code_execution_between_runs", "code_execution_first"],
+    ids=[
+        "tool_search_between_runs",
+        "tool_search_first",
+        "code_execution_between_runs",
+        "code_execution_first",
+        "failed_command_between_runs",
+        "silent_failed_command_between_runs",
+        "code_execution_error_between_runs",
+        "code_execution_first_without_thinking",
+        "code_execution_between_texts",
+        "tool_search_between_texts",
+    ],
 )
 
 
@@ -3507,6 +3685,42 @@ def test_resent_code_interpreter_call_that_is_not_a_finished_claude_run_sends_no
     assert "tool_use" not in route.calls.last.request.content.decode()
 
 
+def test_resent_failed_code_run_without_its_error_tells_claude_the_run_was_unavailable(
+    respx_mock: respx.MockRouter,
+) -> None:
+    route: Final = respx_mock.post(_ANTHROPIC_MESSAGES_URL).mock(
+        return_value=_anthropic_message({"type": "text", "text": "a2"})
+    )
+    failed_run: Final = {"type": "code_interpreter_call", "id": "srvtoolu_01Run", "code": "c1", "status": "failed"}
+
+    litellm.responses(
+        model=_MODEL,
+        input=[{"role": "user", "content": "t1"}, failed_run, {"role": "user", "content": "t2"}],
+        tools=[_CODE_EXECUTION_TOOL],
+        api_key="mock_api_key",
+    )
+
+    assert _sent_assistant_content(route) == [
+        _CODE_RUN,
+        {**_CODE_RUN_ERROR, "content": {"type": "bash_code_execution_tool_result_error", "error_code": "unavailable"}},
+    ]
+
+
+@pytest.mark.parametrize("stream", [False, True], ids=["non_streaming", "streaming"])
+def test_code_run_result_of_a_shape_claude_never_documented_comes_back_as_a_finished_run_without_outputs(
+    respx_mock: respx.MockRouter, stream: bool
+) -> None:
+    _story_output(respx_mock, (_CODE_RUN, {**_CODE_RUN_RESULT, "content": {"type": "r1"}}, _short_text(1)), stream)
+
+    result: Final = litellm.responses(
+        model=_MODEL, input=list(_STORY_REQUEST), tools=[_CODE_EXECUTION_TOOL], stream=stream, api_key="mock_api_key"
+    )
+
+    output: Final = tuple(result)[-1].response.output if stream else result.output
+    assert [item.type for item in output] == ["code_interpreter_call", "message"]
+    assert (output[0].status, output[0].outputs) == ("completed", None)
+
+
 _CONVERSE_MODEL: Final = "bedrock/us.anthropic.claude-opus-5-5"
 _CONVERSE_URL: Final = "https://bedrock-runtime.us-east-1.amazonaws.com/model/us.anthropic.claude-opus-5-5"
 _CONVERSE_CREDENTIALS: Final = {
@@ -3543,8 +3757,15 @@ _CONVERSE_INTERLEAVED_TURNS: Final = pytest.mark.parametrize(
             _converse_thinking("t2", "s2"),
             {"text": "a2"},
         ),
+        ({"text": "a0"}, _converse_thinking("t1", "s1"), {"text": "a1"}, _converse_thinking("t2", "s2"), {"text": "a2"}),
     ],
-    ids=["text_between_thinking", "redacted_thinking", "thinking_between_tool_calls", "tool_call_between_runs"],
+    ids=[
+        "text_between_thinking",
+        "redacted_thinking",
+        "thinking_between_tool_calls",
+        "tool_call_between_runs",
+        "text_first",
+    ],
 )
 
 

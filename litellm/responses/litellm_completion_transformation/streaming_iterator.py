@@ -296,9 +296,7 @@ class LiteLLMCompletionStreamingIterator(ResponsesAPIStreamingIterator):
         self._rolled_runs: ThinkingTextLayout = ()
         self._rolled_text_chars: int = 0
         self._followed_hosted_tool_ids: tuple[str, ...] = ()
-        self._deferred_hosted_tool_ids: tuple[str, ...] = ()
         self._server_tool_call_ids: tuple[str, ...] = ()
-        self._deferred_at_text_chars: int = 0
         self._segment_thinking: ThinkingRun = ThinkingRun(blocks=0, chars=0)
         self._segment_text_chars: int = 0
         self._segment_first_chunk: int = 0
@@ -1461,6 +1459,8 @@ class LiteLLMCompletionStreamingIterator(ResponsesAPIStreamingIterator):
         opens_reasoning: Final = _delta_opens_reasoning(delta)
         if self._hosted_tool_call_ids():
             self._follow_hosted_tools(opens_reasoning, bool(delta.content))
+        if delta.content and self._segment_function_call_ids() and self._rolls_over_in_plain_stream():
+            self._roll_over_past_segment()
         if opens_reasoning and self._opens_another_reasoning_item() and self._rolls_over_in_plain_stream():
             self._roll_over_to_next_reasoning_item()
         if opens_reasoning:
@@ -1495,51 +1495,19 @@ class LiteLLMCompletionStreamingIterator(ResponsesAPIStreamingIterator):
     def _placed_hosted_tool_ids(self) -> tuple[str, ...]:
         return tuple(run.call_id for run in self._rolled_runs if isinstance(run, SearchRun))
 
-    def _saw_thinking(self) -> bool:
-        return any(isinstance(run, ThinkingRun) for run in self._rolled_runs) or self._segment_thinking != ThinkingRun(
-            blocks=0, chars=0
-        )
-
     def _follow_hosted_tools(self, opens_reasoning: bool, carries_text: bool) -> None:
         started: Final = tuple(
             call_id for call_id in self._hosted_tool_call_ids() if call_id not in self._followed_hosted_tool_ids
         )
         for call_id in started:
-            if not (opens_reasoning or carries_text):
-                self._place_or_defer_hosted_tool(call_id)
+            if not (opens_reasoning or carries_text) and self._rolls_over_in_plain_stream():
+                self._roll_over_past_segment(call_id)
             self._followed_hosted_tool_ids = (*self._followed_hosted_tool_ids, call_id)
-        if opens_reasoning and self._places_deferred_hosted_tools():
-            self._roll_over_to_hosted_tools(*self._deferred_hosted_tool_ids)
-            self._deferred_hosted_tool_ids = ()
         self._queue_finished_web_searches()
-
-    def _place_or_defer_hosted_tool(self, call_id: str) -> None:
-        if self._rolls_over_in_plain_stream() and (self._saw_thinking() or self._segment_text_chars == 0):
-            self._roll_over_to_hosted_tools(call_id)
-            return
-        if self._defers_hosted_tool():
-            self._deferred_hosted_tool_ids = (*self._deferred_hosted_tool_ids, call_id)
-            self._deferred_at_text_chars = self._segment_text_chars
 
     def _unplaced_hosted_tool_ids(self) -> tuple[str, ...]:
         placed: Final = self._placed_hosted_tool_ids()
         return tuple(call_id for call_id in self._followed_hosted_tool_ids if call_id not in placed)
-
-    def _defers_hosted_tool(self) -> bool:
-        return (
-            self._plain_stream()
-            and not self._saw_thinking()
-            and self._unplaced_hosted_tool_ids() == self._deferred_hosted_tool_ids
-            and (not self._deferred_hosted_tool_ids or self._segment_text_chars == self._deferred_at_text_chars)
-        )
-
-    def _places_deferred_hosted_tools(self) -> bool:
-        return (
-            bool(self._deferred_hosted_tool_ids)
-            and self._plain_stream()
-            and self._unplaced_hosted_tool_ids() == self._deferred_hosted_tool_ids
-            and self._segment_text_chars == self._deferred_at_text_chars
-        )
 
     def _queue_finished_web_searches(self) -> None:
         finished: Final = tuple(
@@ -1622,7 +1590,7 @@ class LiteLLMCompletionStreamingIterator(ResponsesAPIStreamingIterator):
         self.sent_message_item_added_event = False
         self.sent_content_part_added_event = False
 
-    def _roll_over_to_hosted_tools(self, *call_ids: str) -> None:
+    def _roll_over_past_segment(self, *call_ids: str) -> None:
         self._queue_reasoning_done_events()
         self._close_segment(*(SearchRun(call_id=call_id) for call_id in call_ids))
         self._reasoning_output_index = None

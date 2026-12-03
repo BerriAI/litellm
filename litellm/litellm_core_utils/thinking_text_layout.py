@@ -105,7 +105,7 @@ def interleaved_layout(runs: Iterable[LayoutRun]) -> ThinkingTextLayout | None:
     layout: Final[ThinkingTextLayout] = reduce(extend_layout, runs, ())
     first_thinking: Final = next((index for index, run in enumerate(layout) if isinstance(run, ThinkingRun)), None)
     if first_thinking is None:
-        return None
+        return layout if any(isinstance(run, SearchRun) for run in layout) else None
     if first_thinking == 0 and not any(isinstance(run, ThinkingRun | SearchRun) for run in layout[1:]):
         return None
     return layout
@@ -223,14 +223,18 @@ def streamed_text(chunks: Iterable[object]) -> str:
     return "".join(map(_delta_text, chunks))
 
 
-def _assembled_message_thinks(response: object) -> bool:
+def _assembled_message_may_split(response: object) -> bool:
     choices: Final = as_object_list(_field(response, "choices"))
     message: Final = _field(choices[0], "message") if choices else None
-    return bool(_field(message, "reasoning_content") or _field(message, "thinking_blocks"))
+    return bool(
+        _field(message, "reasoning_content")
+        or _field(message, "thinking_blocks")
+        or _hosted_tool_call_ids(_provider_fields(message))
+    )
 
 
 def record_streamed_layout(response: object, chunks: Iterable[object]) -> None:
-    layout: Final = streamed_layout(chunks) if _assembled_message_thinks(response) else None
+    layout: Final = streamed_layout(chunks) if _assembled_message_may_split(response) else None
     if layout is not None:
         get_or_create_hidden_params(response)[THINKING_TEXT_LAYOUT_KEY] = layout_hidden_param(layout)
 
@@ -318,7 +322,7 @@ def _run_message(message: Message, parts: _MessageParts, run: LayoutRun, end: _R
         case ThinkingRun(blocks=blocks, chars=chars):
             run_blocks: Final = parts.thinking_blocks[blocks_end - blocks : blocks_end]
             run_reasoning: Final = parts.reasoning[reasoning_end - chars : reasoning_end]
-            if _thinking_text(run_blocks) != run_reasoning:
+            if blocks and _thinking_text(run_blocks) != run_reasoning:
                 return None
             return message.model_copy(update={"thinking_blocks": list(run_blocks), "reasoning_content": run_reasoning})
         case TextRun(chars=chars):
@@ -394,7 +398,12 @@ def _turn_message(message: Message, turn: Sequence[tuple[LayoutRun, Message]], i
 
 
 def _starts_turn(previous: LayoutRun | None, run: LayoutRun) -> bool:
-    return previous is None or isinstance(run, ThinkingRun | SearchRun) or isinstance(previous, SearchRun)
+    return (
+        previous is None
+        or isinstance(run, ThinkingRun | SearchRun)
+        or isinstance(previous, SearchRun)
+        or (isinstance(run, TextRun) and isinstance(previous, ToolCallRun))
+    )
 
 
 def replay_messages(message: Message) -> tuple[Message, ...]:
