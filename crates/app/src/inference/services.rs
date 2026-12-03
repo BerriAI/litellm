@@ -31,8 +31,8 @@ use super::InferenceConfig;
 use super::attached::AttachedRuntime;
 use super::prompt::PromptExpander;
 use crate::admission::{
-    AdmissionFailure, AdmissionService, AdmissionShape, CallPlan, NotArmed, SessionLimits,
-    SettleError, Ticket,
+    AdmissionFailure, AdmissionService, AdmissionShape, CallPlan, JobBudget, NotArmed,
+    SessionLimits, SettleError, Ticket,
 };
 use crate::auth::Principal;
 use crate::cache::{
@@ -105,6 +105,14 @@ pub trait CallAdmission: Send + Sync {
         shape: AdmissionShape,
         plan: CallPlan,
         session: &'a SessionLimits,
+    ) -> BoxFuture<'a, Result<Ticket, AdmissionFailure>>;
+
+    fn admit_job<'a>(
+        &'a self,
+        p: &'a Principal,
+        shape: AdmissionShape,
+        plan: CallPlan,
+        job: &'a JobBudget,
     ) -> BoxFuture<'a, Result<Ticket, AdmissionFailure>>;
 
     fn dispatch<'a>(
@@ -229,6 +237,16 @@ where
         Box::pin(AdmissionService::admit_session(
             self, p, shape, plan, session,
         ))
+    }
+
+    fn admit_job<'a>(
+        &'a self,
+        p: &'a Principal,
+        shape: AdmissionShape,
+        plan: CallPlan,
+        job: &'a JobBudget,
+    ) -> BoxFuture<'a, Result<Ticket, AdmissionFailure>> {
+        Box::pin(AdmissionService::admit_job(self, p, shape, plan, job))
     }
 
     fn dispatch<'a>(

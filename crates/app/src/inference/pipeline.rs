@@ -56,7 +56,7 @@ use super::settle::{Admitted, OwnedPricing, llm_detail, settle_with_retries, tok
 use super::{
     CallEndpoint, CallResponse, Inbound, Prepared, PreparedMeta, ResponseBody, ResponseHeaders,
 };
-use crate::admission::{AdmissionFailure, AdmissionShape, CallPlan, PlannedOp, Ticket};
+use crate::admission::{AdmissionFailure, AdmissionShape, CallPlan, JobBudget, PlannedOp, Ticket};
 use crate::auth::{AuthError, Principal, resolve_requested_model};
 use crate::billing::settle_item_mock;
 use crate::cache::{CacheDecision, CacheRequest, MissReason};
@@ -339,6 +339,9 @@ pub struct InternalCall {
     /// plugin, a sub call is not the client's request, and the rerun a plugin asked for would
     /// meet that plugin. A call that is not internal always runs them.
     pub run_gateway_plugins: bool,
+    /// The hard budget of a shadow evaluation leg the call is also admitted against; every other
+    /// call has none.
+    pub job_budget: Option<JobBudget>,
 }
 
 impl InternalCall {
@@ -1312,8 +1315,7 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
         let excluded = BTreeSet::new();
         let route_request = self.route_request(&f, &f.requested, &excluded);
         let (ticket, affinity) = tokio::join!(
-            svc.admission
-                .admit(&f.principal, self.shape, plan)
+            self.admit_plan(&f, plan)
                 .instrument(tracing::info_span!("admission")),
             svc.router.affinity_lookup(&route_request)
         );
@@ -1371,6 +1373,24 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
             Cached::Miss(ticket) => {
                 Box::pin(self.serve_upstream(f, row, ticket, affinity, seen)).await
             }
+        }
+    }
+
+    /// Admits `plan` as the pipeline's call: against the hard budget of a shadow evaluation leg as
+    /// well when the call belongs to one, so the leg is never taken past its limit.
+    pub(super) fn admit_plan<'a>(
+        &'a self,
+        f: &'a Frozen<E>,
+        plan: CallPlan,
+    ) -> futures_util::future::BoxFuture<'a, Result<Ticket, AdmissionFailure>> {
+        let admission = &self.svc.admission;
+        match f
+            .internal
+            .as_ref()
+            .and_then(|call| call.job_budget.as_ref())
+        {
+            Some(job) => admission.admit_job(&f.principal, self.shape, plan, job),
+            None => admission.admit(&f.principal, self.shape, plan),
         }
     }
 
