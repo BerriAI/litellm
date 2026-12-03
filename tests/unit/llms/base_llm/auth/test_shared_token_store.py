@@ -5,6 +5,7 @@ import errno
 import json
 import os
 import stat
+import tempfile
 import threading
 from collections.abc import Callable, Mapping
 from pathlib import Path
@@ -12,7 +13,6 @@ from typing import Final
 
 import httpx
 import pytest
-
 from pydantic import SecretStr
 
 from litellm.llms.base_llm.auth.shared_token_store import (
@@ -115,7 +115,9 @@ def test_a_google_metadata_assertion_is_exchanged_again_inside_the_mandatory_win
     """A Google metadata-server token carries no ``jti``, so Anthropic exchanges it as often as asked. The
     store used to answer a mandatory refresh with the stored token minted from that same assertion, which
     was the 20-seconds-left token the refresh existed to replace."""
-    poster = ScriptedPoster([token_response("sk-ant-oat01-first", expires_in=600), token_response("sk-ant-oat01-second")])
+    poster = ScriptedPoster(
+        [token_response("sk-ant-oat01-first", expires_in=600), token_response("sk-ant-oat01-second")]
+    )
     clock = FakeClock()
     google_ref = "oidc/google/https://api.anthropic.com"
     engine = store_engine(
@@ -285,6 +287,16 @@ def test_a_group_readable_cache_directory_is_refused_and_the_engine_still_mints(
 
     assert later.access_token.get_secret_value() == "second"
     assert stored_files(loose) == []
+
+
+def test_default_store_is_disabled_when_no_temp_directory_is_usable(monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.delenv(CACHE_DIR_ENV, raising=False)
+    monkeypatch.setattr(tempfile, "gettempdir", _no_temp_directory)
+    assert default_shared_token_store() is None
+
+
+def _no_temp_directory() -> str:
+    raise FileNotFoundError(errno.ENOENT, "No usable temporary directory found")
 
 
 def test_default_store_follows_the_cache_dir_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
