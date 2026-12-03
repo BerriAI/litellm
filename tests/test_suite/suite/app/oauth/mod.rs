@@ -4,6 +4,7 @@
 pub(crate) mod admission;
 mod bridge;
 mod byok;
+mod cimd;
 mod envelope;
 mod exchange;
 mod flows;
