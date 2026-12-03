@@ -1937,7 +1937,7 @@ async def _proxy_lifespan(app: FastAPI, resources: AsyncExitStack) -> AsyncGener
         raise_unless_tolerated=PrismaDBExceptionHandler.handle_db_exception,
     )
 
-    await initialize_local_qualification()
+    await initialize_local_qualification(proxy_config.connected_startup_digest)
 
     if prisma_client is not None:
         startup_prisma: Final = prisma_client
@@ -11932,6 +11932,9 @@ class ProxyStartupEvent:
             )
 
         if store_model_in_db is not True:
+            if proxy_config.connected_startup_digest is not None and llm_router is not None:
+                async with DB_RECONCILE_LOCK:
+                    await proxy_config._reconcile_connected_registry(prisma_client, llm_router, load_models=False)
             await proxy_config.init_mcp_servers_from_db()
             # Without this branch's own refresh, a UI-created search tool never reaches the router:
             # the add_deployment job that carries it in store_model_in_db=True mode is not scheduled.

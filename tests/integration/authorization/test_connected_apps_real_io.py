@@ -75,6 +75,30 @@ def database() -> Iterator[str]:
         yield dsn
 
 
+@pytest.mark.asyncio
+async def test_local_qualification_pins_the_startup_digest(database: str, monkeypatch: pytest.MonkeyPatch) -> None:
+    from prisma import Prisma
+
+    from litellm.proxy import proxy_server
+    from litellm.proxy.auth import connected_app_oauth
+
+    issuer = "https://localhost:45443"
+    monkeypatch.setenv("PROXY_BASE_URL", issuer)
+    monkeypatch.setenv("LITELLM_CONNECTED_APPS_QUALIFICATION_MODE", "local")
+    monkeypatch.setitem(proxy_server.general_settings, "enable_connected_apps", True)
+    monkeypatch.setattr(connected_app_oauth, "_qualification_issuer", None)
+    async with Prisma(datasource={"url": database}) as db:
+        monkeypatch.setattr(proxy_server, "prisma_client", Writer(db))
+        await connected_app_oauth.initialize_local_qualification("startup-a")
+        assert (await connected_app_oauth.advertised_capability() or {}).get("qualification") is True
+        await connected_app_oauth.initialize_local_qualification("startup-a")
+        with pytest.raises(RuntimeError, match="matching issuer and config"):
+            await connected_app_oauth.initialize_local_qualification("startup-b")
+        assert await connected_app_oauth.advertised_capability() is None
+        rows = await db.query_raw('SELECT issuer, resource, approved_config_digest FROM "LiteLLM_ConnectedAppGateway"')
+        assert rows == [{"issuer": issuer, "resource": issuer, "approved_config_digest": "startup-a"}]
+
+
 def test_policy_revisions_commit_with_changes_and_ignore_spend(database: str) -> None:
     with psycopg.connect(database) as conn:
         conn.execute(

@@ -25,7 +25,7 @@ async def test_connected_local_qualification_refuses_non_loopback_startup(monkey
     monkeypatch.setenv("PROXY_BASE_URL", f"https://{host}:45443")
     monkeypatch.setitem(general_settings, "enable_connected_apps", True)
     with pytest.raises(RuntimeError, match="requires an HTTPS loopback PROXY_BASE_URL"):
-        await initialize_local_qualification()
+        await initialize_local_qualification("startup-digest")
     assert await advertised_capability() is None
 
 
@@ -40,7 +40,17 @@ async def test_connected_local_qualification_cannot_enable_the_feature(monkeypat
     monkeypatch.setenv("LITELLM_CONNECTED_APPS_QUALIFICATION_MODE", "local")
     monkeypatch.setenv("PROXY_BASE_URL", "https://localhost:45443")
     monkeypatch.setitem(general_settings, "enable_connected_apps", False)
-    await initialize_local_qualification()
+    await initialize_local_qualification(None)
+    assert await advertised_capability() is None
+
+
+@pytest.mark.asyncio
+async def test_connected_local_qualification_requires_startup_fingerprint(monkeypatch):
+    monkeypatch.setenv("LITELLM_CONNECTED_APPS_QUALIFICATION_MODE", "local")
+    monkeypatch.setenv("PROXY_BASE_URL", "https://localhost:45443")
+    monkeypatch.setitem(general_settings, "enable_connected_apps", True)
+    with pytest.raises(RuntimeError, match="requires a fingerprinted startup configuration"):
+        await initialize_local_qualification(None)
     assert await advertised_capability() is None
 
 

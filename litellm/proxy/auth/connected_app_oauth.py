@@ -88,7 +88,7 @@ def _is_loopback_issuer(issuer: str) -> bool:
     return url.scheme == "https" and url.hostname in _LOOPBACK_HOSTS and url.username is None and url.password is None
 
 
-async def initialize_local_qualification() -> None:
+async def initialize_local_qualification(startup_digest: str | None) -> None:
     global _qualification_issuer
     _qualification_issuer = None
     if os.environ.get(_QUALIFICATION_MODE) != "local" or not feature_enabled():
@@ -96,19 +96,25 @@ async def initialize_local_qualification() -> None:
     issuer = configured_issuer()
     if not _is_loopback_issuer(issuer):
         raise RuntimeError(f"{_QUALIFICATION_MODE}=local requires an HTTPS loopback PROXY_BASE_URL")
+    if not startup_digest:
+        raise RuntimeError("Local qualification requires a fingerprinted startup configuration")
     _logger.warning("CONNECTED APPS LOCAL QUALIFICATION MODE: release gates have not passed. Do not expose this proxy.")
     async with repository().transaction() as tx:
         updated = await tx.execute_raw(
-            """INSERT INTO "LiteLLM_ConnectedAppGateway" (instance_id, issuer, resource)
-               VALUES ($1::text::uuid, $2, $2)
-               ON CONFLICT (singleton) DO UPDATE SET issuer = EXCLUDED.issuer, resource = EXCLUDED.resource
-               WHERE ("LiteLLM_ConnectedAppGateway".issuer IS NULL AND "LiteLLM_ConnectedAppGateway".resource IS NULL)
-                  OR ("LiteLLM_ConnectedAppGateway".issuer = $2 AND "LiteLLM_ConnectedAppGateway".resource = $2)""",
+            """INSERT INTO "LiteLLM_ConnectedAppGateway" AS gateway
+                   (instance_id, issuer, resource, approved_config_digest)
+               VALUES ($1::text::uuid, $2, $2, $3)
+               ON CONFLICT (singleton) DO UPDATE SET issuer = EXCLUDED.issuer, resource = EXCLUDED.resource,
+                   approved_config_digest = EXCLUDED.approved_config_digest
+               WHERE ((gateway.issuer IS NULL AND gateway.resource IS NULL)
+                       OR (gateway.issuer = $2 AND gateway.resource = $2))
+                 AND (gateway.approved_config_digest IS NULL OR gateway.approved_config_digest = $3)""",
             str(uuid4()),
             issuer,
+            startup_digest,
         )
         if updated != 1:
-            raise RuntimeError("Local qualification requires a disposable database with a matching Gateway issuer")
+            raise RuntimeError("Local qualification requires a disposable database with a matching issuer and config")
     _qualification_issuer = issuer
 
 
