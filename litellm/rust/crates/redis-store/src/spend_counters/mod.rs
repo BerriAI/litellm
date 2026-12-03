@@ -436,6 +436,16 @@ impl SpendCounters {
         self.cache.delete_keys(&keys).await
     }
 
+    /// Drops one counter from Redis, and from memory only once Redis confirmed it, so a counter
+    /// Redis may still hold keeps the copy this process falls back to while Redis is unreachable.
+    pub async fn delete_confirmed(&self, counter: &SpendCounter) -> Result<(), Error> {
+        let key = counter.key();
+        if let Some(remote) = self.cache.redis().get() {
+            remote.client.send(commands::del(&[key.as_str()])).await?;
+        }
+        Ok(self.cache.memory().delete(&key)?)
+    }
+
     /// `refresh_spend_counter_ttl`: `false` without Redis or for a counter Redis no longer holds.
     pub async fn refresh_ttl(&self, counter: &SpendCounter) -> Result<bool, Error> {
         let Some(remote) = self.cache.redis().get() else {

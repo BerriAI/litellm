@@ -170,8 +170,9 @@ type Reads = HashMap<SpendCounter, Read>;
 pub(crate) type Held = Vec<(String, SpendCounter)>;
 
 /// What the reconcile left: the Redis keys of the counters the reservation still holds, which the
-/// charge skips, and the adjustments still to be written. Both are empty when the reconcile
-/// failed. The charge compares keys, as the Python step does, because a key such as
+/// charge skips, and the adjustments still to be written. When the reconcile failed, only the
+/// counters that could not be dropped are held, and the adjustments are the costs their holds did
+/// not cover. The charge compares keys, as the Python step does, because a key such as
 /// `spend:team_member:alice:org:engineering` parses back to other ids than the planned counter.
 #[derive(Default)]
 struct Reconciled {
@@ -517,10 +518,9 @@ impl Run<'_> {
     }
 
     /// `_reconcile_budget_reservation_for_counter_update`: settle the open reservation against the
-    /// counters it holds, with its adjustments left for the pipeline. On failure the reserved
-    /// counters are dropped and marked cold in `reads`, so the charge reseeds them before it
-    /// increments them directly, as the proxy's next warm check would. Without an open reservation
-    /// there is nothing to settle.
+    /// counters it holds, with its adjustments left for the pipeline. On failure the counters are
+    /// dropped and charged as [`Self::fall_back`] decides. Without an open reservation there is
+    /// nothing to settle.
     async fn reconcile_reservation(
         &self,
         open: Option<&BudgetReservation>,
@@ -553,31 +553,29 @@ impl Run<'_> {
             &Moment::now(),
         )
         .await;
+        let mut charged = HashSet::new();
         let settlement = match settled {
             Ok(settlement) => {
-                match reseed_reserved(self.store, self.host, held, &settlement.reseed).await {
-                    Ok(()) => Some(settlement),
+                let reseeded = reseed_reserved(
+                    self.store,
+                    self.host,
+                    held,
+                    &settlement.reseed,
+                    &mut charged,
+                )
+                .await;
+                match reseeded {
+                    Ok(()) => settlement,
                     Err(error) => {
                         tracing::warn!(%error, "{RECONCILE_FAILED}");
-                        None
+                        return self.fall_back(reservation, held, &charged, reads).await;
                     }
                 }
             }
             Err(error) => {
                 tracing::warn!(%error, "{RECONCILE_FAILED}");
-                None
+                return self.fall_back(reservation, held, &charged, reads).await;
             }
-        };
-        let Some(settlement) = settlement else {
-            let dropped: Vec<SpendCounter> =
-                held.iter().map(|(_, counter)| counter.clone()).collect();
-            self.store.invalidate(&dropped).await;
-            let cold = Read {
-                value: None,
-                authoritative: self.store.has_redis(),
-            };
-            reads.extend(dropped.into_iter().map(|counter| (counter, cold)));
-            return Reconciled::default();
         };
         for (stamp, adjustment) in outcome.stamps.iter_mut().zip(settlement.adjustments) {
             if adjustment.is_some() {
@@ -596,6 +594,70 @@ impl Run<'_> {
             reserved: held.iter().map(|(key, _)| key.clone()).collect(),
             pending,
         }
+    }
+
+    /// The failed reconcile's fallback. Each reserved counter is dropped on its own, and one that
+    /// dropped is marked cold in `reads`, so the charge reseeds it before it increments it, as the
+    /// proxy's next warm check would. One whose drop failed may still hold the reservation:
+    /// - one the settlement's reseed sent the actual cost to (`charged`) stays reserved and takes
+    ///   nothing more, even when that charge's reply was lost, so it is never charged twice
+    /// - one the settlement read a value for, from Redis or this process's copy, was not reseeded,
+    ///   so it stays reserved and takes only what its entries' holds did not cover, the positive
+    ///   part of each entry's adjustment
+    /// - any other is charged as a dropped counter, as it was before the fallback kept counters
+    async fn fall_back(
+        &self,
+        reservation: &BudgetReservation,
+        held: &Held,
+        charged: &HashSet<String>,
+        reads: &mut Reads,
+    ) -> Reconciled {
+        let deletes = join_all(
+            held.iter()
+                .map(|(_, counter)| self.store.delete_confirmed(counter)),
+        )
+        .await;
+        let adjustments = engine::entry_adjustments(
+            reservation,
+            &self.step.window_resets,
+            self.step.response_cost.unwrap_or(0.0),
+            &Moment::now(),
+        );
+        let cold = Read {
+            value: None,
+            authoritative: self.store.has_redis(),
+        };
+        let mut reconciled = Reconciled::default();
+        for ((key, counter), deleted) in held.iter().zip(deletes) {
+            let Err(error) = deleted else {
+                reads.insert(counter.clone(), cold);
+                continue;
+            };
+            tracing::warn!(%error, counter = key.as_str(), "{RESERVED_COUNTER_KEPT}");
+            let observed = reads.get(counter).copied().unwrap_or_default();
+            let entry_adjustments = adjustments.get(key).and_then(Option::as_ref);
+            match entry_adjustments {
+                _ if charged.contains(key) => {
+                    reconciled.reserved.insert(key.clone());
+                }
+                Some(entry_adjustments) if observed.value.is_some() => {
+                    reconciled.reserved.insert(key.clone());
+                    let uncovered: f64 = entry_adjustments
+                        .iter()
+                        .map(|adjustment| adjustment.max(0.0))
+                        .sum();
+                    if uncovered > 0.0 {
+                        reconciled
+                            .pending
+                            .push((counter.clone(), Number::Float(uncovered)));
+                    }
+                }
+                _ => {
+                    reads.insert(counter.clone(), cold);
+                }
+            }
+        }
+        reconciled
     }
 
     /// The windows of the entities the auth cache did not hold, read from their stored rows once
@@ -691,21 +753,26 @@ fn held_counter<'a>(held: &'a Held, key: &str) -> Option<&'a SpendCounter> {
 }
 
 const RECONCILE_FAILED: &str = "Failed to reconcile budget reservation after persisted spend; invalidating reserved counters and falling back to direct increment";
+const RESERVED_COUNTER_KEPT: &str =
+    "Failed to invalidate a reserved counter after reservation reconciliation failed";
 
 /// `reseed_reserved_counter`: raise a counter the reconcile found inconsistent to its stored spend,
-/// then charge it the settled cost.
+/// then charge it the settled cost. Each counter's key goes into `charged` just before its charge
+/// is sent, so a charge whose reply never came still counts as sent.
 pub(crate) async fn reseed_reserved(
     store: &SpendCounters,
     host: &Host,
     held: &Held,
     reseeds: &[engine::Reseed],
+    charged: &mut HashSet<String>,
 ) -> Result<(), Failure> {
-    let to_read: Vec<(&SpendCounter, f64)> = reseeds
+    let to_read: Vec<(&str, &SpendCounter, f64)> = reseeds
         .iter()
         .filter_map(|reseed| {
-            held_counter(held, &reseed.counter_key).map(|counter| (counter, reseed.actual_cost))
+            held_counter(held, &reseed.counter_key)
+                .map(|counter| (reseed.counter_key.as_str(), counter, reseed.actual_cost))
         })
-        .filter(|(counter, _)| has_stored_spend(counter))
+        .filter(|(_, counter, _)| has_stored_spend(counter))
         .collect();
     if to_read.is_empty() {
         return Ok(());
@@ -714,19 +781,20 @@ pub(crate) async fn reseed_reserved(
         .call(StoredSpend {
             counters: to_read
                 .iter()
-                .map(|(counter, _)| StoredCounter::Entity {
+                .map(|(_, counter, _)| StoredCounter::Entity {
                     counter_key: counter.key(),
                 })
                 .collect(),
         })
         .await
         .map_err(host_failure)?;
-    for ((counter, actual_cost), spend) in to_read.into_iter().zip(stored) {
+    for ((key, counter, actual_cost), spend) in to_read.into_iter().zip(stored) {
         let Some(spend) = spend else { continue };
         if let Err(error) = store.set_max(counter, Number::Float(spend)).await {
             tracing::debug!(%error, counter = %counter.key(), "Unable to repair stale spend counter in Redis");
         }
         if actual_cost > 0.0 {
+            charged.insert(key.to_owned());
             increment_one(store, counter, actual_cost).await?;
         }
     }

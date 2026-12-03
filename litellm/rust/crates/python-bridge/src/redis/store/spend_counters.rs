@@ -209,6 +209,17 @@ impl PySpendCounters {
         })
     }
 
+    fn delete_confirmed<'py>(
+        &self,
+        py: Python<'py>,
+        counter: PyData<SpendCounter>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let store = self.0.clone();
+        redis_async(py, "async_delete_cache", kind_error, async move {
+            store.delete_confirmed(&counter.0).await
+        })
+    }
+
     fn refresh_ttl<'py>(
         &self,
         py: Python<'py>,

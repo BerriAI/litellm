@@ -234,6 +234,19 @@ class FakeSpendCounters:
             self.redis.pop(counter, None)
         return _done(None)
 
+    def delete_confirmed(self, counter: str) -> asyncio.Future[None]:
+        _check(counter)
+        self.deletes.append((counter,))
+        if self.on_delete is not None:
+            self.on_delete((counter,))
+        if self.redis is not None and (self.fail or "delete" in self.failing):
+            return _failed(unavailable(self.failure))
+        if self.redis is not None:
+            self.commands.append(f"DEL {counter}")
+            self.redis.pop(counter, None)
+        self.memory.pop(counter, None)
+        return _done(None)
+
     def refresh_ttl(self, counter: str) -> asyncio.Future[bool]:
         _check(counter)
         if self.redis is None:

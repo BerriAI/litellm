@@ -68,6 +68,7 @@ from litellm.proxy.spend_tracking.input_tokens import (
     openai_chat_pdf_file_tokens,
 )
 from litellm.proxy.spend_tracking.native_budgets import (
+    SettlementProgress,
     new_reservation_id,
     reserve_native,
     settle_native_reservation,
@@ -179,6 +180,7 @@ def _customer_window_counter(
 
 _CACHED_VALUE: Final = TypeAdapter(object)
 _WINDOW_OBJECT: Final = TypeAdapter(Mapping[str, object], config=ConfigDict(hide_input_in_errors=True))
+_ENTRY_LIST: Final = TypeAdapter(tuple[object, ...])
 
 
 class _CounterReservationUnavailable(Exception):
@@ -545,12 +547,13 @@ async def reconcile_budget_reservation(
     actual_cost: float | None,
     finalize: bool = True,
     apply_consistent: bool = True,
+    progress: SettlementProgress | None = None,
 ) -> tuple[PendingSpendIncrement, ...]:
     if not budget_reservation or budget_reservation.get("finalized") is True:
         return ()
     _ = float(budget_reservation.get("reserved_cost") or 0.0)
     pending: Final = await settle_native_reservation(
-        budget_reservation, float(actual_cost or 0.0), apply_consistent=apply_consistent
+        budget_reservation, float(actual_cost or 0.0), apply_consistent=apply_consistent, progress=progress
     )
     if finalize:
         budget_reservation["finalized"] = True
@@ -570,6 +573,73 @@ def stamp_budget_reservation_actual_cost(budget_reservation: dict | None, actual
             entry["applied_adjustment"] = _entry_settled_cost(
                 _WINDOW_OBJECT.validate_python(entry), actual, settlement_time
             ) - _get_entry_reserved_cost(entry=entry, default_reserved_cost=reserved_cost)
+
+
+def counter_settlement_adjustments(
+    budget_reservation: Mapping[str, object], actual_cost: float
+) -> Mapping[str, tuple[float, ...] | None]:
+    """What settling each held entry on ``actual_cost`` would add to its counter, by counter key in entry order, as the
+    Rust settlement computes it: negative where it releases part of the hold. A window reset that cannot be compared
+    counts as not reset, so the entry settles at the actual cost, the most it can. ``None`` for a key with an entry
+    whose applied adjustment, or the reservation's reserved cost, ``float()`` refuses."""
+    default_reserved_cost: Final = _optional_float(budget_reservation.get("reserved_cost") or 0.0)
+    settlement_time: Final = datetime.now(timezone.utc)
+    keyed: Final = tuple(
+        (counter_key, _entry_adjustment(entry, actual_cost, default_reserved_cost, settlement_time))
+        for counter_key, entry in _keyed_entries(budget_reservation.get("entries"))
+    )
+    return MappingProxyType(
+        {
+            counter_key: _all_known(adjustment for entry_key, adjustment in keyed if entry_key == counter_key)
+            for counter_key in dict.fromkeys(counter_key for counter_key, _ in keyed)
+        }
+    )
+
+
+def _keyed_entries(entries: object) -> tuple[tuple[str, Mapping[str, object]], ...]:
+    if not isinstance(entries, (list, tuple)):
+        return ()
+    keyed: Final = tuple(map(_keyed_entry, _ENTRY_LIST.validate_python(entries)))
+    return tuple(entry for entry in keyed if entry is not None)
+
+
+def _keyed_entry(raw_entry: object) -> tuple[str, Mapping[str, object]] | None:
+    entry: Final = as_str_mapping(raw_entry)
+    counter_key: Final = None if entry is None else entry.get("counter_key")
+    return (counter_key, entry) if entry is not None and isinstance(counter_key, str) else None
+
+
+def _entry_adjustment(
+    entry: Mapping[str, object], actual_cost: float, default_reserved_cost: float | None, settlement_time: datetime
+) -> float | None:
+    applied_adjustment: Final = _optional_float(entry.get("applied_adjustment") or 0.0)
+    if applied_adjustment is None or default_reserved_cost is None:
+        return None
+    return (
+        _settled_or_actual_cost(entry, actual_cost, settlement_time)
+        - _get_entry_reserved_cost(entry=entry, default_reserved_cost=default_reserved_cost)
+        - applied_adjustment
+    )
+
+
+def _settled_or_actual_cost(entry: Mapping[str, object], actual_cost: float, settlement_time: datetime) -> float:
+    try:
+        return _entry_settled_cost(entry, actual_cost, settlement_time)
+    except TypeError:
+        return actual_cost
+
+
+def _optional_float(value: object) -> float | None:
+    try:
+        return float_of(value)
+    except (TypeError, ValueError):
+        return None
+
+
+def _all_known(adjustments: Iterable[float | None]) -> tuple[float, ...] | None:
+    collected: Final = tuple(adjustments)
+    known: Final = tuple(adjustment for adjustment in collected if adjustment is not None)
+    return known if len(known) == len(collected) else None
 
 
 async def release_budget_reservation(budget_reservation: dict | None) -> None:
@@ -1218,11 +1288,15 @@ def _entry_settled_cost(entry: Mapping[str, object], actual_cost: float, settlem
     return 0.0 if settlement_time is not None and reset_at is not None and reset_at <= settlement_time else actual_cost
 
 
-async def reseed_reserved_counter(counter_key: str, actual_cost: float) -> None:
+async def reseed_reserved_counter(
+    counter_key: str, actual_cost: float, progress: SettlementProgress | None = None
+) -> None:
     from litellm.proxy.proxy_server import increment_spend_counter_cache, reseed_spend_counter_from_db
 
     reseeded: Final = await reseed_spend_counter_from_db(counter_key=counter_key)
     if reseeded and actual_cost > 0:
+        if progress is not None:
+            progress.charging(counter_key)
         await increment_spend_counter_cache(counter_key=counter_key, increment=actual_cost)
 
 

@@ -9,7 +9,7 @@ from ``proxy_server`` at call time, so patching them there still reaches this co
 """
 
 import asyncio
-from collections.abc import Iterator, Sequence
+from collections.abc import Iterator, Mapping, Sequence
 from collections.abc import Set as AbstractSet
 from dataclasses import dataclass
 from datetime import datetime
@@ -31,7 +31,12 @@ from litellm.proxy.spend_tracking.committed_spend import (
     has_committed_twin,
     seed_committed_spend,
 )
-from litellm.proxy.spend_tracking.spend_counter_batch import PendingSpendIncrement, bind_spend_counter_keys
+from litellm.proxy.spend_tracking.native_budgets import SettlementProgress
+from litellm.proxy.spend_tracking.spend_counter_batch import (
+    PendingSpendIncrement,
+    bind_spend_counter_keys,
+    forget_spend_counter,
+)
 from litellm.redis.stores.auth_cache import AuthObject
 from litellm.redis.stores.spend_counters import (
     SPEND_COUNTERS_TARGET,
@@ -377,7 +382,8 @@ def _flatten_spend_scopes(
 @dataclass(frozen=True, slots=True)
 class _ReservationCounterUpdate:
     """The reserved counters the direct increment must skip, and the adjustments that settle them on the actual
-    cost, still to be written; both empty when the reservation could not be reconciled and was dropped.
+    cost, still to be written. When the reservation could not be reconciled there are no adjustments, and only the
+    counters whose drop failed are skipped, since they may still hold the reservation.
     """
 
     reserved_counter_keys: frozenset[str] = frozenset()
@@ -395,31 +401,87 @@ async def _reconcile_budget_reservation_for_counter_update(
 
     from litellm.proxy.spend_tracking.budget_reservation import (
         get_reserved_counter_keys,
-        invalidate_budget_reservation_counters,
         reconcile_budget_reservation,
     )
 
-    reserved_counter_keys: Final = get_reserved_counter_keys(budget_reservation=budget_reservation)
+    reserved_counter_keys: Final[frozenset[str]] = frozenset(
+        get_reserved_counter_keys(budget_reservation=budget_reservation)
+    )
+    progress: Final = SettlementProgress()
     try:
         pending: Final = await reconcile_budget_reservation(
             budget_reservation=budget_reservation,
             actual_cost=response_cost or 0.0,
             finalize=False,
             apply_consistent=False,
+            progress=progress,
         )
     except Exception:
         proxy_server.verbose_proxy_logger.warning(
             "Failed to reconcile budget reservation after persisted spend; invalidating reserved counters and falling back to direct increment",
             exc_info=True,
         )
-        try:
-            await invalidate_budget_reservation_counters(budget_reservation=budget_reservation)
-        except Exception:
-            proxy_server.verbose_proxy_logger.exception(
-                "Failed to invalidate reserved counters after reservation reconciliation failed"
-            )
-        return _ReservationCounterUpdate()
+        return await _reservation_fallback(
+            budget_reservation=budget_reservation,
+            actual_cost=response_cost or 0.0,
+            counter_keys=tuple(reserved_counter_keys),
+            progress=progress,
+        )
     return _ReservationCounterUpdate(reserved_counter_keys=frozenset(reserved_counter_keys), pending=pending)
+
+
+async def _reservation_fallback(
+    budget_reservation: Mapping[str, object],
+    actual_cost: float,
+    counter_keys: tuple[str, ...],
+    progress: SettlementProgress,
+) -> _ReservationCounterUpdate:
+    from litellm.proxy.spend_tracking.budget_reservation import counter_settlement_adjustments
+
+    dropped: Final = await asyncio.gather(*(_drop_reserved_counter(counter_key) for counter_key in counter_keys))
+    adjustments: Final = counter_settlement_adjustments(budget_reservation, actual_cost)
+    kept: Final = tuple(
+        (counter_key, _kept_counter_charge(progress, adjustments, counter_key))
+        for counter_key, was_dropped in zip(counter_keys, dropped)
+        if not was_dropped
+    )
+    return _ReservationCounterUpdate(
+        reserved_counter_keys=frozenset(counter_key for counter_key, charge in kept if charge is not None),
+        pending=tuple(
+            PendingSpendIncrement(counter_key=counter_key, increment=charge) for counter_key, charge in kept if charge
+        ),
+    )
+
+
+def _kept_counter_charge(
+    progress: SettlementProgress,
+    adjustments: Mapping[str, tuple[float, ...] | None],
+    counter_key: str,
+) -> float | None:
+    """What a counter whose drop failed still takes, or None to charge it as a dropped counter. One the settlement's
+    reseed sent the actual cost to takes nothing more, even when that increment's reply was lost. One the settlement
+    read a value for, so it could not have been reseeded, takes only what its entries' holds did not cover. Any other,
+    including one the reseed never reached, is charged as it was before the fallback kept counters."""
+    if counter_key in progress.charged:
+        return 0.0
+    entry_adjustments: Final = adjustments.get(counter_key)
+    if progress.observed.get(counter_key) is None or entry_adjustments is None:
+        return None
+    return sum(max(adjustment, 0.0) for adjustment in entry_adjustments)
+
+
+async def _drop_reserved_counter(counter_key: str) -> bool:
+    from litellm.proxy import proxy_server
+
+    try:
+        await proxy_server.spend_counter_store.delete_confirmed(counter_key)
+        forget_spend_counter(counter_key)
+    except Exception:
+        proxy_server.verbose_proxy_logger.exception(
+            "Failed to invalidate reserved counter %s after reservation reconciliation failed", counter_key
+        )
+        return False
+    return True
 
 
 async def _committed_spend_seeded(counter_key: str) -> bool:

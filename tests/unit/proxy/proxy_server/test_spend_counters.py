@@ -954,37 +954,6 @@ async def test_reconcile_budget_reservation_for_counter_update_returns_empty_set
 
 
 @pytest.mark.asyncio
-async def test_reconcile_budget_reservation_for_counter_update_failure_invalidates(
-    monkeypatch,
-):
-    """Reservation reconcile raising must invalidate reserved counters, swallow
-    the exception, and return an empty set so the caller falls back to the
-    direct spend-counter increment instead of skipping it."""
-    import litellm.proxy.spend_tracking.budget_reservation as br
-
-    monkeypatch.setattr(
-        br,
-        "get_reserved_counter_keys",
-        MagicMock(return_value={"spend:key:abc"}),
-    )
-    monkeypatch.setattr(
-        br,
-        "reconcile_budget_reservation",
-        AsyncMock(side_effect=RuntimeError("boom")),
-    )
-    fake_invalidate = AsyncMock()
-    monkeypatch.setattr(br, "invalidate_budget_reservation_counters", fake_invalidate)
-
-    result = await legacy_spend_counters._reconcile_budget_reservation_for_counter_update(
-        budget_reservation={"foo": "bar"}, response_cost=1.0
-    )
-
-    assert result.reserved_counter_keys == frozenset()
-    assert result.pending == ()
-    assert fake_invalidate.called is True
-
-
-@pytest.mark.asyncio
 async def test_reconcile_budget_reservation_for_counter_update_finalized_reservation_falls_back_to_direct_increment(
     monkeypatch,
 ):

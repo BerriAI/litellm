@@ -2,9 +2,10 @@ from __future__ import annotations
 
 import asyncio
 import uuid
-from collections.abc import Iterable, Mapping
+from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime
+from types import MappingProxyType
 from typing import TYPE_CHECKING, Annotated, Final, Literal
 
 from fastapi import HTTPException, status
@@ -256,10 +257,42 @@ async def _observed_spend(counter_key: str | None) -> float | None:
     return value
 
 
+class SettlementProgress:
+    """How far a settlement got before it raised, for a caller that falls back on its own when it does: the value the
+    settlement read for each held counter, empty until it read them, and the counters its reseed sent the actual cost
+    to, each added just before that increment goes out, so one whose reply was lost still counts as charged. A key
+    read differently by two entries counts as unread. Only the settlement fills it, so the caller never guesses how
+    far it got from the exception."""
+
+    __slots__ = ("charged", "observed")
+
+    def __init__(self) -> None:
+        self.observed: Mapping[str, float | None] = MappingProxyType({})
+        self.charged: frozenset[str] = frozenset()
+
+    def read(self, counter_keys: Sequence[str | None], observed: Sequence[float | None]) -> None:
+        readings: Final = tuple(zip(counter_keys, observed))
+        self.observed = MappingProxyType(
+            {
+                key: _one_reading(value for held_key, value in readings if held_key == key)
+                for key in dict.fromkeys(key for key, _ in readings if key is not None)
+            }
+        )
+
+    def charging(self, counter_key: str) -> None:
+        self.charged = self.charged | frozenset((counter_key,))
+
+
+def _one_reading(values: Iterable[float | None]) -> float | None:
+    distinct: Final = frozenset(values)
+    return next(iter(distinct)) if len(distinct) == 1 else None
+
+
 async def settle_native_reservation(
     reservation: Mapping[str, object],
     actual_cost: float,
     apply_consistent: bool = True,
+    progress: SettlementProgress | None = None,
 ) -> tuple[PendingSpendIncrement, ...]:
     budgets: Final = native_budgets()
     if budgets is None:
@@ -276,11 +309,13 @@ async def settle_native_reservation(
         spend_counter_store, counter_keys=frozenset(key for key in counter_keys if key is not None)
     ):
         observed: Final = tuple([await _observed_spend(counter_key) for counter_key in counter_keys])
+        if progress is not None:
+            progress.read(counter_keys, observed)
         settled: Final = _SETTLEMENT.validate_python(
             await budgets.settle(record, tuple(map(_window_reset, entries)), observed, actual_cost, apply_consistent)
         )
         for reseed in settled.reseed:
-            await reseed_reserved_counter(reseed.counter_key, reseed.actual_cost)
+            await reseed_reserved_counter(reseed.counter_key, reseed.actual_cost, progress)
     for entry, target in zip(entries, settled.adjustments):
         if target is not None and isinstance(entry, dict):
             entry["applied_adjustment"] = target

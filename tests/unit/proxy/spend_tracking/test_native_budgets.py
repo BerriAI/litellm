@@ -4,7 +4,7 @@ import gc
 from collections.abc import Awaitable, Callable, Iterator, Mapping
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
-from types import MappingProxyType
+from types import MappingProxyType, SimpleNamespace
 from typing import Final, TypeAlias
 
 import pytest
@@ -31,6 +31,7 @@ from litellm.proxy.spend_tracking.budget_reservation import (
     release_unbound_budget_reservation,
     reserve_budget_for_request,
 )
+from litellm.proxy.spend_tracking.spend_counter_batch import PendingSpendIncrement
 from litellm.proxy.utils import ProxyLogging, hash_token
 from litellm.redis.stores.auth_cache import AuthObject
 from litellm.redis.stores.connection import connect
@@ -696,3 +697,95 @@ MALFORMED_ENTRIES: Final[Mapping[str, tuple[object, frozenset[object]]]] = {
 def test_reserved_counter_keys_read_malformed_entries_as_main_does(entries: tuple[object, frozenset[object]]) -> None:
     value, keys = entries
     assert get_reserved_counter_keys({"entries": value}) == keys
+
+
+_PROGRESS_KEY: Final = "spend:key:progress"
+_PROGRESS_TEAM: Final = "spend:team:progress"
+
+
+class _TeamRows:
+    async def find_unique(self, where: Mapping[str, object]) -> object:
+        return SimpleNamespace(spend=10.0)
+
+
+@pytest.mark.asyncio
+async def test_a_settlement_reports_the_values_it_read_and_leaves_its_result_unchanged(
+    store: SpendCounterStore,
+) -> None:
+    store.set_local(_PROGRESS_KEY, 15.0)
+    reservation: Final = {"reserved_cost": 5.0, "entries": [{"counter_key": _PROGRESS_KEY}]}
+    progress: Final = native_budgets.SettlementProgress()
+
+    pending: Final = await reconcile_budget_reservation(
+        reservation, 8.0, finalize=False, apply_consistent=False, progress=progress
+    )
+
+    assert pending == (PendingSpendIncrement(counter_key=_PROGRESS_KEY, increment=3.0),)
+    assert dict(progress.observed) == {_PROGRESS_KEY: 15.0}
+    assert progress.charged == frozenset()
+
+
+@pytest.mark.asyncio
+async def test_a_settlement_that_refuses_a_window_reset_raises_as_before_with_what_it_read(
+    store: SpendCounterStore,
+) -> None:
+    store.set_local(_PROGRESS_KEY, 15.0)
+    reservation: Final = {
+        "reserved_cost": 5.0,
+        "entries": [{"counter_key": _PROGRESS_KEY, "window_reset_at": "2026-11-01T00:00:00"}],
+    }
+    progress: Final = native_budgets.SettlementProgress()
+
+    with pytest.raises(TypeError):
+        _ = await reconcile_budget_reservation(
+            reservation, 8.0, finalize=False, apply_consistent=False, progress=progress
+        )
+
+    assert dict(progress.observed) == {_PROGRESS_KEY: 15.0}
+    assert progress.charged == frozenset()
+    assert store.get_local(_PROGRESS_KEY) == 15.0
+
+
+@pytest.mark.asyncio
+async def test_a_settlement_that_fails_before_reading_reports_nothing(store: SpendCounterStore) -> None:
+    progress: Final = native_budgets.SettlementProgress()
+
+    with pytest.raises(TypeError):
+        _ = await reconcile_budget_reservation(
+            {"reserved_cost": 5.0, "entries": 5}, 8.0, finalize=False, apply_consistent=False, progress=progress
+        )
+
+    assert dict(progress.observed) == {}
+    assert progress.charged == frozenset()
+
+
+@pytest.mark.parametrize(
+    ("team_rows", "charged", "team_spend"),
+    [
+        pytest.param(None, frozenset(), None, id="without_a_stored_row_the_reseed_charges_nothing"),
+        pytest.param(
+            _TeamRows(), frozenset({_PROGRESS_TEAM}), 18.0, id="with_a_stored_row_the_reseed_charges_the_counter"
+        ),
+    ],
+)
+@pytest.mark.asyncio
+async def test_a_settlement_reports_only_the_reseeds_it_sent_the_actual_cost_to(
+    monkeypatch: pytest.MonkeyPatch,
+    store: SpendCounterStore,
+    team_rows: _TeamRows | None,
+    charged: frozenset[str],
+    team_spend: float | None,
+) -> None:
+    """The team counter is missing, so the settlement reseeds it from its stored row before charging it 8.0."""
+    monkeypatch.setattr(
+        proxy_server,
+        "prisma_client",
+        None if team_rows is None else SimpleNamespace(db=SimpleNamespace(litellm_teamtable=team_rows)),
+    )
+    reservation: Final = {"reserved_cost": 5.0, "entries": [{"counter_key": _PROGRESS_TEAM}]}
+    progress: Final = native_budgets.SettlementProgress()
+
+    _ = await reconcile_budget_reservation(reservation, 8.0, finalize=False, apply_consistent=False, progress=progress)
+
+    assert progress.charged == charged
+    assert store.get_local(_PROGRESS_TEAM) == team_spend

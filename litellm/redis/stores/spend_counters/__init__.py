@@ -158,6 +158,11 @@ class SpendCounterStore:
         await self._handle.delete(counters)
 
     @with_service_target(SPEND_COUNTERS_TARGET)
+    async def delete_confirmed(self, counter: str) -> None:
+        """Redis, then memory only once Redis dropped it; raises when Redis failed, with memory kept."""
+        await self._handle.delete_confirmed(counter)
+
+    @with_service_target(SPEND_COUNTERS_TARGET)
     async def refresh_ttl(self, counter: str) -> bool:
         return await self._handle.refresh_ttl(counter)
 
