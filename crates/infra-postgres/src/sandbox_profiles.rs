@@ -289,7 +289,13 @@ async fn publish_price(
             models.remove(&price_entry_name(profile));
         }
     })
-    .await
+    .await?;
+    // The overrides are part of the global price catalog, which an organization-scoped reload does
+    // not rebuild (design §8.8: admission and settlement price under the snapshot's revision).
+    bump(conn, &ConfigScope::Global)
+        .await
+        .map(|_| ())
+        .map_err(db)
 }
 
 /// Retires an organization's sandbox profiles with their tools, grants and price entries. A tool
