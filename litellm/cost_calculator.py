@@ -2064,15 +2064,19 @@ def _is_unbilled_anthropic_refusal(
 ) -> bool:
     if usage is None:
         return False
-    hidden_provider: Final = _hidden_params_of(completion_response).get("custom_llm_provider")
+    hidden_params: Final = _hidden_params_of(completion_response)
+    hidden_provider: Final = hidden_params.get("custom_llm_provider")
     provider: Final = _get_provider_for_cost_calc(
         model=model,
         custom_llm_provider=custom_llm_provider or (hidden_provider if isinstance(hidden_provider, str) else None),
     )
     if provider != "anthropic":
         return False
+    from litellm.litellm_core_utils.core_helpers import UPSTREAM_BILLS_REFUSALS_HIDDEN_PARAM
     from litellm.llms.anthropic.cost_calculation import is_unbilled_refusal as is_unbilled_anthropic_refusal
 
+    if hidden_params.get(UPSTREAM_BILLS_REFUSALS_HIDDEN_PARAM) is True:
+        return False
     try:
         attempts: Final = _USAGE_ITERATIONS.validate_python(attribute_or_none(usage, "iterations"))
     except ValidationError:
