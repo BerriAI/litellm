@@ -985,10 +985,11 @@ def _fake_registry(db_rows: list) -> MagicMock:
         return row
 
     async def _update(search_tool_id, search_tool, **_):
-        row = _search_tool_row(
-            search_tool["search_tool_name"],
-            provider=search_tool.get("litellm_params", {}).get("search_provider", "tavily"),
-        )
+        row = {
+            **_search_tool_row(search_tool["search_tool_name"]),
+            "search_tool_id": search_tool_id,
+            "litellm_params": dict(search_tool["litellm_params"]),
+        }
         db_rows[:] = [row if existing["search_tool_id"] == search_tool_id else existing for existing in db_rows]
         return row
 
@@ -1081,6 +1082,37 @@ async def test_update_search_tool_reaches_the_router_before_the_response():
 
     assert response.status_code == 200
     assert router.settings().search_tools[0]["litellm_params"]["search_provider"] == "exa_ai"
+
+
+@pytest.mark.parametrize(
+    ("sent_api_key", "expected_api_key"),
+    [(None, "tvly-stored-secret"), ("tvly-replacement", "tvly-replacement")],
+    ids=["masked-key-sent-back", "new-key-typed"],
+)
+def test_update_search_tool_keeps_the_stored_key_the_dashboard_sends_back_masked(
+    sent_api_key: str | None, expected_api_key: str
+) -> None:
+    stored_row: Final = {
+        **_search_tool_row("web"),
+        "litellm_params": {"search_provider": "tavily", "api_key": "tvly-stored-secret"},
+    }
+    with _live_router_and_db([stored_row]) as router:
+        client: Final = TestClient(app)
+        shown_params: Final = client.get("/search_tools/web-id").json()["litellm_params"]
+        response: Final = client.put(
+            "/search_tools/web-id",
+            json={
+                "search_tool": {
+                    "search_tool_name": "web",
+                    "litellm_params": {**shown_params, "api_key": sent_api_key or shown_params["api_key"]},
+                    "search_tool_info": {"description": "edited"},
+                }
+            },
+        )
+
+    assert response.status_code == 200
+    assert shown_params["api_key"] != "tvly-stored-secret"
+    assert router.settings().search_tools[0]["litellm_params"]["api_key"] == expected_api_key
 
 
 @pytest.mark.asyncio
