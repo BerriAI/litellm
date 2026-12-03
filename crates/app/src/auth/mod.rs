@@ -650,11 +650,7 @@ impl<P: PrincipalRepo, L: RateLimiter, C: Clock, G: IdGen> Authenticator<P, L, C
             },
         );
         let principal = Arc::new(assemble_keyless(
-            &selection,
-            org.org.id,
-            team,
-            &owner,
-            &snap,
+            &selection, org.org.id, team, &owner, &snap,
         )?);
         Ok(DryRunSeat {
             snapshot: Arc::clone(&snap),
