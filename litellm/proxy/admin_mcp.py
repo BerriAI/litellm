@@ -10,7 +10,7 @@ from urllib.parse import unquote, urlsplit
 
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.routing import APIRoute
-from pydantic import BaseModel, TypeAdapter
+from pydantic import TypeAdapter
 from starlette.datastructures import Headers
 from starlette.routing import Mount
 from starlette.types import ASGIApp, Receive, Scope, Send
@@ -277,11 +277,7 @@ async def _authorize_hosted_caller(
             if identity.user_id and prisma_client is not None
             else None
         )
-        stored: Final = (
-            LiteLLM_UserTable.model_validate(row.model_dump() if isinstance(row, BaseModel) else row)
-            if row is not None
-            else None
-        )
+        stored: Final = LiteLLM_UserTable.model_validate(row.model_dump()) if row is not None else None
         if stored and _SETTINGS.validate_python(getattr(stored, "metadata", None) or {}).get("scim_active") is False:
             raise AdminError("Gateway user is blocked.", 403)
         auth: Final = (

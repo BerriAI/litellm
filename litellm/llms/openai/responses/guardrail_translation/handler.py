@@ -50,7 +50,6 @@ from itertools import accumulate, chain, groupby, repeat
 from types import MappingProxyType
 from typing import (
     TYPE_CHECKING,
-    Any,
     Final,
     Literal,
     NamedTuple,
@@ -59,6 +58,7 @@ from typing import (
     TypeVar,
     Union,
     cast,
+    overload,
     runtime_checkable,
 )
 
@@ -400,7 +400,10 @@ class _StreamEventFields(Protocol):
 
 
 class _EnvelopeCarryingEvent(Protocol):
+    @overload
     def get(self, key: Literal["response"], /) -> ResponseOutputEnvelope | None: ...
+    @overload
+    def get(self, key: str, /) -> object: ...
 
 
 def _stream_event_field(event: _StreamEventFields, field: str) -> object:
@@ -435,7 +438,6 @@ _SCANNED_TOOL_SEARCH_NAME: Final = "tool_search"
 _TOOL_SEARCH_ARGUMENTS_ADAPTER: Final = TypeAdapter(dict[str, object])
 _RAW_ITEMS_ADAPTER: Final = TypeAdapter(tuple[object, ...])
 _STREAM_EVENT_TYPE_ADAPTER: Final = TypeAdapter(str)
-_STREAM_EVENT_ADAPTER: Final = TypeAdapter(object)
 _TOOL_CALL_PAYLOAD_FIELDS: Final[Mapping[str, str]] = MappingProxyType(
     {"function_call": "arguments", "custom_tool_call": "input"}
 )
@@ -1832,7 +1834,7 @@ class OpenAIResponsesHandler(BaseTranslation):
 
     async def process_output_streaming_response(
         self,
-        responses_so_far: list[Any],
+        responses_so_far: Sequence[object],
         guardrail_to_apply: "CustomGuardrail",
         litellm_logging_obj: "LiteLLMLoggingObj | None" = None,
         user_api_key_dict: "UserAPIKeyAuth | None" = None,
@@ -1867,11 +1869,10 @@ class OpenAIResponsesHandler(BaseTranslation):
         if not responses_so_far:
             return responses_so_far
 
-        unchecked_final_chunk: Final[_EnvelopeCarryingEvent] = responses_so_far[-1]
-        final_chunk: Final = _STREAM_EVENT_ADAPTER.validate_python(unchecked_final_chunk)
+        final_chunk: Final = responses_so_far[-1]
         # Accept both plain dicts and Pydantic models (BaseLiteLLMOpenAIResponseObject
         # exposes a .get() shim, so all the .get() calls below work for both).
-        if not has_attributes(final_chunk, _StreamEventFields, "get"):
+        if not has_attributes(final_chunk, _EnvelopeCarryingEvent, "get"):
             return responses_so_far
 
         # ------------------------------------------------------------------ #
@@ -1881,7 +1882,7 @@ class OpenAIResponsesHandler(BaseTranslation):
         # string fallback when the envelope yields nothing to check.          #
         # ------------------------------------------------------------------ #
         if final_chunk.get("type") in _TERMINAL_ENVELOPE_EVENT_TYPES:
-            response_obj: Final[ResponseOutputEnvelope] = unchecked_final_chunk.get("response") or {}
+            response_obj: Final[ResponseOutputEnvelope] = final_chunk.get("response") or {}
             outputs: Final[Sequence[object]] = (
                 (response_obj.get("output") or []) if hasattr(response_obj, "get") else []
             )
@@ -2047,7 +2048,7 @@ class OpenAIResponsesHandler(BaseTranslation):
         if string_so_far:
             fallback_inputs: Final = GenericGuardrailAPIInputs(texts=[string_so_far])
             fallback_envelope: Final[ResponseOutputEnvelope | None] = (
-                unchecked_final_chunk.get("response") if isinstance(final_chunk.get("response"), dict) else None
+                final_chunk.get("response") if isinstance(final_chunk.get("response"), dict) else None
             )
             response_model = fallback_envelope.get("model") if fallback_envelope is not None else None
             if response_model:
