@@ -35,6 +35,7 @@ mod smart_classifiers;
 pub(crate) mod smart_complexity;
 pub(crate) mod smart_freeze;
 pub(crate) mod smart_quality;
+mod smart_session_state;
 pub(crate) mod subscription_coverage;
 mod utils;
 
