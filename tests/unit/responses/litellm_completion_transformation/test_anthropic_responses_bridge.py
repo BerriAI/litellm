@@ -1970,12 +1970,36 @@ def test_responses_over_anthropic_split_a_turn_at_each_hosted_tool_so_resent_out
 
     litellm.responses(model=_MODEL, input=_replayed_story(output), tools=list(tools), api_key="mock_api_key")
 
-    sent: Final = _sent_assistant_content(route)
     assert [item.type for item in output] == output_types
-    assert [block for block in content if block in sent] == sent
-    assert [block for block in content if block["type"] in ("thinking", "text")] == [
-        block for block in sent if block["type"] in ("thinking", "text")
-    ]
+    assert _sent_assistant_content(route) == list(content)
+
+
+@pytest.mark.parametrize(
+    "code_run",
+    [
+        {"type": "code_interpreter_call", "code": "c1", "status": "completed", "outputs": [], "container_id": "c1"},
+        {"type": "code_interpreter_call", "id": "srvtoolu_01Run", "code": "c1", "status": "w1", "container_id": "c1"},
+        {"type": "code_interpreter_call", "id": "srvtoolu_01Run", "code": "c1", "status": "in_progress"},
+        {"type": "code_interpreter_call", "id": "ci_01Run", "code": "c1", "status": "completed", "outputs": []},
+    ],
+    ids=["no_id", "unknown_status", "unfinished", "not_from_claude"],
+)
+def test_resent_code_interpreter_call_that_is_not_a_finished_claude_run_sends_no_tool_use_to_anthropic(
+    respx_mock: respx.MockRouter, code_run: Mapping[str, object]
+) -> None:
+    route: Final = respx_mock.post(_ANTHROPIC_MESSAGES_URL).mock(
+        return_value=_anthropic_message({"type": "text", "text": "a2"})
+    )
+
+    result: Final = litellm.responses(
+        model=_MODEL,
+        input=[{"role": "user", "content": "t1"}, code_run, {"role": "user", "content": "t2"}],
+        tools=list(_CODE_EXECUTION_TOOLS),
+        api_key="mock_api_key",
+    )
+
+    assert result.output[-1].content[0].text == "a2"
+    assert "tool_use" not in route.calls.last.request.content.decode()
 
 
 _CONVERSE_MODEL: Final = "bedrock/us.anthropic.claude-opus-5-5"

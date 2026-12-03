@@ -147,6 +147,7 @@ from litellm.types.utils import (
     Usage,
 )
 
+from .code_execution_results import converted_with_code_runs_replayed, holds_claude_code_runs
 from .custom_tools import (
     convert_custom_tool_to_function_tool,
     extract_custom_tool_names,
@@ -1118,6 +1119,8 @@ class LiteLLMCompletionResponsesConfig:
             item_cache_control=keeps_item_marks,
             replay_tool_search=holds_tool_search_items(input)
             and request_runs_tool_search(request_tools or (), model, custom_llm_provider),
+            replay_claude_code_runs=holds_claude_code_runs(input)
+            and provider_builds_anthropic_request(model, custom_llm_provider),
         )
         converted_messages: Final = (
             input_messages
@@ -1195,6 +1198,7 @@ class LiteLLMCompletionResponsesConfig:
         replay_reasoning: bool = False,
         item_cache_control: bool = False,
         replay_tool_search: bool = False,
+        replay_claude_code_runs: bool = False,
         member_name: Callable[[str, str], str] = chat_member_name,
     ) -> list[
         AllMessageValues
@@ -1238,7 +1242,7 @@ class LiteLLMCompletionResponsesConfig:
             )
 
         item_input: Final = input if item_cache_control else without_item_cache_control(input)
-        convert: Final = partial(
+        convert_items: Final = partial(
             LiteLLMCompletionResponsesConfig._transform_response_input_param_to_chat_completion_message,
             replay_reasoning=replay_reasoning,
             member_chat_names=LiteLLMCompletionResponsesConfig.member_chat_names(
@@ -1246,6 +1250,11 @@ class LiteLLMCompletionResponsesConfig:
                 member_name,
             ),
             member_name=member_name,
+        )
+        convert: Final = (
+            partial(converted_with_code_runs_replayed, convert=convert_items)
+            if replay_claude_code_runs
+            else convert_items
         )
         messages.extend(
             converted_with_tool_searches_replayed(item_input, convert) if replay_tool_search else convert(item_input)
