@@ -353,9 +353,7 @@ def _normalize_chat_caller_stream(events: Sequence[JsonValue]) -> tuple[dict[str
     return tuple({**_json_object_value(event), "created": 1} for event in events)
 
 
-def _responses_caller_body(
-    body: dict[str, JsonValue], model: str, *, cache_hit: bool = False
-) -> dict[str, JsonValue]:
+def _responses_caller_body(body: dict[str, JsonValue], model: str, *, cache_hit: bool = False) -> dict[str, JsonValue]:
     usage: Final = _json_object_value(body["usage"])
     output: Final = JSON_MESSAGES.validate_python(body["output"])
     return {
