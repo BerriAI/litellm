@@ -1881,3 +1881,71 @@ async def test_auto_execute_bills_a_round_the_router_retried_on_the_one_row(
             "x-litellm-response-cost-tool-usage",
         )
     ) == pytest.approx(float(headers["x-litellm-response-cost-original"] or 0))
+
+
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.asyncio
+async def test_auto_execute_bills_the_claude_rounds_a_router_fell_back_to_after_a_bridged_round(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch, stream: bool
+):
+    bridged_round: Final = _chat_round("tool_calls", 418, 68)
+    _serve_rounds(
+        respx_mock,
+        monkeypatch,
+        _ROUNDS_HOST,
+        (
+            _ok(bridged_round),
+            httpx.Response(500, json={"error": {"message": "overloaded"}}),
+            _ok(_ASKS_FOR_ADD),
+            _ok(_ANSWERS),
+        ),
+    )
+    recorder: Final = _RoundRecorder()
+    logging_obj: Final = _rounds_logging_obj(recorder, f"mcp-messages-fell-back-{stream}", stream)
+    router: Final = litellm.Router(
+        model_list=[
+            {
+                "model_name": "mcp-bridged",
+                "litellm_params": {
+                    "model": _BRIDGED_MODEL,
+                    "api_key": "sk-mcp-messages-rounds",
+                    "api_base": f"https://{_ROUNDS_HOST}/v1",
+                    **_BRIDGED_PRICING,
+                },
+            },
+            {
+                "model_name": "mcp-claude",
+                "litellm_params": {
+                    "model": _ROUNDS_MODEL,
+                    "api_key": "sk-mcp-messages-rounds",
+                    "api_base": f"https://{_ROUNDS_HOST}",
+                },
+            },
+        ],
+        fallbacks=[{"mcp-bridged": ["mcp-claude"]}],
+        num_retries=0,
+        retry_after=0,
+    )
+    with _add_tool_served(AsyncMock(return_value=list(_ADDED))):
+        result: Final = await router.aanthropic_messages(
+            model="mcp-bridged",
+            max_tokens=1000,
+            messages=[dict(_ASK)],
+            tools=[dict(_ADD_REFERENCE)],
+            stream=stream,
+            litellm_logging_obj=logging_obj,
+        )
+        await _served(result)
+    await recorder.settled(logged=1)
+    plain_bridged_rows: Final = await _plain_rows(
+        respx_mock, monkeypatch, (bridged_round,), _BRIDGED_MODEL, _BRIDGED_PRICING
+    )
+    plain_claude_rows: Final = await _plain_rows(respx_mock, monkeypatch, (_ASKS_FOR_ADD, _ANSWERS))
+
+    assert len(recorder.logged) == 1
+    row: Final = recorder.logged[0]
+    assert row["cache_hit"] is not True
+    assert row["response_cost"] == pytest.approx(
+        sum(plain["response_cost"] for plain in (*plain_bridged_rows, *plain_claude_rows))
+    )
+    assert all(plain["response_cost"] > 0 for plain in (*plain_bridged_rows, *plain_claude_rows))

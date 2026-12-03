@@ -232,6 +232,10 @@ class RoundBilling:
     def of(cls, logging_obj: object) -> "RoundBilling":
         return cls(logging_obj if isinstance(logging_obj, LiteLLMLoggingObj) else None)
 
+    def start(self) -> None:
+        if self.logging_obj is not None:
+            self.logging_obj.forget_an_earlier_attempts_bridged_response()
+
     async def round(self, call: Awaitable[AnthropicMessagesResponse]) -> BilledRounds:
         logging_obj: Final = self.logging_obj
         if logging_obj is None:

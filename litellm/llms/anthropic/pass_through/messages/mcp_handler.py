@@ -164,6 +164,7 @@ async def anthropic_messages_with_mcp(
         else base_call_args
     )
     billing: Final = RoundBilling.of(kwargs.get("litellm_logging_obj"))
+    billing.start()
 
     def model_round(round_messages: Sequence[Mapping[str, object]]) -> Awaitable[BilledRounds]:
         return billing.round(

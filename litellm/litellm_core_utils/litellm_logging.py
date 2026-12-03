@@ -4868,6 +4868,11 @@ class Logging(LiteLLMLoggingBaseClass):
         row is built from this response rather than re-parsed from the served body."""
         self.bridged_model_response = response
 
+    def forget_an_earlier_attempts_bridged_response(self) -> None:
+        """A router fallback reuses this logging object, so the attempt it starts must not price its own calls as
+        the chat completion an earlier attempt was translated from."""
+        self.bridged_model_response = None
+
     def record_answer_an_agentic_loop_replaced(self, answer: object) -> None:
         """The model's own answer to a round of a parent row, which an agentic loop's follow-up replaced."""
         self.answer_an_agentic_loop_replaced = (
