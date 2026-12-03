@@ -145,11 +145,14 @@ pub(super) async fn observe(
 /// `hook_after`, must have failed, and must have recovered within `bound`.
 pub(super) fn assert_outage_within(rows: &[TimelineRow], hook_after: Duration, bound: Duration) {
     let before = u64::try_from(hook_after.as_millis()).unwrap();
+    let unhealthy: Vec<&TimelineRow> = rows
+        .iter()
+        .take_while(|row| row.at_ms < before)
+        .filter(|row| !row.healthy())
+        .collect();
     assert!(
-        rows.iter()
-            .take_while(|row| row.at_ms < before)
-            .all(TimelineRow::healthy),
-        "the gateway was not healthy before the hook ran"
+        unhealthy.is_empty(),
+        "the gateway was not healthy before the hook ran: {unhealthy:?}"
     );
     match rto_from_timeline(rows, STABLE_ROWS) {
         Outage::Recovered(rto) => assert!(
