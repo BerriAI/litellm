@@ -5,7 +5,7 @@ use clap::Subcommand;
 use futures_util::TryStreamExt as _;
 use http::Method;
 use litellm_client::{Client, WriteOptions, encode_path};
-use serde::Deserialize;
+use litellm_util::seed::SeedDocument;
 use serde_json::{Value, json};
 
 use super::{Ctx, read_json_source, read_text_source, read_version, write_opts_with_key};
@@ -114,72 +114,11 @@ async fn list(ctx: &Ctx, client: &Client, path: &str) -> Result<(), CliError> {
     ctx.print(&Value::Array(items))
 }
 
-/// The seed file of the server (design 8.12): `[[credentials]]`, `[[model_groups]]` and
-/// `[[deployments]]`. The CLI cannot depend on the server's types, so it reads the same keys with
-/// its own, and refuses any other key exactly like the server.
-#[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct Seed {
-    #[serde(default)]
-    pub credentials: Vec<SeedCredential>,
-    #[serde(default)]
-    pub model_groups: Vec<SeedGroup>,
-    #[serde(default)]
-    pub deployments: Vec<SeedDeployment>,
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct SeedCredential {
-    pub name: String,
-    pub kind: String,
-    pub payload: toml::Value,
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct SeedGroup {
-    pub name: String,
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct SeedDeployment {
-    pub model_group: String,
-    pub provider: String,
-    pub endpoint: toml::Value,
-    pub upstream_model: String,
-    #[serde(default)]
-    pub credential: Option<String>,
-    #[serde(default = "enabled")]
-    pub enabled: bool,
-}
-
-fn enabled() -> bool {
-    true
-}
-
-impl std::fmt::Debug for SeedCredential {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("SeedCredential")
-            .field("name", &self.name)
-            .finish_non_exhaustive()
-    }
-}
-
-/// Parses a seed. The error carries the line, never the text of the file.
-pub fn parse_seed(text: &str) -> Result<Seed, CliError> {
-    toml::from_str(text).map_err(|error| {
-        let line = error
-            .span()
-            .and_then(|span| text.get(..span.start))
-            .map_or(0, |head| head.matches('\n').count())
-            + 1;
-        CliError::usage(format!(
-            "invalid seed file (line {line}): {}",
-            error.message()
-        ))
-    })
+/// Parses a seed with the server's own parser (`litellm_util::seed`): the same keys, the same
+/// refusal of unknown keys. The error carries the line, never the text of the file.
+pub fn parse_seed(text: &str) -> Result<SeedDocument, CliError> {
+    litellm_util::seed::parse_seed(text)
+        .map_err(|error| CliError::usage(format!("invalid seed file: {error}")))
 }
 
 fn id_of(created: &Value) -> Result<String, CliError> {
