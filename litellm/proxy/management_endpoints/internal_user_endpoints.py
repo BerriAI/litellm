@@ -1575,26 +1575,28 @@ def _update_internal_user_params(
 def _internal_user_role_defaults(
     data: UpdateUserRequest | UpdateUserRequestNoUserIDorEmail,
     requested: Mapping[str, object],
-    stored_role: str | None,
-) -> dict[str, object]:
+    stored_role: object,
+) -> Mapping[str, object]:
     if data.user_role != LitellmUserRoles.INTERNAL_USER or stored_role == LitellmUserRoles.INTERNAL_USER.value:
-        return {}
+        return MappingProxyType({})
     budget_duration: Final = litellm.internal_user_budget_duration
-    return {
-        **(
-            {"max_budget": litellm.max_internal_user_budget}
-            if "max_budget" not in requested and litellm.max_internal_user_budget is not None
-            else {}
-        ),
-        **(
-            {
-                "budget_duration": budget_duration,
-                "budget_reset_at": get_budget_reset_time(budget_duration=budget_duration),
-            }
-            if "budget_duration" not in requested and budget_duration is not None
-            else {}
-        ),
-    }
+    return MappingProxyType(
+        {
+            **(
+                {"max_budget": litellm.max_internal_user_budget}
+                if "max_budget" not in requested and litellm.max_internal_user_budget is not None
+                else {}
+            ),
+            **(
+                {
+                    "budget_duration": budget_duration,
+                    "budget_reset_at": get_budget_reset_time(budget_duration=budget_duration),
+                }
+                if "budget_duration" not in requested and budget_duration is not None
+                else {}
+            ),
+        }
+    )
 
 
 async def _schedule_user_update_audit_log(
