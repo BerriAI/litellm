@@ -1,7 +1,8 @@
 import asyncio
-from collections.abc import Sequence
+import re
+from collections.abc import Iterator
 from datetime import datetime
-from itertools import chain
+from itertools import chain, groupby
 from typing import TYPE_CHECKING, Any, Final
 
 import httpx
@@ -10,6 +11,7 @@ from pydantic import BaseModel, ConfigDict, Field, ValidationError
 import litellm
 from litellm._logging import verbose_logger
 from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
+from litellm.proxy.common_utils.sse_keepalive import split_complete_sse_frames
 from litellm.proxy.pass_through_endpoints.success_handler import (
     PassThroughEndpointLogging,
 )
@@ -23,7 +25,8 @@ else:
     BaseGoogleGenAIGenerateContentConfig = Any
 
 GLOBAL_PASS_THROUGH_SUCCESS_HANDLER_OBJ: Final = PassThroughEndpointLogging()
-_UPSTREAM_CONNECTION_LOST: Final = (httpx.ReadError, httpx.RemoteProtocolError)
+UPSTREAM_CONNECTION_LOST: Final = (httpx.ReadError, httpx.RemoteProtocolError)
+_SSE_LINE_BREAK: Final = re.compile(r"\r\n|\r|\n")
 
 
 class _StreamedCandidate(BaseModel):
@@ -43,17 +46,19 @@ class _StreamedEvent(BaseModel):
     candidates: tuple[_StreamedCandidate, ...] = ()
 
 
-def _sse_event_data(event: bytes) -> str:
-    return "\n".join(
-        line.removeprefix("data:").removeprefix(" ")
-        for line in event.decode("utf-8", errors="replace").splitlines()
-        if line.startswith("data:")
-    )
+def _sse_event_payloads(stream: bytes) -> Iterator[str]:
+    complete_events, _ = split_complete_sse_frames(stream)
+    lines: Final = _SSE_LINE_BREAK.split(complete_events.decode("utf-8", errors="replace"))
+    for is_event_line, event_lines in groupby(lines, key=bool):
+        if is_event_line:
+            yield "\n".join(
+                line.removeprefix("data:").removeprefix(" ") for line in event_lines if line.startswith("data:")
+            )
 
 
-def _candidate_finishes(event: bytes) -> tuple[tuple[int, bool], ...]:
+def _candidate_finishes(payload: str) -> tuple[tuple[int, bool], ...]:
     try:
-        parsed: Final = _StreamedEvent.model_validate_json(_sse_event_data(event))
+        parsed: Final = _StreamedEvent.model_validate_json(payload)
     except ValidationError:
         return ()
     return tuple(
@@ -62,8 +67,8 @@ def _candidate_finishes(event: bytes) -> tuple[tuple[int, bool], ...]:
     )
 
 
-def _every_candidate_finished(events: Sequence[bytes]) -> bool:
-    candidates: Final = tuple(chain.from_iterable(map(_candidate_finishes, events)))
+def every_candidate_finished(stream: bytes) -> bool:
+    candidates: Final = tuple(chain.from_iterable(map(_candidate_finishes, _sse_event_payloads(stream))))
     streamed: Final = frozenset(index for index, _ in candidates)
     finished: Final = frozenset(index for index, names_its_finish in candidates if names_its_finish)
     return bool(streamed) and streamed <= finished
@@ -154,7 +159,7 @@ class BaseGoogleGenAIGenerateContentStreamingIterator:
         )
 
     def _upstream_finished_every_candidate(self, error: httpx.HTTPError) -> bool:
-        if not _every_candidate_finished(self.collected_chunks):
+        if not every_candidate_finished(b"".join(self.collected_chunks)):
             return False
         verbose_logger.warning(
             "%s stream lost its upstream connection after every candidate finished, ending it normally: %s: %s",
@@ -206,7 +211,7 @@ class GoogleGenAIGenerateContentStreamingIterator(BaseGoogleGenAIGenerateContent
             return chunk
         except StopIteration:
             raise StopIteration
-        except _UPSTREAM_CONNECTION_LOST as e:
+        except UPSTREAM_CONNECTION_LOST as e:
             if not self._upstream_finished_every_candidate(e):
                 raise
             raise StopIteration from e
@@ -262,7 +267,7 @@ class AsyncGoogleGenAIGenerateContentStreamingIterator(BaseGoogleGenAIGenerateCo
         except StopAsyncIteration:
             await self._handle_async_streaming_logging()
             raise StopAsyncIteration
-        except _UPSTREAM_CONNECTION_LOST as e:
+        except UPSTREAM_CONNECTION_LOST as e:
             if not self._upstream_finished_every_candidate(e):
                 raise
             await self._handle_async_streaming_logging()
