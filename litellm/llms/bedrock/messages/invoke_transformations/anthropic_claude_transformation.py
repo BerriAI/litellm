@@ -41,6 +41,7 @@ from litellm.llms.bedrock.common_utils import (
     apply_bedrock_invoke_structured_output,
     bedrock_capability_model,
     bedrock_supports_per_turn_control,
+    bedrock_supports_per_turn_effort,
     bedrock_supports_tool_search,
     ensure_bedrock_anthropic_messages_tool_names,
     get_anthropic_beta_from_headers,
@@ -830,6 +831,7 @@ class AmazonAnthropicClaudeMessagesConfig(
             final_request.get("messages"),
             body_betas=filtered_betas,
             drop_params=getattr(litellm_params, "drop_params", None),
+            supports_per_turn_effort=bedrock_supports_per_turn_effort(model, litellm_params),
         )
         log_beta_gated_strips(gated.stripped, model=model, provider="bedrock_invoke")
         if gated.thinking_stripped:
