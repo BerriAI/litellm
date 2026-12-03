@@ -6707,7 +6707,8 @@ Lens 远程适配是否实现见附录 A.4"Lens 远程适配"一行（待用户�
 - 暂存：管道在调用前取走请求（调用会消耗请求），调用结束后在独立任务中封装并写入 Redis（团队 DEK，AAD 绑定组织、团队、请求），键 `lgw:shs:{org:<id>}:<request>`，TTL = min(10 分钟, 保留期)；保留期为 0、`no_log`、输入或输出被脱敏、不在采样切片、封装后超过 1 MiB 的请求不暂存。管道自身产生的内部子调用（含重放与 judge）永不暂存。暂存失败不影响调用。
 - 执行：`[smart_routing] shadow_eval_concurrency`（默认 16）与 `shadow_eval_call_timeout`（默认 60 s）；重放与 judge 是被采样请求的子调用，以账本重建的计费主体运行，`origin = shadow_eval | judge`，每次调用经准入并同时受 `budget_accounts(shadow_eval_job)` 的硬限额约束（`JobBudget`，拒绝而非截断）；被预算拒绝的调用不写 attempt 行、计 `withheld`。没有上报成本的调用记为 error attempt（`cost_unreported`），不按 0 计。judge 温度 0、`max_tokens` 4096、严格 `{preference, confidence}`，A/B 随机交换后还原；无法解析记 error attempt 并保留已花费的成本。`shadow_eval_attempts` 对 `(job_id, request_id, router_group_id)` 唯一，同一臂不重复写。
 - 收尾任务 `shadow_eval_close`：每分钟（§8.16 表原为每小时，改为每分钟以便预算耗尽的 leg 及时释放目标与方向），`admin_only`，经 `leader_epoch` 围栏；Redis 暂存正文各自 10 分钟到期，不需要清理。
-- **DESIGN-GAP**：重放的计费主体由账本重建（组织、团队、项目、key 谱系限额），不含 key 自身的模型允许列表，所以重放不受它限制；`real_classifier_cost` 与 `shadow_classifier_cost` 可空，分类器没有上报成本时为空而不是 0，影子臂的分类器成本记在该臂的子调用下、不单独拆出。
+- **重放不得越过原 key 的模型允许列表（用户裁定（按推荐方案，2026-12-03））**：重放的计费主体由账本重建（组织、团队、项目、key 谱系限额），不含 key 自身的 `allowed_models`，所以消费者在提交每一臂前按被采样请求的 key 行重建该列表（`ShadowEvalRunRepo::key_allowed_models`，`auth::key_allows_model` 用与请求路径同一套名称解析）。目标模型原 key 不得使用的臂跳过并计 `withheld`（每臂一次）；key 行已不存在或读取失败时该请求的所有臂跳过并计 `withheld`（fail closed）；没有 key 的调用者没有 key 级列表，只受团队、项目、组织各层约束。
+- **DESIGN-GAP**：`real_classifier_cost` 与 `shadow_classifier_cost` 可空，分类器没有上报成本时为空而不是 0，影子臂的分类器成本记在该臂的子调用下、不单独拆出。
 
 **其他 auto_router 管理路由**
 - `POST /auto_router/validate_complexity_router_config`：domain 校验，返回逐项错误。

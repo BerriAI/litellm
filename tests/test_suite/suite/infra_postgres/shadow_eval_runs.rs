@@ -257,3 +257,32 @@ async fn close_stops_ended_and_budget_exhausted_legs_once_and_a_deposed_leader_c
     assert!(repo.close_due(&lease(2)).await.unwrap().is_empty());
     h.close().await;
 }
+
+#[tokio::test]
+async fn a_key_reads_its_own_model_list_and_a_missing_or_deleted_key_reads_nothing() {
+    let h = harness("shadow_runs_key_models").await;
+    let repo = PgShadowEvalRunRepo::new(&h.pools);
+    sqlx::query!(
+        "UPDATE api_keys SET allowed_models = ARRAY['router-a'] WHERE id = $1",
+        to_uuid(h.ids.key)
+    )
+    .execute(&h.pool)
+    .await
+    .unwrap();
+    let key = litellm_domain::ids::ApiKeyId::new(h.ids.key);
+    assert_eq!(
+        repo.key_allowed_models(key).await.unwrap(),
+        Some(vec!["router-a".to_owned()])
+    );
+    let unknown = litellm_domain::ids::ApiKeyId::new(Ulid::new());
+    assert_eq!(repo.key_allowed_models(unknown).await.unwrap(), None);
+    sqlx::query!(
+        "UPDATE api_keys SET deleted_at = now() WHERE id = $1",
+        to_uuid(h.ids.key)
+    )
+    .execute(&h.pool)
+    .await
+    .unwrap();
+    assert_eq!(repo.key_allowed_models(key).await.unwrap(), None);
+    h.close().await;
+}

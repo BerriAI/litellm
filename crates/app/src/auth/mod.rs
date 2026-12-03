@@ -1636,3 +1636,24 @@ pub fn resolve_requested_model(snap: &Snapshot, p: &Principal, requested: &str) 
     ModelNames::new(snap, org, p.team, p.project)
         .resolve_request(&aliases, strip_agent_model_prefix(requested))
 }
+
+/// Whether the key's own `allowed_models` list (names, as stored) lets `p` call the group
+/// `requested` names. An empty list inherits the layers above, which the principal already
+/// carries; a non-empty list allows exactly the groups its names still resolve to, so a name
+/// that no longer resolves allows nothing.
+pub fn key_allows_model(
+    snap: &Snapshot,
+    p: &Principal,
+    key_models: &[String],
+    requested: &str,
+) -> bool {
+    let Some(org) = snap.orgs.get(&p.org) else {
+        return false;
+    };
+    match ModelNames::new(snap, org, p.team, p.project).resolve(key_models) {
+        AllowedModels::Inherit => true,
+        AllowedModels::Only(groups) => resolve_requested_model(snap, p, requested)
+            .group()
+            .is_some_and(|group| groups.contains(&group)),
+    }
+}
