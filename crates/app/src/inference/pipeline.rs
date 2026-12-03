@@ -1847,8 +1847,12 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
             .ok_or_else(refused)?;
         let settings = row.settings.clone().ok_or_else(refused)?;
         check_wildcard(snapshot, principal, &row, &settings, &target).map_err(|_| refused())?;
-        let (fallbacks, controls_used) =
-            self.judge_controls(snapshot, principal, &row, controls)?;
+        // The routing hints were judged against the router group that reads them (step 0); the
+        // target group never opted in to them and does not read them.
+        let mut judged = controls.clone();
+        judged.headers.min_quality_tier = None;
+        judged.headers.adaptive_router_model = None;
+        let (fallbacks, controls_used) = self.judge_controls(snapshot, principal, &row, &judged)?;
         Ok((row, settings, target, fallbacks, controls_used))
     }
 
