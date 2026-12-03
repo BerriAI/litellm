@@ -1690,15 +1690,12 @@ mod tests {
             .to_vec()
     }
 
-    /// The fields of the STS exchange's form body.
     fn form(body: &str) -> BTreeMap<String, String> {
         url::form_urlencoded::parse(body.as_bytes())
             .into_owned()
             .collect()
     }
 
-    /// The signed request the first STS exchange's subject token carries, which google-auth
-    /// URL-quotes before the form encodes it again.
     fn subject(google: &Google) -> Value {
         let token = form(&google.sent_to("/token")[0].body)["subject_token"].clone();
         assert!(token.starts_with("%7B"), "{token}");
@@ -1717,9 +1714,6 @@ mod tests {
             .and_then(|header| header["value"].as_str().map(str::to_owned))
     }
 
-    /// The signature a subject token's Authorization header claims, and the one SigV4 gives
-    /// its request with `secret` over an empty body, computed here with AWS-LC from the
-    /// headers it signed.
     fn signatures(subject: &Value, secret: &str) -> (String, String) {
         let headers: BTreeMap<String, String> = subject["headers"]
             .as_array()
@@ -1814,13 +1808,11 @@ mod tests {
         );
     }
 
-    /// The fips build's AWS source, whose request reqsign signs with AWS-LC.
     #[cfg(feature = "fips")]
     mod fips_aws_source {
         use super::*;
         use crate::constants::CLOUD_PLATFORM_SCOPE;
 
-        /// The machine's AWS settings, which the login reads through its environment.
         const AWS_ENV: [(&str, &str); 4] = [
             ("AWS_REGION", "ap-fake-9"),
             ("AWS_ACCESS_KEY_ID", "AKIDFAKEENV"),
@@ -1840,8 +1832,6 @@ mod tests {
             }
         }
 
-        /// An AWS source at AWS's own metadata hosts, which the login never asks when the
-        /// environment names the region and the credentials.
         fn aws_on_its_hosts(google: &Google) -> Value {
             merged(
                 external_account(

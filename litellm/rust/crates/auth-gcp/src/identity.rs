@@ -326,8 +326,6 @@ async fn load_application_credentials(path: &str) -> Result<Arc<dyn GcpTokenSour
     load_credentials_json(&contents)
 }
 
-/// In the fips build, a login built outside [`SdkTokenSource`], answering the project its
-/// credentials file names and failing as that fails.
 #[cfg(feature = "fips")]
 struct NamedProject {
     source: Arc<dyn GcpTokenSource>,
@@ -663,8 +661,6 @@ mod tests {
         );
     }
 
-    /// AWS's metadata server and Google's STS and IAM credentials endpoints on this machine,
-    /// recording the path and body of each POST.
     async fn aws_and_google() -> (String, Arc<std::sync::Mutex<Vec<(String, String)>>>) {
         let posts = Arc::new(std::sync::Mutex::new(Vec::new()));
         let recorded = posts.clone();
@@ -695,7 +691,6 @@ mod tests {
         (url, posts)
     }
 
-    /// An external account whose AWS source reads the metadata server at `url`.
     fn served_aws_account(url: &str) -> Value {
         serde_json::json!({
             "type": "external_account",

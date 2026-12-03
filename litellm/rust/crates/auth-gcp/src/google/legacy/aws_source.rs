@@ -26,18 +26,14 @@ use crate::google::{
 };
 use crate::identity::SdkJson;
 
-/// Google's Rust SDK's default `regional_cred_verification_url`.
 const DEFAULT_VERIFICATION_URL: &str =
     "https://sts.{region}.amazonaws.com?Action=GetCallerIdentity&Version=2011-06-15";
 const IMDSV2_TTL_HEADER: &str = "x-aws-ec2-metadata-token-ttl-seconds";
-/// The IMDSv2 session lifetime Google's Rust SDK asks for.
 const IMDSV2_TTL_SECONDS: &str = "21600";
 const IMDSV2_TOKEN_HEADER: &str = "x-aws-ec2-metadata-token";
 const TARGET_RESOURCE_HEADER: &str = "x-goog-cloud-target-resource";
 const PAYLOAD_HASH_HEADER: &str = "x-amz-content-sha256";
 
-/// An AWS `credential_source`, typed as the SDK's `CredentialSourceFile::Aws` types it, so it
-/// parses exactly when the SDK would build an AWS source from it.
 #[derive(Clone, Deserialize)]
 struct AwsSource {
     #[expect(dead_code, reason = "parsed only so it is typed as the SDK types it")]
@@ -48,8 +44,6 @@ struct AwsSource {
     imdsv2_session_token_url: Option<String>,
 }
 
-/// An external account file, typed as the SDK's `ExternalAccountFile` types it, with an AWS
-/// source.
 #[derive(Deserialize)]
 struct AwsAccount {
     audience: String,
@@ -66,7 +60,6 @@ struct AwsAccount {
     universe_domain: Option<String>,
 }
 
-/// An impersonated service account file, typed as the SDK's `ImpersonatedConfig` types it.
 #[derive(Deserialize)]
 #[expect(
     dead_code,
@@ -82,14 +75,12 @@ struct ImpersonatedAccount {
 }
 
 impl AwsAccount {
-    /// The account in `json` when its `type` is `external_account`, which the SDK builds by.
     fn parse_typed(json: &Value) -> Option<Self> {
         (json.get("type")?.as_str()? == "external_account")
             .then(|| Self::deserialize(json).ok())
             .flatten()
     }
 
-    /// The account as a credentials file's login reads it.
     fn info(&self) -> ExternalAccountInfo {
         ExternalAccountInfo {
             audience: Some(self.audience.clone()),
@@ -116,8 +107,6 @@ impl AwsAccount {
         }
     }
 
-    /// The STS exchange and any impersonation the account names, as a credentials file's login
-    /// makes them.
     fn login(
         &self,
         environment: &Arc<dyn GoogleEnvironment>,
@@ -129,8 +118,6 @@ impl AwsAccount {
     }
 }
 
-/// The subject token of the external account `sdk` holds when Google's Rust SDK would build it
-/// with an AWS source.
 pub(super) fn subject_token(
     sdk: &SdkJson,
     environment: &Arc<dyn GoogleEnvironment>,
@@ -139,9 +126,6 @@ pub(super) fn subject_token(
     Some(account.subject_token(environment))
 }
 
-/// The login a credentials file (`configured`) names when Google's Rust SDK would sign an AWS
-/// request for it: an external account with an AWS source, or an impersonated service account
-/// whose source credentials are one.
 pub(super) fn shared(
     configured: &Value,
     environment: Arc<dyn GoogleEnvironment>,
@@ -167,8 +151,6 @@ pub(super) fn shared(
     }))
 }
 
-/// An AWS source's subject token: the AWS region and keys from the environment or AWS's metadata
-/// server, and the audience the signed request names.
 pub(crate) struct AwsSubjectToken {
     source: AwsSource,
     audience: String,
@@ -181,7 +163,6 @@ impl std::fmt::Debug for AwsSubjectToken {
     }
 }
 
-/// AWS's metadata answer for a role's credentials.
 #[derive(Deserialize)]
 #[serde(rename_all = "PascalCase")]
 struct RoleCredentials {
@@ -190,7 +171,6 @@ struct RoleCredentials {
     token: Option<String>,
 }
 
-/// The signed GetCallerIdentity request, as the subject token serializes it.
 #[derive(Serialize)]
 struct SignedRequest<'a> {
     url: &'a str,
@@ -209,7 +189,6 @@ fn refresh_failed() -> GoogleLoginFailure {
     GoogleLoginFailure::new(PythonException::Refresh, REFRESH_FAILED)
 }
 
-/// The region an availability zone such as `us-east-1a` is in, read as the SDK reads it.
 fn region_of_zone(zone: &str) -> Option<&str> {
     let zone = zone.trim();
     let mut chars = zone.chars();
@@ -225,7 +204,6 @@ fn region_of_zone(zone: &str) -> Option<&str> {
 }
 
 impl AwsSubjectToken {
-    /// What AWS's metadata server answers at `url`, sent with `header` when there is one.
     async fn metadata(
         &self,
         method: Method,
@@ -296,8 +274,6 @@ impl AwsSubjectToken {
         })
     }
 
-    /// The GetCallerIdentity request for `region`, signed with `credential` by reqsign with
-    /// AWS-LC over the empty body's hash, then serialized and URL-quoted as the SDK does it.
     async fn signed(
         &self,
         region: &str,
@@ -384,8 +360,6 @@ impl SubjectTokenProvider for AwsSubjectToken {
     }
 }
 
-/// The digests and HMACs reqsign's AWS signer asks for, computed by AWS-LC, which the fips build
-/// runs as its FIPS module. Nothing on this path asks for SHA-1, so it is refused.
 #[derive(Debug)]
 struct AwsLc;
 

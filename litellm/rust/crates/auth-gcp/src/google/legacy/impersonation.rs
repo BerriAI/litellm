@@ -97,7 +97,6 @@ impl CustomImpersonation {
         }
     }
 
-    /// The same impersonation through the `delegates` an impersonated service account file names.
     #[cfg(feature = "fips")]
     pub(super) fn with_delegates(self, delegates: Option<Vec<String>>) -> Self {
         Self { delegates, ..self }

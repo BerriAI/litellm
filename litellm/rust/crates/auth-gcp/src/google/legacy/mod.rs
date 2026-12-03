@@ -85,8 +85,6 @@ pub(crate) fn impersonated_at(
     )))
 }
 
-/// In the fips build, the subject token of the external account `sdk` holds when its
-/// `credential_source` is AWS, signed by reqsign with AWS-LC, or `None` for any other account.
 #[cfg(feature = "fips")]
 pub(crate) fn aws_subject_token(
     sdk: &crate::identity::SdkJson,
@@ -98,9 +96,6 @@ pub(crate) fn aws_subject_token(
     aws_source::subject_token(sdk, environment)
 }
 
-/// In the fips build, the login a credentials file (`configured`) names when Google's Rust SDK
-/// would sign an AWS request for it, which reqsign signs with AWS-LC, or `None` for any other
-/// file.
 #[cfg(feature = "fips")]
 pub(crate) fn aws_source_shared(
     configured: &serde_json::Value,
