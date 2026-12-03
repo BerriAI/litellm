@@ -152,6 +152,11 @@ async fn failing_and_poisoned_destinations_do_not_hold_back_the_healthy_one(env:
     let poison = env
         .add("poisoned", IntegrationScope::Global, &poisoned.endpoint())
         .await;
+    // A destination created now starts at the head of the log (`create` of the integration store),
+    // and these three are to receive the 150 events already sequenced.
+    for id in [ok, failing, poison] {
+        set_cursor(&env.pool, id, 0, "active").await;
+    }
     let clock = ManualClock::new();
     let running = start(env.worker(Rig::new(WIDE).clock(clock.clone())));
 

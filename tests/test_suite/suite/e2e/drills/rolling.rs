@@ -142,7 +142,9 @@ async fn rolling_restart_drains_ordinary_calls_within_the_grace() {
 #[tokio::test(flavor = "multi_thread")]
 #[serial(pg_heavy)]
 async fn rolling_restart_fails_a_background_response_that_outlasts_the_grace() {
-    let upstream = Upstream::start(Duration::from_secs(60)).await;
+    // The upstream sends its first chunk and holds the stream open: the response is mid-run, with
+    // output the gateway has forwarded, when the grace ends (design §8.18.4.1).
+    let upstream = crate::server::p4_wiring::StallingUpstream::start().await;
     let mut gateway = Gateway::open_configured(
         "e2e_drills_rolling_background",
         &upstream.base,
@@ -169,12 +171,9 @@ async fn rolling_restart_fails_a_background_response_that_outlasts_the_grace() {
     let body: serde_json::Value = serde_json::from_slice(&created.bytes().await.unwrap()).unwrap();
     assert!(status == 200 || status == 202, "{status} {body}");
     let id = body["id"].as_str().unwrap().to_owned();
-    let reached = tokio::time::timeout(Duration::from_secs(15), upstream.wait_for_calls(1)).await;
-    assert!(
-        reached.is_ok(),
-        "the upstream was never called; the gateway wrote:\n{}",
-        gateway.server.output_text()
-    );
+    upstream
+        .wait_for_call(|| gateway.server.output_text())
+        .await;
 
     gateway.server.sigterm().unwrap();
     let exit = gateway.server.wait_exit(WORST_SHUTDOWN).await.unwrap();
@@ -195,7 +194,8 @@ async fn rolling_restart_fails_a_background_response_that_outlasts_the_grace() {
         }
         assert!(
             Instant::now() < deadline,
-            "the response never ended: {read}"
+            "the response never ended: {read}; the gateway wrote:\n{}",
+            gateway.server.output_text()
         );
         tokio::time::sleep(Duration::from_millis(300)).await;
     };

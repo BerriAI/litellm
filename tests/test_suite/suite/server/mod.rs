@@ -11,7 +11,7 @@ mod p10_maintenance;
 mod p10_wiring;
 mod p2_wiring;
 pub(crate) mod p3_wiring;
-mod p4_wiring;
+pub(crate) mod p4_wiring;
 mod p5_tokenizer_wiring;
 pub(crate) mod p6_wiring;
 mod p8_wiring;

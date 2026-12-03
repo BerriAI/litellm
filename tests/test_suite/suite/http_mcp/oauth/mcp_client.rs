@@ -22,7 +22,7 @@ use tokio_util::sync::CancellationToken;
 use tower::layer::util::Identity;
 
 use super::*;
-use crate::app::oauth::admission::admission;
+use crate::app::oauth::admission::admission_over;
 use crate::http_mcp::{HOST, StubFlows, config as mcp_config};
 
 const PAGE_POLICY: &str = "default-src 'none'; form-action 'self'; style-src 'unsafe-inline'";
@@ -265,7 +265,7 @@ async fn mcp_client_discovers_authorizes_and_calls_tools_end_to_end() {
     );
     let flows = Arc::new(TokenFlows {
         stub: StubFlows::new(),
-        admission: admission(&rig),
+        admission: admission_over(&rig, config(&base)),
         served: Mutex::new(Vec::new()),
     });
     let mut config = mcp_config();
