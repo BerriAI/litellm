@@ -1494,18 +1494,14 @@ if MCP_AVAILABLE:
             return json.dumps({"method": method}).encode()
         return json.dumps({"method": method, "params": {"name": tool_name}, "mcp_servers": list(scoped_to)}).encode()
 
-    def _is_initialize_request(body: bytes) -> bool:
-        """
-        Check if the request body is a JSON-RPC initialize method.
-        Returns True if method is "initialize", False otherwise or on parse error.
-        """
+    def _initialize_envelope(body: bytes) -> Mapping[str, object] | None:
         if not body:
-            return False
+            return None
         try:
             data: Final = as_str_mapping(_DECODED_JSON.validate_python(json.loads(body)))
-            return data is not None and data.get("method") == "initialize"
+            return data if data is not None and data.get("method") == "initialize" else None
         except (json.JSONDecodeError, UnicodeDecodeError, TypeError):
-            return False
+            return None
 
     def _jsonrpc_request_method(body: bytes) -> str | None:
         try:
@@ -2611,7 +2607,8 @@ if MCP_AVAILABLE:
             ) = await extract_mcp_auth_context(scope, path)
             admit_mcp_request(scope, user_api_key_auth, mcp_servers)
             body: Final = await peek.body() if peek is not None else b""
-            is_initialize: Final = _is_initialize_request(body)
+            initialize_envelope: Final = _initialize_envelope(body)
+            is_initialize: Final = initialize_envelope is not None
             scoped_server_endpoint: Final = len(_get_mcp_servers_in_path(path) or []) == 1
             request_headers: Final = StarletteRequest(scope).headers
             defer_upstream_probes: Final = request_headers.get(
@@ -2751,6 +2748,20 @@ if MCP_AVAILABLE:
             )
             if scope_response is not None:
                 scope[SCOPE_RESPONSE_KEY] = scope_response
+
+            if (
+                initialize_envelope is not None
+                and initialize_envelope.get("jsonrpc") == "2.0"
+                and "id" not in initialize_envelope
+            ):
+                await JSONResponse(
+                    {
+                        "jsonrpc": "2.0",
+                        "error": {"code": INVALID_REQUEST, "message": "The initialize request requires an id."},
+                    },
+                    status_code=400,
+                )(scope, receive, send)
+                return
 
             use_stateful: Final = bool(session_id or is_initialize)
             target_manager: Final = session_manager_stateful if use_stateful else session_manager_stateless

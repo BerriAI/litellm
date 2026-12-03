@@ -2131,6 +2131,38 @@ async def test_mcp_routing_initialize_to_stateful_no_session_to_stateless(
         assert not any(name.startswith(b"x-mcp-debug") for name in headers)
 
 
+@pytest.mark.asyncio
+async def test_initialize_without_request_id_returns_actionable_error() -> None:
+    from litellm.proxy.mcp_server import server as mcp_server
+
+    scope: Final[Scope] = {"type": "http", "method": "POST", "path": "/mcp", "headers": []}
+    receive: Final = AsyncMock(
+        return_value={
+            "type": "http.request",
+            "body": b'{"jsonrpc":"2.0","method":"initialize","params":{}}',
+            "more_body": False,
+        }
+    )
+    send: Final = AsyncMock()
+    with (
+        patch.object(
+            mcp_server,
+            "extract_mcp_auth_context",
+            new=AsyncMock(
+                return_value=(UserAPIKeyAuth(user_id="test-user"), None, None, None, None, {}),
+            ),
+        ),
+        patch.object(mcp_server, "_SESSION_MANAGERS_INITIALIZED", True),
+    ):
+        await mcp_server.handle_streamable_http_mcp(scope, receive, send)
+
+    assert send.await_args_list[0].args[0]["status"] == 400
+    assert json.loads(send.await_args_list[1].args[0]["body"]) == {
+        "jsonrpc": "2.0",
+        "error": {"code": -32600, "message": "The initialize request requires an id."},
+    }
+
+
 _FORBIDDEN_BODY_ADAPTER: Final[TypeAdapter[dict[str, str]]] = TypeAdapter(dict[str, str])
 _BODY_CHUNK_ADAPTER: Final[TypeAdapter[bytes]] = TypeAdapter(bytes)
 _INITIALIZE: Final = (
@@ -3056,7 +3088,7 @@ def test_oversized_initialize_peek_neither_routes_stateful_nor_attributes_client
     peeked = full_body[: mcp_server._MCP_ROUTING_PEEK_MAX_BYTES]
 
     assert mcp_server._extract_initialize_client_info(full_body) is not None
-    assert mcp_server._is_initialize_request(peeked) is False
+    assert mcp_server._initialize_envelope(peeked) is None
     assert mcp_server._extract_initialize_client_info(peeked) is None
 
 
