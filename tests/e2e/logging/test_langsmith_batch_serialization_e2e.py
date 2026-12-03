@@ -15,8 +15,10 @@ import decimal
 import os
 import time
 import uuid
+from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Final
+from urllib.parse import urlencode
 
 import pytest
 from e2e_config import CHEAP_OPENAI_MODEL, POLL_INTERVAL, POLL_TIMEOUT, unique_marker
@@ -42,8 +44,15 @@ class LangsmithRunExtra(BaseModel):
 
 class LangsmithRun(BaseModel):
     id: str
-    session_name: str | None = None
     extra: LangsmithRunExtra
+
+
+class LangsmithProject(BaseModel):
+    id: str
+
+
+class LangsmithProjectPage(BaseModel):
+    items: list[LangsmithProject]
 
 
 @dataclass(frozen=True, slots=True)
@@ -68,11 +77,30 @@ def load_langsmith_creds() -> LangsmithCreds:
     )
 
 
-def _fetch_run(creds: LangsmithCreds, run_id: uuid.UUID) -> LangsmithRun | None:
-    result = get_external(
-        f"{creds.base_url}/runs/{run_id}",
+def _langsmith_headers(creds: LangsmithCreds) -> LangsmithHeaders:
+    return LangsmithHeaders(x_api_key=creds.api_key, x_tenant_id=creds.tenant_id)
+
+
+def _fetch_project_id(creds: LangsmithCreds) -> str | None:
+    query: Final = urlencode({"name": creds.project, "page_size": 1})
+    result: Final = get_external(
+        f"{creds.base_url}/api/v2/sessions?{query}",
+        response_type=LangsmithProjectPage,
+        headers=_langsmith_headers(creds),
+    )
+    match result:
+        case Success(data=LangsmithProjectPage(items=[project, *_])):
+            return project.id
+        case _:
+            return None
+
+
+def _fetch_run(creds: LangsmithCreds, project_id: str, run_id: uuid.UUID) -> LangsmithRun | None:
+    query: Final = urlencode({"project_id": project_id, "selects": ["ID", "EXTRA"]}, doseq=True)
+    result: Final = get_external(
+        f"{creds.base_url}/api/v2/runs/{run_id}?{query}",
         response_type=LangsmithRun,
-        headers=LangsmithHeaders(x_api_key=creds.api_key, x_tenant_id=creds.tenant_id),
+        headers=_langsmith_headers(creds),
     )
     match result:
         case Success(data=run):
@@ -81,14 +109,24 @@ def _fetch_run(creds: LangsmithCreds, run_id: uuid.UUID) -> LangsmithRun | None:
             return None
 
 
-def _poll_run(creds: LangsmithCreds, run_id: uuid.UUID) -> LangsmithRun:
+def _poll[T](fetch: Callable[[], T | None], failure: str) -> T:
     deadline: Final = time.monotonic() + POLL_TIMEOUT
     while time.monotonic() < deadline:
-        run = _fetch_run(creds, run_id)
-        if run is not None:
-            return run
+        if (found := fetch()) is not None:
+            return found
         time.sleep(POLL_INTERVAL)
-    pytest.fail(f"LangSmith run {run_id} never appeared within {POLL_TIMEOUT}s; the batch flush dropped it")
+    pytest.fail(failure)
+
+
+def _poll_run(creds: LangsmithCreds, run_id: uuid.UUID) -> LangsmithRun:
+    project_id: Final = _poll(
+        lambda: _fetch_project_id(creds),
+        f"LangSmith project {creds.project!r} never appeared within {POLL_TIMEOUT}s; the batch flush dropped it",
+    )
+    return _poll(
+        lambda: _fetch_run(creds, project_id, run_id),
+        f"LangSmith run {run_id} never appeared within {POLL_TIMEOUT}s; the batch flush dropped it",
+    )
 
 
 class TestLangsmithBatchSerialization:
@@ -120,7 +158,11 @@ class TestLangsmithBatchSerialization:
             messages=[{"role": "user", "content": f"Reply with the single word ok ({marker})"}],
             max_completion_tokens=5,
             callbacks=[logger],
-            metadata={"run_id": str(run_id), "metadata": {"marker": marker, "created_at": created_at, "spend": spend}},
+            metadata={
+                "run_id": str(run_id),
+                "project_name": creds.project,
+                "metadata": {"marker": marker, "created_at": created_at, "spend": spend},
+            },
         )
         assert isinstance(response, litellm.ModelResponse) and response.id, (
             "a non-streaming completion must return a ModelResponse before the batch flush is meaningful"
