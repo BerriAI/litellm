@@ -115,6 +115,7 @@ def _serialize_tokenize_and_hash(
     chat_tokenizer: ChatTokenizer | None,
     *,
     model: str,
+    fallback_model: str,
     messages: Sequence[object],
     tools: object,
     key: str,
@@ -131,7 +132,7 @@ def _serialize_tokenize_and_hash(
         else:
             if token_ids is not None:
                 return _HashResult(_hash_ids(token_ids, key), True)
-    return _HashResult(_encode_and_hash(tokenizer, model, prompt, key), False)
+    return _HashResult(_encode_and_hash(tokenizer, fallback_model, prompt, key), False)
 
 
 def _consume_future_exception(completed: asyncio.Future[_HashResult | None]) -> None:
@@ -169,6 +170,30 @@ def _messages_unredacted(value: object) -> Sequence[object] | None:
     return messages
 
 
+def _exceeds_text_budget(messages: Sequence[object]) -> bool:
+    # Reject prompts whose text alone is too large without building a second copy.
+    # The executor still checks the exact size including serialized tool data.
+    remaining = PREFIX_BLOCK_HASHES_MAX_CHARS  # rebind-ok: count down the remaining character budget
+    for message in messages:
+        fields = as_str_mapping(message) or {}
+        role = fields.get("role")
+        content = fields.get("content")
+        remaining -= 2 + (len(role) if isinstance(role, str) else 0)
+        if isinstance(content, str):
+            remaining -= len(content)
+        else:
+            for part in as_object_list(content) or ():
+                values = as_str_mapping(part) or {}
+                part_text = values.get("text")
+                if values.get("type") == "text" and isinstance(part_text, str):
+                    remaining -= len(part_text)
+                    if remaining < 0:
+                        return True
+        if remaining < 0:
+            return True
+    return False
+
+
 def _tools_from_logging_kwargs(kwargs: Mapping[str, object]) -> object:
     tools: Final = kwargs.get("tools")
     if tools is not None:
@@ -177,11 +202,14 @@ def _tools_from_logging_kwargs(kwargs: Mapping[str, object]) -> object:
     return optional_params.get("tools")
 
 
+def _proxy_request_body(params: Mapping[str, object]) -> Mapping[str, object]:
+    proxy_request: Final = as_str_mapping(params.get("proxy_server_request")) or {}
+    return as_str_mapping(proxy_request.get("body")) or {}
+
+
 def _has_render_overrides(kwargs: Mapping[str, object], params: Mapping[str, object]) -> bool:
     optional: Final = as_str_mapping(kwargs.get("optional_params")) or {}
-    proxy_request: Final = as_str_mapping(params.get("proxy_server_request")) or {}
-    body: Final = as_str_mapping(proxy_request.get("body")) or {}
-    sources: Final = (kwargs, params, optional, body)
+    sources: Final = (kwargs, params, optional, _proxy_request_body(params))
     extras: Final = tuple(as_str_mapping(source.get("extra_body")) or {} for source in sources)
     return any(not _RENDER_OVERRIDES.isdisjoint(source) for source in (*sources, *extras))
 
@@ -220,10 +248,14 @@ async def _hash_prefix(
     chat_tokenizer: ChatTokenizer | None,
     *,
     model: str,
+    fallback_model: str,
     messages: Sequence[object],
     tools: object,
     key: str,
 ) -> _HashResult | _HashStatus | None:
+    if _exceeds_text_budget(messages):
+        verbose_logger.debug("Prefix block hashing skipped because the prompt exceeds its size budget")
+        return None
     loop: Final = asyncio.get_running_loop()
     deadline: Final = loop.time() + optional_callback_budget(_MAX_HASH_CALLBACK_SECONDS, fraction=0.5)
     pressure: Final = await _wait_for_hash_admission(admission, deadline)
@@ -239,6 +271,7 @@ async def _hash_prefix(
             tokenizer,
             chat_tokenizer,
             model=model,
+            fallback_model=fallback_model,
             messages=messages,
             tools=tools,
             key=key,
@@ -342,7 +375,9 @@ class PrefixBlockHashes(CustomLogger):
             if not key:
                 verbose_logger.debug("Prefix block hashing skipped because no dedicated secret is configured")
                 return kwargs, result
-            model: Final = kwargs.get("model")
+            logged_model: Final = kwargs.get("model")
+            model: Final = logged_model if isinstance(logged_model, str) else ""
+            requested_model: Final = _proxy_request_body(litellm_params).get("model")
             chat_tokenizer: Final = (
                 self._chat_tokenizer
                 if self._chat_tokenizer is not None and not _has_render_overrides(kwargs, litellm_params)
@@ -352,7 +387,8 @@ class PrefixBlockHashes(CustomLogger):
                 self._admission,
                 self._tokenizer,
                 chat_tokenizer,
-                model=model if isinstance(model, str) else "",
+                model=model,
+                fallback_model=requested_model if isinstance(requested_model, str) else model,
                 messages=messages,
                 tools=_tools_from_logging_kwargs(kwargs),
                 key=key,

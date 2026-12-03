@@ -15,14 +15,16 @@ from pydantic import JsonValue, TypeAdapter
 from litellm.integrations.prefix_block_hashes import PrefixBlockHashes
 
 _JSON_OBJECT: Final = TypeAdapter(dict[str, JsonValue])
+_JSON_ROWS: Final = TypeAdapter(list[dict[str, JsonValue]])
 _BLOCK_SIZE: Final = 512
 _MODEL: Final = "gpt-4o-mini"
+_MODEL_ALIAS: Final = "prefix-hash-alias"
 _HASH_SECRET: Final = "integration-prefix-hash-secret"
 
 
 def _held_tokenizer(model: str, prompt: str) -> tuple[int, ...]:
     httpx.get(os.environ["PREFIX_HASH_TEST_TOKENIZER_URL"], timeout=15, trust_env=False).raise_for_status()
-    return (42,)
+    return (42,) if model == _MODEL_ALIAS else (43,)
 
 
 held_prefix_hashes: Final = PrefixBlockHashes(tokenizer=_held_tokenizer)
@@ -35,7 +37,7 @@ def _config(directory: Path, upstream_url: str) -> Path:
             {
                 "model_list": [
                     {
-                        "model_name": _MODEL,
+                        "model_name": _MODEL_ALIAS,
                         "litellm_params": {
                             "model": f"openai/{_MODEL}",
                             "api_base": f"{upstream_url}/v1",
@@ -85,14 +87,13 @@ def _answer(request_id: str, prompt_tokens: int) -> Reply:
 
 
 def _spend_row(proxy: Gateway, request_id: str) -> dict[str, JsonValue]:
-    (row,) = eventually(
-        lambda: proxy.rows(
-            'SELECT prompt_tokens, metadata FROM "LiteLLM_SpendLogs" WHERE request_id=%s',
-            (request_id,),
-        ),
-        bool,
-        seconds=70,
-    )
+    def fetch_spend_rows() -> list[dict[str, JsonValue]]:
+        response: Final = proxy.request("GET", "/spend/logs", params={"request_id": request_id})
+        assert response.status_code == 200, response.text
+        return _JSON_ROWS.validate_json(response.content)
+
+    (row,) = eventually(fetch_spend_rows, bool, seconds=70)
+    assert row["request_id"] == request_id
     return row
 
 
@@ -125,7 +126,7 @@ def test_chat_finishes_while_tokenizer_is_held_and_spend_row_gets_hash(gateway: 
                 response: Final = proxy.post(
                     "/v1/chat/completions",
                     {
-                        "model": _MODEL,
+                        "model": _MODEL_ALIAS,
                         "messages": [{"role": "user", "content": "prefix trace"}],
                     },
                 )
