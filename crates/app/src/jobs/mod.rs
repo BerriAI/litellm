@@ -234,6 +234,10 @@ mod oauth_refresh;
 
 pub use oauth_refresh::OauthRefreshJob;
 
+mod platform_retention;
+
+pub use platform_retention::{PlatformRetention, PlatformRetentionDays};
+
 /// One enabled deployment of an available model group of the snapshot, as the jobs that call
 /// upstream see it.
 struct Target<'a> {

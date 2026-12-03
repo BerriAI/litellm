@@ -3135,6 +3135,7 @@ Codex 的典型用法是客户端 `store=false` 并自己携带包含 `encrypted
 | OAuth 记录清理 | 每小时 | 过期的授权服务器 grant、30 天未使用的 `oauth_clients`、MCP 上游 DCR client 与 draft（§8.10.12、§8.10.15） |
 | billing 归档 | 每日 | 超过围栏期限的 operation 移入 `billing_operations_archive`（§8.7.1） |
 | 导出产物清理 | 每日 | 删除 7 天前的 `spend_export_chunks`；telemetry 报告、autorouter baseline、smart router rollup 的保留期清理 |
+| 平台数据保留 `platform_retention` | 每日 03:45 UTC，`admin_only` 选主 | autorouter baseline 的 observations 与无 observation 的 comparisons、smart router rollup 的已折叠事件标记按保留期删除（`[retention] autorouter_baseline_days`、`smart_rollup_event_days`，默认 30 天，至少 1；标记保留期不得短于 `integrations.event_log_retention`，否则重放的事件会被再折叠一次）；删除事务以 fence 开头，rollup 行本身永久保留。telemetry 报告尚无表，不在其中 |
 | 延迟 crypto-shred `dek_crypto_shred` | 每小时 | 已删除且责任结清的 team 的 DEK（§6.1），前提是无未决 operation 且托管资源已全部 `deleted` 或 `orphaned`（§8.18.6.7）；**[实现期回写]** 效果行在 `deferred_effects`，与级联同事务写入，单事务检查并销毁，见 §6.1 回写；组织私有凭证的销毁未实现 |
 | 实例心跳清理 | 每分钟 | 移除过期的 `instance_heartbeats` |
 | 外部配置同步 `prompt_external_sync` | 按配置（`[prompts] sync_interval`，默认 5 分钟），`admin_only` 选主 | prompt 外部源（GitLab、Bitbucket，§8.23.1）的跟踪 ref 同步；MCP server 与 search tools 属于配置快照，不需要重载任务 |

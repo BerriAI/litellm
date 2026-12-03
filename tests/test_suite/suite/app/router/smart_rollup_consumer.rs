@@ -115,7 +115,11 @@ impl SmartRollupStore for Recording {
         Ok(TurnOutcome::Applied)
     }
 
-    async fn purge_applied_before(&self, _: jiff::Timestamp) -> Result<u64, RollupStoreError> {
+    async fn purge_applied_before(
+        &self,
+        _: &litellm_ports::jobs::LeaderLease,
+        _: jiff::Timestamp,
+    ) -> Result<u64, RollupStoreError> {
         Ok(0)
     }
 }
