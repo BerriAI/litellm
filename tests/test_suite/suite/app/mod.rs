@@ -18,7 +18,7 @@ mod end_users;
 mod guardrails;
 mod identity;
 pub(crate) mod inference;
-mod integrations;
+pub(crate) mod integrations;
 mod jobs;
 mod jobs_inventory;
 mod jobs_p2;

@@ -1,5 +1,5 @@
 mod config;
-pub(in crate::app) mod delivery;
+pub(crate) mod delivery;
 mod egress_entries;
 mod entitlement;
 mod export;
@@ -7,5 +7,5 @@ mod internal_consumer;
 mod payloads;
 mod poison;
 mod request_controls;
-mod retention;
-mod sequencer;
+pub(crate) mod retention;
+pub(crate) mod sequencer;

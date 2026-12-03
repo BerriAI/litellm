@@ -186,7 +186,7 @@ fn the_legacy_name_fixture_carries_the_documented_counts() {
 }
 
 #[test]
-fn every_legacy_name_maps_to_a_driver_or_an_owner() {
+pub(crate) fn every_legacy_name_maps_to_a_driver_or_an_owner() {
     let (manifest, owners, names) = committed();
     check_legacy_names(&manifest, &owners, &names).unwrap();
     for name in names.all() {
