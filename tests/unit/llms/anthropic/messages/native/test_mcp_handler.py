@@ -1634,6 +1634,11 @@ async def test_auto_execute_streams_a_chat_completions_model_that_searched_insid
     )
     assert streamed_text == "Five apples sat in a row"
     assert recorder.failed == ()
+    assert tuple(map(sum, zip(*_model_row_tokens(answered)))) == (117 + 418 + 492, 19 + 68 + 432)
+    assert sum(row["response_cost"] for row in answered if row["call_type"] != "asearch") == pytest.approx(
+        (117 + 418 + 492) * _BRIDGED_PRICING["input_cost_per_token"]
+        + (19 + 68 + 432) * _BRIDGED_PRICING["output_cost_per_token"]
+    )
     assert _model_row_tokens(streamed) == _model_row_tokens(answered)
     assert sum(row["response_cost"] for row in streamed) == pytest.approx(sum(row["response_cost"] for row in answered))
 
