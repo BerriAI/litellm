@@ -422,6 +422,10 @@ const GENERIC_REPLY_PREFIXES: &[(&str, &str)] = &[
     ),
     ("/admin/v1/sessions/", "the request logs of a session"),
     (
+        "/admin/v1/openapi.json",
+        "the OpenAPI document itself, whose schema is the OpenAPI specification's own",
+    ),
+    (
         "/admin/v1/price-overrides",
         "price override entries and revisions",
     ),

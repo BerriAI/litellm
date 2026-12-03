@@ -2,7 +2,7 @@
 # change guard, the platform authentication settings, organization e-mail domains, user merge and
 # the license import that the SCIM and jwt features need (design §8.21.14, §8.17.15).
 #
-# The runner supplies `${license_envelope}` (a license for scim, jwt_auth and jwt_key_mapping,
+# The runner supplies `${license_envelope}` (a license for scim, jwt_auth, jwt_key_mapping and scoped_policies,
 # signed with the test key), `${srl_envelope}` (a revocation list of sequence 3 that revokes an
 # unknown license) and `${in_one_hour}` (the timestamp one hour from now), and publishes the license
 # evaluation after every step whose path is under `/admin/v1/licenses`.
@@ -60,7 +60,7 @@ method = "POST"
 path = "/admin/v1/identity-providers/${idn_oidc}/role-mappings"
 caller = "platform"
 headers = { idempotency-key = "idn-mapping" }
-body = { match = { type = "group", value = "idn-engineers" }, target = { scope = "org", org_id = "${org}", role = "member" } }
+body = { match = { type = "group", value = "idn-engineers" }, target = { scope = "team", team_id = "${team}", role = "member" } }
 status = 201
 audit_rows = 1
 capture = { idn_mapping = "id" }

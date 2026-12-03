@@ -16,7 +16,7 @@ use ulid::Ulid;
 
 use super::admin_identity::{AdminRig, Browser, MASTER};
 use super::admin_models::ensure_kek;
-use super::{Req, body_json_or_null};
+use super::{Req, body_bytes, body_json_or_null};
 
 const CANARY: &str = "sk-closure-canary-5d7c13a9e2";
 
@@ -133,9 +133,13 @@ fn fill_json(value: &Value, vars: &BTreeMap<String, String>) -> Result<Value, St
     })
 }
 
-/// The member a capture names: a dotted path through objects and array indexes of the body, or
-/// `@name` for a response header.
+/// The member a capture names: a dotted path through objects and array indexes of the body,
+/// `@name` for a response header, or `=text` for the text itself (a path segment the management
+/// document spells as a template, named by a variable of its own).
 fn captured(body: &Value, headers: &http::HeaderMap, member: &str) -> Option<String> {
+    if let Some(literal) = member.strip_prefix('=') {
+        return Some(literal.to_owned());
+    }
     if let Some(name) = member.strip_prefix('@') {
         return headers.get(name)?.to_str().ok().map(str::to_owned);
     }
@@ -177,15 +181,6 @@ async fn run(case: &str) -> (AdminRig, Vec<String>) {
         ("canary".to_owned(), CANARY.to_owned()),
     ]);
     vars.insert(
-        "license_envelope".to_owned(),
-        String::from_utf8(
-            rig.base
-                .license_envelope(&["scim", "jwt_auth", "jwt_key_mapping"])
-                .await,
-        )
-        .unwrap(),
-    );
-    vars.insert(
         "srl_envelope".to_owned(),
         String::from_utf8(rig.base.srl_envelope(3, LicenseId::new(Ulid::new()))).unwrap(),
     );
@@ -211,8 +206,22 @@ async fn run(case: &str) -> (AdminRig, Vec<String>) {
         super::admin_pricing::seed_changed_catalog(&rig).await,
     );
     super::admin_budgets::account(&rig).await;
+    super::admin_routing_subscriptions::smart_router(&rig, None, "closure-shadow-auto").await;
     vars.insert("webhook".to_owned(), rig.webhook.endpoint());
     rig.base.grant(&["scoped_policies"]).await;
+    // One license is effective at a time and features are never merged (design §8.17.6), the
+    // newest `issued_at` winning: the license of the identity samples is made after the one
+    // above and holds its feature too, so the policy samples that follow it still run licensed
+    // once it is deleted and the first one is effective again.
+    vars.insert(
+        "license_envelope".to_owned(),
+        String::from_utf8(
+            rig.base
+                .license_envelope(&["scim", "jwt_auth", "jwt_key_mapping", "scoped_policies"])
+                .await,
+        )
+        .unwrap(),
+    );
     // A listener that answers a connection check; it lives as long as the run.
     let upstream = HttpFixture::start(None).await.unwrap();
     vars.insert(
@@ -263,7 +272,24 @@ async fn run(case: &str) -> (AdminRig, Vec<String>) {
         let response = request.send(&rig.app).await;
         let status = response.status().as_u16();
         let response_headers = response.headers().clone();
-        let reply = body_json_or_null(response).await;
+        let bytes = body_bytes(response).await;
+        let reply = if bytes.is_empty() {
+            Value::Null
+        } else {
+            let streamed = response_headers
+                .get(http::header::CONTENT_TYPE)
+                .and_then(|value| value.to_str().ok())
+                .is_some_and(|value| value.starts_with("text/event-stream"));
+            serde_json::from_slice(&bytes).unwrap_or_else(|_| {
+                let text = String::from_utf8_lossy(&bytes).into_owned();
+                if !streamed {
+                    failures.push(format!(
+                        "{label}: answered {status} with a body that is not JSON: {text}"
+                    ));
+                }
+                Value::String(text)
+            })
+        };
         let after = audit_rows(&rig).await;
         if path.starts_with("/admin/v1/licenses")
             || path.starts_with("/admin/v1/license-revocations")
