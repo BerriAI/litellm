@@ -2497,7 +2497,9 @@ class AnthropicConfig(AnthropicModelInfo, BaseConfig):
             MutableMapping[str, object], optional_params
         )
         thinking_changed: Final = mapped_params.get("thinking") != requested_params.get("thinking")
-        if thinking_changed or _requested_effort(requested_params.get("reasoning_effort")) is not None:
+        requested_effort: Final = _requested_effort(requested_params.get("reasoning_effort"))
+        client_keeps_edit: Final = requested_effort == "none" and not drops_unsupported_params(drop_params)
+        if not client_keeps_edit and (thinking_changed or requested_effort is not None):
             drop_clear_thinking_edits_for_model(mapped_params, model, self._resolved_provider)
 
         ## handle thinking tokens
@@ -2864,7 +2866,7 @@ class AnthropicConfig(AnthropicModelInfo, BaseConfig):
             optional_params=optional_params,
             custom_llm_provider=self._resolved_provider,
         )
-        if thinking_params.get("thinking") != requested_thinking:
+        if drop_params and thinking_params.get("thinking") != requested_thinking:
             drop_clear_thinking_edits_for_model(thinking_params, model, self._resolved_provider)
 
         # === Tool-name sanitization (single chokepoint) ===

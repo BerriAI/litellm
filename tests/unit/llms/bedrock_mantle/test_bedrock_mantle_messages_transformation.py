@@ -185,7 +185,11 @@ class TestRequestBody:
             ),
             pytest.param(
                 "anthropic.claude-opus-4-5-20251101-v1:0",
-                {"max_tokens": BEDROCK_MIN_THINKING_BUDGET_TOKENS, "reasoning_effort": "none"},
+                {
+                    "max_tokens": BEDROCK_MIN_THINKING_BUDGET_TOKENS,
+                    "thinking": {"type": "adaptive"},
+                    "output_config": {"effort": "high"},
+                },
                 None,
                 ["clear_tool_uses_20250919"],
                 id="max-tokens-too-small-to-add-thinking-back-drops-edit",

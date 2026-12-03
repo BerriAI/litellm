@@ -552,7 +552,7 @@ pub(crate) fn transform_anthropic_messages_request(
     );
     let request = clamp_adaptive_reasoning_effort_for_bedrock(request, capabilities)?;
     let request = normalize_system_role_messages(
-        transform_messages_request(request, context)?,
+        transform_messages_request(request, &context.keeping_clear_thinking_edits())?,
         capabilities.supports_mid_conversation_system,
         context.drops_unsupported_params,
         settings.custom_llm_provider,
@@ -1013,6 +1013,37 @@ mod tests {
         assert_eq!(
             wire["anthropic_beta"],
             json!(["context-management-2025-06-27"])
+        );
+    }
+
+    #[rstest]
+    #[case::adaptive_thinking_the_model_cannot_take(
+        MessagesModelCapabilities { supports_reasoning: true, supports_output_config: true, ..Default::default() },
+        json!({"thinking": {"type": "adaptive"}, "output_config": {"effort": "high"}})
+    )]
+    #[case::reasoning_effort_none(
+        MessagesModelCapabilities { supports_reasoning: true, ..Default::default() },
+        json!({"reasoning_effort": "none"})
+    )]
+    fn clear_thinking_turns_thinking_back_on_after_thinking_is_turned_off(
+        #[case] capabilities: MessagesModelCapabilities,
+        #[case] params: Value,
+        #[values(false, true)] drop_params: bool,
+    ) {
+        let mut params = params;
+        params.as_object_mut().unwrap().insert(
+            "context_management".into(),
+            json!({"edits": [{"type": "clear_thinking_20251015", "keep": "all"}]}),
+        );
+        let (wire, _) = transformed_with(
+            hello("anthropic.claude-opus-4-5-20251101-v1:0", params),
+            &context(capabilities, drop_params),
+            Vec::new(),
+        )
+        .unwrap();
+        assert_eq!(
+            wire["thinking"],
+            json!({"type": "enabled", "budget_tokens": 1024})
         );
     }
 

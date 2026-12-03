@@ -558,7 +558,8 @@ class AnthropicMessagesConfig(BaseAnthropicMessagesConfig):
             raise AnthropicError(message=str(e.message), status_code=400)
 
         if mapped_thinking is None:
-            self._drop_thinking(optional_params, model, custom_llm_provider, max_tokens)
+            if drop_params:
+                self._drop_clear_thinking_edits(optional_params, model, custom_llm_provider, max_tokens)
             return
 
         fitted_thinking: Final = AnthropicConfig.cap_thinking_budget_to_max_tokens(mapped_thinking, max_tokens)
@@ -570,7 +571,8 @@ class AnthropicMessagesConfig(BaseAnthropicMessagesConfig):
 
         optional_params.setdefault("thinking", fitted_thinking)
         if fitted_thinking.get("type") in ("disabled", "between_tools"):
-            self._drop_clear_thinking_edits(optional_params, model, custom_llm_provider, max_tokens)
+            if drop_params:
+                self._drop_clear_thinking_edits(optional_params, model, custom_llm_provider, max_tokens)
             return
         if AnthropicModelInfo.is_adaptive_thinking_model(model, custom_llm_provider):
             mapped_effort: Final = REASONING_EFFORT_TO_OUTPUT_CONFIG_EFFORT.get(reasoning_effort)
@@ -770,6 +772,7 @@ class AnthropicMessagesConfig(BaseAnthropicMessagesConfig):
         ):
             anthropic_messages_optional_request_params.pop("output_format")  # pyright: ignore[reportUnknownMemberType]  # the request params arrive as a bare dict
 
+        thinking_drop_params: Final = getattr(litellm_params, "drop_params", None) is True
         requested_reasoning_effort: Final = OPAQUE_VALUE.validate_python(
             anthropic_messages_optional_request_params.get("reasoning_effort")  # pyright: ignore[reportUnknownMemberType]  # the request params arrive as a bare dict
         )
@@ -778,7 +781,7 @@ class AnthropicMessagesConfig(BaseAnthropicMessagesConfig):
             optional_params=anthropic_messages_optional_request_params,  # pyright: ignore[reportUnknownArgumentType]  # the request params arrive as a bare dict
             max_tokens=max_tokens,
             custom_llm_provider=self._resolved_provider,
-            drop_params=getattr(litellm_params, "drop_params", None) is True,
+            drop_params=thinking_drop_params,
         )
         if self._report_reasoning_drops:
             warn_non_string_reasoning_effort(requested_reasoning_effort, model)
@@ -789,7 +792,7 @@ class AnthropicMessagesConfig(BaseAnthropicMessagesConfig):
             optional_params=anthropic_messages_optional_request_params,
             custom_llm_provider=self._resolved_provider,
         )
-        if anthropic_messages_optional_request_params.get("thinking") != requested_thinking:  # pyright: ignore[reportUnknownMemberType]  # the request params arrive as a bare dict
+        if thinking_drop_params and anthropic_messages_optional_request_params.get("thinking") != requested_thinking:  # pyright: ignore[reportUnknownMemberType]  # the request params arrive as a bare dict
             self._drop_clear_thinking_edits(
                 optional_params=anthropic_messages_optional_request_params,  # pyright: ignore[reportUnknownArgumentType]  # the request params arrive as a bare dict
                 model=model,
