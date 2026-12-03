@@ -1,6 +1,7 @@
 import copy
 import json
 from collections.abc import AsyncIterator, Callable, Iterable, Mapping, Sequence
+from dataclasses import dataclass
 from itertools import groupby
 from types import MappingProxyType
 from typing import ClassVar, Final, Literal, TypeAlias
@@ -15,7 +16,7 @@ from litellm.litellm_core_utils.prompt_templates.chat_template_tools import (
     ChatTemplateToolSection,
     chat_template_tool_section,
 )
-from litellm.litellm_core_utils.token_counter import chat_template_tool_schemas
+from litellm.litellm_core_utils.token_counter import REPLY_PRIMER_TOKENS, chat_template_tool_schemas
 from litellm.litellm_core_utils.url_utils import join_api_base
 from litellm.llms.anthropic.messages.adapters.transformation import LiteLLMAnthropicMessagesAdapter
 from litellm.llms.base_llm.base_utils import BaseTokenCounter
@@ -33,8 +34,16 @@ _SEPARATOR: Final = "<|separator|>\n\n"
 _TOKEN_ID_KEY: Final = b'"token_id":'
 _TOKENIZE_TIMEOUT_SECONDS: Final = 30.0
 _ROLE_LABELS: Final = MappingProxyType({"system": "System", "developer": "System", "assistant": "Assistant"})
-_JSON_SCHEMA_INSTRUCTION_TOKENS: Final = 21
-_JSON_OBJECT_INSTRUCTION_TOKENS: Final = 20
+
+
+@dataclass(frozen=True, slots=True)
+class _InstructionTokens:
+    json_schema: int
+    json_object: int
+
+
+_XAI_INSTRUCTION_TOKENS: Final = _InstructionTokens(json_schema=21, json_object=20)
+_OFF_XAI_INSTRUCTION_TOKENS: Final = _InstructionTokens(json_schema=43, json_object=9)
 
 
 class _Strict(BaseModel):
@@ -99,7 +108,7 @@ _StructuredOutput: TypeAlias = _ChatJsonSchemaFormat | _MessagesJsonSchemaFormat
 _STRUCTURED_OUTPUT: Final[TypeAdapter[_StructuredOutput]] = TypeAdapter(
     _StructuredOutput, config=ConfigDict(hide_input_in_errors=True)
 )
-_LITELLM_PARAMS: Final = TypeAdapter(Mapping[str, object], config=ConfigDict(hide_input_in_errors=True))
+_OBJECT_MAPPING: Final = TypeAdapter(Mapping[str, object], config=ConfigDict(hide_input_in_errors=True))
 _CALL_ARGUMENTS: Final = TypeAdapter(Mapping[str, JsonValue], config=ConfigDict(hide_input_in_errors=True))
 
 
@@ -134,6 +143,27 @@ def _turn_key(index: int, message: _Message, separate_tool_turns: bool) -> tuple
     return message.label, index if separate_tool_turns and message.role == "tool" else -1
 
 
+def _mapping(value: object) -> Mapping[str, object] | None:
+    try:
+        return _OBJECT_MAPPING.validate_python(value)
+    except ValidationError:
+        return None
+
+
+def _parameters_without_schema_uri(holder: Mapping[str, object]) -> Mapping[str, object]:
+    parameters: Final = _mapping(holder.get("parameters"))
+    if parameters is None or "$schema" not in parameters:
+        return holder
+    return {**holder, "parameters": {key: value for key, value in parameters.items() if key != "$schema"}}
+
+
+def _without_schema_uri(tool: Mapping[str, object]) -> Mapping[str, object]:
+    function: Final = _mapping(tool.get("function"))
+    if function is None:
+        return _parameters_without_schema_uri(tool)
+    return {**tool, "function": _parameters_without_schema_uri(function)}
+
+
 def _tool_text(tools: Sequence[Mapping[str, object]] | None, tool_section: ChatTemplateToolSection | None) -> str:
     if not tools:
         return ""
@@ -147,28 +177,32 @@ def rendered_grok_prompt(
     messages: Sequence[Mapping[str, object]],
     tools: Sequence[Mapping[str, object]] | None,
     tool_section: ChatTemplateToolSection | None = None,
-    function_call_markup: bool = False,
+    off_xai: bool = False,
 ) -> str | None:
     try:
         parsed: Final = _MESSAGES.validate_python(messages)
     except ValidationError:
         return None
+    function_call_markup: Final = (
+        off_xai and tool_section is not None and tool_section.off_xai_renders_function_call_markup
+    )
     render_call: Final = _function_call_markup if function_call_markup else _plain_call
     grouped: Final = groupby(enumerate(parsed), key=lambda item: _turn_key(*item, function_call_markup))
     turns: Final = (_turn(label, (message for _, message in items), render_call) for (label, _), items in grouped)
-    return _tool_text(tools, tool_section) + "".join(turns)
+    sent_tools: Final = tools if off_xai or tools is None else tuple(map(_without_schema_uri, tools))
+    return _tool_text(sent_tools, tool_section) + "".join(turns)
 
 
-def _structured_output(requested: JsonValue) -> tuple[str, int]:
+def _structured_output(requested: JsonValue, instruction_tokens: _InstructionTokens) -> tuple[str, int]:
     try:
         parsed: Final = _STRUCTURED_OUTPUT.validate_python(requested)
     except ValidationError:
         return "", 0
     match parsed:
         case _JsonObjectFormat():
-            return "", _JSON_OBJECT_INSTRUCTION_TOKENS
+            return "", instruction_tokens.json_object
         case _ChatJsonSchemaFormat(json_schema=holder) | (_MessagesJsonSchemaFormat() as holder):
-            return json.dumps(holder.schema_body, separators=(",", ":")), _JSON_SCHEMA_INSTRUCTION_TOKENS
+            return json.dumps(holder.schema_body, separators=(",", ":")), instruction_tokens.json_schema
 
 
 def _openai_shape(
@@ -275,21 +309,18 @@ class XAITokenCounter(BaseTokenCounter):
         if not messages or contents:
             return None
         model: Final = model_to_use.removeprefix(f"{LlmProviders.XAI.value}/")
-        litellm_params: Final = _LITELLM_PARAMS.validate_python((deployment or {}).get("litellm_params") or {})
+        litellm_params: Final = _OBJECT_MAPPING.validate_python((deployment or {}).get("litellm_params") or {})
         xai_deployment: Final = _is_xai_deployment(litellm_params)
-        tool_section: Final = chat_template_tool_section(model)
-        function_call_markup: Final = (
-            deployment is not None
-            and not xai_deployment
-            and tool_section is not None
-            and tool_section.off_xai_renders_function_call_markup
-        )
+        off_xai: Final = deployment is not None and not xai_deployment
         shaped: Final = _openai_shape(model, messages, tools, system, messages_format)
-        prompt: Final = None if shaped is None else rendered_grok_prompt(*shaped, tool_section, function_call_markup)
+        prompt: Final = (
+            None if shaped is None else rendered_grok_prompt(*shaped, chat_template_tool_section(model), off_xai)
+        )
         if not prompt:
             return None
         schema_text, instruction_tokens = _structured_output(
-            output_format if output_format is not None else chat_params.get("response_format")
+            output_format if output_format is not None else chat_params.get("response_format"),
+            _OFF_XAI_INSTRUCTION_TOKENS if off_xai else _XAI_INSTRUCTION_TOKENS,
         )
         credentials: Final[Mapping[str, object]] = litellm_params if xai_deployment else {}
         api_key: Final = XAIModelInfo.get_api_key(_non_blank(credentials.get("api_key")))
@@ -324,7 +355,7 @@ class XAITokenCounter(BaseTokenCounter):
         if token_count == 0:
             return self._error(request_model, model, 502, "xAI tokenize-text answered without token ids")
         return TokenCountResponse(
-            total_tokens=token_count + instruction_tokens,
+            total_tokens=token_count + REPLY_PRIMER_TOKENS + instruction_tokens,
             request_model=request_model,
             model_used=model,
             tokenizer_type=TOKENIZER_TYPE,

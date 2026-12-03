@@ -780,8 +780,18 @@ def test_token_counter_tool_choice_adds_nothing_for_gemini(model: str, tool_choi
 
 # xAI grok-4.3 and grok-4-1-fast-reasoning each billed 275 prompt tokens for the weather tool with no tool_choice,
 # 296 with "none", 286 with "required" and 289 with the named tool on 2026-11-10, and OpenRouter, which served
-# x-ai/grok-4.3 from xAI, billed the same on 2026-11-11
-@pytest.mark.parametrize("model", ["xai/grok-4.3", "grok-4-1-fast-reasoning", "openrouter/x-ai/grok-4.3"])
+# x-ai/grok-4.3 from xAI, billed the same on 2026-11-11. xAI grok-4.5 to 4.7 and grok-4.20 billed the same three
+# costs over no tool_choice on 2026-12-03
+@pytest.mark.parametrize(
+    "model",
+    [
+        "xai/grok-4.3",
+        "grok-4-1-fast-reasoning",
+        "openrouter/x-ai/grok-4.3",
+        "xai/grok-4.7",
+        "xai/grok-4.20-0309-reasoning",
+    ],
+)
 @pytest.mark.parametrize(
     ("tool_choice", "billed_over_unset"),
     [

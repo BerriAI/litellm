@@ -365,17 +365,14 @@ class _TokenCountFraming(BaseModel):
     model_config = ConfigDict(frozen=True, extra="ignore")
 
     token_count_framing: int | None = None
+    token_count_tool_framing: int | None = None
 
 
 @pytest.mark.parametrize("path", (PRICES_PATH, BACKUP_PRICES_PATH), ids=("main", "backup"))
 def test_xai_latest_aliases_carry_the_token_count_framing_of_the_model_they_name(path: Path) -> None:
     prices: Final[dict[str, JsonValue]] = TypeAdapter(dict[str, JsonValue]).validate_json(path.read_bytes())
     framing: Final = MappingProxyType(
-        {
-            key: _TokenCountFraming.model_validate(value).token_count_framing
-            for key, value in prices.items()
-            if key.startswith("xai/")
-        }
+        {key: _TokenCountFraming.model_validate(value) for key, value in prices.items() if key.startswith("xai/")}
     )
     aliases: Final = tuple(key for key in framing if key.endswith("-latest") and key.removesuffix("-latest") in framing)
     assert aliases, f"No xAI -latest aliases found in {path}"

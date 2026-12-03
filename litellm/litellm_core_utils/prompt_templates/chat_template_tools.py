@@ -67,7 +67,7 @@ _TOOL_SECTIONS: Final = (
         ),
     ),
     (
-        re.compile(r"grok-4[-.]3(?![.\d])", re.IGNORECASE),
+        re.compile(r"grok-4[-.](?:[3567]|20)(?![.\d])|grok-build", re.IGNORECASE),
         ChatTemplateToolSection(
             0,
             0,

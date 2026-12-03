@@ -11,6 +11,7 @@ import pytest
 import respx
 
 import litellm
+from litellm.litellm_core_utils.token_counter import REPLY_PRIMER_TOKENS
 
 
 def test_acount_tokens_routes_to_openai():
@@ -212,7 +213,7 @@ def test_acount_tokens_adds_the_cost_map_framing_to_an_xai_count(httpx_transport
 
     framing = litellm.get_model_info("xai/grok-4.7")["token_count_framing"]
     assert isinstance(framing, int) and framing > 0
-    assert (result.total_tokens, result.tokenizer_type) == (5 + framing, "xai_api")
+    assert (result.total_tokens, result.tokenizer_type) == (5 + REPLY_PRIMER_TOKENS + framing, "xai_api")
 
 
 def test_acount_tokens_adds_the_cost_map_framing_to_the_local_estimate_when_xai_fails(httpx_transport_clients):
@@ -259,7 +260,7 @@ def test_acount_tokens_adds_the_tool_framing_to_an_xai_count_that_carries_tools(
     info = litellm.get_model_info("xai/grok-4.3")
     tool_framing = info["token_count_tool_framing"]
     assert isinstance(tool_framing, int) and tool_framing != info["token_count_framing"]
-    assert result.total_tokens == 5 + tool_framing
+    assert result.total_tokens == 5 + REPLY_PRIMER_TOKENS + tool_framing
 
 
 def test_acount_tokens_counts_mistral_on_the_mistral_count_endpoint(httpx_transport_clients, monkeypatch):

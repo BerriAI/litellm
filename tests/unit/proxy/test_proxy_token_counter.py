@@ -50,6 +50,7 @@ from litellm.litellm_core_utils.get_model_cost_map import (
     ModelCostMapReloaded,
     install_model_cost_map,
 )
+from litellm.litellm_core_utils.token_counter import REPLY_PRIMER_TOKENS
 from litellm.litellm_core_utils.tokenizer import HuggingFace
 from litellm.llms.anthropic.count_tokens import handler as anthropic_count_tokens_handler
 from litellm.llms.anthropic.messages.adapters.transformation import LiteLLMAnthropicMessagesAdapter
@@ -2172,7 +2173,7 @@ async def test_xai_deployment_counts_the_rendered_prompt_with_xai_plus_its_cost_
 
     response, route = await _count_with_xai_mocked(monkeypatch, deployment, token_ids=7)
 
-    assert response == {"input_tokens": 7 + _cost_map_framing("xai/grok-4.7"), "litellm_count_source": "provider"}
+    assert response == {"input_tokens": 7 + REPLY_PRIMER_TOKENS + _cost_map_framing("xai/grok-4.7"), "litellm_count_source": "provider"}
     assert json.loads(route.calls.last.request.content) == {"text": "Human: hi<|separator|>\n\n", "model": "grok-4.7"}
     assert route.calls.last.request.headers["Authorization"] == "Bearer xai-deployment-key"
 
@@ -2196,7 +2197,7 @@ async def test_azure_grok_with_an_xai_token_count_model_counts_with_xai_and_the_
     response, route = await _count_with_xai_mocked(monkeypatch, deployment, token_ids=5)
 
     assert response == {
-        "input_tokens": 5 + _cost_map_framing("azure_ai/grok-4-1-fast-reasoning"),
+        "input_tokens": 5 + REPLY_PRIMER_TOKENS + _cost_map_framing("azure_ai/grok-4-1-fast-reasoning"),
         "litellm_count_source": "token_count_model",
         "litellm_count_model": count_model["model"],
     }
@@ -2403,7 +2404,7 @@ async def test_an_xai_count_adds_the_framing_of_its_request_kind(
             responses_request={"model": "grok", "input": "hi", **responses_tools} if responses else None,
         )
 
-    assert (response.total_tokens, response.count_source) == (11 + framing, "provider")
+    assert (response.total_tokens, response.count_source) == (11 + REPLY_PRIMER_TOKENS + framing, "provider")
 
 
 
@@ -9255,7 +9256,7 @@ async def test_tool_choice_none_counts_without_tools_only_where_the_host_drops_t
 
     sent_tools: Final = "get_weather" in json.loads(route.calls.last.request.content)["text"]
     assert sent_tools is not host_drops_tools
-    assert (counted == 11 + framing) is host_drops_tools
+    assert (counted == 11 + REPLY_PRIMER_TOKENS + framing) is host_drops_tools
 
 
 def _litellm_warnings(caplog: pytest.LogCaptureFixture) -> tuple[str, ...]:

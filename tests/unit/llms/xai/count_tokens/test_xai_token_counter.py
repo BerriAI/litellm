@@ -10,6 +10,7 @@ import pytest
 from pydantic import JsonValue
 
 from litellm._logging import verbose_logger
+from litellm.litellm_core_utils.token_counter import REPLY_PRIMER_TOKENS
 from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler
 from litellm.llms.xai.count_tokens.token_counter import XAITokenCounter
 from litellm.types.utils import TokenCountResponse
@@ -80,7 +81,7 @@ async def test_counts_the_grok_chat_template_render_with_the_deployment_key() ->
     )
 
     assert result == TokenCountResponse(
-        total_tokens=31, request_model="grok", model_used="grok-4.7", tokenizer_type="xai_api"
+        total_tokens=31 + REPLY_PRIMER_TOKENS, request_model="grok", model_used="grok-4.7", tokenizer_type="xai_api"
     )
     assert xai.texts == (
         "System: Be terse.<|separator|>\n\n"
@@ -107,10 +108,10 @@ async def test_anthropic_request_renders_tools_and_system_ahead_of_the_turns() -
         messages_format="anthropic",
     )
 
-    assert result is not None and result.total_tokens == 9
-    tool_turn, system_turn, user_turn, trailer = xai.texts[0].split("<|separator|>\n\n")
-    assert json.loads(tool_turn.removeprefix("System: "))[0]["function"]["name"] == "quote"
-    assert (system_turn, user_turn, trailer) == ("System: Be terse.", "Human: price?", "")
+    assert result is not None and result.total_tokens == 9 + REPLY_PRIMER_TOKENS
+    tool_line, turns = xai.texts[0].split("\n", 1)
+    assert json.loads(tool_line)["name"] == "quote"
+    assert turns == "System: Be terse.<|separator|>\n\nHuman: price?<|separator|>\n\n"
 
 
 WEATHER_SCHEMA: Final = {"type": "object", "properties": {"city": {"type": "string"}}, "required": ["city"]}
@@ -151,12 +152,46 @@ async def test_a_json_schema_output_is_counted_with_its_schema_and_instruction(
     assert result is not None and result.total_tokens > 9
 
 
+# Billed prompt tokens with a response_format over the same request without one on 2026-12-03, three schemas and two
+# prompts each: xAI grok-4.3 added the compact schema plus 21 for json_schema and 20 for json_object, and Azure AI
+# Foundry grok-4-1 added the compact schema plus 43 and 9
+@pytest.mark.parametrize(
+    ("deployment", "response_format", "instruction_tokens"),
+    [
+        (XAI_DEPLOYMENT, {"type": "json_schema", "json_schema": {"name": "w", "schema": WEATHER_SCHEMA}}, 21),
+        (XAI_DEPLOYMENT, {"type": "json_object"}, 20),
+        (AZURE_DEPLOYMENT, {"type": "json_schema", "json_schema": {"name": "w", "schema": WEATHER_SCHEMA}}, 43),
+        (AZURE_DEPLOYMENT, {"type": "json_object"}, 9),
+    ],
+    ids=["xai-json_schema", "xai-json_object", "azure-json_schema", "azure-json_object"],
+)
+@pytest.mark.asyncio
+async def test_structured_output_adds_the_instruction_its_serving_host_bills(
+    monkeypatch: pytest.MonkeyPatch,
+    deployment: Mapping[str, object],
+    response_format: JsonValue,
+    instruction_tokens: int,
+) -> None:
+    monkeypatch.setenv("XAI_API_KEY", "xai-env-key")
+    xai: Final = _XAI(_tokens(9))
+
+    result: Final = await _counter(xai).count_tokens(
+        model_to_use="grok-4-1-fast-reasoning",
+        messages=HI,
+        contents=None,
+        deployment=deployment,
+        chat_params={"response_format": response_format},
+    )
+
+    assert result is not None and result.total_tokens == 9 + REPLY_PRIMER_TOKENS + instruction_tokens
+
+
 @pytest.mark.parametrize(
     ("response_format", "adds_tokens"), [({"type": "json_object"}, True), ({"type": "text"}, False)]
 )
 @pytest.mark.asyncio
 async def test_json_mode_without_a_schema_adds_only_its_instruction(
-    response_format: Mapping[str, JsonValue], adds_tokens: bool
+    response_format: JsonValue, adds_tokens: bool
 ) -> None:
     xai: Final = _XAI(_tokens(9))
 
@@ -169,14 +204,21 @@ async def test_json_mode_without_a_schema_adds_only_its_instruction(
     )
 
     assert xai.texts == ("Human: hi<|separator|>\n\n",)
-    assert result is not None and (result.total_tokens > 9) is adds_tokens
+    assert result is not None and (result.total_tokens > 9 + REPLY_PRIMER_TOKENS) is adds_tokens
 
 
+# xAI billed grok-4.3 to 4.7 and grok-4.20 a steady overhead over one JSON line per function with 1, 3 and 12 tools
+# on 2026-12-03, while a System turn holding the tool list drifted from it by up to 114 tokens
 @pytest.mark.parametrize(
     ("model", "rendered_tool"),
     [
         ("grok-4-1-fast-reasoning", '{"name":"quote","description":"Stock quote","parameters":{"type":"object"}}'),
         ("grok-4.3", '{"name": "quote", "description": "Stock quote", "parameters": {"type": "object"}}'),
+        ("grok-4.7", '{"name": "quote", "description": "Stock quote", "parameters": {"type": "object"}}'),
+        (
+            "grok-4.20-0309-reasoning",
+            '{"name": "quote", "description": "Stock quote", "parameters": {"type": "object"}}',
+        ),
     ],
 )
 @pytest.mark.asyncio
@@ -202,6 +244,76 @@ async def test_tools_go_to_xai_as_the_models_chat_template_renders_them(model: s
     )
 
     assert xai.texts == (f"{rendered_tool}\nHuman: price?<|separator|>\n\n",)
+
+
+CLAUDE_CODE_TOOL: Final = {
+    "name": "Read",
+    "description": "Reads a file",
+    "input_schema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "type": "object",
+        "properties": {"file_path": {"type": "string"}},
+        "required": ["file_path"],
+        "additionalProperties": False,
+    },
+}
+
+
+# A request with Claude Code's 12 tools billed 3218 prompt tokens on xAI grok-4.7 and 2149 on grok-4.3 with and
+# without each tool's $schema key, while Azure AI Foundry grok-4-1 billed 2068 with it and 1877 without, on 2026-12-03
+@pytest.mark.parametrize(
+    ("deployment", "counts_schema_uri"),
+    [
+        ({"litellm_params": {"model": "xai/grok-4-1-fast-reasoning", "api_key": "xai-deployment-key"}}, False),
+        (AZURE_DEPLOYMENT, True),
+    ],
+    ids=["xai", "azure"],
+)
+@pytest.mark.parametrize(
+    ("messages_format", "tool"),
+    [
+        ("anthropic", CLAUDE_CODE_TOOL),
+        (
+            "openai",
+            {
+                "type": "function",
+                "function": {
+                    "name": "Read",
+                    "description": "Reads a file",
+                    "parameters": CLAUDE_CODE_TOOL["input_schema"],
+                },
+            },
+        ),
+        (
+            "openai",
+            {"type": "function", "name": "Read", "description": "Reads a file", "parameters": CLAUDE_CODE_TOOL["input_schema"]},
+        ),
+    ],
+    ids=["anthropic", "chat", "responses"],
+)
+@pytest.mark.asyncio
+async def test_a_tool_schemas_schema_uri_is_counted_only_where_the_serving_host_bills_it(
+    monkeypatch: pytest.MonkeyPatch,
+    deployment: Mapping[str, object],
+    counts_schema_uri: bool,
+    messages_format: Literal["openai", "anthropic"],
+    tool: Mapping[str, object],
+) -> None:
+    monkeypatch.setenv("XAI_API_KEY", "xai-env-key")
+    xai: Final = _XAI(_tokens(9))
+
+    await _counter(xai).count_tokens(
+        model_to_use="grok-4-1-fast-reasoning",
+        messages=HI,
+        contents=None,
+        deployment=deployment,
+        tools=[tool],
+        messages_format=messages_format,
+    )
+
+    (text,) = xai.texts
+    assert '"file_path"' in text and '"additionalProperties"' in text
+    assert ("json-schema.org" in text) is counts_schema_uri
 
 
 TOOL_CALL_HISTORY: Final = [
@@ -282,7 +394,7 @@ async def test_a_non_xai_deployment_key_and_base_are_never_sent_to_xai(
         model_to_use="xai/grok-4-1-fast-reasoning", messages=HI, contents=None, deployment=deployment
     )
 
-    assert result is not None and result.total_tokens == 4
+    assert result is not None and result.total_tokens == 4 + REPLY_PRIMER_TOKENS
     assert str(xai.requests[0].url) == "https://api.x.ai/v1/tokenize-text"
     assert xai.requests[0].headers["Authorization"] == "Bearer xai-env-key"
 
@@ -395,7 +507,7 @@ async def test_counts_each_token_once_when_the_token_text_spells_the_reply_keys(
     )
 
     assert result is not None
-    assert (result.error, result.total_tokens) == (False, len(tokens))
+    assert (result.error, result.total_tokens) == (False, len(tokens) + REPLY_PRIMER_TOKENS)
 
 
 @pytest.mark.asyncio
@@ -411,7 +523,7 @@ async def test_a_large_count_reply_is_counted_without_holding_the_event_loop() -
     )
     elapsed: Final = time.perf_counter() - started
 
-    assert result is not None and result.total_tokens == token_count
+    assert result is not None and result.total_tokens == token_count + REPLY_PRIMER_TOKENS
     assert elapsed < 0.3
 
 
@@ -439,7 +551,7 @@ async def test_a_reply_streamed_in_chunks_that_split_the_keys_counts_each_token_
         model_to_use="xai/grok-4.7", messages=HI, contents=None, deployment=XAI_DEPLOYMENT
     )
 
-    assert result is not None and (result.error, result.total_tokens) == (False, 9)
+    assert result is not None and (result.error, result.total_tokens) == (False, 9 + REPLY_PRIMER_TOKENS)
 
 
 @pytest.mark.asyncio
@@ -457,7 +569,7 @@ async def test_a_reply_many_times_the_prompt_size_is_counted_without_holding_it_
     finally:
         tracemalloc.stop()
 
-    assert result is not None and result.total_tokens == 900 * chunk_count
+    assert result is not None and result.total_tokens == 900 * chunk_count + REPLY_PRIMER_TOKENS
     assert peak < len(chunk) * chunk_count / 10
 
 
