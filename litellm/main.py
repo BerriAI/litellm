@@ -1948,7 +1948,9 @@ def _complete_deepseek(ctx: CompletionDispatchContext) -> _CompletionDispatchRes
     return response
 
 
-def _complete_azure_ai(ctx: CompletionDispatchContext) -> _CompletionDispatchResult:
+def _complete_azure_ai(
+    ctx: CompletionDispatchContext,
+) -> _CompletionDispatchResult | AsyncIterator[ModelResponseStream]:
     acompletion: Final = ctx.acompletion
     api_base = ctx.api_base
     api_key = ctx.api_key

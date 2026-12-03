@@ -318,6 +318,8 @@ impl Sent {
 #[rstest]
 #[case::mixed_groups("mixed_groups")]
 #[case::honored_settings("honored_settings")]
+#[case::forward_client_headers("forward_client_headers")]
+#[case::forward_client_headers_with_provider_auth("forward_client_headers_with_provider_auth")]
 #[case::python_enforced_settings("python_enforced_settings")]
 #[case::allowed_routes("allowed_routes")]
 #[case::allowed_routes_unwritten("allowed_routes_unwritten")]

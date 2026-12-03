@@ -244,10 +244,16 @@ async def test_missing_secret_leaves_logging_kwargs_untouched(monkeypatch: pytes
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("parts", (False, True), ids=("plain-text", "multipart-text"))
 @pytest.mark.parametrize("size", (PREFIX_BLOCK_HASHES_MAX_CHARS, 20 * 1024 * 1024))
-async def test_oversize_prompt_skips_tokenization(size: int) -> None:
-    callback: Final = PrefixBlockHashes(tokenizer=lambda model, prompt: (1,))
-    kwargs: Final = _logging_kwargs({"model": "gpt-4o", "messages": [{"role": "user", "content": "x" * size}]})
+async def test_oversize_prompt_skips_hash_admission(
+    size: int, parts: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(prefix_block_hashes, "_ADMISSION_WAITERS", threading.BoundedSemaphore(0))
+    callback: Final = PrefixBlockHashes(tokenizer=lambda model, prompt: (1,), hash_jobs=threading.BoundedSemaphore(0))
+    text: Final = "x" * size
+    content: Final = [{"type": "text", "text": text}] if parts else text
+    kwargs: Final = _logging_kwargs({"model": "gpt-4o", "messages": [{"role": "user", "content": content}]})
     updated, _ = await callback.async_logging_hook(kwargs, {}, "acompletion")
     assert updated["litellm_params"] == kwargs["litellm_params"]
 
@@ -499,15 +505,16 @@ async def test_chat_tokenizer_is_used_only_when_it_can_render_the_chat(case: str
         return (1, 2, 3)
 
     def fallback_tokenizer(model: str, prompt: str) -> tuple[int, ...]:
+        assert model == "requested-alias"
         return (4, 5, 6)
 
     callback: Final = PrefixBlockHashes(tokenizer=fallback_tokenizer, chat_tokenizer=model_tokenizer)
     kwargs: Final = _logging_kwargs({"model": "selected-model", "messages": [{"role": "user", "content": "hello"}]})
-    details: Final = (
-        {**kwargs, "optional_params": {"extra_body": {"truncate_prompt_tokens": 1}}}
-        if case == "request_override"
-        else kwargs
-    )
+    request_body: Final = {
+        "model": "requested-alias",
+        **({"truncate_prompt_tokens": 1} if case == "request_override" else {}),
+    }
+    details: Final = {**kwargs, "litellm_params": {"proxy_server_request": {"body": request_body}}}
     updated, _ = await callback.async_logging_hook(details, {}, "acompletion")
     params: Final = TypeAdapter(dict[str, object]).validate_python(updated["litellm_params"])
     block: Final = b"[1,2,3]" if case == "matched" else b"[4,5,6]"

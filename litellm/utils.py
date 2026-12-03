@@ -4961,6 +4961,33 @@ def register_model(
     return model_cost
 
 
+_MAX_DROPPED_PARAM_WARNINGS: Final = 1000
+_warned_dropped_params: Final[set[tuple[object, ...]]] = set()  # mutable-ok: capped dedup set
+_warned_dropped_params_lock: Final = threading.Lock()
+
+
+def _warn_dropped_params(param_names: Iterable[str], model: str | None, custom_llm_provider: str | None) -> None:
+    names: Final = tuple(sorted(param_names))
+    key: Final = (names, model, custom_llm_provider)
+    with _warned_dropped_params_lock:
+        if not names or key in _warned_dropped_params or len(_warned_dropped_params) >= _MAX_DROPPED_PARAM_WARNINGS:
+            return
+        _warned_dropped_params.add(key)
+        is_last_warning: Final = len(_warned_dropped_params) == _MAX_DROPPED_PARAM_WARNINGS
+    verbose_logger.warning(
+        "Dropping unsupported params %s for model=%s (drop_params=True) because %s does not support them. "
+        "This is logged once per model and set of params.",
+        list(names),
+        model,
+        custom_llm_provider,
+    )
+    if is_last_warning:
+        verbose_logger.warning(
+            "Logged %d distinct dropped-param warnings, further ones are suppressed for this process.",
+            _MAX_DROPPED_PARAM_WARNINGS,
+        )
+
+
 def _should_drop_param(k: object, additional_drop_params: object) -> bool:
     if isinstance(additional_drop_params, (list, tuple)) and k in additional_drop_params:
         return True  # allow user to drop specific params for a model - e.g. vllm - logit bias
@@ -5236,6 +5263,11 @@ def get_optional_params_image_gen(
         can_drop: Final = litellm.drop_params is True or drop_params is True
         if len(non_default_params.keys()) > 0:
             keys: Final = list(non_default_params.keys())
+            _warn_dropped_params(
+                (k for k in keys if can_drop and k not in supported_params and k not in satisfied_params),
+                model,
+                custom_llm_provider,
+            )
             for k in keys:
                 if k in satisfied_params or (can_drop and k not in supported_params):
                     non_default_params.pop(k, None)
@@ -5348,7 +5380,7 @@ def get_optional_params_embeddings(
                 unsupported_params[k] = non_default_params[k]
         if unsupported_params:
             if litellm.drop_params is True or (drop_params is not None and drop_params is True):
-                pass
+                _warn_dropped_params(unsupported_params, model, custom_llm_provider)
             else:
                 raise UnsupportedParamsError(
                     status_code=500,
@@ -5405,6 +5437,7 @@ def get_optional_params_embeddings(
             # way `_check_valid_arg` does above. The raised error message itself
             # tells users to set `drop_params=True`, so respect it here.
             if litellm.drop_params is True or drop_params is True:
+                _warn_dropped_params(("dimensions",), model, custom_llm_provider)
                 non_default_params.pop("dimensions", None)
             else:
                 raise UnsupportedParamsError(
@@ -5632,6 +5665,7 @@ def get_optional_params_embeddings(
             optional_params["dimensions"] = non_default_params.pop("dimensions")
         if len(non_default_params.keys()) > 0:
             if litellm.drop_params is True or drop_params is True:  # drop the unsupported non-default values
+                _warn_dropped_params(non_default_params, model, custom_llm_provider)
                 non_default_params.clear()
             else:
                 raise UnsupportedParamsError(
@@ -5645,6 +5679,7 @@ def get_optional_params_embeddings(
     ):
         if len(non_default_params.keys()) > 0:
             if litellm.drop_params is True or drop_params is True:  # drop the unsupported non-default values
+                _warn_dropped_params(non_default_params, model, custom_llm_provider)
                 non_default_params.clear()
             else:
                 raise UnsupportedParamsError(
@@ -6279,6 +6314,9 @@ def get_optional_params(
             if litellm.drop_params is True or (drop_params is not None and drop_params is True):
                 for k in unsupported_params:
                     non_default_params.pop(k, None)
+                _warn_dropped_params(
+                    (k for k in unsupported_params if k not in _DROPPED_REASONING_PARAMS), model, custom_llm_provider
+                )
                 for reasoning_param in _DROPPED_REASONING_PARAMS:
                     if reasoning_param in unsupported_params and _warns_on_dropped_reasoning(
                         unsupported_params[reasoning_param], base_model or model, custom_llm_provider
@@ -11310,6 +11348,12 @@ class ProviderConfigManager:
             )
 
             return SonioxAudioTranscriptionConfig()
+        elif litellm.LlmProviders.ZOOM_AI == provider:
+            from litellm.llms.zoom_ai.audio_transcription.transformation import (
+                ZoomAIAudioTranscriptionConfig,
+            )
+
+            return ZoomAIAudioTranscriptionConfig()
         elif litellm.LlmProviders.VERTEX_AI == provider:
             bare_vertex_model: Final = model.removeprefix("vertex_ai/")
             if bare_vertex_model.startswith("gemini") and "transcribe" in bare_vertex_model:
