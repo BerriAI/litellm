@@ -100,18 +100,23 @@ def test_config_update_persists_optional_pre_call_checks(client, auth_as, mock_p
     assert persisted["optional_pre_call_checks"] == ["prompt_caching"]
 
 
-def test_config_update_persists_request_log_flags(client, auth_as, mock_prisma, monkeypatch):
+def test_config_update_persists_request_log_flags(
+    client: TestClient,
+    auth_as: Callable[..., contextlib.AbstractContextManager[object]],
+    mock_prisma: MagicMock,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     from litellm.proxy import proxy_server as ps
     from litellm.proxy._types import LitellmUserRoles
 
-    table = _install_litellm_config(mock_prisma)
+    table: Final = _install_litellm_config(mock_prisma)
     monkeypatch.setattr(ps, "prisma_client", mock_prisma)
-    config = ps.ProxyConfig()
+    config: Final = ps.ProxyConfig()
     monkeypatch.setattr(config, "add_deployment", AsyncMock())
     monkeypatch.setattr(ps, "proxy_config", config)
-    flags = {"disable_spend_logs": True, "disable_error_logs": False}
+    flags: Final = {"disable_spend_logs": True, "disable_error_logs": False}
     with auth_as(LitellmUserRoles.PROXY_ADMIN):
-        response = client.post("/config/update", json={"general_settings": flags})
+        response: Final = client.post("/config/update", json={"general_settings": flags})
 
     assert response.status_code == 200, response.text
     assert json.loads(table.upsert.await_args.kwargs["data"]["update"]["param_value"]) == flags
@@ -419,7 +424,7 @@ def test_config_field_update_persists_request_log_flags(
     from litellm.proxy import proxy_server as ps
     from litellm.proxy._types import LitellmUserRoles
 
-    table = _install_litellm_config(mock_prisma)
+    table: Final = _install_litellm_config(mock_prisma)
     table.find_first = AsyncMock(return_value=None)
     table.upsert = AsyncMock(return_value={"param_value": {flag: True}})
     monkeypatch.setattr(ps, "prisma_client", mock_prisma)
@@ -428,7 +433,7 @@ def test_config_field_update_persists_request_log_flags(
     monkeypatch.setattr(ps, "disable_spend_logs", False)
 
     with auth_as(LitellmUserRoles.PROXY_ADMIN):
-        response = client.post(
+        response: Final = client.post(
             "/config/field/update",
             json={"field_name": flag, "field_value": True, "config_type": "general_settings"},
         )
@@ -719,8 +724,8 @@ def test_config_list_happy_admin(
     from litellm.proxy import proxy_server as ps
     from litellm.proxy._types import LitellmUserRoles
 
-    table = _install_litellm_config(mock_prisma)
-    row = MagicMock()
+    table: Final = _install_litellm_config(mock_prisma)
+    row: Final = MagicMock()
     db_values: Final = {"max_parallel_requests": 3, "disable_spend_logs": True, "disable_error_logs": True}
     row.param_value = db_values
     table.find_first = AsyncMock(return_value=row)
@@ -729,13 +734,13 @@ def test_config_list_happy_admin(
     monkeypatch.setattr(ps, "general_settings", ps.proxy_config.settings)
 
     with auth_as(LitellmUserRoles.PROXY_ADMIN):
-        response = client.get("/config/list", params={"config_type": "general_settings"})
+        response: Final = client.get("/config/list", params={"config_type": "general_settings"})
     assert response.status_code == 200
-    body = response.json()
+    body: Final = response.json()
     assert isinstance(body, list)
     assert len(body) > 0
-    sample = body[0]
-    shape = {
+    sample: Final = body[0]
+    shape: Final = {
         "has_field_name": "field_name" in sample,
         "has_field_type": "field_type" in sample,
         "has_field_value": "field_value" in sample,

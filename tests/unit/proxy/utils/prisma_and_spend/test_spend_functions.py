@@ -854,12 +854,12 @@ async def test_redis_replay_applies_current_request_log_policy(
 ) -> None:
     from litellm.proxy import proxy_server
 
-    row = make_spend_log_row(request_id="parked", status=status, spend=0.25)
-    buffer = proxy_logging_with_redis.db_spend_update_writer.redis_update_buffer
+    row: Final = make_spend_log_row(request_id="parked", status=status, spend=0.25)
+    buffer: Final = proxy_logging_with_redis.db_spend_update_writer.redis_update_buffer
     assert await buffer.store_spend_logs_in_redis([row])
     monkeypatch.setattr(proxy_server, "disable_spend_logs", disable_spend)
     monkeypatch.setattr(proxy_server, "general_settings", {"disable_error_logs": disable_errors})
-    create_many = AsyncMock()
+    create_many: Final = AsyncMock()
     mock_prisma_client.db.litellm_spendlogs.create_many = create_many
 
     await update_spend(mock_prisma_client, None, proxy_logging_with_redis)
@@ -881,7 +881,7 @@ async def test_redis_replay_keeps_only_the_legacy_settlement_receipt_when_loggin
 ) -> None:
     from litellm.proxy import proxy_server
 
-    receipt = {
+    receipt: Final = {
         "request_id": "job_batch_cost",
         "call_type": "aretrieve_batch",
         "status": "success",
@@ -889,12 +889,12 @@ async def test_redis_replay_keeps_only_the_legacy_settlement_receipt_when_loggin
         "startTime": "2026-06-02T00:00:00Z",
         "endTime": "2026-06-02T00:00:01Z",
     }
-    row = make_spend_log_row(**receipt, messages=[{"content": "request detail"}])
-    buffer = proxy_logging_with_redis.db_spend_update_writer.redis_update_buffer
+    row: Final = make_spend_log_row(**receipt, messages=[{"content": "request detail"}])
+    buffer: Final = proxy_logging_with_redis.db_spend_update_writer.redis_update_buffer
     assert await buffer.store_spend_logs_in_redis([row])
     monkeypatch.setattr(proxy_server, "disable_spend_logs", disable_spend)
     monkeypatch.setattr(proxy_server, "general_settings", {})
-    create_many = AsyncMock()
+    create_many: Final = AsyncMock()
     mock_prisma_client.db.litellm_spendlogs.create_many = create_many
 
     await update_spend(mock_prisma_client, None, proxy_logging_with_redis)
@@ -915,7 +915,7 @@ async def test_failed_python_flush_replays_legacy_settlement_row(
 
     from litellm.proxy import proxy_server
 
-    receipt = {
+    receipt: Final = {
         "request_id": "job_batch_cost",
         "call_type": "aretrieve_batch",
         "status": "success",
@@ -923,7 +923,7 @@ async def test_failed_python_flush_replays_legacy_settlement_row(
         "startTime": "2026-06-02T00:00:00Z",
         "endTime": "2026-06-02T00:00:01Z",
     }
-    row = make_spend_log_row(**receipt, messages=[{"content": "request detail"}])
+    row: Final = make_spend_log_row(**receipt, messages=[{"content": "request detail"}])
     monkeypatch.setattr(proxy_server, "disable_spend_logs", disable_spend)
     monkeypatch.setattr(proxy_server, "general_settings", {})
     mock_prisma_client.spend_log_transactions = [row]
@@ -933,7 +933,7 @@ async def test_failed_python_flush_replays_legacy_settlement_row(
         await update_spend_logs_job(mock_prisma_client, None, proxy_logging_with_redis)
 
     assert mock_prisma_client.spend_log_transactions == []
-    create_many = AsyncMock()
+    create_many: Final = AsyncMock()
     mock_prisma_client.db.litellm_spendlogs.create_many = create_many
 
     await update_spend(mock_prisma_client, None, proxy_logging_with_redis)
