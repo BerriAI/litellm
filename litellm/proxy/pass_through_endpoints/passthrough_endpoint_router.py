@@ -177,6 +177,14 @@ class PassthroughEndpointRouter:
         )
         return deployment_credentials.model_id if deployment_credentials is not None else None
 
+    def get_proxy_wide_model_name(self, custom_llm_provider: str, region_name: str | None) -> str | None:
+        deployment_credentials: Final = self._get_deployment_credentials(
+            custom_llm_provider=custom_llm_provider,
+            region_name=region_name,
+            include_team_deployments=False,
+        )
+        return deployment_credentials.model_name if deployment_credentials is not None else None
+
     def get_proxy_wide_credentials(self, custom_llm_provider: str) -> _PassThroughCredentials | None:
         deployment_credentials: Final = self._get_deployment_credentials(
             custom_llm_provider=custom_llm_provider,

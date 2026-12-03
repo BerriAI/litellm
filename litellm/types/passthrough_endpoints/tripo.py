@@ -26,6 +26,14 @@ class TripoResponse(BaseModel):
     data: TripoTaskData | None = None
 
 
+def tripo_region_from_route(route: str) -> str | None:
+    if route.startswith("/cn.tripo/"):
+        return "cn"
+    if route.startswith("/tripo/"):
+        return "global"
+    return None
+
+
 def tripo_region_from_url(url: str) -> str | None:
     match urlsplit(url).hostname:
         case "openapi.tripo3d.com":
