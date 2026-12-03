@@ -1,6 +1,6 @@
 import os
 from collections.abc import Mapping, Sequence
-from typing import TYPE_CHECKING, Any, Final
+from typing import TYPE_CHECKING, Any, Final, Literal
 
 import httpx
 from pydantic import ConfigDict, TypeAdapter
@@ -82,6 +82,9 @@ class VertexAIGeminiImageGenerationConfig(BaseImageGenerationConfig, VertexLLM):
     def get_request_count(self, model: str, optional_params: Mapping[str, object]) -> int:
         return image_request_count(optional_params.get("n"), model=model, llm_provider="vertex_ai")
 
+    def get_native_response_format(self, model: str) -> Literal["b64_json"]:
+        return "b64_json"
+
     def map_openai_params(
         self,
         non_default_params: Mapping[str, object],
@@ -162,14 +165,14 @@ class VertexAIGeminiImageGenerationConfig(BaseImageGenerationConfig, VertexLLM):
 
     def validate_environment(
         self,
-        headers: dict,
+        headers: dict[str, object],
         model: str,
         messages: list[AllMessageValues],
         optional_params: Mapping[str, object],
         litellm_params: dict[str, object],
         api_key: str | None = None,
         api_base: str | None = None,
-    ) -> dict:
+    ) -> dict[str, object]:
         headers = headers or {}
 
         # If a custom api_base is provided, skip credential validation

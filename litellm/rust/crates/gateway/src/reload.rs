@@ -111,7 +111,7 @@ fn restart_only(booted: &Document, now: &Document) -> Vec<String> {
                     .map(|(key, value)| (key.to_owned(), value.clone()))
                     .collect()
             };
-            changed(&kept(booted), &kept(now))
+            changed_keys(&kept(booted), &kept(now))
                 .into_iter()
                 .map(move |key| format!("{name}.{key}"))
         })
@@ -283,7 +283,7 @@ fn booted_document(document: &Document, served: Option<&Fetched>) -> Document {
     document.clone().overlay(settings).0
 }
 
-/// What the stored config is layered from on each read, and what the last read the native app
+/// What the stored config is layered from on each read, and what the last read the Rust app
 /// serves found.
 pub(crate) struct Reading {
     document: Document,
@@ -310,7 +310,7 @@ pub(crate) enum Reloaded {
     /// The config the rows describe could not be built, so the current one is kept.
     Unbuilt,
     Swapped,
-    /// Boot could not tell whether `store_model_in_db` is on, and a read found it off. The native
+    /// Boot could not tell whether `store_model_in_db` is on, and a read found it off. The Rust
     /// app serves the file with only the UI settings, as the proxy does, and nothing is read again.
     Off,
 }
@@ -368,7 +368,7 @@ impl Reading {
             Err(error) => {
                 tracing::warn!(
                     error = %Report::new(&error),
-                    "could not build the native app from the changed stored config, so the gateway keeps serving the one it has"
+                    "could not build the Rust app from the changed stored config, so the gateway keeps serving the one it has"
                 );
                 Reloaded::Unbuilt
             }
@@ -434,7 +434,7 @@ impl Reading {
             Err(error) => {
                 tracing::warn!(
                     error = %Report::new(&error),
-                    "could not build the native app from the config file, so python answers every request"
+                    "could not build the Rust app from the config file, so python answers every request"
                 );
                 Reloaded::Unbuilt
             }
@@ -448,7 +448,7 @@ impl Reading {
     /// it has when that read fails.
     async fn read(&self, rows: &impl StoredRows) -> Option<Fetched> {
         let key = self.key.as_ref();
-        let ui_settings = match (rows.ui_settings().await, &self.served) {
+        let ui_settings = match (rows.find_ui_settings().await, &self.served) {
             (Ok(column), _) => column
                 .map(|column| UiSettings::from_json(column.get()))
                 .unwrap_or_default(),
@@ -467,7 +467,7 @@ impl Reading {
                 return None;
             }
         };
-        let (settings, deletes) = match (rows.settings().await, &self.served) {
+        let (settings, deletes) = match (rows.find_settings().await, &self.served) {
             (Ok(found), _) => (
                 SettingsRows {
                     ui_settings,
@@ -543,7 +543,7 @@ pub(crate) struct Changes {
 }
 
 impl Changes {
-    /// From what the native app serves, nothing when boot could not read it, to `now`.
+    /// From what the Rust app serves, nothing when boot could not read it, to `now`.
     fn between(served: Option<&Fetched>, now: &Fetched) -> Self {
         let empty = Fetched::default();
         let before = served.unwrap_or(&empty);
@@ -571,23 +571,23 @@ impl Changes {
         let settings = [
             (
                 "general_settings",
-                changed(&*was.general_settings, &*is.general_settings),
+                changed_keys(&*was.general_settings, &*is.general_settings),
             ),
             (
                 "router_settings",
-                changed(&*was.router_settings, &*is.router_settings),
+                changed_keys(&*was.router_settings, &*is.router_settings),
             ),
             (
                 "litellm_settings",
-                changed(&*was.litellm_settings, &*is.litellm_settings),
+                changed_keys(&*was.litellm_settings, &*is.litellm_settings),
             ),
             (
                 "environment_variables",
-                changed(&was.environment_variables, &is.environment_variables),
+                changed_keys(&was.environment_variables, &is.environment_variables),
             ),
             (
                 "ui_settings",
-                changed(&**was.ui_settings, &**is.ui_settings),
+                changed_keys(&**was.ui_settings, &**is.ui_settings),
             ),
         ]
         .into_iter()
@@ -599,7 +599,7 @@ impl Changes {
                 .filter(|id| !old.contains_key(*id))
                 .cloned()
                 .collect(),
-            updated: changed(&old, &new)
+            updated: changed_keys(&old, &new)
                 .into_iter()
                 .filter(|id| old.contains_key(id) && new.contains_key(id))
                 .collect(),
@@ -608,7 +608,7 @@ impl Changes {
                 .filter(|id| !new.contains_key(*id))
                 .cloned()
                 .collect(),
-            credentials: changed(&credentials(before), &credentials(now)),
+            credentials: changed_keys(&credentials(before), &credentials(now)),
             settings,
             objects: objects(before.objects, now.objects),
         }
@@ -654,7 +654,10 @@ impl PartialEq for Model {
 }
 
 /// The keys `before` and `after` hold different values under, one of them none.
-fn changed<V: PartialEq>(before: &BTreeMap<String, V>, after: &BTreeMap<String, V>) -> Vec<String> {
+fn changed_keys<V: PartialEq>(
+    before: &BTreeMap<String, V>,
+    after: &BTreeMap<String, V>,
+) -> Vec<String> {
     let keys: BTreeSet<&String> = before.keys().chain(after.keys()).collect();
     keys.into_iter()
         .filter(|key| before.get(*key) != after.get(*key))
@@ -673,7 +676,7 @@ mod tests {
     use super::*;
     use crate::{
         Admit, AppState,
-        stored::layered,
+        stored::load_stored_config,
         test_support::{Rows, credential, environment, model, secrets, setting},
     };
 
@@ -710,7 +713,7 @@ mod tests {
         stored(models, "value", "credential-key")
     }
 
-    fn native()
+    fn rust()
     -> impl tower::Service<Request, Response = Response, Error = Infallible, Future: Send + 'static>
     + Clone
     + Send
@@ -725,8 +728,8 @@ mod tests {
         current: Arc<Served>,
     ) -> Result<Served, Error> {
         let state = current.state.next(&config).await?;
-        let admit = Admit::new(&config, &state, stored);
-        Ok(Served::new(state, Some(Arc::new(admit)), native()))
+        let admit = Admit::new(&config, &state, stored, crate::Companion::Python);
+        Ok(Served::new(state, Some(Arc::new(admit)), rust()))
     }
 
     fn document() -> Document {
@@ -739,7 +742,7 @@ mod tests {
     async fn booted(rows: &Rows) -> (Arc<Live>, Reading) {
         let document = document();
         let config = document.clone().resolve(secrets(&[])()).await.unwrap();
-        let (loaded, served) = layered(
+        let (loaded, served) = load_stored_config(
             document.clone(),
             config,
             &environment(&[]),
@@ -751,8 +754,13 @@ mod tests {
         let state = AppState::build(&loaded.config, &Environment::default())
             .await
             .unwrap();
-        let admit = Admit::new(&loaded.config, &state, loaded.stored);
-        let live = Live::new(Served::new(state, Some(Arc::new(admit)), native()));
+        let admit = Admit::new(
+            &loaded.config,
+            &state,
+            loaded.stored,
+            crate::Companion::Python,
+        );
+        let live = Live::new(Served::new(state, Some(Arc::new(admit)), rust()));
         let reading = Reading {
             booted: booted_document(&document, served.as_ref()),
             document,
@@ -774,7 +782,7 @@ mod tests {
             )))
             .unwrap();
         live.clone()
-            .admitted(request)
+            .admit(request)
             .await
             .err()
             .map(|(_, why)| why.into())
@@ -914,7 +922,7 @@ mod tests {
         );
     }
 
-    const FORWARD_HEADERS: &str = r#"{"forward_client_headers_to_llm_api": true}"#;
+    const FORWARD_HEADERS: &str = r#"{"forward_llm_provider_auth_headers": true}"#;
 
     #[rstest]
     #[tokio::test]
@@ -936,11 +944,28 @@ mod tests {
                 &[],
                 &[],
                 &[],
-                &["ui_settings.forward_client_headers_to_llm_api"]
+                &["ui_settings.forward_llm_provider_auth_headers"]
             )
         );
         assert_eq!(reloaded, Reloaded::Swapped);
         assert_eq!(refused_for(&live, "a").await, Some("settings"));
+    }
+
+    #[rstest]
+    #[tokio::test]
+    async fn forwarding_client_headers_turned_on_through_the_ui_stays_served() {
+        let (live, mut reading) = booted(&serving(&[("a", "key-1")])).await;
+        let now = Rows {
+            ui_settings: Ok(Some(r#"{"forward_client_headers_to_llm_api": true}"#)),
+            ..serving(&[("a", "key-1")])
+        };
+
+        let reloaded = reading.reload(&now, &live, &rebuild).await;
+
+        assert_eq!(
+            (reloaded, refused_for(&live, "a").await),
+            (Reloaded::Swapped, None)
+        );
     }
 
     #[rstest]
@@ -1317,6 +1342,7 @@ mod tests {
         let (pools, database) = crate::db::connect(&config, &resources.secrets)
             .await
             .unwrap()
+            .pools()
             .unwrap();
         let (live, reading) = booted(&Rows::default()).await;
         let before = live.current();
@@ -1342,35 +1368,39 @@ mod tests {
     }
 
     impl StoredRows for Slow {
-        async fn settings(
+        async fn find_settings(
             &self,
         ) -> Result<Vec<litellm_repositories::ConfigParam>, litellm_db::Error> {
-            self.rows.settings().await
+            self.rows.find_settings().await
         }
 
-        async fn models(&self) -> Result<Vec<litellm_repositories::ProxyModel>, litellm_db::Error> {
+        async fn find_models(
+            &self,
+        ) -> Result<Vec<litellm_repositories::ProxyModel>, litellm_db::Error> {
             use std::sync::atomic::Ordering;
             let now = self.inside.fetch_add(1, Ordering::SeqCst) + 1;
             self.most.fetch_max(now, Ordering::SeqCst);
             tokio::time::sleep(Duration::from_millis(20)).await;
             self.inside.fetch_sub(1, Ordering::SeqCst);
-            self.rows.models().await
+            self.rows.find_models().await
         }
 
-        async fn credentials(
+        async fn find_credentials(
             &self,
         ) -> Result<Vec<litellm_repositories::Credential>, litellm_db::Error> {
-            self.rows.credentials().await
+            self.rows.find_credentials().await
         }
 
-        async fn ui_settings(
+        async fn find_ui_settings(
             &self,
         ) -> Result<Option<litellm_repositories::RawJson>, litellm_db::Error> {
-            self.rows.ui_settings().await
+            self.rows.find_ui_settings().await
         }
 
-        async fn objects(&self) -> Result<litellm_repositories::StoredObjects, litellm_db::Error> {
-            self.rows.objects().await
+        async fn find_objects(
+            &self,
+        ) -> Result<litellm_repositories::StoredObjects, litellm_db::Error> {
+            self.rows.find_objects().await
         }
     }
 

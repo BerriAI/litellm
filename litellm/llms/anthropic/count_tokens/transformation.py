@@ -21,6 +21,7 @@ from typing import (
 from pydantic import ConfigDict, JsonValue, TypeAdapter, ValidationError, with_config
 from typing_extensions import NotRequired, ReadOnly, TypedDict
 
+from litellm._internal_context import unsent_transform
 from litellm.constants import ANTHROPIC_TOKEN_COUNTING_BETA_VERSION, DEFAULT_ANTHROPIC_CHAT_MAX_TOKENS
 from litellm.litellm_core_utils.asyncify import asyncify
 from litellm.litellm_core_utils.dot_notation_indexing import delete_nested_values
@@ -490,18 +491,21 @@ def messages_count_options(
     kept_options: Final = without_dropped_paths(options, litellm_params.get("additional_drop_params"))
     thinking_betas: Final = AnthropicModelInfo().thinking_betas(kept_options.get("thinking"))
     try:
-        request: Final = _TRANSFORMED_REQUEST.validate_python(
-            translator.transform_anthropic_messages_request(
-                model=model,
-                messages=_COUNTED_MESSAGES.validate_python(messages),
-                anthropic_messages_optional_request_params={
-                    **kept_options,
-                    "max_tokens": _max_output_tokens(model, translator.custom_llm_provider),
-                },
-                litellm_params=GenericLiteLLMParams.model_validate({"drop_params": litellm_params.get("drop_params")}),
-                headers={"anthropic-beta": ",".join(thinking_betas)} if thinking_betas else {},
+        with unsent_transform():
+            request: Final = _TRANSFORMED_REQUEST.validate_python(
+                translator.transform_anthropic_messages_request(
+                    model=model,
+                    messages=_COUNTED_MESSAGES.validate_python(messages),
+                    anthropic_messages_optional_request_params={
+                        **kept_options,
+                        "max_tokens": _max_output_tokens(model, translator.custom_llm_provider),
+                    },
+                    litellm_params=GenericLiteLLMParams.model_validate(
+                        {"drop_params": litellm_params.get("drop_params")}
+                    ),
+                    headers={"anthropic-beta": ",".join(thinking_betas)} if thinking_betas else {},
+                )
             )
-        )
     except (AnthropicError, BadRequestError) as e:
         return ChatCountTranslationError(message=str(e.message))
     return _COUNT_REQUEST.validate_python(

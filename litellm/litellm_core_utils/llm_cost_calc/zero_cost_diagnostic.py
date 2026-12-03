@@ -163,6 +163,18 @@ def diagnose_zero_cost(
     )
 
 
+def diagnose_unpriced_bedrock_arn(
+    usage: Usage, pricing_entry: Mapping[str, object], unpriced_arn: str | None
+) -> StandardLoggingZeroCostDiagnostic | None:
+    if unpriced_arn is None or not used_pricing_keys(usage):
+        return None
+    if is_explicitly_free_usage(usage, pricing_entry):
+        return None
+    return StandardLoggingZeroCostDiagnostic(
+        reason="unpriced_bedrock_arn", pricing_model=unpriced_arn, missing_pricing_keys=()
+    )
+
+
 def _cause(diagnostic: StandardLoggingZeroCostDiagnostic) -> str:
     reason: Final = diagnostic["reason"]
     match reason:
@@ -181,6 +193,12 @@ def _cause(diagnostic: StandardLoggingZeroCostDiagnostic) -> str:
             return (
                 f"cost calculation raised for pricing entry '{diagnostic['pricing_model']}', "
                 "see response_cost_failure_debug_information"
+            )
+        case "unpriced_bedrock_arn":
+            return (
+                f"the Bedrock ARN '{diagnostic['pricing_model']}' does not name a model, and no base_model or custom "
+                "pricing that litellm can price is set for it. Set base_model to the cost map id of the model behind "
+                "the ARN, or set input_cost_per_token and output_cost_per_token"
             )
         case _:
             return assert_never(reason)

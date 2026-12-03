@@ -11,6 +11,7 @@ from pydantic import TypeAdapter, ValidationError
 from typing_extensions import ReadOnly
 
 import litellm
+from litellm._logging import verbose_proxy_logger
 from litellm.constants import REDACTED_BY_LITELM_STRING
 from litellm.litellm_core_utils.safe_json_dumps import safe_dumps
 from litellm.litellm_core_utils.sensitive_data_masker import SensitiveDataMasker
@@ -421,20 +422,42 @@ class GrantMigrationResult(NamedTuple):
     missed: int
 
 
+def _readable_agent(db_agent: Mapping[str, object]) -> AgentResponse | None:
+    try:
+        return AgentResponse.model_validate(db_agent)
+    except ValidationError:
+        verbose_proxy_logger.warning("Skipping agent %s that this version cannot read", db_agent.get("agent_id"))
+        return None
+
+
 class AgentRegistry:
     def __init__(self):
         self.agent_list: list[AgentResponse] = []
         self.config_agents: tuple[AgentConfig, ...] = ()
         self.config_agent_legacy_ids: Mapping[str, str] = MappingProxyType({})
+        self.db_agent_names: frozenset[str] = frozenset()
 
     def reset_agent_list(self):
         self.agent_list = []
+        self.db_agent_names = frozenset()
 
     def register_agent(self, agent_config: AgentResponse):
         self.agent_list.append(agent_config)
 
     def deregister_agent(self, agent_name: str):
         self.agent_list = [agent for agent in self.agent_list if agent.agent_name != agent_name]
+        self.db_agent_names = self.db_agent_names.difference((agent_name,))
+
+    def register_agent_from_db(self, db_agent: Mapping[str, object]) -> bool:
+        name: Final = db_agent.get("agent_name")
+        if isinstance(name, str):
+            self.deregister_agent(agent_name=name)
+            self.db_agent_names = self.db_agent_names.union((name,))
+        readable: Final = _readable_agent(db_agent)
+        if readable is None:
+            return False
+        self.register_agent(agent_config=readable)
+        return True
 
     def get_agent_list(self, agent_names: Sequence[str] | None = None) -> tuple[AgentResponse, ...]:
         if agent_names is not None:
@@ -467,12 +490,12 @@ class AgentRegistry:
         """
         Register the agents declared in config.yaml and remember them for later rebuilds.
 
-        A config entry is skipped when its ``agent_name`` is already registered, so a
-        database record always wins over a config entry that reuses its name and the
-        registry never holds two agents under one name. Enforcing that here rather than
-        in the caller keeps the guarantee independent of the order the two sources load
-        in. Passing ``None`` leaves the remembered agents untouched; passing an empty
-        sequence clears them.
+        A config entry is skipped when its ``agent_name`` is already registered or reserved
+        by a database row, so a database record always wins over a config entry that reuses
+        its name and the registry never holds two agents under one name. Enforcing that here
+        rather than in the caller keeps the guarantee independent of the order the two
+        sources load in. Passing ``None`` leaves the remembered agents untouched; passing an
+        empty sequence clears them.
         """
         if agent_config is None:
             return
@@ -496,7 +519,7 @@ class AgentRegistry:
             if not all([agent_name, agent_card_params]):
                 continue
 
-            if any(agent.agent_name == agent_name for agent in self.agent_list):
+            if agent_name in self.db_agent_names or any(agent.agent_name == agent_name for agent in self.agent_list):
                 continue
 
             # create a stable hash id for config item
@@ -524,13 +547,15 @@ class AgentRegistry:
         """
         self.reset_agent_list()
 
-        if db_agents:
-            for db_agent in db_agents:
-                if not isinstance(db_agent, dict):
-                    raise ValueError("db_agents must be a list of dictionaries")
+        for db_agent in db_agents or ():
+            if not isinstance(db_agent, dict):
+                raise ValueError("db_agents must be a list of dictionaries")
+            if (readable := _readable_agent(db_agent)) is not None:
+                self.register_agent(agent_config=readable)
 
-                self.register_agent(agent_config=AgentResponse.model_validate(db_agent))
-
+        self.db_agent_names = frozenset(
+            db_name for db_agent in db_agents or () if isinstance((db_name := db_agent.get("agent_name")), str)
+        )
         self.load_agents_from_config(agent_config if agent_config is not None else self.config_agents)
         return self.agent_list
 

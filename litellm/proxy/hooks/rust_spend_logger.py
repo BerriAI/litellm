@@ -1,7 +1,8 @@
 import asyncio
 import json
 from collections.abc import Awaitable, Coroutine, Mapping, Sequence
-from contextvars import ContextVar
+from contextlib import ExitStack
+from contextvars import ContextVar, copy_context
 from dataclasses import dataclass, field
 from datetime import datetime
 from types import MappingProxyType
@@ -9,7 +10,7 @@ from typing import Final
 
 from pydantic import TypeAdapter
 
-from litellm._internal_context import service_target
+from litellm._internal_context import in_post_response_phase, service_target
 from litellm._logging import verbose_proxy_logger
 from litellm.integrations.custom_logger_v2.call import CallContext
 from litellm.integrations.custom_logger_v2.enums import Field, Hook
@@ -17,6 +18,7 @@ from litellm.integrations.custom_logger_v2.field_sources import HookArgs, with_s
 from litellm.integrations.custom_logger_v2.legacy import Admit, hook_subscribers
 from litellm.integrations.custom_logger_v2.outcomes import Abort, Patch
 from litellm.integrations.custom_logger_v2.rust import RustHandle, RustLogger, rust_logger
+from litellm.integrations.otel.runtime import background_job_span
 from litellm.litellm_core_utils.core_helpers import get_parent_otel_span_from_kwargs
 from litellm.litellm_core_utils.safe_json_dumps import safe_json_structure
 from litellm.litellm_core_utils.secret_redaction import (
@@ -44,7 +46,7 @@ from litellm.proxy.spend_tracking.rust_spend_log_inputs import SpendLogCall, spe
 from litellm.proxy.spend_tracking.spend_tracking_utils import get_request_model_access_groups
 from litellm.redis.stores._route import post_call_request
 from litellm.responses.streaming_iterator import spawn_logging_task
-from litellm.rust_bridge._native import NativeSpendCounters, RustSpendLog, RustSpendLogWriter
+from litellm.rust_bridge._rust import RustSpendLog, RustSpendLogWriter, SpendCounters
 from litellm.rust_bridge.execution import Execution
 from litellm.types.proxy.auth.customer_hierarchy import (
     customer_budget_scopes_from_request,
@@ -366,6 +368,20 @@ class _SpendLogRustLogger(RustLogger):
         finally:
             _SPEND_LOG_CALL.reset(token)
 
+    async def _handled(
+        self, hook: Hook, fields: Mapping[str, object], call: Mapping[str, object] | None, state: object
+    ) -> object:
+        start: Final = super()._handled
+        if not in_post_response_phase():
+            return await start(hook, fields, call, state)
+        report_context: Final = copy_context()
+        scopes: Final = ExitStack()
+        report_context.run(scopes.enter_context, background_job_span("spend_log", detached=True))
+        try:
+            return await report_context.run(start, hook, fields, call, state)
+        finally:
+            report_context.run(scopes.close)
+
 
 @dataclass(frozen=True, slots=True)
 class _OnRequestBatch:
@@ -396,7 +412,7 @@ class _OnRequestBatch:
         )
 
 
-def spend_logger(writer: RustSpendLogWriter, spend_counters: NativeSpendCounters) -> RustLogger:
+def spend_logger(writer: RustSpendLogWriter, spend_counters: SpendCounters) -> RustLogger:
     spend_log: Final = RustSpendLog(writer, spend_counters, _token_redactor())
     return rust_logger(
         _OnRequestBatch(spend_log, spend_log.callback()),
@@ -411,7 +427,7 @@ def rust_spend_loggers(prisma_client: object) -> RustLogger | None:
 
     writer: Final = rust_spend_log_writer(prisma_client)
     handle: Final = spend_counter_store.handle
-    if writer is None or not isinstance(handle, NativeSpendCounters):
+    if writer is None or not isinstance(handle, SpendCounters):
         verbose_proxy_logger.debug("Spend tracking - no Rust spend log writer, keeping the Python cost callback")
         return None
     return spend_logger(writer, handle)
