@@ -447,3 +447,26 @@ def test_client_turning_thinking_off_keeps_clear_thinking_edit_without_drop_para
     )
 
     assert result["context_management"] == {"edits": [CLEAR_THINKING_EDIT, CLEAR_TOOL_USES_EDIT]}
+
+
+@pytest.mark.parametrize(
+    "model",
+    [
+        pytest.param("claude-sonnet-4-5", id="optional-thinking"),
+        pytest.param("claude-sonnet-5", id="default-thinking"),
+        pytest.param("claude-sonnet-5-5", id="between-tools"),
+    ],
+)
+def test_reasoning_effort_none_overriding_requested_thinking_drops_clear_thinking_edit_without_drop_params(
+    model: str,
+) -> None:
+    result: Final = _transform(
+        model,
+        {
+            **_claude_code_payload(effort="high"),
+            "reasoning_effort": "none",
+            "context_management": {"edits": [CLEAR_THINKING_EDIT, CLEAR_TOOL_USES_EDIT]},
+        },
+    )
+
+    assert result["context_management"] == {"edits": [CLEAR_TOOL_USES_EDIT]}

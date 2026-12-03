@@ -133,6 +133,7 @@ from ..common_utils import (
     eager_input_streaming_flag,
     process_anthropic_headers,
     refusal_provider_specific_fields,
+    requests_thinking,
     requires_native_compaction_beta,
     strip_advisor_blocks_from_messages,
     tool_search_result_renamed,
@@ -2287,7 +2288,11 @@ class AnthropicConfig(AnthropicModelInfo, BaseConfig):
         )
         thinking_changed: Final = mapped_params.get("thinking") != requested_params.get("thinking")
         requested_effort: Final = _requested_effort(requested_params.get("reasoning_effort"))
-        client_keeps_edit: Final = requested_effort == "none" and not drops_unsupported_params(drop_params)
+        client_keeps_edit: Final = (
+            requested_effort == "none"
+            and not requests_thinking(requested_params.get("thinking"))
+            and not drops_unsupported_params(drop_params)
+        )
         if not client_keeps_edit and (thinking_changed or requested_effort is not None):
             drop_clear_thinking_edits_for_model(mapped_params, model, self._resolved_provider)
 
