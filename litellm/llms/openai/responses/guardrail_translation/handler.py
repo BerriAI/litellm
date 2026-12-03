@@ -57,6 +57,7 @@ from litellm.llms.base_llm.guardrail_translation.base_translation import (
 from litellm.llms.base_llm.guardrail_translation.utils import (
     blocked_responses_stream_usage,
     effective_skip_system_message_for_guardrail,
+    effective_skip_tool_message_for_guardrail,
     list_field,
     merge_guardrailed_scoped_messages,
     role_out_of_guardrail_scope,
@@ -70,7 +71,9 @@ from litellm.llms.openai.responses.guardrail_translation.tool_merge import merge
 from litellm.responses.litellm_completion_transformation.custom_tools import without_malformed_tool_flags
 from litellm.responses.litellm_completion_transformation.tool_search import is_server_tool_search_tool
 from litellm.responses.litellm_completion_transformation.transformation import (
+    TOOL_CALL_OUTPUT_ITEM_TYPES,
     LiteLLMCompletionResponsesConfig,
+    with_unpaired_tool_outputs_as_user_turns,
 )
 from litellm.types.llms.base import LiteLLMBaseModel
 from litellm.types.llms.openai import (
@@ -102,6 +105,7 @@ from litellm.types.utils import GenericGuardrailAPIInputs
 
 if TYPE_CHECKING:
     from fastapi import HTTPException
+    from openai.types.responses.response_input_item_param import ResponseInputItemParam
 
     from litellm.integrations.custom_guardrail import (
         CustomGuardrail,
@@ -514,6 +518,7 @@ class _ExtractedInputs(NamedTuple):
     inputs: GenericGuardrailAPIInputs
     task_mappings: tuple[tuple[int, int | None], ...]
     instructions: str | None
+    output_positions: frozenset[int]
 
 
 def scannable_instructions(data: Mapping[str, object], *, skip_system: bool = False) -> str | None:
@@ -524,6 +529,79 @@ def scannable_instructions(data: Mapping[str, object], *, skip_system: bool = Fa
 def _input_item_role(item: object) -> str:
     role: Final = item.get("role") if isinstance(item, Mapping) else None
     return role.lower() if isinstance(role, str) else ""
+
+
+_TOOL_OUTPUT_TEXT_PART_TYPES: Final = frozenset({"input_text", "output_text", "text"})
+_INPUT_ITEM_ADAPTER: Final = TypeAdapter(dict[str, object])
+
+
+def _is_tool_output_item(item: object) -> bool:
+    item_type: Final = item.get("type") if isinstance(item, Mapping) else None
+    return isinstance(item_type, str) and item_type in TOOL_CALL_OUTPUT_ITEM_TYPES
+
+
+def _unmatched_tool_output_indices(data: Mapping[str, object], input_data: "ResponseInputParam") -> frozenset[int]:
+    """Input indices of the tool outputs the bridge hands to the model as user turns. A stored follow-up's calls
+    are not in the request, so only its outputs with no call id count."""
+    output_indices: Final = tuple(index for index, item in enumerate(input_data) if _is_tool_output_item(item))
+    if not output_indices:
+        return frozenset()
+    messages: Final = LiteLLMCompletionResponsesConfig.transform_responses_api_input_to_messages(
+        input=input_data,
+        responses_api_request=dict(data),
+        replay_reasoning=True,
+        replay_tool_search=True,
+    )
+    rows: Final = tuple(
+        (message, message is not after)
+        for message, after in zip(messages, with_unpaired_tool_outputs_as_user_turns(messages), strict=True)
+        if stream_item_field(message, "role") == "tool"
+    )
+    if len(rows) != len(output_indices):
+        return frozenset(output_indices)
+    stored_follow_up: Final = bool(data.get("previous_response_id"))
+    return frozenset(
+        index
+        for index, (message, unpaired) in zip(output_indices, rows, strict=True)
+        if (not stream_item_field(message, "tool_call_id") if stored_follow_up else unpaired)
+    )
+
+
+def _whole_output_text(output: object) -> str:
+    return output if isinstance(output, str) else json.dumps(output)
+
+
+def _tool_output_texts(item: object) -> tuple[tuple[int | None, str], ...]:
+    """The texts of a tool output, each with its part's index, or None when the output is one whole text."""
+    output: Final = stream_item_field(item, "output")
+    if stream_item_field(item, "type") == "computer_call_output" or not output:
+        return ()
+    part_texts: Final = tuple(
+        (index, text)
+        for index, part in enumerate(stream_item_items(item, "output"))
+        if stream_item_field(part, "type") in _TOOL_OUTPUT_TEXT_PART_TYPES
+        and isinstance(text := stream_item_field(part, "text"), str)
+        and text
+    )
+    return part_texts or ((None, _whole_output_text(output)),)
+
+
+def _with_tool_output_text(
+    item: "ResponseInputItemParam", part_index: int | None, rewritten: str
+) -> "ResponseInputItemParam":
+    fields: Final = _INPUT_ITEM_ADAPTER.validate_python(item)
+    output: Final = fields.get("output")
+    if part_index is None and rewritten == _whole_output_text(output):
+        return item
+    new_output: Final = (
+        rewritten
+        if part_index is None
+        else [
+            {**_INPUT_ITEM_ADAPTER.validate_python(part), "text": rewritten} if index == part_index else part
+            for index, part in enumerate(stream_item_items(item, "output"))
+        ]
+    )
+    return cast("ResponseInputItemParam", {**fields, "output": new_output})  # cast-ok: same item, text rewritten
 
 
 def _patched_request_fields(
@@ -701,7 +779,11 @@ class OpenAIResponsesHandler(BaseTranslation):
             )
         )
         extracted: Final = self._extract_guardrail_inputs(
-            data, input_data, flattened_tool_groups, skip_system=skip_system
+            data,
+            input_data,
+            flattened_tool_groups,
+            skip_system=skip_system,
+            skip_tool=effective_skip_tool_message_for_guardrail(guardrail_to_apply),
         )
         if not extracted.inputs.get("texts"):
             return data
@@ -761,10 +843,17 @@ class OpenAIResponsesHandler(BaseTranslation):
         if isinstance(input_data, str):
             data["input"] = input_texts[0]  # rebind-ok: data is an out-param
             return
+        for position in sorted(extracted.output_positions):
+            item_index, part_index = extracted.task_mappings[position]
+            rewritten_item = _with_tool_output_text(input_data[item_index], part_index, input_texts[position])
+            input_data[item_index] = rewritten_item  # rebind-ok: data is an out-param
+        content_positions: Final = tuple(
+            position for position in range(expected) if position not in extracted.output_positions
+        )
         await self._apply_guardrail_responses_to_input(
             messages=input_data,
-            responses=input_texts,
-            task_mappings=extracted.task_mappings,
+            responses=tuple(input_texts[position] for position in content_positions),
+            task_mappings=tuple(extracted.task_mappings[position] for position in content_positions),
         )
 
     def _extract_guardrail_inputs(
@@ -774,6 +863,7 @@ class OpenAIResponsesHandler(BaseTranslation):
         flattened_tool_groups: Sequence[Sequence[Mapping[str, object]]],
         *,
         skip_system: bool = False,
+        skip_tool: bool = False,
     ) -> _ExtractedInputs:
         instructions: Final = scannable_instructions(data, skip_system=skip_system)
         texts_to_check: Final[list[str]] = [] if instructions is None else [instructions]
@@ -788,21 +878,31 @@ class OpenAIResponsesHandler(BaseTranslation):
                 )
             )
         )
+        unmatched_outputs: Final = (
+            frozenset[int]()
+            if skip_tool or isinstance(input_data, str)
+            else _unmatched_tool_output_indices(data, input_data)
+        )
+        output_positions: Final[list[int]] = []  # mutable-ok: filled next to the mappings it indexes
         if isinstance(input_data, str):
             texts_to_check.append(input_data)
         else:
             for msg_idx, message in enumerate(input_data):
-                if role_out_of_guardrail_scope(
+                if not role_out_of_guardrail_scope(
                     _input_item_role(message), skip_system_message=skip_system, skip_tool_message=False
                 ):
-                    continue
-                self._extract_input_text_and_images(
-                    message=message,
-                    msg_idx=msg_idx,
-                    texts_to_check=texts_to_check,
-                    images_to_check=images_to_check,
-                    task_mappings=task_mappings,
-                )
+                    self._extract_input_text_and_images(
+                        message=message,
+                        msg_idx=msg_idx,
+                        texts_to_check=texts_to_check,
+                        images_to_check=images_to_check,
+                        task_mappings=task_mappings,
+                    )
+                if msg_idx in unmatched_outputs:
+                    output_texts = _tool_output_texts(message)
+                    output_positions.extend(range(len(task_mappings), len(task_mappings) + len(output_texts)))
+                    texts_to_check.extend(text for _, text in output_texts)
+                    task_mappings.extend((msg_idx, part_index) for part_index, _ in output_texts)
         inputs: Final = GenericGuardrailAPIInputs(texts=texts_to_check)
         if images_to_check:
             inputs["images"] = images_to_check
@@ -811,7 +911,12 @@ class OpenAIResponsesHandler(BaseTranslation):
         model: Final = data.get("model")
         if isinstance(model, str):
             inputs["model"] = model
-        return _ExtractedInputs(inputs=inputs, task_mappings=tuple(task_mappings), instructions=instructions)
+        return _ExtractedInputs(
+            inputs=inputs,
+            task_mappings=tuple(task_mappings),
+            instructions=instructions,
+            output_positions=frozenset(output_positions),
+        )
 
     @staticmethod
     def _written_back_request_fields(
