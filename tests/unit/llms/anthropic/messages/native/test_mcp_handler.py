@@ -1549,6 +1549,95 @@ async def test_auto_execute_bills_a_web_search_inside_its_rounds_once(
     assert (served.body is None) is stream
 
 
+_CHAT_SEARCHES: Final = MappingProxyType(
+    {
+        **_chat_round("tool_calls", 117, 19),
+        "choices": [
+            {
+                "index": 0,
+                "finish_reason": "tool_calls",
+                "message": {
+                    "role": "assistant",
+                    "content": None,
+                    "tool_calls": [
+                        {
+                            "id": "call_ws",
+                            "type": "function",
+                            "function": {"name": "litellm_web_search", "arguments": '{"query": "apples"}'},
+                        }
+                    ],
+                },
+            }
+        ],
+    }
+)
+
+
+async def _chat_model_turn_that_searched(
+    recorder: _RoundRecorder, stream: bool
+) -> tuple[Sequence[StandardLoggingPayload], _Served]:
+    logged_before: Final = len(recorder.logged)
+    rounds: Final = (_CHAT_SEARCHES, _chat_round("tool_calls", 418, 68), _chat_round("stop", 492, 432))
+    with (
+        _upstream_answering(tuple(_ok(body) for body in rounds)) as api_base,
+        _add_tool_served(AsyncMock(return_value=list(_ADDED))),
+    ):
+        result: Final = await litellm.anthropic_messages(
+            model=_BRIDGED_MODEL,
+            max_tokens=1000,
+            messages=[dict(_ASK)],
+            tools=[dict(_ADD_REFERENCE), dict(_WEB_SEARCH_TOOL)],
+            api_key="sk-mcp-messages-rounds",
+            api_base=f"{api_base}/v1",
+            stream=stream,
+            **_BRIDGED_PRICING,
+        )
+        served: Final = await _served(result)
+        await recorder.settled(logged=logged_before + 2)
+    return recorder.logged[logged_before:], served
+
+
+def _model_row_tokens(rows: Sequence[StandardLoggingPayload]) -> Sequence[tuple[int, int]]:
+    return tuple((row["prompt_tokens"], row["completion_tokens"]) for row in rows if row["call_type"] != "asearch")
+
+
+@pytest.mark.asyncio
+async def test_auto_execute_streams_a_chat_completions_model_that_searched_inside_its_rounds(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
+):
+    from litellm.integrations.websearch_interception.handler import WebSearchInterceptionLogger
+
+    monkeypatch.setenv("PERPLEXITYAI_API_KEY", "pplx-mcp-messages-rounds")
+    _ = respx_mock.route(host="127.0.0.1").pass_through()
+    _ = _serve_rounds(
+        respx_mock,
+        monkeypatch,
+        _SEARCH_HOST,
+        tuple(
+            _ok({"results": [{"title": "Apples", "url": "https://example.com/apples", "snippet": "Five"}]})
+            for _ in range(2)
+        ),
+    )
+    recorder: Final = _RoundRecorder()
+    monkeypatch.setattr(
+        litellm, "callbacks", [WebSearchInterceptionLogger(enabled_providers=["hosted_vllm"]), recorder]
+    )
+
+    answered, _ = await _chat_model_turn_that_searched(recorder, stream=False)
+    streamed, served = await _chat_model_turn_that_searched(recorder, stream=True)
+    monkeypatch.setattr(litellm, "callbacks", [])
+
+    streamed_text: Final = "".join(
+        str(cast(Mapping[str, object], event["delta"]).get("text", ""))
+        for event in served.stream_events
+        if event["type"] == "content_block_delta"
+    )
+    assert streamed_text == "Five apples sat in a row"
+    assert recorder.failed == ()
+    assert _model_row_tokens(streamed) == _model_row_tokens(answered)
+    assert sum(row["response_cost"] for row in streamed) == pytest.approx(sum(row["response_cost"] for row in answered))
+
+
 @pytest.mark.parametrize("fixed_margin", [0.0, 0.25])
 @pytest.mark.parametrize("stream", [False, True])
 @pytest.mark.asyncio

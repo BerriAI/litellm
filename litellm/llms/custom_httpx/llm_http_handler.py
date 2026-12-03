@@ -6822,6 +6822,7 @@ class BaseLLMHTTPHandler:
         # 3. We have a non-streaming response that needs to be converted to streaming
         websearch_converted_stream: Final = (
             logging_obj.model_call_details.get("websearch_interception_converted_stream", False)
+            and not a_round_of_its_parent_row(logging_obj.litellm_call_id)
             if logging_obj is not None
             else False
         )
