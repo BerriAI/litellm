@@ -1846,6 +1846,7 @@ pub(crate) fn smart_routing(
     parts: SmartRoutingParts<'_>,
 ) -> Arc<dyn litellm_app::router::smart::hook::SmartRouting> {
     use litellm_app::router::smart::adaptive::AdaptiveStrategy;
+    use litellm_app::router::smart::complexity::ComplexityStrategy;
     use litellm_app::router::smart::hook::{NoSmartRouting, SmartRuntime, SmartStrategy};
     use litellm_app::router::smart::quality::QualityStrategy;
     use litellm_app::router::smart::semantic::{SemanticRouter, SemanticStrategy};
@@ -1880,6 +1881,7 @@ pub(crate) fn smart_routing(
             cfg.smart_routing.adaptive_cells_refresh,
         )),
     );
+    strategies.insert(RouterKind::Complexity, Arc::new(ComplexityStrategy::new()));
     match QualityStrategy::new() {
         Ok(strategy) => {
             strategies.insert(RouterKind::Quality, Arc::new(strategy));

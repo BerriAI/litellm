@@ -3,6 +3,7 @@
 pub mod adaptive;
 pub mod admin;
 pub mod affinity;
+pub mod complexity;
 pub mod embeddings_job;
 pub mod hook;
 pub mod insight;
