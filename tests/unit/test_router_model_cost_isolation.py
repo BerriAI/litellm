@@ -16,7 +16,8 @@ import queue
 import re
 import sys
 import threading
-from collections import OrderedDict
+from collections import OrderedDict, defaultdict
+from collections.abc import Callable
 from types import MappingProxyType
 from typing import Final
 from unittest.mock import Mock, patch
@@ -4876,6 +4877,27 @@ def test_a_deployment_id_is_the_hash_of_the_litellm_params_as_passed(load: str) 
     assert [d["model_info"]["id"] for d in router.get_model_list() or []] == [
         Router.generate_model_id("gpt-x", litellm_params)
     ]
+
+
+@pytest.mark.parametrize("load", ("constructor", "set_model_list"))
+@pytest.mark.parametrize(
+    "new_info",
+    (lambda: OrderedDict(mode="chat"), lambda: defaultdict(None, mode="chat")),
+    ids=("OrderedDict", "defaultdict"),
+)
+def test_models_sharing_one_model_info_dict_subclass_each_get_their_own_id(
+    load: str, new_info: Callable[[], dict[str, str]]
+) -> None:
+    shared_info: Final = new_info()
+    model_list: Final = [
+        {"model_name": name, "litellm_params": {"model": f"openai/{name}", "api_key": "sk-fake"}, "model_info": shared_info}
+        for name in ("gpt-a", "gpt-b", "gpt-c")
+    ]
+    router: Final = Router(model_list=model_list if load == "constructor" else [])
+    if load == "set_model_list":
+        router.set_model_list(model_list)
+
+    assert len({d["model_info"]["id"] for d in router.get_model_list() or []}) == 3
 
 
 def test_deployments_built_on_one_model_info_object_each_keep_their_own_prices() -> None:

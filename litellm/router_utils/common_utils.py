@@ -36,10 +36,10 @@ def without_router_only_kwargs(kwargs: Mapping[str, _V]) -> dict[str, _V]:
 
 
 def detached(value: object, ancestors: frozenset[int] = frozenset()) -> object:
-    """``value`` with every plain dict reachable through plain dicts rebuilt as a new dict, so models that
-    share one YAML anchor each get their own copy. Everything else is left to the caller's deep copy."""
+    """``value`` with every dict reachable through dicts rebuilt as a new plain dict, so models that share one
+    YAML anchor each get their own copy. Everything else is left to the caller's deep copy."""
     identity: Final = id(value)
-    if identity in ancestors or type(value) is not dict:
+    if identity in ancestors or not isinstance(value, dict):
         return value
     path: Final = ancestors | {identity}
     return {key: detached(item, path) for key, item in _OBJECT_MAPPING_ADAPTER.validate_python(value).items()}
