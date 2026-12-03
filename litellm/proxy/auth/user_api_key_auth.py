@@ -2128,9 +2128,22 @@ async def _reject_from_headers_before_reading_body(
     try:
         await raise_if_over_limit_before_body(limiter, rate_limited)
     except HTTPException as rejection:
-        failure_data: Final = dict(await _preflight_failure_request_data(request, route, rate_limited))
+        from litellm.proxy.litellm_pre_call_utils import logging_safe_request_headers
+
+        proxy_server_request: Final = MappingProxyType(
+            {
+                "url": str(request.url),
+                "method": request.method,
+                "headers": logging_safe_request_headers(request, proxy_server.general_settings_view(), rate_limited),
+            }
+        )
+        failure_data: Final = {
+            **await _preflight_failure_request_data(request, route, rate_limited),
+            "proxy_server_request": dict(proxy_server_request),
+        }
         transformed: Final = await proxy_logging_obj.post_call_failure_hook(  # pyright: ignore[reportUnknownMemberType]  # bare dict in sig
             request_data=failure_data,
+            logging_safe_proxy_server_request=proxy_server_request,
             original_exception=rejection,
             user_api_key_dict=rate_limited,
             route=route,
