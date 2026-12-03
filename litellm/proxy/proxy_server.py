@@ -431,6 +431,7 @@ from litellm.litellm_core_utils.core_helpers import (
     iter_items,
     json_contains,
     normalize_drop_params,
+    request_settings_for_deployment,
     require_attributes,
     sum_of,
     unpackable_mapping,
@@ -15571,8 +15572,11 @@ def _deployment_with_request_drop_settings(
     deployment: dict[str, object] | None,  # mutable-ok: BaseTokenCounter.count_tokens takes a dict deployment
     sent_params: Mapping[str, object],
 ) -> dict[str, object] | None:  # mutable-ok: BaseTokenCounter.count_tokens takes a dict deployment
+    resolved_deployment: Final = deployment or {}
+    litellm_params: Final = _DEPLOYMENT_LITELLM_PARAMS.validate_python(resolved_deployment.get("litellm_params") or {})
+    sent: Final = request_settings_for_deployment(sent_params, litellm_params)
     overrides: Final = {
-        name: sent_params[name]
+        name: sent[name]
         for name in (
             *_REQUEST_DROP_SETTINGS,
             "store",
@@ -15581,12 +15585,10 @@ def _deployment_with_request_drop_settings(
             "conversation",
             "truncation",
         )
-        if name in sent_params
+        if name in sent
     }
     if not overrides:
         return deployment
-    resolved_deployment: Final = deployment or {}
-    litellm_params: Final = _DEPLOYMENT_LITELLM_PARAMS.validate_python(resolved_deployment.get("litellm_params") or {})
     return {**resolved_deployment, "litellm_params": {**litellm_params, **overrides}}
 
 
@@ -16142,7 +16144,8 @@ def _count_context_management(
         )
     )
     sent_params: Final = tuple(
-        {**params, **router_defaults, **request_litellm_params} for params in deployment_params or ({},)
+        {**params, **router_defaults, **request_settings_for_deployment(request_litellm_params, params)}
+        for params in deployment_params or ({},)
     )
     if any(context_management_explicitly_dropped(params.get("additional_drop_params")) for params in sent_params):
         return None
@@ -16304,7 +16307,9 @@ def _inference_params(
 
 def _count_drop_policy(deployment: Mapping[str, object] | None, responses_request: Mapping[str, object]) -> DropPolicy:
     litellm_params: Final = as_str_mapping(None if deployment is None else deployment.get("litellm_params")) or {}
-    return drop_policy(_inference_params(litellm_params, responses_request))
+    return drop_policy(
+        _inference_params(litellm_params, request_settings_for_deployment(responses_request, litellm_params))
+    )
 
 
 def _native_responses_count(

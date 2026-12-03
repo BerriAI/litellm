@@ -25,6 +25,7 @@ from starlette.datastructures import Headers
 import litellm
 from litellm.caching.caching import Cache, CacheMode
 from litellm.constants import (
+    AGENT_DEFAULT_DROP_PARAMS_METADATA_KEY,
     CALLER_SESSION_ID_METADATA_KEY,
     COMPLEXITY_ROUTER_CHILD_SESSION_ID_METADATA_KEY,
     ROUTER_USAGE_COUNTED_TOKENS_METADATA_KEY,
@@ -7707,33 +7708,62 @@ _CLAUDE_CODE_REPLY: Final = {
 }
 
 
-async def _claude_code_request_through_router(
-    deployment_params: Mapping[str, object], route: str = "/v1/chat/completions"
-) -> object:
-    from litellm.proxy.proxy_server import ProxyConfig
+_CLAUDE_CODE_USER_AGENT: Final = "claude-cli/2.1.0 (external, cli)"
+_CHAT_COMPLETION_REPLY: Final = {
+    "id": "chatcmpl-test",
+    "object": "chat.completion",
+    "created": 0,
+    "model": "open-weights",
+    "choices": [{"index": 0, "message": {"role": "assistant", "content": "ok"}, "finish_reason": "stop"}],
+    "usage": {"prompt_tokens": 3, "completion_tokens": 1, "total_tokens": 4},
+}
 
-    router: Final = litellm.Router(
+
+def _coding_router(
+    *deployments: tuple[str, Mapping[str, object]],
+    model: str = "anthropic/claude-sonnet-5-5",
+    enable_pre_call_checks: bool = False,
+) -> litellm.Router:
+    return litellm.Router(
         model_list=[
             {
-                "model_name": "claude",
+                "model_name": "coding-model",
                 "litellm_params": {
-                    "model": "anthropic/claude-sonnet-5-5",
-                    "api_base": _CLAUDE_CODE_API_BASE,
+                    "model": model,
+                    "api_base": api_base,
                     "api_key": "test-key",
                     **deployment_params,
                 },
             }
-        ]
+            for api_base, deployment_params in deployments
+        ],
+        enable_pre_call_checks=enable_pre_call_checks,
     )
+
+
+async def _logit_bias_request_through(
+    router: litellm.Router,
+    route: str = "/v1/chat/completions",
+    user_agent: str = _CLAUDE_CODE_USER_AGENT,
+    **sent: object,
+) -> object:
+    from litellm.proxy.proxy_server import ProxyConfig
+
     data: Final = await add_litellm_data_to_request(
-        data={"model": "claude", "messages": [{"role": "user", "content": "hi"}], "logit_bias": {"1": 1}},
-        request=_make_request_mock(route, {"user-agent": "claude-cli/2.1.0 (external, cli)"}),
+        data={"model": "coding-model", "messages": [{"role": "user", "content": "hi"}], "logit_bias": {"1": 1}, **sent},
+        request=_make_request_mock(route, {"user-agent": user_agent}),
         user_api_key_dict=UserAPIKeyAuth(api_key="hashed-key"),
         proxy_config=ProxyConfig(),
         general_settings={},
         version="test-version",
     )
     return await router.acompletion(**data)
+
+
+async def _claude_code_request_through_router(
+    deployment_params: Mapping[str, object], route: str = "/v1/chat/completions"
+) -> object:
+    return await _logit_bias_request_through(_coding_router((_CLAUDE_CODE_API_BASE, deployment_params)), route)
 
 
 @pytest.mark.asyncio
@@ -7760,6 +7790,40 @@ async def test_agentic_cli_drop_params_default_drops_unsupported_params_unless_t
 ) -> None:
     provider: Final = respx_mock.post(f"{_CLAUDE_CODE_API_BASE}/v1/messages").respond(json=_CLAUDE_CODE_REPLY)
     await _claude_code_request_through_router(deployment_params)
+    assert "logit_bias" not in json.loads(provider.calls.last.request.content)
+
+
+@pytest.mark.asyncio
+async def test_agentic_cli_requests_skip_a_deployment_that_turns_drop_params_off_when_pre_call_checks_are_on(
+    httpx_transport: None, respx_mock: respx.MockRouter
+) -> None:
+    strict_base: Final = "https://strict-open-weights.test/v1"
+    lax_base: Final = "https://open-weights.test/v1"
+    strict: Final = respx_mock.post(f"{strict_base}/chat/completions").respond(json=_CHAT_COMPLETION_REPLY)
+    lax: Final = respx_mock.post(f"{lax_base}/chat/completions").respond(json=_CHAT_COMPLETION_REPLY)
+    router: Final = _coding_router(
+        (strict_base, {"drop_params": False}),
+        (lax_base, {}),
+        model="featherless_ai/open-weights",
+        enable_pre_call_checks=True,
+    )
+    for _ in range(10):
+        await _logit_bias_request_through(router, response_format={"type": "json_object"})
+    assert lax.call_count == 10
+    assert not strict.called
+
+
+@pytest.mark.asyncio
+async def test_a_client_cannot_mark_its_own_drop_params_as_the_agentic_cli_default(
+    httpx_transport: None, respx_mock: respx.MockRouter
+) -> None:
+    provider: Final = respx_mock.post(f"{_CLAUDE_CODE_API_BASE}/v1/messages").respond(json=_CLAUDE_CODE_REPLY)
+    await _logit_bias_request_through(
+        _coding_router((_CLAUDE_CODE_API_BASE, {"drop_params": False})),
+        user_agent="curl/8.0",
+        drop_params=True,
+        metadata={AGENT_DEFAULT_DROP_PARAMS_METADATA_KEY: True},
+    )
     assert "logit_bias" not in json.loads(provider.calls.last.request.content)
 
 

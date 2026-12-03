@@ -437,6 +437,14 @@ def drop_params_defers_to_deployment(request: Mapping[str, object], deployment_p
     )
 
 
+def request_settings_for_deployment(
+    request: Mapping[str, _Value], deployment_params: Mapping[str, object]
+) -> Mapping[str, _Value]:
+    """The request's call settings to merge over this deployment's, without the agentic-client ``drop_params`` default
+    when the deployment sets its own."""
+    return without(request, "drop_params") if drop_params_defers_to_deployment(request, deployment_params) else request
+
+
 DROP_PARAMS_ENV_VAR: Final = "LITELLM_DROP_PARAMS"
 
 

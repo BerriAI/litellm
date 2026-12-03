@@ -728,6 +728,7 @@ ROUTER_RESERVED_METADATA_FIELDS: Final = frozenset(
         "previous_models",
         "rate_limit_fallback",
         "request_retry_count",
+        AGENT_DEFAULT_DROP_PARAMS_METADATA_KEY,
         CLIENT_OUTPUT_CEILING_METADATA_KEY,
         ROUTER_USAGE_COUNTED_TOKENS_METADATA_KEY,
         USAGE_BASED_ROUTING_COUNTED_TOKENS_METADATA_KEY,

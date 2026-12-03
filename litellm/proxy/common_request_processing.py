@@ -107,6 +107,7 @@ from litellm.litellm_core_utils.core_helpers import (
     map_finish_reason,
     proxy_request_headers,
     redact_nested_match_and_regex_keys,
+    request_settings_for_deployment,
     require_attributes,
     stream_cost_injection_requested,
     without,
@@ -1195,7 +1196,10 @@ def counted_drop_policies(
     )
     if not deployments:
         return (drop_policy(requested), _UNSEEN_DEPLOYMENT)
-    return tuple(drop_policy({**deployment, **requested}) for deployment in deployments)
+    return tuple(
+        drop_policy({**deployment, **request_settings_for_deployment(requested, deployment)})
+        for deployment in deployments
+    )
 
 
 def resolve_counted_tool_fields(

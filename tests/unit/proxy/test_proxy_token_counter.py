@@ -2371,6 +2371,44 @@ async def test_anthropic_count_tokens_answers_the_inference_400_before_any_provi
     assert upstream.call_count == 0
 
 
+@pytest.mark.asyncio
+async def test_anthropic_count_tokens_answers_claude_code_the_inference_400_when_the_deployment_sets_drop_params_false(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import litellm.proxy.proxy_server as proxy_server
+
+    router: Final = Router(
+        model_list=[
+            {
+                "model_name": "strict-count",
+                "litellm_params": {"model": "anthropic/claude-sonnet-5-5", "api_key": "sk-test", "drop_params": False},
+            }
+        ]
+    )
+    monkeypatch.setattr(proxy_server, "llm_router", router)
+    monkeypatch.setattr(proxy_server, "proxy_config", proxy_server.ProxyConfig())
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+
+    with respx.mock(assert_all_called=False) as upstream_mock:
+        upstream: Final = upstream_mock.route().mock(return_value=httpx.Response(200, json={"input_tokens": 7}))
+        response: Final = await anthropic_count_tokens(
+            _json_request(
+                {"model": "strict-count", "messages": _prompt_beside({"type": "text", "text": None})},
+                "claude-cli/2.1.0 (external, cli)",
+            ),
+            Response(),
+            UserAPIKeyAuth(),
+        )
+
+    assert isinstance(response, JSONResponse)
+    assert response.status_code == 400
+    assert json.loads(bytes(response.body))["error"] == {
+        "type": "invalid_request_error",
+        "message": _non_string_text_error("messages.0.content.1.text"),
+    }
+    assert upstream.call_count == 0
+
+
 def _weather_tool(description: str) -> dict[str, object]:
     return {
         "name": "get_weather",

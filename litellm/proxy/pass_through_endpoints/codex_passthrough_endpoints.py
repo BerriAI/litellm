@@ -397,15 +397,18 @@ def _deployment_drops_params(deployment: Deployment, agent_default: bool) -> boo
     return agent_default if configured is None else configured
 
 
-def _drops_params(
-    body: Mapping[str, object], model: str, llm_router: "Router", team_id: str | None, agent_default: bool = False
-) -> bool:
+def _drop_params_decisions(
+    body: Mapping[str, object], deployments: tuple[Deployment, ...], agent_default: bool
+) -> frozenset[bool]:
     if drops_unsupported_params(body.get("drop_params")):
-        return True
-    deployments: Final = _candidate_deployments(model, llm_router, team_id)
-    if not deployments:
-        return agent_default
-    return all(_deployment_drops_params(deployment, agent_default) for deployment in deployments)
+        return frozenset({True})
+    return frozenset(_deployment_drops_params(deployment, agent_default) for deployment in deployments) or frozenset(
+        {agent_default}
+    )
+
+
+def _drops_params(body: Mapping[str, object], model: str, llm_router: "Router", team_id: str | None) -> bool:
+    return _drop_params_decisions(body, _candidate_deployments(model, llm_router, team_id), False) == frozenset({True})
 
 
 def _deployment_supports_no_effort(deployment: Deployment) -> bool:
@@ -500,26 +503,24 @@ def _takes_codex_tools(deployment: Deployment) -> bool:
 
 
 def _with_tools_the_targets_accept(
-    body: Mapping[str, object], deployments: tuple[Deployment, ...], drop_params: bool
+    body: Mapping[str, object], deployments: tuple[Deployment, ...], drop_params: frozenset[bool]
 ) -> Mapping[str, object]:
     if all(_is_openai_api(deployment) for deployment in deployments):
         return body
-    if all(_takes_codex_tools(deployment) for deployment in deployments):
-        return with_additional_tools_hoisted(body, drop_params=drop_params)
-    return {**body, _CHAT_COMPLETIONS_BRIDGE: True}
+    if not all(_takes_codex_tools(deployment) for deployment in deployments):
+        return {**body, _CHAT_COMPLETIONS_BRIDGE: True}
+    if len(drop_params) > 1:
+        return body
+    return with_additional_tools_hoisted(body, drop_params=True in drop_params)
 
 
-def _drops_params_for_client(
-    body: Mapping[str, object], model: str, llm_router: "Router", team_id: str | None, user_agent: str
-) -> bool:
+def _drop_params_decisions_for_client(
+    body: Mapping[str, object], deployments: tuple[Deployment, ...], user_agent: str
+) -> frozenset[bool]:
     from litellm.proxy.proxy_server import proxy_config
 
-    return _drops_params(
-        body,
-        model,
-        llm_router,
-        team_id,
-        should_auto_drop_params_for_agentic_cli(user_agent, "drop_params" in body, proxy_config),
+    return _drop_params_decisions(
+        body, deployments, should_auto_drop_params_for_agentic_cli(user_agent, "drop_params" in body, proxy_config)
     )
 
 
@@ -536,7 +537,7 @@ def _litellm_body(
     return _with_tools_the_targets_accept(
         _with_reasoning_the_targets_can_decrypt(wrapped, model, llm_router, deployments),
         deployments,
-        _drops_params_for_client(body, model, llm_router, team_id, headers.get("user-agent", "")),
+        _drop_params_decisions_for_client(body, deployments, headers.get("user-agent", "")),
     )
 
 
