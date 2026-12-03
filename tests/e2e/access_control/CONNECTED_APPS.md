@@ -13,7 +13,7 @@ uvx --from pip pip download --only-binary=:all: --no-deps litellm==1.112.0 -d "$
 unzip -o "$QUAL_DIR"/wheel/litellm-1.112.0-*.whl 'litellm/proxy/_experimental/out/*' -d "$QUAL_DIR"
 export LITELLM_UI_PATH="$QUAL_DIR/litellm/proxy/_experimental/out"
 export PROXY_BASE_URL=https://localhost:45443
-export LITELLM_MIGRATION_DIR="$PWD/litellm/proxy-extras/litellm_proxy_extras"
+export PYTHONPATH="$PWD:$PWD/litellm/proxy-extras"
 openssl req -x509 -nodes -newkey rsa:2048 -days 2 -subj /CN=localhost \
   -addext subjectAltName=DNS:localhost,IP:127.0.0.1 \
   -keyout "$QUAL_DIR/localhost.key" -out "$QUAL_DIR/localhost.crt"
