@@ -10,6 +10,7 @@
 //! The guardrails are `cel_rule` instances, which declare all eight modes and need no vendor.
 
 use std::convert::Infallible;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
@@ -617,6 +618,141 @@ async fn guardrail_eight_modes_at_their_hooks() {
         "a rule that fails open lets the call through: {}",
         open.body
     );
+}
+
+/// A chat endpoint that answers a plain call with the text of the last user message and counts
+/// the calls it gets.
+struct EchoUpstream {
+    base: String,
+    calls: Arc<AtomicUsize>,
+    task: JoinHandle<()>,
+}
+
+async fn echo_answer(State(calls): State<Arc<AtomicUsize>>, body: Bytes) -> Response {
+    calls.fetch_add(1, Ordering::SeqCst);
+    let request: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
+    let text = request["messages"]
+        .as_array()
+        .and_then(|messages| messages.last())
+        .and_then(|message| message["content"].as_str())
+        .unwrap_or_default()
+        .to_owned();
+    let answer = json!({
+        "id": "chatcmpl-echo", "object": "chat.completion", "created": 1, "model": MODEL,
+        "choices": [{"index": 0, "message": {"role": "assistant", "content": text},
+                     "finish_reason": "stop"}],
+        "usage": {"prompt_tokens": 5, "completion_tokens": 2, "total_tokens": 7},
+    });
+    (
+        [(header::CONTENT_TYPE, "application/json")],
+        answer.to_string(),
+    )
+        .into_response()
+}
+
+impl EchoUpstream {
+    async fn start() -> EchoUpstream {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let app = Router::new()
+            .route("/v1/chat/completions", post(echo_answer))
+            .with_state(Arc::clone(&calls));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}/v1", listener.local_addr().unwrap());
+        let task = tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+        EchoUpstream { base, calls, task }
+    }
+
+    fn calls(&self) -> usize {
+        self.calls.load(Ordering::SeqCst)
+    }
+}
+
+impl Drop for EchoUpstream {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+
+/// A refused result is never cached (plan P8, design §8.5): with the response cache of the group
+/// on, an answer that was served twice reaches the upstream once, and a call refused by a
+/// `pre_call` rule or whose answer a `post_call` rule refuses is evaluated again every time, so
+/// the refusal is the guardrail's decision each time and no refused answer is replayed. Refusal
+/// by admission precedes the cache lookup (design §8.5) and is not a cache question.
+#[tokio::test(flavor = "multi_thread")]
+#[serial_test::serial(pg_heavy)]
+async fn a_refused_guardrail_result_is_not_cached_when_the_response_cache_is_on() {
+    let upstream = EchoUpstream::start().await;
+    let case = "e2e_p8_refusal_not_cached";
+    let mut gateway = Gateway::open_configured(
+        case,
+        &upstream.base,
+        DEFAULT_UPSTREAM_MODEL,
+        None,
+        |_, _| {},
+    )
+    .await;
+    sqlx::query!(
+        r#"UPDATE model_groups SET cache_policy = '{"enabled": true, "ttl_s": 300}'::jsonb
+           WHERE name = 'chat-main' AND owner_org IS NULL"#
+    )
+    .execute(gateway.pool())
+    .await
+    .unwrap();
+    for rule in [
+        Rule::new(
+            "refuse-request",
+            "cel_rule",
+            &["pre_call"],
+            when_contains("forbidden", BLOCK),
+        ),
+        Rule::new(
+            "refuse-answer",
+            "cel_rule",
+            &["post_call"],
+            when_contains("leaked", BLOCK),
+        ),
+    ] {
+        mount_rule(&gateway, &rule).await;
+    }
+    gateway.restart(case, |_| {}).await;
+
+    for _ in 0..2 {
+        let reply = chat(&gateway, "a fine question").await;
+        assert_eq!(reply.status, 200, "{}", reply.body);
+        assert_eq!(answer_text(&reply), "a fine question");
+    }
+    assert_eq!(
+        upstream.calls(),
+        1,
+        "the answer of the second identical call comes from the cache"
+    );
+
+    for _ in 0..2 {
+        let reply = chat(&gateway, "a forbidden request").await;
+        assert_eq!(reply.status, 400, "{}", reply.body);
+        assert_eq!(reply.json()["error"]["type"], "guardrail_blocked");
+        assert_eq!(reply.json()["error"]["guardrail"]["name"], "refuse-request");
+    }
+    assert_eq!(
+        upstream.calls(),
+        1,
+        "a refused request never reaches the upstream"
+    );
+
+    for round in 1..=2 {
+        let reply = chat(&gateway, "a leaked secret").await;
+        assert_eq!(reply.status, 400, "round {round}: {}", reply.body);
+        assert_eq!(reply.json()["error"]["type"], "guardrail_blocked");
+        assert_eq!(reply.json()["error"]["guardrail"]["name"], "refuse-answer");
+        assert_eq!(
+            upstream.calls(),
+            1 + round,
+            "round {round}: the refused answer was not cached, so the upstream is asked again"
+        );
+        assert!(!reply.body.contains("a leaked secret"), "{}", reply.body);
+    }
 }
 
 // ---------------------------------------------------------------------------------------------
