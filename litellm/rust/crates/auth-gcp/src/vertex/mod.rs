@@ -317,6 +317,7 @@ mod tests {
     use crate::{
         CredentialSource, VertexAuth, VertexConfig,
         google::{EnvironmentFuture, OnGce, environment},
+        test_support::in_a_process_with_aws_env,
     };
     use litellm_auth_types::ErrorDetail;
 
@@ -738,6 +739,16 @@ mod tests {
         )
     }
 
+    fn aws_metadata_impersonating(google: &Google, directory: &Path) -> Value {
+        merged(
+            aws_metadata_source(google, directory),
+            json!({"service_account_impersonation_url": format!(
+                "{}/v1/projects/-/serviceAccounts/sa@p.iam.gserviceaccount.com:generateAccessToken",
+                google.url
+            )}),
+        )
+    }
+
     fn impersonating_source(google: &Google, directory: &Path) -> Value {
         merged(
             file_source(google, directory),
@@ -772,6 +783,11 @@ mod tests {
     #[case::file(file_source, "granted", "subject_token=file-subject")]
     #[case::url(url_source, "granted", "subject_token=url-subject")]
     #[case::aws_metadata(aws_metadata_source, "granted", "subject_token=%257B")]
+    #[case::aws_metadata_impersonated(
+        aws_metadata_impersonating,
+        "impersonated",
+        "subject_token=%257B"
+    )]
     #[case::impersonated(impersonating_source, "impersonated", "subject_token=file-subject")]
     #[case::explicit_aws(explicit_aws, "granted", "subject_token=%257B%2522headers%2522")]
     #[case::explicit_aws_impersonated(
@@ -786,6 +802,9 @@ mod tests {
         #[case] token: &str,
         #[case] subject: &str,
     ) {
+        if cfg!(feature = "fips") && !in_a_process_with_aws_env(&AWS_ENV) {
+            return;
+        }
         let google = google.await;
         let directory = tempfile::tempdir().unwrap();
         let login = auth(at(&google))
@@ -798,6 +817,123 @@ mod tests {
         assert_eq!(login.token.expose(), token);
         let exchanges = google.sent_to("/token");
         assert!(exchanges[0].body.contains(subject), "{exchanges:?}");
+    }
+
+    /// The machine's AWS settings, which both Google's Rust SDK and LiteLLM's AWS credential chain
+    /// read from the process.
+    const VERIFICATION_URL: &str =
+        "https://sts.{region}.amazonaws.com?Action=GetCallerIdentity&Version=2011-06-15";
+
+    const AWS_ENV: [(&str, &str); 3] = [
+        ("AWS_REGION", "ap-fake-9"),
+        ("AWS_ACCESS_KEY_ID", "AKIDFAKEENV"),
+        ("AWS_SECRET_ACCESS_KEY", "fake-env-secret"),
+    ];
+
+    #[rstest]
+    #[case::vertex_credentials(false, VERIFICATION_URL)]
+    #[case::application_default_file(true, VERIFICATION_URL)]
+    #[case::scheme_less_verification_url(false, &VERIFICATION_URL["https://".len()..])]
+    #[tokio::test]
+    async fn the_fips_build_signs_an_aws_source_with_litellm_s_signer(
+        #[future] google: Google,
+        #[case] from_file: bool,
+        #[case] verification_url: &str,
+    ) {
+        if !in_a_process_with_aws_env(&AWS_ENV) {
+            return;
+        }
+        let google = google.await;
+        let directory = tempfile::tempdir().unwrap();
+        let mut account = aws_metadata_source(&google, directory.path());
+        account["credential_source"]["regional_cred_verification_url"] = verification_url.into();
+        let path = directory.path().join("adc.json");
+        std::fs::write(&path, account.to_string()).unwrap();
+        let mut environment = at(&google);
+        if from_file {
+            environment.env.insert(
+                "GOOGLE_APPLICATION_CREDENTIALS",
+                path.to_str().unwrap().into(),
+            );
+        }
+
+        let login = auth(environment)
+            .login((!from_file).then(|| account.to_string()), Some("p".into()))
+            .await
+            .unwrap();
+
+        assert_eq!(login.token.expose(), "granted");
+        let exchange = &google.sent_to("/token")[0].body;
+        let from_the_aws_env = (
+            exchange.contains("sts.ap-fake-9.amazonaws.com"),
+            exchange.contains("AKIDFAKEENV"),
+        );
+        assert_eq!(from_the_aws_env, (true, true), "{exchange}");
+        assert_eq!(
+            exchange.contains("subject_token=%257B%2522headers%2522"),
+            cfg!(feature = "fips"),
+            "{exchange}"
+        );
+        let (_, token) = url::form_urlencoded::parse(exchange.as_bytes())
+            .find(|(name, _)| name == "subject_token")
+            .unwrap();
+        let request: Value = serde_json::from_str(
+            &percent_encoding::percent_decode_str(&token)
+                .decode_utf8()
+                .unwrap(),
+        )
+        .unwrap();
+        assert!(
+            request["url"]
+                .as_str()
+                .unwrap()
+                .starts_with("https://sts.ap-fake-9.amazonaws.com"),
+            "{request}"
+        );
+    }
+
+    #[rstest]
+    #[case::no_region(
+        &[("AWS_ACCESS_KEY_ID", "AKIDFAKEENV"), ("AWS_SECRET_ACCESS_KEY", "s")],
+        ("region_url", json!(null)),
+        (PythonException::Refresh, "Vertex: Google refused or could not complete the token refresh."),
+        (PythonException::Refresh, "Vertex: Google refused or could not complete the token refresh."),
+    )]
+    #[case::no_credentials(
+        &[("AWS_REGION", "ap-fake-9")],
+        ("url", json!("http://127.0.0.1:1/credentials")),
+        (PythonException::Transport, "Vertex: the Google token endpoint could not be reached."),
+        (PythonException::Refresh, "Vertex: Google refused or could not complete the token refresh."),
+    )]
+    #[tokio::test]
+    async fn an_aws_source_that_cannot_be_signed_never_reaches_sts(
+        #[future] google: Google,
+        #[case] env: &'static [(&'static str, &'static str)],
+        #[case] source_field: (&str, Value),
+        #[case] standard: (PythonException, &str),
+        #[case] fips: (PythonException, &str),
+    ) {
+        if !in_a_process_with_aws_env(env) {
+            return;
+        }
+        let google = google.await;
+        let directory = tempfile::tempdir().unwrap();
+        let mut account = aws_metadata_source(&google, directory.path());
+        account["credential_source"][source_field.0] = source_field.1;
+
+        let error = auth(at(&google))
+            .login(Some(account.to_string()), Some("p".into()))
+            .await
+            .unwrap_err();
+
+        let failure = failure(error);
+        let expected = if cfg!(feature = "fips") {
+            fips
+        } else {
+            standard
+        };
+        assert_eq!((failure.exception, failure.message.as_str()), expected);
+        assert!(google.sent_to("/token").is_empty());
     }
 
     #[rstest]

@@ -70,15 +70,22 @@ pub(crate) fn sdk_impersonates_at(url: &str) -> bool {
     impersonation::sdk_calls(url)
 }
 
-/// `source` impersonating the service account at `url`, an endpoint Google's Rust SDK would not
-/// call, for `lifetime_seconds` when the account sets it.
+/// `source` impersonating the service account at `url` as google-auth does, through `delegates`
+/// and for `lifetime_seconds` when the account sets them.
 pub(crate) fn impersonated_at(
     source: Arc<dyn GcpTokenSource>,
     url: &str,
+    delegates: Option<Vec<String>>,
     lifetime_seconds: Option<u64>,
     environment: Arc<dyn GoogleEnvironment>,
 ) -> Arc<dyn GcpTokenSource> {
     Arc::new(token::Compat(Arc::new(
-        impersonation::CustomImpersonation::new(source, url, lifetime_seconds, environment),
+        impersonation::CustomImpersonation::new(
+            source,
+            url,
+            delegates,
+            lifetime_seconds,
+            environment,
+        ),
     )))
 }

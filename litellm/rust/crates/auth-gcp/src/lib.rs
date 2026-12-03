@@ -5,6 +5,8 @@ pub mod google;
 mod identity;
 #[cfg(feature = "google-sdk")]
 mod sdk;
+#[cfg(test)]
+mod test_support;
 pub mod vertex;
 
 pub use auth::{VertexAuth, VertexEnvironment};

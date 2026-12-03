@@ -415,6 +415,16 @@ async fn profile_provider(
     ))
 }
 
+/// The region botocore's default chain finds: `AWS_REGION`, then `AWS_DEFAULT_REGION`, then the
+/// profile, then the instance metadata server.
+pub async fn default_chain_region() -> Option<String> {
+    aws_config::default_provider::region::DefaultRegionChain::builder()
+        .build()
+        .region()
+        .await
+        .map(|region| region.to_string())
+}
+
 impl AwsAuthService {
     pub async fn resolve_credentials(
         &self,

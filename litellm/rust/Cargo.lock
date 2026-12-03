@@ -4254,6 +4254,7 @@ dependencies = [
  "litellm-at-rest",
  "litellm-auth",
  "litellm-auth-aws",
+ "litellm-auth-gcp",
  "litellm-auth-store",
  "litellm-cache-redis",
  "litellm-cache-response",

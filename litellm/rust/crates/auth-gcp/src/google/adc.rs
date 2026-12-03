@@ -21,7 +21,7 @@ use crate::{GcpTokenSource, identity::SdkCredentials};
 
 const MISSING_CREDENTIALS: &str = "No application default credentials were found. Set GOOGLE_APPLICATION_CREDENTIALS or run `gcloud auth application-default login`.";
 const CLOUD_RESOURCE_MANAGER: &str = "https://cloudresourcemanager.{universe_domain}/v1/projects/";
-const DEFAULT_UNIVERSE_DOMAIN: &str = "googleapis.com";
+pub(crate) const DEFAULT_UNIVERSE_DOMAIN: &str = "googleapis.com";
 
 /// An application default credentials file, and whether it is gcloud's own, whose project
 /// `gcloud config` names when the file does not.

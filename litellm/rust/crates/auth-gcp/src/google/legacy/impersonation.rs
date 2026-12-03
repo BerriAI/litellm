@@ -74,6 +74,7 @@ struct Generated {
 pub(super) struct CustomImpersonation {
     source: Arc<dyn GcpTokenSource>,
     url: String,
+    delegates: Option<Vec<String>>,
     lifetime_seconds: u64,
     held: HeldToken,
     environment: Arc<dyn GoogleEnvironment>,
@@ -83,12 +84,14 @@ impl CustomImpersonation {
     pub(super) fn new(
         source: Arc<dyn GcpTokenSource>,
         url: &str,
+        delegates: Option<Vec<String>>,
         lifetime_seconds: Option<u64>,
         environment: Arc<dyn GoogleEnvironment>,
     ) -> Self {
         Self {
             source,
             url: url.to_owned(),
+            delegates,
             lifetime_seconds: lifetime_seconds.unwrap_or(DEFAULT_LIFETIME_SECONDS),
             held: HeldToken::default(),
             environment,
@@ -116,7 +119,7 @@ impl CustomImpersonation {
             .post(&self.url)
             .bearer_auth(bearer.expose())
             .json(&GenerateAccessToken {
-                delegates: None,
+                delegates: self.delegates.clone(),
                 scope: [CLOUD_PLATFORM_SCOPE],
                 lifetime: format!("{}s", self.lifetime_seconds),
             })

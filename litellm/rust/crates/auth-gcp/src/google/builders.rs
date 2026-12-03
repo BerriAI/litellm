@@ -16,7 +16,7 @@ use rsa::{
 use serde_json::Value;
 
 use super::{
-    bounded_file_source,
+    aws_source, bounded_file_source,
     credentials::{ExternalAccountInfo, ServiceAccountInfo, target_principal},
     environment::GoogleEnvironment,
     failure::{GoogleLoginFailure, PythonException, UNLOADABLE_CREDENTIALS},
@@ -104,6 +104,7 @@ pub(crate) fn build_sts_exchange(
         false => Ok(legacy::impersonated_at(
             build(SdkCredentials::Programmatic(builder), unusable)?,
             url,
+            None,
             info.service_account_impersonation
                 .as_ref()
                 .and_then(|options| options.token_lifetime_seconds),
@@ -164,7 +165,8 @@ fn with_pkcs8_private_key(info: &ServiceAccountInfo) -> SdkJson {
 
 /// An external account as Python's `_credentials_from_json` builds it from `vertex_credentials`
 /// (`explicit`) or google-auth's `default()` builds it from a file: the backwards-compat
-/// certificate and executable sources, a file source read bounded, else Google's Rust SDK.
+/// certificate and executable sources, a file source read bounded, an AWS source signed by
+/// LiteLLM in the fips build, else Google's Rust SDK.
 /// LiteLLM's explicit AWS login is [`explicit_aws`].
 pub(crate) fn external_account(
     info: &ExternalAccountInfo,
@@ -192,6 +194,9 @@ pub(crate) fn external_account(
     }
     match bounded_file_source::subject_file(info) {
         Some(path) => bounded_file_source::load(info, path, environment, unusable),
-        None => build(SdkCredentials::ExternalAccount(info.sdk.clone()), unusable),
+        None => match aws_source::parse_signed_source(&info.sdk) {
+            Some(source) => aws_source::load(info, source, environment, unusable),
+            None => build(SdkCredentials::ExternalAccount(info.sdk.clone()), unusable),
+        },
     }
 }
