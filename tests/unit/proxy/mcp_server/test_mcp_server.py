@@ -459,6 +459,58 @@ async def test_streamable_http_mcp_handler_mock():
         mock_session_manager_stateful.handle_request.assert_not_called()
 
 
+async def _call_streamable_get(standalone_sse_enabled: bool) -> tuple[AsyncMock, AsyncMock, AsyncMock]:
+    stateless = AsyncMock()
+    stateful = AsyncMock()
+    send = AsyncMock()
+    scope = {
+        "type": "http",
+        "method": "GET",
+        "path": "/mcp",
+        "headers": [(b"accept", b"text/event-stream")],
+        "query_string": b"",
+        "server": ("localhost", 8000),
+        "scheme": "http",
+    }
+    with (
+        patch("litellm.proxy.mcp_server.server._SESSION_MANAGERS_INITIALIZED", True),
+        patch("litellm.proxy.mcp_server.server.session_manager_stateless", stateless),
+        patch("litellm.proxy.mcp_server.server.session_manager_stateful", stateful),
+        patch(
+            "litellm.proxy.mcp_server.server.extract_mcp_auth_context",
+            AsyncMock(return_value=(None, None, None, {}, {}, {})),
+        ),
+        patch("litellm.proxy.mcp_server.server.set_auth_context"),
+        patch("litellm.proxy.mcp_server.server.MCP_STANDALONE_SSE_ENABLED", standalone_sse_enabled),
+    ):
+        from litellm.proxy.mcp_server.server import handle_streamable_http_mcp
+
+        await handle_streamable_http_mcp(scope, AsyncMock(), send)
+    return stateless, stateful, send
+
+
+@pytest.mark.asyncio
+async def test_disabled_standalone_sse_refuses_the_get_stream():
+    stateless, stateful, send = await _call_streamable_get(standalone_sse_enabled=False)
+
+    starts: Final = [c.args[0] for c in send.await_args_list if c.args[0]["type"] == "http.response.start"]
+    assert [start["status"] for start in starts] == [405]
+    assert (b"allow", b"POST, DELETE") in starts[0]["headers"]
+    stateless.handle_request.assert_not_called()
+    stateful.handle_request.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_enabled_standalone_sse_still_serves_the_get_stream():
+    stateless, stateful, send = await _call_streamable_get(standalone_sse_enabled=True)
+
+    assert stateless.handle_request.await_count + stateful.handle_request.await_count == 1
+    assert not any(
+        call.args[0].get("type") == "http.response.start" and call.args[0].get("status") == 405
+        for call in send.await_args_list
+    )
+
+
 @pytest.mark.asyncio
 async def test_sse_mcp_handler_mock():
     """Test the SSE MCP handler functionality"""

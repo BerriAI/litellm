@@ -283,6 +283,10 @@ MCP_MAX_SSE_EVENT_SIZE_BYTES: Final = get_env_int_in_range(
     "LITELLM_MCP_MAX_SSE_EVENT_SIZE_BYTES", 64 * 1024 * 1024, 1, sys.maxsize
 )
 MCP_TOOL_LISTING_TIMEOUT: Final = get_env_float("LITELLM_MCP_TOOL_LISTING_TIMEOUT", 30.0)
+# "false" answers GET on a Streamable HTTP MCP route with 405, so clients on MCP revisions before
+# 2026-07-28 do not hold a standalone server-to-client stream for each server they mount. Those
+# clients then receive no list_changed notifications.
+MCP_STANDALONE_SSE_ENABLED: Final = os.getenv("LITELLM_MCP_STANDALONE_SSE", "true").lower() == "true"
 MCP_UPSTREAM_RATE_LIMIT_MAX_RETRIES: Final = get_env_int("LITELLM_MCP_UPSTREAM_RATE_LIMIT_MAX_RETRIES", 3)
 MCP_UPSTREAM_RATE_LIMIT_BASE_DELAY_SECONDS: Final = get_env_float(
     "LITELLM_MCP_UPSTREAM_RATE_LIMIT_BASE_DELAY_SECONDS", 0.5
