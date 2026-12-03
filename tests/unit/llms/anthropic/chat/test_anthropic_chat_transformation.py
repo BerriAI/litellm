@@ -11020,6 +11020,16 @@ def test_map_openai_params_drops_clear_thinking_edit_exactly_when_thinking_is(
         pytest.param({"thinking": {"type": "adaptive"}, "max_tokens": 1000}, False, id="litellm-drops-unfit-thinking"),
         pytest.param({"reasoning_effort": "none"}, True, id="client-reasoning-effort-none"),
         pytest.param({"reasoning_effort": {"effort": "none"}}, True, id="client-reasoning-effort-dict-none"),
+        pytest.param(
+            {"thinking": {"type": "enabled", "budget_tokens": 2048}, "reasoning_effort": "none"},
+            False,
+            id="effort-none-overrides-enabled-thinking",
+        ),
+        pytest.param(
+            {"thinking": {"type": "adaptive"}, "reasoning_effort": "none"},
+            False,
+            id="effort-none-overrides-adaptive-thinking",
+        ),
     ],
 )
 def test_map_openai_params_without_drop_params_keeps_the_edit_when_the_client_turned_thinking_off(

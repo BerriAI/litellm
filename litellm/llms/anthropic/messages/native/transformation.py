@@ -58,6 +58,7 @@ from ...common_utils import (
     is_claude_model_target,
     merge_anthropic_beta_headers,
     optionally_handle_anthropic_oauth,
+    requests_thinking,
     requires_native_compaction_beta,
     strip_advisor_blocks_from_messages,
     strip_encrypted_reasoning_blocks_from_anthropic_messages,
@@ -543,6 +544,7 @@ class AnthropicMessagesConfig(BaseAnthropicMessagesConfig):
         if not isinstance(reasoning_effort, str):
             return
 
+        drops_clear_thinking_edits: Final = drop_params or requests_thinking(optional_params.get("thinking"))
         if reasoning_effort == "none":
             optional_params.pop("thinking", None)
             optional_params.pop("output_config", None)
@@ -558,7 +560,7 @@ class AnthropicMessagesConfig(BaseAnthropicMessagesConfig):
             raise AnthropicError(message=str(e.message), status_code=400)
 
         if mapped_thinking is None:
-            if drop_params:
+            if drops_clear_thinking_edits:
                 self._drop_clear_thinking_edits(optional_params, model, custom_llm_provider, max_tokens)
             return
 
@@ -571,7 +573,7 @@ class AnthropicMessagesConfig(BaseAnthropicMessagesConfig):
 
         optional_params.setdefault("thinking", fitted_thinking)
         if fitted_thinking.get("type") in ("disabled", "between_tools"):
-            if drop_params:
+            if drops_clear_thinking_edits:
                 self._drop_clear_thinking_edits(optional_params, model, custom_llm_provider, max_tokens)
             return
         if AnthropicModelInfo.is_adaptive_thinking_model(model, custom_llm_provider):
