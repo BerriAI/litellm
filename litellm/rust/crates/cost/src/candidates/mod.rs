@@ -129,7 +129,7 @@ pub trait CandidateTable {
     fn contains(&self, key: &str) -> bool;
     /// `get_model_info(model, provider)`'s lookup
     fn lookup(&self, model: &str, provider: &str) -> ModelInfoLookup;
-    /// The row under exactly `key` declares a rate (`_cost_map_entry_prices_anything`)
+    /// The row under exactly `key` declares a rate (`cost_map_entry_prices_anything`)
     fn prices_anything(&self, key: &str) -> bool;
     /// What `register_model` wrote onto the row under exactly `key`
     fn registration(&self, key: &str) -> Registration;
