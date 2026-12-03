@@ -7,10 +7,12 @@ from types import MappingProxyType
 from typing import Final
 
 import httpx
-from pydantic import TypeAdapter, ValidationError
+from pydantic import BaseModel, TypeAdapter, ValidationError
+from pydantic_core import ErrorDetails
 from typing_extensions import assert_never
 
 import litellm
+from litellm.litellm_core_utils.prompt_templates.prompt_cache_breakpoint_utils import prompt_cache_breakpoint_for_wire
 from litellm.llms.base_llm.chat.transformation import BaseLLMException
 from litellm.secret_managers.main import get_secret_str
 from litellm.types.decisions import (
@@ -245,6 +247,91 @@ def with_inlined_images(
             assert_never(decision_input)
 
 
+def _message_without_breakpoints(message: OpenAIDecisionInputMessage) -> OpenAIDecisionInputMessage:
+    if isinstance(message.content, str):
+        return message
+    return message.model_copy(
+        update={"content": tuple(part.model_copy(update={"prompt_cache_breakpoint": None}) for part in message.content)}
+    )
+
+
+def without_prompt_cache_breakpoints(
+    decision_input: DecisionsIRState | DecisionsIRMessages,
+) -> DecisionsIRState | DecisionsIRMessages:
+    match decision_input:
+        case DecisionsIRState():
+            return decision_input
+        case DecisionsIRMessages():
+            return DecisionsIRMessages(
+                messages=tuple(_message_without_breakpoints(message) for message in decision_input.messages)
+            )
+        case _:
+            assert_never(decision_input)
+
+
+_RAW_ENTRIES_ADAPTER: Final[TypeAdapter[tuple[object, ...]]] = TypeAdapter(tuple[object, ...])
+_RAW_FIELDS_ADAPTER: Final[TypeAdapter[Mapping[str, object]]] = TypeAdapter(Mapping[str, object])
+
+
+def _raw_entries(value: object) -> tuple[object, ...] | None:
+    try:
+        return _RAW_ENTRIES_ADAPTER.validate_python(value)
+    except ValidationError:
+        return None
+
+
+def _raw_fields(value: object) -> Mapping[str, object] | None:
+    if isinstance(value, BaseModel):
+        return value.model_dump(exclude_none=True)
+    try:
+        return _RAW_FIELDS_ADAPTER.validate_python(value)
+    except ValidationError:
+        return None
+
+
+def _raw_part_without_breakpoint(part: object) -> object:
+    fields: Final = _raw_fields(part)
+    if fields is None:
+        return part
+    return {key: value for key, value in fields.items() if key != "prompt_cache_breakpoint"}
+
+
+def _raw_part_with_readable_breakpoint(part: object) -> object:
+    fields: Final = _raw_fields(part)
+    marker: Final = None if fields is None else fields.get("prompt_cache_breakpoint")
+    if fields is None or marker is None:
+        return part
+    marker_fields: Final = _raw_fields(marker)
+    readable: Final = prompt_cache_breakpoint_for_wire(
+        marker if marker_fields is None else marker_fields, drop_params=True
+    )
+    without_breakpoint: Final = {key: value for key, value in fields.items() if key != "prompt_cache_breakpoint"}
+    return without_breakpoint if readable is None else {**without_breakpoint, "prompt_cache_breakpoint": readable}
+
+
+def _raw_message_with_parts(message: object, raw_part: Callable[[object], object]) -> object:
+    fields: Final = _raw_fields(message)
+    parts: Final = None if fields is None else _raw_entries(fields.get("content"))
+    if fields is None or parts is None:
+        return message
+    return {**fields, "content": tuple(map(raw_part, parts))}
+
+
+def _raw_input_with_parts(decision_input: object, raw_part: Callable[[object], object]) -> object:
+    messages: Final = _raw_entries(decision_input)
+    if messages is None:
+        return decision_input
+    return tuple(_raw_message_with_parts(message, raw_part) for message in messages)
+
+
+def without_raw_prompt_cache_breakpoints(decision_input: object) -> object:
+    return _raw_input_with_parts(decision_input, _raw_part_without_breakpoint)
+
+
+def with_readable_raw_prompt_cache_breakpoints(decision_input: object) -> object:
+    return _raw_input_with_parts(decision_input, _raw_part_with_readable_breakpoint)
+
+
 def _message_texts(message: OpenAIDecisionInputMessage) -> tuple[str, ...]:
     if isinstance(message.content, str):
         return (message.content,)
@@ -398,12 +485,14 @@ def _ir_answer(question: DecisionsIRQuestion, answer: DecisionAnswer | None) -> 
 
 
 def systemone_response_to_ir(response: DecisionsResponse, request: DecisionsIRRequest) -> DecisionsIRResponse:
-    usage: Final = response.usage or DecisionsUsage()
+    usage: Final = response.usage
     keyed_questions: Final = zip(systemone_keys(request.questions), request.questions, strict=True)
     return DecisionsIRResponse(
         model=response.model,
         answers=tuple(_ir_answer(question, response.answers.get(key)) for key, question in keyed_questions),
-        usage=DecisionsIRUsage(
+        usage=None
+        if usage is None
+        else DecisionsIRUsage(
             input_tokens=usage.input_tokens,
             output_tokens=usage.output_tokens,
             cached_tokens=usage.cached_tokens,
@@ -412,6 +501,19 @@ def systemone_response_to_ir(response: DecisionsResponse, request: DecisionsIRRe
         ),
         extra=MappingProxyType(response.model_extra or {}),
     )
+
+
+def _validation_detail(detail: ErrorDetails) -> str:
+    location: Final = ".".join(str(part) for part in detail["loc"])
+    return f"{location}: {detail['msg']}" if location else detail["msg"]
+
+
+def _validation_summary(error: ValidationError) -> str:
+    return "; ".join(_validation_detail(detail) for detail in error.errors(include_url=False, include_input=False))
+
+
+class DecisionsResponseValidationError(BaseLLMException):
+    pass
 
 
 def _lacks_confidence(answer: DecisionsIRAnswer) -> bool:
@@ -468,7 +570,9 @@ def ir_to_systemone_response(response: DecisionsIRResponse, request: DecisionsIR
             **response.extra,
             "model": response.model,
             "answers": {key: answer for key, answer in keyed_answers if answer is not None},
-            "usage": DecisionsUsage.model_validate(
+            "usage": None
+            if response.usage is None
+            else DecisionsUsage.model_validate(
                 {
                     **response.usage.extra,
                     "input_tokens": response.usage.input_tokens,
@@ -490,7 +594,7 @@ def _is_decisions_model(model: str, custom_llm_provider: str) -> bool:
 
 
 def usage_reported_cost(response: DecisionsIRResponse) -> float | None:
-    cost: Final = response.usage.extra.get("cost")
+    cost: Final = response.usage.extra.get("cost") if response.usage is not None else None
     if not isinstance(cost, (int, float)):
         return None
     return float(cost)
@@ -502,6 +606,8 @@ class BaseDecisionsConfig(ABC):
     api_base_env: tuple[str, ...] = ()
     api_key_required: bool = True
     supports_safety_identifier: bool = False
+    supports_prompt_cache: bool = False
+    supports_developer_and_system_messages: bool = False
     supports_images: bool = False
     supports_json_input: bool = False
     max_images: int | None = None
@@ -535,7 +641,11 @@ class BaseDecisionsConfig(ABC):
     def resolve_api_key(self, api_key: str | None) -> str | None:
         return api_key or self._first_secret(self.api_key_env)
 
+    def validate_client_connection(self, api_base: str | None, api_key: str | None) -> None:
+        return
+
     def resolve_connection(self, api_base: str | None, api_key: str | None) -> tuple[str | None, str | None]:
+        self.validate_client_connection(api_base, api_key)
         return self.resolve_api_base(api_base), self.resolve_api_key(api_key)
 
     def resolve_credential(
@@ -654,12 +764,13 @@ class BaseDecisionsConfig(ABC):
         try:
             response: Final = self.parse_response(payload, request)
         except ValidationError as error:
-            raise BaseLLMException(
+            raise DecisionsResponseValidationError(
                 status_code=500,
-                message=f"Decisions provider '{custom_llm_provider}' returned an unexpected response: {error}",
+                message=f"Decisions provider '{custom_llm_provider}' returned an unexpected response: "
+                f"{error.title} {_validation_summary(error)}",
             ) from error
         if not self.confidence_optional and any(_lacks_confidence(answer) for answer in response.answers):
-            raise BaseLLMException(
+            raise DecisionsResponseValidationError(
                 status_code=500,
                 message=f"Decisions provider '{custom_llm_provider}' returned an unexpected response: "
                 "a choice or score answer has no confidence",
