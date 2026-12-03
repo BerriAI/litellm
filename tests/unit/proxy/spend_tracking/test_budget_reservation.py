@@ -3122,3 +3122,17 @@ def test_each_held_entry_adjusts_its_counter_by_its_settled_cost_less_its_hold(
     adjustments: Final = counter_settlement_adjustments({"reserved_cost": 2.0, "entries": entries}, actual_cost)
 
     assert dict(adjustments) == {_SETTLED_KEY: expected}
+
+
+@pytest.mark.parametrize(
+    "reservation",
+    [
+        pytest.param({"reserved_cost": 2.0}, id="no_entries"),
+        pytest.param({"reserved_cost": 2.0, "entries": None}, id="null_entries"),
+        pytest.param({"reserved_cost": 2.0, "entries": {"counter_key": _SETTLED_KEY}}, id="a_mapping_of_entries"),
+        pytest.param({"reserved_cost": 2.0, "entries": _SETTLED_KEY}, id="a_string_of_entries"),
+        pytest.param({"reserved_cost": 2.0, "entries": 5}, id="a_number_of_entries"),
+    ],
+)
+def test_entries_that_are_not_a_list_adjust_no_counter(reservation: Mapping[str, object]) -> None:
+    assert dict(counter_settlement_adjustments(reservation, 3.5)) == {}
