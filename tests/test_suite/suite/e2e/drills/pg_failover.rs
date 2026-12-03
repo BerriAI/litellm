@@ -71,6 +71,8 @@ async fn pg_failover_under_load_meets_the_frozen_rto_and_rpo() {
 /// How long a call admitted just before the closure may still be served.
 const IN_FLIGHT_GRACE: Duration = Duration::from_millis(500);
 const LOCAL_WARMUP: Duration = Duration::from_secs(3);
+/// How long a gateway under the load of a full run may take to answer its first healthy sample.
+const FIRST_HEALTHY: Duration = Duration::from_secs(60);
 /// How long a billed call may wait for a database connection before it is refused; the gateway of
 /// the local drill is configured with it (`postgres.pools.acquire_timeout`).
 const ACQUIRE_TIMEOUT: Duration = Duration::from_secs(2);
@@ -118,6 +120,12 @@ async fn pg_outage_on_a_case_database_refuses_billed_calls_and_recovers_with_the
     .await;
     let sampling_started = Instant::now();
     let sampler = Sampler::start(gateway.port(), gateway.key());
+    // The warm-up counts from the first healthy sample: a gateway that is still starting under the
+    // load of a full run answers its first rounds with a failure that is not the outage.
+    wait_until("the first healthy sample", FIRST_HEALTHY, || {
+        sampler.rows().iter().any(TimelineRow::healthy)
+    })
+    .await;
     tokio::time::sleep(LOCAL_WARMUP).await;
 
     let (closed, terminated) = gateway.db().close_to_new_connections().await.unwrap();
@@ -155,7 +163,13 @@ async fn pg_outage_on_a_case_database_refuses_billed_calls_and_recovers_with_the
     })
     .await;
     let (rows, acked, served) = sampler.finish().await;
-    assert_outage_within(&rows, LOCAL_WARMUP, LOCAL_BOUND);
+    let warmed = rows.iter().position(TimelineRow::healthy).unwrap();
+    let warm_rows = &rows[warmed..];
+    assert_outage_within(
+        warm_rows,
+        Duration::from_millis(warm_rows[0].at_ms) + LOCAL_WARMUP,
+        LOCAL_BOUND,
+    );
     let judged_from_ms = closed_ms + u64::try_from(IN_FLIGHT_GRACE.as_millis()).unwrap_or(u64::MAX);
     let served_while_closed: Vec<u64> = served
         .iter()

@@ -56,6 +56,14 @@ use crate::support::bounded;
 
 const UPSTREAM: &str = "gpt-4o";
 
+/// The output cap of every assistants run: a phase is bounded by it, and the usage the stub settles
+/// over two phases (up to 1200 in, 700 out) stays within the operation's bound, so no settlement
+/// is a contract overage that pauses the deployment for hard budgets.
+const RUN_COMPLETION_CAP: u64 = 1_000;
+
+/// The input size of a background interaction, which bounds the usage the stub settles.
+const INTERACTION_INPUT_BYTES: usize = 100;
+
 fn dec(text: &str) -> Decimal {
     text.parse().unwrap()
 }
@@ -259,19 +267,16 @@ fn outputs() -> assistants::SubmitToolOutputsRequest {
     .unwrap()
 }
 
+/// A background interaction whose admitted bound (one token per input byte) covers the stub's settled
+/// usage: usage settled beyond the bound is a contract overage that pauses the deployment for hard
+/// budgets, which would make every later admission of the world depend on the pause refresh.
 fn background(extra: Value) -> interactions::CreateRequest {
-    let mut body = json!({ "model": MODEL, "input": "hello", "background": true });
+    let mut body =
+        json!({ "model": MODEL, "input": "x".repeat(INTERACTION_INPUT_BYTES), "background": true });
     body.as_object_mut()
         .unwrap()
         .extend(extra.as_object().unwrap().clone());
     serde_json::from_value(body).unwrap()
-}
-
-/// A background interaction whose admitted bound (one token per input byte) covers `tokens` of
-/// input: usage settled beyond the bound is a contract overage that pauses the deployment for hard
-/// budgets, which is not what the cases using it are about.
-fn background_covering(tokens: usize) -> interactions::CreateRequest {
-    background(json!({ "input": "x".repeat(tokens) }))
 }
 
 impl Runs {
@@ -727,7 +732,7 @@ async fn assistants_run_without_max_completion_tokens_is_refused_under_hard_budg
                 &owner,
                 rid(),
                 thread.as_str(),
-                run_body(&assistant, Some(100)),
+                run_body(&assistant, Some(RUN_COMPLETION_CAP)),
             )
             .await
             .unwrap();
@@ -737,7 +742,7 @@ async fn assistants_run_without_max_completion_tokens_is_refused_under_hard_budg
         assert_eq!(sent.assistant_id, "prov-assistant");
         assert_eq!(
             sent.max_completion_tokens,
-            Some(100),
+            Some(RUN_COMPLETION_CAP),
             "the cap goes upstream"
         );
         no_provider_id(&made);
@@ -764,9 +769,9 @@ async fn assistants_run_stream_true_is_refused_before_anything_is_reserved() {
         let r = runs_world("run_stream", hard("100"), None).await;
         let owner = r.w.owner().await;
         let (thread, assistant) = r.thread_and_assistant(&owner).await;
-        let mut streaming = run_body(&assistant, Some(100));
+        let mut streaming = run_body(&assistant, Some(RUN_COMPLETION_CAP));
         streaming.stream = Some(true);
-        let mut inline = run_body(&assistant, Some(100));
+        let mut inline = run_body(&assistant, Some(RUN_COMPLETION_CAP));
         inline.thread = Some(json!({ "messages": [] }));
         for (name, body) in [("stream", streaming), ("thread", inline)] {
             let error = r
@@ -798,7 +803,7 @@ async fn parked_run(
             owner,
             rid(),
             thread.as_str(),
-            run_body(&assistant, Some(100)),
+            run_body(&assistant, Some(RUN_COMPLETION_CAP)),
         )
         .await
         .unwrap();
@@ -836,7 +841,7 @@ async fn requires_action_parks_the_run_and_keeps_its_operation_open() {
                 &owner,
                 rid(),
                 thread.as_str(),
-                run_body(&assistant, Some(100)),
+                run_body(&assistant, Some(RUN_COMPLETION_CAP)),
             )
             .await
             .unwrap();
@@ -1052,7 +1057,7 @@ async fn the_wait_ends_at_the_smaller_of_the_ttl_and_the_providers_expiry() {
                     &owner,
                     rid(),
                     thread.as_str(),
-                    run_body(&assistant, Some(100)),
+                    run_body(&assistant, Some(RUN_COMPLETION_CAP)),
                 )
                 .await
                 .unwrap();
@@ -1213,7 +1218,7 @@ async fn tool_outputs_take_exactly_call_ids_and_text() {
                 &owner,
                 rid(),
                 thread.as_str(),
-                run_body(&assistant, Some(100)),
+                run_body(&assistant, Some(RUN_COMPLETION_CAP)),
             )
             .await
             .unwrap();
@@ -1258,7 +1263,7 @@ async fn assistants_run_entry_points_enforce_ownership_with_one_answer() {
                 &owner,
                 rid(),
                 thread.as_str(),
-                run_body(&assistant, Some(100)),
+                run_body(&assistant, Some(RUN_COMPLETION_CAP)),
             )
             .await
             .unwrap();
@@ -1269,7 +1274,12 @@ async fn assistants_run_entry_points_enforce_ownership_with_one_answer() {
         for (who, name) in [(&peer, "peer"), (&other, "other team")] {
             let errors = [
                 r.assistants
-                    .create(who, rid(), thread.as_str(), run_body(&assistant, Some(100)))
+                    .create(
+                        who,
+                        rid(),
+                        thread.as_str(),
+                        run_body(&assistant, Some(RUN_COMPLETION_CAP)),
+                    )
                     .await
                     .unwrap_err(),
                 r.assistants
@@ -1331,7 +1341,7 @@ async fn a_failed_run_shows_no_provider_text_and_settles_on_its_usage() {
                 &owner,
                 rid(),
                 thread.as_str(),
-                run_body(&assistant, Some(100)),
+                run_body(&assistant, Some(RUN_COMPLETION_CAP)),
             )
             .await
             .unwrap();
@@ -1357,7 +1367,7 @@ async fn a_failed_run_shows_no_provider_text_and_settles_on_its_usage() {
                 &owner,
                 rid(),
                 thread.as_str(),
-                run_body(&assistant, Some(100)),
+                run_body(&assistant, Some(RUN_COMPLETION_CAP)),
             )
             .await
             .unwrap();
@@ -1431,7 +1441,11 @@ async fn interactions_background_requires_action_is_terminal_with_usage() {
         for status in ["requires_action", "completed"] {
             let made = r
                 .interactions
-                .create(&owner, rid(), background_covering(1000))
+                .create(
+                    &owner,
+                    rid(),
+                    background(json!({ "input": "x".repeat(1000) })),
+                )
                 .await
                 .unwrap();
             locked(&r.stub.interaction_polls).push_back(interaction(status, Some(&usage)));
@@ -1449,7 +1463,11 @@ async fn interactions_background_requires_action_is_terminal_with_usage() {
 
         let silent = r
             .interactions
-            .create(&owner, rid(), background_covering(1000))
+            .create(
+                &owner,
+                rid(),
+                background(json!({ "input": "x".repeat(1000) })),
+            )
             .await
             .unwrap();
         locked(&r.stub.interaction_polls).push_back(interaction("completed", None));
@@ -1472,7 +1490,7 @@ async fn interactions_get_and_delete_are_not_billed() {
         let usage = locked(&r.stub.usage).clone();
         let made = r
             .interactions
-            .create(&owner, rid(), background_covering(100))
+            .create(&owner, rid(), background(json!({})))
             .await
             .unwrap();
         locked(&r.stub.interaction_polls).push_back(interaction("completed", Some(&usage)));
@@ -1513,7 +1531,7 @@ async fn interactions_get_and_delete_are_not_billed() {
 
         let running = r
             .interactions
-            .create(&owner, rid(), background_covering(100))
+            .create(&owner, rid(), background(json!({})))
             .await
             .unwrap();
         let busy = r
@@ -1649,7 +1667,7 @@ async fn derived_jobs_are_judged_against_the_deployment_as_it_is_now() {
                 &owner,
                 rid(),
                 thread.as_str(),
-                run_body(&assistant, Some(100)),
+                run_body(&assistant, Some(RUN_COMPLETION_CAP)),
             )
             .await
             .unwrap();
@@ -1802,7 +1820,7 @@ async fn a_run_cancelled_before_it_waited_and_ended_without_usage_stays_unsettle
                 &owner,
                 rid(),
                 thread.as_str(),
-                run_body(&assistant, Some(100)),
+                run_body(&assistant, Some(RUN_COMPLETION_CAP)),
             )
             .await
             .unwrap();
@@ -1961,7 +1979,11 @@ async fn streamed(
 ) -> Result<CallResponse<AssistantsRunCreate>, AppError> {
     let start = r
         .assistants
-        .stream_start(owner, thread.as_str(), stream_body(assistant, 100))
+        .stream_start(
+            owner,
+            thread.as_str(),
+            stream_body(assistant, RUN_COMPLETION_CAP),
+        )
         .await?;
     r.w.rig
         .pipeline::<AssistantsRunCreate>()
