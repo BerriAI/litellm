@@ -3,6 +3,23 @@
   "title": "LiteLLM connected-app v1 capability",
   "$ref": "#/$defs/Capability",
   "x-feature-flag": {"key":"general_settings.enable_connected_apps","default":false},
+  "x-nonce-retry": {
+    "max_retries": 1,
+    "error": "use_dpop_nonce",
+    "nonce_header": "DPoP-Nonce",
+    "resource": {
+      "admission_header": {"name":"x-litellm-connected-app-admission","value":"denied"},
+      "challenge_header": {"name":"WWW-Authenticate","scheme":"DPoP"},
+      "strip_downstream_headers": ["x-litellm-connected-app-admission","DPoP-Nonce"],
+      "strip_downstream_www_authenticate_schemes": ["DPoP"],
+      "fresh_credentials": ["proof"]
+    },
+    "client_authenticated_protocol": {
+      "endpoints": ["verify","token","revoke"],
+      "http_status": 400,
+      "fresh_credentials": ["proof","assertion"]
+    }
+  },
   "x-credential-prefixes": {"client_id":"llmca_client_","code":"llmca_code_","access_token":"llmca_at_","refresh_token":"llmca_rt_"},
   "x-limits-seconds": {
     "authorization_code": 60,

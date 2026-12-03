@@ -44,6 +44,26 @@ def test_connected_capability_has_exact_data_plane_authority():
     assert _CONTRACT["x-feature-flag"] == {"key": "general_settings.enable_connected_apps", "default": False}
 
 
+def test_nonce_retry_requires_an_unforgeable_pre_dispatch_resource_marker():
+    assert _CONTRACT["x-nonce-retry"] == {
+        "max_retries": 1,
+        "error": "use_dpop_nonce",
+        "nonce_header": "DPoP-Nonce",
+        "resource": {
+            "admission_header": {"name": "x-litellm-connected-app-admission", "value": "denied"},
+            "challenge_header": {"name": "WWW-Authenticate", "scheme": "DPoP"},
+            "strip_downstream_headers": ["x-litellm-connected-app-admission", "DPoP-Nonce"],
+            "strip_downstream_www_authenticate_schemes": ["DPoP"],
+            "fresh_credentials": ["proof"],
+        },
+        "client_authenticated_protocol": {
+            "endpoints": ["verify", "token", "revoke"],
+            "http_status": 400,
+            "fresh_credentials": ["proof", "assertion"],
+        },
+    }
+
+
 @pytest.mark.parametrize(
     ("context_kind", "team_id", "team_incarnation_id", "valid"),
     [

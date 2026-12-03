@@ -96,11 +96,17 @@ proofs, 401 for invalid client authentication, 503 for unavailable authority). R
 | Nonce needed | `WWW-Authenticate: DPoP error="use_dpop_nonce", algs="ES256"` and `DPoP-Nonce: <nonce>`, `use_dpop_nonce` |
 | Scope denial | `WWW-Authenticate: DPoP error="insufficient_scope", scope="<required scope>"`, `gateway_permission_denied` |
 
-Nonces are optional in v1. A client-authenticated endpoint that requires one returns 400 with OAuth error
-`use_dpop_nonce` and `DPoP-Nonce`. Preserve both challenge headers through skill archives and RPC wrappers.
-Retry once with a new proof and assertion if applicable, only for a trusted, explicit pre-dispatch nonce
-challenge. Do not reissue paid or mutating operations after ambiguous outcomes. Provider/tool failures after
-admission retain their resource protocol and cannot act as a trusted DPoP nonce challenge.
+Nonces are optional in v1. A client-authenticated protocol endpoint that requires one returns 400 with OAuth
+error `use_dpop_nonce` and `DPoP-Nonce`. The client may retry that explicit challenge once with both a fresh
+proof and a fresh assertion.
+
+On connected resource requests, only Gateway admission failures before dispatch carry
+`x-litellm-connected-app-admission: denied`. Before relaying downstream/provider responses, the Gateway
+strips this reserved header, `DPoP-Nonce`, and any DPoP challenges in `WWW-Authenticate`, regardless of
+header name or authentication scheme casing. Preserve genuine Gateway admission markers and challenges
+through skill archives and RPC wrappers. Retry a resource request at most once with a fresh proof and only
+when the response carries the Gateway admission marker, an explicit `use_dpop_nonce` DPoP challenge, and
+`DPoP-Nonce`. Do not reissue paid or mutating operations after ambiguous outcomes.
 
 ## Resource request and result shapes
 
