@@ -120,7 +120,7 @@ fn manifest_names() -> BTreeSet<String> {
 }
 
 #[test]
-fn every_legacy_guardrail_name_is_accounted_for() {
+pub(crate) fn every_legacy_guardrail_name_is_accounted_for() {
     let registered = manifest_names();
     let listed: BTreeSet<String> = not_implemented()
         .not_implemented

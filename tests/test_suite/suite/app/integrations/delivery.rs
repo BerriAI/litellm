@@ -66,23 +66,23 @@ use zeroize::Zeroizing;
 
 use crate::support::{bounded, capture_logs};
 
-pub(super) const WIDE: BatchPolicy = BatchPolicy {
+pub(crate) const WIDE: BatchPolicy = BatchPolicy {
     max_events: 512,
     max_bytes: 4 * 1024 * 1024,
     max_linger: Duration::ZERO,
 };
 
-pub(super) type Worker = DeliveryWorker<PgEventLog, PgIntegrations, PgIntegrations, PgIntegrations>;
+pub(crate) type Worker = DeliveryWorker<PgEventLog, PgIntegrations, PgIntegrations, PgIntegrations>;
 
-pub(super) struct ManualClock(AtomicI64);
+pub(crate) struct ManualClock(AtomicI64);
 
 impl ManualClock {
-    pub(super) fn new() -> Arc<ManualClock> {
+    pub(crate) fn new() -> Arc<ManualClock> {
         let start = Timestamp::now() + SignedDuration::from_secs(5);
         Arc::new(ManualClock(AtomicI64::new(start.as_microsecond())))
     }
 
-    pub(super) fn advance(&self, secs: i64) {
+    pub(crate) fn advance(&self, secs: i64) {
         self.0.fetch_add(secs * 1_000_000, Ordering::SeqCst);
     }
 }
@@ -94,14 +94,14 @@ impl Clock for ManualClock {
 }
 
 /// Model time that runs `factor` times faster than the wall clock.
-pub(super) struct ScaledClock {
+pub(crate) struct ScaledClock {
     base: Timestamp,
     started: Instant,
     factor: u32,
 }
 
 impl ScaledClock {
-    pub(super) fn new(factor: u32) -> Arc<ScaledClock> {
+    pub(crate) fn new(factor: u32) -> Arc<ScaledClock> {
         Arc::new(ScaledClock {
             base: Timestamp::now() + SignedDuration::from_secs(5),
             started: Instant::now(),
@@ -119,9 +119,9 @@ impl Clock for ScaledClock {
 
 #[derive(Default)]
 pub(in crate::app) struct Recorder {
-    pub(super) outcomes: Mutex<Vec<DeliveryOutcome>>,
-    pub(super) dlq: AtomicU32,
-    pub(super) deferred: Mutex<Vec<(String, u64)>>,
+    pub(crate) outcomes: Mutex<Vec<DeliveryOutcome>>,
+    pub(crate) dlq: AtomicU32,
+    pub(crate) deferred: Mutex<Vec<(String, u64)>>,
 }
 
 impl Recorder {
@@ -206,7 +206,7 @@ impl ServiceMetrics for Recorder {
     fn session_summary_write_failed(&self) {}
 }
 
-pub(super) struct NoSecrets;
+pub(crate) struct NoSecrets;
 
 impl IntegrationSecrets for NoSecrets {
     fn authorize<'a>(
@@ -224,7 +224,7 @@ impl IntegrationSecrets for NoSecrets {
     }
 }
 
-pub(super) struct AllEntitled;
+pub(crate) struct AllEntitled;
 
 impl DeliveryEntitlement for AllEntitled {
     fn entitled(&self, _feature: FeatureId, _scope_key: &str) -> bool {
@@ -232,7 +232,7 @@ impl DeliveryEntitlement for AllEntitled {
     }
 }
 
-pub(super) struct FixedToken(&'static str);
+pub(crate) struct FixedToken(&'static str);
 
 impl IntegrationSecrets for FixedToken {
     fn authorize<'a>(
@@ -252,24 +252,24 @@ impl IntegrationSecrets for FixedToken {
 }
 
 /// What a test varies about the worker it starts.
-pub(super) struct Rig {
-    pub(super) driver: FakeDestinationDriver,
+pub(crate) struct Rig {
+    pub(crate) driver: FakeDestinationDriver,
     clock: Arc<dyn Clock>,
     internal: Vec<Arc<dyn InternalConsumer>>,
     metrics: Arc<dyn ServiceMetrics>,
     secrets: Arc<dyn IntegrationSecrets>,
     entitlement: Arc<dyn DeliveryEntitlement>,
-    pub(super) renew_every: Duration,
-    pub(super) round_budget: Duration,
-    pub(super) loopback_for_every_scope: bool,
+    pub(crate) renew_every: Duration,
+    pub(crate) round_budget: Duration,
+    pub(crate) loopback_for_every_scope: bool,
 }
 
 impl Rig {
-    pub(super) fn new(policy: BatchPolicy) -> Rig {
+    pub(crate) fn new(policy: BatchPolicy) -> Rig {
         Rig::with_driver(FakeDestinationDriver::new(policy))
     }
 
-    pub(super) fn with_driver(driver: FakeDestinationDriver) -> Rig {
+    pub(crate) fn with_driver(driver: FakeDestinationDriver) -> Rig {
         let defaults = DeliveryConfig::new(InstanceId::new(Ulid::new()));
         Rig {
             driver,
@@ -284,55 +284,55 @@ impl Rig {
         }
     }
 
-    pub(super) fn internal(mut self, consumers: Vec<Arc<dyn InternalConsumer>>) -> Rig {
+    pub(crate) fn internal(mut self, consumers: Vec<Arc<dyn InternalConsumer>>) -> Rig {
         self.internal = consumers;
         self
     }
 
-    pub(super) fn clock(mut self, clock: Arc<dyn Clock>) -> Rig {
+    pub(crate) fn clock(mut self, clock: Arc<dyn Clock>) -> Rig {
         self.clock = clock;
         self
     }
 
-    pub(super) fn metrics(mut self, metrics: Arc<dyn ServiceMetrics>) -> Rig {
+    pub(crate) fn metrics(mut self, metrics: Arc<dyn ServiceMetrics>) -> Rig {
         self.metrics = metrics;
         self
     }
 
-    pub(super) fn secrets(mut self, secrets: Arc<dyn IntegrationSecrets>) -> Rig {
+    pub(crate) fn secrets(mut self, secrets: Arc<dyn IntegrationSecrets>) -> Rig {
         self.secrets = secrets;
         self
     }
 
-    pub(super) fn entitlement(mut self, entitlement: Arc<dyn DeliveryEntitlement>) -> Rig {
+    pub(crate) fn entitlement(mut self, entitlement: Arc<dyn DeliveryEntitlement>) -> Rig {
         self.entitlement = entitlement;
         self
     }
 
-    pub(super) fn renew_every(mut self, every: Duration) -> Rig {
+    pub(crate) fn renew_every(mut self, every: Duration) -> Rig {
         self.renew_every = every;
         self
     }
 
-    pub(super) fn loopback_for_every_scope(mut self) -> Rig {
+    pub(crate) fn loopback_for_every_scope(mut self) -> Rig {
         self.loopback_for_every_scope = true;
         self
     }
 
-    pub(super) fn round_budget(mut self, budget: Duration) -> Rig {
+    pub(crate) fn round_budget(mut self, budget: Duration) -> Rig {
         self.round_budget = budget;
         self
     }
 }
 
-pub(super) struct Env {
-    pub(super) _db: TestDb,
-    pub(super) pool: PgPool,
-    pub(super) pools: PgPools,
-    pub(super) egress: Arc<EgressFactory>,
+pub(crate) struct Env {
+    pub(crate) _db: TestDb,
+    pub(crate) pool: PgPool,
+    pub(crate) pools: PgPools,
+    pub(crate) egress: Arc<EgressFactory>,
 }
 
-pub(super) async fn setup(case: &str) -> Env {
+pub(crate) async fn setup(case: &str) -> Env {
     let db = TestDb::fresh(case).unwrap();
     let pool = db.pool().await.unwrap();
     let pools = PgPools::connect(&PoolsConfig {
@@ -369,24 +369,24 @@ pub(super) async fn setup(case: &str) -> Env {
     }
 }
 
-pub(super) struct CursorRow {
-    pub(super) cursor_seq: i64,
-    pub(super) state: String,
-    pub(super) lease_epoch: i64,
-    pub(super) consecutive_failures: i32,
-    pub(super) breaker_state: String,
-    pub(super) last_error: Option<String>,
-    pub(super) leased: bool,
-    pub(super) next_micros: i64,
+pub(crate) struct CursorRow {
+    pub(crate) cursor_seq: i64,
+    pub(crate) state: String,
+    pub(crate) lease_epoch: i64,
+    pub(crate) consecutive_failures: i32,
+    pub(crate) breaker_state: String,
+    pub(crate) last_error: Option<String>,
+    pub(crate) leased: bool,
+    pub(crate) next_micros: i64,
 }
 
-pub(super) struct Running {
-    pub(super) shutdown: CancellationToken,
-    pub(super) task: JoinHandle<()>,
+pub(crate) struct Running {
+    pub(crate) shutdown: CancellationToken,
+    pub(crate) task: JoinHandle<()>,
 }
 
 impl Running {
-    pub(super) async fn stop(self) {
+    pub(crate) async fn stop(self) {
         self.shutdown.cancel();
         tokio::time::timeout(Duration::from_secs(10), self.task)
             .await
@@ -394,20 +394,20 @@ impl Running {
             .unwrap();
     }
 
-    pub(super) async fn abort(self) {
+    pub(crate) async fn abort(self) {
         self.task.abort();
         assert!(self.task.await.unwrap_err().is_cancelled());
     }
 }
 
-pub(super) fn start(worker: Arc<Worker>) -> Running {
+pub(crate) fn start(worker: Arc<Worker>) -> Running {
     let shutdown = CancellationToken::new();
     let signal = shutdown.clone();
     let task = tokio::spawn(worker.run(signal));
     Running { shutdown, task }
 }
 
-pub(super) async fn eventually<F, Fut>(what: &str, mut condition: F)
+pub(crate) async fn eventually<F, Fut>(what: &str, mut condition: F)
 where
     F: FnMut() -> Fut,
     Fut: Future<Output = bool>,
@@ -419,18 +419,18 @@ where
     }
 }
 
-pub(super) fn org_scope(ids: &FixtureIds) -> IntegrationScope {
+pub(crate) fn org_scope(ids: &FixtureIds) -> IntegrationScope {
     IntegrationScope::Org(OrgId::new(ids.org))
 }
 
-pub(super) fn team_scope(ids: &FixtureIds) -> IntegrationScope {
+pub(crate) fn team_scope(ids: &FixtureIds) -> IntegrationScope {
     IntegrationScope::Team {
         org: OrgId::new(ids.org),
         team: TeamId::new(ids.team),
     }
 }
 
-pub(super) fn key_scope(ids: &FixtureIds) -> IntegrationScope {
+pub(crate) fn key_scope(ids: &FixtureIds) -> IntegrationScope {
     IntegrationScope::Key {
         org: OrgId::new(ids.org),
         team: TeamId::new(ids.team),
@@ -439,16 +439,16 @@ pub(super) fn key_scope(ids: &FixtureIds) -> IntegrationScope {
 }
 
 impl Env {
-    pub(super) async fn close(self) {
+    pub(crate) async fn close(self) {
         self.pool.close().await;
         self.pools.close().await.unwrap();
     }
 
-    pub(super) fn worker(&self, rig: Rig) -> Arc<Worker> {
+    pub(crate) fn worker(&self, rig: Rig) -> Arc<Worker> {
         self.worker_over(rig, |log| log)
     }
 
-    pub(super) fn worker_over<E: EventLogRepo + 'static>(
+    pub(crate) fn worker_over<E: EventLogRepo + 'static>(
         &self,
         rig: Rig,
         wrap: impl FnOnce(PgEventLog) -> E,
@@ -482,11 +482,11 @@ impl Env {
         ))
     }
 
-    pub(super) fn repo(&self) -> PgIntegrations {
+    pub(crate) fn repo(&self) -> PgIntegrations {
         PgIntegrations::new(&self.pools)
     }
 
-    pub(super) async fn add(
+    pub(crate) async fn add(
         &self,
         name: &str,
         scope: IntegrationScope,
@@ -496,7 +496,7 @@ impl Env {
             .await
     }
 
-    pub(super) async fn add_kind(
+    pub(crate) async fn add_kind(
         &self,
         name: &str,
         kind: IntegrationKind,
@@ -521,14 +521,14 @@ impl Env {
         rec.id
     }
 
-    pub(super) async fn tenant(&self) -> FixtureIds {
+    pub(crate) async fn tenant(&self) -> FixtureIds {
         TenantFixture::insert_org_team_key(&self.pool)
             .await
             .unwrap()
     }
 
     /// Appends `from..=to` to the event log and moves the watermark.
-    pub(super) async fn log_events(
+    pub(crate) async fn log_events(
         &self,
         from: i64,
         to: i64,
@@ -556,7 +556,7 @@ impl Env {
             .unwrap();
     }
 
-    pub(super) async fn event_ids(&self) -> BTreeMap<i64, String> {
+    pub(crate) async fn event_ids(&self) -> BTreeMap<i64, String> {
         sqlx::query!("SELECT seq, event_id FROM event_log ORDER BY seq")
             .fetch_all(&self.pool)
             .await
@@ -566,7 +566,7 @@ impl Env {
             .collect()
     }
 
-    pub(super) async fn cursor(&self, id: IntegrationId) -> CursorRow {
+    pub(crate) async fn cursor(&self, id: IntegrationId) -> CursorRow {
         sqlx::query_as!(
             CursorRow,
             r#"SELECT cursor_seq, state, lease_epoch, consecutive_failures, breaker_state, last_error,
@@ -580,21 +580,21 @@ impl Env {
         .unwrap()
     }
 
-    pub(super) async fn wait_cursor(&self, id: IntegrationId, seq: i64) {
+    pub(crate) async fn wait_cursor(&self, id: IntegrationId, seq: i64) {
         eventually("the cursor to reach the seq", || async move {
             self.cursor(id).await.cursor_seq == seq
         })
         .await;
     }
 
-    pub(super) async fn wait_failures(&self, id: IntegrationId, failures: i32) {
+    pub(crate) async fn wait_failures(&self, id: IntegrationId, failures: i32) {
         eventually("the failure count", || async move {
             self.cursor(id).await.consecutive_failures == failures
         })
         .await;
     }
 
-    pub(super) async fn consent(&self, org: Ulid, id: IntegrationId) {
+    pub(crate) async fn consent(&self, org: Ulid, id: IntegrationId) {
         sqlx::query!(
             "INSERT INTO plugin_consents (org_id, target_kind, target_id, consented_by)
              VALUES ($1, 'integration', $2, 'tests')",
@@ -606,7 +606,7 @@ impl Env {
         .unwrap();
     }
 
-    pub(super) async fn outbox_ops_text(&self) -> String {
+    pub(crate) async fn outbox_ops_text(&self) -> String {
         sqlx::query_scalar!(r#"SELECT metadata::text AS "m!" FROM event_outbox WHERE kind = 'ops'"#)
             .fetch_all(&self.pool)
             .await
@@ -615,7 +615,7 @@ impl Env {
     }
 }
 
-pub(super) fn micros(t: Timestamp) -> i64 {
+pub(crate) fn micros(t: Timestamp) -> i64 {
     t.as_microsecond()
 }
 

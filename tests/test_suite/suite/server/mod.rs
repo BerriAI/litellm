@@ -6,7 +6,7 @@ mod config;
 mod db_init;
 mod mcp_assembly;
 mod mcp_wiring;
-mod metrics_port;
+pub(crate) mod metrics_port;
 mod p10_maintenance;
 mod p10_wiring;
 mod p2_wiring;
