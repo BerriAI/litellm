@@ -1942,9 +1942,6 @@ class _OrgMemberDeleteTx:
 
 
 class _OrgMemberDeletePrisma:
-    """In-memory stand-in for every table /organization/member_delete and the per-team cleanup it
-    cascades into read or write, so the test asserts the rows left behind rather than the calls made."""
-
     def __init__(
         self,
         *,
@@ -1966,8 +1963,10 @@ class _OrgMemberDeletePrisma:
         self.writer_db = self.db
         self.locked_rosters: dict[str, Sequence[object] | None] = {}
 
-    def lag_replica_teams(self, teams: Sequence[Mapping[str, object]]) -> None:
-        self.db = SimpleNamespace(**{**vars(self.writer_db), "litellm_teamtable": _TeamRows(teams)})
+    def lag_replica(self, teams: Sequence[Mapping[str, object]], users: Sequence[Mapping[str, object]]) -> None:
+        self.db = SimpleNamespace(
+            **{**vars(self.writer_db), "litellm_teamtable": _TeamRows(teams), "litellm_usertable": _UserRows(users)}
+        )
 
     @asynccontextmanager
     async def tx(self, timeout: object = None) -> AsyncIterator[_OrgMemberDeleteTx]:
@@ -1978,10 +1977,6 @@ class _OrgMemberDeletePrisma:
 async def test_organization_member_delete_removes_the_user_from_every_team_of_that_organization(
     monkeypatch, rust_auth_stores: RustAuthStores
 ):
-    """Team membership inside an organization is granted through the organization, so removing the
-    user from the organization has to take them off its teams the way /team/member_delete would, or
-    they keep their team admin role, their team keys and the ability to mint new ones (LIT-9248).
-    Teams in other organizations and the user's personal key are not the organization's to touch."""
     from litellm.proxy._types import (
         LiteLLM_VerificationToken,
         LitellmUserRoles,
@@ -2020,11 +2015,12 @@ async def test_organization_member_delete_removes_the_user_from_every_team_of_th
         keys=(org_team_key, stale_team_key, other_org_team_key, personal_key),
         org_memberships=(("dev", "org-eng"), ("lead", "org-eng"), ("dev", "org-ext")),
     )
-    prisma.lag_replica_teams(
-        (
+    prisma.lag_replica(
+        teams=(
             {"team_id": "team-eng", "organization_id": "org-eng", "members_with_roles": [lead]},
             {"team_id": "team-eng-2", "organization_id": "org-eng", "members_with_roles": [lead]},
         ),
+        users=({"user_id": "dev", "user_email": "dev@example.com", "teams": ["team-ext"]},),
     )
     cache: Final = UserApiKeyCache()
     for cache_key in (
