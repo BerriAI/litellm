@@ -3227,6 +3227,49 @@ describe("KeyEditView", () => {
       });
     });
 
+    it("reports edited per-model limits as dirty so a restricted editor is not told they saved", async () => {
+      const onSubmitMock = vi.fn().mockResolvedValue(undefined);
+      renderForPayload(onSubmitMock, keyWithModelLimits);
+      await screen.findByRole("button", { name: /save changes/i });
+
+      fireEvent.change(screen.getByRole("spinbutton", { name: "Model RPM limit" }), { target: { value: "9" } });
+      await userEvent.click(screen.getByRole("button", { name: /save changes/i }));
+
+      await waitFor(() => {
+        expect(onSubmitMock).toHaveBeenCalled();
+      });
+      expect(onSubmitMock.mock.calls[0][1]).toEqual(expect.arrayContaining(["model_tpm_limit", "model_rpm_limit"]));
+    });
+
+    it("keeps limits saved elsewhere when the key data refreshes before an untouched save", async () => {
+      const onSubmitMock = vi.fn().mockResolvedValue(undefined);
+      const { rerender } = renderForPayload(onSubmitMock, keyWithModelLimits);
+      await screen.findByRole("button", { name: /save changes/i });
+
+      const refreshedKey = {
+        ...keyWithModelLimits,
+        metadata: { ...keyWithModelLimits.metadata, model_rpm_limit: { "gpt-4": 50 } },
+      } as KeyResponse;
+      rerender(
+        <KeyEditView
+          keyData={refreshedKey}
+          onCancel={() => {}}
+          onSubmit={onSubmitMock}
+          accessToken={"test-token"}
+          userID={"test-user"}
+          userRole={"Admin"}
+          premiumUser={true}
+        />,
+      );
+      await userEvent.click(screen.getByRole("button", { name: /save changes/i }));
+
+      await waitFor(() => {
+        expect(onSubmitMock).toHaveBeenCalled();
+      });
+      expect(onSubmitMock.mock.calls[0][0]).not.toHaveProperty("model_rpm_limit");
+      expect(onSubmitMock.mock.calls[0][1]).not.toContain("model_rpm_limit");
+    });
+
     it("clears the stored per-model limits when the last row is removed", async () => {
       const onSubmitMock = vi.fn().mockResolvedValue(undefined);
       renderForPayload(onSubmitMock, keyWithModelLimits);

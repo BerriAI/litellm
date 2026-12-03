@@ -149,9 +149,10 @@ function KeyEditSession({
   const [tagRateLimits, setTagRateLimits] = useState<TagRateLimitEntry[]>(
     tagLimitsToRows(keyData.metadata?.tag_rpm_limit),
   );
-  const [modelRateLimits, setModelRateLimits] = useState<ModelRateLimitEntry[]>(
+  const [modelRateLimits, setModelRateLimits] = useState<ModelRateLimitEntry[]>(() =>
     modelLimitsToRows(keyData.metadata?.model_tpm_limit, keyData.metadata?.model_rpm_limit),
   );
+  const [loadedModelLimits] = useState(() => modelRowsToLimits(modelRateLimits));
   const [budgetFallbacks, setBudgetFallbacks] = useState<Record<string, string[]>>(
     keyData.budget_fallbacks && typeof keyData.budget_fallbacks === "object" ? keyData.budget_fallbacks : {},
   );
@@ -309,10 +310,8 @@ function KeyEditSession({
       const { tag_rpm_limit } = tagRowsToLimits(tagRateLimits);
       values.tag_rpm_limit = tag_rpm_limit;
       const modelLimits = modelRowsToLimits(modelRateLimits);
-      const storedModelLimits = modelRowsToLimits(
-        modelLimitsToRows(keyData.metadata?.model_tpm_limit, keyData.metadata?.model_rpm_limit),
-      );
-      if (!sameModelLimits(modelLimits, storedModelLimits)) {
+      const modelLimitsEdited = !sameModelLimits(modelLimits, loadedModelLimits);
+      if (modelLimitsEdited) {
         Object.assign(values, modelLimits);
       }
 
@@ -343,7 +342,11 @@ function KeyEditSession({
           ...values,
           ...(detachProject && canDetachProject ? { project_id: null } : {}),
         }),
-        [...Object.keys(form.formState.dirtyFields), ...(budgetLimitsUnchanged ? [] : ["budget_limits"])],
+        [
+          ...Object.keys(form.formState.dirtyFields),
+          ...(budgetLimitsUnchanged ? [] : ["budget_limits"]),
+          ...(modelLimitsEdited ? ["model_tpm_limit", "model_rpm_limit"] : []),
+        ],
       );
     } finally {
       setIsKeySaving(false);
