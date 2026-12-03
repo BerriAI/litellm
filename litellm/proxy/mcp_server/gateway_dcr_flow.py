@@ -286,6 +286,12 @@ class LookupVendorCredential(Protocol):
     def __call__(self, user_id: str, server_id: str, /) -> Awaitable[VendorCredentialState]: ...
 
 
+class LookupVendorScopes(Protocol):
+    """Injected read of the scopes already granted on a user's vendor credential."""
+
+    def __call__(self, user_id: str, server_id: str, /) -> Awaitable[tuple[str, ...]]: ...
+
+
 class LookupServerReachability(Protocol):
     def __call__(self, user_id: str, server_id: str, /) -> Awaitable[bool]: ...
 
@@ -1105,9 +1111,12 @@ async def _describe_opened_flow(
     flow: _ConnectFlow,
     lookup_vendor_credential: LookupVendorCredential,
     lookup_server_reachability: LookupServerReachability,
+    lookup_vendor_scopes: LookupVendorScopes | None = None,
 ) -> ConnectFlowDescription | Response:
     if flow.upstream_scopes:
-        return await _describe_upstream_scope_flow(flow, lookup_vendor_credential, lookup_server_reachability)
+        return await _describe_upstream_scope_flow(
+            flow, lookup_vendor_credential, lookup_server_reachability, lookup_vendor_scopes
+        )
     server_ids: Final = flow.resource_server_ids or ()
     if len(server_ids) > 1:
         return await _describe_multi_server_flow(flow, server_ids, lookup_vendor_credential, lookup_server_reachability)
@@ -1145,10 +1154,23 @@ async def _describe_interactive_target(
     return {**described, "requested_scopes": scopes} if scopes else described
 
 
+async def _step_up_scopes(
+    flow: _ConnectFlow,
+    server: MCPServer,
+    lookup_vendor_scopes: LookupVendorScopes | None,
+) -> tuple[str, ...]:
+    existing: Final = (
+        await lookup_vendor_scopes(flow.user_id, server.server_id) if lookup_vendor_scopes is not None else ()
+    )
+    challenged: Final = tuple(item.permission for item in flow.upstream_scopes if item.server_id == server.server_id)
+    return tuple(dict.fromkeys((*existing, *challenged)))
+
+
 async def _describe_upstream_scope_flow(
     flow: _ConnectFlow,
     lookup_vendor_credential: LookupVendorCredential,
     lookup_server_reachability: LookupServerReachability,
+    lookup_vendor_scopes: LookupVendorScopes | None = None,
 ) -> ConnectFlowDescription | Response:
     server_ids: Final = tuple(dict.fromkeys(item.server_id for item in flow.upstream_scopes))
     targets: Final = tuple(
@@ -1161,11 +1183,7 @@ async def _describe_upstream_scope_flow(
             await _describe_interactive_target(
                 flow,
                 server,
-                tuple(
-                    dict.fromkeys(
-                        item.permission for item in flow.upstream_scopes if item.server_id == server.server_id
-                    )
-                ),
+                await _step_up_scopes(flow, server, lookup_vendor_scopes),
                 lookup_vendor_credential,
             )
             for _, server in targets
@@ -1200,11 +1218,14 @@ async def describe_connect_flow(
     session_user_id: str | None,
     lookup_vendor_credential: LookupVendorCredential,
     lookup_server_reachability: LookupServerReachability,
+    lookup_vendor_scopes: LookupVendorScopes | None = None,
 ) -> Response:
     opened: Final = _open_flow_for(request, flow_handle, session_user_id, datetime.now(timezone.utc))
     if isinstance(opened, Response):
         return opened
-    described: Final = await _describe_opened_flow(opened, lookup_vendor_credential, lookup_server_reachability)
+    described: Final = await _describe_opened_flow(
+        opened, lookup_vendor_credential, lookup_server_reachability, lookup_vendor_scopes
+    )
     return (
         described
         if isinstance(described, Response)

@@ -112,7 +112,6 @@ from litellm.proxy.mcp_server.oauth_identity_binding import (
 from litellm.proxy.mcp_server.oauth_utils import (
     CIMD_METADATA_PATH,
     TOKEN_NO_CACHE_HEADERS,
-    asks_for_wildcard,
     build_upstream_authorize_url,
     build_upstream_oauth2_token_request,
     configured_proxy_base_url,
@@ -978,7 +977,7 @@ def _redirect_to_upstream_authorize(
     """The bridge relay arm's authorize redirect: every client-supplied parameter passes through
     to the upstream authorize endpoint verbatim, no relay state cookie is set, and the upstream
     enforces its own registered redirect binding for the client."""
-    scope_value: Final = scope or (" ".join(mcp_server.scopes) if mcp_server.scopes else None)
+    scope_value: Final = scope if scope is not None else (" ".join(mcp_server.scopes) if mcp_server.scopes else None)
     upstream_resource: Final = resolve_upstream_resource(mcp_server)
     passthrough_params: Final = {
         "client_id": client_id,
@@ -1052,9 +1051,6 @@ async def _resolve_oauth_authorization_user(
 async def _managed_authorization_scope(
     request: Request, server: MCPServer, scope: str | None, authorized_user_id: str | None
 ) -> tuple[str | None, str | None]:
-    from litellm.proxy.mcp_server.db import get_user_oauth_credential
-    from litellm.proxy.proxy_server import prisma_client
-
     gateway_credential: Final = authorized_user_id is None and await oauth_authorization_uses_gateway_credential(
         request
     )
@@ -1068,27 +1064,17 @@ async def _managed_authorization_scope(
         if session_user and await _user_can_reach_mcp_server(session_user, server.server_id)
         else None
     )
-    prior_grant: Final = (
-        await get_user_oauth_credential(prisma_client, scope_user_id, server.server_id, include_invalidated=True)
-        if scope_user_id and prisma_client is not None
-        else None
-    )
-    kept_scope: Final = (
-        None if prior_grant is None or asks_for_wildcard(scope) else " ".join(prior_grant.get("scopes") or ())
-    )
-    refused_scope: Final = " ".join(prior_grant.get("needs_scopes") or ()) if prior_grant is not None else None
-    merged_scope: Final = union_scopes(union_scopes(kept_scope, refused_scope), scope)
     selected_scope: Final = (
         get_client_metadata_scopes(
-            merged_scope,
+            scope,
             None,
             OAuthMetadata.model_validate(server.authorization_server_metadata)
             if server.authorization_server_metadata is not None
             else None,
             ["authorization_code", "refresh_token"],
         )
-        if merged_scope is not None
-        else None
+        if scope and scope.strip()
+        else scope
     )
     return _with_server_refresh_scope(selected_scope, server.scopes), scope_user_id
 
@@ -1194,7 +1180,7 @@ async def authorize_with_server(
     managed_per_user: Final = resolved_server.is_gateway_managed_oauth2 and resolved_server.needs_user_oauth_token
     initial_scope: Final = union_scopes(
         "openid" if enforce_binding else None,
-        scope or (" ".join(resolved_server.scopes) if resolved_server.scopes else None),
+        scope if scope is not None else (" ".join(resolved_server.scopes) if resolved_server.scopes else None),
     )
     selected_scope, scope_user_id = (
         await _managed_authorization_scope(request, resolved_server, initial_scope, litellm_user_id)
@@ -2631,6 +2617,25 @@ async def _vendor_credential_state(user_id: str, server_id: str) -> VendorCreden
     return "present"
 
 
+async def _vendor_credential_scopes(user_id: str, server_id: str) -> tuple[str, ...]:
+    from litellm.proxy.mcp_server.db import (  # noqa: PLC0415  # circular import at module load
+        get_user_oauth_credential,
+        oauth_grant_state,
+    )
+    from litellm.proxy.proxy_server import prisma_client  # noqa: PLC0415  # circular import at module load
+
+    if prisma_client is None:
+        return ()
+    try:
+        credential: Final = await get_user_oauth_credential(prisma_client, user_id, server_id)
+    except Exception:  # noqa: BLE001  # credential state lookup already fails closed with 503
+        return ()
+    if oauth_grant_state(credential) == "absent" or credential is None:
+        return ()
+    scopes: Final = credential.get("scopes") or ()
+    return tuple(scope for scope in scopes if scope)
+
+
 @router.get("/authorize/flow")
 @public_catalog_operation
 async def authorize_flow(request: Request, flow: str) -> Response:
@@ -2640,6 +2645,7 @@ async def authorize_flow(request: Request, flow: str) -> Response:
         session_user_id=await _session_cookie_user_id(request),
         lookup_vendor_credential=_vendor_credential_state,
         lookup_server_reachability=_user_can_reach_mcp_server,
+        lookup_vendor_scopes=_vendor_credential_scopes,
     )
 
 
