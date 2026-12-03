@@ -892,7 +892,7 @@ SHARED_SLOT_TEAM: Final = "team-sharing-one-slot"
 
 
 async def _admit_on_the_shared_slot_team(
-    handler: PROXY_MaxParallelRequestsHandler, api_key: str, key_max_parallel_requests: int | None = None
+    handler: PROXY_MaxParallelRequestsHandler, api_key: str | None, key_max_parallel_requests: int | None = None
 ) -> None:
     await handler.async_pre_call_hook(
         user_api_key_dict=UserAPIKeyAuth(
@@ -908,7 +908,7 @@ async def _admit_on_the_shared_slot_team(
     await asyncio.sleep(0)
 
 
-async def _fail_on_the_shared_slot_team(handler: PROXY_MaxParallelRequestsHandler, api_key: str) -> None:
+async def _fail_on_the_shared_slot_team(handler: PROXY_MaxParallelRequestsHandler, api_key: str | None) -> None:
     await handler.async_log_failure_event(
         kwargs={
             "litellm_params": {"metadata": {"user_api_key": api_key, "user_api_key_team_id": SHARED_SLOT_TEAM}},
@@ -934,6 +934,22 @@ async def test_a_teams_parallel_limit_is_shared_by_its_keys_and_freed_by_a_faile
 
     await _fail_on_the_shared_slot_team(handler, holder)
     await _admit_on_the_shared_slot_team(handler, waiter)
+
+
+@pytest.mark.asyncio
+async def test_a_failed_call_without_an_api_key_frees_its_teams_parallel_slot():
+    handler: Final = PROXY_MaxParallelRequestsHandler(
+        internal_usage_cache=InternalUsageCache(DualCache()), clock=_frozen_clock
+    )
+    await _admit_on_the_shared_slot_team(handler, None)
+
+    await _fail_on_the_shared_slot_team(handler, None)
+    await _admit_on_the_shared_slot_team(handler, hash_token("sk-team-slot-after-a-keyless-failure"))
+
+    team_minute: Final = await handler.internal_usage_cache.async_get_cache(
+        key=_minute_bucket(SHARED_SLOT_TEAM), litellm_parent_otel_span=None
+    )
+    assert team_minute["current_requests"] == 1
 
 
 @pytest.mark.asyncio

@@ -842,8 +842,6 @@ class _PROXY_MaxParallelRequestsHandler(CustomLogger):
             user_api_key: Final = key_metadata.get("user_api_key", None)
             team_id: Final = key_metadata.get("user_api_key_team_id", None)
             self.print_verbose(f"user_api_key: [set={user_api_key is not None}]")
-            if user_api_key is None:
-                return
 
             ## decrement call count if call failed
             if CommonProxyErrors.max_parallel_request_limit_reached.value in str(kwargs["exception"]):
@@ -872,7 +870,7 @@ class _PROXY_MaxParallelRequestsHandler(CustomLogger):
                     )
 
                 precise_minute: Final = _precise_minute(self._clock())
-                counter_owners: Final = (user_api_key,) if team_id is None else (user_api_key, team_id)
+                counter_owners: Final = tuple(owner for owner in (user_api_key, team_id) if owner is not None)
                 for owner in counter_owners:
                     await self._free_failed_request_slot(
                         f"{owner}::{precise_minute}::request_count",
