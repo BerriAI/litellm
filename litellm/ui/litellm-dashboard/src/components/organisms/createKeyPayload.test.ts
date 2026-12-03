@@ -15,6 +15,7 @@ const baseInput: KeyCreateInput = {
   routerSettings: null,
   budgetLimits: [],
   tagRateLimits: [],
+  modelRateLimits: [],
   budgetFallbacks: {},
   modelMaxBudget: {},
 };
@@ -522,6 +523,32 @@ describe("keys sourced from component state", () => {
         ),
       ),
     ).toStrictEqual(aliasOnly({ tag_rpm_limit: { prod: 10 } }));
+  });
+
+  it("reduces model rows into model_tpm_limit and model_rpm_limit maps", () => {
+    expect(
+      payloadOf(
+        build(
+          { key_alias: "my-key" },
+          {
+            modelRateLimits: [
+              { id: "m-1", model: "gpt-5", tpm_limit: 1000, rpm_limit: 5 },
+              { id: "m-2", model: "claude-opus", tpm_limit: null, rpm_limit: 7 },
+            ],
+          },
+        ),
+      ),
+    ).toStrictEqual(
+      aliasOnly({ model_tpm_limit: { "gpt-5": 1000 }, model_rpm_limit: { "gpt-5": 5, "claude-opus": 7 } }),
+    );
+  });
+
+  it("omits the model limit maps when no row is complete", () => {
+    expect(
+      payloadOf(
+        build({ key_alias: "my-key" }, { modelRateLimits: [{ id: "m-1", model: null, tpm_limit: 10, rpm_limit: 10 }] }),
+      ),
+    ).toStrictEqual(aliasOnly());
   });
 
   it("omits tag_rpm_limit when no row is complete", () => {
