@@ -765,7 +765,14 @@ def embedding_aware_token_count(
     media_models: Callable[[], Sequence[str]],
 ) -> int:
     embedding_text, media_tokens = split_embedding_input_tokens(text, media_models)
-    return litellm.token_counter(messages=messages, text=embedding_text) + media_tokens
+    message_tokens: Final = litellm.token_counter(messages=messages, text=embedding_text)
+    return message_tokens + media_tokens + _deployment_audio_rate_delta(messages, media_models)
+
+
+def _deployment_audio_rate_delta(messages: object, media_models: Callable[[], Sequence[str]]) -> int:
+    if not messages_contain_input_audio_content_blocks(messages):
+        return 0
+    return input_audio_tokens(messages, media_models()) - input_audio_tokens(messages, ())
 
 
 TokenCounterFunction = Callable[[str], int]

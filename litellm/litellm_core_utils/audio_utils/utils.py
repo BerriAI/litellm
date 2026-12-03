@@ -526,7 +526,8 @@ def _strict_b64decode(data: str) -> bytes | None:
 def _wav_duration(audio: bytes) -> float | None:
     try:
         with wave.open(io.BytesIO(audio), "rb") as wav:
-            return wav.getnframes() / wav.getframerate()
+            frame_bytes: Final = wav.getsampwidth() * wav.getnchannels()
+            return len(wav.readframes(wav.getnframes())) // frame_bytes / wav.getframerate()
     except (wave.Error, EOFError, RuntimeError, ZeroDivisionError):
         return None
 

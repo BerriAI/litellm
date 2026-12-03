@@ -9,6 +9,7 @@ import os
 import threading
 import time
 import traceback
+import wave
 from collections.abc import Callable
 from datetime import datetime, timezone
 from typing import Dict, Final, Iterator
@@ -411,6 +412,57 @@ async def test_deployment_tpm_counts_embedding_image_as_media_only_on_image_mode
         return
     deployment: Final = await router.select("embedder", {}, input=[uri])
     assert deployment["model_info"]["id"] in ("embedder-0", "embedder-1")
+
+
+def _voicemail(seconds: int) -> list[dict[str, object]]:
+    buffer: Final = io.BytesIO()
+    with wave.open(buffer, "wb") as wav:
+        wav.setnchannels(1)
+        wav.setsampwidth(2)
+        wav.setframerate(8000)
+        wav.writeframes(b"\0" * (seconds * 8000 * 2))
+    clip: Final = base64.b64encode(buffer.getvalue()).decode()
+    return [
+        {
+            "role": "user",
+            "content": [
+                {"type": "text", "text": "Summarize this voicemail"},
+                {"type": "input_audio", "input_audio": {"data": clip, "format": "wav"}},
+            ],
+        }
+    ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "routing_strategy",
+    ["usage-based-routing", "usage-based-routing-v2", "latency-based-routing", "cost-based-routing"],
+)
+@pytest.mark.parametrize(
+    ("model", "admitted"), [("gemini/gemini-3.8-flash", False), ("gpt-audio-1.5", True)], ids=["gemini", "openai"]
+)
+async def test_deployment_tpm_counts_audio_at_its_own_model_audio_rate(
+    routing_strategy: str, model: str, admitted: bool
+) -> None:
+    messages: Final = _voicemail(20)
+    openai_rate_tokens: Final = litellm.token_counter(messages=messages)
+    router: Final = Router(
+        model_list=[
+            {
+                "model_name": "voice",
+                "litellm_params": {"model": model, "api_key": "sk-test", "tpm": openai_rate_tokens + 100},
+                "model_info": {"id": "voice-0"},
+            }
+        ],
+        routing_strategy=routing_strategy,
+    )
+
+    if not admitted:
+        with pytest.raises((litellm.RateLimitError, RouterRateLimitError)):
+            await router.select("voice", {}, messages=messages)
+        return
+    deployment: Final = await router.select("voice", {}, messages=messages)
+    assert deployment["model_info"]["id"] == "voice-0"
 
 
 @pytest.mark.parametrize("sync_mode", [True, False])

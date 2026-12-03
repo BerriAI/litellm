@@ -1442,6 +1442,22 @@ def test_ollama_chat_answers_400_for_audio_it_cannot_send(
     assert not route.called
 
 
+def test_ollama_chat_estimates_prompt_tokens_without_the_audio_it_dropped(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(litellm, "drop_params", False)
+    respx_mock.post("http://ollama.test:11434/api/chat").respond(
+        json={"model": "qwen3:0.6b", "message": {"role": "assistant", "content": "Sunny"}, "done": True, "eval_count": 3}
+    )
+
+    response: Final = litellm.completion(
+        model="ollama_chat/qwen3:0.6b", messages=_VOICEMAIL, api_base="http://ollama.test:11434", drop_params=True
+    )
+
+    text_turn: Final = [{"role": "user", "content": [_VOICEMAIL[0]["content"][0]]}]
+    assert response.usage.prompt_tokens == litellm.token_counter(messages=text_turn)
+
+
 def test_ollama_chat_drop_params_sends_the_text_without_the_audio(
     respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
 ) -> None:

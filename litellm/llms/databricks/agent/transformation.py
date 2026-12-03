@@ -410,9 +410,12 @@ class DatabricksAgentConfig(BaseConfig):
 
     @staticmethod
     def _estimated_usage(model: str, messages: Sequence[AllMessageValues], content: str) -> Usage:
+        from litellm.litellm_core_utils.token_counter import input_audio_tokens
         from litellm.utils import token_counter
 
-        prompt_tokens: Final = token_counter(model=model, messages=list(messages))
+        prompt_tokens: Final = token_counter(model=model, messages=list(messages)) - input_audio_tokens(
+            messages, (model,)
+        )
         completion_tokens: Final = token_counter(model=model, text=content, count_response_tokens=True)
         return Usage(
             prompt_tokens=prompt_tokens,

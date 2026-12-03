@@ -86,6 +86,23 @@ def test_audio_estimate_reads_a_wav_clip_length_without_soundfile(monkeypatch: p
     assert estimate_audio_tokens(base64.b64encode(buffer.getvalue()).decode()) == 31 * AUDIO_TOKENS_PER_SECOND
 
 
+def test_audio_estimate_reads_a_streamed_wav_with_unknown_length_headers_without_soundfile(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    buffer: Final = io.BytesIO()
+    with wave.open(buffer, "wb") as wav:
+        wav.setnchannels(1)
+        wav.setsampwidth(2)
+        wav.setframerate(24000)
+        wav.writeframes(b"\0" * (6 * 24000 * 2))
+    clip: Final = buffer.getvalue()
+    unknown_length: Final = b"\xff\xff\xff\xff"
+    streamed: Final = clip[:4] + unknown_length + clip[8:40] + unknown_length + clip[44:]
+    monkeypatch.setitem(sys.modules, "soundfile", None)
+
+    assert estimate_audio_tokens(base64.b64encode(streamed).decode()) == 6 * AUDIO_TOKENS_PER_SECOND
+
+
 def test_audio_estimate_retains_size_based_fallback_for_large_unreadable_audio() -> None:
     data: Final = base64.b64encode(b"\0" * (AUDIO_BYTES_PER_TOKEN * 400)).decode()
     assert estimate_audio_tokens(data) == 400

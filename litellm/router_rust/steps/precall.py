@@ -33,6 +33,7 @@ from litellm.litellm_core_utils.token_counter import (
     inline_pdf_token_deltas,
     input_audio_tokens,
     message_count_framing,
+    messages_contain_input_audio_content_blocks,
     offload_token_count,
     openai_tokenizer_encoding_name,
     split_embedding_input_tokens,
@@ -601,7 +602,11 @@ class PreCallFacts:
         counts: Final = _deployment_counts(keys, counted, self._estimated(models))
         repriced: Final = self._pdf_repriced(models, counts)
         delta: Final = await offload_token_count(self._stand_in_single_image_pdf_delta)() if repriced else None
-        return await offload_token_count(self._audio_repriced)(models, _repriced(counts, repriced, delta))
+        priced: Final = _repriced(counts, repriced, delta)
+        sent: Final = self._messages if self._messages is not None else self._input
+        if not messages_contain_input_audio_content_blocks(sent):
+            return priced
+        return await offload_token_count(self._audio_repriced)(models, priced)
 
     def _answer(self, counts: Mapping[str, _DeploymentCount]) -> Mapping[str, object]:
         if not self._has_input:
