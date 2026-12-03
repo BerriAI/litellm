@@ -129,6 +129,7 @@ from ..common_utils import (
     bedrock_capability_model,
     bedrock_converse_supports_parallel_tool_use_config,
     bedrock_model_accepts_cache_points,
+    bedrock_model_known_to_accept_cache_points,
     bedrock_reasoning_effort_disabled,
     bedrock_rejects_stop_sequences,
     get_anthropic_beta_from_headers,
@@ -587,6 +588,7 @@ class AmazonConverseConfig(BaseConfig):
         optional_params: dict,
         *,
         guards_tool_results: bool,
+        keeps_cache_marks: bool = False,
         system_cache_points: int = 0,
     ) -> list[AllMessageValues]:
         if optional_params.get("tools") or not AmazonConverseConfig._has_orphaned_tool_blocks(messages):
@@ -649,6 +651,8 @@ class AmazonConverseConfig(BaseConfig):
             "payloads are dropped. Pass `tools=` to preserve structured tool calling."
         )
         unmarked: Final = tuple(_rewrite(message, keeps_mark=False) for message in messages)
+        if not keeps_cache_marks:
+            return list(unmarked)
         with_marks: Final = tuple(_rewrite(message, keeps_mark=True) for message in messages)
         marked: Final = tuple(index for index, sent in enumerate(unmarked) if with_marks[index] != sent)
         room: Final = max(0, MAX_CACHE_CONTROL_BLOCKS - system_cache_points - sum(map(_cache_marks_in, unmarked)))
@@ -661,6 +665,7 @@ class AmazonConverseConfig(BaseConfig):
         optional_params: dict,
         *,
         guards_tool_results: bool,
+        keeps_cache_marks: bool,
         system_cache_points: int,
     ) -> list[AllMessageValues]:
         if litellm.bedrock_neutralize_orphaned_tool_blocks:
@@ -668,6 +673,7 @@ class AmazonConverseConfig(BaseConfig):
                 messages,
                 optional_params,
                 guards_tool_results=guards_tool_results,
+                keeps_cache_marks=keeps_cache_marks,
                 system_cache_points=system_cache_points,
             )
 
@@ -2618,6 +2624,7 @@ class AmazonConverseConfig(BaseConfig):
             messages,
             request_params,
             guards_tool_results=guards_user_input,
+            keeps_cache_marks=bedrock_model_known_to_accept_cache_points(capability_model, model),
             system_cache_points=_system_cache_points(system_content_blocks),
         )
         messages = (
@@ -2756,6 +2763,7 @@ class AmazonConverseConfig(BaseConfig):
             messages,
             request_params,
             guards_tool_results=guards_user_input,
+            keeps_cache_marks=bedrock_model_known_to_accept_cache_points(capability_model, model),
             system_cache_points=_system_cache_points(system_content_blocks),
         )
         messages = (

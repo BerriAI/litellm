@@ -9337,6 +9337,48 @@ def test_transform_request_neutralized_tool_result_keeps_its_cache_point(
 
 
 @pytest.mark.parametrize(
+    ("model", "litellm_params", "sends_cache_point"),
+    [
+        pytest.param(
+            "arn:aws:bedrock:us-east-1:123456789012:application-inference-profile/llama-profile",
+            {},
+            False,
+            id="unmapped-profile",
+        ),
+        pytest.param(
+            "arn:aws:bedrock:us-east-1:123456789012:application-inference-profile/claude-profile",
+            {"base_model": "bedrock/us.anthropic.claude-sonnet-5-5"},
+            True,
+            id="profile-with-claude-base-model",
+        ),
+    ],
+)
+def test_transform_request_neutralized_tool_result_sends_a_cache_point_only_to_a_model_known_to_accept_one(
+    monkeypatch, model: str, litellm_params: Mapping[str, object], sends_cache_point: bool
+):
+    monkeypatch.setattr(litellm, "modify_params", False)
+
+    result: Final = AmazonConverseConfig()._transform_request(
+        model=model,
+        messages=[
+            {"role": "user", "content": "look it up"},
+            {
+                "role": "assistant",
+                "content": None,
+                "tool_calls": [{"id": "c1", "type": "function", "function": {"name": "lookup", "arguments": "{}"}}],
+            },
+            {"role": "tool", "tool_call_id": "c1", "content": "lookup result", "cache_control": {"type": "ephemeral"}},
+        ],
+        optional_params={},
+        litellm_params=dict(litellm_params),
+        headers={},
+    )
+
+    _assert_no_structured_tool_blocks(result)
+    assert ("cachePoint" in json.dumps(result["messages"])) is sends_cache_point
+
+
+@pytest.mark.parametrize(
     "tool_message",
     [
         pytest.param(

@@ -1,5 +1,7 @@
 
 import json
+from collections.abc import Mapping
+from concurrent.futures import Future
 from typing import Final
 
 import httpx
@@ -625,6 +627,36 @@ def test_openrouter_reasoning_effort_high_passes_through():
     )
 
     assert result["reasoning_effort"] == "high"
+
+
+def test_openrouter_completion_keeps_litellm_cache_injection_points_out_of_the_request_body():
+    sent_body: Final[Future[Mapping[str, object]]] = Future()
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        sent_body.set_result(json.loads(request.content))
+        return httpx.Response(
+            200,
+            json={
+                "id": "gen-1",
+                "object": "chat.completion",
+                "created": 1700000000,
+                "model": "deepseek/deepseek-v4-flash",
+                "choices": [{"index": 0, "finish_reason": "stop", "message": {"role": "assistant", "content": "hi"}}],
+                "usage": {"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2},
+            },
+        )
+
+    litellm.completion(
+        model="openrouter/deepseek/deepseek-v4-flash",
+        messages=[{"role": "system", "content": "be brief"}, {"role": "user", "content": "hi"}],
+        cache_control_injection_points=[{"location": "tool_config"}, {"location": "message", "role": "system"}],
+        api_key="sk-test",
+        client=HTTPHandler(client=httpx.Client(transport=httpx.MockTransport(respond))),
+    )
+
+    body: Final = sent_body.result(timeout=5)
+    assert "cache_control_injection_points" not in body
+    assert "_litellm_" not in json.dumps(body)
 
 
 OPENROUTER_COST_HEADER = "llm_provider-x-litellm-response-cost"
