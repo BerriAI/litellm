@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextvars
 import json
 import logging
 import os
@@ -16,17 +17,21 @@ import openai
 import pytest
 import pytest_asyncio
 import respx
+from fastapi import HTTPException
 from openai.types.chat import ChatCompletionChunk
 
 import litellm
 from litellm import Router
 from litellm._logging import verbose_router_logger
+from litellm.caching.caching import DualCache
 from litellm.integrations.custom_logger import CustomLogger
 from litellm.litellm_core_utils.core_helpers import as_str_mapping
 from litellm.litellm_core_utils.hidden_params import get_hidden_params
 from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLogging
 from litellm.litellm_core_utils.logging_worker import GLOBAL_LOGGING_WORKER
 from litellm.litellm_core_utils.streaming_handler import CustomStreamWrapper
+from litellm.proxy._types import UserAPIKeyAuth
+from litellm.proxy.utils import InternalUsageCache, hash_token
 from litellm.router_api import ChangeSet
 from litellm.router_rust.core import RustCore
 from litellm.router_rust.invoke.streaming import StreamAttempt, first_output_deadline, open_attempt_stream
@@ -34,6 +39,7 @@ from litellm.router_rust.surface.health import logged_call
 from litellm.router_utils.cooldown_handlers import is_caller_timeout_408, is_stream_ttft_expiry
 from litellm.types.integrations.custom_logger import WEBSEARCH_INTERCEPTION_PREFIX, as_converted_stream
 from litellm.types.llms.openai import AllMessageValues
+from tests._support.rust_parallel_request_limiter import PROXY_MaxParallelRequestsHandler_v3
 from tests.test_litellm_rust.support.recording_server import ResponseSpec, recording_service
 from tests.unit.test_router.core.streaming_helpers import request_logging
 from tests.unit.llms.bedrock.slow_upstream import (
@@ -1365,6 +1371,90 @@ async def test_stream_ttft_fallback_reports_its_own_first_token_time(
     assert isinstance(api_call_start, datetime)
     assert isinstance(first_token, datetime)
     assert first_token >= api_call_start
+
+
+class _TTFTOutcomeLog(CustomLogger):
+    def __init__(self) -> None:
+        super().__init__()
+        self.failures: tuple[dict[str, object], ...] = ()
+        self.successes: tuple[dict[str, object], ...] = ()
+
+    async def async_log_failure_event(
+        self, kwargs: dict[str, object], response_obj: object, start_time: object, end_time: object
+    ) -> None:
+        self.failures = (*self.failures, kwargs)
+
+    async def async_log_success_event(
+        self, kwargs: dict[str, object], response_obj: object, start_time: object, end_time: object
+    ) -> None:
+        self.successes = (*self.successes, kwargs)
+
+
+@pytest.mark.asyncio
+async def test_stream_ttft_cut_keeps_the_requests_parallel_slot_until_its_fallback_ends(
+    stream_clock: _ManualClock,
+    respx_mock: respx.MockRouter,
+    ttft_httpx_transport: None,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    outcomes: Final = _TTFTOutcomeLog()
+    monkeypatch.setattr(litellm, "_async_failure_callback", [outcomes])
+    monkeypatch.setattr(litellm, "_async_success_callback", [outcomes])
+
+    async def opens_then_stalls(_request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            stream=_TTFTByteStream(
+                stream_clock,
+                (
+                    (0.0, _ttft_chat_chunk({"role": "assistant"})),
+                    (0.3, _ttft_chat_chunk({"content": "primary"}, "stop")),
+                    (0.0, b"data: [DONE]\n\n"),
+                ),
+            ),
+        )
+
+    _ = respx_mock.post("https://ttft.invalid/v1/chat/completions").mock(
+        side_effect=[
+            opens_then_stalls,
+            httpx.Response(200, content=_ttft_chat_chunk({"content": "fallback"}, "stop") + b"data: [DONE]\n\n"),
+        ]
+    )
+    answer: Final = await _ttft_answer_text(
+        _ttft_router(), "chat/completions", litellm_logging_obj=request_logging("primary")
+    )
+    await stream_clock.elapse(1.0)
+    await GLOBAL_LOGGING_WORKER.flush()
+    [cut] = outcomes.failures
+    [fallback] = outcomes.successes
+
+    usage_cache: Final = DualCache()
+    limiter: Final = PROXY_MaxParallelRequestsHandler_v3(internal_usage_cache=InternalUsageCache(usage_cache))
+    key: Final = UserAPIKeyAuth(api_key=hash_token("sk-ttft-slot"), max_parallel_requests=1)
+    request: Final = contextvars.copy_context()
+
+    async def admit(call_id: object) -> None:
+        await limiter.async_pre_call_hook(
+            user_api_key_dict=key,
+            cache=usage_cache,
+            data={"model": "primary", "litellm_call_id": call_id},
+            call_type="acompletion",
+        )
+
+    async def second_request_status() -> int:
+        try:
+            await asyncio.create_task(admit(None), context=contextvars.Context())
+        except HTTPException as refused:
+            return refused.status_code
+        return 200
+
+    await asyncio.create_task(admit(cut["litellm_call_id"]), context=request)
+    await asyncio.create_task(limiter.async_log_failure_event(cut, None, None, None), context=request)
+    status_during_fallback: Final = await second_request_status()
+    await asyncio.create_task(limiter.async_log_success_event(fallback, None, None, None), context=request)
+    assert answer == "fallback"
+    assert status_during_fallback == 429
+    assert await second_request_status() == 200
 
 
 class _TTFTChatStream:
