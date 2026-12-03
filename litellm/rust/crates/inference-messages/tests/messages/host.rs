@@ -474,7 +474,7 @@ async fn the_request_context_carries_the_shaped_params_without_model_or_messages
     let upstream = upstream([message_response()]).await;
     let host = RecordingHost::passthrough(authenticated(
         MessagesCall {
-            call_config: MessagesCallConfig {
+            shaping: MessagesShaping {
                 vertex: Default::default(),
                 settings: MessagesSettings {
                     drop_params: true,
@@ -506,12 +506,12 @@ async fn the_request_context_keeps_the_nested_fields_additional_drop_params_stri
     let tool = json!({"name": "lookup", "input_schema": {"type": "object"}, "input_examples": [{"q": "x"}]});
     let host = RecordingHost::passthrough(authenticated(
         MessagesCall {
-            call_config: MessagesCallConfig {
+            shaping: MessagesShaping {
                 settings: MessagesSettings {
                     additional_drop_params: vec!["tools[*].input_examples".into()],
                     ..MessagesSettings::default()
                 },
-                ..MessagesCallConfig::default()
+                ..MessagesShaping::default()
             },
             ..with_fields(call, json!({"tools": [tool.clone()]}))
         },
@@ -535,7 +535,7 @@ async fn the_request_context_leaves_out_a_listed_param_the_model_refuses(call: M
     let upstream = upstream([message_response()]).await;
     let host = RecordingHost::passthrough(authenticated(
         MessagesCall {
-            call_config: MessagesCallConfig {
+            shaping: MessagesShaping {
                 vertex: Default::default(),
                 settings: MessagesSettings {
                     additional_drop_params: vec!["temperature".into()],
@@ -585,9 +585,9 @@ async fn the_request_context_carries_the_requested_reasoning_not_its_translation
     let upstream = upstream([message_response()]).await;
     let host = RecordingHost::passthrough(authenticated(
         MessagesCall {
-            call_config: MessagesCallConfig {
+            shaping: MessagesShaping {
                 capabilities,
-                ..MessagesCallConfig::default()
+                ..MessagesShaping::default()
             },
             ..with_fields(call, fields.clone())
         },
@@ -634,8 +634,8 @@ async fn an_intercepted_call_is_answered_by_the_host_before_the_mock_and_the_pro
         with_fields(call, json!({"stream": streaming})),
         upstream.uri(),
     );
-    request.call_config.settings.intercepted = true;
-    request.call_config.settings.mock_response = Some(object(json!({"id": "mocked"})));
+    request.shaping.settings.intercepted = true;
+    request.shaping.settings.mock_response = Some(object(json!({"id": "mocked"})));
     let host = RecordingHost::passthrough(request);
 
     let output = route
@@ -692,7 +692,7 @@ async fn an_interception_no_interceptor_takes_reaches_the_provider(call: Message
     let responder = Arc::new(DecliningResponder::default());
     let route = messages_route(no_secrets()).with_host_responder(responder.clone());
     let mut request = authenticated(call, upstream.uri());
-    request.call_config.settings.intercepted = true;
+    request.shaping.settings.intercepted = true;
     let host = RecordingHost::passthrough(request);
 
     route
