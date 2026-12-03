@@ -100,19 +100,23 @@ pub fn identities(windows: impl IntoIterator<Item = WindowIdentity>) -> Vec<Wind
 }
 
 pub fn header_map(statuses: &[Status]) -> Map<String, Value> {
-    statuses.iter().fold(Map::new(), |mut merged, status| {
-        let prefix = format!("x-ratelimit-{}", status.descriptor_key);
-        let kind: &str = status.rate_limit_type.into();
-        merged.insert(
-            format!("{prefix}-remaining-{kind}"),
-            Value::from(status.limit_remaining),
-        );
-        merged.insert(
-            format!("{prefix}-limit-{kind}"),
-            Value::from(status.current_limit),
-        );
-        merged
-    })
+    let mut loosest_first: Vec<&Status> = statuses.iter().collect();
+    loosest_first.sort_by_key(|status| std::cmp::Reverse(status.limit_remaining));
+    loosest_first
+        .into_iter()
+        .fold(Map::new(), |mut merged, status| {
+            let prefix = format!("x-ratelimit-{}", status.descriptor_key);
+            let kind: &str = status.rate_limit_type.into();
+            merged.insert(
+                format!("{prefix}-remaining-{kind}"),
+                Value::from(status.limit_remaining),
+            );
+            merged.insert(
+                format!("{prefix}-limit-{kind}"),
+                Value::from(status.current_limit),
+            );
+            merged
+        })
 }
 
 #[cfg(test)]
@@ -134,11 +138,16 @@ mod tests {
     }
 
     #[rstest]
-    fn a_later_status_for_the_same_descriptor_and_kind_wins_like_the_dict_update() {
+    #[case::the_tightest_comes_last(4, 2)]
+    #[case::the_tightest_comes_first(2, 4)]
+    fn the_tightest_status_for_the_same_descriptor_and_kind_wins(
+        #[case] first: i64,
+        #[case] second: i64,
+    ) {
         let headers = header_map(&[
-            status("api_key", LimitKind::Requests, 4, 5),
+            status("api_key", LimitKind::Requests, first, 5),
             status("api_key", LimitKind::Tokens, 90, 100),
-            status("api_key", LimitKind::Requests, 2, 5),
+            status("api_key", LimitKind::Requests, second, 5),
         ]);
         assert_eq!(
             Value::Object(headers),
