@@ -1,5 +1,6 @@
 use std::{fmt::Debug, future::Future, time::Duration};
 
+use jiff::Timestamp;
 use litellm_config::LitellmRole;
 use serde_json::Value;
 
@@ -7,14 +8,15 @@ use crate::{
     AgentIdentityFailure, Error, KeyHash, Token,
     authn::{
         jwt::{KeyMappingRow, KeyMappingWrite, MappedClaim, MappedKey},
-        key::{CachedTeam, Keyed},
+        key::Keyed,
     },
+    body::Params,
     identity::{
         jwt::{
-            AliasRead, DelegatedTeam, FinishedJwt, IdentityRead, ManagedAgent, ModelAccess, Org,
+            AliasRead, DelegatedTeam, IdentityRead, ManagedAgent, ModelAccess, Org,
             RegisteredAgent, Team, TeamRead, UserLookup, UserRead,
         },
-        key::Owner,
+        key::{KeyTeam, Owner},
     },
 };
 
@@ -37,6 +39,13 @@ pub trait Rows: Row {
     type Agent: Row;
 }
 
+/// A host's row with when the host last refreshed it, if it recorded that.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Refreshed<T> {
+    pub at: Option<Timestamp>,
+    pub row: T,
+}
+
 pub type KeyRow<H> = <<H as AuthHost>::Rows as Rows>::Key;
 pub type UserRow<H> = <<H as AuthHost>::Rows as Rows>::User;
 pub type TeamRow<H> = <<H as AuthHost>::Rows as Rows>::Team;
@@ -45,6 +54,12 @@ pub type ObjectPermissionRow<H> = <<H as AuthHost>::Rows as Rows>::ObjectPermiss
 pub type ProjectRow<H> = <<H as AuthHost>::Rows as Rows>::Project;
 pub type MembershipRow<H> = <<H as AuthHost>::Rows as Rows>::Membership;
 pub type OrgRow<H> = <<H as AuthHost>::Rows as Rows>::Org;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AffiliationRead {
+    Key,
+    Jwt,
+}
 pub type AgentRow<H> = <<H as AuthHost>::Rows as Rows>::Agent;
 
 /// Code the operator wrote, which only a host that embeds their Python can run.
@@ -60,6 +75,7 @@ pub trait OperatorHooks: Send + Sync {
 /// A method that a second host could only answer by re-implementing a rule is a decision, however
 /// it is named, and carries a TODO naming what has to reach Rust first.
 pub trait AuthHost: Send + Sync {
+    const READ_KEY_AFFILIATIONS: bool = true;
     type Rows: Rows;
 
     // Credential: whether the presented credential is genuine and which key or claims it stands for.
@@ -174,37 +190,37 @@ pub trait AuthHost: Send + Sync {
     // only, upsert) as an argument. Today a key has three (`cached_key`, `db_key`, `key_by_hash`),
     // a user three (`key_owner`, `user`, `resolve_user_identity`), a team four (`cached_team`,
     // `key_team`, `team`, `granting_team`) and an end user two, each with its own facts beside the
-    // row, so a native store would answer the same read several times
+    // row, so a Rust store would answer the same read several times
 
     // TODO: the host reads the agent's claims, checks the binding and classifies the subject until
     // the binding, the agent and the subject are reads of their own and the core decides on them
     /// `resolve_managed_agent`
-    fn managed_agent(
+    fn resolve_managed_agent(
         &self,
         claims: &Value,
     ) -> impl Future<Output = Result<Option<ManagedAgent<AgentRow<Self>>>, Error>> + Send;
 
     /// The registered agent a JWT's agent claim names.
-    fn registered_agent(
+    fn find_registered_agent(
         &self,
         claim: &str,
     ) -> impl Future<Output = Result<Option<RegisteredAgent>, Error>> + Send;
 
     // TODO: answered by the host until the verified human's agent grants are readable from Rust,
     // which leaves the choice among the granting teams to the core
-    fn delegated_agent_team(
+    fn find_delegated_agent_team(
         &self,
         delegated: &DelegatedTeam<'_>,
     ) -> impl Future<Output = Result<Option<String>, Error>> + Send;
 
     /// The key's owner and whether SCIM deactivated them.
-    fn key_owner(
+    fn find_key_owner(
         &self,
         user_id: &str,
     ) -> impl Future<Output = Result<Option<Owner<UserRow<Self>>>, Error>> + Send;
 
     /// `get_user_object`
-    fn user(
+    fn find_user(
         &self,
         lookup: &UserLookup<'_>,
     ) -> impl Future<Output = Result<UserRead<UserRow<Self>>, Error>> + Send;
@@ -220,13 +236,13 @@ pub trait AuthHost: Send + Sync {
     fn cached_team(
         &self,
         team_id: &str,
-    ) -> impl Future<Output = Result<Option<CachedTeam<TeamRow<Self>>>, Error>> + Send;
+    ) -> impl Future<Output = Result<Option<Refreshed<TeamRow<Self>>>, Error>> + Send;
 
     /// `get_team_object`, `None` when it reports no team.
-    fn key_team(
+    fn find_key_team(
         &self,
         team_id: &str,
-    ) -> impl Future<Output = Result<Option<TeamRow<Self>>, Error>> + Send;
+    ) -> impl Future<Output = Result<Option<KeyTeam<TeamRow<Self>>>, Error>> + Send;
 
     /// `get_team_object`, with the team's facts and its pass-through grants beside the row.
     fn team(
@@ -236,13 +252,13 @@ pub trait AuthHost: Send + Sync {
     ) -> impl Future<Output = Result<TeamRead<TeamRow<Self>>, Error>> + Send;
 
     /// `get_team_object(team_id, check_db_only=True)` for the team a delegated agent's grant selected.
-    fn granting_team(
+    fn find_granting_team(
         &self,
         team_id: &str,
     ) -> impl Future<Output = Result<TeamRead<TeamRow<Self>>, Error>> + Send;
 
     /// `get_team_object_by_alias`
-    fn team_by_alias(
+    fn find_team_by_alias(
         &self,
         alias: &str,
     ) -> impl Future<Output = Result<AliasRead<TeamRow<Self>>, Error>> + Send;
@@ -261,20 +277,22 @@ pub trait AuthHost: Send + Sync {
         &self,
         user_id: &str,
         team_id: &str,
+        read: AffiliationRead,
     ) -> impl Future<Output = Result<Option<MembershipRow<Self>>, Error>> + Send;
 
-    fn org(
+    fn find_org(
         &self,
         org_id: &str,
+        read: AffiliationRead,
     ) -> impl Future<Output = Result<Option<Org<OrgRow<Self>>>, Error>> + Send;
 
-    fn org_by_alias(
+    fn find_org_by_alias(
         &self,
         alias: &str,
     ) -> impl Future<Output = Result<Option<Org<OrgRow<Self>>>, Error>> + Send;
 
     /// `get_end_user_object` for the JWT's end user.
-    fn jwt_end_user(
+    fn find_jwt_end_user(
         &self,
         end_user_id: &str,
     ) -> impl Future<Output = Result<EndUserRow<Self>, Error>> + Send;
@@ -284,7 +302,7 @@ pub trait AuthHost: Send + Sync {
     // own and facts the core returns beside the key
     /// The end user `end_user_id` names with the limits it carries, refusing one over budget. The
     /// row is empty for `None`, a request that names no end user.
-    fn end_user(
+    fn find_end_user(
         &self,
         end_user_id: Option<&str>,
     ) -> impl Future<Output = Result<EndUserRow<Self>, Error>> + Send;
@@ -298,12 +316,12 @@ pub trait AuthHost: Send + Sync {
         end_user_id: &str,
     ) -> impl Future<Output = Result<Option<String>, Error>> + Send;
 
-    fn object_permission(
+    fn find_object_permission(
         &self,
         id: &str,
     ) -> impl Future<Output = Result<Option<ObjectPermissionRow<Self>>, Error>> + Send;
 
-    fn project(
+    fn find_project(
         &self,
         project_id: &str,
     ) -> impl Future<Output = Result<Option<ProjectRow<Self>>, Error>> + Send;
@@ -370,7 +388,7 @@ pub trait AuthHost: Send + Sync {
     ) -> impl Future<Output = Result<bool, Error>> + Send;
 
     // TODO: answered by the host until access groups and model aliases are readable from router-core
-    fn team_model_access(
+    fn check_team_model_access(
         &self,
         team: &TeamRow<Self>,
         model: &str,
@@ -379,7 +397,7 @@ pub trait AuthHost: Send + Sync {
     // TODO: decided by the host until team member budgets and their spend counters move to Rust
     /// The key owner's spend in the key's team against the membership's budget, alerting on the
     /// request it refuses.
-    fn team_member_budget(
+    fn check_team_member_budget(
         &self,
         key: &KeyRow<Self>,
         owner: Option<&UserRow<Self>>,
@@ -388,17 +406,26 @@ pub trait AuthHost: Send + Sync {
     // TODO: decided by the host until key budgets, their alerts and the model budget fallback move to Rust
     /// The key's max budget alert, max budget on LLM routes, soft budget, then its and its owner's
     /// per-model budgets. An over-budget key that opted into throttling is throttled instead.
-    fn key_budgets(
+    fn check_key_budgets(
         &self,
         key: &KeyRow<Self>,
         owner: Option<&UserRow<Self>>,
         runs_inference_checks: bool,
     ) -> impl Future<Output = Result<(), Error>> + Send;
 
+    // TODO: decided by the host until the user per-model budget and its spend counter move to Rust
+    /// The per-model budget of the user a JWT acts as, in `team_id`, unless the request is free.
+    fn check_jwt_user_model_budget(
+        &self,
+        user: &UserRow<Self>,
+        user_id: &str,
+        team_id: Option<&str>,
+    ) -> impl Future<Output = Result<(), Error>> + Send;
+
     // TODO: the host reads the global spend and skips the alert without one, until that is a read
     // of the spend and an alert the core asks for
     /// Sends the proxy budget alert with the proxy's global spend.
-    fn proxy_budget_alert(
+    fn send_proxy_budget_alert(
         &self,
         key: &KeyRow<Self>,
     ) -> impl Future<Output = Result<(), Error>> + Send;
@@ -430,15 +457,6 @@ pub trait AuthHost: Send + Sync {
 
     // Finish: rows the host rebuilds from what the core decided.
 
-    // TODO: decided by the host until the user per-model budget moves to Rust and the project read
-    // uses `project`
-    /// Builds the request's token from the identity and its rows, then runs the JWT path's project
-    /// lookup and per-model user budget check on it, and returns the token.
-    fn finish_jwt(
-        &self,
-        finished: FinishedJwt<'_, Self::Rows>,
-    ) -> impl Future<Output = Result<KeyRow<Self>, Error>> + Send;
-
     // TODO: rebuilt by the host until the core returns the fresher team beside the key
     /// The key with the `team_*` values of a fresher cached team.
     fn with_team(
@@ -446,4 +464,13 @@ pub trait AuthHost: Send + Sync {
         key: &KeyRow<Self>,
         team: &TeamRow<Self>,
     ) -> impl Future<Output = Result<KeyRow<Self>, Error>> + Send;
+
+    // Request body: what the body check reads before it decides.
+
+    /// The values stored under a `litellm_credential_name`, `None` when no credential has that
+    /// name.
+    fn find_credential(
+        &self,
+        name: &str,
+    ) -> impl Future<Output = Result<Option<Params>, Error>> + Send;
 }

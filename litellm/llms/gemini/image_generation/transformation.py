@@ -1,5 +1,5 @@
 from collections.abc import Iterable, Mapping, Sequence
-from typing import TYPE_CHECKING, Any, Final
+from typing import TYPE_CHECKING, Any, Final, Literal
 
 import httpx
 from pydantic import ConfigDict, TypeAdapter
@@ -16,6 +16,7 @@ from litellm.llms.gemini.common_utils import (
     map_gemini_image_tools_params,
     map_openai_image_params_to_gemini,
 )
+from litellm.llms.gemini.empty_image_response import empty_image_response_error
 from litellm.llms.gemini.image_usage_transformation import (
     transform_gemini_image_usage,
 )
@@ -56,6 +57,9 @@ class GoogleImageGenConfig(BaseImageGenerationConfig):
         if is_gemini_image_model(model):
             supported_params.extend(["imageConfig", "tools", "web_search_options"])
         return supported_params
+
+    def get_native_response_format(self, model: str) -> Literal["b64_json"]:
+        return "b64_json"
 
     def map_openai_params(
         self,
@@ -240,6 +244,8 @@ class GoogleImageGenConfig(BaseImageGenerationConfig):
             web_search_requests: Final = get_gemini_image_web_search_requests(response_object)
             if web_search_requests and model_response.usage is not None:
                 setattr(model_response.usage, "web_search_requests", web_search_requests)
+            if not model_response.data:
+                raise empty_image_response_error(response_object, model, "gemini", raw_response, model_response)
         else:
             # Original Imagen format - predictions with generated images
             predictions: Final = _JSON_OBJECTS.validate_python(
