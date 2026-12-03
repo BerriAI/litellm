@@ -40,7 +40,8 @@ const SENSITIVE_HEADERS: [&str; 13] = [
     "anthropic-organization-id",
 ];
 
-/// URL query parameter names whose values are credentials (compared case-insensitively).
+/// Names whose values are credentials in a form or multipart body (compared case-insensitively);
+/// a URL query is redacted by allowlist instead (`PLAIN_QUERY`).
 const SENSITIVE_QUERY: [&str; 9] = [
     "key",
     "api_key",
@@ -51,6 +52,24 @@ const SENSITIVE_QUERY: [&str; 9] = [
     "sig",
     "x-amz-signature",
     "x-amz-security-token",
+];
+
+/// URL query parameter names recorded verbatim (compared case-insensitively). Every other query
+/// value is redacted: a credential a deployment sends under a name of its own never reaches a
+/// recording, so adding a name here is the only way a query value is kept.
+const PLAIN_QUERY: [&str; 12] = [
+    "model",
+    "api-version",
+    "alt",
+    "version",
+    "uploadType",
+    "limit",
+    "cursor",
+    "pageToken",
+    "maxResults",
+    "start_time",
+    "end_time",
+    "bucket_width",
 ];
 
 /// Form and multipart field names redacted besides the query names (compared case-insensitively).
@@ -148,7 +167,7 @@ pub struct RecordedRequest {
     pub method: String,
     /// URL path.
     pub path: String,
-    /// Decoded query parameters in order, sensitive values redacted.
+    /// Decoded query parameters in order; every value but those of `PLAIN_QUERY` redacted.
     pub query: Vec<(String, String)>,
     /// Header `(name, value)` pairs sorted by name, sensitive values redacted.
     pub headers: Vec<(String, String)>,
@@ -253,6 +272,12 @@ fn is_sensitive_query(name: &str) -> bool {
         .any(|sensitive| sensitive.eq_ignore_ascii_case(name))
 }
 
+fn is_plain_query(name: &str) -> bool {
+    PLAIN_QUERY
+        .iter()
+        .any(|plain| plain.eq_ignore_ascii_case(name))
+}
+
 fn redact_headers(headers: &http::HeaderMap) -> Vec<(String, String)> {
     let mut pairs: Vec<(String, String)> = headers
         .iter()
@@ -272,10 +297,10 @@ fn redact_headers(headers: &http::HeaderMap) -> Vec<(String, String)> {
 fn redact_query(url: &Url) -> Vec<(String, String)> {
     url.query_pairs()
         .map(|(name, value)| {
-            let shown = if is_sensitive_query(&name) {
-                REDACTED.to_owned()
-            } else {
+            let shown = if is_plain_query(&name) {
                 value.into_owned()
+            } else {
+                REDACTED.to_owned()
             };
             (name.into_owned(), shown)
         })

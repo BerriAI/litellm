@@ -195,14 +195,14 @@ async fn sensitive_response_headers_are_redacted() {
 #[tokio::test]
 async fn query_names_are_redacted_case_insensitively() {
     let (text, record) =
-        record_get("/?KEY=upper-secret-1&Api_Key=mixed-secret-2&keep=v", &[]).await;
+        record_get("/?KEY=upper-secret-1&Api_Key=mixed-secret-2&Model=v", &[]).await;
     assert!(!text.contains("upper-secret-1") && !text.contains("mixed-secret-2"));
     assert_eq!(
         record.request.query,
         vec![
             ("KEY".to_owned(), REDACTED.to_owned()),
             ("Api_Key".to_owned(), REDACTED.to_owned()),
-            ("keep".to_owned(), "v".to_owned()),
+            ("Model".to_owned(), "v".to_owned()),
         ]
     );
 }
@@ -383,4 +383,22 @@ async fn multipart_epilogue_after_the_closing_delimiter_is_redacted() {
     let (text, _) = record_post("multipart/form-data; boundary=BOUND", body).await;
     assert!(!text.contains("epilogue-secret-e8"));
     assert!(text.contains("fine-tune"));
+}
+
+#[tokio::test]
+async fn a_query_credential_under_a_custom_name_is_redacted() {
+    let (text, record) = record_get(
+        "/?x-tenant-auth=custom-secret-fff666&model=m1&api-version=2024-02-01",
+        &[],
+    )
+    .await;
+    assert!(!text.contains("custom-secret-fff666"));
+    assert_eq!(
+        record.request.query,
+        vec![
+            ("x-tenant-auth".to_owned(), REDACTED.to_owned()),
+            ("model".to_owned(), "m1".to_owned()),
+            ("api-version".to_owned(), "2024-02-01".to_owned()),
+        ]
+    );
 }
