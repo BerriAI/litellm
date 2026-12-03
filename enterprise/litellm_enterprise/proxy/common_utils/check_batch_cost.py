@@ -544,8 +544,14 @@ class CheckBatchCost:
         unmanaged_model: Final = self._unmanaged_batch_model(job)
         if unmanaged_model is None:
             return False
-        deployment_id: Final = self._unmanaged_batch_deployment_id(job, unmanaged_model)
+        deployment_id: Final = self._owning_deployment_id(job, unmanaged_model)
         return deployment_id is not None and self._can_read_batch_output(job, unmanaged_model, deployment_id)
+
+    def _owning_deployment_id(self, job: "ManagedObjectRow", unmanaged_model: _UnmanagedBatchModel) -> str | None:
+        stored_model_id: Final = self._get_stored_model_id(job)
+        if stored_model_id is None:
+            return self._get_deployment_id_for_bare_model(unmanaged_model.bare_model_name, unmanaged_model.llm_provider)
+        return stored_model_id if self._batch_deployment_exists(stored_model_id) else None
 
     def _deployment_file_access(self, model_id: str) -> Mapping[str, object]:
         credentials: Final = self.llm_router.get_deployment_credentials_with_provider(model_id) or {}

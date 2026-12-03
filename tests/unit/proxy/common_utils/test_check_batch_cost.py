@@ -4650,15 +4650,15 @@ def _vertex_batch_router(bucket_name: str) -> MagicMock:
     return router
 
 
-def _unmanaged_vertex_row(input_file_id: str, status: str) -> _FakeManagedObjectRow:
+def _unmanaged_vertex_row(
+    input_file_id: str, status: str, created_by_deployment: str | None = "model-123"
+) -> _FakeManagedObjectRow:
     row: Final = _FakeManagedObjectRow()
     row.status = status
     row.unified_object_id = "8823717160934178816"
+    stored_batch: Final = json.loads(_unmanaged_vertex_file_object(input_file_id=input_file_id, status=status))
     row.file_object = json.dumps(
-        {
-            **json.loads(_unmanaged_vertex_file_object(input_file_id=input_file_id, status=status)),
-            "model_id": "model-123",
-        }
+        stored_batch if created_by_deployment is None else {**stored_batch, "model_id": created_by_deployment}
     )
     return row
 
@@ -4887,6 +4887,40 @@ def test_a_bedrock_batch_created_through_a_deployment_is_owned_when_that_deploym
     )
 
     assert poller.owns_unmanaged_batch_cost(_unmanaged_bedrock_row(created_by_deployment)) is poller_owns_it
+
+
+def _vertex_router_serving_gemini_through(deployment_id: str) -> MagicMock:
+    vertex_deployment: Final = MagicMock()
+    vertex_deployment.litellm_params.custom_llm_provider = "vertex_ai"
+    vertex_deployment.litellm_params.model = "vertex_ai/gemini-2.5-flash"
+    router: Final = _vertex_batch_router("bucket")
+    router.resolve_model_name_from_model_id.return_value = "gemini-2.5-flash"
+    router.get_model_ids.return_value = [deployment_id]
+    router.get_deployment = MagicMock(
+        side_effect=lambda model_id: vertex_deployment if model_id == deployment_id else None
+    )
+    return router
+
+
+@pytest.mark.parametrize(
+    ("created_by_deployment", "poller_owns_it"),
+    (("vertex-batch-deployment", True), ("a-deployment-that-left-the-router", False), (None, True)),
+    ids=(
+        "created_by_a_deployment_still_in_the_router",
+        "created_by_a_deployment_that_left_the_router",
+        "created_without_a_stored_deployment",
+    ),
+)
+def test_an_unmanaged_batch_whose_own_deployment_left_the_router_is_not_owned_through_another_deployment(
+    created_by_deployment: str | None, poller_owns_it: bool
+) -> None:
+    router: Final = _vertex_router_serving_gemini_through("vertex-batch-deployment")
+    poller: Final = _unmanaged_tracking_poller(
+        TestMultiPodBatchCostClaim._prisma(_FakeManagedObjectRow(), []), router, track_unmanaged_batch_cost=True
+    )
+    row: Final = _unmanaged_vertex_row(_UNMANAGED_VERTEX_INPUT_FILE_ID, "in_progress", created_by_deployment)
+
+    assert poller.owns_unmanaged_batch_cost(row) is poller_owns_it
 
 
 @pytest.mark.asyncio
