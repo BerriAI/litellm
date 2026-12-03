@@ -20,6 +20,7 @@ from fastapi.responses import StreamingResponse
 from mcp.types import Tool as MCPTool
 
 import litellm
+from litellm.exceptions import GuardrailRaisedException
 from litellm.integrations.custom_logger import CustomLogger
 from litellm.litellm_core_utils.litellm_logging import Logging
 from litellm.litellm_core_utils.logging_worker import GLOBAL_LOGGING_WORKER
@@ -1322,6 +1323,56 @@ async def test_auto_execute_bills_every_round_when_the_proxy_releases_the_log_of
     assert len(recorder.logged) == 1
     _assert_bills(recorder.logged[0], plain_rows)
 
+
+
+class _BlocksAtTheEndOfTheStream(CustomLogger):
+    async def async_post_call_streaming_iterator_hook(
+        self, user_api_key_dict: UserAPIKeyAuth, response: AsyncIterator[bytes], request_data: dict[str, object]
+    ) -> AsyncIterator[bytes]:
+        async for chunk in response:
+            yield chunk
+        raise GuardrailRaisedException(guardrail_name="output-policy", message="blocked")
+
+
+@pytest.mark.asyncio
+async def test_auto_execute_bills_every_round_on_the_failure_row_when_a_post_call_guardrail_blocks_the_stream(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch, messages_entry: str
+):
+    rounds: Final = (_ASKS_FOR_ADD, _ANSWERS)
+    _serve_rounds(respx_mock, monkeypatch, _ROUNDS_HOST, tuple(_ok(body) for body in rounds))
+    monkeypatch.setattr(litellm, "callbacks", [_BlocksAtTheEndOfTheStream()])
+    recorder: Final = _RoundRecorder()
+    logging_obj: Final = _rounds_logging_obj(recorder, f"mcp-messages-guardrail-blocks-{messages_entry}", True)
+    with _add_tool_served(AsyncMock(return_value=list(_ADDED))):
+        stream: Final = await litellm.anthropic_messages(
+            model=_ROUNDS_MODEL,
+            max_tokens=1000,
+            messages=[dict(_ASK)],
+            tools=[dict(_ADD_REFERENCE)],
+            api_key="sk-mcp-messages-rounds",
+            api_base=f"https://{_ROUNDS_HOST}",
+            stream=True,
+            client=AsyncHTTPHandler(),
+            litellm_logging_obj=logging_obj,
+        )
+        user_api_key_dict: Final = UserAPIKeyAuth(api_key="sk-mcp-messages-rounds", request_route="/v1/messages")
+        ProxyBaseLLMRequestProcessing(data={})._arm_deferred_stream_dispatch(
+            response=stream, route_type="anthropic_messages", user_api_key_dict=user_api_key_dict, logging_obj=logging_obj
+        )
+        guarded: Final = ProxyLogging(user_api_key_cache=UserApiKeyCache()).async_post_call_streaming_iterator_hook(
+            response=stream,
+            user_api_key_dict=user_api_key_dict,
+            request_data={"model": _ROUNDS_MODEL, "litellm_logging_obj": logging_obj},
+        )
+        with pytest.raises(GuardrailRaisedException) as blocked:
+            _ = [chunk async for chunk in guarded]
+    await logging_obj.async_failure_handler(blocked.value, "blocked by output-policy")
+    await recorder.settled(failed=1)
+    plain_rows: Final = await _plain_rows(respx_mock, monkeypatch, rounds)
+
+    assert recorder.logged == ()
+    assert len(recorder.failed) == 1
+    _assert_bills(recorder.failed[0], plain_rows)
 
 @pytest.mark.asyncio
 async def test_auto_execute_bills_its_one_round_when_the_model_stops_for_a_tool_it_never_named(
