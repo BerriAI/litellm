@@ -13,7 +13,7 @@ use std::time::{Duration, Instant};
 
 use litellm_domain::admin::{VisibleScope, visible_scope};
 use litellm_domain::admission::models::{ModelGroupKind, Resolution};
-use litellm_domain::authz::{Action, AdminResource, Target};
+use litellm_domain::authz::{Action, AdminResource, Decision, Target, authorize};
 use std::collections::BTreeSet;
 
 use litellm_domain::ids::{EventId, OrgId, RequestId, RouterProfileId, TeamId};
@@ -645,8 +645,8 @@ pub struct RoutingTestQuery {
 }
 
 /// Whether the team `at` names is inside what `actor` may see of teams. It decides whose seat the
-/// test is billed to: a caller never tests as a team it cannot see. Whether the caller may test
-/// the router at all is the router profile's own write right at the router's owner.
+/// test is billed to: a caller never tests as a team it cannot see. Whether the caller may run a
+/// test there is [`may_test`].
 fn team_visible(actor: &Actor, at: &Target) -> bool {
     match visible_scope(&actor.subject, AdminResource::Teams) {
         VisibleScope::Platform => true,
@@ -658,6 +658,19 @@ fn team_visible(actor: &Actor, at: &Target) -> bool {
         }
         VisibleScope::Projects(_) | VisibleScope::Own { .. } | VisibleScope::Nothing => false,
     }
+}
+
+/// Whether `actor` holds the routing test right at `at`: an org admin in its organization, a team
+/// admin in its own team (user ruling 2026-12-03), a platform admin everywhere.
+fn may_test(actor: &Actor, at: &Target) -> bool {
+    matches!(
+        authorize(
+            &actor.subject,
+            &Action::Test(AdminResource::RouterProfiles),
+            at
+        ),
+        Decision::Allow
+    )
 }
 
 fn seat_failure(error: AuthError) -> AdminFailure {
@@ -735,9 +748,7 @@ where
                 return Err(AdminFailure::Persistence);
             }
         };
-        if !team_visible(actor, &at)
-            || !allowed(actor, Action::Write(AdminResource::RouterProfiles), at.org)
-        {
+        if !team_visible(actor, &at) || !may_test(actor, &at) {
             return Err(AdminFailure::Forbidden);
         }
         let seat = self
@@ -754,11 +765,12 @@ where
                 _ => None,
             }
             .ok_or(AdminFailure::NotFound)?;
-        if !allowed(
-            actor,
-            Action::Write(AdminResource::RouterProfiles),
-            router.owner_org,
-        ) {
+        let router_at = Target {
+            org: router.owner_org,
+            team: Some(query.team),
+            ..Target::default()
+        };
+        if !may_test(actor, &router_at) {
             return Err(AdminFailure::Forbidden);
         }
         self.smart
