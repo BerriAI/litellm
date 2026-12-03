@@ -15,6 +15,10 @@ from litellm.integrations.vector_store_integrations.vector_store_pre_call_hook i
 from litellm.litellm_core_utils.credential_accessor import CredentialAccessor
 from litellm.llms.azure.ptu_capacity import is_str_keyed_mapping
 from litellm.llms.openai.chat.gpt_transformation import OpenAIGPTConfig
+from litellm.llms.watsonx.passthrough.transformation import (
+    WatsonxPassThroughSelection,
+    select_watsonx_pass_through_deployment,
+)
 from litellm.secret_managers.main import (
     GOOGLE_OIDC_SECRET_PREFIX,
     UnresolvableSecretReference,
@@ -171,18 +175,18 @@ class PassthroughEndpointRouter:
             api_base=deployment_credentials.api_base if deployment_credentials is not None else None,
         )
 
-    def get_proxy_wide_deployment_credentials(self, custom_llm_provider: str) -> _PassThroughCredentials | None:
-        deployment_credentials: Final = self._get_deployment_credentials(
-            custom_llm_provider=custom_llm_provider,
-            region_name=None,
-            include_team_deployments=False,
+    def select_watsonx_deployment(
+        self, request_body: Mapping[str, object], query_params: Mapping[str, object], team_id: str | None
+    ) -> WatsonxPassThroughSelection:
+        llm_router: Final = self.llm_router_getter()
+        return select_watsonx_pass_through_deployment(
+            llm_router.registry().deployments() if llm_router is not None else None, request_body, query_params, team_id
         )
-        if deployment_credentials is None:
-            return None
-        api_key: Final = _resolve_oidc_reference(deployment_credentials.api_key)
-        if not api_key:
-            return None
-        return _PassThroughCredentials(api_key=api_key, api_base=deployment_credentials.api_base)
+
+    @classmethod
+    def get_deployment_pass_through_credentials(cls, deployment: DeploymentTypedDict) -> tuple[str | None, str | None]:
+        api_key, api_base = cls._get_deployment_api_key_and_base(deployment["litellm_params"])
+        return _resolve_oidc_reference(api_key), api_base
 
     def has_credentials(self, custom_llm_provider: str) -> bool:
         if (

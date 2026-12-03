@@ -43,6 +43,7 @@ from litellm.litellm_core_utils.url_utils import (
 )
 from litellm.llms.azure.passthrough.transformation import AZURE_DEPLOYMENT_SEGMENT, azure_router_model_in_endpoint
 from litellm.llms.nvidia_nim.passthrough.transformation import nvidia_nim_model_group_in_path
+from litellm.llms.watsonx.passthrough.transformation import watsonx_pass_through_model_group
 from litellm.proxy._types import *
 from litellm.proxy.auth.route_checks import RouteChecks
 from litellm.proxy.common_utils.http_parsing_utils import (
@@ -2938,6 +2939,16 @@ def get_model_from_request(
             nvidia_nim_model_group_in_path(route, llm_router.registry().deployments()) if llm_router else None
         )
         return model if nvidia_nim_model is None else nvidia_nim_model
+
+    if route.startswith("/watsonx/"):
+        watsonx_model: Final = (
+            watsonx_pass_through_model_group(
+                llm_router.registry().deployments(), request_data, request_query_params or {}, team_id
+            )
+            if llm_router
+            else None
+        )
+        return model if watsonx_model is None else watsonx_model
 
     return model
 

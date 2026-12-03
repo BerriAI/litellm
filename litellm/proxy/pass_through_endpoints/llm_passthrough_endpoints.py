@@ -111,6 +111,11 @@ from litellm.llms.vertex_ai.request_labels import (
 )
 from litellm.llms.vertex_ai.vertex_llm_base import VertexBase
 from litellm.llms.vllm.common_utils import endpoint_under_api_base
+from litellm.llms.watsonx.passthrough.transformation import (
+    MatchedWatsonxPassThroughDeployment,
+    NoMatchingWatsonxPassThroughDeployment,
+    NoWatsonxPassThroughDeployment,
+)
 from litellm.passthrough.main import AsyncPassthroughStreamingResponse, is_provider_error
 from litellm.passthrough.utils import BasePassthroughUtils
 from litellm.proxy._types import *
@@ -5454,6 +5459,31 @@ async def handle_gigachat_passthrough_router_model(
         return result
 
 
+async def _watsonx_pass_through_credentials(
+    request_body: Mapping[str, object], query_params: Mapping[str, object], caller: UserAPIKeyAuth
+) -> tuple[str | None, str | None]:
+    from litellm.proxy.proxy_server import caller_tags_allow_deployment
+
+    match passthrough_endpoint_router.select_watsonx_deployment(request_body, query_params, caller.team_id):
+        case NoWatsonxPassThroughDeployment():
+            return None, None
+        case NoMatchingWatsonxPassThroughDeployment(selector=selector):
+            raise HTTPException(
+                status_code=400,
+                detail=(
+                    "No watsonx deployment with use_in_pass_through matches this request "
+                    f"(model_id={selector.model_id}, project_id={selector.project_id}, space_id={selector.space_id})"
+                ),
+            )
+        case MatchedWatsonxPassThroughDeployment(deployment=selected):
+            if not await caller_tags_allow_deployment(selected["model_name"], selected, caller):
+                raise HTTPException(
+                    status_code=403,
+                    detail=f"This key's tags do not allow the watsonx deployment {selected['model_name']}",
+                )
+            return passthrough_endpoint_router.get_deployment_pass_through_credentials(selected)
+
+
 @router.api_route(
     "/watsonx/{endpoint:path}",
     methods=["GET", "POST", "PUT", "DELETE", "PATCH"],
@@ -5485,11 +5515,8 @@ async def watsonx_proxy_route(
     if provider_config is None:
         raise HTTPException(status_code=404, detail="Watsonx passthrough config not found")
 
-    watsonx_credentials: Final = passthrough_endpoint_router.get_proxy_wide_deployment_credentials(
-        custom_llm_provider="watsonx"
-    )
-    api_key: Final = watsonx_credentials.api_key if watsonx_credentials is not None else None
-    api_base: Final = watsonx_credentials.api_base if watsonx_credentials is not None else None
+    request_body: Final = _OBJECT_MAPPING.validate_python(await read_request_body(request))
+    api_key, api_base = await _watsonx_pass_through_credentials(request_body, request.query_params, user_api_key_dict)
 
     # Get complete URL with version parameter
     complete_url, _ = provider_config.get_complete_url(
@@ -5512,17 +5539,7 @@ async def watsonx_proxy_route(
         api_base=api_base,
     )
 
-    # Check for streaming
-    is_streaming_request = False
-    if request.method == "POST":
-        if "multipart/form-data" not in request.headers.get("content-type", ""):
-            _request_body = await _json_request_body(request)
-        else:
-            _request_body = await get_form_data(request)
-
-        if _request_body.get("stream"):
-            is_streaming_request = True
-
+    is_streaming_request: Final = request.method == "POST" and bool(request_body.get("stream"))
     request_query_params: Final = dict(request.query_params)
     if request_query_params.get("version") is None:
         request_query_params["version"] = litellm.WATSONX_DEFAULT_API_VERSION

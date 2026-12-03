@@ -2134,6 +2134,59 @@ def test_get_model_from_request_nvidia_nim_relay_without_a_router_has_no_model()
     assert get_model_from_request(request_data=NIM_INFER_BODY, route="/nvidia_nim/nim-page-elements/v1/infer") is None
 
 
+def _watsonx_pass_through_router():
+    from litellm.router import Router
+
+    def flagged(model_name: str, api_base: str, **params) -> dict:
+        model_info = {"team_id": params.pop("team_id")} if "team_id" in params else {}
+        return {
+            "model_name": model_name,
+            "litellm_params": {
+                "model": "watsonx/ibm/granite-4-h-small",
+                "api_key": "k",
+                "api_base": api_base,
+                "use_in_pass_through": True,
+                **params,
+            },
+            "model_info": model_info,
+        }
+
+    return Router(
+        model_list=[
+            flagged("wx-project-a", "https://eu-de.ml.cloud.ibm.com", project_id="project-a"),
+            flagged("wx-project-b", "https://us-south.ml.cloud.ibm.com", project_id="project-b"),
+            flagged("wx-team", "https://jp-tok.ml.cloud.ibm.com", project_id="project-t", team_id="team-t"),
+        ]
+    )
+
+
+@pytest.mark.parametrize(
+    ("request_data", "query", "team_id", "expected"),
+    [
+        pytest.param({"model_id": "ibm/granite-4-h-small", "project_id": "project-b"}, {}, None, "wx-project-b", id="b"),
+        pytest.param({"model_id": "ibm/granite-4-h-small", "project_id": "project-a"}, {}, None, "wx-project-a", id="a"),
+        pytest.param({"model_id": "ibm/other-model", "project_id": "project-b"}, {}, None, None, id="model-mismatch"),
+        pytest.param({"project_id": "project-t"}, {}, "team-t", "wx-team", id="own-team"),
+        pytest.param({"project_id": "project-t"}, {}, "team-other", None, id="other-team"),
+        pytest.param({}, {"project_id": "project-b"}, None, "wx-project-b", id="query-project"),
+        pytest.param({"project_id": "project-a"}, {"project_id": "project-b"}, None, "wx-project-a", id="body-over-query"),
+    ],
+)
+def test_get_model_from_request_watsonx_routes_resolve_the_deployment_the_handler_uses(
+    request_data, query, team_id, expected
+):
+    assert (
+        get_model_from_request(
+            request_data={"input": "hi", **request_data},
+            route="/watsonx/ml/v1/text/generation",
+            request_query_params=query,
+            llm_router=_watsonx_pass_through_router(),
+            team_id=team_id,
+        )
+        == expected
+    )
+
+
 @pytest.mark.parametrize(
     ("route", "selector", "authorized_as"),
     [

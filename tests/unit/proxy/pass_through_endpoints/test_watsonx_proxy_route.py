@@ -6,8 +6,9 @@ and version parameter injection.
 """
 
 import json
-from unittest.mock import AsyncMock, MagicMock, Mock, patch
+from unittest.mock import AsyncMock, MagicMock, patch
 
+import httpx
 import pytest
 from fastapi import HTTPException, Request, Response
 
@@ -19,6 +20,32 @@ from litellm.proxy.pass_through_endpoints.llm_passthrough_endpoints import (
 )
 
 
+def _http_request(
+    method: str, body: bytes = b"", content_type: str | None = None, query_string: bytes = b""
+) -> Request:
+    async def receive() -> dict:
+        return {"type": "http.request", "body": body, "more_body": False}
+
+    headers = [(b"content-type", content_type.encode())] if content_type else []
+    scope = {
+        "type": "http",
+        "method": method,
+        "path": "/watsonx/ml/v1/text/generation",
+        "headers": headers,
+        "query_string": query_string,
+    }
+    return Request(scope, receive)
+
+
+def _json_request(body: dict) -> Request:
+    return _http_request("POST", json.dumps(body).encode(), "application/json")
+
+
+def _multipart_request(fields: dict[str, str]) -> Request:
+    encoded = httpx.Request("POST", "http://testserver", data=fields, files={"file": ("input.txt", b"test_file")})
+    return _http_request("POST", encoded.read(), encoded.headers["content-type"])
+
+
 class TestWatsonxProxyRoute:
     """Tests for the Watsonx pass-through route."""
 
@@ -26,13 +53,9 @@ class TestWatsonxProxyRoute:
     async def test_watsonx_proxy_route_success_non_streaming(self):
         """Test successful non-streaming request through Watsonx proxy route."""
         # Setup mocks
-        mock_request = MagicMock(spec=Request)
-        mock_request.method = "POST"
-        mock_request.query_params = {}
-        mock_request.headers = {"content-type": "application/json"}
-        mock_request.json = AsyncMock(return_value={"stream": False, "input": "test"})
+        mock_request = _json_request({"stream": False, "input": "test"})
         mock_response = MagicMock(spec=Response)
-        mock_user_api_key_dict = MagicMock(spec=UserAPIKeyAuth)
+        mock_user_api_key_dict = UserAPIKeyAuth()
 
         # Mock provider config
         mock_provider_config = MagicMock()
@@ -99,13 +122,9 @@ class TestWatsonxProxyRoute:
     async def test_watsonx_proxy_route_success_streaming(self):
         """Test successful streaming request through Watsonx proxy route."""
         # Setup mocks
-        mock_request = MagicMock(spec=Request)
-        mock_request.method = "POST"
-        mock_request.query_params = {}
-        mock_request.headers = {"content-type": "application/json"}
-        mock_request.json = AsyncMock(return_value={"stream": True, "input": "test"})
+        mock_request = _json_request({"stream": True, "input": "test"})
         mock_response = MagicMock(spec=Response)
-        mock_user_api_key_dict = MagicMock(spec=UserAPIKeyAuth)
+        mock_user_api_key_dict = UserAPIKeyAuth()
 
         # Mock provider config
         mock_provider_config = MagicMock()
@@ -148,12 +167,9 @@ class TestWatsonxProxyRoute:
     async def test_watsonx_proxy_route_get_request(self):
         """Test GET request through Watsonx proxy route."""
         # Setup mocks
-        mock_request = MagicMock(spec=Request)
-        mock_request.method = "GET"
-        mock_request.query_params = {"project_id": "test-project"}
-        mock_request.headers = {}
+        mock_request = _http_request("GET", query_string=b"project_id=test-project")
         mock_response = MagicMock(spec=Response)
-        mock_user_api_key_dict = MagicMock(spec=UserAPIKeyAuth)
+        mock_user_api_key_dict = UserAPIKeyAuth()
 
         # Mock provider config
         mock_provider_config = MagicMock()
@@ -196,15 +212,9 @@ class TestWatsonxProxyRoute:
     async def test_watsonx_proxy_route_multipart_form_data(self):
         """Test multipart/form-data request through Watsonx proxy route."""
         # Setup mocks
-        mock_request = MagicMock(spec=Request)
-        mock_request.method = "POST"
-        mock_request.query_params = {}
-        mock_request.headers = {"content-type": "multipart/form-data; boundary=----"}
+        mock_request = _multipart_request({"input": "test"})
         mock_response = MagicMock(spec=Response)
-        mock_user_api_key_dict = MagicMock(spec=UserAPIKeyAuth)
-
-        # Mock form data
-        mock_form_data = {"file": "test_file", "stream": False}
+        mock_user_api_key_dict = UserAPIKeyAuth()
 
         # Mock provider config
         mock_provider_config = MagicMock()
@@ -223,10 +233,6 @@ class TestWatsonxProxyRoute:
             patch(
                 "litellm.proxy.pass_through_endpoints.llm_passthrough_endpoints.ProviderConfigManager.get_provider_passthrough_config",
                 return_value=mock_provider_config,
-            ),
-            patch(
-                "litellm.proxy.pass_through_endpoints.llm_passthrough_endpoints.get_form_data",
-                return_value=mock_form_data,
             ),
             patch(
                 "litellm.proxy.pass_through_endpoints.llm_passthrough_endpoints.create_pass_through_route",
@@ -251,12 +257,9 @@ class TestWatsonxProxyRoute:
     async def test_watsonx_proxy_route_no_provider_config(self):
         """Test that HTTPException is raised when provider config is not found."""
         # Setup mocks
-        mock_request = MagicMock(spec=Request)
-        mock_request.method = "POST"
-        mock_request.query_params = {}
-        mock_request.headers = {"content-type": "application/json"}
+        mock_request = _json_request({"input": "test"})
         mock_response = MagicMock(spec=Response)
-        mock_user_api_key_dict = MagicMock(spec=UserAPIKeyAuth)
+        mock_user_api_key_dict = UserAPIKeyAuth()
 
         with (
             patch(
@@ -279,13 +282,9 @@ class TestWatsonxProxyRoute:
     async def test_watsonx_proxy_route_version_parameter_injection(self):
         """Test that version parameter is correctly injected into query params."""
         # Setup mocks
-        mock_request = MagicMock(spec=Request)
-        mock_request.method = "POST"
-        mock_request.query_params = {}
-        mock_request.headers = {"content-type": "application/json"}
-        mock_request.json = AsyncMock(return_value={"input": "test"})
+        mock_request = _json_request({"input": "test"})
         mock_response = MagicMock(spec=Response)
-        mock_user_api_key_dict = MagicMock(spec=UserAPIKeyAuth)
+        mock_user_api_key_dict = UserAPIKeyAuth()
 
         # Mock provider config
         mock_provider_config = MagicMock()
@@ -331,13 +330,9 @@ class TestWatsonxProxyRoute:
     async def test_watsonx_proxy_route_custom_headers_from_validate_environment(self):
         """Test that custom headers from validate_environment are passed through."""
         # Setup mocks
-        mock_request = MagicMock(spec=Request)
-        mock_request.method = "POST"
-        mock_request.query_params = {}
-        mock_request.headers = {"content-type": "application/json"}
-        mock_request.json = AsyncMock(return_value={"input": "test"})
+        mock_request = _json_request({"input": "test"})
         mock_response = MagicMock(spec=Response)
-        mock_user_api_key_dict = MagicMock(spec=UserAPIKeyAuth)
+        mock_user_api_key_dict = UserAPIKeyAuth()
 
         # Mock provider config with custom headers
         mock_provider_config = MagicMock()
@@ -391,13 +386,9 @@ class TestWatsonxProxyRoute:
 
         for endpoint_path in endpoints:
             # Setup mocks
-            mock_request = MagicMock(spec=Request)
-            mock_request.method = "POST"
-            mock_request.query_params = {}
-            mock_request.headers = {"content-type": "application/json"}
-            mock_request.json = AsyncMock(return_value={"input": "test"})
+            mock_request = _json_request({"input": "test"})
             mock_response = MagicMock(spec=Response)
-            mock_user_api_key_dict = MagicMock(spec=UserAPIKeyAuth)
+            mock_user_api_key_dict = UserAPIKeyAuth()
 
             # Mock provider config
             mock_provider_config = MagicMock()
@@ -465,15 +456,6 @@ def _watsonx_deployment(api_key: str, api_base: str, use_in_pass_through: bool) 
     }
 
 
-def _post_request(body: dict) -> MagicMock:
-    request = MagicMock(spec=Request)
-    request.method = "POST"
-    request.query_params = {}
-    request.headers = {"content-type": "application/json"}
-    request.json = AsyncMock(return_value=body)
-    return request
-
-
 def _iam_response(token: str) -> MagicMock:
     response = MagicMock()
     response.json.return_value = {"access_token": token, "expires_in": 3600}
@@ -481,7 +463,12 @@ def _iam_response(token: str) -> MagicMock:
 
 
 async def _route_target_and_iam_apikey(
-    monkeypatch, llm_router: litellm.Router, env: dict[str, str]
+    monkeypatch,
+    llm_router: litellm.Router,
+    env: dict[str, str],
+    body: dict | None = None,
+    caller: UserAPIKeyAuth | None = None,
+    request: Request | None = None,
 ) -> tuple[str, str, str]:
     from litellm.llms.watsonx.common_utils import iam_token_cache
     from litellm.proxy.pass_through_endpoints.passthrough_endpoint_router import PassthroughEndpointRouter
@@ -492,6 +479,7 @@ async def _route_target_and_iam_apikey(
         monkeypatch.setenv(name, value)
     monkeypatch.setattr(litellm, "credential_list", [])
     iam_token_cache.flush_cache()
+    monkeypatch.setattr("litellm.proxy.proxy_server.llm_router", llm_router)
     monkeypatch.setattr(
         "litellm.proxy.pass_through_endpoints.llm_passthrough_endpoints.passthrough_endpoint_router",
         PassthroughEndpointRouter(llm_router_getter=lambda: llm_router),
@@ -506,9 +494,9 @@ async def _route_target_and_iam_apikey(
     ):
         await watsonx_proxy_route(
             endpoint="ml/v1/text/generation",
-            request=_post_request({"input": "hi", "project_id": "proj"}),
+            request=request or _json_request(body or {"input": "hi", "project_id": "proj"}),
             fastapi_response=MagicMock(spec=Response),
-            user_api_key_dict=MagicMock(spec=UserAPIKeyAuth),
+            user_api_key_dict=caller or UserAPIKeyAuth(),
         )
     route_kwargs = create_route.call_args.kwargs
     return (
@@ -550,3 +538,278 @@ async def test_watsonx_route_falls_back_to_env_when_no_deployment_is_flagged(mon
     assert target == "https://us-south.ml.cloud.ibm.com/ml/v1/text/generation"
     assert authorization == "Bearer iam-token-1"
     assert iam_apikey == "wx-env-key"
+
+
+_GRANITE = "ibm/granite-4-h-small"
+_EU_DE = "https://eu-de.ml.cloud.ibm.com"
+_US_SOUTH = "https://us-south.ml.cloud.ibm.com"
+_JP_TOK = "https://jp-tok.ml.cloud.ibm.com"
+
+
+def _flagged(model_name: str, api_base: str, api_key: str | None = None, **params) -> dict:
+    model_info = {"team_id": params.pop("team_id")} if "team_id" in params else {}
+    return {
+        "model_name": model_name,
+        "litellm_params": {
+            "model": f"watsonx/{_GRANITE}",
+            "api_base": api_base,
+            "use_in_pass_through": True,
+            **({"api_key": api_key} if api_key is not None else {}),
+            **params,
+        },
+        "model_info": model_info,
+    }
+
+
+def _generation(**selector: str) -> dict:
+    return {"model_id": _GRANITE, "input": "hi", **selector}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("project_id", "expected_base", "expected_key"),
+    [("project-a", _EU_DE, "key-a"), ("project-b", _US_SOUTH, "key-b")],
+)
+async def test_watsonx_route_sends_each_project_to_its_own_deployment(
+    monkeypatch, project_id, expected_base, expected_key
+):
+    llm_router = litellm.Router(
+        model_list=[
+            _flagged("wx-project-a", _EU_DE, "key-a", project_id="project-a"),
+            _flagged("wx-project-b", _US_SOUTH, "key-b", project_id="project-b"),
+        ]
+    )
+
+    target, _, iam_apikey = await _route_target_and_iam_apikey(
+        monkeypatch, llm_router, env={}, body=_generation(project_id=project_id)
+    )
+
+    assert (target, iam_apikey) == (f"{expected_base}/ml/v1/text/generation", expected_key)
+
+
+@pytest.mark.asyncio
+async def test_watsonx_route_selects_by_the_project_in_a_get_query_string(monkeypatch):
+    llm_router = litellm.Router(
+        model_list=[
+            _flagged("wx-project-a", _EU_DE, "key-a", project_id="project-a"),
+            _flagged("wx-project-b", _US_SOUTH, "key-b", project_id="project-b"),
+        ]
+    )
+
+    target, _, iam_apikey = await _route_target_and_iam_apikey(
+        monkeypatch, llm_router, env={}, request=_http_request("GET", query_string=b"project_id=project-b")
+    )
+
+    assert (target, iam_apikey) == (f"{_US_SOUTH}/ml/v1/text/generation", "key-b")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("space_id", "expected_base", "expected_key"),
+    [("space-1", _EU_DE, "key-1"), ("space-2", _US_SOUTH, "key-2")],
+)
+async def test_watsonx_route_sends_each_space_to_its_own_deployment(monkeypatch, space_id, expected_base, expected_key):
+    llm_router = litellm.Router(
+        model_list=[
+            _flagged("wx-space-1", _EU_DE, "key-1", space_id="space-1"),
+            _flagged("wx-space-2", _US_SOUTH, "key-2", space_id="space-2"),
+        ]
+    )
+
+    target, _, iam_apikey = await _route_target_and_iam_apikey(
+        monkeypatch, llm_router, env={}, body=_generation(space_id=space_id)
+    )
+
+    assert (target, iam_apikey) == (f"{expected_base}/ml/v1/text/generation", expected_key)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("body", "named"),
+    [
+        pytest.param({"model_id": "ibm/other-model", "project_id": "project-a"}, "ibm/other-model", id="model-id"),
+        pytest.param(_generation(project_id="project-c"), "project-c", id="project-id"),
+        pytest.param(_generation(space_id="space-9"), "space-9", id="space-id"),
+    ],
+)
+async def test_watsonx_route_refuses_a_request_no_flagged_deployment_matches(monkeypatch, body, named):
+    llm_router = litellm.Router(
+        model_list=[
+            _flagged("wx-project-a", _EU_DE, "key-a", project_id="project-a"),
+            _flagged("wx-space-1", _US_SOUTH, "key-1", space_id="space-1"),
+        ]
+    )
+
+    with pytest.raises(HTTPException) as refused:
+        await _route_target_and_iam_apikey(monkeypatch, llm_router, env={"WX_API_KEY": "env-key"}, body=body)
+
+    assert refused.value.status_code == 400
+    assert named in refused.value.detail
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("project_id", "expected_base", "expected_key"),
+    [("project-a", _EU_DE, "key-a"), ("project-z", _US_SOUTH, "key-any")],
+)
+async def test_watsonx_route_prefers_the_project_deployment_over_an_unscoped_one(
+    monkeypatch, project_id, expected_base, expected_key
+):
+    llm_router = litellm.Router(
+        model_list=[
+            _flagged("wx-any-project", _US_SOUTH, "key-any"),
+            _flagged("wx-project-a", _EU_DE, "key-a", project_id="project-a"),
+        ]
+    )
+
+    target, _, iam_apikey = await _route_target_and_iam_apikey(
+        monkeypatch, llm_router, env={}, body=_generation(project_id=project_id)
+    )
+
+    assert (target, iam_apikey) == (f"{expected_base}/ml/v1/text/generation", expected_key)
+
+
+@pytest.mark.asyncio
+async def test_watsonx_route_serves_a_team_deployment_to_its_own_team(monkeypatch):
+    llm_router = litellm.Router(
+        model_list=[_flagged("wx-team", _JP_TOK, "key-team", project_id="project-a", team_id="team-t")]
+    )
+
+    target, _, iam_apikey = await _route_target_and_iam_apikey(
+        monkeypatch, llm_router, env={}, body=_generation(project_id="project-a"), caller=UserAPIKeyAuth(team_id="team-t")
+    )
+
+    assert (target, iam_apikey) == (f"{_JP_TOK}/ml/v1/text/generation", "key-team")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("team_id", ["team-other", None])
+async def test_watsonx_route_refuses_another_teams_deployment(monkeypatch, team_id):
+    llm_router = litellm.Router(
+        model_list=[_flagged("wx-team", _JP_TOK, "key-team", project_id="project-a", team_id="team-t")]
+    )
+
+    with pytest.raises(HTTPException) as refused:
+        await _route_target_and_iam_apikey(
+            monkeypatch,
+            llm_router,
+            env={"WX_API_KEY": "env-key", "WATSONX_API_BASE": _US_SOUTH},
+            body=_generation(project_id="project-a"),
+            caller=UserAPIKeyAuth(team_id=team_id),
+        )
+
+    assert refused.value.status_code == 400
+
+
+@pytest.mark.asyncio
+async def test_watsonx_route_uses_the_env_key_for_a_flagged_deployment_without_one(monkeypatch):
+    llm_router = litellm.Router(model_list=[_flagged("wx-project-a", _EU_DE, project_id="project-a")])
+
+    target, _, iam_apikey = await _route_target_and_iam_apikey(
+        monkeypatch,
+        llm_router,
+        env={"WX_API_KEY": "env-key", "WATSONX_API_BASE": _US_SOUTH},
+        body=_generation(project_id="project-a"),
+    )
+
+    assert (target, iam_apikey) == (f"{_EU_DE}/ml/v1/text/generation", "env-key")
+
+
+@pytest.mark.asyncio
+async def test_watsonx_route_skips_a_flagged_deployment_whose_provider_comes_from_its_api_base(monkeypatch):
+    llm_router = litellm.Router(
+        model_list=[
+            {
+                "model_name": "groq-by-base",
+                "litellm_params": {
+                    "model": "llama-3.3-70b",
+                    "api_base": "https://api.groq.com/openai/v1",
+                    "api_key": "key-groq",
+                    "use_in_pass_through": True,
+                },
+            },
+            _flagged("wx-project-a", _EU_DE, "key-a", project_id="project-a"),
+        ]
+    )
+
+    target, _, iam_apikey = await _route_target_and_iam_apikey(
+        monkeypatch, llm_router, env={}, body=_generation(project_id="project-a")
+    )
+
+    assert (target, iam_apikey) == (f"{_EU_DE}/ml/v1/text/generation", "key-a")
+
+
+def _tag_filtering_key(tag: str) -> UserAPIKeyAuth:
+    return UserAPIKeyAuth(metadata={"tags": [tag]}, router_settings={"enable_tag_filtering": True})
+
+
+@pytest.mark.asyncio
+async def test_watsonx_route_sends_a_key_whose_tags_allow_the_deployment(monkeypatch):
+    llm_router = litellm.Router(
+        model_list=[_flagged("wx-project-a", _EU_DE, "key-a", project_id="project-a", tags=["team-a"])]
+    )
+
+    target, _, iam_apikey = await _route_target_and_iam_apikey(
+        monkeypatch, llm_router, env={}, body=_generation(project_id="project-a"), caller=_tag_filtering_key("team-a")
+    )
+
+    assert (target, iam_apikey) == (f"{_EU_DE}/ml/v1/text/generation", "key-a")
+
+
+@pytest.mark.asyncio
+async def test_watsonx_route_refuses_a_key_whose_tags_exclude_the_deployment(monkeypatch):
+    llm_router = litellm.Router(
+        model_list=[_flagged("wx-project-a", _EU_DE, "key-a", project_id="project-a", tags=["team-a"])]
+    )
+
+    with pytest.raises(HTTPException) as refused:
+        await _route_target_and_iam_apikey(
+            monkeypatch,
+            llm_router,
+            env={},
+            body=_generation(project_id="project-a"),
+            caller=_tag_filtering_key("team-b"),
+        )
+
+    assert refused.value.status_code == 403
+
+
+@pytest.mark.asyncio
+async def test_watsonx_route_refuses_an_untagged_key_a_deployment_its_group_keeps_for_other_tags(monkeypatch):
+    llm_router = litellm.Router(
+        model_list=[
+            _flagged("granite", _EU_DE, "key-premium", project_id="project-premium", tags=["premium"]),
+            _flagged("granite", _US_SOUTH, "key-default", project_id="project-default", tags=["default"]),
+        ]
+    )
+
+    with pytest.raises(HTTPException) as refused:
+        await _route_target_and_iam_apikey(
+            monkeypatch,
+            llm_router,
+            env={},
+            body=_generation(project_id="project-premium"),
+            caller=UserAPIKeyAuth(router_settings={"enable_tag_filtering": True}),
+        )
+
+    assert refused.value.status_code == 403
+
+
+@pytest.mark.asyncio
+async def test_watsonx_route_judges_tags_only_within_the_selected_deployments_group(monkeypatch):
+    llm_router = litellm.Router(
+        model_list=[
+            _flagged("wx-project-a", _EU_DE, "key-a", project_id="project-a"),
+            _flagged("wx-any-project", _US_SOUTH, "key-any", tags=["default"]),
+        ]
+    )
+
+    target, _, iam_apikey = await _route_target_and_iam_apikey(
+        monkeypatch,
+        llm_router,
+        env={},
+        body=_generation(project_id="project-a"),
+        caller=UserAPIKeyAuth(router_settings={"enable_tag_filtering": True}),
+    )
+
+    assert (target, iam_apikey) == (f"{_EU_DE}/ml/v1/text/generation", "key-a")
