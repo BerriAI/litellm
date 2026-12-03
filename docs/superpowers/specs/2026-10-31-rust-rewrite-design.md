@@ -6686,6 +6686,7 @@ Lens 远程适配是否实现见附录 A.4"Lens 远程适配"一行（待用户�
   - token 计数通过 provider 的 count_tokens（不计费，§8.2）。
   - 表 `autorouter_baseline_comparisons`、`autorouter_baseline_observations` 结构对等，增加 `team_id`；按 §8.16 的"导出产物清理"同一个日任务清理，保留期可配。
   - 观测结果是 savings baseline 中基线用量（`baseline_usage`）的来源；基线晚到时按 `revision` 订正对应 rollup 行（同事务）。旧参数已核实：scope key `autorouter-baseline:v3:` + sha256（`P/hooks/autorouter_baseline_cache.py:173`）、token 计数并发 8、缓存 4096 项、TTL 3600s、期限 `optional_callback_budget(3.0, fraction=0.75)`、捕获上限 4 MiB / 32768 节点 / 深度 32（`litellm/router_strategy/auto_router/baseline_request.py:59-61`）。
+  - **实现回写（2026-12-03，缓存计划的计数）**：`baseline_recorder` 对基线请求先取 `cache_plan`（`domain::cache::prefix`），含 thinking 块时按目录 `supports_thinking_cache_preservation` 判定（目录无该模型或未声明则拒绝，原因 `unsupported_thinking_cache_semantics`）；随后对整条请求与每个断点前缀各做一次 provider `count_tokens`，并行执行，共用 recorder 已有的 8 槽信号量、同一个 2250ms 期限和计数缓存，不另设限流；`CachePlan::counted` 校验（缺数、前缀计数非单调）。任何拒绝或缺数使观测 `uncertain` 并写明原因，绝不按 0 计。观测的 `baseline_input_tokens` 取计划总数，`cache_plan`（总数、各断点指纹/TTL/前缀 token）随观测存储。指纹用 prompt-cache 指纹子密钥（与 `prompt_prefix` 同源，`pricing_wiring::baseline_fingerprint_key`）；子密钥不可派生时所有对比 `uncertain`（原因 `cache_fingerprint_key_unavailable`）。与旧实现的差异：旧实现计数失败仍记 complete 并带 reason，新实现按本条一律 uncertain。
 
 **shadow eval**（`auto_router_endpoints.py:1704-2057`，运行时在 `litellm/integrations/shadow_eval_logger.py`；P0-R R1-c 核实并更正）
 - 旧行为：
