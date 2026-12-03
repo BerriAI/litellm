@@ -8792,13 +8792,13 @@ P11 已写入的正式 ADR（2026-12-02 补写）：`adr_043`（单一加密 pro
 | GET | `/project/list` | `E/proxy/management_endpoints/project_endpoints.py` | ENT | 已验收（用例 `http_identity::admin_legacy_management_routes::organization_and_project_routes_answer_alike_for_community_lapsed_and_licensed_gateways`） |
 | POST | `/project/new` | `E/proxy/management_endpoints/project_endpoints.py` | ENT | 已验收（用例 `http_identity::admin_legacy_management_routes::organization_and_project_routes_answer_alike_for_community_lapsed_and_licensed_gateways`） |
 | POST | `/project/update` | `E/proxy/management_endpoints/project_endpoints.py` | ENT | 已验收（用例 `http_identity::admin_legacy_management_routes::organization_and_project_routes_answer_alike_for_community_lapsed_and_licensed_gateways`） |
-| GET | `/team/available` | `P/management_endpoints/team_endpoints.py` |  | 已验收（用例 `http_identity::admin_tenancy::teams_list_filters_by_organization_inside_the_callers_visible_scope`，用例在未合入分支 feature/console-routes，合入后生效；新路径 `GET`） |
+| GET | `/team/available` | `P/management_endpoints/team_endpoints.py` |  | 已验收（用例 `http_identity::admin_tenancy::teams_list_filters_by_organization_inside_the_callers_visible_scope`；新路径 `GET`） |
 | POST | `/team/block` | `P/management_endpoints/team_endpoints.py` |  | 已验收（用例 `http_identity::admin_tenancy::teams_crud_block_and_cascade_conflict_lists_the_blocker`；新路径 `POST`） |
 | POST | `/team/bulk_member_add` | `P/management_endpoints/team_endpoints.py` |  | 已验收（用例 `http_identity::admin_legacy_management_routes::team_routes_answer_alike_for_community_lapsed_and_licensed_gateways`） |
 | POST | `/team/delete` | `P/management_endpoints/team_endpoints.py` |  | 已验收（用例 `http_identity::admin_tenancy::teams_crud_block_and_cascade_conflict_lists_the_blocker`；新路径 `DELETE`） |
-| GET | `/team/filter/ui` | `P/management_endpoints/team_endpoints.py` |  | 已验收（用例 `http_identity::admin_tenancy::teams_list_filters_by_organization_inside_the_callers_visible_scope`，用例在未合入分支 feature/console-routes，合入后生效；新路径 `GET`） |
+| GET | `/team/filter/ui` | `P/management_endpoints/team_endpoints.py` |  | 已验收（用例 `http_identity::admin_tenancy::teams_list_filters_by_organization_inside_the_callers_visible_scope`；新路径 `GET`） |
 | GET | `/team/info` | `P/management_endpoints/team_endpoints.py` |  | 已验收（用例 `http_identity::admin_legacy_management_routes::team_routes_answer_alike_for_community_lapsed_and_licensed_gateways`） |
-| GET | `/team/list` | `P/management_endpoints/team_endpoints.py` |  | 已验收（用例 `http_identity::admin_tenancy::teams_list_filters_by_organization_inside_the_callers_visible_scope`，用例在未合入分支 feature/console-routes，合入后生效；新路径 `GET`） |
+| GET | `/team/list` | `P/management_endpoints/team_endpoints.py` |  | 已验收（用例 `http_identity::admin_tenancy::teams_list_filters_by_organization_inside_the_callers_visible_scope`；新路径 `GET`） |
 | POST | `/team/member_add` | `P/management_endpoints/team_endpoints.py` | ENT | 已验收（用例 `http_identity::admin_legacy_management_routes::team_routes_answer_alike_for_community_lapsed_and_licensed_gateways`） |
 | POST | `/team/member_delete` | `P/management_endpoints/team_endpoints.py` |  | 已验收（用例 `http_identity::admin_tenancy::projects_members_and_limit_policy_versions`；新路径 `DELETE`） |
 | POST | `/team/member_update` | `P/management_endpoints/team_endpoints.py` | ENT | 已验收（用例 `http_identity::admin_legacy_management_routes::team_routes_answer_alike_for_community_lapsed_and_licensed_gateways`） |
@@ -8825,7 +8825,7 @@ P11 已写入的正式 ADR（2026-12-02 补写）：`adr_043`（单一加密 pro
 | POST | `/user/new` | `P/management_endpoints/internal_user_endpoints.py` | ENT | 已验收（用例 `http_identity::admin_legacy_management_routes::user_routes_answer_alike_for_community_lapsed_and_licensed_gateways`） |
 | POST | `/user/update` | `P/management_endpoints/internal_user_endpoints.py` |  | 已验收（用例 `http_identity::admin_legacy_management_routes::user_routes_answer_alike_for_community_lapsed_and_licensed_gateways`） |
 | PATCH | `/v2/organization/{organization_id}` | `P/management_endpoints/organization_endpoints.py` | ENT | 已验收（用例 `http_identity::admin_legacy_management_routes::organization_and_project_routes_answer_alike_for_community_lapsed_and_licensed_gateways`） |
-| GET | `/v2/team/list` | `P/management_endpoints/team_endpoints.py` |  | 已验收（用例 `http_identity::admin_tenancy::teams_list_filters_by_organization_inside_the_callers_visible_scope`，用例在未合入分支 feature/console-routes，合入后生效；新路径 `GET`） |
+| GET | `/v2/team/list` | `P/management_endpoints/team_endpoints.py` |  | 已验收（用例 `http_identity::admin_tenancy::teams_list_filters_by_organization_inside_the_callers_visible_scope`；新路径 `GET`） |
 | GET | `/v2/user/info` | `P/management_endpoints/internal_user_endpoints.py` |  | 已验收（用例 `http_identity::admin_legacy_management_routes::user_routes_answer_alike_for_community_lapsed_and_licensed_gateways`） |
 
 #### Models / Credentials / Access groups（45 条，Rust 归属：app::admin::models）
