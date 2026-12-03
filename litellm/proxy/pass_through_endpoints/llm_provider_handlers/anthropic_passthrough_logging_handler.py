@@ -155,7 +155,8 @@ def _stamp_refusal_billing(
     if (
         isinstance(response, ModelResponse)
         and provider in (None, "", litellm.LlmProviders.ANTHROPIC.value)
-        and urlparse(url_route or "").hostname != ANTHROPIC_API_HOST
+        and url_route
+        and urlparse(url_route).hostname != ANTHROPIC_API_HOST
     ):
         mark_upstream_bills_refusals(response)
 
@@ -369,6 +370,7 @@ class AnthropicPassthroughLoggingHandler:
         usage: Final = cast(Usage | None, getattr(partial_response, "usage", None))
         if partial_response is None or usage is None:
             return
+        _stamp_refusal_billing(partial_response, litellm_logging_obj, url_route)
         litellm_logging_obj.record_partial_usage_for_failure(
             usage=usage,
             response_cost=AnthropicPassthroughLoggingHandler._cost_partial_stream_or_zero(

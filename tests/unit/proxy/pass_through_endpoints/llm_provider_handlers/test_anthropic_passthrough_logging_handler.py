@@ -3780,3 +3780,40 @@ def test_a_refusal_anthropics_api_does_not_bill_stays_free_through_a_pass_throug
 
     assert result["result"].usage.prompt_tokens > 0
     assert result["kwargs"]["response_cost"] == 0.0
+
+
+@pytest.mark.parametrize(
+    ("url_route", "charged"),
+    (
+        ("https://gateway.example.com/v1/messages", True),
+        ("https://api.anthropic.com/v1/messages", False),
+        (None, False),
+    ),
+)
+def test_a_refused_stream_that_fails_before_it_ends_is_charged_by_the_same_rule_as_a_finished_one(
+    monkeypatch: pytest.MonkeyPatch, url_route: str | None, charged: bool
+) -> None:
+    model: Final = ANTHROPIC_DOCS_REFUSAL_MESSAGE["model"]
+    monkeypatch.setattr(litellm, "model_cost", {model: {"litellm_provider": "anthropic", **_DEPLOYMENT_PRICING}})
+    logging_obj: Final = LiteLLMLoggingObj(
+        model="unknown",
+        messages=[],
+        stream=True,
+        call_type="pass_through_endpoint",
+        start_time=datetime(2025, 1, 1),
+        litellm_call_id="failed-refusal",
+        function_id="1",
+    )
+
+    AnthropicPassthroughLoggingHandler.record_partial_usage_for_failure(
+        litellm_logging_obj=logging_obj,
+        request_body={"model": model, "stream": True},
+        all_chunks=_anthropic_sse_stream("refusal", ANTHROPIC_DOCS_REFUSAL_MESSAGE["stop_details"])[:-1],
+        url_route=url_route,
+    )
+
+    usage: Final = logging_obj.model_call_details["combined_usage_object"]
+    assert usage.prompt_tokens > 0
+    assert logging_obj.model_call_details["response_cost"] == pytest.approx(
+        _price_of(usage, _DEPLOYMENT_PRICING) if charged else 0.0
+    )
