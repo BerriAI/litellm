@@ -6616,6 +6616,8 @@ Lens 远程适配是否实现见附录 A.4"Lens 远程适配"一行（待用户�
 - 采样随机数用 `rand` 的 `StdRng`（每请求从系统熵初始化）。测试使用固定种子与旧实现做分布一致性检验（K-S 检验），不要求逐值一致。
 - 每个 profile 一个 adaptive 状态，**[设计方决定]** 允许多个 adaptive profile 并存（旧系统每个 Router 一个）。
 - state 接口：`GET /admin/v1/router-profiles/{id}/adaptive-state`，另有列出全部 profile 状态的 `GET /admin/v1/router-profiles/adaptive-state`（对等旧 `/adaptive_router/state`）。RBAC：platform_viewer，或对应组织的 org_admin 及以上。
+- **实现期回写（smart-routing-feedback，反馈生产者）**：`SmartRouting` 增加 `learns(kind)` 与 `observe(turn)`，管道在 step 0 路由过的 turn 完成后于派生任务中调用 `observe`（学习绝不阻塞或使调用失败）。Redis 键为 `lgw:ads:{profile:<id>}:<org>:<sha256 会话>`，正文由 `ChunkSealer` 以 team DEK 加密，AAD 绑定 profile、org、team 与会话；另一个 team 复用同一会话 id 时无法解密，视为无上下文并覆盖。TTL 取 `cache_ttl(24h, 保留期)`，保留期为零则不存。会话 id 取客户端会话 id（受 `bounded_session_id` 限长），缺省为身份加首条消息的 sha256。裁定：流式响应只记录状态不记录回复文本；上游失败只对失败的模型记 exhaustion 与终态，上下文保持不变；密封后超过 256 KiB 的上下文不保存；上下文存储失败则跳过该 turn 的学习。`adaptive_router_sessions` 由 `AdaptiveStore::record_session` 写入：计数相加，`last_processed_turn` 取 `GREATEST`，clean credit 取或，`terminal_status` 取 COALESCE。
+
 
 #### 8.24.5 quality_router
 
@@ -6656,6 +6658,8 @@ Lens 远程适配是否实现见附录 A.4"Lens 远程适配"一行（待用户�
   - 参考请求：prompt 20,000 token（cache read 19,000、cache write 1,000）、completion 1,000 token，用价格目录与 deployment 的有效价格计价；价格 ≤ 0 或无法计价的候选排除；无候选或任何失败返回 None，不抛异常，节省驱动归零；
   - 每个路由器实例首次使用时计算一次并固定（创建或编辑路由器即换新实例重算；docstring 提到的 TTL 缓存在代码中不存在，不实现）；`test_routing` 的 dry-run 不派生。
 - 新设计：`domain::smart_routing::savings_baseline` 纯函数，输入为候选目标组集合（含 tier 集类型）与价格目录版本；同价按（价格、model、deployment_id，None 最小）取最大，确定性全序（旧实现同 model 一有一无 deployment_id 时比较抛 TypeError 被兜底为 None，不沿用）。结果按 `(profile_version, price_version)` 缓存，写入 `routing_decision.savings_baseline_model`（provider/model）与 `savings_baseline_deployment_id`（对等旧字段；旧基线是模型而不是组）。
+  - **实现期回写（smart-routing-feedback）**：基线池取 profile 所在作用域的组（不看调用者授权，是 profile 的事实，按 `(profile, profile_version, price_version)` 缓存）；tier 条目不匹配任何组时，仅当名称带 provider（`provider/model`）才按该名计价；通配 deployment 排除；候选没有 cache 单价时，cache token 按普通输入计价后重新报价；用 `apply_peak` 报价使结果与时段无关。complexity profile 在 `SmartRuntime::route` 中填入 `savings_baseline_model` 与 `savings_baseline_deployment_id`，dry-run 不派生。`AutorouterBaselinePlugin` 未实现：`CallContextView` 不含路由决策、会话 id、请求 id 与 wire-body digest（DESIGN-GAP，待决定走管道自有钩子还是扩展视图）。
+
 - 净节省 `saved_spend = baseline_cost − actual_cost − classifier_cost`，**仅用于展示**，不进入预算（旧 `P/spend_tracking/savings.py:331-396`）：
   - `baseline_cost` 用基线路径的用量计价。请求含 cache token 而没有基线用量时不估计（`saved_spend` 为空，不为 0）；基线模型没有 cache read/write 单价时，对应 token 按普通输入计价；
   - 基线用量来源为 autorouter baseline cache 的观测（`observed_initial` 与 `modeled` 两种来源，`observed_initial` 仅当基线与所选完全等价才记 0）；
@@ -6712,6 +6716,8 @@ Lens 远程适配是否实现见附录 A.4"Lens 远程适配"一行（待用户�
 - `AutoRouter` 门控（用户裁定 2026-12-02，取推荐项）：`FeatureId::AutoRouter` 已存在，router-profile 的创建与更新经 `Gate::check_write(AutoRouter, ..)`（与 branding 同一模式）。受门控的能力由 `ComplexityCfg::licensed_capabilities()` 从有效配置推出：`heuristic_v2`（classifier_type 为 heuristic_v2、heuristic_first 或 hybrid 的 `local_heuristic = heuristic_v2`、或设置了 `heuristic_v2_success_threshold`）、`capability`（classifier_type 或 `capability_classifier_config`）、`llm_v2`（classifier_type 或 `llm_v2_config`）、`customization`（自定义维度、关键词、非默认的 dimension_weights、tier_boundaries、token_thresholds、tier_labels、tier_definitions、分类提示与示例、reasoning_override_min_score）。该函数是门控与运行时唯一应调用的判定；未授权时新增能力得 403 `license_required`（`feature_id = auto_router`），默认配置与收窄通过。其他 kind 不使用受门控能力。feature/smart-routing 在运行时选择分类器时须调用同一函数，不得另列字段。顺延：`test-routing`、`benchmarks`、`shadow-evals`、`adaptive-state`、`session`、`availability` 依赖 Task 45 与 46 的执行器与 rollup，等待 feature/smart-routing 合并后再做（依赖记录）。
 
 #### 8.24.8 provider 预算路由、tag 路由、请求优先级、子调用计费
+
+- **实现期回写（smart-routing-feedback）**：`SubCallReply` 增加 `cost: Option<Money>`，取自调用响应头的 `response_cost`（账本已结算的金额）；`None` 表示未报告，绝不记作零。分类器须把它写入 `StrategyDecision.classifier_cost`，分类器花费才计入 `saved_spend` 的扣减。
 
 **provider-budget routing**（`litellm/router_strategy/budget_limiter.py`）
 - 旧行为：
