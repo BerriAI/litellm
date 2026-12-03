@@ -185,7 +185,7 @@ def test_zscaler_blocks_tool_descriptions_during_tools_list(rig: Rig) -> None:
     assert len(blocked_scans) == 1 and blocked_scans[0]["direction"] == "IN", recorded
 
 
-@pytest.mark.parametrize("mode", ("pre_mcp_call", "during_mcp_call"))
+@pytest.mark.parametrize("mode", MODES)
 def test_zscaler_uses_team_policy_for_mcp_call(rig: Rig, mode: str) -> None:
     team: Final = rig.scenario.team(
         metadata={"zguard_policy_id": TEAM_POLICY_ID},
@@ -203,7 +203,10 @@ def test_zscaler_uses_team_policy_for_mcp_call(rig: Rig, mode: str) -> None:
     recorded: Final = [json.loads(request.body) for request in rig.zscaler.drain()]
 
     assert outcome.ok, outcome.raw
-    calls: Final = [payload for payload in recorded if payload["direction"] == "IN" and marker in payload["content"]]
+    direction: Final = "OUT" if mode == "post_mcp_call" else "IN"
+    calls: Final = [
+        payload for payload in recorded if payload["direction"] == direction and marker in payload["content"]
+    ]
     assert len(calls) == 1 and calls[0]["policyId"] == TEAM_POLICY_ID, recorded
 
 
