@@ -518,6 +518,49 @@ async fn delete_drops_memory_and_redis_and_refresh_ttl_reports_whether_redis_hel
     assert!(!store.refresh_ttl(&counters[0]).await.unwrap());
 }
 
+#[rstest]
+#[case::redis_drops_it("+del", None)]
+#[case::redis_refuses_it("-del", Some(Number::Float(15.5)))]
+#[tokio::test]
+async fn a_confirmed_delete_drops_memory_only_once_redis_dropped_the_counter(
+    #[values(Topology::Standalone, Topology::Cluster)] topology: Topology,
+    #[case] del_rule: &str,
+    #[case] kept: Option<Number>,
+) {
+    let deployment = RedisDeployment::start(topology).await.unwrap();
+    let raw = connect(&deployment);
+    let store = store(Some(connect(&deployment)));
+    let counter = team("held");
+    store
+        .increment(&counter, Number::Float(15.5))
+        .await
+        .unwrap();
+    deployment
+        .cli_on_every_node(&["ACL", "SETUSER", "default", del_rule])
+        .await
+        .unwrap();
+    let probe = team("probe").key();
+    let refused = raw.send(commands::del(&[probe.as_str()])).await.is_err();
+    assert_eq!(refused, kept.is_some());
+
+    let deleted = store.delete_confirmed(&counter).await;
+
+    assert_eq!(deleted.is_ok(), kept.is_none());
+    assert_eq!(store.get_local(&counter).unwrap(), kept);
+    assert_eq!(store.read(&counter).await.unwrap(), Reading::Redis(kept));
+}
+
+#[tokio::test]
+async fn without_redis_a_confirmed_delete_drops_the_local_counter() {
+    let store = store(None);
+    let counter = team("t");
+    store.set_local(&counter, Number::Float(2.5), None).unwrap();
+
+    store.delete_confirmed(&counter).await.unwrap();
+
+    assert_eq!(store.get_local(&counter).unwrap(), None);
+}
+
 // Python's read_spend_counter_cache_value: RedisCache.async_get_cache swallows a failed GET and
 // returns None, an authoritative miss. Only the breaker guard's refusal raises into the fallback
 // that reads this pod's memory

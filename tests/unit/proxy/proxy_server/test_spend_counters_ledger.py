@@ -414,7 +414,8 @@ async def test_failed_reconcile_never_charges_a_counter_whose_reservation_could_
     expected_counters: Mapping[str, float],
 ) -> None:
     """Each counter holds 10.0 of spend plus this request's 5.0 reservation, and the request cost 2.0. The Rust
-    settlement refuses the reservation's offset-naive window reset, which sends the step down its fallback."""
+    settlement refuses the reservation's offset-naive window reset, which sends the step down its fallback. Once Redis
+    stops answering reads, this worker reads what Redis held for each counter."""
     redis: Final = RespRedis(
         values=dict.fromkeys(expected_counters, 15.0),
         fail_once=[_refuses_redis_delete_of(counter_key) for counter_key in sorted(refused_deletes)],
@@ -434,6 +435,12 @@ async def test_failed_reconcile_never_charges_a_counter_whose_reservation_could_
         await ps.increment_spend_counters(
             token="hashed-tok", team_id="t1", user_id=None, response_cost=2.0, budget_reservation=reservation
         )
+        redis.failing = frozenset({"GET", "MGET"})
+        outage_reads: Final = {
+            counter_key: await ps.get_current_spend(counter_key, fallback_spend=0.0)
+            for counter_key in expected_counters
+        }
 
     assert redis.values == expected_counters, "a counter still holding its reservation must not take the cost again"
     assert reservation["finalized"] is True
+    assert outage_reads == expected_counters, "a counter Redis did not drop must keep this worker's copy for an outage"

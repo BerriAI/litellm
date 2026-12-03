@@ -953,12 +953,14 @@ RESERVED_COUNTER_DROP_OUTCOMES: Final = (
 async def test_failed_reconcile_never_charges_a_counter_whose_reservation_could_not_be_dropped(
     monkeypatch, refused_deletes: frozenset[str], expected_counters: dict[str, float]
 ):
-    """Each counter holds 10.0 of spend plus this request's 5.0 reservation, and the request cost 2.0."""
+    """Each counter holds 10.0 of spend plus this request's 5.0 reservation, in Redis and in this worker's memory, and
+    the request cost 2.0. Once Redis stops answering, this worker reads what Redis held for each counter."""
     import litellm.proxy.spend_tracking.budget_reservation as br
 
     spend: Final = _spend_counters(
         monkeypatch,
         redis={_HELD_KEY_COUNTER: 15.0, _HELD_TEAM_COUNTER: 15.0},
+        memory={_HELD_KEY_COUNTER: 15.0, _HELD_TEAM_COUNTER: 15.0},
         on_delete=_refuse_redis_delete_of(refused_deletes),
     )
     monkeypatch.setattr(br, "reconcile_budget_reservation", AsyncMock(side_effect=RedisStoreError("transport", "")))
@@ -976,6 +978,10 @@ async def test_failed_reconcile_never_charges_a_counter_whose_reservation_could_
 
     assert spend.redis == expected_counters, "a counter still holding its reservation must not take the cost again"
     assert reservation["finalized"] is True
+    spend.fail = True
+    assert {
+        counter_key: await ps.get_current_spend(counter_key, fallback_spend=0.0) for counter_key in expected_counters
+    } == expected_counters, "a counter Redis did not drop must keep this worker's copy for a Redis outage"
 
 
 @pytest.mark.asyncio

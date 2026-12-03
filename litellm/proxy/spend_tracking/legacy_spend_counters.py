@@ -433,8 +433,8 @@ async def _drop_reserved_counter(counter_key: str) -> bool:
     from litellm.proxy import proxy_server
 
     try:
+        await proxy_server.spend_counter_store.delete_confirmed(counter_key)
         forget_spend_counter(counter_key)
-        await proxy_server.spend_counter_store.delete((counter_key,))
     except Exception:
         proxy_server.verbose_proxy_logger.exception(
             "Failed to invalidate reserved counter %s after reservation reconciliation failed; skipping its direct "

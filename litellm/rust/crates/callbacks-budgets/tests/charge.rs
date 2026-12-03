@@ -845,7 +845,8 @@ async fn held_in_redis(server: &RedisServer, key: &str) -> Option<f64> {
 /// Each counter holds 10.0 of stored spend plus this request's 5.0 reservation, and the request
 /// costs 2.0. The ACL rule decides which counters Redis refuses to drop. A dropped counter is
 /// reseeded from its stored spend and charged, ending at 12.0. One Redis refused to drop still
-/// holds the reservation and is left at 15.0 rather than charged again.
+/// holds the reservation and is left at 15.0 rather than charged again, in Redis and in the copy
+/// this process reads once Redis is gone.
 #[rstest]
 #[case::every_drop_succeeds(&["+del"], true, true)]
 #[case::every_drop_fails(&["-del"], false, false)]
@@ -910,6 +911,23 @@ async fn a_failed_reconcile_never_charges_a_counter_whose_reservation_could_not_
         ),
         (expected_spend(key_dropped), expected_spend(team_dropped)),
         "a counter still holding its reservation must not take the cost again"
+    );
+    server.stop().await.unwrap();
+    let held_in_memory = async |key: &str| {
+        store
+            .read(&counter(key))
+            .await
+            .unwrap()
+            .value()
+            .map(|spend| spend.as_f64())
+    };
+    assert_eq!(
+        (
+            held_in_memory("spend:key:k").await,
+            held_in_memory("spend:team:t").await
+        ),
+        (expected_spend(key_dropped), expected_spend(team_dropped)),
+        "a counter Redis did not drop must keep this process's copy for a Redis outage"
     );
 }
 

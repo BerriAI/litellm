@@ -521,8 +521,8 @@ impl Run<'_> {
     /// counters it holds, with its adjustments left for the pipeline. On failure each reserved
     /// counter is dropped on its own: one that dropped is marked cold in `reads`, so the charge
     /// reseeds it before it increments it directly, as the proxy's next warm check would. One whose
-    /// drop failed may still hold the reservation, so it stays reserved and the charge skips it
-    /// rather than adding the actual cost on top. Without an open reservation there is nothing to
+    /// drop failed may still hold the reservation, so it stays reserved, keeps its copy in memory,
+    /// and the charge skips it rather than adding the actual cost on top. Without an open reservation there is nothing to
     /// settle.
     async fn reconcile_reservation(
         &self,
@@ -574,7 +574,7 @@ impl Run<'_> {
         let Some(settlement) = settlement else {
             let deletes = join_all(
                 held.iter()
-                    .map(|(_, counter)| self.store.delete(std::slice::from_ref(counter))),
+                    .map(|(_, counter)| self.store.delete_confirmed(counter)),
             )
             .await;
             let cold = Read {
