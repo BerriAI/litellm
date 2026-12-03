@@ -1194,7 +1194,7 @@ class OpenTelemetry(OTELGenAISemconvMixin, CustomLogger):
             },
         }
         context: Final = _trace.set_span_in_context(parent_span) if parent_span is not None else None
-        self._create_guardrail_span(kwargs=kwargs, context=context)
+        self._create_guardrail_span(kwargs=kwargs, context=context, from_failure_hook=True)
 
     async def async_post_call_success_hook(
         self,
@@ -1476,22 +1476,26 @@ class OpenTelemetry(OTELGenAISemconvMixin, CustomLogger):
         spans_logged[dedupe_key] = True
         return True
 
-    def _first_span_of_guardrail_run(self, kwargs: Mapping[str, object], run: tuple[object, object, object]) -> bool:
+    def _skip_guardrail_run(
+        self, kwargs: Mapping[str, object], run: tuple[object, object, object], *, from_failure_hook: bool
+    ) -> bool:
         """``_emit_once`` marks one handler's copy of the request metadata, which the proxy's failure hook never sees,
-        so each guardrail run is also remembered on the proxy span, the one object every handler of a request shares."""
+        so each run the logger writes is also remembered on the proxy span, the one object every handler of a request
+        shares. Only the failure hook's copy is skipped, since the logger's span carries the request's own exporter
+        headers and a provider failure can schedule the logger after the hook."""
         litellm_params: Final = as_str_mapping(kwargs.get("litellm_params")) or {}
         proxy_span: Final = _proxy_span_in(litellm_params.get("metadata")) or _proxy_span_in(
             litellm_params.get("litellm_metadata")
         )
         if run[1] is None or proxy_span is None or not hasattr(type(proxy_span), "__weakref__"):
-            return True
+            return False
         frozen_run: Final = _freeze_for_dedupe(run)
         with self._guardrail_spans_lock:
-            emitted: Final = self._guardrail_spans_by_proxy_span.get(proxy_span, frozenset())
-            if frozen_run in emitted:
-                return False
-            self._guardrail_spans_by_proxy_span[proxy_span] = emitted | {frozen_run}
-        return True
+            logged: Final = self._guardrail_spans_by_proxy_span.get(proxy_span, frozenset())
+            if from_failure_hook:
+                return frozen_run in logged
+            self._guardrail_spans_by_proxy_span[proxy_span] = logged | {frozen_run}
+        return False
 
     def _end_proxy_span_from_kwargs(self, kwargs: Mapping[str, object], end_time: datetime | float | None) -> None:
         """Close the proxy-level parent span if it is still recording.
@@ -2206,7 +2210,7 @@ class OpenTelemetry(OTELGenAISemconvMixin, CustomLogger):
             return _trace.set_span_in_context(parent_span)
         return fallback_ctx
 
-    def _create_guardrail_span(self, kwargs: dict | None, context: Context | None):
+    def _create_guardrail_span(self, kwargs: dict | None, context: Context | None, *, from_failure_hook: bool = False):
         """
         Creates a span for Guardrail, if any guardrail information is present in standard_logging_object
         """
@@ -2239,7 +2243,9 @@ class OpenTelemetry(OTELGenAISemconvMixin, CustomLogger):
             # each time. Dedupe at entry granularity so a single real
             # guardrail invocation produces exactly one span.
             run = _guardrail_run(guardrail_information)
-            if not (self._emit_once(kwargs, "guardrail", *run) and self._first_span_of_guardrail_run(kwargs, run)):
+            if not self._emit_once(kwargs, "guardrail", *run) or self._skip_guardrail_run(
+                kwargs, run, from_failure_hook=from_failure_hook
+            ):
                 continue
 
             start_time_datetime = datetime.now()
