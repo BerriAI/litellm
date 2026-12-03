@@ -143,12 +143,15 @@ def is_anthropic_content_delta_chunk(chunk: object) -> bool:
     return False
 
 
+_TOOL_CALL_BLOCK_TYPES: Final = frozenset(("tool_use", "server_tool_use"))
+
+
 def _starts_tool_use_block(event: object) -> bool:
     payload: Final = as_str_mapping(event)
     if payload is None or payload.get("type") != "content_block_start":
         return False
     block: Final = as_str_mapping(payload.get("content_block"))
-    return block is not None and block.get("type") == "tool_use"
+    return block is not None and block.get("type") in _TOOL_CALL_BLOCK_TYPES
 
 
 def is_anthropic_first_output_chunk(chunk: object) -> bool:

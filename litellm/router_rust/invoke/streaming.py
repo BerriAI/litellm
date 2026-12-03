@@ -30,6 +30,7 @@ import contextlib
 import dataclasses
 import itertools
 import json
+import math
 import time
 import traceback
 import weakref
@@ -78,6 +79,8 @@ from litellm.litellm_core_utils.core_helpers import (
 from litellm.litellm_core_utils.hidden_params import HIDDEN_PARAMS_ATTR, get_hidden_params, set_hidden_params
 from litellm.litellm_core_utils.on_end_byte_stream import StreamClosedEarly, StreamCompleted, StreamEnd, StreamFailed
 from litellm.litellm_core_utils.streaming_handler import CustomStreamWrapper
+from litellm.llms.anthropic.common_utils import anthropic_server_call_fields
+from litellm.llms.anthropic.messages.native.utils import openai_chat_refusal_text
 from litellm.llms.custom_httpx.stream_close import aclose_if_supported, first_output_read
 from litellm.responses.streaming_iterator import BaseResponsesAPIStreamingIterator
 from litellm.router_rust.invoke.slots import hold_slot_until_closed
@@ -347,12 +350,13 @@ _ItemT = TypeVar("_ItemT")
 
 async def _anext_before(
     items: AsyncIterator[_ItemT], deadline: float, expired: Callable[[], MidStreamFallbackError]
-) -> _ItemT:
-    """``items``' next item, or the router's expiry once ``deadline`` passes first. Any other error,
-    a provider's own ``TimeoutError`` included, propagates unchanged."""
+) -> tuple[_ItemT, bool]:
+    """``items``' next item and whether reading it disarmed the deadline (``first_output_arrived``), or
+    the router's expiry once ``deadline`` passes first. Any other error, a provider's own
+    ``TimeoutError`` included, propagates unchanged."""
     scope: Final = anyio.CancelScope(deadline=deadline)
     with first_output_read(scope), scope:
-        return await items.__anext__()
+        return await items.__anext__(), scope.deadline == math.inf
     raise expired()
 
 
@@ -366,11 +370,11 @@ async def _until_first_output(
         if deadline - anyio.current_time() <= 0:
             raise expired()
         try:
-            item: _ItemT = await _anext_before(items, deadline, expired)
+            item, output_arrived = await _anext_before(items, deadline, expired)
         except StopAsyncIteration:
             return
         yield item
-        if has_output(item):
+        if output_arrived or has_output(item):
             async for following in items:
                 yield following
             return
@@ -505,7 +509,12 @@ def _mid_stream_retry_trigger(error: MidStreamFallbackError) -> Exception:
 
 
 def _chat_chunk_is_output(chunk: object) -> bool:
-    return _stream_chunks_have_generated_content((chunk,))
+    delta: Final = _first_choice_delta(chunk)
+    return (
+        _delta_has_content(delta)
+        or bool(anthropic_server_call_fields(delta))
+        or openai_chat_refusal_text(delta) is not None
+    )
 
 
 async def _aread_until(
@@ -601,15 +610,15 @@ def _delta_has_content(delta: object) -> bool:
     return False
 
 
+def _first_choice_delta(chunk: object) -> object:
+    choices: Final[object] = getattr(chunk, "choices", None)
+    if not isinstance(choices, Sequence) or not choices:
+        return None
+    return getattr(choices[0], "delta", None)  # pyright: ignore[reportUnknownArgumentType]  # a chunk choice
+
+
 def _stream_chunks_have_generated_content(chunks: Sequence[object]) -> bool:
-    for chunk in chunks:
-        choices: object = getattr(chunk, "choices", None)
-        if not isinstance(choices, Sequence) or not choices:
-            continue
-        delta: object = getattr(choices[0], "delta", None)  # pyright: ignore[reportUnknownArgumentType]  # a chunk choice
-        if _delta_has_content(delta):
-            return True
-    return False
+    return any(_delta_has_content(_first_choice_delta(chunk)) for chunk in chunks)
 
 
 def _raise_original_mid_stream_error(e: MidStreamFallbackError) -> NoReturn:
@@ -2654,6 +2663,7 @@ def _log_first_output_miss(attempt: StreamAttempt, timeout: Exception, cut_strea
     partial: Final = chat_stream.partial_response() if chat_stream is not None else None
     if isinstance(partial, ModelResponse):
         logging_obj.record_assembled_response_for_failure(partial)
+    logging_obj.clear_completion_start_time()
     _ = _record_in_background(
         logging_obj.dispatch_attempt_failure_handlers(timeout, "".join(traceback.format_exception_only(timeout)))
     )

@@ -1,3 +1,4 @@
+import math
 from collections.abc import AsyncGenerator, AsyncIterator, Generator
 from contextlib import contextmanager
 from contextvars import ContextVar
@@ -54,3 +55,9 @@ def first_output_read(scope: anyio.CancelScope) -> Generator[None, None, None]:
 def cut_at_first_output_deadline() -> bool:
     scope: Final = _FIRST_OUTPUT_READ.get()
     return scope is not None and scope.cancel_called
+
+
+def first_output_arrived() -> None:
+    scope: Final = _FIRST_OUTPUT_READ.get()
+    if scope is not None and not scope.cancel_called:
+        scope.deadline = math.inf

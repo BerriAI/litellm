@@ -1221,6 +1221,152 @@ async def test_stream_ttft_miss_after_message_start_bills_the_cut_attempts_promp
     assert failure_log.failures == (("ttft-primary", 500),)
 
 
+def _ttft_web_search_answer(text: str) -> tuple[bytes, bytes]:
+    searching: Final = _ttft_anthropic_frame(
+        "message_start",
+        message={
+            "id": f"msg-{text}",
+            "type": "message",
+            "role": "assistant",
+            "content": [],
+            "usage": {"input_tokens": 9, "output_tokens": 1},
+        },
+    ) + _ttft_anthropic_frame(
+        "content_block_start",
+        index=0,
+        content_block={"type": "server_tool_use", "id": "srvtoolu_ttft", "name": "web_search", "input": {}},
+    )
+    results_then_answer: Final = (
+        _ttft_anthropic_frame("content_block_stop", index=0)
+        + _ttft_anthropic_frame(
+            "content_block_start",
+            index=1,
+            content_block={"type": "web_search_tool_result", "tool_use_id": "srvtoolu_ttft", "content": []},
+        )
+        + _ttft_anthropic_frame("content_block_stop", index=1)
+        + _ttft_anthropic_frame("content_block_start", index=2, content_block={"type": "text", "text": ""})
+        + _ttft_anthropic_frame("content_block_delta", index=2, delta={"type": "text_delta", "text": text})
+        + _ttft_anthropic_frame("content_block_stop", index=2)
+        + _ttft_anthropic_frame("message_delta", delta={"stop_reason": "end_turn"}, usage={"output_tokens": 7})
+        + _ttft_anthropic_frame("message_stop")
+    )
+    return searching, results_then_answer
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("endpoint", ("chat/completions", "messages", "responses"))
+async def test_stream_ttft_counts_a_server_web_search_as_first_output(
+    endpoint: str,
+    stream_clock: _ManualClock,
+    respx_mock: respx.MockRouter,
+    ttft_httpx_transport: None,
+) -> None:
+    searching, results_then_answer = _ttft_web_search_answer("primary")
+    fallback_opening, fallback_rest = _ttft_messages_answer("fallback", 50)
+
+    async def searches_past_the_deadline(_request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200, stream=_TTFTByteStream(stream_clock, ((0.0, searching), (0.3, results_then_answer)))
+        )
+
+    route: Final = respx_mock.post(host="ttft.invalid").mock(
+        side_effect=[searches_past_the_deadline, httpx.Response(200, content=fallback_opening + fallback_rest)]
+    )
+    router: Final = _ttft_router(messages=True) if endpoint == "messages" else _ttft_router("anthropic")
+    assert await _ttft_answer_text(router, endpoint) == "primary"
+    assert route.call_count == 1
+    assert router.health().failures_this_minute("ttft-primary") == 0
+
+
+@pytest.mark.asyncio
+async def test_stream_ttft_counts_a_streamed_refusal_as_first_output(
+    stream_clock: _ManualClock,
+    respx_mock: respx.MockRouter,
+    ttft_httpx_transport: None,
+) -> None:
+    async def refuses_across_the_deadline(_request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            stream=_TTFTByteStream(
+                stream_clock,
+                (
+                    (0.0, _ttft_chat_chunk({"role": "assistant", "content": None, "refusal": "I can"})),
+                    (0.3, _ttft_chat_chunk({"refusal": "not help"})),
+                    (0.0, _ttft_chat_chunk({}, "stop")),
+                    (0.0, b"data: [DONE]\n\n"),
+                ),
+            ),
+        )
+
+    route: Final = respx_mock.post("https://ttft.invalid/v1/chat/completions").mock(
+        side_effect=[
+            refuses_across_the_deadline,
+            httpx.Response(200, content=_ttft_chat_chunk({"content": "fallback"}, "stop") + b"data: [DONE]\n\n"),
+        ]
+    )
+    response: Final = await _ttft_router().acompletion(
+        model="primary", messages=[{"role": "user", "content": "hi"}], stream=True
+    )
+    refusal: Final = "".join([getattr(chunk.choices[0].delta, "refusal", None) or "" async for chunk in response])
+    assert (get_hidden_params(response) or {}).get("model_id") == "ttft-primary"
+    assert refusal.startswith("I can")
+    assert route.call_count == 1
+
+
+class _TTFTFirstTokenLog(CustomLogger):
+    def __init__(self) -> None:
+        super().__init__()
+        self.first_tokens: tuple[tuple[object, object], ...] = ()
+
+    async def async_log_success_event(
+        self, kwargs: Mapping[str, object], response_obj: object, start_time: object, end_time: object
+    ) -> None:
+        self.first_tokens = (
+            *self.first_tokens,
+            (kwargs.get("api_call_start_time"), kwargs.get("completion_start_time")),
+        )
+
+
+@pytest.mark.asyncio
+async def test_stream_ttft_fallback_reports_its_own_first_token_time(
+    stream_clock: _ManualClock,
+    respx_mock: respx.MockRouter,
+    ttft_httpx_transport: None,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    first_token_log: Final = _TTFTFirstTokenLog()
+    monkeypatch.setattr(litellm, "_async_success_callback", [first_token_log])
+
+    async def opens_then_stalls(_request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            stream=_TTFTByteStream(
+                stream_clock,
+                (
+                    (0.0, _ttft_chat_chunk({"role": "assistant"})),
+                    (0.3, _ttft_chat_chunk({"content": "primary"}, "stop")),
+                    (0.0, b"data: [DONE]\n\n"),
+                ),
+            ),
+        )
+
+    _ = respx_mock.post("https://ttft.invalid/v1/chat/completions").mock(
+        side_effect=[
+            opens_then_stalls,
+            httpx.Response(200, content=_ttft_chat_chunk({"content": "fallback"}, "stop") + b"data: [DONE]\n\n"),
+        ]
+    )
+    router: Final = _ttft_router()
+    answer: Final = await _ttft_answer_text(router, "chat/completions", litellm_logging_obj=request_logging("primary"))
+    await stream_clock.elapse(1.0)
+    await GLOBAL_LOGGING_WORKER.flush()
+    [(api_call_start, first_token)] = first_token_log.first_tokens
+    assert answer == "fallback"
+    assert isinstance(api_call_start, datetime)
+    assert isinstance(first_token, datetime)
+    assert first_token >= api_call_start
+
+
 class _TTFTChatStream:
     def __init__(self, clock: _ManualClock) -> None:
         self.clock: Final = clock
