@@ -1969,8 +1969,9 @@ def _append_slg_to_litellm_params(lp: object, entries: Sequence[object]) -> None
     if lp.get("metadata") is None:
         lp["metadata"] = {}
     existing: Final = lp["metadata"].setdefault("standard_logging_guardrail_information", [])
+    already_logged: Final = frozenset(map(id, existing))
     for entry in entries:
-        if entry not in existing:
+        if id(entry) not in already_logged and entry not in existing:
             existing.append(entry)
 
 
