@@ -1629,6 +1629,36 @@ async def test_llama_invoke_stream_without_provider_counts_still_estimates_usage
     assert response.usage.completion_tokens > 0, response.usage
 
 
+def _llama_client_chunks(events: Sequence[Mapping[str, object]]) -> list[object]:
+    stream: Final = b"".join(_bedrock_event_stream_frame(event) for event in events)
+    reply: Final = httpx.Response(200, content=stream, headers=_event_stream_headers())
+    chunks: Final = litellm.completion(
+        model="bedrock/invoke/meta.llama4-maverick-17b-instruct-v1:0",
+        messages=[{"role": "user", "content": "Say hi in one word"}],
+        aws_region_name="us-east-1",
+        stream=True,
+        stream_options={"include_usage": True},
+        client=HTTPHandler(client=httpx.Client(transport=httpx.MockTransport(lambda _request: reply))),
+    )
+    assert isinstance(chunks, CustomStreamWrapper)
+    return [
+        (
+            [(choice.delta.content, choice.finish_reason) for choice in chunk.choices],
+            None if chunk.usage is None else (chunk.usage.prompt_tokens, chunk.usage.completion_tokens),
+        )
+        for chunk in chunks
+    ]
+
+
+@pytest.mark.parametrize("generation", ["", "Hi"])
+def test_llama_invoke_stream_reporting_stop_streams_like_one_that_reports_no_reason(
+    _aws_test_credentials: None, generation: str
+) -> None:
+    assert _llama_client_chunks([{"generation": generation, "stop_reason": "stop"}]) == _llama_client_chunks(
+        [{"generation": generation, "stop_reason": None}]
+    )
+
+
 def _unknown_event_frame() -> bytes:
     return _converse_event_frame("somethingBedrockAddedLater", {"message": _UPSTREAM_REJECTION})
 

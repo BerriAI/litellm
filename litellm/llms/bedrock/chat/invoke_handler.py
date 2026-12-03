@@ -429,6 +429,14 @@ def make_sync_call(
         raise BedrockError(status_code=500, message=str(e))
 
 
+def _llama_finish_reason(stop_reason: object) -> str:
+    # A stream that reports no reason already ends as "stop", so only a different reason is signalled
+    if not isinstance(stop_reason, str) or not stop_reason:
+        return ""
+    finish_reason: Final = map_finish_reason(stop_reason)
+    return "" if finish_reason == "stop" else finish_reason
+
+
 class AWSEventStreamDecoder:
     def __init__(self, model: str, json_mode: bool | None = False) -> None:
         ensure_optional_import("botocore")
@@ -766,7 +774,7 @@ class AWSEventStreamDecoder:
         ######## bedrock.cohere mappings ###############
         # meta mapping
         elif "generation" in chunk_data:
-            return self._llama_generation_chunk(chunk_data)
+            return self._llama_generation_chunk(chunk_data["generation"], chunk_data)
         # cohere mapping
         elif "text" in chunk_data:
             text = chunk_data["text"]  # bedrock.cohere
@@ -786,15 +794,13 @@ class AWSEventStreamDecoder:
             tool_use=None,
         )
 
-    def _llama_generation_chunk(self, chunk_data: Mapping[str, object]) -> GChunk:
+    def _llama_generation_chunk(self, text: str, chunk_data: Mapping[str, object]) -> GChunk:
         prompt_tokens: Final = chunk_data.get("prompt_token_count")
         if isinstance(prompt_tokens, int):
             self._llama_prompt_tokens = prompt_tokens
-        generation: Final = chunk_data["generation"]
-        stop_reason: Final = chunk_data.get("stop_reason")
-        finish_reason: Final = map_finish_reason(stop_reason) if isinstance(stop_reason, str) and stop_reason else ""
+        finish_reason: Final = _llama_finish_reason(chunk_data.get("stop_reason"))
         return GChunk(
-            text=generation if isinstance(generation, str) else "",
+            text=text,
             is_finished=bool(finish_reason),
             finish_reason=finish_reason,
             usage=self._llama_usage(chunk_data.get("generation_token_count")),
