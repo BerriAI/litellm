@@ -1882,7 +1882,13 @@ class PrometheusLogger(CustomLogger):
         # unpack kwargs
         standard_logging_object: Final = kwargs.get("standard_logging_object")
 
-        if standard_logging_object is None or not _is_dict(standard_logging_object):
+        if standard_logging_object is None:
+            verbose_logger.debug(
+                "prometheus Logging - skipping a success event with no standard logging payload, call_type=%s",
+                kwargs.get("call_type"),
+            )
+            return
+        if not _is_dict(standard_logging_object):
             raise ValueError(f"standard_logging_object is required, got={standard_logging_object}")
         standard_logging_payload: Final = require_attributes(standard_logging_object, StandardLoggingPayload, "get")
 

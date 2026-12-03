@@ -1852,8 +1852,20 @@ class _FailedTrackingAlerts:
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize(("call_type", "alerted"), [("_aresponses_websocket", True), ("_arealtime", False)])
-async def test_track_cost_callback_alerts_on_a_websocket_turn_with_no_logging_object(call_type: str, alerted: bool):
+@pytest.mark.parametrize(
+    ("call_type", "alerted"),
+    [
+        ("_aresponses_websocket", True),
+        ("acreate_interaction", True),
+        ("_arealtime", False),
+        ("aget_interaction", False),
+        ("adelete_interaction", False),
+        ("acancel_interaction", False),
+    ],
+)
+async def test_track_cost_callback_alerts_on_a_call_with_no_logging_object_only_when_it_is_billed(
+    call_type: str, alerted: bool
+):
     kwargs: Final = {
         "call_type": call_type,
         "model": "gpt-5-mini",
