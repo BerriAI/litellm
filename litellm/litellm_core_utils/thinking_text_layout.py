@@ -21,6 +21,7 @@ THINKING_TEXT_LAYOUT_KEY: Final = "thinking_text_layout"
 _SERVER_TOOL_CALLS_KEY: Final = "server_tool_calls"
 _WEB_SEARCH_CALLS_KEY: Final = "web_search_calls"
 _WEB_SEARCH_RESULTS_KEY: Final = "web_search_results"
+_TOOL_RESULTS_KEY: Final = "tool_results"
 _PLAIN_DELTA_PROVIDER_FIELDS: Final = frozenset(
     {
         "thinking_blocks",
@@ -28,9 +29,12 @@ _PLAIN_DELTA_PROVIDER_FIELDS: Final = frozenset(
         "input_transformations",
         "stop_reason",
         "stop_details",
+        "code_interpreter_results",
+        "container",
         _SERVER_TOOL_CALLS_KEY,
         _WEB_SEARCH_CALLS_KEY,
         _WEB_SEARCH_RESULTS_KEY,
+        _TOOL_RESULTS_KEY,
     }
 )
 
@@ -167,9 +171,13 @@ def _web_search_call_ids(delta: object) -> tuple[str, ...]:
     return tuple(as_str_mapping(_provider_fields(delta).get(_WEB_SEARCH_CALLS_KEY)) or ())
 
 
-def _server_tool_call_ids(delta: object) -> frozenset[object]:
+def _server_tool_call_ids(delta: object) -> tuple[str, ...]:
     calls: Final = as_object_list(_provider_fields(delta).get(_SERVER_TOOL_CALLS_KEY)) or ()
-    return frozenset(_field(call, "id") for call in calls)
+    return tuple(call_id for call_id in (_field(call, "id") for call in calls) if isinstance(call_id, str))
+
+
+def _hosted_tool_call_ids(delta: object) -> tuple[str, ...]:
+    return (*_web_search_call_ids(delta), *_server_tool_call_ids(delta))
 
 
 def _started_searches(seen: frozenset[str], call_ids: Sequence[str]) -> tuple[str, ...]:
@@ -178,11 +186,6 @@ def _started_searches(seen: frozenset[str], call_ids: Sequence[str]) -> tuple[st
 
 def _with_searches(seen: frozenset[str], call_ids: Sequence[str]) -> frozenset[str]:
     return seen.union(call_ids)
-
-
-def _is_placeable_stream(deltas: Sequence[object], searched: frozenset[str]) -> bool:
-    server_tool_call_ids: Final = frozenset(chain.from_iterable(map(_server_tool_call_ids, deltas)))
-    return all(map(_is_plain_delta, deltas)) and server_tool_call_ids <= searched
 
 
 def _runs_after_tool_calls(deltas: Sequence[object], started: Sequence[Sequence[str]]) -> bool:
@@ -199,10 +202,10 @@ def streamed_layout(chunks: Iterable[object]) -> ThinkingTextLayout | None:
     first_tool_call: Final = next(
         (index for index, delta in enumerate(deltas) if _field(delta, "tool_calls")), len(deltas)
     )
-    search_ids: Final = tuple(map(_web_search_call_ids, deltas))
+    search_ids: Final = tuple(map(_hosted_tool_call_ids, deltas))
     seen_before: Final = tuple(accumulate(search_ids, _with_searches, initial=frozenset[str]()))
     started: Final = tuple(map(_started_searches, seen_before, search_ids))
-    if not _is_placeable_stream(deltas, seen_before[-1]) or _runs_after_tool_calls(
+    if not all(map(_is_plain_delta, deltas)) or _runs_after_tool_calls(
         deltas[first_tool_call:], started[first_tool_call:]
     ):
         return None
@@ -304,7 +307,9 @@ def split_message_by_layout(
     return split if len(split) == len(layout) else None
 
 
-_SEARCH_ITEM_ID_KEYS: Final = MappingProxyType({_SERVER_TOOL_CALLS_KEY: "id", _WEB_SEARCH_RESULTS_KEY: "tool_use_id"})
+_SEARCH_ITEM_ID_KEYS: Final = MappingProxyType(
+    {_SERVER_TOOL_CALLS_KEY: "id", _WEB_SEARCH_RESULTS_KEY: "tool_use_id", _TOOL_RESULTS_KEY: "tool_use_id"}
+)
 
 
 def _search_items(fields: Mapping[str, object], name: str, call_ids: frozenset[str]) -> tuple[object, ...]:
