@@ -44,6 +44,7 @@ GPT_6_1_SOL_PREVIOUS_RESPONSE_ID_TEST_CASE: Final = replace(
     expected_litellm_response={
         **GPT_5_6_SOL_TEST_CASE.expected_litellm_response,
         "model": GPT_6_1_SOL_TEST_CASE.expected_litellm_response["model"],
+        "usage": {**GPT_5_6_SOL_TEST_CASE.expected_litellm_response["usage"], "cost": 9.8e-05},
     },
 )
 
