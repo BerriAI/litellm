@@ -294,6 +294,9 @@ Known gaps carried by the merged lanes:
 - The `feature/docs-closeout` branch (cut from main, 6 commits, deletes ledger variants) was NOT merged; it is not a lane.
 - Live acceptance (provider credentials, k6 G3 run, DNS TXT, Keycloak, JDK, Ollama) stays in `docs/superpowers/live-acceptance-register.md`.
 
+- `mcp_interop::security_regression_cancel_and_disconnect` (fix-mcp lane): DESIGN-GAP. The cancel half passes (design line 2533: a downstream `notifications/cancelled` is propagated to the upstream request). The disconnect half asserts that a client that drops the connection during a `tools/call` stops the call, but the design only requires that for streaming requests (line 1793: a streaming request cancels the upstream on client disconnect and settles as `PartialEvidence`; a non-streaming request is not cancelled by a disconnect, the call runs to its `Authoritative` settlement and the result is dropped) and says nothing for MCP beyond the upstream-disconnect row (line 2728). The test is left failing until the design owner rules which of the two applies to a `tools/call`; the assertion is not weakened.
+- `router_profile.config_json` (fix-ops lane, Terraform provider): ruled Sensitive by the coordinator; the provider marks the attribute sensitive so a plan never prints it. To be listed in the P11 ledger.
+
 Ledger-recorded items (first 230 characters, deduplicated, source ledger in brackets):
 
 - (p7-mcp-sandbox) BLOCKED: the PG-backed test of `ByokServers` and `UpstreamAuthorizer`. `CredentialByok` and `UpstreamConnect` are `pub(crate)` in the binary crate over adapters that are themselves server-private (`UserOAuthAdapter`, `UserActors`)

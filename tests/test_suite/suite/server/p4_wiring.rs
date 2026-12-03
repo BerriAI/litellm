@@ -701,10 +701,14 @@ impl StallingUpstream {
         StallingUpstream { base, calls, task }
     }
 
-    async fn wait_for_call(&self) {
+    async fn wait_for_call(&self, gateway_output: impl Fn() -> String) {
         let deadline = Instant::now() + Duration::from_secs(15);
         while self.calls.load(std::sync::atomic::Ordering::SeqCst) == 0 {
-            assert!(Instant::now() < deadline, "the upstream was never called");
+            assert!(
+                Instant::now() < deadline,
+                "the upstream was never called; the gateway wrote:\n{}",
+                gateway_output()
+            );
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
     }
@@ -858,7 +862,9 @@ async fn sigterm_cancels_background_after_grace_and_settles_partial() {
         .as_str()
         .unwrap()
         .to_owned();
-    upstream.wait_for_call().await;
+    upstream
+        .wait_for_call(|| gateway.server.output_text())
+        .await;
     // The run is mid-stream with its first output when the gateway is told to stop; the events
     // are flushed to the store within 250 ms.
     tokio::time::sleep(Duration::from_secs(1)).await;

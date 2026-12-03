@@ -176,11 +176,11 @@ async fn search_rerank_and_embedding_are_attached_operations_admitted_in_one_tra
         );
         assert_eq!(locked(&w.v.stub.searches).len(), 1);
         let plans = rig.plans.lock().unwrap().clone();
-        assert_eq!(
-            plans[admitted_before].ops.len(),
-            2,
-            "the completion and the retrieval"
-        );
+        let plan = plans[admitted_before..]
+            .iter()
+            .find(|plan| plan.ops.iter().any(|op| op.key.request_id == request))
+            .expect("the call was admitted");
+        assert_eq!(plan.ops.len(), 2, "the completion and the retrieval");
 
         let rows = ops(rig, request).await;
         assert_eq!(rows.len(), 2);

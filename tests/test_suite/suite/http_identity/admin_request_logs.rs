@@ -1491,7 +1491,7 @@ async fn the_error_cache_client_tool_guardrail_and_leaky_key_reports_read_their_
         ),
         (Some(2), Some(2), Some(2))
     );
-    let users = agents["users"].as_array().unwrap();
+    let users = agents["users"]["items"].as_array().unwrap();
     assert_eq!(
         users[0]["user_id"],
         user1.to_string(),

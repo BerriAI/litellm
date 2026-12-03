@@ -74,7 +74,7 @@ const OWNERSHIP: [(&str, &str); 52] = [
     ("spend_export", "spend 导出"),
     ("spend_export_cleanup", "导出产物清理"),
     ("outbox_sequencer", "outbox 排序器"),
-    ("event_log_retention", "event_log 保留"),
+    ("event_log_retention", "`event_log` 保留"),
     ("entitlement_sweeper", "8.17.13"),
     ("finops_export", "FinOps 导出"),
     ("alert_detector_outage", "告警检测器"),

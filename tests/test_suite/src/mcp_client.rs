@@ -79,6 +79,39 @@ fn standard_headers(extra: &[(&str, &str)], body: &Value) -> Vec<(&'static str, 
     headers
 }
 
+/// `body` with the `_meta` every request of `STANDARD_HEADERS_VERSION` or later carries (the
+/// protocol version and the client capabilities), unless the message is not a request, is an
+/// `initialize`, or already carries its own `_meta` (a test that sends it wrong sets it itself).
+fn with_request_meta(extra: &[(&str, &str)], body: &Value) -> Value {
+    let version = extra
+        .iter()
+        .find(|(name, _)| name.eq_ignore_ascii_case(PROTOCOL_VERSION_HEADER))
+        .map(|(_, value)| *value);
+    let is_request = body.get("id").is_some() && body.get("method").is_some();
+    let initialize = body.get("method").and_then(Value::as_str) == Some("initialize");
+    let Some(version) = version else {
+        return body.clone();
+    };
+    if !is_request
+        || initialize
+        || version < STANDARD_HEADERS_VERSION
+        || body.pointer("/params/_meta").is_some()
+    {
+        return body.clone();
+    }
+    let mut body = body.clone();
+    if let Some(params) = body.get_mut("params").and_then(Value::as_object_mut) {
+        params.insert(
+            "_meta".to_owned(),
+            json!({
+                "io.modelcontextprotocol/protocolVersion": version,
+                "io.modelcontextprotocol/clientCapabilities": {},
+            }),
+        );
+    }
+    body
+}
+
 fn net(error: reqwest::Error) -> SupportError {
     SupportError::Command(format!("mcp client request failed: {error}"))
 }
@@ -437,7 +470,7 @@ impl McpTestClient {
         if let Some(body) = body {
             builder = builder
                 .header("content-type", "application/json")
-                .body(body.to_string());
+                .body(with_request_meta(extra, body).to_string());
         }
         Ok(builder)
     }

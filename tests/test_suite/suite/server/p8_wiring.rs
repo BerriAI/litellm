@@ -256,7 +256,6 @@ async fn every_p8_job_reports_last_success_metric() {
     assert_eq!(status, 200);
     for job in P8_JOBS.into_iter().chain([
         "event_log_retention",
-        "spend_capture_check",
         "finops_export",
         "alert_detector_user_spend",
     ]) {

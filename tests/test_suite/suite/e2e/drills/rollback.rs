@@ -299,9 +299,18 @@ async fn config_rollback_through_catalog_version_rollback_restores_the_previous_
         .await
         .unwrap();
     }
+    let catalog_audit = sqlx::query!(
+        "SELECT action, target_id FROM audit_log WHERE action LIKE 'catalog.%' ORDER BY at, id"
+    )
+    .fetch_all(&pool)
+    .await
+    .unwrap()
+    .into_iter()
+    .map(|row| format!("{} {:?}", row.action, row.target_id))
+    .collect::<Vec<_>>();
     assert!(
         audited >= 2,
-        "activation and rollback are audited, found {audited} rows"
+        "activation and rollback are audited against {second} and {first}, found {audited} rows; the catalog audit rows are {catalog_audit:?}"
     );
     pool.close().await;
 }

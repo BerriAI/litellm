@@ -362,36 +362,6 @@ fn the_documents_are_disjoint_and_every_operation_has_an_id_and_a_reply() {
 /// Routes whose JSON body is a free-form document by design: `(method, path, why)`.
 const FREE_FORM_BODIES: &[(&str, &str, &str)] = &[
     (
-        "post",
-        "/plugin-proxy/{plugin}",
-        "the body is whatever the plugin's own route takes; the proxy carries it unread",
-    ),
-    (
-        "put",
-        "/plugin-proxy/{plugin}",
-        "the body is whatever the plugin's own route takes; the proxy carries it unread",
-    ),
-    (
-        "patch",
-        "/plugin-proxy/{plugin}",
-        "the body is whatever the plugin's own route takes; the proxy carries it unread",
-    ),
-    (
-        "post",
-        "/plugin-proxy/{plugin}/{path}",
-        "the body is whatever the plugin's own route takes; the proxy carries it unread",
-    ),
-    (
-        "put",
-        "/plugin-proxy/{plugin}/{path}",
-        "the body is whatever the plugin's own route takes; the proxy carries it unread",
-    ),
-    (
-        "patch",
-        "/plugin-proxy/{plugin}/{path}",
-        "the body is whatever the plugin's own route takes; the proxy carries it unread",
-    ),
-    (
         "put",
         "/admin/v1/settings/{namespace}",
         "the value of a setting: its members depend on the namespace",
@@ -435,36 +405,6 @@ const FREE_FORM_BODIES: &[(&str, &str, &str)] = &[
         "put",
         "/admin/v1/organizations/{id}/mcp-settings/{section}",
         "an organization's override of the section, whose members depend on the section",
-    ),
-    (
-        "patch",
-        "/plugin-proxy/{plugin}",
-        "the body is the plugin's own request, forwarded to it unread",
-    ),
-    (
-        "patch",
-        "/plugin-proxy/{plugin}/{path}",
-        "the body is the plugin's own request, forwarded to it unread",
-    ),
-    (
-        "post",
-        "/plugin-proxy/{plugin}",
-        "the body is the plugin's own request, forwarded to it unread",
-    ),
-    (
-        "post",
-        "/plugin-proxy/{plugin}/{path}",
-        "the body is the plugin's own request, forwarded to it unread",
-    ),
-    (
-        "put",
-        "/plugin-proxy/{plugin}",
-        "the body is the plugin's own request, forwarded to it unread",
-    ),
-    (
-        "put",
-        "/plugin-proxy/{plugin}/{path}",
-        "the body is the plugin's own request, forwarded to it unread",
     ),
 ];
 

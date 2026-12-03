@@ -136,7 +136,7 @@ describe('admin-panel', () => {
     renderApp('/admin-panel');
     const section = await sectionOf('admin-panel', 'plugin_list_and_enable');
     const user = userEvent.setup();
-    await user.click(await within(section).findByRole('button', { name: say('actions.disable') }));
+    await user.click(await within(section).findByRole('button', { name: `${say('actions.disable')} pl-1` }));
     await waitFor(() => expect(sent).toHaveLength(1));
     expect(sent[0]).toEqual({ method: 'PATCH', ifMatch: '"3"', body: { enabled: false } });
   });

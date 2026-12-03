@@ -595,7 +595,7 @@ async fn open_controls_are_accepted_and_the_litellm_object_never_reaches_the_pro
         // Request tags stay under tag trust (design §6.1): the key may use the tags the call names,
         // and the organization has registered them.
         let tags = ["rows-tag", "a", "b"];
-        let (rig, _) = world_with(
+        let (mut rig, deployment) = world_with(
             "rows_open",
             Setup {
                 key_allowed_tags: tags.iter().map(|t| (*t).to_owned()).collect(),
@@ -604,6 +604,18 @@ async fn open_controls_are_accepted_and_the_litellm_object_never_reaches_the_pro
             },
         )
         .await;
+        // The deployment serves the tags the calls name: a request whose tags match no deployment
+        // is refused unless the deployment opts into fail-open or is the `default` one (design 8.24.8).
+        let served_tags: Vec<String> = tags.iter().map(|t| (*t).to_owned()).collect();
+        sqlx::query!(
+            "UPDATE deployments SET tags = $1 WHERE id = $2",
+            &served_tags,
+            litellm_infra_postgres::ids::to_uuid(deployment.ulid())
+        )
+        .execute(&rig.stack.fx.h.pool)
+        .await
+        .unwrap();
+        rig.publish().await;
         let litellm = json!({
             "tags": ["rows-tag"],
             "session_id": "rows-session",

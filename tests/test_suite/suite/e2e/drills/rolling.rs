@@ -169,7 +169,12 @@ async fn rolling_restart_fails_a_background_response_that_outlasts_the_grace() {
     let body: serde_json::Value = serde_json::from_slice(&created.bytes().await.unwrap()).unwrap();
     assert!(status == 200 || status == 202, "{status} {body}");
     let id = body["id"].as_str().unwrap().to_owned();
-    upstream.wait_for_calls(1).await;
+    let reached = tokio::time::timeout(Duration::from_secs(15), upstream.wait_for_calls(1)).await;
+    assert!(
+        reached.is_ok(),
+        "the upstream was never called; the gateway wrote:\n{}",
+        gateway.server.output_text()
+    );
 
     gateway.server.sigterm().unwrap();
     let exit = gateway.server.wait_exit(WORST_SHUTDOWN).await.unwrap();
@@ -246,8 +251,8 @@ async fn rolling_restart_ends_a_websocket_session_and_leaves_no_open_operation()
             .await
             .unwrap();
     sqlx::query!(
-        "INSERT INTO passthrough_endpoints (id, org_id, path, target, inject_credential_id)
-         VALUES ($1, NULL, '/pt/ws', $2, $3)",
+        "INSERT INTO passthrough_endpoints (id, org_id, path, target, inject_credential_id, allow_streaming)
+         VALUES ($1, NULL, '/pt/ws', $2, $3, true)",
         litellm_infra_postgres::ids::to_uuid(ulid::Ulid::new()),
         ws.http_url(),
         credential

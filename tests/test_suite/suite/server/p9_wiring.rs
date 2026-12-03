@@ -1202,10 +1202,19 @@ async fn a_key_in_the_marketplace_url_leaves_no_trace_in_the_request_log_the_log
         if rows >= 2 {
             break;
         }
-        assert!(
-            Instant::now() < deadline,
-            "the request log never held the two calls"
-        );
+        if Instant::now() >= deadline {
+            let held = sqlx::query_scalar!(
+                r#"SELECT COALESCE(string_agg(COALESCE(route_family, '-') || ':' || n, ','), '') AS "held!"
+                   FROM (SELECT route_family, count(*) AS n FROM request_logs GROUP BY route_family) t"#
+            )
+            .fetch_one(live.pool())
+            .await
+            .unwrap();
+            panic!(
+                "the request log never held the two calls; it holds [{held}]; the gateway wrote:\n{}",
+                live.server().output_text()
+            );
+        }
         tokio::time::sleep(Duration::from_millis(200)).await;
     }
     for secret in [&secret, &invalid_secret] {
