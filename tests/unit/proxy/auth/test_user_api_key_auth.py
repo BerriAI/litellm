@@ -1009,9 +1009,7 @@ async def test_virtual_key_max_budget_decides_a_queued_chat_call(monkeypatch, sp
     monkeypatch.setattr(litellm.proxy.proxy_server, "master_key", MASTER_KEY)
     monkeypatch.setattr(litellm.proxy.proxy_server, "prisma_client", _NoMembershipRowPrisma())
 
-    headers: Final = (
-        [(b"authorization", b"Bearer sk-ant-oat-test"), (b"x-litellm-api-key", key.encode())] if oauth else []
-    )
+    headers: Final = [(b"authorization", b"Bearer sk-ant-oat-test"), (b"x-litellm-api-key", key.encode())] if oauth else []
     request: Final = Request(scope={"type": "http", "method": "POST", "path": route, "headers": headers})
     request._url = URL(url=route)
 
@@ -3278,18 +3276,18 @@ async def test_customer_model_access_is_checked_against_the_model_the_route_serv
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    "writer",
-    [{}, {"down": RustDatabaseFailure("connection refused")}, {"stalled": DBLookupDeadlineExceeded("key", 1.0)}],
+    "writer_failure",
+    [None, RustDatabaseFailure("connection refused"), DBLookupDeadlineExceeded("key", 1.0)],
 )
 async def test_key_scope_is_decided_from_the_authenticated_key_without_asking_the_writer(
-    monkeypatch: pytest.MonkeyPatch, rust_auth_stores: RustAuthStores, writer: dict[str, Exception]
+    monkeypatch: pytest.MonkeyPatch, rust_auth_stores: RustAuthStores, writer_failure: Exception | None
 ) -> None:
     server: Final = litellm.proxy.proxy_server
     tokens: Final = {scope: server.hash_token(f"sk-scope-{scope}") for scope in (None, "personal")}
     rust_auth_stores.key.rows.update(
         {token: {"token": token, "user_id": "owner", "allowed_scope": scope} for scope, token in tokens.items()}
     )
-    rust_auth_stores.key.writer = {token: failure for token in tokens.values() for failure in writer.values()}
+    rust_auth_stores.key.writer = {} if writer_failure is None else dict.fromkeys(tokens.values(), writer_failure)
     monkeypatch.setattr(server, "master_key", MASTER_KEY)
     monkeypatch.setattr(server, "general_settings", {})
     monkeypatch.setattr(server, "user_api_key_cache", UserApiKeyCache())
@@ -3308,6 +3306,9 @@ async def test_key_scope_is_decided_from_the_authenticated_key_without_asking_th
             api_key="Bearer sk-scope-personal",
         )
     assert (denied.value.code, denied.value.param) == ("403", "allowed_scope")
+    assert {(token, use_writer) for token, use_writer in rust_auth_stores.key.lookups} == {
+        (token, False) for token in tokens.values()
+    }
 
 
 @pytest.mark.asyncio

@@ -5,7 +5,7 @@ from typing import Final
 import httpx
 import pytest
 
-from tests.integration._support.client import Gateway, eventually, list_value, object_value, string_value
+from tests.integration._support.client import Gateway, Scenario, eventually, list_value, object_value, string_value
 from tests.integration._support.daily_activity import DAY, USER_SPEND, DailyRow, delete_daily_rows, insert_daily_rows
 from tests.integration._support.database import read_rows
 
@@ -177,6 +177,73 @@ def test_personal_key_reads_model_info_as_an_internal_user_would(gateway: Gatewa
         assert listed["admin_personal"] == listed["internal_user"]
         assert listed["viewer_personal"] == listed["internal_user"]
         assert {callable_model, other_model} <= listed["admin_unscoped"]
+
+
+def _role_keys(scenario: Scenario) -> dict[str, str]:
+    admin: Final = scenario.user(user_role="proxy_admin")
+    return {
+        "internal_user": scenario.key(user_id=scenario.user(user_role="internal_user")),
+        "admin_personal": scenario.key(user_id=admin, allowed_scope="personal"),
+        "viewer_personal": scenario.key(
+            user_id=scenario.user(user_role="proxy_admin_viewer"), allowed_scope="personal"
+        ),
+        "admin_unscoped": scenario.key(user_id=admin),
+    }
+
+
+@pytest.mark.parametrize("route", ["/v1/models", "/v1/models/{model}"])
+def test_personal_key_cannot_list_the_models_of_a_team_its_owner_is_not_in(gateway: Gateway, route: str) -> None:
+    with gateway.scenario() as scenario:
+        team_model: Final = scenario.model()
+        other_team: Final = scenario.team(models=[team_model])
+        keys: Final = _role_keys(scenario)
+
+        statuses: Final = {
+            name: gateway.request(
+                "GET", route.format(model=team_model), params={"team_id": other_team}, key=key
+            ).status_code
+            for name, key in keys.items()
+        }
+
+        assert statuses == {"internal_user": 403, "admin_personal": 403, "viewer_personal": 403, "admin_unscoped": 200}
+
+
+@pytest.mark.parametrize(
+    ("route", "name_field"),
+    [("/model/info", "model_name"), ("/v1/model/info", "model_name"), ("/model_group/info", "model_group")],
+)
+def test_personal_key_sees_the_model_info_rows_and_access_an_internal_user_sees(
+    gateway: Gateway, route: str, name_field: str
+) -> None:
+    with gateway.scenario() as scenario:
+        other_team: Final = scenario.team()
+        seeded: Final = {
+            "public": scenario.model(),
+            "undiscoverable": scenario.model(model_info={"discoverable": False}),
+            "other_team": scenario.model(model_info={"team_id": other_team}),
+        }
+        keys: Final = _role_keys(scenario)
+
+        responses: Final = {name: gateway.request("GET", route, key=key) for name, key in keys.items()}
+        assert {name: response.status_code for name, response in responses.items()} == dict.fromkeys(keys, 200), {
+            name: response.text[:300] for name, response in responses.items()
+        }
+        seen: Final = {
+            name: sorted(
+                (
+                    row[name_field],
+                    row.get("model_info", {}).get("direct_access"),
+                    row.get("model_info", {}).get("access_via_team_ids"),
+                )
+                for row in response.json()["data"]
+                if row[name_field] in seeded.values()
+            )
+            for name, response in responses.items()
+        }
+        assert seen["admin_personal"] == seen["internal_user"]
+        assert seen["viewer_personal"] == seen["internal_user"]
+        assert seen["admin_unscoped"] != seen["internal_user"]
+        assert seeded["public"] in {name for name, _, _ in seen["internal_user"]}
 
 
 def test_personal_key_keeps_its_narrower_allowed_routes(gateway: Gateway) -> None:

@@ -13110,7 +13110,7 @@ async def model_list(
                 labels,
                 llm_router,
                 team_id=effective_team_id,
-                include_all_teams=effective_team_id is None and user_api_key_has_admin_view(user_api_key_dict),
+                include_all_teams=effective_team_id is None and user_api_key_has_uncapped_admin_view(user_api_key_dict),
             ),
             listed_ids=claude_code_view_ids(
                 listing,
