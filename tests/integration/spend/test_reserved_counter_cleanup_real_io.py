@@ -31,8 +31,6 @@ _NOT_A_MAPPING: Final = "not-a-mapping"
 
 
 class _CachedSpendUserCache:
-    """An auth cache whose every cached object carries 10.0 of spend and no budget windows."""
-
     async def async_get_cache(self, key: str, **_: object) -> Mapping[str, object]:
         return {"spend": 10.0, "budget_limits": []}
 
@@ -52,7 +50,6 @@ class _StoredSpendRows:
 
 
 def _prisma_with_stored_spend() -> SimpleNamespace:
-    """Every team and user row holds 10.0 of stored spend."""
     rows: Final = _StoredSpendRows()
     return SimpleNamespace(db=SimpleNamespace(litellm_teamtable=rows, litellm_usertable=rows))
 
@@ -62,7 +59,6 @@ def _refusing(command_name: str, counter_key: str) -> Callable[[tuple[str, ...]]
 
 
 def _held_reservation(*entries: object) -> dict[str, object]:
-    """Every entry holds the reservation's 5.0."""
     return {"reserved_cost": 5.0, "finalized": False, "entries": list(entries)}
 
 
