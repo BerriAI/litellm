@@ -82,7 +82,8 @@ fn app_error(error: SessionError) -> AppError {
         SessionError::NotFound => AppError::NotFound,
         SessionError::Forbidden => AppError::Auth(AuthError::Forbidden),
         SessionError::Invalid(reason) => AppError::InvalidRequest { reason },
-        SessionError::SandboxUnavailable | SessionError::Unpriced => {
+        refused @ (SessionError::SandboxUnavailable | SessionError::Unpriced) => {
+            tracing::warn!(event = "harness_sandbox_refused", reason = %refused);
             AppError::Platform(PlatformError::SandboxUnavailable)
         }
         SessionError::QuotaExceeded { retry_after } => {

@@ -425,9 +425,11 @@ async fn bridge(
         reader.abort();
         None
     };
-    let ended = session
-        .await
-        .unwrap_or(Err(AppError::Internal("the session task failed")));
+    let ended = session.await.unwrap_or_else(|error| {
+        tracing::error!(event = "session_task_failed", %error);
+        Err(AppError::Internal("the session task failed"))
+    });
+    tracing::info!(event = "ws_session_ended", client_read = ?read, ended = ?ended);
     if let Some(hold) = &hold {
         crate::request_log_mw::note_socket_close(hold, &closing_of(read, &ended));
     }
