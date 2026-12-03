@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import math
 from collections.abc import Awaitable, Mapping, Sequence
 from dataclasses import dataclass
@@ -73,10 +74,11 @@ class _RerankRequest(LiteLLMBaseModel):
     metadata: dict[str, object]  # mutable-ok: the router mutates the metadata dict it is handed
 
 
-def routable_model(router: Router | None, model: str) -> bool:
+RERANK_TIMEOUT_SECONDS: Final = 10.0
+
+
+def _routable_model(router: Router, model: str) -> bool:
     """Whether some caller's /rerank could reach the model, by the same lookups the proxy's request routing makes."""
-    if router is None:
-        return False
     registry: Final = router.registry()
     settings: Final = router.settings()
     return (
@@ -88,6 +90,22 @@ def routable_model(router: Router | None, model: str) -> bool:
         or settings.default_deployment is not None
         or settings.router_general_settings.pass_through_all_models
     )
+
+
+def rerank_model_warning(router: Router | None, model: str) -> str | None:
+    """Why tool search cannot rerank with the model an admin saved, or None when it can."""
+    if router is None:
+        return f"rerank_model {model} needs a model_list, so tool search returns an error until the proxy has one"
+    if not _routable_model(router, model):
+        return (
+            f"rerank_model {model} is not a model on this proxy, so tool search keeps "
+            "its base order until it is added to the model list"
+        )
+    group: Final = router.registry().group(model, field="info")
+    mode: Final = None if group is None else group.mode
+    if mode is None or mode == "rerank":
+        return None
+    return f"rerank_model {model} is a {mode} model, so its rerank calls fail and tool search keeps its base order"
 
 
 def proxy_rerank_route(router: Router, user_api_key_dict: UserAPIKeyAuth) -> RerankRoute:
@@ -182,6 +200,8 @@ def router_reranker(
     user_api_key_dict: UserAPIKeyAuth,
     proxy_logging_obj: ProxyLogging,
     request_headers: Mapping[str, str],
+    logging_fields: Mapping[str, object],
+    timeout_seconds: float = RERANK_TIMEOUT_SECONDS,
 ) -> Reranker:
     """Reranks once the caller may use the model, running the pre-call and failure hooks /rerank runs."""
 
@@ -194,6 +214,7 @@ def router_reranker(
         if verdict != "allowed":
             return RerankFailed(reason=f"the caller may not use {rerank_model} ({verdict})")
         request: Final = {
+            **logging_fields,
             "model": rerank_model,
             "query": query,
             "documents": list(documents),
@@ -207,27 +228,39 @@ def router_reranker(
             data=request, _metadata_variable_name="metadata", user_api_key_dict=user_api_key_dict
         )
         try:
-            processed: Final = _RerankRequest.model_validate(
-                await proxy_logging_obj.pre_call_hook(  # pyright: ignore[reportUnknownMemberType]  # its overloads take an untyped dict
-                    user_api_key_dict=user_api_key_dict, data=request, call_type="arerank"
-                )
-            )
-            region: Final = user_api_key_dict.allowed_model_region
-            response: Final = await route(
-                {
-                    "model": processed.model,
-                    "query": processed.query,
-                    "documents": list(processed.documents),
-                    "top_n": len(processed.documents),
-                    "metadata": processed.metadata,
-                    **({} if region is None else {"allowed_model_region": region}),
-                }
+            hooked: Final = await proxy_logging_obj.pre_call_hook(  # pyright: ignore[reportUnknownMemberType, reportUnknownVariableType]  # its overloads take and return an untyped dict
+                user_api_key_dict=user_api_key_dict, data=request, call_type="arerank"
             )
         except Exception as exc:
             await proxy_logging_obj.post_call_failure_hook(  # pyright: ignore[reportUnknownMemberType]  # takes the untyped request dict
                 user_api_key_dict=user_api_key_dict,
                 original_exception=exc,
                 request_data=request,
+                dispatched_call_type=CallTypes.arerank.value,
+            )
+            raise
+        try:
+            processed: Final = _RerankRequest.model_validate(hooked)
+            region: Final = user_api_key_dict.allowed_model_region
+            response: Final = await asyncio.wait_for(
+                route(
+                    {
+                        **logging_fields,
+                        "model": processed.model,
+                        "query": processed.query,
+                        "documents": list(processed.documents),
+                        "top_n": len(processed.documents),
+                        "metadata": processed.metadata,
+                        **({} if region is None else {"allowed_model_region": region}),
+                    }
+                ),
+                timeout=timeout_seconds,
+            )
+        except Exception as exc:
+            await proxy_logging_obj.post_call_failure_hook(  # pyright: ignore[reportUnknownMemberType]  # takes the untyped request dict
+                user_api_key_dict=user_api_key_dict,
+                original_exception=exc,
+                request_data=hooked,
                 dispatched_call_type=CallTypes.arerank.value,
             )
             raise
@@ -254,7 +287,7 @@ async def rerank_order(
     try:
         answer: Final = await rerank(query, documents)
     except Exception as exc:  # noqa: BLE001  # guardrails raise bare Exception subclasses and any rerank failure keeps the base order
-        return RerankFailed(reason=f"rerank call failed: {exc}")
+        return RerankFailed(reason=f"rerank call failed: {str(exc) or type(exc).__name__}")
     if isinstance(answer, RerankFailed):
         return answer
     scores: Final = tuple(answer)

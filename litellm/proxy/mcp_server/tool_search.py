@@ -404,6 +404,9 @@ def _reranker_for(
     proxy_logging_obj: ProxyLogging,
     request_headers: Mapping[str, str] | None,
 ) -> Reranker | None:
+    from litellm.proxy.litellm_pre_call_utils import key_and_team_logging_fields
+    from litellm.proxy.proxy_server import proxy_config
+
     if settings.rerank_model is None or llm_router is None:
         return None
     return router_reranker(
@@ -413,6 +416,7 @@ def _reranker_for(
         user_api_key_dict,
         proxy_logging_obj,
         request_headers or {},
+        key_and_team_logging_fields(user_api_key_dict=user_api_key_dict, proxy_config=proxy_config),
     )
 
 
