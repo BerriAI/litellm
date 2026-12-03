@@ -1734,7 +1734,7 @@ pub(crate) struct StubChat {
     /// The assistant messages the next complete calls answer with, one per call (a message that
     /// carries `tool_calls` makes the call a tool-calling turn); a call with none left answers
     /// with the plain text `original`.
-    pub(in crate::app) answers: Mutex<VecDeque<Value>>,
+    pub(crate) answers: Mutex<VecDeque<Value>>,
 }
 
 /// One step of a scripted upstream stream.

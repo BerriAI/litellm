@@ -22,7 +22,7 @@ use futures_util::StreamExt;
 use litellm_api_http::client_ip::TrustedProxies;
 use litellm_api_http::inbound::{InboundConfig, Plane, apply};
 use litellm_api_http::inference::{
-    AgentChatEntry, AuthHeaderNames, EVENT_LOGGING_MAX_BYTES, Edge, router,
+    AgentChatEntry, AuthHeaderNames, EVENT_LOGGING_MAX_BYTES, Edge, ToolLoopSlot, router,
 };
 use litellm_api_http::jobs::attach_runs;
 use litellm_api_http::ops::DrainState;
@@ -32,6 +32,7 @@ use litellm_app::jobs::runs::{
     AssistantsRunsEndpoint, AssistantsRunsService, EvalRunsEndpoint, EvalRunsService,
     InteractionsBackground, InteractionsService,
 };
+use litellm_app::mcp::round::ToolLoopEntry;
 use litellm_app::ops::edge::{EventLogGate, EventLogThrottle, SharedStatus};
 use litellm_app::ops::{Readiness, ReadinessConfig, ReadinessHandle, ReadinessWriter};
 use litellm_app::pricing::versions::{PriceBook, StoredPriceBook};
@@ -286,6 +287,28 @@ impl Site {
             self.rig.services(),
             Edge {
                 agents: Some(agents),
+                request_log: None,
+                ..edge(
+                    &self.rig,
+                    Arc::clone(&self.gate),
+                    Arc::clone(&self.shared),
+                    DrainState::new(),
+                    None,
+                    Duration::from_secs(1),
+                )
+            },
+        )
+    }
+
+    /// A router over the same services whose chat and Responses routes hand requests that name
+    /// MCP tools of the gateway to `entry`.
+    pub(super) fn app_with_tool_loop(&self, entry: Arc<dyn ToolLoopEntry>) -> Router {
+        let tool_loop = ToolLoopSlot::default();
+        tool_loop.set(entry);
+        router(
+            self.rig.services(),
+            Edge {
+                tool_loop,
                 request_log: None,
                 ..edge(
                     &self.rig,

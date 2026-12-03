@@ -843,3 +843,84 @@ async fn a_stream_counts_latency_zero_cost_and_media_units_like_a_plain_call() {
     })
     .await;
 }
+
+#[tokio::test]
+async fn a_tool_loop_counts_one_request_and_the_tokens_and_spend_of_every_round() {
+    use litellm_app::mcp::round::{ToolLoopReply, ToolWire};
+
+    use crate::app::mcp::round::{ScriptedMcp, calling_message, principal_of, service};
+    use crate::app::subcall::{drained, stocked};
+
+    bounded(async {
+        let rig = stocked("met_tool_loop", Setup::default()).await;
+        rig.stub
+            .answers
+            .lock()
+            .unwrap()
+            .push_back(calling_message(&["c1"]));
+        let body = json!({
+            "model": "chat",
+            "messages": [{ "role": "user", "content": "hi" }],
+            "tools": [{ "type": "mcp", "server_url": "litellm_proxy", "require_approval": "never" }],
+        });
+        let mcp = ScriptedMcp::new("found");
+        let reply = service(&rig, &mcp)
+            .serve(
+                ToolWire::Chat,
+                principal_of(&rig).await,
+                rig.inbound(body, &[]),
+            )
+            .await
+            .unwrap();
+        assert!(matches!(reply, ToolLoopReply::Complete(_)));
+        drained(&rig).await;
+        assert_eq!(rig.stub.calls.load(Ordering::SeqCst), 2, "two rounds");
+        let usage = rig.stub.usage.clone();
+        let text = rig.metrics.render();
+        assert_eq!(
+            value_of(
+                &text,
+                &format!(
+                    "litellm_requests_total{{{},status_class=\"2xx\"}}",
+                    group_labels("chat")
+                )
+            ),
+            1.0,
+            "the loop is one request: {text}"
+        );
+        assert_eq!(
+            value_of(&text, &tokens_series("input", "chat", "chat", "stubchat")),
+            2.0 * input_of(&usage),
+            "{text}"
+        );
+        assert_eq!(
+            value_of(&text, &tokens_series("output", "chat", "chat", "stubchat")),
+            2.0 * output_of(&usage),
+            "{text}"
+        );
+        let cost = expected_cost(&rig).amount().to_f64().unwrap();
+        assert!(
+            close(
+                value_of(
+                    &text,
+                    &format!("litellm_spend_total{}", series_labels("chat"))
+                ),
+                2.0 * cost
+            ),
+            "{text}"
+        );
+        assert_eq!(
+            value_of(
+                &text,
+                &format!(
+                    "litellm_request_duration_seconds_count{}",
+                    series_labels("chat")
+                )
+            ),
+            1.0,
+            "a later round adds no duration sample: {text}"
+        );
+        rig.close().await;
+    })
+    .await;
+}
