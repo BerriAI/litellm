@@ -97,10 +97,10 @@ def run(base, certificate, screenshots, model):
         def protocol(path, **fields):
             now = int(time.time())
             assertion = jwt.encode(
-                {"iss": client, "sub": client, "aud": base + path, "iat": now, "exp": now + 60, "jti": str(uuid4())},
+                {"iss": client, "sub": client, "aud": base, "iat": now, "exp": now + 60, "jti": str(uuid4())},
                 assertion_key,
                 algorithm="ES256",
-                headers={"kid": assertion_jkt},
+                headers={"kid": assertion_jkt, "typ": "client-authentication+jwt"},
             )
             return http.post(
                 path,

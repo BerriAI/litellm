@@ -58,17 +58,36 @@ def test_dpop_cannot_use_a_different_signer_than_its_embedded_key() -> None:
         _verify(_proof(_CLAIMS, ec.derive_private_key(2, ec.SECP256R1())))
 
 
-@pytest.mark.parametrize("audience", [_URL, _URL + "/"], ids=["exact", "different"])
-def test_client_assertion_binds_audience_and_uses_the_client_replay_namespace(audience: str) -> None:
+_ISSUER: Final = "https://gateway.example/mounted"
+
+
+@pytest.mark.parametrize(
+    ("audience", "accepted"),
+    [
+        (_ISSUER, True),
+        ([_ISSUER], True),
+        (_ISSUER + "/token", False),
+        (_ISSUER + "/revoke", False),
+        (_ISSUER + "/connected_apps/pairing/verify", False),
+        (_ISSUER + "/", False),
+        ([_ISSUER, _ISSUER], False),
+        ([_ISSUER, _ISSUER + "/token"], False),
+        ([], False),
+    ],
+)
+@pytest.mark.parametrize("typ", ["client-authentication+jwt", "JWT", None])
+def test_client_assertion_binds_audience_and_uses_the_client_replay_namespace(
+    audience: str | list[str], accepted: bool, typ: str | None
+) -> None:
     client = "llmca_client_" + "A" * 43
     assertion = jwt.encode(
-        {"iss": client, "sub": client, "aud": _URL, "iat": _NOW, "exp": _NOW + 60, "jti": "assertion-1"},
+        {"iss": client, "sub": client, "aud": audience, "iat": _NOW, "exp": _NOW + 60, "jti": "assertion-1"},
         _PRIVATE_KEY,
         algorithm="ES256",
-        headers={"kid": _JKT},
+        headers={"kid": _JKT, "typ": typ},
     )
-    options = {"client_id": client, "enrolled_keys": {_JKT: _PUBLIC_KEY}, "audience": audience, "primary_now": _NOW}
-    if audience != _URL:
+    options = {"client_id": client, "enrolled_keys": {_JKT: _PUBLIC_KEY}, "issuer": _ISSUER, "primary_now": _NOW}
+    if not accepted:
         with pytest.raises(InvalidProof, match="audience"):
             verify_client_assertion(assertion, **options)
     else:

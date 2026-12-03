@@ -265,13 +265,13 @@ async def test_sender_bound_code_refresh_and_revocation_on_primary(database: str
 
     endpoint = issuer + "/token"
     assertion = jwt.encode(
-        {"iss": _CLIENT, "sub": _CLIENT, "aud": endpoint, "iat": now, "exp": now + 60, "jti": str(uuid4())},
+        {"iss": _CLIENT, "sub": _CLIENT, "aud": issuer, "iat": now, "exp": now + 60, "jti": str(uuid4())},
         assertion_key,
         algorithm="ES256",
     )
     async with repo.transaction(issuance=True) as tx:
         client = await authenticate_client(
-            tx, client_id=_CLIENT, assertion=assertion, dpop=proof("POST", endpoint), endpoint=endpoint
+            tx, client_id=_CLIENT, assertion=assertion, dpop=proof("POST", endpoint), issuer=issuer, endpoint=endpoint
         )
         token = await exchange_code(
             tx, client=client, code=code, redirect_uri=callback, resource=issuer, verifier=verifier, issuer=issuer

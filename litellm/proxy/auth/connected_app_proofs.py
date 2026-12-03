@@ -167,7 +167,7 @@ def verify_client_assertion(
     *,
     client_id: str,
     enrolled_keys: dict[str, dict[str, str]],
-    audience: str,
+    issuer: str,
     primary_now: int,
 ) -> ReplayEvidence:
     header, claims = _jwt_objects(token)
@@ -188,7 +188,12 @@ def verify_client_assertion(
             continue
     else:
         raise InvalidProof("Client assertion is not signed by an enrolled key")
-    if claims.get("iss") != client_id or claims.get("sub") != client_id or claims.get("aud") != audience:
+    audience = claims.get("aud")
+    if (
+        claims.get("iss") != client_id
+        or claims.get("sub") != client_id
+        or (audience != issuer and audience != [issuer])
+    ):
         raise InvalidProof("Client assertion identity or audience does not match")
     if "nbf" in claims:
         raise InvalidProof("Unexpected client assertion start time")

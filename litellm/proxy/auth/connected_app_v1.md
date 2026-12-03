@@ -80,9 +80,13 @@ clock and still valid after waiting for DB work. Resource proofs require `ath`, 
 the exact access token. Client-authenticated endpoints have no resource-token `ath`. Bind codes with `dpop_jkt`
 and use the same enrolled DPoP key for code redemption, refresh, and revoke.
 
-The separate ES256 client assertion uses the approved client-authentication key, `iss=sub=client_id`, `aud`
-equal to the exact absolute endpoint URL, integer `iat` and `exp`, and unique `jti`. Reject assertions outside
-their validity window or whose lifetime exceeds 60 seconds. Keys are enrolled, never taken from a supplied URL.
+The separate ES256 client assertion uses the approved client-authentication key, `iss=sub=client_id`, integer
+`iat` and `exp`, and unique `jti`. On pairing verification, token and revoke, the only `aud` value is the
+exact authorization server issuer identifier (a string or one-element array), per RFC 10070 §4. Endpoint
+URLs and multiple audience values are rejected. Clients should send `typ=client-authentication+jwt`;
+otherwise valid assertions are not rejected for legacy `typ=JWT` or missing `typ`. DPoP `htu` still binds
+to the actual endpoint. Reject assertions outside their validity window or whose lifetime exceeds 60 seconds.
+Keys are enrolled, never taken from a supplied URL.
 
 Use logged primary PostgreSQL replay claims, unique by gateway, proof kind, key/client namespace, and JTI digest.
 Commit before dispatch or successful exchange. Retain a DPoP claim through `iat + 60s + 30s`, and retain an

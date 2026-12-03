@@ -223,6 +223,7 @@ async def authenticated_protocol(
                 client_id=fields["client_id"],
                 assertion=fields["client_assertion"],
                 dpop=proof,
+                issuer=issuer,
                 endpoint=issuer + suffix,
             )
             if operation == "verify":

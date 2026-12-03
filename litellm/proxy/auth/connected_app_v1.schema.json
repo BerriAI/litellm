@@ -3,6 +3,15 @@
   "title": "LiteLLM connected-app v1 capability",
   "$ref": "#/$defs/Capability",
   "x-feature-flag": {"key":"general_settings.enable_connected_apps","default":false},
+  "x-client-assertion": {
+    "endpoints": ["verify","token","revoke"],
+    "sole_audience": "issuer",
+    "audience_forms": ["string","singleton_array"],
+    "recommended_typ": "client-authentication+jwt",
+    "typ_required": false,
+    "dpop_htu": "endpoint",
+    "replay_namespace": "client_id"
+  },
   "x-nonce-retry": {
     "max_retries": 1,
     "error": "use_dpop_nonce",

@@ -82,6 +82,18 @@ def test_a2a_send_uses_a_matching_id_with_result_or_safe_execution_error():
     assert not response.is_valid({**envelope, "result": result, "error": error})
 
 
+def test_client_assertion_uses_the_issuer_while_dpop_binds_the_endpoint():
+    assert _CONTRACT["x-client-assertion"] == {
+        "endpoints": ["verify", "token", "revoke"],
+        "sole_audience": "issuer",
+        "audience_forms": ["string", "singleton_array"],
+        "recommended_typ": "client-authentication+jwt",
+        "typ_required": False,
+        "dpop_htu": "endpoint",
+        "replay_namespace": "client_id",
+    }
+
+
 def test_nonce_retry_requires_an_unforgeable_pre_dispatch_resource_marker():
     assert _CONTRACT["x-nonce-retry"] == {
         "max_retries": 1,

@@ -83,6 +83,7 @@ async def authenticate_client(
     client_id: str,
     assertion: str,
     dpop: str,
+    issuer: str,
     endpoint: str,
 ) -> Mapping[str, object]:
     # FOR SHARE serializes token writes with client disablement and key changes.
@@ -106,7 +107,7 @@ async def authenticate_client(
             assertion,
             client_id=client_id,
             enrolled_keys=enrolled_keys,
-            audience=endpoint,
+            issuer=issuer,
             primary_now=now,
         )
     except InvalidProof as exc:
