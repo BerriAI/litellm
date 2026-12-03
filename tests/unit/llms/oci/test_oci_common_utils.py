@@ -640,17 +640,27 @@ def test_sanitize_schema_removes_title():
     assert "title" not in result
 
 
-def test_sanitize_schema_keeps_properties_named_like_schema_keywords():
+def test_sanitize_schema_keeps_names_and_data_that_look_like_schema_keywords():
     schema: Final = {
         "title": "CreateIssue",
         "type": "object",
-        "properties": {"title": {"type": "string", "title": "Title"}, "required": {"type": "boolean"}},
+        "properties": {
+            "title": {"type": "string", "title": "Title", "default": {"title": "Untitled"}},
+            "required": {"type": "boolean"},
+            "fields": {"type": "string", "enum": [{"title": "a"}]},
+        },
         "required": ["title"],
+        "$defs": {"title": {"type": "string", "title": "Title"}},
     }
     assert sanitize_oci_schema(schema) == {
         "type": "object",
-        "properties": {"title": {"type": "string"}, "required": {"type": "boolean"}},
+        "properties": {
+            "title": {"type": "string", "default": {"title": "Untitled"}},
+            "required": {"type": "boolean"},
+            "fields": {"type": "string", "enum": [{"title": "a"}]},
+        },
         "required": ["title"],
+        "$defs": {"title": {"type": "string"}},
     }
 
 
@@ -775,11 +785,12 @@ def test_enrich_description_skips_item_schema_for_plain_item_types():
 
 
 def test_enrich_description_carries_object_fields():
-    properties: Final = {"city": {"type": "string"}, "days": {"type": "integer"}}
+    properties: Final = {"city": {"type": "string", "description": "都市"}, "days": {"type": "integer"}}
     result: Final = enrich_cohere_param_description(
         "Forecast query", {"type": "object", "properties": properties, "required": ["city"]}
     )
     assert json.loads(result.split("Fields: ", 1)[1]) == {"properties": properties, "required": ["city"]}
+    assert "都市" in result
 
 
 def test_enrich_description_all_constraints():

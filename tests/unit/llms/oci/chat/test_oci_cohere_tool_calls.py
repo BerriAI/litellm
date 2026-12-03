@@ -120,7 +120,8 @@ class TestOCICohereToolCalls:
         assert expression_param.isRequired == True
 
     def test_cohere_array_parameters_carry_their_item_type(self):
-        """OCI answered a bare ``List`` parameter type with a 500 and accepted ``List[str]`` and ``List[List[int]]`` (checked 2026-12-02)."""
+        """OCI answered a bare ``List`` parameter type with a 500 and accepted ``List[str]``
+        and ``List[List[int]]`` (checked 2026-12-02)."""
         tools: Final = [
             {
                 "type": "function",
@@ -452,11 +453,6 @@ class TestOCICohereToolCalls:
         )
 
     def test_cohere_tool_result_turn_uses_top_level_tool_results(self):
-        """The call after a tool call must move the tool result into the top-level
-        ``toolResults`` field and clear ``message``, keeping the user turn in
-        ``chatHistory``. OCI rejects ``message`` set next to trailing tool results
-        (issue #46157).
-        """
         config: Final = OCIChatConfig()
         messages: Final = [
             {"role": "user", "content": "How is support ticket priority decided?"},
@@ -503,8 +499,6 @@ class TestOCICohereToolCalls:
         assert chat_request["chatHistory"][1]["toolCalls"][0]["name"] == "lookup_policy"
 
     def test_cohere_parallel_tool_result_turn_uses_top_level_tool_results(self):
-        """Parallel tool results trailing the turn are all lifted into the
-        top-level ``toolResults`` in call order."""
         config: Final = OCIChatConfig()
         messages: Final = [
             {"role": "user", "content": "Compare the weather in Paris and London"},
@@ -617,38 +611,17 @@ class TestOCICohereToolCalls:
         assert chat_request["chatHistory"][-1]["message"]
         assert chat_request["chatHistory"][-1].get("toolCalls") is None
 
-    def test_cohere_citation_parses_document_ids_wire_alias(self):
-        """OCI writes citation ids as ``documentIds``; the response model must
-        accept that wire name (issue #46157)."""
-        from litellm.types.llms.oci import CohereChatResult
+    def test_cohere_citation_reads_wire_ids_and_survives_a_round_trip(self):
+        from litellm.types.llms.oci import CohereCitation
 
-        payload: Final = {
-            "modelId": "cohere.command-a-03-2025",
-            "modelVersion": "1.0",
-            "chatResponse": {
-                "apiFormat": "COHERE",
-                "text": "P1 is for an outage.",
-                "finishReason": "COMPLETE",
-                "citations": [
-                    {
-                        "start": 44,
-                        "end": 70,
-                        "text": "P1 is for an outage.",
-                        "documentIds": ["lookup_policy:0:1:0"],
-                    }
-                ],
-                "usage": {"promptTokens": 20, "completionTokens": 8, "totalTokens": 28},
-            },
-        }
+        wire: Final = CohereCitation.model_validate(
+            {"start": 0, "end": 20, "text": "P1 is for an outage.", "documentIds": ["lookup_policy:0:1:0"]}
+        )
 
-        result: Final = CohereChatResult.model_validate(payload)
-
-        assert result.chatResponse.citations is not None
-        assert result.chatResponse.citations[0].document_ids == ["lookup_policy:0:1:0"]
+        assert wire.document_ids == ["lookup_policy:0:1:0"]
+        assert CohereCitation.model_validate(wire.model_dump()) == wire
 
     def test_cohere_response_with_citations_parses(self):
-        """A tool-answer response whose citations use ``documentIds`` must not
-        raise in transform_response (issue #46157)."""
         config: Final = OCIChatConfig()
         mock_response: Final = {
             "modelId": "cohere.command-a-03-2025",
@@ -665,6 +638,7 @@ class TestOCICohereToolCalls:
                         "documentIds": ["lookup_policy:0:1:0"],
                     }
                 ],
+                "searchQueries": [{"text": "ticket priority"}],
                 "usage": {"promptTokens": 20, "completionTokens": 8, "totalTokens": 28},
             },
         }
