@@ -436,9 +436,6 @@ class QualifireGuardrail(CustomGuardrail):
     def supports_structured_messages(self) -> bool:
         return False
 
-    def scans_each_text_separately(self) -> bool:
-        return False
-
     @log_guardrail_information
     async def apply_guardrail(
         self,
@@ -484,7 +481,7 @@ class QualifireGuardrail(CustomGuardrail):
         if input_type == "response":
             # For post_call, extract output from texts
             if texts:
-                output = texts[-1] if isinstance(texts, list) else str(texts)
+                output = "\n".join(texts)
 
             # If no structured messages available, construct from texts
             if not messages and texts:

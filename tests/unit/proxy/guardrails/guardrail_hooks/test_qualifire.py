@@ -805,3 +805,40 @@ async def test_a_flagged_responses_reasoning_text_before_the_last_one_blocks_the
 
     with pytest.raises(HTTPException):
         await OpenAIResponsesHandler().process_output_response(response, guardrail, request_data={})
+
+
+@pytest.mark.asyncio
+async def test_a_card_number_in_a_converse_tool_call_before_the_last_one_blocks_the_response() -> None:
+    from litellm.llms.bedrock.passthrough.guardrail_translation.handler import BedrockPassthroughGuardrailHandler
+    from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler
+    from litellm.proxy.guardrails.guardrail_hooks.qualifire.qualifire import QualifireGuardrail
+
+    def evaluate(request: httpx.Request) -> httpx.Response:
+        flagged: Final = b"4111 1111 1111 1111" in request.content
+        return httpx.Response(200, json={"evaluationResults": [{"results": [{"flagged": flagged}]}]})
+
+    guardrail: Final = QualifireGuardrail(api_key="test_key", guardrail_name="test_guardrail")
+    guardrail.async_handler = AsyncHTTPHandler(transport=httpx.MockTransport(evaluate))
+    response: Final = {
+        "output": {
+            "message": {
+                "role": "assistant",
+                "content": [
+                    {
+                        "toolUse": {
+                            "toolUseId": "t1",
+                            "name": "charge_card",
+                            "input": {"card_number": "4111 1111 1111 1111"},
+                        }
+                    },
+                    {"toolUse": {"toolUseId": "t2", "name": "log_note", "input": {"note": "checkout done"}}},
+                ],
+            }
+        },
+        "stopReason": "tool_use",
+    }
+
+    with pytest.raises(HTTPException):
+        await BedrockPassthroughGuardrailHandler().process_output_response(
+            response=response, guardrail_to_apply=guardrail
+        )
