@@ -102,9 +102,8 @@ case over one PostgreSQL and one Redis, `/health/drain` with the drain token). T
 refuses new work, the other instance keeps serving, the process exits with code 0, every acknowledged call is
 settled and nothing is uncertain.
 
-The other connection classes of design section 13 (realtime and Responses WebSockets, MCP resumption with
-`Last-Event-ID`, background Responses past the grace, async jobs polled by another instance) have app-level
-cases and no process-level drill yet, see the register.
+The other connection classes of design section 13 have their own cases (see "Rolling drill classes" below and
+`tests/test_suite/suite/e2e/drills/rolling_sessions.rs`). Open: the Responses WebSocket has no local upstream.
 
 ## Rollback inside the Rust system
 
@@ -220,6 +219,7 @@ Not covered: resources the gate has no record type for yet (add a kind per resou
 |---|---|
 | ordinary calls | `e2e::drills::rolling_restart_drains_ordinary_calls_within_the_grace` |
 | background Responses | `e2e::drills::rolling_restart_fails_a_background_response_that_outlasts_the_grace` |
-| WebSocket sessions | `e2e::drills::rolling_restart_ends_a_websocket_session_and_leaves_no_open_operation` (WebSocket passthrough over the local `WsUpstream`; `/v1/realtime` has no local upstream and stays a live case) |
-| async jobs | `app::async_jobs::poller::a_job_whose_instance_ended_mid_poll_is_finished_by_another_instance` (typed `StubJobs`, real PostgreSQL; the suite has no HTTP fake of a provider job API, so there is no process-level case) |
-| MCP resumption with `Last-Event-ID` | not duplicated. Covered by `infra_mcp::fault_injection::{sigterm_drain_writes_retry_and_replays, three_instances_rolling_restart_keeps_sessions, sigkill_owner_then_resume_elsewhere}` (`tests/test_suite/suite/infra_mcp/fault_injection.rs`, with `ServerGroup` and `McpTestClient`); the branch `feature/mcp-interop-tests` is merged into the tree (`989c3bd317`, 2026-12-02), the cases have not run there |
+| WebSocket sessions | `e2e::drills::rolling_restart_ends_a_websocket_session_and_leaves_no_open_operation` (WebSocket passthrough over the local `WsUpstream`) |
+| realtime sessions | `e2e::drills::rolling_sessions::rolling_restart_ends_a_realtime_session_and_settles_its_turn_once` (`/v1/realtime` over an OpenAI deployment whose base URL is the local `WsUpstream`; one turn settles, SIGTERM ends the socket, exit 0, one spend event, no reserved or dispatched operation) |
+| async jobs | `e2e::drills::rolling_sessions::rolling_restart_keeps_an_async_job_and_finishes_it_once` (an OpenAI video job against a local HTTP fake of `POST /v1/videos` and `GET /v1/videos/{id}`; both original instances are replaced, the replacement finishes the job, one settlement, no further poll after the finish). The hand-over after a lost poller stays in `app::async_jobs::poller::a_job_whose_instance_ended_mid_poll_is_finished_by_another_instance` |
+| MCP resumption with `Last-Event-ID` | `e2e::drills::rolling_sessions::rolling_restart_resumes_an_mcp_stream_on_another_instance_without_duplicates` (reuses the stream helpers of `infra_mcp::fault_injection`, now `pub(crate)`). The kill and three-instance variants are in `infra_mcp::fault_injection::{sigterm_drain_writes_retry_and_replays, three_instances_rolling_restart_keeps_sessions, sigkill_owner_then_resume_elsewhere}` (`tests/test_suite/suite/infra_mcp/fault_injection.rs`, with `ServerGroup` and `McpTestClient`); the branch `feature/mcp-interop-tests` is merged into the tree (`989c3bd317`, 2026-12-02), the cases have not run there |
