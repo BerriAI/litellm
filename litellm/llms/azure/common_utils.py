@@ -1277,20 +1277,16 @@ def get_azure_credentials(
     api_base: str | None = None,
     api_key: str | None = None,
     api_version: str | None = None,
-    litellm_params: SupportsGet | None = None,
 ) -> AzureCredentials:
     """Resolve Azure credentials from params, litellm globals, and env vars."""
     resolved_api_base: Final = api_base or litellm.api_base or get_secret_str("AZURE_API_BASE")
     resolved_api_version: Final = api_version or litellm.api_version or get_secret_str("AZURE_API_VERSION")
-    resolved_api_key: Final = api_key or (
-        None
-        if has_explicit_azure_entra_credentials(litellm_params)
-        else (
-            litellm.api_key
-            or litellm.azure_key
-            or get_secret_str("AZURE_OPENAI_API_KEY")
-            or get_secret_str("AZURE_API_KEY")
-        )
+    resolved_api_key: Final = (
+        api_key
+        or litellm.api_key
+        or litellm.azure_key
+        or get_secret_str("AZURE_OPENAI_API_KEY")
+        or get_secret_str("AZURE_API_KEY")
     )
     return AzureCredentials(
         api_base=resolved_api_base,

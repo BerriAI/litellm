@@ -496,12 +496,31 @@ class _EntraClientSecretCredential:
         return AccessToken(self.issued_token, 4102444800)
 
 
-_AZURE_ENTRA_ONLY_CREDENTIALS: Final = (
-    pytest.param(MappingProxyType({"azure_ad_token": "static-entra-token"}), "static-entra-token", id="azure-ad-token"),
+_STATIC_TOKEN_CREDENTIALS: Final = MappingProxyType({"azure_ad_token": "static-entra-token"})
+_CLIENT_SECRET_CREDENTIALS: Final = MappingProxyType(
+    {"tenant_id": "files-tenant", "client_id": "files-client", "client_secret": "files-secret"}
+)
+_ENV_API_KEY: Final = MappingProxyType({"AZURE_API_KEY": "env-api-key"})
+_NO_ENV: Final = MappingProxyType({})
+
+_AZURE_AUTH_CASES: Final = (
+    pytest.param(_STATIC_TOKEN_CREDENTIALS, "static-entra-token", _NO_ENV, (True, None), id="azure-ad-token"),
     pytest.param(
-        MappingProxyType({"tenant_id": "files-tenant", "client_id": "files-client", "client_secret": "files-secret"}),
+        _CLIENT_SECRET_CREDENTIALS,
         "entra-token-files-tenant-files-client-files-secret",
+        _NO_ENV,
+        (True, None),
         id="client-secret",
+    ),
+    pytest.param(
+        _STATIC_TOKEN_CREDENTIALS, "static-entra-token", _ENV_API_KEY, (True, None), id="azure-ad-token-over-env-key"
+    ),
+    pytest.param(
+        _CLIENT_SECRET_CREDENTIALS,
+        "entra-token-files-tenant-files-client-files-secret",
+        _ENV_API_KEY,
+        (False, "env-api-key"),
+        id="env-key-over-client-secret",
     ),
 )
 
@@ -576,10 +595,11 @@ async def _call_azure_files(operation: str, sync_mode: bool, call_kwargs: Mappin
             await _read_azure_files(operation, sync_mode, call_kwargs)
 
 
-@pytest.mark.parametrize("credentials, bearer_token", _AZURE_ENTRA_ONLY_CREDENTIALS)
+
+@pytest.mark.parametrize("credentials, bearer_token, env, expected_auth", _AZURE_AUTH_CASES)
 @pytest.mark.parametrize("operation, method, path, answer", _AZURE_FILE_CALLS)
 @pytest.mark.parametrize("sync_mode", [True, False], ids=["sync", "async"])
-async def test_azure_file_calls_authenticate_with_entra_credentials_over_an_env_api_key(
+async def test_azure_file_calls_use_entra_credentials_and_keep_an_env_key_over_a_client_secret(
     sync_mode: bool,
     operation: str,
     method: str,
@@ -587,13 +607,16 @@ async def test_azure_file_calls_authenticate_with_entra_credentials_over_an_env_
     answer: Callable[[], httpx.Response],
     credentials: Mapping[str, str],
     bearer_token: str,
+    env: Mapping[str, str],
+    expected_auth: tuple[bool, str | None],
     request: pytest.FixtureRequest,
     respx_mock: respx.MockRouter,
     monkeypatch: pytest.MonkeyPatch,
 ):
     for env_var in _AZURE_CREDENTIAL_ENV_VARS:
         monkeypatch.delenv(env_var, raising=False)
-    monkeypatch.setenv("AZURE_API_KEY", "stale-env-key")
+    for env_var, value in env.items():
+        monkeypatch.setenv(env_var, value)
     monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
     monkeypatch.setattr("azure.identity.ClientSecretCredential", _EntraClientSecretCredential)
     api_base: Final = f"https://{request.node.callspec.id.lower()}.openai.azure.test"
@@ -608,8 +631,9 @@ async def test_azure_file_calls_authenticate_with_entra_credentials_over_an_env_
     )
 
     assert {
-        (call.request.headers.get("authorization"), call.request.headers.get("api-key")) for call in azure_route.calls
-    } == {(f"Bearer {bearer_token}", None)}
+        (call.request.headers.get("authorization") == f"Bearer {bearer_token}", call.request.headers.get("api-key"))
+        for call in azure_route.calls
+    } == {expected_auth}
 
 
 @pytest.mark.parametrize("operation, path, answer", _AZURE_FILE_READS)
