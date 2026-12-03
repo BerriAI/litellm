@@ -669,7 +669,7 @@ fn failures_the_client_sees_map_to_their_domain_errors() {
     );
     invalid(
         AdmissionFailure::BatchInputChanged,
-        "the batch input changed",
+        "the batch input file changed",
     );
     assert_eq!(
         AdmissionFailure::PreviousResponseNotCompleted.to_domain(),
@@ -809,7 +809,7 @@ fn failures_read_as_their_messages() {
         ),
         (
             AdmissionFailure::BatchInputChanged,
-            "the batch input changed".to_owned(),
+            "the batch input file changed".to_owned(),
         ),
         (
             AdmissionFailure::InvalidPlan("x".to_owned()),

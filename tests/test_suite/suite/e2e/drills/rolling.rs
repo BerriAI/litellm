@@ -148,7 +148,13 @@ async fn rolling_restart_fails_a_background_response_that_outlasts_the_grace() {
         &upstream.base,
         DEFAULT_UPSTREAM_MODEL,
         None,
-        |_, _| {},
+        |_, config| {
+            set(
+                config,
+                "log.level",
+                toml::Value::String("info,litellm_infra_providers_core=debug".to_owned()),
+            );
+        },
     )
     .await;
     let key = gateway.key().to_owned();

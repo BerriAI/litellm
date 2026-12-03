@@ -308,9 +308,17 @@ async fn config_rollback_through_catalog_version_rollback_restores_the_previous_
     .into_iter()
     .map(|row| format!("{} {:?}", row.action, row.target_id))
     .collect::<Vec<_>>();
+    let (_, versions) = http(
+        &server,
+        "GET",
+        "/admin/v1/catalog-versions?doc_kind=price_catalog",
+        &[("Authorization", bearer.as_str())],
+        "",
+    )
+    .await;
     assert!(
         audited >= 2,
-        "activation and rollback are audited against {second} and {first}, found {audited} rows; the catalog audit rows are {catalog_audit:?}"
+        "activation and rollback are audited against {second} and {first}, found {audited} rows; the catalog audit rows are {catalog_audit:?}; the versions are {versions}"
     );
     pool.close().await;
 }

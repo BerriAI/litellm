@@ -114,8 +114,9 @@ impl Gateway {
         (status, serde_json::from_str(&reply).unwrap_or(Value::Null))
     }
 
-    /// The first administrator (a local password account) in a team of its own.
-    pub(crate) async fn tenancy(&self) -> Tenancy {
+    /// Creates the first administrator (a local password account); until then the master key may
+    /// only call `bootstrap` (design 8.1).
+    pub(crate) async fn bootstrap(&self) -> Value {
         let (status, admin) = self
             .master(
                 "POST",
@@ -124,6 +125,12 @@ impl Gateway {
             )
             .await;
         assert_eq!(status, 201, "{admin}");
+        admin
+    }
+
+    /// The first administrator in a team of its own.
+    pub(crate) async fn tenancy(&self) -> Tenancy {
+        let admin = self.bootstrap().await;
         let (status, org) = self
             .master(
                 "POST",

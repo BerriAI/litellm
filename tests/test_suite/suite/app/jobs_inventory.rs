@@ -297,7 +297,9 @@ fn every_section_8_16_row_is_a_job_or_explicitly_not_one() {
     let unclassified: Vec<&String> = rows
         .iter()
         .filter(|row| {
-            !OWNERSHIP.iter().any(|(_, anchor)| row.contains(anchor))
+            !OWNERSHIP
+                .iter()
+                .any(|(_, anchor)| row.contains(&anchor.replace('`', "")))
                 && !NOT_A_SCHEDULED_JOB
                     .iter()
                     .any(|anchor| row.contains(anchor))

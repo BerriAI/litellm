@@ -436,6 +436,7 @@ async fn ready_status(port: u16) -> u16 {
 pub(super) struct Sampler {
     rows: std::sync::Arc<std::sync::Mutex<Vec<TimelineRow>>>,
     acked: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+    served: std::sync::Arc<std::sync::Mutex<Vec<u64>>>,
     stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
     task: tokio::task::JoinHandle<()>,
 }
@@ -453,9 +454,11 @@ impl Sampler {
     pub(super) fn start(port: u16, key: &str) -> Sampler {
         let rows = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
         let acked = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let served = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
         let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let task = tokio::spawn({
-            let (rows, acked, stop) = (rows.clone(), acked.clone(), stop.clone());
+            let (rows, acked, served, stop) =
+                (rows.clone(), acked.clone(), served.clone(), stop.clone());
             let key = key.to_owned();
             async move {
                 let started = Instant::now();
@@ -463,6 +466,10 @@ impl Sampler {
                     let at = started.elapsed();
                     let (ready, (canary, id, _)) =
                         tokio::join!(ready_status(port), chat(port, &key));
+                    if (200..300).contains(&canary) {
+                        locked(&served)
+                            .push(u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX));
+                    }
                     let row = TimelineRow {
                         at_ms: u64::try_from(at.as_millis()).unwrap_or(u64::MAX),
                         ready,
@@ -479,6 +486,7 @@ impl Sampler {
         Sampler {
             rows,
             acked,
+            served,
             stop,
             task,
         }
@@ -489,13 +497,15 @@ impl Sampler {
         locked(&self.rows).clone()
     }
 
-    /// Ends the sampling; the rows and the acknowledged request ids.
-    pub(super) async fn finish(self) -> (Vec<TimelineRow>, Vec<String>) {
+    /// Ends the sampling; the rows, the acknowledged request ids and the instants (milliseconds
+    /// since the sampling started) at which a billed call was answered with a success.
+    pub(super) async fn finish(self) -> (Vec<TimelineRow>, Vec<String>, Vec<u64>) {
         self.stop.store(true, std::sync::atomic::Ordering::Relaxed);
         self.task.await.unwrap();
         let rows = locked(&self.rows).clone();
         let acked = locked(&self.acked).clone();
-        (rows, acked)
+        let served = locked(&self.served).clone();
+        (rows, acked, served)
     }
 }
 

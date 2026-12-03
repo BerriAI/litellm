@@ -267,7 +267,23 @@ pub fn log_platform_routes(
     hook: Option<Arc<RequestLogHook>>,
     trusted_proxies: TrustedProxies,
 ) -> axum::Router {
-    attach(router, hook.map(|hook| LogEdge::new(hook, trusted_proxies)))
+    attach(
+        router.layer(axum::middleware::from_fn(stamp_request_id)),
+        hook.map(|hook| LogEdge::new(hook, trusted_proxies)),
+    )
+}
+
+/// Every answer names the request that produced it, as the inference routes do; the request log
+/// reads the id from there, so an answer without one would leave no record.
+pub(crate) async fn stamp_request_id(req: Request, next: Next) -> Response {
+    let mut response = next.run(req).await;
+    if !response.headers().contains_key(X_REQUEST_ID)
+        && let Ok(value) =
+            http::HeaderValue::from_str(&RequestId::from_ulid(ulid::Ulid::new()).to_string())
+    {
+        response.headers_mut().insert(X_REQUEST_ID, value);
+    }
+    response
 }
 
 /// The request's log context, when the request is logged.

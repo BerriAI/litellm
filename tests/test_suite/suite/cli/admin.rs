@@ -55,6 +55,7 @@ async fn kek_with_instances(gateway: &Gateway, count: usize) -> Value {
 #[serial(pg_heavy)]
 async fn kek_status_prints_phase_and_instances_without_key_material() {
     let gateway = Gateway::with_master_key("cli_admin_kek_status").await;
+    gateway.bootstrap().await;
     kek_with_instances(&gateway, 1).await;
     let home = Home::new("cli_admin_kek_status_home");
     let output = run_cli(
@@ -117,6 +118,7 @@ async fn kek_rotate_requires_confirmation_and_surfaces_missing_instances() {
         fx,
         base,
     };
+    gateway.bootstrap().await;
     let lacking = gateway.fx.spawn(
         "cli_admin_kek_rotate_one",
         &gateway.fx.config(),

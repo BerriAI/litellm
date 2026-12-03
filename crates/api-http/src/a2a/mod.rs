@@ -9,23 +9,15 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use axum::Router;
-use axum::extract::Request;
-use axum::middleware::Next;
-use axum::response::Response;
 use axum::routing::{get, post};
-use http::HeaderValue;
 use litellm_app::agents::AgentCalls;
 use litellm_app::identity::api_auth::ApiAuthentication;
-use litellm_domain::ids::RequestId;
 use tokio_util::sync::CancellationToken;
 use tokio_util::task::TaskTracker;
-use ulid::Ulid;
 use url::Url;
 
 use crate::client_ip::TrustedProxies;
 use crate::request_log_mw::LogEdge;
-
-const X_REQUEST_ID: &str = "x-request-id";
 
 pub struct A2aApi<A: ApiAuthentication, S> {
     pub auth: Arc<A>,
@@ -78,18 +70,8 @@ where
             router.route(path, post(routes::invoke::<A, S>))
         })
         .with_state(Arc::new(api))
-        .layer(axum::middleware::from_fn(stamp_request_id));
+        .layer(axum::middleware::from_fn(
+            crate::request_log_mw::stamp_request_id,
+        ));
     crate::request_log_mw::attach(router, log)
-}
-
-/// Every answer names the request that produced it, as the other data-plane routes do; the
-/// request log reads the id from there.
-async fn stamp_request_id(req: Request, next: Next) -> Response {
-    let mut response = next.run(req).await;
-    if !response.headers().contains_key(X_REQUEST_ID)
-        && let Ok(value) = HeaderValue::from_str(&RequestId::from_ulid(Ulid::new()).to_string())
-    {
-        response.headers_mut().insert(X_REQUEST_ID, value);
-    }
-    response
 }

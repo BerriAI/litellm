@@ -933,7 +933,7 @@ async fn send_credentialed(http: HttpClients, scope: Option<RequestId>) -> Deplo
         attempt_index: RECORDED_ATTEMPT,
     };
     let transport = Transport::new(http, loopback(), &view, route).unwrap();
-    let mut req = http::Request::get(base.join("/v1/models").unwrap().as_str())
+    let mut req = http::Request::get(base.join("/host").unwrap().as_str())
         .header("x-custom", "kept")
         .body(Bytes::new())
         .unwrap();
@@ -969,7 +969,7 @@ async fn recorded_exchange_carries_request_deployment_and_attempt_and_no_credent
     assert_eq!(record.request_id, request_id.to_string());
     assert_eq!(record.attempt_index, u32::from(RECORDED_ATTEMPT));
     assert_eq!(record.deployment, row.id.to_string());
-    assert_eq!(record.request.path, "/v1/models");
+    assert_eq!(record.request.path, "/host");
     assert_eq!(record.response.map(|response| response.status), Some(200));
     let header = |name: &str| {
         record

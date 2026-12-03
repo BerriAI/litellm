@@ -110,13 +110,13 @@ async fn pg_outage_on_a_case_database_refuses_billed_calls_and_recovers_with_the
         terminated > 0,
         "the gateway held no connection to terminate"
     );
+    // A call admitted just before the closure may still reach the upstream; none after it.
+    tokio::time::sleep(IN_FLIGHT_GRACE).await;
+    let calls_while_closed = upstream.calls();
     wait_until("the first failed sample", Duration::from_secs(30), || {
         sampler.rows().iter().any(|row| !row.healthy())
     })
     .await;
-    // A call admitted just before the closure may still reach the upstream; none after it.
-    tokio::time::sleep(IN_FLIGHT_GRACE).await;
-    let calls_while_closed = upstream.calls();
     tokio::time::sleep(LOCAL_OUTAGE).await;
     assert_eq!(
         upstream.calls(),
@@ -124,37 +124,44 @@ async fn pg_outage_on_a_case_database_refuses_billed_calls_and_recovers_with_the
         "a billed call reached the upstream while PostgreSQL was unavailable"
     );
 
-    // The sampler asks readiness and the billed call at the same instant, and readiness recovers
-    // after the database does: only the rows taken while the database was closed judge the
-    // refusal, from the end of the in-flight grace to the reopen.
+    // A billed call that waits for the database is served only after it is back: what the refusal
+    // is judged by is the instant a success is answered, not the instant the call was sent, and
+    // no call may have reached the upstream during the whole closure.
     let reopened_ms = u64::try_from(sampling_started.elapsed().as_millis()).unwrap_or(u64::MAX);
+    assert_eq!(
+        upstream.calls(),
+        calls_while_closed,
+        "a billed call reached the upstream before PostgreSQL was reopened"
+    );
     closed.reopen().await.unwrap();
     wait_until("a stable recovery", LOCAL_BOUND, || {
         recovered(&sampler.rows())
     })
     .await;
-    let (rows, acked) = sampler.finish().await;
+    let (rows, acked, served) = sampler.finish().await;
     assert_outage_within(&rows, LOCAL_WARMUP, LOCAL_BOUND);
     let judged_from_ms = closed_ms + u64::try_from(IN_FLIGHT_GRACE.as_millis()).unwrap_or(u64::MAX);
-    let closed_window: Vec<_> = rows
+    let served_while_closed: Vec<u64> = served
         .iter()
-        .filter(|row| row.at_ms >= judged_from_ms && row.at_ms < reopened_ms)
         .copied()
-        .collect();
-    let served_not_ready: Vec<u64> = rows
-        .iter()
-        .filter(|row| row.ready != 200 && (200..300).contains(&row.canary))
-        .map(|row| row.at_ms)
+        .filter(|at| (judged_from_ms..reopened_ms).contains(at))
         .collect();
     eprintln!(
-        "pg_failover timeline: closed at {closed_ms} ms, reopened at {reopened_ms} ms, {} rows judged in [{judged_from_ms}, {reopened_ms}), billed calls served while readiness was not 200 at {served_not_ready:?} ms",
-        closed_window.len()
+        "pg_failover timeline: closed at {closed_ms} ms, reopened at {reopened_ms} ms, billed calls answered with a success at {served:?} ms, readiness not 200 at {:?} ms",
+        rows.iter()
+            .filter(|row| row.ready != 200)
+            .map(|row| row.at_ms)
+            .collect::<Vec<_>>()
     );
     assert!(
-        !closed_window.is_empty(),
-        "no sample was taken while the database was closed"
+        served_while_closed.is_empty(),
+        "billed calls were served while PostgreSQL was closed, at {served_while_closed:?} ms"
     );
-    assert_down_window_refuses_billed_calls(&closed_window);
+    assert!(
+        rows.iter()
+            .any(|row| !row.healthy() && (row.canary == 503 || row.canary == 0)),
+        "the failure window shows neither a 503 nor a refused connection"
+    );
 
     let ids = parse_request_ids(&acked.join("\n")).unwrap();
     assert!(!ids.is_empty(), "no call was acknowledged");

@@ -842,7 +842,14 @@ async fn sigterm_cancels_background_after_grace_and_settles_partial() {
         "server_p4_sigterm_background",
         &upstream.base,
         None,
-        |config| set(config, "server.shutdown_grace", text("2s")),
+        |config| {
+            set(config, "server.shutdown_grace", text("2s"));
+            set(
+                config,
+                "log.level",
+                text("info,litellm_infra_providers_core=debug"),
+            );
+        },
     )
     .await;
     let port = gateway.server.port();

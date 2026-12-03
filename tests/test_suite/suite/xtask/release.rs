@@ -834,7 +834,7 @@ const REQUIRED_DRILLS: &str = "cases = [\"e2e::drills::one\", \"e2e::drills::two
 
 fn drill_record(tip: &str, cases: &[(&str, &str)]) -> String {
     let mut text =
-        format!("source_tip = \"{tip}\"\nenvironment = \"staging\"\ndate = 2026-12-10\n");
+        format!("source_tip = \"{tip}\"\nenvironment = \"staging\"\ndate = \"2026-12-10\"\n");
     for (case, artifact) in cases {
         text.push_str(&format!(
             "\n[[drills]]\ncase = \"{case}\"\nartifact = \"{artifact}\"\n"
