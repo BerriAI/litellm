@@ -9,7 +9,7 @@ use std::sync::LazyLock;
 use serde::{Deserialize, Serialize};
 
 use super::calibration::sigmoid;
-use crate::smart_routing::profile::LlmV2Cfg;
+use crate::smart_routing::profile::{LlmV2Cfg, ResponseFormat};
 
 const EMBEDDED_PRESETS: &str = include_str!("../../../data/complexity/fuse_presets.json");
 
@@ -385,4 +385,92 @@ pub fn system_prompt(
     Ok(format!(
         "{SYSTEM_PROMPT}\n\nConfigured solver profiles:\n{profiles}{schema}"
     ))
+}
+
+fn verdict_schema() -> serde_json::Value {
+    let probability = serde_json::json!({
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["likely_failure", "p_solve"],
+        "properties": {
+            "likely_failure": { "type": "string", "minLength": 1 },
+            "p_solve": { "type": "number", "minimum": 0.0, "maximum": 1.0 }
+        }
+    });
+    serde_json::json!({
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["crux", "demands", "verification", "forecasts"],
+        "properties": {
+            "crux": { "type": "string", "minLength": 1 },
+            "demands": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["reasoning", "scope", "specification"],
+                "properties": {
+                    "reasoning": { "type": "string", "enum": ["routine", "multistep", "open_ended", "unknown"] },
+                    "scope": { "type": "string", "enum": ["localized", "coupled", "broad", "unknown"] },
+                    "specification": { "type": "string", "enum": ["clear", "ambiguous", "unknown"] }
+                }
+            },
+            "verification": { "type": "string", "enum": ["relevant", "partial", "unavailable", "unknown"] },
+            "forecasts": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["efficient", "capable"],
+                "properties": { "efficient": probability.clone(), "capable": probability }
+            }
+        }
+    })
+}
+
+/// The response format the forecast is requested with: the strict schema, or a bare JSON object
+/// (then the schema is part of the system prompt).
+pub fn response_format(format: ResponseFormat) -> serde_json::Value {
+    match format {
+        ResponseFormat::JsonObject => serde_json::json!({ "type": "json_object" }),
+        ResponseFormat::JsonSchema => serde_json::json!({
+            "type": "json_schema",
+            "json_schema": { "name": "LLMV2Verdict", "strict": true, "schema": verdict_schema() }
+        }),
+    }
+}
+
+/// The system role of the forecast for the profile: the rubric and the profile texts of both
+/// solvers and the harness, each the operator's own text or the named preset's. `None` when a
+/// profile text cannot be resolved (validation of the profile refuses that, so a stored profile
+/// does not reach it) or the catalogue does not load.
+pub fn classifier_system_prompt(
+    cfg: &LlmV2Cfg,
+    efficient_model: &str,
+    capable_model: &str,
+) -> Option<String> {
+    let catalogue = presets().ok()?;
+    let efficient = resolve_profile(
+        catalogue,
+        cfg.efficient_profile.as_deref(),
+        cfg.efficient_profile_preset.as_deref(),
+        ProfileKind::Model,
+    )?;
+    let capable = resolve_profile(
+        catalogue,
+        cfg.capable_profile.as_deref(),
+        cfg.capable_profile_preset.as_deref(),
+        ProfileKind::Model,
+    )?;
+    let harness = resolve_profile(
+        catalogue,
+        cfg.harness.as_deref(),
+        cfg.harness_preset.as_deref(),
+        ProfileKind::Harness,
+    )?;
+    let schema = (cfg.response_format == ResponseFormat::JsonObject)
+        .then(|| verdict_schema().to_string());
+    system_prompt(
+        &harness,
+        (efficient_model, &efficient),
+        (capable_model, &capable),
+        schema.as_deref(),
+    )
+    .ok()
 }
