@@ -1883,13 +1883,13 @@ async def _update_single_user_helper(
             attribute_or_none(existing_user_row, "metadata"),
         )
 
+    non_default_values = prepare_metadata_fields(
+        data=user_request,
+        non_default_values=non_default_values,
+        existing_metadata=existing_metadata or {},
+    )
     prepared_values: Final = cast(  # cast-ok: prepare_metadata_fields returns the string-keyed user update payload
-        "dict[str, object]",
-        prepare_metadata_fields(
-            data=user_request,
-            non_default_values=non_default_values,
-            existing_metadata=existing_metadata or {},
-        ),
+        "dict[str, object]", non_default_values
     )
     if (
         existing_user_row is not None
@@ -1897,7 +1897,6 @@ async def _update_single_user_helper(
         and prepared_values.get("metadata") == existing_metadata
     ):
         prepared_values.pop("metadata", None)
-    non_default_values = prepared_values
 
     # Reject NaN/±inf spend before it can reach the DB / spend counter.
     validate_finite_spend(non_default_values.get("spend"))
