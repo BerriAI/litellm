@@ -415,6 +415,8 @@ pub fn resolve_request(
             proxy_wide.as_ref().is_none_or(|(pattern, shared)| {
                 crate::registry::team_wildcard_wins(public.unwrap_or(request), pattern)
                     || !shared.iter().any(|d| d.usable_by_team(team_id))
+                    || !filter_reserved_deployments(model, shared.clone(), caller, now)
+                        .is_ok_and(|kept| !kept.is_empty())
             })
         });
         if let Some((request, deployments)) = team_owned {
@@ -757,6 +759,45 @@ mod tests {
             None,
             None,
             Timestamp::now(),
+        );
+        assert_eq!(ids(resolution.unwrap()), [served_by]);
+    }
+
+    #[rstest]
+    #[case::reserved_for_another_team(json!({"id": "shared", "access_windows": [
+        {"start": "00:00", "end": "12:00", "timezone": "UTC", "team_ids": ["U"]},
+        {"start": "12:00", "end": "00:00", "timezone": "UTC", "team_ids": ["U"]},
+    ]}), "team")]
+    #[case::reserved_for_the_team(json!({"id": "shared", "access_windows": [
+        {"start": "00:00", "end": "12:00", "timezone": "UTC", "team_ids": ["T"]},
+        {"start": "12:00", "end": "00:00", "timezone": "UTC", "team_ids": ["T"]},
+    ]}), "shared")]
+    #[case::refusing_the_endpoint(
+        json!({"id": "shared", "enforce_supported_endpoints": true, "supported_endpoints": ["/v1/embeddings"]}),
+        "team"
+    )]
+    fn a_more_specific_proxy_wide_wildcard_serves_a_team_only_when_the_team_may_call_it(
+        #[case] shared_info: Value,
+        #[case] served_by: &str,
+    ) {
+        let registry = registry(json!([
+            {"model_name": "model_name_T_1", "litellm_params": {"model": "openai/*"},
+             "model_info": {"id": "team", "team_id": "T", "team_public_model_name": "or/*"}},
+            {"model_name": "or/google/*", "litellm_params": {"model": "openai/*"}, "model_info": shared_info},
+        ]));
+        let caller = Caller {
+            team_id: Some("T"),
+            endpoint: Some("/v1/chat/completions"),
+            ..Caller::default()
+        };
+        let resolution = resolve_request(
+            &registry,
+            "or/google/gemini",
+            false,
+            caller,
+            None,
+            None,
+            "2026-01-01T09:00:00Z".parse().unwrap(),
         );
         assert_eq!(ids(resolution.unwrap()), [served_by]);
     }

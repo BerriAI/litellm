@@ -1463,9 +1463,10 @@ def test_quota_providers_come_from_the_one_wildcard_route_requests_use():
         ]
     )
 
-    assert router_model_routes(router, "media-team")("gen4_turbo") == ModelRoute(
-        team_deployments=frozenset({TeamDeployment(provider="vertex_ai", called_model="4_turbo")})
+    assert router_model_routes(router, "media-team")("gen3_turbo") == ModelRoute(
+        team_deployments=frozenset({TeamDeployment(provider="vertex_ai", called_model="3_turbo")})
     )
+    assert router_model_routes(router, "media-team")("gen4_turbo") == ModelRoute(providers=frozenset({"runwayml"}))
     assert router_model_routes(router, None)("gen4_turbo") == ModelRoute(providers=frozenset({"runwayml"}))
 
 
@@ -1647,6 +1648,13 @@ def _team_pattern_router() -> "litellm.Router":
             _team_deployment("video-veo-*", "t2", {"model": "vertex_ai/veo-*", "vertex_project": "qa-project"}),
             _team_deployment("clip-*x", "t3", {"model": "runwayml/*"}),
             _team_deployment("clip-x*", "t4", {"model": "vertex_ai/*", "vertex_project": "qa-project"}),
+            {"model_name": "audio-hd-*", "litellm_params": {"model": "runwayml/*"}},
+            {"model_name": "sound-*", "litellm_params": {"model": "runwayml/*"}},
+            {
+                "model_name": "audio-4k-*",
+                "litellm_params": {"model": "runwayml/*"},
+                "model_info": {"team_id": "another-team"},
+            },
         ],
         model_group_alias={"media": "media-latest"},
     )
@@ -1667,6 +1675,9 @@ def _team_pattern_router() -> "litellm.Router":
         pytest.param("clip-*x", "clip-xx", True, id="the-first-registered-of-two-tied-team-patterns"),
         pytest.param("clip-x*", "clip-xx", False, id="a-tied-team-pattern-registered-first-takes-it"),
         pytest.param("cli*-xx", "clip-xx", False, id="a-new-pattern-tied-with-a-registered-one"),
+        pytest.param("audio-*", "audio-hd-1", False, id="a-more-specific-proxy-wide-pattern-takes-it"),
+        pytest.param("sound-*", "sound-1", True, id="a-tied-proxy-wide-pattern-leaves-it"),
+        pytest.param("audio-*", "audio-4k-1", True, id="a-more-specific-pattern-of-another-team-leaves-it"),
     ],
 )
 def test_team_write_serves_the_project_names_a_team_request_routes_through_it(
