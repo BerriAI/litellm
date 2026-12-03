@@ -236,17 +236,21 @@ def _litellm_params_ssl_verify(litellm_params: Mapping[str, object] | None) -> b
     return value if isinstance(value, (bool, str)) else None
 
 
+def _deployment_headers(litellm_params: Mapping[str, object] | None) -> Mapping[str, object] | None:
+    headers: Final = _litellm_params_mapping(litellm_params, "headers")
+    extra_headers: Final = _litellm_params_mapping(litellm_params, "extra_headers")
+    if headers is None and extra_headers is None:
+        return None
+    return MappingProxyType({**(headers or {}), **(extra_headers or {})})
+
+
 def _discovery_headers(
     bearer_token: str | None, extra_headers: Mapping[str, object] | None = None
 ) -> MappingProxyType[str, str]:
-    custom: Final = (
-        {key: value for key, value in extra_headers.items() if isinstance(value, str)}
-        if extra_headers is not None
-        else {}
-    )
-    if bearer_token is not None or not any(key.lower() == "authorization" for key in custom):
-        return MappingProxyType({**custom, "Authorization": f"Bearer {bearer_token}"})
-    return MappingProxyType(custom)
+    custom: Final = {key: value for key, value in (extra_headers or {}).items() if isinstance(value, str)}
+    if any(key.lower() == "authorization" for key in custom):
+        return MappingProxyType(custom)
+    return MappingProxyType({**custom, "Authorization": f"Bearer {bearer_token}"})
 
 
 def _http_get_with_ssl_verify(url: str, headers: Mapping[str, str], ssl_verify: bool | str) -> httpx.Response:
@@ -1058,9 +1062,7 @@ class OpenAIGPTConfig(BaseLLMModelInfo, BaseConfig):
         api_key: Final = _litellm_params_str(litellm_params, "api_key")
         api_base: Final = _litellm_params_str(litellm_params, "api_base")
         resolved_api_base: Final = self.get_api_base(api_base)
-        extra_headers: Final = _litellm_params_mapping(litellm_params, "extra_headers") or _litellm_params_mapping(
-            litellm_params, "headers"
-        )
+        extra_headers: Final = _deployment_headers(litellm_params)
         ssl_verify: Final = _litellm_params_ssl_verify(litellm_params)
         workload_identity_config: Final = resolve_openai_workload_identity_config(
             api_key=api_key, api_base=api_base, litellm_params=litellm_params

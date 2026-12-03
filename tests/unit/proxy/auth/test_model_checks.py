@@ -690,6 +690,42 @@ def test_hosted_vllm_wildcard_lists_a_self_signed_server_only_when_the_deploymen
     assert unverified == ["hosted_vllm/qwen2.5"]
 
 
+def test_openai_wildcard_lists_a_self_signed_gateway_only_when_the_deployment_turns_off_ssl_verify(
+    monkeypatch: pytest.MonkeyPatch, self_signed_vllm_api_base: str
+) -> None:
+    import litellm
+    from litellm.caching.llm_caching_handler import LLMClientCache
+    from litellm.llms.custom_httpx import http_handler
+    from litellm.proxy.auth.model_checks import get_known_models_from_wildcard
+    from litellm.types.router import LiteLLM_Params
+
+    monkeypatch.setattr(litellm, "ssl_verify", True)
+    monkeypatch.setattr(litellm, "in_memory_llm_clients_cache", LLMClientCache())
+    monkeypatch.setattr(http_handler, "_ssl_context_cache", {})
+    monkeypatch.delenv("SSL_VERIFY", raising=False)
+    monkeypatch.delenv("SSL_CERT_FILE", raising=False)
+
+    verified: Final = get_known_models_from_wildcard(
+        "openai/*",
+        LiteLLM_Params(
+            model="openai/*", api_base=self_signed_vllm_api_base, api_key="gw-key", check_provider_endpoint=True
+        ),
+    )
+    unverified: Final = get_known_models_from_wildcard(
+        "openai/*",
+        LiteLLM_Params(
+            model="openai/*",
+            api_base=self_signed_vllm_api_base,
+            api_key="gw-key",
+            check_provider_endpoint=True,
+            ssl_verify=False,
+        ),
+    )
+
+    assert "openai/qwen2.5" not in verified
+    assert unverified == ["openai/qwen2.5"]
+
+
 @respx.mock
 def test_custom_prefix_over_a_litellm_proxy_wildcard_lists_upstream_models_under_the_prefix_alone(
     monkeypatch: pytest.MonkeyPatch,

@@ -3157,47 +3157,42 @@ def test_openai_discover_models_preserves_subpath_and_query_params(
     assert route.calls.last.request.headers["x-custom-tenant"] == "tenant-1"
 
 
-def test_openai_discover_models_uses_ssl_verify_client_when_configured(
-    monkeypatch: pytest.MonkeyPatch,
+@pytest.mark.parametrize("header_name", ["Authorization", "authorization"])
+def test_openai_discover_models_sends_the_gateway_token_set_in_extra_headers(
+    respx_mock: respx.MockRouter, header_name: str
 ) -> None:
-    from collections.abc import Mapping
-
-    class _StubHttpClient:
-        def __init__(self, params: Mapping[str, object] | None) -> None:
-            self.client = self
-            self.params = params
-            self.url: str | None = None
-            self.headers: Mapping[str, str] | None = None
-            self.timeout: float | None = None
-
-        def get(self, url: str, headers: Mapping[str, str], timeout: float) -> Response:
-            self.url = url
-            self.headers = headers
-            self.timeout = timeout
-            return Response(200, json={"data": [{"id": "gemini-4-example"}]})
-
-    stub_holder: list[_StubHttpClient] = []
-
-    def fake_get_httpx_client(params: Mapping[str, object] | None = None) -> _StubHttpClient:
-        stub: Final = _StubHttpClient(params)
-        stub_holder.append(stub)
-        return stub
-
-    monkeypatch.setattr("litellm.llms.custom_httpx.http_handler.get_httpx_client", fake_get_httpx_client)
+    route: Final = respx_mock.get("http://gw.test:8317/gw/v1/models").mock(
+        return_value=Response(200, json={"data": [{"id": "gemini-4-example"}]})
+    )
 
     models: Final = OpenAIGPTConfig().discover_models(
         {
-            "api_base": "https://gw.test/subpath/v1",
-            "api_key": "gw-key",
-            "ssl_verify": False,
+            "api_base": "http://gw.test:8317/gw/v1",
+            "api_key": "sk-deploy",
+            "extra_headers": {header_name: "Bearer gw-token"},
         }
     )
 
     assert models == ["gemini-4-example"]
-    assert len(stub_holder) == 1
-    assert stub_holder[0].params == {"ssl_verify": False}
-    assert stub_holder[0].url == "https://gw.test/subpath/v1/models"
-    assert dict(stub_holder[0].headers or {}) == {"Authorization": "Bearer gw-key"}
+    assert route.calls.last.request.headers.get_list("authorization") == ["Bearer gw-token"]
+
+
+def test_openai_discover_models_sends_both_headers_and_extra_headers(respx_mock: respx.MockRouter) -> None:
+    route: Final = respx_mock.get("http://gw.test:8317/gw/v1/models").mock(
+        return_value=Response(200, json={"data": [{"id": "gemini-4-example"}]})
+    )
+
+    OpenAIGPTConfig().discover_models(
+        {
+            "api_base": "http://gw.test:8317/gw/v1",
+            "api_key": "gw-key",
+            "headers": {"X-Tenant": "t1"},
+            "extra_headers": {"X-Other": "o1"},
+        }
+    )
+
+    sent: Final = route.calls.last.request.headers
+    assert (sent["x-tenant"], sent["x-other"], sent["authorization"]) == ("t1", "o1", "Bearer gw-key")
 
 
 @pytest.mark.parametrize("env_var", ["OPENAI_BASE_URL", "OPENAI_API_BASE"])
