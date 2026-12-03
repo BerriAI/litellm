@@ -3,21 +3,70 @@ Arize Phoenix prompt manager that integrates with LiteLLM's prompt management sy
 Fetches prompt versions from Arize Phoenix and provides workspace-based access control.
 """
 
-from typing import Any, Final
+from collections.abc import Iterable, Mapping, Sequence
+from typing import Final, Protocol, cast
 
 from jinja2 import DictLoader, select_autoescape
 from jinja2.sandbox import ImmutableSandboxedEnvironment
+from typing_extensions import ReadOnly, TypedDict
 
 from litellm.integrations.custom_prompt_management import CustomPromptManagement
 from litellm.integrations.prompt_management_base import (
     PromptManagementBase,
     PromptManagementClient,
 )
+from litellm.litellm_core_utils.core_helpers import (
+    iter_items,
+    json_contains,
+    require_attributes,
+    require_get,
+    subscript,
+)
 from litellm.types.llms.openai import AllMessageValues
 from litellm.types.prompts.init_prompts import PromptSpec
 from litellm.types.utils import StandardCallbackDynamicParams
 
 from .arize_phoenix_client import ArizePhoenixClient
+
+
+class ArizePhoenixContentPart(TypedDict, total=False):
+    type: ReadOnly[str]
+    text: ReadOnly[str]
+
+
+class ArizePhoenixTemplateMessage(TypedDict, total=False):
+    role: ReadOnly[str]
+    content: ReadOnly[Sequence[ArizePhoenixContentPart]]
+
+
+class ArizePhoenixTemplateBody(TypedDict, total=False):
+    messages: ReadOnly[Sequence[ArizePhoenixTemplateMessage]]
+
+
+class ArizePhoenixPromptMetadata(TypedDict):
+    model_name: ReadOnly[object]
+    model_provider: ReadOnly[object]
+    description: ReadOnly[object]
+    template_type: ReadOnly[object]
+    template_format: ReadOnly[object]
+    invocation_parameters: ReadOnly[object]
+    temperature: ReadOnly[object]
+    max_tokens: ReadOnly[object]
+
+
+class _SupportsItems(Protocol):
+    def items(self) -> Iterable[tuple[str, object]]: ...
+
+
+def _provider_params_of(invocation_params: object) -> object:
+    if json_contains(invocation_params, "openai"):
+        return subscript(invocation_params, "openai")
+    if json_contains(invocation_params, "anthropic"):
+        return subscript(invocation_params, "anthropic")
+    for _, value in require_attributes(invocation_params, _SupportsItems, "items").items():
+        if isinstance(value, dict):
+            return value
+    return {}
 
 
 class ArizePhoenixPromptTemplate:
@@ -28,10 +77,10 @@ class ArizePhoenixPromptTemplate:
     def __init__(
         self,
         template_id: str,
-        messages: list[dict[str, Any]],
-        metadata: dict[str, Any],
+        messages: object,
+        metadata: ArizePhoenixPromptMetadata,
         model: str | None = None,
-    ):
+    ) -> None:
         self.template_id = template_id
         self.messages = messages
         self.metadata = metadata
@@ -43,7 +92,7 @@ class ArizePhoenixPromptTemplate:
         self.description = metadata.get("description", "")
         self.template_format = metadata.get("template_format", "MUSTACHE")
 
-    def __repr__(self):
+    def __repr__(self) -> str:
         return f"ArizePhoenixPromptTemplate(id='{self.template_id}', model='{self.model}')"
 
 
@@ -91,9 +140,9 @@ class ArizePhoenixTemplateManager:
 
         # Load prompt from Arize Phoenix if prompt_id is provided
         if self.prompt_id:
-            self._load_prompt_from_arize(self.prompt_id)
+            self.load_prompt_from_arize(self.prompt_id)
 
-    def _load_prompt_from_arize(self, prompt_version_id: str) -> None:
+    def load_prompt_from_arize(self, prompt_version_id: str) -> None:
         """Load a specific prompt version from Arize Phoenix."""
         try:
             # Fetch the prompt version from Arize Phoenix
@@ -107,29 +156,18 @@ class ArizePhoenixTemplateManager:
         except Exception as e:
             raise Exception(f"Failed to load prompt version '{prompt_version_id}' from Arize Phoenix: {e}")
 
-    def _parse_prompt_data(self, data: dict[str, Any], prompt_version_id: str) -> ArizePhoenixPromptTemplate:
+    _load_prompt_from_arize = load_prompt_from_arize
+
+    def _parse_prompt_data(self, data: Mapping[str, object], prompt_version_id: str) -> ArizePhoenixPromptTemplate:
         """Parse Arize Phoenix prompt data and extract messages and metadata."""
-        template_data: Final = data.get("template", {})
-        messages: Final = template_data.get("messages", [])
+        messages: Final = require_get(data.get("template", {})).get("messages", [])
 
         # Extract invocation parameters
         invocation_params: Final = data.get("invocation_parameters", {})
-        provider_params = {}
-
-        # Extract provider-specific parameters
-        if "openai" in invocation_params:
-            provider_params = invocation_params["openai"]
-        elif "anthropic" in invocation_params:
-            provider_params = invocation_params["anthropic"]
-        else:
-            # Try to find any nested provider params
-            for key, value in invocation_params.items():
-                if isinstance(value, dict):
-                    provider_params = value
-                    break
+        provider_params: Final = require_get(_provider_params_of(invocation_params))
 
         # Build metadata dictionary
-        metadata: Final = {
+        metadata: Final[ArizePhoenixPromptMetadata] = {
             "model_name": data.get("model_name"),
             "model_provider": data.get("model_provider"),
             "description": data.get("description", ""),
@@ -146,7 +184,9 @@ class ArizePhoenixTemplateManager:
             metadata=metadata,
         )
 
-    def render_template(self, template_id: str, variables: dict[str, Any] | None = None) -> list[AllMessageValues]:
+    def render_template(
+        self, template_id: str, variables: Mapping[str, object] | None = None
+    ) -> list[AllMessageValues]:
         """Render a template with the given variables and return formatted messages."""
         if template_id not in self.prompts:
             raise ValueError(f"Template '{template_id}' not found")
@@ -154,17 +194,19 @@ class ArizePhoenixTemplateManager:
         template: Final = self.prompts[template_id]
         rendered_messages: Final[list[AllMessageValues]] = []
 
-        for message in template.messages:
+        for message in map(require_get, iter_items(template.messages)):
             role = message.get("role", "user")
             content_parts = message.get("content", [])
 
             # Render each content part
             rendered_content_parts = []
-            for part in content_parts:
+            for part in map(require_get, iter_items(content_parts)):
                 if part.get("type") == "text":
                     text = part.get("text", "")
                     # Render the text with Jinja2 (Mustache-style)
-                    jinja_template = self.jinja_env.from_string(text)
+                    jinja_template = self.jinja_env.from_string(
+                        text  # pyright: ignore[reportArgumentType]  # from_string raises its own TypeError
+                    )
                     rendered_text = jinja_template.render(**(variables or {}))
                     rendered_content_parts.append(rendered_text)
                 else:
@@ -175,7 +217,7 @@ class ArizePhoenixTemplateManager:
             final_content = " ".join(rendered_content_parts)
 
             rendered_messages.append(
-                {"role": role, "content": final_content}  # type: ignore
+                cast("AllMessageValues", {"role": role, "content": final_content})  # cast-ok: Phoenix roles are OpenAI
             )
 
         return rendered_messages
@@ -245,8 +287,8 @@ class ArizePhoenixPromptManager(CustomPromptManagement):
     def get_prompt_template(
         self,
         prompt_id: str,
-        prompt_variables: dict[str, Any] | None = None,
-    ) -> tuple[list[AllMessageValues], dict[str, Any]]:
+        prompt_variables: Mapping[str, object] | None = None,
+    ) -> tuple[list[AllMessageValues], dict[str, object]]:
         """
         Get a prompt template and render it with variables.
 
@@ -265,7 +307,7 @@ class ArizePhoenixPromptManager(CustomPromptManagement):
         rendered_messages: Final = self.prompt_manager.render_template(prompt_id, prompt_variables or {})
 
         # Extract metadata
-        metadata: Final = {
+        metadata: Final[dict[str, object]] = {
             "model": template.model,
             "temperature": template.temperature,
             "max_tokens": template.max_tokens,
@@ -273,15 +315,17 @@ class ArizePhoenixPromptManager(CustomPromptManagement):
 
         # Add additional invocation parameters
         invocation_params: Final = template.invocation_parameters
-        provider_params = {}
-
-        if "openai" in invocation_params:
-            provider_params = invocation_params["openai"]
-        elif "anthropic" in invocation_params:
-            provider_params = invocation_params["anthropic"]
+        provider_name: Final = next(
+            (name for name in ("openai", "anthropic") if json_contains(invocation_params, name)), None
+        )
+        provider_params: Final = (
+            ()
+            if provider_name is None
+            else require_attributes(subscript(invocation_params, provider_name), _SupportsItems, "items").items()
+        )
 
         # Add any additional parameters
-        for key, value in provider_params.items():
+        for key, value in provider_params:
             if key not in metadata:
                 metadata[key] = value
 
@@ -291,12 +335,12 @@ class ArizePhoenixPromptManager(CustomPromptManagement):
         self,
         user_id: str | None,
         messages: list[AllMessageValues],
-        function_call: dict[str, Any] | str | None = None,
-        litellm_params: dict[str, Any] | None = None,
+        function_call: dict[str, object] | str | None = None,
+        litellm_params: dict[str, object] | None = None,
         prompt_id: str | None = None,
-        prompt_variables: dict[str, Any] | None = None,
-        **kwargs,
-    ) -> tuple[list[AllMessageValues], dict[str, Any] | None]:
+        prompt_variables: dict[str, object] | None = None,
+        **kwargs: object,
+    ) -> tuple[list[AllMessageValues], dict[str, object] | None]:
         """
         Pre-call hook that processes the prompt template before making the LLM call.
         """
@@ -337,9 +381,9 @@ class ArizePhoenixPromptManager(CustomPromptManagement):
 
         except Exception as e:
             # Log error but don't fail the call
-            import litellm
+            from litellm._logging import verbose_proxy_logger
 
-            litellm._logging.verbose_proxy_logger.error("Error in Arize Phoenix prompt pre_call_hook: %s", e)
+            verbose_proxy_logger.error("Error in Arize Phoenix prompt pre_call_hook: %s", e)
             return messages, litellm_params
 
     def get_available_prompts(self) -> list[str]:
@@ -350,7 +394,7 @@ class ArizePhoenixPromptManager(CustomPromptManagement):
         """Reload prompts from Arize Phoenix."""
         if self.prompt_id:
             self._prompt_manager = None  # Reset to force reload
-            self.prompt_manager  # This will trigger reload
+            _ = self.prompt_manager  # access triggers lazy reload
 
     def should_run_prompt_management(
         self,
@@ -361,16 +405,16 @@ class ArizePhoenixPromptManager(CustomPromptManagement):
         """
         Determine if prompt management should run based on the prompt_id.
 
-        For Arize Phoenix, we always return True and handle the prompt loading
-        in the _compile_prompt_helper method.
+        Arize Phoenix needs a prompt_id to compile, so it declines requests without one;
+        prompt loading itself happens in the _compile_prompt_helper method.
         """
-        return True
+        return prompt_id is not None
 
     def _compile_prompt_helper(
         self,
         prompt_id: str | None,
         prompt_spec: PromptSpec | None,
-        prompt_variables: dict | None,
+        prompt_variables: dict[str, object] | None,
         dynamic_callback_params: StandardCallbackDynamicParams,
         prompt_label: str | None = None,
         prompt_version: int | None = None,
@@ -389,16 +433,17 @@ class ArizePhoenixPromptManager(CustomPromptManagement):
         try:
             # Load the prompt from Arize Phoenix if not already loaded
             if prompt_id not in self.prompt_manager.prompts:
-                self.prompt_manager._load_prompt_from_arize(prompt_id)
+                self.prompt_manager.load_prompt_from_arize(prompt_id)
 
             # Get the rendered messages and metadata
             rendered_messages, prompt_metadata = self.get_prompt_template(prompt_id, prompt_variables)
 
             # Extract model from metadata (if specified)
-            template_model: Final = prompt_metadata.get("model")
+            raw_template_model: Final = prompt_metadata.get("model")
+            template_model: Final = raw_template_model if isinstance(raw_template_model, str) else None
 
             # Extract optional parameters from metadata
-            optional_params: Final = {}
+            optional_params: Final[dict[str, object]] = {}
             for param in [
                 "temperature",
                 "max_tokens",
@@ -423,7 +468,7 @@ class ArizePhoenixPromptManager(CustomPromptManagement):
     async def async_compile_prompt_helper(
         self,
         prompt_id: str | None,
-        prompt_variables: dict | None,
+        prompt_variables: dict[str, object] | None,
         dynamic_callback_params: StandardCallbackDynamicParams,
         prompt_spec: PromptSpec | None = None,
         prompt_label: str | None = None,
@@ -448,16 +493,16 @@ class ArizePhoenixPromptManager(CustomPromptManagement):
         self,
         model: str,
         messages: list[AllMessageValues],
-        non_default_params: dict,
+        non_default_params: dict[str, object],
         prompt_id: str | None,
-        prompt_variables: dict | None,
+        prompt_variables: dict[str, object] | None,
         dynamic_callback_params: StandardCallbackDynamicParams,
         prompt_spec: PromptSpec | None = None,
         prompt_label: str | None = None,
         prompt_version: int | None = None,
         ignore_prompt_manager_model: bool | None = False,
         ignore_prompt_manager_optional_params: bool | None = False,
-    ) -> tuple[str, list[AllMessageValues], dict]:
+    ) -> tuple[str, list[AllMessageValues], dict[str, object]]:
         """
         Get chat completion prompt from Arize Phoenix and return processed model, messages, and parameters.
         """

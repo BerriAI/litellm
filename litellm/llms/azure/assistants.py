@@ -1,8 +1,9 @@
 from collections.abc import Coroutine, Iterable
-from typing import Any, Final, Literal
+from typing import Final, Literal, TypedDict
 
 import httpx
 from openai import AsyncAzureOpenAI, AzureOpenAI
+from openai.types.shared_params.metadata import Metadata
 from typing_extensions import overload
 
 from ...types.llms.openai import (
@@ -22,6 +23,16 @@ from ...types.llms.openai import (
 from .common_utils import BaseAzureLLM
 
 
+class _RunThreadStreamData(TypedDict):
+    thread_id: str
+    assistant_id: str
+    additional_instructions: str | None
+    instructions: str | None
+    metadata: Metadata | None
+    model: str | None
+    tools: Iterable[AssistantToolParam] | None
+
+
 class AzureAssistantsAPI(BaseAzureLLM):
     def __init__(self) -> None:
         super().__init__()
@@ -35,7 +46,7 @@ class AzureAssistantsAPI(BaseAzureLLM):
         timeout: float | httpx.Timeout,
         max_retries: int | None,
         client: AzureOpenAI | None = None,
-        litellm_params: dict | None = None,
+        litellm_params: dict[str, object] | None = None,
     ) -> AzureOpenAI:
         if client is None:
             azure_client_params: Final = self.initialize_azure_sdk_client(
@@ -46,7 +57,7 @@ class AzureAssistantsAPI(BaseAzureLLM):
                 api_version=api_version,
                 is_async=False,
             )
-            azure_openai_client = AzureOpenAI(**azure_client_params)  # type: ignore
+            azure_openai_client = AzureOpenAI(**azure_client_params)
         else:
             azure_openai_client = client
 
@@ -61,7 +72,7 @@ class AzureAssistantsAPI(BaseAzureLLM):
         timeout: float | httpx.Timeout,
         max_retries: int | None,
         client: AsyncAzureOpenAI | None = None,
-        litellm_params: dict | None = None,
+        litellm_params: dict[str, object] | None = None,
     ) -> AsyncAzureOpenAI:
         if client is None:
             azure_client_params: Final = self.initialize_azure_sdk_client(
@@ -74,7 +85,7 @@ class AzureAssistantsAPI(BaseAzureLLM):
             )
 
             azure_openai_client = AsyncAzureOpenAI(**azure_client_params)
-            # azure_openai_client = AsyncAzureOpenAI(**data)  # type: ignore
+            # azure_openai_client = AsyncAzureOpenAI(**data)
         else:
             azure_openai_client = client
 
@@ -91,7 +102,7 @@ class AzureAssistantsAPI(BaseAzureLLM):
         timeout: float | httpx.Timeout,
         max_retries: int | None,
         client: AsyncAzureOpenAI | None,
-        litellm_params: dict | None = None,
+        litellm_params: dict[str, object] | None = None,
     ) -> AsyncCursorPage[Assistant]:
         azure_openai_client: Final = self.async_get_azure_client(
             api_key=api_key,
@@ -149,8 +160,8 @@ class AzureAssistantsAPI(BaseAzureLLM):
         timeout: float | httpx.Timeout,
         max_retries: int | None,
         client=None,
-        aget_assistants=None,
-        litellm_params: dict | None = None,
+        aget_assistants: bool | None = None,
+        litellm_params: dict[str, object] | None = None,
     ):
         if aget_assistants is not None and aget_assistants is True:
             return self.async_get_assistants(
@@ -191,7 +202,7 @@ class AzureAssistantsAPI(BaseAzureLLM):
         timeout: float | httpx.Timeout,
         max_retries: int | None,
         client: AsyncAzureOpenAI | None = None,
-        litellm_params: dict | None = None,
+        litellm_params: dict[str, object] | None = None,
     ) -> OpenAIMessage:
         openai_client: Final = self.async_get_azure_client(
             api_key=api_key,
@@ -204,17 +215,17 @@ class AzureAssistantsAPI(BaseAzureLLM):
             litellm_params=litellm_params,
         )
 
-        thread_message: Final[OpenAIMessage] = await openai_client.beta.threads.messages.create(  # type: ignore
+        thread_message: Final[OpenAIMessage] = await openai_client.beta.threads.messages.create(
             thread_id,
-            **message_data,  # type: ignore
+            **message_data,
         )
 
         response_obj: OpenAIMessage | None = None
         if getattr(thread_message, "status", None) is None:
             thread_message.status = "completed"
-            response_obj = OpenAIMessage(**thread_message.dict())
+            response_obj = OpenAIMessage.model_validate(thread_message.dict())
         else:
-            response_obj = OpenAIMessage(**thread_message.dict())
+            response_obj = OpenAIMessage.model_validate(thread_message.dict())
         return response_obj
 
     # fmt: off
@@ -223,7 +234,7 @@ class AzureAssistantsAPI(BaseAzureLLM):
     def add_message(
         self,
         thread_id: str,
-        message_data: dict,
+        message_data: dict[str, object],
         api_key: str | None,
         api_base: str | None,
         api_version: str | None,
@@ -232,7 +243,7 @@ class AzureAssistantsAPI(BaseAzureLLM):
         max_retries: int | None,
         client: AsyncAzureOpenAI | None,
         a_add_message: Literal[True],
-        litellm_params: dict | None = None,
+        litellm_params: dict[str, object] | None = None,
     ) -> Coroutine[None, None, OpenAIMessage]:
         ...
 
@@ -240,7 +251,7 @@ class AzureAssistantsAPI(BaseAzureLLM):
     def add_message(
         self,
         thread_id: str,
-        message_data: dict,
+        message_data: dict[str, object],
         api_key: str | None,
         api_base: str | None,
         api_version: str | None,
@@ -249,7 +260,7 @@ class AzureAssistantsAPI(BaseAzureLLM):
         max_retries: int | None,
         client: AzureOpenAI | None,
         a_add_message: Literal[False] | None,
-        litellm_params: dict | None = None,
+        litellm_params: dict[str, object] | None = None,
     ) -> OpenAIMessage:
         ...
 
@@ -267,7 +278,7 @@ class AzureAssistantsAPI(BaseAzureLLM):
         max_retries: int | None,
         client=None,
         a_add_message: bool | None = None,
-        litellm_params: dict | None = None,
+        litellm_params: dict[str, object] | None = None,
     ):
         if a_add_message is not None and a_add_message is True:
             return self.a_add_message(
@@ -293,17 +304,17 @@ class AzureAssistantsAPI(BaseAzureLLM):
             litellm_params=litellm_params,
         )
 
-        thread_message: Final[OpenAIMessage] = openai_client.beta.threads.messages.create(  # type: ignore
+        thread_message: Final[OpenAIMessage] = openai_client.beta.threads.messages.create(
             thread_id,
-            **message_data,  # type: ignore
+            **message_data,
         )
 
         response_obj: OpenAIMessage | None = None
         if getattr(thread_message, "status", None) is None:
             thread_message.status = "completed"
-            response_obj = OpenAIMessage(**thread_message.dict())
+            response_obj = OpenAIMessage.model_validate(thread_message.dict())
         else:
-            response_obj = OpenAIMessage(**thread_message.dict())
+            response_obj = OpenAIMessage.model_validate(thread_message.dict())
         return response_obj
 
     async def async_get_messages(
@@ -316,7 +327,7 @@ class AzureAssistantsAPI(BaseAzureLLM):
         timeout: float | httpx.Timeout,
         max_retries: int | None,
         client: AsyncAzureOpenAI | None = None,
-        litellm_params: dict | None = None,
+        litellm_params: dict[str, object] | None = None,
     ) -> AsyncCursorPage[OpenAIMessage]:
         openai_client: Final = self.async_get_azure_client(
             api_key=api_key,
@@ -347,7 +358,7 @@ class AzureAssistantsAPI(BaseAzureLLM):
         max_retries: int | None,
         client: AsyncAzureOpenAI | None,
         aget_messages: Literal[True],
-        litellm_params: dict | None = None,
+        litellm_params: dict[str, object] | None = None,
     ) -> Coroutine[None, None, AsyncCursorPage[OpenAIMessage]]:
         ...
 
@@ -363,7 +374,7 @@ class AzureAssistantsAPI(BaseAzureLLM):
         max_retries: int | None,
         client: AzureOpenAI | None,
         aget_messages: Literal[False] | None,
-        litellm_params: dict | None = None,
+        litellm_params: dict[str, object] | None = None,
     ) -> SyncCursorPage[OpenAIMessage]:
         ...
 
@@ -379,8 +390,8 @@ class AzureAssistantsAPI(BaseAzureLLM):
         timeout: float | httpx.Timeout,
         max_retries: int | None,
         client=None,
-        aget_messages=None,
-        litellm_params: dict | None = None,
+        aget_messages: bool | None = None,
+        litellm_params: dict[str, object] | None = None,
     ):
         if aget_messages is not None and aget_messages is True:
             return self.async_get_messages(
@@ -413,7 +424,7 @@ class AzureAssistantsAPI(BaseAzureLLM):
 
     async def async_create_thread(
         self,
-        metadata: dict | None,
+        metadata: Metadata | None,
         api_key: str | None,
         api_base: str | None,
         api_version: str | None,
@@ -422,7 +433,7 @@ class AzureAssistantsAPI(BaseAzureLLM):
         max_retries: int | None,
         client: AsyncAzureOpenAI | None,
         messages: Iterable[OpenAICreateThreadParamsMessage] | None,
-        litellm_params: dict | None = None,
+        litellm_params: dict[str, object] | None = None,
     ) -> Thread:
         openai_client: Final = self.async_get_azure_client(
             api_key=api_key,
@@ -437,20 +448,20 @@ class AzureAssistantsAPI(BaseAzureLLM):
 
         data: Final = {}
         if messages is not None:
-            data["messages"] = messages  # type: ignore
+            data["messages"] = messages
         if metadata is not None:
-            data["metadata"] = metadata  # type: ignore
+            data["metadata"] = metadata
 
-        message_thread: Final = await openai_client.beta.threads.create(**data)  # type: ignore
+        message_thread: Final = await openai_client.beta.threads.create(**data)
 
-        return Thread(**message_thread.dict())
+        return Thread.model_validate(message_thread.dict())
 
     # fmt: off
 
     @overload
     def create_thread(
         self,
-        metadata: dict | None,
+        metadata: Metadata | None,
         api_key: str | None,
         api_base: str | None,
         api_version: str | None,
@@ -460,14 +471,14 @@ class AzureAssistantsAPI(BaseAzureLLM):
         messages: Iterable[OpenAICreateThreadParamsMessage] | None,
         client: AsyncAzureOpenAI | None,
         acreate_thread: Literal[True],
-        litellm_params: dict | None = None,
+        litellm_params: dict[str, object] | None = None,
     ) -> Coroutine[None, None, Thread]:
         ...
 
     @overload
     def create_thread(
         self,
-        metadata: dict | None,
+        metadata: Metadata | None,
         api_key: str | None,
         api_base: str | None,
         api_version: str | None,
@@ -477,7 +488,7 @@ class AzureAssistantsAPI(BaseAzureLLM):
         messages: Iterable[OpenAICreateThreadParamsMessage] | None,
         client: AzureOpenAI | None,
         acreate_thread: Literal[False] | None,
-        litellm_params: dict | None = None,
+        litellm_params: dict[str, object] | None = None,
     ) -> Thread:
         ...
 
@@ -485,7 +496,7 @@ class AzureAssistantsAPI(BaseAzureLLM):
 
     def create_thread(
         self,
-        metadata: dict | None,
+        metadata: Metadata | None,
         api_key: str | None,
         api_base: str | None,
         api_version: str | None,
@@ -494,8 +505,8 @@ class AzureAssistantsAPI(BaseAzureLLM):
         max_retries: int | None,
         messages: Iterable[OpenAICreateThreadParamsMessage] | None,
         client=None,
-        acreate_thread=None,
-        litellm_params: dict | None = None,
+        acreate_thread: bool | None = None,
+        litellm_params: dict[str, object] | None = None,
     ):
         """
         Here's an example:
@@ -533,13 +544,13 @@ class AzureAssistantsAPI(BaseAzureLLM):
 
         data: Final = {}
         if messages is not None:
-            data["messages"] = messages  # type: ignore
+            data["messages"] = messages
         if metadata is not None:
-            data["metadata"] = metadata  # type: ignore
+            data["metadata"] = metadata
 
-        message_thread: Final = azure_openai_client.beta.threads.create(**data)  # type: ignore
+        message_thread: Final = azure_openai_client.beta.threads.create(**data)
 
-        return Thread(**message_thread.dict())
+        return Thread.model_validate(message_thread.dict())
 
     async def async_get_thread(
         self,
@@ -551,7 +562,7 @@ class AzureAssistantsAPI(BaseAzureLLM):
         timeout: float | httpx.Timeout,
         max_retries: int | None,
         client: AsyncAzureOpenAI | None,
-        litellm_params: dict | None = None,
+        litellm_params: dict[str, object] | None = None,
     ) -> Thread:
         openai_client: Final = self.async_get_azure_client(
             api_key=api_key,
@@ -566,7 +577,7 @@ class AzureAssistantsAPI(BaseAzureLLM):
 
         response: Final = await openai_client.beta.threads.retrieve(thread_id=thread_id)
 
-        return Thread(**response.dict())
+        return Thread.model_validate(response.dict())
 
     # fmt: off
 
@@ -582,7 +593,7 @@ class AzureAssistantsAPI(BaseAzureLLM):
         max_retries: int | None,
         client: AsyncAzureOpenAI | None,
         aget_thread: Literal[True],
-        litellm_params: dict | None = None,
+        litellm_params: dict[str, object] | None = None,
     ) -> Coroutine[None, None, Thread]:
         ...
 
@@ -598,7 +609,7 @@ class AzureAssistantsAPI(BaseAzureLLM):
         max_retries: int | None,
         client: AzureOpenAI | None,
         aget_thread: Literal[False] | None,
-        litellm_params: dict | None = None,
+        litellm_params: dict[str, object] | None = None,
     ) -> Thread:
         ...
 
@@ -614,8 +625,8 @@ class AzureAssistantsAPI(BaseAzureLLM):
         timeout: float | httpx.Timeout,
         max_retries: int | None,
         client=None,
-        aget_thread=None,
-        litellm_params: dict | None = None,
+        aget_thread: bool | None = None,
+        litellm_params: dict[str, object] | None = None,
     ):
         if aget_thread is not None and aget_thread is True:
             return self.async_get_thread(
@@ -642,7 +653,7 @@ class AzureAssistantsAPI(BaseAzureLLM):
 
         response: Final = openai_client.beta.threads.retrieve(thread_id=thread_id)
 
-        return Thread(**response.dict())
+        return Thread.model_validate(response.dict())
 
     # def delete_thread(self):
     #     pass
@@ -655,7 +666,7 @@ class AzureAssistantsAPI(BaseAzureLLM):
         assistant_id: str,
         additional_instructions: str | None,
         instructions: str | None,
-        metadata: dict | None,
+        metadata: Metadata | None,
         model: str | None,
         stream: bool | None,
         tools: Iterable[AssistantToolParam] | None,
@@ -666,7 +677,7 @@ class AzureAssistantsAPI(BaseAzureLLM):
         timeout: float | httpx.Timeout,
         max_retries: int | None,
         client: AsyncAzureOpenAI | None,
-        litellm_params: dict | None = None,
+        litellm_params: dict[str, object] | None = None,
     ) -> Run:
         openai_client: Final = self.async_get_azure_client(
             api_key=api_key,
@@ -679,12 +690,12 @@ class AzureAssistantsAPI(BaseAzureLLM):
             litellm_params=litellm_params,
         )
 
-        response: Final = await openai_client.beta.threads.runs.create_and_poll(  # type: ignore
+        response: Final = await openai_client.beta.threads.runs.create_and_poll(
             thread_id=thread_id,
             assistant_id=assistant_id,
             additional_instructions=additional_instructions,
             instructions=instructions,
-            metadata=metadata,  # type: ignore
+            metadata=metadata,
             model=model,
             tools=tools,
         )
@@ -698,13 +709,14 @@ class AzureAssistantsAPI(BaseAzureLLM):
         assistant_id: str,
         additional_instructions: str | None,
         instructions: str | None,
-        metadata: dict | None,
+        metadata: Metadata | None,
         model: str | None,
         tools: Iterable[AssistantToolParam] | None,
         event_handler: AssistantEventHandler | None,
-        litellm_params: dict | None = None,
+        litellm_params: dict[str, object] | None = None,
     ) -> AsyncAssistantStreamManager[AsyncAssistantEventHandler]:
-        data: Final[dict[str, Any]] = {
+        stream_fn: Final = client.beta.threads.runs.stream
+        base_data: Final[_RunThreadStreamData] = {
             "thread_id": thread_id,
             "assistant_id": assistant_id,
             "additional_instructions": additional_instructions,
@@ -714,8 +726,8 @@ class AzureAssistantsAPI(BaseAzureLLM):
             "tools": tools,
         }
         if event_handler is not None:
-            data["event_handler"] = event_handler
-        return client.beta.threads.runs.stream(**data)  # type: ignore
+            return stream_fn(**base_data, event_handler=event_handler)
+        return stream_fn(**base_data)
 
     def run_thread_stream(
         self,
@@ -724,13 +736,14 @@ class AzureAssistantsAPI(BaseAzureLLM):
         assistant_id: str,
         additional_instructions: str | None,
         instructions: str | None,
-        metadata: dict | None,
+        metadata: Metadata | None,
         model: str | None,
         tools: Iterable[AssistantToolParam] | None,
         event_handler: AssistantEventHandler | None,
-        litellm_params: dict | None = None,
+        litellm_params: dict[str, object] | None = None,
     ) -> AssistantStreamManager[AssistantEventHandler]:
-        data: Final[dict[str, Any]] = {
+        stream_fn: Final = client.beta.threads.runs.stream
+        base_data: Final[_RunThreadStreamData] = {
             "thread_id": thread_id,
             "assistant_id": assistant_id,
             "additional_instructions": additional_instructions,
@@ -740,8 +753,8 @@ class AzureAssistantsAPI(BaseAzureLLM):
             "tools": tools,
         }
         if event_handler is not None:
-            data["event_handler"] = event_handler
-        return client.beta.threads.runs.stream(**data)  # type: ignore
+            return stream_fn(**base_data, event_handler=event_handler)
+        return stream_fn(**base_data)
 
     # fmt: off
 
@@ -752,7 +765,7 @@ class AzureAssistantsAPI(BaseAzureLLM):
         assistant_id: str,
         additional_instructions: str | None,
         instructions: str | None,
-        metadata: dict | None,
+        metadata: Metadata | None,
         model: str | None,
         stream: bool | None,
         tools: Iterable[AssistantToolParam] | None,
@@ -774,7 +787,7 @@ class AzureAssistantsAPI(BaseAzureLLM):
         assistant_id: str,
         additional_instructions: str | None,
         instructions: str | None,
-        metadata: dict | None,
+        metadata: Metadata | None,
         model: str | None,
         stream: bool | None,
         tools: Iterable[AssistantToolParam] | None,
@@ -797,7 +810,7 @@ class AzureAssistantsAPI(BaseAzureLLM):
         assistant_id: str,
         additional_instructions: str | None,
         instructions: str | None,
-        metadata: dict | None,
+        metadata: Metadata | None,
         model: str | None,
         stream: bool | None,
         tools: Iterable[AssistantToolParam] | None,
@@ -808,9 +821,9 @@ class AzureAssistantsAPI(BaseAzureLLM):
         timeout: float | httpx.Timeout,
         max_retries: int | None,
         client=None,
-        arun_thread=None,
+        arun_thread: bool | None = None,
         event_handler: AssistantEventHandler | None = None,
-        litellm_params: dict | None = None,
+        litellm_params: dict[str, object] | None = None,
     ):
         if arun_thread is not None and arun_thread is True:
             if stream is not None and stream is True:
@@ -841,7 +854,7 @@ class AzureAssistantsAPI(BaseAzureLLM):
                 assistant_id=assistant_id,
                 additional_instructions=additional_instructions,
                 instructions=instructions,
-                metadata=metadata,  # type: ignore
+                metadata=metadata,
                 model=model,
                 stream=stream,
                 tools=tools,
@@ -879,12 +892,12 @@ class AzureAssistantsAPI(BaseAzureLLM):
                 litellm_params=litellm_params,
             )
 
-        response: Final = openai_client.beta.threads.runs.create_and_poll(  # type: ignore
+        response: Final = openai_client.beta.threads.runs.create_and_poll(
             thread_id=thread_id,
             assistant_id=assistant_id,
             additional_instructions=additional_instructions,
             instructions=instructions,
-            metadata=metadata,  # type: ignore
+            metadata=metadata,
             model=model,
             tools=tools,
         )
@@ -902,7 +915,7 @@ class AzureAssistantsAPI(BaseAzureLLM):
         max_retries: int | None,
         client: AsyncAzureOpenAI | None,
         create_assistant_data: dict,
-        litellm_params: dict | None = None,
+        litellm_params: dict[str, object] | None = None,
     ) -> Assistant:
         azure_openai_client: Final = self.async_get_azure_client(
             api_key=api_key,
@@ -928,8 +941,8 @@ class AzureAssistantsAPI(BaseAzureLLM):
         max_retries: int | None,
         create_assistant_data: dict,
         client=None,
-        async_create_assistants=None,
-        litellm_params: dict | None = None,
+        async_create_assistants: bool | None = None,
+        litellm_params: dict[str, object] | None = None,
     ):
         if async_create_assistants is not None and async_create_assistants is True:
             return self.async_create_assistants(
@@ -968,7 +981,7 @@ class AzureAssistantsAPI(BaseAzureLLM):
         max_retries: int | None,
         client: AsyncAzureOpenAI | None,
         assistant_id: str,
-        litellm_params: dict | None = None,
+        litellm_params: dict[str, object] | None = None,
     ):
         azure_openai_client: Final = self.async_get_azure_client(
             api_key=api_key,
@@ -995,7 +1008,7 @@ class AzureAssistantsAPI(BaseAzureLLM):
         assistant_id: str,
         async_delete_assistants: bool | None = None,
         client=None,
-        litellm_params: dict | None = None,
+        litellm_params: dict[str, object] | None = None,
     ):
         if async_delete_assistants is not None and async_delete_assistants is True:
             return self.async_delete_assistant(

@@ -5,16 +5,24 @@
 import base64
 import json
 from abc import ABC, abstractmethod
-from typing import TYPE_CHECKING, Any, Final, Generic, TypeVar, Union, cast
+from collections.abc import Mapping
+from typing import TYPE_CHECKING, Any, Final, Generic, Literal, Protocol, TypeVar, cast, runtime_checkable
+
+from pydantic import TypeAdapter
 
 from litellm import verbose_logger
+from litellm._internal_context import with_service_target
+from litellm.litellm_core_utils.core_helpers import require_attributes
 from litellm.llms.base_llm.managed_resources.isolation import (
     build_list_page,
     build_owner_filter,
     can_access_resource,
+    resolve_resource_owner_id,
 )
-from litellm.proxy._types import UserAPIKeyAuth
+from litellm.types.proxy.auth.user_api_key_auth import UserAPIKeyAuth
 from litellm.types.utils import SpecialEnums
+
+MANAGED_RESOURCES_TARGET: Final = "managed_resources"
 
 if TYPE_CHECKING:
     from opentelemetry.trace import Span as _Span
@@ -23,7 +31,7 @@ if TYPE_CHECKING:
     from litellm.proxy.utils import PrismaClient as _PrismaClient
     from litellm.router import Router as _Router
 
-    Span = Union[_Span, Any]
+    Span = _Span
     InternalUsageCache = _InternalUsageCache
     PrismaClient = _PrismaClient
     Router = _Router
@@ -35,6 +43,40 @@ else:
 
 # Generic type for resource objects
 ResourceObjectType = TypeVar("ResourceObjectType")
+
+_UNTYPED_VALUE: Final = TypeAdapter(object)
+
+
+def _decoded_model_mappings(model_mappings: object) -> object:
+    return (
+        _UNTYPED_VALUE.validate_python(json.loads(model_mappings))
+        if isinstance(model_mappings, str)
+        else model_mappings
+    )
+
+
+@runtime_checkable
+class _HasIdentifier(Protocol):
+    id: str
+
+
+class _ManagedResourceRecord(Protocol[ResourceObjectType]):
+    unified_resource_id: str
+    resource_object: ResourceObjectType
+
+    def model_dump(self) -> dict[str, object]: ...
+
+
+class _ManagedResourceTable(Protocol[ResourceObjectType]):
+    async def create(self, *, data: Mapping[str, object]) -> object: ...
+
+    async def find_first(self, *, where: Mapping[str, object]) -> _ManagedResourceRecord[ResourceObjectType] | None: ...
+
+    async def find_many(
+        self, *, where: Mapping[str, object], take: int, order: Mapping[str, str]
+    ) -> list[_ManagedResourceRecord[ResourceObjectType]]: ...
+
+    async def delete(self, *, where: Mapping[str, object]) -> object: ...
 
 
 class BaseManagedResource(ABC, Generic[ResourceObjectType]):
@@ -62,6 +104,15 @@ class BaseManagedResource(ABC, Generic[ResourceObjectType]):
     ):
         self.internal_usage_cache = internal_usage_cache
         self.prisma_client = prisma_client
+
+    def _resource_table(
+        self, method: Literal["create", "find_first", "find_many"]
+    ) -> _ManagedResourceTable[ResourceObjectType]:
+        return require_attributes(
+            _UNTYPED_VALUE.validate_python(getattr(self.prisma_client.db, self.table_name)),
+            _ManagedResourceTable[ResourceObjectType],
+            method,
+        )
 
     # ============================================================================
     #                          ABSTRACT METHODS
@@ -109,7 +160,7 @@ class BaseManagedResource(ABC, Generic[ResourceObjectType]):
         self,
         llm_router: Router,
         model: str,
-        request_data: dict[str, Any],
+        request_data: dict[str, object],
         litellm_parent_otel_span: Span,
     ) -> ResourceObjectType:
         """
@@ -129,6 +180,7 @@ class BaseManagedResource(ABC, Generic[ResourceObjectType]):
     #                     COMMON STORAGE OPERATIONS
     # ============================================================================
 
+    @with_service_target(MANAGED_RESOURCES_TARGET)
     async def store_unified_resource_id(
         self,
         unified_resource_id: str,
@@ -136,7 +188,7 @@ class BaseManagedResource(ABC, Generic[ResourceObjectType]):
         litellm_parent_otel_span: Span | None,
         model_mappings: dict[str, str],
         user_api_key_dict: UserAPIKeyAuth,
-        additional_db_fields: dict[str, Any] | None = None,
+        additional_db_fields: Mapping[str, object] | None = None,
     ) -> None:
         """
         Store unified resource ID with model mappings in cache and database.
@@ -152,12 +204,12 @@ class BaseManagedResource(ABC, Generic[ResourceObjectType]):
         verbose_logger.info("Storing LiteLLM Managed %s with id=%s in cache", self.resource_type, unified_resource_id)
 
         # Prepare cache data
-        cache_data: Final = {
+        cache_data: Final[dict[str, object]] = {
             "unified_resource_id": unified_resource_id,
             "resource_object": resource_object,
             "model_mappings": model_mappings,
             "flat_model_resource_ids": list(model_mappings.values()),
-            "created_by": user_api_key_dict.user_id,
+            "created_by": resolve_resource_owner_id(user_api_key_dict),
             "team_id": user_api_key_dict.team_id,
             "updated_by": user_api_key_dict.user_id,
         }
@@ -175,11 +227,11 @@ class BaseManagedResource(ABC, Generic[ResourceObjectType]):
             )
 
         # Prepare database data
-        db_data: Final = {
+        db_data: Final[dict[str, object]] = {
             "unified_resource_id": unified_resource_id,
             "model_mappings": json.dumps(model_mappings),
             "flat_model_resource_ids": list(model_mappings.values()),
-            "created_by": user_api_key_dict.user_id,
+            "created_by": resolve_resource_owner_id(user_api_key_dict),
             "team_id": user_api_key_dict.team_id,
             "updated_by": user_api_key_dict.user_id,
         }
@@ -188,7 +240,7 @@ class BaseManagedResource(ABC, Generic[ResourceObjectType]):
         if resource_object is not None:
             # Handle both dict and Pydantic models
             if hasattr(resource_object, "model_dump_json"):
-                db_data["resource_object"] = resource_object.model_dump_json()  # type: ignore
+                db_data["resource_object"] = resource_object.model_dump_json()
             elif isinstance(resource_object, dict):
                 db_data["resource_object"] = json.dumps(resource_object)
 
@@ -204,18 +256,19 @@ class BaseManagedResource(ABC, Generic[ResourceObjectType]):
             db_data.update(additional_db_fields)
 
         # Store in database
-        table: Final = getattr(self.prisma_client.db, self.table_name)
+        table: Final = self._resource_table("create")
         result: Final = await table.create(data=db_data)
 
         verbose_logger.debug(
             "LiteLLM Managed %s with id=%s stored in db: %s", self.resource_type, unified_resource_id, result
         )
 
+    @with_service_target(MANAGED_RESOURCES_TARGET)
     async def get_unified_resource_id(
         self,
         unified_resource_id: str,
         litellm_parent_otel_span: Span | None = None,
-    ) -> dict[str, Any] | None:
+    ) -> dict[str, object] | None:
         """
         Retrieve unified resource by ID from cache or database.
 
@@ -239,7 +292,7 @@ class BaseManagedResource(ABC, Generic[ResourceObjectType]):
             return result
 
         # Check database
-        table: Final = getattr(self.prisma_client.db, self.table_name)
+        table: Final = self._resource_table("find_first")
         db_object: Final = await table.find_first(where={"unified_resource_id": unified_resource_id})
 
         if db_object:
@@ -247,6 +300,7 @@ class BaseManagedResource(ABC, Generic[ResourceObjectType]):
 
         return None
 
+    @with_service_target(MANAGED_RESOURCES_TARGET)
     async def delete_unified_resource_id(
         self,
         unified_resource_id: str,
@@ -263,7 +317,7 @@ class BaseManagedResource(ABC, Generic[ResourceObjectType]):
             The deleted resource object or None if not found
         """
         # Get old value from database
-        table: Final = getattr(self.prisma_client.db, self.table_name)
+        table: Final = self._resource_table("find_first")
         initial_value: Final = await table.find_first(where={"unified_resource_id": unified_resource_id})
 
         if initial_value is None:
@@ -321,7 +375,7 @@ class BaseManagedResource(ABC, Generic[ResourceObjectType]):
         self,
         resource_ids: list[str],
         litellm_parent_otel_span: Span,
-    ) -> dict[str, dict[str, str]]:
+    ) -> dict[str, object]:
         """
         Get model-specific resource IDs for a list of unified resource IDs.
 
@@ -340,20 +394,16 @@ class BaseManagedResource(ABC, Generic[ResourceObjectType]):
                 }
             }
         """
-        resource_id_mapping: Final[dict[str, dict[str, str]]] = {}
+        resource_id_mapping: Final[dict[str, object]] = {}
 
         for resource_id in resource_ids:
             # Get unified resource from cache/db
             unified_resource_object = await self.get_unified_resource_id(resource_id, litellm_parent_otel_span)
 
             if unified_resource_object:
-                model_mappings = unified_resource_object.get("model_mappings", {})
-
-                # Handle both JSON string and dict
-                if isinstance(model_mappings, str):
-                    model_mappings = json.loads(model_mappings)
-
-                resource_id_mapping[resource_id] = model_mappings
+                resource_id_mapping[resource_id] = _decoded_model_mappings(
+                    unified_resource_object.get("model_mappings", {})
+                )
 
         return resource_id_mapping
 
@@ -364,7 +414,7 @@ class BaseManagedResource(ABC, Generic[ResourceObjectType]):
     async def create_resource_for_each_model(
         self,
         llm_router: Router,
-        request_data: dict[str, Any],
+        request_data: dict[str, object],
         target_model_names_list: list[str],
         litellm_parent_otel_span: Span,
     ) -> list[ResourceObjectType]:
@@ -383,7 +433,7 @@ class BaseManagedResource(ABC, Generic[ResourceObjectType]):
         if llm_router is None:
             raise Exception("LLM Router not initialized. Ensure models added to proxy.")
 
-        responses: Final = []
+        responses: Final[list[ResourceObjectType]] = []
         for model in target_model_names_list:
             individual_response = await self.create_resource_for_model(
                 llm_router=llm_router,
@@ -453,10 +503,10 @@ class BaseManagedResource(ABC, Generic[ResourceObjectType]):
         self,
         model: str,
         healthy_deployments: list,
-        request_kwargs: dict | None = None,
+        request_kwargs: Mapping[str, object] | None = None,
         parent_otel_span: Span | None = None,
         resource_id_key: str = "resource_id",
-    ) -> list[dict]:
+    ) -> list[dict[str, object]]:
         """
         Filter deployments based on model mappings for a resource.
 
@@ -514,8 +564,8 @@ class BaseManagedResource(ABC, Generic[ResourceObjectType]):
         user_api_key_dict: UserAPIKeyAuth,
         limit: int | None = None,
         after: str | None = None,
-        additional_filters: dict[str, Any] | None = None,
-    ) -> dict[str, Any]:
+        additional_filters: Mapping[str, object] | None = None,
+    ) -> dict[str, object]:
         """
         List resources created by a user.
 
@@ -532,7 +582,7 @@ class BaseManagedResource(ABC, Generic[ResourceObjectType]):
         if owner_filter is None:
             return build_list_page([])
 
-        where_clause: Final[dict[str, Any]] = {**owner_filter}
+        where_clause: Final[dict[str, object]] = {**owner_filter}
 
         if after:
             where_clause["id"] = {"gt": after}
@@ -543,14 +593,14 @@ class BaseManagedResource(ABC, Generic[ResourceObjectType]):
 
         # Fetch resources
         fetch_limit: Final = limit or 20
-        table: Final = getattr(self.prisma_client.db, self.table_name)
+        table: Final = self._resource_table("find_many")
         resources: Final = await table.find_many(
             where=where_clause,
             take=fetch_limit,
             order={"created_at": "desc"},
         )
 
-        resource_objects: Final[list[Any]] = []
+        resource_objects: Final[list[object]] = []
         for resource in resources:
             try:
                 # Stop once we have enough
@@ -558,12 +608,13 @@ class BaseManagedResource(ABC, Generic[ResourceObjectType]):
                     break
 
                 # Parse resource object
-                resource_data = resource.resource_object
-                if isinstance(resource_data, str):
-                    resource_data = json.loads(resource_data)
+                stored_resource = resource.resource_object
+                resource_data: object = (
+                    json.loads(stored_resource) if isinstance(stored_resource, str) else stored_resource
+                )
 
                 # Set unified ID
-                if hasattr(resource_data, "id"):
+                if isinstance(resource_data, _HasIdentifier):
                     resource_data.id = resource.unified_resource_id
                 elif isinstance(resource_data, dict):
                     resource_data["id"] = resource.unified_resource_id

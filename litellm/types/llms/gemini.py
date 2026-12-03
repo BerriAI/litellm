@@ -1,5 +1,6 @@
+from collections.abc import Mapping
 from enum import Enum
-from typing import Any, Dict, Final, List, Literal, Optional
+from typing import Final, Literal
 
 from typing_extensions import Required, TypedDict
 
@@ -10,6 +11,8 @@ from .vertex_ai import (
     Tools,
     UsageMetadata,
 )
+
+GEMINI_SEARCH_TOOL_ID_PREFIX: Final = "gsearch_"
 
 
 class GeminiFilesState(Enum):
@@ -80,6 +83,14 @@ class BidiGenerateContentServerMessage(TypedDict, total=False):
     """Output only. The setup complete message."""
 
 
+class BidiGenerateContentActivityStart(TypedDict):
+    pass
+
+
+class BidiGenerateContentActivityEnd(TypedDict):
+    pass
+
+
 class BidiGenerateContentRealtimeInput(TypedDict, total=False):
     text: str
     """The text to be sent to the model."""
@@ -93,11 +104,11 @@ class BidiGenerateContentRealtimeInput(TypedDict, total=False):
     audioStreamEnd: bool
     """Output only. If true, indicates that the audio stream has ended."""
 
-    activityStart: bool
-    """Output only. If true, indicates that the activity has started."""
+    activityStart: BidiGenerateContentActivityStart
+    """Marks the start of user activity when automatic activity detection is disabled."""
 
-    activityEnd: bool
-    """Output only. If true, indicates that the activity has ended."""
+    activityEnd: BidiGenerateContentActivityEnd
+    """Marks the end of user activity when automatic activity detection is disabled."""
 
 
 StartOfSpeechSensitivityEnum = Literal[
@@ -128,7 +139,7 @@ class BidiGenerateContentSetup(TypedDict, total=False):
     systemInstruction: HttpxContentType
     """The system instruction to be used for the realtime session."""
 
-    tools: List[Tools]
+    tools: list[Tools]
     """The tools to be used for the realtime session."""
 
     realtimeInputConfig: BidiGenerateContentRealtimeInputConfig
@@ -151,83 +162,7 @@ class BidiGenerateContentSetup(TypedDict, total=False):
 
 
 # Image Generation Types
-from pydantic import BaseModel
-
-
-class GeminiImageGenerationInstance(TypedDict):
-    """Instance data for Gemini image generation request"""
-
-    prompt: str
-
-
-class GeminiImageGenerationParameters(BaseModel):
-    """Parameters for Gemini image generation request"""
-
-    sampleCount: Optional[int] = None
-    """Number of images to generate (maps to OpenAI 'n' parameter)"""
-
-    aspectRatio: Optional[str] = None
-    """Aspect ratio for generated images (e.g., '1:1', '16:9', '9:16', '4:3', '3:4')"""
-
-    imageSize: Optional[str] = None
-    """Image size for generated images (e.g., '1K', '2K')"""
-
-    personGeneration: Optional[str] = None
-    """Controls person generation in images"""
-
-    # Additional parameters that might be passed through
-    background: Optional[str] = None
-    """Background specification"""
-
-    input_fidelity: Optional[str] = None
-    """Input fidelity specification"""
-
-    moderation: Optional[str] = None
-    """Moderation settings"""
-
-    output_compression: Optional[str] = None
-    """Output compression settings"""
-
-    output_format: Optional[str] = None
-    """Output format specification"""
-
-    quality: Optional[str] = None
-    """Quality settings"""
-
-    response_format: Optional[str] = None
-    """Response format specification"""
-
-    style: Optional[str] = None
-    """Style specification"""
-
-    user: Optional[str] = None
-    """User specification"""
-
-
-class GeminiImageGenerationRequest(BaseModel):
-    """Complete request body for Gemini image generation"""
-
-    instances: List[GeminiImageGenerationInstance]
-    parameters: GeminiImageGenerationParameters
-
-
-class GeminiGeneratedImage(TypedDict):
-    """Individual generated image data from Gemini response"""
-
-    bytesBase64Encoded: str
-    """Base64 encoded image data"""
-
-
-class GeminiImageGenerationPrediction(TypedDict):
-    """Prediction object containing generated images"""
-
-    generatedImages: List[GeminiGeneratedImage]
-
-
-class GeminiImageGenerationResponse(TypedDict):
-    """Complete response body from Gemini image generation API"""
-
-    predictions: List[GeminiImageGenerationPrediction]
+from litellm.types.llms.base import LiteLLMBaseModel
 
 
 # Video Generation Types
@@ -235,53 +170,53 @@ class GeminiVideoGenerationInstance(TypedDict, total=False):
     """Instance data for Gemini video generation request"""
 
     prompt: Required[str]
-    image: Dict[str, Any]
+    image: Mapping[str, object]
 
 
-class GeminiVideoGenerationParameters(BaseModel):
+class GeminiVideoGenerationParameters(LiteLLMBaseModel):
     """
     Parameters for Gemini video generation request.
 
     See: Veo 3/3.1 parameter guide.
     """
 
-    aspectRatio: Optional[str] = None
+    aspectRatio: str | None = None
     """Aspect ratio for generated video (e.g., '16:9', '9:16')."""
 
-    durationSeconds: Optional[int] = None
+    durationSeconds: int | None = None
     """
     Length of the generated video in seconds (e.g., 4, 5, 6, 8).
     Must be 8 when using extension/interpolation or referenceImages.
     """
 
-    resolution: Optional[str] = None
+    resolution: str | None = None
     """
     Video resolution (e.g., '720p', '1080p').
     '1080p' only supports 8s duration; extension only supports '720p'.
     """
 
-    negativePrompt: Optional[str] = None
+    negativePrompt: str | None = None
     """Text describing what not to include in the video."""
 
-    lastFrame: Optional[Any] = None
+    lastFrame: object | None = None
     """
     The final image for interpolation video to transition.
     Should be used with the 'image' parameter.
     """
 
-    referenceImages: Optional[list] = None
+    referenceImages: list | None = None
     """
     Up to three images to be used as style/content references.
     Only supported in Veo 3.1 (list of VideoGenerationReferenceImage objects).
     """
 
-    video: Optional[Any] = None
+    video: object | None = None
     """
     Video to be used for video extension (Video object).
     Only supported in Veo 3.1 & Veo 3 Fast.
     """
 
-    personGeneration: Optional[str] = None
+    personGeneration: str | None = None
     """
     Controls the generation of people.
     Text-to-video & Extension: "allow_all" only
@@ -290,52 +225,52 @@ class GeminiVideoGenerationParameters(BaseModel):
     """
 
 
-class GeminiVideoGenerationRequest(BaseModel):
+class GeminiVideoGenerationRequest(LiteLLMBaseModel):
     """Complete request body for Gemini video generation"""
 
-    instances: List[GeminiVideoGenerationInstance]
-    parameters: Optional[GeminiVideoGenerationParameters] = None
+    instances: list[GeminiVideoGenerationInstance]
+    parameters: GeminiVideoGenerationParameters | None = None
 
 
 # Video Generation Operation Response Types
-class GeminiVideoUri(BaseModel):
+class GeminiVideoUri(LiteLLMBaseModel):
     """Video URI in the generated sample"""
 
     uri: str
     """File URI of the generated video (e.g., 'files/abc123...')"""
 
 
-class GeminiGeneratedVideoSample(BaseModel):
+class GeminiGeneratedVideoSample(LiteLLMBaseModel):
     """Individual generated video sample"""
 
     video: GeminiVideoUri
     """Video object containing the URI"""
 
 
-class GeminiGenerateVideoResponse(BaseModel):
+class GeminiGenerateVideoResponse(LiteLLMBaseModel):
     """Generate video response containing the samples"""
 
-    generatedSamples: List[GeminiGeneratedVideoSample]
+    generatedSamples: list[GeminiGeneratedVideoSample]
     """List of generated video samples"""
 
 
-class GeminiOperationResponse(BaseModel):
+class GeminiOperationResponse(LiteLLMBaseModel):
     """Response object in the operation when done"""
 
     generateVideoResponse: GeminiGenerateVideoResponse
     """Video generation response"""
 
 
-class GeminiOperationMetadata(BaseModel):
+class GeminiOperationMetadata(LiteLLMBaseModel):
     """Metadata for the operation"""
 
-    createTime: Optional[str] = None
+    createTime: str | None = None
     """Creation timestamp"""
-    model: Optional[str] = None
+    model: str | None = None
     """Model used for generation"""
 
 
-class GeminiLongRunningOperationResponse(BaseModel):
+class GeminiLongRunningOperationResponse(LiteLLMBaseModel):
     """
     Complete response for a long-running operation.
 
@@ -348,11 +283,11 @@ class GeminiLongRunningOperationResponse(BaseModel):
     done: bool = False
     """Whether the operation is complete"""
 
-    metadata: Optional[GeminiOperationMetadata] = None
+    metadata: GeminiOperationMetadata | None = None
     """Operation metadata"""
 
-    response: Optional[GeminiOperationResponse] = None
+    response: GeminiOperationResponse | None = None
     """Response object when operation is complete"""
 
-    error: Optional[Dict[str, Any]] = None
+    error: dict[str, object] | None = None
     """Error details if operation failed"""

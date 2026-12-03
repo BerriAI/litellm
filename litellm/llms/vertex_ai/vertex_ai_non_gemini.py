@@ -1,21 +1,28 @@
-import json
 import os
 import time
-from collections.abc import Callable
+import types
+from collections.abc import Callable, Mapping, Sequence
 from typing import Any, Final, cast
 
 import httpx
 
 import litellm
 from litellm.litellm_core_utils.core_helpers import map_finish_reason
+from litellm.litellm_core_utils.litellm_logging import Logging
 from litellm.llms.bedrock.common_utils import ModelResponseIterator
 from litellm.llms.custom_httpx.http_handler import _DEFAULT_TTL_FOR_HTTPX_CLIENTS
+from litellm.llms.vertex_ai.credentials_source import (
+    VertexCredentialsJson,
+    build_vertex_credentials,
+    load_vertex_credentials_source,
+    raise_vertex_credentials_failure,
+)
 from litellm.types.llms.vertex_ai import *
 from litellm.utils import CustomStreamWrapper, ModelResponse, Usage
 
 
 class VertexAIError(Exception):
-    def __init__(self, status_code, message):
+    def __init__(self, status_code: int, message: str):
         self.status_code = status_code
         self.message = message
         self.request = httpx.Request(method="POST", url=" https://cloud.google.com/vertex-ai/")
@@ -28,7 +35,7 @@ class TextStreamer:
     Fake streaming iterator for Vertex AI Model Garden calls
     """
 
-    def __init__(self, text):
+    def __init__(self, text: str):
         self.text = text.split()  # let's assume words as a streaming unit
         self.index = 0
 
@@ -55,16 +62,16 @@ class TextStreamer:
             raise StopAsyncIteration  # once we run out of data to stream, we raise this error
 
 
-def _get_client_cache_key(model: str, vertex_project: str | None, vertex_location: str | None):
+def _get_client_cache_key(model: str, vertex_project: str | None, vertex_location: object) -> str:
     _cache_key: Final = f"{model}-{vertex_project}-{vertex_location}"
     return _cache_key
 
 
-def _get_client_from_cache(client_cache_key: str):
+def _get_client_from_cache(client_cache_key: str) -> object:
     return litellm.in_memory_llm_clients_cache.get_cache(client_cache_key)
 
 
-def _set_client_in_cache(client_cache_key: str, vertex_llm_model: Any):
+def _set_client_in_cache(client_cache_key: str, vertex_llm_model: object) -> None:
     litellm.in_memory_llm_clients_cache.set_cache(
         key=client_cache_key,
         value=vertex_llm_model,
@@ -76,15 +83,15 @@ def completion(
     model: str,
     messages: list,
     model_response: ModelResponse,
-    print_verbose: Callable,
+    print_verbose: Callable[[str], object],
     encoding,
-    logging_obj,
+    logging_obj: Logging,
     optional_params: dict,
     vertex_project=None,
-    vertex_location=None,
-    vertex_credentials=None,
-    litellm_params=None,
-    logger_fn=None,
+    vertex_location: object = None,
+    vertex_credentials: object = None,
+    litellm_params: object = None,
+    logger_fn: object = None,
     acompletion: bool = False,
 ):
     """
@@ -109,13 +116,13 @@ def completion(
             message="""Upgrade vertex ai. Run `pip install "google-cloud-aiplatform>=1.38"`""",
         )
     try:
-        import google.auth  # type: ignore
-        from google.cloud import aiplatform  # type: ignore
+        import google.auth
+        from google.cloud import aiplatform
         from google.cloud.aiplatform_v1beta1.types import (
-            content as gapic_content_types,  # type: ignore
+            content as gapic_content_types,
         )
-        from google.protobuf import json_format  # type: ignore
-        from google.protobuf.struct_pb2 import Value  # type: ignore
+        from google.protobuf import json_format
+        from google.protobuf.struct_pb2 import Value
         from vertexai.language_models import CodeGenerationModel, TextGenerationModel
         from vertexai.preview.generative_models import GenerativeModel
         from vertexai.preview.language_models import ChatModel, CodeChatModel
@@ -132,11 +139,15 @@ def completion(
         if vertex_credentials is not None and isinstance(vertex_credentials, str):
             import google.oauth2.service_account
 
-            json_obj: Final = json.loads(vertex_credentials)
+            source: Final = load_vertex_credentials_source(vertex_credentials)
+            if not isinstance(source, VertexCredentialsJson):
+                raise_vertex_credentials_failure(source)
 
-            creds = google.oauth2.service_account.Credentials.from_service_account_info(
-                json_obj,
-                scopes=["https://www.googleapis.com/auth/cloud-platform"],
+            creds = build_vertex_credentials(
+                source,
+                lambda info: google.oauth2.service_account.Credentials.from_service_account_info(
+                    info, scopes=["https://www.googleapis.com/auth/cloud-platform"]
+                ),
             )
         else:
             creds, _ = google.auth.default(quota_project_id=vertex_project)
@@ -152,7 +163,7 @@ def completion(
             )
 
         ## Load Config
-        config: Final = litellm.VertexAIConfig.get_config()
+        config: Final[Mapping[str, object]] = types.MappingProxyType(litellm.VertexAIConfig.get_config())
         for k, v in config.items():
             if k not in optional_params:
                 optional_params[k] = v
@@ -218,10 +229,7 @@ def completion(
 
             instances = [optional_params.copy()]
             instances[0]["prompt"] = prompt
-            instances = [
-                json_format.ParseDict(instance_dict, Value())  # type: ignore[misc]
-                for instance_dict in instances
-            ]
+            instances = [json_format.ParseDict(instance_dict, Value()) for instance_dict in instances]
             # Will determine the API used based on async parameter
             llm_model = None
 
@@ -337,7 +345,7 @@ def completion(
             )
             llm_model = aiplatform.gapic.PredictionServiceClient(
                 client_options=client_options,
-                credentials=creds,  # type: ignore[arg-type]
+                credentials=creds,
             )
             request_str += f"llm_model = aiplatform.gapic.PredictionServiceClient(client_options={client_options}, credentials=...)\n"
             endpoint_path = llm_model.endpoint_path(project=vertex_project, location=vertex_location, endpoint=model)
@@ -382,16 +390,14 @@ def completion(
 
         ## RESPONSE OBJECT
         if isinstance(completion_response, litellm.Message):
-            model_response.choices[0].message = completion_response  # type: ignore
+            model_response.choices[0].message = completion_response
         elif len(str(completion_response)) > 0:
-            model_response.choices[0].message.content = str(completion_response)  # type: ignore
+            model_response.choices[0].message.content = str(completion_response)
         model_response.created = int(time.time())
         model_response.model = model
         ## CALCULATING USAGE
         if model in litellm.vertex_language_models and response_obj is not None:
-            model_response.choices[0].finish_reason = map_finish_reason(  # type: ignore[assignment]
-                response_obj.candidates[0].finish_reason.name
-            )
+            model_response.choices[0].finish_reason = map_finish_reason(response_obj.candidates[0].finish_reason.name)
             usage = Usage(
                 prompt_tokens=response_obj.usage_metadata.prompt_token_count,
                 completion_tokens=response_obj.usage_metadata.candidates_token_count,
@@ -409,7 +415,7 @@ def completion(
                     completion_tokens = response_obj.usage_metadata.candidates_token_count
             else:
                 prompt_tokens = len(encoding.encode(prompt))
-                completion_tokens = len(encoding.encode(model_response["choices"][0]["message"].get("content", "")))
+                completion_tokens = len(encoding.encode(model_response.choices[0].message.content))
 
             usage = Usage(
                 prompt_tokens=prompt_tokens,
@@ -432,19 +438,19 @@ async def async_completion(
     mode: str,
     prompt: str,
     model: str,
-    messages: list,
+    messages: Sequence[object],
     model_response: ModelResponse,
     request_str: str,
-    print_verbose: Callable,
+    print_verbose: Callable[[str], object],
     logging_obj,
     encoding,
-    client_options=None,
-    instances=None,
-    vertex_project=None,
-    vertex_location=None,
-    vertex_credentials=None,
-    safety_settings=None,
-    **optional_params,
+    client_options: object = None,
+    instances: object = None,
+    vertex_project: object = None,
+    vertex_location: object = None,
+    vertex_credentials: object = None,
+    safety_settings: object = None,
+    **optional_params: object,
 ):
     """
     Add support for acompletion calls for gemini-pro
@@ -484,7 +490,7 @@ async def async_completion(
             """
             Vertex AI Model Garden
             """
-            from google.cloud import aiplatform  # type: ignore
+            from google.cloud import aiplatform
 
             if vertex_project is None or vertex_location is None:
                 raise ValueError("Vertex project and location are required for custom endpoint")
@@ -531,18 +537,14 @@ async def async_completion(
 
         ## RESPONSE OBJECT
         if isinstance(completion_response, litellm.Message):
-            model_response.choices[0].message = completion_response  # type: ignore
+            model_response.choices[0].message = completion_response
         elif len(str(completion_response)) > 0:
-            model_response.choices[0].message.content = str(  # type: ignore
-                completion_response
-            )
+            model_response.choices[0].message.content = str(completion_response)
         model_response.created = int(time.time())
         model_response.model = model
         ## CALCULATING USAGE
         if model in litellm.vertex_language_models and response_obj is not None:
-            model_response.choices[0].finish_reason = map_finish_reason(  # type: ignore[assignment]
-                response_obj.candidates[0].finish_reason.name
-            )
+            model_response.choices[0].finish_reason = map_finish_reason(response_obj.candidates[0].finish_reason.name)
             usage = Usage(
                 prompt_tokens=response_obj.usage_metadata.prompt_token_count,
                 completion_tokens=response_obj.usage_metadata.candidates_token_count,
@@ -559,7 +561,7 @@ async def async_completion(
                 completion_tokens = response_obj.usage_metadata.candidates_token_count
             else:
                 prompt_tokens = len(encoding.encode(prompt))
-                completion_tokens = len(encoding.encode(model_response["choices"][0]["message"].get("content", "")))
+                completion_tokens = len(encoding.encode(model_response.choices[0].message.content))
 
             # set usage
             usage = Usage(
@@ -579,23 +581,23 @@ async def async_streaming(
     prompt: str,
     model: str,
     model_response: ModelResponse,
-    messages: list,
-    print_verbose: Callable,
+    messages: Sequence[object],
+    print_verbose: Callable[[str], object],
     logging_obj,
     request_str: str,
-    encoding=None,
-    client_options=None,
+    encoding: object = None,
+    client_options: object = None,
     instances=None,
-    vertex_project=None,
-    vertex_location=None,
-    vertex_credentials=None,
-    safety_settings=None,
-    **optional_params,
+    vertex_project: object = None,
+    vertex_location: object = None,
+    vertex_credentials: object = None,
+    safety_settings: object = None,
+    **optional_params: object,
 ):
     """
     Add support for async streaming calls for gemini-pro
     """
-    response: Any = None
+    response = None
     if mode == "chat":
         chat: Final = llm_model.start_chat()
         optional_params.pop("stream", None)  # vertex ai raises an error when passing stream in optional params
@@ -625,7 +627,7 @@ async def async_streaming(
         )
         response = llm_model.predict_streaming_async(prompt, **optional_params)
     elif mode == "custom":
-        from google.cloud import aiplatform  # type: ignore
+        from google.cloud import aiplatform
 
         if vertex_project is None or vertex_location is None:
             raise ValueError("Vertex project and location are required for custom endpoint")

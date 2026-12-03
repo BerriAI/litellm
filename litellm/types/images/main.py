@@ -1,6 +1,7 @@
-from typing import Any, Dict, List, Literal, Optional, Union
+from dataclasses import dataclass
+from typing import Final, Literal
 
-from typing_extensions import TypedDict
+from typing_extensions import ReadOnly, TypedDict
 
 from litellm.types.utils import FileTypes
 
@@ -12,15 +13,16 @@ class ImageEditOptionalRequestParams(TypedDict, total=False):
     Params here: https://platform.openai.com/docs/api-reference/images/createEdit
     """
 
-    background: Optional[Literal["transparent", "opaque", "auto"]]
-    input_fidelity: Optional[Literal["high", "low"]]
-    mask: Optional[str]
-    n: Optional[int]
-    quality: Optional[Literal["high", "medium", "low", "standard", "auto"]]
-    response_format: Optional[Literal["url", "b64_json"]]
-    size: Optional[str]
-    user: Optional[str]
-    imageConfig: Optional[Dict[str, Any]]
+    background: Literal["transparent", "opaque", "auto"] | None
+    input_fidelity: Literal["high", "low"] | None
+    markup: ReadOnly[FileTypes | list[FileTypes] | None]  # mutable-ok: a tuple is one upload, a list is several
+    mask: str | None
+    n: int | None
+    quality: Literal["high", "medium", "low", "standard", "auto"] | None
+    response_format: Literal["url", "b64_json"] | None
+    size: str | None
+    user: str | None
+    imageConfig: dict[str, object] | None
 
 
 class ImageEditRequestParams(ImageEditOptionalRequestParams, total=False):
@@ -32,4 +34,13 @@ class ImageEditRequestParams(ImageEditOptionalRequestParams, total=False):
 
     image: FileTypes
     prompt: str
-    model: Optional[str]
+    model: str | None
+
+
+IMAGE_CONFIG_FIELDS: Final = ("imageConfig", "image_config")
+
+
+@dataclass(frozen=True, slots=True)
+class UnsupportedImageParam:
+    param: str
+    reason: str

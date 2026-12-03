@@ -3,113 +3,101 @@ Helper util for handling anthropic-specific cost calculation
 - e.g.: prompt caching
 """
 
+from collections.abc import Mapping
 from typing import TYPE_CHECKING, Final, Optional
 
-from pydantic import BaseModel, ValidationError
+from pydantic import TypeAdapter, ValidationError
+from typing_extensions import ReadOnly, TypedDict
 
+import litellm
+from litellm.litellm_core_utils.llm_cost_calc.pricing_bridge import price_model
 from litellm.litellm_core_utils.llm_cost_calc.utils import (
-    _get_token_base_cost,
-    _get_web_search_requests,
-    _parse_prompt_tokens_details,
-    calculate_cache_writing_cost,
     generic_cost_per_token,
+    get_provider_specific_geo_multiplier,
+    get_provider_specific_speed_multiplier,
+    get_web_search_requests_from_usage,
 )
+from litellm.types.llms.base import LiteLLMBaseModel
 
 if TYPE_CHECKING:
     from litellm.types.utils import ModelInfo, Usage
-import litellm
 
 
-def _compute_cache_only_cost(model_info: "ModelInfo", usage: "Usage", service_tier: str | None = None) -> float:
+# https://platform.claude.com/docs/en/build-with-claude/refusals-and-fallback#how-refusals-are-billed
+_REFUSAL_CATEGORIES_BILLED_BEFORE_OUTPUT: Final = frozenset({"bio", "frontier_llm", "reasoning_extraction"})
+
+
+class _RefusalStopDetails(TypedDict, total=False):
+    category: ReadOnly[object]
+
+
+_REFUSAL_STOP_DETAILS: Final[TypeAdapter[_RefusalStopDetails]] = TypeAdapter(_RefusalStopDetails)
+
+
+def is_unbilled_refusal(message: Mapping[str, object], output_tokens: int) -> bool:
+    """Whether Anthropic bills nothing for ``message``: a refusal before any output, outside the categories it bills.
+
+    ``message`` carries the Messages API ``stop_reason`` and ``stop_details``, and ``output_tokens`` is what its usage
+    reports. A refusal after partial output is billed, so any output token keeps the charge."""
+    if message.get("stop_reason") != "refusal" or output_tokens > 0:
+        return False
+    try:
+        category: Final = _REFUSAL_STOP_DETAILS.validate_python(message.get("stop_details")).get("category")
+    except ValidationError:
+        return True
+    return not (isinstance(category, str) and category in _REFUSAL_CATEGORIES_BILLED_BEFORE_OUTPUT)
+
+
+def cost_per_token(
+    model: str, usage: "Usage", service_tier: str | None = None, model_info: "ModelInfo | None" = None
+) -> tuple[float, float]:
     """
-    Return only the cache-related portion of the prompt cost (cache read + cache write).
+    Prompt and completion cost of ``usage`` on an Anthropic model, with the speed and geo uplifts its row carries.
 
-    These costs must NOT be scaled by geo/speed multipliers because the old
-    explicit ``fast/`` model entries carried unchanged cache rates while
-    multiplying only the regular input/output token costs.
+    ``model`` is the model name without provider prefix, ``service_tier`` the tier the response was served at and
+    ``model_info`` the deployment's effective prices when they override the public rates.
     """
-    if usage.prompt_tokens_details is None:
-        return 0.0
-
-    prompt_tokens_details: Final = _parse_prompt_tokens_details(usage)
-    (
-        _,
-        _,
-        cache_creation_cost,
-        cache_creation_cost_above_1hr,
-        cache_read_cost,
-    ) = _get_token_base_cost(model_info=model_info, usage=usage, service_tier=service_tier)
-
-    cache_cost = float(prompt_tokens_details["cache_hit_tokens"]) * cache_read_cost
-
-    if (
-        prompt_tokens_details["cache_creation_tokens"]
-        or prompt_tokens_details["cache_creation_token_details"] is not None
-    ):
-        cache_cost += calculate_cache_writing_cost(
-            cache_creation_tokens=prompt_tokens_details["cache_creation_tokens"],
-            cache_creation_token_details=prompt_tokens_details["cache_creation_token_details"],
-            cache_creation_cost_above_1hr=cache_creation_cost_above_1hr,
-            cache_creation_cost=cache_creation_cost,
-        )
-
-    return cache_cost
+    priced: Final = price_model(
+        model=model, provider="anthropic", usage=usage, service_tier=service_tier, row=model_info
+    )
+    if priced is not None:
+        return priced
+    return _python_cost_per_token(model, usage, service_tier, model_info)
 
 
-def cost_per_token(model: str, usage: "Usage", service_tier: str | None = None) -> tuple[float, float]:
-    """
-    Calculates the cost per token for a given model, prompt tokens, and completion tokens.
-
-    Input:
-        - model: str, the model name without provider prefix
-        - usage: LiteLLM Usage block, containing anthropic caching information
-        - service_tier: the service tier the request was served at (e.g. "priority"),
-          read from the Anthropic response usage and used to select tier-specific pricing
-
-    Returns:
-        Tuple[float, float] - prompt_cost_in_usd, completion_cost_in_usd
-    """
+def _python_cost_per_token(
+    model: str, usage: "Usage", service_tier: str | None, model_info: "ModelInfo | None"
+) -> tuple[float, float]:
+    """Main's pricing, for a call the Rust core leaves to Python."""
     prompt_cost, completion_cost = generic_cost_per_token(
         model=model,
         usage=usage,
         custom_llm_provider="anthropic",
         service_tier=service_tier,
+        model_info=model_info,
     )
-
-    # Apply provider_specific_entry multipliers for geo/speed routing
     try:
-        model_info: Final = litellm.get_model_info(model=model, custom_llm_provider="anthropic")
-        provider_specific_entry: Final[dict] = model_info.get("provider_specific_entry") or {}
-
-        multiplier = 1.0
-        if (
-            hasattr(usage, "inference_geo")
-            and usage.inference_geo
-            and usage.inference_geo.lower() not in ["global", "not_available"]
-        ):
-            multiplier *= provider_specific_entry.get(usage.inference_geo.lower(), 1.0)
-        if hasattr(usage, "speed") and usage.speed == "fast":
-            multiplier *= provider_specific_entry.get("fast", 1.0)
-
-        if multiplier != 1.0:
-            cache_cost: Final = _compute_cache_only_cost(model_info=model_info, usage=usage, service_tier=service_tier)
-            prompt_cost = (prompt_cost - cache_cost) * multiplier + cache_cost
-            completion_cost *= multiplier
-    except Exception:
-        pass
-
-    return prompt_cost, completion_cost
+        effective_info: Final = (
+            model_info
+            if model_info is not None
+            else litellm.get_model_info(model=model, custom_llm_provider="anthropic")
+        )
+        geo: Final = get_provider_specific_geo_multiplier(model_info=effective_info, usage=usage)
+        speed: Final = get_provider_specific_speed_multiplier(model_info=effective_info, usage=usage)
+    except Exception:  # noqa: BLE001  # copied from main: an unreadable uplift prices the call without either uplift
+        return prompt_cost, completion_cost
+    return prompt_cost * speed * geo, completion_cost * speed * geo
 
 
-class _AnthropicServerToolUseProbe(BaseModel):
+class _AnthropicServerToolUseProbe(LiteLLMBaseModel):
     web_search_requests: int | None = None
 
 
-class _AnthropicUsageProbe(BaseModel):
+class _AnthropicUsageProbe(LiteLLMBaseModel):
     server_tool_use: _AnthropicServerToolUseProbe | None = None
 
 
-class _AnthropicResponseProbe(BaseModel):
+class _AnthropicResponseProbe(LiteLLMBaseModel):
     usage: _AnthropicUsageProbe | None = None
 
 
@@ -144,7 +132,7 @@ def get_cost_for_anthropic_web_search(
 
     if usage is None:
         return 0.0
-    web_search_requests: Final = _get_web_search_requests(getattr(usage, "server_tool_use", None))
+    web_search_requests: Final = get_web_search_requests_from_usage(usage)
     if web_search_requests is None:
         return 0.0
 

@@ -9,6 +9,7 @@ import httpx
 from openai import AsyncOpenAI, OpenAI
 
 from litellm.llms.azure.azure import AsyncAzureOpenAI, AzureOpenAI
+from litellm.llms.openai.common_utils import asend_create_without_duplicates, send_create_without_duplicates
 from litellm.types.llms.openai import (
     CancelBatchRequest,
     CreateBatchRequest,
@@ -36,7 +37,9 @@ class AzureBatchesAPI(BaseAzureLLM):
         create_batch_data: CreateBatchRequest,
         azure_client: AsyncAzureOpenAI | AsyncOpenAI,
     ) -> LiteLLMBatch:
-        response: Final = await azure_client.batches.create(**create_batch_data)  # type: ignore[arg-type]
+        response: Final = await asend_create_without_duplicates(
+            azure_client, create_batch_data, lambda client, request: client.batches.create(**request)
+        )
         return LiteLLMBatch.model_validate(response.model_dump())
 
     def create_batch(
@@ -49,7 +52,7 @@ class AzureBatchesAPI(BaseAzureLLM):
         timeout: float | httpx.Timeout,
         max_retries: int | None,
         client: AzureOpenAI | AsyncAzureOpenAI | OpenAI | AsyncOpenAI | None = None,
-        litellm_params: dict | None = None,
+        litellm_params: dict[str, object] | None = None,
     ) -> LiteLLMBatch | Coroutine[object, object, LiteLLMBatch]:
         azure_client: AzureOpenAI | AsyncAzureOpenAI | OpenAI | AsyncOpenAI | None = self.get_azure_openai_client(
             api_key=api_key,
@@ -69,10 +72,12 @@ class AzureBatchesAPI(BaseAzureLLM):
                 raise ValueError(
                     "OpenAI client is not an instance of AsyncOpenAI. Make sure you passed an AsyncOpenAI client."
                 )
-            return self.acreate_batch(  # type: ignore
-                create_batch_data=create_batch_data, azure_client=azure_client
-            )
-        response = cast(AzureOpenAI | OpenAI, azure_client).batches.create(**create_batch_data)  # type: ignore[arg-type]
+            return self.acreate_batch(create_batch_data=create_batch_data, azure_client=azure_client)
+        response: Final = send_create_without_duplicates(
+            cast(AzureOpenAI | OpenAI, azure_client),
+            create_batch_data,
+            lambda client, request: client.batches.create(**request),
+        )
         return LiteLLMBatch.model_validate(response.model_dump())
 
     async def aretrieve_batch(
@@ -80,7 +85,7 @@ class AzureBatchesAPI(BaseAzureLLM):
         retrieve_batch_data: RetrieveBatchRequest,
         client: AsyncAzureOpenAI | AsyncOpenAI,
     ) -> LiteLLMBatch:
-        response: Final = await client.batches.retrieve(**retrieve_batch_data)  # type: ignore[arg-type]
+        response: Final = await client.batches.retrieve(**retrieve_batch_data)
         return LiteLLMBatch.model_validate(response.model_dump())
 
     def retrieve_batch(
@@ -93,7 +98,7 @@ class AzureBatchesAPI(BaseAzureLLM):
         timeout: float | httpx.Timeout,
         max_retries: int | None,
         client: AzureOpenAI | AsyncAzureOpenAI | OpenAI | AsyncOpenAI | None = None,
-        litellm_params: dict | None = None,
+        litellm_params: dict[str, object] | None = None,
     ):
         azure_client: AzureOpenAI | AsyncAzureOpenAI | OpenAI | AsyncOpenAI | None = self.get_azure_openai_client(
             api_key=api_key,
@@ -113,9 +118,7 @@ class AzureBatchesAPI(BaseAzureLLM):
                 raise ValueError(
                     "OpenAI client is not an instance of AsyncOpenAI. Make sure you passed an AsyncOpenAI client."
                 )
-            return self.aretrieve_batch(  # type: ignore
-                retrieve_batch_data=retrieve_batch_data, client=azure_client
-            )
+            return self.aretrieve_batch(retrieve_batch_data=retrieve_batch_data, client=azure_client)
         response: Final = cast(AzureOpenAI | OpenAI, azure_client).batches.retrieve(**retrieve_batch_data)
         return LiteLLMBatch.model_validate(response.model_dump())
 
@@ -137,7 +140,7 @@ class AzureBatchesAPI(BaseAzureLLM):
         timeout: float | httpx.Timeout,
         max_retries: int | None,
         client: AzureOpenAI | AsyncAzureOpenAI | OpenAI | AsyncOpenAI | None = None,
-        litellm_params: dict | None = None,
+        litellm_params: dict[str, object] | None = None,
     ):
         azure_client: AzureOpenAI | AsyncAzureOpenAI | OpenAI | AsyncOpenAI | None = self.get_azure_openai_client(
             api_key=api_key,
@@ -157,9 +160,7 @@ class AzureBatchesAPI(BaseAzureLLM):
                 raise ValueError(
                     "Azure client is not an instance of AsyncAzureOpenAI or AsyncOpenAI. Make sure you passed an async client."
                 )
-            return self.acancel_batch(  # type: ignore
-                cancel_batch_data=cancel_batch_data, client=azure_client
-            )
+            return self.acancel_batch(cancel_batch_data=cancel_batch_data, client=azure_client)
 
         # At this point, azure_client is guaranteed to be a sync client
         if not isinstance(azure_client, (AzureOpenAI, OpenAI)):
@@ -175,7 +176,7 @@ class AzureBatchesAPI(BaseAzureLLM):
         after: str | None = None,
         limit: int | None = None,
     ):
-        response: Final = await client.batches.list(after=after, limit=limit)  # type: ignore
+        response: Final = await client.batches.list(after=after, limit=limit)
         return response
 
     def list_batches(
@@ -189,7 +190,7 @@ class AzureBatchesAPI(BaseAzureLLM):
         after: str | None = None,
         limit: int | None = None,
         client: AzureOpenAI | AsyncAzureOpenAI | OpenAI | AsyncOpenAI | None = None,
-        litellm_params: dict | None = None,
+        litellm_params: dict[str, object] | None = None,
     ):
         azure_client: AzureOpenAI | AsyncAzureOpenAI | OpenAI | AsyncOpenAI | None = self.get_azure_openai_client(
             api_key=api_key,
@@ -209,8 +210,6 @@ class AzureBatchesAPI(BaseAzureLLM):
                 raise ValueError(
                     "OpenAI client is not an instance of AsyncOpenAI. Make sure you passed an AsyncOpenAI client."
                 )
-            return self.alist_batches(  # type: ignore
-                client=azure_client, after=after, limit=limit
-            )
-        response: Final = azure_client.batches.list(after=after, limit=limit)  # type: ignore
+            return self.alist_batches(client=azure_client, after=after, limit=limit)
+        response: Final = azure_client.batches.list(after=after, limit=limit)
         return response

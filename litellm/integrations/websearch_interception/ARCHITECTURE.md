@@ -70,7 +70,7 @@ Claude Code (Anthropic's official CLI) sends web search requests using Anthropic
 
 Native tools are converted to LiteLLM standard format **before** sending to the provider:
 
-1. **Conversion Point** (`litellm/llms/anthropic/experimental_pass_through/messages/handler.py`):
+1. **Conversion Point** (`litellm/llms/anthropic/messages/native/handler.py`):
    - In `anthropic_messages()` function (lines 60-127)
    - Runs BEFORE the API request is made
    - Detects native web search tools using `is_web_search_tool()`
@@ -204,6 +204,62 @@ response = await litellm.messages.acreate(
     max_tokens=1024,
 )
 ```
+
+---
+
+## Loop Ceiling
+
+One intercepted request can chain several follow-up model calls, since the model often searches again after
+reading the first set of results. `max_agentic_loops` caps how many rounds of searching one turn runs, and it
+defaults to 3. A round runs every search the model asked for in one response, so one round can run more than one
+search. LiteLLM also breaks the loop early when the model asks for the exact same tool call twice in a row.
+
+Set the ceiling on the feature, which the interceptor applies to `/v1/messages` requests:
+
+```yaml
+litellm_settings:
+  websearch_interception_params:
+    enabled_providers: ["bedrock"]
+    max_agentic_loops: 5
+```
+
+Or per deployment, which wins over the feature-level setting and is the only one `/v1/chat/completions` and
+`/v1/responses` read:
+
+```yaml
+model_list:
+  - model_name: claude-sonnet-4-5
+    litellm_params:
+      model: bedrock/us.anthropic.claude-sonnet-4-5-20250929-v1:0
+      max_agentic_loops: 5
+```
+
+Clients cannot set it. `max_agentic_loops` is on the proxy's untrusted-field list, so a request body that
+carries it is ignored and one request can never drive an unbounded number of upstream model calls.
+
+Both places are validated at config load, and a value that is not an integer of at least 1 stops the proxy
+from starting rather than surfacing later. The per-deployment one is checked while the model list is read,
+not on `LiteLLM_Params`, because the proxy builds its router with `ignore_invalid_deployments=True` and a
+validator down there would drop the deployment silently instead of refusing to start.
+
+When the model asks for one more search at the ceiling on Anthropic, Azure AI, Gemini, OpenAI or Vertex AI,
+the interceptor answers that search with a `max_uses_exceeded` result and makes one last model call without the
+search tool, so the turn ends with an answer built from the results it already has. A `tool_choice` that forces
+some tool (`"required"`, `{"type": "any"}`, or `allowed_tools` in required mode) is relaxed to auto on that call,
+so the model is never pushed into a client tool instead of answering. A choice that names one client tool stays.
+
+Every other case ends the turn at the ceiling. That covers Bedrock, which was not checked live to answer once
+the search tool is gone, and a last call that still asks for a search. The client gets the last response back with the
+internal `litellm_web_search` call removed and a normal stop reason. The client never declared that tool, so
+leaving the call in would hand it a tool call it has no way to answer. Where the refused call was the only
+block left, the turn comes back with no text in it at all.
+
+Non-streaming is not a limitation on the client here, because a client that asked for a stream gets the same
+treatment. Interception converts an intercepted `stream=True` request to non-streaming before the loop runs and
+rebuilds the SSE stream from the finalized turn afterwards, so the ceiling is always reached on a response the
+client has not seen yet. `AgenticStreamingIterator` is the one caller that reaches the loop with its events
+already on the wire, and it keeps raising, because a finalized turn would arrive there as a second message
+rather than as a replacement.
 
 ---
 

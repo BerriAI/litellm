@@ -1,52 +1,86 @@
 import json
-from typing import Any, Final
+from collections.abc import Iterator, Mapping
+from typing import TYPE_CHECKING, Final
 
 import httpx
+from pydantic import TypeAdapter
 
 import litellm
 from litellm.anthropic_beta_headers_manager import (
     update_headers_with_filtered_beta,
 )
+from litellm.litellm_core_utils.get_litellm_params import stored_control_options
 from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObject
+from litellm.litellm_core_utils.url_utils import join_api_base
+from litellm.llms.base_llm import base_model_iterator
 from litellm.llms.custom_httpx.http_handler import (
     AsyncHTTPHandler,
     HTTPHandler,
-    _get_httpx_client,
     get_async_httpx_client,
+    get_httpx_client,
 )
+from litellm.types.llms.openai import AllMessageValues
 from litellm.types.utils import ModelResponse
 from litellm.utils import CustomStreamWrapper
 
-from ..base_aws_llm import BaseAWSLLM, Credentials
-from ..common_utils import BedrockError, _get_all_bedrock_regions
-from .invoke_handler import AWSEventStreamDecoder, MockResponseIterator, make_call
+from ..base_aws_llm import BaseAWSLLM, Credentials, bedrock_bearer_token, pop_aws_auth_params, run_aws_signing
+from ..common_utils import (
+    BEDROCK_RUNTIME_OPENAI_CHAT_ROUTE_SUFFIXES,
+    BEDROCK_RUNTIME_OPENAI_RESPONSES_ROUTE_SUFFIXES,
+    BedrockError,
+    error_response_text,
+    get_all_bedrock_regions,
+    strip_bedrock_runtime_route_suffix,
+)
+from .invoke_handler import AWSEventStreamDecoder, make_call
+
+if TYPE_CHECKING:
+    from botocore.awsrequest import HTTPHeaders
+
+_REQUEST_IDENTITY: Final = TypeAdapter(Mapping[str, object])
 
 
 def make_sync_call(
     client: HTTPHandler | None,
     api_base: str,
-    headers: dict,
+    headers: "HTTPHeaders | Mapping[str, str]",
     data: str,
     model: str,
-    messages: list,
+    messages: list[AllMessageValues],
     logging_obj: LiteLLMLoggingObject,
     json_mode: bool | None = False,
     fake_stream: bool = False,
     stream_chunk_size: int | None = None,
-):
+    timeout: float | httpx.Timeout | None = None,
+    optional_params: Mapping[str, object] | None = None,
+) -> tuple[base_model_iterator.MockResponseIterator | Iterator[object], httpx.Headers]:
     if client is None:
-        client = _get_httpx_client()  # Create a new client if none provided
+        client = get_httpx_client()  # Create a new client if none provided
 
-    response: Final = client.post(
-        api_base,
-        headers=headers,
-        data=data,
-        stream=not fake_stream,
-        logging_obj=logging_obj,
-    )
+    try:
+        response: Final = client.post(
+            api_base,
+            headers=headers,
+            data=data,
+            stream=not fake_stream,
+            logging_obj=logging_obj,
+            timeout=timeout,
+        )
+    except httpx.HTTPStatusError as err:
+        raise BedrockError(
+            status_code=err.response.status_code,
+            message=error_response_text(err.response),
+            headers=err.response.headers,
+            response=err.response,
+        ) from err
 
     if response.status_code != 200:
-        raise BedrockError(status_code=response.status_code, message=str(response.read()))
+        raise BedrockError(
+            status_code=response.status_code,
+            message=str(response.read()),
+            headers=response.headers,
+            response=response,
+        )
 
     if fake_stream:
         model_response: Final[ModelResponse] = litellm.AmazonConverseConfig()._transform_response(
@@ -55,16 +89,21 @@ def make_sync_call(
             model_response=litellm.ModelResponse(),
             stream=True,
             logging_obj=logging_obj,
-            optional_params={},
+            optional_params=dict(optional_params or {}),
             api_key="",
             data=data,
             messages=messages,
             encoding=litellm.encoding,
-        )  # type: ignore
-        completion_stream: Any = MockResponseIterator(model_response=model_response, json_mode=json_mode)
+            json_mode=json_mode,
+        )
+        completion_stream: base_model_iterator.MockResponseIterator | Iterator[object] = (
+            base_model_iterator.MockResponseIterator(model_response=model_response)
+        )
     else:
         decoder: Final = AWSEventStreamDecoder(model=model, json_mode=json_mode)
-        completion_stream = decoder.iter_bytes(response.iter_bytes(chunk_size=stream_chunk_size))
+        completion_stream = decoder.iter_bytes(
+            response.iter_bytes(chunk_size=stream_chunk_size), response_headers=response.headers
+        )
 
     # LOGGING
     logging_obj.post_call(
@@ -74,7 +113,7 @@ def make_sync_call(
         additional_args={"complete_input_dict": data},
     )
 
-    return completion_stream
+    return completion_stream, response.headers
 
 
 class BedrockConverseLLM(BaseAWSLLM):
@@ -84,18 +123,18 @@ class BedrockConverseLLM(BaseAWSLLM):
     async def async_streaming(
         self,
         model: str,
-        messages: list,
+        messages: list[AllMessageValues],
         api_base: str,
         model_response: ModelResponse,
         timeout: float | httpx.Timeout | None,
-        encoding,
-        logging_obj,
-        stream,
-        optional_params: dict,
+        encoding: object,
+        logging_obj: LiteLLMLoggingObject,
+        stream: object,
+        optional_params: dict[str, object],
         litellm_params: dict,
-        credentials: Credentials,
-        logger_fn=None,
-        headers={},
+        credentials: Credentials | None,
+        logger_fn: object = None,
+        headers: dict[str, object] = {},
         client: AsyncHTTPHandler | None = None,
         fake_stream: bool = False,
         json_mode: bool | None = False,
@@ -111,7 +150,8 @@ class BedrockConverseLLM(BaseAWSLLM):
         )
         data: Final = json.dumps(request_data)
 
-        prepped: Final = self.get_request_headers(
+        prepped: Final = await run_aws_signing(
+            self.get_request_headers,
             credentials=credentials,
             aws_region_name=litellm_params.get("aws_region_name") or "us-west-2",
             extra_headers=headers,
@@ -132,7 +172,7 @@ class BedrockConverseLLM(BaseAWSLLM):
             },
         )
 
-        completion_stream: Final = await make_call(
+        completion_stream, response_headers = await make_call(
             client=client,
             api_base=api_base,
             headers=dict(prepped.headers),
@@ -143,32 +183,36 @@ class BedrockConverseLLM(BaseAWSLLM):
             fake_stream=fake_stream,
             json_mode=json_mode,
             stream_chunk_size=stream_chunk_size,
+            timeout=timeout,
+            optional_params=optional_params,
         )
         streaming_response: Final = CustomStreamWrapper(
             completion_stream=completion_stream,
             model=model,
             custom_llm_provider="bedrock",
             logging_obj=logging_obj,
+            _response_headers=response_headers,
         )
         return streaming_response
 
     async def async_completion(
         self,
         model: str,
-        messages: list,
+        messages: list[AllMessageValues],
         api_base: str,
         model_response: ModelResponse,
         timeout: float | httpx.Timeout | None,
-        encoding,
+        encoding: object,
         logging_obj: LiteLLMLoggingObject,
-        stream,
-        optional_params: dict,
+        stream: object,
+        optional_params: dict[str, object],
         litellm_params: dict,
-        credentials: Credentials,
-        logger_fn=None,
-        headers: dict = {},
+        credentials: Credentials | None,
+        logger_fn: object = None,
+        headers: dict[str, object] = {},
         client: AsyncHTTPHandler | None = None,
         api_key: str | None = None,
+        skip_pre_call_logging: bool = False,
     ) -> ModelResponse | CustomStreamWrapper:
         request_data: Final = await litellm.AmazonConverseConfig()._async_transform_request(
             model=model,
@@ -179,7 +223,8 @@ class BedrockConverseLLM(BaseAWSLLM):
         )
         data: Final = json.dumps(request_data)
 
-        prepped: Final = self.get_request_headers(
+        prepped: Final = await run_aws_signing(
+            self.get_request_headers,
             credentials=credentials,
             aws_region_name=litellm_params.get("aws_region_name") or "us-west-2",
             extra_headers=headers,
@@ -190,15 +235,19 @@ class BedrockConverseLLM(BaseAWSLLM):
         )
 
         ## LOGGING
-        logging_obj.pre_call(
-            input=messages,
-            api_key="",
-            additional_args={
-                "complete_input_dict": data,
-                "api_base": api_base,
-                "headers": prepped.headers,
-            },
-        )
+        # The Rust path already logged this request's pre_call before handing
+        # it here, and it only declines before the provider is called, so this
+        # is the same attempt continuing rather than a second one.
+        if not skip_pre_call_logging:
+            logging_obj.pre_call(
+                input=messages,
+                api_key="",
+                additional_args={
+                    "complete_input_dict": data,
+                    "api_base": api_base,
+                    "headers": prepped.headers,
+                },
+            )
 
         headers = dict(prepped.headers)
         if client is None or not isinstance(client, AsyncHTTPHandler):
@@ -209,7 +258,7 @@ class BedrockConverseLLM(BaseAWSLLM):
                 _params["timeout"] = timeout
             client = get_async_httpx_client(params=_params, llm_provider=litellm.LlmProviders.BEDROCK)
         else:
-            client = client  # type: ignore
+            client = client
 
         try:
             response: Final = await client.post(
@@ -217,15 +266,20 @@ class BedrockConverseLLM(BaseAWSLLM):
                 headers=headers,
                 data=data,
                 logging_obj=logging_obj,
-            )  # type: ignore
+            )
             response.raise_for_status()
         except httpx.HTTPStatusError as err:
             error_code: Final = err.response.status_code
-            raise BedrockError(status_code=error_code, message=err.response.text)
+            raise BedrockError(
+                status_code=error_code,
+                message=error_response_text(err.response),
+                headers=err.response.headers,
+                response=err.response,
+            )
         except httpx.TimeoutException:
             raise BedrockError(status_code=408, message="Timeout error occurred.")
 
-        return litellm.AmazonConverseConfig()._transform_response(
+        transformed_response: Final = litellm.AmazonConverseConfig()._transform_response(
             model=model,
             response=response,
             model_response=model_response,
@@ -237,31 +291,33 @@ class BedrockConverseLLM(BaseAWSLLM):
             optional_params=optional_params,
             encoding=encoding,
         )
+        transformed_response.set_provider_response_headers(response.headers)
+        return transformed_response
 
     def completion(
         self,
         model: str,
-        messages: list,
+        messages: list[AllMessageValues],
         api_base: str | None,
-        custom_prompt_dict: dict,
+        custom_prompt_dict: Mapping[str, object],
         model_response: ModelResponse,
-        encoding,
+        encoding: object,
         logging_obj: LiteLLMLoggingObject,
         optional_params: dict,
         acompletion: bool,
         timeout: float | httpx.Timeout | None,
-        litellm_params: dict,
-        logger_fn=None,
-        extra_headers: dict | None = None,
+        litellm_params: dict[str, object],
+        logger_fn: object = None,
+        extra_headers: dict[str, object] | None = None,
         client: AsyncHTTPHandler | HTTPHandler | None = None,
         api_key: str | None = None,
     ):
         ## SETUP ##
-        stream: Final = optional_params.pop("stream", None)
-        stream_chunk_size: Final = optional_params.pop("stream_chunk_size", None)
+        stream: Final = optional_params.pop("stream", None) is True
+        stream_chunk_size: Final = stored_control_options(litellm_params).stream_chunk_size if stream else None
         unencoded_model_id: Final = optional_params.pop("model_id", None)
-        fake_stream = optional_params.pop("fake_stream", False)
-        json_mode: Final = optional_params.get("json_mode", False)
+        requested_fake_stream: Final = optional_params.pop("fake_stream", False) is True
+        json_mode: Final = optional_params.get("json_mode") is True
         if unencoded_model_id is not None:
             modelId = self.encode_model_id(model_id=unencoded_model_id)
         else:
@@ -276,7 +332,7 @@ class BedrockConverseLLM(BaseAWSLLM):
             # and capture it so it can be used as aws_region_name below.
             _region_from_model: str | None = None
             _potential_region: Final = _stripped.split("/", 1)[0]
-            if _potential_region in _get_all_bedrock_regions() and "/" in _stripped:
+            if _potential_region in get_all_bedrock_regions() and "/" in _stripped:
                 _region_from_model = _potential_region
                 _stripped = _stripped.split("/", 1)[1]
                 _model_for_id = _stripped
@@ -289,8 +345,8 @@ class BedrockConverseLLM(BaseAWSLLM):
             if _region_from_model is not None and "aws_region_name" not in optional_params:
                 optional_params["aws_region_name"] = _region_from_model
 
-        fake_stream = litellm.AmazonConverseConfig().should_fake_stream(
-            fake_stream=fake_stream,
+        fake_stream: Final = litellm.AmazonConverseConfig().should_fake_stream(
+            fake_stream=requested_fake_stream,
             model=model,
             stream=stream,
             custom_llm_provider="bedrock",
@@ -303,49 +359,38 @@ class BedrockConverseLLM(BaseAWSLLM):
             model_id=unencoded_model_id,
         )
 
-        ## CREDENTIALS ##
-        # pop aws_secret_access_key, aws_access_key_id, aws_region_name from kwargs, since completion calls fail with them
-        aws_secret_access_key: Final = optional_params.pop("aws_secret_access_key", None)
-        aws_access_key_id: Final = optional_params.pop("aws_access_key_id", None)
-        aws_session_token: Final = optional_params.pop("aws_session_token", None)
-        aws_role_name: Final = optional_params.pop("aws_role_name", None)
-        aws_session_name: Final = optional_params.pop("aws_session_name", None)
-        aws_profile_name: Final = optional_params.pop("aws_profile_name", None)
-        aws_bedrock_runtime_endpoint: Final = optional_params.pop(
-            "aws_bedrock_runtime_endpoint", None
-        )  # https://bedrock-runtime.{region_name}.amazonaws.com
-        aws_web_identity_token: Final = optional_params.pop("aws_web_identity_token", None)
-        aws_sts_endpoint: Final = optional_params.pop("aws_sts_endpoint", None)
-        aws_external_id: Final = optional_params.pop("aws_external_id", None)
+        auth_params: Final = pop_aws_auth_params(optional_params)
+        aws_bedrock_runtime_endpoint: Final = optional_params.pop("aws_bedrock_runtime_endpoint", None)
         optional_params.pop("aws_region_name", None)
 
         litellm_params["aws_region_name"] = aws_region_name  # [DO NOT DELETE] important for async calls
 
-        credentials: Final[Credentials] = self.get_credentials(
-            aws_access_key_id=aws_access_key_id,
-            aws_secret_access_key=aws_secret_access_key,
-            aws_session_token=aws_session_token,
-            aws_region_name=aws_region_name,
-            aws_session_name=aws_session_name,
-            aws_profile_name=aws_profile_name,
-            aws_role_name=aws_role_name,
-            aws_web_identity_token=aws_web_identity_token,
-            aws_sts_endpoint=aws_sts_endpoint,
-            aws_external_id=aws_external_id,
+        credentials: Final[Credentials | None] = (
+            None
+            if bedrock_bearer_token(api_key) is not None
+            else self.resolve_credentials(
+                auth_params, aws_region_name, _REQUEST_IDENTITY.validate_python(litellm_params)
+            )
         )
 
         ### SET RUNTIME ENDPOINT ###
-        endpoint_url, proxy_endpoint_url = self.get_runtime_endpoint(
+        _, runtime_url = self.get_runtime_endpoint(
             api_base=api_base,
             aws_bedrock_runtime_endpoint=aws_bedrock_runtime_endpoint,
             aws_region_name=aws_region_name,
         )
-        if (stream is not None and stream is True) and not fake_stream:
-            endpoint_url = f"{endpoint_url}/model/{modelId}/converse-stream"
-            proxy_endpoint_url = f"{proxy_endpoint_url}/model/{modelId}/converse-stream"
-        else:
-            endpoint_url = f"{endpoint_url}/model/{modelId}/converse"
-            proxy_endpoint_url = f"{proxy_endpoint_url}/model/{modelId}/converse"
+        converse_route: Final = "converse-stream" if stream and not fake_stream else "converse"
+        proxy_endpoint_url: Final = join_api_base(
+            strip_bedrock_runtime_route_suffix(
+                runtime_url,
+                (
+                    *BEDROCK_RUNTIME_OPENAI_CHAT_ROUTE_SUFFIXES,
+                    *BEDROCK_RUNTIME_OPENAI_RESPONSES_ROUTE_SUFFIXES,
+                    "/openai/v1",
+                ),
+            ),
+            f"model/{modelId}/{converse_route}",
+        )
 
         ## COMPLETION CALL
         headers = {"Content-Type": "application/json"}
@@ -354,6 +399,7 @@ class BedrockConverseLLM(BaseAWSLLM):
 
         # Filter beta headers in HTTP headers before making the request
         headers = update_headers_with_filtered_beta(headers=headers, provider="bedrock_converse")
+
         ### ROUTING (ASYNC, STREAMING, SYNC)
         if acompletion:
             if isinstance(client, HTTPHandler):
@@ -378,7 +424,7 @@ class BedrockConverseLLM(BaseAWSLLM):
                     credentials=credentials,
                     api_key=api_key,
                     stream_chunk_size=stream_chunk_size,
-                )  # type: ignore
+                )
             ### ASYNC COMPLETION
             return self.async_completion(
                 model=model,
@@ -388,7 +434,7 @@ class BedrockConverseLLM(BaseAWSLLM):
                 encoding=encoding,
                 logging_obj=logging_obj,
                 optional_params=optional_params,
-                stream=stream,  # type: ignore
+                stream=stream,
                 litellm_params=litellm_params,
                 logger_fn=logger_fn,
                 headers=headers,
@@ -396,7 +442,7 @@ class BedrockConverseLLM(BaseAWSLLM):
                 client=client,
                 credentials=credentials,
                 api_key=api_key,
-            )  # type: ignore
+            )
 
         ## TRANSFORMATION ##
 
@@ -435,15 +481,15 @@ class BedrockConverseLLM(BaseAWSLLM):
                 if isinstance(timeout, float) or isinstance(timeout, int):
                     timeout = httpx.Timeout(timeout)
                 _params["timeout"] = timeout
-            client = _get_httpx_client(_params)  # type: ignore
+            client = get_httpx_client(_params)
         else:
             client = client
 
-        if stream is not None and stream is True:
-            completion_stream: Final = make_sync_call(
+        if stream:
+            completion_stream, response_headers = make_sync_call(
                 client=(client if client is not None and isinstance(client, HTTPHandler) else None),
                 api_base=proxy_endpoint_url,
-                headers=prepped.headers,  # type: ignore
+                headers=prepped.headers,
                 data=data,
                 model=model,
                 messages=messages,
@@ -451,12 +497,15 @@ class BedrockConverseLLM(BaseAWSLLM):
                 json_mode=json_mode,
                 fake_stream=fake_stream,
                 stream_chunk_size=stream_chunk_size,
+                timeout=timeout,
+                optional_params=optional_params,
             )
             streaming_response: Final = CustomStreamWrapper(
                 completion_stream=completion_stream,
                 model=model,
                 custom_llm_provider="bedrock",
                 logging_obj=logging_obj,
+                _response_headers=response_headers,
             )
 
             return streaming_response
@@ -469,19 +518,24 @@ class BedrockConverseLLM(BaseAWSLLM):
                 headers=prepped.headers,
                 data=data,
                 logging_obj=logging_obj,
-            )  # type: ignore
+            )
             response.raise_for_status()
         except httpx.HTTPStatusError as err:
             error_code: Final = err.response.status_code
-            raise BedrockError(status_code=error_code, message=err.response.text)
+            raise BedrockError(
+                status_code=error_code,
+                message=error_response_text(err.response),
+                headers=err.response.headers,
+                response=err.response,
+            )
         except httpx.TimeoutException:
             raise BedrockError(status_code=408, message="Timeout error occurred.")
 
-        return litellm.AmazonConverseConfig()._transform_response(
+        sync_transformed_response: Final = litellm.AmazonConverseConfig()._transform_response(
             model=model,
             response=response,
             model_response=model_response,
-            stream=stream if isinstance(stream, bool) else False,
+            stream=stream,
             logging_obj=logging_obj,
             api_key="",
             data=data,
@@ -489,3 +543,5 @@ class BedrockConverseLLM(BaseAWSLLM):
             optional_params=optional_params,
             encoding=encoding,
         )
+        sync_transformed_response.set_provider_response_headers(response.headers)
+        return sync_transformed_response
