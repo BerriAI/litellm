@@ -56,9 +56,11 @@ def database() -> Iterator[str]:
         with psycopg.connect(dsn) as conn:
             conn.execute(
                 """CREATE TABLE "LiteLLM_UserTable" (user_id text PRIMARY KEY, teams text[], metadata jsonb, spend float,
-                                                      user_alias text, models text[], password_reset_required boolean);
+                                                      user_alias text, models text[], password_reset_required boolean,
+                                                      organization_id text, object_permission_id text);
                    CREATE TABLE "LiteLLM_TeamTable" (team_id text PRIMARY KEY, members_with_roles jsonb, spend float,
-                                                      models text[], blocked boolean NOT NULL DEFAULT false);
+                                                      models text[], blocked boolean NOT NULL DEFAULT false,
+                                                      organization_id text);
                    CREATE TABLE "LiteLLM_TeamMembership" (user_id text, team_id text, budget_id text, spend float,
                                                           PRIMARY KEY (user_id, team_id));"""
             )
@@ -86,7 +88,7 @@ async def test_local_qualification_pins_the_startup_digest(database: str, monkey
     monkeypatch.setenv("PROXY_BASE_URL", issuer)
     monkeypatch.setenv("LITELLM_CONNECTED_APPS_QUALIFICATION_MODE", "local")
     monkeypatch.setitem(proxy_server.general_settings, "enable_connected_apps", True)
-    monkeypatch.setattr(connected_app_oauth, "_qualification_issuer", None)
+    monkeypatch.setattr(connected_app_oauth._qualification, "issuer", None)
     async with Prisma(datasource={"url": database}) as db:
         monkeypatch.setattr(proxy_server, "prisma_client", Writer(db))
         await connected_app_oauth.initialize_local_qualification("startup-a")
@@ -136,7 +138,9 @@ def test_policy_revisions_commit_with_changes_and_ignore_spend(database: str) ->
 
 
 @pytest.mark.asyncio
-async def test_connected_primary_model_policy_reads_selected_team_and_optional_limits(database: str) -> None:
+async def test_connected_primary_model_policy_reads_selected_team_and_optional_limits(
+    database: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
     from prisma import Prisma
 
     import litellm
@@ -145,10 +149,8 @@ async def test_connected_primary_model_policy_reads_selected_team_and_optional_l
 
     with psycopg.connect(database) as conn:
         conn.execute(
-            """ALTER TABLE "LiteLLM_UserTable"
-                   ADD COLUMN organization_id text, ADD COLUMN object_permission_id text;
-               ALTER TABLE "LiteLLM_TeamTable"
-                   ADD COLUMN organization_id text, ADD COLUMN object_permission_id text,
+            """ALTER TABLE "LiteLLM_TeamTable"
+                   ADD COLUMN object_permission_id text,
                    ADD COLUMN access_group_ids text[], ADD COLUMN model_id integer, ADD COLUMN metadata jsonb;
                CREATE TABLE "LiteLLM_OrganizationTable" (
                    organization_id text, budget_id text, object_permission_id text, spend float,
@@ -201,9 +203,9 @@ async def test_connected_primary_model_policy_reads_selected_team_and_optional_l
         proxy_config = ProxyConfig()
         proxy_config.connected_startup_digest = "startup-digest"
         router = litellm.Router(model_list=[], ignore_invalid_deployments=False)
-        original_credentials = litellm.credential_list
+        monkeypatch.setattr(litellm, "credential_list", litellm.credential_list)
         try:
-            await proxy_config._reconcile_connected_registry(cast(PrismaClient, Writer(db)), router, load_models=True)
+            await proxy_config.reconcile_connected_registry(cast(PrismaClient, Writer(db)), router, load_models=True)
             assert proxy_config.loaded_connected_generation(router) == registry_generation(
                 changed.registry_generation, "startup-digest"
             )
@@ -212,7 +214,6 @@ async def test_connected_primary_model_policy_reads_selected_team_and_optional_l
             router.apply(ChangeSet(delete=("deployment",)))
             assert proxy_config.loaded_connected_generation(router) is None
         finally:
-            litellm.credential_list = original_credentials
             router.retire()
         assert changed.member is not None
         assert (changed.member.models, changed.member.rpm_limit, changed.member.max_budget, changed.member.spend) == (

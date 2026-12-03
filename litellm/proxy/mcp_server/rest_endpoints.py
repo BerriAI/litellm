@@ -1,13 +1,13 @@
 import asyncio
 import importlib
 import sys
-from collections.abc import Awaitable, Callable, Mapping, Sequence
+from collections.abc import Awaitable, Callable, Collection, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime
 from functools import partial
 from traceback import walk_tb
 from types import MappingProxyType
-from typing import TYPE_CHECKING, Any, Final, Literal, TypedDict
+from typing import TYPE_CHECKING, Annotated, Any, Final, Literal
 from uuid import uuid4
 
 import anyio
@@ -16,7 +16,7 @@ import httpx2
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, status
 from pydantic import TypeAdapter, ValidationError
 from starlette.datastructures import Headers
-from typing_extensions import Never, ReadOnly
+from typing_extensions import Never
 
 from litellm._logging import verbose_logger
 from litellm.constants import MCP_CLIENT_TIMEOUT, MCP_TOOL_LISTING_TIMEOUT
@@ -84,10 +84,6 @@ from litellm.proxy.common_utils.http_parsing_utils import (  # noqa: F401  # leg
 )
 from litellm.types.mcp import MCPAuth
 from litellm.types.utils import CallTypes, StandardLoggingMCPToolCall
-
-
-class _MCPModelMetadata(TypedDict):
-    model_group: ReadOnly[str]
 
 
 def _stamp_mcp_tool_metadata(logging_obj: "LiteLLMLoggingObj | None", server_id: str, tool_name: str) -> None:
@@ -671,29 +667,31 @@ if MCP_AVAILABLE:
             return by_name.server_id
         return server_id
 
-    async def _rest_allowed_servers(request: Request, auth: UserAPIKeyAuth) -> set[str]:
+    async def _rest_allowed_servers(request: Request, auth: UserAPIKeyAuth) -> Collection[str]:
         if connected_resource_decision(request) is not None:
             if auth.object_permission_id is not None:
                 from litellm.proxy.auth.connected_app_oauth import repository
 
                 async with repository().transaction() as tx:
-                    permission = await tx.litellm_objectpermissiontable.find_unique(
+                    permission: Final = await tx.litellm_objectpermissiontable.find_unique(
                         where={"object_permission_id": auth.object_permission_id}
                     )
                 if permission is None:
                     raise ConnectedAdmissionError("gateway_policy_unavailable", 503)
-                auth.object_permission = LiteLLM_ObjectPermissionTable.model_validate(permission, from_attributes=True)
+                connected_auth: Final = auth
+                connected_auth.object_permission = LiteLLM_ObjectPermissionTable.model_validate(
+                    permission, from_attributes=True
+                )
             try:
-                access = await MCPRequestHandler.get_mcp_server_access(auth, require_readable_team_policy=True)
+                access: Final = await MCPRequestHandler.get_mcp_server_access(auth, require_readable_team_policy=True)
             except Exception as exc:
                 raise ConnectedAdmissionError("gateway_policy_unavailable", 503) from exc
             await _verify_connected_mcp(request)
             return set(access.server_ids)
-        return {
-            server_id
-            for context in await build_effective_auth_contexts(auth)
-            for server_id in await global_mcp_server_manager.get_allowed_mcp_servers(user_api_key_auth=context)
-        }
+        allowed: Final = set[str]()
+        for context in await build_effective_auth_contexts(auth):
+            allowed.update(await global_mcp_server_manager.get_allowed_mcp_servers(user_api_key_auth=context))
+        return allowed
 
     async def _verify_connected_mcp(request: Request) -> None:
         decision: Final = connected_resource_decision(request)
@@ -704,12 +702,9 @@ if MCP_AVAILABLE:
 
         if should_load_db_object("mcp"):
             snapshot: Final = global_mcp_server_manager.catalog.current()
-            if (
-                prisma_client is None
-                or snapshot is None
-                or snapshot.revision is None
-                or snapshot.revision != await get_mcp_catalog_revision(prisma_client)
-            ):
+            if prisma_client is None or snapshot is None or snapshot.revision is None:
+                raise ConnectedAdmissionError("gateway_policy_unavailable", 503)
+            if snapshot.revision != await get_mcp_catalog_revision(prisma_client):
                 raise ConnectedAdmissionError("gateway_policy_unavailable", 503)
         await verify_connected_resource(decision)
 
@@ -734,10 +729,10 @@ if MCP_AVAILABLE:
         """
         # Get all auth contexts
         _rest_client_ip: Final = IPAddressUtils.get_mcp_client_ip(request)
-        allowed_server_ids_set = await _rest_allowed_servers(request, user_api_key_dict)
+        allowed_server_ids: Final = await _rest_allowed_servers(request, user_api_key_dict)
 
-        allowed_server_ids_set = set(
-            global_mcp_server_manager.filter_server_ids_by_ip(list(allowed_server_ids_set), _rest_client_ip)
+        allowed_server_ids_set: Final = set(
+            global_mcp_server_manager.filter_server_ids_by_ip(list(allowed_server_ids), _rest_client_ip)
         )
 
         canonical_server_id: Final = _resolve_mcp_server_id_for_rest(server_id, allowed_server_ids_set, _rest_client_ip)
@@ -1247,6 +1242,7 @@ if MCP_AVAILABLE:
     @router.get("/tools/list", dependencies=[Depends(user_api_key_auth)])
     async def list_tool_rest_api(
         request: Request,
+        user_api_key_dict: Annotated[UserAPIKeyAuth, Depends(user_api_key_auth)],
         server_id: str | None = Query(None, description="The server id to list tools for"),
         mcp_server_name: str | None = Query(None, description="Filter tools to a single MCP server by name or alias"),
         toolset_name: str | None = Query(None, description="Filter tools to a single toolset by name"),
@@ -1258,8 +1254,7 @@ if MCP_AVAILABLE:
                 "settings UI can configure the allowlist. Ignored for non-admins."
             ),
         ),
-        user_api_key_dict: UserAPIKeyAuth = Depends(user_api_key_auth),
-    ) -> dict[str, object]:
+    ) -> Mapping[str, object]:
         """
         List all available tools with information about the server they belong to.
 
@@ -1285,7 +1280,7 @@ if MCP_AVAILABLE:
         decision: Final = connected_resource_decision(request)
         if decision is not None and set(request.query_params) - {"server_id", "mcp_server_name"}:
             raise ConnectedAdmissionError("invalid_request", 400)
-        guard = connected_mcp_dispatch_guard.set(partial(_verify_connected_mcp, request)) if decision else None
+        guard: Final = connected_mcp_dispatch_guard.set(partial(_verify_connected_mcp, request)) if decision else None
         try:
             result: Final = await _list_tool_rest_api(
                 request, server_id, mcp_server_name, toolset_name, include_disabled_tools, user_api_key_dict
@@ -1298,7 +1293,7 @@ if MCP_AVAILABLE:
         await verify_connected_resource(decision)
         return _connected_mcp_tool_list(result)
 
-    def _connected_mcp_tool_list(result: dict[str, object]) -> dict[str, object]:
+    def _connected_mcp_tool_list(result: Mapping[str, object]) -> Mapping[str, object]:
         tools: Final = TypeAdapter(list[ListMCPToolsRestAPIResponseObject]).validate_python(result["tools"])
         return {
             "tools": [
@@ -1367,13 +1362,13 @@ if MCP_AVAILABLE:
             await _verify_connected_mcp(request)
             if target_server is None:
                 raise ConnectedAdmissionError("gateway_permission_denied", 403)
-            bare_name = resolve_native_tool_name_for_server(tool_name, target_server, allowed_mcp_servers)
+            bare_name: Final = resolve_native_tool_name_for_server(tool_name, target_server, allowed_mcp_servers)
             if not await MCPRequestHandler.is_tool_allowed_for_server(
                 bare_name, target_server.server_id, user_api_key_dict
             ):
                 raise ConnectedAdmissionError("gateway_permission_denied", 403)
             await _verify_connected_mcp(request)
-        guard = connected_mcp_dispatch_guard.set(partial(_verify_connected_mcp, request)) if decision else None
+        guard: Final = connected_mcp_dispatch_guard.set(partial(_verify_connected_mcp, request)) if decision else None
         try:
             executed: Final = await execute_mcp_tool(
                 name=tool_name,
@@ -1435,6 +1430,30 @@ if MCP_AVAILABLE:
         )
         return target_server, guardrail_auth
 
+    async def _read_rest_tool_body(request: Request, connected: bool) -> Mapping[str, Any]:
+        try:
+            body: Final = await request.json()
+        except ValueError as exc:
+            if connected:
+                raise ConnectedAdmissionError("invalid_request", 400) from exc
+            raise
+        if connected:
+            if not is_str_keyed_dict(body) or request.query_params:
+                raise ConnectedAdmissionError("invalid_request", 400)
+            if set(body) - {"name", "server_id", "arguments"} or not is_str_keyed_dict(body.get("arguments", {})):
+                raise ConnectedAdmissionError("invalid_request", 400)
+            if not all(isinstance(value, str) and value for value in (body.get("name"), body.get("server_id"))):
+                raise ConnectedAdmissionError("invalid_request", 400)
+        return body
+
+    def _required_tool_field(value: str | None, field: str) -> str:
+        if not value:
+            raise HTTPException(
+                status_code=400,
+                detail={"error": "missing_parameter", "message": f"{field} is required in request body"},
+            )
+        return value
+
     @router.post("/tools/call", dependencies=[Depends(user_api_key_auth)])
     @catalog_operation(global_manager)
     async def call_tool_rest_api(
@@ -1460,24 +1479,7 @@ if MCP_AVAILABLE:
         decision: Final = connected_resource_decision(request)
         try:
             user_api_key_dict = await acting_user_auth(user_api_key_dict)
-            try:
-                body: Final = await request.json()
-            except ValueError as exc:
-                if decision is not None:
-                    raise ConnectedAdmissionError("invalid_request", 400) from exc
-                raise
-            if decision is not None and (
-                not is_str_keyed_dict(body)
-                or set(body) - {"name", "server_id", "arguments"}
-                or not isinstance(body.get("name"), str)
-                or not body["name"]
-                or not isinstance(body.get("server_id"), str)
-                or not body["server_id"]
-                or not is_str_keyed_dict(body.get("arguments", {}))
-                or request.query_params
-            ):
-                raise ConnectedAdmissionError("invalid_request", 400)
-
+            body: Final = await _read_rest_tool_body(request, decision is not None)
             tool_name: Final[str | None] = body.get("name")
             decoded_body: Final = _DECODED_JSON.validate_python(body)
             data = decoded_body if is_str_keyed_dict(decoded_body) else {**unpackable_mapping(decoded_body)}
@@ -1491,29 +1493,13 @@ if MCP_AVAILABLE:
                 return await _handle_virtual_mcp_tool(request, data, tool_name, user_api_key_dict)
 
             # Validate required parameters early
-            server_id: Final[str | None] = body.get("server_id")
-            if not server_id:
-                raise HTTPException(
-                    status_code=400,
-                    detail={
-                        "error": "missing_parameter",
-                        "message": "server_id is required in request body",
-                    },
-                )
+            server_id: Final = _required_tool_field(body.get("server_id"), "server_id")
+            caller_tool_name: Final = _required_tool_field(tool_name, "name")
 
-            if not tool_name:
-                raise HTTPException(
-                    status_code=400,
-                    detail={
-                        "error": "missing_parameter",
-                        "message": "name is required in request body",
-                    },
-                )
-
-            data["model"] = f"MCP: {tool_name}"
-            model_metadata: Final[_MCPModelMetadata] = {
+            data["model"] = f"MCP: {caller_tool_name}"
+            model_metadata: Final[Mapping[str, object]] = {
                 **unpackable_mapping(data.get("metadata") or _NO_REQUEST_METADATA),
-                "model_group": f"MCP: {tool_name}",
+                "model_group": f"MCP: {caller_tool_name}",
             }
             data["metadata"] = model_metadata
             proxy_base_llm_response_processor: Final = ProxyBaseLLMRequestProcessing(data=data)
@@ -1541,7 +1527,7 @@ if MCP_AVAILABLE:
                         tuple[dict[str, object], object]
                     ).validate_python(failure_pre_call_result)
                     if isinstance(failure_logging_candidate, LiteLLMLoggingObj):
-                        _stamp_mcp_tool_metadata(failure_logging_candidate, server_id, tool_name)
+                        _stamp_mcp_tool_metadata(failure_logging_candidate, server_id, caller_tool_name)
                         await _safe_fire_mcp_tool_call_failure_logging(
                             failure_logging_candidate,
                             access_error,
@@ -1558,7 +1544,7 @@ if MCP_AVAILABLE:
                 user_api_key_dict,
                 allowed_mcp_servers,
                 canonical_server_id,
-                tool_name,
+                caller_tool_name,
             )
             try:
                 pre_call_result: Final = await proxy_base_llm_response_processor.common_processing_pre_call_logic(
@@ -1580,7 +1566,7 @@ if MCP_AVAILABLE:
 
                 executed, _tool_start_time = await _execute_rest_mcp_tool(
                     request=request,
-                    tool_name=tool_name,
+                    tool_name=caller_tool_name,
                     tool_arguments=tool_arguments,
                     allowed_mcp_servers=allowed_mcp_servers,
                     canonical_server_id=canonical_server_id,

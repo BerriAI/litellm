@@ -172,7 +172,7 @@ async def test_connected_skill_archive_does_not_fall_back_to_public_download(
 ) -> None:
     monkeypatch.setitem(proxy_server.general_settings, "enable_connected_apps", True)
     monkeypatch.setenv("PROXY_BASE_URL", "https://localhost")
-    monkeypatch.setattr(connected_app_oauth, "_qualification_issuer", "https://localhost")
+    monkeypatch.setattr(connected_app_oauth._qualification, "issuer", "https://localhost")
     response: Final = await hub.client.get(f"{HUB}/{NAME}/archive", headers={"DPoP": "invalid"})
     assert response.status_code == 401
     assert response.headers["x-litellm-connected-app-admission"] == "denied"

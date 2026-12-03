@@ -702,7 +702,7 @@ async def _get_budget_counters(
     connected_policy: ConnectedModelPolicy | None = None,
 ) -> list[_BudgetCounter]:
     if connected_policy is not None:
-        return _connected_budget_counters(connected_policy)
+        return list(_connected_budget_counters(connected_policy))
 
     counters: Final[list[_BudgetCounter]] = []
 
@@ -837,7 +837,7 @@ async def _get_budget_counters(
     return counters
 
 
-def _connected_budget_counters(policy: ConnectedModelPolicy) -> list[_BudgetCounter]:
+def _connected_budget_counters(policy: ConnectedModelPolicy) -> Sequence[_BudgetCounter]:
     user_id, team_id, org_id = policy.user_id, policy.team_id, policy.organization_id
     now: Final = datetime.now(timezone.utc)
     scopes: Final = (
@@ -848,13 +848,13 @@ def _connected_budget_counters(policy: ConnectedModelPolicy) -> list[_BudgetCoun
         else None,
         ("Organization", org_id, org_counter(org_id), policy.organization) if org_id is not None else None,
     )
-    caps: Final = [
-        _BudgetCounter(key, cap, limits.spend, entity_type, entity_id)
-        for scope in scopes
-        if scope is not None
-        for entity_type, entity_id, key, limits in (scope,)
-        if limits is not None and (cap := limits.effective_max_budget(now)) is not None and cap > 0
-    ]
+    caps: Final = list[_BudgetCounter]()
+    for scope in scopes:
+        if scope is None:
+            continue
+        entity_type, entity_id, key, limits = scope
+        if limits is not None and (cap := limits.effective_max_budget(now)) is not None and cap > 0:
+            caps.append(_BudgetCounter(key, cap, limits.spend, entity_type, entity_id))
     caps.extend(
         _get_budget_limit_counters(
             partial(user_window_counter, user_id), "User", user_id, policy.user.budget_limits, 0.0

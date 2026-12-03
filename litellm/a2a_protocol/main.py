@@ -565,9 +565,10 @@ async def asend_message(
 
     if dispatch_guard is not None:
         await dispatch_guard()
-        a2a_response = await _send_message(a2a_client, request)
-    else:
-        a2a_response = await _execute_a2a_send_with_retry(
+    a2a_response: Final = (
+        await _send_message(a2a_client, request)
+        if dispatch_guard is not None
+        else await _execute_a2a_send_with_retry(
             a2a_client=a2a_client,
             request=request,
             agent_card=agent_card,
@@ -575,6 +576,7 @@ async def asend_message(
             api_base=api_base,
             agent_name=agent_name,
         )
+    )
 
     verbose_logger.info("A2A send_message completed, request_id=%s", request.id)
 

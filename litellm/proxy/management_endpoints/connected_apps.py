@@ -2,7 +2,8 @@ import base64
 import hashlib
 import json
 import secrets
-from typing import Annotated, Literal
+from collections.abc import Sequence
+from typing import Annotated, Final, Literal, TypeAlias
 from urllib.parse import urlsplit
 from uuid import UUID
 
@@ -14,9 +15,9 @@ from litellm.proxy._types import LitellmUserRoles, UserAPIKeyAuth
 from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
 from litellm.proxy.db.connected_apps import ConnectedAppRepository, PublicKey
 
-router = APIRouter(prefix="/connected_apps", tags=["connected apps"], include_in_schema=False)
+router: Final = APIRouter(prefix="/connected_apps", tags=["connected apps"], include_in_schema=False)
 
-Scope = Literal[
+Scope: TypeAlias = Literal[
     "identity:read",
     "models:read",
     "models:invoke",
@@ -26,8 +27,8 @@ Scope = Literal[
     "agents:read",
     "agents:invoke",
 ]
-B64Url32 = Annotated[str, Field(pattern=r"^[A-Za-z0-9_-]{43}$")]
-ClientId = Annotated[str, Field(pattern=r"^llmca_client_[A-Za-z0-9_-]{43}$")]
+B64Url32: TypeAlias = Annotated[str, Field(pattern=r"^[A-Za-z0-9_-]{43}$")]
+ClientId: TypeAlias = Annotated[str, Field(pattern=r"^llmca_client_[A-Za-z0-9_-]{43}$")]
 
 
 def _b64url(value: bytes) -> str:
@@ -35,14 +36,14 @@ def _b64url(value: bytes) -> str:
 
 
 def _p256_coordinate(value: str) -> int:
-    decoded = base64.urlsafe_b64decode(value + "=")
+    decoded: Final = base64.urlsafe_b64decode(value + "=")
     if _b64url(decoded) != value:
         raise ValueError("The JWK coordinates must be canonical base64url")
     return int.from_bytes(decoded, "big")
 
 
 class PublicJwk(BaseModel):
-    model_config = ConfigDict(extra="forbid", strict=True)
+    model_config = ConfigDict(extra="forbid", strict=True, frozen=True)
 
     kty: Literal["EC"]
     crv: Literal["P-256"]
@@ -51,14 +52,14 @@ class PublicJwk(BaseModel):
 
     def enrolled_key(self, jkt: str) -> PublicKey:
         ec.EllipticCurvePublicNumbers(_p256_coordinate(self.x), _p256_coordinate(self.y), ec.SECP256R1()).public_key()
-        canonical = json.dumps(self.model_dump(), separators=(",", ":"), sort_keys=True)
+        canonical: Final = json.dumps(self.model_dump(), separators=(",", ":"), sort_keys=True)
         if _b64url(hashlib.sha256(canonical.encode()).digest()) != jkt:
             raise ValueError("The JWK thumbprint does not match its public key")
         return PublicKey(jkt, canonical)
 
 
 class RegistrationBundle(BaseModel):
-    model_config = ConfigDict(extra="forbid", strict=True)
+    model_config = ConfigDict(extra="forbid", strict=True, frozen=True)
 
     protocol_version: Literal[1]
     installation_id: Annotated[UUID, Field(strict=False)]
@@ -78,18 +79,16 @@ class RegistrationBundle(BaseModel):
     @field_validator("redirect_uri")
     @classmethod
     def _https_callback(cls, value: str) -> str:
-        url = urlsplit(value)
-        if (
-            not value.startswith("https://")
-            or not url.hostname
-            or url.username is not None
-            or url.password is not None
-            or "#" in value
-            or "\\" in value
-            or any(ord(char) <= 32 or ord(char) >= 127 for char in value)
-            or url.port == 0
-        ):
-            raise ValueError("Use an absolute HTTPS callback without credentials or a fragment")
+        url: Final = urlsplit(value)
+        error: Final = "Use an absolute HTTPS callback without credentials or a fragment"
+        if not value.startswith("https://") or not url.hostname:
+            raise ValueError(error)
+        if url.username is not None or url.password is not None:
+            raise ValueError(error)
+        if "#" in value or "\\" in value or any(not 32 < ord(char) < 127 for char in value):
+            raise ValueError(error)
+        if url.port == 0:
+            raise ValueError(error)
         return value
 
     @model_validator(mode="after")
@@ -102,11 +101,11 @@ class RegistrationBundle(BaseModel):
 
 
 class ClientApprovalRequest(BaseModel):
-    model_config = ConfigDict(extra="forbid", strict=True)
+    model_config = ConfigDict(extra="forbid", strict=True, frozen=True)
 
     registration: RegistrationBundle
-    scopes: Annotated[list[Scope], Field(min_length=1)]
-    allowed_team_ids: list[Annotated[str, Field(min_length=1)]] | None
+    scopes: Annotated[Sequence[Scope], Field(min_length=1)]
+    allowed_team_ids: Sequence[Annotated[str, Field(min_length=1)]] | None
     allow_personal_context: bool
 
     @model_validator(mode="after")
@@ -119,12 +118,14 @@ class ClientApprovalRequest(BaseModel):
 
 
 class ClientApprovalResponse(BaseModel):
+    model_config = ConfigDict(frozen=True)
+
     client_id: str
     installation_id: UUID
 
 
 class ClientKeyUpdateRequest(BaseModel):
-    model_config = ConfigDict(extra="forbid", strict=True)
+    model_config = ConfigDict(extra="forbid", strict=True, frozen=True)
 
     kind: Literal["client_auth", "dpop"]
     jwk: PublicJwk
@@ -137,9 +138,9 @@ class ClientKeyUpdateRequest(BaseModel):
 
 
 def _require_feature() -> None:
-    from litellm.proxy.proxy_server import general_settings
+    from litellm.proxy.proxy_server import general_settings_view
 
-    if general_settings.get("enable_connected_apps") is not True:
+    if general_settings_view().get("enable_connected_apps") is not True:
         raise HTTPException(404, "Connected apps are disabled")
 
 
@@ -160,19 +161,19 @@ def _repository() -> ConnectedAppRepository:
     return ConnectedAppRepository(prisma_client)
 
 
-Admin = Annotated[UserAPIKeyAuth, Depends(_require_admin)]
-Repository = Annotated[ConnectedAppRepository, Depends(_repository)]
+Admin: TypeAlias = Annotated[UserAPIKeyAuth, Depends(_require_admin)]
+Repository: TypeAlias = Annotated[ConnectedAppRepository, Depends(_repository)]
 
 
 @router.post("/clients", status_code=201)
 async def register_client(body: ClientApprovalRequest, actor: Admin, repo: Repository) -> ClientApprovalResponse:
-    bundle = body.registration
-    client_id = "llmca_client_" + secrets.token_urlsafe(32)
+    bundle: Final = body.registration
+    client_id: Final = "llmca_client_" + secrets.token_urlsafe(32)
     if not await repo.register(
         client_id=client_id,
         installation_id=str(bundle.installation_id),
         redirect_uri=bundle.redirect_uri,
-        scopes=list(body.scopes),
+        scopes=body.scopes,
         team_ids=body.allowed_team_ids,
         allow_personal=body.allow_personal_context,
         client_auth=bundle.client_auth_jwk.enrolled_key(bundle.client_auth_jkt),
@@ -187,7 +188,7 @@ async def register_client(body: ClientApprovalRequest, actor: Admin, repo: Repos
 async def update_client_key(
     client_id: ClientId, body: ClientKeyUpdateRequest, actor: Admin, repo: Repository
 ) -> Response:
-    result = await repo.revise_key(client_id, body.kind, body.jwk.enrolled_key(body.jkt), actor.user_id)
+    result: Final = await repo.revise_key(client_id, body.kind, body.jwk.enrolled_key(body.jkt), actor.user_id)
     if result == "not_found":
         raise HTTPException(404, "No active connected client has that ID")
     if result == "conflict":

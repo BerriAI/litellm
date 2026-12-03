@@ -3430,11 +3430,10 @@ class MCPRequestHandler:
             except Exception as e:  # noqa: BLE001  # unresolvable org ceiling, decided per caller shape
                 # A ceiling the org NAMES but that cannot be read denies at every caller shape; only an
                 # INDETERMINATE fault (we cannot tell whether a ceiling exists) keeps key auth open.
-                if (
-                    keyless_source
-                    or isinstance(e, UnloadableEntitlementError)
-                    or (user_api_key_auth.requires_fresh_policy and user_api_key_auth.mcp_explicit_grants_only)
-                ):
+                connected_policy: Final = (
+                    user_api_key_auth.requires_fresh_policy and user_api_key_auth.mcp_explicit_grants_only
+                )
+                if keyless_source or isinstance(e, UnloadableEntitlementError) or connected_policy:
                     raise
                 verbose_logger.warning(
                     "MCP org tool ceiling unresolvable for org_id=%r; skipping org intersect, key/team/agent restrictions stand: %s",
@@ -3915,13 +3914,16 @@ class MCPRequestHandler:
                 from litellm.proxy.auth.connected_app_oauth import repository
 
                 async with repository().transaction() as tx:
-                    org_obj = await tx.litellm_organizationtable.find_unique(
+                    primary_org: Final = await tx.litellm_organizationtable.find_unique(
                         where={"organization_id": user_api_key_auth.org_id}
                     )
-                if org_obj is None:
+                if primary_org is None:
                     raise UnloadableEntitlementError("MCP organization policy is unavailable")
+                return await MCPRequestHandler._load_org_permission(
+                    user_api_key_auth, prisma_client, primary_org.object_permission_id
+                )
             else:
-                org_obj = await get_org_object(
+                org_obj: Final = await get_org_object(
                     org_id=user_api_key_auth.org_id,
                     prisma_client=prisma_client,
                     user_api_key_cache=user_api_key_cache,
@@ -3935,14 +3937,22 @@ class MCPRequestHandler:
             verbose_logger.debug("MCP org ceiling: org %r does not exist: %s", user_api_key_auth.org_id, e)
             return None
 
-        if org_obj is None or not org_obj.object_permission_id:
+        return await MCPRequestHandler._load_org_permission(
+            user_api_key_auth, prisma_client, org_obj.object_permission_id if org_obj is not None else None
+        )
+
+    @staticmethod
+    async def _load_org_permission(
+        user_api_key_auth: UserAPIKeyAuth, prisma_client: "PrismaClient", permission_id: str | None
+    ) -> LiteLLM_ObjectPermissionTable | None:
+        if not permission_id:
             return None
 
         # The org NAMES a permission; failing to read it is a KNOWN ceiling with unknown contents and
         # must not collapse into the None that means "no ceiling". Raising denies at every caller shape.
         return await MCPRequestHandler._load_named_object_permission(
             principal=f"org {user_api_key_auth.org_id!r}",
-            object_permission_id=org_obj.object_permission_id,
+            object_permission_id=permission_id,
             prisma_client=prisma_client,
             user_api_key_auth=user_api_key_auth,
         )

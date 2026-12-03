@@ -5,6 +5,8 @@ from openai.types.chat.completion_create_params import CompletionCreateParamsBas
 from openai.types.responses.response_compact_params import ResponseCompactParams
 from openai.types.responses.response_create_params import ResponseCreateParamsBase
 
+from litellm.litellm_core_utils.core_helpers import as_object_list
+from litellm.litellm_core_utils.llm_cost_calc.guardrail_cost import is_str_keyed_dict
 from litellm.proxy.auth.connected_app_admission import ConnectedRoute
 from litellm.types.llms.openai import ChatCompletionRequest, ResponsesAPIRequestParams
 
@@ -50,7 +52,15 @@ class InvalidConnectedModelRequest(ValueError):
     pass
 
 
-def validate_connected_model_request(route: ConnectedRoute, body: Mapping[str, object]) -> dict[str, object]:
+def _invalid_metadata_key(key: object) -> bool:
+    return (
+        not isinstance(key, str)
+        or key.lower() in _IDENTITY_METADATA
+        or key.lower().startswith(("user_api_key_", "litellm_", "_"))
+    )
+
+
+def validate_connected_model_request(route: ConnectedRoute, body: Mapping[str, object]) -> Mapping[str, object]:
     if body.keys() - _WIRE_FIELDS[route] or body.keys() & _FORBIDDEN_FIELDS:
         raise InvalidConnectedModelRequest("Connected requests cannot override Gateway routing, auth or identity")
     if "store" in body and body["store"] is not False:
@@ -59,19 +69,11 @@ def validate_connected_model_request(route: ConnectedRoute, body: Mapping[str, o
     if not isinstance(model, str) or not model.strip():
         raise InvalidConnectedModelRequest("Connected requests require an explicit model")
     metadata: Final = body.get("metadata")
-    if metadata is not None and (
-        not isinstance(metadata, dict)
-        or any(
-            not isinstance(key, str)
-            or key.lower() in _IDENTITY_METADATA
-            or key.lower().startswith(("user_api_key_", "litellm_", "_"))
-            for key in metadata
-        )
-    ):
+    if metadata is not None and (not is_str_keyed_dict(metadata) or any(map(_invalid_metadata_key, metadata))):
         raise InvalidConnectedModelRequest("Connected requests cannot set Gateway identity metadata")
-    tools: Final = body.get("tools")
-    if isinstance(tools, list) and any(
-        isinstance(tool, dict) and tool.get("type") in ("mcp", "file_search") for tool in tools
+    if any(
+        is_str_keyed_dict(tool) and tool.get("type") in ("mcp", "file_search")
+        for tool in as_object_list(body.get("tools")) or ()
     ):
         raise InvalidConnectedModelRequest("Model scope does not authorize MCP or stored vector stores")
     if route is ConnectedRoute.CHAT:
@@ -80,8 +82,10 @@ def validate_connected_model_request(route: ConnectedRoute, body: Mapping[str, o
     else:
         response_input: Final = body.get("input")
         if not isinstance(response_input, (str, list)) or (
-            isinstance(response_input, list)
-            and any(isinstance(item, dict) and item.get("type") == "item_reference" for item in response_input)
+            any(
+                is_str_keyed_dict(item) and item.get("type") == "item_reference"
+                for item in as_object_list(response_input) or ()
+            )
         ):
             raise InvalidConnectedModelRequest("Connected Responses requests require explicit input")
     return {**body, **({"store": False} if route is ConnectedRoute.RESPONSES else {})}

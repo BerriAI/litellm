@@ -35,7 +35,7 @@ from tests.unit.proxy.rust_auth_stores import (
 )
 from tests.unit.redis.stores.spend_counters_double import FakeSpendCounters
 from fastapi import HTTPException, Request, status
-from starlette.datastructures import UploadFile
+from starlette.datastructures import Headers, UploadFile
 
 import litellm
 import litellm.proxy.proxy_server
@@ -92,7 +92,7 @@ from litellm.proxy.auth.user_api_key_auth import (
     _ensure_litellm_received_at_on_request_state,
     _ensure_parent_otel_span_on_request_state,
     _load_team_member_default_model_budget,
-    _reserve_budget_after_common_checks,
+    reserve_budget_after_common_checks,
     _authorize_authenticated_request,
     run_centralized_common_checks,
     _run_post_custom_auth_checks,
@@ -262,7 +262,7 @@ async def test_should_clear_stale_budget_reservation_when_budget_checks_skip():
         },
     )
 
-    await _reserve_budget_after_common_checks(
+    await reserve_budget_after_common_checks(
         user_api_key_auth_obj=user_api_key_auth_obj,
         request_data={"model": "free-model"},
         route="/v1/chat/completions",
@@ -289,7 +289,7 @@ async def test_disable_budget_reservation_skips_reservation():
         "litellm.proxy.spend_tracking.budget_reservation.reserve_budget_for_request",
         new=AsyncMock(return_value={"reserved_cost": 0.5, "entries": []}),
     ) as mock_reserve:
-        await _reserve_budget_after_common_checks(
+        await reserve_budget_after_common_checks(
             user_api_key_auth_obj=user_api_key_auth_obj,
             request_data={"model": "gpt-4o"},
             route="/v1/chat/completions",
@@ -313,7 +313,7 @@ async def test_disable_budget_reservation_does_not_log_per_request(caplog):
 
     with caplog.at_level(logging.INFO, logger="LiteLLM Proxy"):
         for _ in range(3):
-            await _reserve_budget_after_common_checks(
+            await reserve_budget_after_common_checks(
                 user_api_key_auth_obj=user_api_key_auth_obj,
                 request_data={"model": "gpt-4o"},
                 route="/v1/chat/completions",
@@ -345,7 +345,7 @@ async def test_budget_reservation_runs_when_not_disabled():
         "litellm.proxy.spend_tracking.budget_reservation.reserve_budget_for_request",
         new=AsyncMock(return_value=reservation),
     ) as mock_reserve:
-        await _reserve_budget_after_common_checks(
+        await reserve_budget_after_common_checks(
             user_api_key_auth_obj=user_api_key_auth_obj,
             request_data={"model": "gpt-4o"},
             route="/v1/chat/completions",
@@ -380,7 +380,7 @@ async def test_fail_closed_budget_enforcement_reaches_reservation(general_settin
         "litellm.proxy.spend_tracking.budget_reservation.reserve_budget_for_request",
         new=AsyncMock(return_value=None),
     ) as mock_reserve:
-        await _reserve_budget_after_common_checks(
+        await reserve_budget_after_common_checks(
             user_api_key_auth_obj=user_api_key_auth_obj,
             request_data={"model": "gpt-4o"},
             route="/v1/chat/completions",
@@ -416,7 +416,7 @@ async def test_apply_user_budget_to_team_keys_reaches_reservation(general_settin
         "litellm.proxy.spend_tracking.budget_reservation.reserve_budget_for_request",
         new=AsyncMock(return_value=None),
     ) as mock_reserve:
-        await _reserve_budget_after_common_checks(
+        await reserve_budget_after_common_checks(
             user_api_key_auth_obj=user_api_key_auth_obj,
             request_data={"model": "gpt-4o"},
             route="/v1/chat/completions",
@@ -2220,7 +2220,7 @@ class TestJWTOAuth2Coexistence:
 
         mock_request = MagicMock()
         mock_request.url.path = "/v1/chat/completions"
-        mock_request.headers = {"authorization": f"Bearer {opaque_token}"}
+        mock_request.headers = Headers({"authorization": f"Bearer {opaque_token}"})
         mock_request.query_params = {}
 
         with (
@@ -2258,7 +2258,7 @@ class TestJWTOAuth2Coexistence:
 
         mock_request = MagicMock()
         mock_request.url.path = "/v1/chat/completions"
-        mock_request.headers = {"authorization": f"Bearer {opaque_token}"}
+        mock_request.headers = Headers({"authorization": f"Bearer {opaque_token}"})
         mock_request.query_params = {}
 
         with (
@@ -2296,7 +2296,7 @@ class TestJWTOAuth2Coexistence:
 
         mock_request = MagicMock()
         mock_request.url.path = "/v1/chat/completions"
-        mock_request.headers = {"authorization": f"Bearer {opaque_token}"}
+        mock_request.headers = Headers({"authorization": f"Bearer {opaque_token}"})
         mock_request.query_params = {}
 
         with (
@@ -2337,7 +2337,7 @@ class TestJWTOAuth2Coexistence:
         mock_request = MagicMock()
         mock_request.url.path = "/v1/chat/completions"
         mock_request.method = "POST"
-        mock_request.headers = {"authorization": f"Bearer {jwt_token}"}
+        mock_request.headers = Headers({"authorization": f"Bearer {jwt_token}"})
         mock_request.query_params = {}
 
         with (
@@ -2382,7 +2382,7 @@ class TestJWTOAuth2Coexistence:
 
         mock_request = MagicMock()
         mock_request.url.path = "/v1/chat/completions"
-        mock_request.headers = {"authorization": f"Bearer {jwt_token}"}
+        mock_request.headers = Headers({"authorization": f"Bearer {jwt_token}"})
         mock_request.query_params = {}
 
         with (
@@ -2430,7 +2430,7 @@ class TestJWTOAuth2Coexistence:
         }
         mock_request = MagicMock()
         mock_request.url.path = "/v1/chat/completions"
-        mock_request.headers = {"authorization": f"Bearer {jwt_token}"}
+        mock_request.headers = Headers({"authorization": f"Bearer {jwt_token}"})
         mock_request.query_params = {}
 
         with (
@@ -2485,7 +2485,7 @@ class TestJWTOAuth2Coexistence:
 
         mock_request = MagicMock()
         mock_request.url.path = "/v1/chat/completions"
-        mock_request.headers = {"authorization": f"Bearer {jwt_token}"}
+        mock_request.headers = Headers({"authorization": f"Bearer {jwt_token}"})
         mock_request.query_params = {}
 
         with (
@@ -2544,7 +2544,7 @@ class TestJWTOAuth2Coexistence:
 
         mock_request = MagicMock()
         mock_request.url.path = "/v1/chat/completions"
-        mock_request.headers = {"authorization": f"Bearer {jwt_token}"}
+        mock_request.headers = Headers({"authorization": f"Bearer {jwt_token}"})
         mock_request.query_params = {}
 
         with (
@@ -2596,7 +2596,7 @@ class TestJWTOAuth2Coexistence:
         }
         mock_request = MagicMock()
         mock_request.url.path = "/v1/chat/completions"
-        mock_request.headers = {"authorization": f"Bearer {jwt_token}"}
+        mock_request.headers = Headers({"authorization": f"Bearer {jwt_token}"})
         mock_request.query_params = {}
 
         with (
@@ -2655,7 +2655,7 @@ class TestJWTOAuth2Coexistence:
 
         mock_request = MagicMock()
         mock_request.url.path = "/v1/chat/completions"
-        mock_request.headers = {"authorization": f"Bearer {jwt_token}"}
+        mock_request.headers = Headers({"authorization": f"Bearer {jwt_token}"})
         mock_request.query_params = {}
 
         with (
@@ -2715,7 +2715,7 @@ class TestJWTOAuth2Coexistence:
 
         mock_request = MagicMock()
         mock_request.url.path = "/v1/chat/completions"
-        mock_request.headers = {"authorization": f"Bearer {jwt_token}"}
+        mock_request.headers = Headers({"authorization": f"Bearer {jwt_token}"})
         mock_request.query_params = {}
 
         with (
@@ -2765,7 +2765,7 @@ class TestJWTOAuth2Coexistence:
 
         mock_request = MagicMock()
         mock_request.url.path = "/v1/chat/completions"
-        mock_request.headers = {"authorization": f"Bearer {opaque_token}"}
+        mock_request.headers = Headers({"authorization": f"Bearer {opaque_token}"})
         mock_request.query_params = {}
 
         with (
@@ -2816,7 +2816,7 @@ class TestJWTOAuth2Coexistence:
 
         mock_request = MagicMock()
         mock_request.url.path = "/team/list"
-        mock_request.headers = {"authorization": f"Bearer {jwt_token}"}
+        mock_request.headers = Headers({"authorization": f"Bearer {jwt_token}"})
         mock_request.query_params = {}
 
         with (
@@ -2864,7 +2864,7 @@ class TestJWTOAuth2Coexistence:
         }
         mock_request = MagicMock()
         mock_request.url.path = "/key/generate"
-        mock_request.headers = {"authorization": f"Bearer {jwt_token}"}
+        mock_request.headers = Headers({"authorization": f"Bearer {jwt_token}"})
         mock_request.query_params = {}
 
         with (
@@ -2917,7 +2917,7 @@ class TestJWTOAuth2Coexistence:
 
         mock_request = MagicMock()
         mock_request.url.path = "/v1/chat/completions"
-        mock_request.headers = {"authorization": f"Bearer {jwt_like_token}"}
+        mock_request.headers = Headers({"authorization": f"Bearer {jwt_like_token}"})
         mock_request.query_params = {}
 
         with (
@@ -3850,7 +3850,7 @@ async def test_centralized_common_checks_routes_header_tags_to_litellm_metadata(
                 new_callable=AsyncMock,
             ),
             patch(
-                "litellm.proxy.auth.user_api_key_auth._reserve_budget_after_common_checks",
+                "litellm.proxy.auth.user_api_key_auth.reserve_budget_after_common_checks",
                 new_callable=AsyncMock,
             ),
         ):
@@ -4047,7 +4047,7 @@ async def _run_centralized_checks_with_key_end_user_budget(
                 "litellm.proxy.auth.user_api_key_auth.common_checks", new_callable=AsyncMock
             ),
             patch(  # test-quality-ok: reservation is the observable boundary; its input token is what is asserted
-                "litellm.proxy.auth.user_api_key_auth._reserve_budget_after_common_checks",
+                "litellm.proxy.auth.user_api_key_auth.reserve_budget_after_common_checks",
                 new_callable=AsyncMock,
             ) as mock_reserve,
         ):
@@ -4229,7 +4229,7 @@ async def test_centralized_common_checks_enforces_team_model_max_budget_from_the
                 "litellm.proxy.auth.user_api_key_auth.common_checks", new_callable=AsyncMock
             ),  # test-quality-ok: stubs the sibling check so only the team model-budget gate is under test
             patch(  # test-quality-ok: stubs the budget reservation so only the team model-budget gate is under test
-                "litellm.proxy.auth.user_api_key_auth._reserve_budget_after_common_checks",
+                "litellm.proxy.auth.user_api_key_auth.reserve_budget_after_common_checks",
                 new_callable=AsyncMock,
             ),
         ):
@@ -7810,7 +7810,7 @@ async def test_cli_session_token_authenticates_without_experimental_flag(monkeyp
     mock_request = MagicMock()
     mock_request.url.path = "/v1/messages"
     mock_request.method = "POST"
-    mock_request.headers = {"authorization": f"Bearer {cli_token}"}
+    mock_request.headers = Headers({"authorization": f"Bearer {cli_token}"})
     mock_request.query_params = {}
 
     with (
@@ -7839,7 +7839,7 @@ async def test_random_non_sk_token_is_rejected(monkeypatch):
     mock_request = MagicMock()
     mock_request.url.path = "/v1/messages"
     mock_request.method = "POST"
-    mock_request.headers = {"authorization": "Bearer not-a-real-token"}
+    mock_request.headers = Headers({"authorization": "Bearer not-a-real-token"})
     mock_request.query_params = {}
 
     with (
@@ -7880,7 +7880,7 @@ async def test_expired_cli_session_token_is_rejected(monkeypatch):
     mock_request = MagicMock()
     mock_request.url.path = "/v1/messages"
     mock_request.method = "POST"
-    mock_request.headers = {"authorization": f"Bearer {cli_token}"}
+    mock_request.headers = Headers({"authorization": f"Bearer {cli_token}"})
     mock_request.query_params = {}
 
     with (
@@ -8156,7 +8156,7 @@ async def test_cli_session_token_authenticates_when_jwt_auth_enabled_without_lic
     mock_request = MagicMock()
     mock_request.url.path = "/v1/messages"
     mock_request.method = "POST"
-    mock_request.headers = {"authorization": f"Bearer {cli_token}"}
+    mock_request.headers = Headers({"authorization": f"Bearer {cli_token}"})
     mock_request.query_params = {}
 
     with (
@@ -8188,7 +8188,7 @@ async def test_real_jwt_still_requires_license_when_jwt_auth_enabled(monkeypatch
     mock_request = MagicMock()
     mock_request.url.path = "/v1/messages"
     mock_request.method = "POST"
-    mock_request.headers = {"authorization": f"Bearer {jwt_token}"}
+    mock_request.headers = Headers({"authorization": f"Bearer {jwt_token}"})
     mock_request.query_params = {}
 
     with (
@@ -10021,7 +10021,7 @@ async def test_temp_budget_increase_applied_for_cached_key():
     mock_request = MagicMock()
     mock_request.url.path = "/v1/chat/completions"
     mock_request.method = "POST"
-    mock_request.headers = {"authorization": f"Bearer {api_key}"}
+    mock_request.headers = Headers({"authorization": f"Bearer {api_key}"})
     mock_request.query_params = {}
     mock_request.state = SimpleNamespace()
 
@@ -10145,7 +10145,7 @@ async def test_cached_key_team_member_budget_blocks_at_exact_cap(team_member_spe
     mock_request = MagicMock()
     mock_request.url.path = route
     mock_request.method = "POST" if route == "/v1/messages" else "GET"
-    mock_request.headers = {"authorization": f"Bearer {api_key}"}
+    mock_request.headers = Headers({"authorization": f"Bearer {api_key}"})
     mock_request.query_params = {}
     mock_request.state = SimpleNamespace()
 
@@ -10354,7 +10354,7 @@ async def test_cached_key_team_member_budget_honours_temp_increase(expiry_offset
     mock_request = MagicMock()
     mock_request.url.path = "/v1/messages"
     mock_request.method = "POST"
-    mock_request.headers = {"authorization": f"Bearer {api_key}"}
+    mock_request.headers = Headers({"authorization": f"Bearer {api_key}"})
     mock_request.query_params = {}
     mock_request.state = SimpleNamespace()
 
@@ -10496,7 +10496,7 @@ async def test_cached_key_team_member_budget_emails_configured_thresholds(
     mock_request = MagicMock()
     mock_request.url.path = "/v1/messages"
     mock_request.method = "POST"
-    mock_request.headers = {"authorization": f"Bearer {api_key}"}
+    mock_request.headers = Headers({"authorization": f"Bearer {api_key}"})
     mock_request.query_params = {}
     mock_request.state = SimpleNamespace()
 
@@ -10555,7 +10555,7 @@ async def _proxy_exception_for_key(
     mock_request = MagicMock()
     mock_request.url.path = "/v1/chat/completions"
     mock_request.method = "POST"
-    mock_request.headers = {"authorization": f"Bearer {api_key}"}
+    mock_request.headers = Headers({"authorization": f"Bearer {api_key}"})
     mock_request.query_params = {}
     mock_request.state = SimpleNamespace()
 
@@ -11152,7 +11152,7 @@ async def test_reserve_budget_after_common_checks_hands_the_reservation_to_the_r
         "litellm.proxy.spend_tracking.budget_reservation.reserve_budget_for_request",
         new=AsyncMock(return_value=reservation),
     ):
-        await _reserve_budget_after_common_checks(
+        await reserve_budget_after_common_checks(
             user_api_key_auth_obj=user_api_key_auth_obj,
             request_data={"model": "gpt-4o"},
             route="/v1/batches/batch_123/cancel",
@@ -11178,7 +11178,7 @@ async def test_reserve_budget_after_common_checks_clears_the_request_state_when_
 
     request = Request(scope={"type": "http", "state": {"budget_reservation": {"reserved_cost": 0.5}}})
 
-    await _reserve_budget_after_common_checks(
+    await reserve_budget_after_common_checks(
         user_api_key_auth_obj=UserAPIKeyAuth(token="test_token"),
         request_data={"model": "free-model"},
         route="/v1/chat/completions",
@@ -12007,7 +12007,7 @@ async def test_exhausted_key_budget_spares_only_zero_spend_mcp_discovery(
     mock_request: Final = MagicMock()
     mock_request.url.path = route
     mock_request.method = "POST"
-    mock_request.headers = {"authorization": f"Bearer {api_key}"}
+    mock_request.headers = Headers({"authorization": f"Bearer {api_key}"})
     mock_request.query_params = {}
     mock_request.state = SimpleNamespace()
 
@@ -12220,7 +12220,7 @@ async def test_exhausted_key_budget_is_waived_only_when_the_served_model_is_free
     mock_request: Final = MagicMock()
     mock_request.url.path = "/v1/chat/completions"
     mock_request.method = "POST"
-    mock_request.headers = {"authorization": f"Bearer {api_key}"}
+    mock_request.headers = Headers({"authorization": f"Bearer {api_key}"})
     mock_request.query_params = {}
     mock_request.state = SimpleNamespace()
     mock_request.scope = {"route": Route("/v1/chat/completions", endpoint=lambda request: None)}

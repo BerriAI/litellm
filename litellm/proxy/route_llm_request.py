@@ -448,12 +448,9 @@ def _router_default_litellm_params(
     # merges only for a model `get_model_list` lists.
     if route_type in _ROUTE_TYPES_WITHOUT_ROUTER_DEFAULTS_MERGE:
         return {}
-    user_config: Final[Mapping[str, object] | None] = (
-        data.get("user_config") if isinstance(data.get("user_config"), Mapping) else None
-    )
+    user_config: Final = as_str_mapping(data.get("user_config"))
     if user_config is not None:
-        defaults: Final[Mapping[str, object] | None] = user_config.get("default_litellm_params")
-        return defaults if isinstance(defaults, Mapping) else {}
+        return as_str_mapping(user_config.get("default_litellm_params")) or {}
     model_name: Final = data.get("model")
     if (
         not isinstance(model_name, str)

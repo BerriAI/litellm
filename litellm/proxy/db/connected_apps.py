@@ -1,12 +1,13 @@
 import json
-from collections.abc import AsyncIterator, Awaitable, Callable
+from collections.abc import AsyncGenerator, Awaitable, Callable, Sequence
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from datetime import datetime
-from typing import TYPE_CHECKING, Literal, TypeVar
+from typing import TYPE_CHECKING, Final, Literal, TypeVar
 from uuid import uuid4
 
 from litellm.constants import LITELLM_PROXY_ADMIN_NAME
+from litellm.litellm_core_utils.core_helpers import as_object_list
 from litellm.proxy.db.exception_handler import PrismaDBExceptionHandler
 
 if TYPE_CHECKING:
@@ -43,11 +44,11 @@ class ConnectedAppRepository:
         self._writer = prisma.writer_db
 
     @asynccontextmanager
-    async def transaction(self, *, issuance: bool = False) -> AsyncIterator["PrismaTransaction"]:
+    async def transaction(self, *, issuance: bool = False) -> AsyncGenerator["PrismaTransaction", None]:
         async with self._writer.tx() as tx:
             if issuance:
                 await tx.execute_raw("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ")
-            primary = await tx.query_first(
+            primary: Final = await tx.query_first(
                 "SELECT NOT pg_is_in_recovery() AND current_setting('synchronous_commit') <> 'off' AS durable_primary"
             )
             if primary is None or primary["durable_primary"] is not True:
@@ -75,8 +76,8 @@ class ConnectedAppRepository:
         client_id: str,
         installation_id: str,
         redirect_uri: str,
-        scopes: list[str],
-        team_ids: list[str] | None,
+        scopes: Sequence[str],
+        team_ids: Sequence[str] | None,
         allow_personal: bool,
         client_auth: PublicKey,
         dpop: PublicKey,
@@ -88,7 +89,7 @@ class ConnectedAppRepository:
                    VALUES ($1::text::uuid) ON CONFLICT (singleton) DO NOTHING""",
                 str(uuid4()),
             )
-            installed = await tx.execute_raw(
+            installed: Final = await tx.execute_raw(
                 """INSERT INTO "LiteLLM_ConnectedAppClient"
                        (client_id, gateway_id, installation_id, redirect_uri, allowed_scopes,
                         allowed_team_ids, allow_personal_context, dpop_jwk, dpop_jkt)
@@ -99,8 +100,8 @@ class ConnectedAppRepository:
                 client_id,
                 installation_id,
                 redirect_uri,
-                json.dumps(scopes),
-                json.dumps(team_ids),
+                json.dumps(tuple(scopes)),
+                json.dumps(tuple(team_ids) if team_ids is not None else None),
                 allow_personal,
                 dpop.jwk_json,
                 dpop.jkt,
@@ -115,7 +116,7 @@ class ConnectedAppRepository:
         self, client_id: str, kind: Literal["client_auth", "dpop"], key: PublicKey, actor_id: str | None
     ) -> Literal["ok", "not_found", "conflict"]:
         async with self.transaction() as tx:
-            client = await tx.query_first(
+            client: Final = await tx.query_first(
                 """SELECT dpop_jkt FROM "LiteLLM_ConnectedAppClient"
                    WHERE client_id = $1 AND disabled_at IS NULL FOR UPDATE""",
                 client_id,
@@ -126,7 +127,7 @@ class ConnectedAppRepository:
                 return "ok"
             if kind == "client_auth" and key.jkt == client["dpop_jkt"]:
                 return "conflict"
-            known = await tx.query_first(
+            known: Final = await tx.query_first(
                 """SELECT retires_at FROM "LiteLLM_ConnectedAppClientKey" WHERE client_id = $1 AND jkt = $2""",
                 client_id,
                 key.jkt,
@@ -134,7 +135,7 @@ class ConnectedAppRepository:
             if known is not None:
                 return "ok" if kind == "client_auth" and known["retires_at"] is None else "conflict"
             if kind == "client_auth":
-                affected = await tx.execute_raw(
+                affected: Final = await tx.execute_raw(
                     """UPDATE "LiteLLM_ConnectedAppClientKey"
                        SET retires_at = clock_timestamp() + interval '1 hour'
                        WHERE client_id = $1 AND retires_at IS NULL AND NOT EXISTS (
@@ -161,7 +162,7 @@ class ConnectedAppRepository:
 
     async def disable(self, client_id: str, actor_id: str | None) -> None:
         async with self.transaction() as tx:
-            changed = await tx.execute_raw(
+            changed: Final = await tx.execute_raw(
                 """UPDATE "LiteLLM_ConnectedAppClient" SET disabled_at = clock_timestamp()
                    WHERE client_id = $1 AND disabled_at IS NULL""",
                 client_id,
@@ -176,7 +177,7 @@ class ConnectedAppRepository:
         tx: "PrismaTransaction", client_id: str, user_id: str, team_id: str | None
     ) -> ConnectedIdentity:
         # Issuance locks client -> team -> user -> optional limits -> revision before storing a code/grant.
-        client = await tx.query_first(
+        client: Final = await tx.query_first(
             """SELECT allowed_team_ids FROM "LiteLLM_ConnectedAppClient"
                WHERE client_id = $1 AND disabled_at IS NULL AND CASE WHEN $2::text IS NULL
                 THEN allow_personal_context ELSE allowed_team_ids = 'null'::jsonb OR allowed_team_ids ? $2::text END
@@ -184,7 +185,7 @@ class ConnectedAppRepository:
             client_id,
             team_id,
         )
-        team = (
+        team: Final = (
             await tx.query_first(
                 """SELECT connected_app_roster_member(members_with_roles, $2) AS member
                    FROM "LiteLLM_TeamTable" WHERE team_id = $1 FOR SHARE""",
@@ -194,7 +195,7 @@ class ConnectedAppRepository:
             if team_id is not None
             else None
         )
-        user = await tx.query_first(
+        user: Final = await tx.query_first(
             """SELECT $2::text = ANY(teams) AS member,
                       to_json(teams) AS teams,
                       coalesce(metadata->'scim_active' = 'false'::jsonb, false) AS inactive
@@ -202,33 +203,29 @@ class ConnectedAppRepository:
             user_id,
             team_id,
         )
-        if (
-            client is None
-            or user is None
-            or user["inactive"] is True
-            or user_id == LITELLM_PROXY_ADMIN_NAME
-            or (team_id is not None and (team is None or team["member"] is not True or user["member"] is not True))
-        ):
+        if client is None or user is None or user_id == LITELLM_PROXY_ADMIN_NAME:
+            raise ConnectedAppMembershipDenied("Connected-app identity or membership evidence did not agree")
+        if user["inactive"] is True:
+            raise ConnectedAppMembershipDenied("Connected-app identity or membership evidence did not agree")
+        if team_id is not None and not (team is not None and team["member"] is True and user["member"] is True):
             raise ConnectedAppMembershipDenied("Connected-app identity or membership evidence did not agree")
         if team_id is None:
-            teams = user["teams"]
-            others = await tx.query_raw(
+            teams: Final = as_object_list(user["teams"])
+            if teams is None:
+                raise ConnectedAppMembershipDenied("Connected-app personal context evidence did not agree")
+            others: Final = await tx.query_raw(
                 """SELECT team_id, connected_app_roster_member(members_with_roles, $2) AS member
                    FROM "LiteLLM_TeamTable"
                    WHERE team_id = ANY(ARRAY(SELECT jsonb_array_elements_text($1::text::jsonb)))""",
                 json.dumps(teams),
                 user_id,
             )
-            ceiling = client["allowed_team_ids"]
-            if (
-                not isinstance(teams, list)
-                or len(others) != len(set(teams))
-                or any(
-                    row["member"] is not True
-                    or ceiling is None
-                    or (isinstance(ceiling, list) and row["team_id"] in ceiling)
-                    for row in others
-                )
+            ceiling: Final = client["allowed_team_ids"]
+            if len(others) != len(set(teams)) or any(
+                row["member"] is not True
+                or ceiling is None
+                or (isinstance(ceiling, list) and row["team_id"] in ceiling)
+                for row in others
             ):
                 raise ConnectedAppMembershipDenied("Personal context requires no eligible team")
         if team_id is not None:
@@ -238,12 +235,12 @@ class ConnectedAppRepository:
                 team_id,
                 user_id,
             )
-        gateway = await tx.query_first(
+        gateway: Final = await tx.query_first(
             'SELECT security_epoch FROM "LiteLLM_ConnectedAppGateway" WHERE singleton FOR SHARE'
         )
         if gateway is None:
             raise ConnectedAppPolicyUnavailable("Connected-app gateway state is missing")
-        subject = await tx.query_first(
+        subject: Final = await tx.query_first(
             """WITH added AS (
                    INSERT INTO "LiteLLM_ConnectedAppSubject" (user_id, subject_id)
                    VALUES ($1, $2::text::uuid) ON CONFLICT (user_id) DO NOTHING RETURNING subject_id
@@ -253,7 +250,7 @@ class ConnectedAppRepository:
             user_id,
             str(uuid4()),
         )
-        incarnation = (
+        incarnation: Final = (
             await tx.query_first(
                 """WITH added AS (
                        INSERT INTO "LiteLLM_ConnectedAppTeam" (team_id, incarnation_id)
@@ -269,7 +266,7 @@ class ConnectedAppRepository:
         )
         if subject is None or (team_id is not None and incarnation is None):
             raise ConnectedAppPolicyUnavailable("Connected-app incarnation could not be read")
-        epoch = gateway["security_epoch"]
+        epoch: Final = gateway["security_epoch"]
         if not isinstance(epoch, int):
             raise ConnectedAppPolicyUnavailable("Connected-app security epoch is invalid")
         return ConnectedIdentity(

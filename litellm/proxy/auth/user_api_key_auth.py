@@ -3186,7 +3186,7 @@ async def run_centralized_common_checks(
                     else partial(read_admission_committed_spend, spend_counter_store)
                 ),
             )
-        await _reserve_budget_after_common_checks(
+        await reserve_budget_after_common_checks(
             user_api_key_auth_obj=user_api_key_auth_obj,
             request=request,
             request_data=request_data,
@@ -3262,7 +3262,7 @@ async def _apply_key_end_user_default_budget_to_token(
         valid_token.end_user_model_rpm_limit = default_budget.model_rpm_limit  # rebind-ok: in-place like siblings
 
 
-async def _reserve_budget_after_common_checks(
+async def reserve_budget_after_common_checks(
     user_api_key_auth_obj: UserAPIKeyAuth,
     request_data: Mapping[str, object],
     route: str,
@@ -3740,14 +3740,16 @@ async def user_api_key_auth(
         is_connected_attempt,
     )
     from litellm.proxy.auth.connected_app_models import authenticate_connected_model
-    from litellm.proxy.proxy_server import general_settings as proxy_general_settings
+    from litellm.proxy.proxy_server import general_settings_view
 
-    configured_header: Final = proxy_general_settings.get("litellm_key_header_name")
+    configured_header: Final = general_settings_view().get("litellm_key_header_name")
     custom_header: Final = configured_header if isinstance(configured_header, str) else None
     if is_connected_attempt(request, custom_header):
-        route = connected_route(request)
-        if route is not None and route in (CONNECTED_SKILL_ROUTES | CONNECTED_MCP_ROUTES | CONNECTED_AGENT_ROUTES):
-            return await authenticate_connected_resource(request, route, custom_header)
+        resource_route: Final = connected_route(request)
+        if resource_route is not None and resource_route in (
+            CONNECTED_SKILL_ROUTES | CONNECTED_MCP_ROUTES | CONNECTED_AGENT_ROUTES
+        ):
+            return await authenticate_connected_resource(request, resource_route, custom_header)
         return await authenticate_connected_model(request, custom_header)
 
     # Create the SERVER span and stash it on request.state BEFORE reading the

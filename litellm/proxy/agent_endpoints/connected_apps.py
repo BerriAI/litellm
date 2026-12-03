@@ -1,5 +1,5 @@
-from collections.abc import Mapping
-from typing import Annotated, Final, Literal
+from collections.abc import Mapping, Sequence
+from typing import Annotated, Final, Literal, TypeAlias
 from urllib.parse import quote
 
 from fastapi import Request
@@ -14,11 +14,11 @@ from litellm.proxy.auth.connected_app_admission import (
 from litellm.proxy.auth.connected_app_oauth import configured_issuer, repository
 from litellm.types.agents import AgentResponse
 
-_Text = Annotated[str, StringConstraints(min_length=1)]
+_Text: TypeAlias = Annotated[str, StringConstraints(min_length=1)]
 
 
 class _WireObject(BaseModel):
-    model_config = ConfigDict(extra="forbid", strict=True)
+    model_config = ConfigDict(extra="forbid", strict=True, frozen=True)
 
 
 class _Part(_WireObject):
@@ -30,7 +30,7 @@ class _Message(_WireObject):
     kind: Literal["message"]
     role: Literal["user"]
     messageId: _Text
-    parts: Annotated[list[_Part], Field(min_length=1)]
+    parts: Annotated[Sequence[_Part], Field(min_length=1)]
 
 
 class _Params(_WireObject):
@@ -56,7 +56,7 @@ async def validate_connected_send(request: Request) -> ConnectedSend:
 async def connected_agents(decision: ConnectedDecision, agent_id: str | None = None) -> tuple[AgentResponse, ...]:
     try:
         async with repository().transaction() as tx:
-            rows = await tx.query_raw(
+            rows: Final = await tx.query_raw(
                 """WITH principal AS (
                        SELECT u.object_permission_id AS user_permission, t.object_permission_id AS team_permission,
                               t.access_group_ids, t.team_id
@@ -95,7 +95,7 @@ async def connected_agents(decision: ConnectedDecision, agent_id: str | None = N
                 decision.record["team_id"],
                 agent_id,
             )
-            agents = tuple(AgentResponse.model_validate(row["agent"]) for row in rows)
+            agents: Final = tuple(AgentResponse.model_validate(row["agent"]) for row in rows)
     except Exception as exc:
         raise ConnectedAdmissionError("gateway_policy_unavailable", 503) from exc
     await verify_connected_resource(decision)
@@ -113,7 +113,7 @@ def _send_path(agent_id: str) -> str:
     return f"/a2a/{quote(agent_id, safe='')}"
 
 
-def connected_agent_card(agent: AgentResponse) -> dict[str, object]:
+def connected_agent_card(agent: AgentResponse) -> Mapping[str, object]:
     raw: Final[Mapping[str, object]] = agent.agent_card_params
     skill_items: Final = as_object_list(raw.get("skills")) or ()
     return {
@@ -138,7 +138,7 @@ def connected_agent_card(agent: AgentResponse) -> dict[str, object]:
     }
 
 
-def connected_agent_entry(agent: AgentResponse) -> dict[str, object]:
+def connected_agent_entry(agent: AgentResponse) -> Mapping[str, object]:
     card: Final = connected_agent_card(agent)
     return {
         "agent_id": agent.agent_id,
@@ -150,7 +150,7 @@ def connected_agent_entry(agent: AgentResponse) -> dict[str, object]:
     }
 
 
-def connected_send_response(request_id: str | int, response: Mapping[str, object]) -> dict[str, object]:
+def connected_send_response(request_id: str | int, response: Mapping[str, object]) -> Mapping[str, object]:
     error: Final = as_str_mapping(response.get("error"))
     result: Final = as_str_mapping(response.get("result"))
     rpc: Final = {"jsonrpc": "2.0", "id": request_id}

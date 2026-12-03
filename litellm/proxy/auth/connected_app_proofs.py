@@ -3,10 +3,13 @@ import hashlib
 import hmac
 import json
 import re
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from typing import Final, Literal
 
 import jwt
+
+from litellm.litellm_core_utils.llm_cost_calc.guardrail_cost import is_str_keyed_dict
 
 _SEGMENT: Final = re.compile(r"[A-Za-z0-9_-]+", re.ASCII)
 _WINDOW: Final = 60
@@ -32,11 +35,7 @@ class ReplayEvidence:
         return self.valid_until + _MARGIN
 
     def check_time(self, primary_now: int) -> None:
-        if (
-            primary_now < self.valid_from
-            or primary_now > self.valid_until
-            or (primary_now == self.valid_until and not self.inclusive_deadline)
-        ):
+        if primary_now < self.valid_from or primary_now >= self.valid_until + int(self.inclusive_deadline):
             raise InvalidProof("Proof is outside its acceptance window")
 
 
@@ -44,45 +43,47 @@ def sha256_b64(value: bytes) -> str:
     return base64.urlsafe_b64encode(hashlib.sha256(value).digest()).decode("ascii").rstrip("=")
 
 
-def _reject_duplicate_members(entries: list[tuple[str, object]]) -> dict[str, object]:
-    result = dict(entries)
+def _reject_duplicate_members(entries: Sequence[tuple[str, object]]) -> Mapping[str, object]:
+    result: Final = dict(entries)
     if len(result) != len(entries):
         raise InvalidProof("Duplicate JWT member")
     return result
 
 
-def _jwt_objects(token: str) -> tuple[dict[str, object], dict[str, object]]:
+def _jwt_objects(token: str) -> tuple[Mapping[str, object], Mapping[str, object]]:
     if len(token) > _MAX_JWT_BYTES:
         raise InvalidProof("JWT is too large")
-    segments = token.split(".")
+    segments: Final = token.split(".")
     if len(segments) != 3:
         raise InvalidProof("Expected a compact JWS")
-    decoded: list[bytes] = []
-    for segment in segments:
-        if not _SEGMENT.fullmatch(segment):
-            raise InvalidProof("Invalid JWS segment")
-        try:
-            octets = base64.urlsafe_b64decode(segment + "=" * (-len(segment) % 4))
-        except ValueError as exc:
-            raise InvalidProof("Invalid JWS encoding") from exc
-        if base64.urlsafe_b64encode(octets).decode("ascii").rstrip("=") != segment:
-            raise InvalidProof("Noncanonical JWS encoding")
-        decoded.append(octets)
+    decoded: Final = tuple(map(_decode_segment, segments))
     try:
-        header: object = json.loads(decoded[0].decode("utf-8"), object_pairs_hook=_reject_duplicate_members)
-        claims: object = json.loads(decoded[1].decode("utf-8"), object_pairs_hook=_reject_duplicate_members)
+        header: Final[object] = json.loads(decoded[0].decode("utf-8"), object_pairs_hook=_reject_duplicate_members)
+        claims: Final[object] = json.loads(decoded[1].decode("utf-8"), object_pairs_hook=_reject_duplicate_members)
     except (ValueError, UnicodeError, RecursionError) as exc:
         raise InvalidProof("Invalid JWT JSON") from exc
-    if not isinstance(header, dict) or not isinstance(claims, dict):
+    if not is_str_keyed_dict(header) or not is_str_keyed_dict(claims):
         raise InvalidProof("Expected JWT objects")
     return header, claims
 
 
-def _verify_signature(token: str, jwk: dict[str, str]) -> None:
+def _decode_segment(segment: str) -> bytes:
+    if not _SEGMENT.fullmatch(segment):
+        raise InvalidProof("Invalid JWS segment")
+    try:
+        octets: Final = base64.urlsafe_b64decode(segment + "=" * (-len(segment) % 4))
+    except ValueError as exc:
+        raise InvalidProof("Invalid JWS encoding") from exc
+    if base64.urlsafe_b64encode(octets).decode("ascii").rstrip("=") != segment:
+        raise InvalidProof("Noncanonical JWS encoding")
+    return octets
+
+
+def _verify_signature(token: str, jwk: Mapping[str, str]) -> None:
     try:
         jwt.decode(
             token,
-            jwt.PyJWK.from_dict(jwk, algorithm="ES256"),
+            jwt.PyJWK.from_dict(dict(jwk), algorithm="ES256"),
             algorithms=["ES256"],
             options={
                 "verify_aud": False,
@@ -98,25 +99,23 @@ def _verify_signature(token: str, jwk: dict[str, str]) -> None:
         raise InvalidProof("Invalid ES256 signature") from exc
 
 
-def _public_jwk(value: object) -> dict[str, str]:
-    if not isinstance(value, dict) or set(value) != {"kty", "crv", "x", "y"}:
+def _public_jwk(value: object) -> Mapping[str, str]:
+    if not is_str_keyed_dict(value) or value.keys() != {"kty", "crv", "x", "y"}:
         raise InvalidProof("Expected a public P-256 JWK")
     x, y = value["x"], value["y"]
-    if (
-        value["kty"] != "EC"
-        or value["crv"] != "P-256"
-        or not isinstance(x, str)
-        or not isinstance(y, str)
-        or any(
-            len(coord) != 43 or not _SEGMENT.fullmatch(coord) or coord[-1] not in "AEIMQUYcgkosw048" for coord in (x, y)
-        )
-    ):
+    if (value["kty"], value["crv"]) != ("EC", "P-256") or not isinstance(x, str) or not isinstance(y, str):
+        raise InvalidProof("Invalid public P-256 JWK")
+    if any(not _canonical_coordinate(coord) for coord in (x, y)):
         raise InvalidProof("Invalid public P-256 JWK")
     return {"kty": "EC", "crv": "P-256", "x": x, "y": y}
 
 
-def _jti_digest(claims: dict[str, object]) -> bytes:
-    value = claims.get("jti")
+def _canonical_coordinate(value: str) -> bool:
+    return len(value) == 43 and _SEGMENT.fullmatch(value) is not None and value[-1] in "AEIMQUYcgkosw048"
+
+
+def _jti_digest(claims: Mapping[str, object]) -> bytes:
+    value: Final = claims.get("jti")
     if not isinstance(value, str) or not value or len(value) > 512:
         raise InvalidProof("Invalid JTI")
     try:
@@ -137,14 +136,14 @@ def verify_dpop(
     header, claims = _jwt_objects(token)
     if set(header) != {"alg", "typ", "jwk"} or header["alg"] != "ES256" or header["typ"] != "dpop+jwt":
         raise InvalidProof("Invalid DPoP header")
-    jwk = _public_jwk(header["jwk"])
-    jkt = sha256_b64(json.dumps(jwk, sort_keys=True, separators=(",", ":")).encode("ascii"))
+    jwk: Final = _public_jwk(header["jwk"])
+    jkt: Final = sha256_b64(json.dumps(jwk, sort_keys=True, separators=(",", ":")).encode("ascii"))
     if not hmac.compare_digest(jkt, enrolled_jkt):
         raise InvalidProof("DPoP key is not enrolled")
     _verify_signature(token, jwk)
     if claims.get("htm") != method or claims.get("htu") != external_uri:
         raise InvalidProof("DPoP target does not match")
-    ath = claims.get("ath")
+    ath: Final = claims.get("ath")
     if access_token is None:
         if "ath" in claims:
             raise InvalidProof("Unexpected access-token hash")
@@ -154,10 +153,12 @@ def verify_dpop(
         or not hmac.compare_digest(ath, sha256_b64(access_token.encode("ascii")))
     ):
         raise InvalidProof("DPoP access-token hash does not match")
-    iat = claims.get("iat")
+    iat: Final = claims.get("iat")
     if type(iat) is not int:
         raise InvalidProof("Invalid DPoP issuance time")
-    proof = ReplayEvidence("dpop", jkt, _jti_digest(claims), iat - _WINDOW, iat + _WINDOW, inclusive_deadline=True)
+    proof: Final = ReplayEvidence(
+        "dpop", jkt, _jti_digest(claims), iat - _WINDOW, iat + _WINDOW, inclusive_deadline=True
+    )
     proof.check_time(primary_now)
     return proof
 
@@ -166,20 +167,17 @@ def verify_client_assertion(
     token: str,
     *,
     client_id: str,
-    enrolled_keys: dict[str, dict[str, str]],
+    enrolled_keys: Mapping[str, Mapping[str, str]],
     issuer: str,
     primary_now: int,
 ) -> ReplayEvidence:
     header, claims = _jwt_objects(token)
     if set(header) - {"alg", "typ", "kid"} or header.get("alg") != "ES256":
         raise InvalidProof("Invalid assertion header")
-    kid = header.get("kid")
-    if "kid" in header:
-        if not isinstance(kid, str) or kid not in enrolled_keys:
-            raise InvalidProof("Client assertion key is not enrolled")
-        keys = [enrolled_keys[kid]]
-    else:
-        keys = list(enrolled_keys.values())
+    kid: Final = header.get("kid")
+    if "kid" in header and (not isinstance(kid, str) or kid not in enrolled_keys):
+        raise InvalidProof("Client assertion key is not enrolled")
+    keys: Final = (enrolled_keys[kid],) if isinstance(kid, str) else tuple(enrolled_keys.values())
     for jwk in keys:
         try:
             _verify_signature(token, _public_jwk(jwk))
@@ -188,18 +186,14 @@ def verify_client_assertion(
             continue
     else:
         raise InvalidProof("Client assertion is not signed by an enrolled key")
-    audience = claims.get("aud")
-    if (
-        claims.get("iss") != client_id
-        or claims.get("sub") != client_id
-        or (audience != issuer and audience != [issuer])
-    ):
+    audience: Final = claims.get("aud")
+    if (claims.get("iss"), claims.get("sub")) != (client_id, client_id) or audience not in (issuer, [issuer]):
         raise InvalidProof("Client assertion identity or audience does not match")
     if "nbf" in claims:
         raise InvalidProof("Unexpected client assertion start time")
     iat, exp = claims.get("iat"), claims.get("exp")
     if type(iat) is not int or type(exp) is not int or not 0 < exp - iat <= _WINDOW:
         raise InvalidProof("Invalid client assertion lifetime")
-    assertion = ReplayEvidence("client_assertion", client_id, _jti_digest(claims), iat, exp)
+    assertion: Final = ReplayEvidence("client_assertion", client_id, _jti_digest(claims), iat, exp)
     assertion.check_time(primary_now)
     return assertion

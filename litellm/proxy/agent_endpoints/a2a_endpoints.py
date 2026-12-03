@@ -852,8 +852,8 @@ async def invoke_agent_a2a(
         version,
     )
 
-    body: dict[str, Any] = {}
-    request_data: dict[str, object] = body
+    request_data = dict[str, object]()
+    body = request_data
     decision: Final = connected_resource_decision(request)
     connected_send: Final = await validate_connected_send(request) if decision is not None else None
 
@@ -1091,7 +1091,7 @@ async def invoke_agent_a2a(
             # Defer spend-log until after post_call_success_hook so guardrail
             # results written by the unified_guardrail hook are captured.
             logging_obj.defer_async_logging = True
-            response = await asend_message(
+            provider_response: Final = await asend_message(
                 model=f"a2a_agent/{agent_name}",
                 request=a2a_request,
                 api_base=agent_url,
@@ -1105,10 +1105,10 @@ async def invoke_agent_a2a(
             )
 
             try:
-                response = await proxy_logging_obj.post_call_success_hook(
+                hooked_response: Final[object] = await proxy_logging_obj.post_call_success_hook(
                     user_api_key_dict=user_api_key_auth_for_call,
                     data=data,
-                    response=response,
+                    response=provider_response,
                 )
             finally:
                 _enqueue_fn: Final = getattr(logging_obj, "enqueue_deferred_logging", None)
@@ -1116,15 +1116,12 @@ async def invoke_agent_a2a(
                     logging_obj.enqueue_deferred_logging = None
                     _enqueue_fn()
 
-            response_dict: Final[dict[str, object]] = (
-                response.model_dump(mode="json", exclude_none=True)
-                if hasattr(response, "model_dump")
-                else response
-                if isinstance(response, dict)
-                else {}
+            model_dump: Final[object] = getattr(hooked_response, "model_dump", None)
+            response_dict: Final = as_str_mapping(
+                model_dump(mode="json", exclude_none=True) if callable(model_dump) else hooked_response
             )
             normalized_response: Final = normalize_jsonrpc_response(
-                response_dict, served_version, method="message/send"
+                dict(response_dict or {}), served_version, method="message/send"
             )
             return JSONResponse(
                 content=connected_send_response(connected_send.id, normalized_response)

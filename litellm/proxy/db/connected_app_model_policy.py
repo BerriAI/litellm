@@ -1,3 +1,4 @@
+from collections.abc import Mapping
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from hashlib import sha256
@@ -10,7 +11,7 @@ from litellm.models.budget import BudgetLimits, active_rollover_credit
 from litellm.proxy.db.connected_apps import ConnectedAppPolicyUnavailable
 
 if TYPE_CHECKING:
-    from collections.abc import Mapping, Sequence
+    from collections.abc import Sequence
 
     from prisma.models import LiteLLM_ProxyModelTable
 
@@ -32,8 +33,8 @@ class ConnectedLimits(BaseModel):
     tpm_limit: int | None = None
     tpd_limit: int | None = None
     budget_limits: BudgetLimits | None = None
-    model_max_budget: dict[str, object] | None = None
-    model_spend: dict[str, float] | None = None
+    model_max_budget: Mapping[str, object] | None = None
+    model_spend: Mapping[str, float] | None = None
     max_parallel_requests: int | None = None
     policies: tuple[str, ...] = ()
 
@@ -45,13 +46,15 @@ class ConnectedLimits(BaseModel):
     def effective_max_budget(self, now: datetime) -> float | None:
         if self.max_budget is None:
             return None
-        credit = active_rollover_credit(
+        credit: Final = active_rollover_credit(
             self.max_budget, self.rollover_max_budget, self.budget_duration, self.rollover_credit
         )
-        expiry = self.temp_budget_expiry
-        increase = self.temp_budget_increase or 0.0
-        if expiry is None or (expiry if expiry.tzinfo else expiry.replace(tzinfo=timezone.utc)) <= now:
-            increase = 0.0
+        expiry: Final = self.temp_budget_expiry
+        increase: Final = (
+            (self.temp_budget_increase or 0.0)
+            if expiry is not None and (expiry if expiry.tzinfo else expiry.replace(tzinfo=timezone.utc)) > now
+            else 0.0
+        )
         return self.max_budget + (credit or 0.0) + increase
 
 
@@ -65,7 +68,7 @@ class ConnectedModelPolicy(BaseModel):
     team: ConnectedLimits | None
     member: ConnectedLimits | None
     organization: ConnectedLimits | None
-    aliases: dict[str, str]
+    aliases: Mapping[str, str]
     access_group_models: tuple[str, ...] = ()
     object_permission_models: tuple[tuple[str, ...], ...] = ()
     registry_generation: str = Field(repr=False)

@@ -3,7 +3,7 @@ import html as _html
 import json
 import secrets
 import time
-from collections.abc import AsyncIterator, Callable, Mapping, Sequence
+from collections.abc import AsyncGenerator, Callable, Mapping, Sequence
 from contextlib import asynccontextmanager
 from datetime import datetime, timezone
 from typing import (
@@ -204,7 +204,7 @@ def _oauth_metadata_lock_idle(cache_key: tuple[str, str]) -> bool:
 
 
 @asynccontextmanager
-async def _oauth_metadata_fetch_slot(cache_key: tuple[str, str]) -> AsyncIterator[None]:
+async def _oauth_metadata_fetch_slot(cache_key: tuple[str, str]) -> AsyncGenerator[None]:
     _OAUTH_METADATA_FETCHERS[cache_key] = _OAUTH_METADATA_FETCHERS.get(cache_key, 0) + 1
     try:
         async with _OAUTH_METADATA_FETCH_LOCKS.setdefault(cache_key, asyncio.Lock()):
@@ -3501,7 +3501,7 @@ async def oauth_authorization_server_mcp(request: Request, mcp_server_name: str 
     """
     from litellm.proxy.auth.connected_app_oauth import advertised_capability
 
-    metadata = _build_oauth_authorization_server_response(
+    metadata: Final = _build_oauth_authorization_server_response(
         request=request,
         mcp_server_name=mcp_server_name,
     )

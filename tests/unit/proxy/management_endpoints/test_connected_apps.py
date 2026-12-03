@@ -23,7 +23,7 @@ def test_enrollment_checks_the_point_and_thumbprint() -> None:
     assert enrolled.jkt == jkt
     with pytest.raises(ValueError, match="thumbprint"):
         key.enrolled_key("A" * 43)
-    with pytest.raises(ValueError):
+    with pytest.raises(ValueError, match="Point is not on the curve"):
         PublicJwk(kty="EC", crv="P-256", x="A" * 43, y="A" * 43).enrolled_key(jkt)
 
 

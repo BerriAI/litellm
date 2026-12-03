@@ -21,7 +21,12 @@ from litellm.proxy.auth.connected_app_oauth import (
 )
 from litellm.proxy.auth.connected_app_proofs import InvalidProof
 from litellm.proxy.db.connected_app_model_policy import ConnectedModelPolicy, read_model_policy, registry_generation
-from litellm.proxy.db.connected_app_tokens import InvalidGrant, check_access_revision, read_access_identity
+from litellm.proxy.db.connected_app_tokens import (
+    InvalidGrant,
+    approved_scopes,
+    check_access_revision,
+    read_access_identity,
+)
 from litellm.proxy.db.connected_apps import ConnectedAppPolicyUnavailable
 from litellm.proxy.db.exception_handler import PrismaDBExceptionHandler
 from litellm.types.proxy.auth.special_headers import SpecialHeaders
@@ -50,7 +55,7 @@ class ConnectedRoute(Enum):
         return self.value[2]
 
 
-_ROUTES: Final = {(method, path): route for route in ConnectedRoute for method, path, _ in (route.value,)}
+_ROUTES: Final = {(route.value[0], route.value[1]): route for route in ConnectedRoute}
 CONNECTED_MODEL_ROUTES: Final = frozenset(
     {ConnectedRoute.MODELS, ConnectedRoute.CHAT, ConnectedRoute.RESPONSES, ConnectedRoute.COMPACT}
 )
@@ -163,7 +168,7 @@ async def authenticate_connected_resource(
         if not connected_execution_enabled():
             raise ConnectedAdmissionError("gateway_capability_unsupported", 404)
         decision: Final = await admit_connected_request(request, route, custom_header)
-        auth = UserAPIKeyAuth(
+        auth: Final = UserAPIKeyAuth(
             user_id=str(decision.record["user_id"]),
             team_id=str(team_id) if (team_id := decision.record["team_id"]) is not None else None,
             org_id=org_id if isinstance(org_id := decision.record.get("organization_id"), str) else None,
@@ -175,12 +180,13 @@ async def authenticate_connected_resource(
         if route in CONNECTED_MCP_ROUTES and auth.team_id is None:
             permission_id: Final = decision.record.get("user_object_permission_id")
             auth.object_permission_id = permission_id if isinstance(permission_id, str) else None
-        return auth
     except Exception as exc:
         error: Final = connected_admission_error(exc)
         if error is not None:
             raise error from exc
         raise
+    else:
+        return auth
 
 
 async def verify_connected_resource(decision: ConnectedDecision) -> None:
@@ -199,13 +205,15 @@ def connected_resource_decision(request: Request) -> ConnectedDecision | None:
 
 
 def _carrier_names(custom_header: str | None) -> frozenset[str]:
-    return _ALTERNATE_HEADERS | ({custom_header.lower()} - {"authorization"} if custom_header else set())
+    if not custom_header or custom_header.lower() == "authorization":
+        return _ALTERNATE_HEADERS
+    return _ALTERNATE_HEADERS | {custom_header.lower()}
 
 
 def is_connected_attempt(request: Request, custom_header: str | None = None) -> bool:
     for name in _carrier_names(custom_header) | {"authorization"}:
         for raw in request.headers.getlist(name):
-            parts: Final = raw.replace(",", " ").split()
+            parts = raw.replace(",", " ").split()
             if (name == "authorization" and any(part.lower() == "dpop" for part in parts)) or any(
                 map(reserved_value, parts)
             ):
@@ -274,55 +282,52 @@ async def admit_connected_request(
     local_deadline: Final = monotonic() + _MAX_DECISION_SECONDS
     if connected_route(request) is not route:
         raise InvalidGrant("Connected credential is not accepted on this route")
-    authorization = request.headers.getlist("authorization")
+    authorization: Final = request.headers.getlist("authorization")
     if len(authorization) != 1 or any(request.headers.getlist(name) for name in _carrier_names(custom_header)):
         raise InvalidGrant("Exactly one Authorization credential is required")
     scheme, _, token = authorization[0].partition(" ")
     if scheme.lower() != "dpop" or not token.startswith("llmca_at_"):
         raise InvalidGrant("DPoP authorization is required")
-    proofs = request.headers.getlist("dpop")
+    proofs: Final = request.headers.getlist("dpop")
     if len(proofs) != 1 or not proofs[0]:
         raise InvalidProof("Exactly one DPoP proof is required")
-    issuer = configured_issuer()
-    mount = str(request.scope.get("app_root_path", request.scope.get("root_path", ""))).rstrip("/")
+    issuer: Final = configured_issuer()
+    mount: Final = str(request.scope.get("app_root_path", request.scope.get("root_path", ""))).rstrip("/")
     if mount != urlsplit(issuer).path:
         raise InvalidGrant("Request mount does not match the connected Gateway issuer")
     async with repository().transaction(issuance=True) as tx:
-        record = await read_access_identity(
+        record: Final = await read_access_identity(
             tx, access_token=token, dpop=proofs[0], method=request.method, uri=issuer + get_request_route(request)
         )
         if record["issuer"] != issuer or record["resource"] != issuer:
             raise InvalidGrant("Issuer or resource does not match")
-        scopes: Final = record["scopes"]
+        scopes: Final = approved_scopes(record["scopes"])
         model_policy: Final = (
             await read_model_policy(
                 tx,
                 user_id=str(record["user_id"]),
                 team_id=str(record["team_id"]) if record["team_id"] is not None else None,
             )
-            if route in CONNECTED_MODEL_ROUTES and isinstance(scopes, list) and route.required_scope in scopes
+            if route in CONNECTED_MODEL_ROUTES and route.required_scope in scopes
             else None
         )
-        skill_names: Final = (
+        skill_names: Final[frozenset[str]] = (
             await read_connected_skill_names(tx, str(record["user_id"]), record["team_id"])
-            if route in CONNECTED_SKILL_ROUTES and isinstance(scopes, list) and route.required_scope in scopes
+            if route in CONNECTED_SKILL_ROUTES and route.required_scope in scopes
             else frozenset()
         )
-    if not isinstance(record["scopes"], list) or route.required_scope not in record["scopes"]:
+    if route.required_scope not in scopes:
         raise ConnectedScopeDenied(route.required_scope)
     gateway_id: Final = record["gateway_id"]
     revision: Final = record["authorization_revision"]
     validated_at: Final = record["validated_at"]
     deadline: Final = record["admission_expires_at"]
-    if (
-        not isinstance(gateway_id, str)
-        or not isinstance(revision, int)
-        or not isinstance(validated_at, str)
-        or not isinstance(deadline, str)
-    ):
+    if not isinstance(gateway_id, str) or not isinstance(revision, int):
+        raise ConnectedAppPolicyUnavailable("No authoritative authorization decision timestamp or revision")
+    if not isinstance(validated_at, str) or not isinstance(deadline, str):
         raise ConnectedAppPolicyUnavailable("No authoritative authorization decision timestamp or revision")
     decision: Final = ConnectedDecision(
-        MappingProxyType({**record, "scopes": tuple(record["scopes"])}),
+        MappingProxyType({**record, "scopes": tuple(scopes)}),
         gateway_id,
         revision,
         validated_at,
@@ -332,5 +337,6 @@ async def admit_connected_request(
         skill_names,
     )
     decision.require_unexpired(monotonic())
-    request.state.connected_app_decision = decision
+    state: Final = request.state
+    state.connected_app_decision = decision
     return decision

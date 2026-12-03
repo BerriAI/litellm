@@ -1,11 +1,12 @@
 import hashlib
 import json
 import secrets
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from datetime import datetime
-from typing import TYPE_CHECKING, Literal
+from typing import TYPE_CHECKING, Final, Literal, TypeAlias
 from uuid import uuid4
 
+from litellm.litellm_core_utils.core_helpers import as_object_list
 from litellm.proxy.auth.connected_app_proofs import (
     InvalidProof,
     ReplayEvidence,
@@ -22,7 +23,7 @@ from litellm.proxy.db.connected_apps import (
 if TYPE_CHECKING:
     from litellm.proxy.db.prisma_client import PrismaTransaction
 
-Credential = Literal["llmca_code_", "llmca_at_", "llmca_rt_"]
+Credential: TypeAlias = Literal["llmca_code_", "llmca_at_", "llmca_rt_"]
 
 
 class InvalidGrant(ValueError):
@@ -38,19 +39,20 @@ def new_secret(namespace: Credential) -> str:
 
 
 def credential_digest(namespace: Credential, token: str) -> str:
+    encoded: Final = token.removeprefix(namespace)
+    if not token.startswith(namespace) or len(encoded) != 43:
+        raise InvalidGrant("Invalid credential encoding")
     if (
-        not token.startswith(namespace)
-        or len(token) != len(namespace) + 43
-        or not token[len(namespace) :].isascii()
-        or any(not (char.isalnum() or char in "-_") for char in token[len(namespace) :])
-        or token[-1] not in "AEIMQUYcgkosw048"
+        not encoded.isascii()
+        or any(not (char.isalnum() or char in "-_") for char in encoded)
+        or encoded[-1] not in "AEIMQUYcgkosw048"
     ):
         raise InvalidGrant("Invalid credential encoding")
     return hashlib.sha256(b"litellm-connected-app-v1\0" + namespace.encode() + b"\0" + token.encode()).hexdigest()
 
 
 async def _primary_now(tx: "PrismaTransaction") -> int:
-    timing = await tx.query_first("SELECT floor(extract(epoch FROM clock_timestamp()))::bigint AS seconds")
+    timing: Final = await tx.query_first("SELECT floor(extract(epoch FROM clock_timestamp()))::bigint AS seconds")
     if timing is None or not isinstance(timing["seconds"], int):
         raise ConnectedAppPolicyUnavailable("Primary clock is unavailable")
     return timing["seconds"]
@@ -72,7 +74,7 @@ async def claim_proofs(tx: "PrismaTransaction", gateway_id: str, *proofs: Replay
             if proof.kind == "client_assertion":
                 raise InvalidClient("Client assertion has already been used")
             raise InvalidProof("DPoP proof has already been used")
-    primary_now = await _primary_now(tx)
+    primary_now: Final = await _primary_now(tx)
     for proof in proofs:
         proof.check_time(primary_now)
 
@@ -87,7 +89,7 @@ async def authenticate_client(
     endpoint: str,
 ) -> Mapping[str, object]:
     # FOR SHARE serializes token writes with client disablement and key changes.
-    client = await tx.query_first(
+    client: Final = await tx.query_first(
         """SELECT client_id, gateway_id::text, installation_id::text, dpop_jkt, redirect_uri,
                   to_json(allowed_scopes) AS scopes, allowed_team_ids, allow_personal_context
            FROM "LiteLLM_ConnectedAppClient" WHERE client_id = $1 AND disabled_at IS NULL FOR SHARE""",
@@ -95,15 +97,15 @@ async def authenticate_client(
     )
     if client is None:
         raise InvalidClient("Connected client is unavailable")
-    rows = await tx.query_raw(
+    rows: Final = await tx.query_raw(
         """SELECT jkt, jwk::text FROM "LiteLLM_ConnectedAppClientKey"
            WHERE client_id = $1 AND (retires_at IS NULL OR retires_at > clock_timestamp())""",
         client_id,
     )
-    enrolled_keys = {str(row["jkt"]): json.loads(str(row["jwk"])) for row in rows}
-    now = await _primary_now(tx)
+    enrolled_keys: Final = {str(row["jkt"]): json.loads(str(row["jwk"])) for row in rows}
+    now: Final = await _primary_now(tx)
     try:
-        client_proof = verify_client_assertion(
+        client_proof: Final = verify_client_assertion(
             assertion,
             client_id=client_id,
             enrolled_keys=enrolled_keys,
@@ -112,7 +114,7 @@ async def authenticate_client(
         )
     except InvalidProof as exc:
         raise InvalidClient("Invalid client assertion") from exc
-    sender_proof = verify_dpop(
+    sender_proof: Final = verify_dpop(
         dpop,
         enrolled_jkt=str(client["dpop_jkt"]),
         method="POST",
@@ -131,7 +133,7 @@ async def read_access_identity(
     method: str,
     uri: str,
 ) -> Mapping[str, object]:
-    identity = await tx.query_first(
+    identity: Final = await tx.query_first(
         """SELECT c.gateway_id::text, c.installation_id::text, g.grant_id::text, g.subject_id::text, s.user_id, t.team_id,
                   g.team_incarnation_id::text, g.issuer, g.resource, g.expires_at::text, g.dpop_jkt,
                   to_json(g.scopes) AS scopes, gw.authorization_revision, gw.approved_config_digest,
@@ -168,7 +170,7 @@ async def read_access_identity(
     )
     if identity is None:
         raise InvalidGrant("Access grant is unavailable")
-    proof = verify_dpop(
+    proof: Final = verify_dpop(
         dpop,
         enrolled_jkt=str(identity["dpop_jkt"]),
         method=method,
@@ -188,7 +190,7 @@ async def check_access_revision(
     validated_at: str,
     admission_expires_at: str,
 ) -> None:
-    row = await tx.query_first(
+    row: Final = await tx.query_first(
         """SELECT authorization_revision = $2
                   AND now_at >= $3::text::timestamptz
                   AND now_at < LEAST($4::text::timestamptz, $3::text::timestamptz + interval '30 seconds') AS fresh
@@ -205,7 +207,7 @@ async def check_access_revision(
 
 
 async def revoke_grant(tx: "PrismaTransaction", client_id: str, token: str) -> None:
-    updated = await tx.execute_raw(
+    updated: Final = await tx.execute_raw(
         """UPDATE "LiteLLM_ConnectedAppGrant" SET revoked_at = clock_timestamp()
            WHERE client_id = $1 AND refresh_hash = decode($2, 'hex') AND revoked_at IS NULL""",
         client_id,
@@ -215,15 +217,16 @@ async def revoke_grant(tx: "PrismaTransaction", client_id: str, token: str) -> N
         await tx.query_first("SELECT connected_app_bump_revision()")
 
 
-def approved_scopes(value: object) -> list[str]:
-    if not isinstance(value, list) or not value or any(not isinstance(scope, str) for scope in value):
+def approved_scopes(value: object) -> Sequence[str]:
+    scopes: Final = as_object_list(value)
+    if not scopes or any(not isinstance(scope, str) for scope in scopes):
         raise InvalidGrant("No approved scopes")
-    return [str(scope) for scope in value]
+    return [str(scope) for scope in scopes]
 
 
 async def _lock_grant_identity(tx: "PrismaTransaction", row: Mapping[str, object], client_id: str) -> None:
     try:
-        identity = await ConnectedAppRepository.lock_identity(
+        identity: Final = await ConnectedAppRepository.lock_identity(
             tx,
             client_id,
             str(row["user_id"]),
@@ -248,10 +251,10 @@ async def exchange_code(
     resource: str,
     verifier: str,
     issuer: str,
-) -> dict[str, object]:
-    digest = credential_digest("llmca_code_", code)
-    client_id = str(client["client_id"])
-    record = await tx.query_first(
+) -> Mapping[str, object]:
+    digest: Final = credential_digest("llmca_code_", code)
+    client_id: Final = str(client["client_id"])
+    record: Final = await tx.query_first(
         """SELECT c.subject_id::text, s.user_id, c.team_incarnation_id::text, t.team_id,
                   to_json(c.scopes) AS scopes, c.issuer, c.resource,
                   c.dpop_jkt, c.security_epoch, c.grant_deadline::text
@@ -285,10 +288,10 @@ async def refresh_grant(
     refresh_token: str,
     resource: str,
     issuer: str,
-) -> dict[str, object]:
-    digest = credential_digest("llmca_rt_", refresh_token)
-    client_id = str(client["client_id"])
-    grant = await tx.query_first(
+) -> Mapping[str, object]:
+    digest: Final = credential_digest("llmca_rt_", refresh_token)
+    client_id: Final = str(client["client_id"])
+    grant: Final = await tx.query_first(
         """SELECT g.grant_id::text, g.subject_id::text, s.user_id, g.team_incarnation_id::text,
                   t.team_id, g.security_epoch, to_json(g.scopes) AS scopes
            FROM "LiteLLM_ConnectedAppGrant" g
@@ -306,7 +309,7 @@ async def refresh_grant(
     if grant is None:
         raise InvalidGrant("Refresh grant is unavailable")
     await _lock_grant_identity(tx, grant, client_id)
-    renewed = await tx.query_first(
+    renewed: Final = await tx.query_first(
         """UPDATE "LiteLLM_ConnectedAppGrant"
            SET idle_expires_at = least(expires_at, clock_timestamp() + interval '24 hours')
            WHERE grant_id = $1::text::uuid AND revoked_at IS NULL
@@ -330,10 +333,10 @@ async def create_access_token(
     grant_id: str,
     refresh_token: str,
     deadline: str,
-    scopes: list[str],
-) -> dict[str, object]:
-    access_token = new_secret("llmca_at_")
-    row = await tx.query_first(
+    scopes: Sequence[str],
+) -> Mapping[str, object]:
+    access_token: Final = new_secret("llmca_at_")
+    row: Final = await tx.query_first(
         """WITH clock AS (SELECT clock_timestamp() AS now),
            inserted AS (
                INSERT INTO "LiteLLM_ConnectedAppAccessToken" (token_hash, grant_id, expires_at)
@@ -364,9 +367,9 @@ async def activate_grant(
     client_id: str,
     code: Mapping[str, object],
     code_digest: str,
-    scopes: list[str],
-) -> dict[str, object]:
-    consumed = await tx.execute_raw(
+    scopes: Sequence[str],
+) -> Mapping[str, object]:
+    consumed: Final = await tx.execute_raw(
         """UPDATE "LiteLLM_ConnectedAppCode" SET consumed_at = clock_timestamp()
            WHERE code_hash = decode($1, 'hex') AND consumed_at IS NULL AND invalidated_at IS NULL
              AND expires_at > clock_timestamp()""",
@@ -374,9 +377,9 @@ async def activate_grant(
     )
     if consumed != 1:
         raise InvalidGrant("Authorization code is unavailable")
-    grant_id = str(uuid4())
-    refresh_token = new_secret("llmca_rt_")
-    row = await tx.query_first(
+    grant_id: Final = str(uuid4())
+    refresh_token: Final = new_secret("llmca_rt_")
+    row: Final = await tx.query_first(
         """INSERT INTO "LiteLLM_ConnectedAppGrant"
            (grant_id, client_id, subject_id, team_incarnation_id, issuer, resource, scopes, dpop_jkt,
             security_epoch, refresh_hash, expires_at, idle_expires_at)
@@ -391,7 +394,7 @@ async def activate_grant(
         code["team_incarnation_id"],
         code["issuer"],
         code["resource"],
-        json.dumps(scopes),
+        json.dumps(tuple(scopes)),
         code["dpop_jkt"],
         code["security_epoch"],
         credential_digest("llmca_rt_", refresh_token),

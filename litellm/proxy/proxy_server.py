@@ -66,7 +66,7 @@ import anyio.lowlevel
 import websockets
 import websockets.exceptions
 from openai.types.audio import TranscriptionStreamEvent
-from pydantic import BaseModel, ConfigDict, Json, JsonValue, TypeAdapter, ValidationError, with_config
+from pydantic import BaseModel, ConfigDict, JsonValue, TypeAdapter, ValidationError, with_config
 from pydantic.fields import PydanticUndefined
 from pydantic.main import IncEx
 from pydantic_core import PydanticSerializationError, to_json, to_jsonable_python
@@ -3346,6 +3346,11 @@ _GENERAL_SETTINGS_VIEW: Final[TypeAdapter[Mapping[str, object]]] = TypeAdapter(M
 
 def general_settings_view() -> Mapping[str, object]:
     return _GENERAL_SETTINGS_VIEW.validate_python(general_settings)
+
+
+def _connected_custom_key_header() -> str | None:
+    header: Final = general_settings_view().get("litellm_key_header_name")
+    return header if isinstance(header, str) else None
 
 
 def user_model_view() -> str | None:
@@ -8025,8 +8030,8 @@ class ProxyConfig:
             ProxyStartupEvent.schedule_model_info_refresh()
         return added
 
-    def decrypt_model_list_from_db(self, new_models: list) -> list:
-        _model_list: Final[list[object]] = []
+    def decrypt_model_list_from_db(self, new_models: Sequence[_ProxyModelRow]) -> list[dict[str, object]]:
+        _model_list: Final[list[dict[str, object]]] = []
         for m in new_models:
             _litellm_params = m.litellm_params
             if isinstance(_litellm_params, BaseModel):
@@ -8043,22 +8048,21 @@ class ProxyConfig:
                 continue  # skip to next model
 
             _model_info = self.get_model_info_with_id(model=m)
-            _model_list.append(
-                Deployment(
-                    model_name=m.model_name,
-                    litellm_params=_litellm_params,
-                    model_info=_model_info,
-                ).to_json(exclude_none=True)
+            deployment = Deployment(
+                model_name=m.model_name,
+                litellm_params=_litellm_params,
+                model_info=_model_info,
             )
+            _model_list.append(_LITELLM_PARAMS_COPY.validate_python(deployment.model_dump(exclude_none=True)))
 
         return _model_list
 
     async def _update_llm_router(
         self,
-        new_models: Json | None,
+        new_models: Sequence[_ProxyModelRow] | None,
         proxy_logging_obj: ProxyLogging,
     ) -> frozenset[str] | None:
-        global llm_router, llm_model_list, master_key, general_settings
+        global llm_router
 
         still_desired_ids: frozenset[str] | None = None
 
@@ -8085,11 +8089,11 @@ class ProxyConfig:
                 )
                 return
 
-            models_list: Final[list] = new_models if isinstance(new_models, list) else []
+            models_list: Final[list[_ProxyModelRow]] = list(new_models) if isinstance(new_models, list) else []
             if llm_router is None and master_key is not None:
                 verbose_proxy_logger.debug("len new_models: %s", len(models_list))
 
-                _model_list: Final[list] = self.decrypt_model_list_from_db(new_models=models_list)
+                _model_list: Final = self.decrypt_model_list_from_db(new_models=models_list)
                 # Only create router if we have models or search_tools to route
                 # Router can function with model_list=[] if search_tools are configured
                 if len(_model_list) > 0 or search_tools:
@@ -8131,7 +8135,7 @@ class ProxyConfig:
             verbose_proxy_logger.exception("Error adding/deleting model to llm_router: %s", e)
 
         if llm_router is not None:
-            llm_model_list = llm_router.registry().deployments()
+            self._publish_router_models(llm_router)
 
         if config_data is not None:
             self._add_callbacks_from_db_config(config_data)
@@ -8881,7 +8885,7 @@ class ProxyConfig:
         except (TypeError, ValueError):
             return None
 
-    async def _reconcile_connected_registry(
+    async def reconcile_connected_registry(
         self, prisma_client: PrismaClient, router: Router, *, load_models: bool
     ) -> frozenset[str]:
         startup_digest: Final = self.connected_startup_digest
@@ -8896,7 +8900,7 @@ class ProxyConfig:
             credential.credential_name: credential.model_copy(deep=True)
             for credential in self.connected_startup_credentials
         }
-        db_credentials: Final = tuple(self.decrypt_credentials(dict(credential)) for credential in source.credentials)
+        db_credentials: Final = tuple(self.decrypt_credentials(credential) for credential in source.credentials)
         deployments: Final = (
             tuple(
                 Deployment.model_validate(deployment)
@@ -8910,7 +8914,7 @@ class ProxyConfig:
         if load_models and len(deployments) != len(source.models):
             raise ConnectedAppPolicyUnavailable("Incomplete connected model registry load")
         registry: Final = router.registry()
-        existing: Final = tuple(Deployment.model_validate(item) for item in registry.deployments())
+        existing: Final = tuple(Deployment.model_validate(item) for item in registry.deployments() or ())
         desired_ids: Final = frozenset(item.model_info.id for item in deployments)
         deleted_ids: Final = (
             tuple(
@@ -8930,11 +8934,12 @@ class ProxyConfig:
         self._apply_db_router_settings(router, _as_settings_mapping(source.router_settings))
         router.apply(ChangeSet(upsert=deployments, delete=deleted_ids))
         for expected in deployments:
-            model_id: Final = expected.model_info.id
-            actual: Final = registry.deployment(model_id) if model_id is not None else None
+            model_id = expected.model_info.id
+            actual = registry.deployment(model_id) if model_id is not None else None
+            if actual is None:
+                raise ConnectedAppPolicyUnavailable("Router did not install its connected model snapshot")
             if (
-                actual is None
-                or actual.model_name != expected.model_name
+                actual.model_name != expected.model_name
                 or actual.litellm_params != expected.litellm_params
                 or actual.model_info.blocked != expected.model_info.blocked
             ):
@@ -8950,6 +8955,29 @@ class ProxyConfig:
             item.model_info.id
             for item in (*existing, *deployments)
             if item.model_info.id is not None and item.model_info.id not in deleted_ids
+        )
+
+    @staticmethod
+    def _publish_router_models(router: Router) -> None:
+        global llm_model_list
+        llm_model_list = router.registry().deployments()
+
+    async def _reload_configured_registry(
+        self, prisma_client: PrismaClient, proxy_logging_obj: ProxyLogging
+    ) -> frozenset[str] | None:
+        load_models: Final = self._should_load_db_object(object_type="models")
+        self.connected_loaded_registry = None
+        if general_settings_view().get("enable_connected_apps") is True and llm_router is not None:
+            router: Final = llm_router
+            ids: Final = await self.reconcile_connected_registry(prisma_client, router, load_models=load_models)
+            self._publish_router_models(router)
+            return ids
+        new_models: Final = await self.get_models_from_db(prisma_client=prisma_client) if load_models else None
+        await self.get_credentials(prisma_client=prisma_client)
+        return (
+            await self._update_llm_router(new_models=new_models, proxy_logging_obj=proxy_logging_obj)
+            if load_models
+            else None
         )
 
     async def add_deployment(
@@ -9001,10 +9029,6 @@ class ProxyConfig:
         """add_deployment's body, minus the locking. DB_RECONCILE_LOCK MUST already
         be held. Split out for clear_cache, which already holds the lock and would
         deadlock on a re-acquire."""
-        global llm_router, llm_model_list, master_key, general_settings
-
-        still_desired_ids: frozenset[str] | None = None
-
         try:
             # warm the config cache so the per-param reads below all hit
             await prefetch_config_params(
@@ -9018,21 +9042,12 @@ class ProxyConfig:
                 ],
             )
 
-            load_models: Final = self._should_load_db_object(object_type="models")
-            self.connected_loaded_registry = None
-            if general_settings.get("enable_connected_apps") is True and llm_router is not None:
-                still_desired_ids = await self._reconcile_connected_registry(
-                    prisma_client, llm_router, load_models=load_models
-                )
-                llm_model_list = llm_router.registry().deployments()
-            else:
-                new_models: Final = await self.get_models_from_db(prisma_client=prisma_client) if load_models else None
-                await self.get_credentials(prisma_client=prisma_client)
-                if load_models:
-                    still_desired_ids = await self._update_llm_router(
-                        new_models=new_models, proxy_logging_obj=proxy_logging_obj
-                    )
+            still_desired_ids: Final = await self._reload_configured_registry(prisma_client, proxy_logging_obj)
+        except Exception as e:
+            verbose_proxy_logger.exception("litellm.proxy.proxy_server.py::ProxyConfig:add_deployment - %s", e)
+            return ReconcileOutcome(still_desired=None, live_after=None)
 
+        try:
             db_general_settings: Final[_ConfigParamRow | None] = await get_config_param(
                 prisma_client, "general_settings"
             )
@@ -10009,9 +10024,9 @@ class ProxyConfig:
 
         await initialize_pass_through_endpoints_in_db()
 
-    def decrypt_credentials(self, credential: dict | BaseModel) -> CredentialItem:
-        if isinstance(credential, dict):
-            credential_object = CredentialItem(**credential)
+    def decrypt_credentials(self, credential: Mapping[str, object] | BaseModel) -> CredentialItem:
+        if isinstance(credential, Mapping):
+            credential_object = CredentialItem.model_validate(credential)
         elif isinstance(credential, BaseModel):
             credential_object = CredentialItem.model_validate(credential.model_dump())
 
@@ -11940,7 +11955,7 @@ class ProxyStartupEvent:
         if store_model_in_db is not True:
             if proxy_config.connected_startup_digest is not None and llm_router is not None:
                 async with DB_RECONCILE_LOCK:
-                    await proxy_config._reconcile_connected_registry(prisma_client, llm_router, load_models=False)
+                    await proxy_config.reconcile_connected_registry(prisma_client, llm_router, load_models=False)
             await proxy_config.init_mcp_servers_from_db()
             # Without this branch's own refresh, a UI-created search tool never reaches the router:
             # the add_deployment job that carries it in store_model_in_db=True mode is not scheduled.
@@ -13061,7 +13076,7 @@ async def model_list(
     """
     global llm_model_list, general_settings, llm_router, prisma_client, user_api_key_cache, proxy_logging_obj
 
-    if request is not None and getattr(request.state, "connected_app_decision", None) is not None:
+    if getattr(getattr(request, "state", None), "connected_app_decision", None) is not None:
         from litellm.proxy.auth.connected_app_models import connected_models_list
 
         return await connected_models_list(request, llm_router)
@@ -18491,7 +18506,7 @@ async def _find_model_by_id(
         if search is not None and search.strip():
             search_lower: Final = search.lower().strip()
             model_name: Final = found_model.get("model_name", "")
-            if search_lower not in model_name.lower():
+            if not isinstance(model_name, str) or search_lower not in model_name.lower():
                 # Model found but doesn't match search filter
                 found_model = None
 
@@ -23653,7 +23668,7 @@ app.add_middleware(
     state=admission_control_state,
 )
 app.add_middleware(LiteLLMResponseHeadersMiddleware, include_litellm_headers=_include_litellm_headers)
-app.add_middleware(ConnectedAppBoundary, get_custom_header=lambda: general_settings.get("litellm_key_header_name"))
+app.add_middleware(ConnectedAppBoundary, get_custom_header=_connected_custom_key_header)
 
 # Added last on purpose - last-added is outermost, and the client-visible URL
 # prefix must be resolved into scope["root_path"] before any inner middleware
