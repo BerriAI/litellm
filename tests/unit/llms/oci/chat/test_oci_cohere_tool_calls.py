@@ -453,6 +453,7 @@ class TestOCICohereToolCalls:
         )
 
     def test_cohere_tool_result_turn_uses_top_level_tool_results(self):
+        """OCI rejects ``message`` next to trailing tool results (issue #46157, checked 2026-12-02)."""
         config: Final = OCIChatConfig()
         messages: Final = [
             {"role": "user", "content": "How is support ticket priority decided?"},
@@ -621,7 +622,7 @@ class TestOCICohereToolCalls:
         assert wire.document_ids == ["lookup_policy:0:1:0"]
         assert CohereCitation.model_validate(wire.model_dump()) == wire
 
-    def test_cohere_response_with_citations_parses(self):
+    def test_cohere_response_with_citations_and_search_queries_parses(self):
         config: Final = OCIChatConfig()
         mock_response: Final = {
             "modelId": "cohere.command-a-03-2025",

@@ -650,6 +650,20 @@ def test_sanitize_schema_keeps_names_and_data_that_look_like_schema_keywords():
     }
 
 
+@pytest.mark.parametrize("keyword", ("default", "const", "enum", "examples", "example", "dependentRequired"))
+def test_sanitize_schema_passes_data_values_through(keyword: str):
+    value: Final = [{"title": "Untitled", "type": ["string", "null"]}]
+    assert sanitize_oci_schema({"type": "string", keyword: value}) == {"type": "string", keyword: value}
+
+
+@pytest.mark.parametrize(
+    "keyword", ("properties", "patternProperties", "$defs", "definitions", "dependentSchemas", "dependencies")
+)
+def test_sanitize_schema_keeps_entry_names_under_schema_maps(keyword: str):
+    schema: Final = {"type": "object", keyword: {"title": {"type": ["string", "null"], "title": "Title"}}}
+    assert sanitize_oci_schema(schema) == {"type": "object", keyword: {"title": {"type": "string"}}}
+
+
 def test_sanitize_schema_removes_null_default():
     schema = {"type": "string", "default": None}
     result = sanitize_oci_schema(schema)
@@ -757,12 +771,16 @@ def test_enrich_description_pattern():
 def test_enrich_description_carries_array_item_schema():
     items: Final = {
         "type": "object",
-        "properties": {"content": {"type": "string"}, "status": {"type": "string", "enum": ["pending", "done"]}},
+        "properties": {
+            "content": {"type": "string", "description": "内容"},
+            "status": {"type": "string", "enum": ["pending", "done"]},
+        },
         "required": ["content", "status"],
     }
     result: Final = enrich_cohere_param_description("The todo list", {"type": "array", "items": items})
     assert result.startswith("The todo list")
     assert json.loads(result.split("Item schema: ", 1)[1]) == items
+    assert "内容" in result
 
 
 def test_enrich_description_skips_item_schema_for_plain_item_types():
