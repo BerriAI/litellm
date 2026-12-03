@@ -135,6 +135,11 @@ def _self_hosted_chat_router(custom_tokenizer: object) -> Router:
             id="identifier and revision",
         ),
         pytest.param(
+            {"identifier": "lit-tests/null-revision", "revision": None},
+            ("lit-tests/null-revision", "main", None),
+            id="revision null",
+        ),
+        pytest.param(
             {"identifier": "lit-tests/private", "auth_token": "hf_test_token"},
             ("lit-tests/private", "main", "hf_test_token"),
             id="identifier and auth_token",

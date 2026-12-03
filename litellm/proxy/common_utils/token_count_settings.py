@@ -3,10 +3,19 @@ from dataclasses import dataclass, replace
 from types import MappingProxyType
 from typing import Annotated, Final, Literal, TypeAlias
 
-from pydantic import AfterValidator, BaseModel, ConfigDict, StringConstraints, TypeAdapter, ValidationError
+from pydantic import (
+    AfterValidator,
+    BaseModel,
+    BeforeValidator,
+    ConfigDict,
+    StringConstraints,
+    TypeAdapter,
+    ValidationError,
+)
 
 import litellm
 from litellm.anthropic_interface.exceptions.exception_mapping_utils import AnthropicExceptionMapping
+from litellm.constants import DEFAULT_MAX_LRU_CACHE_SIZE
 from litellm.litellm_core_utils.core_helpers import as_str_mapping
 from litellm.proxy._types import ProxyException
 from litellm.types.token_count import TokenCountProvider, TokenCountSourceFields, TokenCountTokenizer
@@ -17,6 +26,8 @@ REGION_DENIED_STATUSES: Final = frozenset({401, 403})
 TOKENIZER_LOAD_WAIT_SECONDS: Final = 5.0
 TOKENIZER_LOAD_REUSE_SECONDS: Final = 60.0
 TOKENIZER_LOAD_MAX_RUNNING: Final = 4
+TOKENIZER_LOAD_MAX_WAITING: Final = DEFAULT_MAX_LRU_CACHE_SIZE
+CUSTOM_TOKENIZER_LOAD_WAIT_SECONDS: Final = 30.0
 
 
 class _UpstreamErrorDetail(BaseModel):
@@ -228,10 +239,14 @@ def _hub_repo_id(value: str) -> str:
 _HubRepoId: TypeAlias = Annotated[str, AfterValidator(_hub_repo_id)]
 
 
+def _main_when_null(revision: object) -> object:
+    return "main" if revision is None else revision
+
+
 class _CustomTokenizerFields(BaseModel):
     model_config = ConfigDict(frozen=True)
     identifier: _HubRepoId
-    revision: Annotated[str, StringConstraints(min_length=1)] = "main"
+    revision: Annotated[str, StringConstraints(min_length=1), BeforeValidator(_main_when_null)] = "main"
     auth_token: str | None = None
 
 
@@ -256,7 +271,7 @@ def custom_tokenizer_not_loaded(identifier: str, still_loading: bool) -> ProxyEx
     return ProxyException(
         message=(
             f"The custom tokenizer {identifier} in model_info.custom_tokenizer is still loading from Hugging Face, "
-            "so try the count again shortly"
+            "so try the count again shortly. If this keeps happening, check that the proxy can reach the hub"
             if still_loading
             else f"The custom tokenizer {identifier} in model_info.custom_tokenizer could not be loaded from Hugging "
             f"Face. A count {TOKENIZER_LOAD_REUSE_SECONDS:g} s after this failure loads it again, so check that the "

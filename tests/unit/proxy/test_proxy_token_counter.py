@@ -7901,7 +7901,7 @@ def test_count_with_a_custom_tokenizer_still_downloading_answers_503_until_the_d
         hub_released.wait(10)
 
     _stub_hub_downloads(monkeypatch, hanging_download)
-    monkeypatch.setattr(litellm.proxy.proxy_server, "TOKENIZER_LOAD_WAIT_SECONDS", 30)
+    monkeypatch.setattr(litellm.proxy.proxy_server, "CUSTOM_TOKENIZER_LOAD_WAIT_SECONDS", 30)
 
     async def past_the_wait_then_after_the_download(loop: _SkippableClockLoop) -> tuple[str, ...]:
         first: Final = asyncio.ensure_future(_counted_by("custom"))
@@ -7912,7 +7912,7 @@ def test_count_with_a_custom_tokenizer_still_downloading_answers_503_until_the_d
             while_downloading: Final = await asyncio.wait_for(_counted_by("custom"), 8)
         finally:
             hub_released.set()
-        monkeypatch.setattr(litellm.proxy.proxy_server, "TOKENIZER_LOAD_WAIT_SECONDS", 1000)
+        monkeypatch.setattr(litellm.proxy.proxy_server, "CUSTOM_TOKENIZER_LOAD_WAIT_SECONDS", 1000)
         downloaded: Final = await asyncio.wait_for(_counted_by("custom"), 8)
         return past_the_wait, while_downloading, downloaded
 
@@ -7997,7 +7997,7 @@ async def test_deployments_sharing_a_custom_tokenizer_download_it_once(monkeypat
         hub_released.wait(10)
 
     _stub_hub_downloads(monkeypatch, hanging_download)
-    monkeypatch.setattr(litellm.proxy.proxy_server, "TOKENIZER_LOAD_WAIT_SECONDS", 30)
+    monkeypatch.setattr(litellm.proxy.proxy_server, "CUSTOM_TOKENIZER_LOAD_WAIT_SECONDS", 30)
 
     first: Final = asyncio.ensure_future(_counted_by("chat-a"))
     try:
@@ -8039,7 +8039,7 @@ async def test_custom_tokenizer_past_the_load_cap_counts_once_a_slot_frees_withi
 
     _stub_hub_downloads(monkeypatch, slow_first_download)
     monkeypatch.setattr(litellm.proxy.proxy_server, "TOKENIZER_LOAD_MAX_RUNNING", 1)
-    monkeypatch.setattr(litellm.proxy.proxy_server, "TOKENIZER_LOAD_WAIT_SECONDS", 30)
+    monkeypatch.setattr(litellm.proxy.proxy_server, "CUSTOM_TOKENIZER_LOAD_WAIT_SECONDS", 30)
 
     first: Final = asyncio.ensure_future(_counted_by("chat-a"))
     try:
@@ -8078,7 +8078,7 @@ def test_loaded_custom_tokenizer_keeps_counting_after_the_retry_window_while_oth
 
     _stub_hub_downloads(monkeypatch, stuck_download)
     monkeypatch.setattr(litellm.proxy.proxy_server, "TOKENIZER_LOAD_MAX_RUNNING", 1)
-    monkeypatch.setattr(litellm.proxy.proxy_server, "TOKENIZER_LOAD_WAIT_SECONDS", 30)
+    monkeypatch.setattr(litellm.proxy.proxy_server, "CUSTOM_TOKENIZER_LOAD_WAIT_SECONDS", 30)
     monkeypatch.setattr(litellm.proxy.proxy_server, "TOKENIZER_LOAD_REUSE_SECONDS", 60)
 
     async def count_past_the_window_while_the_slot_is_held(loop: _SkippableClockLoop) -> tuple[str, ...]:
@@ -8098,6 +8098,128 @@ def test_loaded_custom_tokenizer_keeps_counting_after_the_retry_window_while_oth
     assert first.startswith("huggingface_tokenizer ")
     assert past_the_window == first
 
+
+
+def _pinned_custom_tokenizer(identifier: str) -> dict[str, str | None]:
+    return {"identifier": identifier, "revision": "main", "auth_token": None}
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("no_huggingface_tokenizer_loaded")
+async def test_custom_tokenizer_download_slower_than_the_fall_back_wait_still_counts(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    identifier: Final = "lit-tests/slow-custom-tokenizer"
+    monkeypatch.setattr(
+        litellm.proxy.proxy_server,
+        "llm_router",
+        _self_hosted_router(("custom", "my-chat", _pinned_custom_tokenizer(identifier))),
+    )
+    download_finished: Final = threading.Event()
+
+    def slow_download(_identifier: str) -> None:
+        download_finished.wait(0.5)
+
+    _stub_hub_downloads(monkeypatch, slow_download)
+    monkeypatch.setattr(litellm.proxy.proxy_server, "TOKENIZER_LOAD_WAIT_SECONDS", 0.05)
+    monkeypatch.setattr(litellm.proxy.proxy_server, "CUSTOM_TOKENIZER_LOAD_WAIT_SECONDS", 30)
+
+    counted: Final = await asyncio.wait_for(_counted_by("custom"), 8)
+
+    assert counted.startswith("huggingface_tokenizer ")
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("no_huggingface_tokenizer_loaded")
+async def test_framed_count_still_estimates_while_custom_tokenizer_downloads_fill_every_slot(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    stuck: Final = "lit-tests/stuck-custom-tokenizer"
+    counter: Final = _ScriptedCounter({"us.moonshotai.kimi-k3": _provider_reply("kimi", status_code=400)})
+    monkeypatch.setattr(
+        litellm.proxy.proxy_server,
+        "llm_router",
+        Router(
+            model_list=[
+                {
+                    "model_name": "stuck",
+                    "litellm_params": {"model": "hosted_vllm/my-chat", "api_base": "http://127.0.0.1:9/v1"},
+                    "model_info": {"custom_tokenizer": _pinned_custom_tokenizer(stuck)},
+                },
+                {"model_name": "kimi", "litellm_params": {"model": "bedrock/us.moonshotai.kimi-k3"}},
+            ]
+        ),
+    )
+    monkeypatch.setattr(
+        litellm.proxy.proxy_server, "_get_provider_token_counter", lambda deployment, model: (counter, model, "bedrock")
+    )
+    download_started: Final = threading.Event()
+    hub_released: Final = threading.Event()
+
+    def stuck_download(identifier: str) -> None:
+        if identifier == stuck:
+            download_started.set()
+            hub_released.wait(10)
+
+    _stub_hub_downloads(monkeypatch, stuck_download)
+    monkeypatch.setattr(litellm.proxy.proxy_server, "TOKENIZER_LOAD_MAX_RUNNING", 1)
+    holding_the_slot: Final = asyncio.ensure_future(_counted_by("stuck"))
+    try:
+        await asyncio.to_thread(download_started.wait, 10)
+        framed: Final = await asyncio.wait_for(_count_status("kimi"), 5)
+    finally:
+        hub_released.set()
+        await asyncio.wait_for(holding_the_slot, 8)
+
+    assert framed == "local_estimate"
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("no_huggingface_tokenizer_loaded")
+async def test_custom_tokenizer_past_the_waiting_loads_answers_503_at_once_without_queueing_a_download(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    stuck: Final = "lit-tests/stuck-custom-tokenizer"
+    waiting: Final = "lit-tests/waiting-custom-tokenizer"
+    turned_away: Final = "lit-tests/turned-away-custom-tokenizer"
+    monkeypatch.setattr(
+        litellm.proxy.proxy_server,
+        "llm_router",
+        _self_hosted_router(
+            ("stuck", "my-chat-a", _pinned_custom_tokenizer(stuck)),
+            ("waiting", "my-chat-b", _pinned_custom_tokenizer(waiting)),
+            ("turned-away", "my-chat-c", _pinned_custom_tokenizer(turned_away)),
+        ),
+    )
+    stuck_download_started: Final = threading.Event()
+    hub_released: Final = threading.Event()
+    downloads: Final[list[str]] = []
+
+    def stuck_download(identifier: str) -> None:
+        downloads.append(identifier)
+        if identifier == stuck:
+            stuck_download_started.set()
+            hub_released.wait(10)
+
+    _stub_hub_downloads(monkeypatch, stuck_download)
+    monkeypatch.setattr(litellm.proxy.proxy_server, "TOKENIZER_LOAD_MAX_RUNNING", 1)
+    monkeypatch.setattr(litellm.proxy.proxy_server, "TOKENIZER_LOAD_MAX_WAITING", 1)
+    monkeypatch.setattr(litellm.proxy.proxy_server, "CUSTOM_TOKENIZER_LOAD_WAIT_SECONDS", 30)
+
+    holding_the_slot: Final = asyncio.ensure_future(_counted_by("stuck"))
+    try:
+        await asyncio.to_thread(stuck_download_started.wait, 10)
+        queued: Final = asyncio.ensure_future(_counted_by("waiting"))
+        await asyncio.wait((queued,), timeout=0.5)
+        turned_away_answer: Final = await asyncio.wait_for(_counted_by("turned-away"), 5)
+    finally:
+        hub_released.set()
+    counted: Final = await asyncio.wait_for(asyncio.gather(holding_the_slot, queued), 8)
+
+    assert turned_away_answer.startswith("503 ") and turned_away in turned_away_answer
+    assert "still loading" in turned_away_answer
+    assert [answer.split()[0] for answer in counted] == ["huggingface_tokenizer"] * 2
+    assert downloads == [stuck, waiting]
 
 _COUNTED_HELLO: Final[Mapping[str, JsonValue]] = MappingProxyType(
     {"model": "count-log-gpt", "messages": [{"role": "user", "content": "Hello, how many tokens is this?"}]}
