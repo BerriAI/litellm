@@ -51471,7 +51471,18 @@
     },
     "nvidia_nim/thinkingmachines/inkling-2-small": {
         "litellm_provider": "nvidia_nim",
-        "source": "https://integrate.api.nvidia.com/v1/models"
+        "max_input_tokens": 1048576,
+        "max_output_tokens": 131072,
+        "mode": "chat",
+        "source": "https://build.nvidia.com/thinkingmachines/inkling-2-small.md",
+        "supported_endpoints": [
+            "/v1/chat/completions"
+        ],
+        "supports_function_calling": true,
+        "supports_reasoning": true,
+        "supports_response_schema": true,
+        "supports_tool_choice": true,
+        "supports_vision": true
     },
     "nvidia_nim/writer/palmyra-creative-122b": {
         "litellm_provider": "nvidia_nim",
