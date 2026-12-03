@@ -4,10 +4,11 @@ This is OpenAI compatible - no transformation is applied
 """
 
 from collections.abc import Mapping
-from typing import Final
+from typing import Final, Literal
 
 import httpx
 from pydantic import ConfigDict, TypeAdapter
+from typing_extensions import ReadOnly, Required, TypedDict
 
 from litellm.litellm_core_utils.core_helpers import require_get
 from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
@@ -23,6 +24,11 @@ from ..utils import OVHCloudException
 _JSON_OBJECT: Final = TypeAdapter(Mapping[str, object], config=ConfigDict(hide_input_in_errors=True))
 _INT: Final = TypeAdapter(int)
 _DECODED_JSON: Final = TypeAdapter(object)
+
+
+class _EmbeddingListEnvelope(TypedDict, total=False):
+    model: ReadOnly[str | None]
+    object: ReadOnly[Required[Literal["list"]]]
 
 
 class OVHCloudEmbeddingConfig(BaseEmbeddingConfig):
@@ -110,9 +116,10 @@ class OVHCloudEmbeddingConfig(BaseEmbeddingConfig):
                 headers=raw_response.headers,
             )
 
-        model_response.model = raw_response_json.get("model")
+        envelope: Final[_EmbeddingListEnvelope] = raw_response_json
+        model_response.model = envelope.get("model")
         model_response.data = raw_response_json.get("data")
-        model_response.object = raw_response_json.get("object")
+        model_response.object = envelope.get("object")
 
         response_body: Final = require_get(_DECODED_JSON.validate_python(raw_response_json))
         usage_payload: Final = _JSON_OBJECT.validate_python(response_body.get("usage", {}))

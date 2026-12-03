@@ -48,7 +48,19 @@ from dataclasses import dataclass
 from functools import partial
 from itertools import accumulate, chain, groupby, repeat
 from types import MappingProxyType
-from typing import TYPE_CHECKING, Any, Final, NamedTuple, Protocol, TypeAlias, TypeVar, Union, cast, runtime_checkable
+from typing import (
+    TYPE_CHECKING,
+    Any,
+    Final,
+    Literal,
+    NamedTuple,
+    Protocol,
+    TypeAlias,
+    TypeVar,
+    Union,
+    cast,
+    runtime_checkable,
+)
 
 from pydantic import BaseModel, ConfigDict, TypeAdapter, ValidationError
 from typing_extensions import (
@@ -385,6 +397,10 @@ class ResponsesStreamChunk(TypedDict, total=False):
 
 class _StreamEventFields(Protocol):
     def get(self, key: str, /) -> object: ...
+
+
+class _EnvelopeCarryingEvent(Protocol):
+    def get(self, key: Literal["response"], /) -> ResponseOutputEnvelope | None: ...
 
 
 def _stream_event_field(event: _StreamEventFields, field: str) -> object:
@@ -1851,7 +1867,7 @@ class OpenAIResponsesHandler(BaseTranslation):
         if not responses_so_far:
             return responses_so_far
 
-        unchecked_final_chunk: Final = responses_so_far[-1]
+        unchecked_final_chunk: Final[_EnvelopeCarryingEvent] = responses_so_far[-1]
         final_chunk: Final = _STREAM_EVENT_ADAPTER.validate_python(unchecked_final_chunk)
         # Accept both plain dicts and Pydantic models (BaseLiteLLMOpenAIResponseObject
         # exposes a .get() shim, so all the .get() calls below work for both).
