@@ -36,7 +36,7 @@ from litellm.litellm_core_utils.prompt_templates.tool_call_json_repair import (
     parse_tool_call_arguments,
 )
 from litellm.litellm_core_utils.reasoning_effort_utils import OPAQUE_VALUE
-from litellm.litellm_core_utils.token_counter import input_audio_tokens
+from litellm.litellm_core_utils.token_counter import without_input_audio
 from litellm.litellm_core_utils.tool_fields import tool_params_without_hosted_mcp
 from litellm.litellm_core_utils.url_utils import ensure_api_route
 from litellm.llms.base_llm.base_model_iterator import BaseModelResponseIterator
@@ -496,7 +496,7 @@ class OllamaChatConfig(BaseConfig):
         prompt_tokens: Final = (
             prompt_eval_count
             if prompt_eval_count is not None
-            else litellm.token_counter(messages=messages) - input_audio_tokens(messages, ())
+            else litellm.token_counter(messages=without_input_audio(messages))
         )
         completion_tokens: Final = response_fields.get(
             "eval_count",

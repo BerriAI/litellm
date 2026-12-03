@@ -9481,7 +9481,9 @@ def process_messages(messages, max_tokens: float, model: str | None):
     return final_messages
 
 
-def attempt_message_addition(final_messages, message, available_tokens: float, max_tokens: float, model: str | None):
+def attempt_message_addition(
+    final_messages, message: Mapping[str, object], available_tokens: float, max_tokens: float, model: str | None
+):
     temp_messages: Final = [message] + final_messages
     temp_message_tokens: Final = get_token_count(messages=temp_messages, model=model)
     verbose_logger.debug("temp_message_tokens: %s, max_tokens: %s", temp_message_tokens, max_tokens)
@@ -9489,7 +9491,7 @@ def attempt_message_addition(final_messages, message, available_tokens: float, m
         return temp_messages
 
     # if temp_message_tokens > max_tokens, try shortening temp_messages
-    elif "function_call" not in message:
+    elif "function_call" not in message and (isinstance(message.get("content"), str) or not final_messages):
         verbose_logger.debug("attempting to shorten message to fit limit")
         # fit updated_message to be within temp_message_tokens - max_tokens (aka the amount temp_message_tokens is greate than max_tokens)
         updated_message: Final = shorten_message_to_fit_limit(message, available_tokens, model)

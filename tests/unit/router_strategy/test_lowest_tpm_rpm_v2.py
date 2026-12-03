@@ -36,6 +36,8 @@ from litellm.redis.stores.router_usage import RouterUsageStore, UsageCounter
 from litellm.router_strategy.lowest_tpm_rpm_v2 import (
     LowestTPMLoggingHandler_v2 as LowestTPMLoggingHandler,
 )
+from litellm.litellm_core_utils.core_helpers import subscript
+from litellm.types.litellm_params import RoutingStrategyName
 from litellm.types.router import DeploymentTypedDict, RouterRateLimitError
 from litellm.types.utils import StandardLoggingPayload
 from litellm.utils import get_utc_datetime
@@ -442,7 +444,7 @@ def _voicemail(seconds: int) -> list[dict[str, object]]:
     ("model", "admitted"), [("gemini/gemini-3.8-flash", False), ("gpt-audio-1.5", True)], ids=["gemini", "openai"]
 )
 async def test_deployment_tpm_counts_audio_at_its_own_model_audio_rate(
-    routing_strategy: str, model: str, admitted: bool
+    routing_strategy: RoutingStrategyName, model: str, admitted: bool
 ) -> None:
     messages: Final = _voicemail(20)
     openai_rate_tokens: Final = litellm.token_counter(messages=messages)
@@ -461,8 +463,69 @@ async def test_deployment_tpm_counts_audio_at_its_own_model_audio_rate(
         with pytest.raises((litellm.RateLimitError, RouterRateLimitError)):
             await router.select("voice", {}, messages=messages)
         return
-    deployment: Final = await router.select("voice", {}, messages=messages)
-    assert deployment["model_info"]["id"] == "voice-0"
+    assert _selected_id(await router.select("voice", {}, messages=messages)) == "voice-0"
+
+
+def _selected_id(deployment: object) -> object:
+    return subscript(subscript(deployment, "model_info"), "id")
+
+
+_USAGE_AWARE_STRATEGIES: Final[tuple[RoutingStrategyName, ...]] = (
+    "usage-based-routing",
+    "usage-based-routing-v2",
+    "latency-based-routing",
+    "cost-based-routing",
+)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("routing_strategy", _USAGE_AWARE_STRATEGIES)
+async def test_a_mixed_group_counts_audio_at_each_deployments_own_rate(routing_strategy: RoutingStrategyName) -> None:
+    messages: Final = _voicemail(20)
+    tpm: Final = litellm.token_counter(messages=messages) + 100
+    router: Final = Router(
+        model_list=[
+            {
+                "model_name": "voice",
+                "litellm_params": {"model": model, "api_key": "sk-test", "tpm": tpm},
+                "model_info": {"id": id},
+            }
+            for id, model in (("voice-gemini", "gemini/gemini-3.8-flash"), ("voice-openai", "gpt-audio-1.5"))
+        ],
+        routing_strategy=routing_strategy,
+    )
+
+    picked: Final = {_selected_id(await router.select("voice", {}, messages=messages)) for _ in range(8)}
+
+    assert picked == {"voice-openai"}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("routing_strategy", _USAGE_AWARE_STRATEGIES)
+async def test_routing_counts_an_audio_request_off_the_event_loop(routing_strategy: RoutingStrategyName) -> None:
+    from tests.unit.litellm_core_utils.event_loop_lag import (
+        assert_loop_stayed_free,
+        timed_with_loop_lags,
+        uncounted_text,
+    )
+
+    litellm.token_counter(text="load the tokenizer before anything is timed")
+    messages: Final = [{"role": "system", "content": uncounted_text()}, *_voicemail(20)]
+    router: Final = Router(
+        model_list=[
+            {
+                "model_name": "voice",
+                "litellm_params": {"model": "gpt-audio-1.5", "api_key": "sk-test", "tpm": 10**9},
+                "model_info": {"id": "voice-0"},
+            }
+        ],
+        routing_strategy=routing_strategy,
+    )
+
+    deployment, took, lags = await timed_with_loop_lags(lambda: router.select("voice", {}, messages=messages))
+
+    assert _selected_id(deployment) == "voice-0"
+    assert_loop_stayed_free(took, lags)
 
 
 @pytest.mark.parametrize("sync_mode", [True, False])
@@ -674,7 +737,6 @@ def test_return_potential_deployments():
             "dd8e67fce56963bae6a60206b48d3f03faeb43be20cf0fd96a5f39b1a2bbd11d:tpm:02-17": 0,
             "e13a56981607e1749b1433e6968ffc7df5552540ad3faa44b0b44ba4f3443bfe:tpm:02-17": 0,
         },
-        "input_tokens": 98,
         "rpm_dict": {
             "dd8e67fce56963bae6a60206b48d3f03faeb43be20cf0fd96a5f39b1a2bbd11d": 1,
             "e13a56981607e1749b1433e6968ffc7df5552540ad3faa44b0b44ba4f3443bfe": None,
@@ -684,7 +746,7 @@ def test_return_potential_deployments():
     potential_deployments = lowest_tpm_logger._return_potential_deployments(
         healthy_deployments=args["healthy_deployments"],
         all_deployments=args["all_deployments"],
-        input_tokens=args["input_tokens"],
+        input_tokens=lambda _deployment: 98,
         rpm_dict=args["rpm_dict"],
     )
 

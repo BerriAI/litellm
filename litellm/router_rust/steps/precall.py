@@ -31,7 +31,8 @@ from litellm.litellm_core_utils.token_counter import (
     MessageCountFraming,
     deployment_openai_model,
     inline_pdf_token_deltas,
-    input_audio_tokens,
+    input_audio_durations,
+    input_audio_rate_delta,
     message_count_framing,
     messages_contain_input_audio_content_blocks,
     offload_token_count,
@@ -573,13 +574,11 @@ class PreCallFacts:
         }
         if not served or not _counts_with_litellm(self._host):
             return counts
-        messages: Final = self._counted_messages()
-        stand_in_audio: Final = input_audio_tokens(messages, ())
-        if not stand_in_audio:
+        clips: Final = input_audio_durations(self._counted_messages())
+        if not clips:
             return counts
-        audio: Final = {priced: input_audio_tokens(messages, priced) for priced in frozenset(served.values())}
         return {
-            id: _DeploymentCount(count.tokens + audio[served[id]] - stand_in_audio, count.estimated)
+            id: _DeploymentCount(count.tokens + input_audio_rate_delta(clips, served[id]), count.estimated)
             if id in served
             else count
             for id, count in counts.items()

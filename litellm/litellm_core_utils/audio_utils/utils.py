@@ -421,6 +421,11 @@ def estimate_audio_tokens(data: str | None, models: Sequence[str] = (), fallback
 
 
 def audio_duration_tokens(data: str, models: Sequence[str], fallback_model: str | None) -> int | None:
+    duration: Final = audio_duration_seconds(data)
+    return None if duration is None else audio_seconds_tokens(duration, audio_token_rate(models, fallback_model))
+
+
+def audio_duration_seconds(data: str) -> float | None:
     padding: Final = 2 if data.endswith("==") else 1 if data.endswith("=") else 0
     if len(data) * 3 // 4 - padding > _MAX_AUDIO_ESTIMATE_BYTES:
         return None
@@ -429,14 +434,19 @@ def audio_duration_tokens(data: str, models: Sequence[str], fallback_model: str 
         duration: Final = calculate_request_duration(audio) or _wav_duration(audio)
     except (ValueError, binascii.Error):
         return None
-    if duration is None or not math.isfinite(duration) or duration <= 0:
-        return None
+    return duration if duration is not None and math.isfinite(duration) and duration > 0 else None
+
+
+def audio_token_rate(models: Sequence[str], fallback_model: str | None) -> int:
     fallback_rate: Final = _audio_token_rate(fallback_model) if fallback_model is not None else None
-    rate: Final = max(
+    return max(
         (_audio_token_rate(model) or fallback_rate or AUDIO_TOKENS_PER_SECOND for model in models),
         default=fallback_rate or AUDIO_TOKENS_PER_SECOND,
     )
-    return max(1, math.ceil(duration * rate))
+
+
+def audio_seconds_tokens(seconds: float, rate: int) -> int:
+    return max(1, math.ceil(seconds * rate))
 
 
 DEFAULT_SPEECH_MEDIA_TYPE: Final = "audio/mpeg"

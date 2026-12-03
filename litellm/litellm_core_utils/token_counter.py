@@ -10,7 +10,7 @@ from bisect import bisect_right
 from collections import OrderedDict
 from collections.abc import Awaitable, Callable, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
-from functools import cached_property
+from functools import cached_property, partial
 from itertools import accumulate, chain, islice
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Final, Literal, Protocol, TypeAlias, cast
@@ -63,7 +63,7 @@ from litellm.litellm_core_utils.tokenizer import HuggingFaceTokenizer, OpenAIEnc
 
 if TYPE_CHECKING:
     from litellm.litellm_core_utils.tokenizer import Encoding, HuggingFace
-from litellm.litellm_core_utils.deployment_pricing import deployment_pricing_models
+from litellm.litellm_core_utils.deployment_pricing import deployment_backend_models, deployment_pricing_models
 from litellm.litellm_core_utils.url_utils import safe_get
 from litellm.llms.custom_httpx.http_handler import get_httpx_client, header_value
 from litellm.rust_bridge.tokenizer import get_encoding
@@ -759,20 +759,36 @@ def _prices_embedding_media(
     return bool(models) and None not in scopes and ("whole_batch" not in scopes or embedding_input_is_all_media(value))
 
 
-def embedding_aware_token_count(
+def deployment_input_tokens(
     messages: Sequence[Mapping[str, str]] | None,
     text: str | list[str] | None,  # mutable-ok: litellm.token_counter only takes text as list[str]
-    media_models: Callable[[], Sequence[str]],
-) -> int:
-    embedding_text, media_tokens = split_embedding_input_tokens(text, media_models)
-    message_tokens: Final = litellm.token_counter(messages=messages, text=embedding_text)
-    return message_tokens + media_tokens + _deployment_audio_rate_delta(messages, media_models)
+    deployments: Sequence[object],
+) -> Callable[[object], int]:
+    try:
+        embedding_text, media_tokens = split_embedding_input_tokens(
+            text, partial(deployment_backend_models, deployments)
+        )
+        shared: Final = litellm.token_counter(messages=messages, text=embedding_text) + media_tokens
+        clips: Final = input_audio_durations(messages)
+    except Exception:
+        return _no_input_tokens
+    if not clips:
+        return lambda _deployment: shared
+    return lambda deployment: shared + input_audio_rate_delta(clips, deployment_pricing_models(deployment))
 
 
-def _deployment_audio_rate_delta(messages: object, media_models: Callable[[], Sequence[str]]) -> int:
-    if not messages_contain_input_audio_content_blocks(messages):
-        return 0
-    return input_audio_tokens(messages, media_models()) - input_audio_tokens(messages, ())
+async def deployment_input_tokens_async(
+    messages: Sequence[Mapping[str, str]] | None,
+    text: str | list[str] | None,  # mutable-ok: litellm.token_counter only takes text as list[str]
+    deployments: Sequence[object],
+) -> Callable[[object], int]:
+    if messages_contain_input_audio_content_blocks(messages):
+        return await offload_token_count(deployment_input_tokens)(messages, text, deployments)
+    return deployment_input_tokens(messages, text, deployments)
+
+
+def _no_input_tokens(_deployment: object) -> int:
+    return 0
 
 
 TokenCounterFunction = Callable[[str], int]
@@ -1963,10 +1979,42 @@ def inline_pdf_token_delta(model: str, messages: object, pdf_pricing: PdfDocumen
     return inline_pdf_token_deltas(model, messages, (pdf_pricing,))[pdf_pricing]
 
 
-def input_audio_tokens(messages: object, models: Sequence[str]) -> int:
+def without_input_audio(messages: Sequence[Mapping[str, object]]) -> tuple[Mapping[str, object], ...]:
+    """``messages`` as a provider that sends only their text receives them, for its prompt token estimate."""
+    return tuple(map(_message_without_input_audio, messages))
+
+
+def _message_without_input_audio(message: Mapping[str, object]) -> Mapping[str, object]:
+    parts: Final = as_object_list(message.get("content"))
+    if parts is None:
+        return message
+    return {**message, "content": [part for part in parts if (as_str_mapping(part) or {}).get("type") != "input_audio"]}
+
+
+def input_audio_durations(messages: object) -> tuple[float, ...]:
+    from litellm.litellm_core_utils.audio_utils.utils import audio_duration_seconds
+
     if litellm.disable_token_counter is True:
-        return 0
-    return sum(estimate_media_block_tokens(block, models, None) for block in _input_audio_blocks(messages))
+        return ()
+    clips: Final = (_block_str_field(block, "input_audio", "data") for block in _input_audio_blocks(messages))
+    durations: Final = (audio_duration_seconds(clip) for clip in clips if clip)
+    return tuple(seconds for seconds in durations if seconds is not None)
+
+
+def input_audio_rate_delta(durations: Sequence[float], models: Sequence[str]) -> int:
+    """The tokens clips this long add at the models' audio rate over the rate ``token_counter`` counts them at with
+    no model."""
+    from litellm.litellm_core_utils.audio_utils.utils import (
+        AUDIO_TOKENS_PER_SECOND,
+        audio_seconds_tokens,
+        audio_token_rate,
+    )
+
+    rate: Final = audio_token_rate(models, None)
+    return sum(
+        audio_seconds_tokens(seconds, rate) - audio_seconds_tokens(seconds, AUDIO_TOKENS_PER_SECOND)
+        for seconds in durations
+    )
 
 
 def _input_audio_blocks(messages: object) -> Iterator[Mapping[str, object]]:
@@ -2205,14 +2253,7 @@ _TEXT_FIELD_BY_BLOCK_TYPE: Final = MappingProxyType(
 
 
 def _count_tool_reference_block(c: Mapping[str, object], count_function: TokenCounterFunction) -> int:
-    """
-    Anthropic tool-search reference block: a lightweight pointer to a deferred
-    tool, e.g. {"type": "tool_reference", "tool_name": ...}. The full tool
-    definition is counted via the `tools` param, so only the referenced name
-    counts here. Without this, token_counter raises on tool-search traffic; on
-    the streaming anthropic_messages path that nulls response_cost and causes
-    the proxy to drop the SpendLogs row entirely (silent cost undercount).
-    """
+    """Anthropic tool-search pointer to a deferred tool, whose definition the ``tools`` param already counts."""
     tool_name: Final = str(c.get("tool_name") or "")
     return count_function(tool_name) if tool_name else 0
 

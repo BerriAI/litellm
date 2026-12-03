@@ -4381,3 +4381,31 @@ def test_trim_messages_with_input_audio_content_block():
     assert len(trimmed) < len(messages), (
         "trim_messages must actually trim an over-budget conversation containing an input_audio block"
     )
+
+
+def _wav_clip(seconds: int) -> str:
+    buffer: Final = io.BytesIO()
+    with wave.open(buffer, "wb") as wav:
+        wav.setnchannels(1)
+        wav.setsampwidth(2)
+        wav.setframerate(8000)
+        wav.writeframes(b"\x00\x00" * 8000 * seconds)
+    return base64.b64encode(buffer.getvalue()).decode()
+
+
+def test_trim_messages_drops_an_older_audio_turn_that_no_longer_fits():
+    history: Final = [
+        {
+            "role": "user",
+            "content": [
+                {"type": "text", "text": "Here is the voicemail."},
+                {"type": "input_audio", "input_audio": {"data": _wav_clip(60), "format": "wav"}},
+            ],
+        },
+        {"role": "assistant", "content": "The caller wants the delivery moved to Friday."},
+        {"role": "user", "content": "Draft a short reply to them."},
+    ]
+
+    trimmed: Final = litellm.utils.trim_messages(history, model="gpt-audio-1.5", max_tokens=500)
+
+    assert trimmed == history[1:]
