@@ -178,7 +178,6 @@ class SpendUpdateQueue(BaseUpdateQueue):
             Litellm_EntityType.KEY: "key_list_transactions",
             Litellm_EntityType.TEAM: "team_list_transactions",
             Litellm_EntityType.TEAM_MEMBER: "team_member_list_transactions",
-            Litellm_EntityType.TEAM_MEMBER_AI_TOOL: "ai_tool_list_transactions",
             Litellm_EntityType.ORGANIZATION: "org_list_transactions",
             Litellm_EntityType.ORGANIZATION_MEMBER: "org_member_list_transactions",
             Litellm_EntityType.PROJECT: "project_list_transactions",
@@ -226,8 +225,6 @@ class SpendUpdateQueue(BaseUpdateQueue):
                 transactions_dict = db_spend_update_transactions["team_list_transactions"]
             elif dict_key == "team_member_list_transactions":
                 transactions_dict = db_spend_update_transactions["team_member_list_transactions"]
-            elif dict_key == "ai_tool_list_transactions":
-                transactions_dict = db_spend_update_transactions.get("ai_tool_list_transactions")
             elif dict_key == "org_list_transactions":
                 transactions_dict = db_spend_update_transactions["org_list_transactions"]
             elif dict_key == "org_member_list_transactions":

@@ -150,7 +150,7 @@ litellm_spend_metric_total{api_key_alias="alias",api_provider="line\nbreak",clie
 # HELP litellm_requests_metric_total deprecated - use litellm_proxy_total_requests_metric. Total number of LLM calls to litellm - track total per API Key, team, user
 # TYPE litellm_requests_metric_total counter
 litellm_requests_metric_total{api_key_alias="alias",api_provider="x",client_ip="",end_user="eu",hashed_api_key="hash",model="gpt",model_id="id2",org_alias="z",org_id="y",requested_model="id",team="team",team_alias="team alias \"q\"",user="user",user_agent="",user_email="u@x"} 3.5
-# HELP litellm_zero_cost_requests_total Requests that carried usage but were logged at $0 on a model whose pricing entry has a non-zero rate, by reason (missing_pricing_key, pricing_not_applied, cost_calculation_error)
+# HELP litellm_zero_cost_requests_total Requests that carried usage but were logged at $0 on a model whose pricing entry has a non-zero rate, or on a Bedrock ARN that names no priced model, by reason (missing_pricing_key, pricing_not_applied, cost_calculation_error, unpriced_bedrock_arn)
 # TYPE litellm_zero_cost_requests_total counter
 # HELP litellm_spend_capture_rate Share of the provider's bill LiteLLM captured as spend over the scheduled check's window (captured spend / provider bill), by api_provider; NaN when the last check produced no rate
 # TYPE litellm_spend_capture_rate gauge

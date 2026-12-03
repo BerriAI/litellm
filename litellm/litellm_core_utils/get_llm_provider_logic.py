@@ -9,6 +9,7 @@ from litellm.constants import (
     PROVIDERS_THAT_AUTHENTICATE_ON_PROVIDER_INFO,
     REPLICATE_MODEL_NAME_WITH_ID_LENGTH,
     TOGETHER_AI_API_KEY_ENV_VARS,
+    ZOOM_AI_DEFAULT_API_BASE,
 )
 from litellm.litellm_core_utils.fallback_generalizations import (
     match_routing_generalization,
@@ -199,9 +200,16 @@ def get_llm_provider(
     api_base: str | None = None,
     api_key: str | None = None,
     litellm_params: GenericLiteLLMParams | None = None,
+    *,
+    azure_chat_has_explicit_entra: bool = False,
 ) -> tuple[str, str, str | None, str | None]:
     resolved_model, provider, dynamic_api_key, resolved_api_base = _get_llm_provider(
-        model, custom_llm_provider, api_base, api_key, litellm_params
+        model,
+        custom_llm_provider,
+        api_base,
+        api_key,
+        litellm_params,
+        azure_chat_has_explicit_entra=azure_chat_has_explicit_entra,
     )
     return resolve_model_latest_alias(resolved_model, provider), provider, dynamic_api_key, resolved_api_base
 
@@ -212,6 +220,8 @@ def _get_llm_provider(
     api_base: str | None = None,
     api_key: str | None = None,
     litellm_params: GenericLiteLLMParams | None = None,
+    *,
+    azure_chat_has_explicit_entra: bool = False,
 ) -> tuple[str, str, str | None, str | None]:
     """
     Returns the provider for a given model name - e.g. 'azure/chatgpt-v-2' -> 'azure'
@@ -280,6 +290,7 @@ def _get_llm_provider(
                 api_key=api_key,
                 dynamic_api_key=dynamic_api_key,
                 litellm_params=litellm_params,
+                azure_chat_has_explicit_entra=azure_chat_has_explicit_entra,
             )
 
         # check if llm provider part of model name
@@ -296,6 +307,7 @@ def _get_llm_provider(
                 api_key=api_key,
                 dynamic_api_key=dynamic_api_key,
                 litellm_params=litellm_params,
+                azure_chat_has_explicit_entra=azure_chat_has_explicit_entra,
             )
         elif model.split("/", 1)[0] in litellm.provider_list:
             custom_llm_provider = model.split("/", 1)[0]
@@ -629,6 +641,8 @@ def _get_openai_compatible_provider_info(
     api_key: str | None,
     dynamic_api_key: str | None,
     litellm_params: GenericLiteLLMParams | None = None,
+    *,
+    azure_chat_has_explicit_entra: bool = False,
 ) -> tuple[str, str, str | None, str | None]:
     """
     Returns:
@@ -709,6 +723,11 @@ def _get_openai_compatible_provider_info(
     elif custom_llm_provider == "soniox":
         api_base = api_base or get_secret_str("SONIOX_API_BASE") or "https://api.soniox.com"
         dynamic_api_key = api_key or get_secret_str("SONIOX_API_KEY")
+    elif custom_llm_provider == "zoom_ai":
+        api_base = (  # rebind-ok: mirrors sibling provider branches
+            api_base or get_secret_str("ZOOM_AI_API_BASE") or ZOOM_AI_DEFAULT_API_BASE
+        )
+        dynamic_api_key = api_key or get_secret_str("ZOOM_AI_API_KEY")  # rebind-ok: mirrors sibling provider branches
     elif custom_llm_provider == "cerebras":
         api_base = api_base or get_secret("CEREBRAS_API_BASE") or "https://api.cerebras.ai/v1"
         dynamic_api_key = api_key or get_secret_str("CEREBRAS_API_KEY")
@@ -795,7 +814,11 @@ def _get_openai_compatible_provider_info(
             dynamic_api_key,
             custom_llm_provider,
         ) = litellm.AzureAIStudioConfig().get_openai_compatible_provider_info(
-            model, api_base, api_key, custom_llm_provider
+            model,
+            api_base,
+            api_key,
+            custom_llm_provider,
+            chat_has_explicit_entra=azure_chat_has_explicit_entra,
         )
     elif custom_llm_provider == "github":
         api_base = (
