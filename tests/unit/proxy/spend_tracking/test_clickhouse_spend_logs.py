@@ -1,3 +1,4 @@
+import json
 import logging
 from collections.abc import Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
@@ -784,6 +785,49 @@ def test_detail_serves_the_clickhouse_payload_inside_the_window(
     }
     assert clickhouse.lookups == [{"request_id": "call-1", **_WINDOW_MS}]
     assert postgres.statements == []
+
+
+_TOKEN: Final = "ghp_abcdefghijklmnopqrstuvwxyz0123456789"
+
+
+@pytest.mark.parametrize("caller", [_ADMIN, _VIEW_ONLY_ADMIN], ids=["admin", "view-only-admin"])
+@pytest.mark.parametrize(
+    ("redact_tokens", "shown"),
+    [
+        pytest.param(True, "REDACTED_BY_LITELM", id="masked"),
+        pytest.param(False, _TOKEN, id="setting-off"),
+        pytest.param(None, _TOKEN, id="setting-unset"),
+        pytest.param("true", _TOKEN, id="setting-not-a-boolean"),
+    ],
+)
+def test_detail_masks_tokens_in_the_clickhouse_payload_when_spend_logs_mask_them(
+    client: TestClient,
+    clickhouse: FakeClickHouse,
+    monkeypatch: pytest.MonkeyPatch,
+    caller: UserAPIKeyAuth,
+    redact_tokens: object,
+    shown: str,
+) -> None:
+    monkeypatch.setattr(
+        ps,
+        "general_settings",
+        {
+            "read_spend_logs_from_clickhouse": True,
+            **({} if redact_tokens is None else {"redact_tokens_in_spend_logs": redact_tokens}),
+        },
+    )
+    clickhouse.payloads = [
+        {
+            "request_id": "req-1",
+            "messages": json.dumps([{"role": "tool", "content": f"token {_TOKEN} in a tool result"}]),
+            "response": f"plain text with {_TOKEN}",
+        }
+    ]
+    assert _get(client, "/spend/logs/ui/req-1", caller, **_WINDOW).json() == {
+        "messages": [{"role": "tool", "content": f"token {shown} in a tool result"}],
+        "response": f"plain text with {shown}",
+        "proxy_server_request": None,
+    }
 
 
 @pytest.mark.parametrize(
