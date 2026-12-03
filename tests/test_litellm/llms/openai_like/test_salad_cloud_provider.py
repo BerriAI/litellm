@@ -61,8 +61,8 @@ class TestSaladCloudProviderConfig:
         assert info["mode"] == "chat"
         assert info["max_input_tokens"] == 262144
         assert info["max_output_tokens"] == 262144
-        assert info["input_cost_per_token"] == 0.09e-6
-        assert info["output_cost_per_token"] == 0.60e-6
+        assert info["input_cost_per_token"] == 0.06e-6
+        assert info["output_cost_per_token"] == 0.95e-6
         assert info["supports_vision"] is True
         assert info["supports_reasoning"] is True
         assert info["supports_response_schema"] is True
