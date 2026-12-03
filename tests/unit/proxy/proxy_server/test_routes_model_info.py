@@ -24,7 +24,7 @@ from fastapi.testclient import TestClient
 
 import litellm
 from litellm.caching.llm_caching_handler import LLMClientCache
-from litellm.litellm_core_utils.model_cost_table import publish
+from litellm.litellm_core_utils.model_cost_table import changed_in_place, publish
 from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler
 from litellm.proxy import proxy_server
 from litellm.proxy._types import LiteLLM_ProxyModelTable, UserAPIKeyAuth
@@ -166,6 +166,98 @@ async def test_upstream_limits_reach_model_info_routes(
     publish(litellm.model_cost)
 
 
+async def test_openrouter_catalog_limits_reach_every_model_info_route(
+    client: TestClient,
+    auth_as: Callable[[], AbstractContextManager[object]],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(litellm, "model_cost", copy.deepcopy(litellm.model_cost))
+    monkeypatch.setattr(litellm, "in_memory_llm_clients_cache", LLMClientCache())
+    monkeypatch.setattr(litellm, "check_provider_endpoint", True)
+    monkeypatch.delenv("OPENROUTER_API_BASE", raising=False)
+    router: Final = litellm.Router(
+        model_list=[
+            {
+                "model_name": "named",
+                "litellm_params": {"model": "openrouter/vendor/capped", "api_key": "openrouter-key"},
+                "model_info": {"id": "named-deployment"},
+            },
+            {
+                "model_name": "overridden",
+                "litellm_params": {"model": "openrouter/vendor/capped", "api_key": "openrouter-key"},
+                "model_info": {"id": "overridden-deployment", "max_output_tokens": 512},
+            },
+            {
+                "model_name": "openrouter/*",
+                "litellm_params": {"model": "openrouter/*", "api_key": "openrouter-key"},
+                "model_info": {"id": "wildcard-deployment"},
+            },
+        ]
+    )
+    monkeypatch.setattr(proxy_server, "llm_router", router)
+    monkeypatch.setattr(proxy_server, "llm_model_list", router.get_model_list())
+    monkeypatch.setattr(proxy_server, "user_model", None)
+    monkeypatch.setattr(proxy_server, "prisma_client", None)
+    monkeypatch.setattr(proxy_server, "general_settings", {})
+    catalog: Final = {
+        "data": [
+            {"id": "vendor/capped", "context_length": 4096, "top_provider": {"max_completion_tokens": 1024}},
+            {"id": "vendor/uncapped", "context_length": 8192, "top_provider": {"max_completion_tokens": None}},
+        ]
+    }
+    expected: Final = {
+        "named": (4096, 1024),
+        "overridden": (4096, 512),
+        "openrouter/vendor/capped": (4096, 1024),
+        "openrouter/vendor/uncapped": (8192, None),
+    }
+
+    def limits_by_name(rows: list[dict[str, object]], name_key: str) -> dict[object, tuple[object, object]]:
+        return {
+            row[name_key]: (row.get("max_input_tokens"), row.get("max_output_tokens"))
+            for row in rows
+            if row[name_key] in expected
+        }
+
+    handler: Final = AsyncHTTPHandler()
+    await handler.client.aclose()
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(lambda request: httpx.Response(200, json=catalog))
+    ) as upstream:
+        handler.client = upstream
+        litellm.in_memory_llm_clients_cache.set_cache("async_httpx_clientopenrouter", handler)
+        await proxy_server.ProxyStartupEvent.refresh_model_info()
+        with respx.mock(assert_all_called=False) as sync_upstream, auth_as():
+            sync_upstream.get("https://openrouter.ai/api/v1/models/user").mock(
+                return_value=httpx.Response(200, json=catalog)
+            )
+            for path in ("/v1/model/info", "/model/info"):
+                info_response: Final = client.get(path)
+                assert info_response.status_code == 200, info_response.text
+                assert (
+                    limits_by_name(
+                        [
+                            {"model_name": row["model_name"], **row["model_info"]}
+                            for row in info_response.json()["data"]
+                        ],
+                        "model_name",
+                    )
+                    == expected
+                )
+            group_response: Final = client.get("/model_group/info")
+            assert group_response.status_code == 200, group_response.text
+            assert limits_by_name(group_response.json()["data"], "model_group") == expected
+            models_response: Final = client.get("/v1/models")
+            assert models_response.status_code == 200, models_response.text
+            assert limits_by_name(models_response.json()["data"], "id") == expected
+    changed_in_place()
+
+
+# ---------------------------------------------------------------------------
+# GET /v2/model/info
+# ---------------------------------------------------------------------------
+
+
 @pytest.mark.usefixtures("local_model_cost_map")
 async def test_selected_upstream_metadata_follows_deployment_and_refresh(
     client: TestClient,
@@ -237,6 +329,7 @@ async def test_selected_upstream_metadata_follows_deployment_and_refresh(
             "data": [
                 {
                     "id": "local-card",
+                    "context_length": 4096,
                     "name": 999,
                     "meta": {"hints": {"effort": "low"}},
                 }
@@ -254,15 +347,18 @@ async def test_selected_upstream_metadata_follows_deployment_and_refresh(
         "samples": {"meta": {"hints": {"samples": 0}}},
     }
 
-    def displayed_info(path: str, deployment_id: str | None = None) -> dict[str, dict[str, object]]:
+    def displayed_info(
+        path: str, deployment_id: str | None = None, *, check_limits: bool = True
+    ) -> dict[str, dict[str, object]]:
         with auth_as():
             response: Final = client.get(path, params={"litellm_model_id": deployment_id} if deployment_id else None)
         assert response.status_code == 200, response.text
         rows: Final = response.json()["data"]
         for row in rows:
             info: Final = row["model_info"]
-            assert info["max_input_tokens"] == 4096
-            assert info["max_output_tokens"] == (512 if row["model_name"] == "configured" else 4096)
+            if check_limits:
+                assert info["max_input_tokens"] == 4096
+                assert info["max_output_tokens"] == (512 if row["model_name"] == "configured" else 4096)
         return {
             row["model_name"]: {
                 field: row["model_info"][field]
@@ -298,7 +394,7 @@ async def test_selected_upstream_metadata_follows_deployment_and_refresh(
         responder.return_value = httpx.Response(200, json={"data": [{"id": "other-card", "name": "Other model"}]})
         router.cache.in_memory_cache.flush_cache()
         await router.arefresh_model_info(client=handler)
-        assert displayed_info("/v1/model/info") == {**expected, "selected": {}, "samples": {}}
+        assert displayed_info("/v1/model/info", check_limits=False) == {**expected, "selected": {}, "samples": {}}
 
 
 # ---------------------------------------------------------------------------

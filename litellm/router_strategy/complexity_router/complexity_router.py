@@ -24,7 +24,6 @@ import re
 import time
 from collections import deque
 from collections.abc import Awaitable, Callable, Iterator, Mapping, Sequence
-from dataclasses import dataclass
 from functools import partial
 from itertools import accumulate, chain, islice, takewhile
 from threading import Lock
@@ -72,7 +71,6 @@ from litellm.litellm_core_utils.sensitive_data_masker import mask_credentials_in
 from litellm.llms.anthropic.common_utils import is_claude_code_user_agent
 from litellm.llms.base_llm.base_utils import type_to_response_format_param
 from litellm.llms.custom_httpx.http_handler import get_async_httpx_client
-from litellm.llms.databricks.decisions.transformation import DATABRICKS_DECISIONS_CONFIG
 from litellm.redis.stores.router_session_pins import TierModelPin, TierSessionPin
 from litellm.router_deprecated import RenamedRouterAttribute, renamed_router_param
 from litellm.router_strategy.adaptive_router.classifier import classify_prompt
@@ -82,7 +80,6 @@ from litellm.router_strategy.complexity_router.tier_predictor import (
     resolve_tier_artifact,
 )
 from litellm.router_utils.pre_call_checks.deployment_affinity_check import DeploymentAffinityCheck
-from litellm.secret_managers.main import get_secret_str
 from litellm.types.llms.base import LiteLLMBaseModel
 from litellm.types.llms.custom_http import httpxSpecialProvider
 from litellm.types.llms.openai import (
@@ -113,6 +110,7 @@ from .capability_classifier import (
 from .classification_rubrics import BUSINESS_TIER_CRITERIA, calibration_examples_section
 from .config import (
     CALIBRATION_EXAMPLES_HEADING,
+    CLASSIFIER_FALLBACK_DEFAULT_MODEL_REQUIRED,
     CUSTOM_PATTERN_SCAN_CHARS,
     DEFAULT_CLASSIFICATION_RUBRIC,
     DEFAULT_CODE_KEYWORDS,
@@ -130,8 +128,10 @@ from .config import (
     ComplexityTier,
     CustomDimension,
     OpenSourceClassifierConfig,
+    OpenSourceClassifierConnectionError,
     TierDefinition,
     configured_local_heuristic,
+    resolve_open_source_classifier_connection,
 )
 from .jev_classifier import (
     DEFAULT_JEV_INSTRUCTIONS,
@@ -1297,7 +1297,7 @@ class _ClassifierCircuitBreaker:
         self._clock = clock
         self._state = self.CLOSED
         self._opened_at: float | None = None
-        self._generation = 0
+        self._generation: int = 0
         self._lock = Lock()
 
     def acquire_permit(self) -> int | None:
@@ -1430,11 +1430,6 @@ def _session_affinity_cache_value(model: str, tier: ComplexityTier | str | None)
     return {"model": model, "tier": tier_value}
 
 
-@dataclass(frozen=True, slots=True)
-class _JevConnectionError:
-    message: str
-
-
 class ComplexityRouter(CustomLogger):
     """
     Complexity router that classifies requests and routes to appropriate models.
@@ -1452,47 +1447,19 @@ class ComplexityRouter(CustomLogger):
 
     litellm_router_instance: Final = RenamedRouterAttribute()  # deprecated: the router attribute before ``ctx``
 
-    def _build_jev_client(self, config: OpenSourceClassifierConfig) -> JevClassifierClient | _JevConnectionError:
+    def _build_jev_client(
+        self, config: OpenSourceClassifierConfig
+    ) -> JevClassifierClient | OpenSourceClassifierConnectionError:
         if config.deployment_name is not None:
             return RouterJevClassifierClient(self.ctx, config.deployment_name)
-        if config.provider in ("laya", "bespoke"):
-            from litellm.llms.oss_decision import oss_connection
-
-            connection: Final = oss_connection(config.provider, config.api_base, config.api_key)
-            return HttpJevClassifierClient(
-                api_key=connection.api_key,
-                api_base=connection.api_base,
-                http_client=get_async_httpx_client(httpxSpecialProvider.PassThroughEndpoint),
-                provider=config.provider,
-            )
-        if config.provider == "databricks":
-            databricks: Final = DATABRICKS_DECISIONS_CONFIG.connection(config.api_base, config.api_key)
-            return HttpJevClassifierClient(
-                api_key=databricks.api_key,
-                api_base=databricks.api_base,
-                http_client=get_async_httpx_client(httpxSpecialProvider.PassThroughEndpoint),
-                provider="databricks",
-            )
-        api_key: Final = (
-            get_secret_str(config.api_key)
-            if config.api_key is not None and config.api_key.startswith("os.environ/")
-            else config.api_key or get_secret_str("TYPESAFE_API_KEY")
-        )
-        if not api_key or not api_key.strip():
-            return _JevConnectionError(
-                "opensource_classifier_config.api_key or TYPESAFE_API_KEY is required for classifier_type 'oss_classifier'"
-            )
-        api_base: Final = (
-            get_secret_str(config.api_base)
-            if config.api_base is not None and config.api_base.startswith("os.environ/")
-            else config.api_base or get_secret_str("TYPESAFE_API_BASE") or "https://api.typesafe.ai"
-        )
-        if not api_base or not api_base.strip():
-            return _JevConnectionError("opensource_classifier_config.api_base must resolve to a non-empty value")
+        connection: Final = resolve_open_source_classifier_connection(config)
+        if isinstance(connection, OpenSourceClassifierConnectionError):
+            return connection
         return HttpJevClassifierClient(
-            api_key=api_key,
-            api_base=api_base,
+            api_key=connection.api_key,
+            api_base=connection.api_base,
             http_client=get_async_httpx_client(httpxSpecialProvider.PassThroughEndpoint),
+            provider="typesafe" if connection.provider == "jev" else connection.provider,
         )
 
     @renamed_router_param("litellm_router_instance")
@@ -1540,7 +1507,7 @@ class ComplexityRouter(CustomLogger):
             else None
         )
         match jev_client_result:
-            case _JevConnectionError(message=message):
+            case OpenSourceClassifierConnectionError(message=message):
                 raise ValueError(message)
             case _:
                 self._jev_client: JevClassifierClient | None = jev_client_result
@@ -1554,11 +1521,7 @@ class ComplexityRouter(CustomLogger):
         # applied just above, so a validator on the model would reject a deployment that
         # does have a default model, just not in that dict.
         if self.config.classifier_fallback == "default_model" and not self.config.default_model:
-            raise ValueError(
-                "classifier_fallback='default_model' requires a default model: set "
-                "complexity_router_default_model on the deployment or default_model in "
-                "complexity_router_config"
-            )
+            raise ValueError(CLASSIFIER_FALLBACK_DEFAULT_MODEL_REQUIRED)
 
         # Build effective keyword lists (use config overrides or defaults)
         self.code_keywords = self.config.code_keywords or DEFAULT_CODE_KEYWORDS
@@ -3134,7 +3097,7 @@ class ComplexityRouter(CustomLogger):
     ) -> Mapping[str, object]:
         entries: Final = self.config.tier_model_configs.get(_tier_name(tier), ()) if tier is not None else ()
         entry: Final = next((candidate for candidate in entries if candidate.model_name == model), None)
-        explicit: Final = entry.litellm_params if entry is not None else MappingProxyType({})
+        explicit: Final[Mapping[str, object]] = entry.litellm_params if entry is not None else MappingProxyType({})
         if not self.config.max_tokens_from_tier_model or not OUTPUT_TOKEN_CEILING_PARAMS.isdisjoint(explicit):
             return explicit
         ceiling: Final = self._group_output_ceiling(model)
@@ -3206,8 +3169,8 @@ class ComplexityRouter(CustomLogger):
         self,
         tier: ComplexityTier | str,
         raw_messages: list[dict[str, object]] | None,
-        resolved_messages: list[dict[str, object]] | None,
-        request_kwargs: dict,
+        resolved_messages: Sequence[Mapping[str, object]] | None,
+        request_kwargs: dict[str, object],
         allowed_models: tuple[str, ...] | None = None,
         retained_pin: _SessionAffinityPin | None = None,
     ) -> str:
@@ -4317,7 +4280,9 @@ class ComplexityRouter(CustomLogger):
                 routelayer = await asyncio.to_thread(self._get_or_create_semantic_routelayer)
             return routelayer
 
-    async def _semantic_tier_override(self, user_message: str, request_kwargs: dict) -> ComplexityTier | str | None:
+    async def _semantic_tier_override(
+        self, user_message: str, request_kwargs: dict[str, object]
+    ) -> ComplexityTier | str | None:
         """Match the prompt against keyword_tier_rules by embedding similarity.
 
         Embeds the query ourselves (instead of letting SemanticRouter.acall embed it
@@ -4582,7 +4547,7 @@ class ComplexityRouter(CustomLogger):
     async def async_pre_routing_hook(
         self,
         model: str,
-        request_kwargs: dict,
+        request_kwargs: dict[str, object],
         messages: list[dict[str, object]] | None = None,
         input: str | list | None = None,
         specific_deployment: bool | None = False,

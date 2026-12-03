@@ -1,14 +1,15 @@
+import asyncio
 import hashlib
 import json
-from collections.abc import Mapping, Sequence
+import weakref
+from collections.abc import Callable, Mapping, Sequence
 from types import MappingProxyType
-from typing import Annotated, Final, TypeAlias
+from typing import Annotated, Final, Generic, Protocol, TypeAlias, TypeVar, cast
 
 import httpx
-from pydantic import BeforeValidator, ConfigDict, JsonValue, TypeAdapter, ValidationError
+from pydantic import BeforeValidator, ConfigDict, JsonValue, TypeAdapter, ValidationError, field_serializer
 
 from litellm._logging import verbose_logger
-from litellm.caching.in_memory_cache import InMemoryCache
 from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler
 from litellm.types.llms.base import LiteLLMBaseModel
 from litellm.utils import add_path_to_api_base
@@ -19,23 +20,27 @@ MODEL_INFO_REFRESH_CONCURRENCY: Final = 8
 MODEL_INFO_DISCOVERY_PROVIDERS: Final = frozenset({"hosted_vllm", "openai", "text-completion-openai", "openai_like"})
 _EMPTY_LIMITS: Final[Mapping[str, int]] = MappingProxyType({})
 _METADATA_FIELDS: Final = TypeAdapter(Sequence[object])
+_DISCOVERY_TIMEOUT: Final = httpx.Timeout(5.0)
+_FETCH_LOCKS: Final[weakref.WeakValueDictionary[tuple[asyncio.AbstractEventLoop, str], asyncio.Lock]] = (
+    weakref.WeakValueDictionary()
+)
 
 
 def _positive_limit(value: object) -> int | None:
     return value if isinstance(value, int) and not isinstance(value, bool) and value > 0 else None
 
 
-_TokenLimit: TypeAlias = Annotated[int | None, BeforeValidator(_positive_limit)]
+TokenLimit: TypeAlias = Annotated[int | None, BeforeValidator(_positive_limit)]
 
 
 class _ModelCard(LiteLLMBaseModel):
     model_config = ConfigDict(frozen=True)
 
     id: str
-    max_model_len: _TokenLimit = None
-    context_length: _TokenLimit = None
-    max_input_tokens: _TokenLimit = None
-    max_output_tokens: _TokenLimit = None
+    max_model_len: TokenLimit = None
+    context_length: TokenLimit = None
+    max_input_tokens: TokenLimit = None
+    max_output_tokens: TokenLimit = None
     name: JsonValue = None
     description: JsonValue = None
     meta: JsonValue = None
@@ -95,18 +100,127 @@ class _ModelList(LiteLLMBaseModel):
     data: tuple[_ModelCard, ...] = ()
 
 
+class ModelLimitsCache(Protocol):
+    def get_cache(self, key: str) -> object: ...
+
+    def set_cache(self, key: str, value: object, *, ttl: float) -> None: ...
+
+
+_Catalog = TypeVar("_Catalog")
+
+
+class _CachedCatalog(LiteLLMBaseModel, Generic[_Catalog]):
+    model_config = ConfigDict(frozen=True)
+
+    by_model: _Catalog | None
+
+
+class _CachedModelCards(_CachedCatalog[_ModelList]):
+    @field_serializer("by_model")
+    def _serialize_limits(self, models: _ModelList | None) -> Mapping[str, Mapping[str, int]] | None:
+        return None if models is None else {card.id: dict(card.token_limits()) for card in reversed(models.data)}
+
+
+def _fetch_lock(cache_key: str) -> asyncio.Lock:
+    return _FETCH_LOCKS.setdefault((asyncio.get_running_loop(), cache_key), asyncio.Lock())
+
+
+async def _fetch_catalog(
+    *,
+    cache_key: str,
+    url: str,
+    headers: Mapping[str, str],
+    parse: Callable[[bytes], _Catalog],
+    client: AsyncHTTPHandler,
+    cache: ModelLimitsCache,
+    entry_type: type[_CachedCatalog[_Catalog]],
+    timeout: httpx.Timeout,
+) -> _Catalog | None:
+    try:
+        response: Final = await client.get(
+            url=url,
+            headers=dict(headers),
+            timeout=timeout,
+            follow_redirects=False,
+            max_response_bytes=2 * 1024 * 1024,
+        )
+        response.raise_for_status()
+        catalog: Final = parse(response.content)
+    except Exception:  # noqa: BLE001  # optional upstream metadata must not interrupt proxy refresh
+        verbose_logger.debug("Could not discover upstream model info")
+        cache.set_cache(cache_key, entry_type(by_model=None), ttl=60)
+        return None
+
+    cache.set_cache(cache_key, entry_type(by_model=catalog), ttl=MODEL_INFO_REFRESH_SECONDS)
+    return catalog
+
+
+async def _get_cached_catalog(
+    *,
+    url: str,
+    headers: Mapping[str, str],
+    parse: Callable[[bytes], _Catalog],
+    client: AsyncHTTPHandler,
+    cache: ModelLimitsCache,
+    entry_type: type[_CachedCatalog[_Catalog]],
+    namespace: str,
+    timeout: httpx.Timeout,
+) -> _Catalog | None:
+    cache_key: Final = namespace + hashlib.sha256(json.dumps((url, sorted(headers.items()))).encode()).hexdigest()
+    cached: Final = cache.get_cache(cache_key)
+    if isinstance(cached, entry_type):
+        return cast(_CachedCatalog[_Catalog], cached).by_model  # cast-ok: checked against the specialized entry type
+    async with _fetch_lock(cache_key):
+        fetched_while_waiting: Final = cache.get_cache(cache_key)
+        if isinstance(fetched_while_waiting, entry_type):
+            return cast(  # cast-ok: checked against the specialized entry type
+                _CachedCatalog[_Catalog], fetched_while_waiting
+            ).by_model
+        return await _fetch_catalog(
+            cache_key=cache_key,
+            url=url,
+            headers=headers,
+            parse=parse,
+            client=client,
+            cache=cache,
+            entry_type=entry_type,
+            timeout=timeout,
+        )
+
+
+async def get_cached_model_limits(
+    *,
+    url: str,
+    headers: Mapping[str, str],
+    parse: Callable[[bytes], Mapping[str, Mapping[str, int]]],
+    client: AsyncHTTPHandler,
+    cache: ModelLimitsCache,
+    timeout: httpx.Timeout = _DISCOVERY_TIMEOUT,
+) -> Mapping[str, Mapping[str, int]] | None:
+    return await _get_cached_catalog(
+        url=url,
+        headers=headers,
+        parse=parse,
+        client=client,
+        cache=cache,
+        entry_type=_CachedCatalog[Mapping[str, Mapping[str, int]]],
+        namespace="upstream_model_info:",
+        timeout=timeout,
+    )
+
+
 async def get_openai_compatible_model_info(
     *,
     model: str,
     api_base: str,
     headers: Mapping[str, str],
     client: AsyncHTTPHandler,
-    cache: InMemoryCache,
-) -> Mapping[str, int]:
-    limits, _ = await discover_openai_compatible_model_info(
+    cache: ModelLimitsCache,
+) -> Mapping[str, int] | None:
+    info: Final = await discover_openai_compatible_model_info(
         model=model, api_base=api_base, headers=headers, client=client, cache=cache, fields=()
     )
-    return limits
+    return None if info is None else info[0]
 
 
 async def discover_openai_compatible_model_info(
@@ -115,49 +229,20 @@ async def discover_openai_compatible_model_info(
     api_base: str,
     headers: Mapping[str, str],
     client: AsyncHTTPHandler,
-    cache: InMemoryCache,
+    cache: ModelLimitsCache,
     fields: tuple[str, ...],
-) -> tuple[Mapping[str, int], Mapping[str, JsonValue] | None]:
-    models: Final = await _get_model_list(api_base=api_base, headers=headers, client=client, cache=cache)
-    if models is None:
-        return _EMPTY_LIMITS, None
-    card: Final = next((card for card in models.data if card.id == model), None)
-    if card is None:
-        return _EMPTY_LIMITS, {}
-    return card.token_limits(), card.metadata(fields) if fields else {}
-
-
-async def _get_model_list(
-    *,
-    api_base: str,
-    headers: Mapping[str, str],
-    client: AsyncHTTPHandler,
-    cache: InMemoryCache,
-) -> _ModelList | None:
-    url: Final = add_path_to_api_base(api_base, "/v1/models")
-    cache_key: Final = (
-        "upstream_model_info:" + hashlib.sha256(json.dumps((url, sorted(headers.items()))).encode()).hexdigest()
+) -> tuple[Mapping[str, int], Mapping[str, JsonValue]] | None:
+    models: Final = await _get_cached_catalog(
+        url=add_path_to_api_base(api_base, "/v1/models"),
+        headers=headers,
+        parse=_ModelList.model_validate_json,
+        client=client,
+        cache=cache,
+        entry_type=_CachedModelCards,
+        namespace="upstream_openai_model_cards:",
+        timeout=_DISCOVERY_TIMEOUT,
     )
-    cached: Final[object] = cache.get_cache(cache_key)
-    if isinstance(cached, _ModelList):
-        return cached
-    if cached is False:
+    if models is None:
         return None
-
-    try:
-        response: Final = await client.get(
-            url=url,
-            headers=dict(headers),
-            timeout=httpx.Timeout(5.0),
-            follow_redirects=False,
-            max_response_bytes=2 * 1024 * 1024,
-        )
-        response.raise_for_status()
-        models: Final = _ModelList.model_validate_json(response.content)
-    except Exception:  # noqa: BLE001  # optional upstream metadata must not interrupt proxy refresh
-        verbose_logger.debug("Could not discover upstream model token limits")
-        cache.set_cache(cache_key, False, ttl=60)
-        return None
-
-    cache.set_cache(cache_key, models, ttl=MODEL_INFO_REFRESH_SECONDS)
-    return models
+    card: Final = next((card for card in models.data if card.id == model), None)
+    return (card.token_limits(), card.metadata(fields)) if card is not None else (_EMPTY_LIMITS, MappingProxyType({}))

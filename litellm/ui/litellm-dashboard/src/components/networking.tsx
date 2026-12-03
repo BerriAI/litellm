@@ -1859,7 +1859,7 @@ export const deleteAllowedIP = async (accessToken: string, ip: string) => {
 
 export const updateUsefulLinksCall = async (
   accessToken: string,
-  useful_links: Record<string, string | { url: string; index: number }>,
+  useful_links: Record<string, string | { url: unknown; index: number }>,
 ) => {
   try {
     return await apiClient.post(`/model_hub/update_useful_links`, {
@@ -1958,6 +1958,7 @@ interface UiSpendLogsCallOptions {
   page?: number;
   page_size?: number;
   params?: UiSpendLogsParams;
+  signal?: AbortSignal;
 }
 
 export const uiSpendLogsCall = async ({
@@ -1967,6 +1968,7 @@ export const uiSpendLogsCall = async ({
   page = 1,
   page_size = 50,
   params = {},
+  signal,
 }: UiSpendLogsCallOptions) => {
   try {
     // Construct base URL
@@ -2001,6 +2003,7 @@ export const uiSpendLogsCall = async ({
         [globalLitellmHeaderName]: `Bearer ${accessToken}`,
         "Content-Type": "application/json",
       },
+      signal,
     });
 
     if (!response.ok) {
@@ -4394,6 +4397,7 @@ export const createGuardrailCall = async (accessToken: string, guardrailData: an
       headers: {
         [globalLitellmHeaderName]: `Bearer ${accessToken}`,
         "Content-Type": "application/json",
+        Accept: "application/json",
       },
       body: JSON.stringify({
         guardrail: guardrailData,
@@ -5880,6 +5884,7 @@ export const applyGuardrail = async (
   language?: string | null,
   entities?: string[] | null,
   metadata?: Record<string, unknown> | null,
+  images?: readonly string[] | null,
 ) => {
   try {
     const url = proxyBaseUrl ? `${proxyBaseUrl}/guardrails/apply_guardrail` : `/guardrails/apply_guardrail`;
@@ -5899,6 +5904,10 @@ export const applyGuardrail = async (
 
     if (metadata != null) {
       requestBody.metadata = metadata;
+    }
+
+    if (images && images.length > 0) {
+      requestBody.images = images;
     }
 
     const response = await fetch(url, {
