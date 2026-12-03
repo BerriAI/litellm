@@ -10898,7 +10898,7 @@ def test_map_openai_params_keeps_clear_thinking_edit_when_thinking_was_not_dropp
     [
         pytest.param(None, True, False, id="reasoning-effort-none-with-drop-params"),
         pytest.param(None, False, True, id="reasoning-effort-none-without-drop-params"),
-        pytest.param({"type": "disabled"}, True, True, id="caller-disabled-thinking-left-as-sent"),
+        pytest.param({"type": "disabled"}, True, True, id="caller-disabled-thinking-left-to-transform-request"),
     ],
 )
 def test_map_openai_params_drops_clear_thinking_edit_for_reasoning_effort_none_only_with_drop_params(
@@ -10988,9 +10988,13 @@ def test_map_openai_params_drops_clear_thinking_edit_when_reasoning_effort_none_
             id="disabled-mapped-to-between-tools-without-drop-params",
         ),
         pytest.param("claude-fable-5", True, None, True, id="disabled-dropped-on-always-on-model"),
+        pytest.param("claude-haiku-4-5", True, {"type": "disabled"}, False, id="client-disabled-thinking"),
+        pytest.param(
+            "claude-haiku-4-5", False, {"type": "disabled"}, True, id="client-disabled-thinking-without-drop-params"
+        ),
     ],
 )
-def test_transform_request_drops_clear_thinking_edit_when_disabled_thinking_maps_to_between_tools(
+def test_transform_request_drops_clear_thinking_edit_for_disabled_thinking_only_with_drop_params(
     model: str, drop_params: bool, thinking: dict[str, str] | None, keeps_edit: bool
 ) -> None:
     result: Final = AnthropicConfig().transform_request(

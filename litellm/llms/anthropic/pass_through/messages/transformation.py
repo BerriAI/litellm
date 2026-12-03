@@ -27,6 +27,7 @@ from litellm.types.router import GenericLiteLLMParams
 from ...common_utils import (
     AnthropicError,
     AnthropicModelInfo,
+    disables_thinking,
     drop_clear_thinking_edits_for_model,
     merge_anthropic_beta_headers,
     optionally_handle_anthropic_oauth,
@@ -640,7 +641,7 @@ class AnthropicMessagesConfig(BaseAnthropicMessagesConfig):
                 status_code=400,
             )
 
-        thinking_drop_params: Final = getattr(litellm_params, "drop_params", None) is True
+        thinking_drop_params: Final = drops_unsupported_params(getattr(litellm_params, "drop_params", None))
         self._translate_reasoning_effort_to_anthropic(
             model=model,
             optional_params=anthropic_messages_optional_request_params,  # pyright: ignore[reportUnknownArgumentType]  # the request params arrive as a bare dict
@@ -649,13 +650,13 @@ class AnthropicMessagesConfig(BaseAnthropicMessagesConfig):
             drop_params=thinking_drop_params,
         )
 
-        requested_thinking: Final = anthropic_messages_optional_request_params.get("thinking")  # pyright: ignore[reportUnknownMemberType, reportUnknownVariableType]  # the request params arrive as a bare dict
+        client_disables_thinking: Final = disables_thinking(anthropic_messages_optional_request_params.get("thinking"))  # pyright: ignore[reportUnknownMemberType, reportUnknownArgumentType]  # the request params arrive as a bare dict
         AnthropicModelInfo.map_disabled_thinking(
             model=model,
             optional_params=anthropic_messages_optional_request_params,
             custom_llm_provider=self._resolved_provider,
         )
-        if thinking_drop_params and anthropic_messages_optional_request_params.get("thinking") != requested_thinking:  # pyright: ignore[reportUnknownMemberType]  # the request params arrive as a bare dict
+        if thinking_drop_params and client_disables_thinking:
             self._drop_clear_thinking_edits(
                 optional_params=anthropic_messages_optional_request_params,  # pyright: ignore[reportUnknownArgumentType]  # the request params arrive as a bare dict
                 model=model,

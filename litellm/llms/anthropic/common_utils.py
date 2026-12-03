@@ -2041,6 +2041,14 @@ def requests_thinking(thinking: object) -> bool:
             return False
 
 
+def disables_thinking(thinking: object) -> bool:
+    match thinking:
+        case {"type": "disabled"}:
+            return True
+        case _:
+            return False
+
+
 def drop_clear_thinking_edits(params: MutableMapping[str, object]) -> bool:  # mutable-ok: edits in place
     raw_context_management: Final = params.get("context_management")
     if not isinstance(raw_context_management, dict):

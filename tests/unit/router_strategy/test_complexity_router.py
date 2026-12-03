@@ -5038,13 +5038,68 @@ class TestRouterPreRoutingAliasOverrides:
         assert "thinking" not in request_kwargs
         assert "output_config" not in request_kwargs
 
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("reasoning_effort", "client_thinking", "keeps_edit"),
+        [
+            pytest.param("none", {"thinking": {"type": "adaptive"}}, False, id="none-over-requested-thinking"),
+            pytest.param("none", {}, True, id="none-without-client-thinking"),
+            pytest.param("none", {"thinking": {"type": "disabled"}}, True, id="none-over-disabled-thinking"),
+            pytest.param("low", {"thinking": {"type": "adaptive"}}, True, id="low-keeps-thinking-on"),
+        ],
+    )
+    async def test_tier_pinning_effort_none_over_client_thinking_removes_the_clear_thinking_edit(
+        self, reasoning_effort: str, client_thinking: Dict, keeps_edit: bool
+    ):
+        clear_thinking_edit: Final = {"type": "clear_thinking_20251015", "keep": "all"}
+        clear_tool_uses_edit: Final = {"type": "clear_tool_uses_20250919"}
+        router: Final = Router(
+            model_list=[
+                {
+                    "model_name": "smart-router",
+                    "litellm_params": {
+                        "model": "auto_router/complexity_router",
+                        "complexity_router_config": {
+                            "tiers": {
+                                "SIMPLE": {
+                                    "model_name": "claude-sonnet-4-6",
+                                    "litellm_params": {"reasoning_effort": reasoning_effort},
+                                }
+                            }
+                        },
+                    },
+                },
+                {
+                    "model_name": "claude-sonnet-4-6",
+                    "litellm_params": {"model": "anthropic/claude-sonnet-4-6", "use_in_pass_through": True},
+                },
+            ]
+        )
+        request_kwargs: Final[Dict] = {
+            **client_thinking,
+            "context_management": {"edits": [clear_thinking_edit, clear_tool_uses_edit]},
+        }
+
+        await router.async_get_available_deployment_for_pass_through(
+            model="smart-router",
+            request_kwargs=request_kwargs,
+            messages=[{"role": "user", "content": "hi"}],
+        )
+
+        assert request_kwargs["reasoning_effort"] == reasoning_effort
+        assert request_kwargs["context_management"] == {
+            "edits": [clear_thinking_edit, clear_tool_uses_edit] if keeps_edit else [clear_tool_uses_edit]
+        }
+
     def test_drop_client_effort_carriers_helper_edge_shapes(self):
         no_pin: Dict = {"thinking": {"type": "adaptive"}}
-        Router._drop_client_carriers_a_tier_pin_supersedes(no_pin, {"temperature": 0.1})
+        Router._drop_client_carriers_a_tier_pin_supersedes("gpt-5-mini", no_pin, {"temperature": 0.1})
         assert no_pin == {"thinking": {"type": "adaptive"}}
 
         non_dict_carriers: Dict = {"output_config": "max", "reasoning": 3}
-        Router._drop_client_carriers_a_tier_pin_supersedes(non_dict_carriers, {"reasoning_effort": "low"})
+        Router._drop_client_carriers_a_tier_pin_supersedes(
+            "gpt-5-mini", non_dict_carriers, {"reasoning_effort": "low"}
+        )
         assert non_dict_carriers == {"output_config": "max", "reasoning": 3}
 
         effort_only: Dict = {"output_config": {"effort": "max"}, "reasoning": {"effort": "high"}}
