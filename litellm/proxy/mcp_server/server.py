@@ -2899,6 +2899,7 @@ if MCP_AVAILABLE:
                         await JSONResponse(
                             {
                                 "jsonrpc": "2.0",
+                                "id": None,
                                 "error": {"code": INVALID_REQUEST, "message": "The initialize request requires an id."},
                             },
                             status_code=400,
