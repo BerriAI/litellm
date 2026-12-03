@@ -12,6 +12,7 @@ from litellm.llms.fal_ai.cost_calculator import (
     FAL_BILLABLE_UNITS_HEADER,
     fal_ai_passthrough_bills_from_result,
     fal_ai_queue_base,
+    fal_ai_reports_billable_units,
 )
 from litellm.types.llms.custom_http import httpxSpecialProvider
 
@@ -66,12 +67,12 @@ def is_fal_ai_job(creator: BackgroundResponseCreator) -> bool:
 def fal_ai_job_result_read(response: httpx.Response) -> tuple[str, Mapping[str, object]] | None:
     """The (request id, settlement body) of a finished result a client read, which bills a job the polls gave up on."""
     app, _, request_id = _queue_path(response.request.url).partition("/requests/")
-    units: Final = dict(response.headers).get(FAL_BILLABLE_UNITS_HEADER)
-    if response.request.method != "GET" or not response.is_success or units is None:
+    headers: Final = dict(response.headers)
+    if response.request.method != "GET" or not response.is_success or not fal_ai_reports_billable_units(headers):
         return None
     if not app or not is_pollable_response_id(request_id):
         return None
-    return request_id, {"status": FAL_AI_JOB_COMPLETED, FAL_BILLABLE_UNITS_HEADER: units}
+    return request_id, {"status": FAL_AI_JOB_COMPLETED, FAL_BILLABLE_UNITS_HEADER: headers[FAL_BILLABLE_UNITS_HEADER]}
 
 
 def fal_ai_settlement_headers(creator: BackgroundResponseCreator, polled: Mapping[str, object]) -> Mapping[str, str]:
@@ -104,11 +105,12 @@ class FalAIJobFetch:
             return RetryLater(reason=f"{type(e).__name__}: {e}")
         if _retryable(result):
             return RetryLater(reason=f"fal answered {result.status_code} for the job result")
-        if not result.is_success:
+        headers: Final = dict(result.headers)
+        # A result without units it can price stays unsettled, so a later read that carries them still bills the job.
+        if not result.is_success or not fal_ai_reports_billable_units(headers):
             return StopPolling(status_code=result.status_code)
-        units: Final = dict(result.headers).get(FAL_BILLABLE_UNITS_HEADER)
         return Fetched(
-            body={"status": FAL_AI_JOB_COMPLETED, **({} if units is None else {FAL_BILLABLE_UNITS_HEADER: units})}
+            body={"status": FAL_AI_JOB_COMPLETED, FAL_BILLABLE_UNITS_HEADER: headers[FAL_BILLABLE_UNITS_HEADER]}
         )
 
     async def _get(self, url: httpx.URL, request: BackgroundResponsePollRequest) -> httpx.Response:

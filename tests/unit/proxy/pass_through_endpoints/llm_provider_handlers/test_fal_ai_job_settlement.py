@@ -75,19 +75,10 @@ async def test_a_running_job_keeps_polling_without_reading_its_result(status: st
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize(
-    ("result", "expected"),
-    [
-        (
-            httpx.Response(200, json={}, headers={"x-fal-billable-units": "1.5"}),
-            Fetched(body={"status": "COMPLETED", "x-fal-billable-units": "1.5"}),
-        ),
-        (httpx.Response(200, json={}), Fetched(body={"status": "COMPLETED"})),
-    ],
-)
-async def test_a_completed_job_reports_the_units_on_its_result(result: httpx.Response, expected: Fetched) -> None:
+async def test_a_completed_job_reports_the_units_on_its_result() -> None:
+    result: Final = httpx.Response(200, json={}, headers={"x-fal-billable-units": "1.5"})
     outcome, seen = await _fetch(httpx.Response(200, json={"status": "COMPLETED"}), result)
-    assert outcome == expected
+    assert outcome == Fetched(body={"status": "COMPLETED", "x-fal-billable-units": "1.5"})
     assert seen == ["/synthetic/polled-3d/requests/req-1/status", "/synthetic/polled-3d/requests/req-1"]
 
 
@@ -105,3 +96,11 @@ async def test_a_transient_fal_failure_is_retried_and_a_rejected_poll_stops() ->
 async def test_a_refused_result_read_leaves_the_job_unsettled(refused: int) -> None:
     outcome, _ = await _fetch(httpx.Response(200, json={"status": "COMPLETED"}), httpx.Response(refused))
     assert outcome == StopPolling(status_code=refused)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("headers", [{}, {"x-fal-billable-units": "many"}, {"x-fal-billable-units": "-1"}])
+async def test_a_result_without_priceable_units_leaves_the_job_unsettled(headers: dict[str, str]) -> None:
+    result: Final = httpx.Response(200, json={}, headers=headers)
+    outcome, _ = await _fetch(httpx.Response(200, json={"status": "COMPLETED"}), result)
+    assert outcome == StopPolling(status_code=200)

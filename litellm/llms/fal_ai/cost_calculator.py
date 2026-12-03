@@ -168,6 +168,10 @@ def _header_billable_units(headers: Mapping[str, str] | None) -> float | None:
     return units if isfinite(units) and units >= 0 else None
 
 
+def fal_ai_reports_billable_units(headers: Mapping[str, str] | None) -> bool:
+    return _header_billable_units(headers) is not None
+
+
 def _billable_unit_rate(prices: Mapping[str, object] | None) -> float | None:
     unit_cost: Final = None if prices is None else prices.get("output_cost_per_billable_unit")
     if isinstance(unit_cost, bool) or not isinstance(unit_cost, (int, float)):
