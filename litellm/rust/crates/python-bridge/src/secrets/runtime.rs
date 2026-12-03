@@ -1,6 +1,6 @@
 use std::{collections::BTreeMap, sync::Arc};
 
-use litellm_core_utils::settings::{Lookup, ProcessEnvironment};
+use litellm_env::{Lookup, ProcessEnvironment};
 use litellm_host_python::{from_py, json_object_field, to_py};
 use litellm_secrets::{
     KeyManagementSettings, KeyManagementSystem, Secret, SecretManager, load_native_manager,
@@ -21,13 +21,13 @@ struct Configuration {
 }
 
 #[pyclass(frozen, name = "_SecretManagerRuntime")]
-pub(crate) struct NativeSecretManager {
+pub(crate) struct RustSecretManager {
     backend: SecretManager,
     configuration: Configuration,
     pid: u32,
 }
 
-impl NativeSecretManager {
+impl RustSecretManager {
     pub(super) fn backend(&self) -> PyResult<SecretManager> {
         if self.pid != std::process::id() {
             return Err(ManagerError::Forked.into());
@@ -64,7 +64,7 @@ impl NativeSecretManager {
 }
 
 #[pymethods]
-impl NativeSecretManager {
+impl RustSecretManager {
     #[staticmethod]
     #[pyo3(signature = (system, environment, settings=None, enterprise_enabled=false))]
     fn from_config(
@@ -91,9 +91,9 @@ impl NativeSecretManager {
     #[staticmethod]
     pub(super) fn from_client(client: &Bound<'_, PyAny>) -> PyResult<Option<Py<Self>>> {
         let py = client.py();
-        if let Ok(native) = client.extract::<Py<Self>>() {
-            native.borrow(py).backend()?;
-            return Ok(Some(native));
+        if let Ok(rust) = client.extract::<Py<Self>>() {
+            rust.borrow(py).backend()?;
+            return Ok(Some(rust));
         }
         let config = py
             .import(super::SECRET_MANAGER_MODULE)?
@@ -170,16 +170,16 @@ impl NativeSecretManager {
                 .collect(),
             enterprise_enabled: config.getattr("enterprise_enabled")?.extract()?,
         };
-        if let Some(native) = cached(client, &configuration)? {
-            return Ok(Some(native));
+        if let Some(rust) = find_cached_manager(client, &configuration)? {
+            return Ok(Some(rust));
         }
         let runtime = Self::build(py, configuration)?;
-        if let Some(native) = cached(client, &runtime.configuration)? {
-            return Ok(Some(native));
+        if let Some(rust) = find_cached_manager(client, &runtime.configuration)? {
+            return Ok(Some(rust));
         }
-        let native = Py::new(py, runtime)?;
-        client.setattr("_litellm_native_secret_manager", native.bind(py))?;
-        Ok(Some(native))
+        let rust = Py::new(py, runtime)?;
+        client.setattr("_litellm_native_secret_manager", rust.bind(py))?;
+        Ok(Some(rust))
     }
 
     #[getter]
@@ -411,17 +411,17 @@ fn attribute_path<'py>(object: &Bound<'py, PyAny>, path: &str) -> PyResult<Bound
     }
 }
 
-fn cached(
+fn find_cached_manager(
     client: &Bound<'_, PyAny>,
     configuration: &Configuration,
-) -> PyResult<Option<Py<NativeSecretManager>>> {
+) -> PyResult<Option<Py<RustSecretManager>>> {
     let Some(value) = optional_attribute(client, "_litellm_native_secret_manager")? else {
         return Ok(None);
     };
-    let native = value.extract::<Py<NativeSecretManager>>()?;
-    let same_configuration = native.borrow(client.py()).pid == std::process::id()
-        && &native.borrow(client.py()).configuration == configuration;
-    Ok(same_configuration.then_some(native))
+    let rust = value.extract::<Py<RustSecretManager>>()?;
+    let same_configuration = rust.borrow(client.py()).pid == std::process::id()
+        && &rust.borrow(client.py()).configuration == configuration;
+    Ok(same_configuration.then_some(rust))
 }
 
 fn parse_settings(value: Option<&Bound<'_, PyAny>>) -> PyResult<KeyManagementSettings> {

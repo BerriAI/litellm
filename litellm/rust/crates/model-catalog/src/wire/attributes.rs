@@ -75,6 +75,8 @@ attributes! {
     max_tokens: u64 as Count,
     /// Free-form notes about the entry (e.g. pricing derivation).
     metadata: BTreeMap<String, Value>,
+    /// Input tokens billed per request even when the prompt is shorter.
+    min_billed_input_tokens: u64 as Count,
     /// Primary API surface / task type of the model.
     mode: Mode,
     /// Databricks units, not USD.
@@ -97,6 +99,8 @@ attributes! {
     source: String,
     /// Model the provider recommends migrating to before `deprecation_date`, as a catalog key when one exists.
     successor_model: String,
+    /// Whether the provider keeps serving this name with `successor_model` after `deprecation_date` instead of shutting it down.
+    routes_to_successor: bool,
     /// URL of the provider page or feed `deprecation_date` was read from.
     deprecation_source: String,
     /// Audio container formats the model can return.
@@ -311,6 +315,8 @@ mod tests {
     #[case::negative_dbu("input_dbu_cost_per_token", json!(-1), false)]
     #[case::successor_model("successor_model", json!("gpt-6-luna"), true)]
     #[case::successor_model_not_a_name("successor_model", json!(["gpt-6-luna"]), false)]
+    #[case::routes_to_successor("routes_to_successor", json!(true), true)]
+    #[case::routes_to_successor_not_a_flag("routes_to_successor", json!("yes"), false)]
     #[case::deprecation_source("deprecation_source", json!("https://developers.openai.com/api/docs/deprecations"), true)]
     #[case::deprecation_source_not_a_url_string("deprecation_source", json!(7), false)]
     #[case::thinking_on_by_default("thinking_on_by_default", json!(true), true)]

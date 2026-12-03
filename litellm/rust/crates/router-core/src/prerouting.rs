@@ -12,7 +12,13 @@
 
 use std::sync::Arc;
 
-use crate::{Core, config::Op, error::Error, host::RouterRequest, registry::Deployment};
+use crate::{
+    Call,
+    config::Op,
+    error::Error,
+    host::{RouterHost, RouterRequest},
+    registry::Deployment,
+};
 
 /// What the host's pre-routing step sees.
 #[derive(Clone, Copy, Debug)]
@@ -40,17 +46,17 @@ pub enum PreRouted {
     Deployment(Arc<Deployment>),
 }
 
-impl Core {
-    /// What a pick of `ask.name` serves: the host's pre-routed group or custom pick, else the
+impl<H: RouterHost> Call<'_, H> {
+    /// What a pick of `pre_route.name` serves: the host's pre-routed group or custom pick, else the
     /// name itself. Only picks that ask for it pre-route (`request.pre_routes`).
-    pub(crate) async fn pre_routed(&self, ask: PreRoute<'_>) -> Result<PreRouted, Error> {
-        if !ask.request.pre_routes {
-            return Ok(PreRouted::Model(ask.name.to_owned()));
+    pub(crate) async fn pre_routed(&self, pre_route: PreRoute<'_>) -> Result<PreRouted, Error> {
+        if !pre_route.request.pre_routes {
+            return Ok(PreRouted::Model(pre_route.name.to_owned()));
         }
         Ok(self
             .host
-            .pre_route(&ask)
+            .pre_route(&pre_route)
             .await?
-            .unwrap_or_else(|| PreRouted::Model(ask.name.to_owned())))
+            .unwrap_or_else(|| PreRouted::Model(pre_route.name.to_owned())))
     }
 }
