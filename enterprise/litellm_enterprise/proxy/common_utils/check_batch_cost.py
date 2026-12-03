@@ -531,7 +531,7 @@ class CheckBatchCost:
                 f"{deployment_id} cannot read where the batch of input file {unmanaged_model.input_file_id} "
                 "writes its output"
             )
-            self._record_error(prom_logger, "unmanaged_output_unreadable")
+            self._record_error(prom_logger, "cost_tracking_error")
             return None
 
         return deployment_id, unified_object_id

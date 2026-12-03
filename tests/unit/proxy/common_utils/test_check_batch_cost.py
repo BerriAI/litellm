@@ -1785,7 +1785,7 @@ class TestUnmanagedVertexRouting:
             result = instance._resolve_job_routing(job, prom)
 
         assert result is None
-        prom.record_check_batch_cost_error.assert_called_once_with("unmanaged_output_unreadable")
+        prom.record_check_batch_cost_error.assert_called_once_with("cost_tracking_error")
 
     def test_flag_on_routes_fine_tuned_endpoint_to_vertex_deployment(self):
         """A fine-tuned Gemini batch stores `endpoints/<id>` in the gs:// path; the bare model
@@ -4860,7 +4860,7 @@ async def test_a_tracked_unmanaged_bedrock_batch_whose_output_the_deployment_can
 
     assert poller.owns_unmanaged_batch_cost(row) is False
     assert poller._resolve_job_routing(row, prom) is None
-    prom.record_check_batch_cost_error.assert_called_once_with("unmanaged_output_unreadable")
+    prom.record_check_batch_cost_error.assert_called_once_with("cost_tracking_error")
     router.aretrieve_batch.assert_not_awaited()
     assert journal == []
     assert (row.status, row.batch_processed) == ("in_progress", False)
