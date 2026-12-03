@@ -75,6 +75,7 @@ class VideoMetadataType(TypedDict, total=False):
 
 class SpeechMetadataType(TypedDict, total=False):
     style: ReadOnly[str]
+    speaker: ReadOnly[str]
 
 
 class PartType(GeminiFileInspectionMetadata, total=False):

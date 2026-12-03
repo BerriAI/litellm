@@ -41,7 +41,7 @@ from litellm.types.llms.vertex_ai import (
 )
 from litellm.types.router import GenericLiteLLMParams
 from litellm.types.utils import CountContextManagement, TokenCountMessagesFormat, TokenCountResponse
-from litellm.utils import supports_response_schema, supports_system_messages
+from litellm.utils import is_gemini_tts_model, supports_response_schema, supports_system_messages
 
 GEMINI_VIDEO_METADATA_KEYS: Final = MappingProxyType(
     {"fps": "fps", "start_offset": "startOffset", "end_offset": "endOffset"}
@@ -95,8 +95,9 @@ def gemini_media_capability(
     return VertexGeminiConfig.is_gemini_3_or_newer(model)
 
 
-def gemini_follows_speech_style(model: str, custom_llm_provider: str | None) -> bool:
-    return _gemini_catalog_flag(model, "supports_speech_style", custom_llm_provider) is True
+def gemini_takes_speech_metadata(model: str, custom_llm_provider: str | None) -> bool:
+    flag: Final = _gemini_catalog_flag(model, "supports_speech_metadata", custom_llm_provider)
+    return is_gemini_tts_model(model) if flag is None else flag
 
 
 def gemini_creates_explicit_context_caches(model: str, custom_llm_provider: str) -> bool:

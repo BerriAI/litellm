@@ -790,6 +790,7 @@ class OpenAIChatCompletionTextObject(TypedDict):
 
 class ChatCompletionSpeechMetadata(TypedDict, total=False):
     style: ReadOnly[str]
+    speaker: ReadOnly[str]
 
 
 class ChatCompletionTextObject(

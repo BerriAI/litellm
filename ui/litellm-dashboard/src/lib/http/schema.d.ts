@@ -28845,6 +28845,8 @@ export interface components {
         };
         /** ChatCompletionSpeechMetadata */
         ChatCompletionSpeechMetadata: {
+            /** Speaker */
+            speaker?: string;
             /** Style */
             style?: string;
         };

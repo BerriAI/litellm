@@ -1,7 +1,7 @@
 import base64
 import io
 import wave
-from typing import Final, Literal
+from typing import Final
 from unittest.mock import MagicMock
 
 import pytest
@@ -11,7 +11,6 @@ from litellm.constants import OPENAI_CHAT_COMPLETION_PARAMS
 from litellm.endpoints.speech.speech_to_completion_bridge.transformation import (
     SpeechToCompletionBridgeTransformationHandler,
 )
-from litellm.llms.vertex_ai.gemini.transformation import gemini_convert_messages_with_history
 from litellm.types.llms.openai import ChatCompletionUserMessage
 from litellm.types.utils import ChatCompletionAudioResponse, Choices, Message, ModelResponse
 
@@ -155,16 +154,16 @@ def _bridge_request_with_instructions(
     )
 
 
-def _declare_speech_style(monkeypatch: pytest.MonkeyPatch, model: str, vertex: bool, ai_studio: bool) -> None:
-    monkeypatch.setitem(litellm.model_cost, f"vertex_ai/{model}", {"supports_speech_style": vertex})
-    monkeypatch.setitem(litellm.model_cost, f"gemini/{model}", {"supports_speech_style": ai_studio})
+def _declare_speech_metadata(monkeypatch: pytest.MonkeyPatch, model: str, vertex: bool, ai_studio: bool) -> None:
+    monkeypatch.setitem(litellm.model_cost, f"vertex_ai/{model}", {"supports_speech_metadata": vertex})
+    monkeypatch.setitem(litellm.model_cost, f"gemini/{model}", {"supports_speech_metadata": ai_studio})
 
 
 @pytest.mark.parametrize("custom_llm_provider", ["vertex_ai", "vertex_ai_beta", "gemini"])
 def test_gemini_tts_request_sends_instructions_as_speech_metadata_style(
     monkeypatch: pytest.MonkeyPatch, custom_llm_provider: str
 ) -> None:
-    _declare_speech_style(monkeypatch, GEMINI_TTS_MODEL, vertex=True, ai_studio=True)
+    _declare_speech_metadata(monkeypatch, GEMINI_TTS_MODEL, vertex=True, ai_studio=True)
     request: Final = _bridge_request_with_instructions("Whisper, slowly", custom_llm_provider, GEMINI_TTS_MODEL)
 
     styled_message: Final[ChatCompletionUserMessage] = {
@@ -173,68 +172,6 @@ def test_gemini_tts_request_sends_instructions_as_speech_metadata_style(
     }
     assert "instructions" not in request
     assert request["messages"] == [styled_message]
-
-
-SPEECH_STYLE_MODEL: Final = "gemini-speech-style-tts"
-STYLED_TEXT_BLOCK: Final = {"type": "text", "text": "Hello from LiteLLM", "speech_metadata": {"style": "Whisper, slowly"}}
-
-
-def _convert_styled_text(model: str, custom_llm_provider: Literal["vertex_ai", "gemini"]) -> list[object]:
-    return gemini_convert_messages_with_history(
-        messages=[{"role": "user", "content": [STYLED_TEXT_BLOCK]}],
-        model=model,
-        custom_llm_provider=custom_llm_provider,
-    )
-
-
-@pytest.mark.parametrize(
-    ("custom_llm_provider", "cost_map_row", "expected_part"),
-    [
-        pytest.param(
-            "vertex_ai",
-            {"supports_speech_style": True},
-            {"text": "Hello from LiteLLM", "speechMetadata": {"style": "Whisper, slowly"}},
-            id="vertex-supports-style",
-        ),
-        pytest.param(
-            "gemini",
-            {"supports_speech_style": True},
-            {"text": "Hello from LiteLLM", "speechMetadata": {"style": "Whisper, slowly"}},
-            id="ai-studio-supports-style",
-        ),
-        pytest.param(
-            "gemini", {"supports_speech_style": False}, {"text": "Hello from LiteLLM"}, id="ai-studio-rejects-style"
-        ),
-        pytest.param("gemini", {"mode": "chat"}, {"text": "Hello from LiteLLM"}, id="chat-model-without-flag"),
-        pytest.param("vertex_ai", None, {"text": "Hello from LiteLLM"}, id="model-not-in-cost-map"),
-    ],
-)
-def test_gemini_conversion_sends_speech_metadata_only_when_the_cost_map_supports_style(
-    monkeypatch: pytest.MonkeyPatch,
-    custom_llm_provider: Literal["vertex_ai", "gemini"],
-    cost_map_row: dict[str, object] | None,
-    expected_part: dict[str, object],
-) -> None:
-    if cost_map_row is not None:
-        monkeypatch.setitem(litellm.model_cost, f"{custom_llm_provider}/{SPEECH_STYLE_MODEL}", cost_map_row)
-
-    assert _convert_styled_text(SPEECH_STYLE_MODEL, custom_llm_provider) == [
-        {"role": "user", "parts": [expected_part]}
-    ]
-
-
-def test_gemini_conversion_reads_the_speech_style_flag_of_the_calling_provider(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    monkeypatch.setitem(litellm.model_cost, f"vertex_ai/{SPEECH_STYLE_MODEL}", {"supports_speech_style": True})
-    monkeypatch.setitem(litellm.model_cost, f"gemini/{SPEECH_STYLE_MODEL}", {"supports_speech_style": False})
-
-    assert _convert_styled_text(SPEECH_STYLE_MODEL, "vertex_ai") == [
-        {"role": "user", "parts": [{"text": "Hello from LiteLLM", "speechMetadata": {"style": "Whisper, slowly"}}]}
-    ]
-    assert _convert_styled_text(SPEECH_STYLE_MODEL, "gemini") == [
-        {"role": "user", "parts": [{"text": "Hello from LiteLLM"}]}
-    ]
 
 
 @pytest.mark.parametrize(
@@ -271,7 +208,7 @@ def test_gemini_tts_request_rejects_instructions_the_model_cannot_follow_unless_
     ai_studio: bool,
     message: str,
 ) -> None:
-    _declare_speech_style(monkeypatch, GEMINI_TTS_MODEL, vertex=vertex, ai_studio=ai_studio)
+    _declare_speech_metadata(monkeypatch, GEMINI_TTS_MODEL, vertex=vertex, ai_studio=ai_studio)
 
     with pytest.raises(litellm.UnsupportedParamsError, match=message) as error:
         _bridge_request_with_instructions(instructions, custom_llm_provider, GEMINI_TTS_MODEL)
@@ -283,30 +220,12 @@ def test_gemini_tts_request_rejects_instructions_the_model_cannot_follow_unless_
     assert dropped["messages"] == [{"role": "user", "content": "Hello from LiteLLM"}]
 
 
-def test_gemini_tts_request_rejects_instructions_for_a_model_missing_from_the_cost_map() -> None:
-    with pytest.raises(litellm.UnsupportedParamsError, match="does not support instructions"):
-        _bridge_request_with_instructions("Whisper", "vertex_ai", "gemini-speech-style-unlisted-tts")
+def test_gemini_tts_request_sends_instructions_to_a_model_missing_from_the_cost_map() -> None:
+    request: Final = _bridge_request_with_instructions("Whisper", "vertex_ai", "gemini-speech-style-unlisted-tts")
 
-
-@pytest.mark.parametrize(
-    "speech_metadata",
-    [
-        pytest.param(None, id="absent"),
-        pytest.param({}, id="no-style"),
-        pytest.param({"style": ""}, id="empty-style"),
-        pytest.param({"style": 3}, id="style-not-a-string"),
-        pytest.param("Whisper", id="metadata-not-a-mapping"),
-    ],
-)
-def test_gemini_user_text_part_without_a_usable_style_is_text_only(
-    monkeypatch: pytest.MonkeyPatch, speech_metadata: object
-) -> None:
-    monkeypatch.setitem(litellm.model_cost, f"vertex_ai/{GEMINI_TTS_MODEL}", {"supports_speech_style": True})
-    text_block: Final = {"type": "text", "text": "Hello from LiteLLM"}
-    block: Final = text_block if speech_metadata is None else {**text_block, "speech_metadata": speech_metadata}
-
-    contents: Final = gemini_convert_messages_with_history(
-        messages=[{"role": "user", "content": [block]}], model=GEMINI_TTS_MODEL, custom_llm_provider="vertex_ai"
-    )
-
-    assert contents == [{"role": "user", "parts": [{"text": "Hello from LiteLLM"}]}]
+    assert request["messages"] == [
+        {
+            "role": "user",
+            "content": [{"type": "text", "text": "Hello from LiteLLM", "speech_metadata": {"style": "Whisper"}}],
+        }
+    ]

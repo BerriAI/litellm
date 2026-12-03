@@ -31112,7 +31112,7 @@
             "search_context_size_medium": 0.035,
             "search_context_size_high": 0.035
         },
-        "supports_speech_style": true
+        "supports_speech_metadata": true
     },
     "gemini-robotics-er-1.5-preview": {
         "cache_read_input_token_cost": 0,
@@ -32192,7 +32192,7 @@
         "supports_function_calling": false,
         "supports_response_schema": false,
         "supports_web_search": false,
-        "supports_speech_style": false
+        "supports_speech_metadata": false
     },
     "gemini/gemini-2.5-pro": {
         "cache_read_input_token_cost": 1.25e-07,
@@ -33398,7 +33398,7 @@
             "search_context_size_high": 0.035
         },
         "supports_audio_input": false,
-        "supports_speech_style": false
+        "supports_speech_metadata": false
     },
     "gemini/gemini-exp-1114": {
         "input_cost_per_token": 0,
@@ -60679,7 +60679,7 @@
         "supports_function_calling": false,
         "supports_response_schema": false,
         "supports_web_search": false,
-        "supports_speech_style": false
+        "supports_speech_metadata": false
     },
     "gemini/gemini-3.8-flash-tts": {
         "cache_read_input_token_cost": 1.25e-07,
@@ -60705,7 +60705,7 @@
             "/v1/audio/speech"
         ],
         "supports_prompt_caching": true,
-        "supports_speech_style": true
+        "supports_speech_metadata": true
     },
     "gemini/gemini-3.8-flash-lite-tts": {
         "cache_read_input_token_cost": 1.25e-07,
@@ -60731,7 +60731,7 @@
             "/v1/audio/speech"
         ],
         "supports_prompt_caching": true,
-        "supports_speech_style": true
+        "supports_speech_metadata": true
     },
     "gemini-2.5-flash-preview-tts": {
         "deprecation_date": "2026-11-17",
@@ -60753,7 +60753,7 @@
         "supports_function_calling": false,
         "supports_response_schema": false,
         "supports_web_search": false,
-        "supports_speech_style": false
+        "supports_speech_metadata": false
     },
     "gemini-flash-latest": {
         "cache_read_input_token_cost": 7.5e-08,
@@ -71140,7 +71140,7 @@
         "output_cost_per_audio_token": 1e-05,
         "output_cost_per_token": 1e-05,
         "source": "https://cloud.google.com/gemini-enterprise-agent-platform/generative-ai/pricing",
-        "supports_speech_style": true
+        "supports_speech_metadata": true
     },
     "vertex_ai/gemini-3.1-flash-tts-preview": {
         "input_cost_per_token": 1e-06,
@@ -71150,7 +71150,7 @@
         "output_cost_per_audio_token": 2e-05,
         "output_cost_per_token": 2e-05,
         "source": "https://cloud.google.com/gemini-enterprise-agent-platform/generative-ai/pricing",
-        "supports_speech_style": true
+        "supports_speech_metadata": true
     },
     "vertex_ai/gemini-3.5-transcribe": {
         "input_cost_per_audio_token": 2e-06,
@@ -75022,7 +75022,7 @@
         "output_cost_per_audio_token": 1e-05,
         "output_cost_per_token": 1e-05,
         "source": "https://cloud.google.com/gemini-enterprise-agent-platform/generative-ai/pricing",
-        "supports_speech_style": true
+        "supports_speech_metadata": true
     },
     "vertex_ai/gemini-2.5-pro-tts": {
         "input_cost_per_token": 1e-06,
@@ -75032,7 +75032,7 @@
         "output_cost_per_audio_token": 2e-05,
         "output_cost_per_token": 2e-05,
         "source": "https://cloud.google.com/gemini-enterprise-agent-platform/generative-ai/pricing",
-        "supports_speech_style": true
+        "supports_speech_metadata": true
     },
     "anthropic.claude-mythos-5-1": {
         "litellm_provider": "bedrock_converse",
@@ -77958,7 +77958,7 @@
         "supported_endpoints": [
             "/v1/audio/speech"
         ],
-        "supports_speech_style": true
+        "supports_speech_metadata": true
     },
     "vertex_ai/gemini-3.8-flash-lite-tts": {
         "input_cost_per_token": 5e-07,
@@ -77973,7 +77973,7 @@
         "supported_endpoints": [
             "/v1/audio/speech"
         ],
-        "supports_speech_style": true
+        "supports_speech_metadata": true
     },
     "vertex_ai/xai/grok-4.7": {
         "cache_read_input_token_cost": 5e-07,

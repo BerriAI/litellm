@@ -94,7 +94,7 @@ class SpeechToCompletionBridgeTransformationHandler:
         if instructions is None or instructions == "" or not self._is_gemini_tts_model(tts_model):
             return None
         from litellm.exceptions import UnsupportedParamsError
-        from litellm.llms.vertex_ai.common_utils import gemini_follows_speech_style
+        from litellm.llms.vertex_ai.common_utils import gemini_takes_speech_metadata
 
         if not isinstance(instructions, str):
             if drop_params:
@@ -105,7 +105,7 @@ class SpeechToCompletionBridgeTransformationHandler:
                 llm_provider=custom_llm_provider,
             )
         catalog_provider: Final = "gemini" if custom_llm_provider == "gemini" else "vertex_ai"
-        if gemini_follows_speech_style(tts_model, catalog_provider):
+        if gemini_takes_speech_metadata(tts_model, catalog_provider):
             return instructions
         if drop_params:
             return None
