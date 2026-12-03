@@ -4,7 +4,7 @@ import time
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence, Set
 from dataclasses import dataclass
 from functools import partial
-from itertools import chain, takewhile
+from itertools import chain
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Annotated, Any, ClassVar, Final, NoReturn, Protocol, cast, runtime_checkable
 
@@ -87,6 +87,7 @@ from litellm.litellm_core_utils.thinking_text_layout import (
     TextRun,
     ThinkingRun,
     ThinkingTextLayout,
+    ToolCallRun,
     interleaved_layout,
     layout_hidden_param,
     streamed_layout,
@@ -627,22 +628,15 @@ def _layout_runs_of_block(block: object) -> tuple[LayoutRun, ...] | None:
             return (SearchRun(call_id=call_id),)
         case {"type": "web_search_tool_result" | "web_fetch_tool_result"}:
             return ()
+        case {"type": "tool_use", "id": str() as call_id}:
+            return (ToolCallRun(call_id=call_id),)
         case _:
             return None
 
 
-def _is_client_tool_use(block: object) -> bool:
-    match block:
-        case {"type": "tool_use"}:
-            return True
-        case _:
-            return False
-
-
 def _thinking_text_layout(completion_response: Mapping[str, object]) -> ThinkingTextLayout | None:
     blocks: Final = _CONTENT_BLOCKS_ADAPTER.validate_python(completion_response.get("content") or ())
-    trailing_tool_uses: Final = sum(1 for _ in takewhile(_is_client_tool_use, reversed(blocks)))
-    runs_per_block: Final = tuple(map(_layout_runs_of_block, blocks[: len(blocks) - trailing_tool_uses]))
+    runs_per_block: Final = tuple(map(_layout_runs_of_block, blocks))
     known_runs: Final = tuple(runs for runs in runs_per_block if runs is not None)
     if len(known_runs) != len(runs_per_block):
         return None

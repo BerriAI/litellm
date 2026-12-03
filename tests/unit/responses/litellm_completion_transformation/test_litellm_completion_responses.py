@@ -5122,6 +5122,8 @@ class TestEnsureOutputItemContentPartAdded:
         iterator._tool_search = tool_search_routing(None)
         iterator._tool_search_executions = MappingProxyType({})
         iterator.tool_call_provider_fields = False
+        iterator._function_call_names = MappingProxyType({})
+        iterator._rolled_function_calls = 0
         return iterator
 
     def _make_text_chunk(self):

@@ -2,6 +2,7 @@ import time
 import uuid
 from collections.abc import Mapping, Sequence
 from functools import reduce
+from itertools import chain
 from operator import itemgetter
 from types import MappingProxyType
 from typing import Any, Final, Protocol, cast
@@ -30,6 +31,7 @@ from litellm.litellm_core_utils.thinking_text_layout import (
     TextRun,
     ThinkingRun,
     ThinkingTextLayout,
+    ToolCallRun,
     delta_thinking_run,
     extend_layout,
     interleaved_layout,
@@ -297,6 +299,8 @@ class LiteLLMCompletionStreamingIterator(ResponsesAPIStreamingIterator):
         self._deferred_at_text_chars: int = 0
         self._segment_thinking: ThinkingRun = ThinkingRun(blocks=0, chars=0)
         self._segment_text: str = ""
+        self._function_call_names: Mapping[str, str] = MappingProxyType({})
+        self._rolled_function_calls: int = 0
 
     def close(self) -> None:
         self.litellm_custom_stream_wrapper.close()
@@ -602,6 +606,7 @@ class LiteLLMCompletionStreamingIterator(ResponsesAPIStreamingIterator):
                 self._tool_args_by_call_id[call_id] = ""
                 item_kwargs = self._tool_call_item_kwargs(call_id, fn_name, "", "in_progress")
                 self._tool_item_id_by_call_id[call_id] = item_kwargs["id"]
+                self._function_call_names = MappingProxyType({**self._function_call_names, call_id: fn_name})
                 self._queue_output_item_added(output_index, BaseLiteLLMOpenAIResponseObject(**item_kwargs))
 
             if fn_args_delta:
@@ -639,10 +644,11 @@ class LiteLLMCompletionStreamingIterator(ResponsesAPIStreamingIterator):
             return
 
         server_tool_call_ids: Final = frozenset(tool_call.id for tool_call in server_tool_calls)
+        closed_function_call_ids: Final = frozenset(self._rolled_function_call_ids())
 
         for tc in tool_calls:
             call_id_raw = tc.get("id") if isinstance(tc, dict) else getattr(tc, "id", None)
-            if not call_id_raw:
+            if not call_id_raw or call_id_raw in closed_function_call_ids:
                 continue
             call_id = str(call_id_raw)
             output_index = self._get_or_assign_tool_output_index(call_id)
@@ -698,25 +704,34 @@ class LiteLLMCompletionStreamingIterator(ResponsesAPIStreamingIterator):
                     )
                     self._pending_tool_events.append(delta_event)
 
-            done_event = FunctionCallArgumentsDoneEvent(
-                type=ResponsesAPIStreamEvents.FUNCTION_CALL_ARGUMENTS_DONE,
-                item_id=self._tool_item_id_by_call_id.get(call_id, call_id),
-                output_index=output_index,
-                arguments=final_args,
+            self._pending_tool_events.extend(
+                self._tool_call_done_events(
+                    call_id,
+                    fn_name,
+                    final_args,
+                    _tool_call_provider_specific_fields(tc) if self.tool_call_provider_fields else {},
+                )
             )
-            self._pending_tool_events.append(done_event)
 
-            item_kwargs = self._tool_call_item_kwargs(call_id, fn_name, final_args, "completed")
-            item_kwargs["id"] = self._tool_item_id_by_call_id.setdefault(call_id, item_kwargs["id"])
-            item_done_event = OutputItemDoneEvent(
+    def _tool_call_done_events(
+        self, call_id: str, fn_name: str, arguments: str, provider_fields: Mapping[str, object]
+    ) -> tuple[FunctionCallArgumentsDoneEvent, OutputItemDoneEvent]:
+        output_index: Final = self._get_or_assign_tool_output_index(call_id)
+        item_kwargs: Final = self._tool_call_item_kwargs(call_id, fn_name, arguments, "completed")
+        item_id: Final = self._tool_item_id_by_call_id.setdefault(call_id, item_kwargs["id"])
+        return (
+            FunctionCallArgumentsDoneEvent(
+                type=ResponsesAPIStreamEvents.FUNCTION_CALL_ARGUMENTS_DONE,
+                item_id=item_id,
+                output_index=output_index,
+                arguments=arguments,
+            ),
+            OutputItemDoneEvent(
                 type=ResponsesAPIStreamEvents.OUTPUT_ITEM_DONE,
                 output_index=output_index,
-                item=BaseLiteLLMOpenAIResponseObject(
-                    **item_kwargs,
-                    **(_tool_call_provider_specific_fields(tc) if self.tool_call_provider_fields else {}),
-                ),
-            )
-            self._pending_tool_events.append(item_done_event)
+                item=BaseLiteLLMOpenAIResponseObject(**{**item_kwargs, "id": item_id}, **provider_fields),
+            ),
+        )
 
     def _queue_web_search_events(self, call_id: str, web_search_call: object) -> None:
         self._pending_tool_events.extend(self._web_search_events(call_id, web_search_call))
@@ -1428,7 +1443,17 @@ class LiteLLMCompletionStreamingIterator(ResponsesAPIStreamingIterator):
 
     def _opens_another_reasoning_item(self) -> bool:
         follows_web_search: Final = bool(self._rolled_runs) and isinstance(self._rolled_runs[-1], SearchRun)
-        return bool(self._segment_text) or (follows_web_search and self._reasoning_output_index is None)
+        return (
+            bool(self._segment_text)
+            or len(self._function_call_names) > self._rolled_function_calls
+            or (follows_web_search and self._reasoning_output_index is None)
+        )
+
+    def _rolled_function_call_ids(self) -> tuple[str, ...]:
+        return tuple(self._function_call_names)[: self._rolled_function_calls]
+
+    def _segment_function_call_ids(self) -> tuple[str, ...]:
+        return tuple(self._function_call_names)[self._rolled_function_calls :]
 
     def _placed_web_search_ids(self) -> tuple[str, ...]:
         return tuple(run.call_id for run in self._rolled_runs if isinstance(run, SearchRun))
@@ -1500,8 +1525,10 @@ class LiteLLMCompletionStreamingIterator(ResponsesAPIStreamingIterator):
         return (
             self._compaction_output_index is None
             and not self._tool_calls_held_behind_text
-            and self._tool_output_index_by_call_id.keys() <= self._web_search_calls.keys()
-            and not self._tool_call_id_by_index
+            and self._tool_output_index_by_call_id.keys()
+            <= self._web_search_calls.keys() | self._function_call_names.keys()
+            and not self._ambiguous_tool_call_indexes
+            and not (self.tool_call_provider_fields and self._function_call_names)
             and not self._annotations_awaiting_message
             and self._annotation_index == 0
             and self._replays_runs_in_order()
@@ -1526,14 +1553,31 @@ class LiteLLMCompletionStreamingIterator(ResponsesAPIStreamingIterator):
                 *self._rolled_message_slots,
                 (self._message_item_id(), self._message_index()),
             )
+        function_call_ids: Final = self._segment_function_call_ids()
+        self._pending_response_events.extend(
+            chain.from_iterable(
+                self._tool_call_done_events(
+                    call_id, self._function_call_names[call_id], self._tool_args_by_call_id.get(call_id, ""), {}
+                )
+                for call_id in function_call_ids
+            )
+        )
         if self._cached_reasoning_item_id is not None and self._reasoning_output_index is not None:
             self._rolled_reasoning_slots = (
                 *self._rolled_reasoning_slots,
                 (self._cached_reasoning_item_id, self._reasoning_output_index),
             )
         self._rolled_runs = reduce(
-            extend_layout, (self._segment_thinking, TextRun(chars=len(segment_text)), *web_searches), self._rolled_runs
+            extend_layout,
+            (
+                self._segment_thinking,
+                TextRun(chars=len(segment_text)),
+                *map(ToolCallRun, function_call_ids),
+                *web_searches,
+            ),
+            self._rolled_runs,
         )
+        self._rolled_function_calls += len(function_call_ids)
         self._rolled_text_chars += len(segment_text)
         self._segment_thinking = ThinkingRun(blocks=0, chars=0)
         self._segment_text = ""
@@ -1564,7 +1608,14 @@ class LiteLLMCompletionStreamingIterator(ResponsesAPIStreamingIterator):
     def _streamed_layout(self) -> ThinkingTextLayout | None:
         if not self._rolled_runs or not frozenset(self._web_search_calls).issubset(self._placed_web_search_ids()):
             return None
-        return interleaved_layout((*self._rolled_runs, self._segment_thinking, TextRun(chars=len(self._segment_text))))
+        return interleaved_layout(
+            (
+                *self._rolled_runs,
+                self._segment_thinking,
+                TextRun(chars=len(self._segment_text)),
+                *map(ToolCallRun, self._segment_function_call_ids()),
+            )
+        )
 
     def _final_segment_text(self, message: object) -> str:
         content: Final = attribute_or_none(message, "content")
