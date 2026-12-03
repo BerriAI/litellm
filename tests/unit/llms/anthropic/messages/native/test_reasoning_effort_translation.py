@@ -1,7 +1,11 @@
 """Tests for ``reasoning_effort`` translation on the Anthropic /v1/messages route."""
 
+import logging
+from typing import Final
+
 import pytest
 
+import litellm
 from litellm.constants import (
     DEFAULT_REASONING_EFFORT_HIGH_THINKING_BUDGET,
     DEFAULT_REASONING_EFFORT_MEDIUM_THINKING_BUDGET,
@@ -14,6 +18,7 @@ from litellm.llms.anthropic.messages.native.transformation import (
 from litellm.llms.bedrock.messages.invoke_transformations.anthropic_claude_transformation import (
     AmazonAnthropicClaudeMessagesConfig,
 )
+from litellm.types.router import GenericLiteLLMParams
 
 
 @pytest.mark.parametrize(
@@ -44,6 +49,49 @@ def test_reasoning_effort_maps_to_output_config_for_adaptive_model(
     assert "reasoning_effort" not in result
     assert result.get("thinking") == {"type": "adaptive", "display": "summarized"}
     assert result.get("output_config") == {"effort": expected_effort}
+
+
+def _reasoning_effort_drop_warnings(caplog: pytest.LogCaptureFixture) -> tuple[str, ...]:
+    return tuple(
+        record.getMessage() for record in caplog.records if "Dropping reasoning_effort=" in record.getMessage()
+    )
+
+
+@pytest.mark.parametrize("reasoning_effort", [5, {"effort": "high"}])
+def test_reasoning_effort_that_is_not_a_string_is_dropped_with_one_warning(
+    reasoning_effort: object, caplog: pytest.LogCaptureFixture
+) -> None:
+    with caplog.at_level(logging.WARNING, logger="LiteLLM"):
+        result: Final = AnthropicMessagesConfig().transform_anthropic_messages_request(
+            model="claude-opus-4-7",
+            messages=[{"role": "user", "content": "Hello"}],
+            anthropic_messages_optional_request_params={"max_tokens": 1024, "reasoning_effort": reasoning_effort},
+            litellm_params={},
+            headers={},
+        )
+
+    warnings: Final = _reasoning_effort_drop_warnings(caplog)
+    assert "reasoning_effort" not in result
+    assert "output_config" not in result
+    assert len(warnings) == 1
+    assert f"reasoning_effort={reasoning_effort!r}" in warnings[0]
+    assert "claude-opus-4-7" in warnings[0]
+
+
+@pytest.mark.parametrize("reasoning_effort", ["high", {"summary": "concise"}])
+def test_reasoning_effort_that_is_a_string_or_names_no_level_logs_no_drop(
+    reasoning_effort: object, caplog: pytest.LogCaptureFixture
+) -> None:
+    with caplog.at_level(logging.WARNING, logger="LiteLLM"):
+        AnthropicMessagesConfig().transform_anthropic_messages_request(
+            model="claude-opus-4-7",
+            messages=[{"role": "user", "content": "Hello"}],
+            anthropic_messages_optional_request_params={"max_tokens": 1024, "reasoning_effort": reasoning_effort},
+            litellm_params={},
+            headers={},
+        )
+
+    assert _reasoning_effort_drop_warnings(caplog) == ()
 
 
 def test_reasoning_effort_none_clears_thinking_and_output_config():
@@ -471,30 +519,25 @@ def test_legacy_thinking_left_untouched_on_non_adaptive_model():
 
 
 @pytest.mark.parametrize(
-    "model, expected_dropped",
+    "model, expected",
     [
-        ("claude-fable-5", True),
-        ("claude-opus-5", False),
-        ("claude-sonnet-4-5", False),
+        ("claude-fable-5", None),
+        ("claude-opus-5-5", None),
+        ("claude-sonnet-5-5", {"type": "between_tools"}),
+        ("claude-opus-5", {"type": "disabled"}),
+        ("claude-sonnet-4-5", {"type": "disabled"}),
     ],
 )
-def test_disabled_thinking_omitted_for_always_on_models_messages(
-    local_model_cost_map, model, expected_dropped
+def test_disabled_thinking_becomes_between_tools_or_is_omitted_messages(
+    local_model_cost_map, model, expected, monkeypatch
 ):
-    """/v1/messages: ``thinking={"type": "disabled"}`` is omitted for always-on-thinking
-    models and forwarded verbatim for models that accept it."""
-    config = AnthropicMessagesConfig()
-    optional_params = {"max_tokens": 64, "thinking": {"type": "disabled"}}
-
-    result = config.transform_anthropic_messages_request(
+    monkeypatch.setattr(litellm, "drop_params", False)
+    result = AnthropicMessagesConfig().transform_anthropic_messages_request(
         model=model,
         messages=[{"role": "user", "content": "Hello"}],
-        anthropic_messages_optional_request_params=optional_params,
-        litellm_params={},
+        anthropic_messages_optional_request_params={"max_tokens": 64, "thinking": {"type": "disabled"}},
+        litellm_params=GenericLiteLLMParams(),
         headers={},
     )
 
-    if expected_dropped:
-        assert "thinking" not in result
-    else:
-        assert result["thinking"] == {"type": "disabled"}
+    assert result.get("thinking") == expected
