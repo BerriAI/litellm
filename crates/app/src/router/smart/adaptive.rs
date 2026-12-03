@@ -230,7 +230,9 @@ impl<S: AdaptiveStore> AdaptiveStrategy<S> {
 
 /// What the group declares, as the bandit reads it: the tier (1 to 3) and the request types the
 /// model is good at. A tier outside 1 to 3 is the default, never a reason to fail the call.
-fn prefs_of(group: Option<&litellm_domain::smart_routing::quality::GroupPreferences>) -> Prefs {
+pub(crate) fn prefs_of(
+    group: Option<&litellm_domain::smart_routing::quality::GroupPreferences>,
+) -> Prefs {
     let Some(group) = group else {
         return Prefs::default();
     };
@@ -311,5 +313,16 @@ where
             decision.response_headers = vec![(MODEL_HEADER.to_owned(), picked.to_owned())];
             Ok(decision)
         })
+    }
+}
+
+/// Where the complexity router's adaptive soft floor reads the learned cells of a profile.
+pub trait AdaptiveCellSource: Send + Sync {
+    fn cells<'a>(&'a self, profile: RouterProfileId) -> BoxFuture<'a, Arc<Vec<StoredCell>>>;
+}
+
+impl<S: AdaptiveStore> AdaptiveCellSource for AdaptiveStrategy<S> {
+    fn cells<'a>(&'a self, profile: RouterProfileId) -> BoxFuture<'a, Arc<Vec<StoredCell>>> {
+        Box::pin(self.cells_of(profile))
     }
 }

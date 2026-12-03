@@ -39,7 +39,7 @@ pub struct Classified {
 }
 
 impl Classified {
-    fn local(tier: impl Into<String>, cause: Cause) -> Classified {
+    pub(super) fn local(tier: impl Into<String>, cause: Cause) -> Classified {
         Classified {
             tier: Some(tier.into()),
             cause,

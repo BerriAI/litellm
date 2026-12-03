@@ -2027,6 +2027,14 @@ fn inference(parts: InferenceParts<'_>) -> Result<Inference, StartupError> {
             keys: keys.clone(),
             embedder: router_embedder.clone(),
             classifier: classifier_caller.clone(),
+            health: Arc::clone(&health),
+            tokenizer: loaded_tokenizers.get(ESTIMATE_TOKENIZER).cloned(),
+            sealer: Arc::clone(&team_sealer) as Arc<dyn litellm_ports::blob::ChunkSealer>,
+            snapshot: snapshot.clone(),
+            retention: RetentionDefaults {
+                request_log_days: cfg.retention.request_log_days,
+                body_days: cfg.retention.body_days,
+            },
         }),
     });
     p8.models().connect(&services);

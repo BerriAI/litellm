@@ -13,6 +13,7 @@ pub mod heuristic_v1;
 pub mod keywords;
 pub mod post;
 pub mod rubric;
+pub mod soft_floor;
 pub mod tier_predictor;
 
 /// One scored dimension: its name, its score and the signal text when it fired.

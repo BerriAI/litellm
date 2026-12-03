@@ -148,3 +148,91 @@ async fn a_model_classifier_profile_on_a_strategy_without_classifier_calls_is_un
     })
     .await;
 }
+
+const FOUR_TIERS_SPLIT: &str = r#"{
+    "SIMPLE": "cheap", "MEDIUM": "cheap", "COMPLEX": "cheap", "REASONING": "strong"
+}"#;
+
+fn split_tiers() -> Value {
+    serde_json::from_str(FOUR_TIERS_SPLIT).unwrap()
+}
+
+#[tokio::test]
+async fn a_keyword_tier_rule_forces_its_tier_before_the_scorer_is_asked() {
+    bounded(async {
+        let rig = open(
+            "inf_complexity_keyword_rule",
+            json!({
+                "tiers": split_tiers(),
+                "keyword_tier_rules": [{ "keywords": ["audit-trail"], "tier": "REASONING" }]
+            }),
+            &[("cheap", true), ("strong", true)],
+        )
+        .await;
+        let body = json!({
+            "model": "auto",
+            "messages": [{ "role": "user", "content": "audit-trail hello" }]
+        });
+
+        let response = rig.call(body, &[]).await.unwrap();
+
+        assert_eq!(response.headers.model_group, "strong");
+        let decided = decision(&rig).await;
+        assert_eq!(decided["cause"], "literal_keyword_match");
+        assert_eq!(decided["tier"], "REASONING");
+        rig.close().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_housekeeping_ask_goes_to_the_cheapest_configured_tier() {
+    bounded(async {
+        let rig = open(
+            "inf_complexity_housekeeping",
+            json!({
+                "tiers": split_tiers(),
+                "route_housekeeping_to_cheapest_tier": true,
+                "housekeeping_patterns": ["generate-title"],
+                "keyword_tier_rules": [{ "keywords": ["never-matches-here"], "tier": "REASONING" }]
+            }),
+            &[("cheap", true), ("strong", true)],
+        )
+        .await;
+        let body = json!({
+            "model": "auto",
+            "messages": [{ "role": "user", "content": "generate-title for this chat" }]
+        });
+
+        let response = rig.call(body, &[]).await.unwrap();
+
+        assert_eq!(response.headers.model_group, "cheap");
+        assert_eq!(decision(&rig).await["cause"], "housekeeping");
+        rig.close().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn the_plan_mode_floor_raises_the_tier_when_nothing_outranks_it() {
+    bounded(async {
+        let rig = open(
+            "inf_complexity_plan_floor",
+            json!({
+                "tiers": split_tiers(),
+                "plan_mode_min_tier": "REASONING"
+            }),
+            &[("cheap", true), ("strong", true)],
+        )
+        .await;
+        let mut body = hello();
+        body["tools"] = json!([{ "type": "function", "function": { "name": "exit_plan_mode" } }]);
+
+        let response = rig.call(body, &[]).await.unwrap();
+
+        assert_eq!(response.headers.model_group, "strong");
+        assert_eq!(decision(&rig).await["cause"], "plan_mode");
+        rig.close().await;
+    })
+    .await;
+}
