@@ -2028,6 +2028,9 @@ class TestPkceLoginCommand:
             ("How do you use Antigravity?", ["subscription", "gateway", "back"]),
             ("Choose your Gemini model on the gateway", ["0", "1", "back"]),
         ]
+        tool_picker: Final = picker.call_args_list[0].kwargs
+        antigravity_choice: Final = next(choice for choice in tool_picker["choices"] if choice.value == "antigravity")
+        assert tool_picker["transformer"](antigravity_choice.name) == "Λ  Antigravity"
         assert [choice.name for choice in picker.call_args.kwargs["choices"]] == ["gemini-team", "other", "‹  Back"]
         assert models.call_count == 2
         assert models.call_args_list[0].args == (f"{PKCE_BASE_URL}/antigravity/code-assist/status",)

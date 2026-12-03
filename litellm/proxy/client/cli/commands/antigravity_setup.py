@@ -8,20 +8,31 @@ from urllib.parse import urlparse
 import click
 import requests
 
-from ..presentation import select
+from ..presentation import interactive_terminal, select, show_next
 from .antigravity_profile import save_antigravity_profile, save_antigravity_subscription_profile
 from .config import normalize_base_url
 from .pi import PiSyncError, fetch_model_listing
 
 _AUTH_CHOICES: Final = (
-    ("subscription", "Keep my Google subscription\n   Sign in in agy. Usage tracked in LiteLLM."),
-    ("gateway", "Route through LiteLLM\n   Spend tracked. Pay-as-you-go, no seat quota."),
+    ("subscription", "Keep my Google subscription"),
+    ("gateway", "Route through LiteLLM"),
 )
+_AUTH_DESCRIPTIONS: Final = {
+    "subscription": "Sign in in agy · tracked in LiteLLM",
+    "gateway": "Pay-as-you-go · no seat quota",
+}
 _BACK: Final = "\u2039  Back"
 
 
-def choose_antigravity_auth(*, back: bool = False) -> str:
-    return select("How do you use Antigravity?", (*_AUTH_CHOICES, ("back", _BACK)) if back else _AUTH_CHOICES)
+def choose_antigravity_auth(*, back: bool = False, proxy_url: str | None = None) -> str:
+    return select(
+        "How do you use Antigravity?",
+        (*_AUTH_CHOICES, ("back", _BACK)) if back else _AUTH_CHOICES,
+        separate_back=back,
+        section="02" if back else "01",
+        descriptions=_AUTH_DESCRIPTIONS,
+        proxy_url=proxy_url,
+    )
 
 
 def _https_gateway(url: str) -> str:
@@ -70,11 +81,16 @@ def launch_antigravity(url: str, key: str, model: str, args: tuple[str, ...], *,
         "AGY_LLM_GATEWAY_MODELS": model,
     }
     env.pop("CLOUD_CODE_URL", None)
-    message: Final = (
-        _save_setup_message(url, gateway, model) if save_setup else "Launching agy through LiteLLM for this session."
-    )
-    click.echo(message)
+    saved: Final = save_setup and _try_save_setup(url, gateway, model)
+    if saved:
+        click.echo("Setup saved. Run agy in a new terminal.")
+    elif save_setup:
+        click.echo("Launching agy through LiteLLM for this session only.")
+    else:
+        click.echo("Launching agy through LiteLLM for this session.")
     click.echo("Antigravity subscription quota is not used.")
+    if saved and interactive_terminal():
+        show_next("03")
     _run_agy(args, env)
 
 
@@ -94,17 +110,19 @@ def launch_antigravity_subscription(url: str, args: tuple[str, ...]) -> None:
     save_antigravity_subscription_profile(endpoint)
     click.echo("Setup saved. Run agy in a new terminal.")
     click.echo("Sign in to Google in agy. Subscription routing is not yet live-verified with a seat.")
+    if interactive_terminal():
+        show_next("03")
     env: Final = {name: value for name, value in os.environ.items() if not name.startswith("AGY_LLM_GATEWAY_")}
     _run_agy(args, {**env, "CLOUD_CODE_URL": endpoint})
 
 
-def _save_setup_message(url: str, gateway: str, model: str) -> str:
+def _try_save_setup(url: str, gateway: str, model: str) -> bool:
     try:
         save_antigravity_profile(url, gateway, model)
     except click.ClickException as error:
         click.echo(error.format_message(), err=True)
-        return "Launching agy through LiteLLM for this session only."
-    return "Setup saved. Run agy in a new terminal."
+        return False
+    return True
 
 
 def _run_agy(args: tuple[str, ...], env: Mapping[str, str]) -> None:

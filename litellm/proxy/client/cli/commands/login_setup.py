@@ -19,6 +19,12 @@ _TOOLS: Final = (
     ("opencode", "\u25a1  OpenCode"),
     ("skip", "\u2039  Back to terminal"),
 )
+_TOOL_DESCRIPTIONS: Final = {
+    "claude": "Claude subscription or gateway",
+    "codex": "Use your LiteLLM gateway",
+    "antigravity": "Google subscription or gateway",
+    "opencode": "Use your LiteLLM gateway",
+}
 
 
 def guide_login(base_url: str, api_key: str, *, stored: bool) -> None:
@@ -28,7 +34,14 @@ def guide_login(base_url: str, api_key: str, *, stored: bool) -> None:
         option for option in _TOOLS if option[0] in ("antigravity", "skip") or option[0] not in hidden
     )
     while True:
-        tool = select("Choose an AI tool", options, separate_back=True)
+        tool = select(
+            "Choose an AI tool",
+            options,
+            separate_back=True,
+            section="01",
+            descriptions=_TOOL_DESCRIPTIONS,
+            proxy_url=base_url,
+        )
         if tool != "antigravity":
             _launch_tool(tool, base_url, api_key, stored=stored)
             return
@@ -38,7 +51,7 @@ def guide_login(base_url: str, api_key: str, *, stored: bool) -> None:
 
 def _guide_antigravity(base_url: str, api_key: str, *, stored: bool) -> bool:
     while True:
-        auth = choose_antigravity_auth(back=True)
+        auth = choose_antigravity_auth(back=True, proxy_url=base_url)
         if auth == "back":
             return False
         if auth == "subscription":

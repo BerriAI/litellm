@@ -1,6 +1,8 @@
 import sys
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
+from shutil import get_terminal_size
 from typing import Final
+from urllib.parse import urlparse
 
 import click
 from InquirerPy import (
@@ -62,28 +64,90 @@ def _color_tool_marks(fragments: Sequence[tuple[str, str]]) -> Sequence[tuple[st
     return styled
 
 
-def select(message: str, options: Sequence[tuple[str, str]], *, separate_back: bool = False) -> str:
+def _split_menu_columns(fragments: Sequence[tuple[str, str]]) -> Sequence[tuple[str, str]]:
+    result: Final = list[tuple[str, str]]()
+    for style, value in fragments:
+        title, separator, description = value.partition("\t")
+        result.append((style, title))
+        if separator:
+            result.append(("#858d9e", description))
+    return result
+
+
+def _panel_width() -> int:
+    return min(get_terminal_size().columns - 2, 72)
+
+
+def _aligned(left: str, right: str, width: int) -> str:
+    return f"{left}{' ' * (width - len(left) - len(right))}{right}" if len(left) + len(right) + 2 <= width else left
+
+
+def show_next(number: str) -> None:
+    width: Final = _panel_width()
     unicode: Final = _unicode_terminal()
+    lead: Final = f"{'▏' if unicode else '|'} {number}"
+    click.echo(f"\n{click.style(lead, fg=ACCENT)}  {click.style('Next', bold=True)}")
+    click.secho(("─" if unicode else "-") * width, dim=True)
+    marker: Final = "❯" if unicode else ">"
+    for command, description in (
+        ("agy", "Open Antigravity with saved routing"),
+        ("lite unconfigure antigravity", "Remove saved routing"),
+    ):
+        click.echo(f"{click.style(marker, fg=ACCENT)} {command:<30} {click.style(description, dim=True)}")
+
+
+def select(
+    message: str,
+    options: Sequence[tuple[str, str]],
+    *,
+    separate_back: bool = False,
+    section: str | None = None,
+    descriptions: Mapping[str, str] | None = None,
+    proxy_url: str | None = None,
+) -> str:
+    unicode: Final = _unicode_terminal()
+    width: Final = _panel_width()
+    lead: Final = f"{'▏' if unicode else '|'} {section} " if section else "  ◆"
+    movement: Final = "↑↓ move · Enter select"
+    host: Final = urlparse(proxy_url).hostname if proxy_url else None
+    status: Final = _aligned(movement, f"LiteLLM · {host}" if host else "LiteLLM", width) if section else movement
+    hint: Final = "select one"
+    available: Final = width - len(lead) - len(message) - len(hint) - 3
 
     def display(value: str) -> str:
         return value if unicode else value.translate(_ASCII_GLYPHS).encode("ascii", errors="replace").decode()
 
+    def choice_label(value: str, label: str) -> str:
+        description: Final = descriptions.get(value) if descriptions else None
+        if not description:
+            return display(label)
+        if width >= max(30, len(label) + 2) + len(description) + 2:
+            return display(f"{label:<30}\t{description}")
+        return display(f"{label}\n    \t{description}")
+
+    def answer_label(label: str) -> str:
+        return label.partition("\t")[0].rstrip()
+
     prompt: Final = inquirer.select(  # pyright: ignore[reportUnknownMemberType, reportUnknownVariableType]  # Optional CLI dependency outside the typecheck environment.
         message=message,
         choices=[
-            *(Choice(value, name=display(label)) for value, label in options[:-1]),
+            *(Choice(value, name=choice_label(value, label)) for value, label in options[:-1]),
             *((Separator(" "),) if separate_back else ()),
-            Choice(options[-1][0], name=display(options[-1][1])),
+            Choice(options[-1][0], name=choice_label(*options[-1])),
         ],
         default=options[0][0],
-        qmark=display("  \u25c6"),
+        qmark=display(lead),
         amark=display("  \u2713"),
-        pointer=display("\u276f"),
+        pointer=display("\u276f " if section else "\u276f"),
         show_cursor=False,
-        long_instruction=display("  \u2191 \u2193 move \u00b7 Enter select"),
+        instruction=f"{' ' * available}{hint}" if section and available >= 0 else "",
+        long_instruction=display(status),
+        transformer=answer_label,
         style=get_style(
             {
                 "questionmark": "#7399ff",
+                "question": "bold",
+                "instruction": "#858d9e",
                 "answermark": "#8fe3a0",
                 "pointer": "#7399ff bold",
                 "answer": "#7399ff",
@@ -92,9 +156,19 @@ def select(message: str, options: Sequence[tuple[str, str]], *, separate_back: b
             style_override=False,
         ),
     )
-    if separate_back and unicode:
+    if section or separate_back and unicode:
         control: Final = prompt.content_control  # pyright: ignore[reportUnknownMemberType, reportUnknownVariableType]  # Optional CLI dependency outside the typecheck environment.
         fragments: Final = control.text  # pyright: ignore[reportUnknownMemberType, reportUnknownVariableType]  # InquirerPy sets this to its list renderer.
         if callable(fragments):
-            control.text = lambda: _color_tool_marks(_FRAGMENTS.validate_python(fragments()))
+
+            def render() -> Sequence[tuple[str, str]]:
+                rows: Final = _split_menu_columns(_FRAGMENTS.validate_python(fragments()))
+                styled: Final = _color_tool_marks(rows) if unicode else rows
+                if not section:
+                    return styled
+                rule: Final = ("─" if unicode else "-") * (width - 2)
+                bar: Final = "▏" if unicode else "|"
+                return [("#7399ff", f"{bar} "), ("#858d9e", f"{rule}\n"), *styled]
+
+            control.text = render
     return _SELECTION.validate_python(prompt.execute())  # pyright: ignore[reportUnknownMemberType]  # Optional CLI dependency; the result is validated here.
