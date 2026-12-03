@@ -1,13 +1,46 @@
 import pytest
 from starlette.datastructures import FormData
 
-from litellm.proxy.auth.connected_app_oauth import InvalidRequest, _form_spec, advertised_capability
+from litellm.proxy.auth.connected_app_oauth import (
+    InvalidRequest,
+    _form_spec,
+    advertised_capability,
+    capability,
+    initialize_local_qualification,
+)
 from litellm.proxy.proxy_server import general_settings
 
 
 @pytest.mark.asyncio
 async def test_connected_discovery_stays_unadvertised_when_enabled_before_release(monkeypatch):
+    monkeypatch.delenv("LITELLM_CONNECTED_APPS_QUALIFICATION_MODE", raising=False)
     monkeypatch.setitem(general_settings, "enable_connected_apps", True)
+    assert await advertised_capability() is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("host", ["gateway.example", "localhost.example", "127.0.0.2"])
+async def test_connected_local_qualification_refuses_non_loopback_startup(monkeypatch, host):
+    monkeypatch.setenv("LITELLM_CONNECTED_APPS_QUALIFICATION_MODE", "local")
+    monkeypatch.setenv("PROXY_BASE_URL", f"https://{host}:45443")
+    monkeypatch.setitem(general_settings, "enable_connected_apps", True)
+    with pytest.raises(RuntimeError, match="requires an HTTPS loopback PROXY_BASE_URL"):
+        await initialize_local_qualification()
+    assert await advertised_capability() is None
+
+
+def test_connected_pairing_does_not_mark_qualification_without_startup_opt_in(monkeypatch):
+    issuer = "https://localhost:45443"
+    monkeypatch.setenv("LITELLM_CONNECTED_APPS_QUALIFICATION_MODE", "local")
+    assert "qualification" not in capability(issuer, "gateway")
+
+
+@pytest.mark.asyncio
+async def test_connected_local_qualification_cannot_enable_the_feature(monkeypatch):
+    monkeypatch.setenv("LITELLM_CONNECTED_APPS_QUALIFICATION_MODE", "local")
+    monkeypatch.setenv("PROXY_BASE_URL", "https://localhost:45443")
+    monkeypatch.setitem(general_settings, "enable_connected_apps", False)
+    await initialize_local_qualification()
     assert await advertised_capability() is None
 
 

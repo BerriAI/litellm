@@ -127,6 +127,7 @@
       ],
       "properties": {
         "protocol_version": {"const":1},
+        "qualification": {"enum":[true]},
         "issuer": {"type":"string","format":"uri","pattern":"^https://"},
         "resource": {"type":"string","format":"uri","pattern":"^https://"},
         "gateway_instance_id": {"type":"string","format":"uuid"},

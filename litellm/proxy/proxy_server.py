@@ -504,6 +504,7 @@ from litellm.proxy.auth.auth_utils import (
 )
 from litellm.proxy.auth.connected_app_admission import ConnectedAppBoundary
 from litellm.proxy.auth.connected_app_browser import router as connected_app_protocol_router
+from litellm.proxy.auth.connected_app_oauth import initialize_local_qualification
 from litellm.proxy.auth.fallback_budget import RouterFallbackBudgetCheck, router_fallback_budget_check
 from litellm.proxy.auth.fallback_model_access import router_fallback_access_check
 from litellm.proxy.auth.fallback_rate_limit import RouterFallbackRateLimitCheck
@@ -1933,6 +1934,8 @@ async def _proxy_lifespan(app: FastAPI, resources: AsyncExitStack) -> AsyncGener
         log=verbose_proxy_logger.warning,
         raise_unless_tolerated=PrismaDBExceptionHandler.handle_db_exception,
     )
+
+    await initialize_local_qualification()
 
     if prisma_client is not None:
         startup_prisma: Final = prisma_client

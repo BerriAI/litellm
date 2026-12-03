@@ -20,6 +20,12 @@ without a trailing slash, query, or fragment. Pin that URL and the stable `gatew
 Validate that the advertised endpoints have the expected origin and mount before sending an assertion or proof.
 Metadata contains no per-user catalog, keys, or installation secrets.
 
+For disposable local qualification only, start the flag-enabled proxy with
+`LITELLM_CONNECTED_APPS_QUALIFICATION_MODE=local` and an HTTPS `PROXY_BASE_URL` whose host is
+`localhost`, `127.0.0.1`, or `::1`. Discovery and pairing then include `"qualification": true`.
+Clients must accept that marker only when explicitly configured for local qualification. Unmarked capability
+discovery still requires production release approval.
+
 | Method and path | Request and result |
 | --- | --- |
 | `POST /connected_apps/clients` | Proxy admin, JSON `ClientApprovalRequest`, 201 `ClientApprovalResponse`. The operator approves an exact HTTPS callback, the exported public registration bundle, a scope ceiling, a team ceiling, and personal-context policy. `allowed_team_ids: null` means no extra team ceiling, and `[]` permits no team. |

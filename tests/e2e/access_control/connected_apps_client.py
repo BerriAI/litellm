@@ -63,6 +63,13 @@ def run(base, certificate, screenshots, model):
 
     tls = ssl.create_default_context(cafile=certificate)
     with httpx.Client(base_url=base, verify=tls, timeout=60) as http:
+        local = os.environ.get("LITELLM_CONNECTED_APPS_QUALIFICATION_MODE") == "local"
+        metadata = check(http.get("/.well-known/oauth-authorization-server"), 200).json()
+        discovered = metadata.get("connected_apps")
+        if local:
+            assert discovered["qualification"] is True and discovered["issuer"] == base
+        else:
+            assert discovered is None
         approval = check(
             http.post(
                 "/connected_apps/clients",
@@ -106,7 +113,12 @@ def run(base, certificate, screenshots, model):
                 headers={"DPoP": proof("POST", path)},
             )
 
-        check(protocol("/connected_apps/pairing/verify", installation_id=installation, protocol_version="1"), 200)
+        pairing = check(
+            protocol("/connected_apps/pairing/verify", installation_id=installation, protocol_version="1"),
+            200,
+        ).json()
+        if local:
+            assert pairing["connected_apps"] == discovered
         query = urlencode(
             {
                 "response_type": "code",

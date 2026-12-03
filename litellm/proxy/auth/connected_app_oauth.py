@@ -1,9 +1,12 @@
 import json
+import logging
+import os
 import re
 from datetime import datetime
 from pathlib import Path
 from typing import TYPE_CHECKING, Literal
 from urllib.parse import urlsplit
+from uuid import uuid4
 
 from fastapi import APIRouter, Request, Response
 from fastapi.responses import JSONResponse
@@ -33,6 +36,10 @@ _MARKER = {"x-litellm-connected-app-admission": "denied"}
 _CONTRACT = json.loads(Path(__file__).with_name("connected_app_v1.schema.json").read_text(encoding="utf-8"))
 _CAPABILITY_PROPERTIES = _CONTRACT["$defs"]["Capability"]["properties"]
 RELEASE_GATES_PASSED = False
+_QUALIFICATION_MODE = "LITELLM_CONNECTED_APPS_QUALIFICATION_MODE"
+_LOOPBACK_HOSTS = frozenset({"localhost", "127.0.0.1", "::1"})
+_logger = logging.getLogger(__name__)
+_qualification_issuer: str | None = None
 
 
 class InvalidRequest(ValueError):
@@ -76,9 +83,39 @@ def repository() -> ConnectedAppRepository:
     return ConnectedAppRepository(prisma_client)
 
 
+def _is_loopback_issuer(issuer: str) -> bool:
+    url = urlsplit(issuer)
+    return url.scheme == "https" and url.hostname in _LOOPBACK_HOSTS and url.username is None and url.password is None
+
+
+async def initialize_local_qualification() -> None:
+    global _qualification_issuer
+    _qualification_issuer = None
+    if os.environ.get(_QUALIFICATION_MODE) != "local" or not feature_enabled():
+        return
+    issuer = configured_issuer()
+    if not _is_loopback_issuer(issuer):
+        raise RuntimeError(f"{_QUALIFICATION_MODE}=local requires an HTTPS loopback PROXY_BASE_URL")
+    _logger.warning("CONNECTED APPS LOCAL QUALIFICATION MODE: release gates have not passed. Do not expose this proxy.")
+    async with repository().transaction() as tx:
+        updated = await tx.execute_raw(
+            """INSERT INTO "LiteLLM_ConnectedAppGateway" (instance_id, issuer, resource)
+               VALUES ($1::text::uuid, $2, $2)
+               ON CONFLICT (singleton) DO UPDATE SET issuer = EXCLUDED.issuer, resource = EXCLUDED.resource
+               WHERE ("LiteLLM_ConnectedAppGateway".issuer IS NULL AND "LiteLLM_ConnectedAppGateway".resource IS NULL)
+                  OR ("LiteLLM_ConnectedAppGateway".issuer = $2 AND "LiteLLM_ConnectedAppGateway".resource = $2)""",
+            str(uuid4()),
+            issuer,
+        )
+        if updated != 1:
+            raise RuntimeError("Local qualification requires a disposable database with a matching Gateway issuer")
+    _qualification_issuer = issuer
+
+
 def capability(issuer: str, instance_id: str) -> dict[str, object]:
     return {
         **{key: value["const"] for key, value in _CAPABILITY_PROPERTIES.items() if "const" in value},
+        **({"qualification": True} if issuer == _qualification_issuer else {}),
         "issuer": issuer,
         "resource": issuer,
         "gateway_instance_id": instance_id,
@@ -91,15 +128,20 @@ def capability(issuer: str, instance_id: str) -> dict[str, object]:
 
 
 async def advertised_capability() -> dict[str, object] | None:
-    if not feature_enabled() or not RELEASE_GATES_PASSED:
+    if not feature_enabled() or (not RELEASE_GATES_PASSED and _qualification_issuer is None):
         return None
     try:
         issuer = configured_issuer()
+        qualification = issuer == _qualification_issuer
+        if not RELEASE_GATES_PASSED and not qualification:
+            return None
         async with repository().transaction() as tx:
             row = await tx.query_first(
                 """SELECT instance_id::text FROM "LiteLLM_ConnectedAppGateway"
-                   WHERE singleton AND issuer = $1 AND resource = $1 AND approved_config_digest IS NOT NULL""",
+                   WHERE singleton AND issuer = $1 AND resource = $1
+                     AND ($2::boolean OR approved_config_digest IS NOT NULL)""",
                 issuer,
+                qualification,
             )
     except ConnectedAppPolicyUnavailable:
         return None
