@@ -759,11 +759,10 @@ async def _requeue_daily_spend_the_commit_left_behind(
     await queue.add_update(transactions)
 
 
-# The shared side of the per-team advisory lock the team endpoints hold exclusively while changing a roster
-# (TEAM_ADVISORY_LOCK_SQL), so the roster check below cannot interleave with their writes while spend writers for
-# the same team do not wait on each other; they serialize only on the team's rows. A row lock would deadlock with
-# the access-group endpoints, which lock a team row after an access-group lock.
-_TEAM_ADVISORY_LOCK_SQL: Final = "SELECT pg_advisory_xact_lock_shared(hashtext($1)) IS NULL AS locked"
+# The per-team advisory lock the team endpoints hold while changing a roster (TEAM_ADVISORY_LOCK_SQL),
+# so the roster check below cannot interleave with their writes. A row lock would deadlock with the
+# access-group endpoints, which lock a team row after an access-group lock.
+_TEAM_ADVISORY_LOCK_SQL: Final = "SELECT pg_advisory_xact_lock(hashtext($1)) IS NULL AS locked"
 
 # One statement adds every member's cost to their membership row. A missing row is created only
 # while the user is still on the team's roster, so a spend flush landing after a removal never
@@ -2878,8 +2877,8 @@ class DBSpendUpdateWriter:
         transaction: _SpendTransaction,
         updates: DBSpendUpdateTransactions,
     ) -> None:
-        """Every team advisory lock is taken, shared, before the first row lock, the order the team roster writers
-        use for their exclusive lock, so applying a batch of charges cannot deadlock with a concurrent roster change."""
+        """Every team advisory lock is taken before the first row lock, the order the team roster writers use, so
+        applying a batch of charges cannot deadlock with a concurrent roster change."""
         for team_id in charged_team_ids(updates):
             _ = await transaction.execute_raw(_TEAM_ADVISORY_LOCK_SQL, team_id)
         await self._commit_spend_updates_to_db(
