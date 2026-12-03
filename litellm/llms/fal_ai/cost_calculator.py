@@ -1,13 +1,15 @@
 import os
 from collections.abc import Mapping
-from math import ceil
+from math import ceil, isfinite
 from types import MappingProxyType
 from typing import Final
 
 from pydantic import TypeAdapter
 
 import litellm
+from litellm.litellm_core_utils.core_helpers import get_provider_response_headers_from_hidden_params
 from litellm.litellm_core_utils.llm_cost_calc.utils import deployment_pricing, resolve_image_model_info
+from litellm.llms.openai.cost_calculation import video_clip_cost
 from litellm.types.utils import ImageObject, ImageResponse, ModelInfo
 
 FAL_KEYED_PRICING_DEFAULT_QUALITY: Final[str] = "high"
@@ -28,6 +30,7 @@ FAL_NAMED_IMAGE_SIZES: Final[Mapping[str, str]] = MappingProxyType(
 _OBJECT_MAP: Final[TypeAdapter[Mapping[str, object]]] = TypeAdapter(Mapping[str, object])
 
 FAL_AI_QUEUE_DEFAULT_BASE: Final[str] = "https://queue.fal.run"
+FAL_BILLABLE_UNITS_HEADER: Final[str] = "x-fal-billable-units"
 
 
 def fal_ai_queue_base() -> str:
@@ -82,13 +85,17 @@ def _parse_keyed_dimensions(size: str | None) -> tuple[int, int] | None:
     return (width, height) if width > 0 and height > 0 else None
 
 
+def _cost_map_keys() -> tuple[str, ...]:
+    return tuple(key for key in (*litellm.model_cost,) if isinstance(key, str))
+
+
 def _keyed_rows(model: str, quality: str) -> tuple[tuple[int, int, float], ...]:
     prefix: Final = f"fal_ai/{quality}/"
     suffix: Final = f"/{model}"
     return tuple(
         (width, height, float(raw_cost))
-        for key in (*litellm.model_cost,)
-        if isinstance(key, str) and key.startswith(prefix) and key.endswith(suffix)
+        for key in _cost_map_keys()
+        if key.startswith(prefix) and key.endswith(suffix)
         for size in (key[len(prefix) : -len(suffix)],)
         for dimensions in (_parse_keyed_dimensions(size),)
         if dimensions is not None
@@ -150,6 +157,36 @@ def _resolution_cost_per_image(entry: Mapping[str, object] | None, resolution: o
     return float(cost) if isinstance(cost, (int, float)) else None
 
 
+def _header_billable_units(headers: Mapping[str, str] | None) -> float | None:
+    raw_units: Final = None if headers is None else headers.get(FAL_BILLABLE_UNITS_HEADER)
+    if raw_units is None:
+        return None
+    try:
+        units: Final = float(raw_units)
+    except ValueError:
+        return None
+    return units if isfinite(units) and units >= 0 else None
+
+
+def fal_ai_reports_billable_units(headers: Mapping[str, str] | None) -> bool:
+    return _header_billable_units(headers) is not None
+
+
+def _billable_unit_rate(prices: Mapping[str, object] | None) -> float | None:
+    unit_cost: Final = None if prices is None else prices.get("output_cost_per_billable_unit")
+    if isinstance(unit_cost, bool) or not isinstance(unit_cost, (int, float)):
+        return None
+    return float(unit_cost)
+
+
+def _billable_units_cost(prices: Mapping[str, object] | None, response: object) -> float | None:
+    unit_cost: Final = _billable_unit_rate(prices)
+    units: Final = _header_billable_units(get_provider_response_headers_from_hidden_params(response))
+    if unit_cost is None or units is None:
+        return None
+    return unit_cost * units
+
+
 def _requested_image_count(request_body: Mapping[str, object]) -> int:
     num_images: Final = request_body.get("num_images")
     return num_images if type(num_images) is int and num_images > 0 else 1
@@ -163,10 +200,48 @@ def _passthrough_cost_per_image(entry: Mapping[str, object], request_body: Mappi
     return float(cost) if isinstance(cost, (int, float)) else None
 
 
-def fal_ai_passthrough_cost(model: str, request_body: Mapping[str, object]) -> float | None:
-    entry: Final = _entry(f"{litellm.LlmProviders.FAL_AI.value}/{model}")
-    if entry is None:
+def _passthrough_entry(model: str) -> Mapping[str, object] | None:
+    return _entry(f"{litellm.LlmProviders.FAL_AI.value}/{model}")
+
+
+def _passthrough_app_unit_rate(path: str) -> float | None:
+    """
+    Fal serves a queue result at `{owner}/{app}/requests/{id}`, without the endpoint's subpath, so a
+    result can only be priced when every cost map entry at or under that path has the same unit rate.
+    """
+    key: Final = f"{litellm.LlmProviders.FAL_AI.value}/{path}"
+    prefix: Final = f"{key}/"
+    rates: Final = frozenset(
+        _billable_unit_rate(_entry(candidate))
+        for candidate in _cost_map_keys()
+        if candidate == key or candidate.startswith(prefix)
+    )
+    return next(iter(rates)) if len(rates) == 1 else None
+
+
+def fal_ai_passthrough_bills_from_result(model: str) -> bool:
+    app: Final = "/".join(model.split("/")[:2])
+    return _billable_unit_rate(_passthrough_entry(model)) is not None and _passthrough_app_unit_rate(app) is not None
+
+
+def fal_ai_passthrough_result_cost(path: str, response_headers: Mapping[str, str]) -> float | None:
+    unit_cost: Final = _passthrough_app_unit_rate(path)
+    units: Final = _header_billable_units(response_headers)
+    if unit_cost is None or units is None:
         return None
+    return unit_cost * units
+
+
+def fal_ai_passthrough_cost(model: str, request_body: Mapping[str, object]) -> float | None:
+    entry: Final = _passthrough_entry(model)
+    if entry is None or entry.get("output_cost_per_billable_unit") is not None:
+        return None
+    clip_cost: Final = video_clip_cost(entry, request_body.get("duration"), request_body.get("resolution"))
+    if clip_cost is not None:
+        return clip_cost
+    cost_per_video: Final = entry.get("output_cost_per_video")
+    if isinstance(cost_per_video, (int, float)):
+        return float(cost_per_video)
     cost_per_image: Final = _passthrough_cost_per_image(entry, request_body)
     if cost_per_image is None:
         return None
@@ -187,15 +262,20 @@ def cost_calculator(
     normalized_model: Final = model.removeprefix(f"{litellm.LlmProviders.FAL_AI.value}/")
     images: Final = tuple(image_response.data or ())
     deployment_prices: Final = deployment_pricing(model_info)
+    deployment_billable_units_cost: Final = _billable_units_cost(deployment_prices, image_response)
+    if deployment_billable_units_cost is not None:
+        return deployment_billable_units_cost
     deployment_cost_per_image: Final = (
         None if deployment_prices is None else deployment_prices.get("output_cost_per_image")
     )
     if deployment_cost_per_image is not None:
         return deployment_cost_per_image * len(images)
+    entry: Final = _entry(f"{litellm.LlmProviders.FAL_AI.value}/{normalized_model}")
+    billable_units_cost: Final = _billable_units_cost(entry, image_response)
+    if billable_units_cost is not None:
+        return billable_units_cost
     params: Final[Mapping[str, object]] = optional_params or MappingProxyType({})
-    resolution_cost_per_image: Final = _resolution_cost_per_image(
-        _entry(f"{litellm.LlmProviders.FAL_AI.value}/{normalized_model}"), params.get("resolution")
-    )
+    resolution_cost_per_image: Final = _resolution_cost_per_image(entry, params.get("resolution"))
     if resolution_cost_per_image is not None:
         return resolution_cost_per_image * len(images)
     keyed_costs: Final = tuple(

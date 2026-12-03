@@ -5,9 +5,10 @@ Constructs JSON-RPC envelopes, derives AgentCore URLs from model ARNs,
 and signs requests via AmazonAgentCoreConfig (SigV4 or JWT).
 """
 
+import hashlib
 import json
 from collections.abc import AsyncIterator, Mapping
-from typing import Any, Final, Protocol
+from typing import Final, Protocol
 
 from litellm._logging import verbose_logger
 from litellm.a2a_protocol.litellm_completion_bridge.handler import (
@@ -48,6 +49,10 @@ _RESERVED_PREFIX_HEADERS: Final[tuple[str, ...]] = (
 )
 
 
+class KeylessAgentCoreSessionPrincipal(str):
+    """A verified custom-auth principal whose context has the unprefixed length budget."""
+
+
 class _SSELineSource(Protocol):
     """Minimal streaming-response surface used to read SSE lines."""
 
@@ -67,7 +72,7 @@ def _filter_reserved_headers(
         return None
 
     filtered: Final[dict[str, str]] = {}
-    dropped: Final[list] = []
+    dropped: Final[list[str]] = []
     for k, v in agent_extra_headers.items():
         k_lower = k.lower()
         if k_lower in _RESERVED_EXACT_HEADERS or any(k_lower.startswith(prefix) for prefix in _RESERVED_PREFIX_HEADERS):
@@ -101,7 +106,13 @@ def _request_scoped_runtime_session_id(
     context_id: Final = get_session_id_from_a2a_params(params)
     if not isinstance(context_id, str) or not context_id:
         return None
-    return scope_session_to_principal(context_id, _calling_key_hash(litellm_params))
+    principal: Final = _calling_key_hash(litellm_params)
+    if isinstance(principal, KeylessAgentCoreSessionPrincipal):
+        if not RUNTIME_SESSION_ID_MIN_LENGTH <= len(context_id) <= RUNTIME_SESSION_ID_MAX_LENGTH:
+            return context_id
+        context_hash: Final = hashlib.sha256(context_id.encode("utf-8")).hexdigest()
+        return scope_session_to_principal(context_hash, principal)
+    return scope_session_to_principal(context_id, principal)
 
 
 def _validate_runtime_session_id(session_id: str, model: str) -> str:
@@ -110,9 +121,8 @@ def _validate_runtime_session_id(session_id: str, model: str) -> str:
     raise BadRequestError(
         message=(
             f"Invalid AgentCore runtime session id {session_id!r}: AWS requires "
-            f"{RUNTIME_SESSION_ID_MIN_LENGTH}-{RUNTIME_SESSION_ID_MAX_LENGTH} characters. It is built from the A2A "
-            "message.contextId (prefixed with a 16-hex-char hash of the calling key and '-') when set, "
-            "otherwise from the agent's configured runtimeSessionId."
+            f"{RUNTIME_SESSION_ID_MIN_LENGTH}-{RUNTIME_SESSION_ID_MAX_LENGTH} characters. It is derived from the A2A "
+            "message.contextId when set, otherwise from the agent's configured runtimeSessionId."
         ),
         model=model,
         llm_provider="bedrock",
@@ -138,11 +148,11 @@ class BedrockAgentCoreA2ATransformation:
     def get_url_and_signed_request(
         request_id: str,
         params: Mapping[str, object],
-        litellm_params: dict[str, Any],
+        litellm_params: dict[str, object],
         method: str = "message/send",
         stream: bool = False,
-        agent_extra_headers: dict[str, str] | None = None,
-    ) -> tuple[str, dict, bytes]:
+        agent_extra_headers: Mapping[str, str] | None = None,
+    ) -> tuple[str, dict[str, object], bytes]:
         """
         Build the AgentCore URL, construct a JSON-RPC envelope, and sign the request.
 
@@ -162,7 +172,7 @@ class BedrockAgentCoreA2ATransformation:
                 ``api_key`` / ``runtimeUserId`` / ``runtimeSessionId`` in litellm_params
                 (not ``agent_extra_headers``) to override those values. The runtime
                 session id is taken from ``params["message"]["contextId"]`` (scoped to
-                the calling key) when present, then ``runtimeSessionId``, else generated.
+                the authenticated principal) when present, then ``runtimeSessionId``, else generated.
 
         Returns:
             Tuple of (url, signed_headers, signed_body_bytes)
@@ -175,12 +185,18 @@ class BedrockAgentCoreA2ATransformation:
         # Build optional_params from litellm_params (everything except model and custom_llm_provider)
         optional_params: Final = {k: v for k, v in litellm_params.items() if k not in ("model", "custom_llm_provider")}
 
+        configured_api_base: Final = optional_params.get("api_base")
+        configured_api_key: Final = optional_params.get("api_key")
+        signing_api_key: Final = (
+            configured_api_key if configured_api_key is None or isinstance(configured_api_key, str) else ""
+        )
+
         agentcore_config: Final = AmazonAgentCoreConfig()
 
         # Derive URL from ARN
         url: Final = agentcore_config.get_complete_url(
-            api_base=optional_params.get("api_base"),
-            api_key=optional_params.get("api_key"),
+            api_base=configured_api_base if isinstance(configured_api_base, str) else None,
+            api_key=signing_api_key,
             model=agentcore_model,
             optional_params=optional_params,
             litellm_params=litellm_params,
@@ -197,7 +213,7 @@ class BedrockAgentCoreA2ATransformation:
 
         # Set required AgentCore session headers (normally set by transform_request,
         # which we skip because it also builds {"prompt": "..."})
-        headers: Final[dict] = {}
+        headers: Final[dict[str, str]] = {}
         session_id: Final = _validate_runtime_session_id(
             _request_scoped_runtime_session_id(params, litellm_params)
             or agentcore_config.get_runtime_session_id(optional_params),
@@ -221,7 +237,7 @@ class BedrockAgentCoreA2ATransformation:
             optional_params=optional_params,
             request_data=json_rpc_body,
             api_base=url,
-            api_key=optional_params.get("api_key"),
+            api_key=signing_api_key,
             model=agentcore_model,
             stream=stream,
         )

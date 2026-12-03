@@ -2,15 +2,23 @@ import datetime
 from collections.abc import Mapping
 from functools import reduce
 from typing import Final
+from urllib.parse import urlsplit
 
 import httpx
 from pydantic import TypeAdapter, ValidationError
 
 from litellm.constants import LITELLM_DETAILED_TIMING
-from litellm.litellm_core_utils.core_helpers import get_litellm_metadata_from_kwargs, process_response_headers
+from litellm.litellm_core_utils.core_helpers import (
+    UPSTREAM_USAGE_COST,
+    get_litellm_metadata_from_kwargs,
+    process_response_headers,
+    stamp_litellm_bill_on_usage,
+)
 from litellm.litellm_core_utils.llm_response_utils.get_api_base import get_api_base
 from litellm.litellm_core_utils.logging_utils import LiteLLMLoggingObject
+from litellm.types.llms.openai import ResponseAPIUsage, ResponsesAPIResponse
 from litellm.types.utils import (
+    CallTypes,
     EmbeddingResponse,
     HiddenParams,
     ModelResponse,
@@ -112,6 +120,7 @@ def response_timing_metrics(
 
 
 _HIDDEN_PARAMS_DICT: Final = TypeAdapter(dict[str, object])
+_OPAQUE_REQUEST_KWARGS: Final = TypeAdapter(object)
 
 
 def _hidden_params_mapping(hidden_params: object) -> Mapping[str, object]:
@@ -135,6 +144,26 @@ def _provider_response_model(result: object) -> str | None:
     client asked for and cost-map lookups for the standard logging payload would otherwise miss."""
     model: Final = getattr(result, "model", None) if isinstance(result, ModelResponse) else None
     return model if isinstance(model, str) and model else None
+
+
+def _origin(url: str) -> str:
+    parts: Final = urlsplit(url)
+    return f"{parts.scheme}://{parts.netloc.rpartition('@')[2]}"
+
+
+def _called_bedrock_url(logging_obj: LiteLLMLoggingObject) -> str | None:
+    if getattr(logging_obj, "custom_llm_provider", None) != "bedrock":
+        return None
+    litellm_params: Final[object] = logging_obj.model_call_details.get("litellm_params")
+    called: Final[object] = _hidden_params_mapping(litellm_params).get("api_base")
+    return called if isinstance(called, str) and called else None
+
+
+def _reported_api_base(configured: str | None, logging_obj: LiteLLMLoggingObject) -> str | None:
+    called: Final = _called_bedrock_url(logging_obj)
+    if configured is None or called is None or _origin(called) == _origin(configured):
+        return configured
+    return _origin(called)
 
 
 class ResponseMetadata:
@@ -170,7 +199,10 @@ class ResponseMetadata:
         model_id: Final = model_info.get("id", None)
         new_params: Final = {
             "litellm_call_id": getattr(logging_obj, "litellm_call_id", None),
-            "api_base": get_api_base(model=model or "", optional_params=kwargs),
+            "api_base": _reported_api_base(
+                get_api_base(model=model or "", optional_params=_OPAQUE_REQUEST_KWARGS.validate_python(kwargs)),
+                logging_obj,
+            ),
             "model_id": model_id,
             "response_cost": logging_obj.response_cost_calculator(
                 result=self.result,
@@ -272,6 +304,34 @@ class ResponseMetadata:
             self.result._hidden_params = self._hidden_params
 
 
+_RESPONSES_CALL_TYPES: Final = frozenset(
+    call_type.value
+    for call_type in (
+        CallTypes.responses,
+        CallTypes.aresponses,
+        CallTypes.compact_responses,
+        CallTypes.acompact_responses,
+        CallTypes.get_responses,
+        CallTypes.aget_responses,
+        CallTypes.cancel_responses,
+        CallTypes.acancel_responses,
+    )
+)
+
+
+def _stamp_responses_usage_cost(result: object) -> None:
+    """A non-streaming Responses body carries in ``usage.cost`` the bill its response-cost header reports, the way
+    the streamed terminal event does."""
+    if not isinstance(result, ResponsesAPIResponse) or UPSTREAM_USAGE_COST in result.hidden_params:
+        return
+    usage: Final = result.usage
+    bill: Final[object] = result.hidden_params.get("response_cost")
+    if not isinstance(usage, ResponseAPIUsage) or isinstance(bill, bool) or not isinstance(bill, (int, float)):
+        return
+    if bill > 0 or isinstance(usage.cost, (int, float)):
+        stamp_litellm_bill_on_usage(result, usage, float(bill))
+
+
 def update_response_metadata(
     result: object,
     logging_obj: LiteLLMLoggingObject,
@@ -299,7 +359,7 @@ def update_response_metadata(
         # cannot hold ``_hidden_params``: keep only the timing on the logging object (no cost
         # recompute) so the proxy headers and the standard logging payload can still read it.
         logging_obj.set_response_timing_metrics(
-            response_timing_metrics(start_time, end_time, logging_obj, include_overhead)
+            _logging_obj_timing_metrics(start_time, end_time, logging_obj, include_overhead)
         )
         return
 
@@ -307,3 +367,26 @@ def update_response_metadata(
     metadata.set_timing_metrics(start_time, end_time, logging_obj, include_overhead)
     metadata.set_hidden_params(logging_obj, model, kwargs, cache_hit=cache_hit)
     metadata.apply()
+    if logging_obj.stream is not True and logging_obj.call_type in _RESPONSES_CALL_TYPES:
+        _stamp_responses_usage_cost(result)
+    if logging_obj.stream is True:
+        # the response assembled from the chunks never inherits the stream wrapper's
+        # ``_hidden_params``, so the logging payload reads the timing from the logging object
+        logging_obj.set_response_timing_metrics(
+            _logging_obj_timing_metrics(start_time, end_time, logging_obj, include_overhead)
+        )
+
+
+def _logging_obj_timing_metrics(
+    start_time: datetime.datetime,
+    end_time: datetime.datetime,
+    logging_obj: LiteLLMLoggingObject,
+    include_overhead: bool,
+) -> Mapping[str, float]:
+    """A stream read to completion keeps the overhead stamped when the stream was handed back."""
+    timing_metrics: Final = response_timing_metrics(start_time, end_time, logging_obj, include_overhead)
+    stamped: Final[Mapping[str, float]] = getattr(logging_obj, "response_timing_metrics", None) or {}
+    stamped_overhead_ms: Final = stamped.get("litellm_overhead_time_ms")
+    if include_overhead or stamped_overhead_ms is None:
+        return timing_metrics
+    return {**timing_metrics, "litellm_overhead_time_ms": stamped_overhead_ms}

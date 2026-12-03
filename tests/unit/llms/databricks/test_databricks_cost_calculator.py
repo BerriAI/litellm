@@ -6,8 +6,9 @@ from typing import Final
 import pytest
 
 import litellm
+from litellm.litellm_core_utils.get_model_cost_map import AliasedCostEntry
 from litellm.llms.databricks.cost_calculator import cost_per_token
-from litellm.types.utils import ModelInfo, Usage
+from litellm.types.utils import CachedTokensDetails, ModelInfo, PromptTokensDetailsWrapper, Usage
 
 REPO_ROOT: Final = Path(__file__).parents[4]
 MAIN_PRICES: Final = REPO_ROOT / "model_prices_and_context_window.json"
@@ -33,6 +34,8 @@ PRICE_FIELDS: Final = (
     "cache_read_input_token_cost",
 )
 PUBLISHED_DBU_PER_MILLION: Final = {
+    "databricks/system.ai.gpt-6-2-astra": ("114.286", "571.429", "142.857", "5.714"),
+    "databricks/system.ai.gpt-6-2-sol": ("28.571", "142.857", "35.714", "1.429"),
     "databricks/databricks-claude-haiku-5-5": ("1.429", "7.143", "1.786", "0.143"),
     "databricks/databricks-claude-sonnet-5-5": ("28.571", "142.857", "35.714", "1.429"),
     "databricks/databricks-gpt-6-1-sol": ("28.571", "142.857", "35.714", "1.429"),
@@ -43,6 +46,8 @@ PUBLISHED_DBU_PER_MILLION: Final = {
     "databricks/databricks-claude-opus-5-5": ("57.143", "285.714", "71.429", "2.857"),
     "databricks/databricks-claude-fable-5-1": ("142.858", "714.286", "178.572", "3.572"),
     "databricks/databricks-claude-fable-5": ("142.858", "714.286", "178.572", "14.286"),
+    "databricks/databricks-claude-fable-5-2": ("114.286", "571.429", "142.857", "2.857"),
+    "databricks/system.ai.claude-fable-5-2": ("114.286", "571.429", "142.857", "2.857"),
     "databricks/databricks-claude-opus-5": ("71.429", "357.143", "89.286", "7.143"),
     "databricks/databricks-claude-opus-4-8": ("71.429", "357.143", "89.286", "7.143"),
     "databricks/databricks-claude-opus-4-7": ("71.429", "357.143", "89.286", "7.143"),
@@ -213,11 +218,38 @@ def test_every_model_without_published_cache_dbu_bills_cache_writes_at_its_own_i
         if model.startswith("databricks/")
         and info.get("input_cost_per_token")
         and model not in PUBLISHED_DBU_PER_MILLION
+        and not (isinstance(info, AliasedCostEntry) and info.names[0] != model)
     ]
 
     for model in without_published_rates:
         info = _model_info(model)
         assert info["cache_creation_input_token_cost"] == pytest.approx(info["input_cost_per_token"]), model
+
+
+@pytest.mark.parametrize("model", ("databricks/system.ai.gpt-6-2-astra", "databricks/system.ai.gpt-6-2-sol"))
+def test_unity_gateway_cache_billing_uses_published_dbu_rates(local_model_cost_map: None, model: str) -> None:
+    """Standard short-context DBUs from
+    https://www.databricks.com/product/pricing/proprietary-foundation-model-serving,
+    read 2026-11-19; cache writes have a published rate, not an input-rate fallback."""
+    input_rate, output_rate, write_rate, read_rate = tuple(
+        _dollars_per_token(rate) for rate in PUBLISHED_DBU_PER_MILLION[model]
+    )
+    info: Final = _model_info(model)
+    assert tuple(info[field] for field in PRICE_FIELDS) == pytest.approx(
+        (input_rate, output_rate, write_rate, read_rate)
+    )
+    usage: Final = Usage(
+        prompt_tokens=11000,
+        completion_tokens=500,
+        total_tokens=11500,
+        cache_creation_input_tokens=2000,
+        cache_read_input_tokens=8000,
+    )
+
+    prompt_cost, completion_cost = cost_per_token(model=model, usage=usage)
+
+    assert prompt_cost == pytest.approx(1000 * input_rate + 2000 * write_rate + 8000 * read_rate)
+    assert completion_cost == pytest.approx(500 * output_rate)
 
 
 @pytest.mark.parametrize("model", NEW_MODELS)
@@ -253,6 +285,26 @@ def test_cost_per_token_bills_the_served_priority_tier(
     prompt_cost, completion_cost = cost_per_token(model="databricks/dbrx-tiered-test", usage=usage)
     assert prompt_cost == pytest.approx(30 * 0.001)
     assert completion_cost == pytest.approx(40 * 0.002)
+
+
+def test_nano_banana_priority_bills_image_inputs_at_the_published_tier(local_model_cost_map: None) -> None:
+    model: Final = "databricks/databricks-gemini-nano-banana-2-1"
+    info: Final = _model_info(model)
+    input_rate: Final = info["input_cost_per_image_token_priority"]
+    cache_read_rate: Final = info["cache_read_input_image_token_cost_priority"]
+    assert input_rate is not None and cache_read_rate is not None
+    usage: Final = Usage(
+        prompt_tokens=100,
+        completion_tokens=0,
+        total_tokens=100,
+        prompt_tokens_details=PromptTokensDetailsWrapper(
+            image_tokens=100, cached_tokens=40, cached_tokens_details=CachedTokensDetails(image_tokens=40)
+        ),
+    )
+
+    prompt_cost, _ = cost_per_token(model=model, usage=usage, service_tier="priority")
+
+    assert prompt_cost == pytest.approx(60 * input_rate + 40 * cache_read_rate)
 
 
 RATES_WITHOUT_A_PRIORITY_FIELD: Final = frozenset({"input_cost_per_image_token"})
