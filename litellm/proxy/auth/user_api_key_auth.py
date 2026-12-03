@@ -2007,6 +2007,9 @@ async def _custom_auth(
         if isinstance(response, str):
             return response
         if not isinstance(response, UserAPIKeyAuth):
+            # A declined hook cannot delegate a credential to the fallback identity.
+            if hasattr(request.state, "agentcore_caller_token"):
+                del request.state.agentcore_caller_token  # rebind-ok: discard the request-scoped credential before fallback
             return None
         return _custom_auth_token_for_this_request(response)
     if user_custom_auth is None:
