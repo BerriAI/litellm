@@ -122,13 +122,9 @@ async def authenticate_connected_model(request: Request, custom_header: str | No
         raise ConnectedAdmissionError("invalid_request", 400) from exc
     except ConnectedModelDenied as exc:
         raise ConnectedAdmissionError("gateway_permission_denied", 403) from exc
-    except litellm.BudgetExceededError as exc:
-        raise ConnectedAdmissionError("rate_limit_exceeded", 429) from exc
     except Exception as exc:
         if isinstance(exc, HTTPException) and exc.status_code == 404:
             raise ConnectedAdmissionError("gateway_capability_unsupported", 404) from exc
-        if isinstance(exc, HTTPException) and exc.status_code == 429:
-            raise ConnectedAdmissionError("rate_limit_exceeded", 429) from exc
         error: Final = connected_admission_error(exc)
         if error is not None:
             raise error from exc

@@ -3129,7 +3129,10 @@ async def run_centralized_common_checks(
         and (route if route.startswith("/v1/") else f"/v1{route}") in _DELEGATED_MODEL_PATHS
     )
     delegated_membership_loaded: Final = (
-        strict and delegated_model_path and team_object is not None and user_api_key_auth_obj.user_id is not None
+        strict
+        and user_api_key_auth_obj.is_delegated
+        and team_object is not None
+        and user_api_key_auth_obj.user_id is not None
     )
     delegated_membership: Final = (
         await get_team_membership(
@@ -3165,12 +3168,9 @@ async def run_centralized_common_checks(
                     team_object.object_permission_id, prisma_client, user_api_key_cache, check_db_only=True
                 )
                 team_object = team_object.model_copy(update={"object_permission": team_permission})
-            if delegated_model_path:
-                user_api_key_auth_obj.apply_delegated_team_grants(
-                    grants, object_permission=team_object.object_permission
-                )
+            user_api_key_auth_obj.apply_delegated_team_grants(grants, object_permission=team_object.object_permission)
     if user_object is not None:
-        if delegated_model_path:
+        if user_api_key_auth_obj.is_delegated:
             user_api_key_auth_obj.apply_delegated_user_rate_limits(user_object.rpm_limit, user_object.tpm_limit)
         if strict:
             user_api_key_auth_obj.apply_user_model_max_budget(user_object.model_max_budget)
@@ -3207,7 +3207,7 @@ async def run_centralized_common_checks(
         from litellm.proxy.auth.connected_app_models import bind_connected_deployment_ceiling
 
         bind_connected_deployment_ceiling(request, request_data, user_api_key_auth_obj, llm_router)
-    if user_api_key_auth_obj.is_delegated and org_object is not None and RouteChecks.runs_inference_checks(route):
+    if delegated_model_path and org_object is not None and RouteChecks.runs_inference_checks(route):
         org_budget: Final = org_object.litellm_budget_table
         if org_budget is not None and org_budget.model_max_budget and not RouteChecks.is_unbilled_route(route):
             raise HTTPException(

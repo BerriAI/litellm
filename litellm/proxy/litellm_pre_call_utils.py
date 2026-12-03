@@ -4292,7 +4292,7 @@ def _apply_credential_overrides_from_model_config(
     6. Deployment default (no action needed)
     """
     # Feature flag gate — disabled by default, opt in with litellm.enable_model_config_credential_overrides = True
-    if not litellm.enable_model_config_credential_overrides:
+    if user_api_key_dict.is_delegated or not litellm.enable_model_config_credential_overrides:
         return
 
     # Respect clientside credentials — highest precedence

@@ -10,6 +10,8 @@ from urllib.parse import urlsplit
 from fastapi import HTTPException, Request
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
+from litellm import BudgetExceededError
+from litellm.litellm_core_utils.llm_cost_calc.guardrail_cost import is_str_keyed_dict
 from litellm.proxy._types import LitellmUserRoles, ProxyException, UserAPIKeyAuth
 from litellm.proxy.auth.auth_utils import get_request_route, is_unauthorized_error
 from litellm.proxy.auth.connected_app_oauth import (
@@ -114,6 +116,8 @@ def connected_admission_error(exc: Exception) -> ConnectedAdmissionError | None:
     )
     if str(status_code) == "403":
         return ConnectedAdmissionError("gateway_permission_denied", 403)
+    if str(status_code) == "429" or isinstance(exc, BudgetExceededError):
+        return ConnectedAdmissionError("rate_limit_exceeded", 429)
     if str(status_code) == "503":
         return ConnectedAdmissionError("gateway_policy_unavailable", 503)
     return None
@@ -177,9 +181,22 @@ def connected_route(request: Request) -> ConnectedRoute | None:
     return _ROUTES.get((request.method, path))
 
 
+async def _connected_mcp_budget_body(request: Request) -> Mapping[str, object]:
+    try:
+        parsed: Final[object] = await request.json()
+    except ValueError:
+        return {}
+    if not is_str_keyed_dict(parsed):
+        return {}
+    return {key: parsed[key] for key in ("name", "server_id") if isinstance(parsed.get(key), str)}
+
+
 async def authenticate_connected_resource(
     request: Request, route: ConnectedRoute, custom_header: str | None
 ) -> UserAPIKeyAuth:
+    from litellm.proxy.auth.connected_app_models import connected_model_processing_request
+    from litellm.proxy.auth.user_api_key_auth import run_centralized_common_checks
+
     try:
         if not connected_execution_enabled():
             raise ConnectedAdmissionError("gateway_capability_unsupported", 404)
@@ -192,11 +209,15 @@ async def authenticate_connected_resource(
             request_route=route.value[1],
         )
         auth.requires_fresh_policy = True
-        auth.is_delegated = route in CONNECTED_SKILL_ROUTES or route in CONNECTED_AGENT_ROUTES
+        auth.is_delegated = True
         auth.mcp_explicit_grants_only = route in CONNECTED_MCP_ROUTES
         if route in CONNECTED_AGENT_ROUTES or (route in CONNECTED_MCP_ROUTES and auth.team_id is None):
             permission_id: Final = decision.record.get("user_object_permission_id")
             auth.object_permission_id = permission_id if isinstance(permission_id, str) else None
+        body: Final = await _connected_mcp_budget_body(request) if route is ConnectedRoute.MCP_CALL else {}
+        await run_centralized_common_checks(
+            auth, connected_model_processing_request(request), dict(body), route.value[1]
+        )
     except Exception as exc:
         error: Final = connected_admission_error(exc)
         if error is not None:

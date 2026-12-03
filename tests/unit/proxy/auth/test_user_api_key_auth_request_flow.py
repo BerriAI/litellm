@@ -5820,14 +5820,7 @@ async def test_delegated_model_listing_does_not_reject_an_organization_model_bud
             budget_id="budget", model_max_budget={"allowed": {"max_budget": 1.0}}
         ),
     )
-    for name, value in {
-        **_proxy_attrs_for_centralized_checks(),
-        "prisma_client": prisma_with_empty_config(),
-    }.items():
-        monkeypatch.setattr(litellm.proxy.proxy_server, name, value)
-
-    request = Request(scope={"type": "http", "method": "GET", "path": route, "headers": []})
-    await run_centralized_common_checks(auth, request, {}, route)
+    auth = await user_api_key_auth(entry.request(path=route))
 
     assert auth.org_id == "org"
     assert rust_auth_stores.team_membership.lookups == [("delegate", "selected", True)]
@@ -5985,9 +5978,10 @@ def connected_model_entry(monkeypatch: pytest.MonkeyPatch, rust_auth_stores: Rus
                     "user_object_permission_id": user.get("object_permission_id"),
                     "scopes": [
                         "models:read",
-                        "models:invoke",
-                        "mcp:read",
-                        "skills:read",
+                    "models:invoke",
+                    "mcp:read",
+                    "mcp:invoke",
+                    "skills:read",
                         "agents:read",
                         "agents:invoke",
                     ],
@@ -6414,7 +6408,10 @@ async def test_connected_agent_list_card_and_send_use_fresh_grants_with_model_co
     from litellm.types.agents import AgentResponse
 
     entry = connected_model_entry
-    entry.team.update(metadata={"model_config": {"model": "override"}}, object_permission_id="team-grant")
+    entry.team.update(
+        metadata={"model_config": {"model": "override"}, "guardrails": ["selected-team"]},
+        object_permission_id="team-grant",
+    )
     entry.publish()
     rust_auth_stores.object_permission.writer = {
         "team-grant": LiteLLM_ObjectPermissionTable(object_permission_id="team-grant", agents=["selected-agent"])
@@ -6481,19 +6478,28 @@ async def test_connected_agent_list_card_and_send_use_fresh_grants_with_model_co
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("route", ["/mcp-rest/tools/list", "/skill-hub/skills", "/v1/agents"])
-async def test_delegated_finalizer_does_not_apply_model_credential_guard_to_resources(
-    monkeypatch: pytest.MonkeyPatch,
+async def test_connected_resource_entry_carries_fresh_context(
+    connected_model_entry,
     rust_auth_stores: RustAuthStores,
     route: str,
 ) -> None:
-    auth = UserAPIKeyAuth(user_id="delegate", team_id="selected", request_route=route)
-    auth.requires_fresh_policy = True
-    auth.is_delegated = True
-    rust_auth_stores.user.writer = {"delegate": {"user_id": "delegate"}}
-    rust_auth_stores.team.writer = {
-        "selected": {"team_id": "selected", "metadata": {"model_config": {"model": "override"}}}
+    entry = connected_model_entry
+    await user_api_key_auth(entry.request(path=route))
+    team_metadata = {"model_config": {"model": "override"}, "guardrails": ["selected-team"]}
+    entry.team.update(metadata=team_metadata, rpm_limit=12, tpm_limit=120, max_budget=50)
+    entry.user.update(rpm_limit=9, tpm_limit=90, max_budget=30)
+    entry.publish()
+    rust_auth_stores.team_membership.writer = {
+        ("delegate", "selected"): LiteLLM_TeamMembership(
+            user_id="delegate",
+            team_id="selected",
+            spend=2,
+            budget_id="member-budget",
+            litellm_budget_table=LiteLLM_BudgetTable(budget_id="member-budget", rpm_limit=4, tpm_limit=40),
+        )
     }
     for name, value in {
+    monkeypatch.setattr(proxy_server, "premium_user", True)
         **_proxy_attrs_for_centralized_checks(),
         "prisma_client": prisma_with_empty_config(),
     }.items():
@@ -6527,6 +6533,7 @@ async def test_centralized_common_checks_tolerates_db_errors_when_fetching_conte
     request._url = URL(url="/chat/completions")
 
     attrs = _proxy_attrs_for_centralized_checks(user_custom_auth=None)
+    assert upstream.await_args.kwargs["metadata"]["guardrails"] == ["selected-team"]
     originals = {a: getattr(_proxy_server_mod, a, None) for a in attrs}
     try:
         for k, v in attrs.items():
@@ -6557,6 +6564,33 @@ async def test_centralized_common_checks_tolerates_db_errors_when_fetching_conte
             setattr(_proxy_server_mod, k, v)
 
 
+    assert auth.team_metadata == team_metadata
+    assert (auth.user_rpm_limit, auth.user_tpm_limit) == (9, 90)
+    assert (auth.team_rpm_limit, auth.team_tpm_limit) == (12, 120)
+    assert (auth.team_member_rpm_limit, auth.team_member_tpm_limit, auth.team_member_spend) == (4, 40, 2)
+    assert (auth.team_budget_snapshot.max_budget, auth.user_budget_snapshot.max_budget) == (50, 30)
+    assert auth.mcp_explicit_grants_only == (route == "/mcp-rest/tools/list")
+
+
+@pytest.mark.asyncio
+async def test_connected_mcp_call_enforces_fresh_team_budget_without_consuming_body(
+    connected_model_entry, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from litellm.proxy.auth.connected_app_admission import ConnectedAdmissionError
+
+    entry = connected_model_entry
+    _register_a_charging_mcp_server(monkeypatch)
+    body = {"server_id": "paid-id", "name": "lookup", "arguments": {"query": "test"}}
+    request = entry.request(path="/mcp-rest/tools/call", body=body)
+    await user_api_key_auth(request)
+    assert await request.json() == body
+
+    entry.team.update(max_budget=10, spend=12)
+    entry.publish()
+    with pytest.raises(ConnectedAdmissionError, match="rate_limit_exceeded") as denied:
+        await user_api_key_auth(entry.request(path="/mcp-rest/tools/call", body=body))
+    assert denied.value.status == 429
+    assert len(entry.claims) == 2
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("deny_by_default", "team_lookup_error", "denied"),
