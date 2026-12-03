@@ -9439,6 +9439,16 @@ def test_register_model_over_a_builtin_row_bills_explicit_cache_hits(
         pytest.param({"output_cost_per_token": 5e-06}, True, id="output-only"),
         pytest.param({"max_tokens": 4096}, False, id="unpriced"),
         pytest.param(
+            {"input_cost_per_token": 1e-06, "output_cost_per_token": 5e-06, "cache_creation_input_token_cost": 1.25e-06},
+            True,
+            id="cache-write-priced",
+        ),
+        pytest.param(
+            {"input_cost_per_token": 1e-06, "output_cost_per_token": 5e-06, "cache_read_input_token_cost": 1e-07},
+            True,
+            id="cache-read-priced",
+        ),
+        pytest.param(
             {
                 "input_cost_per_token": 1e-06,
                 "output_cost_per_token": 5e-06,
@@ -9450,7 +9460,7 @@ def test_register_model_over_a_builtin_row_bills_explicit_cache_hits(
         ),
     ],
 )
-def test_register_model_warns_about_unpriced_cache_only_when_tokens_are_priced_without_cache_prices(
+def test_register_model_warns_when_priced_tokens_leave_a_cache_price_unset(
     monkeypatch: pytest.MonkeyPatch,
     caplog: pytest.LogCaptureFixture,
     registered_prices: dict[str, float],

@@ -4612,10 +4612,9 @@ def registration_base(key: str, value: Mapping[str, object], custom_llm_provider
     return Landing(key=key, base=dict(fallback.entry), matched_builtin=fallback.matched_builtin)
 
 
-def _prices_tokens_without_cache_pricing(value: Mapping[str, object]) -> bool:
+def _prices_tokens_without_full_cache_pricing(value: Mapping[str, object]) -> bool:
     return (
-        value.get("cache_creation_input_token_cost") is None
-        and value.get("cache_read_input_token_cost") is None
+        (value.get("cache_creation_input_token_cost") is None or value.get("cache_read_input_token_cost") is None)
         and value.get("tiered_pricing") is None
         and (value.get("input_cost_per_token") is not None or value.get("output_cost_per_token") is not None)
     )
@@ -4623,9 +4622,9 @@ def _prices_tokens_without_cache_pricing(value: Mapping[str, object]) -> bool:
 
 def _warn_unpriced_cache(unmatched: Mapping[str, Mapping[str, object]], warning_display_name: str | None) -> None:
     for key, registration in unmatched.items():
-        if _prices_tokens_without_cache_pricing(registration):
+        if _prices_tokens_without_full_cache_pricing(registration):
             verbose_logger.warning(
-                "register_model: model=%s has custom pricing but not in built-in cost map and no prefix/region variant matched; cache reads and writes without a price of their own fall back to a provider default, usually this model's input price (0 when it has none). To price them separately, add cache_read_input_token_cost and cache_creation_input_token_cost to model_info",
+                "register_model: model=%s has custom pricing but not in built-in cost map and no prefix/region variant matched; cache reads and writes without a price of their own fall back to LiteLLM's default rate, usually this model's input price (0 when it has none). To price them separately, add cache_read_input_token_cost and cache_creation_input_token_cost to model_info",
                 warning_display_name or key,
             )
 
