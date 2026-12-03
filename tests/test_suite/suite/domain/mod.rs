@@ -83,6 +83,7 @@ mod smart_quality;
 mod smart_routing_profile;
 mod smart_semantic;
 mod smart_session_rules;
+mod smart_soft_floor;
 mod state_key;
 mod state_lifecycle;
 mod subscription;
