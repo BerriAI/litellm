@@ -15,6 +15,7 @@ from litellm.llms.a2a.chat.guardrail_translation.handler import A2AGuardrailHand
 from litellm.llms.base_llm.guardrail_translation.base_translation import StreamingScanKey
 from litellm.types.agents import LiteLLMSendMessageResponse
 from litellm.types.guardrails import ContentFilterAction, ContentFilterPattern, GuardrailEventHooks
+from litellm.types.proxy.guardrails.guardrail_hooks.generic_guardrail_api import GenericGuardrailAPIRequest
 from litellm.types.utils import GenericGuardrailAPIInputs
 
 
@@ -74,6 +75,42 @@ class _BlockingGuardrail(CustomGuardrail):
         logging_obj: Logging | None = None,
     ) -> GenericGuardrailAPIInputs:
         raise ValueError(f"blocked {inputs.get('texts')}")
+
+
+class _OneLineGuardrail(CustomGuardrail):
+    async def apply_guardrail(
+        self,
+        inputs: GenericGuardrailAPIInputs,
+        request_data: dict,
+        input_type: Literal["request", "response"],
+        logging_obj: Logging | None = None,
+    ) -> GenericGuardrailAPIInputs:
+        return {"texts": [text.replace("\n", " ") for text in inputs.get("texts", [])]}
+
+
+class _GenericApiRequestRecorder(CustomGuardrail):
+    def __init__(self, **kwargs: object) -> None:
+        super().__init__(**kwargs)
+        self.requests: list[GenericGuardrailAPIRequest] = []
+
+    async def apply_guardrail(
+        self,
+        inputs: GenericGuardrailAPIInputs,
+        request_data: dict,
+        input_type: Literal["request", "response"],
+        logging_obj: Logging | None = None,
+    ) -> GenericGuardrailAPIInputs:
+        self.requests.append(
+            GenericGuardrailAPIRequest.model_validate(
+                {
+                    "input_type": input_type,
+                    "request_data": {},
+                    "texts": inputs.get("texts"),
+                    "structured_messages": inputs.get("structured_messages"),
+                }
+            )
+        )
+        return inputs
 
 
 def _ssn_blocker(event_hook: GuardrailEventHooks) -> ContentFilterGuardrail:
@@ -229,12 +266,12 @@ class TestA2AGuardrailHandlerOutputResponseVersions:
     @pytest.mark.parametrize(
         ("parts", "masked_parts"),
         [
-            ([{"text": "SSN 123-"}, {"text": "45-6789"}], [{"text": "SSN [SSN]"}, {"text": ""}]),
-            ([{"text": "SSN 123-45-6789"}, {"text": " or 123-45-6789"}], [{"text": "SSN [SSN] or [SSN]"}, {"text": ""}]),
+            ([{"text": "SSN 123-"}, {"text": "45-6789"}], [{"text": "SSN [SSN]"}]),
+            ([{"text": "SSN 123-45-6789"}, {"text": " or 123-45-6789"}], [{"text": "SSN [SSN] or [SSN]"}]),
         ],
         ids=["split-number", "number-in-each-part"],
     )
-    async def test_masking_a_multi_part_artifact_puts_its_masked_text_in_the_first_part(
+    async def test_masking_a_multi_part_artifact_leaves_its_masked_text_in_one_part(
         self, parts: list[dict[str, str]], masked_parts: list[dict[str, str]]
     ):
         task: Final = {**_v1_task("unused"), "artifacts": [{"artifactId": "a1", "parts": parts}]}
@@ -258,12 +295,12 @@ class TestA2AGuardrailHandlerOutputResponseVersions:
         assert task["artifacts"][0]["parts"] == [{"text": "hello "}, {"text": "world"}]
 
 
-def _send_request(*parts: Mapping[str, object]) -> dict[str, object]:
+def _send_request(*parts: Mapping[str, object], role: str = "user") -> dict[str, object]:
     return {
         "jsonrpc": "2.0",
         "id": "req-1",
         "method": "message/send",
-        "params": {"message": {"messageId": "m1", "role": "user", "parts": [dict(part) for part in parts]}},
+        "params": {"message": {"messageId": "m1", "role": role, "parts": [dict(part) for part in parts]}},
     }
 
 
@@ -312,7 +349,7 @@ class TestA2AGuardrailHandlerInputMessages:
         assert blocked.value.status_code == 400
 
     @pytest.mark.parametrize("kind", [{"kind": "text"}, {}], ids=["v0.3", "v1.0"])
-    async def test_masking_a_multi_part_message_puts_the_masked_text_in_the_first_part(self, kind: Mapping[str, str]):
+    async def test_masking_a_multi_part_message_masks_each_part_in_place(self, kind: Mapping[str, str]):
         request: Final = _send_request({**kind, "text": "SSN is"}, {"data": {"n": 1}}, {**kind, "text": "123-45-6789"})
 
         processed: Final = await A2AGuardrailHandler().process_input_messages(
@@ -320,9 +357,33 @@ class TestA2AGuardrailHandlerInputMessages:
         )
 
         assert processed["params"]["message"]["parts"] == [
-            {**kind, "text": "SSN is\n[SSN]"},
+            {**kind, "text": "SSN is"},
             {"data": {"n": 1}},
-            {**kind, "text": ""},
+            {**kind, "text": "[SSN]"},
+        ]
+
+    @pytest.mark.parametrize("kind", [{"kind": "text"}, {}], ids=["v0.3", "v1.0"])
+    async def test_a_rewrite_that_joins_the_message_lines_leaves_no_empty_text_part(self, kind: Mapping[str, str]):
+        request: Final = _send_request({**kind, "text": "SSN is"}, {"data": {"n": 1}}, {**kind, "text": "123-45-6789"})
+
+        processed: Final = await A2AGuardrailHandler().process_input_messages(
+            request, _OneLineGuardrail(guardrail_name="one-line")
+        )
+
+        assert processed["params"]["message"]["parts"] == [{**kind, "text": "SSN is 123-45-6789"}, {"data": {"n": 1}}]
+
+    @pytest.mark.parametrize(("kind", "role"), [({"kind": "text"}, "user"), ({}, "ROLE_USER")], ids=["v0.3", "v1.0"])
+    async def test_the_message_reaches_a_generic_api_guardrail_as_a_chat_user_message(
+        self, kind: Mapping[str, str], role: str
+    ):
+        guardrail: Final = _GenericApiRequestRecorder(guardrail_name="generic-api")
+
+        await A2AGuardrailHandler().process_input_messages(
+            _send_request({**kind, "text": "SSN is"}, {**kind, "text": "123-45-6789"}, role=role), guardrail
+        )
+
+        assert [request.structured_messages for request in guardrail.requests] == [
+            [{"role": "user", "content": "SSN is\n123-45-6789"}]
         ]
 
     async def test_a_message_the_guardrail_leaves_alone_keeps_its_parts(self):
@@ -519,19 +580,18 @@ class TestA2AGuardrailHandlerStreamingOutput:
             )
 
     @pytest.mark.parametrize(
-        ("event", "text_of"),
+        ("event", "parts_of"),
         [
-            (_v03_artifact_event, lambda event: event["result"]["artifact"]["parts"][0]["text"]),
-            (_v1_artifact_event, lambda event: event["result"]["artifactUpdate"]["artifact"]["parts"][0]["text"]),
-            (
-                _v1_status_event,
-                lambda event: event["result"]["statusUpdate"]["status"]["message"]["parts"][0]["text"],
-            ),
+            (_v03_artifact_event, lambda event: event["result"]["artifact"]["parts"]),
+            (_v1_artifact_event, lambda event: event["result"]["artifactUpdate"]["artifact"]["parts"]),
+            (_v1_status_event, lambda event: event["result"]["statusUpdate"]["status"]["message"]["parts"]),
         ],
         ids=["v0.3-dict", "v1.0-artifactUpdate", "v1.0-statusUpdate"],
     )
     async def test_a_masked_stream_carries_its_masked_text_in_the_first_event(
-        self, event: Callable[[str], dict[str, object]], text_of: Callable[[dict[str, object]], str]
+        self,
+        event: Callable[[str], dict[str, object]],
+        parts_of: Callable[[dict[str, object]], list[dict[str, str]]],
     ):
         events: Final = [event("SSN 123-"), event("45-6789"), event(" ok")]
 
@@ -539,4 +599,8 @@ class TestA2AGuardrailHandlerStreamingOutput:
             events, _MaskingGuardrail(guardrail_name="mask-ssn")
         )
 
-        assert [text_of(released_event) for released_event in released] == ["SSN [SSN] ok", "", ""]
+        assert [[part["text"] for part in parts_of(released_event)] for released_event in released] == [
+            ["SSN [SSN] ok"],
+            [],
+            [],
+        ]

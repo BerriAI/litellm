@@ -14,12 +14,17 @@ import operator
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from functools import reduce
-from itertools import chain
+from itertools import accumulate, chain
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Final, Optional, Protocol, runtime_checkable
 
 from litellm._logging import verbose_proxy_logger
-from litellm.integrations.custom_guardrail import fold_guardrail_log_entries, guardrail_log_entries
+from litellm.integrations.custom_guardrail import (
+    clear_masked_entity_counts,
+    fold_guardrail_log_entries,
+    guardrail_log_entries,
+    guardrail_log_entries_since,
+)
 from litellm.litellm_core_utils.core_helpers import (
     as_object_list,
     as_str_mapping,
@@ -34,6 +39,7 @@ from litellm.llms.base_llm.guardrail_translation.base_translation import (
     BaseTranslation,
     StreamingScanKey,
 )
+from litellm.types.llms.openai import ChatCompletionUserMessage
 from litellm.types.utils import GenericGuardrailAPIInputs, StandardLoggingGuardrailInformation
 
 if TYPE_CHECKING:
@@ -55,6 +61,11 @@ class _ResultLookup(Protocol):
 @runtime_checkable
 class _SupportsSetItem(Protocol):
     def __setitem__(self, key: str, value: object, /) -> None: ...
+
+
+@runtime_checkable
+class _SupportsPop(Protocol):
+    def pop(self, index: int, /) -> object: ...
 
 
 def _item_assignment_target(value: object) -> _SupportsSetItem:
@@ -139,9 +150,26 @@ def _containers(text_parts: tuple[_TextPart, ...]) -> tuple[tuple[_TextPart, ...
     return tuple(tuple(text_part for text_part in text_parts if text_part.parts_path == path) for path in paths)
 
 
+def _separator(text_parts: Sequence[_TextPart]) -> str:
+    return "" if text_parts and text_parts[0].stream_key[0] == "artifact" else "\n"
+
+
 def _joined_text(text_parts: Sequence[_TextPart]) -> str:
-    separator: Final = "" if text_parts and text_parts[0].stream_key[0] == "artifact" else "\n"
-    return separator.join(text_part.text for text_part in text_parts)
+    return _separator(text_parts).join(text_part.text for text_part in text_parts)
+
+
+def _first_part_takes_all(text: str, part_count: int) -> tuple[str, ...]:
+    return (text, *("" for _ in range(part_count - 1)))
+
+
+def _split_back(text_parts: Sequence[_TextPart], text: str) -> tuple[str, ...]:
+    line_counts: Final = tuple(text_part.text.count("\n") + 1 for text_part in text_parts)
+    lines: Final = text.split("\n")
+    if _separator(text_parts) != "\n" or len(lines) != sum(line_counts):
+        return _first_part_takes_all(text, len(text_parts))
+    return tuple(
+        "\n".join(lines[end - line_count : end]) for end, line_count in zip(accumulate(line_counts), line_counts)
+    )
 
 
 def _set_part_text(result: Mapping[str, object], text_part: _TextPart, text: str) -> None:
@@ -149,9 +177,19 @@ def _set_part_text(result: Mapping[str, object], text_part: _TextPart, text: str
     _item_assignment_target(subscript(parts, text_part.index))["text"] = text
 
 
-def _collapse_into_first_part(targets: Sequence[tuple[Mapping[str, object], _TextPart]], text: str) -> None:
-    for position, (result, text_part) in enumerate(targets):
-        _set_part_text(result, text_part, text if position == 0 else "")
+def _drop_part(result: Mapping[str, object], text_part: _TextPart) -> None:
+    parts: Final = reduce(_path_step, text_part.parts_path, result)
+    if isinstance(parts, _SupportsPop):
+        parts.pop(text_part.index)
+
+
+def _rewrite_parts(targets: Sequence[tuple[Mapping[str, object], _TextPart]], texts: Sequence[str]) -> None:
+    for (result, text_part), text in zip(targets, texts):
+        if text:
+            _set_part_text(result, text_part, text)
+    emptied: Final = (target for target, text in zip(targets, texts) if not text)
+    for result, text_part in sorted(emptied, key=lambda target: target[1].index, reverse=True):
+        _drop_part(result, text_part)
 
 
 def _streamed_result(item: object) -> Mapping[str, object] | None:
@@ -237,28 +275,29 @@ class A2AGuardrailHandler(BaseTranslation):
     def __init__(self) -> None:
         self._parsed_stream: _ParsedStream = _UNPARSED_STREAM
         self._reported_unapplied_rewrite = False
-        self._stream_log_entry: StandardLoggingGuardrailInformation | None = None
+        self._stream_log_entries: Mapping[str | None, StandardLoggingGuardrailInformation] = MappingProxyType({})
 
     def _fold_scan_log_entry(
         self,
         request_data: Mapping[str, object],
         logged_before: Sequence[StandardLoggingGuardrailInformation],
         guardrail_name: str | None,
-    ) -> None:
-        earlier_ids: Final = frozenset(map(id, logged_before))
-        logged_by_scan: Final = tuple(
-            entry
-            for entry in guardrail_log_entries(request_data)
-            if id(entry) not in earlier_ids and entry.get("guardrail_name") == guardrail_name
-        )
+    ) -> tuple[StandardLoggingGuardrailInformation, ...]:
+        logged_by_scan: Final = guardrail_log_entries_since(request_data, logged_before, guardrail_name)
+        other_guardrails: Final = {
+            name: entry for name, entry in self._stream_log_entries.items() if name != guardrail_name
+        }
         if len(logged_by_scan) != 1 or logged_by_scan[0].get("guardrail_status") != "success":
-            self._stream_log_entry = None
-            return
-        self._stream_log_entry = (
+            self._stream_log_entries = MappingProxyType(other_guardrails)
+            return logged_by_scan
+        earlier: Final = self._stream_log_entries.get(guardrail_name)
+        entry: Final = (
             logged_by_scan[0]
-            if self._stream_log_entry is None
-            else fold_guardrail_log_entries(request_data, self._stream_log_entry, logged_by_scan[0])
+            if earlier is None
+            else fold_guardrail_log_entries(request_data, earlier, logged_by_scan[0])
         )
+        self._stream_log_entries = MappingProxyType({**other_guardrails, guardrail_name: entry})
+        return (entry,)
 
     def _streamed_groups(self, responses_so_far: Sequence[object]) -> tuple[_StreamedGroup, ...]:
         self._parsed_stream = _extended_stream(self._parsed_stream, responses_so_far)
@@ -294,7 +333,7 @@ class A2AGuardrailHandler(BaseTranslation):
 
         message_text: Final = _joined_text(text_parts)
         inputs: Final = GenericGuardrailAPIInputs(texts=[message_text])
-        inputs["structured_messages"] = [message]
+        inputs["structured_messages"] = [ChatCompletionUserMessage(role="user", content=message_text)]
 
         model: Final = data.get("model")
         if model:
@@ -309,7 +348,9 @@ class A2AGuardrailHandler(BaseTranslation):
 
         guardrailed_texts: Final = guardrailed_inputs.get("texts", [])
         if len(guardrailed_texts) == 1 and guardrailed_texts[0] != message_text:
-            _collapse_into_first_part(tuple((data, text_part) for text_part in text_parts), guardrailed_texts[0])
+            _rewrite_parts(
+                tuple((data, text_part) for text_part in text_parts), _split_back(text_parts, guardrailed_texts[0])
+            )
 
         verbose_proxy_logger.debug("A2A: Processed input message: %s", message)
 
@@ -388,7 +429,9 @@ class A2AGuardrailHandler(BaseTranslation):
         if len(guardrailed_texts) == len(containers):
             for container, container_text, guardrailed_text in zip(containers, container_texts, guardrailed_texts):
                 if guardrailed_text != container_text:
-                    _collapse_into_first_part(tuple((result, text_part) for text_part in container), guardrailed_text)
+                    _rewrite_parts(
+                        tuple((result, text_part) for text_part in container), _split_back(container, guardrailed_text)
+                    )
 
         verbose_proxy_logger.debug("A2A: Processed output response")
 
@@ -425,7 +468,9 @@ class A2AGuardrailHandler(BaseTranslation):
             input_type="response",
             logging_obj=litellm_logging_obj,
         )
-        self._fold_scan_log_entry(request_data, logged_before, guardrail_to_apply.guardrail_name)
+        scan_log_entries: Final = self._fold_scan_log_entry(
+            request_data, logged_before, guardrail_to_apply.guardrail_name
+        )
         guardrailed_texts: Final = guardrailed_inputs.get("texts", [])
         rewrites: Final = (
             tuple(
@@ -440,12 +485,16 @@ class A2AGuardrailHandler(BaseTranslation):
             (group, text) for group, text in rewrites if all(streamed_part.rewritable for streamed_part in group.parts)
         )
         for group, text in applied:
-            _collapse_into_first_part(
-                tuple((streamed_part.result, streamed_part.part) for streamed_part in group.parts), text
+            _rewrite_parts(
+                tuple((streamed_part.result, streamed_part.part) for streamed_part in group.parts),
+                _first_part_takes_all(text, len(group.parts)),
             )
         if applied:
             self._parsed_stream = _UNPARSED_STREAM
-        if len(applied) < len(rewrites) and not self._reported_unapplied_rewrite:
+        if len(applied) == len(rewrites):
+            return responses_so_far
+        clear_masked_entity_counts(scan_log_entries)
+        if not self._reported_unapplied_rewrite:
             self._reported_unapplied_rewrite = True
             verbose_proxy_logger.warning(
                 "A2A: guardrail %s changed the text of a streamed reply whose events cannot be rewritten, "

@@ -212,7 +212,7 @@ def _anthropic_stream_chunks(text_parts):
     return chunks
 
 
-def _content_filter_guardrail(action: str, guardrail_cls=None, **guardrail_kwargs):
+def _content_filter_guardrail(action: str, guardrail_cls=None, event_hook="post_call", **guardrail_kwargs):
     from litellm.proxy.guardrails.guardrail_hooks.litellm_content_filter.content_filter import (
         ContentFilterGuardrail,
     )
@@ -222,7 +222,7 @@ def _content_filter_guardrail(action: str, guardrail_cls=None, **guardrail_kwarg
     return cls(
         guardrail_name="output-filter",
         blocked_words=[BlockedWord(keyword="zebra", action=ContentFilterAction(action))],
-        event_hook="post_call",
+        event_hook=event_hook,
         default_on=True,
         **guardrail_kwargs,
     )
@@ -493,12 +493,12 @@ async def test_a2a_stream_held_for_a_masking_guardrail_reaches_the_client_masked
         guardrail=_PhoneMaskingGuardrail(guardrail_name="mask-phone", event_hook="post_call", default_on=True),
     )
 
-    assert [chunk["result"]["artifactUpdate"]["artifact"]["parts"][0]["text"] for chunk in served] == [
-        "Call me at [PHONE] today",
-        "",
-        "",
-        "",
-        "",
+    assert [[part["text"] for part in chunk["result"]["artifactUpdate"]["artifact"]["parts"]] for chunk in served] == [
+        ["Call me at [PHONE] today"],
+        [],
+        [],
+        [],
+        [],
     ]
 
 
@@ -555,10 +555,11 @@ async def test_a2a_resubscribe_warns_once_when_a_mask_cannot_reach_the_client(mo
 
 
 class _TimedCleanGuardrail(CustomGuardrail):
-    def __init__(self, failed_scans: frozenset[int] = frozenset(), **kwargs) -> None:
+    def __init__(self, failed_scans: frozenset[int] = frozenset(), tracing_detail=None, **kwargs) -> None:
         super().__init__(**kwargs)
         self.scans = 0
         self.failed_scans = failed_scans
+        self.tracing_detail = tracing_detail
 
     async def apply_guardrail(self, inputs, request_data, input_type, logging_obj=None):
         self.scans += 1
@@ -569,6 +570,7 @@ class _TimedCleanGuardrail(CustomGuardrail):
             start_time=float(self.scans),
             end_time=self.scans + 0.5,
             duration=0.5,
+            tracing_detail=self.tracing_detail,
         )
         return inputs
 
@@ -659,6 +661,107 @@ async def test_an_a2a_stream_block_is_logged_apart_from_the_clean_scans_before_i
     assert [[entry["guardrail_status"] for entry in log] for log in _guardrail_logs(request_data)] == [
         ["success", "guardrail_intervened"]
     ] * 3
+
+
+@pytest.mark.asyncio
+async def test_a_priced_guardrail_scanning_an_a2a_stream_logs_the_cost_of_every_scan(monkeypatch):
+    guardrail = _TimedCleanGuardrail(
+        tracing_detail={
+            "guardrail_usage": {"text_units": 2},
+            "guardrail_cost": 0.25,
+            "guardrail_cost_by_unit": {"text_units": 0.25},
+        },
+        guardrail_name="priced-check",
+        event_hook="post_call",
+        default_on=True,
+    )
+    request_data = _a2a_stream_request()
+
+    await _served_a2a_stream(
+        monkeypatch,
+        [_a2a_v1_stream_event(text) for text in ("hello ", "big ", "wide ", "world")],
+        guardrail=guardrail,
+        request_data=request_data,
+    )
+
+    assert guardrail.scans > 1
+    assert [
+        [(entry["guardrail_usage"], entry["guardrail_cost"], entry["guardrail_cost_by_unit"]) for entry in log]
+        for log in _guardrail_logs(request_data)
+    ] == [[({"text_units": 2 * guardrail.scans}, 0.25 * guardrail.scans, {"text_units": 0.25 * guardrail.scans})]] * 3
+
+
+@pytest.mark.asyncio
+async def test_guardrails_that_share_one_a2a_stream_handler_each_keep_one_log_entry():
+    from litellm.llms.a2a.chat.guardrail_translation.handler import A2AGuardrailHandler
+
+    handler = A2AGuardrailHandler()
+    guardrails = [
+        _TimedCleanGuardrail(guardrail_name=name, event_hook="post_call", default_on=True)
+        for name in ("first-check", "second-check")
+    ]
+    request_data = _a2a_stream_request()
+    events = [_a2a_v1_stream_event(text) for text in ("hello ", "big ", "world")]
+
+    for scanned in range(1, len(events) + 1):
+        for guardrail in guardrails:
+            await handler.process_output_streaming_response(
+                events[:scanned],
+                guardrail,
+                litellm_logging_obj=request_data["litellm_logging_obj"],
+                request_data=request_data,
+            )
+
+    assert [
+        [(entry["guardrail_name"], entry["duration"]) for entry in log] for log in _guardrail_logs(request_data)
+    ] == [[("first-check", 1.5), ("second-check", 1.5)]] * 3
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "event", [_a2a_v03_sdk_stream_event, _a2a_v1_stream_event], ids=["message-stream-sdk-events", "resubscribe-dicts"]
+)
+async def test_an_a2a_stream_mask_the_client_never_gets_is_not_logged_as_masked(monkeypatch, event):
+    request_data = _a2a_stream_request()
+
+    await _served_a2a_stream(
+        monkeypatch,
+        [event(text) for text in ("the ", "big ", "zebra")],
+        guardrail=_content_filter_guardrail("MASK"),
+        request_data=request_data,
+    )
+
+    logs = _guardrail_logs(request_data)
+    assert logs[0]
+    assert [[entry.get("masked_entity_count") or {} for entry in log] for log in logs] == [[{}] * len(logs[0])] * 3
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "event", [_a2a_v03_sdk_stream_event, _a2a_v1_stream_event], ids=["v0.3-sdk-model", "v1.0-dict"]
+)
+async def test_a_tag_mode_guardrail_block_ends_an_a2a_stream_as_a_refusal(monkeypatch, event):
+    from litellm.proxy import proxy_server
+    from litellm.types.guardrails import Mode
+
+    monkeypatch.setattr(proxy_server, "premium_user", True)
+    served = await _served_a2a_stream(
+        monkeypatch,
+        [event("the "), event("zebra runs")],
+        guardrail=_content_filter_guardrail(
+            "BLOCK", event_hook=Mode(tags={"audited": "pre_call"}, default="post_call")
+        ),
+    )
+
+    assert served[-1] == {
+        "jsonrpc": "2.0",
+        "id": "req-9",
+        "error": {
+            "code": -32000,
+            "message": "Content blocked: keyword 'zebra' detected",
+            "data": {"description": None, "keyword": "zebra", "guardrail_name": "output-filter"},
+        },
+    }
 
 
 class _GuardrailServiceDown(CustomGuardrail):

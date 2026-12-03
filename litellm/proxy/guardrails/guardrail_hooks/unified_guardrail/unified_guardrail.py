@@ -21,7 +21,12 @@ from pydantic import TypeAdapter
 from litellm._logging import verbose_proxy_logger
 from litellm.caching.caching import DualCache
 from litellm.cost_calculator import infer_call_type
-from litellm.integrations.custom_guardrail import CustomGuardrail
+from litellm.integrations.custom_guardrail import (
+    CustomGuardrail,
+    clear_masked_entity_counts,
+    guardrail_log_entries,
+    guardrail_log_entries_since,
+)
 from litellm.integrations.custom_logger import CustomLogger
 from litellm.litellm_core_utils.api_route_to_call_types import get_call_types_for_route
 from litellm.litellm_core_utils.core_helpers import as_str_mapping, get_or_create_metadata_bucket
@@ -1495,6 +1500,9 @@ class UnifiedLLMGuardrails(CustomLogger):
                     original_items = (
                         tuple(copy.deepcopy(withheld_items)) if buffer_until_moderated else (copy.deepcopy(item),)
                     )
+                    logged_before_scan = (
+                        guardrail_log_entries(typed_request_data) if moderate_each_chunk_default else ()
+                    )
 
                     try:
                         await scan
@@ -1526,7 +1534,7 @@ class UnifiedLLMGuardrails(CustomLogger):
                             e,
                             call_type,
                             responses_so_far,
-                            request_data,
+                            typed_request_data,
                             endpoint_translation=endpoint_translation,
                             stream_started=chunks_yielded,
                             responses_yielded=responses_yielded,
@@ -1536,11 +1544,16 @@ class UnifiedLLMGuardrails(CustomLogger):
                         return
                     if scan_key is not None:
                         last_scan_key = scan_key
-                    if (
-                        moderate_each_chunk_default
-                        and not reported_dropped_rewrite
-                        and _scan_changed_the_text(endpoint_translation, responses_so_far, scan_key)
-                    ):
+                    rewrite_dropped = moderate_each_chunk_default and _scan_changed_the_text(
+                        endpoint_translation, responses_so_far, scan_key
+                    )
+                    if rewrite_dropped:
+                        clear_masked_entity_counts(
+                            guardrail_log_entries_since(
+                                typed_request_data, logged_before_scan, guardrail_to_apply.guardrail_name
+                            )
+                        )
+                    if rewrite_dropped and not reported_dropped_rewrite:
                         reported_dropped_rewrite = True
                         verbose_proxy_logger.warning(
                             "UnifiedLLMGuardrails: %s changed the text of an A2A stream, but each event is sent "

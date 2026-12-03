@@ -1999,13 +1999,80 @@ def guardrail_log_entries(request_data: Mapping[str, object]) -> tuple[StandardL
     )
 
 
-def _summed_duration(
-    earlier: StandardLoggingGuardrailInformation, later: StandardLoggingGuardrailInformation
-) -> float | None:
-    durations: Final = tuple(
-        duration for duration in (earlier.get("duration"), later.get("duration")) if duration is not None
+def _name(entry: StandardLoggingGuardrailInformation) -> str | None:
+    if "guardrail_name" not in entry:
+        return None
+    return entry["guardrail_name"]
+
+
+def guardrail_log_entries_since(
+    request_data: Mapping[str, object],
+    logged_before: Sequence[StandardLoggingGuardrailInformation],
+    guardrail_name: str | None,
+) -> tuple[StandardLoggingGuardrailInformation, ...]:
+    earlier_ids: Final = frozenset(map(id, logged_before))
+    return tuple(
+        entry
+        for entry in guardrail_log_entries(request_data)
+        if id(entry) not in earlier_ids and _name(entry) == guardrail_name
     )
-    return sum(durations) if durations else None
+
+
+def clear_masked_entity_counts(entries: Iterable[StandardLoggingGuardrailInformation]) -> None:
+    for entry in entries:
+        entry["masked_entity_count"] = {}
+
+
+def _summed(earlier: float | None, later: float | None) -> float | None:
+    present: Final = tuple(value for value in (earlier, later) if value is not None)
+    return sum(present) if present else None
+
+
+def _summed_usage(earlier: Mapping[str, int] | None, later: Mapping[str, int] | None) -> dict[str, int]:
+    both: Final = (earlier or {}, later or {})
+    return {key: both[0].get(key, 0) + both[1].get(key, 0) for key in {**both[0], **both[1]}}
+
+
+def _summed_unit_costs(
+    earlier: Mapping[str, float | None] | None, later: Mapping[str, float | None] | None
+) -> dict[str, float | None] | None:
+    if earlier is None and later is None:
+        return None
+    both: Final = (earlier or {}, later or {})
+    return {key: _summed(both[0].get(key), both[1].get(key)) for key in {**both[0], **both[1]}}
+
+
+def _usage(entry: StandardLoggingGuardrailInformation) -> Mapping[str, int] | None:
+    if "guardrail_usage" not in entry:
+        return None
+    return entry["guardrail_usage"]
+
+
+def _cost(entry: StandardLoggingGuardrailInformation) -> float | None:
+    if "guardrail_cost" not in entry:
+        return None
+    return entry["guardrail_cost"]
+
+
+def _unit_costs(entry: StandardLoggingGuardrailInformation) -> Mapping[str, float | None] | None:
+    if "guardrail_cost_by_unit" not in entry:
+        return None
+    return entry["guardrail_cost_by_unit"]
+
+
+def _folded_entry(
+    earlier: StandardLoggingGuardrailInformation, later: StandardLoggingGuardrailInformation
+) -> StandardLoggingGuardrailInformation:
+    timed: Final = later | StandardLoggingGuardrailInformation(
+        start_time=earlier.get("start_time"), duration=_summed(earlier.get("duration"), later.get("duration"))
+    )
+    if "guardrail_usage" not in earlier and "guardrail_usage" not in later:
+        return timed
+    return timed | StandardLoggingGuardrailInformation(
+        guardrail_usage=_summed_usage(_usage(earlier), _usage(later)),
+        guardrail_cost=_summed(_cost(earlier), _cost(later)),
+        guardrail_cost_by_unit=_summed_unit_costs(_unit_costs(earlier), _unit_costs(later)),
+    )
 
 
 def fold_guardrail_log_entries(
@@ -2013,9 +2080,7 @@ def fold_guardrail_log_entries(
     earlier: StandardLoggingGuardrailInformation,
     later: StandardLoggingGuardrailInformation,
 ) -> StandardLoggingGuardrailInformation:
-    folded: Final = later | StandardLoggingGuardrailInformation(
-        start_time=earlier.get("start_time"), duration=_summed_duration(earlier, later)
-    )
+    folded: Final = _folded_entry(earlier, later)
     logging_obj: Final = request_data.get("litellm_logging_obj")
     model_call_details: Final = as_str_mapping(attribute_or_none(logging_obj, "model_call_details"))
     metadata_dicts: Final = (
