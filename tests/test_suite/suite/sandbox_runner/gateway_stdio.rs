@@ -134,6 +134,54 @@ pub(crate) fn inputs(rig: &RunnerRig) -> Arc<Inputs> {
     })
 }
 
+
+/// Inputs of a shared server: one process for every caller, whatever principal the call carries.
+pub(crate) struct SharedInputs(Inputs);
+
+impl StdioInputs for SharedInputs {
+    fn resolve<'a>(
+        &'a self,
+        _server: &'a McpServerDef,
+        _cred: &'a ResolvedCredential,
+        _ctx: &'a CallContext,
+    ) -> BoxFuture<'a, Result<StdioLaunch, StdioInputError>> {
+        Box::pin(async move {
+            Ok(StdioLaunch {
+                server: self.0.server,
+                spec: self.0.spec,
+                org: self.0.org,
+                isolation_key: "shared".to_owned(),
+                env: vec![(self.0.env_name.to_owned(), SecretValue::new("s3cret"))],
+            })
+        })
+    }
+}
+
+/// The stdio connector of a shared server on `rig`, for a caller that is not this module's: the
+/// call pipeline sets its own principal, which `Inputs` would have to parse.
+pub(crate) fn shared_connector(
+    rig: &RunnerRig,
+) -> StdioUpstreamConnector<litellm_infra_sandbox_client::client::SandboxClient> {
+    let shared = SharedInputs(Inputs {
+        server: McpServerId::new(Ulid::new()),
+        spec: SpecRef {
+            spec_id: McpStdioSpecId::new(Ulid::new()),
+            version: 1,
+        },
+        org: rig.org,
+        env_name: "TOKEN",
+    });
+    StdioUpstreamConnector::new(
+        Arc::new(client_for(
+            rig,
+            &rig.base,
+            spec_with_token(Isolation::Shared),
+        )),
+        Arc::new(shared),
+        config(),
+    )
+}
+
 pub(crate) fn connector(
     rig: &RunnerRig,
     base: &str,
