@@ -135,7 +135,7 @@ impl<A: ApiAuthentication + 'static> ClassifierCaller for SubCallRunner<A> {
             .await?;
             Ok(ClassifierReply {
                 text: reply.text,
-                cost: None,
+                cost: reply.cost,
             })
         })
     }
