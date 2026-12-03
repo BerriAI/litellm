@@ -1259,3 +1259,33 @@ def test_vertex_gemini_pass_through_drops_a_callers_labels_header_where_it_write
         "env": "prod",
         **_VERTEX_SPEND_LOGS_LABELS,
     }
+
+
+@pytest.mark.asyncio
+async def test_a_gemini_interaction_poll_authenticates_with_the_pass_throughs_gemini_key(monkeypatch):
+    from litellm.proxy.pass_through_endpoints.llm_passthrough_endpoints import interactions_passthrough_poll_headers
+
+    monkeypatch.setenv("GEMINI_API_KEY", "resumed-gemini-key")
+
+    headers: Final = await interactions_passthrough_poll_headers(
+        httpx.URL("https://generativelanguage.googleapis.com/v1beta/interactions")
+    )
+
+    assert headers == {"x-goog-api-key": "resumed-gemini-key"}
+
+
+@pytest.mark.asyncio
+async def test_a_vertex_interaction_poll_has_no_credential_for_a_project_the_pass_through_does_not_hold(monkeypatch):
+    from litellm.proxy.pass_through_endpoints.llm_passthrough_endpoints import (
+        interactions_passthrough_poll_headers,
+        passthrough_endpoint_router,
+    )
+
+    monkeypatch.setattr(passthrough_endpoint_router, "deployment_key_to_vertex_credentials", {})
+    monkeypatch.setattr(passthrough_endpoint_router, "default_vertex_config", None)
+
+    headers: Final = await interactions_passthrough_poll_headers(
+        httpx.URL("https://aiplatform.googleapis.com/v1beta1/projects/caller-project/locations/global/interactions")
+    )
+
+    assert headers is None

@@ -155,8 +155,8 @@ impl RouterCooldowns {
         }))
     }
 
-    /// The shortest stored cooldown, ended ones included, as `main`'s `get_min_cooldown` reads it.
-    pub async fn minimum(&self, model_ids: &[String]) -> Result<Option<Number>, Error> {
+    /// The shortest stored cooldown, ended ones included, as Python's `get_min_cooldown` reads it.
+    pub async fn get_min_cooldown(&self, model_ids: &[String]) -> Result<Option<Number>, Error> {
         let read = self
             .cooldowns
             .batch_get(&keys::cooldowns(model_ids))

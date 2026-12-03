@@ -25,6 +25,7 @@ from litellm.litellm_core_utils.core_helpers import (
     dict_from_pairs,
     drop_params_env_flag,
     env_flag,
+    filter_exceptions_from_params,
     filter_internal_params,
     float_of,
     get_litellm_metadata_from_kwargs,
@@ -295,6 +296,28 @@ def test_filter_internal_params_drops_only_the_mcp_handler_keys() -> None:
     )
 
     assert filtered == rest_of_the_call
+
+
+def test_filter_exceptions_from_params_keeps_none_only_when_asked() -> None:
+    tool: Final = {"function": {"name": "file_ticket", "description": None, "parameters": {"enum": ["open", None]}}}
+    params: Final = {
+        "tools": [tool],
+        "metadata": None,
+        "leaked_error": ValueError("must not survive"),
+        "leaked_callback": print,
+        "nested": {"leaked_error": ValueError("must not survive"), "errors": [ValueError("must not survive"), None]},
+    }
+
+    kept: Final = filter_exceptions_from_params(params, keep_none=True)
+    dropped: Final = filter_exceptions_from_params(params)
+
+    assert kept == {"tools": [tool], "metadata": None, "nested": {"errors": [None]}}, (
+        f"keep_none must keep every null while still removing exceptions and callables, got {kept!r}"
+    )
+    assert dropped == {
+        "tools": [{"function": {"name": "file_ticket", "parameters": {"enum": ["open"]}}}],
+        "nested": {"errors": []},
+    }, f"callers that do not ask must keep dropping every null, got {dropped!r}"
 
 
 def test_reconstruct_model_name_prefers_deployment_value():

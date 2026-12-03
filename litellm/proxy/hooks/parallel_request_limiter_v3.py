@@ -120,10 +120,10 @@ if TYPE_CHECKING:
 
     from litellm.proxy.utils import InternalUsageCache as _InternalUsageCache
     from litellm.router import Router
-    from litellm.rust_bridge._native import (
-        NativeModelCapacityState,
-        NativeParallelRequestLimiter,
-        NativeParallelRequestLimiterState,
+    from litellm.rust_bridge._rust import (
+        ModelCapacityState,
+        ParallelRequestLimiter,
+        ParallelRequestLimiterState,
     )
     from litellm.types.agents import AgentResponse
     from litellm.types.responses.streaming_websocket import ResponsesWsQuotaRefund
@@ -370,7 +370,24 @@ def _resolve_media_models_via_proxy_router(model: str, team_id: str | None) -> t
     return _resolve_media_models(llm_router, model, team_id)
 
 
-def _resolve_model_group_alias_via_proxy_router(model: str) -> str | None:
+def resolve_deployment_id_group(router: "Router | None", model: str) -> str | None:
+    """The model group of the deployment ``model`` names by id, or None when ``model`` is a group name or unknown."""
+    if router is None:
+        return None
+    registry: Final = router.registry()
+    if model in registry.names(kind="group_set") or not registry.has_deployment(model):
+        return None
+    deployment: Final = registry.deployment(model)
+    return None if deployment is None else deployment.model_name
+
+
+def _resolve_deployment_id_group_via_proxy_router(model: str) -> str | None:
+    from litellm.proxy.proxy_server import llm_router
+
+    return resolve_deployment_id_group(llm_router, model)
+
+
+def resolve_model_group_alias_via_proxy_router(model: str) -> str | None:
     from litellm.proxy.proxy_server import llm_router
 
     if llm_router is None:
@@ -664,7 +681,7 @@ def _window_identities(windows: Sequence[_NativeWindow]) -> frozenset[Reservatio
 
 
 class _MemorySection:
-    def __init__(self, native: "NativeParallelRequestLimiter | None") -> None:
+    def __init__(self, native: "ParallelRequestLimiter | None") -> None:
         self.native: Final = native
 
     def __enter__(self) -> None:
@@ -826,10 +843,10 @@ class RequestRateLimiterStash:
     tpm_limited_tags: frozenset[str] = field(default_factory=frozenset)
     socket_agent_windows: tuple[RateLimitDescriptor, ...] = ()
     socket_turn_owner: Mapping[str, str] = field(default_factory=lambda: MappingProxyType({}))
-    native_state: "NativeParallelRequestLimiterState | None" = None
-    native_capacity_state: "NativeModelCapacityState | None" = None
+    native_state: "ParallelRequestLimiterState | None" = None
+    native_capacity_state: "ModelCapacityState | None" = None
 
-    def native_capacity(self, create: Callable[[], "NativeModelCapacityState"]) -> "NativeModelCapacityState":
+    def native_capacity(self, create: Callable[[], "ModelCapacityState"]) -> "ModelCapacityState":
         if self.native_capacity_state is None:
             self.native_capacity_state = create()
         return self.native_capacity_state
@@ -1126,10 +1143,11 @@ def _merge_ratelimit_statuses_into_additional_headers(
     """
     Return ``additional_headers`` extended with
     ``x-ratelimit-{descriptor_key}-{remaining|limit}-{rate_limit_type}``
-    entries. Non-mutating so callers pick their own target dict.
+    entries, the tightest remaining allowance winning when several counters share
+    a header. Non-mutating so callers pick their own target dict.
     """
     merged: Final[dict[str, object]] = dict(additional_headers)
-    for status in statuses:
+    for status in sorted(statuses, key=lambda status: status["limit_remaining"], reverse=True):
         prefix = f"x-ratelimit-{status['descriptor_key']}"
         merged[f"{prefix}-remaining-{status['rate_limit_type']}"] = status["limit_remaining"]
         merged[f"{prefix}-limit-{status['rate_limit_type']}"] = status["current_limit"]
@@ -1167,7 +1185,8 @@ class ParallelRequestLimiterHook(CustomLogger):
         internal_usage_cache: InternalUsageCache,
         time_provider: Callable[[], datetime] | None = None,
         tag_rate_limit_resolver: TagRateLimitResolver = resolve_tag_rate_limits_from_db,
-        model_group_resolver: Callable[[str], str | None] = _resolve_model_group_alias_via_proxy_router,
+        model_group_resolver: Callable[[str], str | None] = resolve_model_group_alias_via_proxy_router,
+        deployment_id_group_resolver: Callable[[str], str | None] = _resolve_deployment_id_group_via_proxy_router,
         counted_models_resolver: Callable[[str, str | None], Sequence[str]] = _resolve_counted_models_via_proxy_router,
         media_model_resolver: Callable[[str, str | None], tuple[str, ...]] = _resolve_media_models_via_proxy_router,
         ptu_team_ceiling_resolver: Callable[
@@ -1181,6 +1200,7 @@ class ParallelRequestLimiterHook(CustomLogger):
         self.time_provider = time_provider or datetime.now
         self.tag_rate_limit_resolver = tag_rate_limit_resolver
         self.model_group_resolver = model_group_resolver
+        self.deployment_id_group_resolver = deployment_id_group_resolver
         self.counted_models_resolver = counted_models_resolver
         self.media_model_resolver = media_model_resolver
         self.ptu_team_ceiling_resolver = ptu_team_ceiling_resolver
@@ -1220,7 +1240,7 @@ class ParallelRequestLimiterHook(CustomLogger):
             limiter_engine,
         )
 
-        self.native_companion: Final[NativeParallelRequestLimiter] = limiter_engine(self)
+        self.native_companion: Final[ParallelRequestLimiter] = limiter_engine(self)
         self.batch_enqueued_token_store = NativeBatchEnqueuedTokenStore(internal_usage_cache, self.native_companion)
 
     @with_service_target(RATE_LIMITS_TARGET)
@@ -1380,7 +1400,7 @@ class ParallelRequestLimiterHook(CustomLogger):
         """
         from litellm.proxy.hooks.parallel_request_limiter_v3_native import post_call_request
 
-        native_state: NativeParallelRequestLimiterState | None = None
+        native_state: ParallelRequestLimiterState | None = None
         try:
             callback_kwargs: Final = _callback_kwargs_mapping(kwargs)
             stash: Final = get_request_stash_for_call(_call_id_from_callback_kwargs(callback_kwargs))
@@ -1488,7 +1508,7 @@ class ParallelRequestLimiterHook(CustomLogger):
 
     async def _close_finished_responses_websocket(
         self,
-        native_state: "NativeParallelRequestLimiterState",
+        native_state: "ParallelRequestLimiterState",
         turns_logged: Callable[[], Awaitable[bool]] | None,
     ) -> None:
         try:
@@ -1583,7 +1603,7 @@ def limiter_post_call(limiter: ParallelRequestLimiterHook) -> "LimiterPostCall":
 
 def _native_state(
     limiter: ParallelRequestLimiterHook, stash: RequestRateLimiterStash | None
-) -> "NativeParallelRequestLimiterState | None":
+) -> "ParallelRequestLimiterState | None":
     return limiter_native_state(limiter_post_call(limiter), stash)
 
 
@@ -1907,6 +1927,13 @@ def rate_limited_model(limiter: ParallelRequestLimiterHook, requested_model: str
     )
 
 
+def rate_limit_candidates(limiter: ParallelRequestLimiterHook, model: str) -> tuple[str, ...]:
+    """Every name ``model`` is rate limited under: itself, its ``-latest`` target, and its model group when it is a deployment id."""
+    latest: Final = expand_model_latest_alias(model)
+    group: Final = limiter.deployment_id_group_resolver(model) if model else None
+    return latest if not group or group in latest else (*latest, group)
+
+
 def _rate_limited_models(
     limiter: ParallelRequestLimiterHook, model: RateLimitedModel | None
 ) -> tuple[RateLimitedModel, ...]:
@@ -1916,7 +1943,7 @@ def _rate_limited_models(
         model,
         *(
             target
-            for candidate in expand_model_latest_alias(model.requested)[1:]
+            for candidate in rate_limit_candidates(limiter, model.requested)[1:]
             if (target := rate_limited_model(limiter, candidate)) is not None
         ),
     )
@@ -2335,7 +2362,7 @@ async def run_scoped(
     action: Mapping[str, object],
     *,
     call_type: str | None = None,
-    state: "NativeParallelRequestLimiterState | None" = None,
+    state: "ParallelRequestLimiterState | None" = None,
     lookups: bool = True,
     batched: bool = True,
 ) -> _ScopedReply:
@@ -2349,7 +2376,7 @@ async def run_scoped(
     )
 
     inputs: Final = await scoped_inputs(limiter, user_api_key_dict, data, call_type, lookups=lookups)
-    reply: Final = await limiter.native_companion.scoped(
+    reply: Final = await limiter.native_companion.run_scoped(
         {**inputs, "selection": selection, "action": action},
         state=state,
         request=pre_call_request()
@@ -2613,7 +2640,7 @@ def _team_counts_cached_tokens_from_request_metadata(
 def _settlement_resolved(
     limiter: ParallelRequestLimiterHook,
     kwargs: Mapping[str, object],
-    native_state: "NativeParallelRequestLimiterState | None",
+    native_state: "ParallelRequestLimiterState | None",
     *,
     charges_ptu: bool = True,
 ) -> Mapping[str, object]:
@@ -2974,7 +3001,7 @@ def token_rate_limit_type() -> Literal["output", "input", "total"]:
 
 def resolve_rate_limited_model(
     requested_model: str | None,
-    model_group_resolver: Callable[[str], str | None] = _resolve_model_group_alias_via_proxy_router,
+    model_group_resolver: Callable[[str], str | None] = resolve_model_group_alias_via_proxy_router,
 ) -> RateLimitedModel | None:
     if not requested_model:
         return None
@@ -2987,7 +3014,7 @@ def resolve_rate_limited_model(
 @dataclass(frozen=True)
 class LimiterPostCall:
     rate_limits: RateLimitStore
-    native: "NativeParallelRequestLimiter | None"
+    native: "ParallelRequestLimiter | None"
     batch_enqueued_token_store: BatchEnqueuedTokenStore
     memory_lock: asyncio.Lock
 
@@ -2997,7 +3024,7 @@ SlotRelease = Callable[[ParallelSlotAcquisition, "Span | None"], Awaitable[None]
 
 def limiter_native_state(
     limiter: LimiterPostCall, stash: RequestRateLimiterStash | None
-) -> "NativeParallelRequestLimiterState | None":
+) -> "ParallelRequestLimiterState | None":
     if limiter.native is None or stash is None:
         return None
     return stash.native_state

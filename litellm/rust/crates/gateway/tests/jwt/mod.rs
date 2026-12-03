@@ -59,12 +59,12 @@ impl Jwks {
 
 /// Serves the provider's JWKS.
 pub async fn serve_jwks() -> Jwks {
-    answering(StatusCode::OK).await
+    jwks_with_status(StatusCode::OK).await
 }
 
 /// A provider that answers 404 where its JWKS should be.
 pub async fn serve_no_jwks() -> Jwks {
-    answering(StatusCode::NOT_FOUND).await
+    jwks_with_status(StatusCode::NOT_FOUND).await
 }
 
 /// A JWKS URL nothing listens on.
@@ -73,7 +73,7 @@ pub async fn unreachable_jwks() -> String {
     format!("http://{}/jwks.json", listener.local_addr().unwrap())
 }
 
-async fn answering(status: StatusCode) -> Jwks {
+async fn jwks_with_status(status: StatusCode) -> Jwks {
     let jwks = json!({"keys": [{"kty": "OKP", "kid": KID, "crv": "Ed25519", "x": PUBLIC_X}]});
     let fetches = Arc::new(AtomicUsize::new(0));
     let counted = fetches.clone();

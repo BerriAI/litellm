@@ -693,6 +693,51 @@ _TWO_TOOLS: Final = [
 ]
 
 
+@pytest.mark.parametrize(
+    "tool_choice",
+    [
+        None,
+        "auto",
+        {"type": "function", "function": {"name": "get_weather"}},
+        _RESPONSES_LAYOUT_ALLOWED_TOOLS_TOOL_CHOICE,
+    ],
+    ids=["no_tool_choice", "auto", "named_function", "allowed_tools"],
+)
+@pytest.mark.parametrize(
+    "routing",
+    [
+        {"fallbacks": ["openai/gpt-5.5"]},
+        {"model_list": [{"model_name": "openai/gpt-5.5", "litellm_params": {"model": "openai/gpt-5.5"}}]},
+    ],
+    ids=["fallbacks", "model_list"],
+)
+def test_fallbacks_and_model_list_send_the_provider_the_body_a_direct_call_sends(
+    respx_mock: respx.MockRouter,
+    openai_api_response: dict[str, object],
+    routing: Mapping[str, object],
+    tool_choice: object,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    respx_mock.post("http://localhost:12346/v1/chat/completions").mock(
+        return_value=httpx.Response(status_code=200, json=openai_api_response)
+    )
+    request: Final = {
+        "model": "openai/gpt-5.5",
+        "messages": [{"role": "user", "content": "What is the weather in Paris?"}],
+        "tools": _TWO_TOOLS,
+        "tool_choice": tool_choice,
+        "api_base": "http://localhost:12346/v1",
+        "api_key": "fake_api_key",
+    }
+
+    litellm.completion(**request)
+    litellm.completion(**request, **routing)
+
+    direct_body, routed_body = (json.loads(call.request.content) for call in respx_mock.calls)
+    assert routed_body == direct_body
+
+
 @pytest.mark.parametrize("tool_choice", [_ALLOWED_TOOLS_TOOL_CHOICE, _RESPONSES_LAYOUT_ALLOWED_TOOLS_TOOL_CHOICE])
 @pytest.mark.parametrize("model", ["openai/gpt-5.5", "azure/my-gpt-deployment"])
 def test_completion_forwards_allowed_tools_tool_choice_to_openai_compatible_chat(
@@ -6368,6 +6413,18 @@ async def test_mock_acompletion_stream_reports_zero_admission_input_tokens_witho
     assert len(usage_chunks) == 1
     assert _usage_triple(usage_chunks[0]) == (0, usage_chunks[0].completion_tokens, usage_chunks[0].completion_tokens)
     assert _prompt_token_counter_calls(token_counter) == []
+
+
+@pytest.mark.parametrize("prompt", [{"not": "a prompt"}, 7, [], [{"not": "a prompt"}]])
+def test_text_completion_prompt_of_the_wrong_type_is_a_400_naming_prompt(prompt: object):
+    with pytest.raises(litellm.MalformedRequestFieldError, match="'prompt'") as exc_info:
+        litellm.text_completion(
+            model="hosted_vllm/Qwen/Qwen3-0.6B", prompt=prompt, api_base="http://127.0.0.1:9", mock_response="ok"
+        )
+    assert exc_info.value.status_code == 400
+    assert exc_info.value.param == "prompt"
+    assert exc_info.value.model == "hosted_vllm/Qwen/Qwen3-0.6B"
+    assert exc_info.value.llm_provider == "hosted_vllm"
 
 
 def test_mock_text_completion_stream_and_non_stream_report_the_same_zero_admission_usage():

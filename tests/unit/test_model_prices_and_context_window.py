@@ -44,6 +44,8 @@ def prices() -> dict:
         ("databricks/databricks-gemini-nano-banana-2-1", "databricks", "chat"),
         ("azure_ai/MAI-Image-2.7", "azure_ai", "image_generation"),
         ("azure_ai/MAI-Image-2.7-Flash", "azure_ai", "image_generation"),
+        ("mistral/zai-glm-5-4", "mistral", "chat"),
+        ("nebius/zai-org/GLM-5.4", "nebius", "chat"),
     ),
 )
 def test_provider_model_info_resolves_in_its_published_mode(
@@ -58,6 +60,8 @@ def test_provider_model_info_resolves_in_its_published_mode(
     (
         ("openai/Qwen/Qwen3-ASR-1.7B", "audio_transcription", ("/v1/audio/transcriptions", "/v1/chat/completions")),
         ("fireworks_ai/accounts/fireworks/models/rune", "decisions", ("/v1/systemone",)),
+        ("gemini/gemini-4-live", "realtime", ("/v1/realtime",)),
+        ("gemini/gemini-4-live-translate", "realtime", ("/v1/realtime",)),
     ),
 )
 def test_registry_models_resolve_on_their_published_endpoints(
@@ -65,6 +69,21 @@ def test_registry_models_resolve_on_their_published_endpoints(
 ) -> None:
     info: Final = litellm.get_model_info(model)
     assert (info["mode"], info["supported_endpoints"]) == (mode, list(endpoints))
+
+
+def test_gemini_live_translate_bills_only_audio_tokens(local_model_cost_map: None, prices: CostMap) -> None:
+    model: Final = "gemini/gemini-4-live-translate"
+    row: Final = prices[model]
+    usage: Final = Usage(
+        prompt_tokens=10,
+        completion_tokens=15,
+        prompt_tokens_details=PromptTokensDetailsWrapper(audio_tokens=10, text_tokens=0),
+        completion_tokens_details=CompletionTokensDetailsWrapper(audio_tokens=12, text_tokens=3),
+    )
+
+    assert litellm.cost_per_token(model=model, usage_object=usage) == pytest.approx(
+        (10 * row["input_cost_per_audio_token"], 12 * row["output_cost_per_audio_token"])
+    )
 
 
 @pytest.mark.parametrize(
@@ -132,6 +151,7 @@ class _CopilotThinkingCapabilities(BaseModel):
     supports_adaptive_thinking: bool | None = None
     supports_legacy_thinking: bool | None = None
     thinking_always_on: bool | None = None
+    supports_between_tools_thinking: bool | None = None
 
 
 def _copilot_endpoint_rows(path: Path) -> Mapping[str, _CopilotEndpointRow]:
@@ -159,6 +179,7 @@ _THINKING_KEYS: Final[tuple[str, ...]] = (
     "supports_adaptive_thinking",
     "supports_legacy_thinking",
     "thinking_always_on",
+    "supports_between_tools_thinking",
 )
 
 
@@ -341,10 +362,11 @@ def test_zerogpu_rows_have_an_output_limit_that_fits_the_context_window(path: Pa
 
 
 def test_github_copilot_rows_resolve_through_get_model_info() -> None:
-    rows: Final[Mapping[str, _CopilotEndpointRow]] = _copilot_endpoint_rows(PRICES_PATH)
+    loaded: Final = tuple(key for key in _copilot_endpoint_rows(PRICES_PATH) if key in litellm.model_cost)
+    assert loaded
     assert {
-        key: (litellm.get_model_info(key)["mode"], litellm.get_model_info(key)["max_input_tokens"]) for key in rows
-    } == {key: (row.mode, row.max_input_tokens) for key, row in rows.items()}
+        key: (litellm.get_model_info(key)["mode"], litellm.get_model_info(key)["max_input_tokens"]) for key in loaded
+    } == {key: (litellm.model_cost[key]["mode"], litellm.model_cost[key]["max_input_tokens"]) for key in loaded}
 
 
 def test_github_copilot_rows_keep_the_reasoning_flag_their_family_fallback_supplies() -> None:
@@ -635,6 +657,21 @@ def test_perplexity_decider_latest_shares_current_version_metadata(local_model_c
     assert alias is version
 
 
+# Perplexity documents the shared tool interface for all Agent API models (2026-11-30).
+# https://docs.perplexity.ai/docs/cookbook/articles/multi-provider-orchestration/README
+@pytest.mark.parametrize("path", (PRICES_PATH, BACKUP_PRICES_PATH), ids=("main", "backup"))
+def test_perplexity_agent_rows_advertise_web_search_and_function_calling(path: Path) -> None:
+    rows: Final = TypeAdapter(dict[str, JsonValue]).validate_json(path.read_bytes())
+    missing: Final = sorted(
+        key
+        for key, row in rows.items()
+        if isinstance(row, dict)
+        and (row.get("litellm_provider"), row.get("mode")) == ("perplexity", "responses")
+        and not (row.get("supports_web_search") is True and row.get("supports_function_calling") is True)
+    )
+    assert missing == []
+
+
 def _sampling_flags_across_provider_twins(prices: Mapping[str, Mapping[str, object]], key: str) -> frozenset[object]:
     bare: Final = key.split("/")[-1]
     twins: Final = tuple(twin for twin in (bare, f"vertex_ai/{bare}", f"gemini/{bare}") if twin in prices)
@@ -805,6 +842,98 @@ def test_every_bedrock_openai_gpt_row_advertises_xhigh(prices: dict):
         and "xhigh" not in (resolve_supported_reasoning_efforts(entry, deployment_is_mapped=True) or ())
     ]
     assert missing == []
+
+
+GOOGLE_GEMINI_PROVIDERS: Final = frozenset({"gemini", "vertex_ai", "vertex_ai-language-models"})
+GEMINI_MODELS_GOOGLE_DOCUMENTS_NO_LEVELS_FOR: Final = frozenset(
+    {
+        "deep-research-max-preview-04-2026",
+        "deep-research-preview-04-2026",
+        "deep-research-pro-preview-12-2025",
+        "gemini-2.5-computer-use-preview-10-2025",
+        "gemini-3-pro-preview",
+        "gemini-3.1-flash-lite-preview",
+        "gemini-exp-1206",
+        "gemini-flash-latest",
+        "gemini-flash-lite-latest",
+        "gemini-omni-1.1-flash",
+        "gemini-omni-1.1-flash-preview",
+        "gemini-omni-1.2-flash",
+        "gemini-omni-flash-preview",
+        "gemini-pro-latest",
+        "gemini-robotics-er-1.5-preview",
+        "gemini-robotics-er-2-streaming-preview",
+        "gemma-4-26b-a4b-it",
+        "gemma-4-31b-it",
+    }
+)
+GEMINI_BUDGET_LADDER: Final = ("none", "minimal", "low", "medium", "high")
+GEMINI_BUDGET_LADDER_THAT_CANNOT_TURN_THINKING_OFF: Final = ("minimal", "low", "medium", "high")
+GEMINI_LEVEL_LADDER_WITH_MINIMAL: Final = ("none", "minimal", "low", "medium", "high")
+GEMINI_LEVEL_LADDER_WITHOUT_MINIMAL: Final = ("none", "low", "medium", "high")
+GEMINI_LADDERS: Final = MappingProxyType(
+    {
+        "gemini-2.5-flash": GEMINI_BUDGET_LADDER,
+        "gemini-2.5-flash-preview-09-2025": GEMINI_BUDGET_LADDER,
+        "gemini-2.5-flash-lite": GEMINI_BUDGET_LADDER,
+        "gemini-2.5-flash-lite-preview-09-2025": GEMINI_BUDGET_LADDER,
+        "gemini-2.5-pro": GEMINI_BUDGET_LADDER_THAT_CANNOT_TURN_THINKING_OFF,
+        "gemini-3-flash-preview": GEMINI_LEVEL_LADDER_WITH_MINIMAL,
+        "gemini-3.1-flash-lite": GEMINI_LEVEL_LADDER_WITH_MINIMAL,
+        "gemini-3.5-flash": GEMINI_LEVEL_LADDER_WITH_MINIMAL,
+        "gemini-3.5-flash-lite": GEMINI_LEVEL_LADDER_WITH_MINIMAL,
+        "gemini-3.6-flash": GEMINI_LEVEL_LADDER_WITH_MINIMAL,
+        "gemini-robotics-er-2-preview": GEMINI_LEVEL_LADDER_WITH_MINIMAL,
+        "gemini-3.1-pro-preview": GEMINI_LEVEL_LADDER_WITHOUT_MINIMAL,
+        "gemini-3.1-pro-preview-customtools": GEMINI_LEVEL_LADDER_WITHOUT_MINIMAL,
+    }
+)
+
+
+def _google_gemini_chat_reasoning_rows(prices: CostMap) -> Mapping[str, Mapping[str, object]]:
+    return {
+        name: {**entry, "key": name}
+        for name, entry in prices.items()
+        if "gemini" in name
+        and isinstance(entry, dict)
+        and entry.get("litellm_provider") in GOOGLE_GEMINI_PROVIDERS
+        and entry.get("mode") == "chat"
+        and entry.get("supports_reasoning") is True
+    }
+
+
+def test_every_google_gemini_chat_reasoning_row_advertises_its_effort_levels(prices: CostMap) -> None:
+    """A reasoning row with no effort flag resolves to unknown, so /model_group/info reports null
+    for its group. The excluded models are the ones Google's thinking pages give no levels or
+    budget range for (ai.google.dev/gemini-api/docs/thinking and
+    docs.cloud.google.com/vertex-ai/generative-ai/docs/thinking, read 2026-11-30)."""
+    unknown: Final = sorted(
+        name
+        for name, entry in _google_gemini_chat_reasoning_rows(prices).items()
+        if name.split("/")[-1] not in GEMINI_MODELS_GOOGLE_DOCUMENTS_NO_LEVELS_FOR
+        and resolve_supported_reasoning_efforts(entry, deployment_is_mapped=True) is None
+    )
+    assert unknown == []
+
+
+@pytest.mark.parametrize(("model", "ladder"), tuple(GEMINI_LADDERS.items()), ids=tuple(GEMINI_LADDERS))
+def test_google_gemini_rows_advertise_the_ladder_google_documents(
+    prices: CostMap, model: str, ladder: tuple[str, ...]
+) -> None:
+    """Google's thinking pages, read 2026-11-30. Gemini 2.5 takes a thinking budget, and the budget
+    litellm sends for every level from minimal to high sits inside each model's range. Only 2.5 Pro
+    cannot turn thinking off, so it alone leaves out none. Gemini 3 takes a thinking level: the
+    Flash, Flash-Lite and Robotics-ER 2 models take minimal, 3.1 Pro does not, and none goes out as
+    the lowest level the model takes."""
+    rows: Final = {
+        name: entry
+        for name, entry in _google_gemini_chat_reasoning_rows(prices).items()
+        if name.split("/")[-1] == model
+    }
+    assert rows
+    assert {
+        name: resolve_supported_reasoning_efforts(entry, deployment_is_mapped=True) for name, entry in rows.items()
+    } == dict.fromkeys(rows, ladder)
 
 
 def is_active_priced_mistral_chat_row(name: str, entry: Mapping[str, object]) -> bool:

@@ -49,7 +49,7 @@ pub use limiter::{
 };
 pub use logged::{
     LoggedCall, LoggedObject, Resolved, SettledModel, UsageObject, aggregate_only, charged_tokens,
-    reconciled,
+    resolve_reconciled_usage,
 };
 pub use ptu::{Ceiling, Usage, settlement_tokens};
 pub use refusal::{
