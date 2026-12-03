@@ -16,7 +16,7 @@ use litellm_domain::admission::models::{ModelGroupKind, Resolution, ResolvedMode
 use litellm_domain::billing::UsageOrigin;
 use litellm_domain::ids::{ModelGroupId, RequestId};
 use litellm_domain::money::Money;
-use litellm_domain::smart_routing::decision::{Cause, RoutingDecision};
+use litellm_domain::smart_routing::decision::{Cause, ClassifierFailureReason, RoutingDecision};
 use litellm_domain::smart_routing::profile::{RouterKind, RouterProfileConfig};
 use litellm_domain::smart_routing::text::Message;
 use litellm_domain::smart_routing::tiers::TierParams;
@@ -147,6 +147,7 @@ pub struct StrategyDecision {
     pub tier: Option<String>,
     pub classifier_model: Option<String>,
     pub classifier_cost: Option<Money>,
+    pub classifier_failure: Option<ClassifierFailureReason>,
     pub params: TierParams,
     pub affinity_ttl: Option<Duration>,
     pub response_headers: Vec<(String, String)>,
@@ -160,6 +161,7 @@ impl StrategyDecision {
             tier: None,
             classifier_model: None,
             classifier_cost: None,
+            classifier_failure: None,
             params: TierParams::default(),
             affinity_ttl: None,
             response_headers: Vec::new(),
@@ -425,6 +427,7 @@ impl SmartRouting for SmartRuntime {
                     classifier_cost: decided.classifier_cost,
                     savings_baseline_model: None,
                     savings_baseline_deployment_id: None,
+                    classifier_failure: decided.classifier_failure,
                 },
                 target,
                 params: decided.params,

@@ -324,6 +324,7 @@ async fn routed_turn(
         classifier_cost: None,
         savings_baseline_model: None,
         savings_baseline_deployment_id: None,
+        classifier_failure: None,
     })
     .unwrap();
     sqlx::query!(

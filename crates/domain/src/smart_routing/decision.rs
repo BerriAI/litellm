@@ -55,6 +55,9 @@ pub struct RoutingDecision {
     pub classifier_cost: Option<Money>,
     pub savings_baseline_model: Option<String>,
     pub savings_baseline_deployment_id: Option<DeploymentId>,
+    /// Why the classifier gave no answer, when it did not (user ruling 2026-12-03: recorded here, no column).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub classifier_failure: Option<ClassifierFailureReason>,
 }
 
 /// Why a router's classifier did not decide (§8.24.1).
@@ -63,6 +66,9 @@ pub struct RoutingDecision {
 pub enum ClassifierFailureReason {
     Timeout,
     ClassifierError,
+    BreakerOpen,
+    BudgetDenied,
+    Cancelled,
 }
 
 persisted_names!(Cause, name, {
