@@ -71,6 +71,20 @@ impl BreakerState {
         }
     }
 
+    /// Hands a probe back when its call ended without saying anything about the classifier (the
+    /// request was cancelled): the breaker returns to cooling down with the cooldown already over,
+    /// so the next caller becomes the probe. A closed breaker, a stale permit and an open one change
+    /// nothing.
+    pub fn release(&self, permit: Permit) -> BreakerState {
+        if permit.generation != self.generation || self.health != HealthState::Probing {
+            return *self;
+        }
+        BreakerState {
+            health: HealthState::CoolingDown { until_ms: 0 },
+            generation: self.generation,
+        }
+    }
+
     /// Opens on a timeout while closed, reopens when the probe fails (timeout or not); a stale
     /// permit, a non-timeout failure while closed and a failure while open change nothing. Each
     /// opening starts a new generation.

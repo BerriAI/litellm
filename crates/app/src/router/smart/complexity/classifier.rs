@@ -183,7 +183,8 @@ impl Classifiers {
 
     /// One classifier call under its breaker. A breaker store that cannot be read counts the
     /// breaker closed, with a warning: a store outage never takes the classifier away. A cancelled
-    /// request is recorded as a failure that is not a timeout, which releases a probe permit.
+    /// request says nothing about the classifier: its permit is released, which hands a probe back
+    /// without closing or reopening the breaker.
     pub async fn call(
         &self,
         breaker: Option<&BreakerSetting>,
@@ -216,6 +217,7 @@ impl Classifiers {
         if let Some(permit) = permit {
             let recorded = match &result {
                 Ok(_) => self.breakers.record_success(&setting.key, permit).await,
+                Err(SubCallError::Cancelled) => self.breakers.release(&setting.key, permit).await,
                 Err(error) => {
                     let is_timeout = matches!(error, SubCallError::Timeout);
                     self.breakers

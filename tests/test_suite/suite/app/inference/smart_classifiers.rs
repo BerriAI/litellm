@@ -10,7 +10,8 @@ use std::sync::{Arc, Mutex, PoisonError};
 use futures_util::future::BoxFuture;
 use litellm_app::router::smart::complexity::ComplexityStrategy;
 use litellm_app::router::smart::complexity::classifier::{
-    ClassifierCaller, ClassifierReply, ClassifierRequest, Classifiers,
+    BreakerSetting, ClassifierCaller, ClassifierFailure, ClassifierReply, ClassifierRequest,
+    Classifiers,
 };
 use litellm_app::router::smart::hook::{SmartRuntime, SmartStrategy};
 use litellm_app::subcall::{SubCallError, SubCallParent};
@@ -115,6 +116,14 @@ impl ClassifierBreakers for DownBreakers {
         _: bool,
         _: u64,
         _: u64,
+    ) -> BoxFuture<'a, Result<(), SmartStateError>> {
+        Box::pin(std::future::ready(Err(SmartStateError::Unavailable)))
+    }
+
+    fn release<'a>(
+        &'a self,
+        _: &'a BreakerKey,
+        _: litellm_domain::smart_routing::complexity::breaker::Permit,
     ) -> BoxFuture<'a, Result<(), SmartStateError>> {
         Box::pin(std::future::ready(Err(SmartStateError::Unavailable)))
     }
@@ -520,6 +529,172 @@ async fn classifier_subcall_is_booked_as_router_classifier_with_one_attempt() {
         .unwrap()
         .n;
         assert_eq!(booked, 1, "one attempt, never retried");
+        rig.close().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn budget_denied_classifier_is_a_classifier_failure() {
+    bounded(async {
+        let caller = Scripted::new(Box::new(|_| {
+            Err(SubCallError::BudgetDenied(
+                litellm_app::admission::AdmissionFailure::NotReady,
+            ))
+        }));
+        let (classifiers, _redis) = classifiers("cx_budget_denied", &caller).await;
+        let rig = open(
+            "inf_cx_budget_denied",
+            profile(json!({ "classifier_type": "llm", "classifier_fallback": "heuristic" })),
+            Some(classifiers),
+        )
+        .await;
+
+        let routed = rig.call(ask(SIMPLE_WITH_SIGNAL), &[]).await.unwrap();
+
+        assert_eq!(
+            routed.headers.model_group, "cheap",
+            "the parent request is served"
+        );
+        let decided = decision(&rig).await;
+        assert_eq!(decided["cause"], "classifier_fallback");
+        assert_eq!(decided["classifier_failure"], "budget_denied");
+        rig.close().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn unused_classifier_attached_slot_settles_not_invoked() {
+    bounded(async {
+        let caller = Scripted::answering(r#"{"tier": "COMPLEX"}"#);
+        let (classifiers, _redis) = classifiers("cx_unused", &caller).await;
+        let rig = open(
+            "inf_cx_unused",
+            profile(json!({
+                "classifier_type": "heuristic_first",
+                "heuristic_first_max_tier": "MEDIUM"
+            })),
+            Some(classifiers),
+        )
+        .await;
+
+        rig.call(ask(SIMPLE_WITH_SIGNAL), &[]).await.unwrap();
+
+        assert_eq!(caller.calls(), 0);
+        let booked = sqlx::query!(
+            r#"SELECT count(*) AS "n!" FROM spend_events WHERE origin = 'router_classifier'"#
+        )
+        .fetch_one(rig.pg())
+        .await
+        .unwrap()
+        .n;
+        assert_eq!(booked, 0, "a classifier that was not asked books nothing");
+        assert_eq!(rig.stack.in_state("reserved").await, 0);
+        assert_eq!(rig.stack.in_state("dispatched").await, 0);
+        rig.close().await;
+    })
+    .await;
+}
+
+fn classifier_request() -> ClassifierRequest {
+    ClassifierRequest {
+        group: "chat".to_owned(),
+        system: "classify".to_owned(),
+        user: json!("hello"),
+        response_format: None,
+        max_tokens: Some(16),
+        reasoning_effort: None,
+        timeout: std::time::Duration::from_secs(30),
+    }
+}
+
+fn breaker_key() -> BreakerKey {
+    BreakerKey {
+        org: "org".to_owned(),
+        profile: "profile".to_owned(),
+        classifier_group: "chat".to_owned(),
+    }
+}
+
+#[tokio::test]
+async fn classifier_subcall_never_retries() {
+    bounded(async {
+        let rig = crate::app::subcall::stocked("cx_no_retry", Setup::default()).await;
+        let parent = crate::app::subcall::parent_of(
+            &rig,
+            litellm_domain::billing::UsageOrigin::RouterClassifier,
+        )
+        .await;
+        *rig.stub.fail.lock().unwrap() = Some(crate::app::subcall::server_failure());
+        let redis = TestRedis::new("cx_no_retry_breaker").unwrap();
+        let breaker = RedisSmartBreaker::new(connect(&redis).await, KeySpace::new(redis.prefix()));
+        let classifiers = Classifiers::new(
+            Arc::new(crate::app::subcall::runner(&rig)),
+            Arc::new(breaker),
+        );
+
+        let outcome = classifiers.call(None, &parent, &classifier_request()).await;
+
+        assert_eq!(outcome, Err(ClassifierFailure::Error));
+        assert_eq!(
+            rig.stub.calls.load(Ordering::SeqCst),
+            1,
+            "one attempt, no retry and no fallback"
+        );
+        rig.close().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn parent_cancel_cancels_the_classifier_call() {
+    bounded(async {
+        let rig = crate::app::subcall::stocked("cx_cancel", Setup::default()).await;
+        let parent = crate::app::subcall::parent_of(
+            &rig,
+            litellm_domain::billing::UsageOrigin::RouterClassifier,
+        )
+        .await;
+        let redis = TestRedis::new("cx_cancel_breaker").unwrap();
+        let breaker = Arc::new(RedisSmartBreaker::new(
+            connect(&redis).await,
+            KeySpace::new(redis.prefix()),
+        ));
+        let key = breaker_key();
+        let permit = breaker.acquire(&key, 0).await.unwrap().unwrap();
+        breaker
+            .record_failure(&key, permit, true, 1_000, 30_000)
+            .await
+            .unwrap();
+        let classifiers = Classifiers::new(
+            Arc::new(crate::app::subcall::runner(&rig)),
+            Arc::clone(&breaker) as Arc<dyn ClassifierBreakers>,
+        )
+        .with_clock(|| 40_000);
+        let setting = BreakerSetting {
+            key: key.clone(),
+            cooldown_ms: 30_000,
+        };
+        rig.pause_next_call();
+
+        let request = classifier_request();
+        let call = classifiers.call(Some(&setting), &parent, &request);
+        tokio::pin!(call);
+        tokio::select! {
+            _ = &mut call => panic!("the paused call cannot finish"),
+            () = rig.call_entered() => {}
+        }
+        parent.cancel.cancel();
+        let outcome = call.await;
+
+        assert_eq!(outcome, Err(ClassifierFailure::Cancelled));
+        rig.release_call();
+        crate::app::subcall::drained(&rig).await;
+        assert!(
+            breaker.acquire(&key, 40_001).await.unwrap().is_some(),
+            "a cancelled probe is handed back, not counted as a failure of the classifier"
+        );
         rig.close().await;
     })
     .await;

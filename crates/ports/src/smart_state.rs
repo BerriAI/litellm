@@ -80,4 +80,12 @@ pub trait ClassifierBreakers: Send + Sync {
         now_ms: u64,
         cooldown_ms: u64,
     ) -> BoxFuture<'a, Result<(), SmartStateError>>;
+
+    /// Hands a probe back when its call was cancelled: the cancellation says nothing about the
+    /// classifier, so it neither closes nor reopens the breaker.
+    fn release<'a>(
+        &'a self,
+        key: &'a BreakerKey,
+        permit: Permit,
+    ) -> BoxFuture<'a, Result<(), SmartStateError>>;
 }
