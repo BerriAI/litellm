@@ -132,7 +132,12 @@ class SpeechToCompletionBridgeTransformationHandler:
         return audio
 
     def _speech_style(
-        self, model: str, custom_llm_provider: str, instructions: object, drop_params: bool
+        self,
+        model: str,
+        custom_llm_provider: str,
+        instructions: object,
+        voice: str | Mapping[str, object] | None,
+        drop_params: bool,
     ) -> str | None:
         import litellm
 
@@ -140,7 +145,8 @@ class SpeechToCompletionBridgeTransformationHandler:
         if instructions is None or instructions == "" or not self._is_gemini_tts_model(tts_model):
             return None
         from litellm.exceptions import UnsupportedParamsError
-        from litellm.llms.vertex_ai.common_utils import gemini_follows_speech_style
+        from litellm.llms.vertex_ai.common_utils import gemini_takes_speech_metadata
+        from litellm.llms.vertex_ai.gemini.vertex_and_google_ai_studio_gemini import mapped_gemini_speech_config
 
         if not isinstance(instructions, str):
             if drop_params:
@@ -150,14 +156,18 @@ class SpeechToCompletionBridgeTransformationHandler:
                 model=model,
                 llm_provider=custom_llm_provider,
             )
+        multi_speaker: Final = isinstance(voice, Mapping) and "multiSpeakerVoiceConfig" in mapped_gemini_speech_config(
+            voice
+        )
         catalog_provider: Final = "gemini" if custom_llm_provider == "gemini" else "vertex_ai"
-        if gemini_follows_speech_style(tts_model, catalog_provider):
+        if not multi_speaker and gemini_takes_speech_metadata(tts_model, catalog_provider):
             return instructions
         if drop_params:
             return None
         raise UnsupportedParamsError(
             message=(
-                f"{model} on {custom_llm_provider} does not support instructions. "
+                f"{model} on {custom_llm_provider} does not support instructions"
+                f"{' with a multi-speaker voice' if multi_speaker else ''}. "
                 "Remove them, or set drop_params to ignore them."
             ),
             model=model,
@@ -189,7 +199,9 @@ class SpeechToCompletionBridgeTransformationHandler:
     ) -> dict[str, object]:
         self._validate_response_format(model, custom_llm_provider, optional_params)
         drop_params: Final = drops_unsupported_params(litellm_params.get("drop_params"))
-        style: Final = self._speech_style(model, custom_llm_provider, optional_params.get("instructions"), drop_params)
+        style: Final = self._speech_style(
+            model, custom_llm_provider, optional_params.get("instructions"), voice, drop_params
+        )
         return_kwargs: Final = {
             "model": model,
             "messages": [self._user_message(input, style)],

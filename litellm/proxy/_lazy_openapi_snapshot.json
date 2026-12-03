@@ -51035,6 +51035,10 @@
         },
         "ChatCompletionSpeechMetadata": {
           "properties": {
+            "speaker": {
+              "title": "Speaker",
+              "type": "string"
+            },
             "style": {
               "title": "Style",
               "type": "string"

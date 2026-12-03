@@ -18,7 +18,7 @@ from typing_extensions import NotRequired, ReadOnly, TypedDict
 
 import litellm
 from litellm._logging import verbose_logger
-from litellm.exceptions import BadRequestError
+from litellm.exceptions import BadRequestError, UnsupportedParamsError
 from litellm.litellm_core_utils.asyncify import asyncify
 from litellm.litellm_core_utils.core_helpers import (
     as_object_list,
@@ -86,8 +86,8 @@ from litellm.types.utils import LlmProviders
 from ..common_utils import (
     check_text_in_content,
     gemini_fetches_url_itself,
-    gemini_follows_speech_style,
     gemini_media_capability,
+    gemini_takes_speech_metadata,
     gemini_video_metadata_from_openai,
     get_supports_response_schema,
     get_supports_system_message,
@@ -1100,16 +1100,43 @@ def _is_blank_user_message(message: AllMessageValues) -> bool:
     return fields is not None and is_blank_content(fields.get("content"))
 
 
+def _speech_metadata(value: object) -> SpeechMetadataType | None:
+    fields: Final = as_str_mapping(value)
+    if fields is None or not fields.keys() <= {"style", "speaker"}:
+        return None
+    style: Final = fields.get("style")
+    speaker: Final = fields.get("speaker")
+    if not isinstance(style, str | None) or not isinstance(speaker, str | None):
+        return None
+    if style and speaker:
+        return SpeechMetadataType(style=style, speaker=speaker)
+    if speaker:
+        return SpeechMetadataType(speaker=speaker)
+    return SpeechMetadataType(style=style) if style else SpeechMetadataType()
+
+
 def _gemini_user_text_part(
-    element: ChatCompletionTextObject, model: str | None, custom_llm_provider: str | None
+    element: ChatCompletionTextObject, model: str | None, custom_llm_provider: str | None, drop_params: bool
 ) -> PartType:
-    speech_metadata: Final = element.get("speech_metadata")
-    style: Final = speech_metadata.get("style") if isinstance(speech_metadata, Mapping) else None
-    if not isinstance(style, str) or not style or model is None:
-        return PartType(text=element["text"])
-    if not gemini_follows_speech_style(model, custom_llm_provider):
-        return PartType(text=element["text"])
-    return PartType(text=element["text"], speechMetadata=SpeechMetadataType(style=style))
+    text_part: Final = PartType(text=element["text"])
+    if element.get("speech_metadata") is None or model is None:
+        return text_part
+    metadata: Final = _speech_metadata(element.get("speech_metadata"))
+    if metadata is not None and not metadata:
+        return text_part
+    if metadata is not None and gemini_takes_speech_metadata(model, custom_llm_provider):
+        return PartType(text=element["text"], speechMetadata=metadata)
+    if drop_params:
+        return text_part
+    raise UnsupportedParamsError(
+        message=(
+            f"{model} does not support speech_metadata. Remove it, or set drop_params to ignore it."
+            if metadata is not None
+            else "speech_metadata takes only string style and speaker fields. Fix it, or set drop_params to ignore it."
+        ),
+        model=model,
+        llm_provider=custom_llm_provider,
+    )
 
 
 def _gemini_blank_last_user_turn(
@@ -1170,7 +1197,7 @@ def gemini_convert_messages_with_history(
                     for element_idx, element in enumerate(_message_content):
                         if element["type"] == "text" and "text" in element and len(element["text"]) > 0:
                             element = cast(ChatCompletionTextObject, element)
-                            _part = _gemini_user_text_part(element, model, custom_llm_provider)
+                            _part = _gemini_user_text_part(element, model, custom_llm_provider, drop_params)
                             _parts.append(_part)
                         elif (
                             media_part := _gemini_history_media_part(
