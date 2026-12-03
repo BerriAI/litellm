@@ -84,6 +84,12 @@ impl InvokeRequestSettings {
         BEDROCK_INVOKE_ALLOWED_TOP_LEVEL_FIELDS.contains(&field)
             || self.extra_allowed_top_level_fields.contains(&field)
     }
+
+    fn forwards_context_management_edit(&self, edit: &str) -> bool {
+        self.context_management_edits
+            .iter()
+            .any(|(forwarded, _)| *forwarded == edit)
+    }
 }
 
 const ADAPTIVE_THINKING_KEYS: [&str; 3] = ["type", "display", "block_binding"];
@@ -417,6 +423,51 @@ fn ensure_thinking_for_clear_thinking_context_management(
     Ok(true)
 }
 
+/// Port of Python's `BedrockMantleAnthropicMessagesConfig._adds_thinking_back_for_clear_thinking`.
+fn adds_thinking_back_for_clear_thinking(
+    request: &MessagesRequest,
+    context: &MessagesTransformContext,
+) -> Result<bool, Error> {
+    let context_management =
+        serde_json::to_value(&request.params.context_management).map_err(|error| {
+            Error::InvalidRequest(ErrorDetail::failed(
+                "Bedrock clear_thinking add-back check",
+                error,
+            ))
+        })?;
+    let max_tokens = match &request.params.max_tokens {
+        Some(Recognized::Known(max_tokens)) => Value::from(*max_tokens),
+        Some(Recognized::Unrecognized(max_tokens)) => max_tokens.clone(),
+        None => Value::Null,
+    };
+    let mut trial: Body = [
+        ("context_management".to_owned(), context_management),
+        ("max_tokens".to_owned(), max_tokens),
+    ]
+    .into_iter()
+    .collect();
+    ensure_thinking_for_clear_thinking_context_management(
+        &mut trial,
+        &request.model,
+        &context.thinking.capabilities,
+        &context.thinking.budgets,
+        false,
+    )
+}
+
+fn clear_thinking_edit_context(
+    request: &MessagesRequest,
+    context: &MessagesTransformContext,
+    settings: &InvokeRequestSettings,
+) -> Result<MessagesTransformContext, Error> {
+    if settings.forwards_context_management_edit(CLEAR_THINKING_EDIT)
+        && !adds_thinking_back_for_clear_thinking(request, context)?
+    {
+        return Ok(*context);
+    }
+    Ok(context.keeping_clear_thinking_edits())
+}
+
 /// Port of Python's `_remove_ttl_from_cache_control._sanitize_cache_control`.
 fn sanitize_cache_control(cache_control: &mut Value, supports_ttl: bool) {
     let Value::Object(cache_control) = cache_control else {
@@ -551,8 +602,9 @@ pub(crate) fn transform_anthropic_messages_request(
         serde_json::to_value(&request.params.thinking).ok().as_ref(),
     );
     let request = clamp_adaptive_reasoning_effort_for_bedrock(request, capabilities)?;
+    let edit_context = clear_thinking_edit_context(&request, context, settings)?;
     let request = normalize_system_role_messages(
-        transform_messages_request(request, &context.keeping_clear_thinking_edits())?,
+        transform_messages_request(request, &edit_context)?,
         capabilities.supports_mid_conversation_system,
         context.drops_unsupported_params,
         settings.custom_llm_provider,

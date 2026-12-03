@@ -1677,6 +1677,64 @@ mod tests {
     }
 
     #[rstest]
+    #[case::thinking_cannot_come_back_without_drop_params(
+        "anthropic.claude-haiku-4-5",
+        2048,
+        false,
+        true,
+        None
+    )]
+    #[case::thinking_cannot_come_back_with_drop_params(
+        "anthropic.claude-haiku-4-5",
+        2048,
+        true,
+        false,
+        None
+    )]
+    #[case::thinking_comes_back("anthropic.claude-opus-4-5", 2048, true, true, Some(json!({"type": "enabled", "budget_tokens": 1024})))]
+    #[case::max_tokens_leave_no_room_for_thinking(
+        "anthropic.claude-opus-4-5",
+        1024,
+        true,
+        false,
+        None
+    )]
+    fn effort_none_keeps_the_sent_clear_thinking_edit_only_when_thinking_can_come_back(
+        #[case] model: &str,
+        #[case] max_tokens: u64,
+        #[case] drop_params: bool,
+        #[case] keeps_edit: bool,
+        #[case] thinking: Option<Value>,
+    ) {
+        let request: MessagesRequest = serde_json::from_value(request(
+            model,
+            json!({
+                "max_tokens": max_tokens,
+                "reasoning_effort": "none",
+                "context_management": {"edits": [{"type": "clear_thinking_20251015"}]},
+            }),
+        ))
+        .unwrap();
+        let context = MessagesTransformContext::new(
+            MessagesModelCapabilities {
+                supports_reasoning: true,
+                ..MessagesModelCapabilities::default()
+            },
+            drop_params,
+        );
+        let (request, _) = BEDROCK_MANTLE_MESSAGES_CONFIG
+            .finalize_request(request, vec![], &context)
+            .unwrap();
+        let body =
+            BEDROCK_MANTLE_MESSAGES_CONFIG.wire_body(serde_json::to_value(&request).unwrap());
+        let edits = body.pointer("/context_management/edits").cloned();
+        assert_eq!(
+            (edits.is_some(), body.get("thinking").cloned()),
+            (keeps_edit, thinking)
+        );
+    }
+
+    #[rstest]
     #[case::bedrock_mantle(&BEDROCK_MANTLE_MESSAGES_CONFIG, true)]
     #[case::bedrock_mantle_route(&BEDROCK_MANTLE_ROUTE_MESSAGES_CONFIG, true)]
     #[case::bedrock_invoke(&crate::bedrock::messages::invoke::transformation::BEDROCK_INVOKE_MESSAGES_CONFIG, false)]
