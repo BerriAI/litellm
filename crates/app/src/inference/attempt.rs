@@ -1417,6 +1417,7 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
                 served_group: served,
                 deployment: deployment.id,
                 authorized_groups: path.to_vec(),
+                router_group: f.smart.as_ref().map(|state| state.router.id),
             },
             usage: usage.clone(),
             body: reusable.clone(),

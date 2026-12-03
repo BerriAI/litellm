@@ -1452,7 +1452,10 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
         .filter(|(_, groups)| !groups.is_empty())
         .map(|(name, groups)| (name.to_owned(), groups.clone()))
         .collect();
-        keyed_controls(&f.controls, fallbacks)
+        crate::cache::KeyedControls {
+            router_group: f.smart.as_ref().map(|state| state.router.id),
+            ..keyed_controls(&f.controls, fallbacks)
+        }
     }
 
     /// The value of the request attributes a plugin may shape its result with (`user`,
