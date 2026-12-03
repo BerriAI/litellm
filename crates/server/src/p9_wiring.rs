@@ -1838,6 +1838,10 @@ pub(crate) struct SmartRoutingParts<'a> {
     /// Embeds through the pipeline the routing is part of, so it is bound after construction.
     pub(crate) embedder:
         litellm_app::plugins::runtime::Late<dyn litellm_app::router::smart::Embedder>,
+    /// Asks the classifier models through the same pipeline, bound after construction.
+    pub(crate) classifier: litellm_app::plugins::runtime::Late<
+        dyn litellm_app::router::smart::complexity::classifier::ClassifierCaller,
+    >,
 }
 
 /// Step 0 of the pipeline (design §8.24.1): one strategy per profile kind. With
@@ -1846,6 +1850,7 @@ pub(crate) fn smart_routing(
     parts: SmartRoutingParts<'_>,
 ) -> Arc<dyn litellm_app::router::smart::hook::SmartRouting> {
     use litellm_app::router::smart::adaptive::AdaptiveStrategy;
+    use litellm_app::router::smart::complexity::classifier::Classifiers;
     use litellm_app::router::smart::complexity::ComplexityStrategy;
     use litellm_app::router::smart::hook::{NoSmartRouting, SmartRuntime, SmartStrategy};
     use litellm_app::router::smart::quality::QualityStrategy;
@@ -1857,6 +1862,7 @@ pub(crate) fn smart_routing(
         redis,
         keys,
         embedder,
+        classifier,
     } = parts;
     if !cfg.routing.smart_enabled {
         return Arc::new(NoSmartRouting);
@@ -1881,7 +1887,17 @@ pub(crate) fn smart_routing(
             cfg.smart_routing.adaptive_cells_refresh,
         )),
     );
-    strategies.insert(RouterKind::Complexity, Arc::new(ComplexityStrategy::new()));
+    let classifiers = Classifiers::new(
+        Arc::new(classifier),
+        Arc::new(litellm_infra_redis::RedisSmartBreaker::new(
+            redis.clone(),
+            keys.clone(),
+        )),
+    );
+    strategies.insert(
+        RouterKind::Complexity,
+        Arc::new(ComplexityStrategy::new().with_classifiers(classifiers)),
+    );
     match QualityStrategy::new() {
         Ok(strategy) => {
             strategies.insert(RouterKind::Quality, Arc::new(strategy));
