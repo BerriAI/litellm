@@ -1,4 +1,7 @@
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::{
+    collections::HashMap,
+    sync::atomic::{AtomicUsize, Ordering},
+};
 
 use litellm_callbacks::{BudgetReservation, ReservationEntry};
 use litellm_python_compat::repr::float_repr;
@@ -444,6 +447,57 @@ pub(crate) fn settled_cost(reset_at: Option<Moment>, now: &Moment, actual: f64) 
         Some(reset_at) if reset_at <= *now => 0.0,
         _ => actual,
     }
+}
+
+/// What settling each held entry on `actual` would add to its counter, by counter key in entry
+/// order: [`held_adjustment`]'s adjustment, negative where the settlement releases part of the
+/// hold. A window reset that does not parse counts as not reset, so the entry settles at the
+/// actual cost, the most it can. `None` for a key with an entry whose applied adjustment Python
+/// could not read, which leaves what the key still owes unknown. An entry without a usable
+/// counter key names no counter and is skipped, as the settlement's held counters skip it.
+pub(crate) fn entry_adjustments(
+    reservation: &BudgetReservation,
+    window_resets: &[Option<String>],
+    actual: f64,
+    now: &Moment,
+) -> HashMap<String, Option<Vec<f64>>> {
+    let default_reserved_cost = reservation.reserved_cost.unwrap_or(0.0);
+    let mut adjustments: HashMap<String, Option<Vec<f64>>> = HashMap::new();
+    let entries = reservation.entries.as_deref().unwrap_or_default();
+    for (index, entry) in entries.iter().enumerate() {
+        let Some(entry) = entry else { continue };
+        let names = entry.rejected.as_deref();
+        let Some(counter_key) = entry.counter_key.as_ref() else {
+            continue;
+        };
+        if is_rejected(names, "counter_key") {
+            continue;
+        }
+        let reset = window_resets
+            .get(index)
+            .and_then(Option::as_deref)
+            .and_then(|reset| window::parse_reset(reset).ok().flatten());
+        let reserved_cost = match entry.reserved_cost {
+            Some(cost) if !is_rejected(names, "reserved_cost") => cost,
+            _ => default_reserved_cost,
+        };
+        let adjustment = (!is_rejected(names, "applied_adjustment")).then(|| {
+            settled_cost(reset, now, actual)
+                - reserved_cost
+                - entry.applied_adjustment.unwrap_or(0.0)
+        });
+        let key_adjustments = adjustments
+            .entry(counter_key.clone())
+            .or_insert_with(|| Some(Vec::new()));
+        *key_adjustments = key_adjustments
+            .take()
+            .zip(adjustment)
+            .map(|(mut known, adjustment)| {
+                known.push(adjustment);
+                known
+            });
+    }
+    adjustments
 }
 
 fn held_adjustment(
@@ -968,6 +1022,63 @@ mod tests {
 
     fn held(entries: serde_json::Value) -> BudgetReservation {
         serde_json::from_value(json!({"reserved_cost": 2.0, "entries": entries})).unwrap()
+    }
+
+    #[rstest]
+    #[case::actual_below_the_hold(json!([{"counter_key": KEY, "reserved_cost": 2.0}]), None, 0.5, Some(vec![-1.5]))]
+    #[case::actual_equal_to_the_hold(json!([{"counter_key": KEY, "reserved_cost": 2.0}]), None, 2.0, Some(vec![0.0]))]
+    #[case::actual_above_the_hold(json!([{"counter_key": KEY, "reserved_cost": 2.0}]), None, 3.5, Some(vec![1.5]))]
+    #[case::the_reservation_wide_hold(json!([{"counter_key": KEY}]), None, 3.5, Some(vec![1.5]))]
+    #[case::an_earlier_adjustment(
+        json!([{"counter_key": KEY, "reserved_cost": 2.0, "applied_adjustment": 0.5}]),
+        None,
+        3.5,
+        Some(vec![1.0])
+    )]
+    #[case::each_entry_on_a_key_with_its_own_hold(
+        json!([{"counter_key": KEY, "reserved_cost": 2.0}, {"counter_key": KEY, "reserved_cost": 1.0}]),
+        None,
+        3.5,
+        Some(vec![1.5, 2.5])
+    )]
+    #[case::a_window_reset_before_settlement(
+        json!([{"counter_key": KEY, "reserved_cost": 2.0}]),
+        Some("2025-11-13T11:00:00+00:00"),
+        3.5,
+        Some(vec![-2.0])
+    )]
+    #[case::an_offset_naive_window_reset_settles_at_the_actual_cost(
+        json!([{"counter_key": KEY, "reserved_cost": 2.0}]),
+        Some("2025-11-13T11:00:00"),
+        3.5,
+        Some(vec![1.5])
+    )]
+    #[case::next_to_an_entry_that_is_not_a_mapping(
+        json!([{"counter_key": KEY, "reserved_cost": 2.0}, null]),
+        None,
+        3.5,
+        Some(vec![1.5])
+    )]
+    #[case::an_applied_adjustment_python_cannot_read(
+        json!([{"counter_key": KEY, "rejected": ["applied_adjustment"]}]),
+        None,
+        3.5,
+        None
+    )]
+    fn each_held_entry_adjusts_its_counter_by_its_settled_cost_less_its_hold(
+        #[case] entries: serde_json::Value,
+        #[case] reset: Option<&str>,
+        #[case] actual: f64,
+        #[case] expected: Option<Vec<f64>>,
+    ) {
+        let adjustments = entry_adjustments(
+            &held(entries),
+            &[reset.map(str::to_owned)],
+            actual,
+            &Moment::from_unix_micros(NOW),
+        );
+
+        assert_eq!(adjustments.get(KEY), Some(&expected));
     }
 
     #[rstest]

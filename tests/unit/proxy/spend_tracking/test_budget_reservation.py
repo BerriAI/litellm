@@ -34,6 +34,7 @@ from litellm.proxy.spend_tracking.budget_reservation import (
     DEFAULT_MAX_OUTPUT_TOKENS_FALLBACK,
     _get_budget_counters,
     _get_team_member_budget_counter,
+    counter_settlement_adjustments,
     input_cost_for_cost_info,
     max_cost_for_cost_info,
     count_request_input_tokens,
@@ -3065,3 +3066,59 @@ def test_expired_customer_daily_window_follows_local_midnight(duration: str, now
 
     assert counter.window_start == datetime.fromisoformat(start)
     assert counter.reset_at == datetime.fromisoformat(end)
+
+
+_SETTLED_KEY: Final = "spend:key:hashed"
+
+
+@pytest.mark.parametrize(
+    ("entries", "actual_cost", "expected"),
+    [
+        pytest.param([{"counter_key": _SETTLED_KEY, "reserved_cost": 2.0}], 0.5, (-1.5,), id="actual_below_the_hold"),
+        pytest.param([{"counter_key": _SETTLED_KEY, "reserved_cost": 2.0}], 2.0, (0.0,), id="actual_equal_to_the_hold"),
+        pytest.param([{"counter_key": _SETTLED_KEY, "reserved_cost": 2.0}], 3.5, (1.5,), id="actual_above_the_hold"),
+        pytest.param([{"counter_key": _SETTLED_KEY}], 3.5, (1.5,), id="the_reservation_wide_hold"),
+        pytest.param(
+            [{"counter_key": _SETTLED_KEY, "reserved_cost": 2.0, "applied_adjustment": 0.5}],
+            3.5,
+            (1.0,),
+            id="an_earlier_adjustment",
+        ),
+        pytest.param(
+            [{"counter_key": _SETTLED_KEY, "reserved_cost": 2.0}, {"counter_key": _SETTLED_KEY, "reserved_cost": 1.0}],
+            3.5,
+            (1.5, 2.5),
+            id="each_entry_on_a_key_with_its_own_hold",
+        ),
+        pytest.param(
+            [{"counter_key": _SETTLED_KEY, "reserved_cost": 2.0, "window_reset_at": "2020-01-01T00:00:00+00:00"}],
+            3.5,
+            (-2.0,),
+            id="a_window_reset_before_settlement",
+        ),
+        pytest.param(
+            [{"counter_key": _SETTLED_KEY, "reserved_cost": 2.0, "window_reset_at": "2020-01-01T00:00:00"}],
+            3.5,
+            (1.5,),
+            id="an_offset_naive_window_reset_settles_at_the_actual_cost",
+        ),
+        pytest.param(
+            [{"counter_key": _SETTLED_KEY, "reserved_cost": 2.0}, "not-a-mapping"],
+            3.5,
+            (1.5,),
+            id="next_to_an_entry_that_is_not_a_mapping",
+        ),
+        pytest.param(
+            [{"counter_key": _SETTLED_KEY, "reserved_cost": 2.0, "applied_adjustment": "not-a-number"}],
+            3.5,
+            None,
+            id="an_applied_adjustment_float_refuses",
+        ),
+    ],
+)
+def test_each_held_entry_adjusts_its_counter_by_its_settled_cost_less_its_hold(
+    entries: list[object], actual_cost: float, expected: tuple[float, ...] | None
+) -> None:
+    adjustments: Final = counter_settlement_adjustments({"reserved_cost": 2.0, "entries": entries}, actual_cost)
+
+    assert dict(adjustments) == {_SETTLED_KEY: expected}

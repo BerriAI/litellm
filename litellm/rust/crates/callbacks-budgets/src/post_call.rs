@@ -8,6 +8,8 @@
 //! on the reservation and it is finalized. A finalized reservation is left alone. A charged call
 //! settles its reservation in the counter step instead ([`crate::charge_counters`]).
 
+use std::collections::HashSet;
+
 use litellm_callbacks::{BudgetReservation, Host};
 use litellm_redis_store::{
     Number,
@@ -73,8 +75,15 @@ pub async fn release(
         &Moment::now(),
     )
     .await?;
-    if let Err(error) =
-        reseed_reserved(store, host, &held_counters(reservation), &settled.reseed).await
+    let mut charged = HashSet::new();
+    if let Err(error) = reseed_reserved(
+        store,
+        host,
+        &held_counters(reservation),
+        &settled.reseed,
+        &mut charged,
+    )
+    .await
     {
         tracing::debug!(%error, "Unable to reseed a cold reserved counter on release");
     }

@@ -33,7 +33,7 @@ const START: &str = "2026-11-01T00:00:00+00:00";
 
 /// What the proxy answers the step with: stored spend by counter (a window by
 /// `label:entity:duration`), cached auth spend by cache key, budget windows by cache key, and the
-/// host calls it raises on.
+/// host calls it raises on, always or on their next call only.
 #[derive(Clone, Default)]
 struct Proxy {
     stored: HashMap<String, f64>,
@@ -41,11 +41,12 @@ struct Proxy {
     windows: HashMap<String, Vec<(String, Option<String>)>>,
     stored_windows: HashMap<String, Vec<(String, Option<String>)>>,
     failing: HashSet<&'static str>,
+    failing_once: Arc<Mutex<HashSet<&'static str>>>,
 }
 
 impl Proxy {
     fn respond(&self, call: &str, request: &Value) -> Result<Value, String> {
-        if self.failing.contains(call) {
+        if self.failing.contains(call) || self.failing_once.lock().unwrap().remove(call) {
             return Err(format!("{call} is down"));
         }
         Ok(match call {
@@ -842,23 +843,33 @@ async fn held_in_redis(server: &RedisServer, key: &str) -> Option<f64> {
         .map(|spend| spend.as_f64())
 }
 
-/// Each counter holds 10.0 of stored spend plus this request's 5.0 reservation, and the request
-/// costs 2.0. The ACL rule decides which counters Redis refuses to drop. A dropped counter is
-/// reseeded from its stored spend and charged, ending at 12.0. One Redis refused to drop still
-/// holds the reservation and is left at 15.0 rather than charged again, in Redis and in the copy
-/// this process reads once Redis is gone.
+/// Each counter holds 10.0 of stored spend plus this request's 5.0 reservation. The ACL rule
+/// decides which counters Redis refuses to drop. A dropped counter is reseeded from its stored
+/// spend and charged the whole cost. One Redis refused to drop still holds the reservation and
+/// takes only what the hold did not cover, in Redis and in the copy this process reads once Redis
+/// is gone.
 #[rstest]
-#[case::every_drop_succeeds(&["+del"], true, true)]
-#[case::every_drop_fails(&["-del"], false, false)]
-#[case::only_the_key_drop_fails(&["-del", "(+del ~spend:team:*)"], false, true)]
-#[case::only_the_team_drop_fails(&["-del", "(+del ~spend:key:*)"], true, false)]
+#[case::every_drop_succeeds(&["+del"], true, true, 2.0)]
+#[case::every_drop_fails_below_the_hold(&["-del"], false, false, 2.0)]
+#[case::only_the_key_drop_fails(&["-del", "(+del ~spend:team:*)"], false, true, 2.0)]
+#[case::only_the_team_drop_fails(&["-del", "(+del ~spend:key:*)"], true, false, 2.0)]
+#[case::every_drop_fails_at_the_hold(&["-del"], false, false, 5.0)]
+#[case::every_drop_fails_above_the_hold(&["-del"], false, false, 8.0)]
+#[case::only_the_key_drop_fails_above_the_hold(&["-del", "(+del ~spend:team:*)"], false, true, 8.0)]
 #[tokio::test]
-async fn a_failed_reconcile_never_charges_a_counter_whose_reservation_could_not_be_dropped(
+async fn a_failed_reconcile_charges_a_kept_counter_only_what_its_hold_did_not_cover(
     #[case] drop_rule: &[&str],
     #[case] key_dropped: bool,
     #[case] team_dropped: bool,
+    #[case] actual: f64,
 ) {
-    let expected_spend = |dropped: bool| Some(if dropped { 12.0 } else { 15.0 });
+    let expected_spend = |dropped: bool| {
+        Some(if dropped {
+            10.0 + actual
+        } else {
+            15.0 + (actual - 5.0).max(0.0)
+        })
+    };
     let server = RedisServer::start().await.unwrap();
     let store = redis(&server, None);
     store
@@ -897,7 +908,7 @@ async fn a_failed_reconcile_never_charges_a_counter_whose_reservation_could_not_
     let charged = CounterStep {
         token: Some("k".into()),
         team_id: Some("t".into()),
-        ..step(2.0)
+        ..step(actual)
     };
 
     let Run { outcome, .. } = run(&store, &proxy, charged, Some(held), None).await;
@@ -910,7 +921,7 @@ async fn a_failed_reconcile_never_charges_a_counter_whose_reservation_could_not_
             held_in_redis(&server, "spend:team:t").await
         ),
         (expected_spend(key_dropped), expected_spend(team_dropped)),
-        "a counter still holding its reservation must not take the cost again"
+        "a kept counter must take the uncovered cost, and never the whole cost"
     );
     server.stop().await.unwrap();
     let held_in_memory = async |key: &str| {
@@ -928,6 +939,101 @@ async fn a_failed_reconcile_never_charges_a_counter_whose_reservation_could_not_
         ),
         (expected_spend(key_dropped), expected_spend(team_dropped)),
         "a counter Redis did not drop must keep this process's copy for a Redis outage"
+    );
+}
+
+/// The key counter holds 10.0 plus the 5.0 reservation, and the user and team counters are
+/// missing, so the settlement reseeds them in that order from their 10.0 stored spend before
+/// charging each the 8.0 the request cost. Redis refuses every delete.
+/// - `user_charge_refused`: Redis refuses the user counter's charge, so the reseed stops before
+///   the team counter
+/// - `stored_spend_read_fails`: the reseed's stored spend read fails before any counter moves
+#[rstest]
+#[case::user_charge_refused(
+    &["-del", "-incrbyfloat", "(+incrbyfloat ~spend:key:* ~spend:team:*)"],
+    HashSet::new(),
+    Some(10.0)
+)]
+#[case::stored_spend_read_fails(&["-del"], HashSet::from(["stored_spend"]), None)]
+#[tokio::test]
+async fn a_failed_reseed_charges_each_missing_counter_once_whether_or_not_the_reseed_reached_it(
+    #[case] rule: &[&str],
+    #[case] failing_once: HashSet<&'static str>,
+    #[case] user_spend: Option<f64>,
+) {
+    let server = RedisServer::start().await.unwrap();
+    let store = redis(&server, None);
+    store
+        .set(&counter("spend:key:k"), Number::Float(15.0), None)
+        .await
+        .unwrap();
+    server
+        .cli(&[&["ACL", "SETUSER", "default"][..], rule].concat())
+        .await
+        .unwrap();
+    let proxy = Proxy {
+        stored: values(&[("spend:user:u", 10.0), ("spend:team:t", 10.0)]),
+        failing_once: Arc::new(Mutex::new(failing_once)),
+        ..Proxy::default()
+    };
+    let held = reservation(
+        &[("spend:key:k", 0.0), ("spend:user:u", 0.0), ("spend:team:t", 0.0)],
+        5.0,
+    );
+    let charged = CounterStep {
+        token: Some("k".into()),
+        team_id: Some("t".into()),
+        ..step(8.0)
+    };
+
+    let Run { outcome, .. } = run(&store, &proxy, charged, Some(held), None).await;
+
+    assert!(outcome.error.is_none());
+    assert_eq!(
+        (
+            held_in_redis(&server, "spend:key:k").await,
+            held_in_redis(&server, "spend:user:u").await,
+            held_in_redis(&server, "spend:team:t").await
+        ),
+        (Some(18.0), user_spend, Some(18.0)),
+        "a reseed charge already sent is not sent again, and one no reseed sent takes the cost"
+    );
+}
+
+/// Redis refuses reads, so the settlement reads the key counter's 15.0 (10.0 plus the 5.0
+/// reservation) from this process's copy, and the reservation's missing entry fails it. Redis
+/// refuses the key counter's delete but takes increments, and the request costs 8.0.
+#[rstest]
+#[tokio::test]
+async fn a_failed_reconcile_charges_only_the_uncovered_cost_when_reads_fail_but_writes_work() {
+    let server = RedisServer::start().await.unwrap();
+    let store = redis(&server, None);
+    store
+        .set(&counter("spend:key:k"), Number::Float(15.0), None)
+        .await
+        .unwrap();
+    server
+        .cli(&["ACL", "SETUSER", "default", "-del", "-get", "-mget"])
+        .await
+        .unwrap();
+    let mut held = reservation(&[("spend:key:k", 0.0)], 5.0);
+    held.entries.as_mut().unwrap().push(None);
+    let charged = CounterStep {
+        token: Some("k".into()),
+        ..step(8.0)
+    };
+
+    let Run { outcome, .. } = run(&store, &Proxy::default(), charged, Some(held), None).await;
+    server
+        .cli(&["ACL", "SETUSER", "default", "+get"])
+        .await
+        .unwrap();
+
+    assert!(outcome.error.is_none());
+    assert_eq!(
+        held_in_redis(&server, "spend:key:k").await,
+        Some(18.0),
+        "a counter read from this process's copy takes only the uncovered 3.0"
     );
 }
 

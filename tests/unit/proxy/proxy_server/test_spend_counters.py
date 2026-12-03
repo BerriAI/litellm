@@ -22,8 +22,9 @@ Pins covered:
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass
+from types import SimpleNamespace
 from datetime import datetime
 from typing import Final, Literal
 from unittest.mock import AsyncMock, MagicMock, call
@@ -53,7 +54,8 @@ from litellm.rust_bridge._rust import RedisStoreError
 from litellm.types.proxy.carried_budget_state import EntitySpendCounterKeys
 from tests.unit.redis.stores.auth_cache_double import FakeAuthCache, shared_cache
 from tests.unit.redis.stores.spend_counters_double import FakeSpendCounters
-from tests.unit.proxy.spend_tracking.native_budgets_replica import native_reservation
+from tests.unit.proxy.spend_counters_ledger_twin import rust_redis_store
+from tests.unit.proxy.spend_tracking.native_budgets_replica import RespRedis, native_reservation
 from litellm.redis.stores.connection import connect
 from litellm.redis.stores.spend_counters import SpendCounterStore
 
@@ -918,70 +920,199 @@ async def test_reconcile_budget_reservation_for_counter_update_returns_empty_set
 
 _HELD_KEY_COUNTER: Final = "spend:key:hashed-tok"
 _HELD_TEAM_COUNTER: Final = "spend:team:t1"
+_HELD_USER_COUNTER: Final = "spend:user:u1"
+_UNCHARGED_ENTRY: Final = {"counter_key": "spend:user:elsewhere", "window_reset_at": "2026-11-01T00:00:00"}
 
 
-def _refuse_redis_delete_of(refused: frozenset[str]) -> Callable[[tuple[str, ...]], None]:
-    def refuse(counters: tuple[str, ...]) -> None:
-        if refused & set(counters):
-            raise RedisStoreError("transport", "Redis did not answer")
+class _CachedSpendUserCache:
+    """An auth cache whose every cached object carries 10.0 of spend and no budget windows."""
 
-    return refuse
+    async def async_get_cache(self, key: str, **_: object) -> Mapping[str, object]:
+        return {"spend": 10.0, "budget_limits": []}
+
+    async def async_batch_get_cache(self, keys: list[str], **_: object) -> list[Mapping[str, object]]:
+        return [{"spend": 10.0, "budget_limits": []} for _ in keys]
+
+    async def get_team_fields(self, key: AuthObject, fields: Sequence[str] | None = None, **_: object) -> object:
+        return {"budget_limits": []}
+
+    async def async_set_cache_pipeline(self, *_: object, **__: object) -> None:
+        return None
+
+
+class _StoredSpendRows:
+    async def find_unique(self, where: Mapping[str, object]) -> SimpleNamespace:
+        return SimpleNamespace(spend=10.0)
+
+
+def _prisma_with_stored_spend() -> SimpleNamespace:
+    """Every team and user row holds 10.0 of stored spend."""
+    rows: Final = _StoredSpendRows()
+    return SimpleNamespace(db=SimpleNamespace(litellm_teamtable=rows, litellm_usertable=rows))
+
+
+def _refusing(command_name: str, counter_key: str) -> Callable[[tuple[str, ...]], bool]:
+    return lambda command: command[0].upper() == command_name and command[1:2] == (counter_key,)
+
+
+def _held_reservation(*entries: Mapping[str, object]) -> dict[str, object]:
+    """Every entry holds the reservation's 5.0."""
+    return {"reserved_cost": 5.0, "finalized": False, "entries": [dict(entry) for entry in entries]}
 
 
 RESERVED_COUNTER_DROP_OUTCOMES: Final = (
-    pytest.param(frozenset(), {_HELD_KEY_COUNTER: 12.0, _HELD_TEAM_COUNTER: 12.0}, id="every_delete_succeeds"),
+    pytest.param(frozenset(), 2.0, {_HELD_KEY_COUNTER: 12.0, _HELD_TEAM_COUNTER: 12.0}, id="every_delete_succeeds"),
     pytest.param(
         frozenset({_HELD_KEY_COUNTER, _HELD_TEAM_COUNTER}),
+        2.0,
         {_HELD_KEY_COUNTER: 15.0, _HELD_TEAM_COUNTER: 15.0},
-        id="every_delete_fails",
+        id="every_delete_fails_below_the_hold",
     ),
     pytest.param(
         frozenset({_HELD_KEY_COUNTER}),
+        2.0,
         {_HELD_KEY_COUNTER: 15.0, _HELD_TEAM_COUNTER: 12.0},
         id="only_the_key_delete_fails",
     ),
     pytest.param(
         frozenset({_HELD_TEAM_COUNTER}),
+        2.0,
         {_HELD_KEY_COUNTER: 12.0, _HELD_TEAM_COUNTER: 15.0},
         id="only_the_team_delete_fails",
+    ),
+    pytest.param(
+        frozenset({_HELD_KEY_COUNTER, _HELD_TEAM_COUNTER}),
+        5.0,
+        {_HELD_KEY_COUNTER: 15.0, _HELD_TEAM_COUNTER: 15.0},
+        id="every_delete_fails_at_the_hold",
+    ),
+    pytest.param(
+        frozenset({_HELD_KEY_COUNTER, _HELD_TEAM_COUNTER}),
+        8.0,
+        {_HELD_KEY_COUNTER: 18.0, _HELD_TEAM_COUNTER: 18.0},
+        id="every_delete_fails_above_the_hold",
+    ),
+    pytest.param(
+        frozenset({_HELD_KEY_COUNTER}),
+        8.0,
+        {_HELD_KEY_COUNTER: 18.0, _HELD_TEAM_COUNTER: 18.0},
+        id="only_the_key_delete_fails_above_the_hold",
     ),
 )
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize(("refused_deletes", "expected_counters"), RESERVED_COUNTER_DROP_OUTCOMES)
-async def test_failed_reconcile_never_charges_a_counter_whose_reservation_could_not_be_dropped(
-    monkeypatch, refused_deletes: frozenset[str], expected_counters: dict[str, float]
-):
-    """Each counter holds 10.0 of spend plus this request's 5.0 reservation, in Redis and in this worker's memory, and
-    the request cost 2.0. Once Redis stops answering, this worker reads what Redis held for each counter."""
-    import litellm.proxy.spend_tracking.budget_reservation as br
-
-    spend: Final = _spend_counters(
-        monkeypatch,
-        redis={_HELD_KEY_COUNTER: 15.0, _HELD_TEAM_COUNTER: 15.0},
-        memory={_HELD_KEY_COUNTER: 15.0, _HELD_TEAM_COUNTER: 15.0},
-        on_delete=_refuse_redis_delete_of(refused_deletes),
+@pytest.mark.parametrize(("refused_deletes", "actual_cost", "expected_counters"), RESERVED_COUNTER_DROP_OUTCOMES)
+async def test_failed_reconcile_charges_a_kept_counter_only_what_its_hold_did_not_cover(
+    monkeypatch: pytest.MonkeyPatch,
+    native_budgets_on: None,
+    refused_deletes: frozenset[str],
+    actual_cost: float,
+    expected_counters: Mapping[str, float],
+) -> None:
+    """Each counter holds 10.0 of spend plus this request's 5.0 reservation, in Redis and in this worker's memory. The
+    settlement refuses the uncharged entry's offset-naive window reset after reading every counter. A dropped counter
+    is reseeded from its 10.0 and charged in full. A kept one takes only what its 5.0 hold did not cover, and once Redis
+    stops answering reads this worker reads what Redis held for each counter."""
+    redis: Final = RespRedis(
+        values=dict.fromkeys(expected_counters, 15.0),
+        fail_once=[_refusing("DEL", counter_key) for counter_key in sorted(refused_deletes)],
     )
-    monkeypatch.setattr(br, "reconcile_budget_reservation", AsyncMock(side_effect=RedisStoreError("transport", "")))
-    monkeypatch.setattr(ps, "user_api_key_cache", _make_user_api_key_cache(get_value={"spend": 10.0}))
+    monkeypatch.setattr(ps, "user_api_key_cache", _CachedSpendUserCache())
     monkeypatch.setattr(ps, "prisma_client", None)
-    reservation: Final[dict[str, object]] = {
-        "reserved_cost": 5.0,
-        "finalized": False,
-        "entries": [{"counter_key": _HELD_KEY_COUNTER}, {"counter_key": _HELD_TEAM_COUNTER}],
-    }
-
-    await ps.increment_spend_counters(
-        token="hashed-tok", team_id="t1", user_id=None, response_cost=2.0, budget_reservation=reservation
+    reservation: Final = _held_reservation(
+        {"counter_key": _HELD_KEY_COUNTER}, {"counter_key": _HELD_TEAM_COUNTER}, _UNCHARGED_ENTRY
     )
 
-    assert spend.redis == expected_counters, "a counter still holding its reservation must not take the cost again"
+    with rust_redis_store(monkeypatch, redis) as store:
+        store.set_local(_HELD_KEY_COUNTER, 15.0)
+        store.set_local(_HELD_TEAM_COUNTER, 15.0)
+        await ps.increment_spend_counters(
+            token="hashed-tok", team_id="t1", user_id=None, response_cost=actual_cost, budget_reservation=reservation
+        )
+        redis.failing = frozenset({"GET", "MGET"})
+        outage_reads: Final = {
+            counter_key: await ps.get_current_spend(counter_key, fallback_spend=0.0)
+            for counter_key in expected_counters
+        }
+
+    assert redis.values == expected_counters, "a kept counter must take the uncovered cost, and never the whole cost"
     assert reservation["finalized"] is True
-    spend.fail = True
-    assert {
-        counter_key: await ps.get_current_spend(counter_key, fallback_spend=0.0) for counter_key in expected_counters
-    } == expected_counters, "a counter Redis did not drop must keep this worker's copy for a Redis outage"
+    assert outage_reads == expected_counters, "a counter Redis did not drop must keep this worker's copy for an outage"
+
+
+@pytest.mark.asyncio
+async def test_failed_reconcile_charges_a_missing_kept_counter_in_full_when_settlement_failed_before_any_reseed(
+    monkeypatch: pytest.MonkeyPatch, native_budgets_on: None
+) -> None:
+    """The key counter holds nothing, so no reservation, and the settlement fails before it reseeds anything."""
+    redis: Final = RespRedis(values={}, fail_once=[_refusing("DEL", _HELD_KEY_COUNTER)])
+    monkeypatch.setattr(ps, "user_api_key_cache", _CachedSpendUserCache())
+    monkeypatch.setattr(ps, "prisma_client", None)
+    reservation: Final = _held_reservation({"counter_key": _HELD_KEY_COUNTER}, _UNCHARGED_ENTRY)
+
+    with rust_redis_store(monkeypatch, redis):
+        await ps.increment_spend_counters(
+            token="hashed-tok", team_id=None, user_id=None, response_cost=2.0, budget_reservation=reservation
+        )
+
+    assert redis.values == {_HELD_KEY_COUNTER: 12.0}, "a counter no reseed charged must take the cost as before"
+
+
+@pytest.mark.asyncio
+async def test_failed_reseed_charges_each_missing_counter_once_whether_or_not_the_reseed_reached_it(
+    monkeypatch: pytest.MonkeyPatch, native_budgets_on: None
+) -> None:
+    """The key counter holds 10.0 plus the 5.0 reservation. The user and team counters are missing, so the settlement
+    reseeds them in that order from their 10.0 stored spend. The user counter's charge is refused, so the reseed stops
+    before the team counter. Redis refuses every delete, and the request cost 8.0."""
+    redis: Final = RespRedis(
+        values={_HELD_KEY_COUNTER: 15.0},
+        failing=frozenset({"DEL"}),
+        fail_once=[_refusing("INCRBYFLOAT", _HELD_USER_COUNTER)],
+    )
+    monkeypatch.setattr(ps, "user_api_key_cache", _CachedSpendUserCache())
+    monkeypatch.setattr(ps, "prisma_client", _prisma_with_stored_spend())
+    reservation: Final = _held_reservation(
+        {"counter_key": _HELD_KEY_COUNTER},
+        {"counter_key": _HELD_USER_COUNTER},
+        {"counter_key": _HELD_TEAM_COUNTER},
+    )
+
+    with rust_redis_store(monkeypatch, redis):
+        await ps.increment_spend_counters(
+            token="hashed-tok", team_id="t1", user_id=None, response_cost=8.0, budget_reservation=reservation
+        )
+
+    assert redis.values == {
+        _HELD_KEY_COUNTER: 18.0,
+        _HELD_USER_COUNTER: 10.0,
+        _HELD_TEAM_COUNTER: 18.0,
+    }, "the reseed's refused charge is not sent again, and the counter it never reached is charged as before"
+
+
+@pytest.mark.asyncio
+async def test_failed_reconcile_charges_only_the_uncovered_cost_when_reads_fail_but_writes_work(
+    monkeypatch: pytest.MonkeyPatch, native_budgets_on: None
+) -> None:
+    """Redis refuses every read, so the settlement reads the key counter's 15.0 from this worker's memory, then refuses
+    the uncharged entry's window reset. Redis refuses the key counter's delete but takes increments."""
+    redis: Final = RespRedis(
+        values={_HELD_KEY_COUNTER: 15.0},
+        failing=frozenset({"GET", "MGET"}),
+        fail_once=[_refusing("DEL", _HELD_KEY_COUNTER)],
+    )
+    monkeypatch.setattr(ps, "user_api_key_cache", _CachedSpendUserCache())
+    monkeypatch.setattr(ps, "prisma_client", None)
+    reservation: Final = _held_reservation({"counter_key": _HELD_KEY_COUNTER}, _UNCHARGED_ENTRY)
+
+    with rust_redis_store(monkeypatch, redis) as store:
+        store.set_local(_HELD_KEY_COUNTER, 15.0)
+        await ps.increment_spend_counters(
+            token="hashed-tok", team_id=None, user_id=None, response_cost=8.0, budget_reservation=reservation
+        )
+
+    assert redis.values == {_HELD_KEY_COUNTER: 18.0}, "a counter read from memory takes only the uncovered 3.0"
 
 
 @pytest.mark.asyncio

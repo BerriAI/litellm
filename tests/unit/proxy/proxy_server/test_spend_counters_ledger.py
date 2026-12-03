@@ -1,5 +1,5 @@
 from collections import Counter
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Sequence
 from typing import Final
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
@@ -383,64 +383,3 @@ async def test_a_budgeted_team_whose_id_names_a_window_keeps_its_charge_and_gets
     )
 
     assert store.snapshot() == {team_counter_key: 1.5}
-
-
-class _CachedSpendUserCache:
-    """An auth cache whose every cached object carries 10.0 of spend and no budget windows, and no team fields."""
-
-    async def async_get_cache(self, key: str, **_: object) -> Mapping[str, object]:
-        return {"spend": 10.0, "budget_limits": []}
-
-    async def async_batch_get_cache(self, keys: list[str], **_: object) -> list[Mapping[str, object]]:
-        return [{"spend": 10.0, "budget_limits": []} for _ in keys]
-
-    async def get_team_fields(self, key: AuthObject, fields: Sequence[str] | None = None, **_: object) -> None:
-        return None
-
-    async def async_set_cache_pipeline(self, *_: object, **__: object) -> None:
-        return None
-
-
-def _refuses_redis_delete_of(counter_key: str) -> Callable[[tuple[str, ...]], bool]:
-    return lambda command: command[0].upper() == "DEL" and counter_key in command[1:]
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize(("refused_deletes", "expected_counters"), scenarios.RESERVED_COUNTER_DROP_OUTCOMES)
-async def test_failed_reconcile_never_charges_a_counter_whose_reservation_could_not_be_dropped(
-    monkeypatch: pytest.MonkeyPatch,
-    native_budgets_on: None,
-    refused_deletes: frozenset[str],
-    expected_counters: Mapping[str, float],
-) -> None:
-    """Each counter holds 10.0 of spend plus this request's 5.0 reservation, and the request cost 2.0. The Rust
-    settlement refuses the reservation's offset-naive window reset, which sends the step down its fallback. Once Redis
-    stops answering reads, this worker reads what Redis held for each counter."""
-    redis: Final = RespRedis(
-        values=dict.fromkeys(expected_counters, 15.0),
-        fail_once=[_refuses_redis_delete_of(counter_key) for counter_key in sorted(refused_deletes)],
-    )
-    monkeypatch.setattr(ps, "user_api_key_cache", _CachedSpendUserCache())
-    monkeypatch.setattr(ps, "prisma_client", None)
-    reservation: Final[dict[str, object]] = {
-        "reserved_cost": 5.0,
-        "finalized": False,
-        "entries": [
-            {"counter_key": "spend:key:hashed-tok", "window_reset_at": "2026-11-01T00:00:00"},
-            {"counter_key": "spend:team:t1"},
-        ],
-    }
-
-    with rust_redis_store(monkeypatch, redis):
-        await ps.increment_spend_counters(
-            token="hashed-tok", team_id="t1", user_id=None, response_cost=2.0, budget_reservation=reservation
-        )
-        redis.failing = frozenset({"GET", "MGET"})
-        outage_reads: Final = {
-            counter_key: await ps.get_current_spend(counter_key, fallback_spend=0.0)
-            for counter_key in expected_counters
-        }
-
-    assert redis.values == expected_counters, "a counter still holding its reservation must not take the cost again"
-    assert reservation["finalized"] is True
-    assert outage_reads == expected_counters, "a counter Redis did not drop must keep this worker's copy for an outage"
