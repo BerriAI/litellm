@@ -3453,14 +3453,14 @@ class LiteLLMCompletionResponsesConfig:
         web_search_calls: Final = LiteLLMCompletionResponsesConfig._web_search_calls_by_call_id(
             chat_completion_response
         )
-        tool_call_items: Final = MappingProxyType(
+        call_items: Final = MappingProxyType(
             {
                 run.call_id: tuple(item for item in tool_items if _output_call_id(item) == run.call_id)
                 for run in layout
-                if isinstance(run, ToolCallRun)
+                if isinstance(run, ToolCallRun) or (isinstance(run, SearchRun) and run.call_id not in web_search_calls)
             }
         )
-        if not all(tool_call_items.values()) or (
+        if not all(call_items.values()) or (
             emitted_layout is None
             and not LiteLLMCompletionResponsesConfig._splits_into_runs(choice, layout, web_search_calls)
         ):
@@ -3477,7 +3477,7 @@ class LiteLLMCompletionResponsesConfig:
                     choice.model_copy(update={"message": message}),
                     run,
                     web_search_calls,
-                    tool_call_items,
+                    call_items,
                 )
                 for run, message in run_messages
             )
@@ -3492,7 +3492,7 @@ class LiteLLMCompletionResponsesConfig:
         return (
             not attribute_or_none(message, "images")
             and not attribute_or_none(message, "annotations")
-            and frozenset(web_search_calls) == search_ids
+            and frozenset(web_search_calls) <= search_ids
         )
 
     @staticmethod
@@ -3501,7 +3501,7 @@ class LiteLLMCompletionResponsesConfig:
         run_choice: Choices,
         run: LayoutRun,
         web_search_calls: Mapping[str, ResponseFunctionWebSearch],
-        tool_call_items: Mapping[str, Sequence[_ToolOutputItem]],
+        call_items: Mapping[str, Sequence[_ToolOutputItem]],
     ) -> Sequence[_RunOutputItem]:
         match run:
             case ThinkingRun():
@@ -3512,10 +3512,10 @@ class LiteLLMCompletionResponsesConfig:
                 return LiteLLMCompletionResponsesConfig._extract_message_output_items(
                     chat_completion_response, (run_choice,)
                 )
-            case SearchRun(call_id=call_id):
+            case SearchRun(call_id=call_id) if call_id in web_search_calls:
                 return (web_search_calls[call_id],)
-            case ToolCallRun(call_id=call_id):
-                return tool_call_items[call_id]
+            case SearchRun(call_id=call_id) | ToolCallRun(call_id=call_id):
+                return call_items[call_id]
 
     @staticmethod
     def _unclaimed_web_search_calls(

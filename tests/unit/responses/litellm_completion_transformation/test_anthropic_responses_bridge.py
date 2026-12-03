@@ -1925,6 +1925,59 @@ async def test_previous_response_id_sends_each_hosted_tool_of_a_stored_turn_back
     assert _sent_assistant_content(route) == list(content)
 
 
+_CODE_EXECUTION_TOOLS: Final = ({"type": "code_execution_20250825", "name": "code_execution"},)
+
+
+@pytest.mark.parametrize(
+    ("content", "tools", "output_types"),
+    [
+        (
+            (_SEARCH_USE, _SEARCH_RESULT, _short_thinking(1), _short_text(1), _short_thinking(2), _short_text(2)),
+            _SEARCHABLE_TOOLS,
+            ["tool_search_call", "tool_search_output", "reasoning", "message", "reasoning", "message"],
+        ),
+        (
+            (_short_thinking(1), _short_text(1), _SEARCH_USE, _SEARCH_RESULT, _short_thinking(2), _short_text(2)),
+            _SEARCHABLE_TOOLS,
+            ["reasoning", "message", "tool_search_call", "tool_search_output", "reasoning", "message"],
+        ),
+        (
+            (_CODE_RUN, _CODE_RUN_RESULT, _short_thinking(1), _short_text(1), _short_thinking(2), _short_text(2)),
+            _CODE_EXECUTION_TOOLS,
+            ["code_interpreter_call", "reasoning", "message", "reasoning", "message"],
+        ),
+        (
+            (_short_thinking(1), _short_text(1), _CODE_RUN, _CODE_RUN_RESULT, _short_thinking(2), _short_text(2)),
+            _CODE_EXECUTION_TOOLS,
+            ["reasoning", "message", "code_interpreter_call", "reasoning", "message"],
+        ),
+    ],
+    ids=["tool_search_first", "thinking_then_tool_search", "code_execution_first", "thinking_then_code_execution"],
+)
+@pytest.mark.parametrize("stream", [False, True], ids=["non_streaming", "streaming"])
+def test_responses_over_anthropic_split_a_turn_at_each_hosted_tool_so_resent_output_keeps_claudes_order(
+    respx_mock: respx.MockRouter,
+    content: Sequence[Mapping[str, object]],
+    tools: Sequence[Mapping[str, object]],
+    output_types: list[str],
+    stream: bool,
+) -> None:
+    route: Final = _story_output(respx_mock, content, stream)
+    result: Final = litellm.responses(
+        model=_MODEL, input=list(_STORY_REQUEST), tools=list(tools), stream=stream, api_key="mock_api_key"
+    )
+    output: Final = tuple(result)[-1].response.output if stream else result.output
+
+    litellm.responses(model=_MODEL, input=_replayed_story(output), tools=list(tools), api_key="mock_api_key")
+
+    sent: Final = _sent_assistant_content(route)
+    assert [item.type for item in output] == output_types
+    assert [block for block in content if block in sent] == sent
+    assert [block for block in content if block["type"] in ("thinking", "text")] == [
+        block for block in sent if block["type"] in ("thinking", "text")
+    ]
+
+
 _CONVERSE_MODEL: Final = "bedrock/us.anthropic.claude-opus-5-5"
 _CONVERSE_URL: Final = "https://bedrock-runtime.us-east-1.amazonaws.com/model/us.anthropic.claude-opus-5-5"
 _CONVERSE_CREDENTIALS: Final = {

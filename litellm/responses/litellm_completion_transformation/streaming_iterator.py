@@ -244,7 +244,8 @@ class LiteLLMCompletionStreamingIterator(ResponsesAPIStreamingIterator):
         self._segment_text_chars: int = 0
         self._segment_first_chunk: int = 0
         self._function_call_names: Mapping[str, str] = MappingProxyType({})
-        self._rolled_function_calls: int = 0
+        self._streamed_call_ids: tuple[str, ...] = ()
+        self._rolled_calls: int = 0
 
     def close(self) -> None:
         self.litellm_custom_stream_wrapper.close()
@@ -279,6 +280,7 @@ class LiteLLMCompletionStreamingIterator(ResponsesAPIStreamingIterator):
     def _queue_tool_search_call_added(self, call_id: str, output_index: int, args_delta: str) -> None:
         if call_id not in self._tool_args_by_call_id:
             self._tool_args_by_call_id[call_id] = ""
+            self._streamed_call_ids = (*self._streamed_call_ids, call_id)
             item: Final = build_tool_search_call(call_id, "", "in_progress")
             self._tool_item_id_by_call_id[call_id] = item.id
             self._queue_output_item_added(output_index, BaseLiteLLMOpenAIResponseObject(**item.model_dump()))
@@ -485,6 +487,7 @@ class LiteLLMCompletionStreamingIterator(ResponsesAPIStreamingIterator):
                 item_kwargs = self._tool_call_item_kwargs(call_id, fn_name, "", "in_progress")
                 self._tool_item_id_by_call_id[call_id] = item_kwargs["id"]
                 self._function_call_names = MappingProxyType({**self._function_call_names, call_id: fn_name})
+                self._streamed_call_ids = (*self._streamed_call_ids, call_id)
                 self._queue_output_item_added(output_index, BaseLiteLLMOpenAIResponseObject(**item_kwargs))
 
             if fn_args_delta:
@@ -520,7 +523,7 @@ class LiteLLMCompletionStreamingIterator(ResponsesAPIStreamingIterator):
         if not tool_calls or not isinstance(tool_calls, list):
             return
 
-        closed_function_call_ids: Final = frozenset(self._rolled_function_call_ids())
+        closed_function_call_ids: Final = frozenset(self._rolled_call_ids()).intersection(self._function_call_names)
 
         for tc in tool_calls:
             call_id_raw = tc.get("id") if isinstance(tc, dict) else getattr(tc, "id", None)
@@ -1233,15 +1236,15 @@ class LiteLLMCompletionStreamingIterator(ResponsesAPIStreamingIterator):
         follows_web_search: Final = bool(self._rolled_runs) and isinstance(self._rolled_runs[-1], SearchRun)
         return (
             self._segment_text_chars > 0
-            or len(self._function_call_names) > self._rolled_function_calls
+            or len(self._streamed_call_ids) > self._rolled_calls
             or (follows_web_search and self._reasoning_output_index is None)
         )
 
-    def _rolled_function_call_ids(self) -> tuple[str, ...]:
-        return tuple(self._function_call_names)[: self._rolled_function_calls]
+    def _rolled_call_ids(self) -> tuple[str, ...]:
+        return self._streamed_call_ids[: self._rolled_calls]
 
-    def _segment_function_call_ids(self) -> tuple[str, ...]:
-        return tuple(self._function_call_names)[self._rolled_function_calls :]
+    def _segment_call_ids(self) -> tuple[str, ...]:
+        return self._streamed_call_ids[self._rolled_calls :]
 
     def _placed_web_search_ids(self) -> tuple[str, ...]:
         return tuple(run.call_id for run in self._rolled_runs if isinstance(run, SearchRun))
@@ -1309,10 +1312,12 @@ class LiteLLMCompletionStreamingIterator(ResponsesAPIStreamingIterator):
     def _plain_stream(self) -> bool:
         return (
             self._tool_output_index_by_call_id.keys()
-            <= self._web_search_calls.keys() | self._function_call_names.keys()
+            <= self._web_search_calls.keys() | self._function_call_names.keys() | self._tool_search_call_ids
             and not self._ambiguous_tool_call_indexes
             and all(
-                call_id in self._web_search_calls or call_id in self._function_call_names
+                call_id in self._web_search_calls
+                or call_id in self._function_call_names
+                or call_id in self._tool_search_call_ids
                 for call_id in self._tool_call_id_by_index.values()
             )
             and not self.sent_annotation_events
@@ -1338,13 +1343,14 @@ class LiteLLMCompletionStreamingIterator(ResponsesAPIStreamingIterator):
                 *self._rolled_message_slots,
                 (self._message_item_id(), self._message_index()),
             )
-        function_call_ids: Final = self._segment_function_call_ids()
+        call_ids: Final = self._segment_call_ids()
         self._pending_response_events.extend(
             chain.from_iterable(
                 self._tool_call_done_events(
                     call_id, self._function_call_names[call_id], self._tool_args_by_call_id.get(call_id, "")
                 )
-                for call_id in function_call_ids
+                for call_id in call_ids
+                if call_id in self._function_call_names
             )
         )
         if self._cached_reasoning_item_id is not None and self._reasoning_output_index is not None:
@@ -1357,12 +1363,12 @@ class LiteLLMCompletionStreamingIterator(ResponsesAPIStreamingIterator):
             (
                 self._segment_thinking,
                 TextRun(chars=len(segment_text)),
-                *map(ToolCallRun, function_call_ids),
+                *map(ToolCallRun, call_ids),
                 *web_searches,
             ),
             self._rolled_runs,
         )
-        self._rolled_function_calls += len(function_call_ids)
+        self._rolled_calls += len(call_ids)
         self._rolled_text_chars += len(segment_text)
         self._segment_thinking = ThinkingRun(blocks=0, chars=0)
         self._segment_text_chars = 0
@@ -1399,7 +1405,7 @@ class LiteLLMCompletionStreamingIterator(ResponsesAPIStreamingIterator):
                 *self._rolled_runs,
                 self._segment_thinking,
                 TextRun(chars=self._segment_text_chars),
-                *map(ToolCallRun, self._segment_function_call_ids()),
+                *map(ToolCallRun, self._segment_call_ids()),
             )
         )
 
