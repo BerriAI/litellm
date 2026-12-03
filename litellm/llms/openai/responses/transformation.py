@@ -491,6 +491,9 @@ class OpenAIResponsesAPIConfig(BaseResponsesAPIConfig):
             return declared
         if info["key"] in _bundled_openai_reasoning_models():
             return True
+        # A Router writes a cost map row for every deployment, so an unlisted custom model resolves here with a
+        # row that says nothing about reasoning. Only a row the catalog or register_model wrote means the model
+        # is known not to reason. A row from the Router alone is still an unknown model, so it is not refused.
         return info["key"] not in catalog_with_runtime_registrations()
 
     @staticmethod
