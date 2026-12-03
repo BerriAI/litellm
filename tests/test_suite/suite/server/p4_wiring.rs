@@ -663,14 +663,14 @@ const STOP_CHUNK: &str = r#"{"id":"chatcmpl-bg","object":"chat.completion.chunk"
 /// An OpenAI-compatible streaming endpoint (the Responses bridge reaches the deployment through
 /// it): it sends one text chunk and the stop chunk, then holds the stream open for ever, so a
 /// background response is mid-run, with output, until the gateway cancels it.
-struct StallingUpstream {
-    base: String,
+pub(crate) struct StallingUpstream {
+    pub(crate) base: String,
     calls: std::sync::Arc<std::sync::atomic::AtomicUsize>,
     task: tokio::task::JoinHandle<()>,
 }
 
 impl StallingUpstream {
-    async fn start() -> StallingUpstream {
+    pub(crate) async fn start() -> StallingUpstream {
         use futures_util::StreamExt;
         let calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let counted = std::sync::Arc::clone(&calls);
@@ -701,7 +701,7 @@ impl StallingUpstream {
         StallingUpstream { base, calls, task }
     }
 
-    async fn wait_for_call(&self, gateway_output: impl Fn() -> String) {
+    pub(crate) async fn wait_for_call(&self, gateway_output: impl Fn() -> String) {
         let deadline = Instant::now() + Duration::from_secs(15);
         while self.calls.load(std::sync::atomic::Ordering::SeqCst) == 0 {
             assert!(

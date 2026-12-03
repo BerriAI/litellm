@@ -1089,14 +1089,14 @@ async fn a_vendor_url_exchange_is_recorded_beside_the_attempt_with_its_signature
     send_to_vendor_url(
         http,
         request_id,
-        "/result?uploadType=media&X-Goog-Signature=sig-fff666",
+        "/host?uploadType=media&X-Goog-Signature=sig-fff666",
     )
     .await;
 
     let records = recorded_exchanges(&dir);
     assert_eq!(records.len(), 2);
     assert_eq!(records[1].sequence, 1);
-    assert_eq!(records[1].request.path, "/result");
+    assert_eq!(records[1].request.path, "/host");
     assert_eq!(
         records[1].request.query,
         [

@@ -104,8 +104,8 @@ async fn data_plane_runs_delivery_loops_but_not_admin_jobs() {
             .unwrap();
     assert_eq!(
         consumers,
-        Some(4),
-        "the alert router, guardrail logging, logging-only checks and smart router rollup consumers are registered"
+        Some(5),
+        "the alert router, guardrail logging, logging-only checks, smart router rollup and shadow evaluation consumers are registered"
     );
     pool.close().await;
 }
@@ -216,7 +216,7 @@ async fn internal_consumers_are_upserted_idempotently_across_two_instances() {
             .fetch_all(&pool)
             .await
             .unwrap();
-    assert_eq!(rows.len(), 4);
+    assert_eq!(rows.len(), 5);
     assert_eq!(rows[0].config, json!({"consumer": "alert_router"}));
     assert_eq!(rows[1].config, json!({"consumer": "guardrail_logging"}));
     assert_eq!(
@@ -224,6 +224,10 @@ async fn internal_consumers_are_upserted_idempotently_across_two_instances() {
         json!({"consumer": "guardrail_logging_only"})
     );
     assert_eq!(rows[3].config, json!({"consumer": "smart_router_rollup"}));
+    assert_eq!(
+        rows[4].config,
+        json!({"consumer": "smart_router_shadow_eval"})
+    );
     pool.close().await;
 }
 

@@ -16,10 +16,12 @@
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
+use litellm_domain::ids::OrgId;
 use litellm_infra_postgres::ids::to_uuid;
+use litellm_ports::config::ConfigScope;
 use litellm_test_suite::dist_dir;
 use litellm_test_suite::runner_harness::{
-    RigOptions, RunnerRig, fixture, install_fake_cli, process_alive,
+    LogCapture, RigOptions, RunnerRig, capture_logs, fixture, install_fake_cli, process_alive,
 };
 use litellm_test_suite::server::ServerProcess;
 use litellm_test_suite::stalled_sse_peer::StalledSsePeer;
@@ -27,9 +29,10 @@ use serde_json::{Value, json};
 use serial_test::serial;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
+use ulid::Ulid;
 
 use super::rolling::WORST_SHUTDOWN;
-use super::rolling_sessions::{exits_cleanly, open_operations};
+use super::rolling_sessions::{exits_cleanly, open_operations, publish_config_change};
 use crate::server::p3_wiring::{DEFAULT_UPSTREAM_MODEL, Gateway, Upstream, post_request, send};
 use crate::server::p6_wiring::{ADMIN_EMAIL, MASTER, http};
 use crate::server::p9_wiring::{PUBLIC_ORIGIN, with_harness_runner, with_public_base_url};
@@ -39,7 +42,7 @@ const SETTLE_WAIT: Duration = Duration::from_secs(30);
 const STREAM_WAIT: Duration = Duration::from_secs(30);
 /// How long a turn script holds the CLI after its last line.
 const HOLD_MS: u64 = 300_000;
-const STORE: &str = "vs_shutdown_drill";
+const STORE: &str = "vs-lgw_01ARZ3NDEKTSV4RRFFQ69G5FAV";
 
 /// A server whose admin plane answers to the master key, over a stub upstream that is never
 /// called by these cases.
@@ -146,6 +149,26 @@ async fn partial_settlements(gateway: &Gateway, agent: bool) -> i64 {
     .unwrap()
 }
 
+/// Every spend event as its settlement basis and whether it belongs to an agent call, and the
+/// state of every billing operation.
+async fn settlements(gateway: &Gateway) -> (Vec<(String, bool)>, Vec<String>) {
+    let events = sqlx::query!(
+        r#"SELECT settlement_basis::text AS "basis!", (agent_target_id IS NOT NULL) AS "agent!" FROM spend_events"#
+    )
+    .fetch_all(gateway.pool())
+    .await
+    .unwrap()
+    .into_iter()
+    .map(|row| (row.basis, row.agent))
+    .collect();
+    let operations =
+        sqlx::query_scalar!(r#"SELECT state::text AS "state!" FROM billing_operations"#)
+            .fetch_all(gateway.pool())
+            .await
+            .unwrap();
+    (events, operations)
+}
+
 /// The reasons the partial settlements of the workload recorded in their evidence.
 async fn partial_reasons(gateway: &Gateway) -> Vec<String> {
     sqlx::query_scalar!(
@@ -155,17 +178,6 @@ async fn partial_reasons(gateway: &Gateway) -> Vec<String> {
     .fetch_all(gateway.pool())
     .await
     .unwrap()
-}
-
-async fn wait_for_partial_settlement(gateway: &Gateway, agent: bool) {
-    let deadline = Instant::now() + SETTLE_WAIT;
-    while partial_settlements(gateway, agent).await == 0 {
-        assert!(
-            Instant::now() < deadline,
-            "no partial settlement was written"
-        );
-        tokio::time::sleep(Duration::from_millis(200)).await;
-    }
 }
 
 /// The TOML `[harness]` section of the runner: the CLIs are looked up in `root/bin`.
@@ -233,7 +245,7 @@ async fn register_profile(gateway: &Gateway) -> String {
 
 /// Creates a harness session. The catalog snapshot that prices the profile is published
 /// asynchronously, so a refusal is retried until it has been.
-async fn create_session(gateway: &Gateway, profile: &str) -> String {
+async fn create_session(gateway: &Gateway, profile: &str, runner_log: &LogCapture) -> String {
     let body = json!({
         "harness": "claude_code",
         "profile": profile,
@@ -252,9 +264,11 @@ async fn create_session(gateway: &Gateway, profile: &str) -> String {
         }
         assert!(
             Instant::now() < deadline,
-            "the session was refused: {} {}",
+            "the session was refused: {} {}; the runner wrote:\n{}\nthe gateway wrote:\n{}",
             reply.status,
-            reply.body
+            reply.body,
+            runner_log.text(),
+            gateway.server.output_text()
         );
         tokio::time::sleep(Duration::from_millis(300)).await;
     }
@@ -263,9 +277,10 @@ async fn create_session(gateway: &Gateway, profile: &str) -> String {
 /// A harness turn (design §3 SIGTERM drain, plan P9 Task 54): the turn is running when the server
 /// is signalled. The turn is interrupted and settled as partial evidence of the client having
 /// gone, the stream of the caller ends and the server leaves within the worst shutdown time.
-#[tokio::test(flavor = "multi_thread")]
+#[tokio::test]
 #[serial(pg_heavy)]
 async fn sigterm_interrupts_a_harness_turn_and_settles_partial_evidence() {
+    let (runner_log, _log_guard) = capture_logs();
     let case = "e2e_drills_shutdown_harness";
     let root = dist_dir(&format!("{case}_runner")).unwrap();
     install_holding_claude(&root.join("bin"));
@@ -284,7 +299,7 @@ async fn sigterm_interrupts_a_harness_turn_and_settles_partial_evidence() {
     .await;
     bootstrap(gateway.server()).await;
     let profile = register_profile(&gateway).await;
-    let session = create_session(&gateway, &profile).await;
+    let session = create_session(&gateway, &profile, &runner_log).await;
 
     let mut turn = open_stream(
         gateway.port(),
@@ -360,13 +375,26 @@ async fn sigterm_cancels_an_a2a_stream_and_settles_partial_evidence() {
         .as_str()
         .unwrap()
         .to_owned();
-    let (status, body) = admin(
-        gateway.server(),
-        &format!("/admin/v1/agents/{agent}/grants"),
-        &json!({"kind": "org", "id": gateway.ids().org.to_string()}),
+    // A grant records the user who made it (`grants.created_by_user_id` is NOT NULL) and the
+    // master key is no user, so the grant is written as the user of the test key and published
+    // the way the admin route publishes it.
+    let mut tx = gateway.pool().begin().await.unwrap();
+    sqlx::query!(
+        "INSERT INTO grants (id, agent_id, org_id, created_by_user_id) VALUES ($1, $2, $3, $4)",
+        to_uuid(Ulid::new()),
+        to_uuid(agent.parse::<Ulid>().unwrap()),
+        to_uuid(gateway.ids().org),
+        to_uuid(gateway.ids().user),
+    )
+    .execute(&mut *tx)
+    .await
+    .unwrap();
+    publish_config_change(
+        &gateway,
+        tx,
+        &ConfigScope::Org(OrgId::new(gateway.ids().org)),
     )
     .await;
-    assert_eq!(status, 201, "{body}");
 
     let mut call = open_stream(
         gateway.port(),
@@ -392,7 +420,9 @@ async fn sigterm_cancels_an_a2a_stream_and_settles_partial_evidence() {
     assert_eq!(
         partial_settlements(&gateway, true).await,
         1,
-        "the cancelled call is settled once, on partial evidence"
+        "the cancelled call is settled once, on partial evidence; the ledger holds {:?}; the gateway wrote:\n{}",
+        settlements(&gateway).await,
+        gateway.server.output_text()
     );
     assert_eq!(
         open_operations(&gateway).await,
@@ -470,7 +500,7 @@ async fn sigterm_during_a_rag_pdf_ingest_with_the_client_gone_leaves_no_worker_a
     insert_store(&gateway).await;
 
     let pdf = "%PDF-1.4\n1 0 obj\n<< /Type /Catalog >>\nendobj\n";
-    let client = open_stream(
+    let mut client = open_stream(
         gateway.port(),
         "/v1/rag/ingest",
         gateway.key(),
@@ -492,11 +522,19 @@ async fn sigterm_during_a_rag_pdf_ingest_with_the_client_gone_leaves_no_worker_a
         {
             break pid;
         }
-        assert!(
-            Instant::now() < deadline,
-            "the PDF worker never started: {}",
-            gateway.server.output_text()
-        );
+        if Instant::now() >= deadline {
+            let mut head = [0_u8; 2048];
+            let read = tokio::time::timeout(Duration::from_millis(200), client.read(&mut head))
+                .await
+                .ok()
+                .and_then(Result::ok)
+                .unwrap_or(0);
+            panic!(
+                "the PDF worker never started; the ingest answered {:?}; the gateway wrote:\n{}",
+                String::from_utf8_lossy(&head[..read]),
+                gateway.server.output_text()
+            );
+        }
         tokio::time::sleep(Duration::from_millis(100)).await;
     };
     assert!(process_alive(pid), "the worker is not running");

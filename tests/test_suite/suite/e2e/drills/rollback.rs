@@ -597,9 +597,10 @@ async fn guardrails_switched_off_refuse_a_request_under_a_policy_that_requires_o
     );
 }
 
-/// Design 13 and design 8.24: a request that names a smart router (a router profile's group) is
-/// answered 503 `model_unavailable`, with the switch on and with it off. It is never served by a
-/// default or another group, and the upstream is not called for it.
+/// Design 13 and design 8.24: with `[routing] smart_enabled` on, a request that names a smart
+/// router (a router profile's group) is routed to the profile's model and served; with it off the
+/// router group is unavailable, 503 `model_unavailable`. It is never served by a default or
+/// another group then, and the upstream is not called for it.
 #[tokio::test(flavor = "multi_thread")]
 #[serial(pg_heavy)]
 async fn smart_routing_switched_off_refuses_a_request_that_names_a_router_profile() {
@@ -620,7 +621,7 @@ async fn smart_routing_switched_off_refuses_a_request_that_names_a_router_profil
         None,
         "auto",
         "quality",
-        serde_json::json!({"available_models": [DEFAULT_UPSTREAM_MODEL]}),
+        serde_json::json!({"available_models": ["chat-main"]}),
     )
     .await
     .unwrap();
@@ -639,19 +640,25 @@ async fn smart_routing_switched_off_refuses_a_request_that_names_a_router_profil
     .await
     .unwrap();
     let mut served = 0;
-    for (case, tune) in [
+    for (case, tune, routed) in [
         (
             "e2e_drills_smart_switch_on",
             (|_| {}) as fn(&mut toml::Table),
+            true,
         ),
-        ("e2e_drills_smart_switch_off", smart_routing_off),
+        ("e2e_drills_smart_switch_off", smart_routing_off, false),
     ] {
         gateway.restart(case, tune).await;
         let (status, _, body) =
             call(gateway.port(), &key, "/v1/chat/completions", BY_PROFILE).await;
-        assert_eq!(status, 503, "{case}: {body}");
-        assert!(body.contains("model_unavailable"), "{case}: {body}");
-        assert_eq!(upstream.calls(), served, "{case}: the upstream was called");
+        if routed {
+            assert_eq!(status, 200, "{case}: the router serves: {body}");
+            served += 1;
+        } else {
+            assert_eq!(status, 503, "{case}: {body}");
+            assert!(body.contains("model_unavailable"), "{case}: {body}");
+        }
+        assert_eq!(upstream.calls(), served, "{case}: the upstream calls");
         let (status, _, body) = chat(gateway.port(), &key).await;
         assert_eq!(
             status, 200,

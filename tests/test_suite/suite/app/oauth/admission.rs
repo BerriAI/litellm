@@ -36,6 +36,17 @@ fn client() -> ClientRecord {
 }
 
 pub(crate) fn admission(rig: &Rig) -> GatewayAdmission<super::support::MemGrants> {
+    admission_over(rig, Arc::clone(&rig.cfg))
+}
+
+/// The admission of a gateway whose public base is `cfg`'s: a rig served at an address of its own
+/// issues tokens with the audience of that base, so it must judge the audience against that base
+/// and not the rig's default. The tokens are still signed by the rig's signer, whose issuer is the
+/// rig's.
+pub(crate) fn admission_over(
+    rig: &Rig,
+    cfg: Arc<litellm_app::oauth::OAuthConfig>,
+) -> GatewayAdmission<super::support::MemGrants> {
     GatewayAdmission::new(
         rig.grants_repo.clone(),
         Arc::new(GatewayTokenVerifier::new(
@@ -44,7 +55,7 @@ pub(crate) fn admission(rig: &Rig) -> GatewayAdmission<super::support::MemGrants
         )),
         Arc::clone(&rig.envelopes),
         Arc::new(rig.clock.clone()),
-        Arc::clone(&rig.cfg),
+        cfg,
     )
 }
 

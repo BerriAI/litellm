@@ -26,10 +26,12 @@ use axum::response::IntoResponse;
 use axum::routing::{get, post};
 use futures_util::StreamExt;
 use litellm_infra_postgres::ids::to_uuid;
+use litellm_infra_postgres::revision::bump;
+use litellm_ports::config::ConfigScope;
 use litellm_test_suite::mcp_client::{McpSession, McpTestClient, Opened, Transport};
 use litellm_test_suite::server::ServerProcess;
 use litellm_test_suite::sql_checks::backlog;
-use serde_json::json;
+use serde_json::{Value, json};
 use serial_test::serial;
 use tokio::net::TcpListener;
 use tokio::task::JoinHandle;
@@ -70,6 +72,37 @@ upstream_model = "{model}"
 credential = "openai-main"
 "#
     )
+}
+
+/// Commits the configuration change `tx` holds, bumps `scope` and waits until the server has
+/// reloaded after it.
+pub(super) async fn publish_config_change(
+    gateway: &Gateway,
+    mut tx: sqlx::Transaction<'_, sqlx::Postgres>,
+    scope: &ConfigScope,
+) {
+    let reloaded = |line: &Value| -> Option<u64> {
+        matches!(
+            line["message"].as_str(),
+            Some("configuration fully reloaded" | "organization configuration reloaded")
+        )
+        .then(|| line["fields"]["generation"].as_u64())
+        .flatten()
+    };
+    let seen = gateway
+        .server
+        .log_lines()
+        .iter()
+        .filter_map(reloaded)
+        .max()
+        .unwrap_or(0);
+    bump(&mut tx, scope).await.unwrap();
+    tx.commit().await.unwrap();
+    gateway
+        .server
+        .wait_for_log(|line| reloaded(line).is_some_and(|g| g > seen), SETTLE_WAIT)
+        .await
+        .unwrap();
 }
 
 fn allow_mcp_host(config: &mut toml::Table) {
@@ -135,11 +168,13 @@ async fn rolling_restart_ends_a_realtime_session_and_settles_its_turn_once() {
     let (mut socket, _) = tokio_tungstenite::connect_async(request).await.unwrap();
     let deadline = Instant::now() + Duration::from_secs(10);
     while ws.connections() == 0 {
-        assert!(
-            Instant::now() < deadline,
-            "the gateway never opened the upstream socket; the gateway wrote:\n{}",
-            gateway.server.output_text()
-        );
+        if Instant::now() >= deadline {
+            let first = tokio::time::timeout(Duration::from_secs(2), socket.next()).await;
+            panic!(
+                "the gateway never opened the upstream socket; the client received {first:?}; the gateway wrote:\n{}",
+                gateway.server.output_text()
+            );
+        }
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
 
@@ -416,6 +451,17 @@ async fn rolling_restart_keeps_an_async_job_and_finishes_it_once() {
         |_, _| {},
     )
     .await;
+    // A video deployment declares how a failed job is billed and has no default (design §8.18.3
+    // D); the seed format has no deployment params, so the declaration is written and published
+    // before the second instance starts.
+    let mut tx = gateway.pool().begin().await.unwrap();
+    sqlx::query!(
+        r#"UPDATE deployments SET params = params || '{"failed_job_billing": "charged"}'::jsonb"#
+    )
+    .execute(&mut *tx)
+    .await
+    .unwrap();
+    publish_config_change(&gateway, tx, &ConfigScope::Global).await;
     let key = gateway.key().to_owned();
     let mut second = gateway.spawn_peer("e2e_drills_rolling_job_second", |_| {});
     second.wait_ready(STARTUP).await.unwrap();
