@@ -1920,3 +1920,114 @@ pub(crate) fn smart_routing(
             .with_feedback(RouterKind::Adaptive, Arc::new(feedback)),
     )
 }
+
+/// What the shadow evaluation of the pipeline and of the event log is assembled from.
+pub(crate) struct ShadowEvalParts<'a> {
+    pub(crate) cfg: &'a BootstrapConfig,
+    pub(crate) pools: &'a PgPools,
+    pub(crate) redis: litellm_infra_redis::RedisClient,
+    pub(crate) keys: litellm_infra_redis::KeySpace,
+    pub(crate) snapshot: SnapshotHandle,
+    /// Seals the staged replay bodies under the team data key.
+    pub(crate) sealer: Arc<dyn ChunkSealer>,
+    /// The billing scope a sampled request recorded, which its replays are billed to.
+    pub(crate) scopes: Arc<dyn litellm_ports::billing::BillingScopes>,
+}
+
+/// The shadow evaluation (design §8.24.7): what stages the bodies in the pipeline, the consumer
+/// that samples the event log, and the replay calls the pipeline binds once it exists.
+pub(crate) struct ShadowEval {
+    pub(crate) staging: Arc<dyn litellm_app::router::smart::shadow_stage::ShadowStaging>,
+    /// `None` when smart routing is switched off: nothing is sampled.
+    pub(crate) consumer: Option<Arc<dyn litellm_app::integrations::InternalConsumer>>,
+    pub(crate) calls: litellm_app::plugins::runtime::Late<
+        dyn litellm_app::router::smart::shadow_runner::ReplayCalls,
+    >,
+}
+
+/// Builds the shadow evaluation and starts the loops that read the active legs and flush the funnel
+/// counters of this instance.
+pub(crate) fn shadow_eval(parts: ShadowEvalParts<'_>, tasks: Tasks<'_>) -> ShadowEval {
+    use litellm_app::router::smart::shadow_consumer::{ShadowEvalConsumer, SnapshotGroupNames};
+    use litellm_app::router::smart::shadow_jobs::{
+        ActiveLegs, FunnelCounters, FunnelFlusher, REFRESH_PERIOD,
+    };
+    use litellm_app::router::smart::shadow_runner::{RandomSwap, ReplayCalls, ShadowRunner};
+    use litellm_app::router::smart::shadow_stage::{NoShadowStaging, SealedStaging, StagedTurns};
+    use litellm_infra_postgres::shadow_evals::PgShadowEvalRunRepo;
+    let ShadowEvalParts {
+        cfg,
+        pools,
+        redis,
+        keys,
+        snapshot,
+        sealer,
+        scopes,
+    } = parts;
+    let calls: litellm_app::plugins::runtime::Late<dyn ReplayCalls> =
+        litellm_app::plugins::runtime::Late::default();
+    if !cfg.routing.smart_enabled {
+        return ShadowEval {
+            staging: Arc::new(NoShadowStaging),
+            consumer: None,
+            calls,
+        };
+    }
+    let Tasks { stop, set } = tasks;
+    let legs = Arc::new(ActiveLegs::default());
+    let funnel = Arc::new(FunnelCounters::default());
+    set.spawn(Arc::clone(&legs).run(
+        PgShadowEvalRunRepo::new(pools),
+        REFRESH_PERIOD,
+        stop.clone(),
+    ));
+    set.spawn(
+        FunnelFlusher::new(Arc::clone(&funnel), PgShadowEvalRunRepo::new(pools))
+            .run(REFRESH_PERIOD, stop.clone()),
+    );
+    let staging = Arc::new(SealedStaging::new(
+        Arc::clone(&legs),
+        Arc::new(litellm_infra_redis::RedisShadowStage::new(redis, keys)),
+        sealer,
+        Arc::new(SnapshotRetention::new(
+            snapshot.clone(),
+            RetentionDefaults {
+                request_log_days: cfg.retention.request_log_days,
+                body_days: cfg.retention.body_days,
+            },
+        )),
+    ));
+    let runner = Arc::new(ShadowRunner::new(
+        (
+            Arc::new(calls.clone()),
+            Arc::new(PgShadowEvalRunRepo::new(pools)),
+            Arc::clone(&funnel),
+        ),
+        (
+            Arc::new(RandomSwap),
+            stop.clone(),
+            tokio_util::task::TaskTracker::new(),
+        ),
+        (
+            usize::try_from(cfg.smart_routing.shadow_eval_concurrency).unwrap_or(usize::MAX),
+            cfg.smart_routing.shadow_eval_call_timeout,
+        ),
+    ));
+    let consumer = ShadowEvalConsumer::new(
+        (legs, funnel),
+        (
+            Arc::clone(&staging) as Arc<dyn StagedTurns>,
+            Arc::new(litellm_app::guardrails::logging::LedgerPrincipals::new(
+                scopes,
+                snapshot.clone(),
+            )),
+            Arc::new(SnapshotGroupNames(snapshot)),
+        ),
+        runner,
+    );
+    ShadowEval {
+        staging,
+        consumer: Some(Arc::new(consumer)),
+        calls,
+    }
+}

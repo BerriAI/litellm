@@ -3148,7 +3148,7 @@ Codex 的典型用法是客户端 `store=false` 并自己携带包含 `encrypted
 | spend 捕获率核对 | 每日 01:15 UTC | 对比 `spend_rollups` 与 provider 账单 API，写 `spend_capture_checks`（附录 A.3.10 #22） |
 | router profile embedding 计算 | 按需 | profile 写入后计算路由表 embedding（§8.24.2） |
 | harness 会话回收 | 每 5 分钟 | 过期会话的卷删除与失联会话结算（§8.23.6） |
-| shadow eval 收尾 | 每小时 | 到期任务标记结束，清理 Redis 中暂存的正文（§8.24.7） |
+| shadow eval 收尾 | 每分钟 | 到期或预算耗尽的 leg 标记结束，释放其目标与方向；Redis 中暂存的正文各自 10 分钟到期，无需清理（§8.24.7） |
 
 除"不选主"或标注多实例领取的任务外，以上任务都经 `JobScheduler` 选主并带 `leader_epoch` 围栏。以下是**每实例本地循环**，不进 JobScheduler，但在 §8.9 中上报最近成功时间：授权评估 `license_evaluate`（每 60s，§8.17.10；迁移的写库动作由选主任务 `license_state_record` 执行一次，**实现期回写，P6，D6**）、上游模型信息刷新（每 300s，最近成功时间经 `ports::telemetry::LoopMetrics` 上报为 `litellm_background_loop_last_success_timestamp_seconds{loop}` 与失败计数 `litellm_background_loop_failures_total{loop}`（**实现期回写 P5 Task 16，E-P5T16-5**，`LoopName` 目前只有 `model_info_refresh`，其余每实例循环接入时在同一枚举加名），只作用于声明 `remote_model_info` 的 compat deployment，结果在实例内缓存；**实现期回写 P3，D35**：15 个样板 provider 没有声明者，推迟到 P5，不建无消费方的循环；**实现期回写 P5 Task 11，E-P5T11-1**：循环已实现为 `app::jobs::ModelInfoRefresh::run`，只作用于 spec 声明 `[model_listing] remote_model_info = true`（要求 `kind = openai_models`）的 deployment，经 deployment 自己的凭证与适配器的出站传输（`UrlPolicy` 与 org 私有地址规则同对话路径），列表按 discovery 的同一套清洗后存入实例内 `ModelInfoCache`，不写库；刷新失败保留上一次结果并记 WARN，deployment 不再启用或不再可用时条目被丢弃；开关为引导配置 `[providers] model_info_refresh`（默认 true，仅 all 与 data-plane 角色运行）；§8.9 的最近成功时间上报未实现，已登记）、请求日志写入器与 rollup 刷写（§8.26.3）、adaptive router 刷写（§8.24.4）、shadow eval funnel 刷写（§8.24.7）、telemetry 窗口（§8.23.12）、实例心跳（每 15s）、K8s DNS 刷新（惰性，§8.14.1）。旧系统 22 个定时任务与其他循环到本表的逐项映射见附录 A.3.10。
 

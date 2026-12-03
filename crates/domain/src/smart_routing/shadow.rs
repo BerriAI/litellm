@@ -489,3 +489,13 @@ pub fn judge_request(model: &str, user_prompt: &str) -> Value {
         ],
     })
 }
+
+/// What the post-call hook staged for a request of a shadowed target: the turn to replay, or the
+/// fact that it cannot be judged (a stream, no judgeable reply, a hosted web search, a shape with
+/// no chat form), so that the consumer counts it instead of mistaking it for a lost body.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum Staged {
+    Turn(Box<StagedTurn>),
+    Unjudgeable,
+}

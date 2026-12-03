@@ -119,8 +119,8 @@ impl Harness {
             judge_cost: Decimal::new(1, 2),
             shadow_cost: Decimal::new(2, 2),
             real_cost: Some(Decimal::new(3, 2)),
-            real_classifier_cost: Decimal::ZERO,
-            shadow_classifier_cost: Decimal::ZERO,
+            real_classifier_cost: None,
+            shadow_classifier_cost: None,
             real_cache_hit: false,
             error: None,
         }

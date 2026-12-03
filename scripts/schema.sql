@@ -424,7 +424,7 @@ CREATE TABLE shadow_eval_attempts (
   outcome text NOT NULL CHECK (outcome IN ('real','shadow','tie','error')), router_group_id uuid REFERENCES model_groups (id),
   tier text, real_model text, shadow_model text, confidence double precision CHECK (confidence >= 0 AND confidence <= 1),
   judge_cost numeric NOT NULL DEFAULT 0, shadow_cost numeric NOT NULL DEFAULT 0, real_cost numeric,
-  real_classifier_cost numeric NOT NULL DEFAULT 0, shadow_classifier_cost numeric NOT NULL DEFAULT 0,
+  real_classifier_cost numeric, shadow_classifier_cost numeric,
   real_cache_hit boolean NOT NULL DEFAULT false, error text, created_at timestamptz NOT NULL DEFAULT now()
 );
 CREATE INDEX shadow_eval_attempts_job ON shadow_eval_attempts (job_id);

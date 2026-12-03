@@ -13,7 +13,11 @@ pub mod quality;
 pub mod rollup;
 pub mod savings;
 pub mod semantic;
+pub mod shadow_consumer;
 pub mod shadow_evals;
+pub mod shadow_jobs;
+pub mod shadow_runner;
+pub mod shadow_stage;
 
 use std::time::Duration;
 

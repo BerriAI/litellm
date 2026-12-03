@@ -750,6 +750,12 @@ default_timeout = "10s"
 # How long the session state of the adaptive and complexity routers is kept after its last use
 # (1 minute to 30 days).
 # session_state_ttl = "24h"
+# How many shadow evaluation replays one instance runs at once; the rest are counted as shed
+# (1 to 256).
+# shadow_eval_concurrency = 16
+# How long one call of a shadow evaluation replay (an arm or the judge) may take (1 to 600
+# seconds).
+# shadow_eval_call_timeout = "60s"
 
 # Facts about this deployment that the console shows (`GET /admin/v1/system/egress-ips`).
 [system]
