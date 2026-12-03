@@ -130,11 +130,7 @@ struct ShadowEvalStartBody {
     max_turns: Option<Value>,
 }
 
-fn ulids<T>(
-    raw: &[String],
-    field: &str,
-    ulid: impl Fn(&T) -> Ulid,
-) -> Result<Vec<Ulid>, AdminError>
+fn ulids<T>(raw: &[String], field: &str, ulid: impl Fn(&T) -> Ulid) -> Result<Vec<Ulid>, AdminError>
 where
     T: std::str::FromStr,
 {
@@ -198,7 +194,9 @@ async fn list<Au: AdminAuthority, S: ShadowEvalFlows>(
     let more = jobs.len() > page.limit;
     jobs.truncate(page.limit);
     let next_cursor = if more {
-        jobs.last().and_then(|job| job["id"].as_str()).map(str::to_owned)
+        jobs.last()
+            .and_then(|job| job["id"].as_str())
+            .map(str::to_owned)
     } else {
         None
     };
