@@ -2997,6 +2997,7 @@ class VertexGeminiConfig(VertexAIBaseConfig, BaseConfig):
         standard_optional_params: dict[str, object],  # mutable-ok: mirrors override contract
         cumulative_tool_call_index: int = 0,
         keeps_requested_audio_format: bool = False,
+        *,
         streamed_function_calls: Mapping[int, Sequence[ArgumentsFragment]] = MappingProxyType({}),
     ) -> tuple[  # mutable-ok: mirrors override contract
         list[dict[str, object]],
