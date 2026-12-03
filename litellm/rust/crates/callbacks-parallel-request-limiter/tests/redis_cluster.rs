@@ -172,6 +172,35 @@ async fn releasing_the_team_slot_on_one_pod_admits_the_team_on_another(
 
 #[rstest]
 #[tokio::test]
+async fn the_pod_that_took_the_teams_last_slot_admits_once_another_pod_frees_one(
+    #[future(awt)] cluster: RedisDeployment,
+) {
+    let (first, second) = (pod(&cluster), pod(&cluster));
+    assert_eq!(
+        acquire(&first, &key_and_team("key-1", 5, 2), "slot-1", false).await,
+        Code::Ok
+    );
+    assert_eq!(
+        acquire(&second, &key_and_team("key-2", 5, 2), "slot-2", false).await,
+        Code::Ok
+    );
+
+    first
+        .release_slots(&SlotAcquisition {
+            slot_id: "slot-1".into(),
+            gauges: scopes("key-1"),
+            force_grouping: false,
+        })
+        .await;
+
+    assert_eq!(
+        acquire(&second, &key_and_team("key-3", 5, 2), "slot-3", false).await,
+        Code::Ok
+    );
+}
+
+#[rstest]
+#[tokio::test]
 async fn a_refusal_by_the_team_gives_back_the_key_slot_it_already_took(
     #[future(awt)] cluster: RedisDeployment,
 ) {
