@@ -16,26 +16,33 @@ INVOKE_BASE: Final = (
 MESSAGES_URL: Final = f"{INVOKE_BASE}/v1/messages"
 
 
+def resolved_project(project_id: str | None, credentials_project: str | None) -> str:
+    project: Final = project_id or credentials_project
+    if project is None:
+        raise ValueError("Could not resolve project_id")
+    return project
+
+
 @dataclass(frozen=True, slots=True)
 class GoogleTokens:
     token: str = "ya29.minted"
-    credentials_project: str = "project-of-the-credentials"
+    credentials_project: str | None = "project-of-the-credentials"
 
     def get_access_token(
         self, credentials: VERTEX_CREDENTIALS_TYPES | None, project_id: str | None
     ) -> tuple[str, str]:
-        return self.token, project_id or self.credentials_project
+        return self.token, resolved_project(project_id, self.credentials_project)
 
     async def get_access_token_async(
         self, credentials: VERTEX_CREDENTIALS_TYPES | None, project_id: str | None
     ) -> tuple[str, str]:
-        return self.token, project_id or self.credentials_project
+        return self.token, resolved_project(project_id, self.credentials_project)
 
 
 @dataclass(frozen=True, slots=True)
 class AsyncOnlyGoogleTokens:
     token: str = "ya29.minted-async"
-    credentials_project: str = "project-of-the-credentials"
+    credentials_project: str | None = "project-of-the-credentials"
 
     def get_access_token(
         self, credentials: VERTEX_CREDENTIALS_TYPES | None, project_id: str | None
@@ -45,7 +52,7 @@ class AsyncOnlyGoogleTokens:
     async def get_access_token_async(
         self, credentials: VERTEX_CREDENTIALS_TYPES | None, project_id: str | None
     ) -> tuple[str, str]:
-        return self.token, project_id or self.credentials_project
+        return self.token, resolved_project(project_id, self.credentials_project)
 
 
 def message(usage: Mapping[str, object], content: tuple[Mapping[str, object], ...]) -> dict[str, object]:

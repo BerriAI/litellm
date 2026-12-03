@@ -87,6 +87,27 @@ async def test_messages_go_to_the_base_url_env_without_a_workspace(monkeypatch: 
 
 
 @pytest.mark.asyncio
+async def test_the_base_url_env_alone_mints_a_token_when_nothing_names_a_project(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("ANTHROPIC_GOOGLE_CLOUD_BASE_URL", INVOKE_BASE)
+    config: Final = AnthropicGoogleCloudMessagesConfig(
+        token_source=AsyncOnlyGoogleTokens(token="ya29.minted-async", credentials_project=None)
+    )
+
+    headers, invoke_base = await config.avalidate_anthropic_messages_environment(
+        headers={},
+        model="claude-opus-5-5",
+        messages=[{"role": "user", "content": "hi"}],
+        optional_params={},
+        litellm_params={},
+    )
+
+    assert {name.lower(): value for name, value in headers.items()}["authorization"] == "Bearer ya29.minted-async"
+    assert invoke_base == INVOKE_BASE
+
+
+@pytest.mark.asyncio
 async def test_the_advisor_tool_reaches_google_as_sent() -> None:
     advisor: Final = {"type": "advisor_20260301", "name": "advisor", "model": "claude-opus-5-5", "max_uses": 1}
     gateway: Final = Gateway()
