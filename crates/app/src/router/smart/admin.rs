@@ -765,6 +765,11 @@ where
                 _ => None,
             }
             .ok_or(AdminFailure::NotFound)?;
+        // The router is bound to the team's organization before the request-supplied team is
+        // used in a target: another organization's router answers like a missing one.
+        if router.owner_org.is_some() && router.owner_org != at.org {
+            return Err(AdminFailure::NotFound);
+        }
         let router_at = Target {
             org: router.owner_org,
             team: Some(query.team),
