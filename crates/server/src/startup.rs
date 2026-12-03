@@ -1004,9 +1004,22 @@ async fn start(
             ),
             Arc::new(PgEventPayloads::new(&pools)),
         ));
+    let shadow = p9_wiring::shadow_eval(
+        p9_wiring::ShadowEvalParts {
+            cfg,
+            pools: &pools,
+            redis: redis.clone(),
+            keys: keys.clone(),
+            snapshot: snapshot.clone(),
+            sealer: Arc::clone(&team_sealer) as Arc<dyn litellm_ports::blob::ChunkSealer>,
+            scopes: Arc::new(billing.clone()),
+        },
+        life.tasks(),
+    );
     let p8 = p8_wiring::build(
         P8Parts {
             logged_content,
+            shadow_consumer: shadow.consumer.clone(),
             cfg,
             pools: &pools,
             redis: &redis,
@@ -1124,6 +1137,8 @@ async fn start(
                 readiness: readiness.handle.clone(),
                 metrics: Arc::clone(&metrics),
                 router_embedder,
+                shadow_staging: Arc::clone(&shadow.staging),
+                shadow_calls: shadow.calls.clone(),
                 harness,
                 code_runner,
                 p8: &p8,
@@ -1471,6 +1486,12 @@ struct InferenceParts<'a> {
     metrics: Arc<MetricsRegistry>,
     /// Bound to the pipeline once it exists; the router embeddings job embeds through it.
     router_embedder: PipelineEmbedder,
+    /// Stages the replay body of the calls of a shadowed target.
+    shadow_staging: Arc<dyn litellm_app::router::smart::shadow_stage::ShadowStaging>,
+    /// Bound to the pipeline once it exists; the shadow evaluation replays through it.
+    shadow_calls: litellm_app::plugins::runtime::Late<
+        dyn litellm_app::router::smart::shadow_runner::ReplayCalls,
+    >,
     harness: Option<Arc<p9_wiring::PgSessionService>>,
     code_runner: Option<Arc<litellm_infra_sandbox_client::client::SandboxClient>>,
     p8: &'a P8,
@@ -1734,6 +1755,8 @@ fn inference(parts: InferenceParts<'_>) -> Result<Inference, StartupError> {
         readiness,
         metrics,
         router_embedder,
+        shadow_staging,
+        shadow_calls,
         harness,
         code_runner,
         p8,
@@ -2058,6 +2081,7 @@ fn inference(parts: InferenceParts<'_>) -> Result<Inference, StartupError> {
             baseline_counter,
             fingerprint_key: pricing_wiring::baseline_fingerprint_key(&*identity.subkeys()),
         }),
+        shadow: shadow_staging,
     });
     p8.models().connect(&services);
     rag_attached.connect(&services);
@@ -2073,6 +2097,9 @@ fn inference(parts: InferenceParts<'_>) -> Result<Inference, StartupError> {
         Arc::clone(&services),
     )));
     classifier_caller.bind(Arc::new(litellm_app::subcall::SubCallRunner::new(
+        Arc::clone(&services),
+    )));
+    shadow_calls.bind(Arc::new(litellm_app::subcall::SubCallRunner::new(
         Arc::clone(&services),
     )));
     let drain = DrainState::new();
@@ -2876,6 +2903,9 @@ fn scheduler(
             autorouter_baseline: cfg.retention.autorouter_baseline_days,
             smart_rollup_events: cfg.retention.smart_rollup_event_days,
         },
+    }));
+    jobs.register(Box::new(litellm_app::jobs::ShadowEvalCloseJob {
+        repo: litellm_infra_postgres::shadow_evals::PgShadowEvalRunRepo::new(pools),
     }));
     for job in p4_wiring::leader_jobs(cfg, pools, billing, &upstream.snapshot) {
         jobs.register(job);

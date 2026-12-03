@@ -4,7 +4,7 @@
 use std::time::Duration;
 
 use futures_util::future::BoxFuture;
-use litellm_domain::ids::{ModelGroupId, OrgId, RouterProfileId};
+use litellm_domain::ids::{ModelGroupId, OrgId, RequestId, RouterProfileId};
 use litellm_domain::smart_routing::complexity::breaker::Permit;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -130,6 +130,26 @@ pub trait AdaptiveSessions: Send + Sync {
         profile: RouterProfileId,
         org: OrgId,
         session: &'a str,
+        sealed: &'a [u8],
+        ttl: Duration,
+    ) -> BoxFuture<'a, Result<(), SmartStateError>>;
+}
+
+/// The replay body of a sampled request on Redis for the shadow evaluation (design §8.24.7), per
+/// organization and request. The bytes are sealed under the team data key by the caller and expire
+/// by themselves; the store never sees content in the clear.
+pub trait ShadowStage: Send + Sync {
+    fn get<'a>(
+        &'a self,
+        org: OrgId,
+        request: RequestId,
+    ) -> BoxFuture<'a, Result<Option<Vec<u8>>, SmartStateError>>;
+
+    /// Stores `sealed`, replacing what the request had, for `ttl`.
+    fn set<'a>(
+        &'a self,
+        org: OrgId,
+        request: RequestId,
         sealed: &'a [u8],
         ttl: Duration,
     ) -> BoxFuture<'a, Result<(), SmartStateError>>;

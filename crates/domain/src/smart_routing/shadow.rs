@@ -4,8 +4,11 @@
 
 use rust_decimal::Decimal;
 use rust_decimal::prelude::ToPrimitive;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
 use sha2::{Digest, Sha256};
+
+use crate::ids::ModelGroupId;
 
 pub const DEFAULT_JUDGE_MODEL: &str = "anthropic/claude-sonnet-5";
 pub const DEFAULT_DURATION_DAYS: u32 = 7;
@@ -250,4 +253,249 @@ pub fn parse_verdict(answer: &str, swapped: bool) -> Result<Verdict, VerdictErro
         outcome,
         confidence: raw.confidence,
     })
+}
+
+/// The endpoint family a sampled request came in on. Only these three are sampled; each is
+/// normalized to a chat request for the replay.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Surface {
+    Chat,
+    Messages,
+    Responses,
+}
+
+/// What the post-call hook keeps of a sampled turn, so the replay needs nothing else of the
+/// request: the chat-shaped request and the real reply's judgeable text, with the facts the
+/// attempt records. The staged value is sealed under the team data key; none of it enters the
+/// outbox.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct StagedTurn {
+    /// The chat-shaped request (model and stream are set per arm by [`replay_request`]).
+    pub chat: Value,
+    pub real_reply: String,
+    /// The model group the client named.
+    pub requested_model: String,
+    /// The router group that routed the call, when one did.
+    pub router: Option<ModelGroupId>,
+    /// The model group that served the call.
+    pub served_model: String,
+    pub tier: Option<String>,
+    pub classifier_cost: Option<Decimal>,
+}
+
+fn text_of(content: Option<&Value>) -> String {
+    match content {
+        Some(Value::String(text)) => text.clone(),
+        Some(Value::Array(parts)) => parts
+            .iter()
+            .filter_map(|part| match part {
+                Value::String(text) => Some(text.as_str()),
+                Value::Object(map) => map.get("text").and_then(Value::as_str),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+            .join(""),
+        _ => String::new(),
+    }
+}
+
+fn invocation(name: Option<&Value>, arguments: Option<&Value>) -> String {
+    let name = name
+        .and_then(Value::as_str)
+        .filter(|name| !name.is_empty())
+        .unwrap_or("unnamed");
+    let arguments = match arguments {
+        Some(Value::String(text)) => text.clone(),
+        Some(Value::Null) | None => String::new(),
+        Some(other) => other.to_string(),
+    };
+    format!("[tool call] {name}({arguments})")
+}
+
+fn joined(prose: String, calls: Vec<String>) -> String {
+    if calls.is_empty() {
+        return prose;
+    }
+    let calls = calls.join(", ");
+    if prose.is_empty() {
+        calls
+    } else {
+        format!("{prose} {calls}")
+    }
+}
+
+fn chat_reply(response: &Value) -> String {
+    let Some(message) = response.pointer("/choices/0/message") else {
+        return String::new();
+    };
+    let prose = text_of(message.get("content"));
+    let mut calls: Vec<String> = message
+        .get("tool_calls")
+        .and_then(Value::as_array)
+        .map(|calls| {
+            calls
+                .iter()
+                .map(|call| {
+                    let payload = call.get("function").or_else(|| call.get("custom"));
+                    let payload = payload.unwrap_or(call);
+                    invocation(
+                        payload.get("name"),
+                        payload.get("arguments").or_else(|| payload.get("input")),
+                    )
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    if calls.is_empty()
+        && let Some(call) = message.get("function_call")
+    {
+        calls.push(invocation(call.get("name"), call.get("arguments")));
+    }
+    joined(prose, calls)
+}
+
+fn messages_reply(response: &Value) -> String {
+    let blocks = response
+        .get("content")
+        .and_then(Value::as_array)
+        .map_or(&[][..], Vec::as_slice);
+    let prose: String = blocks
+        .iter()
+        .filter(|block| block.get("type").and_then(Value::as_str) == Some("text"))
+        .filter_map(|block| block.get("text").and_then(Value::as_str))
+        .collect();
+    let calls = blocks
+        .iter()
+        .filter(|block| block.get("type").and_then(Value::as_str) == Some("tool_use"))
+        .map(|block| invocation(block.get("name"), block.get("input")))
+        .collect();
+    joined(prose, calls)
+}
+
+fn responses_reply(response: &Value) -> String {
+    let items = response
+        .get("output")
+        .and_then(Value::as_array)
+        .map_or(&[][..], Vec::as_slice);
+    let kind = |item: &Value| item.get("type").and_then(Value::as_str).map(str::to_owned);
+    let prose: String = items
+        .iter()
+        .filter(|item| kind(item).as_deref() == Some("message"))
+        .flat_map(|item| {
+            item.get("content")
+                .and_then(Value::as_array)
+                .map_or(&[][..], Vec::as_slice)
+        })
+        .filter(|part| part.get("type").and_then(Value::as_str) == Some("output_text"))
+        .filter_map(|part| part.get("text").and_then(Value::as_str))
+        .collect();
+    let calls = items
+        .iter()
+        .filter(|item| {
+            matches!(
+                kind(item).as_deref(),
+                Some("function_call" | "custom_tool_call")
+            )
+        })
+        .map(|item| {
+            invocation(
+                item.get("name"),
+                item.get("arguments").or_else(|| item.get("input")),
+            )
+        })
+        .collect();
+    joined(prose, calls)
+}
+
+/// The judgeable text of a complete response: its prose, and every tool call as
+/// `[tool call] name(arguments)` after it, so a judge built for prose can still read an answer
+/// that acted instead of speaking. Empty when there is neither.
+pub fn reply_text(surface: Surface, response: &Value) -> String {
+    match surface {
+        Surface::Chat => chat_reply(response),
+        Surface::Messages => messages_reply(response),
+        Surface::Responses => responses_reply(response),
+    }
+}
+
+/// Whether a chat-shaped request can be replayed comparably: a hosted web search is run by the
+/// provider and a shadow arm cannot repeat it.
+pub fn replayable(chat: &Value) -> bool {
+    if chat.get("web_search_options").is_some_and(|v| !v.is_null()) {
+        return false;
+    }
+    chat.get("tools")
+        .and_then(Value::as_array)
+        .is_none_or(|tools| {
+            tools.iter().all(|tool| {
+                tool.get("type")
+                    .and_then(Value::as_str)
+                    .unwrap_or("function")
+                    == "function"
+            })
+        })
+}
+
+/// The request of one arm: the staged chat request addressed to `model`, one non-streamed
+/// completion. Nothing of the original's transport or caller metadata goes along.
+pub fn replay_request(chat: &Value, model: &str) -> Value {
+    let mut request = chat.clone();
+    if let Value::Object(map) = &mut request {
+        for key in ["stream", "stream_options", "metadata", "user"] {
+            map.remove(key);
+        }
+        map.insert("model".to_owned(), Value::String(model.to_owned()));
+        map.insert("stream".to_owned(), Value::Bool(false));
+    }
+    request
+}
+
+/// The conversation as the judge reads it: one `role: text` line per message.
+pub fn conversation_text(chat: &Value) -> String {
+    chat.get("messages")
+        .and_then(Value::as_array)
+        .map_or(&[][..], Vec::as_slice)
+        .iter()
+        .map(|message| {
+            let role = message
+                .get("role")
+                .and_then(Value::as_str)
+                .unwrap_or("user");
+            format!("{role}: {}", text_of(message.get("content")))
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// The tool definitions of the request as the judge reads them (empty without tools).
+pub fn tool_definitions_text(chat: &Value) -> String {
+    chat.get("tools")
+        .filter(|tools| tools.as_array().is_some_and(|tools| !tools.is_empty()))
+        .map(Value::to_string)
+        .unwrap_or_default()
+}
+
+/// The chat request of the judge: temperature 0, 4096 output tokens, one non-streamed turn.
+pub fn judge_request(model: &str, user_prompt: &str) -> Value {
+    serde_json::json!({
+        "model": model,
+        "temperature": 0,
+        "max_tokens": JUDGE_MAX_OUTPUT_TOKENS,
+        "stream": false,
+        "messages": [
+            {"role": "system", "content": JUDGE_SYSTEM_PROMPT},
+            {"role": "user", "content": user_prompt},
+        ],
+    })
+}
+
+/// What the post-call hook staged for a request of a shadowed target: the turn to replay, or the
+/// fact that it cannot be judged (a stream, no judgeable reply, a hosted web search, a shape with
+/// no chat form), so that the consumer counts it instead of mistaking it for a lost body.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum Staged {
+    Turn(Box<StagedTurn>),
+    Unjudgeable,
 }

@@ -9,13 +9,15 @@ use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
-use litellm_app::admission::AdmissionFailure;
+use futures_util::future::join_all;
+use litellm_app::admission::{AdmissionFailure, JobBudget};
 use litellm_app::auth::Principal;
 use litellm_app::identity::api_auth::ApiAuthentication;
 use litellm_app::subcall::{SubCallError, SubCallOpts, SubCallParent, SubCallRunner, SubCallShape};
 use litellm_domain::admission::models::ModelGroupKind;
 use litellm_domain::billing::UsageOrigin;
-use litellm_domain::ids::ModelGroupId;
+use litellm_domain::ids::{ModelGroupId, ShadowEvalJobId};
+use litellm_domain::money::Money;
 use litellm_domain::router::UpstreamErrorClass;
 use litellm_domain::router::policy::RoutingPolicy;
 use litellm_domain::router::retry::RetryPolicy;
@@ -23,8 +25,10 @@ use litellm_infra_postgres::ids::to_uuid;
 use litellm_ports::provider::UpstreamError;
 use litellm_protocol::{chat, embeddings};
 use litellm_test_suite::tenant::GroupPolicy;
+use rust_decimal::Decimal;
 use serde_json::json;
 use tokio_util::sync::CancellationToken;
+use ulid::Ulid;
 
 use crate::app::admission::e2e::{Setup, policy};
 use crate::app::inference::attached::call;
@@ -282,6 +286,106 @@ async fn hard_budget_denies_the_subcall_not_bypasses_it() {
             "{outcome:?}"
         );
         assert_eq!(rig.stub.calls.load(Ordering::SeqCst), 0);
+        rig.close().await;
+    })
+    .await;
+}
+
+/// A leg budget as large as any call can reserve, used to learn the bound one call reserves.
+async fn reserved_bound_of_one_call(
+    rig: &Rig,
+    runner: &SubCallRunner<Api>,
+    parent: &SubCallParent,
+) -> Decimal {
+    let calibration = JobBudget {
+        leg: ShadowEvalJobId::new(Ulid::new()),
+        hard_limit: Money::new(Decimal::from(1_000_000)),
+    };
+    runner
+        .priced_chat_completion(parent, request("chat"), opts(), Some(calibration))
+        .await
+        .unwrap();
+    rig.stub.calls.store(0, Ordering::SeqCst);
+    let bound = sqlx::query_scalar!(
+        r#"SELECT upper_bound AS "bound!" FROM billing_operations
+           WHERE origin = 'shadow_eval' ORDER BY created_at DESC LIMIT 1"#
+    )
+    .fetch_one(rig.pg())
+    .await
+    .unwrap();
+    assert!(bound > Decimal::ZERO, "the rig must price a call: {bound}");
+    bound
+}
+
+#[tokio::test]
+async fn a_leg_budget_below_the_bound_of_a_call_denies_it_and_the_model_is_never_called() {
+    bounded(async {
+        let rig = stocked("subcall_leg_budget_denies", Setup::default()).await;
+        let parent = parent_of(&rig, UsageOrigin::ShadowEval).await;
+        let runner = runner(&rig);
+        let bound = reserved_bound_of_one_call(&rig, &runner, &parent).await;
+        let leg = JobBudget {
+            leg: ShadowEvalJobId::new(Ulid::new()),
+            hard_limit: Money::new(bound / Decimal::from(2)),
+        };
+        let outcome = runner
+            .priced_chat_completion(&parent, request("chat"), opts(), Some(leg))
+            .await;
+        assert!(
+            matches!(
+                outcome,
+                Err(SubCallError::BudgetDenied(
+                    AdmissionFailure::BudgetExceeded { .. }
+                ))
+            ),
+            "{outcome:?}"
+        );
+        assert_eq!(rig.stub.calls.load(Ordering::SeqCst), 0);
+        rig.close().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_leg_budget_is_never_taken_past_its_limit_by_concurrent_calls() {
+    bounded(async {
+        let rig = stocked("subcall_leg_budget_concurrent", Setup::default()).await;
+        let parent = parent_of(&rig, UsageOrigin::ShadowEval).await;
+        let runner = runner(&rig);
+        let bound = reserved_bound_of_one_call(&rig, &runner, &parent).await;
+        let limit = bound * Decimal::from(2) + bound / Decimal::from(2);
+        let leg = JobBudget {
+            leg: ShadowEvalJobId::new(Ulid::new()),
+            hard_limit: Money::new(limit),
+        };
+        let outcomes =
+            join_all((0..12).map(|_| {
+                runner.priced_chat_completion(&parent, request("chat"), opts(), Some(leg))
+            }))
+            .await;
+        let admitted = outcomes.iter().filter(|outcome| outcome.is_ok()).count();
+        assert!(admitted >= 1, "{outcomes:?}");
+        assert!(
+            outcomes.iter().all(|outcome| matches!(
+                outcome,
+                Ok(_)
+                    | Err(SubCallError::BudgetDenied(
+                        AdmissionFailure::BudgetExceeded { .. }
+                    ))
+            )),
+            "{outcomes:?}"
+        );
+        drained(&rig).await;
+        let account = sqlx::query!(
+            r#"SELECT hard_limit AS "hard_limit!", settled, reserved
+               FROM budget_accounts WHERE scope_kind = 'shadow_eval_job' AND scope_id = $1"#,
+            leg.leg.to_string()
+        )
+        .fetch_one(rig.pg())
+        .await
+        .unwrap();
+        assert_eq!(account.hard_limit, limit);
+        assert!(account.settled + account.reserved <= limit, "{account:?}");
         rig.close().await;
     })
     .await;

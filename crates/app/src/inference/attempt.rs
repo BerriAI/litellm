@@ -621,7 +621,6 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
         attempt: u16,
         resume: Option<&Resume<E>>,
     ) -> Result<Ticket, AppError> {
-        let svc = &*self.svc;
         let snapshot = &f.snapshot;
         let bound = self.bound_over(
             snapshot,
@@ -653,10 +652,7 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
         };
         let plan = self.with_parts(f, target, Some(deployment), plan).await?;
         let plan = self.with_attached(f, plan, attempt);
-        svc.admission
-            .admit(&f.principal, self.shape, plan)
-            .await
-            .map_err(AppError::from)
+        self.admit_plan(f, plan).await.map_err(AppError::from)
     }
 }
 

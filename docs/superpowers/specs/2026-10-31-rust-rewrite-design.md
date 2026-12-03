@@ -3195,7 +3195,7 @@ Codex 的典型用法是客户端 `store=false` 并自己携带包含 `encrypted
 | spend 捕获率核对 | 每日 01:15 UTC | 对比 `spend_rollups` 与 provider 账单 API，写 `spend_capture_checks`（附录 A.3.10 #22） |
 | router profile embedding 计算 | 按需 | profile 写入后计算路由表 embedding（§8.24.2） |
 | harness 会话回收 | 每 5 分钟 | 过期会话的卷删除与失联会话结算（§8.23.6） |
-| shadow eval 收尾 | 每小时 | 到期任务标记结束，清理 Redis 中暂存的正文（§8.24.7） |
+| shadow eval 收尾 | 每分钟 | 到期或预算耗尽的 leg 标记结束，释放其目标与方向；Redis 中暂存的正文各自 10 分钟到期，无需清理（§8.24.7） |
 
 除"不选主"或标注多实例领取的任务外，以上任务都经 `JobScheduler` 选主并带 `leader_epoch` 围栏。以下是**每实例本地循环**，不进 JobScheduler，但在 §8.9 中上报最近成功时间：授权评估 `license_evaluate`（每 60s，§8.17.10；迁移的写库动作由选主任务 `license_state_record` 执行一次，**实现期回写，P6，D6**）、上游模型信息刷新（每 300s，最近成功时间经 `ports::telemetry::LoopMetrics` 上报为 `litellm_background_loop_last_success_timestamp_seconds{loop}` 与失败计数 `litellm_background_loop_failures_total{loop}`（**实现期回写 P5 Task 16，E-P5T16-5**，`LoopName` 目前只有 `model_info_refresh`，其余每实例循环接入时在同一枚举加名），只作用于声明 `remote_model_info` 的 compat deployment，结果在实例内缓存；**实现期回写 P3，D35**：15 个样板 provider 没有声明者，推迟到 P5，不建无消费方的循环；**实现期回写 P5 Task 11，E-P5T11-1**：循环已实现为 `app::jobs::ModelInfoRefresh::run`，只作用于 spec 声明 `[model_listing] remote_model_info = true`（要求 `kind = openai_models`）的 deployment，经 deployment 自己的凭证与适配器的出站传输（`UrlPolicy` 与 org 私有地址规则同对话路径），列表按 discovery 的同一套清洗后存入实例内 `ModelInfoCache`，不写库；刷新失败保留上一次结果并记 WARN，deployment 不再启用或不再可用时条目被丢弃；开关为引导配置 `[providers] model_info_refresh`（默认 true，仅 all 与 data-plane 角色运行）；§8.9 的最近成功时间上报未实现，已登记）、请求日志写入器与 rollup 刷写（§8.26.3）、adaptive router 刷写（§8.24.4）、shadow eval funnel 刷写（§8.24.7）、telemetry 窗口（§8.23.12）、实例心跳（每 15s）、K8s DNS 刷新（惰性，§8.14.1）。旧系统 22 个定时任务与其他循环到本表的逐项映射见附录 A.3.10。
 
@@ -6758,6 +6758,15 @@ Lens 远程适配是否实现见附录 A.4"Lens 远程适配"一行（待用户�
   - **[设计方决定]** 任务级 `max_budget` 改为 PG 中的 `budget_accounts`（scope 为 `shadow_eval_job`）：硬限额，在准入中原子预占，**不再超出**。
   - 管理 API：`/admin/v1/shadow-evals`（start、list、get、stop），校验规则逐条对等。RBAC：全局路由器需 platform_admin，组织私有路由器需 org_admin；目标必须在其管理范围内。
   - 汇总（按 tier、模型、leg、路由器）在读取时从 attempts 计算（对等）。
+
+**实现回写（2026-12-03，shadow-eval-consumer，P9 Task 46 执行半）**
+- 消费者 `smart_router_shadow_eval` 只处理 `origin = user`、已结算、LLM 明细的 `usage` 事件；活动 leg 每 10 s 读一次（连续 3 次读取失败后丢弃，宁可停止采样也不为可能已停止的任务继续）。采样公式只有一处实现，管道暂存与消费者共用。转发 leg 重放"候选路由器都没有服务过"的请求（受 `models` 过滤），经每个候选路由器各一臂；反向 leg 重放"其路由器服务过"的请求，用 `baseline_model` 一臂。
+- 漏斗：`not_sampled` 同时计入方向、路由器或模型过滤不适用于该请求的 leg（**[设计方决定]**）；暂存正文缺失、过期、租户不符、账本无计费范围、被预算拒绝都计 `withheld`；流式、无可判回复、托管 web search 在暂存时标为 `Unjudgeable`，计 `unjudgeable`；每实例并发上限溢出计 `shed`。各实例内存累加、每 10 s 加到漏斗行（加法可交换，不选主）。
+- 暂存：管道在调用前取走请求（调用会消耗请求），调用结束后在独立任务中封装并写入 Redis（团队 DEK，AAD 绑定组织、团队、请求），键 `lgw:shs:{org:<id>}:<request>`，TTL = min(10 分钟, 保留期)；保留期为 0、`no_log`、输入或输出被脱敏、不在采样切片、封装后超过 1 MiB 的请求不暂存。管道自身产生的内部子调用（含重放与 judge）永不暂存。暂存失败不影响调用。
+- 执行：`[smart_routing] shadow_eval_concurrency`（默认 16）与 `shadow_eval_call_timeout`（默认 60 s）；重放与 judge 是被采样请求的子调用，以账本重建的计费主体运行，`origin = shadow_eval | judge`，每次调用经准入并同时受 `budget_accounts(shadow_eval_job)` 的硬限额约束（`JobBudget`，拒绝而非截断）；被预算拒绝的调用不写 attempt 行、计 `withheld`。没有上报成本的调用记为 error attempt（`cost_unreported`），不按 0 计。judge 温度 0、`max_tokens` 4096、严格 `{preference, confidence}`，A/B 随机交换后还原；无法解析记 error attempt 并保留已花费的成本。`shadow_eval_attempts` 对 `(job_id, request_id, router_group_id)` 唯一，同一臂不重复写。
+- 收尾任务 `shadow_eval_close`：每分钟（§8.16 表原为每小时，改为每分钟以便预算耗尽的 leg 及时释放目标与方向），`admin_only`，经 `leader_epoch` 围栏；Redis 暂存正文各自 10 分钟到期，不需要清理。
+- **重放不得越过原 key 的模型允许列表（用户裁定（按推荐方案，2026-12-03））**：重放的计费主体由账本重建（组织、团队、项目、key 谱系限额），不含 key 自身的 `allowed_models`，所以消费者在提交每一臂前按被采样请求的 key 行重建该列表（`ShadowEvalRunRepo::key_allowed_models`，`auth::key_allows_model` 用与请求路径同一套名称解析）。目标模型原 key 不得使用的臂跳过并计 `withheld`（每臂一次）；key 行已不存在或读取失败时该请求的所有臂跳过并计 `withheld`（fail closed）；没有 key 的调用者没有 key 级列表，只受团队、项目、组织各层约束。
+- **DESIGN-GAP**：`real_classifier_cost` 与 `shadow_classifier_cost` 可空，分类器没有上报成本时为空而不是 0，影子臂的分类器成本记在该臂的子调用下、不单独拆出。
 
 **其他 auto_router 管理路由**
 - `POST /auto_router/validate_complexity_router_config`：domain 校验，返回逐项错误。

@@ -8,6 +8,7 @@ mod p5_owner_filter;
 mod prefix_affinity;
 mod priority_queue;
 mod select;
+mod shadow_eval_runtime;
 mod smart_adaptive;
 mod smart_hook;
 mod smart_rollup_consumer;

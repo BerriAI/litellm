@@ -238,6 +238,10 @@ mod platform_retention;
 
 pub use platform_retention::{PlatformRetention, PlatformRetentionDays};
 
+mod shadow_eval_close;
+
+pub use shadow_eval_close::ShadowEvalCloseJob;
+
 /// One enabled deployment of an available model group of the snapshot, as the jobs that call
 /// upstream see it.
 struct Target<'a> {

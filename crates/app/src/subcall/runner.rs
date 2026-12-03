@@ -28,7 +28,7 @@ use tokio::sync::oneshot;
 use tokio_util::sync::CancellationToken;
 use ulid::Ulid;
 
-use crate::admission::AdmissionFailure;
+use crate::admission::{AdmissionFailure, JobBudget};
 use crate::auth::{Principal, RequestContext, system_principal};
 use crate::config::Snapshot;
 use crate::error::AppError;
@@ -185,7 +185,11 @@ impl<A: ApiAuthentication + 'static> SubCallRunner<A> {
         SubCallRunner { services }
     }
 
-    fn call_of(parent: &SubCallParent, shape: SubCallShape) -> InternalCall {
+    fn call_of(
+        parent: &SubCallParent,
+        shape: SubCallShape,
+        job_budget: Option<JobBudget>,
+    ) -> InternalCall {
         let (child_of, part_index) = match shape {
             SubCallShape::Independent => (parent.request_id, 0),
             SubCallShape::SamePart { part_index } => (None, part_index),
@@ -202,6 +206,7 @@ impl<A: ApiAuthentication + 'static> SubCallRunner<A> {
             part_index,
             guarded: false,
             run_gateway_plugins: false,
+            job_budget,
         }
     }
 
@@ -233,8 +238,9 @@ impl<A: ApiAuthentication + 'static> SubCallRunner<A> {
         parent: &SubCallParent,
         request: E::Req,
         opts: SubCallOpts,
+        job_budget: Option<JobBudget>,
     ) -> Result<CallResponse<E>, SubCallError> {
-        let result = self.dispatch::<E>(parent, request, opts).await;
+        let result = self.dispatch::<E>(parent, request, opts, job_budget).await;
         self.services
             .service_metrics
             .subcall(parent.origin, outcome_of(&result));
@@ -246,6 +252,7 @@ impl<A: ApiAuthentication + 'static> SubCallRunner<A> {
         parent: &SubCallParent,
         request: E::Req,
         opts: SubCallOpts,
+        job_budget: Option<JobBudget>,
     ) -> Result<CallResponse<E>, SubCallError> {
         let window = Self::window(parent, opts)?;
         let shared_request = Self::request_id_of(parent, opts.shape)?;
@@ -255,7 +262,7 @@ impl<A: ApiAuthentication + 'static> SubCallRunner<A> {
         if let Some(request_id) = shared_request {
             inbound.request_id = request_id;
         }
-        let call = Self::call_of(parent, opts.shape);
+        let call = Self::call_of(parent, opts.shape, job_budget);
         let (reply, outcome) = oneshot::channel();
         self.services.tasks.spawn(async move {
             let pipeline = CallPipeline::<E, A>::new(services);
@@ -284,23 +291,27 @@ impl<A: ApiAuthentication + 'static> SubCallRunner<A> {
         request: chat::Request,
         opts: SubCallOpts,
     ) -> Result<chat::Response, SubCallError> {
-        self.priced_chat_completion(parent, request, opts)
+        self.priced_chat_completion(parent, request, opts, None)
             .await
             .map(|(response, _)| response)
     }
 
-    /// [`SubCallRunner::chat_completion`] with what the call cost.
-    async fn priced_chat_completion(
+    /// [`SubCallRunner::chat_completion`] with what the call cost, and, with `job_budget`, also
+    /// admitted against the hard budget of a shadow evaluation leg: a call that would take the leg
+    /// past its limit is refused (`BudgetDenied`), never clamped.
+    pub async fn priced_chat_completion(
         &self,
         parent: &SubCallParent,
         request: chat::Request,
         opts: SubCallOpts,
+        job_budget: Option<JobBudget>,
     ) -> Result<(chat::Response, Option<Money>), SubCallError> {
         if request.stream == Some(true) {
             return Err(SubCallError::Internal("streaming_not_supported"));
         }
-        let CallResponse { headers, body, .. } =
-            self.run::<ChatEndpoint>(parent, request, opts).await?;
+        let CallResponse { headers, body, .. } = self
+            .run::<ChatEndpoint>(parent, request, opts, job_budget)
+            .await?;
         let ResponseBody::Complete(response) = body else {
             return Err(SubCallError::Internal("not_complete"));
         };
@@ -314,7 +325,9 @@ impl<A: ApiAuthentication + 'static> SubCallRunner<A> {
         request: chat::Request,
         opts: SubCallOpts,
     ) -> Result<SubCallReply, SubCallError> {
-        let (response, cost) = self.priced_chat_completion(parent, request, opts).await?;
+        let (response, cost) = self
+            .priced_chat_completion(parent, request, opts, None)
+            .await?;
         let value = serde_json::to_value(response)
             .map_err(|_| SubCallError::Internal("unreadable_reply"))?;
         let mut reply = reply_of(&value).ok_or(SubCallError::Internal("unreadable_reply"))?;
@@ -331,7 +344,7 @@ impl<A: ApiAuthentication + 'static> SubCallRunner<A> {
     ) -> Result<EmbedReply, SubCallError> {
         request.encoding_format = Some(embeddings::EncodingFormat::Float);
         let CallResponse { body, .. } = self
-            .run::<EmbeddingsEndpoint>(parent, request, opts)
+            .run::<EmbeddingsEndpoint>(parent, request, opts, None)
             .await?;
         let ResponseBody::Complete(response) = body else {
             return Err(SubCallError::Internal("not_complete"));
@@ -347,7 +360,8 @@ impl<A: ApiAuthentication + 'static> SubCallRunner<A> {
         request: ocr::Request,
         opts: SubCallOpts,
     ) -> Result<OcrReply, SubCallError> {
-        let CallResponse { body, .. } = self.run::<OcrEndpoint>(parent, request, opts).await?;
+        let CallResponse { body, .. } =
+            self.run::<OcrEndpoint>(parent, request, opts, None).await?;
         let ResponseBody::Complete(response) = body else {
             return Err(SubCallError::Internal("not_complete"));
         };
