@@ -30,8 +30,8 @@ from litellm.rust_bridge._rust import (
     RustAgentIdentityRepository,
     RustAuditLogRepository,
     RustBudgetRepository,
-    RustDatabaseFailure,
     RustCustomerHierarchyRepository,
+    RustDatabaseFailure,
     RustEndUserRepository,
     RustJwtKeyMappingRepository,
     RustKeyOwnersRepository,
@@ -675,6 +675,10 @@ class FakeAccessGroupStore(FakeFindStore):
 
 
 class FakeObjectPermissionStore(FakeFindStore):
+    async def has_app_grants(self, object_permission_id: str) -> bool:
+        found: Final = await self._find(object_permission_id, use_writer=True)
+        return found is not None and bool(json.loads(found).get("apps"))
+
     async def find_by_object_permission_id(self, object_permission_id: str, *, use_writer: bool = False) -> str | None:
         found: Final = await self._find(object_permission_id, use_writer=use_writer)
         return None if found is None else json.dumps({"mcp_auth_profiles": None, **json.loads(found)})

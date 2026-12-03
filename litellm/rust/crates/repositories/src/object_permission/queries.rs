@@ -54,6 +54,18 @@ pub(super) async fn find_object_permission(
     .await?)
 }
 
+pub(super) async fn has_app_grants(
+    executor: impl PgExecutor<'_>,
+    object_permission_id: &str,
+) -> Result<bool, Error> {
+    Ok(sqlx::query_file_scalar!(
+        "src/object_permission/queries/has_app_grants.sql",
+        object_permission_id
+    )
+    .fetch_one(executor)
+    .await?)
+}
+
 #[cfg(test)]
 mod tests {
     use std::error::Error as StdError;
@@ -61,7 +73,7 @@ mod tests {
     use rstest::rstest;
     use sqlx::PgPool;
 
-    use super::{ObjectPermission, find_object_permission};
+    use super::{ObjectPermission, find_object_permission, has_app_grants};
     use crate::test_support::database_pool;
 
     #[rstest]
@@ -110,6 +122,8 @@ mod tests {
         .execute(&mut *tx)
         .await?;
 
+        assert!(has_app_grants(&mut *tx, "perm-full").await?);
+        assert!(!has_app_grants(&mut *tx, "perm-missing").await?);
         let found = find_object_permission(&mut *tx, "perm-full")
             .await?
             .ok_or("row missing")?;
@@ -175,6 +189,7 @@ mod tests {
             (vec![], vec![], vec![])
         );
         assert!(found.apps.is_empty());
+        assert!(!has_app_grants(&mut *tx, "perm-null").await?);
         Ok(())
     }
 

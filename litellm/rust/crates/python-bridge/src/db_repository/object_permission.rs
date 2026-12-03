@@ -18,6 +18,23 @@ impl RustObjectPermissionRepository {
         ))))
     }
 
+    fn has_app_grants<'py>(
+        &self,
+        py: Python<'py>,
+        object_permission_id: String,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let repository = Arc::clone(&self.0);
+        crate::execution::run_async_value(
+            py,
+            crate::db::for_caller(py, async move {
+                repository
+                    .has_app_grants(&object_permission_id)
+                    .await
+                    .map_err(map_error)
+            })?,
+        )
+    }
+
     #[pyo3(signature = (object_permission_id, *, use_writer=false))]
     fn find_by_object_permission_id<'py>(
         &self,
