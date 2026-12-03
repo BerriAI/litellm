@@ -326,6 +326,29 @@ async fn load_application_credentials(path: &str) -> Result<Arc<dyn GcpTokenSour
     load_credentials_json(&contents)
 }
 
+/// A login built outside [`SdkTokenSource`], answering the project its credentials file names as
+/// that does.
+struct NamedProject {
+    source: Arc<dyn GcpTokenSource>,
+    project_id: Option<String>,
+}
+
+impl GcpTokenSource for NamedProject {
+    fn fetch_project_id(&self) -> GcpAuthFuture<'_, String> {
+        Box::pin(async move {
+            self.project_id
+                .clone()
+                .ok_or(Error::CredentialAcquisition(ErrorDetail::Unresolved {
+                    subject: "GCP resource project",
+                }))
+        })
+    }
+
+    fn fetch_token(&self) -> GcpAuthFuture<'_, SecretValue> {
+        self.source.fetch_token()
+    }
+}
+
 fn load_credentials_json(contents: &str) -> Result<Arc<dyn GcpTokenSource>, Error> {
     let configured: Value = serde_json::from_str(contents).map_err(auth_acquisition_error)?;
     let kind = configured.get("type").and_then(Value::as_str);
@@ -333,6 +356,11 @@ fn load_credentials_json(contents: &str) -> Result<Arc<dyn GcpTokenSource>, Erro
         .get("project_id")
         .and_then(Value::as_str)
         .map(str::to_string);
+    if let Some(login) = crate::google::aws_source::load_shared(&configured) {
+        return login
+            .map(|source| Arc::new(NamedProject { source, project_id }) as Arc<dyn GcpTokenSource>)
+            .map_err(auth_acquisition_error);
+    }
     let credentials = match kind {
         Some("authorized_user") => {
             google_cloud_auth::credentials::user_account::Builder::new(configured)
@@ -620,6 +648,156 @@ mod tests {
                 .await
                 .contains("is base64-encoded JSON, not the JSON itself")
         );
+    }
+
+    fn aws_sourced_external_account() -> Value {
+        serde_json::json!({
+            "type": "external_account",
+            "audience": "//iam.googleapis.com/projects/1/locations/global/workloadIdentityPools/pool/providers/aws",
+            "subject_token_type": "urn:ietf:params:aws:token-type:aws4_request",
+            "token_url": "https://sts.googleapis.com/v1/token",
+            "credential_source": {
+                "environment_id": "aws1",
+                "regional_cred_verification_url": "https://sts.{region}.amazonaws.com?Action=GetCallerIdentity&Version=2011-06-15"
+            }
+        })
+    }
+
+    /// AWS's metadata server and Google's STS and IAM credentials endpoints, recording the path
+    /// and body of each POST.
+    async fn aws_and_google() -> (String, Arc<std::sync::Mutex<Vec<(String, String)>>>) {
+        let posts = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let recorded = posts.clone();
+        let impersonations = posts.clone();
+        let app = axum::Router::new()
+            .route("/region", axum::routing::get(|| async { "us-east-1a" }))
+            .route("/credentials", axum::routing::get(|| async { "role" }))
+            .route(
+                "/credentials/role",
+                axum::routing::get(|| async {
+                    axum::Json(serde_json::json!({
+                        "AccessKeyId": "AKIDMETADATA", "SecretAccessKey": "secret", "Token": "session"
+                    }))
+                }),
+            )
+            .route(
+                "/token",
+                axum::routing::post(move |body: String| async move {
+                    recorded.lock().unwrap().push(("/token".to_owned(), body));
+                    axum::Json(serde_json::json!({
+                        "access_token": "granted", "expires_in": 3600, "token_type": "Bearer",
+                        "issued_token_type": "urn:ietf:params:oauth:token-type:access_token",
+                    }))
+                }),
+            )
+            .fallback(move |uri: axum::http::Uri, body: String| async move {
+                impersonations
+                    .lock()
+                    .unwrap()
+                    .push((uri.path().to_owned(), body));
+                let expire = time::OffsetDateTime::now_utc() + time::Duration::hours(1);
+                axum::Json(serde_json::json!({
+                    "accessToken": "impersonated",
+                    "expireTime": expire.format(&time::format_description::well_known::Rfc3339).unwrap(),
+                }))
+            });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        (url, posts)
+    }
+
+    fn served_aws_account(url: &str) -> Value {
+        let mut account = aws_sourced_external_account();
+        account["token_url"] = format!("{url}/token").into();
+        account["credential_source"]["region_url"] = format!("{url}/region").into();
+        account["credential_source"]["url"] = format!("{url}/credentials").into();
+        account
+    }
+
+    #[rstest::rstest]
+    #[case::external_account(served_aws_account, "granted")]
+    #[case::external_account_with_a_project(|url: &str| {
+        let mut account = served_aws_account(url);
+        account["project_id"] = "named".into();
+        account
+    }, "granted")]
+    #[case::impersonated_external_account(|url: &str| serde_json::json!({
+        "type": "impersonated_service_account",
+        "service_account_impersonation_url": format!("{url}/v1/projects/-/serviceAccounts/sa@p.iam.gserviceaccount.com:generateAccessToken"),
+        "source_credentials": served_aws_account(url),
+    }), "impersonated")]
+    #[case::impersonated_through_a_delegate(|url: &str| serde_json::json!({
+        "type": "impersonated_service_account",
+        "service_account_impersonation_url": format!("{url}/v1/projects/-/serviceAccounts/sa@p.iam.gserviceaccount.com:generateAccessToken"),
+        "delegates": ["delegate@p.iam.gserviceaccount.com"],
+        "source_credentials": served_aws_account(url),
+    }), "impersonated")]
+    #[tokio::test]
+    async fn both_builds_log_in_with_an_aws_source(
+        #[case] configured: fn(&str) -> Value,
+        #[case] token: &str,
+    ) {
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+        let (url, posts) = aws_and_google().await;
+        let configured = configured(&url);
+
+        let loaded = NativeProviderLoader
+            .load(CredentialSource::Trusted(SecretValue::new(
+                configured.to_string(),
+            )))
+            .await
+            .unwrap();
+
+        assert_eq!(loaded.fetch_token().await.unwrap().expose(), token);
+        assert_eq!(
+            loaded.fetch_project_id().await.ok(),
+            configured["project_id"].as_str().map(str::to_owned)
+        );
+        let posts = posts.lock().unwrap();
+        assert!(posts[0].1.contains("GetCallerIdentity"), "{posts:?}");
+        let delegates = posts
+            .iter()
+            .find(|(path, _)| path.ends_with(":generateAccessToken"))
+            .and_then(|(_, body)| serde_json::from_str::<Value>(body).ok())
+            .and_then(|body| body.get("delegates").filter(|d| !d.is_null()).cloned());
+        assert_eq!(delegates.as_ref(), configured.get("delegates"), "{posts:?}");
+    }
+
+    #[rstest::rstest]
+    #[case::authorized_user(serde_json::json!({
+        "type": "authorized_user", "client_id": "user-client", "client_secret": "user-secret",
+        "refresh_token": "user-refresh", "credential_source": {"environment_id": "aws1"}
+    }))]
+    #[case::impersonated_authorized_user(serde_json::json!({
+        "type": "impersonated_service_account",
+        "service_account_impersonation_url": "https://iamcredentials.googleapis.com/v1/projects/-/serviceAccounts/sa@p.iam.gserviceaccount.com:generateAccessToken",
+        "credential_source": {"environment_id": "aws1"},
+        "source_credentials": {
+            "type": "authorized_user", "client_id": "user-client", "client_secret": "user-secret",
+            "refresh_token": "user-refresh", "credential_source": {"environment_id": "aws1"}
+        }
+    }))]
+    #[case::authorized_user_with_stray_source_credentials({
+        let mut account = serde_json::json!({
+            "type": "authorized_user", "client_id": "user-client", "client_secret": "user-secret",
+            "refresh_token": "user-refresh"
+        });
+        account["source_credentials"] = aws_sourced_external_account();
+        account
+    })]
+    #[tokio::test]
+    async fn both_builds_load_a_credential_whose_type_never_reads_credential_source(
+        #[case] configured: Value,
+    ) {
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+        let loaded = NativeProviderLoader
+            .load(CredentialSource::Trusted(SecretValue::new(
+                configured.to_string(),
+            )))
+            .await;
+
+        assert!(loaded.is_ok());
     }
 
     async fn trusted_load_error(configured: &str) -> String {
