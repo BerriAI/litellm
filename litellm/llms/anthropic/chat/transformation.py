@@ -44,7 +44,6 @@ from litellm.litellm_core_utils.core_helpers import (
     require_get,
     subscript,
 )
-from litellm.litellm_core_utils.hidden_params import get_or_create_hidden_params
 from litellm.litellm_core_utils.llm_cost_calc.guardrail_cost import is_str_keyed_dict, object_mapping
 from litellm.litellm_core_utils.prompt_templates.common_utils import (
     defs_unpacked,
@@ -90,7 +89,7 @@ from litellm.litellm_core_utils.thinking_text_layout import (
     ToolCallRun,
     interleaved_layout,
     layout_hidden_param,
-    streamed_layout,
+    record_streamed_layout,
 )
 from litellm.litellm_core_utils.tool_fields import tool_params_without_hosted_mcp
 from litellm.llms.base_llm.base_utils import (
@@ -3804,9 +3803,7 @@ class AnthropicConfig(AnthropicModelInfo, BaseConfig):
         return model_response
 
     def apply_assembled_streaming_response_metadata(self, response: ModelResponse, chunks: Sequence[object]) -> None:
-        layout: Final = streamed_layout(chunks)
-        if layout is not None:
-            get_or_create_hidden_params(response)[THINKING_TEXT_LAYOUT_KEY] = layout_hidden_param(layout)
+        record_streamed_layout(response, chunks)
 
     @staticmethod
     def _convert_tool_response_to_message(
