@@ -313,6 +313,7 @@ const OrganizationInfoView: React.FC<OrganizationInfoProps> = ({
                 setIsEditMemberModalVisible(true);
               }}
               onDelete={setMemberToDelete}
+              showDeleteForMember={(member) => Boolean(member.user_id)}
               onAddMember={() => setIsAddMemberModalVisible(true)}
               roleColumnTitle={t("organizations.view.members.roleColumn")}
               extraColumns={orgExtraColumns}
