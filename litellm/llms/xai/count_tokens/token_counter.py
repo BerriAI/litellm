@@ -314,7 +314,9 @@ class XAITokenCounter(BaseTokenCounter):
         off_xai: Final = deployment is not None and not xai_deployment
         shaped: Final = _openai_shape(model, messages, tools, system, messages_format)
         prompt: Final = (
-            None if shaped is None else rendered_grok_prompt(*shaped, chat_template_tool_section(model), off_xai)
+            None
+            if shaped is None
+            else rendered_grok_prompt(*shaped, chat_template_tool_section(f"{LlmProviders.XAI.value}/{model}"), off_xai)
         )
         if not prompt:
             return None

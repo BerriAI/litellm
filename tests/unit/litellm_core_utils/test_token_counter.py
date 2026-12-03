@@ -817,6 +817,26 @@ def test_token_counter_counts_each_grok_tool_choice_the_way_xai_bills_it(
     )
 
 
+@pytest.mark.parametrize(("template", "named_model"), [("grok-4.1", "grok-4-1-fast-reasoning"), ("grok-4.3", "grok-4.3")])
+def test_token_counter_counts_tools_with_the_grok_template_a_new_model_names_in_the_cost_map(
+    monkeypatch: pytest.MonkeyPatch, template: str, named_model: str
+):
+    monkeypatch.setitem(
+        litellm.model_cost,
+        "xai/grok-9",
+        {"litellm_provider": "xai", "mode": "chat", "token_count_tool_template": template},
+    )
+    tools: Final = [_openai_tool(_WEATHER_FUNCTION)]
+
+    def counts(model: str) -> tuple[int, int]:
+        return (
+            token_counter_new(model=model, messages=list(_USER_MESSAGES), tools=tools),
+            token_counter_new(model=model, messages=list(_USER_MESSAGES), tools=tools, tool_choice="none"),
+        )
+
+    assert counts("xai/grok-9") == counts(named_model)
+
+
 # Azure AI Foundry grok-4-1 billed 351 prompt tokens for the weather tool with no tool_choice, 163 with "none" and
 # 352 with "required" or the named tool on 2026-11-10, so xAI's costs would count it 10 to 21 over
 @pytest.mark.parametrize("model", ["azure_ai/grok-4-1-fast-reasoning", "azure_ai/grok-4.3", "vertex_ai/xai/grok-4.3"])
