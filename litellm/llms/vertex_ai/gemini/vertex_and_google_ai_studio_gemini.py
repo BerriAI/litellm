@@ -4597,6 +4597,7 @@ class VertexLLM(VertexBase):
             "logging_obj": logging_obj,
             "custom_llm_provider": custom_llm_provider,
             "litellm_params": litellm_params,
+            "stream": stream is True,
         }
 
         ### ROUTING (ASYNC, STREAMING, SYNC)
