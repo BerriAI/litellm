@@ -81272,8 +81272,8 @@
             "fast": 2.0
         },
         "supports_output_config": true,
-        "supports_speed": true,
-        "supports_fast_mode": true,
+        "supports_speed": false,
+        "supports_fast_mode": false,
         "prompt_cache_min_tokens": 1024,
         "source": "https://platform.claude.com/docs/en/build-with-claude/claude-models-on-google-cloud/anthropic-managed"
     },
@@ -81318,7 +81318,7 @@
             "us": 1.1
         },
         "supports_output_config": true,
-        "supports_speed": true,
+        "supports_speed": false,
         "prompt_cache_min_tokens": 2048,
         "source": "https://platform.claude.com/docs/en/build-with-claude/claude-models-on-google-cloud/anthropic-managed"
     },
@@ -81362,7 +81362,7 @@
         },
         "supports_output_config": true,
         "supports_max_reasoning_effort": true,
-        "supports_speed": true,
+        "supports_speed": false,
         "prompt_cache_min_tokens": 4096,
         "source": "https://platform.claude.com/docs/en/build-with-claude/claude-models-on-google-cloud/anthropic-managed"
     },
