@@ -640,6 +640,20 @@ def test_sanitize_schema_removes_title():
     assert "title" not in result
 
 
+def test_sanitize_schema_keeps_properties_named_like_schema_keywords():
+    schema: Final = {
+        "title": "CreateIssue",
+        "type": "object",
+        "properties": {"title": {"type": "string", "title": "Title"}, "required": {"type": "boolean"}},
+        "required": ["title"],
+    }
+    assert sanitize_oci_schema(schema) == {
+        "type": "object",
+        "properties": {"title": {"type": "string"}, "required": {"type": "boolean"}},
+        "required": ["title"],
+    }
+
+
 def test_sanitize_schema_removes_null_default():
     schema = {"type": "string", "default": None}
     result = sanitize_oci_schema(schema)

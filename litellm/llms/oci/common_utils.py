@@ -611,7 +611,7 @@ def resolve_oci_schema_anyof(obj: JsonValue) -> JsonValue:
 def sanitize_oci_schema(schema: JsonValue) -> JsonValue:
     """Recursively remove OCI-incompatible fields from a JSON schema.
 
-    Strips ``title`` keys, removes ``None``-valued ``default`` entries,
+    Strips ``title`` annotations (a property named ``title`` stays), removes ``None``-valued ``default`` entries,
     normalises ``type: [T, "null"]`` list types, and ensures arrays carry an
     ``items`` definition.
     """
@@ -622,6 +622,9 @@ def sanitize_oci_schema(schema: JsonValue) -> JsonValue:
 
     sanitized: Final[dict[str, JsonValue]] = {}
     for key, value in schema.items():
+        if key == "properties" and isinstance(value, dict):
+            sanitized[key] = {name: sanitize_oci_schema(prop) for name, prop in value.items()}
+            continue
         if key == "title":
             continue
         if key == "default" and value is None:
