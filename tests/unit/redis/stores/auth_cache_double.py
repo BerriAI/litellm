@@ -234,7 +234,7 @@ class FakeAuthCache:
     def local_team_fields(self, key: AuthObject, fields: Sequence[str] | None, user_id: str | None) -> object:
         return self._team_fields(self.get_local(key), fields, user_id)
 
-    def add_local_team_spend(self, key: AuthObject, delta: float) -> bool:
+    def add_local_spend(self, key: AuthObject, delta: float) -> bool:
         row: Final = self.get_local(key)
         if not isinstance(row, dict):
             return False

@@ -229,7 +229,7 @@ class UserAPIKeyAuthExceptionHandler:
 
         configured_header: Final = general_settings_view().get("litellm_key_header_name")
         custom_header: Final = configured_header if isinstance(configured_header, str) else None
-        connected_attempt: Final = isinstance(request, Request) and (
+        connected_attempt: Final = request.scope.get("type") == "http" and (
             connected_resource_decision(request) is not None
             or ("headers" in request.scope and is_connected_attempt(request, custom_header))
         )
