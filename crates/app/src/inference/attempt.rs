@@ -889,7 +889,15 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
         .ok_or(AppError::Internal(
             "the endpoint has no bridge to the protocol of the deployment",
         ))?;
-        let (converted, report) = converted?;
+        let (mut converted, report) = converted?;
+        // The bridge asks for usage in a stream as the gateway always needs it (§6.4); a deployment
+        // that does not take `stream_options` takes the call as it is and settles on the estimate (§8.4).
+        if let BridgedRequest::Chat(chat) = &mut converted
+            && !f.client_usage
+            && !self.takes_stream_options(row, base, target)
+        {
+            chat.stream_options = None;
+        }
         report.record(bridge, &*svc.metrics);
         Ok(Some(TargetBridge {
             bridge,
