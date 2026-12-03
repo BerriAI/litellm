@@ -6,7 +6,7 @@
 import os
 from collections.abc import Mapping, Sequence
 from itertools import chain, dropwhile, takewhile
-from typing import TYPE_CHECKING, Final, Literal, Optional, cast
+from typing import TYPE_CHECKING, Final, Literal, Optional
 
 from fastapi import HTTPException
 from pydantic import ConfigDict, TypeAdapter
@@ -166,7 +166,7 @@ class ZscalerAIGuard(CustomGuardrail):
     async def apply_guardrail(
         self,
         inputs: "GenericGuardrailAPIInputs",
-        request_data: dict,
+        request_data: dict[str, object],
         input_type: Literal["request", "response"],
         logging_obj: Optional["LiteLLMLoggingObj"] = None,
     ) -> "GenericGuardrailAPIInputs":
@@ -189,16 +189,14 @@ class ZscalerAIGuard(CustomGuardrail):
         texts: Final = inputs.get("texts", [])
         try:
             verbose_proxy_logger.debug("ZscalerAIGuard: Checking %s text(s)", len(texts))
-            metadata: Final = request_data.get("metadata", {})
+            metadata: Final = as_str_mapping(request_data.get("metadata")) or {}
 
-            user_api_key_metadata: Final = metadata.get("user_api_key_metadata", {}) or {}
-            request_mapping: Final = cast("Mapping[str, object]", request_data)
-            metadata_mapping: Final = cast("Mapping[str, object]", metadata)
+            user_api_key_metadata: Final = as_str_mapping(metadata.get("user_api_key_metadata")) or {}
             team_metadata: Final = (
-                metadata.get("team_metadata", {})
+                as_str_mapping(metadata.get("team_metadata"))
                 or (
-                    as_str_mapping(metadata_mapping.get("user_api_key_team_metadata"))
-                    if request_mapping.get("mcp_tool_name")
+                    as_str_mapping(metadata.get("user_api_key_team_metadata"))
+                    if request_data.get("mcp_tool_name")
                     else None
                 )
                 or {}
