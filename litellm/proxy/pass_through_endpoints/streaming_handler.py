@@ -8,7 +8,11 @@ import httpx
 from pydantic import TypeAdapter
 
 from litellm._logging import verbose_proxy_logger
-from litellm.google_genai.streaming_iterator import UPSTREAM_CONNECTION_LOST, every_candidate_finished
+from litellm.google_genai.streaming_iterator import (
+    UPSTREAM_CONNECTION_LOST,
+    every_candidate_finished,
+    unclosed_json_array_end,
+)
 from litellm.litellm_core_utils.asyncify import asyncify
 from litellm.litellm_core_utils.core_helpers import (
     as_str_mapping,
@@ -193,7 +197,8 @@ class PassThroughStreamingHandler:
             async for chunk in response.aiter_bytes():
                 yield chunk
         except UPSTREAM_CONNECTION_LOST as e:
-            if not every_candidate_finished(b"".join(relayed)):
+            relayed_stream: Final = b"".join(relayed)
+            if not every_candidate_finished(relayed_stream):
                 raise
             verbose_proxy_logger.warning(
                 "%s pass-through stream lost its upstream connection after every candidate finished, "
@@ -202,6 +207,9 @@ class PassThroughStreamingHandler:
                 type(e).__name__,
                 e,
             )
+            closing: Final = unclosed_json_array_end(relayed_stream)
+            if closing:
+                yield closing
 
     @staticmethod
     async def chunk_processor(

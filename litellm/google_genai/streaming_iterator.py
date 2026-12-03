@@ -1,4 +1,5 @@
 import asyncio
+import json
 import re
 from collections.abc import AsyncIterator, Iterator, Mapping
 from datetime import datetime
@@ -29,6 +30,8 @@ else:
 GLOBAL_PASS_THROUGH_SUCCESS_HANDLER_OBJ: Final = PassThroughEndpointLogging()
 UPSTREAM_CONNECTION_LOST: Final = (httpx.ReadError, httpx.RemoteProtocolError)
 _SSE_LINE_BREAK: Final = re.compile(r"\r\n|\r|\n")
+_JSON_DECODER: Final = json.JSONDecoder()
+_JSON_ARRAY_SEPARATORS: Final = re.compile(r"[\s,]*")
 
 
 class _StreamedCandidate(BaseModel):
@@ -69,8 +72,48 @@ def _candidate_finishes(payload: str) -> tuple[tuple[int, bool], ...]:
     )
 
 
+def _after_json_array_separators(text: str, position: int) -> int:
+    separators: Final = _JSON_ARRAY_SEPARATORS.match(text, position)
+    return separators.end() if separators is not None else position
+
+
+def _json_item_end(text: str, start: int) -> int | None:
+    try:
+        return _JSON_DECODER.raw_decode(text, start)[1]
+    except json.JSONDecodeError:
+        return None
+
+
+def _json_array_item_spans(text: str) -> Iterator[tuple[int, int]]:
+    start = _after_json_array_separators(text, text.index("[") + 1)  # rebind-ok: walks the array one item at a time
+    while (end := _json_item_end(text, start)) is not None:
+        yield start, end
+        start = _after_json_array_separators(text, end)
+
+
+def _is_json_array(stream: bytes) -> bool:
+    return stream.lstrip().startswith(b"[")
+
+
+def _json_array_item_payloads(stream: bytes) -> Iterator[str]:
+    text: Final = stream.decode("utf-8", errors="replace")
+    return (text[start:end] for start, end in _json_array_item_spans(text))
+
+
+def _event_payloads(stream: bytes) -> Iterator[str]:
+    return _json_array_item_payloads(stream) if _is_json_array(stream) else _sse_event_payloads(stream)
+
+
+def unclosed_json_array_end(stream: bytes) -> bytes:
+    if not _is_json_array(stream):
+        return b""
+    text: Final = stream.decode("utf-8", errors="replace")
+    last_end: Final = max((end for _, end in _json_array_item_spans(text)), default=text.index("[") + 1)
+    return b"]" if not text[last_end:].strip() else b""
+
+
 def every_candidate_finished(stream: bytes) -> bool:
-    candidates: Final = tuple(chain.from_iterable(map(_candidate_finishes, _sse_event_payloads(stream))))
+    candidates: Final = tuple(chain.from_iterable(map(_candidate_finishes, _event_payloads(stream))))
     streamed: Final = frozenset(index for index, _ in candidates)
     finished: Final = frozenset(index for index, names_its_finish in candidates if names_its_finish)
     return bool(streamed) and streamed <= finished

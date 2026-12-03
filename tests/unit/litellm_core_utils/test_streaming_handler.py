@@ -47,6 +47,7 @@ from litellm.llms.databricks.chat.transformation import DatabricksChatResponseIt
 from litellm.llms.databricks.streaming_utils import ModelResponseIterator as OpenAILikeModelResponseIterator
 from litellm.llms.hosted_vllm.chat.transformation import HostedVLLMChatConfig
 from litellm.llms.openai.chat.gpt_transformation import OpenAIChatCompletionStreamingHandler
+from litellm.llms.ollama.completion.transformation import OllamaTextCompletionResponseIterator
 from litellm.llms.openrouter.chat.transformation import OpenRouterChatCompletionStreamingHandler
 from litellm.llms.vertex_ai.common_utils import VertexAIError
 from litellm.llms.vertex_ai.gemini.vertex_and_google_ai_studio_gemini import (
@@ -3285,6 +3286,84 @@ async def test_stream_without_choice_indices_reset_before_its_finish_still_fails
     sync_stream: bool, logging_obj: Logging
 ) -> None:
     wrapper: Final = _stream_cut_after((_TRITON_TEXT_CHUNK,), "triton", logging_obj, sync_stream)
+
+    with pytest.raises(MidStreamFallbackError):
+        await _drain(wrapper, sync_stream)
+
+
+_OLLAMA_TEXT_LINES: Final = tuple(
+    json.dumps({"model": "llama3", "response": text, "done": False}) for text in ("Hello", " world")
+)
+_OLLAMA_DONE_LINE: Final = json.dumps(
+    {"model": "llama3", "response": "", "done": True, "done_reason": "stop", "prompt_eval_count": 5, "eval_count": 2}
+)
+
+
+def _lines_then_connection_reset(lines: Sequence[str]) -> Iterator[str]:
+    yield from lines
+    raise httpx.ReadError(
+        "Response payload is not completed", request=httpx.Request("POST", "http://127.0.0.1:11434/api/generate")
+    )
+
+
+async def _async_lines_then_connection_reset(lines: Sequence[str]) -> AsyncIterator[str]:
+    for line in _lines_then_connection_reset(lines):
+        yield line
+
+
+def _ollama_generate_stream_cut_after(
+    lines: Sequence[str], logging_obj: Logging, sync_stream: bool
+) -> CustomStreamWrapper:
+    return CustomStreamWrapper(
+        completion_stream=OllamaTextCompletionResponseIterator(
+            streaming_response=(
+                _lines_then_connection_reset(lines) if sync_stream else _async_lines_then_connection_reset(lines)
+            ),
+            sync_stream=sync_stream,
+        ),
+        model="llama3",
+        logging_obj=logging_obj,
+        custom_llm_provider="ollama",
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("sync_stream", [True, False], ids=["sync", "async"])
+async def test_ollama_generate_stream_reset_after_its_done_line_ends_with_stop(
+    sync_stream: bool, logging_obj: Logging
+) -> None:
+    wrapper: Final = _ollama_generate_stream_cut_after((*_OLLAMA_TEXT_LINES, _OLLAMA_DONE_LINE), logging_obj, sync_stream)
+
+    received: Final = list(wrapper) if sync_stream else [chunk async for chunk in wrapper]
+
+    assert "".join(chunk.choices[0].delta.content or "" for chunk in received if chunk.choices) == "Hello world"
+    assert [c.choices[0].finish_reason for c in received if c.choices and c.choices[0].finish_reason] == ["stop"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("sync_stream", [True, False], ids=["sync", "async"])
+async def test_ollama_generate_stream_reset_before_its_done_line_still_fails(
+    sync_stream: bool, logging_obj: Logging
+) -> None:
+    wrapper: Final = _ollama_generate_stream_cut_after(_OLLAMA_TEXT_LINES, logging_obj, sync_stream)
+
+    with pytest.raises(MidStreamFallbackError, match="Response payload is not completed"):
+        await _drain(wrapper, sync_stream)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("sync_stream", [True, False], ids=["sync", "async"])
+async def test_two_choice_stream_reset_after_only_an_overall_finish_still_fails(
+    sync_stream: bool, logging_obj: Logging
+) -> None:
+    chunks: Final = (
+        *(
+            ModelResponseStream(choices=[StreamingChoices(index=index, delta=Delta(content=text))])
+            for index, text in ((0, "A"), (1, "B"))
+        ),
+        GenericStreamingChunk(text="", is_finished=True, finish_reason="stop", usage=None),
+    )
+    wrapper: Final = _stream_cut_after(chunks, "ollama", logging_obj, sync_stream)
 
     with pytest.raises(MidStreamFallbackError):
         await _drain(wrapper, sync_stream)

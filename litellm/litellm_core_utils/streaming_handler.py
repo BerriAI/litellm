@@ -2495,7 +2495,7 @@ class CustomStreamWrapper:
         return model_response
 
     def _upstream_finished_every_choice(self) -> bool:
-        if self.streamed_choice_indices:
+        if self.received_finish_reasons or len(self.streamed_choice_indices) > 1:
             return self.streamed_choice_indices.issubset(self.received_finish_reasons)
         return self.received_finish_reason is not None
 
