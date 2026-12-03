@@ -17,6 +17,7 @@ use crate::query::{AdjustmentPolicy, Candidate, Header, Kind, PriceSource, Token
 use crate::quote::Quote;
 use crate::receipt::{PriceOutcome, Receipt, Unpriced};
 use crate::row::{LoweredRow, RowRef, RowSource};
+use crate::usage::Usage;
 
 use rule::{Lookup, Rule};
 
@@ -90,7 +91,7 @@ fn attempt<S: RowSource>(
     };
     let basis = &query.header.basis;
     let call = rule.call(basis, query.usage, &row.facts().provider_entry)?;
-    let usage = query.usage.to_billed_usage();
+    let usage = Usage::from(query.usage);
     let prices = row.prices().for_prompt(usage.prompt_tokens);
     let quote = prices.quote(&call, usage.prompt_tokens);
     let (lines, defaulted_to_zero, prompt, completion) =

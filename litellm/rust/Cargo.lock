@@ -4124,6 +4124,7 @@ version = "0.1.0"
 dependencies = [
  "jiff",
  "litellm-fnmatch",
+ "litellm-token-usage",
  "rstest",
  "schemars 1.2.2",
  "serde",
@@ -5583,6 +5584,13 @@ dependencies = [
  "rustc-hash",
  "thiserror 2.0.21",
  "tiktoken-rs",
+]
+
+[[package]]
+name = "litellm-token-usage"
+version = "0.1.0"
+dependencies = [
+ "serde",
 ]
 
 [[package]]
