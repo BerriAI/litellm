@@ -127760,13 +127760,13 @@
     },
     "together_ai/tencent/Hy4": {
         "cache_read_input_token_cost": 4.2e-08,
-        "input_cost_per_token": 8.3e-07,
+        "input_cost_per_token": 8.34e-07,
         "litellm_provider": "together_ai",
         "max_input_tokens": 1048576,
         "max_output_tokens": 1048576,
         "mode": "chat",
-        "output_cost_per_token": 2.5e-06,
-        "source": "https://www.together.ai/pricing",
+        "output_cost_per_token": 2.501e-06,
+        "source": "https://api.together.ai/v1/models",
         "supports_function_calling": true,
         "supports_prompt_caching": true,
         "supports_reasoning": true,
@@ -128901,5 +128901,21 @@
         "metadata": {"comment":"3 credits per 1,000 characters @ $0.01 per credit = $0.00003 per character; 1 credit minimum not modeled"},
         "mode": "audio_speech",
         "source": "https://docs.dev.runwayml.com/guides/pricing/"
+    },
+    "together_ai/stepfun-ai/Step-5": {
+        "cache_read_input_token_cost": 1e-07,
+        "input_cost_per_token": 1e-06,
+        "litellm_provider": "together_ai",
+        "max_input_tokens": 1048576,
+        "max_output_tokens": 1048576,
+        "mode": "chat",
+        "output_cost_per_token": 2.7e-06,
+        "source": "https://api.together.ai/v1/models",
+        "supports_function_calling": true,
+        "supports_prompt_caching": true,
+        "supports_reasoning": true,
+        "supports_response_schema": true,
+        "supports_tool_choice": true,
+        "supports_vision": true
     }
 }
