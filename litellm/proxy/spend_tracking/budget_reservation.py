@@ -971,6 +971,10 @@ async def _get_team_member_budget_counter(
     if team_membership is not None and member_budget_row is not None and member_budget_row.max_budget is not None:
         team_member_budget = team_membership.effective_budget_with_rollover(now=now)
     else:
+        temp_increase: Final = (
+            member_budget_row.active_temp_budget_increase(now=now) if member_budget_row is not None else 0.0
+        )
+        team_member_budget = temp_increase
         default_budget_id: Final = (team_object.metadata or {}).get("team_member_budget_id")
         if isinstance(default_budget_id, str):
             default_budget: Final = _CACHED_VALUE.validate_python(
@@ -978,9 +982,7 @@ async def _get_team_member_budget_counter(
             )
             default_cap: Final = _to_float(_get_value(default_budget, "max_budget"))
             if default_cap is not None and default_cap > 0:
-                team_member_budget = default_cap + (
-                    member_budget_row.active_temp_budget_increase(now=now) if member_budget_row is not None else 0.0
-                )
+                team_member_budget = default_cap + temp_increase
 
     if team_member_budget is None or team_member_budget <= 0:
         return None

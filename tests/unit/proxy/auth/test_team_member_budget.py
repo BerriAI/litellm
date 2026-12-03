@@ -484,6 +484,19 @@ def test_resolve_effective_team_member_budget_preserves_member_and_default_prece
         LiteLLM_BudgetTable(max_budget=50),
         now,
     ) == 0
+    assert resolve_effective_team_member_budget(
+        active_inherited_increase,
+        LiteLLM_BudgetTable(max_budget=0),
+        now,
+    ) == 10, "an active temp increase must cap the member when the team default is 0"
+    assert resolve_effective_team_member_budget(
+        active_inherited_increase,
+        LiteLLM_BudgetTable(max_budget=None),
+        now,
+    ) == 10, "an active temp increase must cap the member when the team default is null"
+    assert resolve_effective_team_member_budget(active_inherited_increase, None, now) == 10
+    assert resolve_effective_team_member_budget(expired_inherited_increase, LiteLLM_BudgetTable(max_budget=0), now) is None
+    assert resolve_effective_team_member_budget(expired_inherited_increase, None, now) is None
     assert resolve_effective_team_member_budget(None, LiteLLM_BudgetTable(max_budget=50), now) == 50
     assert resolve_effective_team_member_budget(None, LiteLLM_BudgetTable(max_budget=0), now) is None
     assert resolve_effective_team_member_budget(None, None, now) is None
