@@ -79,7 +79,7 @@ class BudgetRepository(BaseRepository[LiteLLM_BudgetTable]):
     ) -> LiteLLM_BudgetTable | BudgetWithWindows | None:
         """The default budget ``budget_id`` for end users without one of their own."""
         payload: Final = await rust_database.required_repository(RustBudgetRepository).find_end_user_default_budget(
-            budget_id, **({"use_writer": True} if use_writer else {})
+            budget_id, use_writer=use_writer
         )
         return _budget_for_auth(budget_id, payload)
 
@@ -88,7 +88,7 @@ class BudgetRepository(BaseRepository[LiteLLM_BudgetTable]):
     ) -> LiteLLM_BudgetTable | BudgetWithWindows | None:
         """A team's default per-member budget ``budget_id``."""
         payload: Final = await rust_database.required_repository(RustBudgetRepository).find_team_member_default_budget(
-            budget_id, **({"use_writer": True} if use_writer else {})
+            budget_id, use_writer=use_writer
         )
         return _budget_for_auth(budget_id, payload)
 

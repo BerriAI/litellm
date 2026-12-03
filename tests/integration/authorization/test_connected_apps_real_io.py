@@ -92,6 +92,42 @@ async def test_strict_organization_policy_reads_committed_primary_over_warm_cach
         await db.aclose()
 
 
+@pytest.mark.asyncio
+async def test_strict_organization_bridge_routes_around_distinct_stale_reader() -> None:
+    from litellm.proxy.proxy_server import proxy_logging_obj
+
+    with scratch_database("strict_writer") as writer, scratch_database("strict_reader") as reader:
+        for dsn, alias in ((writer, "writer"), (reader, "stale reader")):
+            with psycopg.connect(dsn) as conn:
+                conn.execute(
+                    """CREATE TABLE "LiteLLM_BudgetTable" (
+                           budget_id text PRIMARY KEY, budget_reset_count int NOT NULL DEFAULT 0,
+                           created_at timestamp NOT NULL DEFAULT now(), updated_at timestamp NOT NULL DEFAULT now(),
+                           created_by text NOT NULL DEFAULT 'owner', updated_by text NOT NULL DEFAULT 'owner');
+                       CREATE TABLE "LiteLLM_OrganizationTable" (
+                           organization_id text PRIMARY KEY, organization_alias text, budget_id text NOT NULL, metadata jsonb,
+                           models text[], spend float, model_spend jsonb, object_permission_id text,
+                           created_by text NOT NULL, updated_by text NOT NULL);
+                       INSERT INTO "LiteLLM_BudgetTable" VALUES ('budget')"""
+                )
+                conn.execute(
+                    """INSERT INTO "LiteLLM_OrganizationTable" VALUES (
+                           'org', %s, 'budget', '{}', '{}', 0, '{}', NULL, 'owner', 'owner')""",
+                    (alias,),
+                )
+        prisma = PrismaClient(database_url=writer, proxy_logging_obj=proxy_logging_obj)
+        db = await Database.open(prisma, writer, reader, writer_connections=2, reader_connections=2)
+        try:
+            ordinary = await get_org_object_for_request("org", prisma, UserApiKeyCache(), None, None)
+            strict = await get_org_object_for_request(
+                "org", prisma, UserApiKeyCache(), None, None, check_db_only=True
+            )
+            assert ordinary is not None and ordinary.organization_alias == "stale reader"
+            assert strict is not None and strict.organization_alias == "writer"
+        finally:
+            await db.aclose()
+
+
 @pytest.fixture
 def database() -> Iterator[str]:
     with scratch_database("connected_apps") as dsn:

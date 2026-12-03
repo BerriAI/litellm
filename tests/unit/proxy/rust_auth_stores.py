@@ -240,7 +240,9 @@ class FakeModelAccessGroupStore:
             raise self.error
         return list(self.groups)[:limit]
 
-    async def find_budgets(self, names: Sequence[str]) -> list[tuple[str, float, float | None, bool]]:
+    async def find_budgets(
+        self, names: Sequence[str], *, use_writer: bool = False
+    ) -> list[tuple[str, float, float | None, bool]]:
         self.budget_lookups.append(tuple(names))
         if self.error is not None:
             raise self.error
@@ -595,7 +597,7 @@ class FakeOrganizationStore:
     lookups: list[tuple[str, bool]] = field(default_factory=list)
 
     async def find_with_optional_budget(
-        self, organization_id: str, *, include_budget_table: bool = False
+        self, organization_id: str, *, include_budget_table: bool = False, use_writer: bool = False
     ) -> str | None:
         self.lookups.append((organization_id, include_budget_table))
         row = self.rows.get(organization_id)

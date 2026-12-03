@@ -18,7 +18,7 @@ class EndUserRepository(PrismaTableRepository["prisma_models.LiteLLM_EndUserTabl
         """The end user ``end_user_id`` with its budget and object permission."""
         payload: Final = await rust_database.required_repository(
             RustEndUserRepository
-        ).find_with_budget_and_object_permission(end_user_id, **({"use_writer": True} if use_writer else {}))
+        ).find_with_budget_and_object_permission(end_user_id, use_writer=use_writer)
         return rust_database.decode(LiteLLM_EndUserTable, payload)
 
     async def find_restricted_ids(self, limit: int) -> tuple[str, ...]:

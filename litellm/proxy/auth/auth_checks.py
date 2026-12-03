@@ -1500,7 +1500,7 @@ async def common_checks(
                     team_object=team_object,
                     llm_router=llm_router,
                     key_model_aliases=key_model_aliases_for_auth_check(valid_token),
-                    **({"check_db_only": True} if strict_policy else {}),
+                    check_db_only=strict_policy,
                 ):
                     raise
 
@@ -1694,7 +1694,7 @@ async def common_checks(
         proxy_logging_obj=proxy_logging_obj,
         team_membership=loaded_team_membership,
         team_membership_loaded=team_membership_loaded,
-        **({"check_db_only": True} if strict_policy else {}),
+        check_db_only=strict_policy,
     )
 
     # Run before apply_key_tags_pre_auth injects key metadata.tags into request_body.
@@ -1792,7 +1792,7 @@ async def common_checks(
                     prisma_client=prisma_client,
                     user_api_key_cache=user_api_key_cache,
                     proxy_logging_obj=proxy_logging_obj,
-                    **({"check_db_only": True} if strict_policy else {}),
+                    check_db_only=strict_policy,
                 ),
                 _tag_max_budget_check(
                     request_body=request_body,
@@ -1800,13 +1800,13 @@ async def common_checks(
                     user_api_key_cache=user_api_key_cache,
                     proxy_logging_obj=proxy_logging_obj,
                     valid_token=valid_token,
-                    **({"check_db_only": True} if strict_policy else {}),
+                    check_db_only=strict_policy,
                 ),
                 _model_access_group_max_budget_check(
                     matched_model_access_groups=matched_model_access_groups,
                     prisma_client=prisma_client,
                     user_api_key_cache=user_api_key_cache,
-                    **({"check_db_only": True} if strict_policy else {}),
+                    check_db_only=strict_policy,
                 )
                 if matched_model_access_groups
                 else None,
@@ -1820,7 +1820,7 @@ async def common_checks(
                     proxy_logging_obj=proxy_logging_obj,
                     team_membership=loaded_team_membership,
                     team_membership_loaded=team_membership_loaded,
-                    **({"check_db_only": True} if strict_policy else {}),
+                    check_db_only=strict_policy,
                 ),
                 check_end_user_budget(end_user_obj=end_user_object, route=route)
                 if end_user_object is not None and end_user_object.litellm_budget_table is not None
@@ -1849,8 +1849,11 @@ async def common_checks(
                 prisma_client=prisma_client,
                 user_api_key_cache=user_api_key_cache,
                 proxy_logging_obj=proxy_logging_obj,
+                check_db_only=strict_policy,
             )
         except HTTPException:
+            if strict_policy:
+                raise
             return None
         return team.organization_id
 
@@ -1878,7 +1881,7 @@ async def common_checks(
             user_object=user_object,
             deny_by_default=_vector_store_deny_by_default(_typed_request_body(general_settings)),
             llm_router=llm_router,
-            **({"check_db_only": True} if strict_policy else {}),
+            check_db_only=strict_policy,
         )
 
     # 12. [OPTIONAL] Tool allowlist - key/team allowed_tools (no DB in hot path)
@@ -2189,7 +2192,7 @@ async def resolve_default_end_user_budget(
             user_api_key_cache=user_api_key_cache,
             parent_otel_span=parent_otel_span,
             budget_id=key_end_user_budget_id,
-            **({"check_db_only": True} if check_db_only else {}),
+            check_db_only=check_db_only,
         )
         if key_budget is not None:
             return key_budget
@@ -2201,7 +2204,7 @@ async def resolve_default_end_user_budget(
         prisma_client=prisma_client,
         user_api_key_cache=user_api_key_cache,
         parent_otel_span=parent_otel_span,
-        **({"check_db_only": True} if check_db_only else {}),
+        check_db_only=check_db_only,
     )
 
 
@@ -2241,7 +2244,7 @@ async def _apply_default_budget_to_end_user(
         user_api_key_cache=user_api_key_cache,
         key_end_user_budget_id=key_end_user_budget_id,
         parent_otel_span=parent_otel_span,
-        **({"check_db_only": True} if check_db_only else {}),
+        check_db_only=check_db_only,
     )
 
     if default_budget is None:
@@ -2946,14 +2949,18 @@ async def get_tag_objects_batch(
     if check_db_only:
         if prisma_client is None:
             _raise_no_db_connected()
+        requested_tags: Final = dict.fromkeys(tag_names)
         primary_tags: Final = await bounded_db_lookup(
-            TagRepository(prisma_client).find_many_with_budgets(list(dict.fromkeys(tag_names)), use_writer=True),
+            TagRepository(prisma_client).find_many_with_budgets(list(requested_tags), use_writer=True),
             name="tag",
         )
         for tag in primary_tags:
             if tag.budget_id is not None and tag.litellm_budget_table is None:
                 raise HTTPException(status_code=403, detail="Tag budget not found")
-        return {tag.tag_name: tag for tag in primary_tags}
+        tags_by_name: Final = {tag.tag_name: tag for tag in primary_tags}
+        if requested_tags.keys() - tags_by_name.keys():
+            raise HTTPException(status_code=403, detail="Referenced tag not found")
+        return tags_by_name
     if prisma_client is None:
         return {}
 
@@ -5795,7 +5802,7 @@ async def stamp_matched_model_access_groups(
             proxy_logging_obj=proxy_logging_obj,
             team_membership=team_membership,
             team_membership_loaded=team_membership_loaded,
-            **({"check_db_only": True} if check_db_only else {}),
+            check_db_only=check_db_only,
         )
     except Exception as e:  # noqa: BLE001  # fail-safe: attribution is spend telemetry, it must never break auth
         if check_db_only:
@@ -6200,7 +6207,8 @@ async def key_access_group_grants_model(
         valid_token=valid_token,
         team_object=team_object,
         resource_field="access_model_names",
-        **({"check_db_only": True, "strict_errors": True} if check_db_only else {}),
+        check_db_only=check_db_only,
+        strict_errors=check_db_only,
     )
     if not authorized_models:
         return False
@@ -7706,7 +7714,7 @@ async def _check_team_member_budget(
                 budget_id=default_budget_id,
                 prisma_client=prisma_client,
                 user_api_key_cache=user_api_key_cache,
-                **({"check_db_only": True} if check_db_only else {}),
+                check_db_only=check_db_only,
             )
             if (member_budget_row is None or member_budget_row.max_budget is None)
             and isinstance(default_budget_id, str)
@@ -8354,7 +8362,7 @@ async def _tag_max_budget_check(
         user_api_key_cache=user_api_key_cache,
         proxy_logging_obj=proxy_logging_obj,
         valid_token=valid_token,
-        **({"check_db_only": True} if check_db_only else {}),
+        check_db_only=check_db_only,
     )
 
 
@@ -8375,7 +8383,7 @@ async def tag_max_budget_check_for_tags(
         prisma_client=prisma_client,
         user_api_key_cache=user_api_key_cache,
         proxy_logging_obj=proxy_logging_obj,
-        **({"check_db_only": True} if check_db_only else {}),
+        check_db_only=check_db_only,
     )
 
     # Check budget for each tag
@@ -8437,7 +8445,7 @@ async def _model_access_group_max_budget_check(
         access_group_names=matched_model_access_groups,
         prisma_client=prisma_client,
         user_api_key_cache=user_api_key_cache,
-        **({"check_db_only": True} if check_db_only else {}),
+        check_db_only=check_db_only,
     )
 
     from litellm.proxy.proxy_server import get_current_spend
@@ -8825,7 +8833,7 @@ async def _vector_store_grants(
             else await _team_read_again(valid_token, team_object)
         )
         group_stores: Final = await access_group_vector_stores(
-            valid_token, team, unreadable="raise", **({"check_db_only": True} if check_db_only else {})
+            valid_token, team, unreadable="raise", check_db_only=check_db_only
         )
     except Exception as e:
         # Skipping an unreadable team or group could empty a list and lift the restriction.

@@ -41,7 +41,7 @@ class OrganizationRepository(BaseRepository[LiteLLM_OrganizationTable]):
     ) -> LiteLLM_OrganizationTable | None:
         """An organization, with its budget row when asked."""
         found: Final = await rust_database.required_repository(RustOrganizationRepository).find_with_optional_budget(
-            organization_id, include_budget_table=include_budget_table, **({"use_writer": True} if use_writer else {})
+            organization_id, include_budget_table=include_budget_table, use_writer=use_writer
         )
         return rust_database.decode(LiteLLM_OrganizationTable, found)
 

@@ -11,10 +11,10 @@ from datetime import datetime, timedelta, timezone
 from datetime import time as dt_time
 from types import SimpleNamespace
 from typing import Final
-from unittest.mock import patch
+from unittest.mock import AsyncMock, patch
 
 import pytest
-from fastapi import Request
+from fastapi import HTTPException, Request
 
 import litellm
 from litellm.caching import DualCache
@@ -30,7 +30,9 @@ from litellm.proxy._types import (
 )
 from litellm.proxy.common_utils.timezone_utils import BudgetResetSettings, get_budget_window_reset_fields
 from litellm.proxy.common_utils.user_api_key_cache import UserApiKeyCache
+from litellm.proxy.auth.user_api_key_auth import reserve_budget_after_common_checks
 from litellm.proxy.db.connected_app_model_policy import ConnectedLimits, ConnectedModelPolicy
+from litellm.proxy.spend_tracking import budget_reservation
 from litellm.proxy.spend_tracking.budget_reservation import (
     DEFAULT_MAX_OUTPUT_TOKENS_FALLBACK,
     _get_budget_counters,
@@ -341,6 +343,43 @@ async def _reserve(route: str) -> dict | None:
         user_api_key_cache=UserApiKeyCache(),
         proxy_logging_obj=ProxyLogging(user_api_key_cache=DualCache()),
     )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("outcome", ["no estimate", "failed hold", "held"])
+async def test_shared_delegated_reservation_is_required(outcome: str, monkeypatch: pytest.MonkeyPatch) -> None:
+    auth: Final = _budgeted_token()
+    auth.requires_delegated_budget_reservation = True
+    reservation: Final = {"reserved_cost": 1.0}
+    hold: Final = AsyncMock(return_value=reservation if outcome == "held" else None)
+    monkeypatch.setattr(budget_reservation, "_native_budget_plan", hold)
+    model: Final = "unpriced-delegated-model" if outcome == "no estimate" else "gpt-4o"
+
+    async def reserve() -> None:
+        await reserve_budget_after_common_checks(
+            request_data={"model": model, "messages": ANTHROPIC_MESSAGES, "max_tokens": 2},
+            route="/chat/completions",
+            llm_router=None,
+            user_api_key_auth_obj=auth,
+            team_object=None,
+            user_object=None,
+            prisma_client=None,
+            user_api_key_cache=UserApiKeyCache(),
+            proxy_logging_obj=ProxyLogging(user_api_key_cache=DualCache()),
+            skip_budget_checks=False,
+            general_settings={"disable_budget_reservation": True},
+        )
+
+    if outcome == "held":
+        await reserve()
+        await reserve()
+        assert auth.budget_reservation is reservation
+    else:
+        with pytest.raises(HTTPException) as unavailable:
+            await reserve()
+        assert unavailable.value.status_code == 503
+        assert auth.budget_reservation is None
+    assert hold.await_count == (0 if outcome == "no estimate" else 1)
 
 
 ANTHROPIC_MESSAGES: Final = [{"role": "user", "content": "hello!!!"}]

@@ -43,6 +43,8 @@ class _BudgetLimiter:
         user_model_max_budget: Mapping[str, object],
         model: str,
         team_id: str | None = None,
+        *,
+        strict: bool = False,
     ) -> bool:
         raise RuntimeError("subject model budget exceeded")
 

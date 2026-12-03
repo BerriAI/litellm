@@ -1072,8 +1072,6 @@ class _PROXY_VirtualKeyModelMaxBudgetLimiter(RouterBudgetLimiting):
         Raises:
             BudgetExceededError: If the user has exceeded the model budget
         """
-        if strict:
-            self._validate_primary_model_budgets(user_model_max_budget)
         return await self._is_entity_within_model_budget(
             entity_type=Litellm_EntityType.USER,
             entity_id=user_id,
@@ -1091,6 +1089,8 @@ class _PROXY_VirtualKeyModelMaxBudgetLimiter(RouterBudgetLimiting):
         end_user_model_max_budget: Mapping[str, object],
         model: str,
         team_id: str | None = None,
+        *,
+        strict: bool = False,
     ) -> bool:
         """
         Check if the end_user is within the model budget
@@ -1105,6 +1105,7 @@ class _PROXY_VirtualKeyModelMaxBudgetLimiter(RouterBudgetLimiting):
             model_max_budget=end_user_model_max_budget,
             model=model,
             exceeded_message=f"LiteLLM End User: {end_user_id}, exceeded budget for model={model}",
+            strict=strict,
         )
 
     @with_service_target("model_budgets")
@@ -1114,6 +1115,8 @@ class _PROXY_VirtualKeyModelMaxBudgetLimiter(RouterBudgetLimiting):
         team_model_max_budget: Mapping[str, object],
         key_model_max_budget: Mapping[str, object] | None,
         model: str,
+        *,
+        strict: bool = False,
     ) -> bool:
         """
         Check if the team is within the model budget, leaving out a team entry named after `model` that the key's
@@ -1131,6 +1134,7 @@ class _PROXY_VirtualKeyModelMaxBudgetLimiter(RouterBudgetLimiting):
             ),
             model=model,
             exceeded_message=f"LiteLLM Team: {team_id}, exceeded budget for model={model}",
+            strict=strict,
         )
 
     @with_service_target("model_budgets")
@@ -1140,6 +1144,8 @@ class _PROXY_VirtualKeyModelMaxBudgetLimiter(RouterBudgetLimiting):
         team_id: str,
         team_member_model_max_budget: Mapping[str, object],
         model: str,
+        *,
+        strict: bool = False,
     ) -> bool:
         return await self._is_entity_within_model_budget(
             entity_type=Litellm_EntityType.TEAM_MEMBER,
@@ -1150,6 +1156,7 @@ class _PROXY_VirtualKeyModelMaxBudgetLimiter(RouterBudgetLimiting):
             exceeded_message=(
                 f"LiteLLM Team Member: user={user_id}, team={team_id}, exceeded budget for model={model}"
             ),
+            strict=strict,
         )
 
     async def _is_entity_within_model_budget(
@@ -1163,6 +1170,8 @@ class _PROXY_VirtualKeyModelMaxBudgetLimiter(RouterBudgetLimiting):
         *,
         strict: bool = False,
     ) -> bool:
+        if strict and model_max_budget:
+            self._validate_primary_model_budgets(model_max_budget)
         for candidate in expand_model_latest_alias(model):
             await self._is_single_entity_within_model_budget(
                 entity_type=entity_type,
@@ -1239,7 +1248,6 @@ class _PROXY_VirtualKeyModelMaxBudgetLimiter(RouterBudgetLimiting):
         model_max_budget: Mapping[str, object],
         model: str,
     ) -> None:
-        self._validate_primary_model_budgets(model_max_budget)
         await self._is_entity_within_model_budget(
             entity_type=entity_type,
             entity_id=entity_id,

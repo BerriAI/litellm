@@ -22,6 +22,6 @@ class TagRepository(PrismaTableRepository["prisma_models.LiteLLM_TagTable"]):
     ) -> tuple[LiteLLM_TagTable, ...]:
         """The tags among ``tag_names`` that have a row, with their budgets."""
         rows: Final = await rust_database.required_repository(RustTagRepository).find_many_with_budgets(
-            list(tag_names), **({"use_writer": True} if use_writer else {})
+            list(tag_names), use_writer=use_writer
         )
         return tuple(LiteLLM_TagTable.model_validate_json(row) for row in rows)

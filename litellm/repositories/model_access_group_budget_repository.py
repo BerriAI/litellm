@@ -30,6 +30,6 @@ class ModelAccessGroupBudgetRepository(PrismaTableRepository["prisma_models.Lite
     ) -> tuple[ModelAccessGroupBudgetForAuth, ...]:
         """The budget rows of ``names`` that exist, read by the Rust repository."""
         rows: Final = await rust_database.required_repository(RustModelAccessGroupRepository).find_budgets(
-            list(names), **({"use_writer": True} if use_writer else {})
+            list(names), use_writer=use_writer
         )
         return tuple(ModelAccessGroupBudgetForAuth(*row) for row in rows)

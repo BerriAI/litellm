@@ -36,7 +36,7 @@ class ProjectRepository(BaseRepository[LiteLLM_ProjectTable]):
         return rust_database.decode(
             LiteLLM_ProjectTable,
             await rust_database.required_repository(RustProjectRepository).find_with_budget(
-                project_id, **({"use_writer": True} if use_writer else {})
+                project_id, use_writer=use_writer
             ),
         )
 

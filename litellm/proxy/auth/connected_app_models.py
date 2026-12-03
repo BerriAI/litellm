@@ -240,6 +240,7 @@ async def _authenticate_connected_model(request: Request, custom_header: str | N
         raise ConnectedAppPolicyUnavailable("Missing connected model policy")
     router: Final = require_connected_router(decision, proxy.llm_router)
     auth: Final = connected_model_auth(policy, route.value[1])
+    auth.requires_delegated_budget_reservation = True
     if route is ConnectedRoute.MODELS:
         return auth
     try:

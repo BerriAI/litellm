@@ -285,7 +285,6 @@ async def reserve_budget_for_request(
     path_params: Mapping[str, object] | None = None,
     request: Request | None = None,
     connected_policy: ConnectedModelPolicy | None = None,
-    strict_policy: bool = False,
 ) -> dict[str, object] | None:
     if valid_token is None or not RouteChecks.runs_inference_checks(route=route):
         return None
@@ -294,8 +293,9 @@ async def reserve_budget_for_request(
     model: Final = get_model_from_request(request_body, route, llm_router=llm_router, path_params=path_params)
     if model is None:
         return None
+    requires_hold: Final = valid_token.requires_delegated_budget_reservation
     if (
-        connected_policy is None
+        not requires_hold
         and isinstance(model, str)
         and await _forwards_subscription_oauth(
             request, model, route, llm_router, valid_token, _WINDOW_OBJECT.validate_python(request_body)
@@ -315,7 +315,7 @@ async def reserve_budget_for_request(
         end_user_object=end_user_object,
         apply_user_budget_to_team_keys=apply_user_budget_to_team_keys,
         connected_policy=connected_policy,
-        strict_policy=strict_policy,
+        strict_policy=valid_token.requires_fresh_policy,
     )
     if not counters:
         return None
@@ -342,7 +342,7 @@ async def reserve_budget_for_request(
     # to the cost map (no token-priced cost fields, e.g. image/audio routes).
     # In that case we fall back to read-time enforcement only.
     if reservation_cost is None or reservation_cost <= 0:
-        if connected_policy is not None:
+        if requires_hold:
             _raise_reservation_unavailable(counter_key=counters[0].counter_key)
         return None
     reservation: Final = await _native_budget_plan(
@@ -353,9 +353,9 @@ async def reserve_budget_for_request(
         input_cost=apply_customer_cost_margin_to_estimate(
             hold.input_cost, key_customer_cost_margin(valid_token, valid_token.customer_hierarchy)
         ),
-        fail_closed_budget_enforcement=fail_closed_budget_enforcement or connected_policy is not None,
+        fail_closed_budget_enforcement=fail_closed_budget_enforcement or requires_hold,
     )
-    if reservation is None and connected_policy is not None:
+    if reservation is None and requires_hold:
         _raise_reservation_unavailable(counter_key=counters[0].counter_key)
     return reservation
 
@@ -931,7 +931,7 @@ async def _get_tag_budget_counters(
         prisma_client=prisma_client,
         user_api_key_cache=user_api_key_cache,
         proxy_logging_obj=proxy_logging_obj,
-        **({"check_db_only": True} if strict_policy else {}),
+        check_db_only=strict_policy,
     )
 
     counters: Final[list[_BudgetCounter]] = []
@@ -979,7 +979,7 @@ async def _get_model_access_group_budget_counters(
         access_group_names=group_names,
         prisma_client=prisma_client,
         user_api_key_cache=user_api_key_cache,
-        **({"check_db_only": True} if strict_policy else {}),
+        check_db_only=strict_policy,
     )
     candidates: Final = (_model_access_group_counter(group, budgets.get(group)) for group in group_names)
     return [counter for counter in candidates if counter is not None]

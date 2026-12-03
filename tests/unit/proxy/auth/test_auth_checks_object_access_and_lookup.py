@@ -19,7 +19,7 @@ from datetime import datetime, timedelta, timezone
 
 import httpx
 import pytest
-from fastapi import Request, status
+from fastapi import HTTPException, Request, status
 from prisma.errors import DataError
 
 import litellm
@@ -162,9 +162,10 @@ class _PrismaEndUserStore(FakeEndUserStore):
         super().__init__()
         self._prisma: Final = prisma
 
-    async def find_with_budget_and_object_permission(self, end_user_id: str) -> str | None:
+    async def find_with_budget_and_object_permission(self, end_user_id: str, *, use_writer: bool = False) -> str | None:
         self.lookups.append(end_user_id)
-        row: Final = await self._prisma.db.litellm_endusertable.find_unique(where={"user_id": end_user_id})
+        db: Final = self._prisma.writer_db if use_writer else self._prisma.db
+        row: Final = await db.litellm_endusertable.find_unique(where={"user_id": end_user_id})
         return None if row is None else to_json(_prisma_row(row)).decode()
 
     async def find_restricted_ids(self, limit: int) -> list[str]:
@@ -177,9 +178,10 @@ class _PrismaBudgetStore(FakeBudgetStore):
         super().__init__()
         self._prisma: Final = prisma
 
-    async def find_end_user_default_budget(self, budget_id: str) -> str | None:
+    async def find_end_user_default_budget(self, budget_id: str, *, use_writer: bool = False) -> str | None:
         self.lookups.append(budget_id)
-        row: Final = await self._prisma.db.litellm_budgettable.find_unique(where={"budget_id": budget_id})
+        db: Final = self._prisma.writer_db if use_writer else self._prisma.db
+        row: Final = await db.litellm_budgettable.find_unique(where={"budget_id": budget_id})
         return None if row is None else to_json(_prisma_row(row)).decode()
 
 
@@ -952,7 +954,7 @@ async def test_fetch_key_object_from_db_fails_a_stalled_burst_within_the_deadlin
 
 
 class _StalledBudgetStore(FakeBudgetStore):
-    async def find_end_user_default_budget(self, budget_id: str) -> str | None:
+    async def find_end_user_default_budget(self, budget_id: str, *, use_writer: bool = False) -> str | None:
         await asyncio.Event().wait()
         return None
 
@@ -1017,7 +1019,7 @@ class _StalledTagStore:
         await asyncio.Event().wait()
         return []
 
-    async def find_many_with_budgets(self, tag_names: Sequence[str]) -> list[str]:
+    async def find_many_with_budgets(self, tag_names: Sequence[str], *, use_writer: bool = False) -> list[str]:
         await asyncio.Event().wait()
         return []
 
@@ -1044,7 +1046,7 @@ async def test_stalled_tag_reads_degrade_at_the_db_lookup_deadline(
 
 
 class _StalledEndUserStore(FakeEndUserStore):
-    async def find_with_budget_and_object_permission(self, end_user_id: str) -> str | None:
+    async def find_with_budget_and_object_permission(self, end_user_id: str, *, use_writer: bool = False) -> str | None:
         self.lookups.append(end_user_id)
         await asyncio.Event().wait()
         return None
@@ -4445,8 +4447,19 @@ class _YieldingTagStore:
         await asyncio.sleep(0)
         return await self._store.find_names(limit)
 
-    async def find_many_with_budgets(self, tag_names):
-        return await self._store.find_many_with_budgets(tag_names)
+    async def find_many_with_budgets(self, tag_names, *, use_writer=False):
+        return await self._store.find_many_with_budgets(tag_names, use_writer=use_writer)
+
+
+@pytest.mark.asyncio
+async def test_strict_tag_read_denies_when_named_tag_exists_only_on_reader(rust_auth_stores: RustAuthStores):
+    from litellm.proxy.auth.auth_checks import get_tag_objects_batch
+
+    rust_auth_stores.tag.reader["named-tag"] = _tag_db_row("named-tag")
+    with pytest.raises(HTTPException, match="Referenced tag not found"):
+        await get_tag_objects_batch(
+            ["named-tag"], MagicMock(), UserApiKeyCache(), check_db_only=True
+        )
 
 
 @pytest.mark.asyncio
