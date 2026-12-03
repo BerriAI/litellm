@@ -130,6 +130,13 @@ def test_oidc_discovery_5xx_after_expiry_serves_stale_keys(tmp_path: Path) -> No
     assert expired.status_code == 200, expired.text
 
 
+def test_jwks_429_after_expiry_serves_stale_keys(tmp_path: Path) -> None:
+    warm, expired = _expired_reply_after_idp_fails(tmp_path, "/jwks", "/jwks", 429)
+
+    assert warm.status_code == 200, warm.text
+    assert expired.status_code == 200, expired.text
+
+
 def test_jwks_404_after_expiry_still_denies_with_401(tmp_path: Path) -> None:
     warm, expired = _expired_reply_after_idp_fails(tmp_path, "/jwks", "/jwks", 404)
 

@@ -2,8 +2,8 @@ use http::Method;
 use jiff::Timestamp;
 use litellm_config::RouteList;
 use litellm_gateway_auth_core::{
-    self as core, AgentIdentityFailure, BudgetExceeded, Error, Identity, JwtDenial, KeyHash, Model,
-    Outcome, PublicDenial, Refreshed, Request, Token, VerifyDenial,
+    self as core, AgentIdentityFailure, BudgetExceeded, Error, Identity, JsonFetch, JwtDenial,
+    KeyHash, Model, Outcome, PublicDenial, Refreshed, Request, Token, VerifyDenial,
     authn::{
         jwt::{self, Expected, KeyMappingWrite, KeyOrigin, MappedJwt, MappedKey},
         key::{KeyRecord, Keyed},
@@ -1655,11 +1655,25 @@ impl AuthCall {
             .transpose()?;
         self.stepper
             .respond("a JSON document", |host_call| match host_call {
-                AuthHostCall::FetchJson { reply, .. }
-                | AuthHostCall::FetchUserinfo { reply, .. }
+                AuthHostCall::FetchJson { reply, .. } => {
+                    reply.send(value.map_or(JsonFetch::TransportFailed, JsonFetch::Document));
+                    Ok(())
+                }
+                AuthHostCall::FetchUserinfo { reply, .. }
                 | AuthHostCall::CachedDocument { reply, .. }
                 | AuthHostCall::CachedKeyMapping { reply, .. } => {
                     reply.send(value);
+                    Ok(())
+                }
+                other => Err(other),
+            })
+    }
+
+    fn fetch_unavailable(&self, status: u16) -> PyResult<()> {
+        self.stepper
+            .respond("an unavailable fetch", |host_call| match host_call {
+                AuthHostCall::FetchJson { reply, .. } => {
+                    reply.send(JsonFetch::Unavailable(status));
                     Ok(())
                 }
                 other => Err(other),

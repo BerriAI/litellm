@@ -9,6 +9,7 @@ use std::{
     time::{Duration, Instant},
 };
 
+use litellm_gateway_auth_core::JsonFetch;
 use litellm_http::{HttpClientConfig, Verify};
 use moka::{Expiry, future::Cache};
 use serde_json::Value;
@@ -46,13 +47,13 @@ impl Expiry<String, CachedDocument> for DocumentTtl {
     }
 }
 
-/// An answer the identity provider gave that cannot be used: a status that is not a success, or a
-/// body that is not JSON. Python raises on both, so the request goes to Python rather than falling
-/// back to signing keys cached before, which only an outage may do.
+/// An answer the identity provider gave that cannot be used: a status that is neither a success, a
+/// 5xx nor a 429, or a body that is not JSON. Python raises on both, so the request goes to Python
+/// rather than falling back to signing keys cached before, which only an outage may do.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Unusable;
 
-pub type Fetched = Result<Option<Value>, Unusable>;
+pub type Fetched = Result<JsonFetch, Unusable>;
 
 /// The client config JWT documents are fetched over. Python fetches them with a plain `httpx`
 /// client, which verifies certificates whatever `ssl_verify` says, so a provider opt-out never
@@ -119,22 +120,30 @@ impl JwtIo {
                     error = %litellm_error::Report::new(&error),
                     "a JWT document was not fetched"
                 );
-                return Ok(None);
+                return Ok(JsonFetch::TransportFailed);
             }
         };
         let status = response.status();
+        if status.is_server_error() || status.as_u16() == 429 {
+            tracing::debug!(url, %status, "a JWT document endpoint is unavailable");
+            return Ok(JsonFetch::Unavailable(status.as_u16()));
+        }
         if !status.is_success() {
             tracing::debug!(url, %status, "a JWT document fetch was answered with a failure");
             return Err(Unusable);
         }
-        response.json::<Value>().await.map(Some).map_err(|error| {
-            tracing::debug!(
-                url,
-                error = %litellm_error::Report::new(&error),
-                "a JWT document was not JSON"
-            );
-            Unusable
-        })
+        response
+            .json::<Value>()
+            .await
+            .map(JsonFetch::Document)
+            .map_err(|error| {
+                tracing::debug!(
+                    url,
+                    error = %litellm_error::Report::new(&error),
+                    "a JWT document was not JSON"
+                );
+                Unusable
+            })
     }
 
     pub async fn cached_document(&self, key: &str) -> Option<Value> {
@@ -197,9 +206,9 @@ mod tests {
             io.fetch_json(&url),
         );
 
-        assert_eq!(a, Ok(Some(json!({"keys": []}))));
-        assert_eq!(b, Ok(Some(json!({"keys": []}))));
-        assert_eq!(c, Ok(Some(json!({"keys": []}))));
+        assert_eq!(a, Ok(JsonFetch::Document(json!({"keys": []}))));
+        assert_eq!(b, Ok(JsonFetch::Document(json!({"keys": []}))));
+        assert_eq!(c, Ok(JsonFetch::Document(json!({"keys": []}))));
         assert_eq!(hits.load(Ordering::SeqCst), 1);
     }
 
@@ -211,7 +220,7 @@ mod tests {
                 "/jwks.json",
                 get(|State(hits): State<Arc<AtomicUsize>>| async move {
                     match hits.fetch_add(1, Ordering::SeqCst) {
-                        0 => (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({}))),
+                        0 => (StatusCode::NOT_FOUND, Json(json!({}))),
                         _ => (StatusCode::OK, Json(json!({"keys": []}))),
                     }
                 }),
@@ -224,13 +233,15 @@ mod tests {
 
         assert_eq!(
             (fetched, hits.load(Ordering::SeqCst)),
-            ((Err(Unusable), Ok(Some(json!({"keys": []})))), 2)
+            (
+                (Err(Unusable), Ok(JsonFetch::Document(json!({"keys": []})))),
+                2
+            )
         );
     }
 
     #[rstest]
     #[case::not_found(StatusCode::NOT_FOUND, "{}")]
-    #[case::server_error(StatusCode::BAD_GATEWAY, "{}")]
     #[case::not_json(StatusCode::OK, "<html></html>")]
     #[tokio::test]
     async fn an_answer_the_provider_gave_that_is_not_a_document_is_unusable(
@@ -247,6 +258,24 @@ mod tests {
         );
     }
 
+    #[rstest]
+    #[case::server_error(StatusCode::INTERNAL_SERVER_ERROR)]
+    #[case::bad_gateway(StatusCode::BAD_GATEWAY)]
+    #[case::rate_limited(StatusCode::TOO_MANY_REQUESTS)]
+    #[tokio::test]
+    async fn a_provider_answering_5xx_or_429_is_unavailable_with_its_status(
+        #[case] status: StatusCode,
+    ) {
+        let app = Router::new().route("/jwks.json", get(move || async move { (status, "down") }));
+        let base = serve(app).await;
+        let io = JwtIo::new(litellm_http::Client::for_test());
+
+        assert_eq!(
+            io.fetch_json(&format!("{base}/jwks.json")).await,
+            Ok(JsonFetch::Unavailable(status.as_u16()))
+        );
+    }
+
     #[tokio::test]
     async fn a_provider_that_cannot_be_reached_is_an_outage() {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -254,7 +283,7 @@ mod tests {
         drop(listener);
         let io = JwtIo::new(litellm_http::Client::for_test());
 
-        assert_eq!(io.fetch_json(&url).await, Ok(None));
+        assert_eq!(io.fetch_json(&url).await, Ok(JsonFetch::TransportFailed));
     }
 
     #[rstest]
