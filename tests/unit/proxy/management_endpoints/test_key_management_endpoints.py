@@ -25049,6 +25049,15 @@ def test_key_generation_required_params_check() -> None:
             GenerateKeyRequest(tags=["test_tags"]),
             ["models"],
         )
+    assert _key_generation_required_param_check(
+        GenerateKeyRequest(team_id="test_team_id"),
+        ["team_id"],
+    )
+    with pytest.raises(HTTPException, match="Required param team_id"):
+        _key_generation_required_param_check(
+            GenerateKeyRequest(team_id=None),
+            ["team_id"],
+        )
 
 
 def test_personal_key_generation_check(monkeypatch: pytest.MonkeyPatch) -> None:
