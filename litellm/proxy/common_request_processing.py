@@ -159,7 +159,12 @@ from litellm.proxy.auth.auth_checks import (
     request_skips_budget_checks,
     tag_max_budget_check_for_tags,
 )
-from litellm.proxy.auth.auth_utils import check_response_size_is_safe, client_side_s3_bucket_check, get_request_route
+from litellm.proxy.auth.auth_utils import (
+    check_response_size_is_safe,
+    client_side_s3_bucket_check,
+    get_request_route,
+    is_request_body_safe,
+)
 from litellm.proxy.auth.route_checks import RouteChecks
 from litellm.proxy.bug_report_config import build_proxy_bug_report
 from litellm.proxy.common_utils.callback_utils import (
@@ -241,6 +246,7 @@ from litellm.responses.streaming_iterator import (
 from litellm.router import Router
 from litellm.router_api import RoutingContext
 from litellm.router_strategy.auto_router.auto_router_model_naming import AUTO_ROUTER_MODEL_PREFIX
+from litellm.router_utils.fallback_event_handlers import fallback_target_name
 from litellm.types.extraction import ExtractionResponse
 from litellm.types.guardrails import GuardrailEventHooks
 from litellm.types.router import RouterRateLimitError
@@ -1389,13 +1395,38 @@ _DECODED_JSON: Final = TypeAdapter(object)
 _ROUTER_SETTINGS_ADAPTER: Final[TypeAdapter[Mapping[str, object] | None]] = TypeAdapter(Mapping[str, object] | None)
 
 
-def _fallback_probe_data(
-    pristine: object, fallback_model: str, user_api_key_dict: UserAPIKeyAuth, group_alias: object
-) -> Mapping[str, object]:
-    return {
-        **_REQUEST_FIELDS.validate_python(pristine),
-        "model": pre_call_served_model(fallback_model, user_api_key_dict, group_alias),
-    }
+def _local_rate_limit_fallback_target(
+    target: object,
+    *,
+    request: Request,
+    request_data: Mapping[str, object],
+    general_settings: Mapping[str, object],
+    llm_router: Router | None,
+    original_model: str,
+    user_api_key_dict: UserAPIKeyAuth,
+    group_alias: object,
+) -> tuple[str, str, Mapping[str, object]] | None:
+    model: Final = fallback_target_name(target)
+    if model is None or model == original_model:
+        return None
+    served_model: Final = pre_call_served_model(model, user_api_key_dict, group_alias)
+    if not isinstance(target, Mapping):
+        return model, served_model, request_data
+    if served_model == original_model:
+        return None
+    overrides: Final = _REQUEST_FIELDS.validate_python(target)
+    try:
+        is_request_body_safe(
+            request_body=overrides,
+            general_settings=general_settings,
+            llm_router=llm_router,
+            model=served_model,
+            route=get_request_route(request),
+            team_id=user_api_key_dict.team_id,
+        )
+    except ValueError:
+        return None
+    return model, served_model, {**request_data, **overrides}
 
 
 def _request_model(data: Mapping[str, object]) -> str | list[str] | None:
@@ -3846,12 +3877,24 @@ class ProxyBaseLLMRequestProcessing:
             attempt_numbers: Final[Iterator[int]] = itertools.count(1)
             requested_groups: Final = user_api_key_dict.matched_model_access_groups
             try:
-                for fallback_model in fallback_models or ():
-                    if fallback_model == original_model:
+                for fallback_target in fallback_models or ():
+                    if (
+                        target := _local_rate_limit_fallback_target(
+                            fallback_target,
+                            request=request,
+                            request_data=_REQUEST_FIELDS.validate_python(pristine),
+                            general_settings=general_settings_view,
+                            llm_router=llm_router,
+                            original_model=original_model,
+                            user_api_key_dict=user_api_key_dict,
+                            group_alias=group_alias,
+                        )
+                    ) is None:
                         continue
+                    fallback_model, served_model, fallback_data = target
                     if (
                         grant := await _fallback_grant(
-                            pre_call_served_model(fallback_model, user_api_key_dict, group_alias),
+                            served_model,
                             user_api_key_dict,
                             llm_router,
                             proxy_logging_obj,
@@ -3868,13 +3911,12 @@ class ProxyBaseLLMRequestProcessing:
                         proxy_logging_obj=proxy_logging_obj,
                     ):
                         continue
-                    self.data = independent_snapshot(pristine)
-                    self.data["model"] = fallback_model
+                    self.data = independent_snapshot({**fallback_data, "model": fallback_model})
                     self.dashboard_fallback_model = fallback_model
                     try:
                         if endpoint_unsupported_by_model(
                             route_type,
-                            _fallback_probe_data(pristine, fallback_model, user_api_key_dict, group_alias),
+                            {**fallback_data, "model": served_model},
                             llm_router,
                             user_api_key_dict.team_id,
                         ):
@@ -3987,7 +4029,7 @@ class ProxyBaseLLMRequestProcessing:
         return configured or None
 
     @staticmethod
-    def _resolve_fallback_models(model: str, fallbacks: list) -> list[str] | None:
+    def _resolve_fallback_models(model: str, fallbacks: list) -> Sequence[object] | None:
         from litellm.router_api import fallback_chain
 
         fallback_model_group, generic_fallback_idx = fallback_chain(fallbacks, model)

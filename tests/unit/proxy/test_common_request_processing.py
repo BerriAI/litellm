@@ -10720,6 +10720,103 @@ class TestPreCallWithFallbacksOnLocalRateLimit:
         assert processor.data["litellm_logging_obj"].model == primary_model
         assert processor.data["litellm_call_id"]
 
+    @pytest.mark.parametrize(
+        ("scope", "descriptor"),
+        [("metadata", "model_per_key"), ("team_metadata", "model_per_team")],
+        ids=["key", "shared-team"],
+    )
+    @pytest.mark.asyncio
+    async def test_same_model_dict_fallback_preserves_local_tpm_refusal(
+        self, scope: str, descriptor: str, monkeypatch: pytest.MonkeyPatch
+    ):
+        model: Final = "gpt-4.1"
+        shared_team: Final = scope == "team_metadata"
+        key: Final = self._otel_key().model_copy(
+            update={
+                scope: {"model_tpm_limit": {model: 35 if shared_team else 1}},
+                "team_id": "team-1" if shared_team else None,
+                "router_settings": {"fallbacks": [{model: [{"model": model, "service_tier": "default"}]}]},
+            }
+        )
+        rig: Final = self._v3_limiter_rig(monkeypatch, key, [{model: [model]}])
+        payload: Final = {
+            "model": model,
+            "input": "A request that costs more than one token.",
+            "max_output_tokens": 16,
+            "service_tier": "flex",
+        }
+
+        async def prepare(processor: ProxyBaseLLMRequestProcessing, auth: ProxyUserAPIKeyAuth) -> None:
+            await processor._pre_call_with_fallbacks(
+                request=Request({"type": "http", "method": "POST", "path": "/v1/responses", "headers": []}),
+                general_settings={},
+                proxy_logging_obj=rig[0],
+                user_api_key_dict=auth,
+                version=None,
+                proxy_config=rig[2],
+                user_model=None,
+                user_temperature=None,
+                user_request_timeout=None,
+                user_max_tokens=None,
+                user_api_base=None,
+                model=None,
+                route_type="aresponses",
+                llm_router=rig[1],
+            )
+
+        if shared_team:
+            await prepare(
+                ProxyBaseLLMRequestProcessing(data=dict(payload)), key.model_copy(update={"api_key": "other-key"})
+            )
+
+        processor: Final = ProxyBaseLLMRequestProcessing(data=dict(payload))
+        with pytest.raises(ProxyRateLimitError) as exc_info:
+            await prepare(processor, key)
+
+        assert exc_info.value.status_code == 429
+        assert exc_info.value.descriptor_key == descriptor
+        assert exc_info.value.headers["retry-after"]
+        assert processor.data["service_tier"] == "flex"
+        assert rig[3] == ([model, model] if shared_team else [model])
+
+    @pytest.mark.parametrize("allowed", [True, False], ids=["request-override", "proxy-owned-field"])
+    @pytest.mark.asyncio
+    async def test_distinct_model_dict_fallback_validates_overrides(
+        self, allowed: bool, monkeypatch: pytest.MonkeyPatch
+    ):
+        primary: Final = "gpt-4.1"
+        fallback: Final = "gpt-4.1-mini"
+        target: Final = {
+            "model": fallback,
+            "service_tier": "default",
+            **({} if allowed else {"model_list": []}),
+        }
+        key: Final = self._otel_key().model_copy(
+            update={
+                "metadata": {"model_tpm_limit": {primary: 1}},
+                "router_settings": {"fallbacks": [{primary: [target]}]},
+            }
+        )
+        rig: Final = self._v3_limiter_rig(monkeypatch, key, [{primary: [fallback]}])
+        request: Final = {
+            "model": primary,
+            "messages": [{"role": "user", "content": "A request that costs more than one token."}],
+            "service_tier": "flex",
+        }
+        processor: Final = ProxyBaseLLMRequestProcessing(data=request)
+
+        if not allowed:
+            with pytest.raises(ProxyRateLimitError) as exc_info:
+                await self._run(processor, key, rig)
+            assert exc_info.value.descriptor_key == "model_per_key"
+            assert rig[3] == [primary]
+            return
+
+        data, _ = await self._run(processor, key, rig)
+        assert data["model"] == fallback
+        assert data["service_tier"] == "default"
+        assert rig[3] == [primary, fallback]
+
     HARD_PER_MODEL_LIMITS: Final = MappingProxyType({"disable_fallbacks_on_per_model_rate_limits": True})
 
     @pytest.mark.parametrize("cap_owner", ["key", "team"])
