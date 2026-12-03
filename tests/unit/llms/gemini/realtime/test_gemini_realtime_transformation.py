@@ -3362,6 +3362,44 @@ def test_gemini_barge_in_during_a_thinking_answer_cancels_one_response_billed_fo
     assert _billed_tokens(next_done) == (326, 178, 43, 27, 217)
 
 
+@pytest.mark.parametrize("barge_in", [_TYPED_QUESTION, _SPEECH_STARTS], ids=["typed", "spoken"])
+def test_gemini_barge_in_during_a_holding_line_cancels_it_and_the_next_answer_completes(
+    barge_in: Mapping[str, object] | str,
+) -> None:
+    events: Final = [
+        event
+        for frame_events in _events_per_frame(
+            GeminiRealtimeConfig(),
+            [
+                _spoken_turn("Let me think"),
+                barge_in,
+                {"serverContent": {"interrupted": True}},
+                _HOLDING_TURN_END,
+                _spoken_turn("Let me check."),
+                _GENERATION_COMPLETE,
+                {
+                    "serverContent": {"turnComplete": True, "interactionStatus": "IN_PROGRESS"},
+                    "usageMetadata": _QUESTION_TURN_USAGE,
+                },
+                _spoken_turn("Four."),
+                _GENERATION_COMPLETE,
+                _ANSWER_TURN_END,
+            ],
+        )
+        for event in frame_events
+    ]
+
+    cancelled, answer_done = _of_type(events, "response.done")
+    assert (cancelled["response"]["status"], cancelled["response"]["status_details"]) == (
+        "cancelled",
+        {"type": "cancelled", "reason": "turn_detected"},
+    )
+    assert answer_done["response"]["status"] == "completed"
+    assert _transcripts_per_response(events) == [["Let me think"], ["Let me check.", "Four."]]
+    assert _billed_tokens(cancelled) == (143, 75, None, 53, 391)
+    assert _billed_tokens(answer_done) == (316 + 290, 160 + 147, 56 + 53, 29 + 54, 113 + 32)
+
+
 @pytest.mark.parametrize(
     ("user_turn", "state"),
     [

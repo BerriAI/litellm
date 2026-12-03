@@ -1403,8 +1403,8 @@ class GeminiRealtimeConfig(BaseRealtimeConfig):
         self._output_index = 0
         self._response_output_count = 0
 
-    def _holds_turn(self, turn_in_progress: bool) -> bool:
-        return turn_in_progress and not self._hold_suspended_until_idle
+    def _holds_turn(self, turn_in_progress: bool, turn_cancelled: bool) -> bool:
+        return turn_in_progress and not turn_cancelled and not self._hold_suspended_until_idle
 
     def _note_user_turn(self) -> None:
         if self._in_progress_response_id is not None and not self._held_answer_started:
@@ -2190,7 +2190,10 @@ class GeminiRealtimeConfig(BaseRealtimeConfig):
                 # A trailing bare turnComplete after a toolCall gets no empty response.done, so
                 # collect_until("response.done") clients don't stop prematurely. Like an IN_PROGRESS
                 # turn, its usage is billed on the next response.done.
-                if self._holds_turn(turn_in_progress) or (current_response_id is None and _has_pending_function_call):
+                turn_cancelled = current_response_id is not None and current_response_id == self._cancelled_response_id
+                if self._holds_turn(turn_in_progress, turn_cancelled) or (
+                    current_response_id is None and _has_pending_function_call
+                ):
                     self._carried_usage_metadata = self._consume_usage_metadata_for_response_done(json_message)
                     self._in_progress_response_id = current_response_id
                     self._held_answer_started = False
@@ -2203,11 +2206,7 @@ class GeminiRealtimeConfig(BaseRealtimeConfig):
                     current_conversation_id=current_conversation_id,
                     session_configuration_request=session_configuration_request,
                     output_items=None,
-                    cancel_reason=(
-                        "turn_detected"
-                        if current_response_id is not None and current_response_id == self._cancelled_response_id
-                        else None
-                    ),
+                    cancel_reason="turn_detected" if turn_cancelled else None,
                 )
                 self._cancelled_response_id = None
                 returned_message.append(transformed_response_done_event)
