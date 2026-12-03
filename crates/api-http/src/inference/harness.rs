@@ -30,6 +30,7 @@ use litellm_domain::sandbox::harness::{Harness, Permission, SessionRequest};
 use litellm_domain::sandbox::harness_wire::HarnessEventWire;
 use serde::Deserialize;
 use serde_json::{Value, json};
+use tokio_util::sync::CancellationToken;
 use tokio_util::task::TaskTracker;
 
 use crate::auth::credentials;
@@ -54,6 +55,10 @@ pub struct HarnessApi<A: ApiAuthentication, S> {
     pub webhook_header_names: Vec<String>,
     pub max_body_bytes: usize,
     pub tasks: TaskTracker,
+    /// The parent of the end of every turn stream: once it is cancelled the streams end, which
+    /// the turn pump treats as the caller leaving (it interrupts the turn and settles partial
+    /// evidence), so a signalled server leaves within its grace (plan P9 Task 54).
+    pub shutdown: CancellationToken,
 }
 
 pub fn router<A, S>(api: HarnessApi<A, S>) -> Router
@@ -344,6 +349,7 @@ where
         Err(error) => return refused(error),
     };
     let frames = events
+        .take_until(api.shutdown.child_token().cancelled_owned())
         .filter_map(|event| std::future::ready(frame(&event)))
         .map(Ok::<Bytes, Infallible>);
     let mut response = Response::new(Body::from_stream(frames));
