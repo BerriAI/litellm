@@ -358,6 +358,18 @@ class UpdateSearchToolRequest(LiteLLMBaseModel):
     search_tool: SearchTool
 
 
+def _keep_stored_api_key_sent_back_masked(sent: SearchTool, stored: SearchTool) -> SearchTool:
+    from litellm.litellm_core_utils.litellm_logging import get_masked_values
+
+    stored_key: Final = stored["litellm_params"].get("api_key")
+    if stored_key is None:
+        return sent
+    masked_stored_key: Final = get_masked_values({"api_key": stored_key}, unmasked_length=4, number_of_asterisks=4)
+    if sent["litellm_params"].get("api_key") != masked_stored_key["api_key"]:
+        return sent
+    return {**sent, "litellm_params": {**sent["litellm_params"], "api_key": stored_key}}
+
+
 @router.put(
     "/search_tools/{search_tool_id}",
     tags=["Search Tools"],
@@ -422,7 +434,7 @@ async def update_search_tool(search_tool_id: str, request: UpdateSearchToolReque
 
         result: Final = await SEARCH_TOOL_REGISTRY.update_search_tool_in_db(
             search_tool_id=search_tool_id,
-            search_tool=request.search_tool,
+            search_tool=_keep_stored_api_key_sent_back_masked(request.search_tool, existing_tool),
             prisma_client=prisma_client,
         )
 
