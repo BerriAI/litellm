@@ -1923,7 +1923,7 @@ def convert_to_gemini_tool_call_result(
                 if content_type == "text":
                     content_str += content.get("text", "")
                 elif (reference_text := tool_reference_text(content)) is not None:
-                    content_str += reference_text
+                    content_str += f"\n{reference_text}" if content_str else reference_text
                 elif (
                     media_part := _gemini_tool_media_part(
                         content,
@@ -5145,11 +5145,10 @@ def _parse_bedrock_tool_result_content_list(
             _append_bedrock_tool_result_image_url_block(tool_result_content_blocks, content, drop_params=drop_params)
         elif content["type"] == "file":
             _append_bedrock_tool_result_file_block(tool_result_content_blocks, content, drop_params=drop_params)
-        elif content["type"] == "tool_reference":
-            content_map = cast(dict[str, object], content)  # cast-ok: untyped anthropic json
-            tool_name = content_map.get("tool_name")
-            if isinstance(tool_name, str):
-                tool_result_content_blocks.append(BedrockToolResultContentBlock(text=tool_name))
+        elif (
+            reference_text := tool_reference_text(cast(object, content))  # cast-ok: widens an untyped list item
+        ) is not None:
+            tool_result_content_blocks.append(BedrockToolResultContentBlock(text=reference_text))
     return tool_result_content_blocks
 
 

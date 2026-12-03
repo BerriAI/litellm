@@ -25,6 +25,7 @@ from litellm.litellm_core_utils.core_helpers import (
 from litellm.litellm_core_utils.prompt_templates.common_utils import (
     convert_content_list_to_str,
     extract_images_from_message,
+    tool_reference_parts_as_text_in_tool_messages,
 )
 from litellm.litellm_core_utils.prompt_templates.reasoning_utils import (
     extract_reasoning_content,
@@ -328,7 +329,7 @@ class OllamaChatConfig(BaseConfig):
             return ollama_tool_call
 
         new_messages: Final[list[OllamaChatCompletionMessage]] = []
-        for m in messages:
+        for m in tool_reference_parts_as_text_in_tool_messages(messages):
             if isinstance(
                 m, BaseModel
             ):  # avoid message serialization issues - https://github.com/BerriAI/litellm/issues/5319

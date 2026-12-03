@@ -2105,10 +2105,7 @@ class TestToolReferenceAsText:
         )
 
         tool_message = request["messages"][2]
-        assert tool_message["content"] == [
-            {"type": "text", "text": "loaded"},
-            {"type": "text", "text": "Loaded tool WebFetch."},
-        ]
+        assert tool_message["content"] == "loaded\nLoaded tool WebFetch."
         assert tool_message["tool_call_id"] == "call_1"
 
     def test_transform_request_reference_only_result_names_the_loaded_tool(self):
@@ -2121,7 +2118,7 @@ class TestToolReferenceAsText:
         )
 
         assert [m.get("role") for m in request["messages"]] == ["user", "assistant", "tool"]
-        assert request["messages"][2]["content"] == [{"type": "text", "text": "Loaded tool WebFetch."}]
+        assert request["messages"][2]["content"] == "Loaded tool WebFetch."
 
     @pytest.mark.asyncio
     async def test_async_transform_request_names_the_loaded_tool(self):
@@ -2133,7 +2130,7 @@ class TestToolReferenceAsText:
             headers={},
         )
 
-        assert request["messages"][2]["content"] == [{"type": "text", "text": "Loaded tool WebFetch."}]
+        assert request["messages"][2]["content"] == "Loaded tool WebFetch."
 
 
 class TestSystemMessagesFirst:

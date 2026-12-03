@@ -9,7 +9,10 @@ from pydantic import TypeAdapter
 
 from litellm.exceptions import AuthenticationError
 from litellm.litellm_core_utils.core_helpers import as_object_list, as_str_mapping
-from litellm.litellm_core_utils.prompt_templates.common_utils import handle_messages_with_text_only_content_lists_as_str
+from litellm.litellm_core_utils.prompt_templates.common_utils import (
+    handle_messages_with_text_only_content_lists_as_str,
+    tool_reference_parts_as_text_in_tool_messages,
+)
 from litellm.litellm_core_utils.prompt_templates.json_schema_utils import (
     drop_non_python_regex_patterns,
     schema_has_node_matching,
@@ -131,7 +134,7 @@ class GithubCopilotConfig(OpenAIConfig):
         role: Final = "system" if litellm.disable_copilot_system_to_assistant else "assistant"
         return [
             _system_message_for_copilot(message, role) if message.get("role") == "system" else message
-            for message in messages
+            for message in tool_reference_parts_as_text_in_tool_messages(messages)
         ]
 
     def _transform_chat_request_params(

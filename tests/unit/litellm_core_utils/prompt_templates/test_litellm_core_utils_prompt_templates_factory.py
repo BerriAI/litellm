@@ -6511,13 +6511,13 @@ def test_convert_to_bedrock_tool_call_result_maps_tool_references_to_text() -> N
     assert tool_reference_result == {
         "toolResult": {
             "toolUseId": "toolu_1",
-            "content": [{"text": "WebFetch"}, {"text": "WebSearch"}],
+            "content": [{"text": "Loaded tool WebFetch."}, {"text": "Loaded tool WebSearch."}],
         }
     }
     assert mixed_result == {
         "toolResult": {
             "toolUseId": "toolu_2",
-            "content": [{"text": "Loaded tools:"}, {"text": "WebSearch"}],
+            "content": [{"text": "Loaded tools:"}, {"text": "Loaded tool WebSearch."}],
         }
     }
 
@@ -7275,6 +7275,37 @@ def test_convert_gemini_tool_call_result_answers_tool_reference_only_result():
     )
 
     assert result == {"function_response": {"name": "ToolSearch", "response": {"content": "Loaded tool WebFetch."}}}
+
+
+def test_convert_gemini_tool_call_result_puts_each_loaded_tool_on_its_own_line():
+    result: Final = convert_to_gemini_tool_call_result(
+        message=ChatCompletionToolMessage(
+            role="tool",
+            tool_call_id="toolu_01",
+            content=[
+                {"type": "text", "text": "Found 2 tools."},
+                {"type": "tool_reference", "tool_name": "WebFetch"},
+                {"type": "tool_reference", "tool_name": "WebSearch"},
+            ],
+        ),
+        last_message_with_tool_calls={
+            "role": "assistant",
+            "tool_calls": [
+                {
+                    "id": "toolu_01",
+                    "type": "function",
+                    "function": {"name": "ToolSearch", "arguments": '{"query": "web"}'},
+                }
+            ],
+        },
+    )
+
+    assert result == {
+        "function_response": {
+            "name": "ToolSearch",
+            "response": {"content": "Found 2 tools.\nLoaded tool WebFetch.\nLoaded tool WebSearch."},
+        }
+    }
 
 
 def test_convert_to_anthropic_tool_invoke_degrades_unpaired_server_tool_use():

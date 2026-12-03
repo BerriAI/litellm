@@ -18,6 +18,7 @@ import httpx
 from typing_extensions import ReadOnly
 
 from litellm.litellm_core_utils.core_helpers import as_str_mapping, iter_items
+from litellm.litellm_core_utils.prompt_templates.common_utils import tool_reference_parts_as_text_in_tool_messages
 from litellm.litellm_core_utils.prompt_templates.factory import (
     anthropic_process_openai_file_message,
     convert_to_anthropic_tool_result,
@@ -470,7 +471,7 @@ class SnowflakeConfig(SnowflakeBaseConfig, OpenAIGPTConfig):
 
         body: Final[dict[str, object]] = {
             "model": model.removeprefix("snowflake/"),
-            "messages": messages,
+            "messages": tool_reference_parts_as_text_in_tool_messages(messages),
             "stream": stream,
             **optional_params,
             **extra_body,

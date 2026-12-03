@@ -1851,12 +1851,27 @@ def _tool_reference_part_as_text(part: object) -> tuple[object, ...]:
     return () if text is None else (ChatCompletionTextObject(type="text", text=text),)
 
 
+def _plain_text(part: object) -> str | None:
+    match as_str_mapping(part):
+        case {"type": "text", "text": str(text), **other_keys} if not other_keys:
+            return text
+        case _:
+            return None
+
+
+def joined_plain_texts(parts: Sequence[object]) -> str | None:
+    texts: Final = tuple(map(_plain_text, parts))
+    plain_texts: Final = tuple(text for text in texts if text is not None)
+    return "\n".join(plain_texts) if len(plain_texts) == len(texts) else None
+
+
 def _tool_reference_parts_as_text(message: AllMessageValues) -> AllMessageValues:
     if not _tool_message_carries_tool_reference(message):
         return message
     content: Final = cast(list, message.get("content"))  # cast-ok: checked by _tool_message_carries_tool_reference
     rendered_parts: Final = list(chain.from_iterable(map(_tool_reference_part_as_text, content)))
-    rewritten: Final = {**message, "content": rendered_parts or ""}
+    joined_text: Final = joined_plain_texts(rendered_parts)
+    rewritten: Final = {**message, "content": rendered_parts if joined_text is None else joined_text}
     return cast(AllMessageValues, rewritten)  # cast-ok: dict spread keeps keys like cache_control
 
 
@@ -1869,9 +1884,10 @@ def tool_reference_parts_as_text_in_tool_messages(
     The OpenAI chat spec only accepts text in tool messages, so a tool_reference
     part carried through the Anthropic adapter makes strict providers reject the
     request. Each named reference becomes the same "Loaded tool <name>." text the
-    Responses routes send, a nameless one is dropped, and a result left with no
-    parts keeps its tool message with empty text so the preceding tool_call stays
-    answered.
+    Responses routes send and a nameless one is dropped. A result left with only
+    plain text parts is sent as one string with a line per part, so a result left
+    with no parts keeps its tool message with empty text and the preceding
+    tool_call stays answered.
     """
     if not any(_tool_message_carries_tool_reference(message) for message in messages):
         return messages

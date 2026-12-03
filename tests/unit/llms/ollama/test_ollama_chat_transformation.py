@@ -203,6 +203,33 @@ class TestOllamaChatConfigResponseFormat:
         assert result["messages"][0]["content"] == ""
         assert result["messages"][0]["role"] == "user"
 
+    def test_transform_request_names_each_loaded_tool(self):
+        messages: Final = cast(
+            list[AllMessageValues],
+            [
+                {
+                    "role": "tool",
+                    "tool_call_id": "call_1",
+                    "content": [
+                        {"type": "tool_reference", "tool_name": "WebFetch"},
+                        {"type": "tool_reference", "tool_name": "WebSearch"},
+                    ],
+                }
+            ],
+        )
+
+        result: Final = OllamaChatConfig().transform_request(
+            model="llama2",
+            messages=messages,
+            optional_params={},
+            litellm_params={},
+            headers={},
+        )
+
+        assert [message["content"] for message in result["messages"]] == [
+            "Loaded tool WebFetch.\nLoaded tool WebSearch."
+        ]
+
     def test_transform_request_image_extraction(self):
         """Test that images are properly extracted from messages in transform_request"""
         config = OllamaChatConfig()

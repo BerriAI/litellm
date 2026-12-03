@@ -193,7 +193,7 @@ def test_transform_request_names_the_loaded_tool_for_tool_reference_parts():
         headers={},
     )
 
-    assert request["messages"][2]["content"] == [{"type": "text", "text": "Loaded tool WebFetch."}]
+    assert request["messages"][2]["content"] == "Loaded tool WebFetch."
 
 
 def test_transform_request_leaves_the_caller_messages_untouched() -> None:
