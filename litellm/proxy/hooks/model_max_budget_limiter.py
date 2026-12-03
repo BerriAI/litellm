@@ -1324,13 +1324,16 @@ class _PROXY_VirtualKeyModelMaxBudgetLimiter(RouterBudgetLimiting):
         )
         return local_spend if shared is None else max(local_spend, shared.spend)
 
+    @with_service_target("model_budgets")
     async def _cached_spend(self, spend_key: str, *, strict: bool = False) -> float | None:
         redis_cache: Final = self.dual_cache.redis_cache
         if redis_cache is None:
             if strict:
                 return await self.dual_cache.in_memory_cache.async_get_cache(key=spend_key)
             return await self.dual_cache.async_get_cache(key=spend_key)
-        return await redis_cache.async_get_cache(key=spend_key, raise_on_error=strict)
+        if strict:
+            return await redis_cache.async_get_cache(key=spend_key, raise_on_error=True)
+        return await redis_cache.async_get_cache(key=spend_key)
 
     @with_service_target("model_budgets")
     async def async_filter_deployments(
