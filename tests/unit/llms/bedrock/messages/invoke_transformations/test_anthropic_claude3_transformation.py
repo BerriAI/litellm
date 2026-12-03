@@ -1788,6 +1788,33 @@ def test_bedrock_messages_drops_safeguards_and_beta_under_drop_params_only_on_mo
     [(_OPUS_4_1, False), (_SONNET_4_5, True)],
     ids=["old_model_drops_both", "flagged_model_keeps_both"],
 )
+def test_bedrock_messages_drops_a_body_dangerous_tool_use_beta_with_the_safeguards_it_drops(
+    local_model_cost_map: None, local_beta_headers_config: None, model: str, forwarded: bool
+) -> None:
+    from litellm.types.router import GenericLiteLLMParams
+
+    safeguards: Final = [{"type": "dangerous_tool_use"}]
+    result: Final = AmazonAnthropicClaudeMessagesConfig().transform_anthropic_messages_request(
+        model=model,
+        messages=[{"role": "user", "content": [{"type": "text", "text": "Hello"}]}],
+        anthropic_messages_optional_request_params={
+            "max_tokens": 64,
+            "safeguards": safeguards,
+            "anthropic_beta": ["dangerous-tool-use-2026-09-03"],
+        },
+        litellm_params=GenericLiteLLMParams(drop_params=True),
+        headers={},
+    )
+
+    assert (result.get("safeguards") == safeguards) is forwarded
+    assert ("dangerous-tool-use-2026-09-03" in result.get("anthropic_beta", [])) is forwarded
+
+
+@pytest.mark.parametrize(
+    ("model", "forwarded"),
+    [(_OPUS_4_1, False), (_SONNET_4_5, True)],
+    ids=["old_model_drops_both", "flagged_model_keeps_both"],
+)
 def test_bedrock_messages_drops_safeguards_bedrock_rejects_when_the_proxy_classifier_answers_them(
     local_model_cost_map: None,
     local_beta_headers_config: None,

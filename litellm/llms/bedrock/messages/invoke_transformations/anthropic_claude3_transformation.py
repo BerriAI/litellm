@@ -58,6 +58,7 @@ from litellm.llms.bedrock.common_utils import (
     supports_bedrock_prompt_cache_ttl,
     tools_without_eager_input_streaming,
     warn_bedrock_native_output_rejected,
+    without_safeguards,
     without_safeguards_beta,
 )
 from litellm.llms.bedrock.request_metadata import (
@@ -762,9 +763,7 @@ class AmazonAnthropicClaudeMessagesConfig(
             self.beta_headers_provider,
             sends_beta=True,
         )
-        upstream_params: Final = (
-            {key: value for key, value in params.items() if key != SAFEGUARDS} if drops_safeguards else params
-        )
+        upstream_params: Final = dict(without_safeguards(params)) if drops_safeguards else params
         requested_thinking: Final = anthropic_messages_optional_request_params.get("thinking")
         requested_display_updates: Final = AnthropicModelInfo().is_thinking_display_updates_used(requested_thinking)
         drop_params: Final = getattr(litellm_params, "drop_params", None) is True
