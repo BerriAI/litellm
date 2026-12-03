@@ -114,8 +114,8 @@ def _bearer(token: str) -> Mapping[str, str]:
     return MappingProxyType({"authorization": f"Bearer {token}", "chatgpt-account-id": "account-desktop"})
 
 
-def _desktop_headers(rig: _Rig, token: str) -> Mapping[str, str]:
-    return MappingProxyType({**_bearer(token), "x-litellm-api-key": rig.key})
+def _desktop_headers(rig: _Rig, token: str, *, key: str | None = None) -> Mapping[str, str]:
+    return MappingProxyType({**_bearer(token), "x-litellm-api-key": key if key is not None else rig.key})
 
 
 def _forwarded(rig: _Rig, method: str, path: str, token: str) -> Request:
@@ -131,11 +131,14 @@ def _forwarded(rig: _Rig, method: str, path: str, token: str) -> Request:
 
 @pytest.fixture
 def bound_bearer(rig: _Rig) -> str:
-    """Depends on LIT-11433 binding the bearer on an authenticated Codex provider call."""
+    return _bind_bearer(rig)
+
+
+def _bind_bearer(rig: _Rig, *, key: str | None = None) -> str:
     rig.wire.drain()
     token: Final = f"synthetic-chatgpt-{uuid.uuid4().hex}"
     response: Final = rig.gateway.client.get(
-        _MODELS, params={"client_version": "0.171.0"}, headers=_desktop_headers(rig, token)
+        _MODELS, params={"client_version": "0.171.0"}, headers=_desktop_headers(rig, token, key=key)
     )
     assert response.status_code == 200, response.text
     _ = _forwarded(rig, "GET", _MODELS, token)
@@ -247,6 +250,30 @@ def test_dictation_usage_is_attributed_to_the_bound_virtual_key(rig: _Rig, bound
         seconds=70,
     )
     assert row == {"api_key": hashlib.sha256(rig.key.encode()).hexdigest(), "user": rig.user}
+
+
+def test_bound_bearer_cannot_use_an_exhausted_key(rig: _Rig) -> None:
+    with rig.gateway.scenario() as scenario:
+        key: Final = scenario.key(user_id=rig.user, max_budget=1.0)
+        token: Final = _bind_bearer(rig, key=key)
+        rig.gateway.post("/key/update", {"key": key, "max_budget": 0.01, "spend": 1.0})
+
+        denied: Final = _dictation(rig, token)
+        assert denied.status_code == 422, denied.text
+        assert "Budget has been exceeded!" in denied.text
+        assert rig.wire.drain() == ()
+
+
+def test_native_and_bound_bearer_requests_share_the_keys_rate_limit(rig: _Rig) -> None:
+    with rig.gateway.scenario() as scenario:
+        token: Final = _bind_bearer(rig, key=scenario.key(user_id=rig.user, rpm_limit=2))
+        accepted: Final = _dictation(rig, token)
+        assert accepted.status_code == 200, accepted.text
+        _ = _forwarded(rig, "POST", _TRANSCRIBE, token)
+
+        denied: Final = _dictation(rig, token)
+        assert denied.status_code == 429, denied.text
+        assert rig.wire.drain() == ()
 
 
 def test_native_codex_models_keeps_the_existing_catalog_and_two_header_auth(rig: _Rig) -> None:

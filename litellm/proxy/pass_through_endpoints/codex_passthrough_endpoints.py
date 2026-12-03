@@ -19,7 +19,7 @@ import litellm
 from litellm._internal_context import with_service_target
 from litellm._logging import verbose_proxy_logger
 from litellm.exceptions import BadRequestError
-from litellm.litellm_core_utils.core_helpers import drops_unsupported_params, normalize_drop_params
+from litellm.litellm_core_utils.core_helpers import as_str_mapping, drops_unsupported_params, normalize_drop_params
 from litellm.litellm_core_utils.get_llm_provider_logic import get_llm_provider
 from litellm.llms.chatgpt.common_utils import CHATGPT_API_BASE
 from litellm.llms.custom_httpx.http_handler import (
@@ -29,10 +29,10 @@ from litellm.proxy._types import LitellmUserRoles, UserAPIKeyAuth
 from litellm.proxy.auth import jwt as proxy_jwt
 from litellm.proxy.auth.auth_checks import check_model_access_helper, check_tools_allowlist
 from litellm.proxy.auth.auth_utils import get_request_route
-from litellm.proxy.auth.chatgpt_bearer_auth import bind_chatgpt_bearer, chatgpt_bearer
+from litellm.proxy.auth.chatgpt_bearer_auth import bind_chatgpt_bearer, chatgpt_bearer, chatgpt_bearer_auth
 from litellm.proxy.auth.core import proxy_settings
 from litellm.proxy.auth.route_checks import RouteChecks
-from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
+from litellm.proxy.auth.user_api_key_auth import authorize_authenticated_request, user_api_key_auth
 from litellm.proxy.common_utils.codex_model_catalog import (
     CodexCatalogRow,
     bundled_codex_models,
@@ -794,13 +794,33 @@ async def codex_passthrough_route(
 
 
 async def resolve_chatgpt_webview_key(request: Request) -> UserAPIKeyAuth:
-    native_method: Final = {_NATIVE_MODELS: "GET", _NATIVE_RESPONSES: "POST"}.get(get_request_route(request))
+    route: Final = get_request_route(request)
+    native_method: Final = {_NATIVE_MODELS: "GET", _NATIVE_RESPONSES: "POST"}.get(route)
     if native_method is not None:
         raise HTTPException(status_code=405, detail="Method not allowed", headers={"Allow": native_method})
-    if not chatgpt_bearer(request):
-        raise HTTPException(status_code=401, detail="A ChatGPT bearer token is required")
-    # TODO(LIT-11433): Resolve the bearer to its bound virtual key.
-    raise HTTPException(status_code=401, detail="Unbound ChatGPT bearer token")
+    key: Final = await chatgpt_bearer_auth(request)
+    user: Final = key.model_copy(update={"api_key": key.token})
+    data: Final = await _webview_admission_body(request, route)
+    authorized: Final = await authorize_authenticated_request(
+        user, request, data, route, user.token or "", force_virtual_key_checks=True
+    )
+    return authorized or user
+
+
+def _webview_media_type(request: Request) -> str:
+    return request.headers.get("content-type", "").partition(";")[0].strip().lower()
+
+
+def _webview_is_json(media_type: str) -> bool:
+    return media_type == "application/json" or media_type.endswith("+json")
+
+
+async def _webview_admission_body(request: Request, route: str) -> dict[str, object]:
+    if not _webview_is_json(_webview_media_type(request)):
+        return {}
+    body: Final = TypeAdapter(dict[str, object]).validate_python(await read_request_body(request))
+    session: Final = as_str_mapping(body.get("session")) if route == f"{_BACKEND_API}wham/realtime/calls" else None
+    return {**body, "model": session["model"]} if session and "model" in session else body
 
 
 @router.post(f"{_BACKEND_API}transcribe", tags=["ChatGPT Pass-through", "pass-through"], response_model=None)
@@ -836,8 +856,8 @@ async def relay_chatgpt_webview(request: Request, user: UserAPIKeyAuth, path: st
     target: Final = _CHATGPT_ORIGIN.copy_with(
         raw_path=quote(path, safe="/").encode("ascii") + query,
     )
-    media_type: Final = request.headers.get("content-type", "").partition(";")[0].strip().lower()
-    structured_body: Final = media_type in ("application/json", "multipart/form-data") or media_type.endswith("+json")
+    media_type: Final = _webview_media_type(request)
+    structured_body: Final = media_type == "multipart/form-data" or _webview_is_json(media_type)
     opaque_body: Final = None if structured_body else (await request.body() or None)
     allowed_headers: Final = _WEBVIEW_HEADERS | frozenset(("content-encoding",)) if opaque_body else _WEBVIEW_HEADERS
     headers: Final = MappingProxyType(

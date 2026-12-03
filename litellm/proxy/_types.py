@@ -416,7 +416,7 @@ class LiteLLMRoutes(enum.Enum):
     ]
 
     mapped_pass_through_routes = [
-        "/backend-api/codex",
+        "/backend-api",
         "/bedrock",
         "/comprehendmedical",
         "/azure_speech",

@@ -3177,7 +3177,7 @@ async def run_centralized_common_checks(
                         )
                     ),
                 )
-            if sub_call and RouteChecks.is_llm_api_route(route=route):
+            if (sub_call or force_virtual_key_checks) and RouteChecks.is_llm_api_route(route=route):
                 await virtual_key_max_budget_check(
                     valid_token=user_api_key_auth_obj,
                     proxy_logging_obj=proxy_logging_obj,
@@ -3369,7 +3369,7 @@ def _resolve_request_principal(request: Request, valid_token: UserAPIKeyAuth) ->
     )
 
 
-async def _authorize_authenticated_request(
+async def authorize_authenticated_request(
     user_api_key_auth_obj: UserAPIKeyAuth,
     request: Request,
     request_data: dict[str, object],
@@ -3406,6 +3406,9 @@ async def _authorize_authenticated_request(
         billing_auth, request, request_data, route, api_key, force_virtual_key_checks=force_virtual_key_checks
     )
     return (recovered or billing_auth) if billing_auth is not user_api_key_auth_obj else recovered
+
+
+_authorize_authenticated_request: Final = authorize_authenticated_request
 
 
 async def _authorize_authenticated_request_checks(
@@ -3800,7 +3803,7 @@ async def user_api_key_auth(
         # only the endpoint's post-call path releases; the endpoint never runs, since
         # the parse failure is raised below.
         authorized_auth: Final = (
-            await _authorize_authenticated_request(
+            await authorize_authenticated_request(
                 user_api_key_auth_obj=request_auth,
                 request=request,
                 request_data=request_data,

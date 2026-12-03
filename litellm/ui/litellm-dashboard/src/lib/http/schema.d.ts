@@ -1988,7 +1988,7 @@ export interface paths {
         patch: operations["azure_speech_proxy_route_azure_speech__endpoint__patch"];
         trace?: never;
     };
-    "/backend-api/codex/{endpoint}": {
+    "/backend-api/codex/models": {
         parameters: {
             query?: never;
             header?: never;
@@ -2000,18 +2000,108 @@ export interface paths {
          * @description Forward a client's ChatGPT subscription with separate LiteLLM authentication, listing and serving the
          *     key's other chat models through LiteLLM.
          */
-        get: operations["codex_passthrough_route_backend_api_codex__endpoint__get"];
+        get: operations["codex_passthrough_route_backend_api_codex_models_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/backend-api/codex/responses": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
         put?: never;
         /**
          * Codex Passthrough Route
          * @description Forward a client's ChatGPT subscription with separate LiteLLM authentication, listing and serving the
          *     key's other chat models through LiteLLM.
          */
-        post: operations["codex_passthrough_route_backend_api_codex__endpoint__post"];
+        post: operations["codex_passthrough_route_backend_api_codex_responses_post"];
         delete?: never;
         options?: never;
         head?: never;
         patch?: never;
+        trace?: never;
+    };
+    "/backend-api/settings/voices": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Chatgpt Webview Passthrough */
+        get: operations["chatgpt_webview_passthrough_backend_api_settings_voices_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/backend-api/transcribe": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Chatgpt Webview Passthrough */
+        post: operations["chatgpt_webview_passthrough_backend_api_transcribe_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/backend-api/wham/realtime/calls": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Chatgpt Webview Passthrough */
+        post: operations["chatgpt_webview_passthrough_backend_api_wham_realtime_calls_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/backend-api/{path}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Chatgpt Webview Fallback */
+        get: operations["chatgpt_webview_fallback_backend_api__path__get"];
+        /** Chatgpt Webview Fallback */
+        put: operations["chatgpt_webview_fallback_backend_api__path__put"];
+        /** Chatgpt Webview Fallback */
+        post: operations["chatgpt_webview_fallback_backend_api__path__post"];
+        /** Chatgpt Webview Fallback */
+        delete: operations["chatgpt_webview_fallback_backend_api__path__delete"];
+        /** Chatgpt Webview Fallback */
+        options: operations["chatgpt_webview_fallback_backend_api__path__options"];
+        /** Chatgpt Webview Fallback */
+        head: operations["chatgpt_webview_fallback_backend_api__path__head"];
+        /** Chatgpt Webview Fallback */
+        patch: operations["chatgpt_webview_fallback_backend_api__path__patch"];
         trace?: never;
     };
     "/batches": {
@@ -60622,12 +60712,121 @@ export interface operations {
             };
         };
     };
-    codex_passthrough_route_backend_api_codex__endpoint__get: {
+    codex_passthrough_route_backend_api_codex_models_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": unknown;
+                };
+            };
+        };
+    };
+    codex_passthrough_route_backend_api_codex_responses_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": {
+                    [key: string]: unknown;
+                };
+            };
+        };
+        responses: {
+            /** @description Codex response, the model catalog with the key's LiteLLM models, or server-sent events */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        [key: string]: unknown;
+                    };
+                    "text/event-stream": string;
+                };
+            };
+        };
+    };
+    chatgpt_webview_passthrough_backend_api_settings_voices_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": unknown;
+                };
+            };
+        };
+    };
+    chatgpt_webview_passthrough_backend_api_transcribe_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": unknown;
+                };
+            };
+        };
+    };
+    chatgpt_webview_passthrough_backend_api_wham_realtime_calls_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": unknown;
+                };
+            };
+        };
+    };
+    chatgpt_webview_fallback_backend_api__path__get: {
         parameters: {
             query?: never;
             header?: never;
             path: {
-                endpoint: "models" | "responses";
+                path: string;
             };
             cookie?: never;
         };
@@ -60653,33 +60852,179 @@ export interface operations {
             };
         };
     };
-    codex_passthrough_route_backend_api_codex__endpoint__post: {
+    chatgpt_webview_fallback_backend_api__path__put: {
         parameters: {
             query?: never;
             header?: never;
             path: {
-                endpoint: "models" | "responses";
+                path: string;
             };
             cookie?: never;
         };
-        requestBody: {
-            content: {
-                "application/json": {
-                    [key: string]: unknown;
-                };
-            };
-        };
+        requestBody?: never;
         responses: {
-            /** @description Codex response, the model catalog with the key's LiteLLM models, or server-sent events */
+            /** @description Successful Response */
             200: {
                 headers: {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": {
-                        [key: string]: unknown;
-                    };
-                    "text/event-stream": string;
+                    "application/json": unknown;
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    chatgpt_webview_fallback_backend_api__path__post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                path: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": unknown;
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    chatgpt_webview_fallback_backend_api__path__delete: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                path: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": unknown;
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    chatgpt_webview_fallback_backend_api__path__options: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                path: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": unknown;
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    chatgpt_webview_fallback_backend_api__path__head: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                path: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": unknown;
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    chatgpt_webview_fallback_backend_api__path__patch: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                path: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": unknown;
                 };
             };
             /** @description Validation Error */
