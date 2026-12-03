@@ -4,7 +4,10 @@
 //! gateway instance. The transitions are those of the domain breaker; the key carries the
 //! organization, so one organization's classifier never decides for another's.
 
+use futures_util::future::BoxFuture;
 use litellm_domain::smart_routing::complexity::breaker::Permit;
+pub use litellm_ports::smart_state::BreakerKey;
+use litellm_ports::smart_state::{ClassifierBreakers, SmartStateError};
 use redis::Value;
 
 use crate::client::RedisClient;
@@ -14,15 +17,6 @@ use crate::script::Script;
 
 /// An open breaker is forgotten this long after its last opening, whatever the cooldown.
 pub const KEY_TTL_SECONDS: u64 = 24 * 3600;
-
-/// Whose breaker: the organization the router belongs to (the platform's for a global router),
-/// the profile, and the classifier group.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct BreakerKey {
-    pub org: String,
-    pub profile: String,
-    pub classifier_group: String,
-}
 
 pub struct RedisSmartBreaker {
     client: RedisClient,
@@ -126,5 +120,57 @@ impl RedisSmartBreaker {
             )
             .await?;
         Ok(matches!(reply, Value::Int(1)))
+    }
+}
+
+fn store_error(error: RedisError) -> SmartStateError {
+    match error {
+        RedisError::Down | RedisError::Timeout => SmartStateError::Unavailable,
+        RedisError::CrossSlot { .. } | RedisError::InvalidUrl | RedisError::Command(_) => {
+            SmartStateError::Corrupt
+        }
+    }
+}
+
+impl ClassifierBreakers for RedisSmartBreaker {
+    fn acquire<'a>(
+        &'a self,
+        key: &'a BreakerKey,
+        now_ms: u64,
+    ) -> BoxFuture<'a, Result<Option<Permit>, SmartStateError>> {
+        Box::pin(async move {
+            RedisSmartBreaker::acquire(self, key, now_ms)
+                .await
+                .map_err(store_error)
+        })
+    }
+
+    fn record_success<'a>(
+        &'a self,
+        key: &'a BreakerKey,
+        permit: Permit,
+    ) -> BoxFuture<'a, Result<(), SmartStateError>> {
+        Box::pin(async move {
+            RedisSmartBreaker::record_success(self, key, permit)
+                .await
+                .map(drop)
+                .map_err(store_error)
+        })
+    }
+
+    fn record_failure<'a>(
+        &'a self,
+        key: &'a BreakerKey,
+        permit: Permit,
+        is_timeout: bool,
+        now_ms: u64,
+        cooldown_ms: u64,
+    ) -> BoxFuture<'a, Result<(), SmartStateError>> {
+        Box::pin(async move {
+            RedisSmartBreaker::record_failure(self, key, permit, is_timeout, now_ms, cooldown_ms)
+                .await
+                .map(drop)
+                .map_err(store_error)
+        })
     }
 }
