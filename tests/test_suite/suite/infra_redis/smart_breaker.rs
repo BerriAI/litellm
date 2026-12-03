@@ -200,3 +200,29 @@ async fn redis_script_and_domain_breaker_agree_on_a_scripted_sequence() {
         })
     );
 }
+
+#[tokio::test]
+async fn a_released_probe_is_handed_to_the_next_caller_without_a_penalty() {
+    let (breaker, _redis) = breaker("smart_breaker_release").await;
+    let k = key("org-a", "profile-1", "classifier");
+    let permit = breaker.acquire(&k, 0).await.unwrap().unwrap();
+    // Closed: a release changes nothing.
+    assert!(!breaker.release(&k, permit).await.unwrap());
+    assert!(
+        breaker
+            .record_failure(&k, permit, true, 1_000, COOL)
+            .await
+            .unwrap()
+    );
+    let probe = breaker.acquire(&k, 1_000 + COOL).await.unwrap().unwrap();
+    assert_eq!(breaker.acquire(&k, 1_000 + COOL).await.unwrap(), None);
+    // A stale permit does not release the probe of the current generation.
+    assert!(!breaker.release(&k, permit).await.unwrap());
+    assert!(breaker.release(&k, probe).await.unwrap());
+    let next = breaker.acquire(&k, 1_000 + COOL).await.unwrap();
+    assert_eq!(
+        next,
+        Some(probe),
+        "the next caller is the probe, in the same generation"
+    );
+}

@@ -51,7 +51,7 @@ fn quick(fallbacks: Vec<ModelGroupId>) -> GroupPolicy {
     }
 }
 
-fn server_failure() -> UpstreamError {
+pub(crate) fn server_failure() -> UpstreamError {
     UpstreamError {
         class: UpstreamErrorClass::Server,
         status: Some(500),
@@ -65,7 +65,7 @@ pub(crate) fn request(model: &str) -> chat::Request {
     serde_json::from_value(chat_body(model)).unwrap()
 }
 
-fn opts() -> SubCallOpts {
+pub(crate) fn opts() -> SubCallOpts {
     SubCallOpts {
         timeout: Duration::from_secs(30),
         shape: SubCallShape::Independent,

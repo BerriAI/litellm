@@ -24,6 +24,7 @@ pub struct RedisSmartBreaker {
     acquire: Script,
     success: Script,
     failure: Script,
+    release: Script,
 }
 
 impl RedisSmartBreaker {
@@ -34,6 +35,7 @@ impl RedisSmartBreaker {
             acquire: Script::new(include_str!("lua/smart_breaker_acquire.lua")),
             success: Script::new(include_str!("lua/smart_breaker_success.lua")),
             failure: Script::new(include_str!("lua/smart_breaker_failure.lua")),
+            release: Script::new(include_str!("lua/smart_breaker_release.lua")),
         }
     }
 
@@ -85,6 +87,19 @@ impl RedisSmartBreaker {
             .client
             .eval(
                 &self.success,
+                &[self.key(key)],
+                &[permit.generation.to_string().into_bytes()],
+            )
+            .await?;
+        Ok(matches!(reply, Value::Int(1)))
+    }
+
+    /// The probe of `permit`'s generation ended with no verdict; true when it was handed back.
+    pub async fn release(&self, key: &BreakerKey, permit: Permit) -> Result<bool, RedisError> {
+        let reply = self
+            .client
+            .eval(
+                &self.release,
                 &[self.key(key)],
                 &[permit.generation.to_string().into_bytes()],
             )
@@ -168,6 +183,19 @@ impl ClassifierBreakers for RedisSmartBreaker {
     ) -> BoxFuture<'a, Result<(), SmartStateError>> {
         Box::pin(async move {
             RedisSmartBreaker::record_failure(self, key, permit, is_timeout, now_ms, cooldown_ms)
+                .await
+                .map(drop)
+                .map_err(store_error)
+        })
+    }
+
+    fn release<'a>(
+        &'a self,
+        key: &'a BreakerKey,
+        permit: Permit,
+    ) -> BoxFuture<'a, Result<(), SmartStateError>> {
+        Box::pin(async move {
+            RedisSmartBreaker::release(self, key, permit)
                 .await
                 .map(drop)
                 .map_err(store_error)

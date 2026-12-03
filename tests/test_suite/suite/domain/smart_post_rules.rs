@@ -408,3 +408,33 @@ fn max_tokens_from_tier_model_true_clamp_false() {
     );
     assert_eq!(tier_output_cap(MaxTokensFromTier::On, None, None), None);
 }
+
+#[test]
+fn a_released_probe_returns_to_cooling_down_with_the_cooldown_over() {
+    use litellm_domain::router::health::HealthState;
+    use litellm_domain::smart_routing::complexity::breaker::BreakerState;
+    let closed = BreakerState::default();
+    let (_, permit) = closed.acquire(0);
+    let permit = permit.unwrap();
+    assert_eq!(
+        closed.release(permit),
+        closed,
+        "a closed breaker is not changed"
+    );
+    let open = closed.record_failure(permit, true, 1_000, 30_000);
+    let (probing, probe) = open.acquire(31_000);
+    let probe = probe.unwrap();
+    assert_eq!(probing.health, HealthState::Probing);
+    let released = probing.release(probe);
+    assert_eq!(released.health, HealthState::CoolingDown { until_ms: 0 });
+    assert_eq!(released.generation, probing.generation);
+    assert!(
+        released.acquire(31_000).1.is_some(),
+        "the next caller is the probe"
+    );
+    assert_eq!(
+        probing.release(permit),
+        probing,
+        "a stale permit releases nothing"
+    );
+}
