@@ -73,6 +73,35 @@
       "error": null,
       "throttle_pct": null
     },
+    "access_group_soft_alerts_on_recorded_spend_above_a_stale_counter": {
+      "alerts": [
+        [
+          "soft_budget",
+          {
+            "alert_emails": null,
+            "customer_id": null,
+            "event_group": "model_access_group",
+            "key_alias": null,
+            "max_budget": null,
+            "max_budget_alert_emails": null,
+            "model_access_group": "group-checks",
+            "organization_id": null,
+            "projected_exceeded_date": null,
+            "projected_spend": null,
+            "soft_budget": 2.0,
+            "spend": 3.0,
+            "tag": null,
+            "team_alias": null,
+            "team_id": null,
+            "token": null,
+            "user_email": null,
+            "user_id": null
+          }
+        ]
+      ],
+      "error": null,
+      "throttle_pct": null
+    },
     "access_group_soft_stays_quiet_under": {
       "alerts": [],
       "error": null,
@@ -892,6 +921,35 @@
             "projected_spend": null,
             "soft_budget": 2.0,
             "spend": 2.0,
+            "tag": "tag-checks",
+            "team_alias": null,
+            "team_id": null,
+            "token": null,
+            "user_email": null,
+            "user_id": null
+          }
+        ]
+      ],
+      "error": null,
+      "throttle_pct": null
+    },
+    "tag_soft_alerts_on_recorded_spend_above_a_stale_counter": {
+      "alerts": [
+        [
+          "soft_budget",
+          {
+            "alert_emails": null,
+            "customer_id": null,
+            "event_group": "tag",
+            "key_alias": null,
+            "max_budget": null,
+            "max_budget_alert_emails": null,
+            "model_access_group": null,
+            "organization_id": null,
+            "projected_exceeded_date": null,
+            "projected_spend": null,
+            "soft_budget": 2.0,
+            "spend": 3.0,
             "tag": "tag-checks",
             "team_alias": null,
             "team_id": null,

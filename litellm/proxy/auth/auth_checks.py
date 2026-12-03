@@ -1794,14 +1794,7 @@ async def common_checks(
                     proxy_logging_obj=proxy_logging_obj,
                     valid_token=valid_token,
                 ),
-                _model_access_group_max_budget_check(
-                    matched_model_access_groups=matched_model_access_groups,
-                    prisma_client=prisma_client,
-                    user_api_key_cache=user_api_key_cache,
-                )
-                if matched_model_access_groups
-                else None,
-                _model_access_group_soft_budget_check(
+                _model_access_group_budget_checks(
                     matched_model_access_groups=matched_model_access_groups,
                     prisma_client=prisma_client,
                     user_api_key_cache=user_api_key_cache,
@@ -8207,7 +8200,7 @@ async def tag_max_budget_check_for_tags(
         tag_spend = await get_current_spend(
             counter_key=tag_counter(tag_name),
             fallback_spend=tag_object.spend or 0.0,
-            max_budget=budget.max_budget,
+            max_budget=max((b for b in (budget.max_budget, budget.soft_budget) if b is not None), default=None),
             fallback_authoritative=True,
         )
         if budget.max_budget is not None:
@@ -8264,6 +8257,7 @@ async def _model_access_group_soft_budget_check(
                 spend=await get_current_spend(
                     counter_key=model_access_group_counter(group),
                     fallback_spend=budget.spend,
+                    max_budget=budget.soft_budget,
                     fallback_authoritative=True,
                 ),
                 soft_budget=budget.soft_budget,
@@ -8272,6 +8266,25 @@ async def _model_access_group_soft_budget_check(
             ),
             proxy_logging_obj=proxy_logging_obj,
         )
+
+
+async def _model_access_group_budget_checks(
+    matched_model_access_groups: Sequence[str],
+    prisma_client: PrismaClient | None,
+    user_api_key_cache: UserApiKeyCache,
+    proxy_logging_obj: ProxyLogging,
+) -> None:
+    await _model_access_group_max_budget_check(
+        matched_model_access_groups=matched_model_access_groups,
+        prisma_client=prisma_client,
+        user_api_key_cache=user_api_key_cache,
+    )
+    await _model_access_group_soft_budget_check(
+        matched_model_access_groups=matched_model_access_groups,
+        prisma_client=prisma_client,
+        user_api_key_cache=user_api_key_cache,
+        proxy_logging_obj=proxy_logging_obj,
+    )
 
 
 async def _model_access_group_max_budget_check(
