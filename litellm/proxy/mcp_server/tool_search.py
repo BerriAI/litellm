@@ -5,12 +5,12 @@ import json
 import os
 import re
 from collections import deque
-from collections.abc import Iterator, Mapping, Sequence
+from collections.abc import Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime
 from itertools import chain, islice
 from types import EllipsisType, MappingProxyType
-from typing import TYPE_CHECKING, Final, Literal, Protocol, SupportsIndex, SupportsInt, TypedDict, runtime_checkable
+from typing import TYPE_CHECKING, Final, Protocol, SupportsIndex, SupportsInt, TypedDict, runtime_checkable
 
 import anyio
 from anyio import to_process
@@ -34,9 +34,8 @@ if TYPE_CHECKING:
     from mcp.types import CallToolResult, Tool
 
     from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
+    from litellm.models.object_permission import LiteLLM_ObjectPermissionTable
     from litellm.proxy._types import UserAPIKeyAuth
-
-MCPToolSearchRanking = Literal["keyword", "embedding"]
 
 MCP_TOOL_SEARCH_SETTINGS_KEY: Final[str] = "mcp_tool_search"
 MCP_TOOL_SEARCH_TOOL_NAME: Final[str] = "mcp_tool_search"
@@ -194,46 +193,102 @@ def mcp_tool_search_settings() -> MCPToolSearchSettings | ValidationError:
         return exc
 
 
-def _object_permission_ranking(permission: object) -> MCPToolSearchRanking | None:
-    raw: Final = getattr(permission, "mcp_tool_search_ranking", None)
-    if raw == "keyword" or raw == "embedding":
-        return raw
-    return None
+@dataclass(frozen=True, slots=True)
+class SearchSettingsRefused:
+    reason: str
 
 
-def _object_permission_embedding_model(permission: object) -> str | None:
-    raw: Final = getattr(permission, "mcp_tool_search_embedding_model", None)
-    return raw if isinstance(raw, str) and raw else None
+def _first_set(values: Iterable[str | None]) -> str | None:
+    return next((value for value in values if value), None)
+
+
+def _permission_layers(user_api_key_dict: UserAPIKeyAuth) -> tuple[LiteLLM_ObjectPermissionTable, ...]:
+    return tuple(
+        permission
+        for permission in (user_api_key_dict.object_permission, user_api_key_dict.team_object_permission)
+        if permission is not None
+    )
 
 
 def resolved_mcp_tool_search_settings(
-    user_api_key_dict: "UserAPIKeyAuth",
-    base_settings: MCPToolSearchSettings,
-) -> MCPToolSearchSettings:
-    """
-    Resolve per-key and per-team overrides on top of the proxy-wide settings.
-    Resolution order: key object_permission -> team object_permission -> base_settings.
-    """
-    key_perm: Final = getattr(user_api_key_dict, "object_permission", None)
-    team_perm: Final = getattr(user_api_key_dict, "team_object_permission", None)
-
-    ranking: Final = (
-        _object_permission_ranking(key_perm)
-        or _object_permission_ranking(team_perm)
+    user_api_key_dict: UserAPIKeyAuth, base_settings: MCPToolSearchSettings
+) -> MCPToolSearchSettings | SearchSettingsRefused:
+    layers: Final = _permission_layers(user_api_key_dict)
+    ranking: Final = _first_set(layer.mcp_tool_search_ranking for layer in layers) or (
+        "embedding" if base_settings.embedding_model is not None else "keyword"
     )
-    embedding_model: Final = (
-        _object_permission_embedding_model(key_perm)
-        or _object_permission_embedding_model(team_perm)
-        or base_settings.embedding_model
-    )
+    match ranking:
+        case "keyword":
+            return base_settings.model_copy(update={"embedding_model": None})
+        case "embedding":
+            model: Final = (
+                _first_set(layer.mcp_tool_search_embedding_model for layer in layers) or base_settings.embedding_model
+            )
+            if model is None:
+                return SearchSettingsRefused(
+                    "mcp_tool_search_ranking is embedding but no mcp_tool_search_embedding_model is set "
+                    f"on the key, its team or litellm_settings.{MCP_TOOL_SEARCH_SETTINGS_KEY}"
+                )
+            return base_settings.model_copy(update={"embedding_model": model})
+        case _:
+            return SearchSettingsRefused(f"mcp_tool_search_ranking {ranking!r} is not 'keyword' or 'embedding'")
 
-    if ranking == "keyword":
-        return base_settings.model_copy(update={"embedding_model": None})
-    if ranking == "embedding" and embedding_model is not None:
-        return base_settings.model_copy(update={"embedding_model": embedding_model})
-    if embedding_model != base_settings.embedding_model:
-        return base_settings.model_copy(update={"embedding_model": embedding_model})
-    return base_settings
+
+async def search_settings_for(
+    user_api_key_dict: UserAPIKeyAuth, base_settings: MCPToolSearchSettings
+) -> MCPToolSearchSettings | SearchSettingsRefused:
+    settings: Final = resolved_mcp_tool_search_settings(user_api_key_dict, base_settings)
+    if isinstance(settings, SearchSettingsRefused):
+        return settings
+    return await _with_checked_override_model(user_api_key_dict, settings)
+
+
+async def _with_checked_override_model(
+    user_api_key_dict: UserAPIKeyAuth, settings: MCPToolSearchSettings
+) -> MCPToolSearchSettings | SearchSettingsRefused:
+    from litellm.litellm_core_utils.routing_common_utils import resolve_model_group_alias
+    from litellm.proxy.litellm_pre_call_utils import request_served_model
+    from litellm.proxy.proxy_server import llm_router, prisma_client, proxy_config, proxy_logging_obj
+
+    override: Final = _first_set(
+        layer.mcp_tool_search_embedding_model for layer in _permission_layers(user_api_key_dict)
+    )
+    if override is None or settings.embedding_model != override:
+        return settings
+    router_settings: Final = await proxy_config.get_hierarchical_router_settings(
+        user_api_key_dict=user_api_key_dict, prisma_client=prisma_client, proxy_logging_obj=proxy_logging_obj
+    )
+    group_alias: Final[object] = router_settings.get("model_group_alias") if router_settings is not None else None
+    requested: Final = resolve_model_group_alias(group_alias, override) or override
+    served_model: Final = request_served_model(requested, user_api_key_dict, group_alias, llm_router)
+    regrouped: Final = served_model != request_served_model(requested, user_api_key_dict, None, llm_router)
+    if not await _key_may_call(requested, user_api_key_dict) or (
+        regrouped and not await _key_may_call(served_model, user_api_key_dict)
+    ):
+        return SearchSettingsRefused(f"mcp_tool_search_embedding_model {override!r} is not a model this key can call")
+    return settings.model_copy(update={"embedding_model": served_model})
+
+
+async def _key_may_call(model: str, user_api_key_dict: UserAPIKeyAuth) -> bool:
+    from fastapi import HTTPException
+
+    from litellm.proxy._types import ProxyException
+    from litellm.proxy.auth.auth_checks import can_agent_call_model, can_key_call_resolved_model
+    from litellm.proxy.auth.user_api_key_auth import (
+        _can_personal_key_owner_call_model,  # pyright: ignore[reportPrivateUsage]  # owner check alias resolution runs
+    )
+    from litellm.proxy.proxy_server import llm_router, prisma_client, proxy_logging_obj, user_api_key_cache
+
+    try:
+        await can_key_call_resolved_model(model, None, user_api_key_dict, llm_router)
+        await can_agent_call_model(
+            model, user_api_key_dict, llm_router, prisma_client, user_api_key_cache, proxy_logging_obj
+        )
+        if llm_router is not None:
+            await _can_personal_key_owner_call_model(model, user_api_key_dict, llm_router)
+    except (HTTPException, ProxyException):
+        return False
+    return True
 
 
 def _tool_result(tool: Tool) -> ToolSearchResult:
@@ -610,7 +665,9 @@ async def handle_mcp_tool_search(
         return _text_tool_result(
             f"litellm_settings.{MCP_TOOL_SEARCH_SETTINGS_KEY} is invalid: {base_settings}", is_error=True
         )
-    settings: Final = resolved_mcp_tool_search_settings(user_api_key_dict, base_settings)
+    settings: Final = await search_settings_for(user_api_key_dict, base_settings)
+    if isinstance(settings, SearchSettingsRefused):
+        return _text_tool_result(settings.reason, is_error=True)
     if settings.embedding_model is not None and llm_router is None:
         return _text_tool_result(
             f"litellm_settings.{MCP_TOOL_SEARCH_SETTINGS_KEY}.embedding_model needs a model_list so it can be called",
@@ -681,7 +738,9 @@ async def handle_mcp_proxy_tool(
         base_settings_proxy: Final = mcp_tool_search_settings()
         if isinstance(base_settings_proxy, ValidationError):
             return _text_tool_result(str(base_settings_proxy), is_error=True)
-        settings_proxy: Final = resolved_mcp_tool_search_settings(user_api_key_dict, base_settings_proxy)
+        settings_proxy: Final = await search_settings_for(user_api_key_dict, base_settings_proxy)
+        if isinstance(settings_proxy, SearchSettingsRefused):
+            return _text_tool_result(settings_proxy.reason, is_error=True)
         if settings_proxy.embedding_model is not None and llm_router is None:
             return _text_tool_result(
                 f"litellm_settings.{MCP_TOOL_SEARCH_SETTINGS_KEY}.embedding_model needs a model_list so it can be called",
