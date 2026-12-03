@@ -17,6 +17,7 @@ use serde::Deserialize;
 use serde_json::Value;
 
 use super::{
+    adc::DEFAULT_UNIVERSE_DOMAIN,
     aws_subject_token::{CALLER_IDENTITY_URL, caller_identity_subject_token},
     builders::{build, build_sts_exchange, programmatic},
     credentials::{ExternalAccountInfo, target_principal},
@@ -33,7 +34,7 @@ use crate::{
 /// An AWS `credential_source`, typed as the SDK's `CredentialSourceFile::Aws` types it, so it
 /// parses exactly when the SDK would build an AWS source from it. LiteLLM's AWS credential chain
 /// finds the region and the credentials, so only the verification URL is read.
-#[derive(Clone, Debug, Deserialize)]
+#[derive(Clone, Deserialize)]
 #[expect(
     dead_code,
     reason = "fields parsed only so they are typed as the SDK types them"
@@ -49,10 +50,6 @@ pub(crate) struct AwsSource {
 /// An external account file, typed as the SDK's `ExternalAccountFile` types it, with an AWS
 /// source.
 #[derive(Deserialize)]
-#[expect(
-    dead_code,
-    reason = "fields parsed only so they are typed as the SDK types them"
-)]
 struct AwsAccount {
     audience: String,
     subject_token_type: String,
@@ -162,7 +159,14 @@ pub(crate) fn load_shared(
     let impersonated = ImpersonatedAccount::deserialize(configured).ok()?;
     let account = AwsAccount::parse_typed(&impersonated.source_credentials)?;
     let url = impersonated.service_account_impersonation_url.as_str();
-    let principal = target_principal(url).filter(|_| legacy::sdk_impersonates_at(url));
+    let principal = target_principal(url)
+        .filter(|_| legacy::sdk_impersonates_at(url))
+        .filter(|_| {
+            account
+                .universe_domain
+                .as_deref()
+                .is_none_or(|domain| domain == DEFAULT_UNIVERSE_DOMAIN)
+        });
     Some(
         match (principal, &account.service_account_impersonation_url) {
             (Some(principal), None) => {
@@ -190,13 +194,17 @@ fn impersonated_by_sdk(
 ) -> Result<Arc<dyn GcpTokenSource>, GoogleLoginFailure> {
     let unusable = PythonException::DefaultCredentials;
     let info = account.to_info();
+    let scopes = account
+        .scopes
+        .filter(|scopes| !scopes.is_empty())
+        .unwrap_or_else(|| vec![CLOUD_PLATFORM_SCOPE.to_owned()]);
     let subject = SignedCallerIdentity {
         source: account.credential_source,
         audience: account.audience,
         aws: AwsAuthService::default(),
     };
     let source = programmatic(&info, subject, unusable)?
-        .with_scopes([CLOUD_PLATFORM_SCOPE])
+        .with_scopes(scopes)
         .build()
         .map_err(|_| GoogleLoginFailure::new(unusable, UNLOADABLE_CREDENTIALS))?;
     let builder =
@@ -218,7 +226,6 @@ struct SignedCallerIdentity {
 impl std::fmt::Debug for SignedCallerIdentity {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("SignedCallerIdentity")
-            .field("source", &self.source)
             .finish_non_exhaustive()
     }
 }
@@ -244,6 +251,10 @@ impl SubjectTokenProvider for SignedCallerIdentity {
             .as_deref()
             .unwrap_or(CALLER_IDENTITY_URL)
             .replace("{region}", &region);
+        let url = match url.starts_with("http") {
+            true => url,
+            false => format!("https://{url}"),
+        };
         caller_identity_subject_token(
             &credentials,
             &region,

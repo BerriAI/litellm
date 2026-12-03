@@ -821,6 +821,9 @@ mod tests {
 
     /// The machine's AWS settings, which both Google's Rust SDK and LiteLLM's AWS credential chain
     /// read from the process.
+    const VERIFICATION_URL: &str =
+        "https://sts.{region}.amazonaws.com?Action=GetCallerIdentity&Version=2011-06-15";
+
     const AWS_ENV: [(&str, &str); 3] = [
         ("AWS_REGION", "ap-fake-9"),
         ("AWS_ACCESS_KEY_ID", "AKIDFAKEENV"),
@@ -828,19 +831,22 @@ mod tests {
     ];
 
     #[rstest]
-    #[case::vertex_credentials(false)]
-    #[case::application_default_file(true)]
+    #[case::vertex_credentials(false, VERIFICATION_URL)]
+    #[case::application_default_file(true, VERIFICATION_URL)]
+    #[case::scheme_less_verification_url(false, &VERIFICATION_URL["https://".len()..])]
     #[tokio::test]
     async fn the_fips_build_signs_an_aws_source_with_litellm_s_signer(
         #[future] google: Google,
         #[case] from_file: bool,
+        #[case] verification_url: &str,
     ) {
         if !in_a_process_with_aws_env(&AWS_ENV) {
             return;
         }
         let google = google.await;
         let directory = tempfile::tempdir().unwrap();
-        let account = aws_metadata_source(&google, directory.path());
+        let mut account = aws_metadata_source(&google, directory.path());
+        account["credential_source"]["regional_cred_verification_url"] = verification_url.into();
         let path = directory.path().join("adc.json");
         std::fs::write(&path, account.to_string()).unwrap();
         let mut environment = at(&google);
@@ -867,6 +873,22 @@ mod tests {
             exchange.contains("subject_token=%257B%2522headers%2522"),
             cfg!(feature = "fips"),
             "{exchange}"
+        );
+        let (_, token) = url::form_urlencoded::parse(exchange.as_bytes())
+            .find(|(name, _)| name == "subject_token")
+            .unwrap();
+        let request: Value = serde_json::from_str(
+            &percent_encoding::percent_decode_str(&token)
+                .decode_utf8()
+                .unwrap(),
+        )
+        .unwrap();
+        assert!(
+            request["url"]
+                .as_str()
+                .unwrap()
+                .starts_with("https://sts.ap-fake-9.amazonaws.com"),
+            "{request}"
         );
     }
 
