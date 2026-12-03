@@ -2284,7 +2284,7 @@ def test_provider_specific_header_multi_provider():
     assert "provider_specific_header" in data
     assert (
         data["provider_specific_header"][0]["custom_llm_provider"]
-        == "anthropic,bedrock,bedrock_mantle,vertex_ai"
+        == "anthropic,anthropic_google_cloud,bedrock,bedrock_mantle,vertex_ai"
     )
     assert data["provider_specific_header"][0]["extra_headers"] == {
         "anthropic-beta": "context-1m-2025-08-07",
