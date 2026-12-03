@@ -7,6 +7,7 @@ in set_llm_deployment_success_metrics.
 """
 
 from datetime import datetime
+from typing import Final
 
 import pytest
 from prometheus_client import REGISTRY
@@ -171,3 +172,29 @@ class TestNoneMetadataHandling:
             enum_values=enum_values,
             output_tokens=10.0,
         )
+
+
+def _requests_recorded() -> float:
+    family: Final = next((f for f in REGISTRY.collect() if f.name == "litellm_requests_metric"), None)
+    return sum(s.value for s in family.samples if s.name.endswith("_total")) if family is not None else 0.0
+
+
+@pytest.mark.parametrize("call_type", ["aget_interaction", "adelete_interaction", "avideo_content"])
+async def test_a_success_event_without_a_logging_payload_is_skipped(
+    prometheus_logger: PrometheusLogger, call_type: str
+):
+    before: Final = _requests_recorded()
+
+    await prometheus_logger.async_log_success_event(
+        kwargs={
+            "model": "gemini-3-flash",
+            "call_type": call_type,
+            "litellm_params": {},
+            "standard_logging_object": None,
+        },
+        response_obj=None,
+        start_time=datetime.now(),
+        end_time=datetime.now(),
+    )
+
+    assert _requests_recorded() == before

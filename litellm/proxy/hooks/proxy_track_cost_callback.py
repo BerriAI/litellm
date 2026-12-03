@@ -166,6 +166,10 @@ _UNATTRIBUTED_TRACKABLE_CALL_TYPES: Final[frozenset[str]] = frozenset(
     }
 )
 
+_PAYLOADLESS_CALL_TYPES: Final[frozenset[str]] = frozenset(
+    ("_arealtime", "aget_interaction", "adelete_interaction", "acancel_interaction")
+)
+
 # Both spellings, because call_type reaches the callback as str(...) of either the
 # enum member or its value.
 _CAPTURED_IDENTITY_CALL_TYPES: Final[frozenset[str]] = frozenset(
@@ -1209,7 +1213,9 @@ class _ProxyDBLogger(CustomLogger):
                 await _release_budget_reservation(budget_reservation=budget_reservation)
                 # Non-model call types (health checks, afile_delete) have no model or standard_logging_object.
                 # Use .get() for "stream" to avoid KeyError on health checks.
-                if sl_object is None and (not kwargs.get("model") or kwargs.get("call_type") == "_arealtime"):
+                if sl_object is None and (
+                    not kwargs.get("model") or kwargs.get("call_type") in _PAYLOADLESS_CALL_TYPES
+                ):
                     verbose_proxy_logger.warning(
                         "Cost tracking - skipping, no standard_logging_object for call_type=%s",
                         kwargs.get("call_type", "unknown"),
