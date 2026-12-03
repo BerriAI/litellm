@@ -9,7 +9,7 @@ import copy
 import json
 import logging
 import math
-from collections.abc import Awaitable, Callable, Mapping
+from collections.abc import Awaitable, Callable, Mapping, Sequence
 from datetime import datetime, timezone
 from importlib import import_module
 from pathlib import Path
@@ -1801,3 +1801,147 @@ async def test_aresponses_websocket_refuses_a_user_api_key_dict_without_auth_att
     assert refused_relay_calls == 0
     assert outcome is relay.return_value
     assert relay.call_args.kwargs["user_api_key_dict"] is None
+
+
+def _router_with_fresh_cost_map(
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    model_list: Sequence[Mapping[str, object]],
+    drop_params: bool,
+) -> litellm.Router:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    monkeypatch.setattr(litellm, "drop_params", drop_params)
+    model_cost: Final = dict(cast(Mapping[str, object], getattr(litellm, "model_cost")))
+    monkeypatch.setattr(litellm, "model_cost", model_cost)
+    litellm.in_memory_llm_clients_cache.flush_cache()
+    return litellm.Router(model_list=model_list)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("model_info", "drop_params"),
+    [
+        ({}, False),
+        ({}, True),
+        ({"input_cost_per_token": 1e-6, "output_cost_per_token": 2e-6}, False),
+    ],
+    ids=["plain-strict", "plain-drop-params", "priced-without-supports-reasoning"],
+)
+async def test_router_responses_unknown_openai_model_forwards_reasoning_effort(
+    monkeypatch: pytest.MonkeyPatch,
+    respx_mock: respx.MockRouter,
+    caplog: pytest.LogCaptureFixture,
+    model_info: Mapping[str, object],
+    drop_params: bool,
+) -> None:
+    custom_model: Final = "my-custom-reasoning-model"
+    router: Final = _router_with_fresh_cost_map(
+        monkeypatch,
+        drop_params=drop_params,
+        model_list=[
+            {
+                "model_name": "custom-reasoning",
+                "litellm_params": {
+                    "model": f"openai/{custom_model}",
+                    "api_base": "https://custom-responses.example.com/v1",
+                    "api_key": "sk-test",
+                },
+                "model_info": dict(model_info),
+            }
+        ],
+    )
+    route: Final = respx_mock.post("https://custom-responses.example.com/v1/responses").mock(
+        return_value=httpx.Response(200, json=_minimal_responses_api_payload("resp_custom_reasoning", custom_model))
+    )
+
+    with caplog.at_level(logging.WARNING, logger="LiteLLM"):
+        response: Final = await router.aresponses(
+            model="custom-reasoning",
+            input="hi",
+            reasoning={"effort": "low"},
+            drop_params=drop_params,
+        )
+
+    assert isinstance(response, ResponsesAPIResponse)
+    sent_body: Final = _JSON_OBJECT.validate_json(route.calls.last.request.content)
+    assert sent_body["reasoning"] == {"effort": "low"}
+    assert not [record for record in caplog.records if "Dropping" in record.getMessage()]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("drop_params", [False, True])
+async def test_router_responses_allowed_openai_params_forwards_reasoning_on_non_reasoning_deployment(
+    monkeypatch: pytest.MonkeyPatch,
+    respx_mock: respx.MockRouter,
+    caplog: pytest.LogCaptureFixture,
+    drop_params: bool,
+) -> None:
+    router: Final = _router_with_fresh_cost_map(
+        monkeypatch,
+        drop_params=drop_params,
+        model_list=[
+            {
+                "model_name": "gpt4o-allowed",
+                "litellm_params": {
+                    "model": "openai/gpt-4o",
+                    "api_key": "sk-test",
+                    "allowed_openai_params": ["reasoning"],
+                },
+            }
+        ],
+    )
+    route: Final = respx_mock.post("https://api.openai.com/v1/responses").mock(
+        return_value=httpx.Response(200, json=_minimal_responses_api_payload("resp_allowed_reasoning", "gpt-4o"))
+    )
+
+    with caplog.at_level(logging.WARNING, logger="LiteLLM"):
+        response: Final = await router.aresponses(
+            model="gpt4o-allowed",
+            input="hi",
+            reasoning={"effort": "low"},
+            drop_params=drop_params,
+        )
+
+    assert isinstance(response, ResponsesAPIResponse)
+    sent_body: Final = _JSON_OBJECT.validate_json(route.calls.last.request.content)
+    assert sent_body["reasoning"] == {"effort": "low"}
+    assert not [record for record in caplog.records if "Dropping" in record.getMessage()]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("alias", "litellm_model", "api_base", "model_info"),
+    [
+        (
+            "custom-disabled",
+            "openai/my-disabled-reasoning-model",
+            "https://custom-responses.example.com/v1",
+            {"supports_reasoning": False},
+        ),
+        ("catalog-non-reasoning", "openai/gpt-4o", None, {}),
+    ],
+    ids=["explicit-supports-reasoning-false", "catalog-non-reasoning"],
+)
+async def test_router_responses_still_refuses_non_reasoning_deployments(
+    monkeypatch: pytest.MonkeyPatch,
+    alias: str,
+    litellm_model: str,
+    api_base: str | None,
+    model_info: Mapping[str, object],
+) -> None:
+    litellm_params: Final[dict[str, object]] = {"model": litellm_model, "api_key": "sk-test"}
+    if api_base is not None:
+        litellm_params["api_base"] = api_base
+    router: Final = _router_with_fresh_cost_map(
+        monkeypatch,
+        drop_params=False,
+        model_list=[{"model_name": alias, "litellm_params": litellm_params, "model_info": dict(model_info)}],
+    )
+
+    with pytest.raises(litellm.UnsupportedParamsError, match="supports_reasoning"):
+        await router.aresponses(
+            model=alias,
+            input="hi",
+            reasoning={"effort": "low"},
+            drop_params=False,
+        )

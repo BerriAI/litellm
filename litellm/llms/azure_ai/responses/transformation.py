@@ -457,9 +457,14 @@ class AzureAIAgentResponsesAPIConfig(AzureAIResponsesAPIConfig):
         drop_params: bool,
         *,
         declared_reasoning_efforts: Collection[str] | None,
+        allowed_openai_params: Collection[str] = (),
     ) -> Mapping[str, object]:
         mapped: Final = super().map_openai_params_for_deployment(
-            response_api_optional_params, model, drop_params, declared_reasoning_efforts=declared_reasoning_efforts
+            response_api_optional_params,
+            model,
+            drop_params,
+            declared_reasoning_efforts=declared_reasoning_efforts,
+            allowed_openai_params=allowed_openai_params,
         )
         resends_instructions: Final = bool(mapped.get("instructions")) and bool(mapped.get("previous_response_id"))
         if resends_instructions and not drop_params:

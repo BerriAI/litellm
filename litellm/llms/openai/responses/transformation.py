@@ -478,7 +478,7 @@ class OpenAIResponsesAPIConfig(BaseResponsesAPIConfig):
 
     @staticmethod
     def supports_reasoning_param(model: str) -> bool:
-        from litellm.utils import get_model_info_helper
+        from litellm.utils import catalog_with_runtime_registrations, get_model_info_helper
 
         try:
             info: Final = get_model_info_helper(
@@ -489,7 +489,8 @@ class OpenAIResponsesAPIConfig(BaseResponsesAPIConfig):
         declared: Final = info.get("supports_reasoning")
         if declared is not None:
             return declared
-        return info["key"] in _bundled_openai_reasoning_models()
+        key: Final = info["key"]
+        return key in _bundled_openai_reasoning_models() or key not in catalog_with_runtime_registrations()
 
     @staticmethod
     def _is_known_non_reasoning_model(model: str) -> bool:
@@ -560,6 +561,7 @@ class OpenAIResponsesAPIConfig(BaseResponsesAPIConfig):
         drop_params: bool,
         *,
         declared_reasoning_efforts: Collection[str] | None,
+        allowed_openai_params: Collection[str] = (),
     ) -> Mapping[str, object]:
         """No mapping applied since inputs are in OpenAI spec already.
 
@@ -584,11 +586,12 @@ class OpenAIResponsesAPIConfig(BaseResponsesAPIConfig):
         if "max_output_tokens" in params:
             params["max_output_tokens"] = self._enforce_min_max_output_tokens(params.get("max_output_tokens"))
 
-        if (
+        reasoning_gate_applies: Final = (
             self.custom_llm_provider == LlmProviders.OPENAI
+            and "reasoning" not in allowed_openai_params
             and self._requests_reasoning_effort(params.get("reasoning"))
-            and not self.supports_reasoning_param(model=model)
-        ):
+        )
+        if reasoning_gate_applies and not self.supports_reasoning_param(model=model):
             if drop_params or litellm.drop_params:
                 dropped_reasoning: Final = params.pop("reasoning", None)
                 if self._requested_effort(dropped_reasoning) != "none" or not self._is_known_non_reasoning_model(model):

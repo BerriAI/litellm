@@ -219,13 +219,20 @@ def _provider_mapped_params(
             declared_reasoning_efforts=declared_reasoning_efforts,
             allowed_openai_params=allowed_openai_params,
         )
+    passes_deployment_reasoning_hints: Final = (
+        declared_reasoning_efforts is not None or "reasoning" in allowed_openai_params
+    )
     if (
-        declared_reasoning_efforts is not None
+        passes_deployment_reasoning_hints
         and isinstance(config, OpenAIResponsesAPIConfig)
         and config.honors_declared_reasoning_efforts()
     ):
         return config.map_openai_params_for_deployment(
-            params, model, drop_params, declared_reasoning_efforts=declared_reasoning_efforts
+            params,
+            model,
+            drop_params,
+            declared_reasoning_efforts=declared_reasoning_efforts,
+            allowed_openai_params=allowed_openai_params,
         )
     return config.map_openai_params(response_api_optional_params=params, model=model, drop_params=drop_params)
 
