@@ -7,7 +7,7 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 from functools import partial
 from itertools import chain, repeat
-from types import MappingProxyType
+from types import MappingProxyType, SimpleNamespace
 from typing import Final, Literal, Protocol
 from unittest.mock import AsyncMock, MagicMock
 
@@ -631,3 +631,69 @@ async def test_a_retry_another_worker_changed_after_the_batch_failed_is_left_to_
     assert (result.applied, result.failed) == (2, 0)
     assert ledger.attempts == {"r1": 1, "r2": 1, "r3": 2}
     assert ledger.pending == {"r3"}
+
+
+class _RetryBacklog:
+    """Due retried deliveries that each charge the same key."""
+
+    def __init__(self, *delivery_ids: str) -> None:
+        self.pending = delivery_ids
+        self.acknowledged: tuple[tuple[str, ...], ...] = ()
+        self.spend = 0.0
+
+    async def query(self, query: str, *args: object) -> tuple[Mapping[str, object], ...]:
+        if query.startswith("SELECT delivery_id, attempts, accounting_payload"):
+            if args[1] is not True:
+                return ()
+            return tuple(
+                {
+                    "delivery_id": delivery_id,
+                    "attempts": 1,
+                    "accounting_payload": json.dumps(
+                        {
+                            "request_id": delivery_id,
+                            "spend": 0.25,
+                            "metadata": {"accounting_entities": {"api_key": "creator"}},
+                        }
+                    ),
+                }
+                for delivery_id in self.pending[: TypeAdapter(int).validate_python(args[0])]
+            )
+        if "pending_count" in query:
+            return ({"pending_count": len(self.pending), "parked_count": 0, "oldest_pending_seconds": 0},)
+        if "table_bytes" in query:
+            return ({"batch_count": 0, "table_bytes": 0},)
+        raise AssertionError(f"Unexpected ledger query: {query}")
+
+    async def execute(self, query: str, *args: object) -> int:
+        if "SET state = 'applied'" not in query:
+            return 0
+        applied: Final = _ids(args[0])
+        self.acknowledged = (*self.acknowledged, applied)
+        self.pending = tuple(delivery_id for delivery_id in self.pending if delivery_id not in applied)
+        return len(applied)
+
+    def update_key(self, *, where: object, data: object) -> None:
+        assert _FIELDS.validate_python(where) == {"token": "creator"}
+        self.spend += _INCREMENTS.validate_python({"spend": _FIELDS.validate_python(data)["spend"]})["spend"][
+            "increment"
+        ]
+
+
+@pytest.mark.asyncio
+async def test_a_flush_applies_due_retries_together_up_to_the_configured_batch_size(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("LITELLM_ACCOUNTING_DELIVERY_BATCH_SIZE", "2")
+    monkeypatch.setattr("litellm.accounting.worker.time", SimpleNamespace(monotonic=lambda: 0.0))
+    ledger: Final = _RetryBacklog("r1", "r2", "r3")
+
+    await flush_accounting_deliveries(
+        DBSpendUpdateWriter(accounting_clock=lambda: 0.0),
+        _database_over(ledger),
+        ProxyLogging(user_api_key_cache=UserApiKeyCache()),
+    )
+
+    assert ledger.acknowledged == (("r1", "r2"), ("r3",)), "retries apply in batches of the configured size"
+    assert ledger.pending == ()
+    assert ledger.spend == 0.75
