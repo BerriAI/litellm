@@ -29,6 +29,7 @@ mod search_call;
 mod semantic;
 mod services;
 mod session_summary;
+mod shadow_staging;
 pub(crate) mod smart_adaptive;
 pub(crate) mod smart_affinity;
 pub(crate) mod smart_complexity;
