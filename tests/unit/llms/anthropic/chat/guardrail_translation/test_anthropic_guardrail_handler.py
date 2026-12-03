@@ -2676,6 +2676,33 @@ class TestAnthropicMessagesTopLevelSystemAndToolUseInputs:
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize(
+        "header_line",
+        [
+            CLAUDE_CODE_WORKLOAD_BILLING_HEADER,
+            f"{CLAUDE_CODE_BILLING_HEADER} cc_turn_origin=falcon;",
+            CLAUDE_CODE_PREV_REQ_BILLING_HEADER,
+            CLAUDE_CODE_PROJECT_BILLING_HEADER,
+            f"{CLAUDE_CODE_BILLING_HEADER} cch=decaf;",
+            HEADER_SHAPED_CLIENT_TEXT,
+        ],
+        ids=["workload", "unlisted-turn-origin", "prev-req", "project", "repeated-field", "unknown-field"],
+    )
+    async def test_structured_rewrite_of_a_string_system_with_a_scanned_header_line_keeps_it_a_string(
+        self, header_line: str
+    ):
+        handler: Final = AnthropicMessagesHandler()
+        data: Final = {
+            "model": "claude-sonnet-4-5",
+            "system": f"{header_line}\nThe deploy key is POISON.",
+            "messages": [{"role": "user", "content": "hello"}],
+        }
+
+        await handler.process_input_messages(data=data, guardrail_to_apply=StructuredMessagesRewritingGuardrail())
+
+        assert data["system"] == f"{header_line}\nThe deploy key is POISON.".replace("POISON", "[BLOCKED]")
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
         "billing_header",
         [
             CLAUDE_CODE_SUBAGENT_BILLING_HEADER,
