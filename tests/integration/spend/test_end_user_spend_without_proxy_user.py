@@ -537,12 +537,12 @@ def test_cold_end_user_spend_is_charged_when_redis_denies_get(gateway: Gateway, 
         ):
             end_user: Final = f"integration-end-user-{uuid.uuid4().hex}"
             counter_key: Final = f"spend:end_user:{end_user}"
-            _new_customer(candidate, end_user, spend=6.0)
-            scenario.cleanups.callback(candidate.request, "POST", "/customer/delete", {"user_ids": [end_user]})
             model: Final = scenario.model(input_cost_per_token=0.001, output_cost_per_token=0.002)
+            _new_customer(candidate, end_user, spend=6.0, models=[model])
+            scenario.cleanups.callback(candidate.request, "POST", "/customer/delete", {"user_ids": [end_user]})
             key: Final = scenario.key(models=[model])
             assert redis.mget([counter_key]) == [None]
-            redis.acl_setuser("default", commands=["-get"])
+            assert redis.acl_setuser("default", enabled=True, commands=["-get"])
 
             response: Final = candidate.request(
                 "POST",
