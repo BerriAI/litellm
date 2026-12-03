@@ -556,9 +556,14 @@ impl Run<'_> {
         let mut charged = HashSet::new();
         let settlement = match settled {
             Ok(settlement) => {
-                let reseeded =
-                    reseed_reserved(self.store, self.host, held, &settlement.reseed, &mut charged)
-                        .await;
+                let reseeded = reseed_reserved(
+                    self.store,
+                    self.host,
+                    held,
+                    &settlement.reseed,
+                    &mut charged,
+                )
+                .await;
                 match reseeded {
                     Ok(()) => settlement,
                     Err(error) => {

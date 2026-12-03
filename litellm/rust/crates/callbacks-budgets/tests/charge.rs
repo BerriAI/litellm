@@ -977,7 +977,11 @@ async fn a_failed_reseed_charges_each_missing_counter_once_whether_or_not_the_re
         ..Proxy::default()
     };
     let held = reservation(
-        &[("spend:key:k", 0.0), ("spend:user:u", 0.0), ("spend:team:t", 0.0)],
+        &[
+            ("spend:key:k", 0.0),
+            ("spend:user:u", 0.0),
+            ("spend:team:t", 0.0),
+        ],
         5.0,
     );
     let charged = CounterStep {
