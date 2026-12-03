@@ -131,7 +131,7 @@ async def read_access_identity(
     uri: str,
 ) -> Mapping[str, object]:
     identity = await tx.query_first(
-        """SELECT c.gateway_id::text, g.grant_id::text, g.subject_id::text, s.user_id, t.team_id,
+        """SELECT c.gateway_id::text, c.installation_id::text, g.grant_id::text, g.subject_id::text, s.user_id, t.team_id,
                   g.team_incarnation_id::text, g.issuer, g.resource, g.expires_at::text, g.dpop_jkt,
                   to_json(g.scopes) AS scopes, gw.authorization_revision, u.user_alias AS display_name,
                   transaction_timestamp()::text AS validated_at,

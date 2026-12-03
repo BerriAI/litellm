@@ -14,6 +14,7 @@ import pytest_asyncio
 from cryptography.hazmat.primitives.asymmetric import ec
 
 from litellm.proxy.auth.connected_app_proofs import sha256_b64
+from litellm.proxy.db.connected_app_model_policy import read_model_policy
 from litellm.proxy.db.connected_app_tokens import (
     InvalidGrant,
     authenticate_client,
@@ -108,6 +109,60 @@ def test_policy_revisions_commit_with_changes_and_ignore_spend(database: str) ->
         conn.execute("""UPDATE "LiteLLM_ProxyModelTable" SET litellm_params = '{}'""")
         conn.commit()
         assert conn.execute(revision).fetchone() == (2,)
+
+
+@pytest.mark.asyncio
+async def test_connected_primary_model_policy_reads_selected_team_and_optional_limits(database: str) -> None:
+    from prisma import Prisma
+
+    with psycopg.connect(database) as conn:
+        conn.execute(
+            """ALTER TABLE "LiteLLM_UserTable"
+                   ADD COLUMN organization_id text, ADD COLUMN object_permission_id text;
+               ALTER TABLE "LiteLLM_TeamTable"
+                   ADD COLUMN organization_id text, ADD COLUMN object_permission_id text,
+                   ADD COLUMN access_group_ids text[], ADD COLUMN model_id integer, ADD COLUMN metadata jsonb;
+               CREATE TABLE "LiteLLM_OrganizationTable" (
+                   organization_id text, budget_id text, object_permission_id text, spend float,
+                   model_spend jsonb, models text[]);
+               CREATE TABLE "LiteLLM_BudgetTable" (budget_id text, max_budget float, allowed_models text[], rpm_limit int);
+               CREATE TABLE "LiteLLM_ObjectPermissionTable" (object_permission_id text, models text[]);
+               CREATE TABLE "LiteLLM_AccessGroupTable" (
+                   access_group_id text, access_model_names text[], assigned_team_ids text[]);
+               CREATE TABLE "LiteLLM_ModelTable" (id integer, aliases jsonb);
+               CREATE TABLE "LiteLLM_ProxyModelTable" (model_id text, model_name text);
+               CREATE TABLE "LiteLLM_CredentialsTable" (credential_name text);
+               CREATE TABLE "LiteLLM_Config" (param_name text, param_value jsonb);
+               CREATE TABLE "LiteLLM_ConfigOverrides" (config_type text, config_value jsonb);
+               INSERT INTO "LiteLLM_AccessGroupTable" VALUES ('group', ARRAY['group-model'], ARRAY['t']);
+               INSERT INTO "LiteLLM_ModelTable" VALUES (1, '{"alias": "allowed-model"}');
+               INSERT INTO "LiteLLM_ObjectPermissionTable" VALUES ('permission', ARRAY['allowed-model']);
+               UPDATE "LiteLLM_TeamTable" SET model_id = 1, object_permission_id = 'permission';"""
+        )
+    async with Prisma(datasource={"url": database}) as db:
+        repository = ConnectedAppRepository(cast(PrismaClient, Writer(db)))
+        async with repository.transaction(issuance=True) as tx:
+            original = await read_model_policy(tx, user_id="u", team_id="t")
+        assert (original.user_id, original.team_id, original.member) == ("u", "t", None)
+        assert original.aliases == {"alias": "allowed-model"}
+        assert original.access_group_models == ("group-model",)
+        assert original.object_permission_models == (("allowed-model",),)
+        with psycopg.connect(database) as conn:
+            conn.execute(
+                """INSERT INTO "LiteLLM_BudgetTable" VALUES ('member-budget', 25.0, ARRAY['allowed-model'], 6);
+                   INSERT INTO "LiteLLM_TeamMembership" VALUES ('u', 't', 'member-budget', 3.0);
+                   INSERT INTO "LiteLLM_ProxyModelTable" VALUES ('deployment', 'allowed-model');"""
+            )
+        async with repository.transaction(issuance=True) as tx:
+            changed = await read_model_policy(tx, user_id="u", team_id="t")
+        assert changed.member is not None
+        assert (changed.member.models, changed.member.rpm_limit, changed.member.max_budget, changed.member.spend) == (
+            ("allowed-model",),
+            6,
+            25.0,
+            3.0,
+        )
+        assert changed.registry_generation != original.registry_generation
 
 
 @pytest.mark.asyncio

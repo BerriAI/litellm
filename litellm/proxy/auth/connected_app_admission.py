@@ -15,6 +15,7 @@ from litellm.proxy.auth.connected_app_oauth import (
     resource_error,
 )
 from litellm.proxy.auth.connected_app_proofs import InvalidProof
+from litellm.proxy.db.connected_app_model_policy import ConnectedModelPolicy, read_model_policy
 from litellm.proxy.db.connected_app_tokens import InvalidGrant, check_access_revision, read_access_identity
 from litellm.proxy.db.connected_apps import ConnectedAppPolicyUnavailable
 from litellm.types.proxy.auth.special_headers import SpecialHeaders
@@ -51,6 +52,7 @@ class ConnectedDecision:
     authorization_revision: int
     validated_at: str
     admission_expires_at: str
+    model_policy: ConnectedModelPolicy | None
 
     async def verify_current(self) -> None:
         async with repository().transaction() as tx:
@@ -157,6 +159,16 @@ async def admit_connected_request(
         )
         if record["issuer"] != issuer or record["resource"] != issuer:
             raise InvalidGrant("Issuer or resource does not match")
+        scopes: Final = record["scopes"]
+        model_policy: Final = (
+            await read_model_policy(
+                tx,
+                user_id=str(record["user_id"]),
+                team_id=str(record["team_id"]) if record["team_id"] is not None else None,
+            )
+            if route is not ConnectedRoute.IDENTITY and isinstance(scopes, list) and route.required_scope in scopes
+            else None
+        )
     if not isinstance(record["scopes"], list) or route.required_scope not in record["scopes"]:
         raise ConnectedScopeDenied(route.required_scope)
     gateway_id: Final = record["gateway_id"]
@@ -170,4 +182,4 @@ async def admit_connected_request(
         or not isinstance(deadline, str)
     ):
         raise ConnectedAppPolicyUnavailable("No authoritative authorization decision timestamp or revision")
-    return ConnectedDecision(record, gateway_id, revision, validated_at, deadline)
+    return ConnectedDecision(record, gateway_id, revision, validated_at, deadline, model_policy)
