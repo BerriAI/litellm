@@ -4,6 +4,7 @@ import asyncio
 import json
 import math
 from collections.abc import Awaitable, Callable, Mapping, Sequence
+from contextvars import ContextVar
 from typing import Final, Literal
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -328,6 +329,44 @@ async def test_a_search_cancelled_mid_rerank_still_frees_the_rate_limit_slot() -
     assert reported["original_exception"].status_code == 499
     assert reported["user_api_key_dict"] is CALLER
     assert reported["dispatched_call_type"] == "arerank"
+
+
+RATE_LIMIT_SLOT: Final[ContextVar[str | None]] = ContextVar("test_rerank_rate_limit_slot", default=None)
+
+
+def _take_slot_then(outcome: Callable[[Mapping[str, object]], object]) -> Callable[..., object]:
+    def pre_call(user_api_key_dict: UserAPIKeyAuth, data: Mapping[str, object], call_type: str) -> object:
+        RATE_LIMIT_SLOT.set("slot-1")
+        return outcome(data)
+
+    return pre_call
+
+
+def _raise(error: Exception) -> Callable[[Mapping[str, object]], object]:
+    def fail(data: Mapping[str, object]) -> object:
+        raise error
+
+    return fail
+
+
+@pytest.mark.parametrize(
+    "outcome", (_raise(GUARDRAIL_BLOCK), lambda data: data), ids=("guardrail-block", "provider-error")
+)
+@pytest.mark.asyncio
+async def test_the_failure_hook_sees_the_rate_limit_slot_the_pre_call_hook_took(
+    outcome: Callable[[Mapping[str, object]], object],
+) -> None:
+    slot_seen = MagicMock()
+    key_limits = _key_limits(_take_slot_then(outcome))
+    key_limits.post_call_failure_hook = AsyncMock(side_effect=lambda **kwargs: slot_seen(RATE_LIMIT_SLOT.get()))
+
+    async def route(request: Mapping[str, object]) -> object:
+        slot_seen(RATE_LIMIT_SLOT.get())
+        raise PROVIDER_DOWN
+
+    await rerank_order(QUERY, DOCUMENTS, _allowed_reranker(AsyncMock(side_effect=route), CALLER, key_limits))
+
+    assert {call.args for call in slot_seen.call_args_list} == {("slot-1",)}
 
 
 @pytest.mark.asyncio

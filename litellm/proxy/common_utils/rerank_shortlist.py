@@ -12,6 +12,7 @@ from pydantic import ConfigDict
 
 from litellm.constants import LITELLM_CLIENT_DISCONNECT_DETAIL
 from litellm.litellm_core_utils.redact_messages import MESSAGE_REDACTION_ENABLE_HEADERS
+from litellm.litellm_core_utils.total_deadline import within_deadline
 from litellm.proxy.common_utils.semantic_text_index import embedding_spend_metadata
 from litellm.types.llms.base import LiteLLMBaseModel
 from litellm.types.utils import CallTypes
@@ -246,13 +247,8 @@ def router_reranker(
             move_guardrails_to_metadata,  # pyright: ignore[reportUnknownVariableType]  # it takes an untyped request dict
         )
 
-        loop: Final = asyncio.get_running_loop()
-        deadline: Final = loop.time() + timeout_seconds
-
-        def remaining() -> float:
-            return max(deadline - loop.time(), 0.0)
-
-        verdict: Final = await asyncio.wait_for(caller_gate(rerank_model), remaining())
+        deadline: Final = asyncio.get_running_loop().time() + timeout_seconds
+        verdict: Final = await within_deadline(deadline, caller_gate(rerank_model))
         if verdict != "allowed":
             return RerankFailed(reason=f"the caller may not use {rerank_model} ({verdict})")
         request: Final = {
@@ -266,18 +262,18 @@ def router_reranker(
                 **_caller_request_metadata(user_api_key_dict, request_headers),
             },
         }
-        await asyncio.wait_for(
+        await within_deadline(
+            deadline,
             move_guardrails_to_metadata(
                 data=request, _metadata_variable_name="metadata", user_api_key_dict=user_api_key_dict
             ),
-            remaining(),
         )
         hooked: Final = await reported(  # pyright: ignore[reportUnknownVariableType]  # pre_call_hook returns an untyped dict
-            asyncio.wait_for(
+            within_deadline(
+                deadline,
                 proxy_logging_obj.pre_call_hook(  # pyright: ignore[reportUnknownMemberType, reportUnknownArgumentType]  # its overloads take and return an untyped dict
                     user_api_key_dict=user_api_key_dict, data=request, call_type="arerank"
                 ),
-                remaining(),
             ),
             request,
         )
@@ -285,7 +281,8 @@ def router_reranker(
         async def call_route() -> object:
             processed: Final = _RerankRequest.model_validate(hooked)
             region: Final = user_api_key_dict.allowed_model_region
-            return await asyncio.wait_for(
+            return await within_deadline(
+                deadline,
                 route(
                     {
                         **logging_fields,
@@ -297,7 +294,6 @@ def router_reranker(
                         **({} if region is None else {"allowed_model_region": region}),
                     }
                 ),
-                remaining(),
             )
 
         response: Final = await reported(call_route(), hooked)  # pyright: ignore[reportUnknownArgumentType]  # pre_call_hook returns an untyped dict

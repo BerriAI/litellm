@@ -9,10 +9,10 @@ import asyncio
 import contextlib
 import math
 import sys
-from collections.abc import AsyncGenerator, Callable, Generator, Mapping
+from collections.abc import AsyncGenerator, Awaitable, Callable, Generator, Mapping
 from contextvars import ContextVar
 from dataclasses import dataclass
-from typing import Final
+from typing import Final, TypeVar
 
 from litellm._logging import verbose_router_logger
 
@@ -45,6 +45,16 @@ else:
 
     def _rearm(scope: _Scope, when: float) -> None:
         scope.update(when)
+
+
+_T = TypeVar("_T")
+
+
+async def within_deadline(deadline: float, step: Awaitable[_T]) -> _T:
+    """``asyncio.wait_for`` up to a loop-time deadline, but always in the calling task, which 3.10 and 3.11's
+    ``wait_for`` is not, so context variables the step sets, like a rate limiter's request stash, stay visible."""
+    async with _timeout_at(deadline):
+        return await step
 
 
 TOTAL_TIMEOUT_HEADER: Final = "x-litellm-total-timeout"
