@@ -127,7 +127,6 @@ impl ServerProcess {
         env: &[(&str, &str)],
     ) -> Result<ServerProcess, SupportError> {
         let config_path = dist_dir(case)?.join(CONFIG_FILE);
-        let port = free_port()?;
         let mut config: toml::Table = toml::from_str(config_toml)
             .map_err(|e| SupportError::Fixture(format!("server config: {e}")))?;
         let server = config
@@ -135,6 +134,17 @@ impl ServerProcess {
             .or_insert_with(|| toml::Value::Table(toml::Table::new()));
         let toml::Value::Table(server) = server else {
             return Err(SupportError::Fixture("`server` is not a table".to_owned()));
+        };
+        // A test whose config names the server's own address (`server.public_base_url` of an
+        // authorization server) fixes the port itself; any other gets a free one.
+        let port = match server
+            .get("listen")
+            .and_then(toml::Value::as_str)
+            .and_then(|listen| listen.rsplit(':').next())
+            .and_then(|port| port.parse().ok())
+        {
+            Some(port) => port,
+            None => free_port()?,
         };
         server.insert(
             "listen".to_owned(),

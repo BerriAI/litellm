@@ -68,6 +68,19 @@ pub fn delete(dir: &Path, name: &str) -> Result<(), SettingsError> {
     }
 }
 
+/// Fails when an existing `file` cannot be written, so that a read-only target is refused before
+/// any backup or undo record is made. A file that does not exist has nothing to protect.
+pub fn ensure_writable(file: &Path) -> Result<(), SettingsError> {
+    if !file.exists() {
+        return Ok(());
+    }
+    std::fs::OpenOptions::new()
+        .write(true)
+        .open(file)
+        .map(drop)
+        .map_err(|e| io_error(file, &e))
+}
+
 /// Copies `file` to `<file>.litellm-<stamp>.bak` (same mode as the original) and trims the older
 /// backups to [`BACKUPS_KEPT`]. A file that does not exist has nothing to back up.
 pub fn backup(file: &Path, stamp: u64) -> Result<Option<PathBuf>, SettingsError> {

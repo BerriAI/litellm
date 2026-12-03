@@ -6,6 +6,9 @@ use litellm_cli::settings::codex::{CodexPatch, edit, unedit};
 use litellm_cli::settings::undo::{BACKUPS_KEPT, UndoRecord, backup};
 use litellm_util::secret::SecretValue;
 
+use super::{Home, run_cli, stderr};
+use crate::client::fixture::{Reply, Script};
+
 const FILE: &str = "settings.json";
 const NEW_TOKEN: &str = "sk-gateway-key-new";
 const OLD_TOKEN: &str = "sk-previous-token-old";
@@ -213,4 +216,106 @@ fn codex_unedit_keeps_a_provider_the_user_repointed() {
     assert_eq!(kept, ["model_provider"]);
     assert!(restored.contains("model_provider = \"other\""));
     assert!(!restored.contains("[model_providers.litellm]"));
+}
+
+#[test]
+fn statusline_setting_in_claude_settings_is_restored_to_the_previous_value() {
+    let previous = serde_json::json!({"type": "command", "command": "old-line", "padding": 2});
+    let existing = format!(r#"{{"theme": "dark", "statusLine": {previous}}}"#);
+    let (text, touched) = merge(Path::new(FILE), &existing, None, &patch(true)).unwrap();
+    let configured = read_key(Path::new(FILE), &text, &["statusLine", "command"])
+        .unwrap()
+        .unwrap();
+    assert_eq!(configured, "litellm statusline --claude");
+    let (restored, kept) = unmerge(Path::new(FILE), &text, &record(touched), &existing).unwrap();
+    assert!(kept.is_empty());
+    assert_eq!(
+        read_key(Path::new(FILE), &restored, &["statusLine"])
+            .unwrap()
+            .unwrap(),
+        previous
+    );
+    assert_eq!(
+        read_key(Path::new(FILE), &restored, &["theme"])
+            .unwrap()
+            .unwrap(),
+        "dark"
+    );
+}
+
+fn gateway_with_a_team() -> impl Fn(&crate::client::fixture::Seen) -> Reply {
+    |seen| {
+        if seen.method == "POST" {
+            Reply::json(
+                201,
+                r#"{"key_id":"k1","secret":"sk-read-only-key","expires_at":"2099-01-01T00:00:00Z","scopes":["inference"],"replaced_key_ids":[]}"#,
+            )
+        } else if seen.target.starts_with("/admin/v1/me") {
+            Reply::json(200, r#"{"teams":["t1"]}"#)
+        } else {
+            Reply::json(200, r#"{"items":[],"next_cursor":null}"#)
+        }
+    }
+}
+
+fn entries(dir: &Path) -> Vec<String> {
+    let mut names: Vec<String> = std::fs::read_dir(dir)
+        .map(|rows| {
+            rows.filter_map(Result::ok)
+                .map(|e| e.file_name().to_string_lossy().into_owned())
+                .collect()
+        })
+        .unwrap_or_default();
+    names.sort();
+    names
+}
+
+#[tokio::test]
+async fn read_only_target_reports_error_and_changes_nothing() {
+    let script = Script::start(gateway_with_a_team()).await;
+    for (tool, directory, name, content) in [
+        (
+            "claude",
+            ".claude",
+            "settings.json",
+            "{\"theme\": \"dark\"}\n",
+        ),
+        ("codex", ".codex", "config.toml", "model = \"o3\"\n"),
+    ] {
+        let home = Home::new(&format!("cli_configure_read_only_{tool}"));
+        let dir = home.home().join(directory);
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join(name);
+        std::fs::write(&file, content).unwrap();
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o444)).unwrap();
+        let output = run_cli(
+            &home,
+            script.url().as_str(),
+            &[("LITELLM_API_KEY", "admin-key")],
+            None,
+            &["configure", tool],
+        )
+        .await;
+        assert_eq!(output.status.code(), Some(1), "{tool}: {}", stderr(&output));
+        assert!(
+            stderr(&output).contains(name),
+            "the error names the file: {}",
+            stderr(&output)
+        );
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), content, "{tool}");
+        assert_eq!(
+            std::fs::metadata(&file).unwrap().permissions().mode() & 0o777,
+            0o444
+        );
+        assert_eq!(
+            entries(&dir),
+            [name],
+            "{tool}: no backup was left beside it"
+        );
+        assert!(
+            entries(&home.config_dir().join("undo")).is_empty(),
+            "{tool}: no undo record or original copy was left"
+        );
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o644)).unwrap();
+    }
 }

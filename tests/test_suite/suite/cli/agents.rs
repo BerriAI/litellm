@@ -152,3 +152,158 @@ async fn a_saved_key_near_expiry_is_issued_again_through_the_cli_key_route() {
         .collect();
     assert_eq!(posts, ["/admin/v1/me/cli-keys"]);
 }
+
+fn save_integration_key(home: &Home) {
+    FileStore::new(&home.config_dir())
+        .save_key(
+            "default",
+            &integration_key_name("claude"),
+            &SavedKey {
+                secret: SecretValue::new(KEY),
+                expires_at: None,
+            },
+        )
+        .unwrap();
+}
+
+#[tokio::test]
+async fn exit_status_of_the_child_is_propagated() {
+    let script = Script::start(|_| Reply::json(200, "{}")).await;
+    let home = Home::new("cli_agents_exit_status");
+    save_integration_key(&home);
+    for code in [0, 1, 7, 42] {
+        let path = fake_agent(&home, "claude", code);
+        let output = run_cli(
+            &home,
+            script.url().as_str(),
+            &[("LITELLM_API_KEY", "admin-key"), ("PATH", &path)],
+            None,
+            &["claude"],
+        )
+        .await;
+        assert_eq!(output.status.code(), Some(code), "{}", stderr(&output));
+    }
+    // A child that dies of a signal has no exit code; the launcher then fails with 1.
+    let path = fake_agent(&home, "claude", 0);
+    std::fs::write(
+        home.root.join("bin").join("claude"),
+        "#!/bin/sh\nkill -KILL $$\n",
+    )
+    .unwrap();
+    let output = run_cli(
+        &home,
+        script.url().as_str(),
+        &[("LITELLM_API_KEY", "admin-key"), ("PATH", &path)],
+        None,
+        &["claude"],
+    )
+    .await;
+    assert_eq!(output.status.code(), Some(1), "{}", stderr(&output));
+}
+
+/// Every path under `root`, relative to it, except `ignore`.
+fn tree(root: &std::path::Path, ignore: &str) -> Vec<String> {
+    fn walk(root: &std::path::Path, dir: &std::path::Path, out: &mut Vec<String>) {
+        let Ok(rows) = std::fs::read_dir(dir) else {
+            return;
+        };
+        for entry in rows.filter_map(Result::ok) {
+            let path = entry.path();
+            out.push(path.strip_prefix(root).unwrap().display().to_string());
+            if path.is_dir() {
+                walk(root, &path, out);
+            }
+        }
+    }
+    let mut out = Vec::new();
+    walk(root, root, &mut out);
+    out.retain(|p| p != ignore);
+    out.sort();
+    out
+}
+
+#[tokio::test]
+async fn temporary_entries_are_cleaned_on_child_exit_and_on_signal() {
+    let script = Script::start(|_| Reply::json(200, "{}")).await;
+    let home = Home::new("cli_agents_cleanup");
+    save_integration_key(&home);
+    let path = fake_agent(&home, "claude", 0);
+    let before = tree(&home.root, "agent.pid");
+
+    let output = run_cli(
+        &home,
+        script.url().as_str(),
+        &[("LITELLM_API_KEY", "admin-key"), ("PATH", &path)],
+        None,
+        &["claude"],
+    )
+    .await;
+    assert!(output.status.success(), "{}", stderr(&output));
+    assert_eq!(
+        tree(&home.root, "agent.pid"),
+        before,
+        "a run that ends normally leaves nothing behind"
+    );
+
+    // The launcher is stopped by SIGTERM while the agent runs.
+    let pid_file = home.root.join("agent.pid");
+    std::fs::write(
+        home.root.join("bin").join("claude"),
+        format!(
+            "#!/bin/sh\necho $$ > '{}'\nexec sleep 60\n",
+            pid_file.display()
+        ),
+    )
+    .unwrap();
+    let mut launcher = tokio::process::Command::new(super::cli_binary())
+        .env_clear()
+        .env("PATH", &path)
+        .env("HOME", home.home())
+        .env("LITELLM_CONFIG_DIR", home.config_dir())
+        .env("LITELLM_API_KEY", "admin-key")
+        .args([
+            "--base-url",
+            script.url().as_str(),
+            "--output",
+            "json",
+            "claude",
+        ])
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    let agent_pid = loop {
+        if let Some(pid) = std::fs::read_to_string(&pid_file)
+            .ok()
+            .and_then(|text| text.trim().parse::<u32>().ok())
+        {
+            break pid;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the agent never started"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    };
+    let signal = |pid: u32| {
+        std::process::Command::new("kill")
+            .args(["-TERM", &pid.to_string()])
+            .status()
+            .unwrap()
+    };
+    assert!(signal(launcher.id().unwrap()).success());
+    tokio::time::timeout(std::time::Duration::from_secs(10), launcher.wait())
+        .await
+        .expect("the launcher ended after SIGTERM")
+        .unwrap();
+    // Only the agent this test started is stopped.
+    signal(agent_pid);
+    assert_eq!(
+        tree(&home.root, "agent.pid"),
+        before,
+        "a run that is stopped by a signal leaves nothing behind"
+    );
+}

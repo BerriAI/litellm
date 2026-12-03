@@ -1,3 +1,4 @@
+mod admin;
 mod agents;
 mod autoroute;
 mod chat;
@@ -7,9 +8,13 @@ mod debug;
 mod exit_codes;
 mod keys;
 mod login;
+mod login_e2e;
+mod models;
 mod output;
+mod redaction;
 mod statusline;
 mod surface;
+mod tenancy;
 mod updown;
 
 use std::collections::BTreeMap;

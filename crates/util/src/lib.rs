@@ -9,3 +9,4 @@ pub mod framer;
 pub mod jws;
 pub mod redaction;
 pub mod secret;
+pub mod seed;
