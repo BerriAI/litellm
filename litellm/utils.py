@@ -4961,6 +4961,23 @@ def register_model(
     return model_cost
 
 
+@lru_cache(maxsize=DEFAULT_MAX_LRU_CACHE_SIZE)
+def _warn_dropped_params_once(param_names: tuple[str, ...], model: str | None, custom_llm_provider: str | None) -> None:
+    verbose_logger.warning(
+        "Dropping unsupported params %s for model=%s (drop_params=True) because %s does not support them. "
+        "This is logged once per model and set of params.",
+        list(param_names),
+        model,
+        custom_llm_provider,
+    )
+
+
+def _warn_dropped_params(param_names: Iterable[str], model: str | None, custom_llm_provider: str | None) -> None:
+    names: Final = tuple(sorted(param_names))
+    if names:
+        _warn_dropped_params_once(names, model, custom_llm_provider)
+
+
 def _should_drop_param(k: object, additional_drop_params: object) -> bool:
     if isinstance(additional_drop_params, (list, tuple)) and k in additional_drop_params:
         return True  # allow user to drop specific params for a model - e.g. vllm - logit bias
@@ -5236,6 +5253,11 @@ def get_optional_params_image_gen(
         can_drop: Final = litellm.drop_params is True or drop_params is True
         if len(non_default_params.keys()) > 0:
             keys: Final = list(non_default_params.keys())
+            _warn_dropped_params(
+                (k for k in keys if can_drop and k not in supported_params and k not in satisfied_params),
+                model,
+                custom_llm_provider,
+            )
             for k in keys:
                 if k in satisfied_params or (can_drop and k not in supported_params):
                     non_default_params.pop(k, None)
@@ -5348,7 +5370,7 @@ def get_optional_params_embeddings(
                 unsupported_params[k] = non_default_params[k]
         if unsupported_params:
             if litellm.drop_params is True or (drop_params is not None and drop_params is True):
-                pass
+                _warn_dropped_params(unsupported_params, model, custom_llm_provider)
             else:
                 raise UnsupportedParamsError(
                     status_code=500,
@@ -5405,6 +5427,7 @@ def get_optional_params_embeddings(
             # way `_check_valid_arg` does above. The raised error message itself
             # tells users to set `drop_params=True`, so respect it here.
             if litellm.drop_params is True or drop_params is True:
+                _warn_dropped_params(("dimensions",), model, custom_llm_provider)
                 non_default_params.pop("dimensions", None)
             else:
                 raise UnsupportedParamsError(
@@ -5632,6 +5655,7 @@ def get_optional_params_embeddings(
             optional_params["dimensions"] = non_default_params.pop("dimensions")
         if len(non_default_params.keys()) > 0:
             if litellm.drop_params is True or drop_params is True:  # drop the unsupported non-default values
+                _warn_dropped_params(non_default_params, model, custom_llm_provider)
                 non_default_params.clear()
             else:
                 raise UnsupportedParamsError(
@@ -5645,6 +5669,7 @@ def get_optional_params_embeddings(
     ):
         if len(non_default_params.keys()) > 0:
             if litellm.drop_params is True or drop_params is True:  # drop the unsupported non-default values
+                _warn_dropped_params(non_default_params, model, custom_llm_provider)
                 non_default_params.clear()
             else:
                 raise UnsupportedParamsError(
@@ -6279,6 +6304,9 @@ def get_optional_params(
             if litellm.drop_params is True or (drop_params is not None and drop_params is True):
                 for k in unsupported_params:
                     non_default_params.pop(k, None)
+                _warn_dropped_params(
+                    (k for k in unsupported_params if k not in _DROPPED_REASONING_PARAMS), model, custom_llm_provider
+                )
                 for reasoning_param in _DROPPED_REASONING_PARAMS:
                     if reasoning_param in unsupported_params and _warns_on_dropped_reasoning(
                         unsupported_params[reasoning_param], base_model or model, custom_llm_provider

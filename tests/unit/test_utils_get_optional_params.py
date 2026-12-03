@@ -664,28 +664,30 @@ def test_bedrock_optional_params_embeddings_provider_specific_params():
     ],
 )
 def test_vertex_safety_settings(provider, monkeypatch):
-    monkeypatch.setattr(litellm, "vertex_ai_safety_settings", [
-        {
-            "category": "HARM_CATEGORY_HARASSMENT",
-            "threshold": "BLOCK_NONE",
-        },
-        {
-            "category": "HARM_CATEGORY_HATE_SPEECH",
-            "threshold": "BLOCK_NONE",
-        },
-        {
-            "category": "HARM_CATEGORY_SEXUALLY_EXPLICIT",
-            "threshold": "BLOCK_NONE",
-        },
-        {
-            "category": "HARM_CATEGORY_DANGEROUS_CONTENT",
-            "threshold": "BLOCK_NONE",
-        },
-    ])
-
-    optional_params = get_optional_params(
-        model="gemini-1.5-pro", custom_llm_provider=provider
+    monkeypatch.setattr(
+        litellm,
+        "vertex_ai_safety_settings",
+        [
+            {
+                "category": "HARM_CATEGORY_HARASSMENT",
+                "threshold": "BLOCK_NONE",
+            },
+            {
+                "category": "HARM_CATEGORY_HATE_SPEECH",
+                "threshold": "BLOCK_NONE",
+            },
+            {
+                "category": "HARM_CATEGORY_SEXUALLY_EXPLICIT",
+                "threshold": "BLOCK_NONE",
+            },
+            {
+                "category": "HARM_CATEGORY_DANGEROUS_CONTENT",
+                "threshold": "BLOCK_NONE",
+            },
+        ],
     )
+
+    optional_params = get_optional_params(model="gemini-1.5-pro", custom_llm_provider=provider)
     assert len(optional_params) == 1
 
 
@@ -2320,7 +2322,9 @@ def test_dropping_thinking_for_an_unmapped_local_model_sends_no_request(
 ) -> None:
     outbound: Final = respx.MockRouter(assert_all_mocked=False)
     monkeypatch.setattr(
-        litellm, "module_level_client", HTTPHandler(client=httpx.Client(transport=httpx.MockTransport(outbound.handler)))
+        litellm,
+        "module_level_client",
+        HTTPHandler(client=httpx.Client(transport=httpx.MockTransport(outbound.handler))),
     )
 
     with caplog.at_level(logging.WARNING, logger="LiteLLM"):
@@ -2464,3 +2468,57 @@ def test_image_params_keep_the_builtin_mapping_when_a_custom_provider_reuses_its
     assert get_optional_params_image_gen(
         model="imagegeneration", custom_llm_provider=custom_provider_named, n=2, size="1024x1024"
     ) == {"sampleCount": 2, "aspectRatio": "1:1"}
+
+
+def _dropped_param_warnings(caplog: pytest.LogCaptureFixture) -> list[str]:
+    return [record.getMessage() for record in caplog.records if "Dropping unsupported params" in record.getMessage()]
+
+
+def test_dropping_an_unsupported_param_warns_once_per_model_and_param_set(
+    local_model_cost_map: None, caplog: pytest.LogCaptureFixture
+) -> None:
+    litellm.utils._warn_dropped_params_once.cache_clear()
+    with caplog.at_level(logging.WARNING, logger="LiteLLM"):
+        dropped: Final = tuple(
+            get_optional_params(
+                model="claude-sonnet-4-5",
+                custom_llm_provider="anthropic",
+                logit_bias={"1": 1},
+                temperature=0.5,
+                drop_params=True,
+            )
+            for _ in range(2)
+        )
+        get_optional_params(
+            model="claude-sonnet-4-5", custom_llm_provider="anthropic", logit_bias={"1": 1}, n=3, drop_params=True
+        )
+
+    assert all("logit_bias" not in params and params["temperature"] == 0.5 for params in dropped)
+    warnings: Final = _dropped_param_warnings(caplog)
+    assert len(warnings) == 2
+    assert all(fragment in warnings[0] for fragment in ("['logit_bias']", "claude-sonnet-4-5", "anthropic"))
+    assert "temperature" not in warnings[0]
+    assert "['logit_bias', 'n']" in warnings[1]
+
+
+def test_no_dropped_param_warning_when_every_param_is_supported(
+    local_model_cost_map: None, caplog: pytest.LogCaptureFixture
+) -> None:
+    litellm.utils._warn_dropped_params_once.cache_clear()
+    with caplog.at_level(logging.WARNING, logger="LiteLLM"):
+        get_optional_params(
+            model="claude-sonnet-4-5", custom_llm_provider="anthropic", temperature=0.5, drop_params=True
+        )
+
+    assert _dropped_param_warnings(caplog) == []
+
+
+def test_dropping_an_unsupported_embedding_param_warns(caplog: pytest.LogCaptureFixture) -> None:
+    litellm.utils._warn_dropped_params_once.cache_clear()
+    with caplog.at_level(logging.WARNING, logger="LiteLLM"):
+        optional_params: Final = get_optional_params_embeddings(
+            model="text-embedding-ada-002", custom_llm_provider="openai", dimensions=8, drop_params=True
+        )
+
+    assert "dimensions" not in optional_params
+    assert any("['dimensions']" in warning for warning in _dropped_param_warnings(caplog))
