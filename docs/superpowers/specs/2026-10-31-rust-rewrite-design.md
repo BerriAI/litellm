@@ -8092,31 +8092,31 @@ P11 已写入的正式 ADR（2026-12-02 补写）：`adr_043`（单一加密 pro
 | POST | `/cursor/chat/completions` | `P/response_api_endpoints/endpoints.py` |  | 未开始 |
 | GET | `/cursor/models` | `P/response_api_endpoints/endpoints.py` |  | 未开始 |
 | GET | `/cursor/v1/models` | `P/response_api_endpoints/endpoints.py` |  | 未开始 |
-| WEBSOCKET | `[/v1]/live/sessions` | `P/proxy_server.py` |  | 未开始 |
-| WEBSOCKET | `/openai/v1/live/sessions` | `P/proxy_server.py` |  | 未开始 |
-| WEBSOCKET | `/openai/v1/realtime` | `P/proxy_server.py` |  | 未开始 |
-| POST | `/openai/v1/realtime/calls` | `P/realtime_endpoints/endpoints.py` |  | 未开始 |
-| POST | `/openai/v1/realtime/client_secrets` | `P/realtime_endpoints/endpoints.py` |  | 未开始 |
-| POST | `/openai/v1/realtime/transcription_sessions` | `P/realtime_endpoints/endpoints.py` |  | 未开始 |
-| POST | `/openai/v1/responses` | `P/response_api_endpoints/endpoints.py` |  | 未开始 |
-| POST | `/openai/v1/responses/compact` | `P/response_api_endpoints/endpoints.py` |  | 未开始 |
-| POST | `/openai/v1/responses/input_tokens` | `P/response_api_endpoints/endpoints.py` |  | 未开始 |
+| WEBSOCKET | `[/v1]/live/sessions` | `P/proxy_server.py` |  | 已验收（用例 `api_http::realtime_routes::websocket_accepts_the_key_in_the_sdk_subprotocol_on_every_route`） |
+| WEBSOCKET | `/openai/v1/live/sessions` | `P/proxy_server.py` |  | 已验收（用例 `api_http::realtime_routes::websocket_accepts_the_key_in_the_sdk_subprotocol_on_every_route`） |
+| WEBSOCKET | `/openai/v1/realtime` | `P/proxy_server.py` |  | 已验收（用例 `api_http::realtime_routes::websocket_accepts_the_key_in_the_sdk_subprotocol_on_every_route`） |
+| POST | `/openai/v1/realtime/calls` | `P/realtime_endpoints/endpoints.py` |  | 已验收（用例 `api_http::realtime_routes::every_helper_route_needs_auth_and_a_webrtc_allowed_group`） |
+| POST | `/openai/v1/realtime/client_secrets` | `P/realtime_endpoints/endpoints.py` |  | 已验收（用例 `api_http::realtime_routes::every_helper_route_needs_auth_and_a_webrtc_allowed_group`） |
+| POST | `/openai/v1/realtime/transcription_sessions` | `P/realtime_endpoints/endpoints.py` |  | 已验收（用例 `api_http::realtime_routes::every_helper_route_needs_auth_and_a_webrtc_allowed_group`） |
+| POST | `/openai/v1/responses` | `P/response_api_endpoints/endpoints.py` |  | 已验收（用例 `api_http::responses_routes::create_is_served_under_every_prefix_and_authenticates_first`） |
+| POST | `/openai/v1/responses/compact` | `P/response_api_endpoints/endpoints.py` |  | 实现中（用例 `api_http::responses_routes::compact_without_a_declaring_deployment_is_400` 覆盖部分行为） |
+| POST | `/openai/v1/responses/input_tokens` | `P/response_api_endpoints/endpoints.py` |  | 已验收（用例 `api_http::responses_routes::input_tokens_is_served_under_every_prefix`） |
 | DELETE | `/openai/v1/responses/{response_id}` | `P/response_api_endpoints/endpoints.py` |  | 已验收（用例 `api_http::responses_routes::reads_are_served_under_every_prefix`） |
 | GET | `/openai/v1/responses/{response_id}` | `P/response_api_endpoints/endpoints.py` |  | 已验收（用例 `api_http::responses_routes::reads_are_served_under_every_prefix`） |
-| POST | `/openai/v1/responses/{response_id}/cancel` | `P/response_api_endpoints/endpoints.py` |  | 未开始 |
-| GET | `/openai/v1/responses/{response_id}/input_items` | `P/response_api_endpoints/endpoints.py` |  | 未开始 |
+| POST | `/openai/v1/responses/{response_id}/cancel` | `P/response_api_endpoints/endpoints.py` |  | 已验收（用例 `api_http::responses_routes::background_controls_exist_under_every_prefix_with_the_read_visibility_rule`） |
+| GET | `/openai/v1/responses/{response_id}/input_items` | `P/response_api_endpoints/endpoints.py` |  | 已验收（用例 `api_http::responses_routes::reads_are_served_under_every_prefix`） |
 | WEBSOCKET | `[/v1]/realtime` | `P/proxy_server.py` |  | 已验收（用例 `api_http::realtime_routes::session_limit_sends_error_event_then_close_1008`、`api_http::realtime_routes::vertex_live_route_maps_to_live_adapter`、`api_http::realtime_routes::websocket_session_logs_one_record_on_close`，用例在未合入分支 feature/reqlog-remainders，合入后生效） |
 | POST | `[/v1]/realtime/calls` | `P/realtime_endpoints/endpoints.py` |  | 已验收（用例 `api_http::realtime_routes::webrtc_calls_count_requests_and_hold_no_permit`、`api_http::realtime_routes::webrtc_calls_route_closed_unless_group_allows`、`api_http::realtime_routes::webrtc_calls_settles_estimated_at_safety_factor`） |
 | POST | `[/v1]/realtime/client_secrets` | `P/realtime_endpoints/endpoints.py` |  | 已验收（用例 `api_http::realtime_routes::client_secrets_returned_value_is_not_logged`、`api_http::realtime_routes::helper_bodies_are_judged_as_the_one_document_the_upstream_reads`） |
 | POST | `[/v1]/realtime/transcription_sessions` | `P/realtime_endpoints/endpoints.py` |  | 已验收（用例 `api_http::realtime_routes::helper_bodies_are_judged_as_the_one_document_the_upstream_reads`） |
-| POST | `[/v1]/responses` | `P/response_api_endpoints/endpoints.py` |  | 未开始 |
-| WEBSOCKET | `[/v1]/responses` | `P/response_api_endpoints/endpoints.py` |  | 未开始 |
-| POST | `[/v1]/responses/compact` | `P/response_api_endpoints/endpoints.py` |  | 未开始 |
-| POST | `[/v1]/responses/input_tokens` | `P/response_api_endpoints/endpoints.py` |  | 未开始 |
+| POST | `[/v1]/responses` | `P/response_api_endpoints/endpoints.py` |  | 已验收（用例 `api_http::responses_routes::create_is_served_under_every_prefix_and_authenticates_first`） |
+| WEBSOCKET | `[/v1]/responses` | `P/response_api_endpoints/endpoints.py` |  | 已验收（用例 `api_http::realtime_routes::websocket_accepts_the_key_in_the_sdk_subprotocol_on_every_route`） |
+| POST | `[/v1]/responses/compact` | `P/response_api_endpoints/endpoints.py` |  | 实现中（用例 `api_http::responses_routes::compact_without_a_declaring_deployment_is_400` 覆盖部分行为） |
+| POST | `[/v1]/responses/input_tokens` | `P/response_api_endpoints/endpoints.py` |  | 已验收（用例 `api_http::responses_routes::input_tokens_is_served_under_every_prefix`） |
 | DELETE | `[/v1]/responses/{response_id}` | `P/response_api_endpoints/endpoints.py` |  | 已验收（用例 `api_http::responses_routes::reads_are_served_under_every_prefix`） |
 | GET | `[/v1]/responses/{response_id}` | `P/response_api_endpoints/endpoints.py` |  | 已验收（用例 `api_http::responses_routes::reads_are_served_under_every_prefix`） |
-| POST | `[/v1]/responses/{response_id}/cancel` | `P/response_api_endpoints/endpoints.py` |  | 未开始 |
-| GET | `[/v1]/responses/{response_id}/input_items` | `P/response_api_endpoints/endpoints.py` |  | 未开始 |
+| POST | `[/v1]/responses/{response_id}/cancel` | `P/response_api_endpoints/endpoints.py` |  | 已验收（用例 `api_http::responses_routes::background_controls_exist_under_every_prefix_with_the_read_visibility_rule`） |
+| GET | `[/v1]/responses/{response_id}/input_items` | `P/response_api_endpoints/endpoints.py` |  | 已验收（用例 `api_http::responses_routes::reads_are_served_under_every_prefix`） |
 | WEBSOCKET | `/vertex_ai/live` | `P/proxy_server.py` |  | 已验收（用例 `api_http::realtime_routes::vertex_live_route_maps_to_live_adapter`） |
 
 #### Anthropic Messages / count_tokens（3 条，Rust 归属：app::inference::messages）
