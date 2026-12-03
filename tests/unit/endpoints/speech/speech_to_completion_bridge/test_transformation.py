@@ -153,8 +153,8 @@ def _bridge_request_with_instructions(instructions: object, custom_llm_provider:
     )
 
 
-@pytest.mark.parametrize("custom_llm_provider", ["vertex_ai", "vertex_ai_beta"])
-def test_vertex_gemini_tts_request_sends_instructions_as_speech_metadata_style(custom_llm_provider: str) -> None:
+@pytest.mark.parametrize("custom_llm_provider", ["vertex_ai", "vertex_ai_beta", "gemini"])
+def test_gemini_tts_request_sends_instructions_as_speech_metadata_style(custom_llm_provider: str) -> None:
     request: Final = _bridge_request_with_instructions("Whisper, slowly", custom_llm_provider, GEMINI_TTS_MODEL)
 
     styled_message: Final[ChatCompletionUserMessage] = {
@@ -175,7 +175,6 @@ def test_vertex_gemini_tts_request_sends_instructions_as_speech_metadata_style(c
 @pytest.mark.parametrize(
     ("instructions", "custom_llm_provider", "model"),
     [
-        pytest.param("Whisper, slowly", "gemini", GEMINI_TTS_MODEL, id="google-ai-studio"),
         pytest.param("Whisper, slowly", "openai", "gpt-4o-audio-preview", id="not-gemini"),
         pytest.param("", "vertex_ai", GEMINI_TTS_MODEL, id="empty-instructions"),
         pytest.param(None, "vertex_ai", GEMINI_TTS_MODEL, id="no-instructions"),
