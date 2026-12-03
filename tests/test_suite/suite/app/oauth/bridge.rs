@@ -521,3 +521,85 @@ async fn a_team_named_at_the_start_travels_into_the_access_and_the_renewed_envel
         None
     );
 }
+
+#[tokio::test]
+async fn bridge_envelopes_and_upstream_tokens_never_in_logs_spans_or_debug() {
+    let logs = litellm_test_suite::spans::LogCapture::install();
+    let rig = rig();
+    let client = register(&rig).await;
+    let user = UserId::new(Ulid::new());
+    let verifier = SecretValue::new(VERIFIER);
+
+    // A code that is redeemed with the wrong verifier is burned.
+    let (burned_back, burned_state) = authorized(&rig, &client, user).await;
+    let burned = SecretValue::new(pair(&burned_back, "code").unwrap());
+    let wrong = SecretValue::new("x".repeat(43));
+    let wrong_verifier = rig
+        .bridge
+        .authorization_code(exchange(&client, &burned, Some(&wrong)))
+        .await
+        .unwrap_err();
+
+    let (back, state) = authorized(&rig, &client, user).await;
+    let code = SecretValue::new(pair(&back, "code").unwrap());
+    let first = rig
+        .bridge
+        .authorization_code(exchange(&client, &code, Some(&verifier)))
+        .await
+        .unwrap();
+    let refresh = first.refresh_token.clone().unwrap();
+    let renewed = rig.bridge.refresh_token(&client, &refresh).await.unwrap();
+    let tampered = SecretValue::new(format!("{}x", refresh.expose()));
+    let refused = rig
+        .bridge
+        .refresh_token(&client, &tampered)
+        .await
+        .unwrap_err();
+    *rig.upstream.refuse.lock().unwrap() = Some(UpstreamAuthError::Revoked);
+    let revoked = rig
+        .bridge
+        .refresh_token(&client, &refresh)
+        .await
+        .unwrap_err();
+    *rig.upstream.refuse.lock().unwrap() = Some(UpstreamAuthError::Unavailable);
+    let down = rig
+        .bridge
+        .refresh_token(&client, &refresh)
+        .await
+        .unwrap_err();
+
+    let text = logs.text();
+    assert!(
+        text.contains("oauth_bridge_code_issued"),
+        "the capture sees the bridge's own log lines"
+    );
+    let rendered = [
+        text,
+        format!("{first:?}"),
+        format!("{renewed:?}"),
+        format!("{wrong_verifier:?} {wrong_verifier}"),
+        format!("{refused:?} {refused}"),
+        format!("{revoked:?} {revoked}"),
+        format!("{down:?} {down}"),
+    ]
+    .join("\n");
+    let renewed_refresh = renewed.refresh_token.clone().unwrap();
+    for secret in [
+        first.access_token.expose(),
+        refresh.expose(),
+        renewed.access_token.expose(),
+        renewed_refresh.expose(),
+        "upstream-access-1",
+        "upstream-refresh-1",
+        "upstream-access-2",
+        "upstream-refresh-2",
+        "upstream-code",
+        burned.expose(),
+        code.expose(),
+        burned_state.as_str(),
+        state.as_str(),
+        VERIFIER,
+    ] {
+        assert!(!rendered.contains(secret), "`{secret}` leaked");
+    }
+}
