@@ -33,6 +33,7 @@ from litellm.integrations.otel.model.spans import LITELLM_PROXY_REQUEST_SPAN_NAM
 from litellm.integrations.otel.plumbing import context as otel_context  # noqa: E402
 from litellm.integrations.otel.plumbing import providers  # noqa: E402
 from litellm.integrations.otel.plumbing.context import set_request_root_span  # noqa: E402
+from litellm.litellm_core_utils import litellm_logging  # noqa: E402
 from litellm.litellm_core_utils.litellm_logging import Logging, _maybe_construct_otel_v2  # noqa: E402
 from litellm.proxy._types import UserAPIKeyAuth  # noqa: E402
 from litellm.proxy.utils import ProxyLogging  # noqa: E402
@@ -484,10 +485,21 @@ def test_mask_flags_redact_the_root_observation_input_and_output(
     assert ("ping" in attrs[INPUT_ATTR], "pong" in attrs[OUTPUT_ATTR]) == (not masked[0], not masked[1])
 
 
+@pytest.mark.parametrize(
+    ("settings", "stamped"),
+    [
+        pytest.param({}, True, id="that_logger_logs_message_content"),
+        pytest.param({"message_logging": False}, False, id="that_logger_has_message_logging_off"),
+        pytest.param({"turn_off_message_logging": True}, False, id="that_logger_turned_message_logging_off"),
+    ],
+)
 @pytest.mark.parametrize("stream", [False, True])
-def test_a_root_another_vendor_started_gets_no_root_observation_io(stream: bool) -> None:
+def test_a_root_another_logger_started_gets_root_observation_io_only_when_that_logger_logs_message_content(
+    monkeypatch: pytest.MonkeyPatch, stream: bool, settings: Mapping[str, object], stamped: bool
+) -> None:
     logger, langfuse_exporter = _logger()
-    other_vendor, other_exporter = _logger(mappers=("genai",))
+    other_vendor, other_exporter = _logger(mappers=("genai",), settings=settings)
+    monkeypatch.setattr(litellm_logging, "_in_memory_loggers", [other_vendor, logger])
     root: Final = _start_root(other_vendor)
 
     if stream:
@@ -503,7 +515,7 @@ def test_a_root_another_vendor_started_gets_no_root_observation_io(stream: bool)
     root.end()
 
     attrs = _root_attrs(other_exporter)
-    assert INPUT_ATTR not in attrs and OUTPUT_ATTR not in attrs
+    assert (INPUT_ATTR in attrs, OUTPUT_ATTR in attrs) == (stamped, stamped)
     assert not langfuse_exporter.get_finished_spans()
 
 

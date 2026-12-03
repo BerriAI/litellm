@@ -22,6 +22,7 @@ from litellm.integrations.otel.model.request_io import request_input, response_o
 from litellm.integrations.otel.model.trace_controls import caller_trace_controls
 from litellm.integrations.otel.model.utils import as_str
 from litellm.integrations.otel.plumbing.context import request_root_span
+from litellm.litellm_core_utils import litellm_logging
 from litellm.litellm_core_utils.litellm_logging import Logging
 from litellm.litellm_core_utils.redact_messages import (
     should_redact_message_logging,  # pyright: ignore[reportUnknownVariableType]  # takes an untyped dict
@@ -119,15 +120,26 @@ class LangfuseContentOpenTelemetryV2(LangfuseOpenTelemetryV2):
         root: Final = request_root_span()
         return (
             root is not None
-            and self._owns(root)
-            and self._capture_span_content()
-            and self.message_logging is True
-            and not self.turn_off_message_logging
+            and self._logs_message_content(self)
+            and self._logs_message_content(self._root_owner(root))
             and not _redacts_messages(data)
         )
 
-    def _owns(self, root: "Span") -> bool:
-        return isinstance(root, ReadableSpan) and root.resource is self.tracer_provider.resource
+    def _root_owner(self, root: "Span") -> OpenTelemetryV2:
+        return next(
+            (
+                logger
+                for logger in litellm_logging._in_memory_loggers  # pyright: ignore[reportPrivateUsage]  # the proxy's loggers are held only here
+                if isinstance(logger, OpenTelemetryV2)
+                and isinstance(root, ReadableSpan)
+                and root.resource is logger.tracer_provider.resource
+            ),
+            self,
+        )
+
+    @staticmethod
+    def _logs_message_content(logger: OpenTelemetryV2) -> bool:
+        return logger._capture_span_content() and logger.message_logging is True and not logger.turn_off_message_logging
 
     def _stamp_root_io(self, data: Mapping[str, object], render_output: Callable[[], str | None]) -> None:
         if not self._stamps_root_io(data):

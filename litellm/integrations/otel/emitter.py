@@ -37,7 +37,7 @@ from litellm.integrations.otel.model.spans import (
     mcp_tool_call_span_name,
     service_span_name,
 )
-from litellm.integrations.otel.plumbing.context import destination_backends
+from litellm.integrations.otel.plumbing.context import destination_backends, ending_with_masked_observations
 from litellm.integrations.otel.plumbing.events import GenAIEventRecorder
 from litellm.integrations.otel.plumbing.providers import span_limits, to_otel_span_kind
 
@@ -317,12 +317,11 @@ class SpanEmitter:
         reserved: Final = len(stamped_later.keys() - mapped.keys())
         overwrites: Final = carried_keys(span) & mapped.keys()
         # The Langfuse request metadata, and the Langfuse vocabulary only a destination asked for, shed first,
-        # so a span at its attribute limit loses nothing else to them. A masked observation stays, since the
-        # Langfuse export view reads it to drop the other copies of what it masks.
+        # so a span at its attribute limit loses nothing else to them.
         fitted: Final = fit_indexed_messages(
             MappingProxyType({key: value for key, value in mapped.items() if key not in overwrites}),
             attribute_budget(span, reserved),
-            LANGFUSE_REQUEST_METADATA_ATTRIBUTES.union(for_langfuse) - masked_observations(for_langfuse),
+            LANGFUSE_REQUEST_METADATA_ATTRIBUTES.union(for_langfuse),
         )
         for key, value in mapped.items():
             if key in overwrites or key in fitted:
@@ -342,4 +341,5 @@ class SpanEmitter:
         # forcing OK — that matches the FastAPI server span and avoids implying a
         # span-level health signal litellm doesn't actually evaluate. Only a
         # genuine error sets a status.
-        span.end(end_time=end_time_ns)
+        with ending_with_masked_observations(masked_observations(mapped)):
+            span.end(end_time=end_time_ns)

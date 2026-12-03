@@ -42,6 +42,7 @@ from opentelemetry.util.types import Attributes, AttributeValue
 
 from litellm._logging import verbose_logger
 from litellm._version import version as litellm_version
+from litellm.constants import REDACTED_BY_LITELLM
 from litellm.integrations.otel.mappers.langfuse import (
     LANGFUSE_OBSERVATION_INPUT,
     LANGFUSE_OBSERVATION_OUTPUT,
@@ -73,6 +74,7 @@ from litellm.integrations.otel.model.semconv import (
 )
 from litellm.integrations.otel.model.spans import LiteLLMSpanKind
 from litellm.integrations.otel.plumbing.context import (
+    ending_span_masked_observations,
     request_destinations,
     request_metadata,
     request_traces_excluded,
@@ -592,6 +594,15 @@ def without_masked_content(span: ReadableSpan) -> ReadableSpan:
     )
 
 
+def with_masked_observations(span: ReadableSpan, observations: frozenset[str]) -> ReadableSpan:
+    """``span`` carrying the masked Langfuse observations it ended with, ones its attribute limit shed included."""
+    attributes: Final = span.attributes or _NO_ATTRIBUTES
+    shed: Final = observations - masked_observations(attributes)
+    if not shed:
+        return span
+    return _CountedSpanView(span, MappingProxyType({**attributes, **dict.fromkeys(shed, REDACTED_BY_LITELLM)}))
+
+
 def as_exported_to(span: ReadableSpan, langfuse: bool) -> ReadableSpan:
     return in_named_trace(without_masked_content(span)) if langfuse else without_named_trace_marks(span)
 
@@ -624,6 +635,17 @@ def span_limits(span: object) -> SpanLimits:
     if not isinstance(span, SDKSpan):
         return SpanLimits()
     return span._limits  # pyright: ignore[reportPrivateUsage]  # the SDK has no public accessor for a span's limits
+
+
+def _as_ended_for(span: ReadableSpan, destination: "OtelDestination", masked: frozenset[str]) -> ReadableSpan:
+    """``span`` as it ended, with what ``destination`` needs bound before a sampled tree holds it."""
+    match destination.callback_name:
+        case ExporterOwner.MIXPANEL:
+            return with_request_user_id(span)
+        case ExporterOwner.LANGFUSE_OTEL:
+            return with_masked_observations(span, masked)
+        case _:
+            return span
 
 
 class _PendingMetadataSpan(_CountedSpanView):
@@ -992,11 +1014,12 @@ class TenantFanOutSpanProcessor(SpanProcessor):
                 self._roots.pop(span.context.span_id, None)
         failed: Final = span.status.status_code is StatusCode.ERROR
         metadata: Final = request_metadata()
+        masked: Final = ending_span_masked_observations()
         deliveries: Final = tuple(
             (
                 destination,
                 with_destination_metadata(
-                    with_request_user_id(span) if destination.callback_name == ExporterOwner.MIXPANEL else span,
+                    _as_ended_for(span, destination, masked),
                     destination.metadata_keys,
                     metadata,
                     self._span_limits,

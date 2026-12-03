@@ -4030,6 +4030,12 @@ class TestLangfuseDestinationFields:
         assert whole.keys() - squeezed.keys() <= LANGFUSE_REQUEST_METADATA_ATTRIBUTES
         assert squeezed["langfuse.observation.type"] == "generation"
 
+    def test_a_masked_call_at_its_attribute_limit_keeps_every_generic_attribute(self) -> None:
+        call: Final = replace(_MODEL_CALL_WITH_CONTENT, trace=TraceControls(mask_input=True, mask_output=True))
+        generic: Final = self._attributes((), None, call)
+
+        assert self._attributes((LANGFUSE_DEST,), len(generic), call) == generic
+
     def test_a_masked_call_at_its_attribute_limit_reaches_the_langfuse_destination_masked(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
