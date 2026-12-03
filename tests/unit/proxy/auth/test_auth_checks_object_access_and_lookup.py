@@ -1013,7 +1013,7 @@ async def test_rust_repository_reads_fail_at_the_db_lookup_deadline(
 
 
 class _StalledTagStore:
-    async def names(self, limit: int) -> list[str]:
+    async def find_names(self, limit: int) -> list[str]:
         await asyncio.Event().wait()
         return []
 
@@ -1177,10 +1177,10 @@ class _StallableRegistryScanStore(FakeModelAccessGroupStore):
     scan_started: asyncio.Event = field(default_factory=asyncio.Event)
     scan_cancelled: asyncio.Event = field(default_factory=asyncio.Event)
 
-    async def names(self, limit: int) -> list[str]:
+    async def find_names(self, limit: int) -> list[str]:
         self.scans += 1
         if not self.stalled:
-            return await super().names(limit)
+            return await super().find_names(limit)
         self.scan_started.set()
         try:
             await asyncio.Event().wait()
@@ -4441,9 +4441,9 @@ class _YieldingTagStore:
     def __init__(self, store):
         self._store = store
 
-    async def names(self, limit):
+    async def find_names(self, limit):
         await asyncio.sleep(0)
-        return await self._store.names(limit)
+        return await self._store.find_names(limit)
 
     async def find_many_with_budgets(self, tag_names):
         return await self._store.find_many_with_budgets(tag_names)
@@ -12194,7 +12194,9 @@ async def test_team_member_budget_check_temp_budget_increase_extends_cap(rust_au
     [
         (0.4, timedelta(hours=1), 1.0, None),
         (0.4, timedelta(hours=-1), 1.0, 0.4),
-        (0.0, timedelta(hours=1), 1.0, None),
+        (0.0, timedelta(hours=1), 0.5, None),
+        (0.0, timedelta(hours=1), 1.0, 1.0),
+        (0.0, timedelta(hours=-1), 0.0, 0.0),
     ],
 )
 async def test_team_member_budget_check_adds_temp_increase_to_live_team_default(
@@ -12202,7 +12204,7 @@ async def test_team_member_budget_check_adds_temp_increase_to_live_team_default(
 ):
     """A member row that carries only the temporary pair inherits the team default
     cap live: the increase is added to it while active, the default alone applies
-    once it expires, and a zero default stays uncapped."""
+    once it expires, and under a zero default the increase alone is the cap."""
     from litellm.proxy._types import LiteLLM_TeamMembership
     from litellm.proxy.utils import ProxyLogging
 

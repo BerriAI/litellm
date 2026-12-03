@@ -76,7 +76,7 @@ impl ForkGate {
         Ok(())
     }
 
-    pub(crate) fn started(&self, pid: u32) -> bool {
+    pub(crate) fn is_started_by(&self, pid: u32) -> bool {
         self.runtime_pid.load(Ordering::SeqCst) == pid
     }
 }
@@ -92,10 +92,10 @@ mod tests {
     fn unreserved_process_starts_the_runtime_and_stays_started() {
         let gate = ForkGate::new();
 
-        assert!(!gate.started(MASTER));
+        assert!(!gate.is_started_by(MASTER));
         assert_eq!(gate.enter(MASTER), Ok(()));
         assert_eq!(gate.enter(MASTER), Ok(()));
-        assert!(gate.started(MASTER));
+        assert!(gate.is_started_by(MASTER));
     }
 
     #[test]
@@ -105,7 +105,7 @@ mod tests {
         assert_eq!(gate.reserve(MASTER), Ok(()));
         assert_eq!(gate.enter(MASTER), Err(Refused::ReservedForForking));
         assert_eq!(gate.enter(MASTER), Err(Refused::ReservedForForking));
-        assert!(!gate.started(MASTER));
+        assert!(!gate.is_started_by(MASTER));
     }
 
     #[test]
@@ -115,7 +115,7 @@ mod tests {
         gate.enter(MASTER).unwrap_err();
 
         assert_eq!(gate.enter(WORKER), Ok(()));
-        assert!(gate.started(WORKER));
+        assert!(gate.is_started_by(WORKER));
     }
 
     #[test]
@@ -133,7 +133,7 @@ mod tests {
 
         assert_eq!(gate.reserve(MASTER), Err(RuntimeAlreadyStarted));
         assert_eq!(gate.enter(MASTER), Ok(()));
-        assert!(gate.started(MASTER));
+        assert!(gate.is_started_by(MASTER));
         assert_eq!(gate.enter(WORKER), Err(Refused::ForkedAfterStart));
     }
 
@@ -143,7 +143,7 @@ mod tests {
         gate.enter(MASTER).unwrap();
 
         assert_eq!(gate.enter(WORKER), Err(Refused::ForkedAfterStart));
-        assert!(!gate.started(WORKER));
+        assert!(!gate.is_started_by(WORKER));
         assert_eq!(gate.enter(MASTER), Ok(()));
     }
 }

@@ -13,6 +13,7 @@ from fastapi.testclient import TestClient
 
 import litellm
 from litellm import Router
+from litellm.proxy._types import UserAPIKeyAuth
 from litellm.router import Deployment, LiteLLM_Params
 from tests._vcr_conftest_common import install_live_call_probe, record_vcr_outcome
 
@@ -1259,3 +1260,168 @@ def test_vertex_gemini_pass_through_drops_a_callers_labels_header_where_it_write
         "env": "prod",
         **_VERTEX_SPEND_LOGS_LABELS,
     }
+
+
+@pytest.mark.asyncio
+async def test_a_gemini_interaction_poll_authenticates_with_the_pass_throughs_gemini_key(monkeypatch):
+    from litellm.proxy.pass_through_endpoints.llm_passthrough_endpoints import interactions_passthrough_poll_headers
+
+    monkeypatch.setenv("GEMINI_API_KEY", "resumed-gemini-key")
+
+    headers: Final = await interactions_passthrough_poll_headers(
+        httpx.URL("https://generativelanguage.googleapis.com/v1beta/interactions")
+    )
+
+    assert headers == {"x-goog-api-key": "resumed-gemini-key"}
+
+
+@pytest.mark.asyncio
+async def test_a_vertex_interaction_poll_has_no_credential_for_a_project_the_pass_through_does_not_hold(monkeypatch):
+    from litellm.proxy.pass_through_endpoints.llm_passthrough_endpoints import (
+        interactions_passthrough_poll_headers,
+        passthrough_endpoint_router,
+    )
+
+    monkeypatch.setattr(passthrough_endpoint_router, "deployment_key_to_vertex_credentials", {})
+    monkeypatch.setattr(passthrough_endpoint_router, "default_vertex_config", None)
+
+    headers: Final = await interactions_passthrough_poll_headers(
+        httpx.URL("https://aiplatform.googleapis.com/v1beta1/projects/caller-project/locations/global/interactions")
+    )
+
+    assert headers is None
+
+
+_TEAM_A_BATCH_INPUT_FILE: Final = "file-teamAinput"
+
+
+async def _create_batch_through_pass_through(
+    provider: litellm.LlmProviders,
+    endpoint: str,
+    base_target_url: str,
+    caller: UserAPIKeyAuth,
+    monkeypatch: pytest.MonkeyPatch,
+    input_file_id: str = _TEAM_A_BATCH_INPUT_FILE,
+) -> object:
+    """The pass-through response to ``caller`` creating a batch, on a proxy where team-a uploaded the input file"""
+    from fastapi import Request, Response
+    from litellm_enterprise.proxy.hooks.managed_files import _PROXY_LiteLLMManagedFiles
+
+    from litellm.caching.dual_cache import DualCache
+    from litellm.proxy import proxy_server
+    from litellm.proxy._types import LiteLLM_ManagedFileTable
+    from litellm.proxy.pass_through_endpoints.llm_passthrough_endpoints import BaseOpenAIPassThroughHandler
+
+    team_a_file: Final = LiteLLM_ManagedFileTable(
+        unified_file_id=f"managed-{_TEAM_A_BATCH_INPUT_FILE}",
+        model_mappings={"model-openai": _TEAM_A_BATCH_INPUT_FILE},
+        flat_model_file_ids=[_TEAM_A_BATCH_INPUT_FILE],
+        created_by="team-a-uploader",
+        team_id="team-a",
+    )
+    hook: Final = _PROXY_LiteLLMManagedFiles(DualCache(), prisma_client=_ManagedFilesPrismaClient([team_a_file]))
+    monkeypatch.setattr(proxy_server.proxy_logging_obj, "get_proxy_hook", lambda name: hook)
+    body: Final = json.dumps(
+        {"input_file_id": input_file_id, "endpoint": "/v1/chat/completions", "completion_window": "24h"}
+    ).encode()
+    scope: Final = {
+        "type": "http",
+        "http_version": "1.1",
+        "method": "POST",
+        "scheme": "http",
+        "path": f"/{provider.value}/{endpoint}",
+        "raw_path": f"/{provider.value}/{endpoint}".encode(),
+        "root_path": "",
+        "query_string": b"",
+        "headers": [(b"content-type", b"application/json")],
+        "client": ("127.0.0.1", 51234),
+        "server": ("proxy.local", 4000),
+        "state": {},
+    }
+
+    async def receive() -> dict[str, object]:
+        return {"type": "http.request", "body": body, "more_body": False}
+
+    return await BaseOpenAIPassThroughHandler.base_openai_pass_through_handler(
+        endpoint=endpoint,
+        request=Request(scope, receive),
+        fastapi_response=Response(),
+        user_api_key_dict=caller,
+        base_target_url=base_target_url,
+        api_key="upstream-key",
+        custom_llm_provider=provider,
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("provider", "endpoint", "base_target_url"),
+    [
+        (litellm.LlmProviders.OPENAI, "batches", "https://api.openai.com"),
+        (litellm.LlmProviders.OPENAI, "v1/batches", "https://api.openai.com"),
+        (litellm.LlmProviders.OPENAI, "v1/batches/", "https://api.openai.com"),
+        (litellm.LlmProviders.OPENAI, "v1/%62atches", "https://api.openai.com"),
+        (litellm.LlmProviders.OPENAI, "v1/files/../batches", "https://api.openai.com"),
+        (litellm.LlmProviders.AZURE, "openai/batches", "https://team.openai.azure.com"),
+        (litellm.LlmProviders.AZURE, "openai/v1/batches", "https://team.openai.azure.com"),
+    ],
+)
+async def test_pass_through_batch_create_refuses_an_input_file_another_team_uploaded(
+    provider: litellm.LlmProviders,
+    endpoint: str,
+    base_target_url: str,
+    respx_mock: "respx.MockRouter",
+    httpx_transport: None,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from fastapi import HTTPException
+
+    upstream: Final = respx_mock.route(host=httpx.URL(base_target_url).host).mock(
+        return_value=httpx.Response(200, json={"id": "batch_1"})
+    )
+
+    with pytest.raises(HTTPException) as refused:
+        await _create_batch_through_pass_through(
+            provider,
+            endpoint,
+            base_target_url,
+            UserAPIKeyAuth(user_id="team-b-caller", team_id="team-b"),
+            monkeypatch,
+        )
+
+    assert refused.value.status_code == 403
+    assert upstream.call_count == 0, "the batch must not reach the provider"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("caller_fields", "input_file_id"),
+    [
+        pytest.param({"user_id": "team-a-uploader", "team_id": "team-a"}, _TEAM_A_BATCH_INPUT_FILE, id="uploader"),
+        pytest.param({"user_id": "team-a-teammate", "team_id": "team-a"}, _TEAM_A_BATCH_INPUT_FILE, id="teammate"),
+        pytest.param({"user_id": "admin", "user_role": "proxy_admin"}, _TEAM_A_BATCH_INPUT_FILE, id="proxy admin"),
+        pytest.param({"user_id": "team-b-caller", "team_id": "team-b"}, "file-notTracked", id="no ownership row"),
+    ],
+)
+async def test_pass_through_batch_create_forwards_an_input_file_the_caller_may_use(
+    caller_fields: Mapping[str, str],
+    input_file_id: str,
+    respx_mock: "respx.MockRouter",
+    httpx_transport: None,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    upstream: Final = respx_mock.post("https://api.openai.com/v1/batches").mock(
+        return_value=httpx.Response(200, json={"id": "batch_1", "input_file_id": input_file_id})
+    )
+
+    response: Final = await _create_batch_through_pass_through(
+        litellm.LlmProviders.OPENAI,
+        "v1/batches",
+        "https://api.openai.com",
+        UserAPIKeyAuth(**caller_fields),
+        monkeypatch,
+        input_file_id=input_file_id,
+    )
+
+    assert response.status_code == 200
+    assert json.loads(upstream.calls[0].request.content)["input_file_id"] == input_file_id

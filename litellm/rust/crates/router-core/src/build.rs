@@ -5,10 +5,10 @@
 //! `organization`, and the order everything happens in. What needs the embedding process is a
 //! host step, asked for one deployment at a time so an error surfaces exactly where the Python
 //! router raises it:
-//! - [`RegistryHost::secrets`]: the `os.environ/` references the entry holds;
+//! - [`RegistryHost::resolve_secrets`]: the `os.environ/` references the entry holds;
 //! - [`RegistryHost::validate`]: the host's checks, and the entry as it normalizes it;
-//! - [`RegistryHost::provider`]: the provider that serves it;
-//! - [`RegistryHost::added`]: the host's side effects, and the entry as the registry stores it.
+//! - [`RegistryHost::resolve_provider`]: the provider that serves it;
+//! - [`RegistryHost::add_deployment`]: the host's side effects, and the entry as the registry stores it.
 
 use serde_json::{Map, Value};
 
@@ -64,7 +64,7 @@ pub async fn build(
         if resolve_secrets {
             let refs = param_refs(&params);
             if !refs.is_empty() {
-                let values = host.secrets(index, &refs).await?;
+                let values = host.resolve_secrets(index, &refs).await?;
                 for (secret, value) in refs.into_iter().zip(values) {
                     if let SecretAt::Param(key) = secret.at {
                         params.insert(key, value);
@@ -144,15 +144,18 @@ async fn build_one(
         Built::Entry(validated) => validated,
         Built::Skip | Built::Invalid => return Ok(None),
     };
-    let provider = match host.provider(&call(&validated)).await? {
+    let provider = match host.resolve_provider(&call(&validated)).await? {
         Provided::Provider(provider) => provider,
         Provided::Invalid => return Ok(None),
     };
     let refs = data_source_refs(&validated);
     if !refs.is_empty() {
-        let _ = host.secrets(index, &refs).await?;
+        let _ = host.resolve_secrets(index, &refs).await?;
     }
-    let stored = match host.added(&call(&validated), provider.as_deref()).await? {
+    let stored = match host
+        .add_deployment(&call(&validated), provider.as_deref())
+        .await?
+    {
         Built::Entry(stored) => stored,
         Built::Skip | Built::Invalid => return Ok(None),
     };
@@ -245,7 +248,11 @@ mod tests {
     }
 
     impl RegistryHost for Recording {
-        async fn secrets(&self, _index: usize, refs: &[SecretRef]) -> Result<Vec<Value>, Error> {
+        async fn resolve_secrets(
+            &self,
+            _index: usize,
+            refs: &[SecretRef],
+        ) -> Result<Vec<Value>, Error> {
             self.steps.lock().unwrap().push(format!("secrets {refs:?}"));
             Ok(refs
                 .iter()
@@ -259,14 +266,17 @@ mod tests {
             ));
             Ok(Built::Entry(call.entry.clone()))
         }
-        async fn provider(&self, call: &DeploymentBuildCall<'_>) -> Result<Provided, Error> {
+        async fn resolve_provider(
+            &self,
+            call: &DeploymentBuildCall<'_>,
+        ) -> Result<Provided, Error> {
             self.steps
                 .lock()
                 .unwrap()
                 .push(format!("provider {}", call.index));
             Ok(Provided::Provider(Some("azure".to_owned())))
         }
-        async fn added(
+        async fn add_deployment(
             &self,
             call: &DeploymentBuildCall<'_>,
             provider: Option<&str>,

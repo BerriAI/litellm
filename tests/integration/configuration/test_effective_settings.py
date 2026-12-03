@@ -1135,6 +1135,23 @@ def _push_schema() -> None:
     _prisma("db", "push", "--schema", "litellm/proxy/schema.prisma", "--skip-generate")
 
 
+def test_moyai_page_defaults_on_and_persists_admin_opt_out(gateway: Gateway, tmp_path: Path) -> None:
+    with (
+        scratch_database("moyai_ui") as database_url,
+        owned_proxy(gateway, tmp_path, {"DATABASE_URL": database_url}) as proxy,
+    ):
+        initial: Final = proxy.get("/get/ui_settings")
+        assert object_value(initial["values"])["enable_moyai_ui"] is True
+        assert object_value(initial["source"])["enable_moyai_ui"] == "default"
+
+        update: Final = proxy.request("PATCH", "/update/ui_settings", {"enable_moyai_ui": False})
+        assert update.status_code == 200, update.text
+
+        saved: Final = proxy.get("/get/ui_settings")
+        assert object_value(saved["values"])["enable_moyai_ui"] is False
+        assert object_value(saved["source"])["enable_moyai_ui"] == "db"
+
+
 def test_default_team_settings_preserve_member_caps_on_save_and_restart(gateway: Gateway, tmp_path: Path) -> None:
     config: Final = tmp_path / "default-team-settings.yaml"
     config.write_text(

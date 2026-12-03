@@ -1062,7 +1062,7 @@ pub fn map_messages(
     map_known_runs(messages, known)
         .into_iter()
         .filter_map(|message| match message {
-            Recognized::Unrecognized(message) => raw(message).map(reparsed),
+            Recognized::Unrecognized(message) => raw(message).map(parse_message),
             known => Some(known),
         })
         .collect()
@@ -1083,7 +1083,7 @@ pub fn map_messages_rejecting_emptied(
     Ok(kept)
 }
 
-fn reparsed(message: Value) -> Recognized<Message> {
+fn parse_message(message: Value) -> Recognized<Message> {
     match Message::deserialize(&message) {
         Ok(parsed) => Recognized::Known(parsed),
         Err(_) => Recognized::Unrecognized(message),
@@ -3556,12 +3556,14 @@ mod tests {
                 supports_reasoning: false,
                 supports_adaptive_thinking: false,
                 thinking_always_on: false,
+                supports_between_tools_thinking: false,
                 thinking_on_by_default: false,
                 supports_legacy_thinking: false,
                 supports_output_config: false,
                 supports_sampling_params: true,
                 supports_speed: false,
                 supports_mid_conversation_system: false,
+                supports_per_turn_effort: false,
                 effort_tiers: tiers(false, false, false, false, false, false),
                 bedrock: Default::default(),
             }

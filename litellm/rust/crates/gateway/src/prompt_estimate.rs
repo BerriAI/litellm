@@ -121,7 +121,7 @@ fn without_media(value: &Value) -> (Value, usize) {
     }
 }
 
-fn counted(block: &Value) -> Counted<'_> {
+fn to_counted(block: &Value) -> Counted<'_> {
     if is_read(block) {
         return Counted::Read(block);
     }
@@ -138,7 +138,7 @@ fn content(sent: Option<Recognized<SentContent>>) -> (Value, usize) {
         Some(Recognized::Known(SentContent::Blocks(blocks))) => {
             let (read, media): (Vec<Value>, Vec<usize>) = blocks
                 .iter()
-                .map(|block| match counted(block) {
+                .map(|block| match to_counted(block) {
                     Counted::Read(block) => (block.clone(), 0),
                     Counted::Estimated { text, media } => {
                         (json!({"type": "text", "text": text}), media)

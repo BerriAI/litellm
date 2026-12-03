@@ -3,7 +3,7 @@ use std::time::Duration;
 use litellm_http::{ClientVariant, HttpClientConfig};
 use litellm_model_catalog_refresh::{
     Access, Failed, Fetched, GcsAccess, Remote, RemoteSource, RetryPolicy, S3Access, Source,
-    redacted,
+    redact_url,
 };
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
@@ -28,27 +28,27 @@ impl Connection {
     }
 
     /// On the shared runtime's pooled client, for workers after the fork
-    pub(super) fn pooled(&self, policy: RetryPolicy) -> PyResult<RemoteSource> {
+    pub(super) fn pooled_source(&self, policy: RetryPolicy) -> PyResult<RemoteSource> {
         let client = crate::http::pool()
             .client(&self.http, ClientVariant::Provider)
             .map_err(crate::http::client_error)?;
         Ok(RemoteSource::new(
             self.url.clone(),
             client,
-            access(),
+            access_from_env(),
             policy,
         ))
     }
 
     /// With a client of its own, so an importing process can still fork
-    pub(super) fn unpooled(&self, policy: RetryPolicy) -> PyResult<RemoteSource> {
+    pub(super) fn unpooled_source(&self, policy: RetryPolicy) -> PyResult<RemoteSource> {
         let client = crate::http::pool()
-            .unpooled(&self.http, ClientVariant::Provider)
+            .build_unpooled(&self.http, ClientVariant::Provider)
             .map_err(crate::http::client_error)?;
         Ok(RemoteSource::new(
             self.url.clone(),
             client,
-            access(),
+            access_from_env(),
             policy,
         ))
     }
@@ -84,7 +84,7 @@ impl CostMapSource {
     /// The URL as source info and logs show it, without the credentials a presigned URL carries
     #[getter]
     fn shown_url(&self) -> String {
-        redacted(&self.0.url).into_owned()
+        redact_url(&self.0.url).into_owned()
     }
 
     /// Fetches on a throwaway runtime with a client of its own
@@ -97,7 +97,7 @@ impl CostMapSource {
         let logger = crate::logger::capture(py);
         let fetched = litellm_host_python::release_gil(py, move || {
             logger.scope(|| {
-                let source = remote.unpooled(policy)?;
+                let source = remote.unpooled_source(policy)?;
                 litellm_host_python::run_isolated(source.fetch()).map_err(PyErr::from)
             })
         })?;
@@ -105,7 +105,7 @@ impl CostMapSource {
     }
 }
 
-fn access() -> Access {
+fn access_from_env() -> Access {
     Access {
         s3: S3Access::Environment {
             region: std::env::var("AWS_REGION_NAME").ok(),

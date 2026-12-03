@@ -49,7 +49,7 @@ pub enum TeamRead<R> {
 }
 
 impl<R> TeamRead<R> {
-    pub fn found(self) -> Option<Team<R>> {
+    pub fn into_team(self) -> Option<Team<R>> {
         match self {
             Self::Found(team) => Some(team),
             Self::Absent | Self::Unreadable => None,
@@ -57,7 +57,7 @@ impl<R> TeamRead<R> {
     }
 
     pub fn or_not_found(self, team_id: &str) -> Result<Team<R>, TeamDenial> {
-        self.found().ok_or_else(|| TeamDenial::TeamNotFound {
+        self.into_team().ok_or_else(|| TeamDenial::TeamNotFound {
             team_id: team_id.to_owned(),
         })
     }
@@ -120,7 +120,7 @@ async fn check_team<H: AuthHost>(
     model: Option<&str>,
     eligibility: &TeamEligibility<'_>,
 ) -> Result<Verdict<TeamRow<H>>, Error> {
-    let Some(team) = host.team(team_id, false).await?.found() else {
+    let Some(team) = host.team(team_id, false).await?.into_team() else {
         return Ok(Verdict::Unresolved);
     };
     if team.models.is_none() {
@@ -128,7 +128,7 @@ async fn check_team<H: AuthHost>(
     }
     let has_model = match model {
         None => true,
-        Some(model) => match host.team_model_access(&team.row, model).await {
+        Some(model) => match host.check_team_model_access(&team.row, model).await {
             Err(Error::NeedsPython) => return Err(Error::NeedsPython),
             access => access == Ok(ModelAccess::Allowed),
         },
@@ -199,6 +199,12 @@ pub(crate) async fn select_team<H: AuthHost>(
             },
         }
         .into()),
+        None if !any_resolved
+            && settings.enforce_team_based_model_access
+            && !settings.team_claim_fallback =>
+        {
+            Err(TeamDenial::NoTeamsInToken.into())
+        }
         _ => Ok(None),
     }
 }
@@ -216,7 +222,7 @@ pub async fn specific_team<H: AuthHost>(
         .filter(|text| !text.is_empty())
         .filter(|_| team_alias.is_none() || claims.has_team_id_claim);
     if let Some(team_id) = team_id {
-        return match host.team(team_id, upsert).await?.found() {
+        return match host.team(team_id, upsert).await?.into_team() {
             Some(team) => Ok(Some(team)),
             None if settings.team_claim_fallback => Ok(None),
             None => Err(TeamDenial::TeamNotFound {
@@ -226,7 +232,7 @@ pub async fn specific_team<H: AuthHost>(
         };
     }
     if let Some(alias) = team_alias {
-        return match host.team_by_alias(alias).await? {
+        return match host.find_team_by_alias(alias).await? {
             AliasRead::Found(team) => Ok(Some(team)),
             AliasRead::Absent => Err(TeamDenial::TeamAliasNotFound {
                 alias: alias.to_owned(),
@@ -250,7 +256,7 @@ pub async fn specific_team<H: AuthHost>(
 }
 
 async fn team_id_by_alias(host: &impl AuthHost, alias: &str) -> Result<Option<String>, Error> {
-    Ok(match host.team_by_alias(alias).await? {
+    Ok(match host.find_team_by_alias(alias).await? {
         AliasRead::Found(team) => Some(team.team_id),
         AliasRead::Absent | AliasRead::Ambiguous | AliasRead::NoDb => None,
     })
@@ -306,7 +312,7 @@ pub async fn load_header_team<H: AuthHost>(
     let read = host
         .team(&header_team.team_id, upsert && !header_team.provisional)
         .await?;
-    match read.found() {
+    match read.into_team() {
         Some(team) => Ok(team),
         None if header_team.provisional => Err(TeamDenial::HeaderTeamNotMember {
             header_value: header_team.header_value.clone(),
@@ -333,7 +339,10 @@ pub async fn admin_header_team<H: AuthHost>(
     if !runs_inference_checks {
         return Ok(None);
     }
-    let read = host.team(header_value, upsert).await.map(TeamRead::found);
+    let read = host
+        .team(header_value, upsert)
+        .await
+        .map(TeamRead::into_team);
     Error::absent_unless_declined(read)
 }
 
@@ -363,7 +372,7 @@ pub async fn single_team_fallback<H: AuthHost>(
     let [team_id] = user_team_ids else {
         return Ok(None);
     };
-    let Some(team) = host.team(team_id, upsert).await?.found() else {
+    let Some(team) = host.team(team_id, upsert).await?.into_team() else {
         return Ok(None);
     };
     join(host, user_id, team).await.map(Some)
@@ -386,7 +395,7 @@ pub(crate) async fn db_team_fallback<H: AuthHost>(
     let mut any_resolved = false;
     let mut fallback = None;
     for team_id in user_team_ids {
-        let Some(team) = host.team(team_id, upsert).await?.found() else {
+        let Some(team) = host.team(team_id, upsert).await?.into_team() else {
             continue;
         };
         any_resolved = true;
@@ -394,7 +403,7 @@ pub(crate) async fn db_team_fallback<H: AuthHost>(
             fallback = Some(team.clone());
         }
         if let Some(model) = model
-            && host.team_model_access(&team.row, model).await? == ModelAccess::Denied
+            && host.check_team_model_access(&team.row, model).await? == ModelAccess::Denied
         {
             continue;
         }
@@ -516,7 +525,7 @@ pub(crate) async fn claimed_team<H: AuthHost>(
 
 /// The team a request acts for: the one a managed agent's grant selected, read from the
 /// database, else the one the token claimed.
-pub(crate) async fn selected<H: AuthHost>(
+pub(crate) async fn select_acting_team<H: AuthHost>(
     host: &H,
     granting_team: Option<String>,
     claimed: &ClaimedTeam<H>,
@@ -524,7 +533,7 @@ pub(crate) async fn selected<H: AuthHost>(
     let team_id = granting_team.or_else(|| claimed.team_id.clone());
     let team = match team_id.as_deref() {
         Some(id) if team_id != claimed.team_id => {
-            Some(host.granting_team(id).await?.or_not_found(id)?)
+            Some(host.find_granting_team(id).await?.or_not_found(id)?)
         }
         _ => claimed.team.clone(),
     };
@@ -854,6 +863,33 @@ mod tests {
         };
         assert_eq!(
             select(&host, &["a"], Some("gpt"), false, settings).await,
+            expected
+        );
+    }
+
+    #[rstest]
+    #[case::enforced(None, true, false, Err(TeamDenial::NoTeamsInToken.into()))]
+    #[case::empty_model(Some(""), true, false, Err(TeamDenial::NoTeamsInToken.into()))]
+    #[case::claim_fallback(None, true, true, Ok(None))]
+    #[case::not_enforced(None, false, false, Ok(None))]
+    #[tokio::test]
+    async fn unresolved_team_without_a_model_respects_enforcement_and_fallback(
+        #[case] model: Option<&str>,
+        #[case] enforce_team_based_model_access: bool,
+        #[case] team_claim_fallback: bool,
+        #[case] expected: Result<Option<String>, Error>,
+    ) {
+        let host = ScriptedHost {
+            teams: HashMap::from([("a", Ok(TeamRead::Absent))]),
+            ..ScriptedHost::default()
+        };
+        let settings = TeamSettings {
+            enforce_team_based_model_access,
+            team_claim_fallback,
+            ..TeamSettings::default()
+        };
+        assert_eq!(
+            select(&host, &["a"], model, false, settings).await,
             expected
         );
     }

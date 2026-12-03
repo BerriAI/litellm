@@ -21,7 +21,7 @@ pub(super) fn project(
     py: Python<'_>,
     arguments: &Bound<'_, PyDict>,
 ) -> PyResult<ChatCompletionsCall> {
-    let call = host.project(py, arguments, "messages")?;
+    let call = host.project_call(py, arguments, "messages")?;
     Ok(ChatCompletionsCall {
         model: call.options.model,
         messages: call.input,

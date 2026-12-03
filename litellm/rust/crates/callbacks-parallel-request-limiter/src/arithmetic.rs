@@ -66,7 +66,7 @@ fn enforces(limit_type: Option<&str>, model_has_failures: bool) -> bool {
     limit_type != Some("dynamic") || model_has_failures
 }
 
-fn enforced(limit: Value, limit_type: Option<&str>, model_has_failures: bool) -> Value {
+fn enforced_limit(limit: Value, limit_type: Option<&str>, model_has_failures: bool) -> Value {
     if limit.is_null() || enforces(limit_type, model_has_failures) {
         limit
     } else {
@@ -96,12 +96,12 @@ pub fn auth_descriptors(facts: &AuthFacts) -> Result<AuthDescriptors, Arithmetic
         && (either_set(&facts.rpm_limit, &facts.tpm_limit)
             || !facts.max_parallel_requests.is_null())
     {
-        let requests = enforced(
+        let requests = enforced_limit(
             throttled_limit(&facts.rpm_limit, facts.budget_throttle_pct)?,
             facts.rpm_limit_type.as_deref(),
             facts.model_has_failures,
         );
-        let tokens = enforced(
+        let tokens = enforced_limit(
             throttled_limit(&facts.tpm_limit, facts.budget_throttle_pct)?,
             facts.tpm_limit_type.as_deref(),
             facts.model_has_failures,

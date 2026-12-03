@@ -6,7 +6,7 @@ use axum::http::{
     request::Parts,
 };
 use litellm_config::LiteLlmSettings;
-use litellm_gateway_inference::messages::INCLUDE_COST_HEADER;
+use litellm_gateway_inference::{client_headers, messages::INCLUDE_COST_HEADER};
 
 use super::{Admit, Reason, Refused, config::messages_only};
 use crate::callbacks::{
@@ -42,7 +42,7 @@ pub(super) fn forwarded_for(admit: &Admit, request: &Parts) -> Option<Reason> {
         return None;
     }
     if admit.allowlists.client_addresses.reads_address() {
-        return Some(addressed());
+        return Some(allowed_ips_reason());
     }
     registration::reads(&admit.config, HostFact::TrustedClientAddress)
         .then(|| Reason::new(Refused::Headers, "litellm_settings.callbacks"))
@@ -55,7 +55,7 @@ fn is_forwarded_untrusted(admit: &Admit, request: &Parts) -> bool {
         && request.headers.contains_key(FORWARDED_FOR)
 }
 
-fn addressed() -> Reason {
+fn allowed_ips_reason() -> Reason {
     Reason::new(Refused::Headers, "general_settings.allowed_ips")
 }
 
@@ -76,7 +76,7 @@ pub(super) fn scrape_forwarded_for(admit: &Admit, request: &Parts) -> Option<Rea
     (!prometheus::is_open(&admit.config)
         && is_forwarded_untrusted(admit, request)
         && admit.allowlists.client_addresses.reads_address())
-    .then(addressed)
+    .then(allowed_ips_reason)
 }
 
 pub(super) fn headers(admit: &Admit, request: &Parts) -> Option<Reason> {
@@ -116,6 +116,23 @@ pub(super) fn headers(admit: &Admit, request: &Parts) -> Option<Reason> {
     .into_iter()
     .find(|(_, found)| *found)
     .map(|(over, _)| Reason::new(Refused::Headers, over))
+}
+
+/// With `forward_client_headers_to_llm_api` on, a header the call would forward holding a value
+/// Python cannot encode, which fails the call in Python.
+pub(super) fn unsendable_forwarded_header(admit: &Admit, request: &Parts) -> Option<Reason> {
+    (admit
+        .config
+        .general_settings
+        .forward_client_headers_to_llm_api
+        == Some(true)
+        && client_headers::holds_unsendable(&request.headers))
+    .then(|| {
+        Reason::new(
+            Refused::Headers,
+            "general_settings.forward_client_headers_to_llm_api",
+        )
+    })
 }
 
 fn text(headers: &HeaderMap, name: impl axum::http::header::AsHeaderName) -> Option<&str> {
@@ -168,7 +185,8 @@ mod tests {
             .unwrap()
             .into_parts()
             .0;
-        let checks: [fn(&Admit, &Parts) -> Option<Reason>; 2] = [route, headers];
+        let checks: [fn(&Admit, &Parts) -> Option<Reason>; 3] =
+            [route, headers, unsendable_forwarded_header];
         checks
             .iter()
             .find_map(|check| check(&admit, &request))
@@ -195,6 +213,39 @@ mod tests {
             head(DROP_PARAMS, method, uri, &[]).as_deref(),
             Some("unserved_route")
         );
+    }
+
+    const FORWARDING: &str = "general_settings:\n  forward_client_headers_to_llm_api: true\n";
+
+    #[rstest]
+    #[case::a_forwarded_header(
+        FORWARDING,
+        "x-app",
+        Some("general_settings.forward_client_headers_to_llm_api")
+    )]
+    #[case::the_anthropic_beta(
+        FORWARDING,
+        "anthropic-beta",
+        Some("general_settings.forward_client_headers_to_llm_api")
+    )]
+    #[case::forwarding_off(
+        "general_settings:\n  forward_client_headers_to_llm_api: false\n",
+        "x-app",
+        None
+    )]
+    #[case::a_header_never_forwarded(FORWARDING, "x-stainless-os", None)]
+    #[case::a_credential_never_forwarded(FORWARDING, "x-api-key", None)]
+    fn a_forwarded_header_python_cannot_encode_stays_with_python(
+        #[case] yaml: &str,
+        #[case] name: &str,
+        #[case] over: Option<&str>,
+    ) {
+        assert_eq!(messages(yaml, MESSAGES, &[(name, "café")]).as_deref(), over);
+    }
+
+    #[rstest]
+    fn a_forwarded_ascii_header_is_served() {
+        assert_eq!(messages(FORWARDING, MESSAGES, &[("x-app", "cli")]), None);
     }
 
     #[rstest]

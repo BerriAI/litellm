@@ -488,11 +488,11 @@ const GCS_TOKEN: &str = "ya29.model-cost-token";
 struct Token(Result<&'static str, &'static str>);
 
 impl GcpTokenSource for Token {
-    fn project_id(&self) -> GcpAuthFuture<'_, String> {
+    fn fetch_project_id(&self) -> GcpAuthFuture<'_, String> {
         Box::pin(async { Ok("model-cost-project".into()) })
     }
 
-    fn token(&self) -> GcpAuthFuture<'_, SecretValue> {
+    fn fetch_token(&self) -> GcpAuthFuture<'_, SecretValue> {
         Box::pin(async move {
             self.0.map(SecretValue::new).map_err(|subject| {
                 Error::CredentialAcquisition(ErrorDetail::Unresolved { subject })
@@ -504,11 +504,11 @@ impl GcpTokenSource for Token {
 struct StalledToken;
 
 impl GcpTokenSource for StalledToken {
-    fn project_id(&self) -> GcpAuthFuture<'_, String> {
+    fn fetch_project_id(&self) -> GcpAuthFuture<'_, String> {
         Box::pin(std::future::pending())
     }
 
-    fn token(&self) -> GcpAuthFuture<'_, SecretValue> {
+    fn fetch_token(&self) -> GcpAuthFuture<'_, SecretValue> {
         Box::pin(std::future::pending())
     }
 }
@@ -624,11 +624,11 @@ async fn a_gcs_fetch_without_a_token_retries_without_a_request() {
 struct TokenAfterOneRefusal(AtomicU32);
 
 impl GcpTokenSource for TokenAfterOneRefusal {
-    fn project_id(&self) -> GcpAuthFuture<'_, String> {
+    fn fetch_project_id(&self) -> GcpAuthFuture<'_, String> {
         Box::pin(async { Ok("model-cost-project".into()) })
     }
 
-    fn token(&self) -> GcpAuthFuture<'_, SecretValue> {
+    fn fetch_token(&self) -> GcpAuthFuture<'_, SecretValue> {
         Box::pin(async move {
             match self.0.fetch_add(1, Ordering::Relaxed) {
                 0 => Err(Error::CredentialAcquisition(ErrorDetail::Unresolved {
@@ -696,11 +696,11 @@ async fn a_gcs_token_that_never_arrives_fails_within_the_attempt_timeout() {
 struct SlowToken(Duration);
 
 impl GcpTokenSource for SlowToken {
-    fn project_id(&self) -> GcpAuthFuture<'_, String> {
+    fn fetch_project_id(&self) -> GcpAuthFuture<'_, String> {
         Box::pin(async { Ok("model-cost-project".into()) })
     }
 
-    fn token(&self) -> GcpAuthFuture<'_, SecretValue> {
+    fn fetch_token(&self) -> GcpAuthFuture<'_, SecretValue> {
         Box::pin(async move {
             tokio::time::sleep(self.0).await;
             Ok(SecretValue::new(GCS_TOKEN))

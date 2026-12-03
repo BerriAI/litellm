@@ -161,7 +161,7 @@ pub fn check_admin_route(route: &str, settings: &JwtSettings) -> Result<(), Rbac
     }
     Err(RbacDenial::AdminRoute {
         route: route.to_owned(),
-        allowed: allowed.expanded(),
+        allowed: allowed.actual_routes(),
     })
 }
 

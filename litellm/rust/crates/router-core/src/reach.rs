@@ -14,11 +14,11 @@ use litellm_router_types::RoutingStrategy;
 use crate::{
     Router,
     config::RouterDynamicConfig,
-    fallback::{FallbackTarget, Fallbacks},
+    fallback::{FallbackTarget, Fallbacks, fallback_lookup_groups},
     registry::{Deployment, DeploymentFilter, Registry, ResolveKind},
     resolve,
     settings::Settings,
-    strategy::{StrategyScope, implemented, routing_context},
+    strategy::{StrategyScope, is_implemented, routing_context},
 };
 
 /// One model group a request can be served by.
@@ -37,7 +37,7 @@ pub struct Reached {
 pub enum HostStep {
     /// `RouterHost::select` with `SelectStage::Strategy`, for the selector the scope names.
     Pick(RoutingStrategy, StrategyScope),
-    /// `RouterHost::pre_call_facts`.
+    /// `RouterHost::find_pre_call_facts`.
     PreCallFacts,
     /// `RouterCache::health_states`.
     HealthStates,
@@ -113,7 +113,7 @@ fn steps(
         group,
     );
     let pick = [
-        (!implemented(&strategy)).then_some(HostStep::Pick(strategy, scope)),
+        (!is_implemented(&strategy)).then_some(HostStep::Pick(strategy, scope)),
         settings
             .enable_pre_call_checks
             .then_some(HostStep::PreCallFacts),
@@ -305,7 +305,8 @@ impl Router {
         let mut next = 0;
         while let Some(written) = names.get(next).cloned() {
             next += 1;
-            let chains = chains(&snapshot.settings.dynamic, &[&written, name]);
+            let lookup = fallback_lookup_groups([written.as_str(), name], Some(registry));
+            let chains = chains(&snapshot.settings.dynamic, &lookup);
             let group = registry.alias_of(&written).unwrap_or(&written);
             let groups = deployment_groups(group);
             let served = !groups.is_empty();

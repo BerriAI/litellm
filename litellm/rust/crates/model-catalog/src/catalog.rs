@@ -174,7 +174,7 @@ impl Catalog {
     }
 
     /// The bundled registry, which CI validates. Rows are indexed but not lowered, so row problems are not collected
-    pub fn bundled() -> Result<Loaded<Self>, Error> {
+    pub fn parse_bundled() -> Result<Loaded<Self>, Error> {
         Self::parse_rows(BUNDLED_REGISTRY, read_trusted_row)
     }
 
@@ -332,7 +332,7 @@ impl Catalog {
             .collect()
     }
 
-    pub fn written(&self) -> impl Iterator<Item = (&str, Written<'_>)> {
+    pub fn entries_as_written(&self) -> impl Iterator<Item = (&str, Written<'_>)> {
         let mut sections = self.sections.iter().peekable();
         let mut entries = self.rows().entries.iter();
         (0..self.rows().entries.len() + self.sections.len()).map_while(move |index| match sections
@@ -351,7 +351,7 @@ impl Catalog {
         })
     }
 
-    pub fn served(&self) -> impl Iterator<Item = (&str, &Fields)> {
+    pub fn served_entries(&self) -> impl Iterator<Item = (&str, &Fields)> {
         let rows = self.rows();
         rows.entries
             .iter()
@@ -414,7 +414,7 @@ impl Catalog {
             })
             .collect();
         let removed_positions: HashSet<usize> = self
-            .written()
+            .entries_as_written()
             .enumerate()
             .filter(|(_, (key, _))| rejected.contains(*key))
             .map(|(index, _)| index)
