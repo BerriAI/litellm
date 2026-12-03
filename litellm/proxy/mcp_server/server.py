@@ -2749,20 +2749,6 @@ if MCP_AVAILABLE:
             if scope_response is not None:
                 scope[SCOPE_RESPONSE_KEY] = scope_response
 
-            if (
-                initialize_envelope is not None
-                and initialize_envelope.get("jsonrpc") == "2.0"
-                and "id" not in initialize_envelope
-            ):
-                await JSONResponse(
-                    {
-                        "jsonrpc": "2.0",
-                        "error": {"code": INVALID_REQUEST, "message": "The initialize request requires an id."},
-                    },
-                    status_code=400,
-                )(scope, receive, send)
-                return
-
             use_stateful: Final = bool(session_id or is_initialize)
             target_manager: Final = session_manager_stateful if use_stateful else session_manager_stateless
 
@@ -2902,6 +2888,19 @@ if MCP_AVAILABLE:
                         is_initialize=is_initialize,
                     )
                 ):
+                    if (
+                        initialize_envelope is not None
+                        and initialize_envelope.get("jsonrpc") == "2.0"
+                        and "id" not in initialize_envelope
+                    ):
+                        await JSONResponse(
+                            {
+                                "jsonrpc": "2.0",
+                                "error": {"code": INVALID_REQUEST, "message": "The initialize request requires an id."},
+                            },
+                            status_code=400,
+                        )(scope, receive, send)
+                        return
                     await target_manager.handle_request(scope, receive, _normalize_sdk_envelope_error(local_send))
                     if use_stateful and session_id and scope.get("method") == "DELETE":
                         _remove_stateful_session_tracking(session_id)
