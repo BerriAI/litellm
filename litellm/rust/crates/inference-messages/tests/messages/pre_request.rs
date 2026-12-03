@@ -35,12 +35,12 @@ async fn run_hooked(hooks: Arc<Hooks>, call: MessagesCall) -> Result<MessagesOut
 
 fn mocked(call: MessagesCall, mock: Map<String, Value>) -> MessagesCall {
     MessagesCall {
-        call_config: MessagesCallConfig {
+        shaping: MessagesShaping {
             settings: MessagesSettings {
                 mock_response: Some(mock),
-                ..call.call_config.settings
+                ..call.shaping.settings
             },
-            ..call.call_config
+            ..call.shaping
         },
         ..call
     }
@@ -99,12 +99,12 @@ async fn the_mock_is_read_from_the_hooked_call(
             (false, _) => call,
             (true, Some(mock)) => mocked(call, mock.clone()),
             (true, None) => MessagesCall {
-                call_config: MessagesCallConfig {
+                shaping: MessagesShaping {
                     settings: MessagesSettings {
                         mock_response: None,
-                        ..call.call_config.settings
+                        ..call.shaping.settings
                     },
-                    ..call.call_config
+                    ..call.shaping
                 },
                 ..call
             },

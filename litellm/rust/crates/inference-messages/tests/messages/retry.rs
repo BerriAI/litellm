@@ -215,16 +215,16 @@ async fn other_failures_reach_the_caller_without_a_retry(
     #[case] thinking: Value,
 ) {
     let upstream = upstream([rejection(status, message), message_response()]).await;
-    let adaptive = MessagesCallConfig {
+    let adaptive = MessagesShaping {
         capabilities: MessagesModelCapabilities {
             supports_adaptive_thinking: true,
             ..MessagesModelCapabilities::default()
         },
-        ..MessagesCallConfig::default()
+        ..MessagesShaping::default()
     };
     let host = RecordingCall::<Messages>::new(replay(
         MessagesCall {
-            call_config: adaptive,
+            shaping: adaptive,
             ..call
         },
         upstream.uri(),
@@ -252,13 +252,13 @@ fn strict_tools(
     MessagesCall {
         api_key: Some("sk-ant".into()),
         api_base: Some(api_base),
-        call_config: MessagesCallConfig {
+        shaping: MessagesShaping {
             settings: MessagesSettings {
                 drop_params,
                 drops_unsupported_params: drop_params,
                 ..MessagesSettings::default()
             },
-            ..MessagesCallConfig::default()
+            ..MessagesShaping::default()
         },
         ..with_fields(
             call,
@@ -369,12 +369,12 @@ async fn a_truthy_global_drop_params_that_is_not_true_does_not_drop_strict(call:
     let upstream = upstream([rejection(400, STRICT_REJECTION), message_response()]).await;
     let strict = strict_tools(call, upstream.uri(), false, true);
     let host = RecordingCall::<Messages>::new(MessagesCall {
-        call_config: MessagesCallConfig {
+        shaping: MessagesShaping {
             settings: MessagesSettings {
                 drops_unsupported_params: false,
-                ..strict.call_config.settings.clone()
+                ..strict.shaping.settings.clone()
             },
-            ..strict.call_config.clone()
+            ..strict.shaping.clone()
         },
         ..strict
     });

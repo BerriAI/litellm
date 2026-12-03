@@ -52,7 +52,7 @@ use litellm_secrets::source::{SecretSource, Secrets};
 use serde_json::{Map, Value};
 
 use super::{
-    Error, MessagesCall, MessagesCallConfig, WorkloadIdentity,
+    Error, MessagesCall, MessagesShaping, WorkloadIdentity,
     common_utils::{MessagesProvider, merge_messages_header_sources, string_headers},
     pricing::RequestedPricing,
     types::invalid_request,
@@ -164,7 +164,7 @@ pub(super) async fn provider_call(
         extra_headers,
         provider_specific_header,
         timeout,
-        call_config,
+        shaping,
         ..
     } = call;
 
@@ -173,7 +173,7 @@ pub(super) async fn provider_call(
         ..litellm_params
     };
     let config = provider.config();
-    let transform_context = transform_context(&call_config);
+    let transform_context = transform_context(&shaping);
     // The SDK credential chains `resolve_auth` mirrors (azure-identity, boto3) read the process
     // environment, not the call's secrets.
     let process_env = |key: &str| std::env::var(key).ok();
@@ -182,7 +182,7 @@ pub(super) async fn provider_call(
         MessagesRequest { model, ..body },
         &TransformInputs {
             provider,
-            call_config: &call_config,
+            shaping: &shaping,
             context: &transform_context,
         },
     )?;
@@ -193,7 +193,7 @@ pub(super) async fn provider_call(
         inject_stream_cost: false,
     };
     let trimmed =
-        without_additional_drop_params(effective, &call_config.settings.additional_drop_params)?;
+        without_additional_drop_params(effective, &shaping.settings.additional_drop_params)?;
 
     let auth_services = credentials.auth;
     let AuthenticatedCall {
@@ -213,7 +213,7 @@ pub(super) async fn provider_call(
             )?,
             configured_key: configured_key(
                 api_key.as_deref(),
-                call_config.settings.module_api_key.as_ref(),
+                shaping.settings.module_api_key.as_ref(),
             ),
             api_base: api_base.as_deref(),
             connection_params: &connection_params,
@@ -231,14 +231,14 @@ pub(super) async fn provider_call(
         connection_params,
         &trimmed.model,
         logged_in,
-        &call_config.vertex.supported_regions,
+        &shaping.vertex.supported_regions,
         &env_lookup,
     );
 
     let transform = BodyTransform {
         tool_custom_field: config.tool_custom_field(&trimmed.model),
-        drops_unsupported_params: call_config.settings.drops_unsupported_params,
-        drop_params: call_config.settings.drop_params,
+        drops_unsupported_params: shaping.settings.drops_unsupported_params,
+        drop_params: shaping.settings.drop_params,
     };
     let requested_output_format = trimmed.params.output_format.clone();
     let fallback = config
@@ -319,24 +319,24 @@ pub(super) async fn provider_call(
         wire,
         provider,
         signer: authenticated.signer,
-        timeout: timeout.or_else(|| call_config.settings.request_timeout()),
+        timeout: timeout.or_else(|| shaping.settings.request_timeout()),
         stream,
-        whole_sse_frames: call_config.settings.whole_sse_frames,
-        joined_reads: call_config.settings.joined_reads,
-        detached_drain: call_config.settings.detached_drain(),
+        whole_sse_frames: shaping.settings.whole_sse_frames,
+        joined_reads: shaping.settings.joined_reads,
+        detached_drain: shaping.settings.detached_drain(),
         transform_context,
         native_output_fallback,
-        ascii_response_headers: call_config.settings.ascii_response_headers,
-        unencodable_request_header: call_config.settings.unencodable_request_header,
-        ascii_request_headers: call_config.settings.ascii_request_headers,
-        connect_retry: call_config.settings.connect_retry,
+        ascii_response_headers: shaping.settings.ascii_response_headers,
+        unencodable_request_header: shaping.settings.unencodable_request_header,
+        ascii_request_headers: shaping.settings.ascii_request_headers,
+        connect_retry: shaping.settings.connect_retry,
         requested_pricing,
     })
 }
 
 struct TransformInputs<'a> {
     provider: MessagesProvider,
-    call_config: &'a MessagesCallConfig,
+    shaping: &'a MessagesShaping,
     context: &'a MessagesTransformContext,
 }
 
@@ -362,7 +362,7 @@ fn normalize(
     Ok(inputs
         .provider
         .config()
-        .shape_request(request, inputs.call_config.settings.shape_options())?)
+        .shape_request(request, inputs.shaping.settings.shape_options())?)
 }
 
 fn drop_top_level_params(
@@ -371,7 +371,7 @@ fn drop_top_level_params(
 ) -> Result<MessagesRequest, Error> {
     without_dropped_keys(
         request,
-        &top_level_paths(&inputs.call_config.settings.additional_drop_params),
+        &top_level_paths(&inputs.shaping.settings.additional_drop_params),
         inputs.provider,
         inputs.context,
     )
@@ -447,16 +447,16 @@ fn secret_lookup<'a>(
     }
 }
 
-fn transform_context(call_config: &MessagesCallConfig) -> MessagesTransformContext {
+fn transform_context(shaping: &MessagesShaping) -> MessagesTransformContext {
     MessagesTransformContext {
-        drops_unsupported_params: call_config.settings.drops_unsupported_params,
-        global_drop_params: call_config.settings.global_drop_params,
-        claude_base_model: call_config
+        drops_unsupported_params: shaping.settings.drops_unsupported_params,
+        global_drop_params: shaping.settings.global_drop_params,
+        claude_base_model: shaping
             .settings
             .base_model
             .as_deref()
             .is_some_and(is_claude_model),
-        ..MessagesTransformContext::new(call_config.capabilities, call_config.settings.drop_params)
+        ..MessagesTransformContext::new(shaping.capabilities, shaping.settings.drop_params)
     }
 }
 
@@ -769,14 +769,14 @@ mod tests {
     use serde_json::{Map, Value, json};
 
     use super::*;
-    use crate::{MessagesCallConfig, MessagesSettings, common_utils::messages_provider};
+    use crate::{MessagesSettings, MessagesShaping, common_utils::messages_provider};
     use litellm_inference::outbound::{raw_leaf_body, serialized_outbound_request};
     use litellm_inference::provider::resolve_llm_provider;
     use litellm_llms::base_llm::auth::Authenticated;
 
     #[fixture]
-    fn call_config() -> MessagesCallConfig {
-        MessagesCallConfig::default()
+    fn shaping() -> MessagesShaping {
+        MessagesShaping::default()
     }
 
     fn opus_4_6_on_bedrock() -> MessagesTransformContext {
@@ -888,7 +888,7 @@ mod tests {
         .await
     }
 
-    async fn wire_body(fields: Value, call_config: MessagesCallConfig) -> Result<Value, Error> {
+    async fn wire_body(fields: Value, shaping: MessagesShaping) -> Result<Value, Error> {
         provider_call_for(MessagesCall {
             body: body(fields),
             api_key: Some("sk-test".into()),
@@ -898,7 +898,7 @@ mod tests {
             extra_headers: None,
             provider_specific_header: None,
             timeout: None,
-            call_config,
+            shaping,
         })
         .await
         .map(|call| call.wire.body)
@@ -927,7 +927,7 @@ mod tests {
     )]
     #[tokio::test]
     async fn credentials_and_base_come_from_the_resolved_secrets(
-        call_config: MessagesCallConfig,
+        shaping: MessagesShaping,
         #[case] secrets: &[(&str, &str)],
         #[case] expected_auth: &[(&str, &str)],
         #[case] expected_url: &str,
@@ -950,7 +950,7 @@ mod tests {
                 extra_headers: None,
                 provider_specific_header: None,
                 timeout: None,
-                call_config,
+                shaping,
             },
             &lookup,
         )
@@ -970,7 +970,7 @@ mod tests {
     }
 
     fn vertex_call_requesting(
-        call_config: MessagesCallConfig,
+        shaping: MessagesShaping,
         requested: &str,
         drop_params: bool,
     ) -> MessagesCall {
@@ -988,12 +988,12 @@ mod tests {
             ])),
             provider_specific_header: None,
             timeout: None,
-            call_config: MessagesCallConfig {
+            shaping: MessagesShaping {
                 settings: MessagesSettings {
                     drop_params,
-                    ..call_config.settings
+                    ..shaping.settings
                 },
-                ..call_config
+                ..shaping
             },
         }
     }
@@ -1008,13 +1008,13 @@ mod tests {
     #[case::unknown_under_drop_params("latest", true, "vertex-2023-10-16")]
     #[tokio::test]
     async fn vertex_gets_the_requested_version_in_the_body_alone(
-        call_config: MessagesCallConfig,
+        shaping: MessagesShaping,
         #[case] requested: &str,
         #[case] drop_params: bool,
         #[case] body_version: &str,
     ) {
         let call = provider_call_with_secrets(
-            vertex_call_requesting(call_config, requested, drop_params),
+            vertex_call_requesting(shaping, requested, drop_params),
             &vertex_project,
         )
         .await
@@ -1035,9 +1035,9 @@ mod tests {
     #[rstest]
     #[tokio::test]
     async fn vertex_sends_the_google_token_beside_a_caller_bearer_and_only_vertex_betas(
-        call_config: MessagesCallConfig,
+        shaping: MessagesShaping,
     ) {
-        let call = vertex_call_requesting(call_config, "2023-06-01", false);
+        let call = vertex_call_requesting(shaping, "2023-06-01", false);
         let call = MessagesCall {
             extra_headers: call.extra_headers.map(|headers| {
                 headers
@@ -1076,12 +1076,10 @@ mod tests {
 
     #[rstest]
     #[tokio::test]
-    async fn vertex_refuses_an_unsupported_version_without_drop_params(
-        call_config: MessagesCallConfig,
-    ) {
+    async fn vertex_refuses_an_unsupported_version_without_drop_params(shaping: MessagesShaping) {
         assert!(matches!(
             provider_call_with_secrets(
-                vertex_call_requesting(call_config, "latest", false),
+                vertex_call_requesting(shaping, "latest", false),
                 &vertex_project
             )
             .await,
@@ -1092,7 +1090,7 @@ mod tests {
     }
 
     fn call_requesting_version(
-        call_config: MessagesCallConfig,
+        shaping: MessagesShaping,
         provider: &str,
         api_base: Option<&str>,
         version: &str,
@@ -1112,12 +1110,12 @@ mod tests {
             )])),
             provider_specific_header: None,
             timeout: None,
-            call_config: MessagesCallConfig {
+            shaping: MessagesShaping {
                 settings: MessagesSettings {
                     drop_params,
-                    ..call_config.settings
+                    ..shaping.settings
                 },
-                ..call_config
+                ..shaping
             },
         }
     }
@@ -1144,18 +1142,14 @@ mod tests {
     )]
     #[tokio::test]
     async fn temperature_reaches_the_wire_only_under_an_api_version_that_has_it(
-        call_config: MessagesCallConfig,
+        shaping: MessagesShaping,
         #[case] provider: &str,
         #[case] api_base: Option<&str>,
         #[case] version: &str,
         #[case] temperature: Option<Value>,
     ) {
         let call = provider_call_for(call_requesting_version(
-            call_config,
-            provider,
-            api_base,
-            version,
-            true,
+            shaping, provider, api_base, version, true,
         ))
         .await
         .unwrap();
@@ -1168,7 +1162,7 @@ mod tests {
     #[case::base_url_env(None, &[("ANTHROPIC_BASE_URL", "https://api.deepseek.com/anthropic")])]
     #[tokio::test]
     async fn a_third_party_anthropic_api_receives_temperature_under_2026_10_21(
-        call_config: MessagesCallConfig,
+        shaping: MessagesShaping,
         #[case] api_base: Option<&str>,
         #[case] secrets: &[(&str, &str)],
         #[values(false, true)] drop_params: bool,
@@ -1180,13 +1174,7 @@ mod tests {
                 .map(|(_, value)| value.to_string())
         };
         let call = provider_call_with_secrets(
-            call_requesting_version(
-                call_config,
-                "anthropic",
-                api_base,
-                "2026-10-21",
-                drop_params,
-            ),
+            call_requesting_version(shaping, "anthropic", api_base, "2026-10-21", drop_params),
             &lookup,
         )
         .await
@@ -1203,11 +1191,11 @@ mod tests {
     #[rstest]
     #[tokio::test]
     async fn an_api_version_without_sampling_params_refuses_them_before_the_provider_call(
-        call_config: MessagesCallConfig,
+        shaping: MessagesShaping,
     ) {
         let Err(Error::Llm(litellm_llms::Error::InvalidRequest(detail))) =
             provider_call_for(call_requesting_version(
-                call_config,
+                shaping,
                 "anthropic",
                 Some("https://api.anthropic.com"),
                 "2026-10-21",
@@ -1229,7 +1217,7 @@ mod tests {
     #[rstest]
     #[tokio::test]
     async fn missing_credentials_are_reported_before_the_request_is_transformed(
-        call_config: MessagesCallConfig,
+        shaping: MessagesShaping,
     ) {
         let result = provider_call_for(MessagesCall {
             body: body(
@@ -1242,7 +1230,7 @@ mod tests {
             extra_headers: None,
             provider_specific_header: None,
             timeout: None,
-            call_config,
+            shaping,
         })
         .await;
         let Err(error) = result else {
@@ -1293,7 +1281,7 @@ mod tests {
     }
 
     fn federated_call(
-        call_config: MessagesCallConfig,
+        shaping: MessagesShaping,
         api_key: Option<&str>,
         extra_headers: Option<Value>,
     ) -> MessagesCall {
@@ -1314,7 +1302,7 @@ mod tests {
             extra_headers: extra_headers.map(|headers| serde_json::from_value(headers).unwrap()),
             provider_specific_header: None,
             timeout: None,
-            call_config,
+            shaping,
         }
     }
 
@@ -1335,13 +1323,13 @@ mod tests {
     )]
     #[tokio::test]
     async fn a_minted_federation_token_is_sent_as_an_oauth_bearer(
-        call_config: MessagesCallConfig,
+        shaping: MessagesShaping,
         #[case] extra_headers: Option<Value>,
         #[case] expected: &[(&str, &str)],
     ) {
         let identity = ScriptedIdentity::new(Ok(Some("sk-ant-oat01-minted")));
         let call = provider_call_federating(
-            federated_call(call_config, None, extra_headers),
+            federated_call(shaping, None, extra_headers),
             &|_: &str| None,
             Some(&identity),
         )
@@ -1375,14 +1363,14 @@ mod tests {
     )]
     #[tokio::test]
     async fn a_configured_credential_is_never_federated(
-        call_config: MessagesCallConfig,
+        shaping: MessagesShaping,
         #[case] api_key: Option<&str>,
         #[case] extra_headers: Option<Value>,
         #[case] expected: &[(&str, &str)],
     ) {
         let identity = ScriptedIdentity::new(Ok(Some("sk-ant-oat01-minted")));
         let call = provider_call_federating(
-            federated_call(call_config, api_key, extra_headers),
+            federated_call(shaping, api_key, extra_headers),
             &|_: &str| None,
             Some(&identity),
         )
@@ -1402,13 +1390,13 @@ mod tests {
     #[case::minting_failed(Err(()), false)]
     #[tokio::test]
     async fn an_unminted_federation_token_fails_the_call(
-        call_config: MessagesCallConfig,
+        shaping: MessagesShaping,
         #[case] minted: Result<Option<&'static str>, ()>,
         #[case] missing_credential: bool,
     ) {
         let identity = ScriptedIdentity::new(minted);
         let Err(error) = provider_call_federating(
-            federated_call(call_config, None, None),
+            federated_call(shaping, None, None),
             &|_: &str| None,
             Some(&identity),
         )
@@ -1436,7 +1424,7 @@ mod tests {
     #[case::zero_setting_ignored(None, Some(0.0), None)]
     #[tokio::test]
     async fn timeout_falls_back_to_the_configured_request_timeout(
-        call_config: MessagesCallConfig,
+        shaping: MessagesShaping,
         #[case] call_timeout: Option<Duration>,
         #[case] request_timeout: Option<f64>,
         #[case] expected: Option<Duration>,
@@ -1450,9 +1438,9 @@ mod tests {
             extra_headers: None,
             provider_specific_header: None,
             timeout: call_timeout,
-            call_config: MessagesCallConfig {
-                settings: MessagesSettings { request_timeout, ..call_config.settings },
-                ..call_config
+            shaping: MessagesShaping {
+                settings: MessagesSettings { request_timeout, ..shaping.settings },
+                ..shaping
             },
         })
         .await
@@ -1501,7 +1489,7 @@ mod tests {
     )]
     #[tokio::test]
     async fn wire_body_drops_configured_paths(
-        call_config: MessagesCallConfig,
+        shaping: MessagesShaping,
         #[case] fields: Value,
         #[case] additional_drop_params: &[&str],
         #[case] expected_fields: Value,
@@ -1523,18 +1511,18 @@ mod tests {
                 .collect(),
             )
         };
-        let call_config = MessagesCallConfig {
+        let shaping = MessagesShaping {
             settings: MessagesSettings {
                 additional_drop_params: additional_drop_params
                     .iter()
                     .map(ToString::to_string)
                     .collect(),
-                ..call_config.settings
+                ..shaping.settings
             },
-            ..call_config
+            ..shaping
         };
         assert_eq!(
-            wire_body(with_messages(fields), call_config).await,
+            wire_body(with_messages(fields), shaping).await,
             Ok(with_messages(expected_fields))
         );
     }
@@ -1557,7 +1545,7 @@ mod tests {
     )]
     #[tokio::test]
     async fn provider_specific_headers_follow_the_resolved_provider(
-        call_config: MessagesCallConfig,
+        shaping: MessagesShaping,
         #[case] model: &str,
         #[case] custom_llm_provider: Option<&str>,
         #[case] expected: &[(&str, &str)],
@@ -1578,7 +1566,7 @@ mod tests {
             extra_headers: Some(Map::from_iter([("x-priority".into(), json!("extra"))])),
             provider_specific_header: Some(configured),
             timeout: None,
-            call_config,
+            shaping,
         })
         .await
         .unwrap();
@@ -1594,7 +1582,7 @@ mod tests {
 
     #[rstest]
     #[tokio::test]
-    async fn wire_body_carries_the_provider_stripped_model(call_config: MessagesCallConfig) {
+    async fn wire_body_carries_the_provider_stripped_model(shaping: MessagesShaping) {
         assert_eq!(
             wire_body(
                 json!({
@@ -1602,7 +1590,7 @@ mod tests {
                     "messages": [{"role": "user", "content": "hi"}],
                     "max_tokens": 16
                 }),
-                call_config,
+                shaping,
             )
             .await,
             Ok(json!({
@@ -1615,16 +1603,14 @@ mod tests {
 
     #[rstest]
     #[tokio::test]
-    async fn dropped_thinking_display_is_not_restored_by_auto_summary(
-        call_config: MessagesCallConfig,
-    ) {
-        let call_config = MessagesCallConfig {
+    async fn dropped_thinking_display_is_not_restored_by_auto_summary(shaping: MessagesShaping) {
+        let shaping = MessagesShaping {
             settings: MessagesSettings {
                 reasoning_auto_summary: true,
                 additional_drop_params: vec!["thinking.display".to_string()],
-                ..call_config.settings
+                ..shaping.settings
             },
-            ..call_config
+            ..shaping
         };
         assert_eq!(
             wire_body(
@@ -1634,7 +1620,7 @@ mod tests {
                     "max_tokens": 4096,
                     "thinking": {"type": "enabled", "budget_tokens": 2048}
                 }),
-                call_config,
+                shaping,
             )
             .await,
             Ok(json!({
@@ -1649,14 +1635,14 @@ mod tests {
     #[rstest]
     #[tokio::test]
     async fn dropping_an_invalid_metadata_user_id_does_not_skip_its_validation(
-        call_config: MessagesCallConfig,
+        shaping: MessagesShaping,
     ) {
-        let call_config = MessagesCallConfig {
+        let shaping = MessagesShaping {
             settings: MessagesSettings {
                 additional_drop_params: vec!["metadata.user_id".to_string()],
-                ..call_config.settings
+                ..shaping.settings
             },
-            ..call_config
+            ..shaping
         };
         let error = wire_body(
             json!({
@@ -1665,7 +1651,7 @@ mod tests {
                 "max_tokens": 16,
                 "metadata": {"user_id": 123}
             }),
-            call_config,
+            shaping,
         )
         .await
         .unwrap_err();
@@ -1674,9 +1660,7 @@ mod tests {
 
     #[rstest]
     #[tokio::test]
-    async fn drop_paths_overlapping_past_the_cap_are_a_request_error(
-        call_config: MessagesCallConfig,
-    ) {
+    async fn drop_paths_overlapping_past_the_cap_are_a_request_error(shaping: MessagesShaping) {
         let depth = 7;
         let additional_drop_params = (0..1usize << depth)
             .map(|combo| {
@@ -1692,12 +1676,12 @@ mod tests {
                 format!("tools[0].input_schema.x{steps}[*].drop")
             })
             .collect();
-        let call_config = MessagesCallConfig {
+        let shaping = MessagesShaping {
             settings: MessagesSettings {
                 additional_drop_params,
-                ..call_config.settings
+                ..shaping.settings
             },
-            ..call_config
+            ..shaping
         };
         let nested = (0..depth).fold(json!([{"drop": 1}]), |inner, _| json!([inner]));
         assert_eq!(
@@ -1708,7 +1692,7 @@ mod tests {
                     "max_tokens": 16,
                     "tools": [{"name": "t", "input_schema": {"type": "object", "x": nested}}]
                 }),
-                call_config,
+                shaping,
             )
             .await,
             Err(Error::invalid_request(
@@ -1722,7 +1706,7 @@ mod tests {
 
     #[rstest]
     #[tokio::test]
-    async fn wire_body_rejects_invalid_metadata_before_the_call(call_config: MessagesCallConfig) {
+    async fn wire_body_rejects_invalid_metadata_before_the_call(shaping: MessagesShaping) {
         assert_eq!(
             wire_body(
                 json!({
@@ -1731,7 +1715,7 @@ mod tests {
                     "max_tokens": 16,
                     "metadata": {"user_id": 123}
                 }),
-                call_config,
+                shaping,
             )
             .await,
             Err(Error::invalid_request(
@@ -1765,7 +1749,7 @@ mod tests {
     )]
     #[tokio::test]
     async fn explicit_endpoint_region_is_used_by_the_signer(
-        call_config: MessagesCallConfig,
+        shaping: MessagesShaping,
         #[case] model: &str,
         #[case] base: &str,
         #[case] path: &str,
@@ -1785,7 +1769,7 @@ mod tests {
             extra_headers: None,
             provider_specific_header: None,
             timeout: None,
-            call_config,
+            shaping,
         }, &|name: &str| match name {
             "AWS_REGION_NAME" => Some("us-east-1".into()),
             "ANTHROPIC_AWS_WORKSPACE_ID" => Some("workspace".into()),
@@ -1906,7 +1890,7 @@ mod tests {
                 extra_headers: None,
                 provider_specific_header: None,
                 timeout: None,
-                call_config: MessagesCallConfig::default(),
+                shaping: MessagesShaping::default(),
             },
             &|name: &str| (name == "AWS_BEARER_TOKEN_BEDROCK").then(|| "env-token".into()),
         )

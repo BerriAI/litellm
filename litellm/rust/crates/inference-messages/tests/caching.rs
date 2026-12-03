@@ -211,7 +211,7 @@ async fn messages_cache_identity_follows_resolved_configuration_and_request_call
         let cache = ScopedCache::new(cache.clone(), CacheScope::Shared);
         support::messages_route(secrets.clone()).with_cache(cache).execute(MessagesCall {
             body: serde_json::from_value(json!({"model":"anthropic/cache-test-model","messages":[{"role":"user","content":"hello"}],"max_tokens":32})).unwrap(),
-            api_key:None,api_base:None,custom_llm_provider:None,litellm_params:Default::default(),extra_headers:None,provider_specific_header:None,timeout:None,call_config:Default::default(),
+            api_key:None,api_base:None,custom_llm_provider:None,litellm_params:Default::default(),extra_headers:None,provider_specific_header:None,timeout:None,shaping:Default::default(),
         }, &hooks, None).await.unwrap();
     }
     assert_eq!(hooks.calls.load(Ordering::SeqCst), 4);
@@ -271,7 +271,7 @@ async fn provider_reported_cost_is_delivered_once_and_never_charged_for_a_cache_
         body: serde_json::from_value(json!({"model": "native-test", "messages": [{"role": "user", "content": "hi"}], "max_tokens": 16})).unwrap(),
         api_key: Some("eden-key".into()), api_base: Some(upstream.uri()), custom_llm_provider: Some("edenai".into()),
         litellm_params: Default::default(), extra_headers: None, provider_specific_header: None,
-        timeout: None, call_config: Default::default(),
+        timeout: None, shaping: Default::default(),
     }
     };
     let first = route.execute(request(), &hooks, None).await.unwrap();
@@ -363,7 +363,7 @@ async fn a_caller_keyed_hit_is_served_before_the_request_is_built_or_intercepted
         body: serde_json::from_value(json!({"model": "native-test", "messages": [{"role": "user", "content": "hi"}], "max_tokens": 16})).unwrap(),
         api_key: api_key.map(Into::into), api_base: Some(upstream.uri()), custom_llm_provider: Some("anthropic".into()),
         litellm_params: Default::default(), extra_headers: None, provider_specific_header: None,
-        timeout: None, call_config: Default::default(),
+        timeout: None, shaping: Default::default(),
     }
     };
     let first = route
@@ -397,7 +397,7 @@ async fn a_mock_is_stored_under_the_caller_key_only_when_unstreamed(
     #[case] stored: bool,
 ) {
     use litellm_inference_messages::{
-        MessagesBody, MessagesCall, MessagesCallConfig, MessagesCallResponse, MessagesSettings,
+        MessagesBody, MessagesCall, MessagesCallResponse, MessagesSettings, MessagesShaping,
     };
 
     let mock = json!({"id": "msg_mock", "type": "message", "role": "assistant", "model": "native-test",
@@ -413,7 +413,7 @@ async fn a_mock_is_stored_under_the_caller_key_only_when_unstreamed(
         api_key: Some("key".into()), api_base: Some(upstream.uri()), custom_llm_provider: Some("anthropic".into()),
         litellm_params: Default::default(), extra_headers: None, provider_specific_header: None,
         timeout: None,
-        call_config: MessagesCallConfig {
+        shaping: MessagesShaping {
             settings: MessagesSettings {
                 mock_response: serde_json::from_value(mock.clone()).unwrap(),
                 ..Default::default()
@@ -475,7 +475,7 @@ async fn a_stream_fills_the_cache_only_once_it_is_read_to_its_end(
         extra_headers: None,
         provider_specific_header: None,
         timeout: None,
-        call_config: Default::default(),
+        shaping: Default::default(),
     }
     };
     let MessagesCallResponse::Stream { chunks, .. } =
