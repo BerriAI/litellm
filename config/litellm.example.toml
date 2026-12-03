@@ -737,6 +737,20 @@ default_timeout = "10s"
 # (30 seconds to 24 hours).
 # sync_interval = "5m"
 
+[smart_routing]
+# How long the semantic router waits for the one embedding of a question before it routes to the
+# profile's default target (1 to 60 seconds).
+# semantic_query_timeout = "3s"
+# How long a profile whose utterance vectors are not computed yet is left alone before the store
+# is asked again (1 second to 1 hour).
+# embeddings_pending_recheck = "15s"
+# How long the adaptive router keeps the cells it read for a profile before it reads them again
+# (1 second to 1 hour; instances flush their updates every 10 seconds).
+# adaptive_cells_refresh = "10s"
+# How long the session state of the adaptive and complexity routers is kept after its last use
+# (1 minute to 30 days).
+# session_state_ttl = "24h"
+
 # Facts about this deployment that the console shows (`GET /admin/v1/system/egress-ips`).
 [system]
 # The addresses outbound traffic leaves from, for customers who allow-list them.

@@ -1829,3 +1829,116 @@ pub(crate) async fn code_exec_runner(
         runner_client(settings, resolver, Arc::new(NoStdioSpecs)).await?,
     )))
 }
+
+/// What the smart routing of the pipeline is assembled from.
+pub(crate) struct SmartRoutingParts<'a> {
+    pub(crate) cfg: &'a BootstrapConfig,
+    pub(crate) pools: &'a PgPools,
+    pub(crate) redis: litellm_infra_redis::RedisClient,
+    pub(crate) keys: litellm_infra_redis::KeySpace,
+    /// Embeds through the pipeline the routing is part of, so it is bound after construction.
+    pub(crate) embedder:
+        litellm_app::plugins::runtime::Late<dyn litellm_app::router::smart::Embedder>,
+    /// Asks the classifier models through the same pipeline, bound after construction.
+    pub(crate) classifier: litellm_app::plugins::runtime::Late<
+        dyn litellm_app::router::smart::complexity::classifier::ClassifierCaller,
+    >,
+    /// Health of the deployments, read by the complexity placement rules.
+    pub(crate) health: Arc<litellm_app::router::health::HealthView>,
+    /// Counts the prompt for the context-window placement.
+    pub(crate) tokenizer: Option<Arc<dyn litellm_ports::tokenizer::Tokenizer>>,
+    /// Seals the `user_turn` session state under the team key.
+    pub(crate) sealer: Arc<dyn litellm_ports::blob::ChunkSealer>,
+    pub(crate) snapshot: litellm_app::config::SnapshotHandle,
+    pub(crate) retention: litellm_app::cache::retention::RetentionDefaults,
+}
+
+/// Step 0 of the pipeline (design §8.24.1): one strategy per profile kind. With
+/// `[routing] smart_enabled = false` every router group is unavailable.
+pub(crate) fn smart_routing(
+    parts: SmartRoutingParts<'_>,
+) -> Arc<dyn litellm_app::router::smart::hook::SmartRouting> {
+    use litellm_app::cache::retention::SnapshotRetention;
+    use litellm_app::router::smart::adaptive::AdaptiveStrategy;
+    use litellm_app::router::smart::complexity::ComplexityStrategy;
+    use litellm_app::router::smart::complexity::classifier::Classifiers;
+    use litellm_app::router::smart::complexity::facts::RouteEnv;
+    use litellm_app::router::smart::complexity::session::SessionStates;
+    use litellm_app::router::smart::hook::{NoSmartRouting, SmartRuntime, SmartStrategy};
+    use litellm_app::router::smart::quality::QualityStrategy;
+    use litellm_app::router::smart::semantic::{SemanticRouter, SemanticStrategy};
+    use litellm_domain::smart_routing::profile::RouterKind;
+    let SmartRoutingParts {
+        cfg,
+        pools,
+        redis,
+        keys,
+        embedder,
+        classifier,
+        health,
+        tokenizer,
+        sealer,
+        snapshot,
+        retention,
+    } = parts;
+    if !cfg.routing.smart_enabled {
+        return Arc::new(NoSmartRouting);
+    }
+    let mut strategies: std::collections::BTreeMap<RouterKind, Arc<dyn SmartStrategy>> =
+        std::collections::BTreeMap::new();
+    let keyword_embedder: Arc<dyn litellm_app::router::smart::Embedder> =
+        Arc::new(embedder.clone());
+    strategies.insert(
+        RouterKind::Semantic,
+        Arc::new(SemanticStrategy::new(
+            SemanticRouter::new(
+                litellm_infra_postgres::router_embeddings::PgRouterEmbeddings::new(pools),
+                embedder,
+                cfg.smart_routing.embeddings_pending_recheck,
+            ),
+            cfg.smart_routing.semantic_query_timeout,
+        )),
+    );
+    let adaptive = Arc::new(AdaptiveStrategy::new(
+        litellm_infra_postgres::adaptive::PgAdaptiveStore::new(pools),
+        cfg.smart_routing.adaptive_cells_refresh,
+    ));
+    strategies.insert(
+        RouterKind::Adaptive,
+        Arc::clone(&adaptive) as Arc<dyn SmartStrategy>,
+    );
+    let classifiers = Classifiers::new(
+        Arc::new(classifier),
+        Arc::new(litellm_infra_redis::RedisSmartBreaker::new(
+            redis.clone(),
+            keys.clone(),
+        )),
+    );
+    strategies.insert(
+        RouterKind::Complexity,
+        Arc::new(
+            ComplexityStrategy::new()
+                .with_classifiers(classifiers)
+                .with_env(RouteEnv { health, tokenizer })
+                .with_sessions(SessionStates::new(
+                    Arc::new(litellm_infra_redis::RedisSmartSession::new(
+                        redis.clone(),
+                        keys.clone(),
+                    )),
+                    sealer,
+                    Arc::new(SnapshotRetention::new(snapshot, retention)),
+                ))
+                .with_adaptive(adaptive)
+                .with_semantic_keywords(keyword_embedder, cfg.smart_routing.semantic_query_timeout),
+        ),
+    );
+    match QualityStrategy::new() {
+        Ok(strategy) => {
+            strategies.insert(RouterKind::Quality, Arc::new(strategy));
+        }
+        Err(error) => tracing::error!(%error, "the quality router scorer does not build"),
+    }
+    Arc::new(SmartRuntime::new(strategies).with_affinity(Arc::new(
+        litellm_infra_redis::RedisSmartAffinity::new(redis, keys),
+    )))
+}

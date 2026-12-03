@@ -1961,7 +1961,7 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
                     total = sum_usage(&total, &usage);
                     let pricing = self.pricing(f, part.event_at, deployment, captured);
                     let detail = llm_detail(
-                        f.requested.group,
+                        f.requested_group_id(),
                         target.group,
                         deployment.id,
                         &deployment.provider,
@@ -1978,7 +1978,7 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
                     let proven_zero = self.proven_zero(deployment, captured);
                     let pricing = self.pricing(f, part.event_at, deployment, captured);
                     let detail = llm_detail(
-                        f.requested.group,
+                        f.requested_group_id(),
                         target.group,
                         deployment.id,
                         &deployment.provider,
@@ -2087,7 +2087,7 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
         let pricing = self.pricing(f, admitted.event_at, deployment, captured);
         let detail = |usage: Usage| {
             llm_detail(
-                f.requested.group,
+                f.requested_group_id(),
                 target.group,
                 deployment.id,
                 &deployment.provider,

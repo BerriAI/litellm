@@ -1,0 +1,238 @@
+//! The complexity router with the local heuristic classifier in the call pipeline (design
+//! §8.24.3): the tier of the newest user text picks the tier's target, and a tier whose target the
+//! caller may not use goes to the profile's fallback tier.
+
+use std::collections::BTreeMap;
+use std::sync::Arc;
+
+use litellm_app::router::smart::complexity::ComplexityStrategy;
+use litellm_app::router::smart::hook::{SmartRuntime, SmartStrategy};
+use litellm_domain::admission::models::ModelGroupKind;
+use litellm_domain::smart_routing::profile::RouterKind;
+use litellm_test_suite::tenant::GroupPolicy;
+use serde_json::{Value, json};
+
+use super::rig::{Rig, STUB, chat, closed_base};
+use super::success::PRICED_MODEL;
+use crate::app::admission::e2e::Setup;
+use crate::support::bounded;
+
+async fn open(case: &str, profile: Value, granted: &[(&str, bool)]) -> Rig {
+    let rig = Rig::open(case, Setup::default()).await;
+    for (name, granted) in granted {
+        let group = rig
+            .group_granted(
+                name,
+                ModelGroupKind::Exact,
+                GroupPolicy::default(),
+                *granted,
+            )
+            .await;
+        rig.deployment(group, STUB, closed_base(), PRICED_MODEL)
+            .await;
+    }
+    rig.smart_router_group_of("auto", "complexity", profile)
+        .await;
+    rig.publish().await;
+    rig.smart.set(Arc::new(SmartRuntime::new(BTreeMap::from([(
+        RouterKind::Complexity,
+        Arc::new(ComplexityStrategy::new()) as Arc<dyn SmartStrategy>,
+    )]))));
+    rig
+}
+
+async fn decision(rig: &Rig) -> Value {
+    sqlx::query!(
+        r#"SELECT routing_decision AS "decision!" FROM spend_events
+           WHERE kind = 'usage' AND origin = 'user'"#
+    )
+    .fetch_one(&rig.stack.fx.h.pool)
+    .await
+    .unwrap()
+    .decision
+}
+
+fn hello() -> Value {
+    json!({ "model": "auto", "messages": [{ "role": "user", "content": "hello" }] })
+}
+
+#[tokio::test]
+async fn a_short_greeting_is_simple_and_goes_to_the_simple_tier_target() {
+    bounded(async {
+        let rig = open(
+            "inf_complexity_simple",
+            json!({"tiers": {
+                "SIMPLE": "cheap", "MEDIUM": "mid", "COMPLEX": "mid", "REASONING": "mid"
+            }}),
+            &[("cheap", true), ("mid", true)],
+        )
+        .await;
+
+        let response = rig.call(hello(), &[]).await.unwrap();
+
+        assert_eq!(response.headers.model_group, "cheap");
+        let decided = decision(&rig).await;
+        assert_eq!(decided["cause"], "heuristic_scorer");
+        assert_eq!(decided["tier"], "SIMPLE");
+        assert_eq!(decided["router_type"], "complexity");
+        rig.close().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_tier_target_the_caller_may_not_use_goes_to_the_fallback_tier() {
+    bounded(async {
+        let rig = open(
+            "inf_complexity_fallback_tier",
+            json!({
+                "tiers": {
+                    "SIMPLE": "locked", "MEDIUM": "mid", "COMPLEX": "mid", "REASONING": "mid"
+                },
+                "fallback_tier": "MEDIUM"
+            }),
+            &[("locked", false), ("mid", true)],
+        )
+        .await;
+
+        let response = rig.call(hello(), &[]).await.unwrap();
+
+        assert_eq!(response.headers.model_group, "mid");
+        assert_eq!(decision(&rig).await["tier"], "MEDIUM");
+        rig.close().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_pool_tier_serves_from_its_first_model_the_caller_may_use() {
+    bounded(async {
+        let rig = open(
+            "inf_complexity_pool",
+            json!({"tiers": {
+                "SIMPLE": ["locked", "second"], "MEDIUM": "second",
+                "COMPLEX": "second", "REASONING": "second"
+            }}),
+            &[("locked", false), ("second", true)],
+        )
+        .await;
+
+        let response = rig.call(hello(), &[]).await.unwrap();
+
+        assert_eq!(response.headers.model_group, "second");
+        rig.close().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_model_classifier_profile_on_a_strategy_without_classifier_calls_is_unavailable() {
+    bounded(async {
+        let rig = open(
+            "inf_complexity_other_classifier",
+            json!({
+                "tiers": {
+                    "SIMPLE": "cheap", "MEDIUM": "cheap", "COMPLEX": "cheap", "REASONING": "cheap"
+                },
+                "classifier_type": "llm",
+                "classifier_llm_config": { "model": "cheap" }
+            }),
+            &[("cheap", true)],
+        )
+        .await;
+
+        let outcome = rig.call(hello(), &[]).await;
+
+        assert!(outcome.is_err(), "{outcome:?}");
+        rig.close().await;
+    })
+    .await;
+}
+
+const FOUR_TIERS_SPLIT: &str = r#"{
+    "SIMPLE": "cheap", "MEDIUM": "cheap", "COMPLEX": "cheap", "REASONING": "strong"
+}"#;
+
+fn split_tiers() -> Value {
+    serde_json::from_str(FOUR_TIERS_SPLIT).unwrap()
+}
+
+#[tokio::test]
+async fn a_keyword_tier_rule_forces_its_tier_before_the_scorer_is_asked() {
+    bounded(async {
+        let rig = open(
+            "inf_complexity_keyword_rule",
+            json!({
+                "tiers": split_tiers(),
+                "keyword_tier_rules": [{ "keywords": ["audit-trail"], "tier": "REASONING" }]
+            }),
+            &[("cheap", true), ("strong", true)],
+        )
+        .await;
+        let body = json!({
+            "model": "auto",
+            "messages": [{ "role": "user", "content": "audit-trail hello" }]
+        });
+
+        let response = rig.call(body, &[]).await.unwrap();
+
+        assert_eq!(response.headers.model_group, "strong");
+        let decided = decision(&rig).await;
+        assert_eq!(decided["cause"], "literal_keyword_match");
+        assert_eq!(decided["tier"], "REASONING");
+        rig.close().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_housekeeping_ask_goes_to_the_cheapest_configured_tier() {
+    bounded(async {
+        let rig = open(
+            "inf_complexity_housekeeping",
+            json!({
+                "tiers": split_tiers(),
+                "route_housekeeping_to_cheapest_tier": true,
+                "housekeeping_patterns": ["generate-title"],
+                "keyword_tier_rules": [{ "keywords": ["never-matches-here"], "tier": "REASONING" }]
+            }),
+            &[("cheap", true), ("strong", true)],
+        )
+        .await;
+        let body = json!({
+            "model": "auto",
+            "messages": [{ "role": "user", "content": "generate-title for this chat" }]
+        });
+
+        let response = rig.call(body, &[]).await.unwrap();
+
+        assert_eq!(response.headers.model_group, "cheap");
+        assert_eq!(decision(&rig).await["cause"], "housekeeping");
+        rig.close().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn the_plan_mode_floor_raises_the_tier_when_nothing_outranks_it() {
+    bounded(async {
+        let rig = open(
+            "inf_complexity_plan_floor",
+            json!({
+                "tiers": split_tiers(),
+                "plan_mode_min_tier": "REASONING"
+            }),
+            &[("cheap", true), ("strong", true)],
+        )
+        .await;
+        let mut body = hello();
+        body["tools"] = json!([{ "type": "function", "function": { "name": "exit_plan_mode" } }]);
+
+        let response = rig.call(body, &[]).await.unwrap();
+
+        assert_eq!(response.headers.model_group, "strong");
+        assert_eq!(decision(&rig).await["cause"], "plan_mode");
+        rig.close().await;
+    })
+    .await;
+}

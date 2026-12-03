@@ -862,7 +862,12 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
         let value =
             serde_json::to_value(&req).map_err(|_| AppError::Internal("request encoding"))?;
         let frozen = super::pipeline::frozen_request::<E>(&req, &value, input, f.frozen.priced_at);
-        let rows = crate::router::group_deployments(&f.snapshot, &f.principal, f.requested.group);
+        let rows = crate::router::smart::hook::bound_rows(
+            &f.snapshot,
+            &f.principal,
+            f.requested.group,
+            f.smart.as_ref(),
+        );
         let super::pipeline::Bound { bound, unboundable } = self.bound_over(
             &f.snapshot,
             &frozen,

@@ -16,6 +16,7 @@ mod p5_oauth_tokens;
 mod sandbox_cache;
 mod session_summary;
 mod sessions;
+mod smart_affinity;
 mod smart_breaker;
 
 mod budget_window;

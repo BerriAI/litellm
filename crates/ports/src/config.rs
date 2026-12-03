@@ -218,6 +218,9 @@ pub struct ModelGroupRow {
     pub kind: ModelGroupKind,
     /// Set exactly for a smart router group (§8.24.1).
     pub router_profile_id: Option<RouterProfileId>,
+    /// What the group declares for the quality and adaptive routers; `None` when it declares
+    /// nothing or the stored document does not decode.
+    pub routing_preferences: Option<litellm_domain::smart_routing::quality::GroupPreferences>,
     /// `None`: the stored settings do not decode, and the group is an unavailable placeholder
     /// that still owns its name, so resolution answers 503 instead of falling through (E-T9-1).
     pub settings: Option<GroupSettings>,

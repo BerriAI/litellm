@@ -240,7 +240,7 @@ impl<T: ?Sized> Late<T> {
         }
     }
 
-    fn get(&self) -> Option<&Arc<T>> {
+    pub(crate) fn get(&self) -> Option<&Arc<T>> {
         self.0.get()
     }
 }

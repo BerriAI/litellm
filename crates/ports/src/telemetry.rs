@@ -361,6 +361,10 @@ pub trait ServiceMetrics: Send + Sync {
 
     /// The policies of a request were collected (`litellm_policy_resolution_total{outcome}`).
     fn policy_resolution(&self, _outcome: PolicyResolutionOutcome) {}
+
+    /// A smart router decided (`litellm_smart_route_total{router_type,cause}`); both labels come
+    /// from closed sets (`RouterKind::name`, `Cause::name`), never from tenant text.
+    fn smart_route(&self, _router_type: &'static str, _cause: &'static str) {}
 }
 
 /// Discards every sample: the [`ServiceMetrics`] of a process whose registry does not yet

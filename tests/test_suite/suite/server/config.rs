@@ -636,6 +636,45 @@ async fn smart_router_retention_is_at_least_one_day_and_the_marker_retention_cov
     );
 }
 
+#[tokio::test(flavor = "multi_thread")]
+#[serial(pg_heavy)]
+async fn smart_routing_durations_are_bounded() {
+    let fx = Fixture::new("server_smart_routing_bounds");
+    for (case, key, value) in [
+        ("query_zero", "smart_routing.semantic_query_timeout", "0s"),
+        ("query_long", "smart_routing.semantic_query_timeout", "61s"),
+        (
+            "recheck_zero",
+            "smart_routing.embeddings_pending_recheck",
+            "0s",
+        ),
+        (
+            "adaptive_zero",
+            "smart_routing.adaptive_cells_refresh",
+            "0s",
+        ),
+        ("ttl_short", "smart_routing.session_state_ttl", "30s"),
+        ("ttl_long", "smart_routing.session_state_ttl", "31d"),
+    ] {
+        let mut config = fx.config();
+        set(&mut config, key, toml::Value::String(value.to_owned()));
+        let (code, stderr) = check_config(
+            &format!("server_smart_routing_{case}"),
+            &toml::to_string(&config).unwrap(),
+        );
+        assert_eq!(code, Some(2), "{case}: {stderr}");
+        assert!(stderr.contains(key), "{case}: {stderr}");
+    }
+    let mut ok = fx.config();
+    set(
+        &mut ok,
+        "smart_routing.semantic_query_timeout",
+        toml::Value::String("5s".to_owned()),
+    );
+    let (code, stderr) = check_config("server_smart_routing_ok", &toml::to_string(&ok).unwrap());
+    assert_eq!(code, Some(0), "{stderr}");
+}
+
 fn set_text(config: &mut toml::Table, path: &str, value: &str) {
     set(config, path, toml::Value::String(value.to_owned()));
 }

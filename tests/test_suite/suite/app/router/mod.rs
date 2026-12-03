@@ -9,6 +9,7 @@ mod prefix_affinity;
 mod priority_queue;
 mod select;
 mod smart_adaptive;
+mod smart_hook;
 mod smart_rollup_consumer;
 mod smart_semantic;
 mod tag_routing;

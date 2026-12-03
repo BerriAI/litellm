@@ -72,6 +72,7 @@ pub mod sessions;
 pub mod settings;
 pub mod shadow_evals;
 pub mod smart_insight;
+pub mod smart_state;
 pub mod smart_rollups;
 pub mod spec_attestation;
 pub mod spend;
