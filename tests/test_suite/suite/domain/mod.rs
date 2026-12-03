@@ -78,6 +78,7 @@ mod smart_adaptive;
 mod smart_baseline;
 mod smart_classifiers;
 mod smart_complexity;
+mod smart_post_rules;
 mod smart_quality;
 mod smart_routing_profile;
 mod smart_semantic;
