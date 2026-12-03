@@ -11,7 +11,7 @@ from datetime import timezone
 from functools import partial
 from types import SimpleNamespace
 from typing import Final, Literal, Protocol, TypeAlias
-from unittest.mock import AsyncMock, MagicMock, patch
+from unittest.mock import DEFAULT, AsyncMock, MagicMock, patch
 
 import prisma
 import pytest
@@ -4157,6 +4157,14 @@ class TestSpendLogsPayload:
             ) as mock_client,
             patch.object(litellm.proxy.proxy_server, "prisma_client"),
         ):
+            loop: Final = asyncio.get_running_loop()
+            inserted: Final = asyncio.Event()
+
+            def _signal_insert(*_args: object, **_kwargs: object) -> object:
+                loop.call_soon_threadsafe(inserted.set)
+                return DEFAULT
+
+            mock_client.side_effect = _signal_insert
             response = await litellm.acompletion(
                 model="gpt-4o",
                 messages=[{"role": "user", "content": "Hello, world!"}],
@@ -4166,7 +4174,7 @@ class TestSpendLogsPayload:
 
             assert response.choices[0].message.content == "Hello, world!"
 
-            await _wait_for_mock_call(mock_client)
+            await asyncio.wait_for(inserted.wait(), timeout=10)
 
             kwargs = mock_client.call_args.kwargs
             payload: SpendLogsPayload = {
@@ -4197,7 +4205,7 @@ class TestSpendLogsPayload:
                     "request_tags": "[]",
                     "end_user": "test_user_1",
                     "api_base": "",
-                    "model_group": "",
+                    "model_group": "gpt-4o",
                     "model_id": "",
                     "requester_ip_address": None,
                     "custom_llm_provider": "openai",
