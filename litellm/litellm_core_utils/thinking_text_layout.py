@@ -13,12 +13,15 @@ from litellm.litellm_core_utils.core_helpers import (
     attribute_or_none,
     iter_items,
 )
+from litellm.types.llms.anthropic import ANTHROPIC_SERVER_TOOL_USE_ID_PREFIX
 from litellm.types.utils import Message
 
 THINKING_TEXT_LAYOUT_KEY: Final = "thinking_text_layout"
 
 _WEB_SEARCH_CALLS_KEY: Final = "web_search_calls"
 _WEB_SEARCH_RESULTS_KEY: Final = "web_search_results"
+_TOOL_RESULTS_KEY: Final = "tool_results"
+_HOSTED_RESULT_KEYS: Final = (_WEB_SEARCH_RESULTS_KEY, _TOOL_RESULTS_KEY)
 _PLAIN_DELTA_PROVIDER_FIELDS: Final = frozenset(
     {
         "thinking_blocks",
@@ -26,8 +29,10 @@ _PLAIN_DELTA_PROVIDER_FIELDS: Final = frozenset(
         "input_transformations",
         "stop_reason",
         "stop_details",
+        "code_interpreter_results",
+        "container",
         _WEB_SEARCH_CALLS_KEY,
-        _WEB_SEARCH_RESULTS_KEY,
+        *_HOSTED_RESULT_KEYS,
     }
 )
 
@@ -173,6 +178,20 @@ def _tool_calls(delta: object) -> Sequence[object]:
     return as_object_list(_field(delta, "tool_calls")) or ()
 
 
+def _server_tool_call_ids(delta: object) -> tuple[str, ...]:
+    call_ids: Final = (_field(call, "id") for call in _tool_calls(delta))
+    return tuple(
+        call_id
+        for call_id in call_ids
+        if isinstance(call_id, str) and call_id.startswith(ANTHROPIC_SERVER_TOOL_USE_ID_PREFIX)
+    )
+
+
+def _hosted_tool_call_ids(delta: object) -> tuple[str, ...]:
+    web_search_ids: Final = _web_search_call_ids(delta)
+    return (*web_search_ids, *(call_id for call_id in _server_tool_call_ids(delta) if call_id not in web_search_ids))
+
+
 def _search_tool_call_indexes(deltas: Sequence[object], searched: frozenset[str]) -> frozenset[object]:
     calls: Final = chain.from_iterable(map(_tool_calls, deltas))
     return frozenset(_field(call, "index") for call in calls if _field(call, "id") in searched)
@@ -206,7 +225,7 @@ def _first_choice_delta(chunk: object) -> object:
 
 def streamed_layout(chunks: Iterable[object]) -> ThinkingTextLayout | None:
     deltas: Final = tuple(delta for delta in map(_first_choice_delta, chunks) if delta is not None)
-    search_ids: Final = tuple(map(_web_search_call_ids, deltas))
+    search_ids: Final = tuple(map(_hosted_tool_call_ids, deltas))
     seen_before: Final = tuple(accumulate(search_ids, _with_searches, initial=frozenset[str]()))
     started: Final = tuple(map(_started_searches, seen_before, search_ids))
     search_indexes: Final = _search_tool_call_indexes(deltas, seen_before[-1])
@@ -319,8 +338,8 @@ def _search_ids(runs: Iterable[LayoutRun]) -> frozenset[str]:
     return frozenset(run.call_id for run in runs if isinstance(run, SearchRun))
 
 
-def _search_results(fields: Mapping[str, object], call_ids: frozenset[str]) -> tuple[object, ...]:
-    results: Final = as_object_list(fields.get(_WEB_SEARCH_RESULTS_KEY)) or ()
+def _search_results(fields: Mapping[str, object], name: str, call_ids: frozenset[str]) -> tuple[object, ...]:
+    results: Final = as_object_list(fields.get(name)) or ()
     return tuple(result for result in results if _field(result, "tool_use_id") in call_ids)
 
 
@@ -334,8 +353,8 @@ def _turn_message(
     content: Final = text.content if text is not None else None
     fields: Final = as_str_mapping(attribute_or_none(message, "provider_specific_fields")) or {}
     call_ids: Final = _search_ids(run for run, _ in turn)
-    found: Final = _search_results(fields, call_ids)
-    results: Final = {_WEB_SEARCH_RESULTS_KEY: list(found)} if found else {}
+    found: Final = {name: list(_search_results(fields, name, call_ids)) for name in _HOSTED_RESULT_KEYS}
+    results: Final = {name: items for name, items in found.items() if items}
     tool_calls: Final = message.tool_calls or ()
     if not is_last:
         return Message(
@@ -352,7 +371,7 @@ def _turn_message(
             "content": content,
             "tool_calls": [call for call in tool_calls if call.id in call_ids or call.id not in searched] or None,
             "provider_specific_fields": {
-                **{name: value for name, value in fields.items() if name != _WEB_SEARCH_RESULTS_KEY},
+                **{name: value for name, value in fields.items() if name not in _HOSTED_RESULT_KEYS},
                 **results,
             },
         }

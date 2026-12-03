@@ -652,9 +652,9 @@ def _layout_runs_of_block(block: object) -> tuple[LayoutRun, ...] | None:
             return (ThinkingRun(blocks=1, chars=0),)
         case {"type": "text", "text": str() as text}:
             return (TextRun(chars=len(text)),)
-        case {"type": "server_tool_use", "name": "web_search", "id": str() as call_id}:
+        case {"type": "server_tool_use", "id": str() as call_id}:
             return (SearchRun(call_id=call_id),)
-        case {"type": "web_search_tool_result"}:
+        case {"type": str() as block_type} if block_type.endswith("_tool_result"):
             return ()
         case _:
             return None

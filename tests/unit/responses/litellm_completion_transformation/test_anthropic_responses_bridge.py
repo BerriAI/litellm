@@ -1336,7 +1336,10 @@ _INTERLEAVED_TURNS: Final = pytest.mark.parametrize(
 def _story_stop(content: Sequence[Mapping[str, object]], refused: bool) -> Mapping[str, object]:
     if refused:
         return {"stop_reason": "refusal", "stop_details": ANTHROPIC_DOCS_REFUSAL_MESSAGE["stop_details"]}
-    return {"stop_reason": "tool_use" if content[-1]["type"] == "tool_use" else "end_turn"}
+    return {
+        "stop_reason": "tool_use" if content[-1]["type"] == "tool_use" else "end_turn",
+        **({"container": _CODE_CONTAINER} if _CODE_RUN_RESULT in content else {}),
+    }
 
 
 def _story_turn(content: Sequence[Mapping[str, object]], refused: bool = False) -> Mapping[str, object]:
@@ -1758,6 +1761,99 @@ async def test_previous_response_id_sends_a_stored_refused_interleaved_turn_back
             model=_MODEL,
             previous_response_id="chatcmpl-story-turn",
             input=list(_STORY_FOLLOW_UP),
+            tools=[_STORY_WEATHER_TOOL],
+            api_key="mock_api_key",
+            client=AsyncHTTPHandler(transport=httpx.AsyncHTTPTransport()),
+        )
+
+    assert _sent_assistant_content(route) == list(content)
+
+
+def _short_thinking(number: int) -> Mapping[str, object]:
+    return {"type": "thinking", "thinking": f"t{number}", "signature": f"s{number}"}
+
+
+def _short_text(number: int) -> Mapping[str, object]:
+    return {"type": "text", "text": f"a{number}"}
+
+
+_CODE_RUN: Final = {
+    "type": "server_tool_use",
+    "id": "srvtoolu_01Run",
+    "name": "bash_code_execution",
+    "input": {"command": "c1"},
+}
+_CODE_RUN_RESULT: Final = {
+    "type": "bash_code_execution_tool_result",
+    "tool_use_id": "srvtoolu_01Run",
+    "content": {"type": "bash_code_execution_result", "stdout": "o1", "stderr": "", "return_code": 0, "content": []},
+}
+_CODE_CONTAINER: Final = {"id": "container_01", "expires_at": "2026-12-02T00:00:00Z"}
+_LOOKUP: Final = {"type": "server_tool_use", "id": "srvtoolu_01Lookup", "name": "web_search", "input": {"query": "q1"}}
+_LOOKUP_RESULT: Final = {
+    "type": "web_search_tool_result",
+    "tool_use_id": "srvtoolu_01Lookup",
+    "content": [
+        {
+            "type": "web_search_result",
+            "title": "r1",
+            "url": "https://example.com/r1",
+            "encrypted_content": "e1",
+            "page_age": None,
+        }
+    ],
+}
+
+
+@pytest.mark.parametrize(
+    "content",
+    [
+        (
+            _short_thinking(1),
+            _short_text(1),
+            _short_thinking(2),
+            _short_text(2),
+            _CODE_RUN,
+            _CODE_RUN_RESULT,
+            _short_thinking(3),
+            _short_text(3),
+        ),
+        (
+            _short_thinking(1),
+            _short_text(1),
+            _short_thinking(2),
+            _SEARCH_USE,
+            _SEARCH_RESULT,
+            _WEATHER_USE,
+        ),
+        (
+            _short_thinking(1),
+            _short_text(1),
+            _LOOKUP,
+            _LOOKUP_RESULT,
+            _short_thinking(2),
+            _short_text(2),
+            _CODE_RUN,
+            _CODE_RUN_RESULT,
+            _short_thinking(3),
+            _short_text(3),
+        ),
+    ],
+    ids=["code_execution", "server_tool_search", "web_search_then_code_execution"],
+)
+@pytest.mark.parametrize("stream", [False, True], ids=["non_streaming", "streaming"])
+@pytest.mark.asyncio
+async def test_previous_response_id_sends_each_hosted_tool_of_a_stored_turn_back_where_claude_ran_it(
+    respx_mock: respx.MockRouter, content: Sequence[Mapping[str, object]], stream: bool
+) -> None:
+    route: Final = _story_output(respx_mock, content, stream)
+    stored_turn: Final = _stored_story_turn(content, stream)
+
+    with patch("litellm.proxy.proxy_server.prisma_client", _FakePrismaClient([stored_turn])):
+        await litellm.aresponses(
+            model=_MODEL,
+            previous_response_id="chatcmpl-story-turn",
+            input=_story_follow_up(content),
             tools=[_STORY_WEATHER_TOOL],
             api_key="mock_api_key",
             client=AsyncHTTPHandler(transport=httpx.AsyncHTTPTransport()),
