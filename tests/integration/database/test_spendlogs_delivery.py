@@ -214,9 +214,7 @@ async def test_worker_rolls_back_destinations_and_parks_only_isolated_failure(
         ).fetchall() == [("pending", 1)]
         delivery_database.execute('UPDATE "LiteLLM_SpendLogDelivery" SET next_attempt_at = CURRENT_TIMESTAMP')
         isolated: Final = await repository.apply_pending(apply, max_attempts=2)
-        assert isolated.parked == ("bad",)
-        applied: Final = await repository.apply_pending(apply, max_attempts=2)
-        assert applied.applied == 1
+        assert (isolated.parked, isolated.applied) == (("bad",), 1)
         assert delivery_database.execute("SELECT spend FROM totals").fetchone() == (0.5,)
         assert delivery_database.execute(
             'SELECT request_id, state::text FROM "LiteLLM_SpendLogDelivery" ORDER BY request_id'
@@ -256,6 +254,25 @@ async def test_a_locked_database_leaves_new_deliveries_untouched_and_never_parks
     assert (await repository.apply_pending(apply, max_attempts=2, retry_only=False)).applied == 1
     assert (await repository.apply_pending(apply, max_attempts=2, retry_only=True)).applied == 1
     assert delivery_database.execute("SELECT spend FROM totals").fetchone() == (1.0,)
+
+
+@pytest.mark.asyncio
+async def test_a_retried_backlog_is_applied_one_batch_per_transaction(delivery_database, delivery_client) -> None:
+    _insert(delivery_database, tuple(_row(f"request-{index}") for index in range(7)))
+    delivery_database.execute("""UPDATE "LiteLLM_SpendLogDelivery" SET attempts = 1""")
+    batches: Final = []  # mutable-ok: records the size of each transaction the repository opens
+
+    async def apply(transaction: LedgerTransaction, deliveries: tuple[DeliveryProjection, ...]) -> None:
+        batches.append(len(deliveries))
+        await transaction.execute_raw(
+            "UPDATE totals SET spend = spend + $1::float8", sum(float(str(row.row["spend"])) for row in deliveries)
+        )
+
+    repository: Final = AccountingDeliveryRepository(delivery_client)
+    results: Final = [await repository.apply_pending(apply, batch_size=5, retry_only=True) for _ in range(3)]
+
+    assert ([result.applied for result in results], batches) == ([5, 2, 0], [5, 2])
+    assert delivery_database.execute("SELECT spend FROM totals").fetchone() == (3.5,)
 
 
 def _team(delivery: DeliveryProjection) -> tuple[str, ...]:

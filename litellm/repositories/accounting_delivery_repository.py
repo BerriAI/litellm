@@ -136,7 +136,7 @@ _UNDECODABLE: Final = """UPDATE "LiteLLM_SpendLogDelivery"
 SET state = 'parked', attempts = attempts + 1, last_error = 'UndecodablePayload'
 WHERE delivery_id = ANY($1::text[]) AND state = 'pending'"""
 _RECLAIM: Final = """SELECT delivery_id, attempts FROM "LiteLLM_SpendLogDelivery"
-WHERE delivery_id = ANY($1::text[]) AND state = 'pending' AND attempts = 0
+WHERE delivery_id = ANY($1::text[]) AND state = 'pending'
 ORDER BY delivery_id FOR UPDATE SKIP LOCKED"""
 _DEFERRED: Final = """WITH deferred AS (
     SELECT delivery_id
@@ -264,7 +264,7 @@ class AccountingDeliveryRepository:
 
         async def claim(transaction: LedgerTransaction) -> tuple[tuple[_Claim, ...], tuple[str, ...]]:
             retries: Final = (
-                _CLAIMED.validate_python(await transaction.query_raw(_CLAIM, 1, True))
+                _CLAIMED.validate_python(await transaction.query_raw(_CLAIM, batch_size, True))
                 if retry_only is not False
                 else ()
             )
@@ -293,11 +293,16 @@ class AccountingDeliveryRepository:
         except Exception as error:  # noqa: BLE001  # roll back all destinations before recording a retry
             if not claimed:
                 raise
-            fresh_contention: Final = _is_contention(error) and not any(row.attempts for row, _ in claimed)
-            groups: Final = _lock_groups(claimed, lock_group) if fresh_contention else ()
+            groups: Final = (
+                _lock_groups(claimed, lock_group)
+                if _is_contention(error)
+                else tuple((claim,) for claim in claimed)
+                if _is_permanent_failure(error) and any(row.attempts for row, _ in claimed)
+                else ()
+            )
             if len(groups) > 1:
                 return _combined(tuple([result async for result in self._apply_groups(groups, apply, max_attempts)]))
-            if fresh_contention and _is_lock_timeout(error):
+            if _is_lock_timeout(error) and not any(row.attempts for row, _ in claimed):
                 return await self._defer(claimed, error)
             return await self._record_failure(tuple(row for row, _ in claimed), error, max_attempts)
 
