@@ -39,6 +39,7 @@ from litellm.proxy.openai_files_endpoints.common_utils import (
 from litellm.proxy.utils import PrismaClient, ProxyLogging
 from litellm.repositories.managed_batch_repository import ManagedBatchRepository
 from litellm.router import Router
+from litellm.types.router import Deployment, LiteLLM_Params
 from litellm.types.llms.openai import LiteLLMBatchCreateRequest, OpenAIFileObject, OpenAIFilesPurpose
 from litellm.types.utils import EmbeddingResponse, LiteLLMBatch, ModelResponse, SpecialEnums
 
@@ -240,7 +241,13 @@ class FakePrismaClient:
 
 
 class FakeRouter:
-    def __init__(self) -> None:
+    def __init__(
+        self,
+        default_litellm_params: Mapping[str, object] = MappingProxyType({}),
+        deployment_drop_params: bool | None = None,
+    ) -> None:
+        self.default_litellm_params = default_litellm_params
+        self.deployment_drop_params = deployment_drop_params
         self.acompletion = AsyncMock(return_value=chat_response("default"))
         self.atext_completion = AsyncMock(return_value=chat_response("default"))
         self.aembedding = AsyncMock(
@@ -251,16 +258,25 @@ class FakeRouter:
         self.aresponses = AsyncMock(return_value=chat_response("default"))
 
     def registry(self) -> "FakeRegistry":
-        return FakeRegistry()
+        return FakeRegistry(self.deployment_drop_params)
 
     def settings(self) -> "FakeSettings":
-        return FakeSettings()
+        return FakeSettings(self.default_litellm_params)
 
     def get_model_group_info(self, model_group: str) -> None:
         return None
 
 
 class FakeRegistry:
+    def __init__(self, deployment_drop_params: bool | None) -> None:
+        self.deployment_drop_params = deployment_drop_params
+
+    def credentials(self, id: str, *, form: Literal["deployment"], team_id: str | None = None) -> Deployment:
+        return Deployment(
+            model_name=BATCH_MODEL,
+            litellm_params=LiteLLM_Params(model="fireworks_ai/batch-model", drop_params=self.deployment_drop_params),
+        )
+
     def routing_group(self, name: str) -> None:
         return None
 
@@ -284,6 +300,9 @@ class FakeRegistry:
 
 
 class FakeSettings:
+    def __init__(self, default_litellm_params: Mapping[str, object]) -> None:
+        self.default_litellm_params = default_litellm_params
+
     def is_set(self, name: str) -> bool:
         return False
 
@@ -414,9 +433,10 @@ def make_runner(
     heartbeat_seconds: float = 30.0,
     completion_window_seconds: float = 24 * 60 * 60,
     user: UserAPIKeyAuth | None = None,
+    router: FakeRouter | None = None,
 ) -> Harness:
     store = store_factory({INPUT_FILE_ID: managed_input_file()} if files is None else files)
-    router = FakeRouter()
+    router = router or FakeRouter()
     uploads = FakeResultFileUploader(upload_error)
     storage = FakeStorageBackend({STORAGE_URL: content})
     storage_factory = FakeStorageBackendFactory(storage, storage_error)
@@ -902,6 +922,29 @@ async def test_create_ignores_a_region_field_under_drop_params(
 
     assert harness.store.batch(created.id).status == "completed"
     assert harness.router.acompletion.await_count == 2
+
+
+@pytest.mark.parametrize(
+    "configured",
+    [{"deployment_drop_params": True}, {"default_litellm_params": {"drop_params": True}}],
+    ids=["deployment drop_params", "router default drop_params"],
+)
+async def test_create_ignores_a_region_field_when_config_drops_params(configured: Mapping[str, object]) -> None:
+    harness = make_runner(router=FakeRouter(**configured))
+
+    created = await harness.create(extra={"placement": {"multiRegion": "US"}})
+    await asyncio.gather(*list(litellm_executed_batches._RUNNING_BATCHES))
+
+    assert harness.store.batch(created.id).status == "completed"
+    assert harness.router.acompletion.await_count == 2
+
+
+async def test_create_rejects_a_region_field_when_the_request_turns_off_configured_drop_params() -> None:
+    harness = make_runner(router=FakeRouter(deployment_drop_params=True))
+    with pytest.raises(ProxyException) as raised:
+        await harness.create(extra={"placement": {"multiRegion": "US"}, "drop_params": False})
+    assert raised.value.code == "400"
+    assert harness.router.acompletion.await_count == 0
 
 
 @pytest.mark.parametrize(

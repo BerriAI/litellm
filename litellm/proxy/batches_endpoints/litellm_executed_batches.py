@@ -28,7 +28,7 @@ from litellm.models.managed_files import LiteLLM_ManagedFileTable
 from litellm.proxy._types import ProxyErrorTypes, ProxyException, UserAPIKeyAuth
 from litellm.proxy.auth.auth_utils import is_request_body_safe
 from litellm.proxy.litellm_pre_call_utils import LiteLLMProxyRequestSetup
-from litellm.proxy.openai_files_endpoints.common_utils import LITELLM_EXECUTED_BATCH_ID_PREFIX
+from litellm.proxy.openai_files_endpoints.common_utils import LITELLM_EXECUTED_BATCH_ID_PREFIX, configured_drop_params
 from litellm.proxy.openai_files_endpoints.storage_backend_service import StorageBackendFileService
 from litellm.proxy.utils import PrismaClient, ProxyLogging
 from litellm.repositories.managed_batch_repository import ManagedBatchRepository
@@ -344,8 +344,13 @@ def batch_error(status_code: int, message: str) -> ProxyException:
     return ProxyException(message=message, type=error_type, param=None, code=status_code)
 
 
-def _raise_on_region_field(create_request: Mapping[str, object]) -> None:
-    if create_request.get("drop_params") is True or litellm.drop_params is True:
+def _raise_on_region_field(create_request: Mapping[str, object], configured: Mapping[str, bool | str]) -> None:
+    drop_params_settings: Final = (
+        create_request.get("drop_params"),
+        configured.get("drop_params"),
+        litellm.drop_params,
+    )
+    if any(setting is True for setting in drop_params_settings):
         return
     region_field: Final = next((field for field in _REGION_FIELDS if field in create_request), None)
     if region_field is None:
@@ -476,7 +481,7 @@ class LiteLLMExecutedBatchRunner:
         user_api_key_dict: UserAPIKeyAuth,
         request_tags: Sequence[str] | None,
     ) -> LiteLLMBatch:
-        _raise_on_region_field(create_request)
+        _raise_on_region_field(create_request, configured_drop_params(self.llm_router, model, create_request))
         endpoint: Final = _validate_endpoint(create_request.get("endpoint"))
         content: Final = await self._download_input(unified_input_file_id, user_api_key_dict)
         parsed: Final = parse_batch_input(content, endpoint, self._body_rejection(model, user_api_key_dict.team_id))
