@@ -570,9 +570,11 @@ class PrismaWrapper:
         self._retirement_tasks = self._retirement_tasks.difference((retirement_task,))
 
     def _refresh_inherited_token(self) -> None:
-        # A respawned worker inherits the URL the CLI minted at container start. The reader
-        # mints its own in PrismaClient.__init__, so only the writer's URL can be stale here.
-        if self._recreate_uses_datasource or self._token_refresh_not_needed(os.getenv(self._db_url_env_var)):
+        if (
+            self._token_auth is None
+            or self._recreate_uses_datasource
+            or self._token_refresh_not_needed(os.getenv(self._db_url_env_var))
+        ):
             return
         try:
             self.get_rds_iam_token()
@@ -591,8 +593,6 @@ class PrismaWrapper:
         )
 
     def _engine_token_url(self) -> str | None:
-        # Another client in this worker (POST /global/spend/refresh builds one) can write a fresh token
-        # into the shared env var while this engine still holds the old one.
         return self._engine_db_url if self._engine_db_url is not None else os.getenv(self._db_url_env_var)
 
     def is_connected(self) -> bool:
