@@ -1,5 +1,6 @@
+import codecs
 import ssl
-from collections.abc import AsyncIterable, Callable, Iterable, Mapping
+from collections.abc import AsyncIterable, AsyncIterator, Callable, Iterable, Mapping, Sequence
 from typing import TYPE_CHECKING, Any, Final, cast
 
 import aiohttp
@@ -23,8 +24,8 @@ from litellm.llms.custom_httpx.http_handler import (
     get_httpx_client,
     get_ssl_configuration,
 )
-from litellm.llms.custom_httpx.sse_lines import iter_sse_lines
-from litellm.types.llms.openai import FileTypes
+from litellm.llms.custom_httpx.sse_lines import aiter_sse_lines, iter_sse_lines
+from litellm.types.llms.openai import AllMessageValues, FileTypes
 from litellm.types.utils import HttpHandlerRequestFields, ImageResponse, LlmProviders
 from litellm.utils import CustomStreamWrapper, ModelResponse, ProviderConfigManager
 
@@ -37,6 +38,16 @@ else:
     LiteLLMLoggingObj = Any
 
 DEFAULT_TIMEOUT: Final = 600
+
+
+async def _aiter_text_then_close(response: aiohttp.ClientResponse) -> AsyncIterator[str]:
+    decoder: Final = codecs.getincrementaldecoder("utf-8")(errors="replace")
+    try:
+        async for chunk in response.content.iter_any():
+            yield decoder.decode(chunk)
+        yield decoder.decode(b"", final=True)
+    finally:
+        response.close()
 
 
 class BaseLLMAIOHTTPHandler:
@@ -167,7 +178,7 @@ class BaseLLMAIOHTTPHandler:
         headers: Mapping[str, str],
         data: dict[str, object] | None,
         timeout: float | httpx.Timeout,
-        litellm_params: dict,
+        litellm_params: Mapping[str, object],
         form_data: FormData | None = None,
         stream: bool = False,
     ) -> aiohttp.ClientResponse:
@@ -298,10 +309,50 @@ class BaseLLMAIOHTTPHandler:
         )
         return _transformed_response
 
+    async def async_streaming(
+        self,
+        custom_llm_provider: str,
+        provider_config: BaseConfig,
+        api_base: str,
+        headers: Mapping[str, str],
+        data: Mapping[str, object],
+        timeout: float | httpx.Timeout,
+        model: str,
+        logging_obj: LiteLLMLoggingObj,
+        messages: Sequence[object],
+        litellm_params: Mapping[str, object],
+        client: ClientSession | None = None,
+    ) -> CustomStreamWrapper:
+        response: Final = await self._make_common_async_call(
+            async_client_session=client,
+            provider_config=provider_config,
+            api_base=api_base,
+            headers=headers,
+            data={**data},
+            timeout=timeout,
+            litellm_params=litellm_params,
+            stream=True,
+        )
+        completion_stream: Final = provider_config.get_model_response_iterator(
+            streaming_response=aiter_sse_lines(_aiter_text_then_close(response)), sync_stream=False
+        )
+        logging_obj.post_call(
+            input=messages,
+            api_key="",
+            original_response="first stream response received",
+            additional_args={"complete_input_dict": data},
+        )
+        return CustomStreamWrapper(
+            completion_stream=completion_stream,
+            model=model,
+            custom_llm_provider=custom_llm_provider,
+            logging_obj=logging_obj,
+        )
+
     def completion(
         self,
         model: str,
-        messages: list,
+        messages: list[AllMessageValues],
         api_base: str,
         custom_llm_provider: str,
         model_response: ModelResponse,
@@ -309,7 +360,7 @@ class BaseLLMAIOHTTPHandler:
         logging_obj: LiteLLMLoggingObj,
         optional_params: dict,
         timeout: float | httpx.Timeout,
-        litellm_params: dict,
+        litellm_params: dict[str, object],
         acompletion: bool,
         stream: bool | None = False,
         fake_stream: bool = False,
@@ -360,6 +411,21 @@ class BaseLLMAIOHTTPHandler:
                 "headers": headers,
             },
         )
+
+        if acompletion is True and stream is True:
+            return self.async_streaming(
+                custom_llm_provider=custom_llm_provider,
+                provider_config=provider_config,
+                api_base=api_base,
+                headers=headers,
+                data={**data, "stream": True},
+                timeout=timeout,
+                model=model,
+                logging_obj=logging_obj,
+                messages=messages,
+                litellm_params=litellm_params,
+                client=(client if client is not None and isinstance(client, ClientSession) else None),
+            )
 
         if acompletion is True:
             return self.async_completion(
