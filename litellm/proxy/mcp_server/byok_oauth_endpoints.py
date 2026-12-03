@@ -117,35 +117,13 @@ def session_identity_from_cookie(request: Request) -> tuple[str | None, str | No
     ``"username_password"``; byok_session tokens never set it) and
     rejecting any token whose ``type`` identifies it as non-UI.
     """
-    # Inline import avoids a circular dep (proxy_server -> mcp_server router).
+    from litellm.proxy.auth.login_utils import decode_ui_session_jwt
     from litellm.proxy.proxy_server import master_key
 
-    if not master_key:
+    session: Final = decode_ui_session_jwt(request.cookies.get("token"), master_key)
+    if session is None or session.token_type == "byok_session":
         return None, None
-    token: Final = request.cookies.get("token")
-    if not token:
-        return None, None
-    try:
-        payload: Final = jwt.decode(
-            token,
-            master_key,
-            algorithms=["HS256"],
-            # Require an expiry claim so a leaked UI session cookie has a
-            # bounded lifetime. PyJWT verifies exp by default when present;
-            # require=["exp"] additionally rejects tokens that omit it.
-            options={"require": ["exp"]},
-        )
-    except jwt.InvalidTokenError:
-        return None, None
-    if payload.get("type") == "byok_session":
-        return None, None
-    if payload.get("login_method") not in ("sso", "username_password"):
-        return None, None
-    user_id: Final = payload.get("user_id")
-    if not isinstance(user_id, str) or not user_id:
-        return None, None
-    session_key: Final = payload.get("key")
-    return user_id, session_key if isinstance(session_key, str) and session_key else None
+    return session.user_id, session.key
 
 
 _session_identity_from_cookie: Final = session_identity_from_cookie

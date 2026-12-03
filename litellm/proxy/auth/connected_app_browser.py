@@ -8,13 +8,13 @@ from datetime import datetime, timezone
 from typing import TYPE_CHECKING, Final
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
-import jwt
 from fastapi import Request, Response
 from fastapi.responses import HTMLResponse, RedirectResponse
 from pydantic import TypeAdapter
 
 from litellm.constants import LITELLM_PROXY_ADMIN_NAME
 from litellm.litellm_core_utils.core_helpers import as_object_list
+from litellm.proxy._types import hash_token
 from litellm.proxy.auth.connected_app_oauth import (
     CONNECTED_APP_CONTRACT,
     NO_STORE,
@@ -144,26 +144,21 @@ async def begin_authorization(request: Request) -> Response:
 
 
 def _browser_identity(request: Request) -> tuple[str, str, str, datetime] | None:
+    from litellm.proxy.auth.login_utils import decode_ui_session_jwt
     from litellm.proxy.proxy_server import master_key
 
-    token: Final = request.cookies.get("token")
-    if not token or not master_key:
+    session: Final = decode_ui_session_jwt(request.cookies.get("token"), master_key)
+    if session is None or session.user_id == LITELLM_PROXY_ADMIN_NAME:
+        return None
+    if session.key is None or not session.key.startswith("sk-"):
+        return None
+    if type(session.expiry) is not int or session.password_reset_required or session.token_type is not None:
         return None
     try:
-        claims: Final = jwt.decode(token, master_key, algorithms=["HS256"], options={"require": ["exp"]})
-    except jwt.InvalidTokenError:
-        return None
-    user, key, method, expiry = (claims.get(name) for name in ("user_id", "key", "login_method", "exp"))
-    if not isinstance(user, str) or not user or user == LITELLM_PROXY_ADMIN_NAME:
-        return None
-    if not isinstance(key, str) or not key.startswith("sk-") or method not in ("sso", "username_password"):
-        return None
-    if type(expiry) is not int or claims.get("password_reset_required") is True or claims.get("type") is not None:
-        return None
-    try:
-        return user, hashlib.sha256(key.encode()).hexdigest(), method, datetime.fromtimestamp(expiry, timezone.utc)
+        expiry: Final = datetime.fromtimestamp(session.expiry, timezone.utc)
     except (OverflowError, OSError, ValueError):
         return None
+    return session.user_id, hash_token(session.key), session.login_method, expiry
 
 
 async def _eligible_contexts(
