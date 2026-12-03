@@ -6522,6 +6522,24 @@ def test_convert_to_bedrock_tool_call_result_maps_tool_references_to_text() -> N
     }
 
 
+@pytest.mark.parametrize(
+    "nameless_reference",
+    [{"type": "tool_reference"}, {"type": "tool_reference", "tool_name": ""}],
+    ids=["no_tool_name_key", "empty_tool_name"],
+)
+def test_convert_to_bedrock_tool_call_result_answers_a_result_holding_only_a_nameless_tool_reference(
+    nameless_reference: dict[str, str],
+) -> None:
+    nameless_message: Final = cast(
+        ChatCompletionToolMessage,
+        {"role": "tool", "tool_call_id": "toolu_1", "content": [nameless_reference]},
+    )
+
+    result: Final = _convert_to_bedrock_tool_call_result(nameless_message)
+
+    assert result == {"toolResult": {"toolUseId": "toolu_1", "content": [{"text": ""}]}}
+
+
 def test_bedrock_converse_messages_pt_document_various_formats():
     """Test that various document media types produce the correct format value."""
     test_cases = [

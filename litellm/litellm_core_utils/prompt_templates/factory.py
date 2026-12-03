@@ -5179,7 +5179,8 @@ def _build_bedrock_tool_result_content_blocks(
     if isinstance(message_content, str):
         return [BedrockToolResultContentBlock(text=message_content)], False
     if isinstance(message_content, list):
-        return _parse_bedrock_tool_result_content_list(message_content, drop_params=drop_params), False
+        content_blocks: Final = _parse_bedrock_tool_result_content_list(message_content, drop_params=drop_params)
+        return content_blocks or [BedrockToolResultContentBlock(text="")], False
     return [], False
 
 
