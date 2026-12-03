@@ -19,6 +19,8 @@ pub struct CallContext {
     pub inference_geo: Option<InferenceGeo>,
     /// When the call was billed, for off-peak windows
     pub at: jiff::Timestamp,
+    /// When the call started, for off-peak windows priced at request start
+    pub started_at: Option<jiff::Timestamp>,
     /// Per-call custom pricing, lowered like a row and applied field by field over it
     pub overlay: Option<Prices>,
 }

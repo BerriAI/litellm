@@ -1574,18 +1574,22 @@ def test_is_persistence_disabled(call_params: dict[str, Any], expected: bool):
 
 
 @pytest.mark.parametrize(
-    "store, caller_previous_response_id, expected_previous_response_id",
+    "model, store, caller_previous_response_id, expected_previous_response_id",
     [
-        (False, None, None),
-        (False, "resp_caller", "resp_caller"),
-        (True, None, "resp_first"),
-        (True, "resp_caller", "resp_first"),
+        ("gpt-5", False, None, None),
+        ("gpt-5", False, "resp_caller", "resp_caller"),
+        ("gpt-5", True, None, "resp_first"),
+        ("gpt-5", True, "resp_caller", "resp_first"),
+        ("nodecode/nodecode-cyber-v1", None, None, None),
+        ("nodecode/nodecode-cyber-v1", None, "resp_caller", "resp_caller"),
+        ("parasail/parasail-deepseek-r1", None, None, None),
     ],
 )
 @pytest.mark.asyncio
 async def test_mcp_follow_up_call_is_stateless_when_store_is_false(
     monkeypatch: pytest.MonkeyPatch,
-    store: bool,
+    model: str,
+    store: bool | None,
     caller_previous_response_id: str | None,
     expected_previous_response_id: str | None,
 ):
@@ -1621,7 +1625,7 @@ async def test_mcp_follow_up_call_is_stateless_when_store_is_false(
 
     async def fake_execute(**kwargs: Any) -> list[dict[str, Any]]:
         assert kwargs["guardrail_context"]["metadata"]["guardrails"] == ("block-all",)
-        assert kwargs["guardrail_context"]["model"] == "gpt-5"
+        assert kwargs["guardrail_context"]["model"] == model
         return [{"tool_call_id": "call-1", "name": "foo", "result": "done"}]
 
     monkeypatch.setattr(responses_main, "aresponses", fake_aresponses)
@@ -1633,7 +1637,7 @@ async def test_mcp_follow_up_call_is_stateless_when_store_is_false(
 
     await responses_main.aresponses_api_with_mcp(
         input="hi",
-        model="gpt-5",
+        model=model,
         tools=[{"type": "mcp", "server_url": "litellm_proxy", "require_approval": "never"}],
         litellm_metadata={"guardrails": ["block-all"]},
         secret_fields={"raw_headers": {"x-app-id": "follow-up-caller"}},
@@ -1648,7 +1652,7 @@ async def test_mcp_follow_up_call_is_stateless_when_store_is_false(
     reasoning_items = [
         item for item in follow_up_call["input"] if isinstance(item, dict) and item.get("type") == "reasoning"
     ]
-    assert bool(reasoning_items) is (store is False)
+    assert bool(reasoning_items) is (expected_previous_response_id != first_response.id)
 
 
 @pytest.mark.asyncio

@@ -16,7 +16,7 @@ import time
 import traceback
 import weakref
 from collections.abc import Awaitable, Callable, Coroutine, Generator, Iterable, Iterator, Mapping, Sequence
-from contextlib import AbstractContextManager, contextmanager
+from contextlib import AbstractContextManager, contextmanager, nullcontext
 from contextvars import ContextVar
 from dataclasses import dataclass
 from datetime import datetime as dt_object
@@ -33,6 +33,7 @@ from typing_extensions import TypedDict
 
 import litellm
 from litellm._internal_context import (
+    call_started_at,
     in_mirrored_call,
     outside_mirrored_call,
     post_response_phase,
@@ -1060,6 +1061,12 @@ def _epoch(value: object) -> float | None:
 
 def _cache_hit(value: object) -> bool | None:
     return None if value is None else value is True
+
+
+def _billed_at_call_start(start_time: object) -> AbstractContextManager[None]:
+    if isinstance(start_time, datetime.datetime):
+        return call_started_at(start_time.astimezone(datetime.timezone.utc))
+    return nullcontext()
 
 
 _SYNC_CALL_TYPES: Final = frozenset(
@@ -2901,17 +2908,18 @@ class Logging(LiteLLMLoggingBaseClass):
         try:
             reported_cost: Final = self._provider_reported_cost
             route_cost: Final = self._route_priced_cost
-            response_cost: Final = (
-                route_cost
-                if route_cost is not None
-                else reported_cost
-                if isinstance(reported_cost, float)
-                and math.isfinite(reported_cost)
-                and reported_cost >= 0
-                and not custom_pricing
-                and base_model is None
-                else litellm.response_cost_calculator(**response_cost_calculator_kwargs)
-            )
+            with _billed_at_call_start(self.start_time):
+                response_cost: Final = (
+                    route_cost
+                    if route_cost is not None
+                    else reported_cost
+                    if isinstance(reported_cost, float)
+                    and math.isfinite(reported_cost)
+                    and reported_cost >= 0
+                    and not custom_pricing
+                    and base_model is None
+                    else litellm.response_cost_calculator(**response_cost_calculator_kwargs)
+                )
 
             verbose_logger.debug("response_cost: %s", response_cost)
             additional_response_cost: Final[object] = self.model_call_details.get("additional_response_cost")

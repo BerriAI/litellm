@@ -572,10 +572,12 @@ async def aresponses_api_with_mcp(
                 )
 
                 if tool_results:
-                    chains_on_first_round: Final = not LiteLLM_Proxy_MCP_Handler.is_persistence_disabled(
-                        call_params
-                    ) and provider_stores_the_conversation(
-                        model, custom_llm_provider, {**kwargs, "previous_response_id": previous_response_id}
+                    chains_on_first_round: Final = (
+                        not LiteLLM_Proxy_MCP_Handler.is_persistence_disabled(call_params)
+                        and provider_stores_the_conversation(
+                            model, custom_llm_provider, {**kwargs, "previous_response_id": previous_response_id}
+                        )
+                        and provider_keeps_its_responses(model, custom_llm_provider, kwargs)
                     )
 
                     follow_up_input: Final = LiteLLM_Proxy_MCP_Handler.create_follow_up_input(
@@ -973,12 +975,7 @@ def provider_stores_the_conversation(model: str, custom_llm_provider: str | None
     first MCP round runs as an internal call that writes no spend log at all.
     """
     api_base: Final = _api_base_kwarg(kwargs)
-    litellm_params: Final = GenericLiteLLMParams(**kwargs)
-    provider: Final = (
-        custom_llm_provider
-        or declared_authenticating_provider(model)
-        or litellm.get_llm_provider(model=model, api_base=api_base, litellm_params=litellm_params)[1]
-    )
+    provider: Final = _conversation_provider(model, custom_llm_provider, kwargs)
     return not will_bridge_to_chat_completions(
         model,
         provider,
@@ -986,6 +983,27 @@ def provider_stores_the_conversation(model: str, custom_llm_provider: str | None
         or follows_a_bridged_model_router_turn(model, provider, api_base, kwargs.get("previous_response_id")),
         kwargs.get("model_info"),
         api_base,
+    )
+
+
+def provider_keeps_its_responses(model: str, custom_llm_provider: str | None, kwargs: Mapping[str, object]) -> bool:
+    provider: Final = _conversation_provider(model, custom_llm_provider, kwargs)
+    provider_config: Final = _resolve_responses_api_provider_config(
+        _dispatched_model_name(_normalize_openai_chat_completions_responses_model(model)[0], provider),
+        provider,
+        kwargs.get("model_info"),
+        _api_base_kwarg(kwargs),
+    )
+    return provider_config is None or provider_config.stores_responses()
+
+
+def _conversation_provider(model: str, custom_llm_provider: str | None, kwargs: Mapping[str, object]) -> str:
+    return (
+        custom_llm_provider
+        or declared_authenticating_provider(model)
+        or litellm.get_llm_provider(
+            model=model, api_base=_api_base_kwarg(kwargs), litellm_params=GenericLiteLLMParams(**kwargs)
+        )[1]
     )
 
 
