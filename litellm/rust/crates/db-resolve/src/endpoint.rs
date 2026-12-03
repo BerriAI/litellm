@@ -59,7 +59,6 @@ macro_rules! pinned {
 struct Tls<'a> {
     mode: SslModeText,
     strict: bool,
-    skips_hostname_check: bool,
     root_cert: Option<&'a str>,
 }
 
@@ -69,12 +68,11 @@ impl<'a> Tls<'a> {
         let verifies = matches!(mode, SslModeText::VerifyCa | SslModeText::VerifyFull);
         let libpq = verifies || params.sslrootcert.is_some();
         Self {
-            mode: if verifies { SslModeText::Require } else { mode },
+            mode,
             strict: params
                 .sslaccept
                 .as_deref()
                 .map_or(libpq, |accept| accept == STRICT),
-            skips_hostname_check: params.skips_hostname_check(),
             root_cert: params.sslcert.as_deref().or(params.sslrootcert.as_deref()),
         }
     }
@@ -88,20 +86,19 @@ impl<'a> Tls<'a> {
             return (SslMode::Disable, None);
         }
         if self.strict {
-            let verified = if self.skips_hostname_check {
-                SslMode::VerifyCa
-            } else {
-                SslMode::VerifyFull
+            let verified = match self.mode {
+                SslModeText::VerifyCa => SslMode::VerifyCa,
+                _ => SslMode::VerifyFull,
             };
             return (verified, self.root_cert.map(PathBuf::from));
         }
         match self.mode {
-            SslModeText::Require => (SslMode::Require, None),
-            SslModeText::Disable
-            | SslModeText::Prefer
-            | SslModeText::VerifyCa
-            | SslModeText::VerifyFull
-            | SslModeText::Unknown => (SslMode::Prefer, None),
+            SslModeText::Require | SslModeText::VerifyCa | SslModeText::VerifyFull => {
+                (SslMode::Require, None)
+            }
+            SslModeText::Disable | SslModeText::Prefer | SslModeText::Unknown => {
+                (SslMode::Prefer, None)
+            }
         }
     }
 }

@@ -253,7 +253,7 @@ async fn a_malformed_configured_timeout_is_refused_by_name() {
 )]
 #[case::libpq_verify_ca_under_pinned_strict(
     "?sslmode=verify-ca&sslaccept=strict&sslrootcert=/ca.pem",
-    SslMode::VerifyFull,
+    SslMode::VerifyCa,
     Some("/ca.pem")
 )]
 #[case::libpq_verify_full_kept_through_the_prisma_rewrite(

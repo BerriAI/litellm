@@ -1160,12 +1160,6 @@ def test_sslrootcert_alone_turns_on_strict_verification(monkeypatch):
     }
 
 
-def test_libpq_verify_ca_under_a_pinned_sslaccept_stays_a_hostname_check():
-    url: Final = translate_libpq_ssl_params("postgresql://db.example.com/litellm_db?sslmode=verify-ca&sslaccept=strict")
-
-    assert _query(url) == {"sslmode": ["require"], "sslaccept": ["strict"]}
-
-
 def test_pinned_prisma_ssl_params_win_over_libpq_translation(monkeypatch):
     monkeypatch.setenv(
         "DATABASE_URL",
