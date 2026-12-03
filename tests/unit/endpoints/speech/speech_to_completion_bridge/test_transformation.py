@@ -257,7 +257,7 @@ def test_gemini_response_wraps_wav_when_either_model_name_is_gemini_tts(
     assert response.response.headers["content-type"] == "audio/wav"
 
 
-def _bridge_request_with_instructions(instructions: object, custom_llm_provider: str, model: str) -> dict:
+def _bridge_request_with_instructions(instructions: object, custom_llm_provider: str, model: str) -> dict[str, object]:
     return SpeechToCompletionBridgeTransformationHandler().transform_request(
         model=model,
         input="Hello from LiteLLM",
