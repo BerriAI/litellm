@@ -9378,6 +9378,39 @@ async def test_store_per_user_token_server_side_invalidates_v2_token_cache():
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("faulty_step", ["invalidate", "warm"])
+async def test_store_per_user_token_server_side_reports_a_written_row_despite_a_cache_fault(faulty_step: str) -> None:
+    from litellm.proxy.mcp_server import mcp_server_manager as manager_module
+    from litellm.proxy.mcp_server.discoverable_endpoints import _store_per_user_token_server_side
+    from litellm.types.mcp import MCPAuth
+    from litellm.types.mcp_server.mcp_server_manager import MCPServer
+
+    server: Final = MCPServer(
+        server_id="srv-cb-2", name="cb_server", url="https://upstream.example/mcp", transport="http", auth_type=MCPAuth.oauth2
+    )
+    fault: Final = RuntimeError("redis unavailable")
+
+    with (
+        patch("litellm.proxy.utils.get_prisma_client_or_throw", return_value=MagicMock()),
+        patch("litellm.proxy.mcp_server.db.store_user_oauth_credential", new=AsyncMock(return_value=True)),
+        patch(
+            "litellm.proxy.mcp_server.oauth2_token_cache.mcp_per_user_token_cache.set",
+            new=AsyncMock(side_effect=fault if faulty_step == "warm" else None),
+        ),
+        patch.object(
+            manager_module.global_mcp_server_manager,
+            "invalidate_user_oauth_token_cache",
+            new=AsyncMock(side_effect=fault if faulty_step == "invalidate" else None),
+        ),
+    ):
+        stored: Final = await _store_per_user_token_server_side(
+            server=server, user_id="user-cb-2", token_response={"access_token": "fresh-tok", "expires_in": 3600}
+        )
+
+    assert stored is True
+
+
+@pytest.mark.asyncio
 async def test_store_per_user_token_server_side_skips_invalidate_when_db_write_fails():
     """A failed DB write neither warms the v1 cache nor drops the v2 cache entry; the
     previously stored token is still the truth."""

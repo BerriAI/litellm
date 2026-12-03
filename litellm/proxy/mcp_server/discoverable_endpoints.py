@@ -778,17 +778,23 @@ async def _store_per_user_token_server_side(
         global_mcp_server_manager,
     )
 
-    await global_mcp_server_manager.invalidate_user_oauth_token_cache(user_id, server.server_id)
-
-    # Warm the Redis cache so the first subsequent MCP call is a cache hit
-    ttl: Final = compute_per_user_token_ttl(server, expires_in)
-    await mcp_per_user_token_cache.set(
-        user_id=user_id,
-        server_id=server.server_id,
-        access_token=access_token,
-        ttl=ttl,
-        identity_binding_proof=identity_binding_proof,
-    )
+    try:
+        await global_mcp_server_manager.invalidate_user_oauth_token_cache(user_id, server.server_id)
+        # Warm the Redis cache so the first subsequent MCP call is a cache hit
+        await mcp_per_user_token_cache.set(
+            user_id=user_id,
+            server_id=server.server_id,
+            access_token=access_token,
+            ttl=compute_per_user_token_ttl(server, expires_in),
+            identity_binding_proof=identity_binding_proof,
+        )
+    except Exception as exc:  # noqa: BLE001  # the row is written, a cache fault must not report it as unsaved
+        verbose_logger.warning(
+            "_store_per_user_token_server_side: cache refresh failed for user=%s server=%s: %s",
+            user_id,
+            server.server_id,
+            exc,
+        )
     return True
 
 
