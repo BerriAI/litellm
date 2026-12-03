@@ -808,7 +808,6 @@ tests = [
 ]
 kind = "local"
 fresh = "hours72"
-note = "test on unmerged branch feature/p6-p8-residuals: resolves after the merge"
 
 [[evidence]]
 id = "g27-01"
