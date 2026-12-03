@@ -112,6 +112,32 @@ def test_api_base_wins_over_the_base_url_env(monkeypatch: pytest.MonkeyPatch) ->
     assert url == "https://from-param.example/invoke/v1/messages"
 
 
+@pytest.mark.parametrize(
+    ("params", "project", "workspace"),
+    [
+        ({"vertex_project": "param-project", "workspace_id": "wrkspc_param"}, "param-project", "wrkspc_param"),
+        ({"vertex_project": "param-project"}, "param-project", "wrkspc_env"),
+        ({"workspace_id": "wrkspc_param"}, "creds-project", "wrkspc_param"),
+    ],
+    ids=["both", "vertex_project", "workspace_id"],
+)
+def test_a_deployment_that_names_its_target_ignores_the_base_url_env(
+    monkeypatch: pytest.MonkeyPatch, params: Mapping[str, object], project: str, workspace: str
+) -> None:
+    url: Final = _url(
+        monkeypatch,
+        params,
+        {
+            "ANTHROPIC_GOOGLE_CLOUD_BASE_URL": URL_TEMPLATE.format(
+                project="env-url-project", workspace="wrkspc_env_url"
+            ).removesuffix("/v1/messages"),
+            "ANTHROPIC_GOOGLE_CLOUD_WORKSPACE_ID": "wrkspc_env",
+        },
+    )
+
+    assert url == URL_TEMPLATE.format(project=project, workspace=workspace)
+
+
 def test_the_base_url_env_alone_mints_a_token_when_nothing_names_a_project(monkeypatch: pytest.MonkeyPatch) -> None:
     for name in ENV_NAMES:
         monkeypatch.delenv(name, raising=False)

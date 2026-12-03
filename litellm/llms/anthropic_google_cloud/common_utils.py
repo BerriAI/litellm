@@ -40,10 +40,6 @@ def _first_str(sources: tuple[Mapping[str, object], ...], key: str) -> str | Non
     return next((value for source in sources if isinstance(value := source.get(key), str) and value), None)
 
 
-def _configured_api_base(api_base: str | None) -> str | None:
-    return api_base or get_secret_str("ANTHROPIC_GOOGLE_CLOUD_BASE_URL")
-
-
 def _project_in_url(url: str | None) -> str | None:
     match: Final = _PROJECT_IN_URL.search(url) if url else None
     return match.group(1) if match else None
@@ -69,17 +65,26 @@ class GoogleCloudDeployment:
     credentials: VERTEX_CREDENTIALS_TYPES | None
     project: str | None
     workspace_id: str | None
+    names_its_target: bool
 
     @classmethod
     def from_params(cls, *sources: Mapping[str, object]) -> "GoogleCloudDeployment":
+        own_project: Final = _first_str(sources, "vertex_project")
+        own_workspace_id: Final = _first_str(sources, "workspace_id")
         return cls(
             credentials=next(
                 (creds for source in sources if (creds := _credentials_of(source.get("vertex_credentials")))),
                 None,
             ),
-            project=_first_str(sources, "vertex_project") or get_secret_str("ANTHROPIC_GOOGLE_CLOUD_PROJECT"),
-            workspace_id=_first_str(sources, "workspace_id") or get_secret_str("ANTHROPIC_GOOGLE_CLOUD_WORKSPACE_ID"),
+            project=own_project or get_secret_str("ANTHROPIC_GOOGLE_CLOUD_PROJECT"),
+            workspace_id=own_workspace_id or get_secret_str("ANTHROPIC_GOOGLE_CLOUD_WORKSPACE_ID"),
+            names_its_target=bool(own_project or own_workspace_id),
         )
+
+    def configured_api_base(self, api_base: str | None) -> str | None:
+        if api_base or self.names_its_target:
+            return api_base
+        return get_secret_str("ANTHROPIC_GOOGLE_CLOUD_BASE_URL")
 
     def required_workspace_id(self, model: str) -> str:
         if self.workspace_id is None:
@@ -94,7 +99,7 @@ class GoogleCloudDeployment:
         return self.workspace_id
 
     def token_project(self, api_base: str | None) -> str | None:
-        return self.project or _project_in_url(_configured_api_base(api_base))
+        return self.project or _project_in_url(self.configured_api_base(api_base))
 
     def invoke_base(self, project: str, model: str) -> str:
         return (
@@ -120,7 +125,7 @@ class AnthropicGoogleCloudAuth:
         )[0]
 
     def api_base(self, api_base: str | None, deployment: GoogleCloudDeployment, model: str) -> str:
-        if configured := _configured_api_base(api_base):
+        if configured := deployment.configured_api_base(api_base):
             return configured
         deployment.required_workspace_id(model)
         project: Final = (
@@ -129,7 +134,7 @@ class AnthropicGoogleCloudAuth:
         return deployment.invoke_base(project, model)
 
     async def aapi_base(self, api_base: str | None, deployment: GoogleCloudDeployment, model: str) -> str:
-        if configured := _configured_api_base(api_base):
+        if configured := deployment.configured_api_base(api_base):
             return configured
         deployment.required_workspace_id(model)
         project: Final = (

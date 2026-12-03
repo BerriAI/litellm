@@ -442,7 +442,7 @@
         "key": "vertex_project",
         "label": "Google Cloud Project",
         "placeholder": "my-project-id",
-        "tooltip": "Optional. Defaults to the ANTHROPIC_GOOGLE_CLOUD_PROJECT environment variable, then GOOGLE_CLOUD_PROJECT, then the project of the credentials.",
+        "tooltip": "Optional. Defaults to the ANTHROPIC_GOOGLE_CLOUD_PROJECT environment variable, then the project of the uploaded credentials. Without uploaded credentials, GOOGLE_CLOUD_PROJECT comes before the project of the default credentials.",
         "required": false,
         "field_type": "text",
         "options": null,
