@@ -76,8 +76,6 @@ class SkillVisibility:
         return skill.name in self.granted or (not self.explicit_grants_only and (skill.enabled or self.sees_private))
 
     def where(self) -> "LiteLLM_ClaudeCodePluginTableWhereInput":
-        if self.explicit_grants_only:
-            return {"name": {"in": sorted(self.granted)}}
         if self.sees_private:
             return {}
         if not self.granted:

@@ -79,7 +79,7 @@ def test_delegated_visibility_requires_explicit_grants_even_for_enabled_plugins(
 
     assert not visibility.allows(_plugin("public-skill", enabled=True))
     assert visibility.allows(_plugin("granted", enabled=False)) is not unresolved
-    assert visibility.where() == {"name": {"in": [] if unresolved else ["granted"]}}
+    assert visibility.granted == (frozenset() if unresolved else frozenset({"granted"}))
 
 
 def test_visibility_disabled_plugin_needs_grant_or_admin():

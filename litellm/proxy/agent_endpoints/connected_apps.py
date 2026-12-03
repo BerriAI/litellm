@@ -14,6 +14,7 @@ from litellm.proxy.auth.connected_app_admission import (
 )
 from litellm.proxy.auth.connected_app_oauth import configured_issuer
 from litellm.proxy.mcp_server.auth.user_api_key_auth_mcp import MCPRequestHandler
+from litellm.repositories.chunked_in import find_many_in
 from litellm.repositories.table_repositories import AgentsRepository
 from litellm.types.agents import AgentResponse
 from litellm.types.proxy.auth.user_api_key_auth import UserAPIKeyAuth
@@ -72,14 +73,18 @@ async def connected_agents(
         ids: Final = access.agent_ids if isinstance(access, RestrictedAgentAccess) else frozenset()
         selected: Final = sorted(ids if agent_id is None else ids.intersection((agent_id,)))
         rows: Final = (
-            await AgentsRepository(prisma_client, use_writer=True).table.find_many(
-                where={"agent_id": {"in": selected}, "enabled": True, "identity_managed": False},
-                order={"agent_id": "asc"},
+            await find_many_in(
+                AgentsRepository(prisma_client, use_writer=True).table,
+                "agent_id",
+                selected,
+                where={"enabled": True, "identity_managed": False},
             )
             if selected
             else ()
         )
-        agents: Final = tuple(AgentResponse.model_validate(row.model_dump()) for row in rows)
+        agents: Final = tuple(
+            AgentResponse.model_validate(row.model_dump()) for row in sorted(rows, key=lambda row: row.agent_id)
+        )
     except Exception as exc:
         raise ConnectedAdmissionError("gateway_policy_unavailable", 503) from exc
     await verify_connected_resource(decision)
