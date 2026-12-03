@@ -41,7 +41,9 @@ from litellm.litellm_core_utils.chat_completion_agentic_loop import (
     run_chat_completion_agentic_hooks,
 )
 from litellm.litellm_core_utils.litellm_logging import Logging
+from litellm.litellm_core_utils.logging_worker import GLOBAL_LOGGING_WORKER
 from litellm.litellm_core_utils.streaming_handler import CustomStreamWrapper
+from litellm.responses.streaming_iterator import drain_logging_tasks
 from litellm.types.integrations.custom_logger import (
     CODE_INTERPRETER_INTERCEPTION_PREFIX,
     HEADROOM_INTERCEPTION_PREFIX,
@@ -904,15 +906,79 @@ def _gpt_4o_mini_price(rounds: Sequence[tuple[int, int]]) -> float:
     )
 
 
-def _plan_logger(follow_up_kwargs: Dict[str, object], bills_every_round: bool) -> _PlanRecordingLogger:
-    return _PlanRecordingLogger(
-        plan=AgenticLoopPlan(
+class _OptedInFollowUps(CustomLogger):
+    """Answers every tool-call turn with the next planned follow-up, billing every round on one request."""
+
+    def __init__(
+        self, *follow_ups: tuple[Sequence[Mapping[str, object]], Mapping[str, object]], bills_every_round: bool = True
+    ):
+        super().__init__()
+        self._follow_ups: Final = follow_ups
+        self._bills_every_round: Final = bills_every_round
+        self.planned = 0
+        self.success_logs: tuple[Any, ...] = ()
+
+    async def async_should_run_agentic_loop(
+        self,
+        response: object,
+        model: str,
+        messages: Sequence[Mapping[str, object]],
+        tools: Sequence[Mapping[str, object]] | None,
+        stream: bool,
+        custom_llm_provider: str,
+        kwargs: Mapping[str, object],
+    ) -> tuple[bool, dict[str, object]]:
+        assert isinstance(response, ModelResponse)
+        calls: Final = response.choices[0].message.tool_calls or []
+        return bool(calls), {"tool_calls": [{"id": call.id} for call in calls]}
+
+    async def async_build_agentic_loop_plan(
+        self,
+        tools: Mapping[str, object],
+        model: str,
+        messages: Sequence[Mapping[str, object]],
+        response: object,
+        anthropic_messages_provider_config: object,
+        anthropic_messages_optional_request_params: Mapping[str, object],
+        logging_obj: object,
+        stream: bool,
+        kwargs: Mapping[str, object],
+    ) -> AgenticLoopPlan:
+        follow_up_messages, follow_up_kwargs = self._follow_ups[self.planned]
+        self.planned += 1
+        return AgenticLoopPlan(
             run_agentic_loop=True,
-            request_patch=AgenticLoopRequestPatch(messages=_patched_messages(), kwargs=follow_up_kwargs),
-            bills_every_round=bills_every_round,
-        ),
-        tool_calls={"tool_calls": [{"id": "call_abc"}]},
+            request_patch=AgenticLoopRequestPatch(messages=follow_up_messages, kwargs=dict(follow_up_kwargs)),
+            bills_every_round=self._bills_every_round,
+        )
+
+    async def async_log_success_event(self, kwargs, response_obj, start_time, end_time):
+        self.success_logs = (*self.success_logs, kwargs["standard_logging_object"])
+
+    async def success_logs_of(self, litellm_call_id: str) -> tuple[Any, ...]:
+        await drain_logging_tasks()
+        await GLOBAL_LOGGING_WORKER.flush()
+        return tuple(logged for logged in self.success_logs if logged["litellm_call_id"] == litellm_call_id)
+
+
+async def _first_round_of_5_and_3(monkeypatch: pytest.MonkeyPatch, logger: _OptedInFollowUps) -> ModelResponse:
+    mock_client: Final = MagicMock()
+    mock_client.post = AsyncMock(
+        return_value=_raw_response_for(
+            _tool_call_turn("call_abc", Usage(prompt_tokens=5, completion_tokens=3, total_tokens=8))
+        )
     )
+    monkeypatch.setattr(litellm, "callbacks", [logger])
+    response: Final = await litellm.acompletion(
+        model="openai/gpt-4o-mini",
+        messages=[{"role": "user", "content": "what is 6*7?"}],
+        api_key="sk-test",
+        client=mock_client,
+        num_retries=0,
+        litellm_call_id="agentic-request",
+    )
+    assert isinstance(response, ModelResponse)
+    return response
 
 
 @pytest.mark.asyncio
@@ -922,32 +988,19 @@ def _plan_logger(follow_up_kwargs: Dict[str, object], bills_every_round: bool) -
     ids=["plan_bills_every_round", "plan_bills_its_follow_up_alone"],
 )
 async def test_acompletion_bills_the_round_a_follow_up_answers_only_for_a_plan_that_bills_every_round(
-    restore_callbacks, bills_every_round: bool, billed_rounds: tuple[tuple[int, int], ...]
+    monkeypatch: pytest.MonkeyPatch, bills_every_round: bool, billed_rounds: tuple[tuple[int, int], ...]
 ):
-    mock_client: Final = MagicMock()
-    mock_client.post = AsyncMock(
-        side_effect=[
-            _raw_response_for(_tool_call_turn("call_abc", Usage(prompt_tokens=5, completion_tokens=3, total_tokens=8))),
-            _raw_response_for(
-                ModelResponse(
-                    model="gpt-4o-mini",
-                    choices=_plain_model_response().choices,
-                    usage=Usage(prompt_tokens=11, completion_tokens=4, total_tokens=15),
-                )
-            ),
-        ]
+    follow_up: Final = ModelResponse(
+        model="gpt-4o-mini",
+        choices=_plain_model_response().choices,
+        usage=Usage(prompt_tokens=11, completion_tokens=4, total_tokens=15),
     )
-    litellm.callbacks = [_plan_logger({"client": mock_client}, bills_every_round)]
-
-    response: Final = await litellm.acompletion(
-        model="openai/gpt-4o-mini",
-        messages=[{"role": "user", "content": "what is 6*7?"}],
-        api_key="sk-test",
-        client=mock_client,
-        num_retries=0,
+    logger: Final = _OptedInFollowUps(
+        (_patched_messages(), {"mock_response": follow_up}), bills_every_round=bills_every_round
     )
 
-    assert mock_client.post.await_count == 2
+    response: Final = await _first_round_of_5_and_3(monkeypatch, logger)
+
     assert response.choices[0].message.content == "The answer is 42"
     assert (response.usage.prompt_tokens, response.usage.completion_tokens) == (
         sum(served_input for served_input, _ in billed_rounds),
@@ -956,29 +1009,43 @@ async def test_acompletion_bills_the_round_a_follow_up_answers_only_for_a_plan_t
     assert response._hidden_params["response_cost"] == pytest.approx(_gpt_4o_mini_price(billed_rounds))
 
 
+_ONE_MORE_RUN: Final = (*_patched_messages(), {"role": "user", "content": "run it once more"})
+
+
 @pytest.mark.asyncio
-async def test_acompletion_keeps_a_cached_follow_up_free_when_the_plan_bills_every_round(
-    restore_callbacks, monkeypatch: pytest.MonkeyPatch
+@pytest.mark.parametrize(
+    ("follow_ups", "billed_rounds"),
+    [
+        (((_ONE_MORE_RUN, {"mock_response": "42"}),), ((5, 3),)),
+        (
+            (
+                (_patched_messages(), {"mock_response": _tool_call_turn(
+                        "call_next", Usage(prompt_tokens=11, completion_tokens=4, total_tokens=15)
+                    )}),
+                (_ONE_MORE_RUN, {"mock_response": "42"}),
+            ),
+            ((5, 3), (11, 4)),
+        ),
+    ],
+    ids=["cached_follow_up", "cached_nested_follow_up"],
+)
+async def test_acompletion_bills_a_request_whose_last_follow_up_is_cached_as_served_fresh(
+    monkeypatch: pytest.MonkeyPatch,
+    follow_ups: tuple[tuple[Sequence[Mapping[str, object]], Mapping[str, object]], ...],
+    billed_rounds: tuple[tuple[int, int], ...],
 ):
     monkeypatch.setattr(litellm, "cache", Cache(type="local"))
-    await litellm.acompletion(model="openai/gpt-4o-mini", messages=_patched_messages(), mock_response="42")
-    mock_client: Final = MagicMock()
-    mock_client.post = AsyncMock(
-        return_value=_raw_response_for(
-            _tool_call_turn("call_abc", Usage(prompt_tokens=5, completion_tokens=3, total_tokens=8))
-        )
-    )
-    litellm.callbacks = [_plan_logger({"mock_response": "42"}, bills_every_round=True)]
+    await litellm.acompletion(model="openai/gpt-4o-mini", messages=list(_ONE_MORE_RUN), mock_response="42")
+    logger: Final = _OptedInFollowUps(*follow_ups)
 
-    response: Final = await litellm.acompletion(
-        model="openai/gpt-4o-mini",
-        messages=[{"role": "user", "content": "what is 6*7?"}],
-        api_key="sk-test",
-        client=mock_client,
-        num_retries=0,
-    )
+    response: Final = await _first_round_of_5_and_3(monkeypatch, logger)
 
-    assert response._hidden_params["response_cost"] == pytest.approx(_gpt_4o_mini_price(((5, 3),)))
+    assert response._hidden_params["cache_hit"] is False
+    assert response._hidden_params["response_cost"] == pytest.approx(_gpt_4o_mini_price(billed_rounds))
+    (logged,) = await logger.success_logs_of("agentic-request")
+    assert "_cache_hit" not in logged["id"]
+    assert logged["response_cost"] == pytest.approx(_gpt_4o_mini_price(billed_rounds))
+    assert logged["cost_breakdown"]["total_cost"] == pytest.approx(_gpt_4o_mini_price(billed_rounds))
 
 
 @pytest.mark.asyncio

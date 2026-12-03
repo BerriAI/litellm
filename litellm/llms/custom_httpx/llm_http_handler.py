@@ -101,6 +101,7 @@ from litellm.litellm_core_utils.chat_completion_agentic_loop import (
     bill_first_round_on_failure,
     billed_responses_follow_up,
     holds_a_call_the_choice_excludes,
+    replay_billed_for_every_round,
     run_chat_completion_agentic_hooks,
     runs_its_own_chat_completion_loop,
     with_caller_tool_choice,
@@ -3751,7 +3752,9 @@ class BaseLLMHTTPHandler:
             and converted_stream_requested(agentic_kwargs)
             and not agentic_kwargs.get("_agentic_loop_depth")
         ):
-            return replay_as_stream(response=self._completed_result_as_raw_response(result))
+            return replay_billed_for_every_round(
+                replay_as_stream(response=self._completed_result_as_raw_response(result)), result, logging_obj
+            )
         return result
 
     async def async_delete_response_api_handler(
@@ -6463,14 +6466,27 @@ class BaseLLMHTTPHandler:
                     **kwargs_for_followup,
                 )
 
-            served: Final = (
-                response
-                if callback is None
-                else await self._responses_post_agentic_loop_response(
-                    callback=callback, response=response, plan=plan, kwargs=kwargs, logging_obj=logging_obj, model=model
-                )
-            )
-            return billed_responses_follow_up(first_round, served, logging_obj, plan)
+            if callback is not None:
+                try:
+                    return billed_responses_follow_up(
+                        first_round,
+                        await callback.async_post_agentic_loop_response_hook(
+                            response=response, plan=plan, kwargs=kwargs
+                        ),
+                        logging_obj,
+                        plan,
+                    )
+                except Exception as e:
+                    _call_id: Final = getattr(logging_obj, "litellm_call_id", "unknown")
+                    verbose_logger.exception(
+                        "LiteLLM.AgenticHookError: Exception in "
+                        "async_post_agentic_loop_response_hook [call_id=%s model=%s]: %s",
+                        _call_id,
+                        model,
+                        str(e),
+                    )
+
+            return billed_responses_follow_up(first_round, response, logging_obj, plan)
         finally:
             if callback is not None:
                 await self._run_agentic_loop_cleanup(
@@ -6480,28 +6496,6 @@ class BaseLLMHTTPHandler:
                     logging_obj=logging_obj,
                     model=model,
                 )
-
-    @staticmethod
-    async def _responses_post_agentic_loop_response(
-        callback: "CustomLogger",
-        response: object,
-        plan: AgenticLoopPlan,
-        kwargs: dict[str, object],
-        logging_obj: "LiteLLMLoggingObj",
-        model: str,
-    ) -> object:
-        try:
-            return await callback.async_post_agentic_loop_response_hook(response=response, plan=plan, kwargs=kwargs)
-        except Exception as e:
-            _call_id: Final = getattr(logging_obj, "litellm_call_id", "unknown")
-            verbose_logger.exception(
-                "LiteLLM.AgenticHookError: Exception in "
-                "async_post_agentic_loop_response_hook [call_id=%s model=%s]: %s",
-                _call_id,
-                model,
-                str(e),
-            )
-            return response
 
     @staticmethod
     async def _run_agentic_loop_cleanup(

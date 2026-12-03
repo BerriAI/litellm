@@ -1866,7 +1866,7 @@ async def test_a_chat_completion_logs_every_model_call_of_the_code_interpreter_l
     monkeypatch: pytest.MonkeyPatch,
     respx_mock: respx.MockRouter,
     rounds: Sequence[tuple[int, int]],
-    metadata: dict[str, str] | None,
+    metadata: Mapping[str, str] | None,
 ):
     recorder: Final = _intercepting_with_recorder(monkeypatch)
     provider: Final = respx_mock.post(f"{_VLLM_API_BASE}/chat/completions").mock(
@@ -1885,7 +1885,7 @@ async def test_a_chat_completion_logs_every_model_call_of_the_code_interpreter_l
         output_cost_per_token=_OUTPUT_COST_PER_TOKEN,
         num_retries=0,
         max_retries=0,
-        **({} if metadata is None else {"metadata": metadata}),
+        **({} if metadata is None else {"metadata": dict(metadata)}),
     )
 
     assert provider.call_count == len(rounds)
@@ -1963,29 +1963,44 @@ async def test_a_native_responses_request_logs_every_model_call_of_the_code_inte
 
 
 @pytest.mark.asyncio
-async def test_a_streamed_native_responses_request_reports_and_logs_every_model_call_of_the_code_interpreter_loop(
-    monkeypatch: pytest.MonkeyPatch, respx_mock: respx.MockRouter
+@pytest.mark.parametrize(
+    "rounds",
+    [((150_000, 10),), ((150_000, 10), (150_000, 10))],
+    ids=["no_code_run", "rounds_under_the_long_context_tier"],
+)
+async def test_a_streamed_native_responses_request_prices_each_model_call_of_the_code_interpreter_loop_at_its_own_tier(
+    monkeypatch: pytest.MonkeyPatch, respx_mock: respx.MockRouter, rounds: Sequence[tuple[int, int]]
 ):
+    litellm.register_model(
+        {
+            "hosted_vllm/tiered-model": {
+                "litellm_provider": "hosted_vllm",
+                "mode": "chat",
+                "input_cost_per_token": _INPUT_COST_PER_TOKEN,
+                "input_cost_per_token_above_200k_tokens": _INPUT_COST_PER_TOKEN * 10,
+                "output_cost_per_token": _OUTPUT_COST_PER_TOKEN,
+            }
+        }
+    )
     recorder: Final = _intercepting_with_recorder(monkeypatch)
-    rounds: Final = _ROUND_USAGES[:2]
     respx_mock.post(f"{_VLLM_API_BASE}/responses").mock(side_effect=_provider_replies(_responses_round, rounds))
+    litellm_call_id: Final = f"ci-responses-stream-{len(rounds)}"
 
     stream: Final = await litellm.aresponses(
-        model="hosted_vllm/served-model",
+        model="hosted_vllm/tiered-model",
         api_base=_VLLM_API_BASE,
         api_key="transport-only",
         input="compute",
         tools=list(_CODE_INTERPRETER_TOOLS),
         stream=True,
-        litellm_call_id="ci-responses-stream",
-        input_cost_per_token=_INPUT_COST_PER_TOKEN,
-        output_cost_per_token=_OUTPUT_COST_PER_TOKEN,
+        litellm_call_id=litellm_call_id,
     )
     events: Final = [event async for event in stream]
 
     completed: Final = next(event for event in events if getattr(event, "type", None) == "response.completed")
     usage: Final = completed.response.usage
     assert (usage.input_tokens, usage.output_tokens) == _usage_of_every_round(rounds)
-    (logged,) = await recorder.success_logs_of("ci-responses-stream")
+    assert usage.cost == pytest.approx(_price_of_every_round(rounds))
+    (logged,) = await recorder.success_logs_of(litellm_call_id)
     assert (logged["prompt_tokens"], logged["completion_tokens"]) == _usage_of_every_round(rounds)
     assert logged["response_cost"] == pytest.approx(_price_of_every_round(rounds))

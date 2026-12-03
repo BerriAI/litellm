@@ -5819,8 +5819,20 @@ def _responses_round(response_id: str, input_tokens: int, output_tokens: int) ->
     )
 
 
+class _FailingPostLoopHook(CustomLogger):
+    async def async_post_agentic_loop_response_hook(
+        self, response: object, plan: AgenticLoopPlan, kwargs: Mapping[str, object]
+    ) -> object:
+        raise RuntimeError("post hook failed")
+
+
 @pytest.mark.asyncio
-async def test_responses_agentic_followup_keeps_its_own_usage_for_a_plan_that_does_not_bill_every_round(monkeypatch):
+@pytest.mark.parametrize(
+    "callback", [CustomLogger(), _FailingPostLoopHook()], ids=["post_hook_answers", "post_hook_raises"]
+)
+async def test_responses_agentic_followup_keeps_its_own_usage_for_a_plan_that_does_not_bill_every_round(
+    monkeypatch, callback: CustomLogger
+):
     from datetime import timezone
 
     from litellm.types.integrations.custom_logger import AgenticLoopPlan, AgenticLoopRequestPatch
@@ -5853,7 +5865,7 @@ async def test_responses_agentic_followup_keeps_its_own_usage_for_a_plan_that_do
         max_loops=3,
         fingerprints=[],
         fingerprint="fp",
-        callback=CustomLogger(),
+        callback=callback,
         first_round=_responses_round("resp_first", 5, 3),
     )
 
