@@ -8,7 +8,17 @@ import logging
 import threading
 import time
 import traceback
-from collections.abc import AsyncIterator, Callable, Container, Iterable, Iterator, Mapping, Sequence, Sized
+from collections.abc import (
+    AsyncIterable,
+    AsyncIterator,
+    Callable,
+    Container,
+    Iterable,
+    Iterator,
+    Mapping,
+    Sequence,
+    Sized,
+)
 from dataclasses import dataclass
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, Final, NoReturn, ParamSpec, Protocol, TypeVar, cast, runtime_checkable
@@ -63,6 +73,7 @@ from litellm.litellm_core_utils.redact_messages import LiteLLMLoggingObject, dro
 from litellm.litellm_core_utils.thread_pool_executor import executor
 from litellm.llms.base_llm.base_model_iterator import UpstreamAbortError, upstream_abort_error
 from litellm.llms.base_llm.chat.transformation import BaseLLMException
+from litellm.llms.github_copilot.usage import chat_usage_with_copilot_cache
 from litellm.llms.ollama.common_utils import OllamaResponseIdNormalizer
 from litellm.types.llms.base import LiteLLMBaseModel
 from litellm.types.router import GenericLiteLLMParams
@@ -98,6 +109,20 @@ TOOL_CALLS_ATTRIBUTE: Final = "tool_calls"
 FUNCTION_CALL_ATTRIBUTE: Final = "function_call"
 
 _SYNC_ITER_EXHAUSTED: Final = object()
+_ASYNC_ITER_EXHAUSTED: Final = object()
+
+
+def _has_no_parts(chunk: object) -> bool:
+    parts: Final[object] = getattr(chunk, "parts", None)
+    return isinstance(parts, Sized) and len(parts) == 0
+
+
+async def _read_upstream_chunk(iterator: AsyncIterator[object]) -> object:
+    try:
+        return await iterator.__anext__()
+    except StopAsyncIteration:
+        return _ASYNC_ITER_EXHAUSTED
+
 
 _STREAMING_CHOICE_KEYS: Final = frozenset({"finish_reason", "index", "delta", "logprobs", "message"})
 
@@ -575,6 +600,10 @@ def _with_agent_context(callback: Callable[_CallbackArgs, _CallbackResult]) -> C
 
 class CustomStreamWrapper:
     _earlier_rounds_spend: "BilledRoundsSpend | None" = None
+    _drains_upstream_on_disconnect: bool = False
+    _upstream_iterator: AsyncIterator[object] | None = None
+    _upstream_iterator_source: object = None
+    _pending_upstream_read: "asyncio.Future[object] | None" = None
 
     @property
     def hidden_params(self) -> dict[str, object]:  # mutable-ok: API requires mutation
@@ -821,10 +850,15 @@ class CustomStreamWrapper:
         if self.completion_stream is not None:
             stream_to_close: Final = self.completion_stream
             self.completion_stream = None
+            pending_read: Final = self._pending_upstream_read
+            self._pending_upstream_read = None
             # Shield from anyio cancellation so cleanup awaits can complete.
             # Without this, CancelledError is thrown into every await during
             # task group cancellation, preventing HTTP connection release.
             with anyio.CancelScope(shield=True):
+                if pending_read is not None:
+                    pending_read.cancel()
+                    await asyncio.gather(pending_read, return_exceptions=True)
                 try:
                     if hasattr(stream_to_close, "aclose"):
                         await stream_to_close.aclose()
@@ -838,6 +872,65 @@ class CustomStreamWrapper:
                         e,
                     )
         self._restore_consumer_correlation_context()
+
+    def arm_disconnect_drain(self) -> None:
+        """Keep the provider stream readable when the consumer is cancelled mid-read.
+
+        Reads then run in a task the consumer awaits through ``asyncio.shield``, so a
+        cancellation (a client disconnect tearing down the proxy's response task)
+        stops the wait instead of unwinding the provider's async generators, and
+        ``disconnect_drain_target`` can hand the stream to a drain that reads it to
+        the terminal usage chunk the provider billed. ``aclose`` still aborts it.
+        """
+        self._drains_upstream_on_disconnect = True
+
+    @property
+    def drains_upstream_on_disconnect(self) -> bool:
+        return self._drains_upstream_on_disconnect
+
+    def disconnect_drain_target(self) -> "CustomStreamWrapper | None":
+        """The stream to read to its end after the consumer left, or None when there is nothing to drain."""
+        if not self._drains_upstream_on_disconnect or self._closed or not is_async_iterable(self.completion_stream):
+            return None
+        if not self.chunks or self.logging_obj.model_call_details.get("has_dispatched_final_stream_success"):
+            return None
+        return self
+
+    def final_usage(self) -> object:
+        """The usage the provider reported on the chunks read so far, None when it reported none."""
+        return _reported_total_usage(chunks=self.chunks)
+
+    def report_disconnect_drain(self, last: object, error: Exception | None = None) -> None:
+        """Called once a disconnect drain read this stream to its end (``last`` is its final item) or to ``error``."""
+
+    async def _anext_upstream_chunk(self) -> object:
+        stream: Final[object] = self.completion_stream
+        if not isinstance(stream, AsyncIterable):
+            raise StopAsyncIteration
+        if self._upstream_iterator is None or self._upstream_iterator_source is not stream:
+            self._upstream_iterator_source = stream
+            self._upstream_iterator = cast(  # cast-ok: provider streams yield untyped chunks
+                "AsyncIterable[object]", stream
+            ).__aiter__()
+        if not self._drains_upstream_on_disconnect:
+            return await self._upstream_iterator.__anext__()
+        pending: Final = self._pending_upstream_read or asyncio.ensure_future(
+            _read_upstream_chunk(self._upstream_iterator)
+        )
+        self._pending_upstream_read = pending
+        try:
+            chunk: Final = await asyncio.shield(pending)
+        except asyncio.CancelledError:
+            if pending.cancelled():
+                self._pending_upstream_read = None
+            raise
+        except Exception:
+            self._pending_upstream_read = None
+            raise
+        self._pending_upstream_read = None
+        if chunk is _ASYNC_ITER_EXHAUSTED:
+            raise StopAsyncIteration
+        return chunk
 
     def check_send_stream_usage(self, stream_options: Mapping[str, object] | None):
         return stream_options is not None and stream_options.get("include_usage", False) is True
@@ -1051,7 +1144,6 @@ class CustomStreamWrapper:
             is_finished = False
             finish_reason = None
             logprobs = None
-            usage = None
             if str_line and str_line.choices and len(str_line.choices) > 0:
                 if str_line.choices[0].delta is not None and str_line.choices[0].delta.content is not None:
                     text = str_line.choices[0].delta.content
@@ -1073,7 +1165,21 @@ class CustomStreamWrapper:
                 else:
                     logprobs = None
 
-            usage = getattr(str_line, "usage", None)
+            usage: Final[object] = getattr(str_line, "usage", None)
+            copilot_usage: Final[object] = (
+                getattr(str_line, "copilot_usage", None)
+                if "github_copilot" in (self._cached_logging_llm_provider, self.custom_llm_provider)
+                and isinstance(str_line, BaseModel)
+                else None
+            )
+            payload: Final[dict[str, object] | None] = (
+                usage.model_dump(exclude_unset=True)
+                if copilot_usage is not None and isinstance(usage, BaseModel)
+                else None
+            )
+            normalized_usage: Final = (
+                chat_usage_with_copilot_cache(payload, copilot_usage) if payload is not None else None
+            )
 
             return {
                 "text": text,
@@ -1081,7 +1187,8 @@ class CustomStreamWrapper:
                 "finish_reason": finish_reason,
                 "logprobs": logprobs,
                 "original_chunk": str_line,
-                "usage": usage,
+                "usage": normalized_usage if normalized_usage is not payload else usage,
+                "copilot_usage_normalized": normalized_usage is not payload,
                 "chunk_choice_fields": _non_null_upstream_choice_fields(str_line, STREAM_CHUNK_CHOICE_FIELDS),
             }
         except Exception as e:
@@ -2149,7 +2256,9 @@ class CustomStreamWrapper:
 
                 self.tool_call = True
 
-            chunk_usage: Final = getattr(chunk, "usage", None)
+            chunk_usage: Final = (
+                None if response_obj.get("copilot_usage_normalized") is True else getattr(chunk, "usage", None)
+            )
             if isinstance(chunk_usage, Usage):
                 model_response.usage = chunk_usage
                 if self.custom_llm_provider == LlmProviders.BEDROCK.value:
@@ -2848,11 +2957,12 @@ class CustomStreamWrapper:
                 await self.fetch_stream()
 
             if is_async_iterable(self.completion_stream):
-                async for chunk in self.completion_stream:  # pyright: ignore[reportOptionalIterable]  # is_async_iterable guard proves __aiter__
+                while True:
+                    chunk = await self._anext_upstream_chunk()
                     if chunk == "None" or chunk is None:
                         continue  # skip None chunks
 
-                    elif self.custom_llm_provider == "gemini" and hasattr(chunk, "parts") and len(chunk.parts) == 0:
+                    elif self.custom_llm_provider == "gemini" and _has_no_parts(chunk):
                         continue
                     processed_chunk: ModelResponseStream | None = self.chunk_creator(chunk=chunk)
                     if processed_chunk is None:
@@ -2894,7 +3004,6 @@ class CustomStreamWrapper:
                         processed_chunk = self._add_mcp_metadata_to_final_chunk(processed_chunk)
 
                     return processed_chunk
-                raise StopAsyncIteration
             else:  # temporary patch for non-aiohttp async calls
                 # example - boto3 bedrock llms
                 while True:

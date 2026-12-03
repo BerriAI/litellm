@@ -382,6 +382,11 @@ class UISettings(LiteLLMBaseModel):
         description="If true, shows the Chat page in the UI sidebar, letting users chat with an LLM and connect their own MCP server credentials via OAuth.",
     )
 
+    enable_moyai_ui: bool = Field(
+        default=True,
+        description="Enables the Moyai page and its connection link in Admin Settings.",
+    )
+
     disable_aria: bool = Field(
         default=False,
         description="Hides Aria for everyone on this deployment.",
@@ -450,6 +455,7 @@ ALLOWED_UI_SETTINGS_FIELDS: Final = {
     "disable_custom_api_keys",
     "disable_key_generate_for_org_admin",
     "enable_chat_ui",
+    "enable_moyai_ui",
     "disable_aria",
     "aria_internal_user_access",
     "moyai_url",
@@ -604,7 +610,7 @@ class WebSearchInterceptionSettings(LiteLLMBaseModel):
 
     enabled_providers: list[str] = Field(
         default_factory=list,
-        description="LLM providers to intercept for (e.g. 'bedrock', 'vertex_ai'). Empty intercepts Bedrock only.",
+        description="LLM providers to intercept for (e.g. 'bedrock', 'vertex_ai'), or '*' for every provider. Empty intercepts Bedrock only.",
     )
 
     search_tool_name: str | None = Field(
@@ -2114,6 +2120,7 @@ async def update_ui_settings(
     from litellm.proxy.proxy_server import (
         create_config_audit_log,
         prisma_client,
+        proxy_config,
         store_model_in_db,
     )
 
@@ -2182,6 +2189,10 @@ async def update_ui_settings(
 
     # Enforce allowlist and drop anything unexpected
     incoming: Final = {k: v for k, v in settings_dict.items() if k in ALLOWED_UI_SETTINGS_FIELDS}
+    proxy_config.reject_config_owned_writes(
+        section_name="general_settings",
+        changed_keys={k: v for k, v in incoming.items() if k == "enable_moyai_ui"},
+    )
 
     # Merge with existing persisted settings so a partial PATCH doesn't
     # overwrite fields the caller didn't send.

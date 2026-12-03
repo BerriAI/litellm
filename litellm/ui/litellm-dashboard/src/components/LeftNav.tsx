@@ -564,14 +564,8 @@ const routeForPathname = (pathname: string): string =>
   CUSTOMER_SUBPAGES.find((page) => pathname.replace(/\/$/, "").endsWith(`/${page}`)) ??
   (routeSegmentForPathname(pathname) || HOME_ROUTE);
 
-const findParentKey = (route: string): string | null => {
-  for (const group of menuGroups) {
-    for (const item of group.items) {
-      if (item.children?.some((c) => routeOf(c) === route)) return item.key;
-    }
-  }
-  return null;
-};
+const findParentKey = (route: string): string | null =>
+  menuGroups.flatMap((g) => g.items).find((item) => item.children?.some((c) => routeOf(c) === route))?.key ?? null;
 
 const findMenuItemKey = (route: string): string => {
   for (const group of [...menuGroups, ...customerPortalGroups]) {

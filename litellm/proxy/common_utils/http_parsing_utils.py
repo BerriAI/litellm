@@ -207,10 +207,42 @@ def coerce_numeric_form_fields(
     }
 
 
+_DIGIT: Final = 1
+_MINUS: Final = 2
+_BEFORE_A_VALUE: Final = 3
+_NUMBER_MASK: Final = bytes(
+    _DIGIT if 48 <= byte <= 57 else _MINUS if byte == 45 else _BEFORE_A_VALUE if byte in b"[,: \t\n\r" else 0
+    for byte in range(256)
+)
+_SHORTEST_DIGIT_RUN_ORJSON_ROUNDS: Final = bytes((_DIGIT,)) * 19
+_INTEGER_ABOVE_ORJSON_RANGE: Final = bytes((_BEFORE_A_VALUE,)) + bytes((_DIGIT,)) * 20
+_INTEGER_BELOW_ORJSON_RANGE: Final = bytes((_MINUS,)) + _SHORTEST_DIGIT_RUN_ORJSON_ROUNDS
+
+
+def _may_hold_an_integer_orjson_rounds(body: bytes) -> bool:
+    """``orjson`` reads an integer above 2**64-1 or below -2**63 as a float. The first is at least 20 digits right
+    after ``[``, ``,``, ``:`` or whitespace, the second a minus sign then at least 19."""
+    mask: Final = body.translate(_NUMBER_MASK)
+    if _SHORTEST_DIGIT_RUN_ORJSON_ROUNDS not in mask:
+        return False
+    return _INTEGER_ABOVE_ORJSON_RANGE in mask or _INTEGER_BELOW_ORJSON_RANGE in mask
+
+
+def _decode_json_object(body: bytes) -> Mapping[str, object]:
+    """Only a body that may hold an integer ``orjson`` rounds is decoded a second time, by the exact stdlib parser."""
+    decoded: Final = _JSON_REQUEST_BODY.validate_python(orjson.loads(body))
+    if not _may_hold_an_integer_orjson_rounds(body):
+        return decoded
+    try:
+        return _JSON_REQUEST_BODY.validate_python(json.loads(body))
+    except (ValueError, RecursionError):
+        return decoded
+
+
 def _parse_binary_body(body: bytes) -> dict[str, object]:
     """JSON sent under a binary content type still parses; real binary (protobuf) carries no params -> {}."""
     try:
-        return dict(_JSON_REQUEST_BODY.validate_python(orjson.loads(body)))
+        return dict(_decode_json_object(body))
     except (orjson.JSONDecodeError, ValidationError):
         pass
     return {}
@@ -354,7 +386,7 @@ async def read_request_body(request: Request | None) -> dict:
                 parsed_body = {}
             else:
                 try:
-                    parsed_body = dict(_JSON_REQUEST_BODY.validate_python(orjson.loads(body)))
+                    parsed_body = dict(_decode_json_object(body))
                 except orjson.JSONDecodeError as e:
                     # The surrogate-repair fallback below runs two full-body re.sub
                     # passes, which block the event loop on multi-MB malformed bodies.
@@ -548,7 +580,11 @@ def rewrite_request_model(
     )
     safe_set_request_parsed_body(request=request, parsed_body=body)
     request._json = body  # pyright: ignore[reportPrivateUsage]  # Starlette JSON cache
-    request._body = orjson.dumps(body)  # pyright: ignore[reportPrivateUsage]  # Starlette body cache
+    try:
+        request._body = orjson.dumps(body)  # pyright: ignore[reportPrivateUsage]  # Starlette body cache
+    except orjson.JSONEncodeError:
+        exact_body: Final = json.dumps(body, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+        request._body = exact_body  # pyright: ignore[reportPrivateUsage]  # rebind-ok: orjson cannot encode this body
 
 
 def safe_get_request_headers(request: Request | None) -> dict:

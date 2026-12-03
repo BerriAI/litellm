@@ -107,7 +107,7 @@ impl From<StandardLoggingPayload> for wire::Payload {
             litellm_call_id: payload.litellm_call_id,
             trace_id: payload.trace_id,
             session_id: payload.session_id,
-            call_type: payload.call_type,
+            call_type: payload.call_type.map_or("", <&str>::from).to_owned(),
             cache_hit: payload.cache_hit,
             stream: payload.stream,
             status: payload.status,
@@ -169,9 +169,9 @@ mod tests {
     use serde_json::{Map, Value, json};
 
     use crate::{
-        App, Budget, Caller, ClassifierAudit, ClaudeSubscriptionUsage, ClientDisconnected,
-        Customer, ErrorInformation, GuardrailStatus, HiddenParams, Key, Metadata, ModelInformation,
-        Named, StandardLoggingPayload, Status, Team, User,
+        App, Budget, CallType, Caller, ClassifierAudit, ClaudeSubscriptionUsage,
+        ClientDisconnected, Customer, ErrorInformation, GuardrailStatus, HiddenParams, Key,
+        Metadata, ModelInformation, Named, StandardLoggingPayload, Status, Team, User,
     };
 
     fn object(value: Value) -> Map<String, Value> {
@@ -253,7 +253,7 @@ mod tests {
             litellm_call_id: text("call-1"),
             trace_id: "trace-1".to_owned(),
             session_id: String::new(),
-            call_type: "anthropic_messages".to_owned(),
+            call_type: Some(CallType::AnthropicMessages),
             cache_hit: Some(false),
             cache_key: text("cache-key-1"),
             stream: None,
@@ -650,7 +650,7 @@ mod tests {
             litellm_call_id: text("call-1"),
             trace_id: "trace-1".to_owned(),
             session_id: String::new(),
-            call_type: "anthropic_messages".to_owned(),
+            call_type: Some(CallType::AnthropicMessages),
             cache_hit: Some(false),
             cache_key: None,
             stream: None,

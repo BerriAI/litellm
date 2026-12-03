@@ -1357,6 +1357,10 @@ async def _opensearch_store_params(
     return params, vector_store
 
 
+def _content_type(headers: Mapping[str, str]) -> str | None:
+    return headers.get("content-type")
+
+
 async def _opensearch_fallback_request(
     api: tuple[str, ...],
     operation: IndexOperation | None,
@@ -1378,7 +1382,7 @@ async def _opensearch_fallback_request(
         path=IndexPath(provider_index, api),
         operation=operation,
         provider_index=provider_index,
-        content_type=request.headers.get("content-type"),
+        content_type=_content_type(request.headers),
         query=tuple(request.url.params.multi_items()),
         body=request.content,
         store_params=with_named_credential(target.params),
@@ -4015,6 +4019,31 @@ def openai_api_key_headers(api_key: str | None) -> Mapping[str, str]:
 async def openai_passthrough_poll_headers(base_target_url: str) -> Mapping[str, str] | None:
     api_key: Final = await openai_passthrough_credential(base_target_url)
     return None if api_key is None else openai_api_key_headers(api_key)
+
+
+_VERTEX_INTERACTIONS_TARGET: Final = re.compile(
+    r"/projects/(?P<project>[^/]+)/locations/(?P<location>[^/]+)/interactions"
+)
+
+
+async def interactions_passthrough_poll_headers(url: httpx.URL) -> Mapping[str, str] | None:
+    vertex_target: Final = _VERTEX_INTERACTIONS_TARGET.search(url.path)
+    if vertex_target is None:
+        gemini_api_key: Final = passthrough_endpoint_router.get_credentials(
+            custom_llm_provider=litellm.LlmProviders.GEMINI.value, region_name=None
+        )
+        return None if gemini_api_key is None else {"x-goog-api-key": gemini_api_key}
+    vertex_credentials: Final = passthrough_endpoint_router.get_vertex_credentials(
+        project_id=vertex_target["project"], location=vertex_target["location"]
+    )
+    if vertex_credentials is None or vertex_credentials.vertex_project is None:
+        return None
+    access_token, _ = await VertexBase().ensure_access_token_async(
+        credentials=vertex_credentials.vertex_credentials,
+        project_id=vertex_credentials.vertex_project,
+        custom_llm_provider="vertex_ai_beta",
+    )
+    return {"authorization": f"Bearer {access_token}"}
 
 
 async def openai_passthrough_credential(base_target_url: str) -> str | None:
