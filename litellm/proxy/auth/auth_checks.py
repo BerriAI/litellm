@@ -2962,10 +2962,7 @@ async def get_tag_objects_batch(
         for tag in primary_tags:
             if tag.budget_id is not None and tag.litellm_budget_table is None:
                 raise HTTPException(status_code=403, detail="Tag budget not found")
-        tags_by_name: Final = {tag.tag_name: tag for tag in primary_tags}
-        if requested_tags.keys() - tags_by_name.keys():
-            raise HTTPException(status_code=403, detail="Referenced tag not found")
-        return tags_by_name
+        return {tag.tag_name: tag for tag in primary_tags}
     if prisma_client is None:
         return {}
 

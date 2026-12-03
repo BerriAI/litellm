@@ -190,7 +190,7 @@ async def _real_model_budget_limiter(
     }
     redis_cache: Final = MagicMock()
 
-    async def get_spend(*, key: str) -> object | None:
+    async def get_spend(*, key: str, raise_on_error: bool = False) -> object | None:
         if key in errors_by_key:
             raise errors_by_key[key]
         return spend_by_key.get(key)
@@ -8883,9 +8883,11 @@ class TestCheckTeamMemberModelBudgetWithFallback:
         return Request(scope={"type": "http", "path_params": {"model": model}, "headers": []})
 
     @pytest.mark.asyncio
-    async def test_strict_request_cannot_switch_to_an_allowed_fallback(self):
+    async def test_delegated_request_cannot_switch_to_an_allowed_fallback(self):
         caps = {"gpt-4o": {"max_budget": 0.0, "budget_duration": "1d"}}
         token = UserAPIKeyAuth(user_id="user", team_id="team-1", team_member_model_max_budget=caps)
+        token.requires_fresh_policy = True
+        token.requires_delegated_budget_reservation = True
         limiter = PROXY_VirtualKeyModelMaxBudgetLimiter(dual_cache=DualCache())
         router = self._router(fallbacks=[{"gpt-4o": ["gpt-4o-mini"]}])
         request_data = {"model": "gpt-4o"}
@@ -8894,6 +8896,69 @@ class TestCheckTeamMemberModelBudgetWithFallback:
                 token, limiter, ["gpt-4o"], request_data, self._request("gpt-4o"), None, router, strict=True
             )
         assert request_data == {"model": "gpt-4o"}
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("allows_fallback", [True, False])
+    async def test_managed_agent_checks_configured_fallback_against_its_grants(
+        self, allows_fallback, rust_auth_stores: RustAuthStores
+    ):
+        from litellm.proxy.agent_endpoints.auth.managed_authorization import admit_managed_actor
+        from litellm.proxy.agent_endpoints.identity_store import AgentIdentityStore
+        from litellm.types.agents import AgentResponse
+        from litellm.types.proxy.agent_identity import AgentIdentityBinding, ManagedAgentContext
+
+        grants = ["gpt-4o", "gpt-4o-mini"] if allows_fallback else ["gpt-4o"]
+        rust_auth_stores.team_membership.writer = {
+            ("user-1", "team-1"): LiteLLM_TeamMembership(user_id="user-1", team_id="team-1")
+        }
+        database = prisma_with_empty_config()
+        database.writer_db.litellm_agentstable.find_unique = AsyncMock(
+            return_value=AgentResponse(
+                agent_id="managed",
+                agent_name="Managed",
+                agent_card_params={},
+                identity_managed=True,
+                identity=AgentIdentityBinding(
+                    agent_id="managed",
+                    provider="microsoft_entra",
+                    tenant_id="tenant",
+                    client_id="application",
+                    service_principal_id="principal",
+                    issuer="issuer",
+                    revision="revision",
+                ),
+                object_permission={"models": grants},
+            )
+        )
+        token = UserAPIKeyAuth(
+            agent_id="managed",
+            user_id="user-1",
+            team_id="team-1",
+            models=["gpt-4o", "gpt-4o-mini"],
+            team_member_model_max_budget={
+                "gpt-4o": {"max_budget": 5.0, "budget_duration": "1d"},
+                "gpt-4o-mini": {"max_budget": 100.0, "budget_duration": "1d"},
+            },
+        )
+        token.managed_agent_context = ManagedAgentContext(
+            agent_id="managed", binding_revision="revision", mode="autonomous"
+        )
+        await admit_managed_actor(token, AgentIdentityStore.from_client(database))
+        limiter, _ = await _real_model_budget_limiter(member_spend={"gpt-4o": 10.0, "gpt-4o-mini": 1.0})
+        request_data = {"model": "gpt-4o"}
+        call = _check_team_member_model_budget_with_fallback(
+            token, limiter, ["gpt-4o"], request_data, self._request("gpt-4o"), None,
+            self._router([{"gpt-4o": ["gpt-4o-mini"]}]),
+            strict=token.requires_fresh_policy,
+        )
+        if allows_fallback:
+            await call
+            assert request_data == {"model": "gpt-4o-mini"}
+        else:
+            with pytest.raises(litellm.BudgetExceededError, match=r"Team Member.*gpt-4o"):
+                await call
+            assert request_data == {"model": "gpt-4o"}
+        assert rust_auth_stores.team_membership.lookups == [("user-1", "team-1", True)]
 
     @pytest.mark.asyncio
     async def test_within_budget_does_not_rewrite_request(self):

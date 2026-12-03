@@ -4452,14 +4452,28 @@ class _YieldingTagStore:
 
 
 @pytest.mark.asyncio
-async def test_strict_tag_read_denies_when_named_tag_exists_only_on_reader(rust_auth_stores: RustAuthStores):
+async def test_strict_tag_read_ignores_unregistered_tags(rust_auth_stores: RustAuthStores):
     from litellm.proxy.auth.auth_checks import get_tag_objects_batch
 
-    rust_auth_stores.tag.reader["named-tag"] = _tag_db_row("named-tag")
-    with pytest.raises(HTTPException, match="Referenced tag not found"):
-        await get_tag_objects_batch(
-            ["named-tag"], MagicMock(), UserApiKeyCache(), check_db_only=True
-        )
+    rust_auth_stores.tag.reader["experiment-123"] = _tag_db_row("experiment-123", max_budget=5.0)
+    assert await get_tag_objects_batch(
+        ["experiment-123"], MagicMock(), UserApiKeyCache(), check_db_only=True
+    ) == {}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("writer_error", [False, True])
+async def test_strict_tag_read_denies_unavailable_budget_policy(
+    rust_auth_stores: RustAuthStores, writer_error: bool
+):
+    from litellm.proxy.auth.auth_checks import get_tag_objects_batch
+
+    row = LiteLLM_TagTable(tag_name="tag", budget_id="missing-budget")
+    failure = RuntimeError("tag writer unavailable")
+    rust_auth_stores.tag.writer["tag"] = failure if writer_error else row
+    expected = RuntimeError if writer_error else HTTPException
+    with pytest.raises(expected, match="tag writer unavailable" if writer_error else "Tag budget not found"):
+        await get_tag_objects_batch(["tag"], MagicMock(), UserApiKeyCache(), check_db_only=True)
 
 
 @pytest.mark.asyncio
