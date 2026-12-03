@@ -9,7 +9,7 @@ import pytest
 import respx
 
 import litellm
-from litellm.llms.staan.search.transformation import StaanSearchConfig
+from litellm.llms.staan.search.transformation import StaanSearchConfig, staan_pricing_mode
 from litellm.types.utils import SearchProviders
 from litellm.utils import ProviderConfigManager
 
@@ -554,3 +554,20 @@ def test_staan_rejects_boolean_offset() -> None:
 def test_staan_rejects_non_json_response() -> None:
     with pytest.raises(ValueError, match="Unexpected Staan search response"):
         StaanSearchConfig().transform_search_response(httpx.Response(200, text="<html>"), logging_obj=None)
+
+
+@pytest.mark.parametrize(
+    ("optional_params", "expected_mode"),
+    [
+        ({}, None),
+        ({"extra_snippets": True}, "enriched"),
+        ({"extra_snippets": "true"}, "enriched"),
+        ({"max_snippets": 3}, "enriched"),
+        ({"max_snippets": 3, "extra_snippets": False}, None),
+        ({"full_content": "html"}, "enriched"),
+    ],
+)
+def test_staan_pricing_mode_follows_enrichment(
+    optional_params: Mapping[str, object], expected_mode: str | None
+) -> None:
+    assert staan_pricing_mode(optional_params) == expected_mode

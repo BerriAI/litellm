@@ -104,8 +104,22 @@ def _default_market() -> str | None:
     return market or None
 
 
+def _is_valid_max_snippets(value: object) -> bool:
+    return isinstance(value, int) and not isinstance(value, bool) and 1 <= value <= 10
+
+
+def _is_valid_min_score(value: object) -> bool:
+    return isinstance(value, (int, float)) and not isinstance(value, bool) and 0 <= value <= 1
+
+
 def _hostname_matches(hostname: str, domains: Collection[str]) -> bool:
     return any(hostname == domain or hostname.endswith(f".{domain}") for domain in domains)
+
+
+def staan_pricing_mode(optional_params: Mapping[str, object]) -> str | None:
+    """Staan bills the enriched tier once extra snippets or full content are requested, else the base tier."""
+    enrichment: Final = StaanSearchConfig.build_enrichment_params(optional_params)
+    return "enriched" if "extra_snippets" in enrichment or "full_content" in enrichment else None
 
 
 class StaanSearchConfig(BaseSearchConfig):
@@ -170,7 +184,7 @@ class StaanSearchConfig(BaseSearchConfig):
         self._validate_count(search_params.get("count"))
 
         domain_params: Final = self._build_domain_params(search_params)
-        enrichment_params: Final = self._build_enrichment_params(search_params)
+        enrichment_params: Final = self.build_enrichment_params(search_params)
         request_fields: Final = (
             ("q", search_query),
             *((("market", market),) if market is not None else ()),
@@ -269,7 +283,7 @@ class StaanSearchConfig(BaseSearchConfig):
             raise ValueError(f"Invalid Staan domain filter `{name}`: {exc}") from exc
 
     @classmethod
-    def _build_enrichment_params(
+    def build_enrichment_params(
         cls,
         optional_params: Mapping[str, object],
     ) -> Mapping[str, object]:
@@ -281,17 +295,9 @@ class StaanSearchConfig(BaseSearchConfig):
         min_score: Final = optional_params.get("min_score")
         full_content: Final = optional_params.get("full_content")
 
-        if (
-            should_fetch_snippets
-            and max_snippets is not None
-            and (isinstance(max_snippets, bool) or not isinstance(max_snippets, int) or not 1 <= max_snippets <= 10)
-        ):
+        if should_fetch_snippets and max_snippets is not None and not _is_valid_max_snippets(max_snippets):
             raise ValueError("max_snippets must be between 1 and 10")
-        if (
-            should_fetch_snippets
-            and min_score is not None
-            and (isinstance(min_score, bool) or not isinstance(min_score, (int, float)) or not 0 <= min_score <= 1)
-        ):
+        if should_fetch_snippets and min_score is not None and not _is_valid_min_score(min_score):
             raise ValueError("min_score must be between 0 and 1")
 
         enrichment_entries: Final = (("extra_snippets", True),) if should_fetch_snippets else ()
