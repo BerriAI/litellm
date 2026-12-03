@@ -15,6 +15,7 @@ from typing import TYPE_CHECKING, Final
 import httpx
 from pydantic import BaseModel, ConfigDict, JsonValue, TypeAdapter, ValidationError
 
+from litellm.litellm_core_utils.core_helpers import as_str_mapping, drops_unsupported_params
 from litellm.litellm_core_utils.url_utils import ensure_api_route
 from litellm.llms.base_llm.chat.transformation import BaseLLMException
 from litellm.llms.base_llm.search.transformation import BaseSearchConfig, SearchResponse, SearchResult
@@ -27,6 +28,7 @@ if TYPE_CHECKING:
 _API_VERSION: Final = "/v1"
 _SEARCH_ROUTE: Final = f"{_API_VERSION}/search"
 _BODY_API_KEY: Final = "api_key"
+_DROP_PARAMS: Final = "drop_params"
 _DOCUMENT_FIELDS: Final = frozenset({"url", "content", "published_date", "snippets", "properties"})
 _RESPONSE_FIELDS: Final = frozenset({"documents", "request_id", "results", "object"})
 _DEFAULT_TOKENS_PER_PAGE: Final = 1024
@@ -74,17 +76,40 @@ def _tokens_per_page(params: Mapping[str, object]) -> int:
         raise BaseLLMException(status_code=400, message=f"max_tokens_per_page must be an integer: {exc}") from exc
 
 
-def _content_ceiling(params: Mapping[str, object]) -> tuple[tuple[str, object], ...]:
-    characters: Final = min(
-        max(_tokens_per_page(params) * _CHARACTERS_PER_TOKEN, _MIN_CONTENT_CHARACTERS), _MAX_CONTENT_CHARACTERS
-    )
-    return (("fields", {"content": {"max_characters_per_result": characters}}),)
+def _content_characters(params: Mapping[str, object]) -> int:
+    return min(max(_tokens_per_page(params) * _CHARACTERS_PER_TOKEN, _MIN_CONTENT_CHARACTERS), _MAX_CONTENT_CHARACTERS)
+
+
+def _bounded_fields(fields: object, characters: int) -> tuple[tuple[str, object], ...]:
+    """Seltz returns page text when ``fields`` is absent, names neither ``content`` nor ``snippets``, or sets
+    ``content`` to true or to options, so the ceiling goes into ``content`` in exactly those cases."""
+    ceiling: Final = {"max_characters_per_result": characters}
+    if fields is None:
+        return (("fields", {"content": ceiling}),)
+    selected: Final = as_str_mapping(fields)
+    if selected is None:
+        return ()
+    content: Final = selected.get("content")
+    if content is True or ("content" not in selected and "snippets" not in selected):
+        return (("fields", {**selected, "content": ceiling}),)
+    options: Final = as_str_mapping(content)
+    if options is None:
+        return ()
+    return (("fields", {**selected, "content": {**ceiling, **options}}),)
 
 
 def _mapped_fields(params: Mapping[str, object]) -> tuple[tuple[str, object], ...]:
     max_results: Final = (("max_results", params["max_results"]),) if "max_results" in params else ()
     domains: Final = (("include_domains", params["search_domain_filter"]),) if "search_domain_filter" in params else ()
-    return max_results + domains + _content_ceiling(params)
+    return max_results + domains
+
+
+def _reject_country(params: Mapping[str, object]) -> None:
+    if "country" in params and not drops_unsupported_params(params.get(_DROP_PARAMS)):
+        raise BaseLLMException(
+            status_code=400,
+            message="Seltz has no country filter. Remove `country`, or set `drop_params` to drop it.",
+        )
 
 
 def _search_result(document: _SeltzDocument) -> SearchResult:
@@ -96,7 +121,7 @@ def _search_result(document: _SeltzDocument) -> SearchResult:
             **_extra_fields(document, _DOCUMENT_FIELDS),
             **content,
             **properties,
-            "title": "",
+            "title": document.url or "",
             "url": document.url or "",
             "snippet": "\n".join(passages) if passages else document.content or "",
             "date": document.published_date,
@@ -150,15 +175,19 @@ class SeltzSearchConfig(BaseSearchConfig):
         Unified params -> Seltz body: ``query`` (a list is joined with spaces), ``max_results`` kept,
         ``search_domain_filter`` -> ``include_domains``, ``max_tokens_per_page`` (1024 when unset, the unified
         search API's documented default) -> a per-result content ceiling of 4 characters a token within Seltz's
-        100 to 1,000,000 range. ``country`` has no Seltz field and is dropped. Native params (``scope``, ``tier``, ``exclude_domains``, ``from_date``,
-        ``to_date``, ``fields``, ``include_domains``) pass through and override a mapped key of the same name.
+        100 to 1,000,000 range, also set inside a native ``fields`` that returns page text without its own
+        ceiling. ``country`` has no Seltz field, so it is a 400 unless ``drop_params`` drops it. Native params
+        (``scope``, ``tier``, ``exclude_domains``, ``from_date``, ``to_date``, ``fields``, ``include_domains``) pass
+        through and override a mapped key of the same name.
         ``tier`` is forwarded as written. Seltz matches it without case or surrounding whitespace.
         """
+        _reject_country(optional_params)
         query_text: Final = " ".join(query) if isinstance(query, list) else query
-        blocked: Final = self.get_supported_perplexity_optional_params() | {_BODY_API_KEY}
+        blocked: Final = self.get_supported_perplexity_optional_params() | {_BODY_API_KEY, _DROP_PARAMS}
         native: Final = {key: value for key, value in optional_params.items() if key not in blocked}
         mapped: Final = {key: value for key, value in _mapped_fields(optional_params) if key not in native}
-        return {**mapped, **native, "query": query_text}
+        fields: Final = dict(_bounded_fields(native.get("fields"), _content_characters(optional_params)))
+        return {**mapped, **native, **fields, "query": query_text}
 
     def transform_search_response(
         self,

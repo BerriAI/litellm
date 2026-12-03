@@ -49,7 +49,6 @@ def test_search_maps_unified_params_and_keeps_seltz_fields(respx_mock: respx.Moc
     params: Final = {
         "max_results": 3,
         "search_domain_filter": ["example.com"],
-        "country": "US",
         "max_tokens_per_page": 512,
         "scope": "news",
         "tier": "  pro  ",
@@ -86,7 +85,7 @@ def test_search_maps_unified_params_and_keeps_seltz_fields(respx_mock: respx.Moc
         "request_id": "req-1",
         "results": [
             {
-                "title": "",
+                "title": "https://example.com/filing",
                 "url": "https://example.com/filing",
                 "snippet": "Revenue grew.",
                 "date": "2025-10-28T00:00:00Z",
@@ -96,7 +95,7 @@ def test_search_maps_unified_params_and_keeps_seltz_fields(respx_mock: respx.Moc
                 "language": "en",
             },
             {
-                "title": "",
+                "title": "https://example.com/other",
                 "url": "https://example.com/other",
                 "snippet": "First passage\nSecond passage",
                 "date": None,
@@ -110,7 +109,6 @@ def test_native_include_domains_overrides_the_unified_filter_and_a_query_string_
     params: Final = {
         "search_domain_filter": ["unified.example"],
         "include_domains": ["native.example"],
-        "country": "US",
         "api_key": "must-not-be-in-the-body",
     }
     before: Final = params.copy()
@@ -139,6 +137,40 @@ def test_max_tokens_per_page_caps_the_content_of_each_result(
     assert SeltzSearchConfig().transform_search_request("q", params) == {
         "query": "q",
         "fields": {"content": {"max_characters_per_result": max_characters_per_result}},
+    }
+
+
+@pytest.mark.parametrize(
+    ("fields", "sent_fields"),
+    [
+        ({"properties": False}, {"properties": False, "content": {"max_characters_per_result": 2048}}),
+        ({"content": True}, {"content": {"max_characters_per_result": 2048}}),
+        ({"content": {}}, {"content": {"max_characters_per_result": 2048}}),
+        ({"content": {"max_characters_per_result": 500}}, {"content": {"max_characters_per_result": 500}}),
+        ({"snippets": True}, {"snippets": True}),
+        ({"content": False, "properties": ["company.name"]}, {"content": False, "properties": ["company.name"]}),
+    ],
+)
+def test_native_fields_keep_the_page_text_ceiling_unless_they_set_their_own(
+    fields: dict[str, object], sent_fields: dict[str, object]
+) -> None:
+    assert SeltzSearchConfig().transform_search_request("q", {"max_tokens_per_page": 512, "fields": fields}) == {
+        "query": "q",
+        "fields": sent_fields,
+    }
+
+
+def test_country_is_rejected_unless_drop_params_drops_it(respx_mock: respx.MockRouter) -> None:
+    route: Final = respx_mock.post(SELTZ_SEARCH_URL).respond(json={"documents": []})
+    with pytest.raises(openai.BadRequestError, match="country"):
+        litellm.search(query="q", search_provider="seltz", api_key="key", country="DE")
+    assert not route.called
+
+    litellm.search(query="q", search_provider="seltz", api_key="key", country="DE", drop_params=True)
+
+    assert json.loads(route.calls.last.request.content) == {
+        "query": "q",
+        "fields": {"content": {"max_characters_per_result": 4096}},
     }
 
 
@@ -279,7 +311,7 @@ def test_document_metadata_cannot_replace_standard_result_fields(respx_mock: res
         "trace": "trace-1",
         "results": [
             {
-                "title": "",
+                "title": "https://example.com",
                 "url": "https://example.com",
                 "snippet": "Passage",
                 "date": "2025-01-02T00:00:00Z",
