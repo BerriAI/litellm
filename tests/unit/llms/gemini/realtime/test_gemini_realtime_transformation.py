@@ -2308,12 +2308,17 @@ def _initial_audio_state() -> RealtimeResponseTransformInput:
 
 def _events_per_frame(
     config: GeminiRealtimeConfig,
-    frames: Sequence[Mapping[str, object]],
+    frames: Sequence[Mapping[str, object] | str],
     state: RealtimeResponseTransformInput | None = None,
 ) -> tuple[Sequence[OpenAIRealtimeEvents], ...]:
     if not frames:
         return ()
     current_state: Final = state if state is not None else _initial_audio_state()
+    if isinstance(frames[0], str):
+        config.transform_realtime_request(
+            frames[0], "gemini-2.5-flash-native-audio", current_state["session_configuration_request"]
+        )
+        return ([], *_events_per_frame(config, frames[1:], current_state))
     result: Final = config.transform_realtime_response(
         json.dumps(frames[0]),
         "gemini-2.5-flash-native-audio",
@@ -2469,7 +2474,57 @@ def test_gemini_session_closed_while_a_thinking_turn_is_in_progress_bills_that_t
     assert config.unbilled_response_on_session_close("gemini-2.5-flash-native-audio") is None
 
 
-def test_gemini_barge_in_during_a_thinking_answer_bills_each_turn_once() -> None:
+_TYPED_QUESTION: Final = json.dumps(
+    {
+        "type": "conversation.item.create",
+        "item": {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "What is two plus two?"}]},
+    }
+)
+_SPEECH_STARTS: Final = {"voiceActivity": {"type": "ACTIVITY_START", "audioOffset": "0.320s"}}
+_SPEECH_ENDS: Final = {"voiceActivity": {"type": "ACTIVITY_END", "audioOffset": "6.760s"}}
+_MANUAL_VAD_AUDIO_STATE: Final[RealtimeResponseTransformInput] = {
+    **_initial_audio_state(),
+    "session_configuration_request": json.dumps(
+        {
+            "setup": {
+                "model": "gemini-2.5-flash-native-audio",
+                "generationConfig": {"responseModalities": ["AUDIO"]},
+                "realtimeInputConfig": {"automaticActivityDetection": {"disabled": True}},
+            }
+        }
+    ),
+}
+_QUESTION_TURN_USAGE: Final = {
+    "promptTokenCount": 316,
+    "responseTokenCount": 29,
+    "totalTokenCount": 458,
+    "promptTokensDetails": [{"modality": "TEXT", "tokenCount": 160}, {"modality": "AUDIO", "tokenCount": 56}],
+    "responseTokensDetails": [{"modality": "AUDIO", "tokenCount": 29}],
+    "thoughtsTokenCount": 113,
+}
+
+
+def _transcript_of(events: Sequence[OpenAIRealtimeEvents], item_id: str) -> str:
+    return "".join(
+        delta["delta"]
+        for delta in _of_type(events, "response.output_audio_transcript.delta")
+        if delta["item_id"] == item_id
+    )
+
+
+def _transcripts_per_response(events: Sequence[OpenAIRealtimeEvents]) -> list[list[str]]:
+    return [
+        [
+            _transcript_of(events, item_done["item"]["id"])
+            for item_done in _of_type(events, "response.output_item.done")
+            if item_done["response_id"] == created["response"]["id"]
+        ]
+        for created in _of_type(events, "response.created")
+    ]
+
+
+@pytest.mark.parametrize("barge_in", [_TYPED_QUESTION, _SPEECH_STARTS], ids=["typed", "spoken"])
+def test_gemini_barge_in_during_a_thinking_answer_bills_each_turn_once(barge_in: Mapping[str, object] | str) -> None:
     next_turn_usage: Final = {
         **_ANSWER_TURN_USAGE,
         "promptTokenCount": 326,
@@ -2486,6 +2541,7 @@ def test_gemini_barge_in_during_a_thinking_answer_bills_each_turn_once() -> None
                 _GENERATION_COMPLETE,
                 _HOLDING_TURN_END,
                 _spoken_turn("The ball costs"),
+                barge_in,
                 {"serverContent": {"interrupted": True}},
                 _ANSWER_TURN_END,
                 _spoken_turn("Four."),
@@ -2499,6 +2555,98 @@ def test_gemini_barge_in_during_a_thinking_answer_bills_each_turn_once() -> None
     billed: Final = [_billed_tokens(done) for done in _of_type(events, "response.done")]
     totals: Final = tuple(sum(row[i] or 0 for row in billed) for i in range(5))
     assert totals == (143 + 290 + 326, 75 + 147 + 178, 53 + 43, 53 + 54 + 27, 391 + 32 + 217)
+
+
+@pytest.mark.parametrize(
+    ("user_turn", "state"),
+    [
+        pytest.param([_TYPED_QUESTION], None, id="typed"),
+        pytest.param([_SPEECH_STARTS, _SPEECH_ENDS], None, id="spoken"),
+        pytest.param(
+            [_input_audio_append_message(4800), json.dumps({"type": "input_audio_buffer.commit"})],
+            _MANUAL_VAD_AUDIO_STATE,
+            id="manual-vad",
+        ),
+    ],
+)
+def test_gemini_question_in_the_thinking_pause_gets_its_own_response(
+    user_turn: list[Mapping[str, object] | str], state: RealtimeResponseTransformInput | None
+) -> None:
+    events: Final = [
+        event
+        for frame_events in _events_per_frame(
+            GeminiRealtimeConfig(),
+            [
+                _spoken_turn("Let me calculate that for you."),
+                _GENERATION_COMPLETE,
+                _HOLDING_TURN_END,
+                *user_turn,
+                _spoken_turn("Four."),
+                _GENERATION_COMPLETE,
+                _ANSWER_TURN_END,
+            ],
+            state,
+        )
+        for event in frame_events
+    ]
+
+    assert [event["type"] for event in events if event["type"] in ("response.created", "response.done")] == [
+        "response.created",
+        "response.done",
+        "response.created",
+        "response.done",
+    ]
+    holding_done, answer_done = _of_type(events, "response.done")
+    assert [done["response"]["id"] for done in (holding_done, answer_done)] == [
+        created["response"]["id"] for created in _of_type(events, "response.created")
+    ]
+    assert _transcripts_per_response(events) == [["Let me calculate that for you."], ["Four."]]
+    assert _billed_tokens(holding_done) == (143, 75, None, 53, 391)
+    assert _billed_tokens(answer_done) == (290, 147, 53, 54, 32)
+
+
+def test_gemini_answers_after_a_question_in_the_thinking_pause_each_get_a_response_until_gemini_is_idle() -> None:
+    events: Final = [
+        event
+        for frame_events in _events_per_frame(
+            GeminiRealtimeConfig(),
+            [
+                _spoken_turn("Let me think about that for a second."),
+                _GENERATION_COMPLETE,
+                _HOLDING_TURN_END,
+                _TYPED_QUESTION,
+                _spoken_turn("It is four."),
+                _GENERATION_COMPLETE,
+                {
+                    "serverContent": {"turnComplete": True, "interactionStatus": "IN_PROGRESS"},
+                    "usageMetadata": _QUESTION_TURN_USAGE,
+                },
+                _spoken_turn("The ball costs five cents."),
+                _GENERATION_COMPLETE,
+                _ANSWER_TURN_END,
+                _spoken_turn("Let me work that out."),
+                _GENERATION_COMPLETE,
+                _HOLDING_TURN_END,
+                _spoken_turn("Seventeen times three is fifty-one."),
+                _GENERATION_COMPLETE,
+                _ANSWER_TURN_END,
+            ],
+        )
+        for event in frame_events
+    ]
+
+    assert _transcripts_per_response(events) == [
+        ["Let me think about that for a second."],
+        ["It is four."],
+        ["The ball costs five cents."],
+        ["Let me work that out.", "Seventeen times three is fifty-one."],
+    ]
+    assert [_billed_tokens(done) for done in _of_type(events, "response.done")] == [
+        (143, 75, None, 53, 391),
+        (316, 160, 56, 29, 113),
+        (290, 147, 53, 54, 32),
+        (143 + 290, 75 + 147, 53, 53 + 54, 391 + 32),
+    ]
 
 
 _WEATHER_TOOL_CALL: Final = {
