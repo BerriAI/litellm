@@ -1,3 +1,4 @@
+from types import MappingProxyType
 from typing import Final
 
 import pytest
@@ -358,6 +359,8 @@ _PROXY_READ_TEAM_METADATA_KEYS: Final = (
     "required_customer_headers",
 )
 
+_VALID_VALUE_FOR_VALIDATED_KEY: Final = MappingProxyType({"team_member_key_duration": "30d"})
+
 _STORED_METADATA: Final = {"cost_center": "eng", "region": "eu", "priority": "high", "guardrails": ["pii"]}
 
 
@@ -394,7 +397,8 @@ class TestTeamMetadataEdits:
 
     @pytest.mark.parametrize("key", _PROXY_READ_TEAM_METADATA_KEYS)
     def test_adding_a_key_the_proxy_reads_names_it(self, key: str):
-        verdict: Final = _metadata_verdict(_STORED_METADATA, {**_STORED_METADATA, key: "set-by-team-admin"})
+        value: Final = _VALID_VALUE_FOR_VALIDATED_KEY.get(key, "set-by-team-admin")
+        verdict: Final = _metadata_verdict(_STORED_METADATA, {**_STORED_METADATA, key: value})
         assert verdict == TeamAdminMetadataKeyProxyControlled(key=key)
 
     @pytest.mark.parametrize(
