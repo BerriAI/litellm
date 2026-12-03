@@ -32,7 +32,7 @@ use litellm_ports::billing::{AdmitEffect, OperationKey};
 use litellm_ports::config::{DeploymentRow, GroupSettings, ModelGroupRow};
 use litellm_ports::plugin::{CallContextView, PrincipalSummary, RejectDetail, ResponseView};
 use litellm_ports::provider::{
-    ClientHeaders, DeploymentView, FrozenRequest, ProviderId, upstream_model_of,
+    ClientHeaders, DeploymentView, FrozenRequest, Protocol, ProviderId, upstream_model_of,
 };
 use litellm_ports::telemetry::{
     RequestLabels, RequestOutcome, RoutingEvent, StatusClass, Surface, TenantDims, TokenDirections,
@@ -1516,6 +1516,7 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
             candidates,
             max_tokens,
             decision: None,
+            caller_parameters: None,
         }))
     }
 
@@ -1536,6 +1537,11 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
             body: f.body.clone(),
             response: None,
             status: 200,
+            request_id: f.request_id,
+            protocol: E::PROTOCOL,
+            started_at: jiff::Timestamp::now(),
+            served_deployment: None,
+            caller_parameters: state.caller_parameters.clone(),
         })
     }
 
@@ -1546,13 +1552,19 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
         match served {
             Ok(CallResponse {
                 status,
+                headers,
                 body: ResponseBody::Complete(response),
-                ..
             }) => {
                 turn.status = *status;
+                turn.served_deployment = headers.deployment;
                 turn.response = serde_json::to_value(response).ok();
             }
-            Ok(CallResponse { status, .. }) => turn.status = *status,
+            Ok(CallResponse {
+                status, headers, ..
+            }) => {
+                turn.status = *status;
+                turn.served_deployment = headers.deployment;
+            }
             Err(AppError::Upstream(error)) => turn.status = error.status.unwrap_or(502),
             Err(_) => return,
         }
@@ -1651,6 +1663,11 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
             &f.controls,
             outcome.target.clone(),
         )?;
+        if E::PROTOCOL == Protocol::Messages && svc.smart.learns(outcome.decision.router_type) {
+            state.caller_parameters = f.body.as_object().and_then(|body| {
+                litellm_domain::smart_routing::baseline::capture_parameters(body, true)
+            });
+        }
         let mut value =
             serde_json::to_value(&f.req).map_err(|_| AppError::Internal("request encoding"))?;
         crate::router::smart::params::overlay(&mut value, &outcome.params, E::PROTOCOL);

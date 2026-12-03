@@ -1843,6 +1843,9 @@ pub(crate) struct SmartRoutingParts<'a> {
     pub(crate) sealer: Arc<dyn ChunkSealer>,
     /// The updates the adaptive router learns, flushed by the loop startup spawns.
     pub(crate) adaptive: Arc<AdaptiveAccumulator>,
+    /// Counts the input tokens of the baseline request through the baseline deployment's provider.
+    pub(crate) baseline_counter:
+        Arc<dyn litellm_app::router::smart::baseline_recorder::BaselineCounter>,
 }
 
 /// Step 0 of the pipeline (design §8.24.1): one strategy per profile kind. With
@@ -1865,6 +1868,7 @@ pub(crate) fn smart_routing(
         snapshot,
         sealer,
         adaptive,
+        baseline_counter,
     } = parts;
     if !cfg.routing.smart_enabled {
         return Arc::new(NoSmartRouting);
@@ -1904,7 +1908,7 @@ pub(crate) fn smart_routing(
         )),
         sealer,
         Arc::new(SnapshotRetention::new(
-            snapshot,
+            snapshot.clone(),
             RetentionDefaults {
                 request_log_days: cfg.retention.request_log_days,
                 body_days: cfg.retention.body_days,
@@ -1912,11 +1916,18 @@ pub(crate) fn smart_routing(
         )),
         adaptive,
     );
+    let baseline_recorder =
+        litellm_app::router::smart::baseline_recorder::AutorouterBaselineRecorder::new(
+            litellm_infra_postgres::autorouter_baseline::PgAutorouterBaselineStore::new(pools),
+            snapshot.clone(),
+            baseline_counter,
+        );
     Arc::new(
         SmartRuntime::new(strategies)
             .with_affinity(Arc::new(litellm_infra_redis::RedisSmartAffinity::new(
                 redis, keys,
             )))
-            .with_feedback(RouterKind::Adaptive, Arc::new(feedback)),
+            .with_feedback(RouterKind::Adaptive, Arc::new(feedback))
+            .with_feedback(RouterKind::Complexity, Arc::new(baseline_recorder)),
     )
 }

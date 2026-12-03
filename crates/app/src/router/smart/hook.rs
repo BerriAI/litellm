@@ -14,15 +14,16 @@ use std::time::{Duration, Instant};
 use futures_util::future::BoxFuture;
 use litellm_domain::admission::models::{ModelGroupKind, Resolution, ResolvedModel};
 use litellm_domain::billing::UsageOrigin;
-use litellm_domain::ids::{ModelGroupId, RequestId};
+use litellm_domain::ids::{DeploymentId, ModelGroupId, RequestId};
 use litellm_domain::money::Money;
 use litellm_domain::smart_routing::decision::{Cause, RoutingDecision};
 use litellm_domain::smart_routing::profile::{RouterKind, RouterProfileConfig};
 use litellm_domain::smart_routing::text::Message;
 use litellm_domain::smart_routing::tiers::TierParams;
 use litellm_ports::config::{DeploymentRow, ModelGroupRow, RouterProfileRow};
+use litellm_ports::provider::Protocol;
 use litellm_ports::smart_state::{AffinityEntry, SmartAffinity};
-use serde_json::Value;
+use serde_json::{Map, Value};
 use tokio_util::sync::CancellationToken;
 
 use crate::auth::{Principal, resolve_requested_model};
@@ -87,6 +88,14 @@ pub struct SmartTurn {
     /// The complete response; `None` for a stream, whose text is not kept, and for a failure.
     pub response: Option<Value>,
     pub status: u16,
+    pub request_id: RequestId,
+    pub protocol: Protocol,
+    pub started_at: jiff::Timestamp,
+    /// The deployment that served the call; `None` for a call no deployment answered.
+    pub served_deployment: Option<DeploymentId>,
+    /// The caller's request parameters as they were before the tier's overrides, kept only when
+    /// a recorder of the router's kind needs them (the savings baseline projection).
+    pub caller_parameters: Option<Map<String, Value>>,
 }
 
 /// The pipeline's view of smart routing.
@@ -149,6 +158,9 @@ pub struct SmartState {
     /// caps the request again from it.
     pub max_tokens: Option<u64>,
     pub decision: Option<RoutingDecision>,
+    /// The caller's request parameters before the tier's overrides, taken at step 0 for a router
+    /// kind whose recorder projects the baseline request.
+    pub caller_parameters: Option<Map<String, Value>>,
 }
 
 /// The deployments the bound of a call is taken over: the group's own, or for a router group the
