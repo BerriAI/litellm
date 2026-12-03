@@ -395,6 +395,15 @@
       "supports_reasoning": true
     }
   },
+  "impact_relay": {
+    "base_url": "https://api.impact-relay.com/v1",
+    "api_key_env": "IMPACT_API_KEY",
+    "api_base_env": "IMPACT_API_BASE",
+    "provider_info": {
+      "supports_function_calling": true,
+      "supports_reasoning": true
+    }
+  },
   "vispark": {
     "base_url": "https://api.lab.vispark.in/v1",
     "api_key_env": "VISPARK_LAB_API_KEY",

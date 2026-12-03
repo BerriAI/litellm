@@ -93698,6 +93698,162 @@
         "supports_tool_choice": true,
         "supports_vision": true
     },
+    "impact_relay/gpt-6.2-sol": {
+        "cache_creation_input_token_cost": 1.25e-07,
+        "cache_read_input_token_cost": 5e-09,
+        "input_cost_per_token": 1e-07,
+        "litellm_provider": "impact_relay",
+        "max_input_tokens": 872000,
+        "max_output_tokens": 128000,
+        "mode": "chat",
+        "output_cost_per_token": 5e-07,
+        "reasoning_effort_levels": [
+            "low",
+            "medium",
+            "high",
+            "xhigh",
+            "max"
+        ],
+        "source": "https://impact-relay.com/models",
+        "supported_modalities": [
+            "text",
+            "image"
+        ],
+        "supported_output_modalities": [
+            "text"
+        ],
+        "supports_function_calling": true,
+        "supports_prompt_caching": true,
+        "supports_reasoning": true,
+        "supports_system_messages": true,
+        "supports_tool_choice": true,
+        "supports_vision": true
+    },
+    "impact_relay/claude-fable-5-2": {
+        "cache_creation_input_token_cost": 1.52e-06,
+        "cache_creation_input_token_cost_above_1hr": 2.4e-06,
+        "cache_read_input_token_cost": 3.2e-08,
+        "input_cost_per_token": 1.6e-06,
+        "litellm_provider": "impact_relay",
+        "max_input_tokens": 1000000,
+        "max_output_tokens": 128000,
+        "mode": "chat",
+        "output_cost_per_token": 6.4e-06,
+        "reasoning_effort_levels": [
+            "low",
+            "medium",
+            "high",
+            "xhigh",
+            "max"
+        ],
+        "source": "https://impact-relay.com/models",
+        "supported_modalities": [
+            "text",
+            "image"
+        ],
+        "supported_output_modalities": [
+            "text"
+        ],
+        "supports_function_calling": true,
+        "supports_prompt_caching": true,
+        "supports_reasoning": true,
+        "supports_system_messages": true,
+        "supports_tool_choice": true,
+        "supports_vision": true
+    },
+    "impact_relay/gemini-4-carbon": {
+        "cache_creation_input_token_cost": 5e-07,
+        "cache_read_input_token_cost": 2.5e-08,
+        "input_cost_per_token": 4e-07,
+        "litellm_provider": "impact_relay",
+        "max_input_tokens": 1048576,
+        "max_output_tokens": 65536,
+        "mode": "chat",
+        "output_cost_per_token": 2.5e-06,
+        "reasoning_effort_levels": [
+            "low",
+            "medium",
+            "high"
+        ],
+        "source": "https://impact-relay.com/models",
+        "supported_modalities": [
+            "text",
+            "image"
+        ],
+        "supported_output_modalities": [
+            "text"
+        ],
+        "supports_function_calling": true,
+        "supports_prompt_caching": true,
+        "supports_reasoning": true,
+        "supports_system_messages": true,
+        "supports_tool_choice": true,
+        "supports_vision": true
+    },
+    "impact_relay/claude-opus-5-5": {
+        "cache_creation_input_token_cost": 5e-07,
+        "cache_creation_input_token_cost_above_1hr": 8e-07,
+        "cache_read_input_token_cost": 2e-08,
+        "input_cost_per_token": 4e-07,
+        "litellm_provider": "impact_relay",
+        "max_input_tokens": 1000000,
+        "max_output_tokens": 128000,
+        "mode": "chat",
+        "output_cost_per_token": 2e-06,
+        "reasoning_effort_levels": [
+            "low",
+            "medium",
+            "high",
+            "xhigh",
+            "max"
+        ],
+        "source": "https://impact-relay.com/models",
+        "supported_modalities": [
+            "text",
+            "image"
+        ],
+        "supported_output_modalities": [
+            "text"
+        ],
+        "supports_function_calling": true,
+        "supports_prompt_caching": true,
+        "supports_reasoning": true,
+        "supports_system_messages": true,
+        "supports_tool_choice": true,
+        "supports_vision": true
+    },
+    "impact_relay/claude-sonnet-5-5": {
+        "cache_creation_input_token_cost": 2.5e-07,
+        "cache_creation_input_token_cost_above_1hr": 4e-07,
+        "cache_read_input_token_cost": 2e-08,
+        "input_cost_per_token": 2e-07,
+        "litellm_provider": "impact_relay",
+        "max_input_tokens": 1000000,
+        "max_output_tokens": 128000,
+        "mode": "chat",
+        "output_cost_per_token": 1e-06,
+        "reasoning_effort_levels": [
+            "low",
+            "medium",
+            "high",
+            "xhigh",
+            "max"
+        ],
+        "source": "https://impact-relay.com/models",
+        "supported_modalities": [
+            "text",
+            "image"
+        ],
+        "supported_output_modalities": [
+            "text"
+        ],
+        "supports_function_calling": true,
+        "supports_prompt_caching": true,
+        "supports_reasoning": true,
+        "supports_system_messages": true,
+        "supports_tool_choice": true,
+        "supports_vision": true
+    },
     "together_ai/moonshotai/Kimi-K3.1-Pro": {
         "cache_read_input_token_cost": 2e-07,
         "input_cost_per_token": 2e-06,

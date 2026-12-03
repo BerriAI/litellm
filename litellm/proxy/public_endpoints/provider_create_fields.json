@@ -3820,6 +3820,34 @@
     "default_model_placeholder": "wally/glm-5.3-flash"
   },
   {
+    "provider": "IMPACT_RELAY",
+    "provider_display_name": "Impact Relay",
+    "litellm_provider": "impact_relay",
+    "credential_fields": [
+      {
+        "key": "api_base",
+        "label": "API Base",
+        "placeholder": "https://api.impact-relay.com/v1",
+        "tooltip": null,
+        "required": false,
+        "field_type": "text",
+        "options": null,
+        "default_value": null
+      },
+      {
+        "key": "api_key",
+        "label": "API Key",
+        "placeholder": null,
+        "tooltip": null,
+        "required": true,
+        "field_type": "password",
+        "options": null,
+        "default_value": null
+      }
+    ],
+    "default_model_placeholder": "impact_relay/gpt-6.2-sol"
+  },
+  {
     "provider": "HUAWEI_MAAS",
     "provider_display_name": "Huawei Cloud MaaS",
     "litellm_provider": "huawei_maas",
