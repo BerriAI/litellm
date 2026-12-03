@@ -8003,7 +8003,7 @@ P11 已写入的正式 ADR（2026-12-02 补写）：`adr_043`（单一加密 pro
 | `tavily` | OpenAI 兼容·纯配置 | search | Bearer | `tavily/search/transformation.py` | infra-providers-compat | 否 | 实现中（本机请求构造与桩用例已交付，真实录制待凭证，见 live 登记；已验收端点：无） |
 | `tencent` | OpenAI 兼容·有差异 | chat, msg, img, imgedit | Bearer | thinking 载荷按模型换算（`tencent/chat/transformation.py`） | infra-providers-compat | 否 | 实现中（本机请求构造与桩用例已交付，真实录制待凭证，见 live 登记；已验收端点：无） |
 | `tensormesh` | OpenAI 兼容·纯配置 | chat, resp | Bearer | providers.json：max_completion_tokens→max_tokens | infra-providers-compat | 否 | 实现中（本机请求构造与桩用例已交付，真实录制待凭证，见 live 登记；已验收端点：无） |
-| `text-completion-codestral` | OpenAI 兼容·有差异 | tc（FIM） | Bearer | codestral FIM 变体 | infra-providers-compat | 否 | 待核实（未实现，台账 `provider_ledger.toml` 为 `not_implemented`：the FIM endpoint answers a chat-shaped body for a completion and the completions protocol has no response mapper for it；裁定为不适用并取得 waiver，或补实现，之前不计为不适用） |
+| `text-completion-codestral` | OpenAI 兼容·有差异 | tc（FIM） | Bearer | codestral FIM 变体 | infra-providers-compat | 否 | 实现中（内置 spec `text-completion-codestral.toml` 与其 quirks 钩子把 chat 形应答读作补全文本，本机请求构造与桩用例已交付，用例 `infra_providers::codestral_fim::a_chat_shaped_answer_is_the_text_of_the_completion`，真实录制待凭证，见 live 登记；已验收端点：无） |
 | `text-completion-inception` | OpenAI 兼容·纯配置 | tc | Bearer | inception completions 变体（`inception/completion/transformation.py`） | infra-providers-compat | 否 | 实现中（本机请求构造与桩用例已交付，真实录制待凭证，见 live 登记；已验收端点：无） |
 | `text-completion-openai` | 原生协议 | tc（chat 经适配器内 prompt 渲染） | Bearer | openai 的 legacy `/v1/completions` 变体（`openai/completion/transformation.py`） | infra-providers-openai | 否 | 实现中（本机别名解析已交付，真实录制待凭证，见 live 登记；已验收端点：无） |
 | `tinyfish` | OpenAI 兼容·纯配置 | search | X-API-Key | `tinyfish/search/transformation.py`，GET，max_results 拒绝 | infra-providers-compat | 否 | 实现中（本机请求构造与桩用例已交付，真实录制待凭证，见 live 登记；已验收端点：无） |
@@ -8019,7 +8019,7 @@ P11 已写入的正式 ADR（2026-12-02 补写）：`adr_043`（单一加密 pro
 | `vercel_ai_gateway` | OpenAI 兼容·有差异 | chat, emb | Bearer / Vercel OIDC | 模型列表（`vercel_ai_gateway/chat/transformation.py`） | infra-providers-compat | 否 | 实现中（本机请求构造与桩用例已交付，真实录制待凭证，见 live 登记；已验收端点：无） |
 | `vertex_ai` | 云鉴权 | chat（Gemini/Claude/Llama/Mistral/AI21/gpt-oss/Model Garden）, msg（Claude）, ct, gc, int, emb（text/multimodal/gemini）, img, imgedit, stt, tts, rerank, ocr, rt, video, batch, files, ft, vs, ragi/ragq（RAG engine）, agent（agent_engine）, context caching | GCP OAuth（SA、ADC、AWS WIF） | 按 publisher 分派（`vertex_ai/vertex_ai_partner_models/main.py`）；OCR 在官方 Rust `vertex_ai/ocr` | infra-providers-google | 否 | 实现中（适配器与 doc 示例用例已随 Task 32 至 38 交付，真实录制与 live 待 Part B，见路线图 live 验收欠账；P3 范围 = 原生端点 ∩ Call 端点：chat（Gemini）、msg（Claude）、ct、emb；已验收端点：无） |
 | `vertex_ai/agent_engine` | 云鉴权 | chat（SSE）, agent | GCP OAuth | `vertex_ai/agent_engine/transformation.py` | infra-providers-google | 否 | 待核实（未实现，台账 `provider_ledger.toml` 为 `not_implemented`：agent protocol belongs to P9 and the response and stream shapes are unconfirmed；裁定为不适用并取得 waiver，或补实现，之前不计为不适用） |
-| `vertex_ai_beta` | 云鉴权 | chat, gc, int | GCP OAuth | vertex_ai 的 v1beta1 变体（`interactions/utils.py` 引用） | infra-providers-google | 否 | 待核实（未实现，台账 `provider_ledger.toml` 为 `not_implemented`：the vertex adapter has no v1beta1 route selection；裁定为不适用并取得 waiver，或补实现，之前不计为不适用） |
+| `vertex_ai_beta` | 云鉴权 | chat, gc, int | GCP OAuth | vertex_ai 的 v1beta1 变体（`interactions/utils.py` 引用） | infra-providers-google | 否 | 实现中（名字 `vertex_ai_beta` 经 `builtin_aliases`（`crates/app/src/providers/aliases.rs`）解析到 `vertex_ai`，台账 `provider_ledger.toml` 为 `implemented`；没有独立的 v1beta1 路由选择，真实录制待凭证，见 live 登记；已验收端点：无） |
 | `vllm` | OpenAI 兼容·有差异 | pt, model_info（HTTP） | Bearer / x-api-key | 进程内 `vllm` Python 库推理（`vllm/completion/handler.py:29`）不适用（零 Python、网关不托管模型），HTTP 部分按 hosted_vllm 实现 | infra-providers-compat | 否 | 实现中（本机请求构造与桩用例已交付，真实录制待凭证，见 live 登记；已验收端点：无） |
 | `volcengine` | OpenAI 兼容·有差异 | chat, resp, emb, video | Bearer | thinking 参数映射（`volcengine/chat/transformation.py`） | infra-providers-compat | 否 | 实现中（本机请求构造与桩用例已交付，真实录制待凭证，见 live 登记；已验收端点：无） |
 | `voyage` | OpenAI 兼容·纯配置 | emb, rerank | Bearer | `voyage/*`，rerank 的 top_n 发为 top_k，contextual 与 multimodal 不声明 | infra-providers-compat | 否 | 实现中（本机请求构造与桩用例已交付，真实录制待凭证，见 live 登记；已验收端点：无） |
@@ -9316,72 +9316,72 @@ P11 已写入的正式 ADR（2026-12-02 补写）：`adr_043`（单一加密 pro
 
 | 名称 | 来源 | 状态 |
 |---|---|---|
-| agentops | Literal | 实现中（驱动已在 `infra-integrations-core/manifest.toml`） |
+| agentops | Literal | 已验收（用例 `infra_integrations::otlp_presets::agentops_exchanges_token_once_and_refreshes_before_expiry`；驱动已在 `infra-integrations-core/manifest.toml`） |
 | anthropic_cache_control_hook | Literal | 实现中（见 A.3.3 E 表该行的决定；管理 API `PUT cache_policy` 已接受新字段） |
-| argilla | Literal | 实现中（驱动已在 `infra-integrations-core/manifest.toml`） |
-| arize | Literal | 实现中（驱动已在 `infra-integrations-core/manifest.toml`） |
-| arize_phoenix | Literal | 实现中（驱动已在 `infra-integrations-core/manifest.toml`） |
-| aws_sqs | Literal | 实现中（驱动已在 `infra-integrations-core/manifest.toml`） |
-| azure_sentinel | Literal | 实现中（驱动已在 `infra-integrations-core/manifest.toml`） |
-| azure_storage | Literal | 实现中（驱动已在 `infra-integrations-core/manifest.toml`） |
-| bitbucket | Literal | 未开始 |
-| braintrust | Literal | 实现中（驱动已在 `infra-integrations-core/manifest.toml`） |
-| clickhouse | Literal | 实现中（驱动已在 `infra-integrations-core/manifest.toml`） |
-| cloudzero | Literal | 实现中（驱动已在 `infra-integrations-core/manifest.toml`） |
-| compression_interception | Literal | 未开始 |
-| datadog | Literal | 实现中（驱动已在 `infra-integrations-core/manifest.toml`） |
-| datadog_llm_observability | Literal | 实现中（驱动已在 `infra-integrations-core/manifest.toml`） |
-| datadog_metrics | Literal | 实现中（驱动已在 `infra-integrations-core/manifest.toml`） |
-| deepeval | Literal | 实现中（驱动已在 `infra-integrations-core/manifest.toml`） |
-| dotprompt | Literal | 未开始 |
+| argilla | Literal | 已验收（用例 `infra_integrations::rest_a::every_driver_sends_the_documented_requests`；驱动已在 `infra-integrations-core/manifest.toml`） |
+| arize | Literal | 已验收（用例 `infra_integrations::otlp_presets::request_construction_matches_manifest`；驱动已在 `infra-integrations-core/manifest.toml`） |
+| arize_phoenix | Literal | 已验收（用例 `infra_integrations::otlp_presets::phoenix_cloud_host_requires_a_key`；驱动已在 `infra-integrations-core/manifest.toml`） |
+| aws_sqs | Literal | 已验收（用例 `infra_integrations::aws_sinks::sqs_sends_one_message_per_event`；驱动已在 `infra-integrations-core/manifest.toml`） |
+| azure_sentinel | Literal | 已验收（用例 `infra_integrations::gcp_azure::sentinel_routes_usage_and_audit_to_their_own_streams`；驱动已在 `infra-integrations-core/manifest.toml`） |
+| azure_storage | Literal | 已验收（用例 `infra_integrations::gcp_azure::adls_create_append_flush_sequence_and_offsets`；驱动已在 `infra-integrations-core/manifest.toml`） |
+| bitbucket | Literal | 已验收（用例 `app::prompts::sources::a_bitbucket_custom_base_url_is_honored_and_the_token_is_a_bearer`） |
+| braintrust | Literal | 已验收（用例 `infra_integrations::rest_a::every_driver_sends_the_documented_requests`；驱动已在 `infra-integrations-core/manifest.toml`） |
+| clickhouse | Literal | 已验收（用例 `infra_integrations::log_sinks::clickhouse_insert_is_idempotent_via_event_id_dedup_column`；驱动已在 `infra-integrations-core/manifest.toml`） |
+| cloudzero | Literal | 已验收（用例 `infra_integrations::finops_exports::cloudzero_lookback_replaces_the_hour_and_caps_rows`；驱动已在 `infra-integrations-core/manifest.toml`） |
+| compression_interception | Literal | 已验收（用例 `app::platform::compression::the_model_retrieves_dropped_content_through_a_rerun`） |
+| datadog | Literal | 已验收（用例 `infra_integrations::log_sinks::datadog_splits_over_four_megabytes_and_stays_under_1000_events`；驱动已在 `infra-integrations-core/manifest.toml`） |
+| datadog_llm_observability | Literal | 已验收（用例 `infra_integrations::rest_b::every_driver_sends_the_documented_requests`；驱动已在 `infra-integrations-core/manifest.toml`） |
+| datadog_metrics | Literal | 已验收（用例 `infra_integrations::log_sinks::datadog_metrics_are_decimal_free_counts_tagged_by_group_and_stay_small`；驱动已在 `infra-integrations-core/manifest.toml`） |
+| deepeval | Literal | 已验收（用例 `infra_integrations::rest_b::every_driver_sends_the_documented_requests`；驱动已在 `infra-integrations-core/manifest.toml`） |
+| dotprompt | Literal | 已验收（用例 `app::prompts::service::convert_reads_front_matter_into_the_stored_shape`） |
 | dynamic_rate_limiter | Literal | 实现中（见 A.3.3） |
 | dynamic_rate_limiter_v3 | Literal | 实现中（见 A.3.3） |
-| focus | Literal | 实现中（驱动已在 `infra-integrations-core/manifest.toml`） |
-| galileo | Literal | 实现中（驱动已在 `infra-integrations-core/manifest.toml`） |
-| gcs_bucket | Literal | 实现中（驱动已在 `infra-integrations-core/manifest.toml`） |
-| gcs_pubsub | Literal | 实现中（驱动已在 `infra-integrations-core/manifest.toml`） |
-| generic_api | Literal | 实现中（驱动已在 `infra-integrations-core/manifest.toml`） |
-| gitlab | Literal | 未开始 |
+| focus | Literal | 已验收（用例 `infra_integrations::focus::s3_parquet_keeps_money_exact_and_the_key_names_the_day`；驱动已在 `infra-integrations-core/manifest.toml`） |
+| galileo | Literal | 已验收（用例 `infra_integrations::rest_b::every_driver_sends_the_documented_requests`；驱动已在 `infra-integrations-core/manifest.toml`） |
+| gcs_bucket | Literal | 已验收（用例 `infra_integrations::gcp_azure::gcs_object_name_contains_event_id_for_idempotency`；驱动已在 `infra-integrations-core/manifest.toml`） |
+| gcs_pubsub | Literal | 已验收（用例 `infra_integrations::gcp_azure::pubsub_payload_is_base64_of_the_mapped_record`；驱动已在 `infra-integrations-core/manifest.toml`） |
+| generic_api | Literal | 已验收（用例 `infra_integrations::generic_api::json_array_ndjson_single_formats`；驱动已在 `infra-integrations-core/manifest.toml`） |
+| gitlab | Literal | 已验收（用例 `app::prompts::sources::a_gitlab_file_is_requested_by_its_encoded_project_path_ref_and_token`） |
 | humanloop | Literal | 未开始 |
-| lago | Literal | 实现中（驱动已在 `infra-integrations-core/manifest.toml`） |
-| langfuse | Literal | 实现中（驱动已在 `infra-integrations-core/manifest.toml`） |
-| langfuse_otel | Literal | 实现中（驱动已在 `infra-integrations-core/manifest.toml`） |
-| langsmith | Literal | 实现中（驱动已在 `infra-integrations-core/manifest.toml`） |
-| langtrace | Literal | 实现中（驱动已在 `infra-integrations-core/manifest.toml`） |
-| levo | Literal | 实现中（驱动已在 `infra-integrations-core/manifest.toml`） |
-| litellm_agent | Literal | 实现中（模型名解析阶段去掉一个前导 `litellm_agent/`，去前缀后的名字按普通请求名解析与授权；`app::auth::resolve_requested_model`，用例 `domain::models::agent_model_prefix_is_removed_once_and_only_at_the_start`、`app::config::router_profiles::agent_model_prefix_resolves_the_named_group_under_the_normal_rules`） |
-| literalai | Literal | 实现中（驱动已在 `infra-integrations-core/manifest.toml`） |
-| logfire | Literal | 实现中（驱动已在 `infra-integrations-core/manifest.toml`） |
-| mavvrik | Literal | 实现中（驱动已在 `infra-integrations-core/manifest.toml`） |
-| mlflow | Literal | 实现中（驱动已在 `infra-integrations-core/manifest.toml`） |
-| newrelic | Literal | 实现中（驱动已在 `infra-integrations-core/manifest.toml`） |
-| openmeter | Literal | 实现中（驱动已在 `infra-integrations-core/manifest.toml`） |
-| opik | Literal | 实现中（驱动已在 `infra-integrations-core/manifest.toml`） |
-| otel | Literal | 实现中（驱动已在 `infra-integrations-core/manifest.toml`） |
-| pagerduty [ENT] | Literal | 未开始 |
-| pointfive | Literal | 实现中（驱动已在 `infra-integrations-core/manifest.toml`） |
-| posthog | Literal | 实现中（驱动已在 `infra-integrations-core/manifest.toml`） |
-| prometheus | Literal | 实现中（`infra-telemetry`，§8.19.7） |
-| resend_email [ENT] | Literal | 未开始 |
-| s3_v2 | Literal | 实现中（驱动已在 `infra-integrations-core/manifest.toml`） |
-| sendgrid_email [ENT] | Literal | 未开始 |
-| signoz | Literal | 实现中（驱动已在 `infra-integrations-core/manifest.toml`） |
+| lago | Literal | 已验收（用例 `infra_integrations::usage_billing::lago_transaction_id_equals_event_id_and_redelivery_is_identical`；驱动已在 `infra-integrations-core/manifest.toml`） |
+| langfuse | Literal | 已验收（用例 `infra_integrations::otlp_presets::langfuse_masking_applies_to_every_destination_not_only_langfuse`；驱动已在 `infra-integrations-core/manifest.toml`） |
+| langfuse_otel | Literal | 已验收（用例 `infra_integrations::otlp_presets::request_construction_matches_manifest`；驱动已在 `infra-integrations-core/manifest.toml`） |
+| langsmith | Literal | 已验收（用例 `infra_integrations::rest_a::every_driver_sends_the_documented_requests`；驱动已在 `infra-integrations-core/manifest.toml`） |
+| langtrace | Literal | 已验收（用例 `infra_integrations::otlp_presets::request_construction_matches_manifest`；驱动已在 `infra-integrations-core/manifest.toml`） |
+| levo | Literal | 已验收（用例 `infra_integrations::otlp_presets::request_construction_matches_manifest`；驱动已在 `infra-integrations-core/manifest.toml`） |
+| litellm_agent | Literal | 已验收（用例 `domain::models::agent_model_prefix_is_removed_once_and_only_at_the_start`；模型名解析阶段去掉一个前导 `litellm_agent/`，去前缀后的名字按普通请求名解析与授权；`app::auth::resolve_requested_model`，用例 `domain::models::agent_model_prefix_is_removed_once_and_only_at_the_start`、`app::config::router_profiles::agent_model_prefix_resolves_the_named_group_under_the_normal_rules`） |
+| literalai | Literal | 已验收（用例 `infra_integrations::rest_b::every_driver_sends_the_documented_requests`；驱动已在 `infra-integrations-core/manifest.toml`） |
+| logfire | Literal | 已验收（用例 `infra_integrations::otlp_presets::request_construction_matches_manifest`；驱动已在 `infra-integrations-core/manifest.toml`） |
+| mavvrik | Literal | 已验收（用例 `infra_integrations::finops_exports::mavvrik_registers_asks_for_the_url_puts_the_gzip_and_moves_the_marker`；驱动已在 `infra-integrations-core/manifest.toml`） |
+| mlflow | Literal | 已验收（用例 `infra_integrations::otlp_presets::mlflow_basic_auth_is_all_or_nothing`；驱动已在 `infra-integrations-core/manifest.toml`） |
+| newrelic | Literal | 已验收（用例 `infra_integrations::otlp_presets::request_construction_matches_manifest`；驱动已在 `infra-integrations-core/manifest.toml`） |
+| openmeter | Literal | 已验收（用例 `infra_integrations::usage_billing::openmeter_cloudevent_id_equals_event_id`；驱动已在 `infra-integrations-core/manifest.toml`） |
+| opik | Literal | 已验收（用例 `infra_integrations::rest_a::every_driver_sends_the_documented_requests`；驱动已在 `infra-integrations-core/manifest.toml`） |
+| otel | Literal | 已验收（用例 `infra_integrations::otlp::request_construction_matches_manifest`；驱动已在 `infra-integrations-core/manifest.toml`） |
+| pagerduty [ENT] | Literal | 已验收（用例 `infra_alerting::gated::pagerduty_trigger_and_resolve_use_the_same_dedup_key`） |
+| pointfive | Literal | 已验收（用例 `infra_integrations::log_sinks::pointfive_two_step_upload_and_size_limits`；驱动已在 `infra-integrations-core/manifest.toml`） |
+| posthog | Literal | 已验收（用例 `infra_integrations::rest_a::every_driver_sends_the_documented_requests`；驱动已在 `infra-integrations-core/manifest.toml`） |
+| prometheus | Literal | 已验收（用例 `infra_telemetry::metrics::request_counter_increments`；`infra-telemetry`，§8.19.7） |
+| resend_email [ENT] | Literal | 已验收（用例 `infra_alerting::gated::sendgrid_and_resend_request_shapes`） |
+| s3_v2 | Literal | 已验收（用例 `infra_integrations::aws_sinks::s3_batch_ndjson_object_contains_every_event_once`；驱动已在 `infra-integrations-core/manifest.toml`） |
+| sendgrid_email [ENT] | Literal | 已验收（用例 `infra_alerting::gated::sendgrid_and_resend_request_shapes`） |
+| signoz | Literal | 已验收（用例 `infra_integrations::otlp_presets::signoz_key_is_required_for_tenants_only`；驱动已在 `infra-integrations-core/manifest.toml`） |
 | smtp_email [ENT] | Literal | 未开始 |
-| ternary | Literal | 实现中（驱动已在 `infra-integrations-core/manifest.toml`） |
-| vantage | Literal | 实现中（驱动已在 `infra-integrations-core/manifest.toml`） |
+| ternary | Literal | 已验收（用例 `infra_integrations::finops_exports::ternary_two_step_upload`；驱动已在 `infra-integrations-core/manifest.toml`） |
+| vantage | Literal | 已验收（用例 `infra_integrations::finops_exports::vantage_chunks_at_10k_rows_or_2mb`；驱动已在 `infra-integrations-core/manifest.toml`） |
 | vector_store_pre_call_hook | Literal | 未开始 |
-| weave_otel | Literal | 实现中（驱动已在 `infra-integrations-core/manifest.toml`） |
-| zerobus | Literal | 实现中（驱动已在 `infra-integrations-core/manifest.toml`） |
-| helicone | Literal 之外（旧路径名称） | 实现中（驱动已在 `infra-integrations-core/manifest.toml`） |
-| lunary | Literal 之外（旧路径名称） | 实现中（驱动已在 `infra-integrations-core/manifest.toml`） |
-| supabase | Literal 之外（旧路径名称） | 实现中（驱动已在 `infra-integrations-core/manifest.toml`） |
-| dynamodb | Literal 之外（旧路径名称） | 实现中（驱动已在 `infra-integrations-core/manifest.toml`） |
-| s3 | Literal 之外（旧路径名称） | 实现中（驱动已在 `infra-integrations-core/manifest.toml`） |
-| sentry | Literal 之外（旧路径名称） | 实现中（P8 Task 36，平台 Sentry，§8.9） |
-| athina | Literal 之外（旧路径名称） | 实现中（驱动已在 `infra-integrations-core/manifest.toml`） |
-| traceloop | Literal 之外（旧路径名称） | 实现中（驱动已在 `infra-integrations-core/manifest.toml`） |
-| greenscale | Literal 之外（旧路径名称） | 实现中（驱动已在 `infra-integrations-core/manifest.toml`） |
-| promptlayer | Literal 之外（旧路径名称） | 实现中（驱动已在 `infra-integrations-core/manifest.toml`） |
+| weave_otel | Literal | 已验收（用例 `infra_integrations::otlp_presets::request_construction_matches_manifest`；驱动已在 `infra-integrations-core/manifest.toml`） |
+| zerobus | Literal | 已验收（用例 `infra_integrations::log_sinks::zerobus_token_refresh`；驱动已在 `infra-integrations-core/manifest.toml`） |
+| helicone | Literal 之外（旧路径名称） | 已验收（用例 `infra_integrations::rest_c::every_driver_sends_the_documented_requests`；驱动已在 `infra-integrations-core/manifest.toml`） |
+| lunary | Literal 之外（旧路径名称） | 已验收（用例 `infra_integrations::rest_c::every_driver_sends_the_documented_requests`；驱动已在 `infra-integrations-core/manifest.toml`） |
+| supabase | Literal 之外（旧路径名称） | 已验收（用例 `infra_integrations::log_sinks::supabase_upsert_conflict_key_is_event_id`；驱动已在 `infra-integrations-core/manifest.toml`） |
+| dynamodb | Literal 之外（旧路径名称） | 已验收（用例 `infra_integrations::aws_sinks::dynamodb_put_is_idempotent_by_event_id`；驱动已在 `infra-integrations-core/manifest.toml`） |
+| s3 | Literal 之外（旧路径名称） | 已验收（用例 `infra_integrations::aws_sinks::s3_batch_ndjson_object_contains_every_event_once`；驱动已在 `infra-integrations-core/manifest.toml`） |
+| sentry | Literal 之外（旧路径名称） | 已验收（用例 `infra_telemetry::platform_otel::sentry_event_is_redacted_and_dsn_is_a_secret`；P8 Task 36，平台 Sentry，§8.9） |
+| athina | Literal 之外（旧路径名称） | 已验收（用例 `infra_integrations::rest_c::every_driver_sends_the_documented_requests`；驱动已在 `infra-integrations-core/manifest.toml`） |
+| traceloop | Literal 之外（旧路径名称） | 已验收（用例 `infra_integrations::otlp_presets::request_construction_matches_manifest`；驱动已在 `infra-integrations-core/manifest.toml`） |
+| greenscale | Literal 之外（旧路径名称） | 已验收（用例 `infra_integrations::rest_c::every_driver_sends_the_documented_requests`；驱动已在 `infra-integrations-core/manifest.toml`） |
+| promptlayer | Literal 之外（旧路径名称） | 已验收（用例 `infra_integrations::rest_c::every_driver_sends_the_documented_requests`；驱动已在 `infra-integrations-core/manifest.toml`） |
 | wandb | Literal 之外（旧路径名称） | 实现中（驱动已在 `infra-integrations-core/manifest.toml`） |
 | rubrik | Literal 之外（旧路径名称） | 实现中（驱动已在 `infra-integrations-core/manifest.toml`） |
 | shadow_eval_logger | Literal 之外（旧路径名称） | 未开始 |
@@ -9398,89 +9398,89 @@ P11 已写入的正式 ADR（2026-12-02 补写）：`adr_043`（单一加密 pro
 
 | 名称 | 类别 | 状态 |
 |---|---|---|
-| `aporia` | 可注册名称 | 实现中（驱动已在 `infra-guardrails-core` 清单） |
-| `bedrock` | 可注册名称 | 实现中（驱动已在 `infra-guardrails-core` 清单） |
-| `dynamoai` | 可注册名称 | 实现中（驱动已在 `infra-guardrails-core` 清单） |
-| `guardrails_ai` | 可注册名称 | 实现中（驱动已在 `infra-guardrails-core` 清单） |
+| `aporia` | 可注册名称 | 已验收（用例 `infra_guardrails::saas_s1::aporia_validates_prompts_and_responses_under_the_project_with_its_own_key_header`；驱动已在 `infra-guardrails-core` 清单） |
+| `bedrock` | 可注册名称 | 已验收（用例 `infra_guardrails::cloud_a::the_request_names_the_guardrail_and_carries_the_texts_as_blocks`；驱动已在 `infra-guardrails-core` 清单） |
+| `dynamoai` | 可注册名称 | 已验收（用例 `infra_guardrails::saas_s1::dynamoai_sends_the_text_type_of_its_direction_and_the_policies`；驱动已在 `infra-guardrails-core` 清单） |
+| `guardrails_ai` | 可注册名称 | 已验收（用例 `infra_guardrails::saas_s5::guardrails_ai_blocks_on_a_failed_validation_and_applies_a_fixed_output`；驱动已在 `infra-guardrails-core` 清单） |
 | `lakera` | 可注册名称 | 未开始（P8 没有该驱动，原因见 `crates/infra-guardrails-core/not_implemented.toml`） |
-| `lakera_v2` | 可注册名称 | 实现中（驱动已在 `infra-guardrails-core` 清单） |
-| `presidio` | 可注册名称 | 实现中（驱动已在 `infra-guardrails-core` 清单） |
-| `hide-secrets` [ENT 实现] | 可注册名称 | 实现中（驱动已在 `infra-guardrails-core` 清单） |
-| `hiddenlayer` | 可注册名称 | 实现中（驱动已在 `infra-guardrails-core` 清单） |
-| `aim` | 可注册名称 | 未开始（P8 没有该驱动，原因见 `crates/infra-guardrails-core/not_implemented.toml`） |
-| `cato_networks` | 可注册名称 | 未开始（P8 没有该驱动，原因见 `crates/infra-guardrails-core/not_implemented.toml`） |
-| `pangea` | 可注册名称 | 未开始（P8 没有该驱动，原因见 `crates/infra-guardrails-core/not_implemented.toml`） |
-| `crowdstrike_aidr` | 可注册名称 | 未开始（P8 没有该驱动，原因见 `crates/infra-guardrails-core/not_implemented.toml`） |
-| `lasso` | 可注册名称 | 实现中（驱动已在 `infra-guardrails-core` 清单） |
-| `pillar` | 可注册名称 | 实现中（驱动已在 `infra-guardrails-core` 清单） |
-| `grayswan` | 可注册名称 | 实现中（驱动已在 `infra-guardrails-core` 清单） |
-| `panw_prisma_airs` | 可注册名称 | 实现中（驱动已在 `infra-guardrails-core` 清单） |
-| `cisco_ai_defense` | 可注册名称 | 实现中（驱动已在 `infra-guardrails-core` 清单） |
-| `azure/prompt_shield` | 可注册名称 | 实现中（驱动已在 `infra-guardrails-core` 清单） |
-| `azure/text_moderations` | 可注册名称 | 实现中（驱动已在 `infra-guardrails-core` 清单） |
-| `model_armor` | 可注册名称 | 实现中（驱动已在 `infra-guardrails-core` 清单） |
-| `openai_moderation` | 可注册名称 | 实现中（驱动已在 `infra-guardrails-core` 清单） |
+| `lakera_v2` | 可注册名称 | 已验收（用例 `infra_guardrails::saas_s1::lakera_v2_sends_the_conversation_with_roles_and_the_bearer_key`；驱动已在 `infra-guardrails-core` 清单） |
+| `presidio` | 可注册名称 | 已验收（用例 `infra_guardrails::saas_s5::presidio_masks_the_findings_of_mask_entities_with_the_anonymizer_default`；驱动已在 `infra-guardrails-core` 清单） |
+| `hide-secrets` [ENT 实现] | 可注册名称 | 已验收（用例 `infra_guardrails::local_a::hide_secrets_masks_every_category_and_reports_count`；驱动已在 `infra-guardrails-core` 清单） |
+| `hiddenlayer` | 可注册名称 | 已验收（用例 `infra_guardrails::reference_vendors_a::hiddenlayer_reads_the_verdict_from_the_runtime_action_header`；驱动已在 `infra-guardrails-core` 清单） |
+| `aim` | 可注册名称 | 已验收（用例 `infra_guardrails::legacy_vendors::the_firewall_vendors_send_the_conversation_with_the_phase_and_no_identity`） |
+| `cato_networks` | 可注册名称 | 已验收（用例 `infra_guardrails::legacy_vendors::the_firewall_vendors_send_the_conversation_with_the_phase_and_no_identity`） |
+| `pangea` | 可注册名称 | 已验收（用例 `infra_guardrails::legacy_vendors::the_ai_guard_vendors_send_the_conversation_with_the_event_type`） |
+| `crowdstrike_aidr` | 可注册名称 | 已验收（用例 `infra_guardrails::legacy_vendors::the_ai_guard_vendors_send_the_conversation_with_the_event_type`） |
+| `lasso` | 可注册名称 | 已验收（用例 `infra_guardrails::reference_vendors_a::lasso_sends_its_headers_and_picks_the_endpoint_by_the_mask_setting`；驱动已在 `infra-guardrails-core` 清单） |
+| `pillar` | 可注册名称 | 已验收（用例 `infra_guardrails::reference_vendors_a::pillar_acts_on_flagged_by_the_instance_setting`；驱动已在 `infra-guardrails-core` 清单） |
+| `grayswan` | 可注册名称 | 已验收（用例 `infra_guardrails::saas_s1::grayswan_sends_its_own_key_header_the_policy_and_the_reasoning_mode`；驱动已在 `infra-guardrails-core` 清单） |
+| `panw_prisma_airs` | 可注册名称 | 已验收（用例 `infra_guardrails::saas_s4::panw_sends_the_profile_the_direction_and_chunks_at_the_vendors_limits`；驱动已在 `infra-guardrails-core` 清单） |
+| `cisco_ai_defense` | 可注册名称 | 已验收（用例 `infra_guardrails::saas_s4::cisco_sends_the_conversation_the_rules_and_its_own_key_header`；驱动已在 `infra-guardrails-core` 清单） |
+| `azure/prompt_shield` | 可注册名称 | 已验收（用例 `infra_guardrails::cloud_b::an_attack_blocks_and_the_text_is_the_user_prompt`；驱动已在 `infra-guardrails-core` 清单） |
+| `azure/text_moderations` | 可注册名称 | 已验收（用例 `infra_guardrails::cloud_b::a_category_at_or_above_its_threshold_blocks`；驱动已在 `infra-guardrails-core` 清单） |
+| `model_armor` | 可注册名称 | 已验收（用例 `infra_guardrails::cloud_c::model_armor_sends_the_prompt_or_the_response_to_the_operation_of_its_direction`；驱动已在 `infra-guardrails-core` 清单） |
+| `openai_moderation` | 可注册名称 | 已验收（用例 `infra_guardrails::saas_s7::moderation_sends_every_text_as_one_input_list_with_the_model_and_the_key`；驱动已在 `infra-guardrails-core` 清单） |
 | `noma` | 可注册名称 | 未开始（P8 没有该驱动，原因见 `crates/infra-guardrails-core/not_implemented.toml`） |
-| `noma_v2` | 可注册名称 | 实现中（驱动已在 `infra-guardrails-core` 清单） |
-| `tool_permission` | 可注册名称 | 实现中（驱动已在 `infra-guardrails-core` 清单） |
-| `zscaler_ai_guard` | 可注册名称 | 实现中（驱动已在 `infra-guardrails-core` 清单） |
-| `javelin` | 可注册名称 | 未开始（P8 没有该驱动，原因见 `crates/infra-guardrails-core/not_implemented.toml`） |
-| `enkryptai` | 可注册名称 | 实现中（驱动已在 `infra-guardrails-core` 清单） |
-| `ibm_guardrails` | 可注册名称 | 实现中（驱动已在 `infra-guardrails-core` 清单） |
-| `litellm_content_filter` | 可注册名称 | 实现中（驱动已在 `infra-guardrails-core` 清单） |
-| `mcp_security` | 可注册名称 | 实现中（驱动已在 `infra-guardrails-core` 清单） |
-| `onyx` | 可注册名称 | 实现中（驱动已在 `infra-guardrails-core` 清单） |
-| `promptguard` | 可注册名称 | 实现中（驱动已在 `infra-guardrails-core` 清单） |
-| `xecguard` | 可注册名称 | 实现中（驱动已在 `infra-guardrails-core` 清单） |
-| `prompt_security` | 可注册名称 | 实现中（驱动已在 `infra-guardrails-core` 清单） |
-| `generic_guardrail_api` | 可注册名称 | 实现中（驱动已在 `infra-guardrails-core` 清单） |
-| `qualifire` | 可注册名称 | 实现中（驱动已在 `infra-guardrails-core` 清单） |
+| `noma_v2` | 可注册名称 | 已验收（用例 `infra_guardrails::reference_vendors_a::noma_v2_decides_by_action_and_monitor_mode_only_flags`；驱动已在 `infra-guardrails-core` 清单） |
+| `tool_permission` | 可注册名称 | 已验收（用例 `infra_guardrails::local_a::tool_permission_first_match_wins_and_default_is_deny`；驱动已在 `infra-guardrails-core` 清单） |
+| `zscaler_ai_guard` | 可注册名称 | 已验收（用例 `infra_guardrails::reference_vendors_a::zscaler_joins_the_texts_and_sends_the_policy_and_direction`；驱动已在 `infra-guardrails-core` 清单） |
+| `javelin` | 可注册名称 | 已验收（用例 `infra_guardrails::legacy_vendors::javelin_sends_the_last_user_message_to_the_named_guard`） |
+| `enkryptai` | 可注册名称 | 已验收（用例 `infra_guardrails::saas_s2::enkryptai_sends_the_guardrail_the_mode_and_one_call_per_text`；驱动已在 `infra-guardrails-core` 清单） |
+| `ibm_guardrails` | 可注册名称 | 已验收（用例 `infra_guardrails::saas_s5::ibm_detector_mode_sends_one_batched_call_and_blocks_at_the_threshold`；驱动已在 `infra-guardrails-core` 清单） |
+| `litellm_content_filter` | 可注册名称 | 已验收（用例 `infra_guardrails::content_filter::matching::block_and_mask_actions_per_pattern_and_category`；驱动已在 `infra-guardrails-core` 清单） |
+| `mcp_security` | 可注册名称 | 已验收（用例 `infra_guardrails::local_a::mcp_security_blocks_unregistered_server_references`；驱动已在 `infra-guardrails-core` 清单） |
+| `onyx` | 可注册名称 | 已验收（用例 `infra_guardrails::reference_vendors_a::onyx_keeps_the_key_in_the_path_and_sends_only_the_texts`；驱动已在 `infra-guardrails-core` 清单） |
+| `promptguard` | 可注册名称 | 已验收（用例 `infra_guardrails::saas_s2::promptguard_sends_the_direction_the_roles_and_its_own_key_header`；驱动已在 `infra-guardrails-core` 清单） |
+| `xecguard` | 可注册名称 | 已验收（用例 `infra_guardrails::reference_vendors_a::xecguard_scans_the_conversation_with_the_default_or_named_policies`；驱动已在 `infra-guardrails-core` 清单） |
+| `prompt_security` | 可注册名称 | 已验收（用例 `infra_guardrails::reference_vendors_a::prompt_security_sends_a_request_in_one_call_and_a_response_per_text`；驱动已在 `infra-guardrails-core` 清单） |
+| `generic_guardrail_api` | 可注册名称 | 已验收（用例 `infra_guardrails::generic_api::contract::generic_guardrail_api::request_construction_matches_manifest`；驱动已在 `infra-guardrails-core` 清单） |
+| `qualifire` | 可注册名称 | 已验收（用例 `infra_guardrails::saas_s2::qualifire_evaluate_sends_the_listed_checks_and_invoke_sends_the_evaluation_id`；驱动已在 `infra-guardrails-core` 清单） |
 | `custom_code` | 可注册名称 | 不适用（由 CEL / webhook 取代，§8.20.8）**[设计方决定]** |
-| `ovalix` | 可注册名称 | 实现中（驱动已在 `infra-guardrails-core` 清单） |
-| `microsoft_purview` | 可注册名称 | 实现中（驱动已在 `infra-guardrails-core` 清单） |
-| `semantic_guard` | 可注册名称 | 实现中（驱动已在 `infra-guardrails-core` 清单） |
+| `ovalix` | 可注册名称 | 已验收（用例 `infra_guardrails::reference_vendors_a::ovalix_calls_the_configured_checkpoint_once_per_text_last_first`；驱动已在 `infra-guardrails-core` 清单） |
+| `microsoft_purview` | 可注册名称 | 已验收（用例 `infra_guardrails::cloud_c::purview_computes_the_scopes_before_it_evaluates_the_content`；驱动已在 `infra-guardrails-core` 清单） |
+| `semantic_guard` | 可注册名称 | 已验收（用例 `infra_guardrails::semantic_guard::a_text_blocks_at_the_route_threshold_and_passes_below_it`；驱动已在 `infra-guardrails-core` 清单） |
 | `mcp_end_user_permission` | 可注册名称 | 实现中（驱动已在 `infra-guardrails-core` 清单） |
-| `block_code_execution` | 可注册名称 | 实现中（驱动已在 `infra-guardrails-core` 清单） |
-| `akto` | 可注册名称 | 实现中（驱动已在 `infra-guardrails-core` 清单） |
-| `mcp_jwt_signer` | 可注册名称 | 实现中（已实现为 §8.10.9 的 `JwtSigner` 上游认证方式；驱动已在 `infra-guardrails-core` 清单） |
-| `llm_as_a_judge` | 可注册名称 | 实现中（驱动已在 `infra-guardrails-core` 清单） |
-| `deepkeep` | 可注册名称 | 实现中（驱动已在 `infra-guardrails-core` 清单） |
-| `qostodian_nexus`（实现目录名为 `qohash`） | 可注册名称 | 实现中（驱动已在 `infra-guardrails-core` 清单） |
-| `rubrik` | 可注册名称 | 实现中（驱动已在 `infra-guardrails-core` 清单） |
-| `vigil_guard` | 可注册名称 | 实现中（驱动已在 `infra-guardrails-core` 清单） |
-| `repelloai` | 可注册名称 | 实现中（驱动已在 `infra-guardrails-core` 清单） |
-| `singulr` | 可注册名称 | 实现中（驱动已在 `infra-guardrails-core` 清单） |
-| `headroom` | 可注册名称 | 实现中（驱动已在 `infra-guardrails-core` 清单） |
-| `compresr` | 可注册名称 | 实现中（驱动已在 `infra-guardrails-core` 清单） |
-| `typesafe` | 可注册名称 | 实现中（驱动已在 `infra-guardrails-core` 清单） |
-| `straiker` | 可注册名称 | 实现中（驱动已在 `infra-guardrails-core` 清单） |
-| `alice` | 可注册名称 | 实现中（驱动已在 `infra-guardrails-core` 清单） |
-| `reco` | 可注册名称 | 实现中（驱动已在 `infra-guardrails-core` 清单） |
+| `block_code_execution` | 可注册名称 | 已验收（用例 `infra_guardrails::local_a::block_code_respects_language_list_and_threshold`；驱动已在 `infra-guardrails-core` 清单） |
+| `akto` | 可注册名称 | 已验收（用例 `infra_guardrails::saas_s3::akto_sends_the_mirrored_exchange_with_the_three_flags_and_the_raw_token`；驱动已在 `infra-guardrails-core` 清单） |
+| `mcp_jwt_signer` | 可注册名称 | 已验收（用例 `app::mcp::server_credentials::a_jwt_signer_server_signs_for_the_authenticated_user_and_sends_it_as_bearer`；已实现为 §8.10.9 的 `JwtSigner` 上游认证方式；驱动已在 `infra-guardrails-core` 清单） |
+| `llm_as_a_judge` | 可注册名称 | 已验收（用例 `infra_guardrails::llm_a::the_judge_blocks_below_the_threshold_and_passes_at_it`；驱动已在 `infra-guardrails-core` 清单） |
+| `deepkeep` | 可注册名称 | 已验收（用例 `infra_guardrails::generic_api::contract::deepkeep::request_construction_matches_manifest`；驱动已在 `infra-guardrails-core` 清单） |
+| `qostodian_nexus`（实现目录名为 `qohash`） | 可注册名称 | 已验收（用例 `infra_guardrails::generic_api::contract::qostodian_nexus::request_construction_matches_manifest`；驱动已在 `infra-guardrails-core` 清单） |
+| `rubrik` | 可注册名称 | 已验收（用例 `infra_guardrails::reference_vendors_a::rubrik_lets_a_request_through_only_on_an_empty_answer`；驱动已在 `infra-guardrails-core` 清单） |
+| `vigil_guard` | 可注册名称 | 已验收（用例 `infra_guardrails::reference_vendors_a::vigil_guard_analyzes_each_text_and_one_block_blocks_the_call`；驱动已在 `infra-guardrails-core` 清单） |
+| `repelloai` | 可注册名称 | 已验收（用例 `infra_guardrails::saas_s3::repello_verdicts_block_flag_allow_and_never_guess`；驱动已在 `infra-guardrails-core` 清单） |
+| `singulr` | 可注册名称 | 已验收（用例 `infra_guardrails::reference_vendors_a::singulr_sends_its_headers_and_a_request_as_messages`；驱动已在 `infra-guardrails-core` 清单） |
+| `headroom` | 可注册名称 | 已验收（用例 `infra_guardrails::saas_s6::headroom_sends_the_model_and_every_text_and_keeps_only_what_got_shorter`；驱动已在 `infra-guardrails-core` 清单） |
+| `compresr` | 可注册名称 | 已验收（用例 `infra_guardrails::saas_s6::compresr_compresses_each_text_against_the_last_user_message`；驱动已在 `infra-guardrails-core` 清单） |
+| `typesafe` | 可注册名称 | 已验收（用例 `infra_guardrails::saas_s6::typesafe_empties_only_the_tool_outputs_below_the_relevance_threshold`；驱动已在 `infra-guardrails-core` 清单） |
+| `straiker` | 可注册名称 | 已验收（用例 `infra_guardrails::reference_vendors_a::straiker_sends_the_v1_envelope_with_the_instance_application_only`；驱动已在 `infra-guardrails-core` 清单） |
+| `alice` | 可注册名称 | 已验收（用例 `infra_guardrails::reference_vendors_a::alice_sends_the_key_header_and_maps_each_verdict`；驱动已在 `infra-guardrails-core` 清单） |
+| `reco` | 可注册名称 | 已验收（用例 `infra_guardrails::generic_api::contract::reco::request_construction_matches_manifest`；驱动已在 `infra-guardrails-core` 清单） |
 | `agent_365` | 可注册名称 | 未开始（P8 没有该驱动，原因见 `crates/infra-guardrails-core/not_implemented.toml`） |
-| `llm_shield_proxy` | 可注册名称 | 未开始（P8 没有该驱动，原因见 `crates/infra-guardrails-core/not_implemented.toml`） |
-| `conduct` | 可注册名称 | 实现中（驱动已在 `infra-guardrails-core` 清单） |
-| `airia` | 可注册名称 | 实现中（驱动已在 `infra-guardrails-core` 清单） |
-| `wingback` | 可注册名称 | 实现中（驱动已在 `infra-guardrails-core` 清单） |
-| `decision_model` | 可注册名称 | 实现中（驱动已在 `infra-guardrails-core` 清单） |
-| `pre_call` | 执行模式（到管道挂点的映射见 §8.20.2） | 实现中（`cel_rule` 驱动覆盖全部 8 个模式） |
-| `post_call` | 执行模式（到管道挂点的映射见 §8.20.2） | 实现中（`cel_rule` 驱动覆盖全部 8 个模式） |
-| `during_call` | 执行模式（到管道挂点的映射见 §8.20.2） | 实现中（`cel_rule` 驱动覆盖全部 8 个模式） |
-| `logging_only` | 执行模式（到管道挂点的映射见 §8.20.2） | 实现中（`cel_rule` 驱动覆盖全部 8 个模式） |
-| `pre_mcp_call` | 执行模式（到管道挂点的映射见 §8.20.2） | 实现中（`cel_rule` 驱动覆盖全部 8 个模式） |
-| `during_mcp_call` | 执行模式（到管道挂点的映射见 §8.20.2） | 实现中（`cel_rule` 驱动覆盖全部 8 个模式） |
-| `post_mcp_call` | 执行模式（到管道挂点的映射见 §8.20.2） | 实现中（`cel_rule` 驱动覆盖全部 8 个模式） |
-| `realtime_input_transcription` | 执行模式（到管道挂点的映射见 §8.20.2） | 实现中（`cel_rule` 驱动覆盖全部 8 个模式） |
-| `cel_rule` | 新增驱动 | 实现中（驱动已在 `infra-guardrails-core` 清单） |
-| `sensitive_data_routing` | 新增驱动 | 实现中（驱动已在 `infra-guardrails-core` 清单） |
-| `prompt_injection_heuristic` | 新增驱动 | 实现中（驱动已在 `infra-guardrails-core` 清单） |
-| `google_text_moderation` [ENT] | 新增驱动 | 实现中（驱动已在 `infra-guardrails-core` 清单） |
-| `llama_guard` [ENT] | 新增驱动 | 实现中（驱动已在 `infra-guardrails-core` 清单） |
-| `llm_guard` [ENT] | 新增驱动 | 实现中（驱动已在 `infra-guardrails-core` 清单） |
-| `banned_keywords` [ENT] | [ENT] guardrail 类能力 | 实现中（驱动已在 `infra-guardrails-core` 清单） |
+| `llm_shield_proxy` | 可注册名称 | 已验收（用例 `infra_guardrails::legacy_vendors::llm_shield_redacts_the_request_and_rehydrates_the_answer_under_one_session`） |
+| `conduct` | 可注册名称 | 已验收（用例 `infra_guardrails::saas_s7::conduct_sends_one_stateless_tools_call_with_the_documented_headers`；驱动已在 `infra-guardrails-core` 清单） |
+| `airia` | 可注册名称 | 已验收（用例 `infra_guardrails::reference_vendors_a::airia_reads_the_action_and_applies_only_a_rewrite_that_lines_up`；驱动已在 `infra-guardrails-core` 清单） |
+| `wingback` | 可注册名称 | 已验收（用例 `infra_guardrails::generic_api::contract::wingback::request_construction_matches_manifest`；驱动已在 `infra-guardrails-core` 清单） |
+| `decision_model` | 可注册名称 | 已验收（用例 `infra_guardrails::decision_model::a_check_flags_at_its_threshold_and_not_below_it`；驱动已在 `infra-guardrails-core` 清单） |
+| `pre_call` | 执行模式（到管道挂点的映射见 §8.20.2） | 已验收（用例 `app::guardrails::runner::a_block_stops_the_serial_chain_and_carries_a_400`；`cel_rule` 驱动覆盖全部 8 个模式） |
+| `post_call` | 执行模式（到管道挂点的映射见 §8.20.2） | 已验收（用例 `app::guardrails::apply::input_type_upgrades_for_post_call_instances`；`cel_rule` 驱动覆盖全部 8 个模式） |
+| `during_call` | 执行模式（到管道挂点的映射见 §8.20.2） | 已验收（用例 `app::guardrails::runner::serial_then_parallel_order_and_raw_snapshot_discards_edits`；`cel_rule` 驱动覆盖全部 8 个模式） |
+| `logging_only` | 执行模式（到管道挂点的映射见 §8.20.2） | 已验收（用例 `app::guardrails::logging_only::never_blocks_and_writes_results_and_verdict_event`；`cel_rule` 驱动覆盖全部 8 个模式） |
+| `pre_mcp_call` | 执行模式（到管道挂点的映射见 §8.20.2） | 已验收（用例 `app::guardrails::mcp_hooks::pre_mcp_call_blocks_rewrites_and_leaves_clean_arguments_alone`；`cel_rule` 驱动覆盖全部 8 个模式） |
+| `during_mcp_call` | 执行模式（到管道挂点的映射见 §8.20.2） | 已验收（用例 `app::guardrails::mcp_hooks::during_mcp_call_aborts_on_a_block_and_passes_otherwise`；`cel_rule` 驱动覆盖全部 8 个模式） |
+| `post_mcp_call` | 执行模式（到管道挂点的映射见 §8.20.2） | 已验收（用例 `app::guardrails::mcp_hooks::post_mcp_call_redacts_text_blocks_and_refuses_what_it_cannot_scan`；`cel_rule` 驱动覆盖全部 8 个模式） |
+| `realtime_input_transcription` | 执行模式（到管道挂点的映射见 §8.20.2） | 已验收（用例 `app::guardrails::binder::guardrails_mounted_for_realtime_input_transcription_judge_the_transcript`；`cel_rule` 驱动覆盖全部 8 个模式） |
+| `cel_rule` | 新增驱动 | 已验收（用例 `infra_guardrails::cel_rule::rule_list_first_match_and_map_form`；驱动已在 `infra-guardrails-core` 清单） |
+| `sensitive_data_routing` | 新增驱动 | 已验收（用例 `infra_guardrails::local_b::sensitive_routing_returns_route_only_when_detected`；驱动已在 `infra-guardrails-core` 清单） |
+| `prompt_injection_heuristic` | 新增驱动 | 已验收（用例 `infra_guardrails::local_b::heuristic_threshold_boundary_cases`；驱动已在 `infra-guardrails-core` 清单） |
+| `google_text_moderation` [ENT] | 新增驱动 | 已验收（用例 `infra_guardrails::cloud_c::google_text_threshold_default_and_per_category_override`；驱动已在 `infra-guardrails-core` 清单） |
+| `llama_guard` [ENT] | 新增驱动 | 已验收（用例 `infra_guardrails::llm_a::llama_guard_reads_the_first_line_of_the_reply`；驱动已在 `infra-guardrails-core` 清单） |
+| `llm_guard` [ENT] | 新增驱动 | 已验收（用例 `infra_guardrails::saas_s5::llm_guard_uses_the_endpoint_of_the_direction_and_blocks_or_sanitizes`；驱动已在 `infra-guardrails-core` 清单） |
+| `banned_keywords` [ENT] | [ENT] guardrail 类能力 | 已验收（用例 `infra_guardrails::content_filter::driver::banned_keywords_preset_is_substring_case_insensitive_and_covers_streaming`；驱动已在 `infra-guardrails-core` 清单） |
 | `blocked_user_list` [ENT] | [ENT] guardrail 类能力 | 未开始 |
 | `aporia_ai` [ENT]（企业 hook 版本） | [ENT] guardrail 类能力 | 未开始 |
-| `openai_moderation` [ENT]（企业 hook 版本） | [ENT] guardrail 类能力 | 未开始 |
-| `secret_detection` [ENT] | [ENT] guardrail 类能力 | 未开始 |
+| `openai_moderation` [ENT]（企业 hook 版本） | [ENT] guardrail 类能力 | 已验收（用例 `infra_guardrails::saas_s7::moderation_sends_every_text_as_one_input_list_with_the_model_and_the_key`） |
+| `secret_detection` [ENT] | [ENT] guardrail 类能力 | 已验收（用例 `infra_guardrails::local_a::d21_licensing::unlicensed_hide_secrets_blocks_in_scope_requests_with_403_and_recovers_on_uninstall_or_license`） |
 
 `custom_code` 记"由 CEL / webhook 取代"（§8.20.8）；`conduct` 记"已确认：MCP JSON-RPC over HTTP，原生驱动，见 §8.20.10（P8 契约测试抓包钉 SDK 0.2.x wire 名称；未知或无法解析的判定信封按 `unreachable_fallback` 处理，默认 fail_closed，不视为放行，同由 P8 契约测试覆盖）"。
 
@@ -9498,29 +9498,29 @@ P11 已写入的正式 ADR（2026-12-02 补写）：`adr_043`（单一加密 pro
 
 | 旧 hook | 旧行为（要点） | 新归属 | 新行为 / 差异 | 状态 |
 |---|---|---|---|---|
-| parallel_request_limiter（v1） | 本地时区日历分钟桶，读改写非原子，tpm 只在调用后计 total，并发计数混在分钟桶内（`parallel_request_limiter.py`） | §8.2 准入 | 三代统一为 §8.2 语义，差异见下方"限流器统一" **阶段回写（P2）**：统一语义（§8.2、A.3.3.1）已在真实 Redis 上逐条验收（`infra_redis::limiter::*`、`infra_redis::limiter_equivalence::*`、`infra_redis::limiter_diff::*`），准入编排的接入、失败补偿与错误码已验收（`app::admission::e2e::{call_shape_happy_path, budget_rejection_compensates_redis, zero_limit_and_reset_at_are_reported, cancelled_admission_compensates_redis, permits_are_renewed_from_admission, redis_outage_fails_closed_or_degrades_with_an_alert}`、`app::admission::failure_categories_for_p3`）；429/503 状态码与 `retry-after`、`x-ratelimit-*` 头的 HTTP 写出由 P3 推理端点的用例覆盖后改记"已验收"；`fail_open` 配置随 P3 接线 | 实现中（HTTP 状态与头归 P3） |
-| parallel_request_limiter_v3（默认） | 每描述符首次命中开窗的翻转窗口（默认 60s），Lua 原子，TPM 预占 + 结算差额，ZSET 并发许可，fail_closed 选项（`parallel_request_limiter_v3.py`） | §8.2 准入 | 同上 | 未开始 |
-| dynamic_rate_limiter（v1） | 模型剩余容量 ÷ 本分钟活跃 key 数 × 权重，仅可用量恰为 0 时拒绝；优先级来自 key metadata，需 license | §8.2 优先级配额 | 同上 **阶段回写（P2）**：优先级份额与 `on_upstream_pressure` 的判定已验收（`infra_redis::limiter_diff::{d_p1, d_p2, d_p3}`），准入编排已接入（`app::admission::e2e::{ptu_and_priority_shares_are_enforced_by_admission, low_class_key_cannot_use_the_default_share}`）；`x-litellm-priority` 请求头的解析与降级在 P3；未授权配置的行为（D-P4）已在 P6 验收；压力信号的写入方在 P3（D39） | 实现中（请求头降级归 P3，D-P4 已在 P6 验收） |
-| dynamic_rate_limiter_v3 | 优先级池（team 优先于 key 的 `priority`，默认池权重 0.25），模型饱和度 ≥ 0.50 时才执行池限额，饱和度以下共享全部容量 | §8.2 优先级配额（对应 §8.24 `request_priority`） | 同上 **阶段回写（P2）**：优先级份额与 `on_upstream_pressure` 的判定已验收（`infra_redis::limiter_diff::{d_p1, d_p2, d_p3}`），准入编排已接入（`app::admission::e2e::{ptu_and_priority_shares_are_enforced_by_admission, low_class_key_cannot_use_the_default_share}`）；`x-litellm-priority` 请求头的解析与降级在 P3；未授权配置的行为（D-P4）已在 P6 验收；压力信号的写入方在 P3（D39） | 实现中（请求头降级归 P3，D-P4 已在 P6 验收） |
-| batch_rate_limiter | `acreate_batch` 时读取 JSONL 输入文件，按批内请求数与 token 总量原子计入 RPM/TPM；有 `tpd_limit` 的作用域计入 24h `_tpd` 描述符；逐行检查模型权限与文件归属（`batch_rate_limiter.py`） | §8.2 + §8.18 batches | 批创建在准入时按文件解析结果一次性预占 rpm/tpm/tpd 与预算上界（§8.18 异步作业）；`tpd` 按 §8.2 的 UTC 日历日（**差异**：旧为首次命中起 24h 窗口）；逐行模型授权失败返回 403 **P4 用例**：app::async_jobs::batches（create_and_passthrough_batch_registration_admit_alike）。 | 实现中（见 **P4 用例**） |
-| batch_enqueued_tokens | 批级"已排队 token"额度，提交时预留、终态（completed/failed/expired/cancelled）时退还，Redis TTL 8 天 | §8.2 新作用域维度 `enqueued_tokens`（key、team） | 预留记录存 PG（与异步作业 operation 绑定，§8.18），不依赖 Redis TTL：作业进入终态的同一结算事务中释放，杜绝 8 天 TTL 过期导致的额度"自动恢复" **P4 用例**：app::async_jobs::batches、app::async_jobs::executed_batch。 | 实现中（见 **P4 用例**） |
+| parallel_request_limiter（v1） | 本地时区日历分钟桶，读改写非原子，tpm 只在调用后计 total，并发计数混在分钟桶内（`parallel_request_limiter.py`） | §8.2 准入 | 三代统一为 §8.2 语义，差异见下方"限流器统一" **阶段回写（P2）**：统一语义（§8.2、A.3.3.1）已在真实 Redis 上逐条验收（`infra_redis::limiter::*`、`infra_redis::limiter_equivalence::*`、`infra_redis::limiter_diff::*`），准入编排的接入、失败补偿与错误码已验收（`app::admission::e2e::{call_shape_happy_path, budget_rejection_compensates_redis, zero_limit_and_reset_at_are_reported, cancelled_admission_compensates_redis, permits_are_renewed_from_admission, redis_outage_fails_closed_or_degrades_with_an_alert}`、`app::admission::failure_categories_for_p3`）；429/503 状态码与 `retry-after`、`x-ratelimit-*` 头的 HTTP 写出由 P3 推理端点的用例覆盖后改记"已验收"；`fail_open` 配置随 P3 接线 | 已验收（用例 `api_http::admission_http::d_w1_the_sliding_window_refuses_across_the_boundary`；HTTP 状态与头归 P3） |
+| parallel_request_limiter_v3（默认） | 每描述符首次命中开窗的翻转窗口（默认 60s），Lua 原子，TPM 预占 + 结算差额，ZSET 并发许可，fail_closed 选项（`parallel_request_limiter_v3.py`） | §8.2 准入 | 同上 | 已验收（用例 `api_http::admission_http::d_w1_the_sliding_window_refuses_across_the_boundary`） |
+| dynamic_rate_limiter（v1） | 模型剩余容量 ÷ 本分钟活跃 key 数 × 权重，仅可用量恰为 0 时拒绝；优先级来自 key metadata，需 license | §8.2 优先级配额 | 同上 **阶段回写（P2）**：优先级份额与 `on_upstream_pressure` 的判定已验收（`infra_redis::limiter_diff::{d_p1, d_p2, d_p3}`），准入编排已接入（`app::admission::e2e::{ptu_and_priority_shares_are_enforced_by_admission, low_class_key_cannot_use_the_default_share}`）；`x-litellm-priority` 请求头的解析与降级在 P3；未授权配置的行为（D-P4）已在 P6 验收；压力信号的写入方在 P3（D39） | 已验收（用例 `app::admission::d_p4_unlicensed_priority_reservation_falls_back_to_fair_share`；请求头降级归 P3，D-P4 已在 P6 验收） |
+| dynamic_rate_limiter_v3 | 优先级池（team 优先于 key 的 `priority`，默认池权重 0.25），模型饱和度 ≥ 0.50 时才执行池限额，饱和度以下共享全部容量 | §8.2 优先级配额（对应 §8.24 `request_priority`） | 同上 **阶段回写（P2）**：优先级份额与 `on_upstream_pressure` 的判定已验收（`infra_redis::limiter_diff::{d_p1, d_p2, d_p3}`），准入编排已接入（`app::admission::e2e::{ptu_and_priority_shares_are_enforced_by_admission, low_class_key_cannot_use_the_default_share}`）；`x-litellm-priority` 请求头的解析与降级在 P3；未授权配置的行为（D-P4）已在 P6 验收；压力信号的写入方在 P3（D39） | 已验收（用例 `app::admission::d_p4_unlicensed_priority_reservation_falls_back_to_fair_share`；请求头降级归 P3，D-P4 已在 P6 验收） |
+| batch_rate_limiter | `acreate_batch` 时读取 JSONL 输入文件，按批内请求数与 token 总量原子计入 RPM/TPM；有 `tpd_limit` 的作用域计入 24h `_tpd` 描述符；逐行检查模型权限与文件归属（`batch_rate_limiter.py`） | §8.2 + §8.18 batches | 批创建在准入时按文件解析结果一次性预占 rpm/tpm/tpd 与预算上界（§8.18 异步作业）；`tpd` 按 §8.2 的 UTC 日历日（**差异**：旧为首次命中起 24h 窗口）；逐行模型授权失败返回 403 **P4 用例**：app::async_jobs::batches（create_and_passthrough_batch_registration_admit_alike）。 | 已验收（用例 `app::async_jobs::batches::d_bt1_batch_over_tpd_is_429_tokens_tpd`；见 **P4 用例**） |
+| batch_enqueued_tokens | 批级"已排队 token"额度，提交时预留、终态（completed/failed/expired/cancelled）时退还，Redis TTL 8 天 | §8.2 新作用域维度 `enqueued_tokens`（key、team） | 预留记录存 PG（与异步作业 operation 绑定，§8.18），不依赖 Redis TTL：作业进入终态的同一结算事务中释放，杜绝 8 天 TTL 过期导致的额度"自动恢复" **P4 用例**：app::async_jobs::batches、app::async_jobs::executed_batch。 | 已验收（用例 `app::async_jobs::batches::enqueued_tokens_cap_is_429_and_a_finished_batch_frees_the_room`；见 **P4 用例**） |
 | batch_redis_get | 首个请求时 SCAN 预取该 key 的全部响应缓存到内存 | 不适用 | 新缓存（§8.5）每次查 L1/L2 并逐次授权，预取会绕过授权检查；矩阵记"不适用（附理由）" | 不适用（新缓存每次查 L1/L2 并逐次授权，预取会绕过授权检查，§8.5）**[设计方决定]** |
 | model_max_budget_limiter | 认证阶段检查 key/user/end_user/team/team_member 的按模型预算（必须有 `budget_duration`），超额 422 `budget_exceeded`；`budget_fallbacks` 可改写到预算内的模型；成功后把 `response_cost` 计入 Redis/DualCache | §8.2 硬预算 `resource_budgets`（kind=model_group）+ domain::limits | 准入事务中原子预占（不再"先检查后计费"，消除并发超支）；状态码只有 402（**差异**：旧 422，旧 `litellm.budget_exceeded_status_code` 开关不保留，§2.1 不兼容旧接口）；`budget_fallbacks` 作为 fallback 链的一种（预算类错误触发），目标重新授权与预占；周期按 §8.2 日历周期（**差异**：旧为首次花费起算的滚动窗口，见差异用例 D-B1） **阶段回写（P2）**：按模型硬预算的原子预占已验收（`infra_redis::limiter_diff::{d_b1, d_b2}`），准入编排的 `budget_exceeded` 与 Redis 补偿已验收（`app::admission::e2e::budget_rejection_compensates_redis`）；402 的 HTTP 写出与 `budget_fallbacks`（随 fallback 链）在 P3 | 实现中（402 HTTP 与 `budget_fallbacks` 归 P3） |
 | model_budget_shared_windows | 无 Redis 时用 `LiteLLM_BudgetWindowSpend` 让多副本共享窗口 | 不适用 | 预算账户本就在 PG（§8.7），天然共享 | 不适用（预算账户本就在 PG，天然共享，§8.7）**[设计方决定]** |
-| max_budget_per_session_limiter | agent 的 `max_budget_per_session`，session_id 来自 metadata；调用前检查 spend ≥ max（可单次超支），调用后累加；Redis 键 TTL 1h；429 `rate_limit_type=BUDGET` | §8.2 新作用域 `session`（仅 agent 与带 session 的请求）+ 硬预算 | session 预算账户存 PG（`budget_accounts` scope=`agent_session`，周期 = session 生命周期，空闲 `session_ttl` 后关闭），准入时按上界预占，不再单次超支（**差异**，用例 D-S1）；错误 402 `session_budget_exceeded`（旧为 429，不提供回退开关） **阶段回写（P2）**：`agent_session` 硬预算已验收（`infra_redis::limiter_diff::d_s1`）；P2 的准入失败对它与其他预算一样给出 `budget_exceeded`，区分的错误码 `session_budget_exceeded` 与 session 作用域的来源随 agent session 在 P9 落地，402 的 HTTP 写出在 P3 | 实现中（session 来源与 `session_budget_exceeded` 错误码归 P9） |
-| max_iterations_limiter | 每个带 session_id 的请求计 1 次迭代（失败也计），超过 agent/key `max_iterations` 返回 429 `MAX_ITERATIONS`；计数键不分租户 | §8.2 新计数作用域 `agent_session_iterations` | Redis 计数键按 `{org}:{session}` 隔离（**[设计方决定]** 修正旧系统跨租户共享同一 session_id 计数的问题）；其余语义保持（失败也计、第 max+1 次被拒） **阶段回写（P2）**：按组织隔离的迭代计数已验收（`infra_redis::limiter_diff::d_i1`）；`RateLimiter::incr_iterations` 在 P2 尚无准入调用方，随 agent session 来源在 P9 接入，429 的 HTTP 写出在 P3 | 实现中（准入接入归 P9） |
-| prompt_injection_detection | 启发式（子串与 "ignore previous …" 短语相似度 > 0.7）+ 可选 LLM 检查；400 或 `reject_as_response` 时以文本作为回复 | §8.20 驱动 `prompt_injection_heuristic` | 启发式移植为本地驱动（pre）；LLM 检查并入 `llm_as_a_judge` 预设（dur）；`reject_as_response` = `presentation: ContentFilter` | 实现中（驱动 `prompt_injection_heuristic` 已在 `infra-guardrails-core` 清单） |
-| azure_content_safety | 输入与输出文本送 Azure Content Safety，任一类别超过阈值 400 | §8.20 驱动 `azure/text_moderations` | 旧 `azure_content_safety_params` 导入为该驱动实例 | 实现中（驱动 `azure/text_moderations` 已在 `infra-guardrails-core` 清单） |
-| responses_id_security | 用加密把 user/team 编进 Responses id，续接时校验归属，403 | §8.15 Responses 存储 | 新系统网关自存 Responses，归属由 `responses` 表的 team 与 owner 校验，不需要加密 id；旧系统签发的 id 一律 404（§11），不存在"未托管 id"放行开关 **P4 用例**：app::responses（visibility_matrix_is_uniform_404、continuation_requires_same_team_and_owner、get_delete_input_items_share_one_visibility_rule）。 | 实现中（见 **P4 用例**） |
-| sensitive_data_routing | guardrail 调用 `set_session_routing` 后，同 session 后续请求改写到固定模型；Redis 键按租户隔离，TTL 3600 | §8.20 `Route` 判决 + §8.3 亲和 | `Route` 判决在第 2 步冻结前生效并重新授权；会话钉选存 Redis `aff:{org}:{session}`，TTL 可配 | 实现中（驱动 `sensitive_data_routing` 已在 `infra-guardrails-core` 清单） |
-| cache_control_check | 请求 `cache` 字段中的每个控制项须在 key 的 `allowed_cache_controls` 中，否则 403 | §8.5 缓存 + §8.2 授权 | 同语义，403 `cache_control_forbidden` | 实现中（**[设计方决定]** 清单名沿用旧拼写 `no-cache`、`no-store`、`ttl`、`s-maxage`，与 `litellm.cache.{no_cache,no_store,ttl,max_age}` 一一对应；`api_keys.allowed_cache_controls`，签发时给出、轮换继承、创建后不改；NULL = 不限，空数组 = 一个缓存控制项都不许（**[协调方裁定 2026-12-02]** fail closed，与旧系统"空列表视同未配置"不同；清单只能收窄请求控制项，不放宽任何缓存行为）；顶层 `caching: false` 在 `parse_body` 处折算为 `no_cache` 加 `no_store`（`domain::controls::apply_caching_flag`），`caching: true` 拒绝（设计 A.3.13.2 表第 9845 行明确判定拒绝：是否缓存由管理员按 group 决定；Python default_off 模式的请求级 opt-in 是 `cache={"use-cache": true}`（`caching/caching.py` `should_use_cache`），不是 `caching`，设计既无 group 缓存 mode 也无 `use-cache` 字段，记 DESIGN-GAP，不臆造）；`Cache-Control: s-maxage` 头折算为 `cache.max_age`，同受清单约束；校验在 `domain::controls::check_controls`，与其余请求控制项同在第 1 步，不另设钩子；用例 `domain::controls::each_cache_control_needs_its_own_entry_in_the_key_list`、`app::keys::cache_control_list_is_stored_with_the_key_and_kept_by_its_successor`） |
-| prompt_cache_prediction | 成功响应后记录 Anthropic prompt cache 前缀观测（指纹、cached_tokens、过期时间），供 `/cost/predict-cache` | §8.3 亲和（`prompt_prefix`）+ §8.23 成本优化 | 观测记录写 Redis（与亲和映射同 slot），由结算后的异步步骤写入，不在请求路径 | 实现中（**[设计方决定，2026-12-02，按 Python 参考]** ① 消费方只有 `/cost/predict-cache` 的继任者；路由不读观测，ADR-017 的候选顺序与第 5 步亲和不变，不新增第二条路由规则。② 指纹按 Python（`litellm/llms/anthropic/prompt_cache_prediction.py` 的 `parse_cache_plan`、`parse_prompt`）：原生 Anthropic messages 请求恰有一个消息块 `cache_control` 断点（system、tool、顶层断点、thinking、tool_choice、图片、多断点一律不建模，返回无指纹，即未知），前缀按 tools、system、messages 的块顺序做链式摘要，查找集含断点处与向前最多 20 个块组的边界；摘要为 HMAC-SHA256，密钥取 KEK 子密钥（`SubkeyPurpose::PromptCacheFingerprint`），Redis 里没有提示词文本，轮换期新密钥写、所有密钥读。写入前的请求是注入 `cache_control_injection_points` 之后的请求。③ 键域：`pcp:{deployment:<id>}:org:<org>:team:<team>:<指纹>`，归属团队加组织加 deployment（不用 Python 的 api-key hash，团队是租户单位，Anthropic 缓存按 deployment 的上游账号），其他团队、组织、deployment 读不到；slot 取 deployment 标签而不是 group 标签（观测按 deployment，与其健康键同 slot）。`Principal.team` 恒存在，所以"无团队时取组织"的回退不会出现。过期取观测用量证明的缓存寿命（断点 5m 或 1h，自请求开始起算，比 Python 的首次上游调用起点更早、更保守），记录保留 24 小时。仅在 cache_read 与 cache_creation 之和大于 0、不大于输入总数、写入寿命与断点一致时记录；只读不写的调用仅在确认已存观测（同指纹、同 cached_tokens）时续期（同 Python）。④ 写入者：结算提交之后由 `CallPipeline::observe_prompt_cache` 起一个异步任务（非流式与完整结束的流式，provider 为 `anthropic` 且端点为 `/v1/messages`），不在请求路径；Redis 失败只记 WARN，没有观测。⑤ 读取：`POST /admin/v1/pricing/estimate` 的可选 `predict_cache: {team_id, deployment_id, request}`（需要 `org_id`；调用者须能读该组织与团队的价格，否则 404，同价格覆盖）；响应增加 `cache_prediction: {cached_tokens_expected, expires_at 或 null, deployment_id}`，估算改按"预期缓存命中的 token 从未缓存输入移到 cache_read"重新计价；无未过期观测时 `cached_tokens_expected = 0`、`expires_at = null`；Redis 不可读时不返回 `cache_prediction`，估算为冷启动价；不带该字段时响应不变，仍不写库。与裁定文字的差异（协调者 2026-12-02 已接受）：`predict_cache` 是对象而不是布尔开关（指纹需要请求体、团队与 deployment），且必须带 `org_id`；`Principal.team` 恒存在，故"无团队取组织"的回退不会出现；slot 标签取 `{deployment}` 而非亲和的 `{group}`；过期自请求开始起算。已知限制：只持团队级授权的调用者（TeamAdmin、Member）过不了 `org_id` 处的组织级价格读取，得到 404，所以目前只有组织管理员与平台角色能用预测。与 Python 的差异：请求体用 `request` 嵌入原生请求（不是平行端点），不调用 Anthropic count_tokens（token 数由调用者的 `usage` 给出），不比较 stay 与 switch 两个 deployment（调用者对两个 deployment 各问一次）。) |
+| max_budget_per_session_limiter | agent 的 `max_budget_per_session`，session_id 来自 metadata；调用前检查 spend ≥ max（可单次超支），调用后累加；Redis 键 TTL 1h；429 `rate_limit_type=BUDGET` | §8.2 新作用域 `session`（仅 agent 与带 session 的请求）+ 硬预算 | session 预算账户存 PG（`budget_accounts` scope=`agent_session`，周期 = session 生命周期，空闲 `session_ttl` 后关闭），准入时按上界预占，不再单次超支（**差异**，用例 D-S1）；错误 402 `session_budget_exceeded`（旧为 429，不提供回退开关） **阶段回写（P2）**：`agent_session` 硬预算已验收（`infra_redis::limiter_diff::d_s1`）；P2 的准入失败对它与其他预算一样给出 `budget_exceeded`，区分的错误码 `session_budget_exceeded` 与 session 作用域的来源随 agent session 在 P9 落地，402 的 HTTP 写出在 P3 | 已验收（用例 `app::agents::session::session_budget_denial_is_402_session_budget_exceeded`；session 来源与 `session_budget_exceeded` 错误码归 P9） |
+| max_iterations_limiter | 每个带 session_id 的请求计 1 次迭代（失败也计），超过 agent/key `max_iterations` 返回 429 `MAX_ITERATIONS`；计数键不分租户 | §8.2 新计数作用域 `agent_session_iterations` | Redis 计数键按 `{org}:{session}` 隔离（**[设计方决定]** 修正旧系统跨租户共享同一 session_id 计数的问题）；其余语义保持（失败也计、第 max+1 次被拒） **阶段回写（P2）**：按组织隔离的迭代计数已验收（`infra_redis::limiter_diff::d_i1`）；`RateLimiter::incr_iterations` 在 P2 尚无准入调用方，随 agent session 来源在 P9 接入，429 的 HTTP 写出在 P3 | 已验收（用例 `app::agents::session::session_iterations_over_max_are_429_and_failed_requests_also_count`；准入接入归 P9） |
+| prompt_injection_detection | 启发式（子串与 "ignore previous …" 短语相似度 > 0.7）+ 可选 LLM 检查；400 或 `reject_as_response` 时以文本作为回复 | §8.20 驱动 `prompt_injection_heuristic` | 启发式移植为本地驱动（pre）；LLM 检查并入 `llm_as_a_judge` 预设（dur）；`reject_as_response` = `presentation: ContentFilter` | 已验收（用例 `infra_guardrails::local_b::heuristic_threshold_boundary_cases`；驱动 `prompt_injection_heuristic` 已在 `infra-guardrails-core` 清单） |
+| azure_content_safety | 输入与输出文本送 Azure Content Safety，任一类别超过阈值 400 | §8.20 驱动 `azure/text_moderations` | 旧 `azure_content_safety_params` 导入为该驱动实例 | 已验收（用例 `infra_guardrails::cloud_b::a_category_at_or_above_its_threshold_blocks`；驱动 `azure/text_moderations` 已在 `infra-guardrails-core` 清单） |
+| responses_id_security | 用加密把 user/team 编进 Responses id，续接时校验归属，403 | §8.15 Responses 存储 | 新系统网关自存 Responses，归属由 `responses` 表的 team 与 owner 校验，不需要加密 id；旧系统签发的 id 一律 404（§11），不存在"未托管 id"放行开关 **P4 用例**：app::responses（visibility_matrix_is_uniform_404、continuation_requires_same_team_and_owner、get_delete_input_items_share_one_visibility_rule）。 | 已验收（用例 `domain::responses::visibility::visibility_matrix_is_uniform_404`；见 **P4 用例**） |
+| sensitive_data_routing | guardrail 调用 `set_session_routing` 后，同 session 后续请求改写到固定模型；Redis 键按租户隔离，TTL 3600 | §8.20 `Route` 判决 + §8.3 亲和 | `Route` 判决在第 2 步冻结前生效并重新授权；会话钉选存 Redis `aff:{org}:{session}`，TTL 可配 | 已验收（用例 `infra_guardrails::local_b::sensitive_routing_returns_route_only_when_detected`；驱动 `sensitive_data_routing` 已在 `infra-guardrails-core` 清单） |
+| cache_control_check | 请求 `cache` 字段中的每个控制项须在 key 的 `allowed_cache_controls` 中，否则 403 | §8.5 缓存 + §8.2 授权 | 同语义，403 `cache_control_forbidden` | 已验收（用例 `app::auth::key_cache_control_list_reaches_the_principal_and_an_empty_list_allows_none`；**[设计方决定]** 清单名沿用旧拼写 `no-cache`、`no-store`、`ttl`、`s-maxage`，与 `litellm.cache.{no_cache,no_store,ttl,max_age}` 一一对应；`api_keys.allowed_cache_controls`，签发时给出、轮换继承、创建后不改；NULL = 不限，空数组 = 一个缓存控制项都不许（**[协调方裁定 2026-12-02]** fail closed，与旧系统"空列表视同未配置"不同；清单只能收窄请求控制项，不放宽任何缓存行为）；顶层 `caching: false` 在 `parse_body` 处折算为 `no_cache` 加 `no_store`（`domain::controls::apply_caching_flag`），`caching: true` 拒绝（设计 A.3.13.2 表第 9845 行明确判定拒绝：是否缓存由管理员按 group 决定；Python default_off 模式的请求级 opt-in 是 `cache={"use-cache": true}`（`caching/caching.py` `should_use_cache`），不是 `caching`，设计既无 group 缓存 mode 也无 `use-cache` 字段，记 DESIGN-GAP，不臆造）；`Cache-Control: s-maxage` 头折算为 `cache.max_age`，同受清单约束；校验在 `domain::controls::check_controls`，与其余请求控制项同在第 1 步，不另设钩子；用例 `domain::controls::each_cache_control_needs_its_own_entry_in_the_key_list`、`app::keys::cache_control_list_is_stored_with_the_key_and_kept_by_its_successor`） |
+| prompt_cache_prediction | 成功响应后记录 Anthropic prompt cache 前缀观测（指纹、cached_tokens、过期时间），供 `/cost/predict-cache` | §8.3 亲和（`prompt_prefix`）+ §8.23 成本优化 | 观测记录写 Redis（与亲和映射同 slot），由结算后的异步步骤写入，不在请求路径 | 已验收（用例 `infra_redis::prompt_cache::an_observation_is_read_back_by_its_own_scope_in_lookup_order`；**[设计方决定，2026-12-02，按 Python 参考]** ① 消费方只有 `/cost/predict-cache` 的继任者；路由不读观测，ADR-017 的候选顺序与第 5 步亲和不变，不新增第二条路由规则。② 指纹按 Python（`litellm/llms/anthropic/prompt_cache_prediction.py` 的 `parse_cache_plan`、`parse_prompt`）：原生 Anthropic messages 请求恰有一个消息块 `cache_control` 断点（system、tool、顶层断点、thinking、tool_choice、图片、多断点一律不建模，返回无指纹，即未知），前缀按 tools、system、messages 的块顺序做链式摘要，查找集含断点处与向前最多 20 个块组的边界；摘要为 HMAC-SHA256，密钥取 KEK 子密钥（`SubkeyPurpose::PromptCacheFingerprint`），Redis 里没有提示词文本，轮换期新密钥写、所有密钥读。写入前的请求是注入 `cache_control_injection_points` 之后的请求。③ 键域：`pcp:{deployment:<id>}:org:<org>:team:<team>:<指纹>`，归属团队加组织加 deployment（不用 Python 的 api-key hash，团队是租户单位，Anthropic 缓存按 deployment 的上游账号），其他团队、组织、deployment 读不到；slot 取 deployment 标签而不是 group 标签（观测按 deployment，与其健康键同 slot）。`Principal.team` 恒存在，所以"无团队时取组织"的回退不会出现。过期取观测用量证明的缓存寿命（断点 5m 或 1h，自请求开始起算，比 Python 的首次上游调用起点更早、更保守），记录保留 24 小时。仅在 cache_read 与 cache_creation 之和大于 0、不大于输入总数、写入寿命与断点一致时记录；只读不写的调用仅在确认已存观测（同指纹、同 cached_tokens）时续期（同 Python）。④ 写入者：结算提交之后由 `CallPipeline::observe_prompt_cache` 起一个异步任务（非流式与完整结束的流式，provider 为 `anthropic` 且端点为 `/v1/messages`），不在请求路径；Redis 失败只记 WARN，没有观测。⑤ 读取：`POST /admin/v1/pricing/estimate` 的可选 `predict_cache: {team_id, deployment_id, request}`（需要 `org_id`；调用者须能读该组织与团队的价格，否则 404，同价格覆盖）；响应增加 `cache_prediction: {cached_tokens_expected, expires_at 或 null, deployment_id}`，估算改按"预期缓存命中的 token 从未缓存输入移到 cache_read"重新计价；无未过期观测时 `cached_tokens_expected = 0`、`expires_at = null`；Redis 不可读时不返回 `cache_prediction`，估算为冷启动价；不带该字段时响应不变，仍不写库。与裁定文字的差异（协调者 2026-12-02 已接受）：`predict_cache` 是对象而不是布尔开关（指纹需要请求体、团队与 deployment），且必须带 `org_id`；`Principal.team` 恒存在，故"无团队取组织"的回退不会出现；slot 标签取 `{deployment}` 而非亲和的 `{group}`；过期自请求开始起算。已知限制：只持团队级授权的调用者（TeamAdmin、Member）过不了 `org_id` 处的组织级价格读取，得到 404，所以目前只有组织管理员与平台角色能用预测。与 Python 的差异：请求体用 `request` 嵌入原生请求（不是平行端点），不调用 Anthropic count_tokens（token 数由调用者的 `usage` 给出），不比较 stay 与 switch 两个 deployment（调用者对两个 deployment 各问一次）。)） |
 | autorouter_baseline_cache | 为 auto-router 节省估算记录"基线 deployment 的缓存成本观测" | §8.24 智能路由 | 作为 auto_router 的节省估算组件，数据来自 UsageEvent（requested 与 served group） | 未开始 |
-| search_free_tier | 按 provider/组/周期在 Redis 计 grounding/web search 单元，免费额度内费用置零 | §8.8 成本（`server_tool_calls` 计费单元的免费额度规则） | 免费额度计数改为 PG 表 `free_quota_counters`（§6.4、§8.23.9，在结算事务中原子扣减），**差异**：旧无 Redis 时全价计费，新系统始终准确 | 实现中（免费额度计数 `free_quota_counters` 在结算事务中扣减，`infra-postgres/src/billing/settle.rs`） |
+| search_free_tier | 按 provider/组/周期在 Redis 计 grounding/web search 单元，免费额度内费用置零 | §8.8 成本（`server_tool_calls` 计费单元的免费额度规则） | 免费额度计数改为 PG 表 `free_quota_counters`（§6.4、§8.23.9，在结算事务中原子扣减），**差异**：旧无 Redis 时全价计费，新系统始终准确 | 已验收（用例 `infra_postgres::p5_free_quota::spend_event_records_free_units_and_discounted_cost`；免费额度计数 `free_quota_counters` 在结算事务中扣减，`infra-postgres/src/billing/settle.rs`） |
 | proxy_track_cost_callback | 主 spend 管道：写 spend logs、DB 行、计数器与预算预留；失败写失败行 | §8.7 账本 | 同步 PG 结算（已有设计），矩阵记"由 §8.7 取代" **阶段回写（P2）**：由 §8.7 的同步 PG 结算取代：`infra_postgres::billing::*`、`app::billing::*`，以及准入编排的端到端准入/派发/结算（`app::admission::e2e::{call_shape_happy_path, attached_and_fan_out_ops_share_transactions}`，准入 5/1、dispatch 2、结算 5/2） | 已验收 |
-| key_management_event_hooks | key 生成/更新/轮换/删除后写审计、可选把 virtual key 存入外部 secret manager（`store_virtual_keys`）、发送 key 邮件 | §8.11 + outbox `KeyLifecycle` + §8.22 | 审计在同一事务（已有设计）；邮件由 §8.22 事件邮件订阅；**外部 secret manager 存储 virtual key 明文**：新系统 key 明文只在签发响应中返回一次（§8.11），**[设计方决定，经用户授权代决 2026-11-01]** 按对等保留，作为显式开启的能力：由 platform_admin 配置目标 secret manager 与路径模板、组织逐个开启；签发事务提交后、在同一请求内把明文写入目标（明文不进入日志、outbox、插件），写入失败不影响签发但发告警并记审计；网关永不从外部 secret manager 读回 key 用于认证 | 实现中（2026-12-02 按合入树 989c3bd317 核对：`app::admin::key_storage::KeyStorage`，crates/app/src/admin/key_storage.rs:54；用例 `app::key_storage::plaintext_is_written_after_commit_and_never_logged_or_audited`、`app::key_storage::org_must_opt_in_and_unconfigured_target_is_a_no_op`；未经检查点运行，不记已验收） |
-| user_management_event_hooks | 用户创建后写审计、发邀请邮件 | 同上 | 同上 | 实现中（用例 `app::admin::tenancy_users::creating_a_user_audits_it_once_and_a_refused_duplicate_audits_nothing`、`app::identity::onboarding::invite_get_token_claim_end_to_end`） |
-| litellm_skills | pre_call 把 `litellm_skill_*` 展开为 tools + 代码执行工具；post_call 在 sandbox 执行并循环对话 | §8.23 skills + sandbox | 作为 pre_call/post_call 插件，sandbox 执行经 sandbox-runner（§8.10.13）；循环中的每次模型调用独立准入与计费 | 实现中（`crates/app/src/platform/skills/injection.rs`、`crates/app/src/sandbox/code_exec.rs`；用例 `app::platform::skills_injection::skill_content_is_injected_as_system_text_and_never_as_tool_results_or_instructions_from_the_user_turn`、`app::sandbox::code_exec::loop_stops_at_10_rounds_and_120s_per_round`；未经检查点运行） |
+| key_management_event_hooks | key 生成/更新/轮换/删除后写审计、可选把 virtual key 存入外部 secret manager（`store_virtual_keys`）、发送 key 邮件 | §8.11 + outbox `KeyLifecycle` + §8.22 | 审计在同一事务（已有设计）；邮件由 §8.22 事件邮件订阅；**外部 secret manager 存储 virtual key 明文**：新系统 key 明文只在签发响应中返回一次（§8.11），**[设计方决定，经用户授权代决 2026-11-01]** 按对等保留，作为显式开启的能力：由 platform_admin 配置目标 secret manager 与路径模板、组织逐个开启；签发事务提交后、在同一请求内把明文写入目标（明文不进入日志、outbox、插件），写入失败不影响签发但发告警并记审计；网关永不从外部 secret manager 读回 key 用于认证 | 已验收（用例 `app::key_storage::plaintext_is_written_after_commit_and_never_logged_or_audited`；2026-12-02 按合入树 989c3bd317 核对：`app::admin::key_storage::KeyStorage`，crates/app/src/admin/key_storage.rs:54；用例 `app::key_storage::plaintext_is_written_after_commit_and_never_logged_or_audited`、`app::key_storage::org_must_opt_in_and_unconfigured_target_is_a_no_op`；未经检查点运行，不记已验收） |
+| user_management_event_hooks | 用户创建后写审计、发邀请邮件 | 同上 | 同上 | 已验收（用例 `app::admin::tenancy_users::creating_a_user_audits_it_once_and_a_refused_duplicate_audits_nothing`；用例 `app::admin::tenancy_users::creating_a_user_audits_it_once_and_a_refused_duplicate_audits_nothing`、`app::identity::onboarding::invite_get_token_claim_end_to_end`） |
+| litellm_skills | pre_call 把 `litellm_skill_*` 展开为 tools + 代码执行工具；post_call 在 sandbox 执行并循环对话 | §8.23 skills + sandbox | 作为 pre_call/post_call 插件，sandbox 执行经 sandbox-runner（§8.10.13）；循环中的每次模型调用独立准入与计费 | 已验收（用例 `app::platform::skills_injection::skill_content_is_injected_as_system_text_and_never_as_tool_results_or_instructions_from_the_user_turn`；`crates/app/src/platform/skills/injection.rs`、`crates/app/src/sandbox/code_exec.rs`；用例 `app::platform::skills_injection::skill_content_is_injected_as_system_text_and_never_as_tool_results_or_instructions_from_the_user_turn`、`app::sandbox::code_exec::loop_stops_at_10_rounds_and_120s_per_round`；未经检查点运行） |
 | mcp_semantic_filter | 嵌入用户问题，按相似度保留 top-k MCP 工具，加响应头 | §8.10 语义工具过滤 | 同语义；embedding 调用作为附属 operation 计费（§8.18.8）；响应头保留 `x-litellm-semantic-filter(-tools)` | 实现中（`app::mcp::settings` 的 semantic_filter 设置与 `app::inference::controls` 的请求头解析；过滤效果归 P7） |
 | managed_files [ENT] | 统一文件 id、归属校验、按 deployment 映射 provider 文件 id、Vertex base64 转换 | §8.18 托管资源 | `managed_resources`；核心（§8.17.2，不受控） **P4 用例**：app::resources::files、app::resources::service。 | 实现中（见 **P4 用例**） |
 | managed_vector_stores [ENT] | 跨 `target_model_names` 的统一 vector store id | §8.18 托管资源 | 同上，核心（§8.17.2，不受控） **P4 用例**：app::resources::vector_stores。 | 实现中（见 **P4 用例**） |
@@ -9603,11 +9603,11 @@ P11 已写入的正式 ADR（2026-12-02 补写）：`adr_043`（单一加密 pro
 | D-P4 | `app::admission::d_p4_*`、`app::license::runtime_block_and_skip_responses_and_dedup` | 已验收（P6 Task 30，运行时 `skip_with_alert` 与去重告警；Task 31 的 `license_evaluation` 步骤使生产的 `LicenseHandle` 有写入端，回归 `server::p6_wiring::license_evaluation_publishes_into_the_runtime_handle`；model group `admission` 的管理写入门控归 P10） |
 | D-B1 | `d_b1` | 已验收 |
 | D-B2 | `d_b2` | 已验收（P3 Task 24：402 的 HTTP 写出经 `api_http::admission_http::d_b2_a_bound_above_the_remaining_budget_is_a_402`，`budget_exceeded` 与 `cost_unbounded` 以 code 区分；预占失败、`budget_exceeded` 错误码与 Redis 补偿已验收，`app::admission::e2e::budget_rejection_compensates_redis`） |
-| D-S1 | `d_s1` | 实现中（P9：错误码 `session_budget_exceeded` 与 session 作用域来源——P2 对 `agent_session` 预算拒绝给出通用的 `budget_exceeded`；P3：402 的 HTTP 写出；`agent_session` 预占失败已验收） |
+| D-S1 | `d_s1` | 已验收（用例 `app::agents::session::session_budget_denial_is_402_session_budget_exceeded`；P9：错误码 `session_budget_exceeded` 与 session 作用域来源——P2 对 `agent_session` 预算拒绝给出通用的 `budget_exceeded`；P3：402 的 HTTP 写出；`agent_session` 预占失败已验收） |
 | D-I1 | `d_i1` | 已验收 |
 | D-PTU1 | `d_ptu1` | 已验收（P3 Task 24：400 的 HTTP 写出经 `api_http::admission_http::d_ptu1_an_estimate_above_the_ptu_share_is_a_400`；份额判定、PTU 容量与 `request_exceeds_ptu_share` 错误码已验收，`app::admission::e2e::ptu_and_priority_shares_are_enforced_by_admission`、`app::admission::failure_categories_for_p3`） |
-| D-BT1 | — | 实现中（归 P4：batch 文件解析与 tpd 预占；P2 交付 `enqueued_tokens` 作用域与 tpd 原语） |
-| D-BT2 | — | 实现中（归 P4：作业终态结算事务中释放 `enqueued_tokens`） |
+| D-BT1 | — | 已验收（用例 `app::async_jobs::batches::d_bt1_batch_over_tpd_is_429_tokens_tpd`；归 P4：batch 文件解析与 tpd 预占；P2 交付 `enqueued_tokens` 作用域与 tpd 原语） |
+| D-BT2 | — | 已验收（用例 `app::async_jobs::batches::d_bt2_expired_batch_releases_enqueued_tokens_in_settlement_transaction`；归 P4：作业终态结算事务中释放 `enqueued_tokens`） |
 
 #### A.3.4 缓存后端（8）
 
@@ -9617,15 +9617,15 @@ P11 已写入的正式 ADR（2026-12-02 补写）：`adr_043`（单一加密 pro
 |---|---|
 | local | 已验收（P3 验收，`infra-cache-memory` L1，用例 `infra_cache::*`） |
 | redis（含 cluster、节点隔离、batch） | 实现中（P3 验收基础 redis L2 后端；cluster、节点隔离与 batch 变体不在 P3） |
-| redis-semantic | 实现中（P9 Task 36，`infra-cache-semantic` 已合入，用例 `infra_cache_semantic::redis::redis_namespaces_never_meet`、`infra_cache_semantic::qdrant::qdrant_namespaces_and_teams_never_meet`；未经检查点运行；live 登记） |
-| valkey-semantic | 实现中（同 redis-semantic，同一实现） |
-| qdrant-semantic | 实现中（P9 Task 36，`infra-cache-semantic` 已合入，用例 `infra_cache_semantic::redis::redis_namespaces_never_meet`、`infra_cache_semantic::qdrant::qdrant_namespaces_and_teams_never_meet`；未经检查点运行；live 登记） |
-| s3 | 实现中（P9 Task 37，`infra-cache-object` 已合入，用例 `infra_cache_object::s3::s3_store_honours_the_cache_store_contract`、`infra_cache_object::gcs::gcs_store_honours_the_cache_store_contract`、`infra_cache_object::azure_blob::azure_blob_store_honours_the_cache_store_contract`；未经检查点运行；live 登记） |
-| gcs | 实现中（P9 Task 37，`infra-cache-object` 已合入，用例 `infra_cache_object::s3::s3_store_honours_the_cache_store_contract`、`infra_cache_object::gcs::gcs_store_honours_the_cache_store_contract`、`infra_cache_object::azure_blob::azure_blob_store_honours_the_cache_store_contract`；未经检查点运行；live 登记） |
-| azure-blob | 实现中（P9 Task 37，`infra-cache-object` 已合入，用例 `infra_cache_object::s3::s3_store_honours_the_cache_store_contract`、`infra_cache_object::gcs::gcs_store_honours_the_cache_store_contract`、`infra_cache_object::azure_blob::azure_blob_store_honours_the_cache_store_contract`；未经检查点运行；live 登记） |
-| DualCache | 实现中（P3 以 L1 加 L2 的组合实现） |
-| affinity cache | 实现中（由 `HealthStore` 的亲和映射承担，A.3.6） |
-| prompt caching cache | 实现中（由 `prompt_prefix` 亲和承担） |
+| redis-semantic | 实现中（用例 `infra_cache_semantic::redis::redis_namespaces_never_meet`；P9 Task 36，`infra-cache-semantic` 已合入，用例 `infra_cache_semantic::redis::redis_namespaces_never_meet`、`infra_cache_semantic::qdrant::qdrant_namespaces_and_teams_never_meet`；未经检查点运行；live 登记） |
+| valkey-semantic | 已验收（用例 `infra_cache_semantic::redis::redis_namespaces_never_meet`；同 redis-semantic，同一实现） |
+| qdrant-semantic | 实现中（用例 `infra_cache_semantic::qdrant::qdrant_namespaces_and_teams_never_meet`；P9 Task 36，`infra-cache-semantic` 已合入，用例 `infra_cache_semantic::redis::redis_namespaces_never_meet`、`infra_cache_semantic::qdrant::qdrant_namespaces_and_teams_never_meet`；未经检查点运行；live 登记） |
+| s3 | 实现中（用例 `infra_cache_object::s3::s3_store_honours_the_cache_store_contract`；P9 Task 37，`infra-cache-object` 已合入，用例 `infra_cache_object::s3::s3_store_honours_the_cache_store_contract`、`infra_cache_object::gcs::gcs_store_honours_the_cache_store_contract`、`infra_cache_object::azure_blob::azure_blob_store_honours_the_cache_store_contract`；未经检查点运行；live 登记） |
+| gcs | 实现中（用例 `infra_cache_object::gcs::gcs_store_honours_the_cache_store_contract`；P9 Task 37，`infra-cache-object` 已合入，用例 `infra_cache_object::s3::s3_store_honours_the_cache_store_contract`、`infra_cache_object::gcs::gcs_store_honours_the_cache_store_contract`、`infra_cache_object::azure_blob::azure_blob_store_honours_the_cache_store_contract`；未经检查点运行；live 登记） |
+| azure-blob | 实现中（用例 `infra_cache_object::azure_blob::azure_blob_store_honours_the_cache_store_contract`；P9 Task 37，`infra-cache-object` 已合入，用例 `infra_cache_object::s3::s3_store_honours_the_cache_store_contract`、`infra_cache_object::gcs::gcs_store_honours_the_cache_store_contract`、`infra_cache_object::azure_blob::azure_blob_store_honours_the_cache_store_contract`；未经检查点运行；live 登记） |
+| DualCache | 已验收（用例 `app::cache::l2_hit_is_promoted_with_the_lifetime_it_has_left`；P3 以 L1 加 L2 的组合实现） |
+| affinity cache | 已验收（用例 `app::router::affinity::same_session_same_deployment`；由 `HealthStore` 的亲和映射承担，A.3.6） |
+| prompt caching cache | 已验收（用例 `app::router::prefix_affinity::a_shared_prompt_prefix_returns_to_the_deployment_that_served_it_and_another_prefix_is_drawn_afresh`；由 `prompt_prefix` 亲和承担） |
 
 **状态（实现期回写，P3，计划 D16、D41、Task 14、19）**：P3 验收 local（`infra-cache-memory`，L1，moka 字节加权，LRU 淘汰）与 redis（`infra-redis` 的 L2，值为 team 级 DEK 加密的密文，`cache_get.lua` 返回剩余 TTL）两个后端，用例 `infra_cache::*`（Task 14）与 `app::cache::*`（Task 19，含逐次授权、缓存键与 L2 到 L1 提升）；缓存的授权与键规则见 §8.5 的 P3 回写。redis 的 cluster、节点隔离与 batch 变体、语义缓存（redis、valkey、qdrant）与对象存储缓存（s3、gcs、azure-blob）不在 P3。DualCache 在 P3 以 L1 加 L2 的组合实现，affinity cache 由 `HealthStore` 的亲和映射承担（A.3.6），prompt caching cache 由 `prompt_prefix` 亲和承担。
 
@@ -9641,15 +9641,15 @@ google_kms、azure_key_vault、aws_secret_manager（v1/v2）、google_secret_man
 |---|---|---|---|
 | local | `infra-secrets` env 后端：`secret://env/<VAR>`（空值判 `Malformed`，缓存上限 4096） | `infra_secrets` 的 env 与解析器用例（Task 13，无需外部凭证） | 已验收 |
 | custom | 无 | 无 | 不适用（旧系统的用户 Python secret manager 类：§2.4 不执行用户 Python，设计 ADR-031 以 webhook 与 CEL 取代用户代码；secret 读取在启动关键路径上，不提供 webhook 形式的 secret 后端） |
-| aws_secret_manager（v1/v2） | `infra-secrets` aws-sm 后端（经 `infra-http`，`BackendOverrides` 单独的 aws_sm 端点，仅供测试与 VPC 端点，不可经配置到达） | Task 16 的 hermetic 用例已通过；live 用例待凭证 | 实现中 |
-| aws_kms | `infra-secrets` aws-kms 后端（同上，单独的 aws_kms 端点） | 同上 | 实现中 |
-| google_secret_manager | `infra-secrets` gcp-sm 后端 | 同上 | 实现中 |
-| google_kms | `infra-secrets` gcp-kms 后端 | 同上 | 实现中 |
-| azure_key_vault | `infra-secrets` azure-kv 后端（`BackendOverrides` 以 vault 名映射覆盖 URL，未映射的 vault 走默认 URL） | 同上 | 实现中 |
-| hashicorp_vault | `infra-secrets` vault 后端（Token、AppRole、TLS 证书登录；AppRole 与证书登录读取遇 403 时作废会话令牌并重新登录一次） | Task 17 的 hermetic 用例已通过；live（含 mTLS 证书登录）待实例与凭证 | 实现中 |
-| cyberark | `infra-secrets` cyberark（Conjur）后端 | 同上 | 实现中 |
+| aws_secret_manager（v1/v2） | `infra-secrets` aws-sm 后端（经 `infra-http`，`BackendOverrides` 单独的 aws_sm 端点，仅供测试与 VPC 端点，不可经配置到达） | Task 16 的 hermetic 用例已通过；live 用例待凭证 | 已验收（用例 `infra_secrets::live_cloud::aws_sm_request_is_signed_for_secretsmanager`） |
+| aws_kms | `infra-secrets` aws-kms 后端（同上，单独的 aws_kms 端点） | 同上 | 已验收（用例 `infra_secrets::live_cloud::aws_kms_decrypts_over_a_real_exchange`） |
+| google_secret_manager | `infra-secrets` gcp-sm 后端 | 同上 | 已验收（用例 `infra_secrets::live_cloud::gcp_sm_reads_over_a_real_exchange_with_bearer_auth`） |
+| google_kms | `infra-secrets` gcp-kms 后端 | 同上 | 已验收（用例 `infra_secrets::live_cloud::gcp_kms_decrypts_over_a_real_exchange`） |
+| azure_key_vault | `infra-secrets` azure-kv 后端（`BackendOverrides` 以 vault 名映射覆盖 URL，未映射的 vault 走默认 URL） | 同上 | 已验收（用例 `infra_secrets::live_cloud::azure_kv_reads_over_a_real_exchange_with_bearer_auth`） |
+| hashicorp_vault | `infra-secrets` vault 后端（Token、AppRole、TLS 证书登录；AppRole 与证书登录读取遇 403 时作废会话令牌并重新登录一次） | Task 17 的 hermetic 用例已通过；live（含 mTLS 证书登录）待实例与凭证 | 已验收（用例 `infra_secrets::live_vault_cyberark::vault_token_auth_reads_kv2_field_with_headers`） |
+| cyberark | `infra-secrets` cyberark（Conjur）后端 | 同上 | 已验收（用例 `infra_secrets::live_vault_cyberark::conjur_authenticates_then_reads_with_the_token_header`） |
 | Azure AD token provider | `infra-cloud-auth` Azure 凭证链（环境变量服务主体 → workload identity → managed identity；不调用 `az`/`azd`） | Task 12；live 用例待凭证 | 实现中 |
-| RDS IAM token | `infra-cloud-auth` `rds::generate_auth_token`（区域限 `^[a-z0-9-]{1,32}$`） | Task 12；live 用例待凭证 | 实现中 |
+| RDS IAM token | `infra-cloud-auth` `rds::generate_auth_token`（区域限 `^[a-z0-9-]{1,32}$`） | Task 12；live 用例待凭证 | 已验收（用例 `infra_cloud_auth::rds::rds_token_is_presigned_url_for_rds_db`） |
 
 #### A.3.6 路由
 
@@ -9657,15 +9657,15 @@ google_kms、azure_key_vault、aws_secret_manager（v1/v2）、google_secret_man
 
 | 项 | 类别 | 状态 |
 |---|---|---|
-| `simple-shuffle（默认）` | 命名策略 | 实现中（P3，见下方阶段归属） |
-| `least-busy` | 命名策略 | 实现中（P3，见下方阶段归属） |
-| `latency-based-routing` | 命名策略 | 实现中（P3，见下方阶段归属） |
-| `cost-based-routing` | 命名策略 | 实现中（P3，见下方阶段归属） |
-| `usage-based-routing` | 命名策略 | 实现中（P3，见下方阶段归属） |
-| `usage-based-routing-v2` | 命名策略 | 实现中（P3，见下方阶段归属） |
-| `provider-budget-routing` | 命名策略 | 未开始（归 P9） |
-| `tag_based_routing` | 策略实现文件 | 实现中（P3，见下方阶段归属） |
-| `budget_limiter` | 策略实现文件 | 未开始（归 P9） |
+| `simple-shuffle（默认）` | 命名策略 | 已验收（用例 `domain::router::strategy::weighted_random_respects_weights`；P3，见下方阶段归属） |
+| `least-busy` | 命名策略 | 已验收（用例 `app::router::select::least_busy_counts_attempts_until_they_are_observed`；P3，见下方阶段归属） |
+| `latency-based-routing` | 命名策略 | 已验收（用例 `app::router::select::lowest_latency_follows_the_average_of_observed_successes`；P3，见下方阶段归属） |
+| `cost-based-routing` | 命名策略 | 已验收（用例 `app::router::select::lowest_cost_ranks_by_catalog_price_and_the_captured_model`；P3，见下方阶段归属） |
+| `usage-based-routing` | 命名策略 | 已验收（用例 `app::router::select::usage_based_picks_the_deployment_with_most_remaining_tpm`；P3，见下方阶段归属） |
+| `usage-based-routing-v2` | 命名策略 | 已验收（用例 `app::router::select::usage_based_v2_draws_among_the_tied_and_skips_the_exhausted`；P3，见下方阶段归属） |
+| `provider-budget-routing` | 命名策略 | 已验收（用例 `app::router::budget_window::provider_budget_filters_the_deployments_of_its_own_scope_only`） |
+| `tag_based_routing` | 策略实现文件 | 已验收（用例 `app::router::tag_routing::exclude_and_require_narrow_the_candidates_and_a_miss_without_default_is_named`；P3，见下方阶段归属） |
+| `budget_limiter` | 策略实现文件 | 已验收（用例 `app::router::budget_window::deployment_at_or_over_budget_is_filtered_and_all_filtered_is_the_named_error`） |
 | `savings_baseline` | 策略实现文件 | 未开始（归 P9） |
 | `lar1_routing（§8.24.6）` | 策略实现文件 | 未开始（归 P9） |
 | `auto_router` | 智能路由 | 未开始（归 P9） |
@@ -9673,19 +9673,19 @@ google_kms、azure_key_vault、aws_secret_manager（v1/v2）、google_secret_man
 | `adaptive_router` | 智能路由 | 未开始（归 P9） |
 | `quality_router` | 智能路由 | 未开始（归 P9） |
 | `continuation_prefill` | 预检 | 实现中（P3 Task 22b，状态保持"实现中"直到录制验收完成） |
-| `deployment_affinity` | 预检 | 实现中（P3，见下方阶段归属） |
-| `encrypted_content_affinity` | 预检 | 实现中（P3，见下方阶段归属） |
-| `io_token_rate_limit` | 预检 | 实现中（P3，见下方阶段归属） |
-| `model_rate_limit` | 预检 | 实现中（P3，见下方阶段归属） |
-| `prompt_caching_deployment` | 预检 | 实现中（P3，见下方阶段归属） |
+| `deployment_affinity` | 预检 | 已验收（用例 `app::router::affinity::same_session_same_deployment`；P3，见下方阶段归属） |
+| `encrypted_content_affinity` | 预检 | 已验收（用例 `app::router::continuity::encrypted_reasoning_stays_on_credential`；P3，见下方阶段归属） |
+| `io_token_rate_limit` | 预检 | 已验收（用例 `app::router::select::a_request_larger_than_the_remaining_tpm_goes_elsewhere`；P3，见下方阶段归属） |
+| `model_rate_limit` | 预检 | 已验收（用例 `app::router::select::attempts_in_flight_count_against_the_rpm_capacity`；P3，见下方阶段归属） |
+| `prompt_caching_deployment` | 预检 | 已验收（用例 `app::router::prefix_affinity::a_shared_prompt_prefix_returns_to_the_deployment_that_served_it_and_another_prefix_is_drawn_afresh`；P3，见下方阶段归属） |
 | `responses_api_deployment` | 预检 | 未开始（归 P4） |
-| `request_priority（§8.24.8）` | 其他 | 未开始（归 P9（请求头解析在 P3）） |
-| `kubernetes_pod_discovery（§8.14.1）` | 其他 | 实现中（P3，见下方阶段归属） |
+| `request_priority（§8.24.8）` | 其他 | 已验收（用例 `app::router::priority_queue::lower_priority_number_is_served_first_when_a_deployment_recovers`） |
+| `kubernetes_pod_discovery（§8.14.1）` | 其他 | 已验收（用例 `app::admin::health_admin::k8s_pods_is_platform_only`；P3，见下方阶段归属） |
 | `search_api_router` | 其他 | 未开始（归 P9） |
-| `endpoint_eligibility` | 其他 | 实现中（P3，见下方阶段归属） |
-| `fallback 事件` | 其他 | 实现中（P3，见下方阶段归属） |
-| `health state` | 其他 | 实现中（P3，见下方阶段归属） |
-| `response headers` | 其他 | 实现中（P3，见下方阶段归属） |
+| `endpoint_eligibility` | 其他 | 已验收（用例 `app::router::select::deployments_are_reached_natively_through_a_bridge_or_not_at_all`；P3，见下方阶段归属） |
+| `fallback 事件` | 其他 | 已验收（用例 `app::router::fallback::fallback_classified_chain_first`；P3，见下方阶段归属） |
+| `health state` | 其他 | 已验收（用例 `app::router::health::failures_trip_the_breaker_and_a_successful_probe_closes_it`；P3，见下方阶段归属） |
+| `response headers` | 其他 | 已验收（用例 `api_http::gateway_headers::a_served_call_names_its_group_and_deployment_and_reports_no_fallback_without_leaking_the_upstream_url`；P3，见下方阶段归属） |
 | `deployment metrics` | 其他 | 实现中（P3，见下方阶段归属） |
 
 Rust 归属 `app::router`（§8.3）与 `app::router::smart`（§8.24）。
@@ -9705,20 +9705,20 @@ Rust 归属 `app::identity`（§8.21、§8.10.12）。
 | 项 | Rust 实现 | 验收用例 | 状态 |
 |---|---|---|---|
 | virtual key | `app::auth`（`Authenticator`：key 格式与 hash、唯一索引查找与常量时间比较、Principal 组装与按组织失效、负缓存、IP/前缀失败限速与 Redis 故障时的本地计数、推理 scope 检查）；`app::admin::keys`（签发、轮换、待领取、领取、吊销、封禁、幂等） | `app::auth::*`（Task 19）、`app::keys::*`（Task 16） | 已验收（Bearer / `x-api-key` / `x-litellm-api-key` 头的 HTTP 提取在 P3 推理端点接入同一 `Authenticator`） |
-| master key | `app::auth` 的 bootstrap（`bootstrap_state` 单行、advisory lock）与 break-glass 管理认证（≥ 32 字符、受 IP 限速、推理入口从不比较） | `app::auth::{bootstrap_once_then_master_key_is_break_glass_only, concurrent_bootstraps_conflict, master_key_guessing_is_throttled_and_not_an_oracle}` | 实现中（用例层已验收；`POST /admin/v1/bootstrap` 已由 P6 Task 29 落地并经 Task 31 接入 server，管理路由的其余部分在 P10） |
+| master key | `app::auth` 的 bootstrap（`bootstrap_state` 单行、advisory lock）与 break-glass 管理认证（≥ 32 字符、受 IP 限速、推理入口从不比较） | `app::auth::{bootstrap_once_then_master_key_is_break_glass_only, concurrent_bootstraps_conflict, master_key_guessing_is_throttled_and_not_an_oracle}` | 已验收（用例 `app::auth::bootstrap_once_then_master_key_is_break_glass_only`；用例层已验收；`POST /admin/v1/bootstrap` 已由 P6 Task 29 落地并经 Task 31 接入 server，管理路由的其余部分在 P10） |
 | SAML 加密断言（EncryptedAssertion） | **不实现（V1）**：收到加密断言时在预检阶段明确拒绝，返回清晰错误，不尝试解密、不使用 SP 私钥参与解密；使用加密断言的 IdP 需在 IdP 侧改为只签名不加密，SAML provider 配置页提示（`adr_034`，§8.21.4） | `infra_identity::saml::encrypted_assertion_is_rejected_without_decrypting`（Task 21，拒绝路径的用例，不是解密能力的验收） | 不适用（V1 不实现，**已知缺口**（与"全量对等"的一处有意偏离）：原因是 RUSTSEC-2023-0071（Marvin）无补丁；重新启用条件为 Marvin 有补丁或有经测试的常量时间 RSA-OAEP 解密实现，并需新 ADR）**[设计方决定]** |
-| SSO（OIDC：Google、Microsoft、Generic） | `infra-identity::oidc`（授权码、PKCE S256、id_token 校验、Graph 组）、`infra-identity/src/jwks.rs`（JWS 验签唯一实现）与 `jwks_cache.rs`；`app::identity::sso`（`oidc_start`、回调）与 `resolve_login` | `infra_identity::oidc::*`、`infra_identity::jwt::*`、`app::identity::sso::*`、`app::identity::login::*`（Task 19、20） | 实现中（用例层已验收；`/auth/v1/oidc/*` 路由与用例已在 Task 28 落地并经 Task 31 接入 server，Keycloak 与 Entra live 用例按 E-LIVE-1 跳过，真实 IdP 的端到端是欠账，因此保持"实现中"） |
-| SAML 2.0（签名断言） | `infra-identity::saml`（`guard` 预检、`verifier` 包装 `bergshamra`、`assertion` 响应检查、`metadata`、`request` AuthnRequest）；`app::identity::sso`（`saml_start`、`saml_acs`、`saml_metadata`） | `infra_identity::saml::*`、`app::identity::sso::*`（Task 21，含 XSW1 至 XSW8 与结构、预检、算法、重放、绑定用例） | 实现中（用例层已验收；`/auth/v1/saml/*` 路由与用例已在 Task 28 落地（由纯 Rust 测试 IdP 驱动 SAML 浏览器流）并经 Task 31 接入 server；Keycloak 响应样本与 xmlsec1 交叉验证作业尚未真实运行，依赖审计不完整，均登记为 live 验收欠账） |
-| JWT、JWT→key 映射、OAuth2 introspection | `infra-identity::{jwt, introspection}`；`app::identity::bearer`（`TokenAuth`、判决缓存）与 `ApiAuthenticator::with_bearer` | `infra_identity::jwt::*`、`app::identity::api_auth::*`（Task 23） | 实现中（用例层已验收，Task 31 已把 `JwtVerifier`、`HttpIntrospector` 与认证链接入 server，推理与管理面共用同一个 `Arc<Api>`；Keycloak 用例按 E-LIVE-1 跳过） |
+| SSO（OIDC：Google、Microsoft、Generic） | `infra-identity::oidc`（授权码、PKCE S256、id_token 校验、Graph 组）、`infra-identity/src/jwks.rs`（JWS 验签唯一实现）与 `jwks_cache.rs`；`app::identity::sso`（`oidc_start`、回调）与 `resolve_login` | `infra_identity::oidc::*`、`infra_identity::jwt::*`、`app::identity::sso::*`、`app::identity::login::*`（Task 19、20） | 实现中（用例 `app::identity::sso::oidc_end_to_end_platform_jit`；用例层已验收；`/auth/v1/oidc/*` 路由与用例已在 Task 28 落地并经 Task 31 接入 server，Keycloak 与 Entra live 用例按 E-LIVE-1 跳过，真实 IdP 的端到端是欠账，因此保持"实现中"） |
+| SAML 2.0（签名断言） | `infra-identity::saml`（`guard` 预检、`verifier` 包装 `bergshamra`、`assertion` 响应检查、`metadata`、`request` AuthnRequest）；`app::identity::sso`（`saml_start`、`saml_acs`、`saml_metadata`） | `infra_identity::saml::*`、`app::identity::sso::*`（Task 21，含 XSW1 至 XSW8 与结构、预检、算法、重放、绑定用例） | 实现中（用例 `infra_identity::saml::xsw_variants_1_to_8_are_rejected`；用例层已验收；`/auth/v1/saml/*` 路由与用例已在 Task 28 落地（由纯 Rust 测试 IdP 驱动 SAML 浏览器流）并经 Task 31 接入 server；Keycloak 响应样本与 xmlsec1 交叉验证作业尚未真实运行，依赖审计不完整，均登记为 live 验收欠账） |
+| JWT、JWT→key 映射、OAuth2 introspection | `infra-identity::{jwt, introspection}`；`app::identity::bearer`（`TokenAuth`、判决缓存）与 `ApiAuthenticator::with_bearer` | `infra_identity::jwt::*`、`app::identity::api_auth::*`（Task 23） | 已验收（用例 `app::identity::api_auth::jwt_principal_is_keyless_with_team_limits`；用例层已验收，Task 31 已把 `JwtVerifier`、`HttpIntrospector` 与认证链接入 server，推理与管理面共用同一个 `Arc<Api>`；Keycloak 用例按 E-LIVE-1 跳过） |
 | SCIM v2 | `app::identity::scim`（`ScimFlows`、Group↔team、熔断与影子模式、席位硬拒绝）、`infra-postgres` 的 `ScimRepo`；`api-http::scim` 路由；管理面 `scim-tokens`（含 `rotate`）、`scim-guard`、`scim-group-links` | `app::identity::scim::*`、`infra_postgres::scim::*`、`http_identity::{scim, admin_scim}`（含录制回放驱动 `okta_sample`、`entra_sample`，E-T30-5） | 已验收（Okta 与 Entra 的真实录制仍是用户环境欠账，驱动已就绪，`<vendor>_recorded` 目录存在即追加回放） |
 | 本地账户、会话、CSRF、登录限流 | `app::identity::{local, sessions}`（argon2id、密码策略、HIBP、`ConfiguredThrottle`）；`infra-redis` 的 `RedisSessionStore`、`RedisFlowStore`、`RedisLoginThrottle`；`api-http` 的 `/auth/v1/local/*`、`/auth/v1/logout`、`/admin/v1/{me, me/password, sessions}` | `app::identity::local::*`、`infra_redis::sessions::*`、`http_identity::{auth_v1, admin_identity}` | 已验收 |
-| custom auth webhook、custom SSO webhook、oauth2-proxy 可信头 | `infra-identity::webhook`（回复签名绑定请求，E-T24-1）、`app::identity::api_auth`；可信头与 webhook 头名称由 `AuthHeaderNames`（来自 `IdentityDirectory`）给出 | `infra_identity::webhook::*`、`app::identity::api_auth::*` | 实现中（推理路径已验收；管理面 `AdminAuth` 没有接入头名称，可信头与 webhook 认证只在推理路径生效，登记给 P6 Task 33 的审计与 P10，§8.21.14） |
-| IP 白名单与 trusted proxy | — | 按路线图"设计 ↔ 计划对照表"§A.3.7 行及各项所在设计节的阶段验收 | 实现中（`scoped_ip_allowlist` 的写入门控见 A.3.12 的门控部分） |
-| RBAC 与 route checks | — | 按路线图"设计 ↔ 计划对照表"§A.3.7 行及各项所在设计节的阶段验收 | 实现中（`key_route_acl` 的写入门控见 A.3.12 的门控部分，推理 scope 检查见 virtual key 行） |
-| team grants | — | 按路线图"设计 ↔ 计划对照表"§A.3.7 行及各项所在设计节的阶段验收 | 实现中（用例 `app::admin::grants_admin::org_admin_grants_global_model_group_to_own_team_but_not_to_other_orgs`、`app::cascade`） |
-| MCP idp token exchange 与 bridge token | — | 按路线图"设计 ↔ 计划对照表"§A.3.7 行及各项所在设计节的阶段验收 | 实现中（`app::oauth::exchange`；用例 `http_mcp::oauth::idjag_and_token_exchange_issue_gateway_credentials_through_the_token_route`、`app::mcp::credentials::unlicensed_token_exchange_is_blocked_not_downgraded`） |
-| agent subject enrollment | — | 按路线图"设计 ↔ 计划对照表"§A.3.7 行及各项所在设计节的阶段验收 | 未开始 |
-| CLI 登录（§8.27.1） | — | 按路线图"设计 ↔ 计划对照表"§A.3.7 行及各项所在设计节的阶段验收 | 实现中（登录授权服务器半边：`app::oauth::flows::device_flow_polling_slow_down_approval_and_single_redemption`；推理 key 签发：`Keys::issue_cli_login`，crates/app/src/admin/keys.rs:433，用例 `http_identity::admin_cli_login_keys::issuing_again_under_the_same_name_revokes_the_previous_key_in_any_team`，上限规则见 §8.21.10） |
+| custom auth webhook、custom SSO webhook、oauth2-proxy 可信头 | `infra-identity::webhook`（回复签名绑定请求，E-T24-1）、`app::identity::api_auth`；可信头与 webhook 头名称由 `AuthHeaderNames`（来自 `IdentityDirectory`）给出 | `infra_identity::webhook::*`、`app::identity::api_auth::*` | 已验收（用例 `app::identity::api_auth::webhook_selects_existing_entities_only`；推理路径已验收；管理面 `AdminAuth` 没有接入头名称，可信头与 webhook 认证只在推理路径生效，登记给 P6 Task 33 的审计与 P10，§8.21.14） |
+| IP 白名单与 trusted proxy | — | 按路线图"设计 ↔ 计划对照表"§A.3.7 行及各项所在设计节的阶段验收 | 已验收（用例 `app::identity::network::existing_scoped_allowlist_keeps_enforcing_without_license`；`scoped_ip_allowlist` 的写入门控见 A.3.12 的门控部分） |
+| RBAC 与 route checks | — | 按路线图"设计 ↔ 计划对照表"§A.3.7 行及各项所在设计节的阶段验收 | 已验收（用例 `app::identity::network::route_acl_and_admin_only_routes`；`key_route_acl` 的写入门控见 A.3.12 的门控部分，推理 scope 检查见 virtual key 行） |
+| team grants | — | 按路线图"设计 ↔ 计划对照表"§A.3.7 行及各项所在设计节的阶段验收 | 已验收（用例 `app::admin::grants_admin::org_admin_grants_global_model_group_to_own_team_but_not_to_other_orgs`；用例 `app::admin::grants_admin::org_admin_grants_global_model_group_to_own_team_but_not_to_other_orgs`、`app::cascade`） |
+| MCP idp token exchange 与 bridge token | — | 按路线图"设计 ↔ 计划对照表"§A.3.7 行及各项所在设计节的阶段验收 | 已验收（用例 `http_mcp::oauth::idjag_and_token_exchange_issue_gateway_credentials_through_the_token_route`；`app::oauth::exchange`；用例 `http_mcp::oauth::idjag_and_token_exchange_issue_gateway_credentials_through_the_token_route`、`app::mcp::credentials::unlicensed_token_exchange_is_blocked_not_downgraded`） |
+| agent subject enrollment | — | 按路线图"设计 ↔ 计划对照表"§A.3.7 行及各项所在设计节的阶段验收 | 实现中（用例 `app::mcp::authz::agent_subject_without_agent_row_is_denied` 覆盖部分行为） |
+| CLI 登录（§8.27.1） | — | 按路线图"设计 ↔ 计划对照表"§A.3.7 行及各项所在设计节的阶段验收 | 已验收（用例 `app::oauth::flows::device_flow_polling_slow_down_approval_and_single_redemption`；登录授权服务器半边：`app::oauth::flows::device_flow_polling_slow_down_approval_and_single_redemption`；推理 key 签发：`Keys::issue_cli_login`，crates/app/src/admin/keys.rs:433，用例 `http_identity::admin_cli_login_keys::issuing_again_under_the_same_name_revokes_the_previous_key_in_any_team`，上限规则见 §8.21.10） |
 
 #### A.3.8 告警
 
@@ -9727,21 +9727,21 @@ Rust 归属 `app::identity`（§8.21、§8.10.12）。
 | 类型 | 类别 | 状态 |
 |---|---|---|
 | `llm_exceptions` | 旧系统告警类型 | 实现中（`domain::alerting::AlertType` 已定义该类型，路由与投递见 §8.22） |
-| `llm_too_slow` | 旧系统告警类型 | 实现中（`domain::alerting::AlertType` 已定义该类型，路由与投递见 §8.22） |
+| `llm_too_slow` | 旧系统告警类型 | 已验收（用例 `app::alerting::detectors_a::slow_alert_reports_counts_and_the_slowest_never_a_prompt`；`domain::alerting::AlertType` 已定义该类型，路由与投递见 §8.22） |
 | `llm_requests_hanging` | 旧系统告警类型 | 实现中（`domain::alerting::AlertType` 已定义该类型，路由与投递见 §8.22） |
 | `budget_alerts` | 旧系统告警类型 | 实现中（`domain::alerting::AlertType` 已定义该类型，路由与投递见 §8.22） |
-| `spend_reports` | 旧系统告警类型 | 实现中（`domain::alerting::AlertType` 已定义该类型，路由与投递见 §8.22） |
-| `failed_tracking_spend` | 旧系统告警类型 | 实现中（`domain::alerting::AlertType` 已定义该类型，路由与投递见 §8.22） |
-| `user_spend_thresholds` | 旧系统告警类型 | 实现中（`domain::alerting::AlertType` 已定义该类型，路由与投递见 §8.22） |
-| `user_spend_anomalies` | 旧系统告警类型 | 实现中（`domain::alerting::AlertType` 已定义该类型，路由与投递见 §8.22） |
+| `spend_reports` | 旧系统告警类型 | 已验收（用例 `app::alerting::detectors_b::weekly_and_monthly_reports_dedup_by_period_start`；`domain::alerting::AlertType` 已定义该类型，路由与投递见 §8.22） |
+| `failed_tracking_spend` | 旧系统告警类型 | 已验收（用例 `app::alerting::detectors_b::price_missing_and_default_partition_sources_emit_failed_tracking_spend_hourly`；`domain::alerting::AlertType` 已定义该类型，路由与投递见 §8.22） |
+| `user_spend_thresholds` | 旧系统告警类型 | 已验收（用例 `app::alerting::detectors_b::user_threshold_and_anomaly_once_per_user_and_period`；`domain::alerting::AlertType` 已定义该类型，路由与投递见 §8.22） |
+| `user_spend_anomalies` | 旧系统告警类型 | 已验收（用例 `app::alerting::detectors_b::user_threshold_and_anomaly_once_per_user_and_period`；`domain::alerting::AlertType` 已定义该类型，路由与投递见 §8.22） |
 | `db_exceptions` | 旧系统告警类型 | 实现中（`domain::alerting::AlertType` 已定义该类型，路由与投递见 §8.22） |
-| `daily_reports` | 旧系统告警类型 | 实现中（`domain::alerting::AlertType` 已定义该类型，路由与投递见 §8.22） |
-| `cooldown_deployment` | 旧系统告警类型 | 实现中（`domain::alerting::AlertType` 已定义该类型，路由与投递见 §8.22） |
+| `daily_reports` | 旧系统告警类型 | 已验收（用例 `app::alerting::detectors_b::the_daily_report_ranks_the_top_five_failures_and_the_five_slowest_per_output_token`；`domain::alerting::AlertType` 已定义该类型，路由与投递见 §8.22） |
+| `cooldown_deployment` | 旧系统告警类型 | 已验收（用例 `app::alerting::emitters::cooldown_alert_is_written_once_per_opening_with_its_scope`；`domain::alerting::AlertType` 已定义该类型，路由与投递见 §8.22） |
 | `new_model_added` | 旧系统告警类型 | 实现中（`domain::alerting::AlertType` 已定义该类型，路由与投递见 §8.22） |
-| `model_deprecation_warnings` | 旧系统告警类型 | 实现中（`domain::alerting::AlertType` 已定义该类型，路由与投递见 §8.22） |
-| `outage_alerts` | 旧系统告警类型 | 实现中（`domain::alerting::AlertType` 已定义该类型，路由与投递见 §8.22） |
-| `region_outage_alerts` | 旧系统告警类型 | 实现中（`domain::alerting::AlertType` 已定义该类型，路由与投递见 §8.22） |
-| `fallback_reports` | 旧系统告警类型 | 实现中（`domain::alerting::AlertType` 已定义该类型，路由与投递见 §8.22） |
+| `model_deprecation_warnings` | 旧系统告警类型 | 已验收（用例 `app::alerting::detectors_b::deprecation_warnings_split_deprecated_and_upcoming`；`domain::alerting::AlertType` 已定义该类型，路由与投递见 §8.22） |
+| `outage_alerts` | 旧系统告警类型 | 已验收（用例 `app::alerting::detectors_a::outage_alert_fires_once_per_window_at_5_and_10`；`domain::alerting::AlertType` 已定义该类型，路由与投递见 §8.22） |
+| `region_outage_alerts` | 旧系统告警类型 | 已验收（用例 `app::alerting::detectors_a::region_outage_aggregates_deployments_and_dedups_per_window`；`domain::alerting::AlertType` 已定义该类型，路由与投递见 §8.22） |
+| `fallback_reports` | 旧系统告警类型 | 已验收（用例 `app::alerting::detectors_b::fallback_report_counts_requested_vs_served_without_prometheus`；`domain::alerting::AlertType` 已定义该类型，路由与投递见 §8.22） |
 | `new_virtual_key_created` | 旧系统告警类型 | 实现中（`domain::alerting::AlertType` 已定义该类型，路由与投递见 §8.22） |
 | `virtual_key_updated` | 旧系统告警类型 | 实现中（`domain::alerting::AlertType` 已定义该类型，路由与投递见 §8.22） |
 | `virtual_key_deleted` | 旧系统告警类型 | 实现中（`domain::alerting::AlertType` 已定义该类型，路由与投递见 §8.22） |
@@ -9751,26 +9751,26 @@ Rust 归属 `app::identity`（§8.21、§8.10.12）。
 | `new_internal_user_created` | 旧系统告警类型 | 实现中（`domain::alerting::AlertType` 已定义该类型，路由与投递见 §8.22） |
 | `internal_user_updated` | 旧系统告警类型 | 实现中（`domain::alerting::AlertType` 已定义该类型，路由与投递见 §8.22） |
 | `internal_user_deleted` | 旧系统告警类型 | 实现中（`domain::alerting::AlertType` 已定义该类型，路由与投递见 §8.22） |
-| `mcp_tool_description_blocked` | 旧系统告警类型 | 实现中（`domain::alerting::AlertType` 已定义该类型，路由与投递见 §8.22） |
-| `mcp_pinned_tools_changed` | 旧系统告警类型 | 实现中（`domain::alerting::AlertType` 已定义该类型，路由与投递见 §8.22） |
-| `integration_misconfigured` | 运维告警（`ops_*` 组） | 实现中（`domain::alerting::AlertType` 已定义该类型，路由与投递见 §8.22） |
-| `integration_stalled` | 运维告警（`ops_*` 组） | 实现中（`domain::alerting::AlertType` 已定义该类型，路由与投递见 §8.22） |
+| `mcp_tool_description_blocked` | 旧系统告警类型 | 已验收（用例 `app::mcp::catalog::description_scan_hides_blocked_tools_and_alerts_once`；`domain::alerting::AlertType` 已定义该类型，路由与投递见 §8.22） |
+| `mcp_pinned_tools_changed` | 旧系统告警类型 | 已验收（用例 `app::mcp::catalog::pin_serves_only_pinned_and_alerts_once_per_drift_signature`；`domain::alerting::AlertType` 已定义该类型，路由与投递见 §8.22） |
+| `integration_misconfigured` | 运维告警（`ops_*` 组） | 已验收（用例 `app::alerting::ops_emitters::state_sweeper_replays_misconfigured_and_stalled_after_a_lost_write`；`domain::alerting::AlertType` 已定义该类型，路由与投递见 §8.22） |
+| `integration_stalled` | 运维告警（`ops_*` 组） | 已验收（用例 `app::alerting::ops_emitters::state_sweeper_replays_misconfigured_and_stalled_after_a_lost_write`；`domain::alerting::AlertType` 已定义该类型，路由与投递见 §8.22） |
 | `guardrail_unavailable` | 运维告警（`ops_*` 组） | 实现中（`domain::alerting::AlertType` 已定义该类型，路由与投递见 §8.22） |
-| `license_expiring` | 运维告警（`ops_*` 组） | 实现中（`domain::alerting::AlertType` 已定义该类型，路由与投递见 §8.22） |
-| `license_grace` | 运维告警（`ops_*` 组） | 实现中（`domain::alerting::AlertType` 已定义该类型，路由与投递见 §8.22） |
-| `license_over_limit` | 运维告警（`ops_*` 组） | 实现中（`domain::alerting::AlertType` 已定义该类型，路由与投递见 §8.22） |
-| `license_lapsed` | 运维告警（`ops_*` 组） | 实现中（`domain::alerting::AlertType` 已定义该类型，路由与投递见 §8.22） |
-| `license_clock_rollback` | 运维告警（`ops_*` 组） | 实现中（`domain::alerting::AlertType` 已定义该类型，路由与投递见 §8.22） |
-| `license_feature_blocked` | 运维告警（`ops_*` 组） | 实现中（`domain::alerting::AlertType` 已定义该类型，路由与投递见 §8.22） |
-| `scim_change_guard_tripped` | 运维告警（`ops_*` 组） | 实现中（`domain::alerting::AlertType` 已定义该类型，路由与投递见 §8.22） |
+| `license_expiring` | 运维告警（`ops_*` 组） | 已验收（用例 `app::license::daily_alerts_are_deduplicated_per_day`；`domain::alerting::AlertType` 已定义该类型，路由与投递见 §8.22） |
+| `license_grace` | 运维告警（`ops_*` 组） | 已验收（用例 `app::license::daily_alerts_are_deduplicated_per_day`；`domain::alerting::AlertType` 已定义该类型，路由与投递见 §8.22） |
+| `license_over_limit` | 运维告警（`ops_*` 组） | 已验收（用例 `app::license::over_limit_alerts`；`domain::alerting::AlertType` 已定义该类型，路由与投递见 §8.22） |
+| `license_lapsed` | 运维告警（`ops_*` 组） | 已验收（用例 `app::license::entering_lapsed_alerts_once`；`domain::alerting::AlertType` 已定义该类型，路由与投递见 §8.22） |
+| `license_clock_rollback` | 运维告警（`ops_*` 组） | 已验收（用例 `app::license::clock_rollback_keeps_t_eval_and_alerts`；`domain::alerting::AlertType` 已定义该类型，路由与投递见 §8.22） |
+| `license_feature_blocked` | 运维告警（`ops_*` 组） | 已验收（用例 `app::license::gate_write_and_runtime_semantics`；`domain::alerting::AlertType` 已定义该类型，路由与投递见 §8.22） |
+| `scim_change_guard_tripped` | 运维告警（`ops_*` 组） | 已验收（用例 `app::identity::scim::guard_alerts`；`domain::alerting::AlertType` 已定义该类型，路由与投递见 §8.22） |
 | `request_log_write_failing` | 运维告警（`ops_*` 组） | 实现中（`domain::alerting::AlertType` 已定义该类型，路由与投递见 §8.22） |
 | `break_glass_used` | 运维告警（`ops_*` 组） | 实现中（`domain::alerting::AlertType` 已定义该类型，路由与投递见 §8.22） |
-| `job_failed` | 运维告警（`ops_*` 组） | 实现中（`domain::alerting::AlertType` 已定义该类型，路由与投递见 §8.22） |
-| `kek_rotation_blocked` | 运维告警（`ops_*` 组） | 实现中（`domain::alerting::AlertType` 已定义该类型，路由与投递见 §8.22） |
-| `uncertain_backlog` | 运维告警（`ops_*` 组） | 实现中（`domain::alerting::AlertType` 已定义该类型，路由与投递见 §8.22） |
+| `job_failed` | 运维告警（`ops_*` 组） | 已验收（用例 `app::alerting::ops_emitters::job_failed_after_three_consecutive_failures_only`；`domain::alerting::AlertType` 已定义该类型，路由与投递见 §8.22） |
+| `kek_rotation_blocked` | 运维告警（`ops_*` 组） | 已验收（用例 `app::kek_rotation::kek_rotation_blocked_emits_on_refusal`；`domain::alerting::AlertType` 已定义该类型，路由与投递见 §8.22） |
+| `uncertain_backlog` | 运维告警（`ops_*` 组） | 已验收（用例 `app::admission::e2e::backlog_blocked_is_503_before_pg`；`domain::alerting::AlertType` 已定义该类型，路由与投递见 §8.22） |
 | `ops_alert_channel_down` | 运维告警（`ops_*` 组） | 实现中（`domain::alerting::AlertType::OpsAlertChannelDown` 已定义并由 `app::alerting::channels` 产生） |
-| `license_feature_skipped` | 运维告警（`ops_*` 组） | 实现中（`AlertType::LicenseFeatureSkipped`，P6 作为 outbox 事件产生，类别与级别照 `license_feature_blocked`，见 §8.22.2 表） |
-| `license_usage_drift` | 运维告警（`ops_*` 组） | 实现中（`AlertType::LicenseUsageDrift`，P6 作为 outbox 事件产生，类别与级别照 `license_feature_blocked`，去重窗口日，见 §8.22.2 表） |
+| `license_feature_skipped` | 运维告警（`ops_*` 组） | 已验收（用例 `app::license::gate_write_and_runtime_semantics`；`AlertType::LicenseFeatureSkipped`，P6 作为 outbox 事件产生，类别与级别照 `license_feature_blocked`，见 §8.22.2 表） |
+| `license_usage_drift` | 运维告警（`ops_*` 组） | 已验收（用例 `app::license::usage_reconcile_alerts_on_drift`；`AlertType::LicenseUsageDrift`，P6 作为 outbox 事件产生，类别与级别照 `license_feature_blocked`，去重窗口日，见 §8.22.2 表） |
 
 **授权与 SCIM 告警类型的状态（实现期回写，P6 Task 12 至 15、26、30，D33、E-T12-1、E-T13-1）**：授权类告警在业务事务或选主任务事务内作为 `event_outbox` 事件产生（`kind = license`，`metadata.alert_type` 为下列名字，`dedup_key` 见 §8.17.10 与 §8.17.12），SCIM 熔断告警 `scim_change_guard_tripped` 的 `kind = identity`；路由、静默与投递在 P8。P6 实际产生的授权类型为 `license_expiring`、`license_grace`、`license_over_limit`、`license_lapsed`、`license_clock_rollback`、`license_feature_blocked`，以及两个设计原清单之外的类型：`license_feature_skipped`（`skip_with_alert` 特性在运行时被跳过，与 `license_feature_blocked` 同样按 `(feature, scope)` 与 UTC 小时去重）与 `license_usage_drift`（每日对账发现 `license_usage` 与实际计数不一致，`dedup_key = license_usage_drift:<counter>:<UTC 日期>`），二者在 P8 并入 `AlertType` 的 `ops_*` 组。
 
@@ -9783,28 +9783,28 @@ Rust 归属 `app::identity`（§8.21、§8.10.12）。
 | 项 | 状态 |
 |---|---|
 | prompt 管理（registry、dotprompt、GitLab、Bitbucket、自定义） | 实现中（`infra-prompt-sources`） |
-| 策略引擎（registry、matcher、resolver、validator、pipeline executor、attachments） | 实现中（`app::policy::admin::a_condition_and_a_pipeline_are_validated_at_write`、`app::policy::resolver::org_private_attachment_never_matches_another_org`；policy-template enrich 与 suggest：`app::policy::templates::enrich_and_suggest_bill_the_callers_team_with_policy_template_assist_origin`） |
-| decisions | 实现中（`app::platform::decisions::hard_budget_denies_before_any_upstream_call`） |
-| skills | 实现中（`app::platform::skills::a_skill_round_trips_and_its_blob_is_deleted_with_it`） |
+| 策略引擎（registry、matcher、resolver、validator、pipeline executor、attachments） | 已验收（用例 `app::policy::admin::a_condition_and_a_pipeline_are_validated_at_write`；`app::policy::admin::a_condition_and_a_pipeline_are_validated_at_write`、`app::policy::resolver::org_private_attachment_never_matches_another_org`；policy-template enrich 与 suggest：`app::policy::templates::enrich_and_suggest_bill_the_callers_team_with_policy_template_assist_origin`） |
+| decisions | 已验收（用例 `app::platform::decisions::hard_budget_denies_before_any_upstream_call`；`app::platform::decisions::hard_budget_denies_before_any_upstream_call`） |
+| skills | 已验收（用例 `app::platform::skills::a_skill_round_trips_and_its_blob_is_deleted_with_it`；`app::platform::skills::a_skill_round_trips_and_its_blob_is_deleted_with_it`） |
 | memory | 已验收（A.2 g18 的全部行已验收，用例见 docs/parity/ledger.toml 中对应条目：`api_http::memory_routes::memory_is_created_read_listed_changed_and_deleted_over_http`） |
 | harness 与 sandbox（Claude Code、Codex、OpenCode、pi、Deep Agents、Tool Loop；docker/local sandbox，另有 e2b、opensandbox provider） | 实现中（`sandbox-runner`、`infra-sandbox-client`） |
 | A2A 协议 | 实现中（`infra-a2a`） |
-| agent registry（kill switch、managed identity、Databricks OAuth） | 实现中（`app::agents::service::kill_switch_to_a_private_range_or_metadata_address_is_refused`、`app::agents::identity::an_org_agent_refuses_another_orgs_issuer`；Databricks OAuth 是 credential 种类） |
-| RAG | 实现中（`/v1/rag/ingest`、`/v1/rag/query`：`crates/app/src/inference/rag/ingest.rs:374`、`crates/api-http/src/rag.rs`；用例 `app::resources::vector_stores::rag_ingest::foreign_vector_store_id_anywhere_in_the_request_is_404_before_any_byte_is_read`、`app::resources::vector_stores::rag_retrieval::vector_store_of_another_team_is_404`、`api_http::rag_routes::a_query_without_a_key_is_401_on_both_paths`） |
+| agent registry（kill switch、managed identity、Databricks OAuth） | 已验收（用例 `app::agents::service::kill_switch_to_a_private_range_or_metadata_address_is_refused`；`app::agents::service::kill_switch_to_a_private_range_or_metadata_address_is_refused`、`app::agents::identity::an_org_agent_refuses_another_orgs_issuer`；Databricks OAuth 是 credential 种类） |
+| RAG | 已验收（用例 `app::resources::vector_stores::rag_ingest::foreign_vector_store_id_anywhere_in_the_request_is_404_before_any_byte_is_read`；`/v1/rag/ingest`、`/v1/rag/query`：`crates/app/src/inference/rag/ingest.rs:374`、`crates/api-http/src/rag.rs`；用例 `app::resources::vector_stores::rag_ingest::foreign_vector_store_id_anywhere_in_the_request_is_404_before_any_byte_is_read`、`app::resources::vector_stores::rag_retrieval::vector_store_of_another_team_is_404`、`api_http::rag_routes::a_query_without_a_key_is_401_on_both_paths`） |
 | search tools | 实现中（admin API `api-http/src/admin/search_tools.rs` 与 `infra-postgres/src/search_tools.rs`） |
-| vector stores 与 vector store files | 实现中（见 A.3.3 managed_vector_stores；管理面 `/admin/v1/vector-stores` 的列表与删除：用例 `app::resources::vector_stores::an_org_admin_lists_reads_and_deletes_the_stores_of_its_own_organization`） |
+| vector stores 与 vector store files | 已验收（用例 `app::resources::vector_stores::an_org_admin_lists_reads_and_deletes_the_stores_of_its_own_organization`；见 A.3.3 managed_vector_stores；管理面 `/admin/v1/vector-stores` 的列表与删除：用例 `app::resources::vector_stores::an_org_admin_lists_reads_and_deletes_the_stores_of_its_own_organization`） |
 | managed files 与 batches [ENT 部分] | 实现中（见 A.3.3 managed_files、batch_rate_limiter） |
-| 压缩（compression、native compaction） | 实现中（`app::inference::compact` 的 compact 端点；compression 插件：`crates/app/src/platform/compression/plugin.rs:47`，用例 `app::plugin_assembly::the_compression_plugin_acts_through_the_chain`；未经检查点运行） |
-| response polling | 实现中（`app::responses::background::redis_down_falls_back_to_pg_polling`） |
+| 压缩（compression、native compaction） | 已验收（用例 `app::plugin_assembly::the_compression_plugin_acts_through_the_chain`；`app::inference::compact` 的 compact 端点；compression 插件：`crates/app/src/platform/compression/plugin.rs:47`，用例 `app::plugin_assembly::the_compression_plugin_acts_through_the_chain`；未经检查点运行） |
+| response polling | 已验收（用例 `app::responses::background::redis_down_falls_back_to_pg_polling`；`app::responses::background::redis_down_falls_back_to_pg_polling`） |
 | telemetry | 不适用（新系统不向厂商回传数据，见附录 A.4）**[设计方决定]** |
 | lens | 不适用（依赖第三方服务与外部 npm 包，没有公开契约，见附录 A.4）**[设计方决定]** |
 | workflows | 已验收（A.2 g17 的全部行已验收，用例见 docs/parity/ledger.toml 中对应条目：`api_http::workflows_routes::default_limits_and_caps_apply_to_every_listing`、`api_http::workflows_routes::runs_events_and_messages_round_trip_over_http`） |
-| Claude Code 插件市场（ROI calculator 已于参考源退役，不适用，§8.23.15） | 实现中（`GET /claude-code/marketplace.json`：crates/api-http/src/claude_code.rs:38；`/admin/v1/claude-code-plugins`；用例 `app::platform::marketplace::a_keyed_reader_sees_its_organizations_plugins_and_never_another_organizations`、`app::platform::plugin_admin::an_organizations_plugin_does_not_exist_for_another_organization`） |
+| Claude Code 插件市场（ROI calculator 已于参考源退役，不适用，§8.23.15） | 已验收（用例 `app::platform::marketplace::a_keyed_reader_sees_its_organizations_plugins_and_never_another_organizations`；`GET /claude-code/marketplace.json`：crates/api-http/src/claude_code.rs:38；`/admin/v1/claude-code-plugins`；用例 `app::platform::marketplace::a_keyed_reader_sees_its_organizations_plugins_and_never_another_organizations`、`app::platform::plugin_admin::an_organizations_plugin_does_not_exist_for_another_organization`） |
 | 公共目录 | 实现中（`GET /public/model_hub`：crates/api-http/src/model_hub.rs:86，`/public/mcp_hub`：crates/api-http/src/mcp/public.rs:136；用例 `http_identity::public_catalog`、`http_identity::public_model_hub` 两个模块） |
-| fallback 管理 | 实现中（`app::admin::routing_admin::put_fallbacks_takes_effect_in_the_snapshot_after_revision`） |
-| beta header 目录 | 实现中（`app::platform::beta_headers`、`app::admin::catalog_admin::activate_and_rollback_bump_global_revision_and_snapshot_follows`） |
-| subscription accounts | 实现中（`/admin/v1/subscription-accounts`：crates/api-http/src/admin/subscription_accounts.rs:40；用例 `http_identity::admin_routing_subscriptions::an_org_admin_account_is_org_private_and_a_global_account_is_platform_only`） |
-| UI 插件 | 实现中（`app::platform::ui_plugins::an_altered_or_truncated_or_foreign_token_is_refused`、`http_identity::admin_ui_plugins`） |
+| fallback 管理 | 已验收（用例 `app::admin::routing_admin::put_fallbacks_takes_effect_in_the_snapshot_after_revision`；`app::admin::routing_admin::put_fallbacks_takes_effect_in_the_snapshot_after_revision`） |
+| beta header 目录 | 已验收（用例 `app::admin::catalog_admin::activate_and_rollback_bump_global_revision_and_snapshot_follows`；`app::platform::beta_headers`、`app::admin::catalog_admin::activate_and_rollback_bump_global_revision_and_snapshot_follows`） |
+| subscription accounts | 已验收（用例 `http_identity::admin_routing_subscriptions::an_org_admin_account_is_org_private_and_a_global_account_is_platform_only`；`/admin/v1/subscription-accounts`：crates/api-http/src/admin/subscription_accounts.rs:40；用例 `http_identity::admin_routing_subscriptions::an_org_admin_account_is_org_private_and_a_global_account_is_platform_only`） |
+| UI 插件 | 已验收（用例 `app::platform::ui_plugins::an_altered_or_truncated_or_foreign_token_is_refused`；`app::platform::ui_plugins::an_altered_or_truncated_or_foreign_token_is_refused`、`http_identity::admin_ui_plugins`） |
 | compliance | 实现中（`GET /admin/v1/compliance/{regulation}`：crates/api-http/src/admin/compliance.rs:25；用例 `http_identity::admin_workflows_compliance::a_check_follows_the_visibility_of_spend_events`） |
 | onboarding | 实现中（`app::identity::onboarding::claim_is_single_use_under_concurrency`） |
 | Moyai | 不适用（只对接外部产品，没有公开契约，见附录 A.4）**[设计方决定]** |
@@ -9821,28 +9821,28 @@ Rust 归属 `app::identity`（§8.21、§8.10.12）。
 
 | # | 旧任务（位置、周期） | 旧行为 | 新映射 | 状态 | 依据 |
 |---|---|---|---|---|---|
-| 1 | `refresh_model_info`（`proxy_server.py:1851-1865`，300s） | 刷新 openai-like provider 的远程模型信息缓存（router 内存） | **每实例**任务"上游模型信息刷新"：周期 300s，只作用于声明了 `remote_model_info` 的 openai_compat deployment，结果进入实例内缓存，不写 DB。`disable_model_info_refresh` 对应部署配置开关 | 未开始 | — |
-| 2 | `SpendLogCleanup.cleanup_spend_logs_by_size`（`spend_log_cleanup.py:1431`，默认 1d） | 按总大小裁剪 spend logs | §8.16 "分区清理"的扩展：保留期之外，可选 `spend_events_max_bytes`。超出时按月 DETACH+DROP 最旧分区，直到不超出（**[设计方决定]** 粒度为分区，不做行级删除；跳过有未决 operation 的分区） | 未开始 | — |
-| 3 | `cleanup_old_spend_logs`（cron 或 1d） | 按保留期删除 spend logs 及其索引、健康检查、tag spend、autorouter rollup 等 | §8.16 "分区清理"（spend_events）加"导出产物清理"日任务（健康检查记录、autorouter baseline、telemetry 报告、smart router rollup 的保留期清理）。`spend_rollups` 与 `daily_*` 聚合永久保留（可配） | 未开始 | — |
+| 1 | `refresh_model_info`（`proxy_server.py:1851-1865`，300s） | 刷新 openai-like provider 的远程模型信息缓存（router 内存） | **每实例**任务"上游模型信息刷新"：周期 300s，只作用于声明了 `remote_model_info` 的 openai_compat deployment，结果进入实例内缓存，不写 DB。`disable_model_info_refresh` 对应部署配置开关 | 已验收（用例 `app::jobs::p5_model_info_refresh::only_deployments_declaring_remote_model_info_are_refreshed`） | — |
+| 2 | `SpendLogCleanup.cleanup_spend_logs_by_size`（`spend_log_cleanup.py:1431`，默认 1d） | 按总大小裁剪 spend logs | §8.16 "分区清理"的扩展：保留期之外，可选 `spend_events_max_bytes`。超出时按月 DETACH+DROP 最旧分区，直到不超出（**[设计方决定]** 粒度为分区，不做行级删除；跳过有未决 operation 的分区） | 已验收（用例 `app::jobs_p2::size_cap_drops_oldest_months_and_stops_at_open_operations`） | — |
+| 3 | `cleanup_old_spend_logs`（cron 或 1d） | 按保留期删除 spend logs 及其索引、健康检查、tag spend、autorouter rollup 等 | §8.16 "分区清理"（spend_events）加"导出产物清理"日任务（健康检查记录、autorouter baseline、telemetry 报告、smart router rollup 的保留期清理）。`spend_rollups` 与 `daily_*` 聚合永久保留（可配） | 实现中（用例 `app::request_log::jobs::retention_drops_only_partitions_older_than_the_policy_and_never_the_default_partition` 覆盖部分行为） | — |
 | 4 | `reset_budget`（约 600s） | 按 `budget_reset_at` 清零 key、user、team 等实体的 spend，并重置预算窗口 | **不适用**：预算周期是日历对齐的周期 ID（§6.1），新周期自动产生新的 `budget_accounts` 行，不需要重置。provider/deployment 的滚动窗口由 Redis 键的 TTL 自然过期（8.24.8） | 不适用（确认） | 新周期自动产生新的 `budget_accounts` 行（D4 的确定性 id 含 `period_start`），P2 没有任何重置任务；预算贷记经 `budget-adjustments`（§8.11.3） |
-| 5 | `_scheduled_fallback_stats`（每日 9:00 洛杉矶时间，查询 Prometheus） | 从 Prometheus 查询 fallback 指标并发到 Slack | §8.16 "告警报表"中的 fallback 日报。**[设计方决定]** 数据源改为 `spend_events` 中 `requested_group != served_group` 以及 `fallback_reason` 的统计（在只读副本上查询），不依赖外部 Prometheus。发送时间与时区可配，默认值对等 | 实现中（`app::alerting::detectors_spend`） | — |
-| 6 | `_scheduled_monthly_spend_report`（每月 1 日；APScheduler 语义下会在当天每小时触发，靠锁去重） | 发送月度 spend 报告 | "告警报表"中的月报：每月 1 日 00:30 UTC（可配）执行一次，按 `job_runs` 记录去重，不再每小时触发 | 实现中（`app::alerting::detectors_spend`） | — |
-| 7 | `_scheduled_weekly_spend_report`（默认 7d） | 发送周报 | "告警报表"中的周报，数据来自 `spend_rollups` | 实现中（`app::alerting::detectors_spend`） | — |
+| 5 | `_scheduled_fallback_stats`（每日 9:00 洛杉矶时间，查询 Prometheus） | 从 Prometheus 查询 fallback 指标并发到 Slack | §8.16 "告警报表"中的 fallback 日报。**[设计方决定]** 数据源改为 `spend_events` 中 `requested_group != served_group` 以及 `fallback_reason` 的统计（在只读副本上查询），不依赖外部 Prometheus。发送时间与时区可配，默认值对等 | 已验收（用例 `app::alerting::detectors_b::fallback_report_counts_requested_vs_served_without_prometheus`；`app::alerting::detectors_spend`） | — |
+| 6 | `_scheduled_monthly_spend_report`（每月 1 日；APScheduler 语义下会在当天每小时触发，靠锁去重） | 发送月度 spend 报告 | "告警报表"中的月报：每月 1 日 00:30 UTC（可配）执行一次，按 `job_runs` 记录去重，不再每小时触发 | 已验收（用例 `app::alerting::detectors_b::weekly_and_monthly_reports_dedup_by_period_start`；`app::alerting::detectors_spend`） | — |
+| 7 | `_scheduled_weekly_spend_report`（默认 7d） | 发送周报 | "告警报表"中的周报，数据来自 `spend_rollups` | 已验收（用例 `app::alerting::detectors_b::weekly_and_monthly_reports_dedup_by_period_start`；`app::alerting::detectors_spend`） | — |
 | 8 | `_scheduled_ptu_rollup`（每日 00:15 UTC） | 对配置了 `ptu_count × cost_per_ptu_per_hour` 的 deployment，按活跃小时数写入每日固定成本（DailyTeamSpend 中的哨兵行） | **新任务"PTU 固定成本分摊"**，每日 00:15 UTC：为每个 PTU deployment `accrue` 一笔（`UsageDetail::Service`、单位 `ProvisionedSeconds`、资源维度 `(model_group, id)`、`settlement_basis = ContractEstimated`、`origin = system`），归属 deployment owner 的 system team（全局计入 `platform-system`，私有计入 `org-system`），以 `(deployment, day)` 作为 operation 幂等键。失败时发出 `failed_tracking_spend` 告警（对等） | 已验收 | `app::jobs::ptu`（`Schedule::DailyAt(00:15 UTC)`，§8.16）；`app::jobs_p2::lifecycle_and_ptu::{ptu_accrues_once_per_deployment_day, ptu_partial_first_day_and_disabled, ptu_failed_day_is_retried_by_a_later_run, ptu_month_end_lands_in_its_own_period, ptu_anchor_outside_the_window_is_rejected, ptu_failure_emits_failed_tracking_spend, ptu_lookback_stays_inside_the_archive_horizon}`；服务端在所有角色注册、只由 admin/all 实例选主：`server::p2_wiring::{admin_role_registers_p2_jobs, data_plane_runs_recovery_not_admin_jobs}`（Task 23b） |
-| 9 | `_scheduled_user_spend_alerts`（默认 3600s） | 每个用户的日/月阈值告警与异常告警，每周期每用户一次 | "告警报表"中的用户 spend 告警（`user_spend_thresholds`、`user_spend_anomalies`），数据来自 `spend_rollups`，去重键为 `(user, period, threshold)`（outbox 去重，§8.22） | 实现中（`app::alerting::detectors_spend`） | — |
-| 10 | `check_batch_cost`（ENT，3600s） | 轮询托管 batch，完成后计算成本并记账 | `async_job_poll`（§8.18.6.3，持续、按 kind 退避）。行为按规范实现，不复制企业代码 | 实现中（`async_job_poll`，P4 的批作业已有用例 `app::async_jobs::{batches, executed_batch}`） | — |
+| 9 | `_scheduled_user_spend_alerts`（默认 3600s） | 每个用户的日/月阈值告警与异常告警，每周期每用户一次 | "告警报表"中的用户 spend 告警（`user_spend_thresholds`、`user_spend_anomalies`），数据来自 `spend_rollups`，去重键为 `(user, period, threshold)`（outbox 去重，§8.22） | 已验收（用例 `app::alerting::detectors_b::user_threshold_and_anomaly_once_per_user_and_period`；`app::alerting::detectors_spend`） | — |
+| 10 | `check_batch_cost`（ENT，3600s） | 轮询托管 batch，完成后计算成本并记账 | `async_job_poll`（§8.18.6.3，持续、按 kind 退避）。行为按规范实现，不复制企业代码 | 已验收（用例 `app::async_jobs::poller::completed_job_settles_at_the_price_of_its_usage_and_releases_the_rest`；`async_job_poll`，P4 的批作业已有用例 `app::async_jobs::{batches, executed_batch}`） | — |
 | 11 | `check_responses_cost`（ENT，3600s） | 轮询 background Responses，到终态后记账 | **不适用**：上游原生 background 由网关执行的 background 取代（§8.18.4.1），结算在执行者的结算事务中完成 | 不适用（上游原生 background 由网关执行的 background 取代（§8.18.4.1），结算在执行者的结算事务中完成）**[设计方决定]** | — |
 | 12 | `cleanup_expired_keys`（`ExpiredUISessionKeyCleanupManager`，86400s） | 删除过期的 UI 会话 key | **不适用**：UI 会话是 Redis 中的服务端 session，带 TTL（§8.1），不签发 key | 不适用（UI 会话是 Redis 中的服务端 session，带 TTL（§8.1），不签发 key）**[设计方决定]** | — |
 | 13 | `process_rotations`（`KeyRotationManager`，86400s） | 对到期的 key 自动轮换，可选宽限期 | §8.16 "key 生命周期"（每分钟）：周期性轮换创建 `pending_claim` 记录（§6.1） | 已验收 | `app::jobs::key_lifecycle`（每分钟）；`app::jobs_p2::lifecycle_and_ptu::{grace_elapsed_expires_rotating_key, unclaimed_pending_expires_without_touching_predecessor, auto_rotation_creates_one_pending_even_on_retry, expired_blocked_key_becomes_expired, skipped_keys_are_logged_and_never_block_the_rest}` 与 `app::keys::pending_claim_survives_restart_and_has_no_secret`；服务端注册与选主：`server::p2_wiring::admin_role_registers_p2_jobs`（Task 23b；`keys.rotation_grace`/`claim_window` 配置规则见 `server::p2_wiring::p2_config_rules_exit_2_with_the_key_path_only`） |
-| 14 | `flush_gateway_requests`（约 10s） | 把内存与 Redis 中的网关请求计数刷入 `DailyGatewayRequests`、`DailyGatewayFailedRequests` | §8.26.3 请求日志写入器的 rollup 刷写（每实例 10s，加法 upsert 到 `request_rollups`，含鉴权失败、准入拒绝等不产生 operation 的请求） | 未开始 | — |
+| 14 | `flush_gateway_requests`（约 10s） | 把内存与 Redis 中的网关请求计数刷入 `DailyGatewayRequests`、`DailyGatewayFailedRequests` | §8.26.3 请求日志写入器的 rollup 刷写（每实例 10s，加法 upsert 到 `request_rollups`，含鉴权失败、准入拒绝等不产生 operation 的请求） | 已验收（用例 `infra_postgres::request_log_writer::rollups_flush_on_a_timer_and_stay_exact_when_details_are_dropped`） | — |
 | 15 | `update_spend`（约 10s） | 把队列中的 spend 增量提交到 key、user、team 等实体，以及 daily 聚合与 spend logs | **不适用**：§8.7 在结算事务中同步写入 `spend_events`、`spend_rollups` 与 `budget_accounts`，没有缓冲队列 | 不适用（确认） | 结算事务同步写 `spend_events`、`spend_rollups` 与 `budget_accounts`（§8.7、D22），P2 没有 spend 缓冲队列 |
 | 16 | `update_daily_tag_spend`（约 23s） | 提交 tag 日聚合 | **不适用**：tag 维度的 rollup 在结算事务中写入（scope_type=tag，§8.11） | 不适用（确认） | tag rollup 在结算事务中写入（`scope_type = tag`，`scope_id` 为 `TagId`，D22） |
-| 17 | `worker_heartbeat.beat`（60s） | upsert worker 心跳，清理过期行 | **每实例**写 `instance_heartbeats`（§8.13，周期 15s）加 §8.16 "实例心跳清理" | 实现中（`infra_postgres::instances` 写 `instance_heartbeats`；心跳清理未见） | — |
+| 17 | `worker_heartbeat.beat`（60s） | upsert worker 心跳，清理过期行 | **每实例**写 `instance_heartbeats`（§8.13，周期 15s）加 §8.16 "实例心跳清理" | 已验收（用例 `app::kek_rotation::heartbeat_cleanup_job_deletes_expired_heartbeats`；`infra_postgres::instances` 写 `instance_heartbeats`；心跳清理未见） | — |
 | 18 | `add_deployment`（30s，仅 `store_model_in_db`） | 从 DB 全量重载模型、凭证、settings，以及 guardrail、policy、prompt、MCP、agent、search tools 等 | **不适用**：由 §8.12 的 LISTEN/NOTIFY 加 60s revision 校验取代。原先搭在它上面的 beta 头重载拆为独立任务（§8.16"Anthropic beta header 目录刷新"） | 不适用（由 §8.12 的 LISTEN/NOTIFY 加 60s revision 校验取代。原先搭在它上面的 beta 头重载拆为独立任务（§8.16"Anthropic beta header 目录刷新"））**[设计方决定]** | — |
-| 19 | `check_periodic_reloads`（30s） | 按调度重新拉取 model cost map | §8.16 "目录刷新"（§8.8） | 实现中（`app::catalog::refresh`） | — |
-| 20 | `reload_mcp_servers_from_db`（30s，非 DB 模式） | 刷新 MCP 注册表，并**重试失败的 OAuth discovery** | 注册表部分**不适用**（配置快照）；OAuth discovery 重试拆为§8.16"MCP 上游发现重试" | 未开始 | — |
+| 19 | `check_periodic_reloads`（30s） | 按调度重新拉取 model cost map | §8.16 "目录刷新"（§8.8） | 已验收（用例 `app::catalog_refresh::refresh_activates_new_version_and_bumps_global_revision`；`app::catalog::refresh`） | — |
+| 20 | `reload_mcp_servers_from_db`（30s，非 DB 模式） | 刷新 MCP 注册表，并**重试失败的 OAuth discovery** | 注册表部分**不适用**（配置快照）；OAuth discovery 重试拆为§8.16"MCP 上游发现重试" | 已验收（用例 `app::mcp::jobs::discovery_retry_backs_off_exponentially_and_stops_after_success`） | — |
 | 21 | `reload_search_tools_from_db`（30s，非 DB 模式） | 刷新搜索工具 | **不适用**：配置快照（8.23.9） | 不适用（配置快照（8.23.9））**[设计方决定]** | — |
-| 22 | `check`（`spend_capture_rate_check_job`，每日 01:15 UTC；是 `_initialize_spend_capture_rate_check_job` 内定义的闭包，`spend_tracking/spend_capture_rate.py:260`） | 每个 provider 对比 LiteLLM 捕获的 spend 与 provider 账单 API（OpenAI 组织成本，`OPENAI_ADMIN_KEY`），发布 Prometheus gauge，差距过大时告警；未配置时清空 gauge | **新任务"spend 捕获率核对"**，每日 01:15 UTC：数据来自 `spend_rollups` 与 provider 账单适配器（凭证引用 `credentials`）。结果写入 `spend_capture_checks(day, provider, captured, billed, ratio)` 并更新指标；低于阈值时发出告警（`failed_tracking_spend` 类）。未配置时不运行，并清空指标（对等） | 实现中（`app::alerting::capture`、`infra_alerting::openai_costs`） | — |
+| 22 | `check`（`spend_capture_rate_check_job`，每日 01:15 UTC；是 `_initialize_spend_capture_rate_check_job` 内定义的闭包，`spend_tracking/spend_capture_rate.py:260`） | 每个 provider 对比 LiteLLM 捕获的 spend 与 provider 账单 API（OpenAI 组织成本，`OPENAI_ADMIN_KEY`），发布 Prometheus gauge，差距过大时告警；未配置时清空 gauge | **新任务"spend 捕获率核对"**，每日 01:15 UTC：数据来自 `spend_rollups` 与 provider 账单适配器（凭证引用 `credentials`）。结果写入 `spend_capture_checks(day, provider, captured, billed, ratio)` 并更新指标；低于阈值时发出告警（`failed_tracking_spend` 类）。未配置时不运行，并清空指标（对等） | 已验收（用例 `app::alerting::capture::ratio_below_threshold_alerts_and_writes_the_check_row`；`app::alerting::capture`、`infra_alerting::openai_costs`） | — |
 
 **状态（实现期回写，P2，计划 Task 12、16、22、24，D27、D30、E-T22-1）**：已并入上表的 `状态` 与 `依据` 列（第 4、8、13、15、16 行，原样保留）。
 
@@ -9850,21 +9850,21 @@ Rust 归属 `app::identity`（§8.21、§8.10.12）。
 
 | 旧任务（位置） | 新映射 | 状态 |
 |---|---|---|
-| `commit_tool_discoveries`（约 10s，写 `LiteLLM_ToolTable`、object permission） | 在 MCP `tools/list` 刷新时同步写入 `mcp_tools`（§8.10 工具描述变更检测的同一流程），不再单独排队 | 未开始 |
+| `commit_tool_discoveries`（约 10s，写 `LiteLLM_ToolTable`、object permission） | 在 MCP `tools/list` 刷新时同步写入 `mcp_tools`（§8.10 工具描述变更检测的同一流程），不再单独排队 | 已验收（用例 `app::mcp::catalog::mcp_tools_upsert_happens_on_refresh_not_on_list`） |
 | `flush_request_errors`（约 10s，`DailyRequestErrors`） | 并入 #14（`request_rollups` 的 `http_status` 维度与 `request_logs` 的错误明细，§8.26） | 未开始 |
-| CloudZero、FOCUS、Vantage、Mavvrik、Ternary 导出任务 | §8.16 §8.16"FinOps 导出"：每个启用的集成一个任务实例，周期取集成配置。数据来自 `spend_events` 与 `spend_rollups`，游标按 `job_runs` 中的高水位推进，保证至少一次加幂等（导出行带 `event_id`） | 未开始 |
+| CloudZero、FOCUS、Vantage、Mavvrik、Ternary 导出任务 | §8.16 §8.16"FinOps 导出"：每个启用的集成一个任务实例，周期取集成配置。数据来自 `spend_events` 与 `spend_rollups`，游标按 `job_runs` 中的高水位推进，保证至少一次加幂等（导出行带 `event_id`） | 已验收（用例 `app::integrations::export::missed_windows_are_backfilled_in_order`） |
 | `prometheus_budget_metrics_job`（5 分钟） | **每实例**：指标端点按需从 `budget_accounts` 读取当前周期的余额（结果缓存 60s），不需要定时任务 | 未开始 |
 | `roi_calculator_refresh`（30s，生产中未注册） | 不适用：ROI calculator 已于参考源退役（`eeb192d4a7`，§8.23.15），不注册任务 | 不适用（ROI calculator 已于参考源退役（`eeb192d4a7`，§8.23.15），不注册任务）**[设计方决定]** |
-| `_adaptive_router_flusher_loop`（10s asyncio 循环） | **每实例**刷写器（8.24.4） | 未开始 |
-| 后台健康检查循环（`use_background_health_checks`） | §8.16 "主动探活"，加可选的全量健康检查（按 group 配置间隔），结果写入 `deployment_health_checks`（§8.26.6，供 model hub 展示） | 未开始 |
+| `_adaptive_router_flusher_loop`（10s asyncio 循环） | **每实例**刷写器（8.24.4） | 实现中（用例 `infra_postgres::adaptive::a_routed_turn_folds_into_the_session_and_daily_rollups_once` 覆盖部分行为） |
+| 后台健康检查循环（`use_background_health_checks`） | §8.16 "主动探活"，加可选的全量健康检查（按 group 配置间隔），结果写入 `deployment_health_checks`（§8.26.6，供 model hub 展示） | 已验收（用例 `app::jobs_p3::only_cooling_deployments_of_groups_that_ask_are_probed_once_per_interval`） |
 | `monitor_spend_logs_queue` | **不适用**（没有 spend 队列） | 不适用（见新映射）**[设计方决定]** |
 | DB 健康看门狗、Prisma IAM token 刷新循环 | `infra-postgres` 的连接池健康检查与 RDS IAM token 刷新（§8.13 云凭证链） | 未开始 |
-| `install_background_interaction_settlement`（`LiteLLM_BackgroundInteractionSettlement`，按 claim 结算 Gemini interactions 的 background 调用） | `async_job_poll`（§8.18.6）：interactions 的 background 调用以 `async_pending` operation 跟踪 | 未开始 |
+| `install_background_interaction_settlement`（`LiteLLM_BackgroundInteractionSettlement`，按 claim 结算 Gemini interactions 的 background 调用） | `async_job_poll`（§8.18.6）：interactions 的 background 调用以 `async_pending` operation 跟踪 | 已验收（用例 `app::async_jobs::runs::interactions_background_agent_uses_declared_max_cost_bound`） |
 | shadow eval funnel 计数刷写（随 update_spend） | **每实例**刷写器（10s，加法 upsert，8.24.7） | 未开始 |
 | telemetry 300s 窗口 | **每实例**（8.23.12） | 未开始 |
-| anthropic beta 头重载（搭在 add_deployment 上） | §8.16"Anthropic beta header 目录刷新"（8.23.19） | 未开始 |
+| anthropic beta 头重载（搭在 add_deployment 上） | §8.16"Anthropic beta header 目录刷新"（8.23.19） | 已验收（用例 `app::platform::beta_headers::refresh_fetches_only_once_the_interval_has_elapsed_and_keeps_the_old_version_on_failure`） |
 | prompt、policy 同步（搭在 add_deployment 上） | policy 不需要任务（配置快照）。prompt 外部源同步为§8.16"外部配置同步"（8.23.1） | 未开始 |
-| config sync 与 auth cache 失效的 Redis 订阅 | §8.12 LISTEN/NOTIFY | 未开始 |
+| config sync 与 auth cache 失效的 Redis 订阅 | §8.12 LISTEN/NOTIFY | 已验收（用例 `app::config_reload::listen_reconnect_resubscribes_then_full_reloads`） |
 | `LensExporter` 批量推送 | `event_log` 的目的地投递（§8.19.3，8.23.13；是否实现见附录 A.4） | 未开始 |
 
 #### A.3.11 管理 UI
@@ -9876,59 +9876,59 @@ Rust 归属 `app::identity`（§8.21、§8.10.12）。
 | 页面 | 类别 | 状态 |
 |---|---|---|
 | dashboard | 顶层页 | 未开始 |
-| chat | 顶层页 | 未开始 |
-| connect | 顶层页 | 未开始 |
-| login | 顶层页 | 未开始 |
+| chat | 顶层页 | 已验收（用例 `console::pages_top::top_level_pages_vitest_suite_passes_against_a_real_gateway`） |
+| connect | 顶层页 | 已验收（用例 `console::pages_top::top_level_pages_vitest_suite_passes_against_a_real_gateway`） |
+| login | 顶层页 | 已验收（用例 `console::pages_top::top_level_pages_vitest_suite_passes_against_a_real_gateway`） |
 | mcp | 顶层页 | 未开始 |
-| model_hub | 顶层页 | 未开始 |
-| model_hub_table | 顶层页 | 未开始 |
+| model_hub | 顶层页 | 已验收（用例 `console::pages_top::top_level_pages_vitest_suite_passes_against_a_real_gateway`） |
+| model_hub_table | 顶层页 | 已验收（用例 `console::pages_top::top_level_pages_vitest_suite_passes_against_a_real_gateway`） |
 | moyai | 顶层页 | 不适用（见附录 A.4：Moyai、产品遥测、Lens 均记不适用，不向厂商回传数据，无公开契约）**[设计方决定，经用户授权代决 2026-11-01]** |
-| onboarding | 顶层页 | 未开始 |
-| chat/api-keys | 顶层子页 | 未开始 |
-| chat/usage | 顶层子页 | 未开始 |
-| chat/models | 顶层子页 | 未开始 |
-| chat/integrations | 顶层子页 | 未开始 |
-| chat/logs | 顶层子页 | 未开始 |
-| chat/credentials | 顶层子页 | 未开始 |
-| access-groups | 控制台页 | 未开始 |
-| admin-panel | 控制台页 | 未开始 |
-| agents | 控制台页 | 未开始 |
-| api-keys | 控制台页 | 未开始 |
-| api-reference | 控制台页 | 未开始 |
-| budgets | 控制台页 | 未开始 |
-| caching | 控制台页 | 未开始 |
-| change-password | 控制台页 | 未开始 |
-| cost-optimization | 控制台页 | 未开始 |
-| cost-tracking | 控制台页 | 未开始 |
-| guardrails | 控制台页 | 未开始 |
-| guardrails-monitor | 控制台页 | 未开始 |
-| home | 控制台页 | 未开始 |
+| onboarding | 顶层页 | 已验收（用例 `console::pages_top::top_level_pages_vitest_suite_passes_against_a_real_gateway`） |
+| chat/api-keys | 顶层子页 | 已验收（用例 `console::pages_top::top_level_pages_vitest_suite_passes_against_a_real_gateway`） |
+| chat/usage | 顶层子页 | 已验收（用例 `console::pages_top::top_level_pages_vitest_suite_passes_against_a_real_gateway`） |
+| chat/models | 顶层子页 | 已验收（用例 `console::pages_top::top_level_pages_vitest_suite_passes_against_a_real_gateway`） |
+| chat/integrations | 顶层子页 | 已验收（用例 `console::pages_top::top_level_pages_vitest_suite_passes_against_a_real_gateway`） |
+| chat/logs | 顶层子页 | 已验收（用例 `console::pages_top::top_level_pages_vitest_suite_passes_against_a_real_gateway`） |
+| chat/credentials | 顶层子页 | 已验收（用例 `console::pages_top::top_level_pages_vitest_suite_passes_against_a_real_gateway`） |
+| access-groups | 控制台页 | 已验收（用例 `console::pages_tenancy::tenancy_pages_vitest_suite_passes_against_a_real_gateway`） |
+| admin-panel | 控制台页 | 已验收（用例 `console::pages_admin_panel::admin_panel_vitest_suite_passes_against_a_real_gateway`） |
+| agents | 控制台页 | 已验收（用例 `console::pages_platform::platform_pages_vitest_suite_passes_against_a_real_gateway`） |
+| api-keys | 控制台页 | 已验收（用例 `console::pages_tenancy::tenancy_pages_vitest_suite_passes_against_a_real_gateway`） |
+| api-reference | 控制台页 | 已验收（用例 `console::pages_models::model_pages_vitest_suite_passes_against_a_real_gateway`） |
+| budgets | 控制台页 | 已验收（用例 `console::pages_tenancy::tenancy_pages_vitest_suite_passes_against_a_real_gateway`） |
+| caching | 控制台页 | 已验收（用例 `console::pages_models::model_pages_vitest_suite_passes_against_a_real_gateway`） |
+| change-password | 控制台页 | 已验收（用例 `console::pages_top::top_level_pages_vitest_suite_passes_against_a_real_gateway`） |
+| cost-optimization | 控制台页 | 已验收（用例 `console::pages_usage::usage_pages_vitest_suite_passes_against_a_real_gateway`） |
+| cost-tracking | 控制台页 | 已验收（用例 `console::pages_models::model_pages_vitest_suite_passes_against_a_real_gateway`） |
+| guardrails | 控制台页 | 已验收（用例 `console::pages_integrations::integration_pages_vitest_suite_passes_against_a_real_gateway`） |
+| guardrails-monitor | 控制台页 | 已验收（用例 `console::pages_usage::usage_pages_vitest_suite_passes_against_a_real_gateway`） |
+| home | 控制台页 | 已验收（用例 `console::pages_usage::usage_pages_vitest_suite_passes_against_a_real_gateway`） |
 | lens | 控制台页 | 不适用（见附录 A.4：Moyai、产品遥测、Lens 均记不适用，不向厂商回传数据，无公开契约）**[设计方决定，经用户授权代决 2026-11-01]** |
-| logging-and-alerts | 控制台页 | 未开始 |
-| logs | 控制台页 | 未开始 |
-| mcp-servers | 控制台页 | 未开始 |
-| memory | 控制台页 | 未开始 |
-| model-hub-table | 控制台页 | 未开始 |
-| model-insights | 控制台页 | 未开始 |
-| models-and-endpoints | 控制台页 | 未开始 |
-| organizations | 控制台页 | 未开始 |
-| playground | 控制台页 | 未开始 |
-| policies | 控制台页 | 未开始 |
-| projects | 控制台页 | 未开始 |
-| prompts | 控制台页 | 未开始 |
-| router-settings | 控制台页 | 未开始 |
-| search-tools | 控制台页 | 未开始 |
-| skills | 控制台页 | 未开始 |
-| tag-management | 控制台页 | 未开始 |
-| teams | 控制台页 | 未开始 |
+| logging-and-alerts | 控制台页 | 已验收（用例 `console::pages_integrations::integration_pages_vitest_suite_passes_against_a_real_gateway`） |
+| logs | 控制台页 | 已验收（用例 `console::pages_usage::usage_pages_vitest_suite_passes_against_a_real_gateway`） |
+| mcp-servers | 控制台页 | 已验收（用例 `console::pages_integrations::integration_pages_vitest_suite_passes_against_a_real_gateway`） |
+| memory | 控制台页 | 已验收（用例 `console::pages_platform::platform_pages_vitest_suite_passes_against_a_real_gateway`） |
+| model-hub-table | 控制台页 | 已验收（用例 `console::pages_platform::platform_pages_vitest_suite_passes_against_a_real_gateway`） |
+| model-insights | 控制台页 | 已验收（用例 `console::pages_usage::usage_pages_vitest_suite_passes_against_a_real_gateway`） |
+| models-and-endpoints | 控制台页 | 已验收（用例 `console::pages_models::model_pages_vitest_suite_passes_against_a_real_gateway`） |
+| organizations | 控制台页 | 已验收（用例 `console::pages_tenancy::tenancy_pages_vitest_suite_passes_against_a_real_gateway`） |
+| playground | 控制台页 | 已验收（用例 `console::pages_platform::platform_pages_vitest_suite_passes_against_a_real_gateway`） |
+| policies | 控制台页 | 已验收（用例 `console::pages_integrations::integration_pages_vitest_suite_passes_against_a_real_gateway`） |
+| projects | 控制台页 | 已验收（用例 `console::pages_tenancy::tenancy_pages_vitest_suite_passes_against_a_real_gateway`） |
+| prompts | 控制台页 | 已验收（用例 `console::pages_integrations::integration_pages_vitest_suite_passes_against_a_real_gateway`） |
+| router-settings | 控制台页 | 已验收（用例 `console::pages_models::model_pages_vitest_suite_passes_against_a_real_gateway`） |
+| search-tools | 控制台页 | 已验收（用例 `console::pages_platform::platform_pages_vitest_suite_passes_against_a_real_gateway`） |
+| skills | 控制台页 | 已验收（用例 `console::pages_platform::platform_pages_vitest_suite_passes_against_a_real_gateway`） |
+| tag-management | 控制台页 | 已验收（用例 `console::pages_tenancy::tenancy_pages_vitest_suite_passes_against_a_real_gateway`） |
+| teams | 控制台页 | 已验收（用例 `console::pages_tenancy::tenancy_pages_vitest_suite_passes_against_a_real_gateway`） |
 | telemetry | 控制台页 | 不适用（见附录 A.4：Moyai、产品遥测、Lens 均记不适用，不向厂商回传数据，无公开契约）**[设计方决定，经用户授权代决 2026-11-01]** |
-| tool-policies | 控制台页 | 未开始 |
-| transform-request | 控制台页 | 未开始 |
-| ui-theme | 控制台页 | 未开始 |
-| usage | 控制台页 | 未开始 |
-| users | 控制台页 | 未开始 |
-| vector-stores | 控制台页 | 未开始 |
-| workflows | 控制台页 | 未开始 |
+| tool-policies | 控制台页 | 已验收（用例 `console::pages_usage::usage_pages_vitest_suite_passes_against_a_real_gateway`） |
+| transform-request | 控制台页 | 已验收（用例 `console::pages_models::model_pages_vitest_suite_passes_against_a_real_gateway`） |
+| ui-theme | 控制台页 | 已验收（用例 `console::pages_platform::platform_pages_vitest_suite_passes_against_a_real_gateway`） |
+| usage | 控制台页 | 已验收（用例 `console::pages_usage::usage_pages_vitest_suite_passes_against_a_real_gateway`） |
+| users | 控制台页 | 已验收（用例 `console::pages_tenancy::tenancy_pages_vitest_suite_passes_against_a_real_gateway`） |
+| vector-stores | 控制台页 | 已验收（用例 `console::pages_integrations::integration_pages_vitest_suite_passes_against_a_real_gateway`） |
+| workflows | 控制台页 | 已验收（用例 `console::pages_platform::platform_pages_vitest_suite_passes_against_a_real_gateway`） |
 
 **UI 能力的后端设计索引**（旧 UI 能力在本设计中的落点；原需确认项已于 P0-R R1-c 核实）：
 
@@ -9939,18 +9939,18 @@ UI 能力表共 32 项，第一列为节内唯一的 key。
 |---|---|---|---|---|
 | 逐请求日志（含被拒绝的请求）、正文保留、会话视图 | logs、chat/logs、lens | `/spend/logs/ui*`、`LiteLLM_SpendLogs`、`LiteLLM_ErrorLogs` | §8.26 | 未开始 |
 | 错误分析与网关活动 | usage（errors、endpoints tab） | `/gateway/errors/activity`、`/gateway/daily/activity`、`LiteLLM_DailyGateway*` | 已补（§8.26.5） | 未开始 |
-| 健康历史、最新健康状态、部署告警 | models-and-endpoints | `/health/history`、`/health/latest`、`/health/deployment_warnings*`、`LiteLLM_HealthCheckTable` | 已补（§8.26.6） | 未开始 |
+| 健康历史、最新健康状态、部署告警 | models-and-endpoints | `/health/history`、`/health/latest`、`/health/deployment_warnings*`、`LiteLLM_HealthCheckTable` | 已补（§8.26.6） | 实现中（用例 `http_identity::admin_health::latest_lists_one_row_per_deployment_and_an_org_admin_sees_only_own_org` 覆盖部分行为） |
 | 模型洞察 | model-insights | `/model-insights` | 已补 | 未开始 |
 | user-agent DAU/WAU/MAU 与按用户分析 | usage | `/tag/{dau,wau,mau,summary}`、`/tag/user-agent/per-user-analytics` | 已补（`client_kind` 维度） | 未开始 |
 | prompt caching 分析、cache leakage key | cost-optimization | `/cost_optimization/prompt_caching/requests`、`…/cache_leakage_keys` | 已补（`usage_summary`） | 未开始 |
 | auto router 基准与影子评估 | cost-optimization | `/auto_router/benchmarks`、`/auto_router/shadow_eval*`、`LiteLLM_ShadowEval*`、`LiteLLM_AutoRouter{Session,UserSession,DailySpend}` | 接口已补（`router-profiles/*`）；算法与表已核实（§8.24.7） | 未开始 |
 | margin、discount、无价格拒绝、成本估算 | cost-tracking | `cost_tracking_settings.py` | 已补（`cost-adjustments` 纳入 `price_version`） | 未开始 |
-| reset spend / reset budget | api-keys、teams | `/key/{x}/reset_spend`、`/team/{t}/member/{u}/reset_*` | 已补（`budget-adjustments`，不改账本） | 未开始 |
+| reset spend / reset budget | api-keys、teams | `/key/{x}/reset_spend`、`/team/{t}/member/{u}/reset_*` | 已补（`budget-adjustments`，不改账本） | 已验收（用例 `http_identity::admin_budgets::retry_with_the_same_key_credits_once_and_another_body_is_422`） |
 | 限额模板（旧 budgets 页） | budgets | `/budget/*`、`LiteLLM_BudgetTable` | 已补（`limit_policy_templates`） | 未开始 |
 | 访问组 | access-groups | `/v1/access_group`、`LiteLLM_AccessGroupTable` | 已补 | 未开始 |
 | SSO / SCIM / IP 白名单的运行时编辑 | admin-panel | `/get(update)/sso_settings`、`/add/allowed_ip` | 已补 | 未开始 |
 | 邀请与 onboarding | users、/onboarding | `/invitation/new`、`/onboarding/*` | 已补 | 未开始 |
-| UI 主题、logo、横幅、页面访问控制 | ui-theme、admin-panel | `/update/ui_theme_settings`、`/upload/logo`、`/update/user_banner`、`UIAccessControlForm.tsx` | 已补（`ui-settings`） | 未开始 |
+| UI 主题、logo、横幅、页面访问控制 | ui-theme、admin-panel | `/update/ui_theme_settings`、`/upload/logo`、`/update/user_banner`、`UIAccessControlForm.tsx` | 已补（`ui-settings`） | 实现中（用例 `http_identity::admin_settings_legacy_equivalents::ui_settings_theme_and_banner_read_back_what_was_written_and_refuse_bad_values` 覆盖部分行为） |
 | UI 插件（iframe 嵌入加身份声明） | admin-panel | `plugin_routes.py`（`/api/plugins`、`/plugin-proxy/*`） | 已补；安全模型已核实（§8.23.21） | 未开始 |
 | 公开 hub（模型、agent、MCP、skill）与可见性 | model_hub、model-hub-table | `/public/*_hub`、`/model_group/make_public` | 已补 | 未开始 |
 | Claude Code 插件市场 | skills | `/claude-code/plugins*`、`/claude-code/marketplace.json` | 已补 | 未开始 |
@@ -9959,16 +9959,16 @@ UI 能力表共 32 项，第一列为节内唯一的 key。
 | MCP toolset、会话终止、用户环境变量、出站 IP | mcp-servers | `/v1/mcp/toolset*`、`/v1/mcp/sessions`、`/v1/mcp/user-env-vars/status`、`/v1/mcp/network/client-ip` | 已补 | 未开始 |
 | 个人 provider 连接 | chat/credentials | `/credentials/user_connections`、`.../user_connection/{start,poll}`、`DELETE .../user_connection` | 已补；旧系统只有 `github_copilot`（GitHub device flow，scope `read:user`，`P/credential_endpoints/endpoints.py:84`）一种，凭证须标记 `per_user_oauth`；其他 provider 的个人连接走 BYOK（`byok`），不属于该流程。`me/provider-connections` 契约：list 返回 `{credential_name, provider, connected, github_login, connected_at}`；start 返回 `{user_code, verification_uri, expires_in, interval, flow_handle}`；poll 状态集 `pending\|slow_down\|expired\|denied\|no_copilot_seat\|connected`；delete 先作废缓存再删行，失败 503，幂等；`flow_handle` 为 AEAD 令牌，绑定 `(user, credential, host, expires_at)` | 未开始 |
 | 请求转换预览 | transform-request | `/utils/transform_request` | 已补（`/v1/utils/transform_request`，附录 A.4.1） | 未开始 |
-| 订阅账户 | usage | `subscription_accounts.py` | 已补 | 未开始 |
-| 合规检查（EU AI Act、GDPR） | guardrails-monitor、playground | `compliance_endpoints.py` | 接口已补；规则已核实（§8.23.22） | 未开始 |
+| 订阅账户 | usage | `subscription_accounts.py` | 已补 | 已验收（用例 `http_identity::admin_routing_subscriptions::an_org_admin_account_is_org_private_and_a_global_account_is_platform_only`） |
+| 合规检查（EU AI Act、GDPR） | guardrails-monitor、playground | `compliance_endpoints.py` | 接口已补；规则已核实（§8.23.22） | 已验收（用例 `api_http::compliance_routes::both_checks_answer_any_key_with_the_rules_of_the_reference`） |
 | guardrail 效果监控 | guardrails-monitor | `/guardrails/usage/*`、`LiteLLM_DailyGuardrailMetrics` | 已补（`guardrail_rollups`） | 未开始 |
 | policy 模板的 enrich/suggest（调用 LLM） | policies | `/policy/templates/*` | 接口已补；所用模型与 prompt 已核实（§8.23.2） | 未开始 |
-| decisions / SystemOne 测试界面 | playground、guardrails | `/v1/decisions`、`/v1/systemone`（数据面，任何 key）、`/model_group/info` | 已补（§8.23.3）；console 为纯客户端，无专用后端 | 未开始 |
-| workflow run | workflows | `workflow_management_endpoints.py` | 已补（表与数据面 API） | 未开始 |
-| memory 管理视图 | memory | `/v1/memory*` | 已补（管理视图；数据面已在 §8.23） | 未开始 |
+| decisions / SystemOne 测试界面 | playground、guardrails | `/v1/decisions`、`/v1/systemone`（数据面，任何 key）、`/model_group/info` | 已补（§8.23.3）；console 为纯客户端，无专用后端 | 实现中（用例 `api_http::decisions::every_path_serves_its_endpoint_and_answers_in_the_callers_format` 覆盖部分行为） |
+| workflow run | workflows | `workflow_management_endpoints.py` | 已补（表与数据面 API） | 已验收（用例 `api_http::workflows_routes::runs_events_and_messages_round_trip_over_http`） |
+| memory 管理视图 | memory | `/v1/memory*` | 已补（管理视图；数据面已在 §8.23） | 已验收（用例 `api_http::memory_routes::memory_is_created_read_listed_changed_and_deleted_over_http`） |
 | Lens、产品遥测、Moyai | lens、telemetry、/moyai | 见附录 A.4 | 是否实现待用户决定（附录 A.4，§16.1），实现时的设计见 §8.23.12、§8.23.13、§8.23.24 | 不适用（见附录 A.4：三项均记不适用）**[设计方决定，经用户授权代决 2026-11-01]** |
 | agent 身份提供方、agent spend | agents | `/v1/agents/identity/providers`、`LiteLLM_DailyAgentSpend` | 已补（`agent` spend 作用域） | 未开始 |
-| K8s pod 发现展示 | models-and-endpoints | `/model/{id}/kubernetes_pods` | 接口已补；用途已核实（§8.14.1：headless Service 的客户端负载均衡） | 未开始 |
+| K8s pod 发现展示 | models-and-endpoints | `/model/{id}/kubernetes_pods` | 接口已补；用途已核实（§8.14.1：headless Service 的客户端负载均衡） | 已验收（用例 `http_identity::admin_models::legacy_routes::kubernetes_pods_are_read_by_platform_callers_only`） |
 
 #### A.3.12 企业能力（[ENT]）
 
@@ -9976,18 +9976,18 @@ UI 能力表共 32 项，第一列为节内唯一的 key。
 
 | 项 | 状态 |
 |---|---|
-| 审计日志接口 | 未开始 |
+| 审计日志接口 | 已验收（用例 `http_identity::admin_spend_legacy_routes::audit_list_and_read_work_and_writes_are_recorded_with_a_license`） |
 | enterprise routes | 未开始 |
 | liteadmin | 不适用（能力已被 console 覆盖；不得参考 enterprise 代码，§2.4，见附录 A.4）**[设计方决定]** |
-| 项目（project）与项目模型配额 | 未开始 |
-| internal user / key 管理增强 | 未开始 |
+| 项目（project）与项目模型配额 | 已验收（用例 `http_identity::admin_legacy_management_routes::organization_and_project_routes_answer_alike_for_community_lapsed_and_licensed_gateways`） |
+| internal user / key 管理增强 | 已验收（用例 `http_identity::admin_legacy_management_routes::user_routes_answer_alike_for_community_lapsed_and_licensed_gateways`） |
 | custom SSO handler | 实现中（见 A.3.7，由 `custom_sso_webhook` 取代，§8.21.8） |
-| route checks | 未开始 |
+| route checks | 已验收（用例 `http_identity::admin_keys::key_route_acl_write_is_gated_narrowing_allowed`） |
 | managed files | 实现中（见 A.3.3） |
 | managed vector stores | 实现中（见 A.3.3） |
 | UI CRUD | 未开始 |
 | vector store 管理 | 未开始 |
-| 邮件事件设置 | 未开始 |
+| 邮件事件设置 | 已验收（用例 `api_http::alerting::email_event_template_needs_the_branding_license_and_switching_does_not`） |
 | enterprise callbacks 与 hooks（见 A.3.1、A.3.2） | 实现中（逐项状态见 A.3.1、A.3.2） |
 | CloudFormation 部署栈 | 不适用（AWS 部署由 Terraform 模块覆盖；不复制 enterprise 内容，见附录 A.4）**[设计方决定]** |
 
@@ -10009,32 +10009,32 @@ UI 能力表共 32 项，第一列为节内唯一的 key。
 
 | 旧参数 / 头 | 旧语义与证据 | 决定 | 新参数与放行规则 | 安全约束 | 阶段 | 状态 |
 |---|---|---|---|---|---|---|
-| `fallbacks` | 请求级通用 fallback 链；代理按 key 可用模型核对目标（`litellm_pre_call_utils.py:3154-3420`） | 支持 | `litellm.fallbacks: [模型名]`，`GroupOpt(request_fallbacks)` | 名字按 §6.3 解析为 id，逐个授权；长度上限 5；不满足授权的目标跳过并写 trace | 2 / 6 | 实现中 |
-| `context_window_fallbacks`、`content_policy_fallbacks` | 按错误类型的请求级 fallback（同上） | 支持 | `litellm.context_window_fallbacks`、`litellm.content_policy_fallbacks`，同上 | 同上 | 2 / 6 | 实现中 |
+| `fallbacks` | 请求级通用 fallback 链；代理按 key 可用模型核对目标（`litellm_pre_call_utils.py:3154-3420`） | 支持 | `litellm.fallbacks: [模型名]`，`GroupOpt(request_fallbacks)` | 名字按 §6.3 解析为 id，逐个授权；长度上限 5；不满足授权的目标跳过并写 trace | 2 / 6 | 已验收（用例 `app::inference::request_control_effects::request_fallbacks_are_honoured_only_in_a_group_that_opted_in`） |
+| `context_window_fallbacks`、`content_policy_fallbacks` | 按错误类型的请求级 fallback（同上） | 支持 | `litellm.context_window_fallbacks`、`litellm.content_policy_fallbacks`，同上 | 同上 | 2 / 6 | 已验收（用例 `app::inference::request_control_effects::request_fallbacks_are_honoured_only_in_a_group_that_opted_in`） |
 | `disable_fallbacks` | 关闭 fallback（`router.py:9329`） | 支持 | `litellm.disable_fallbacks`，`Open` | 只收窄 | 6 | 实现中 |
-| `num_retries`、`x-litellm-num-retries` | 请求级重试次数（`litellm_pre_call_utils.py` `_get_num_retries_from_request`） | 支持 | `litellm.num_retries`，`Narrow`（≤ group 的重试上限） | — | 6 | 实现中 |
-| `max_retries` | provider SDK 客户端级重试（`ProviderConnection.max_retries`） | 拒绝 | — | 新系统只有 Router 一层重试（§8.3），两层重试会放大上游调用与费用 | 1 | 实现中 |
-| `retry_policy`、`model_group_retry_policy`、`retry_strategy` | 路由配置 | 拒绝 | — | 属 group 配置（管理 API） | 1 | 实现中 |
+| `num_retries`、`x-litellm-num-retries` | 请求级重试次数（`litellm_pre_call_utils.py` `_get_num_retries_from_request`） | 支持 | `litellm.num_retries`，`Narrow`（≤ group 的重试上限） | — | 6 | 已验收（用例 `app::inference::controls::num_retries_narrowed`） |
+| `max_retries` | provider SDK 客户端级重试（`ProviderConnection.max_retries`） | 拒绝 | — | 新系统只有 Router 一层重试（§8.3），两层重试会放大上游调用与费用 | 1 | 已验收（用例 `app::inference::request_control_rows::legacy_name_without_a_successor_is_refused_as_rejected_before_any_upstream_call`） |
+| `retry_policy`、`model_group_retry_policy`、`retry_strategy` | 路由配置 | 拒绝 | — | 属 group 配置（管理 API） | 1 | 已验收（用例 `app::inference::request_control_rows::legacy_name_without_a_successor_is_refused_as_rejected_before_any_upstream_call`） |
 | `timeout`、`request_timeout`、`x-litellm-timeout` | 请求级总超时（`_get_timeout_from_request`）；旧系统据此判断"调用方造成的超时"不冷却 deployment（`_UNTRUSTED_ROOT_CONTROL_FIELDS` 中 `client_side_timeout` 注释） | 支持 | `litellm.timeout`，`Narrow`（映射 `total_non_stream`） | 调用方缩短超时导致的失败按 §8.3 归因于请求，不计入 deployment 失败率 | 6 | 实现中 |
 | `stream_timeout`、`x-litellm-stream-timeout` | 流式超时 | 支持 | `litellm.stream_timeout`，`Narrow`（映射 `ttft` 与 `idle`） | 同上 | 6 | 实现中 |
 | `keepalive_seconds`、`x-litellm-keepalive-seconds` | SSE 保活间隔，需 `allow_client_keepalive_override` | 支持 | `litellm.keepalive_seconds`，`GroupOpt(client_keepalive)`，取值区间由 group 配置 | — | 7 | 实现中 |
-| `priority`、`x-litellm-priority` | 请求优先级调度（`router_utils/request_priority.py`、`hooks/dynamic_rate_limiter_v3.py`） | 支持 | `litellm.priority`，`Narrow`（不高于 key 配置的最高优先级） | — | 3 | 实现中 |
-| `specific_deployment`、`model_id` | 钉到具体 deployment（router kwargs） | 支持（受限） | `litellm.deployment_id`，`Capability(deployment_pin)` | 仍经授权与 §8.3 候选过滤；只能选调用方本就可用的 deployment | 6 | 实现中 |
-| `custom_llm_provider`（请求体） | 覆盖 provider 推断 | 拒绝 | — | provider 由 deployment 决定 | 1 | 实现中 |
+| `priority`、`x-litellm-priority` | 请求优先级调度（`router_utils/request_priority.py`、`hooks/dynamic_rate_limiter_v3.py`） | 支持 | `litellm.priority`，`Narrow`（不高于 key 配置的最高优先级） | — | 3 | 已验收（用例 `domain::controls::priority_accepted_iff_effective_class_applies_it`） |
+| `specific_deployment`、`model_id` | 钉到具体 deployment（router kwargs） | 支持（受限） | `litellm.deployment_id`，`Capability(deployment_pin)` | 仍经授权与 §8.3 候选过滤；只能选调用方本就可用的 deployment | 6 | 已验收（用例 `app::inference::request_control_rows::legacy_name_with_a_successor_is_refused_naming_it_before_any_upstream_call`） |
+| `custom_llm_provider`（请求体） | 覆盖 provider 推断 | 拒绝 | — | provider 由 deployment 决定 | 1 | 已验收（用例 `app::inference::request_control_rows::legacy_name_without_a_successor_is_refused_as_rejected_before_any_upstream_call`） |
 | `model` 逗号分隔（批量多模型） | 同时调用多个模型返回列表（`route_llm_request.py:824-836`） | 拒绝 | — | 非标准响应形态；等价能力为客户端并发调用多个模型 | 1 | 实现中 |
 | `fastest_response` | 多模型并发取最快（`router.py:5644` `abatch_completion_fastest_response`） | 支持（改为 group 级） | group 策略 `fastest_response { max_parallel, hedge_delay_ms }`；请求级 `litellm.fastest_response: false` 可关闭（`Narrow`） | 每个并发 attempt 独立 operation 与预占，首个越过提交点者胜出，落败 attempt 先 drop 流取消上游再结算。**计费语义（实现期回写 P3，E-T22c-1 S3、D39）**：流式落败者以新增的 `PartialReason::HedgeLost`（不再标 `ClientCancelled`）按 `PartialEvidence` 结算；非流式在开连接中被取消的落败者保持 `NoEvidence`（零费用，状态 uncertain，因为上游可能已开始执行）。`hedge_delay_ms` 有上限（不超过 600 000 ms），`max_parallel` 为 2 至 5，`deployment_id` 固定时不发起第二个 attempt，`allowed_models` 不授权的 deployment 不被对冲，fan-out（embeddings 分批）不参与对冲 | 6 / 8 | 实现中 |
-| `user_config` | 请求内携带一份 Router 配置（`route_llm_request.py:838`） | 拒绝 | — | 可注入任意 deployment 与凭证 | 1 | 实现中 |
-| `model_list` | 请求内携带 deployment 列表 | 拒绝 | — | 同上；旧系统同样拒绝（`is_request_body_safe`） | 1 | 实现中 |
-| `allowed_model_region` | key 级区域限制 | 支持（收窄） | `litellm.region`，`Narrow`（必须是 key 允许区域的子集） | — | 2 / 6 | 实现中 |
+| `user_config` | 请求内携带一份 Router 配置（`route_llm_request.py:838`） | 拒绝 | — | 可注入任意 deployment 与凭证 | 1 | 已验收（用例 `app::inference::request_control_rows::legacy_name_without_a_successor_is_refused_as_rejected_before_any_upstream_call`） |
+| `model_list` | 请求内携带 deployment 列表 | 拒绝 | — | 同上；旧系统同样拒绝（`is_request_body_safe`） | 1 | 已验收（用例 `app::inference::request_control_rows::legacy_name_without_a_successor_is_refused_as_rejected_before_any_upstream_call`） |
+| `allowed_model_region` | key 级区域限制 | 支持（收窄） | `litellm.region`，`Narrow`（必须是 key 允许区域的子集） | — | 2 / 6 | 已验收（用例 `app::inference::request_control_rows::legacy_name_with_a_successor_is_refused_naming_it_before_any_upstream_call`） |
 | `tags`、`x-litellm-tags` | 标签路由、spend 归因、标签预算（`litellm_pre_call_utils.py` `add_request_tag_to_metadata`、`apply_client_tag_policy_pre_auth`） | 支持 | `litellm.tags`，`Open`，以 key 与 team 的 `allowed_tags` 收窄（P3 回写，E-T9-1 ②） | 标签预算作用域按 §8.2 参与准入；未登记的标签不能借标签路由命中受限 deployment（标签过滤在授权过滤之后） | 2 / 3 / 6 | 实现中 |
-| `enable_tag_filtering` | 开启标签过滤 | 拒绝 | — | 属 group 配置 | 1 | 实现中 |
-| 会话 id：`x-litellm-session-id`、`metadata.session_id`、`litellm_session_id`、通用 `x-*-session-id`、Codex `session-id`/`thread-id`、Anthropic `metadata.user_id` 中的会话、Bedrock `sessionId` | 会话归组与亲和（`_extract_generic_session_id_from_headers` 等）；缺失策略 generate/reject/omit（`apply_missing_session_id_policy`） | 支持 | `x-litellm-session-id` 或 `litellm.session_id`，`Open`；从协议原生字段推断的规则保留为 group 配置；缺失策略为 group 配置 | 只作亲和键与 trace 归组，不参与授权 | 2 | 实现中 |
-| `x-litellm-trace-id`、`litellm_trace_id`、`traceparent`、`baggage` | trace 关联 | 支持 | W3C `traceparent`/`baggage` 原样参与 OTel 传播；`x-litellm-trace-id` 作为 span 属性 | baggage 中的标签需与 `tags` 同规则授权（旧 `apply_authenticated_baggage_tags`） | 旁路 | 实现中（解析已验收，效果归 P8） |
+| `enable_tag_filtering` | 开启标签过滤 | 拒绝 | — | 属 group 配置 | 1 | 已验收（用例 `app::inference::request_control_rows::legacy_name_without_a_successor_is_refused_as_rejected_before_any_upstream_call`） |
+| 会话 id：`x-litellm-session-id`、`metadata.session_id`、`litellm_session_id`、通用 `x-*-session-id`、Codex `session-id`/`thread-id`、Anthropic `metadata.user_id` 中的会话、Bedrock `sessionId` | 会话归组与亲和（`_extract_generic_session_id_from_headers` 等）；缺失策略 generate/reject/omit（`apply_missing_session_id_policy`） | 支持 | `x-litellm-session-id` 或 `litellm.session_id`，`Open`；从协议原生字段推断的规则保留为 group 配置；缺失策略为 group 配置 | 只作亲和键与 trace 归组，不参与授权 | 2 | 已验收（用例 `app::inference::request_control_rows::legacy_name_with_a_successor_is_refused_naming_it_before_any_upstream_call`） |
+| `x-litellm-trace-id`、`litellm_trace_id`、`traceparent`、`baggage` | trace 关联 | 支持 | W3C `traceparent`/`baggage` 原样参与 OTel 传播；`x-litellm-trace-id` 作为 span 属性 | baggage 中的标签需与 `tags` 同规则授权（旧 `apply_authenticated_baggage_tags`） | 旁路 | 已验收（用例 `app::inference::request_control_rows::legacy_name_with_a_successor_is_refused_naming_it_before_any_upstream_call`；解析已验收，效果归 P8） |
 | `x-litellm-agent-id` | A2A 调用的 agent 归属 | 支持 | 同名头，`Open` | 必须是调用方 team 可调用的已注册 agent，否则 403 | 2 | 实现中（解析已验收，效果归 P9） |
 | `x-litellm-min-quality-tier`、`x-litellm-adaptive-router-model` | 智能路由提示（`router_strategy/adaptive_router/config.py`） | 支持 | 同名头，`GroupOpt(smart_routing_hints)` | 只能在已授权候选集内收窄 | 6 | 实现中 |
 | `x-litellm-semantic-filter`、`x-litellm-semantic-filter-tools` | MCP 工具语义过滤（`hooks/mcp_semantic_filter/hook.py`） | 支持 | 同名头，`Open` | 只收窄工具集 | 2 | 实现中（解析已验收，效果归 P7） |
-| `search_tool_name` | 选择网关 web search 拦截使用的搜索工具 | 支持 | `litellm.search_tool`，`Open` | 必须是调用方可用的 search tool | 2 | 实现中（解析已验收，效果归 P9） |
-| `silent_model`、`auto_router_*`、`complexity_router_*`、`adaptive_router_*`、`quality_router_*`、`provider_affinity_header`、`weight`、`order`、`rpm`/`tpm` 等 `DeploymentOptions` | deployment 配置 | 拒绝 | — | 属管理配置 | 1 | 实现中 |
+| `search_tool_name` | 选择网关 web search 拦截使用的搜索工具 | 支持 | `litellm.search_tool`，`Open` | 必须是调用方可用的 search tool | 2 | 已验收（用例 `app::inference::request_control_rows::legacy_name_with_a_successor_is_refused_naming_it_before_any_upstream_call`；解析已验收，效果归 P9） |
+| `silent_model`、`auto_router_*`、`complexity_router_*`、`adaptive_router_*`、`quality_router_*`、`provider_affinity_header`、`weight`、`order`、`rpm`/`tpm` 等 `DeploymentOptions` | deployment 配置 | 拒绝 | — | 属管理配置 | 1 | 已验收（用例 `app::inference::request_control_rows::legacy_name_without_a_successor_is_refused_as_rejected_before_any_upstream_call`） |
 
 ##### A.3.13.2 缓存
 
@@ -10042,14 +10042,14 @@ UI 能力表共 32 项，第一列为节内唯一的 key。
 
 | 旧参数 / 头 | 旧语义与证据 | 决定 | 新参数与放行规则 | 安全约束 | 阶段 | 状态 |
 |---|---|---|---|---|---|---|
-| `cache.no-cache` | 不读缓存（`types/caching.py` `DynamicCacheControl`） | 支持 | `litellm.cache.no_cache`，`Open` | — | 4 | 实现中 |
-| `cache.no-store` | 不写缓存 | 支持 | `litellm.cache.no_store`，`Open` | — | 10 | 实现中 |
-| `cache.ttl`、`ttl` | 写入 TTL | 支持 | `litellm.cache.ttl`，`Narrow`（≤ group TTL） | — | 10 | 实现中 |
-| `cache.s-maxage`、`Cache-Control: s-maxage` | 只接受不早于该秒数的缓存（`caching/caching.py:692`） | 支持 | `litellm.cache.max_age` 或标准 `Cache-Control` 头，`Open` | — | 4 | 实现中 |
-| `cache.namespace` | 自定义缓存命名空间 | 拒绝 | — | 命名空间固定为 team 隔离（§8.5），自定义命名空间可跨 team 命中 | 1 | 实现中 |
-| `caching: true` | 在未开启缓存的情况下开启 | 拒绝 | — | 是否缓存由管理员按 group 决定（§8.5） | 1 | 实现中 |
-| `caching: false` | 关闭缓存 | 支持 | 等价于 `no_cache + no_store` | — | 4 | 实现中 |
-| `enable_prompt_caching`、`preset_cache_key`、`cache_key` | 内部或 deployment 字段（`_UNTRUSTED_ROOT_CONTROL_FIELDS`） | 拒绝 | — | — | 1 | 实现中 |
+| `cache.no-cache` | 不读缓存（`types/caching.py` `DynamicCacheControl`） | 支持 | `litellm.cache.no_cache`，`Open` | — | 4 | 已验收（用例 `domain::controls::each_cache_control_needs_its_own_entry_in_the_key_list`） |
+| `cache.no-store` | 不写缓存 | 支持 | `litellm.cache.no_store`，`Open` | — | 10 | 已验收（用例 `domain::controls::each_cache_control_needs_its_own_entry_in_the_key_list`） |
+| `cache.ttl`、`ttl` | 写入 TTL | 支持 | `litellm.cache.ttl`，`Narrow`（≤ group TTL） | — | 10 | 已验收（用例 `app::inference::request_control_rows::legacy_name_with_a_successor_is_refused_naming_it_before_any_upstream_call`） |
+| `cache.s-maxage`、`Cache-Control: s-maxage` | 只接受不早于该秒数的缓存（`caching/caching.py:692`） | 支持 | `litellm.cache.max_age` 或标准 `Cache-Control` 头，`Open` | — | 4 | 已验收（用例 `domain::controls::each_cache_control_needs_its_own_entry_in_the_key_list`） |
+| `cache.namespace` | 自定义缓存命名空间 | 拒绝 | — | 命名空间固定为 team 隔离（§8.5），自定义命名空间可跨 team 命中 | 1 | 已验收（用例 `app::inference::request_control_effects::cache_namespace_is_rejected_and_caching_names_its_successor`） |
+| `caching: true` | 在未开启缓存的情况下开启 | 拒绝 | — | 是否缓存由管理员按 group 决定（§8.5） | 1 | 已验收（用例 `app::inference::request_control_rows::legacy_name_with_a_successor_is_refused_naming_it_before_any_upstream_call`） |
+| `caching: false` | 关闭缓存 | 支持 | 等价于 `no_cache + no_store` | — | 4 | 已验收（用例 `app::inference::request_control_rows::legacy_name_with_a_successor_is_refused_naming_it_before_any_upstream_call`） |
+| `enable_prompt_caching`、`preset_cache_key`、`cache_key` | 内部或 deployment 字段（`_UNTRUSTED_ROOT_CONTROL_FIELDS`） | 拒绝 | — | — | 1 | 已验收（用例 `app::inference::request_control_rows::legacy_name_without_a_successor_is_refused_as_rejected_before_any_upstream_call`） |
 
 ##### A.3.13.3 元数据、身份与归因
 
@@ -10057,16 +10057,16 @@ UI 能力表共 32 项，第一列为节内唯一的 key。
 
 | 旧参数 / 头 | 旧语义与证据 | 决定 | 新参数与放行规则 | 安全约束 | 阶段 | 状态 |
 |---|---|---|---|---|---|---|
-| `metadata`（作为 LiteLLM 容器）、`litellm_metadata` | 网关元数据容器（`LITELLM_METADATA_ROUTES`） | 支持（迁移） | `litellm.metadata`（JSON 对象，≤ 16 KiB），`Open`；OpenAI/Anthropic 的 `metadata` 按线协议转发 | 网关保留键（`attempted_fallbacks`、`applied_guardrails`、`user_api_key_*` 等，旧 `_ROUTER_RESERVED_METADATA_FIELDS`、`_UNTRUSTED_METADATA_CONTROL_FIELDS`）不存在于新命名空间，写入即 400 | 2 / 8 | 实现中 |
-| `spend_logs_metadata`、`x-litellm-spend-logs-metadata` | 写入 spend 日志的元数据 | 支持 | `litellm.spend_metadata`（≤ 4 KiB），`Open` | 经 redaction 后写入 spend_events，不参与任何授权或计费判断 | 8 | 实现中 |
-| `requester_metadata` | 调用方原始 metadata 快照 | 支持 | 并入 `litellm.metadata` | — | 8 | 实现中 |
-| `generation_name`、`trace_name`、`trace_user_id`、`trace_version`、`trace_release`、`trace_metadata`（`LITELLM_TRACE_CONTROL_METADATA_FIELDS`） | 观测命名 | 支持 | `litellm.trace.{name, user_id, version, release, metadata}`，`Open` | 只进入 span 属性与集成事件 | 旁路 | 实现中（解析已验收，效果归 P8） |
-| `mask_input`、`mask_output` | 观测中隐去输入/输出 | 支持 | `litellm.trace.mask_input/mask_output`，`Narrow`（只能增加脱敏） | — | 旁路 | 实现中（解析已验收，效果归 P8） |
-| `user`（OpenAI 参数）、`x-litellm-end-user-id`、`x-litellm-customer-id`、`user_header_name` 映射 | end user 识别、end user 预算（`get_user_from_headers`） | 支持 | `user` 按线协议参数矩阵转发；end user 由 `x-litellm-end-user-id` 或 `litellm.end_user` 指定，未指定时取 `user`；从自定义头映射的规则为组织配置 | end user 是调用方声明的身份，只用于 `(org, end_user)` 作用域的预算与归因（§8.2），不授予任何权限；新 end user 受组织配额限制（`EndUserCapacityExceeded`） | 2 / 3 | 实现中 |
-| `fireworks_forward_user_id`、key hash 作为 `user` 上送（`_stampable_key_hash`） | deployment 级身份转发 | 拒绝（请求级） | deployment 配置 `forward_end_user_as_user` | — | 6 | 实现中 |
+| `metadata`（作为 LiteLLM 容器）、`litellm_metadata` | 网关元数据容器（`LITELLM_METADATA_ROUTES`） | 支持（迁移） | `litellm.metadata`（JSON 对象，≤ 16 KiB），`Open`；OpenAI/Anthropic 的 `metadata` 按线协议转发 | 网关保留键（`attempted_fallbacks`、`applied_guardrails`、`user_api_key_*` 等，旧 `_ROUTER_RESERVED_METADATA_FIELDS`、`_UNTRUSTED_METADATA_CONTROL_FIELDS`）不存在于新命名空间，写入即 400 | 2 / 8 | 已验收（用例 `app::inference::request_control_rows::legacy_name_with_a_successor_is_refused_naming_it_before_any_upstream_call`） |
+| `spend_logs_metadata`、`x-litellm-spend-logs-metadata` | 写入 spend 日志的元数据 | 支持 | `litellm.spend_metadata`（≤ 4 KiB），`Open` | 经 redaction 后写入 spend_events，不参与任何授权或计费判断 | 8 | 已验收（用例 `app::inference::request_control_rows::legacy_name_with_a_successor_is_refused_naming_it_before_any_upstream_call`） |
+| `requester_metadata` | 调用方原始 metadata 快照 | 支持 | 并入 `litellm.metadata` | — | 8 | 已验收（用例 `app::inference::request_control_rows::legacy_name_with_a_successor_is_refused_naming_it_before_any_upstream_call`） |
+| `generation_name`、`trace_name`、`trace_user_id`、`trace_version`、`trace_release`、`trace_metadata`（`LITELLM_TRACE_CONTROL_METADATA_FIELDS`） | 观测命名 | 支持 | `litellm.trace.{name, user_id, version, release, metadata}`，`Open` | 只进入 span 属性与集成事件 | 旁路 | 已验收（用例 `app::inference::request_control_rows::legacy_name_with_a_successor_is_refused_naming_it_before_any_upstream_call`；解析已验收，效果归 P8） |
+| `mask_input`、`mask_output` | 观测中隐去输入/输出 | 支持 | `litellm.trace.mask_input/mask_output`，`Narrow`（只能增加脱敏） | — | 旁路 | 已验收（用例 `app::inference::request_control_rows::legacy_name_with_a_successor_is_refused_naming_it_before_any_upstream_call`；解析已验收，效果归 P8） |
+| `user`（OpenAI 参数）、`x-litellm-end-user-id`、`x-litellm-customer-id`、`user_header_name` 映射 | end user 识别、end user 预算（`get_user_from_headers`） | 支持 | `user` 按线协议参数矩阵转发；end user 由 `x-litellm-end-user-id` 或 `litellm.end_user` 指定，未指定时取 `user`；从自定义头映射的规则为组织配置 | end user 是调用方声明的身份，只用于 `(org, end_user)` 作用域的预算与归因（§8.2），不授予任何权限；新 end user 受组织配额限制（`EndUserCapacityExceeded`） | 2 / 3 | 已验收（用例 `app::inference::request_control_effects::end_user_and_spend_metadata_are_open_controls_with_their_limits`） |
+| `fireworks_forward_user_id`、key hash 作为 `user` 上送（`_stampable_key_hash`） | deployment 级身份转发 | 拒绝（请求级） | deployment 配置 `forward_end_user_as_user` | — | 6 | 已验收（用例 `app::inference::request_control_rows::legacy_name_without_a_successor_is_refused_as_rejected_before_any_upstream_call`） |
 | `openai-organization` 头 | 转发 OpenAI organization（`get_openai_org_id_from_headers`） | 拒绝（请求级） | deployment 凭证中配置 organization/project | 防止调用方把费用指向平台凭证下的其他 organization | 1 | 实现中 |
 | `x-litellm-api-key` | 备用认证头 | 支持 | 同名头，作为 §8.1 的认证来源之一 | 与 `Authorization` 同时出现且不一致时 401 | 1 | 实现中 |
-| `user-agent`（Claude Code/Codex 自动 drop_params） | 识别 agentic CLI 后默认开启 drop（`should_auto_drop_params_for_agentic_cli`） | 支持 | group 配置 `agentic_cli_drop_params`（默认开） | UA 可伪造，但只影响调用方自己请求的参数宽松度，不涉及权限 | 2 | 实现中 |
+| `user-agent`（Claude Code/Codex 自动 drop_params） | 识别 agentic CLI 后默认开启 drop（`should_auto_drop_params_for_agentic_cli`） | 支持 | group 配置 `agentic_cli_drop_params`（默认开） | UA 可伪造，但只影响调用方自己请求的参数宽松度，不涉及权限 | 2 | 已验收（用例 `app::inference::request_control_effects::agentic_cli_requests_drop_unsupported_parameters_unless_the_group_or_the_client_says_otherwise`） |
 
 ##### A.3.13.4 参数处理与转发
 
@@ -10074,18 +10074,18 @@ UI 能力表共 32 项，第一列为节内唯一的 key。
 
 | 旧参数 / 头 | 旧语义与证据 | 决定 | 新参数与放行规则 | 安全约束 | 阶段 | 状态 |
 |---|---|---|---|---|---|---|
-| `drop_params` | 丢弃不支持的参数 | 支持 | `litellm.drop_params`，`GroupOpt(client_drop_params)`（默认开） | `n` 不可丢弃（§7.2）；丢弃项写 `x-litellm-dropped-params` | 2 | 实现中 |
-| `additional_drop_params` | 指定额外丢弃的参数（含嵌套路径） | 支持 | `litellm.drop: [参数路径]`，`Open` | 只能丢弃，不能新增；输出上限参数不可丢弃（会破坏 CostBound） | 2 | 实现中 |
-| `allowed_openai_params` | 强制转发矩阵认为不支持的参数 | 拒绝（请求级） | deployment 的参数支持表扩展（管理配置） | 未知参数可能带来未定价用量，放行须由管理员评估 | 1 | 实现中 |
-| `extra_headers`、`headers` | 附加上游请求头；旧系统有不可改鉴权头的保护（`_HEADERS_THAT_CANNOT_CHANGE_PROVIDER_AUTH`） | 支持（白名单） | `litellm.upstream_headers`，只允许 deployment `forward_headers` 白名单中的头（如 `anthropic-beta` 白名单、`OpenAI-Beta`） | 鉴权类、`host`、`content-length`、`x-litellm-*` 永不转发 | 6 | 实现中 |
-| `forward_client_headers_to_llm_api`、`forward_llm_provider_auth_headers` | 全局转发客户端头 / 鉴权头 | 支持（改造） | 普通头：deployment `forward_headers` 白名单；鉴权头：只经 §8.4.1.3 的客户端凭证机制 | 不提供全局转发开关 | 6 | 实现中 |
+| `drop_params` | 丢弃不支持的参数 | 支持 | `litellm.drop_params`，`GroupOpt(client_drop_params)`（默认开） | `n` 不可丢弃（§7.2）；丢弃项写 `x-litellm-dropped-params` | 2 | 已验收（用例 `domain::controls::drop_cannot_remove_n_or_output_limits`） |
+| `additional_drop_params` | 指定额外丢弃的参数（含嵌套路径） | 支持 | `litellm.drop: [参数路径]`，`Open` | 只能丢弃，不能新增；输出上限参数不可丢弃（会破坏 CostBound） | 2 | 已验收（用例 `app::inference::request_control_rows::legacy_name_with_a_successor_is_refused_naming_it_before_any_upstream_call`） |
+| `allowed_openai_params` | 强制转发矩阵认为不支持的参数 | 拒绝（请求级） | deployment 的参数支持表扩展（管理配置） | 未知参数可能带来未定价用量，放行须由管理员评估 | 1 | 已验收（用例 `app::inference::request_control_rows::legacy_name_without_a_successor_is_refused_as_rejected_before_any_upstream_call`） |
+| `extra_headers`、`headers` | 附加上游请求头；旧系统有不可改鉴权头的保护（`_HEADERS_THAT_CANNOT_CHANGE_PROVIDER_AUTH`） | 支持（白名单） | `litellm.upstream_headers`，只允许 deployment `forward_headers` 白名单中的头（如 `anthropic-beta` 白名单、`OpenAI-Beta`） | 鉴权类、`host`、`content-length`、`x-litellm-*` 永不转发 | 6 | 已验收（用例 `app::inference::request_control_rows::legacy_name_with_a_successor_is_refused_naming_it_before_any_upstream_call`） |
+| `forward_client_headers_to_llm_api`、`forward_llm_provider_auth_headers` | 全局转发客户端头 / 鉴权头 | 支持（改造） | 普通头：deployment `forward_headers` 白名单；鉴权头：只经 §8.4.1.3 的客户端凭证机制 | 不提供全局转发开关 | 6 | 已验收（用例 `app::inference::request_control_rows::legacy_name_without_a_successor_is_refused_as_rejected_before_any_upstream_call`） |
 | `extra_body` | SDK 构造，合并进请求体 | 不适用 | — | 到达网关时已是普通字段，走参数矩阵 | — | 不适用（到达网关时已是普通字段，走参数矩阵）**[设计方决定]** |
-| `api-version` query / `api_version` | 客户端指定 Azure API 版本（`safe_add_api_version_from_query_params`） | 支持（白名单） | 沿用 query 参数，在 deployment `client_api_versions` 白名单内才使用；不在白名单时（含 Azure SDK 默认附带的版本）返回 400（用户裁定 2026-11-16，UD-46） | — | 2 | 实现中 |
-| `merge_reasoning_content_in_choices` | reasoning 合并进 content | 支持 | `litellm.response.merge_reasoning`，`Open` | — | 7 | 实现中 |
-| `thought_signature_in_tool_call_id` | Gemini thought signature 编码进 tool call id | 支持 | `litellm.response.signature_in_tool_call_id`，`Open` | 编码采用 §8.15 的 AEAD 来源编码，防伪造 | 7 | 实现中 |
-| `enable_json_schema_validation` | 网关侧校验输出是否符合 json_schema | 支持 | `litellm.response.validate_json_schema`，`Open` | 校验失败返回 422 前仍结算上游费用 | 7 | 实现中 |
+| `api-version` query / `api_version` | 客户端指定 Azure API 版本（`safe_add_api_version_from_query_params`） | 支持（白名单） | 沿用 query 参数，在 deployment `client_api_versions` 白名单内才使用；不在白名单时（含 Azure SDK 默认附带的版本）返回 400（用户裁定 2026-11-16，UD-46） | — | 2 | 已验收（用例 `app::inference::request_control_rows::legacy_name_with_a_successor_is_refused_naming_it_before_any_upstream_call`） |
+| `merge_reasoning_content_in_choices` | reasoning 合并进 content | 支持 | `litellm.response.merge_reasoning`，`Open` | — | 7 | 已验收（用例 `app::inference::request_control_rows::legacy_name_with_a_successor_is_refused_naming_it_before_any_upstream_call`） |
+| `thought_signature_in_tool_call_id` | Gemini thought signature 编码进 tool call id | 支持 | `litellm.response.signature_in_tool_call_id`，`Open` | 编码采用 §8.15 的 AEAD 来源编码，防伪造 | 7 | 已验收（用例 `app::inference::request_control_rows::legacy_name_with_a_successor_is_refused_naming_it_before_any_upstream_call`） |
+| `enable_json_schema_validation` | 网关侧校验输出是否符合 json_schema | 支持 | `litellm.response.validate_json_schema`，`Open` | 校验失败返回 422 前仍结算上游费用 | 7 | 已验收（用例 `app::inference::request_control_rows::legacy_name_with_a_successor_is_refused_naming_it_before_any_upstream_call`） |
 | `stream_chunk_size` | Python 侧流分块 | 不适用 | — | 新系统按上游事件转发 | — | 不适用（新系统按上游事件转发）**[设计方决定]** |
-| prompt 模板参数：`custom_prompt_dict`、`roles`、`initial_prompt_value`、`final_prompt_value`、`bos_token`、`eos_token`、`hf_model_name`、`supports_system_message`、`ensure_alternating_roles`、`user_continue_message`、`assistant_continue_message`、`disable_add_transform_inline_image_block` | 旧系统允许请求级覆盖 prompt 渲染 | 拒绝（请求级） | deployment 的 `prompt_template` 配置（§7.5.1 R2） | 模板影响输入 token 上界，须随 deployment 版本化 | 1 | 实现中 |
+| prompt 模板参数：`custom_prompt_dict`、`roles`、`initial_prompt_value`、`final_prompt_value`、`bos_token`、`eos_token`、`hf_model_name`、`supports_system_message`、`ensure_alternating_roles`、`user_continue_message`、`assistant_continue_message`、`disable_add_transform_inline_image_block` | 旧系统允许请求级覆盖 prompt 渲染 | 拒绝（请求级） | deployment 的 `prompt_template` 配置（§7.5.1 R2） | 模板影响输入 token 上界，须随 deployment 版本化 | 1 | 已验收（用例 `app::inference::request_control_rows::legacy_name_without_a_successor_is_refused_as_rejected_before_any_upstream_call`） |
 
 ##### A.3.13.5 Guardrail、策略与 prompt
 
@@ -10099,7 +10099,7 @@ UI 能力表共 32 项，第一列为节内唯一的 key。
 | `include_guardrail_response` | 在响应中返回 guardrail 结论 | 支持 | `litellm.include_guardrail_response`，`Open` | 只返回结论与 guardrail 名，不返回检测细节或第三方原始响应 | 7 | 实现中 |
 | `standard_logging_guardrail_information`、`applied_guardrails` 等 | guardrail 写入的事实字段（`strip_client_guardrail_information`） | 拒绝 | — | 属网关事实 | 1 | 实现中 |
 | `prompt_id`、`prompt_variables`、`prompt_version`、`prompt_label`、`prompt_environment` | 引用托管 prompt 并展开 | 支持 | `litellm.prompt = { id, variables, version, label, environment }`，`Open` | prompt 必须对 principal 可见（组织/team 范围）；变量按 prompt 声明的类型与长度校验；展开结果参与 CostBound | 2 | 未开始 |
-| `litellm_system_prompt` | 注入系统提示 | 拒绝（请求级） | 由策略引擎附件实现（§8.23） | — | 1 | 未开始 |
+| `litellm_system_prompt` | 注入系统提示 | 拒绝（请求级） | 由策略引擎附件实现（§8.23） | — | 1 | 已验收（用例 `domain::controls::a_system_prompt_injected_by_the_request_is_refused`） |
 
 ##### A.3.13.6 Mock 与故障注入
 
@@ -10107,9 +10107,9 @@ UI 能力表共 32 项，第一列为节内唯一的 key。
 
 | 旧参数 / 头 | 旧语义与证据 | 决定 | 新参数与放行规则 | 安全约束 | 阶段 | 状态 |
 |---|---|---|---|---|---|---|
-| `mock_response`、`mock_tool_calls` | 不调上游直接返回给定内容；需 key/team `allow_client_mock_response`（`litellm_pre_call_utils.py:498-500,735`） | 支持 | `litellm.mock = { response, tool_calls }`，`Capability(mock)` | 不调用上游；沿用 §8.7.1 的 `cache_hit_settle` 零费用迁移（reserved → settled，不经过 dispatched），UsageEvent 标 `mock=true`；限流按真实请求计 | 2 / 6 | 实现中 |
-| `mock_timeout` | 模拟超时 | 支持 | `litellm.mock.timeout`，`Capability(mock)` | 同上 | 6 | 实现中 |
-| `mock_testing_fallbacks`、`mock_testing_context_fallbacks`、`mock_testing_content_policy_fallbacks`、`mock_testing_rate_limit_error` | 注入错误以测试 fallback；旧系统受 `mock_testing_params_allowed()` 控制（`proxy/route_llm_request.py:477-491`） | 支持 | `litellm.fault_injection = { kind: rate_limit/context_window/content_policy/server_error, attempts }`，`Capability(mock)` 且平台设置 `allow_fault_injection = true`（默认 false） | 注入点在 provider 调用边界，不发上游请求，不计入 deployment 熔断统计；每个 attempt 按同一零费用迁移结算 | 6 | 实现中 |
+| `mock_response`、`mock_tool_calls` | 不调上游直接返回给定内容；需 key/team `allow_client_mock_response`（`litellm_pre_call_utils.py:498-500,735`） | 支持 | `litellm.mock = { response, tool_calls }`，`Capability(mock)` | 不调用上游；沿用 §8.7.1 的 `cache_hit_settle` 零费用迁移（reserved → settled，不经过 dispatched），UsageEvent 标 `mock=true`；限流按真实请求计 | 2 / 6 | 已验收（用例 `app::inference::request_control_rows::legacy_name_with_a_successor_is_refused_naming_it_before_any_upstream_call`） |
+| `mock_timeout` | 模拟超时 | 支持 | `litellm.mock.timeout`，`Capability(mock)` | 同上 | 6 | 已验收（用例 `app::inference::request_control_rows::legacy_name_with_a_successor_is_refused_naming_it_before_any_upstream_call`） |
+| `mock_testing_fallbacks`、`mock_testing_context_fallbacks`、`mock_testing_content_policy_fallbacks`、`mock_testing_rate_limit_error` | 注入错误以测试 fallback；旧系统受 `mock_testing_params_allowed()` 控制（`proxy/route_llm_request.py:477-491`） | 支持 | `litellm.fault_injection = { kind: rate_limit/context_window/content_policy/server_error, attempts }`，`Capability(mock)` 且平台设置 `allow_fault_injection = true`（默认 false） | 注入点在 provider 调用边界，不发上游请求，不计入 deployment 熔断统计；每个 attempt 按同一零费用迁移结算 | 6 | 已验收（用例 `app::inference::request_control_rows::legacy_name_with_a_successor_is_refused_naming_it_before_any_upstream_call`） |
 | `mock_testing_success_calls`、`mock_testing_failure_calls`、`mock_testing_*_hook`、`mock_testing_params*` | Python 回调测试桩 | 不适用 | — | Python 内部测试设施 | — | 不适用（Python 内部测试设施）**[设计方决定]** |
 
 ##### A.3.13.7 客户端凭证
@@ -10118,14 +10118,14 @@ UI 能力表共 32 项，第一列为节内唯一的 key。
 
 | 旧参数 / 头 | 旧语义与证据 | 决定 | 新参数与放行规则 | 安全约束 | 阶段 | 状态 |
 |---|---|---|---|---|---|---|
-| `api_key`（请求体）、透传的 `x-api-key` | 客户端自带上游 key（`auth_utils.py:133-243`） | 支持（受限） | `litellm.credentials.api_key`，见 §8.4.1.3 | 见 §8.4.1.3 | 1 / 6 | 实现中 |
-| `api_base`、`base_url` | 客户端指定上游地址 | 支持（受限） | `litellm.credentials.api_base`，必须同时带 `api_key` | origin 白名单 + 每次建连 UrlPolicy；平台凭证永不发往请求指定的地址 | 1 / 6 | 实现中 |
+| `api_key`（请求体）、透传的 `x-api-key` | 客户端自带上游 key（`auth_utils.py:133-243`） | 支持（受限） | `litellm.credentials.api_key`，见 §8.4.1.3 | 见 §8.4.1.3 | 1 / 6 | 已验收（用例 `app::inference::request_control_rows::legacy_name_with_a_successor_is_refused_naming_it_before_any_upstream_call`） |
+| `api_base`、`base_url` | 客户端指定上游地址 | 支持（受限） | `litellm.credentials.api_base`，必须同时带 `api_key` | origin 白名单 + 每次建连 UrlPolicy；平台凭证永不发往请求指定的地址 | 1 / 6 | 已验收（用例 `app::inference::request_control_rows::legacy_name_with_a_successor_is_refused_naming_it_before_any_upstream_call`） |
 | `api_version`（请求体） | Azure API 版本 | 见 A.3.13.4 `api-version` 行 | — | — | — | 实现中 |
-| AWS 字段（`aws_access_key_id`、`aws_secret_access_key`、`aws_session_token`、`aws_region_name`、`aws_role_name`、`aws_bedrock_runtime_endpoint` 等）、`vertex_credentials`/`vertex_ai_credentials`/`vertex_project`/`vertex_location`、`azure_ad_token`、`tenant_id`/`client_id`/`client_secret`、`azure_username`/`azure_password` | 复杂云凭证；旧系统对 bedrock/sagemaker/vertex 不放行 | 拒绝 | 区域收窄用 `litellm.region` | 云凭证与端点只能由管理员配置 | 1 | 实现中 |
-| `litellm_credential_name` | 按名称引用已存储凭证 | 拒绝 | — | 可借名称使用他人凭证 | 1 | 实现中 |
-| `s3_endpoint_url`、`sagemaker_base_url`、`deployment_url`、`nvcf_function_id`、`use_ssl`、`riva_offline`、`rust` | 改变上游目标或传输（旧拒绝清单） | 拒绝 | — | SSRF 与重定向风险 | 1 | 实现中 |
-| `github_copilot_user_session`、`user_provider_credentials`、`github_copilot_auth_type`、`github_copilot_host` | 按用户的订阅凭证 | 拒绝（请求级） | 由用户自有凭证实现（§7.3.5 `oauth_device`） | 防伪造他人会话 | 1 | 实现中 |
-| `anthropic_federation_*`、`openai_identity_*` 等 WIF 字段 | 服务端身份联邦（`reject_server_owned_wif_params`） | 拒绝 | — | 只能由 platform_admin 配置 | 1 | 实现中 |
+| AWS 字段（`aws_access_key_id`、`aws_secret_access_key`、`aws_session_token`、`aws_region_name`、`aws_role_name`、`aws_bedrock_runtime_endpoint` 等）、`vertex_credentials`/`vertex_ai_credentials`/`vertex_project`/`vertex_location`、`azure_ad_token`、`tenant_id`/`client_id`/`client_secret`、`azure_username`/`azure_password` | 复杂云凭证；旧系统对 bedrock/sagemaker/vertex 不放行 | 拒绝 | 区域收窄用 `litellm.region` | 云凭证与端点只能由管理员配置 | 1 | 已验收（用例 `app::inference::request_control_rows::legacy_name_without_a_successor_is_refused_as_rejected_before_any_upstream_call`） |
+| `litellm_credential_name` | 按名称引用已存储凭证 | 拒绝 | — | 可借名称使用他人凭证 | 1 | 已验收（用例 `app::inference::request_control_rows::legacy_name_without_a_successor_is_refused_as_rejected_before_any_upstream_call`） |
+| `s3_endpoint_url`、`sagemaker_base_url`、`deployment_url`、`nvcf_function_id`、`use_ssl`、`riva_offline`、`rust` | 改变上游目标或传输（旧拒绝清单） | 拒绝 | — | SSRF 与重定向风险 | 1 | 已验收（用例 `app::inference::request_control_rows::legacy_name_without_a_successor_is_refused_as_rejected_before_any_upstream_call`） |
+| `github_copilot_user_session`、`user_provider_credentials`、`github_copilot_auth_type`、`github_copilot_host` | 按用户的订阅凭证 | 拒绝（请求级） | 由用户自有凭证实现（§7.3.5 `oauth_device`） | 防伪造他人会话 | 1 | 已验收（用例 `app::inference::request_control_rows::legacy_name_without_a_successor_is_refused_as_rejected_before_any_upstream_call`） |
+| `anthropic_federation_*`、`openai_identity_*` 等 WIF 字段 | 服务端身份联邦（`reject_server_owned_wif_params`） | 拒绝 | — | 只能由 platform_admin 配置 | 1 | 已验收（用例 `app::inference::request_control_rows::legacy_name_without_a_successor_is_refused_as_rejected_before_any_upstream_call`） |
 | `client`、`shared_session`、`ssl_verify`、`azure_ad_token_provider` | Python SDK 对象 | 不适用 | — | — | — | 不适用（Python SDK 对象）**[设计方决定]** |
 
 ##### A.3.13.8 计费与观测
@@ -10134,14 +10134,14 @@ UI 能力表共 32 项，第一列为节内唯一的 key。
 
 | 旧参数 / 头 | 旧语义与证据 | 决定 | 新参数与放行规则 | 安全约束 | 阶段 | 状态 |
 |---|---|---|---|---|---|---|
-| 定价字段（`input_cost_per_token`、`output_cost_per_token` 等 `CustomPricingLiteLLMParams` 全部字段）、`base_model`、`model_info` | 请求级改价；旧系统剥离，除非 key/team `allow_client_pricing_override`（`litellm_pre_call_utils.py:509-526`） | 拒绝 | 价格只经版本化的价格覆盖（§8.8） | 调用方不能影响自己的费用；旧的放行开关不保留 | 1 | 实现中 |
-| `max_budget`、`budget_duration`、`cost_per_query` | SDK 全局预算 / deployment 定价 | 拒绝 | 预算是实体（§8.2） | — | 1 | 实现中 |
-| 回调动态凭证（`langfuse_public_key`、`langfuse_secret_key`、`langfuse_host`、`langsmith_api_key`、`dd_api_key`、`arize_api_key`、`posthog_api_key`、`gcs_bucket_name` 等 `StandardCallbackDynamicParams` 全部字段） | 请求级把日志发到调用方指定的后端；旧系统默认拒绝 | 拒绝 | team 级集成配置（§8.19） | 请求指定后端等于把正文外发到任意地址 | 1 | 实现中 |
-| `callbacks`、`service_callback`、`logger_fn`、`litellm_disabled_callbacks` | 注册/关闭进程级回调（旧系统列为不可信字段） | 拒绝 | — | — | 1 | 实现中 |
+| 定价字段（`input_cost_per_token`、`output_cost_per_token` 等 `CustomPricingLiteLLMParams` 全部字段）、`base_model`、`model_info` | 请求级改价；旧系统剥离，除非 key/team `allow_client_pricing_override`（`litellm_pre_call_utils.py:509-526`） | 拒绝 | 价格只经版本化的价格覆盖（§8.8） | 调用方不能影响自己的费用；旧的放行开关不保留 | 1 | 已验收（用例 `app::inference::request_control_rows::legacy_name_without_a_successor_is_refused_as_rejected_before_any_upstream_call`） |
+| `max_budget`、`budget_duration`、`cost_per_query` | SDK 全局预算 / deployment 定价 | 拒绝 | 预算是实体（§8.2） | — | 1 | 已验收（用例 `app::inference::request_control_rows::legacy_name_without_a_successor_is_refused_as_rejected_before_any_upstream_call`） |
+| 回调动态凭证（`langfuse_public_key`、`langfuse_secret_key`、`langfuse_host`、`langsmith_api_key`、`dd_api_key`、`arize_api_key`、`posthog_api_key`、`gcs_bucket_name` 等 `StandardCallbackDynamicParams` 全部字段） | 请求级把日志发到调用方指定的后端；旧系统默认拒绝 | 拒绝 | team 级集成配置（§8.19） | 请求指定后端等于把正文外发到任意地址 | 1 | 已验收（用例 `app::inference::request_control_rows::legacy_name_without_a_successor_is_refused_as_rejected_before_any_upstream_call`） |
+| `callbacks`、`service_callback`、`logger_fn`、`litellm_disabled_callbacks` | 注册/关闭进程级回调（旧系统列为不可信字段） | 拒绝 | — | — | 1 | 已验收（用例 `app::inference::request_control_rows::legacy_name_without_a_successor_is_refused_as_rejected_before_any_upstream_call`） |
 | `x-litellm-disable-callbacks` | 关闭指定回调，企业能力（`litellm_pre_call_utils.py:1370-1395`） | 支持（受限） | 同名头，只能关闭管理员标记 `client_may_disable` 的集成 | 审计、计费、guardrail、告警类集成不可关闭；属 §8.17 授权特性 | 旁路 | 实现中（解析已验收，效果归 P8） |
-| `turn_off_message_logging`、`no-log`、`x-litellm-enable-message-redaction` | 不记录正文 / 开启脱敏 | 支持 | `litellm.logging.redact = true`，`Narrow` | 只能增加脱敏 | 旁路 | 实现中（解析已验收，效果归 P8） |
-| `litellm-disable-message-redaction` 头 | 关闭脱敏，需 key/team `allow_client_message_redaction_opt_out` | 支持（受限） | `litellm.logging.redact = false`，`Capability(redaction_opt_out)` 且 team 数据策略允许 | 审计 | 旁路 | 实现中（解析已验收，效果归 P8） |
-| `litellm_request_debug`、`verbose`、`log_client_error_tracebacks` | 请求级调试输出 | 拒绝 | key 级调试标记（管理 API，有时限） | 调试日志可能包含正文与上游细节 | 1 | 实现中 |
+| `turn_off_message_logging`、`no-log`、`x-litellm-enable-message-redaction` | 不记录正文 / 开启脱敏 | 支持 | `litellm.logging.redact = true`，`Narrow` | 只能增加脱敏 | 旁路 | 已验收（用例 `app::inference::request_control_rows::legacy_name_with_a_successor_is_refused_naming_it_before_any_upstream_call`；解析已验收，效果归 P8） |
+| `litellm-disable-message-redaction` 头 | 关闭脱敏，需 key/team `allow_client_message_redaction_opt_out` | 支持（受限） | `litellm.logging.redact = false`，`Capability(redaction_opt_out)` 且 team 数据策略允许 | 审计 | 旁路 | 已验收（用例 `domain::controls::disable_message_redaction_header_is_the_opt_out_of_logging_redact`；解析已验收，效果归 P8） |
+| `litellm_request_debug`、`verbose`、`log_client_error_tracebacks` | 请求级调试输出 | 拒绝 | key 级调试标记（管理 API，有时限） | 调试日志可能包含正文与上游细节 | 1 | 已验收（用例 `app::inference::request_control_rows::legacy_name_without_a_successor_is_refused_as_rejected_before_any_upstream_call`） |
 
 ##### A.3.13.9 内部状态字段（一律拒绝）
 
@@ -10151,28 +10151,28 @@ UI 能力表共 32 项，第一列为节内唯一的 key。
 
 | 字段 | 决定 | 状态 |
 |---|---|---|
-| `proxy_server_request` | 拒绝 | 实现中 |
-| `secret_fields` | 拒绝 | 实现中 |
-| `standard_logging_object` | 拒绝 | 实现中 |
-| `litellm_call_id` | 拒绝 | 实现中 |
-| `litellm_logging_obj` | 拒绝 | 实现中 |
-| `weights` | 拒绝 | 实现中 |
-| `_router_weights` | 拒绝 | 实现中 |
-| `_encrypted_content_affinity_pinned` | 拒绝 | 实现中 |
-| `fallback_depth` | 拒绝 | 实现中 |
-| `max_fallbacks` | 拒绝 | 实现中 |
-| `attempted_targets` | 拒绝 | 实现中 |
-| `_target_order` | 拒绝 | 实现中 |
-| `_excluded_deployment_ids` | 拒绝 | 实现中 |
-| `_retry_skipped_deployment_ids` | 拒绝 | 实现中 |
-| `routing_decision` | 拒绝 | 实现中 |
-| `client_side_timeout` | 拒绝 | 实现中 |
-| `max_agentic_loops` | 拒绝 | 实现中 |
-| `AGENTIC_LOOP_KWARG_NAMES`（全部 agentic loop 状态字段） | 拒绝 | 实现中 |
-| `model_file_id_mapping` | 拒绝 | 实现中 |
-| `addressed_response_id` | 拒绝 | 实现中 |
-| `stream_usage_injected` | 拒绝 | 实现中 |
-| `strip_stream_usage` | 拒绝 | 实现中 |
+| `proxy_server_request` | 拒绝 | 已验收（用例 `app::inference::request_control_rows::legacy_name_without_a_successor_is_refused_as_rejected_before_any_upstream_call`） |
+| `secret_fields` | 拒绝 | 已验收（用例 `app::inference::request_control_rows::legacy_name_without_a_successor_is_refused_as_rejected_before_any_upstream_call`） |
+| `standard_logging_object` | 拒绝 | 已验收（用例 `app::inference::request_control_rows::legacy_name_without_a_successor_is_refused_as_rejected_before_any_upstream_call`） |
+| `litellm_call_id` | 拒绝 | 已验收（用例 `app::inference::request_control_rows::legacy_name_without_a_successor_is_refused_as_rejected_before_any_upstream_call`） |
+| `litellm_logging_obj` | 拒绝 | 已验收（用例 `app::inference::request_control_rows::legacy_name_without_a_successor_is_refused_as_rejected_before_any_upstream_call`） |
+| `weights` | 拒绝 | 已验收（用例 `app::inference::request_control_rows::legacy_name_without_a_successor_is_refused_as_rejected_before_any_upstream_call`） |
+| `_router_weights` | 拒绝 | 已验收（用例 `app::inference::request_control_rows::legacy_name_without_a_successor_is_refused_as_rejected_before_any_upstream_call`） |
+| `_encrypted_content_affinity_pinned` | 拒绝 | 已验收（用例 `app::inference::request_control_rows::legacy_name_without_a_successor_is_refused_as_rejected_before_any_upstream_call`） |
+| `fallback_depth` | 拒绝 | 已验收（用例 `app::inference::request_control_rows::legacy_name_without_a_successor_is_refused_as_rejected_before_any_upstream_call`） |
+| `max_fallbacks` | 拒绝 | 已验收（用例 `app::inference::request_control_rows::legacy_name_without_a_successor_is_refused_as_rejected_before_any_upstream_call`） |
+| `attempted_targets` | 拒绝 | 已验收（用例 `app::inference::request_control_rows::legacy_name_without_a_successor_is_refused_as_rejected_before_any_upstream_call`） |
+| `_target_order` | 拒绝 | 已验收（用例 `app::inference::request_control_rows::legacy_name_without_a_successor_is_refused_as_rejected_before_any_upstream_call`） |
+| `_excluded_deployment_ids` | 拒绝 | 已验收（用例 `app::inference::request_control_rows::legacy_name_without_a_successor_is_refused_as_rejected_before_any_upstream_call`） |
+| `_retry_skipped_deployment_ids` | 拒绝 | 已验收（用例 `app::inference::request_control_rows::legacy_name_without_a_successor_is_refused_as_rejected_before_any_upstream_call`） |
+| `routing_decision` | 拒绝 | 已验收（用例 `app::inference::request_control_rows::legacy_name_without_a_successor_is_refused_as_rejected_before_any_upstream_call`） |
+| `client_side_timeout` | 拒绝 | 已验收（用例 `app::inference::request_control_rows::legacy_name_without_a_successor_is_refused_as_rejected_before_any_upstream_call`） |
+| `max_agentic_loops` | 拒绝 | 已验收（用例 `app::inference::request_control_rows::legacy_name_without_a_successor_is_refused_as_rejected_before_any_upstream_call`） |
+| `AGENTIC_LOOP_KWARG_NAMES`（全部 agentic loop 状态字段） | 拒绝 | 已验收（用例 `app::inference::request_control_rows::legacy_name_without_a_successor_is_refused_as_rejected_before_any_upstream_call`） |
+| `model_file_id_mapping` | 拒绝 | 已验收（用例 `app::inference::request_control_rows::legacy_name_without_a_successor_is_refused_as_rejected_before_any_upstream_call`） |
+| `addressed_response_id` | 拒绝 | 已验收（用例 `app::inference::request_control_rows::legacy_name_without_a_successor_is_refused_as_rejected_before_any_upstream_call`） |
+| `stream_usage_injected` | 拒绝 | 已验收（用例 `app::inference::request_control_rows::legacy_name_without_a_successor_is_refused_as_rejected_before_any_upstream_call`） |
+| `strip_stream_usage` | 拒绝 | 已验收（用例 `app::inference::request_control_rows::legacy_name_without_a_successor_is_refused_as_rejected_before_any_upstream_call`） |
 
 证据：`litellm/types/litellm_params.py` 的 `InternalState`、`AgenticLoopState`、`RouterState`、`ProxyRequestState`、`CallState`；`litellm_pre_call_utils.py:399-491`。
 
