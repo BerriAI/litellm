@@ -98,7 +98,9 @@ it("renders the connected frame's Lens navigation in the gateway sidebar and kee
       activeTab: "traces",
       tabs: [
         { value: "traces", label: "Traces" },
-        { value: "findings", label: "Findings" },
+        { value: "findings", label: "Findings", group: "Monitor", badge: "9+", badgeLabel: "12 unread findings" },
+        { value: "alerts", label: "Alerts", group: "Monitor" },
+        { value: "datasets", label: "Datasets", group: "Improve" },
       ],
       currentAgent: "support_agent",
       agents: [
@@ -129,6 +131,11 @@ it("renders the connected frame's Lens navigation in the gateway sidebar and kee
 
     send(message);
     expect(sidebar.getByRole("button", { name: "Traces" })).toHaveAttribute("aria-current", "page");
+    expect(sidebar.getAllByText("Monitor")).toHaveLength(1);
+    expect(sidebar.getByText("Improve")).toBeVisible();
+    expect(sidebar.getByRole("button", { name: "Findings" })).toHaveAccessibleDescription("12 unread findings");
+    expect(within(sidebar.getByRole("button", { name: "Findings" })).getByText("9+")).toBeVisible();
+    expect(within(sidebar.getByRole("button", { name: "Alerts" })).queryByText("9+")).not.toBeInTheDocument();
     expect(sidebar.getByRole("link", { name: "Lens documentation" })).toBeVisible();
     await user.click(sidebar.getByRole("button", { name: "Findings" }));
     expect(postMessage).toHaveBeenLastCalledWith(
@@ -149,6 +156,19 @@ it("renders the connected frame's Lens navigation in the gateway sidebar and kee
       { channel: "litellm-lens:v1", command: { type: "theme", theme: "dark" } },
       window.location.origin,
     );
+    send({
+      ...message,
+      navigation: {
+        ...message.navigation,
+        tabs: [
+          { value: "traces", label: "Traces" },
+          { value: "findings", label: "Findings" },
+        ],
+      },
+    });
+    expect(sidebar.queryByText("Monitor")).not.toBeInTheDocument();
+    expect(sidebar.queryByText("9+")).not.toBeInTheDocument();
+    expect(sidebar.getByRole("button", { name: "Findings" })).toBeVisible();
   } finally {
     postMessage.mockRestore();
     unmount();

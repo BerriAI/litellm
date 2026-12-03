@@ -3,7 +3,7 @@ import uuid
 from collections.abc import Mapping, Sequence
 from itertools import filterfalse
 from types import MappingProxyType
-from typing import Any, Final, Protocol, cast
+from typing import Final, Protocol, cast
 
 from pydantic import TypeAdapter
 
@@ -280,6 +280,12 @@ class LiteLLMCompletionStreamingIterator(ResponsesAPIStreamingIterator):
 
     async def aclose(self) -> None:
         await self.litellm_custom_stream_wrapper.aclose()
+
+    def outlive_consumer_until_settled(self) -> None:
+        """A bridged stream has no provider Responses stream to read on; its cut is billed from what already arrived."""
+
+    async def settle_after_consumer_left(self, *, drain: bool) -> bool:
+        return False
 
     def _tool_search_execution(self, call_id: str, fn_name: str) -> ToolSearchExecution | None:
         known: Final = self._tool_search_executions.get(call_id)
@@ -1672,7 +1678,7 @@ class LiteLLMCompletionStreamingIterator(ResponsesAPIStreamingIterator):
         chat_completion_delta: Final[ChatCompletionDelta] = choice.delta
         return chat_completion_delta.content or ""
 
-    def _output_with_streamed_item_ids(self, responses_api_response: ResponsesAPIResponse) -> tuple[Any, ...]:
+    def _output_with_streamed_item_ids(self, responses_api_response: ResponsesAPIResponse) -> tuple[object, ...]:
         """
         Reuse the item IDs already emitted by the incremental streaming events in the
         ``response.completed`` snapshot, so a streaming client that replays the snapshot
@@ -1792,12 +1798,14 @@ class LiteLLMCompletionStreamingIterator(ResponsesAPIStreamingIterator):
             if self._cached_response_id:
                 responses_api_response.id = self._cached_response_id
 
-            responses_api_response.output = list(self._output_with_streamed_item_ids(responses_api_response))
+            aligned_response: Final = responses_api_response.model_copy(
+                update={"output": list(self._output_with_streamed_item_ids(responses_api_response))}
+            )
 
             # Encode the response ID to match non-streaming behavior
-            encoded_response: Final = self._with_encoded_response_id(responses_api_response)
+            encoded_response: Final = self._with_encoded_response_id(aligned_response)
 
-            if responses_api_response.status == "incomplete":
+            if aligned_response.status == "incomplete":
                 return ResponseIncompleteEvent(
                     type=ResponsesAPIStreamEvents.RESPONSE_INCOMPLETE,
                     response=encoded_response,

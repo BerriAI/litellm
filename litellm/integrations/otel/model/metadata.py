@@ -38,14 +38,15 @@ path, which is correct.
 from __future__ import annotations
 
 from collections.abc import Callable, Iterator, Mapping
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import datetime
 from itertools import chain
 from types import MappingProxyType
-from typing import TYPE_CHECKING, Any, Final, cast, get_args
+from typing import TYPE_CHECKING, Final, cast, get_args
 
 from pydantic import TypeAdapter
 
+import litellm
 from litellm.constants import (
     INTERNAL_CALL_ORIGIN_METADATA_KEY,
     LITELLM_LOGGING_NO_UPSTREAM_LLM_CALL,
@@ -55,6 +56,7 @@ from litellm.integrations.otel.model.semconv import PASSTHROUGH_OPERATION_KEY, G
 from litellm.integrations.otel.model.trace_controls import TraceControls, caller_trace_controls
 from litellm.integrations.otel.model.utils import as_str, as_str_mapping, to_seconds
 from litellm.integrations.otel.routing import routed_model_name
+from litellm.litellm_core_utils import core_helpers
 from litellm.litellm_core_utils.safe_json_loads import safe_json_loads
 from litellm.types.utils import InternalCallOrigin
 
@@ -63,7 +65,6 @@ if TYPE_CHECKING:
 
 _INTERNAL_CALL_ORIGINS: Final[frozenset[str]] = frozenset(get_args(InternalCallOrigin))
 _AUTH_ATTRIBUTE: Final = TypeAdapter(object)
-_EXPORTED_METADATA_ADAPTER: Final[TypeAdapter[Mapping[str, str]]] = TypeAdapter(Mapping[str, str])
 IDENTITY_METADATA_FIELDS: Final = (
     "user_api_key_alias",
     "user_api_key_user_id",
@@ -72,6 +73,9 @@ IDENTITY_METADATA_FIELDS: Final = (
     "user_api_key_team_alias",
     "user_api_key_org_id",
 )
+
+_KEY_IDENTITY_PREFIX: Final = "user_api_key"
+_LEGACY_TEAM_METADATA_KEYS: Final = frozenset({"team_id", "team_alias"})
 
 REQUESTER_METADATA_KEY: Final = "requester_metadata"
 REQUESTER_METADATA_PATH: Final = f"{REQUESTER_METADATA_KEY}."
@@ -125,7 +129,7 @@ class RequestIdentity:
         metadata: Final = MappingProxyType(dict(flatten_metadata(raw_meta)))
         end_user: Final = as_str(payload.get("end_user")) or as_str(raw_meta.get("user_api_key_end_user_id"))
         params: Final = _as_mapping(cast(Mapping[str, object], payload).get("model_parameters"))  # cast-ok: TypedDict
-        return cls(
+        identity: Final = cls(
             call_id=as_str(payload.get("litellm_call_id")) or as_str(payload.get("id")),
             # StandardLoggingMetadata's canonical key is ``user_api_key_team_id``;
             # the bare ``team_id`` is a legacy alias and is often empty, so prefer
@@ -145,6 +149,7 @@ class RequestIdentity:
                 or usable_user_id(params.get("user"))
             ),
         )
+        return _exported_identity(identity)
 
     @classmethod
     def from_user_api_key_auth(
@@ -174,7 +179,7 @@ class RequestIdentity:
         )
         request_meta: Final = flatten_metadata(request_metadata) if request_metadata is not None else ()
         metadata: Final = MappingProxyType(dict((*request_meta, *auth_meta)))
-        return cls(
+        identity: Final = cls(
             team_id=as_str(get("team_id")),
             team_alias=as_str(get("team_alias")),
             team_metadata=_team_metadata_dict(get("team_metadata")),
@@ -184,6 +189,27 @@ class RequestIdentity:
             # picked a deployment yet — so it's only populated from the payload.
             metadata=metadata,
         )
+        return _exported_identity(identity)
+
+
+def _exported_identity(identity: RequestIdentity) -> RequestIdentity:
+    if litellm.redact_user_api_key_info is not True:
+        return identity
+    return replace(
+        identity,
+        team_id=None,
+        team_alias=None,
+        team_metadata=None,
+        key_hash=None,
+        end_user=None,
+        metadata=MappingProxyType(
+            {key: value for key, value in identity.metadata.items() if not _is_key_identity_metadata(key)}
+        ),
+    )
+
+
+def _is_key_identity_metadata(key: str) -> bool:
+    return key.startswith(_KEY_IDENTITY_PREFIX) or key in _LEGACY_TEAM_METADATA_KEYS
 
 
 @dataclass(frozen=True)
@@ -265,7 +291,7 @@ class LLMCallEvent:
     payload: StandardLoggingPayload | None
     # The ``standard_callback_dynamic_params`` routing the call to a per-tenant
     # tracer (its own exporter/endpoint), or ``None`` when the call isn't scoped.
-    dynamic_params: Any
+    dynamic_params: Mapping[str, object] | None
     # The key/team config the proxy resolved at auth (``user_api_key_auth_metadata``),
     # routing the call to that tenant's telemetry project. Server-set and so
     # trusted, unlike ``dynamic_params``, which carries client-supplied metadata.
@@ -316,7 +342,7 @@ class LLMCallEvent:
         return cls(
             call_id=_call_id(payload, kwargs),
             payload=payload,
-            dynamic_params=kwargs.get("standard_callback_dynamic_params"),
+            dynamic_params=core_helpers.as_str_mapping(kwargs.get("standard_callback_dynamic_params")),
             auth_metadata=auth_metadata(payload, kwargs),
             is_no_upstream_call=bool(kwargs.get(LITELLM_LOGGING_NO_UPSTREAM_LLM_CALL)),
             upstream_started=kwargs.get("api_call_start_time") is not None,
@@ -574,20 +600,10 @@ def _model_info_id(model_info: object) -> str | None:
 
 
 def exported_request_metadata(metadata: Mapping[str, object]) -> Mapping[str, str]:
-    """The non-empty string ``IDENTITY_METADATA_FIELDS`` of ``metadata``, with ``user_api_key_*`` dropped when
-    ``litellm.redact_user_api_key_info`` is on, as the ``langfuse`` callback does."""
-    from litellm.litellm_core_utils.redact_messages import (
-        redact_user_api_key_info as _redact_user_api_key_info,  # pyright: ignore[reportUnknownVariableType]  # helper uses bare dict
+    """The non-empty string ``IDENTITY_METADATA_FIELDS`` of ``metadata``."""
+    return MappingProxyType(
+        {field: value for field in IDENTITY_METADATA_FIELDS if isinstance(value := metadata.get(field), str) and value}
     )
-
-    redact_metadata: Final = cast(  # cast-ok: adapter validates the helper's output below
-        Callable[[dict[str, str]], object],
-        _redact_user_api_key_info,
-    )
-    present: Final = {
-        field: value for field in IDENTITY_METADATA_FIELDS if isinstance(value := metadata.get(field), str) and value
-    }
-    return MappingProxyType(dict(_EXPORTED_METADATA_ADAPTER.validate_python(redact_metadata(present))))
 
 
 def _team_metadata_dict(value: object) -> Mapping[str, object] | None:

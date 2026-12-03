@@ -79,6 +79,11 @@ fn router(settings: Value) -> Router {
     "claude",
     &["claude", "backup"]
 )]
+#[case::a_fallback_to_an_alias_with_a_resolved_chain(
+    json!({"fallbacks": [{"claude": ["spare"]}, {"last": ["backup"]}], "model_group_alias": {"spare": "last"}}),
+    "claude",
+    &["claude", "last", "backup"]
+)]
 #[case::an_alias(
     json!({"model_group_alias": {"sonnet": {"model": "claude", "hidden": true}}}),
     "sonnet",
@@ -86,6 +91,19 @@ fn router(settings: Value) -> Router {
 )]
 #[case::a_chain_keyed_by_the_alias_asked_for(
     json!({"fallbacks": [{"sonnet": ["backup"]}], "model_group_alias": {"sonnet": "claude"}}),
+    "sonnet",
+    &["claude", "backup"]
+)]
+#[case::a_chain_keyed_by_the_resolved_group(
+    json!({"fallbacks": [{"claude": ["backup"]}], "model_group_alias": {"sonnet": "claude"}}),
+    "sonnet",
+    &["claude", "backup"]
+)]
+#[case::an_alias_chain_before_the_resolved_groups_chain(
+    json!({
+        "fallbacks": [{"claude": ["last"]}, {"sonnet": ["backup"]}],
+        "model_group_alias": {"sonnet": "claude"},
+    }),
     "sonnet",
     &["claude", "backup"]
 )]
@@ -183,6 +201,38 @@ fn a_name_reaches_its_group_then_each_group_its_fallbacks_reach(
 #[case::a_name_only_the_default_fallback_serves(json!({"default_fallbacks": ["backup"]}), "gpt")]
 fn a_name_that_is_no_model_group_reaches_nothing(#[case] settings: Value, #[case] name: &str) {
     assert_eq!(router(settings).reach(name), None);
+}
+
+#[rstest]
+#[case::no_team(None, vec!["claude", "backup"])]
+#[case::the_selected_team(Some("team-a"), vec!["claude-team-a", "backup-team-a"])]
+#[case::another_team(Some("team-b"), vec!["claude", "backup"])]
+fn reach_checks_the_selected_teams_deployments_and_fallbacks(
+    #[case] team: Option<&str>,
+    #[case] expected: Vec<&str>,
+) {
+    let settings = serde_json::from_value(json!({"fallbacks": [{"claude": ["backup"]}]})).unwrap();
+    let (mut config, dynamic) = RouterConfig::from_settings(&settings).unwrap();
+    config.model_list = serde_json::from_value(json!([
+        {"model_name": "claude", "litellm_params": {"model": "anthropic/claude"}},
+        {"model_name": "backup", "litellm_params": {"model": "anthropic/backup"}},
+        {"model_name": "claude-team-a", "litellm_params": {"model": "anthropic/private"},
+         "model_info": {"team_id": "team-a", "team_public_model_name": "claude"}},
+        {"model_name": "backup-team-a", "litellm_params": {"model": "anthropic/private-backup"},
+         "model_info": {"team_id": "team-a", "team_public_model_name": "backup"}}
+    ]))
+    .unwrap();
+    let router = Router::new(config, dynamic).unwrap();
+
+    let reached = router.reach_for_team("claude", team).unwrap();
+
+    assert_eq!(
+        reached
+            .into_iter()
+            .map(|group| group.group)
+            .collect::<Vec<_>>(),
+        expected
+    );
 }
 
 #[rstest]

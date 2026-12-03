@@ -1707,7 +1707,7 @@
         "batches": false,
         "messages": true,
         "interactions": true,
-        "systemone": false,
+        "systemone": true,
         "a2a": true,
         "generateContent": true
       }
@@ -2069,7 +2069,7 @@
         "image_generations": false,
         "image_edits": false,
         "audio_transcriptions": true,
-        "audio_speech": false,
+        "audio_speech": true,
         "rerank": false,
         "ocr": false,
         "search": false,
@@ -4549,8 +4549,8 @@
         "responses": true,
         "text_completion": true,
         "embeddings": true,
-        "image_generations": false,
-        "image_edits": false,
+        "image_generations": true,
+        "image_edits": true,
         "audio_transcriptions": false,
         "audio_speech": false,
         "rerank": false,
@@ -4747,6 +4747,32 @@
         "systemone": false,
         "a2a": true,
         "generateContent": true
+      }
+    },
+    "zoom_ai": {
+      "display_name": "Zoom AI Services (`zoom_ai`)",
+      "url": "https://docs.litellm.ai/docs/providers/zoom_ai",
+      "endpoints": {
+        "chat_completions": false,
+        "responses": false,
+        "text_completion": false,
+        "embeddings": false,
+        "image_generations": false,
+        "image_edits": false,
+        "audio_transcriptions": true,
+        "audio_speech": false,
+        "rerank": false,
+        "ocr": false,
+        "search": false,
+        "moderations": false,
+        "realtime": false,
+        "video_generations": false,
+        "batches": false,
+        "messages": false,
+        "interactions": false,
+        "systemone": false,
+        "a2a": false,
+        "generateContent": false
       }
     },
     "ragflow": {
