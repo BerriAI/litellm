@@ -9,6 +9,7 @@ use litellm_domain::ids::{ModelGroupId, OrgId, ShadowEvalJobId, UserId};
 use rust_decimal::Decimal;
 use ulid::Ulid;
 
+use crate::jobs::{LeaderEpoch, LeaderLease};
 use crate::tenancy::AuditEntry;
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -20,6 +21,12 @@ pub enum ShadowEvalStoreError {
     /// A target already has an active leg of this direction.
     #[error("a target already has an active leg of this direction")]
     ActiveLeg,
+    /// A newer leader was elected; nothing was closed.
+    #[error("leader epoch {mine} is stale, the current epoch is {current}")]
+    Fenced {
+        mine: LeaderEpoch,
+        current: LeaderEpoch,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -173,4 +180,93 @@ pub trait ShadowEvalAdminRepo: Send + Sync {
         group_id: Ulid,
         by: Option<UserId>,
     ) -> impl Future<Output = Result<u64, ShadowEvalStoreError>> + Send;
+}
+
+/// A leg that may sample requests now: not stopped, not past its end, under its attempt valve,
+/// with a hard budget. A leg without a budget is never served.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ActiveLeg {
+    pub id: ShadowEvalJobId,
+    pub target: Target,
+    pub routers: Vec<ModelGroupId>,
+    /// The request model groups a forward leg is limited to; empty means every group.
+    pub models: Vec<String>,
+    pub reverse: bool,
+    pub baseline_model: Option<String>,
+    pub judge_model: String,
+    pub shadow_percentage: Decimal,
+    pub max_budget: Decimal,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AttemptOutcome {
+    Real,
+    Shadow,
+    Tie,
+    Error,
+}
+
+impl AttemptOutcome {
+    pub fn name(self) -> &'static str {
+        match self {
+            AttemptOutcome::Real => "real",
+            AttemptOutcome::Shadow => "shadow",
+            AttemptOutcome::Tie => "tie",
+            AttemptOutcome::Error => "error",
+        }
+    }
+}
+
+/// One arm of one sampled request: a verdict, or why there is none.
+#[derive(Debug, Clone, PartialEq)]
+pub struct NewAttempt {
+    pub leg: ShadowEvalJobId,
+    pub request: Ulid,
+    pub router: ModelGroupId,
+    pub outcome: AttemptOutcome,
+    pub tier: Option<String>,
+    pub real_model: Option<String>,
+    pub shadow_model: Option<String>,
+    pub confidence: Option<f64>,
+    pub judge_cost: Decimal,
+    pub shadow_cost: Decimal,
+    pub real_cost: Option<Decimal>,
+    pub real_classifier_cost: Decimal,
+    pub shadow_classifier_cost: Decimal,
+    pub real_cache_hit: bool,
+    pub error: Option<String>,
+}
+
+/// What the runtime of the jobs reads and writes: the legs that may sample, the append-only
+/// attempts, the funnel counters and the close of the legs that ended.
+pub trait ShadowEvalRunRepo: Send + Sync {
+    fn active_legs(
+        &self,
+    ) -> impl Future<Output = Result<Vec<ActiveLeg>, ShadowEvalStoreError>> + Send;
+
+    /// Whether the arm of `router` already has an attempt for the request.
+    fn attempt_recorded(
+        &self,
+        leg: ShadowEvalJobId,
+        request: Ulid,
+        router: ModelGroupId,
+    ) -> impl Future<Output = Result<bool, ShadowEvalStoreError>> + Send;
+
+    /// Appends the attempt; `false` when the arm already had one (nothing is written).
+    fn record_attempt(
+        &self,
+        attempt: &NewAttempt,
+    ) -> impl Future<Output = Result<bool, ShadowEvalStoreError>> + Send;
+
+    /// Adds to the funnel rows; the add is commutative, so every instance flushes its own.
+    fn add_funnel(
+        &self,
+        deltas: &[(ShadowEvalJobId, LegFunnel)],
+    ) -> impl Future<Output = Result<(), ShadowEvalStoreError>> + Send;
+
+    /// Stamps `stopped_at` on every leg past its end or without budget left and returns them.
+    fn close_due(
+        &self,
+        lease: &LeaderLease,
+    ) -> impl Future<Output = Result<Vec<ShadowEvalJobId>, ShadowEvalStoreError>> + Send;
 }
