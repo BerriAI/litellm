@@ -363,7 +363,12 @@ impl Admission<'_> {
         let observed_spend = current - self.cost;
         let remaining = counter.planned.max_budget - observed_spend;
         if remaining <= EPSILON {
-            return Err(budget_exceeded_error(counter, observed_spend, current, None));
+            return Err(budget_exceeded_error(
+                counter,
+                observed_spend,
+                current,
+                None,
+            ));
         }
         if self.plan.fail_closed && current - counter.planned.max_budget > EPSILON {
             return Err(budget_exceeded_error(
