@@ -159,7 +159,6 @@ fn upstream_messages(rig: &crate::app::inference::rig::Rig) -> Vec<Value> {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn search_rerank_and_embedding_are_attached_operations_admitted_in_one_transaction() {
     bounded(async {
         let w = rag_world("rag_attached_txn", Arc::new(NoAttached)).await;
@@ -218,7 +217,6 @@ async fn search_rerank_and_embedding_are_attached_operations_admitted_in_one_tra
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn search_cost_is_part_of_the_total_and_equals_the_sum_of_events_by_request_id() {
     bounded(async {
         let w = rag_world("rag_total_cost", Arc::new(NoAttached)).await;
@@ -249,7 +247,6 @@ async fn search_cost_is_part_of_the_total_and_equals_the_sum_of_events_by_reques
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn hard_budget_denial_blocks_the_whole_query_before_any_search() {
     bounded(async {
         let mut w = rag_world("rag_budget", Arc::new(NoAttached)).await;
@@ -327,7 +324,6 @@ fn call_of<'a>(
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn vector_store_of_another_team_is_404() {
     bounded(async {
         let mut w = rag_world("rag_foreign_store", Arc::new(NoAttached)).await;
@@ -416,7 +412,6 @@ impl AttachedRuntime for Checking {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn retrieved_context_is_inspected_by_pre_call_guardrails_like_user_text() {
     bounded(async {
         let checking = Arc::new(Checking {
@@ -461,7 +456,6 @@ fn rerank_ask(top_n: u32) -> Value {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn rerank_is_an_attached_operation_of_the_same_transaction_and_orders_the_context() {
     bounded(async {
         let w = reranking_world("rag_rerank_attached").await;
@@ -518,7 +512,6 @@ async fn rerank_is_an_attached_operation_of_the_same_transaction_and_orders_the_
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn rerank_failure_degrades_to_the_unranked_top_n_and_the_query_still_answers() {
     bounded(async {
         let w = reranking_world("rag_rerank_degraded").await;
@@ -545,7 +538,6 @@ async fn rerank_failure_degrades_to_the_unranked_top_n_and_the_query_still_answe
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn a_rerank_model_the_caller_cannot_use_refuses_the_query_before_any_search() {
     bounded(async {
         let w = rag_world("rag_rerank_unknown", Arc::new(NoAttached)).await;
@@ -709,7 +701,6 @@ async fn screened_world(case: &str) -> (Rag, Arc<Screening>) {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn a_mask_plugin_masks_the_retrieved_context_and_the_stored_body_is_the_masked_one() {
     bounded(async {
         let (w, plugin) = screened_world("rag_masked_context").await;
@@ -756,7 +747,6 @@ async fn a_mask_plugin_masks_the_retrieved_context_and_the_stored_body_is_the_ma
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn a_block_plugin_on_retrieved_text_blocks_the_request() {
     bounded(async {
         let (w, _plugin) = screened_world("rag_blocked_context").await;
@@ -785,7 +775,6 @@ async fn a_block_plugin_on_retrieved_text_blocks_the_request() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn a_principal_without_the_store_is_refused_before_any_search_and_a_rate_limited_group_refuses_the_query()
  {
     bounded(async {
@@ -862,7 +851,6 @@ async fn a_principal_without_the_store_is_refused_before_any_search_and_a_rate_l
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn the_private_retrieval_state_never_reaches_the_upstream_the_request_log_or_the_response() {
     bounded(async {
         const STATE: &str = "litellm_rag_state";
@@ -915,7 +903,6 @@ async fn the_private_retrieval_state_never_reaches_the_upstream_the_request_log_
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn a_client_supplied_retrieval_state_is_refused_with_or_without_a_retrieval_and_never_goes_upstream()
  {
     bounded(async {
@@ -947,7 +934,6 @@ async fn a_client_supplied_retrieval_state_is_refused_with_or_without_a_retrieva
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn a_principal_at_its_rerank_group_rpm_limit_is_refused_before_any_search() {
     bounded(async {
         let mut w = reranking_world("rag_rerank_rate").await;
@@ -1066,7 +1052,6 @@ async fn dropped(rig: &crate::app::inference::rig::Rig, body: Value) {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn the_concurrency_permit_of_a_rag_query_is_released_on_success_cancel_and_drop() {
     bounded(async {
         let mut w = reranking_world("rag_permit_release").await;

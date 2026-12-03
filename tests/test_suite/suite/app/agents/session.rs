@@ -92,7 +92,6 @@ fn session_policy(extra: Value) -> Option<Value> {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn session_budget_denial_is_402_session_budget_exceeded() {
     bounded(async {
         let w = world_with(
@@ -145,7 +144,6 @@ async fn session_budget_denial_is_402_session_budget_exceeded() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn session_iterations_over_max_are_429_and_failed_requests_also_count() {
     bounded(async {
         let w = world_with(
@@ -192,7 +190,6 @@ async fn session_iterations_over_max_are_429_and_failed_requests_also_count() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn usage_event_carries_actor_target_and_billing_agent_ids() {
     bounded(async {
         let w = world_with(

@@ -110,7 +110,6 @@ fn upstream(rig: &Rig) -> Value {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn a_request_with_only_a_prompt_id_is_completed_by_the_template() {
     bounded(async {
         let mut rig = world("prompt_pipe_complete").await;
@@ -144,7 +143,6 @@ async fn a_request_with_only_a_prompt_id_is_completed_by_the_template() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn the_template_comes_first_and_its_parameters_win_over_the_clients() {
     bounded(async {
         let mut rig = world("prompt_pipe_merge").await;
@@ -194,7 +192,6 @@ async fn the_template_comes_first_and_its_parameters_win_over_the_clients() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn a_prompt_outside_the_allowlist_or_the_organization_is_not_found() {
     bounded(async {
         let mut rig = world("prompt_pipe_not_found").await;
@@ -227,7 +224,6 @@ async fn a_prompt_outside_the_allowlist_or_the_organization_is_not_found() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn a_caller_with_no_binding_may_use_no_prompt() {
     bounded(async {
         let mut rig = world("prompt_pipe_no_binding").await;
@@ -242,7 +238,6 @@ async fn a_caller_with_no_binding_may_use_no_prompt() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn a_render_failure_calls_no_upstream_and_creates_no_operation() {
     bounded(async {
         let mut rig = world("prompt_pipe_render").await;
@@ -295,7 +290,6 @@ async fn a_render_failure_calls_no_upstream_and_creates_no_operation() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn a_request_still_missing_its_model_after_expansion_fails_before_any_call() {
     bounded(async {
         let mut rig = world("prompt_pipe_schema").await;
@@ -319,7 +313,6 @@ async fn a_request_still_missing_its_model_after_expansion_fails_before_any_call
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn no_prompt_field_reaches_the_upstream_and_a_plain_request_is_unchanged() {
     bounded(async {
         let mut rig = world("prompt_pipe_fields").await;
@@ -345,7 +338,6 @@ async fn no_prompt_field_reaches_the_upstream_and_a_plain_request_is_unchanged()
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn the_usage_event_records_the_version_and_hash_and_a_later_patch_does_not_rewrite_them() {
     bounded(async {
         let mut rig = world("prompt_pipe_event").await;
@@ -382,7 +374,6 @@ async fn the_usage_event_records_the_version_and_hash_and_a_later_patch_does_not
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn an_unlicensed_scoped_prompt_is_refused_and_a_plain_request_is_not() {
     bounded(async {
         let mut rig = world("prompt_pipe_license").await;
@@ -407,7 +398,6 @@ async fn an_unlicensed_scoped_prompt_is_refused_and_a_plain_request_is_not() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn a_template_model_the_caller_may_not_use_is_refused_like_a_client_choice() {
     bounded(async {
         let mut rig = world("prompt_pipe_model").await;
@@ -435,7 +425,6 @@ async fn a_template_model_the_caller_may_not_use_is_refused_like_a_client_choice
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn expansion_shapes_the_conversation_of_each_surface_and_skips_the_others() {
     bounded(async {
         let mut rig = world("prompt_pipe_surfaces").await;
@@ -487,7 +476,6 @@ async fn expansion_shapes_the_conversation_of_each_surface_and_skips_the_others(
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn the_request_picks_the_environment_and_version_it_names() {
     bounded(async {
         let mut rig = world("prompt_pipe_versions").await;
@@ -587,7 +575,6 @@ async fn external_prompt(rig: &Rig, peer: &Peer, tracked: &[&str]) {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn a_prompt_with_an_external_source_is_fetched_for_the_label_and_then_served_from_the_store()
 {
     bounded(async {
@@ -632,7 +619,6 @@ async fn a_prompt_with_an_external_source_is_fetched_for_the_label_and_then_serv
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn a_failing_external_source_answers_502_and_never_serves_another_version() {
     bounded(async {
         let mut rig = world("prompt_pipe_external_failure").await;

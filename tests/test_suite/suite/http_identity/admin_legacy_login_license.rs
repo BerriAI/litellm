@@ -46,7 +46,6 @@ fn login_body(password: &str) -> Value {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn local_login_signs_in_and_refuses_a_wrong_password_licensed_and_unlicensed() {
     bounded(async {
         for case in CASES {
@@ -75,7 +74,6 @@ async fn local_login_signs_in_and_refuses_a_wrong_password_licensed_and_unlicens
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn license_status_is_readable_by_every_administrator_licensed_and_unlicensed() {
     bounded(async {
         for case in CASES {
@@ -113,7 +111,6 @@ async fn license_status_is_readable_by_every_administrator_licensed_and_unlicens
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn identity_link_list_and_account_merge_work_licensed_and_unlicensed() {
     bounded(async {
         for case in CASES {
@@ -168,7 +165,6 @@ async fn identity_link_list_and_account_merge_work_licensed_and_unlicensed() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn debug_login_starts_for_platform_admins_only_licensed_and_unlicensed() {
     bounded(async {
         for case in CASES {
@@ -196,7 +192,6 @@ async fn debug_login_starts_for_platform_admins_only_licensed_and_unlicensed() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn onboarding_token_is_issued_once_per_link_licensed_and_unlicensed() {
     bounded(async {
         for case in CASES {

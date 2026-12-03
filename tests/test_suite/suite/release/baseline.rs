@@ -163,7 +163,8 @@ fn every_section_8_9_category_has_at_least_one_rule() {
 
 #[test]
 fn on_call_thresholds_are_never_looser_than_normal() {
-    let looser: Vec<&str> = rules()
+    let rules = rules();
+    let looser: Vec<&str> = rules
         .iter()
         .filter(|rule| rule.threshold_on_call > rule.threshold_normal)
         .map(|rule| rule.name.as_str())

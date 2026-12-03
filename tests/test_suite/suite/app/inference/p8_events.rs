@@ -50,7 +50,6 @@ async fn kinds(rig: &Rig) -> Vec<String> {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn timeline_and_trace_are_recorded_for_a_served_request() {
     bounded(async {
         let mut rig = Rig::open("p8_events_served", Setup::default()).await;
@@ -99,7 +98,6 @@ async fn timeline_and_trace_are_recorded_for_a_served_request() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn a_failed_attempt_carries_its_error_class_and_exports_usage_failed() {
     bounded(async {
         let mut rig = Rig::open("p8_events_failed", Setup::default()).await;
@@ -131,7 +129,6 @@ async fn a_failed_attempt_carries_its_error_class_and_exports_usage_failed() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn a_request_whose_attempts_all_failed_records_one_end_event_and_a_served_one_none() {
     bounded(async {
         let mut rig = Rig::open("p8_events_request_end", Setup::default()).await;

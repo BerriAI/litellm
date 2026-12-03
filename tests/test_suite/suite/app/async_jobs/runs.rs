@@ -485,7 +485,6 @@ fn not_found(error: &AppError) -> bool {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn eval_run_bound_unboundable_under_hard_budget_when_rows_unknown() {
     bounded(async {
         let r = runs_world("eval_rows_hard", hard("100"), None).await;
@@ -523,7 +522,6 @@ async fn eval_run_bound_unboundable_under_hard_budget_when_rows_unknown() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn eval_run_canceled_and_cancelled_literals_both_settle_authoritative() {
     bounded(async {
         let r = runs_world("eval_literals", hard("100"), None).await;
@@ -574,7 +572,6 @@ async fn eval_run_canceled_and_cancelled_literals_both_settle_authoritative() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn eval_run_failed_settles_zero_only_without_usage_and_completed_never_does() {
     bounded(async {
         let r = runs_world("eval_failed", hard("100"), None).await;
@@ -606,7 +603,6 @@ async fn eval_run_failed_settles_zero_only_without_usage_and_completed_never_doe
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn eval_run_is_a_child_of_its_eval_and_no_provider_id_reaches_the_client() {
     bounded(async {
         let r = runs_world("eval_child", soft("100"), None).await;
@@ -654,7 +650,6 @@ async fn eval_run_is_a_child_of_its_eval_and_no_provider_id_reaches_the_client()
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn eval_run_entry_points_enforce_ownership_with_one_answer() {
     bounded(async {
         let mut r = runs_world("eval_owner", hard("100"), None).await;
@@ -704,7 +699,6 @@ async fn eval_run_entry_points_enforce_ownership_with_one_answer() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn assistants_run_without_max_completion_tokens_is_refused_under_hard_budget() {
     bounded(async {
         let r = runs_world("run_cap_hard", hard("100"), None).await;
@@ -758,7 +752,6 @@ async fn assistants_run_without_max_completion_tokens_is_refused_under_hard_budg
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn assistants_run_stream_true_is_refused_before_anything_is_reserved() {
     bounded(async {
         let r = runs_world("run_stream", hard("100"), None).await;
@@ -825,7 +818,6 @@ fn stub_usage(r: &Runs, input: u64, output: u64) {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn requires_action_parks_the_run_and_keeps_its_operation_open() {
     bounded(async {
         let r = runs_world("run_parks", hard("100"), None).await;
@@ -896,7 +888,6 @@ async fn requires_action_parks_the_run_and_keeps_its_operation_open() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn tool_outputs_go_on_under_one_operation_that_settles_the_cumulative_usage_once() {
     bounded(async {
         let r = runs_world("run_continues", hard("100"), None).await;
@@ -951,7 +942,6 @@ async fn tool_outputs_go_on_under_one_operation_that_settles_the_cumulative_usag
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn tool_outputs_a_hard_budget_cannot_hold_send_nothing_and_leave_the_run_waiting() {
     bounded(async {
         let r = runs_world("run_continue_budget", hard("100"), None).await;
@@ -993,7 +983,6 @@ async fn tool_outputs_a_hard_budget_cannot_hold_send_nothing_and_leave_the_run_w
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn a_run_nobody_goes_on_with_is_cancelled_and_charged_its_stop_bound_once() {
     bounded(async {
         let r = runs_world("run_abandoned", hard("100"), None).await;
@@ -1031,7 +1020,6 @@ async fn a_run_nobody_goes_on_with_is_cancelled_and_charged_its_stop_bound_once(
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn the_wait_ends_at_the_smaller_of_the_ttl_and_the_providers_expiry() {
     bounded(async {
         let r = runs_world("run_wait_min", hard("100"), None).await;
@@ -1074,7 +1062,6 @@ async fn the_wait_ends_at_the_smaller_of_the_ttl_and_the_providers_expiry() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn a_run_the_provider_ended_before_the_wait_does_is_settled_on_its_usage_not_charged() {
     bounded(async {
         let r = runs_world("run_ended_while_waiting", hard("100"), None).await;
@@ -1100,7 +1087,6 @@ async fn a_run_the_provider_ended_before_the_wait_does_is_settled_on_its_usage_n
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn a_refused_continuation_leaves_the_run_waiting_and_an_abandoned_one_is_charged_the_stop_bound()
  {
     bounded(async {
@@ -1139,7 +1125,6 @@ async fn a_refused_continuation_leaves_the_run_waiting_and_an_abandoned_one_is_c
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn a_run_that_waits_for_input_can_be_cancelled_and_settles_on_its_usage() {
     bounded(async {
         let r = runs_world("run_cancel_waiting", hard("100"), None).await;
@@ -1166,7 +1151,6 @@ async fn a_run_that_waits_for_input_can_be_cancelled_and_settles_on_its_usage() 
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn an_end_that_contradicts_the_usage_shown_at_the_stop_still_settles_and_is_reported() {
     bounded(async {
         let r = runs_world("run_usage_anomaly", hard("100"), None).await;
@@ -1211,7 +1195,6 @@ async fn an_end_that_contradicts_the_usage_shown_at_the_stop_still_settles_and_i
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn tool_outputs_take_exactly_call_ids_and_text() {
     bounded(async {
         let r = runs_world("run_outputs_shape", hard("100"), None).await;
@@ -1255,7 +1238,6 @@ async fn tool_outputs_take_exactly_call_ids_and_text() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn assistants_run_entry_points_enforce_ownership_with_one_answer() {
     bounded(async {
         let mut r = runs_world("run_owner", hard("100"), None).await;
@@ -1331,7 +1313,6 @@ async fn assistants_run_entry_points_enforce_ownership_with_one_answer() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn a_failed_run_shows_no_provider_text_and_settles_on_its_usage() {
     bounded(async {
         let r = runs_world("run_failed_view", hard("100"), None).await;
@@ -1386,7 +1367,6 @@ async fn a_failed_run_shows_no_provider_text_and_settles_on_its_usage() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn interactions_background_agent_uses_declared_max_cost_bound() {
     bounded(async {
         let r = runs_world("int_agent", hard("100"), Some(dec("3.5"))).await;
@@ -1431,7 +1411,6 @@ async fn interactions_background_agent_uses_declared_max_cost_bound() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn interactions_background_requires_action_is_terminal_with_usage() {
     bounded(async {
         let r = runs_world("int_requires_action", hard("100"), None).await;
@@ -1479,7 +1458,6 @@ async fn interactions_background_requires_action_is_terminal_with_usage() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn interactions_get_and_delete_are_not_billed() {
     bounded(async {
         let r = runs_world("int_reads", hard("100"), None).await;
@@ -1548,7 +1526,6 @@ async fn interactions_get_and_delete_are_not_billed() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn interactions_entry_points_enforce_ownership_with_one_answer() {
     bounded(async {
         let mut r = runs_world("int_owner", hard("100"), None).await;
@@ -1614,7 +1591,6 @@ async fn interactions_entry_points_enforce_ownership_with_one_answer() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn background_interactions_refuse_what_would_reach_the_upstream_with_the_gateways_account() {
     bounded(async {
         let r = runs_world("int_bg_gate", hard("100"), None).await;
@@ -1655,7 +1631,6 @@ async fn background_interactions_refuse_what_would_reach_the_upstream_with_the_g
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn derived_jobs_are_judged_against_the_deployment_as_it_is_now() {
     bounded(async {
         let mut r = runs_world("runs_reauthorize", hard("100"), None).await;
@@ -1758,7 +1733,6 @@ fn usage_of(detail: &Value) -> Option<&Value> {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn a_run_cancelled_while_waiting_that_reports_no_usage_is_charged_its_stop_bound() {
     bounded(async {
         let r = runs_world("run_cancel_no_usage", hard("100"), None).await;
@@ -1790,7 +1764,6 @@ async fn a_run_cancelled_while_waiting_that_reports_no_usage_is_charged_its_stop
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn a_run_the_provider_expired_while_waiting_without_usage_is_charged_its_stop_bound() {
     bounded(async {
         let r = runs_world("run_expired_no_usage", hard("100"), None).await;
@@ -1811,7 +1784,6 @@ async fn a_run_the_provider_expired_while_waiting_without_usage_is_charged_its_s
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn a_run_cancelled_before_it_waited_and_ended_without_usage_stays_unsettled() {
     bounded(async {
         let r = runs_world("run_cancel_unparked", hard("100"), None).await;
@@ -1847,7 +1819,6 @@ async fn a_run_cancelled_before_it_waited_and_ended_without_usage_stays_unsettle
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn charging_an_abandoned_run_again_after_a_crash_charges_and_reports_nothing_twice() {
     bounded(async {
         let r = runs_world("run_abandon_replay", hard("100"), None).await;
@@ -1879,7 +1850,6 @@ async fn charging_an_abandoned_run_again_after_a_crash_charges_and_reports_nothi
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn a_continued_run_that_ends_without_usage_is_not_charged_the_stale_stop_bound() {
     bounded(async {
         let r = runs_world("run_stale_stop_bound", hard("100"), None).await;
@@ -2018,7 +1988,6 @@ fn stream_of(response: CallResponse<AssistantsRunCreate>) -> litellm_app::infere
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn streamed_run_settles_once_on_the_terminal_usage_and_is_recorded_as_a_finished_job() {
     bounded(async {
         let r = runs_world("run_stream_done", hard("100"), None).await;
@@ -2060,7 +2029,6 @@ async fn streamed_run_settles_once_on_the_terminal_usage_and_is_recorded_as_a_fi
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn streamed_run_that_stops_for_tool_outputs_is_handed_over_not_settled_at_zero() {
     bounded(async {
         let r = runs_world("run_stream_stop", hard("100"), None).await;
@@ -2129,7 +2097,6 @@ async fn streamed_run_that_stops_for_tool_outputs_is_handed_over_not_settled_at_
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn streamed_run_is_never_tried_twice() {
     bounded(async {
         let r = runs_world("run_stream_once", hard("100"), None).await;
@@ -2159,7 +2126,6 @@ async fn streamed_run_is_never_tried_twice() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn streamed_run_is_never_hedged() {
     bounded(async {
         let mut routing = RoutingPolicy::default();
@@ -2206,7 +2172,6 @@ async fn cut_run_row(r: &Runs, id: &str) -> AsyncJobRow {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn streamed_run_whose_client_leaves_stays_open_and_settles_from_the_providers_final_usage() {
     bounded(async {
         let r = runs_world("run_stream_cut", hard("100"), None).await;
@@ -2261,7 +2226,6 @@ async fn streamed_run_whose_client_leaves_stays_open_and_settles_from_the_provid
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn streamed_run_whose_cancel_fails_stays_open_and_the_next_poll_retries_it() {
     bounded(async {
         let r = runs_world("run_stream_cancel_fails", hard("100"), None).await;
@@ -2466,7 +2430,6 @@ async fn priced_under_an_ended_margin(r: &Runs, id: &str) {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn a_later_run_phase_is_bounded_and_settled_under_the_recorded_pricing_instant() {
     bounded(async {
         let r = runs_world("run_phase_anchor", hard("100"), None).await;
@@ -2505,7 +2468,6 @@ async fn a_later_run_phase_is_bounded_and_settled_under_the_recorded_pricing_ins
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn a_streamed_later_run_phase_is_bounded_under_the_recorded_pricing_instant() {
     bounded(async {
         let r = runs_world("run_stream_phase_anchor", hard("100"), None).await;
@@ -2576,7 +2538,6 @@ fn plain_price_of(r: &Runs, input: u64, output: u64) -> Decimal {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn a_run_whose_recorded_price_version_cannot_be_loaded_refuses_the_next_phase_and_stays_open()
 {
     bounded(async {
@@ -2616,7 +2577,6 @@ async fn a_run_whose_recorded_price_version_cannot_be_loaded_refuses_the_next_ph
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn a_finished_run_whose_recorded_price_version_cannot_be_loaded_settles_nothing_and_stays_open()
  {
     bounded(async {

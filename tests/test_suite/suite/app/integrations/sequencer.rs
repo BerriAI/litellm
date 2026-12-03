@@ -378,7 +378,6 @@ impl Instance {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn leader_switch_leaves_events_in_outbox_until_new_leader_runs() {
     bounded(async {
         let env = env("sequencer_leader_switch").await;
@@ -428,7 +427,6 @@ async fn leader_switch_leaves_events_in_outbox_until_new_leader_runs() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn killed_leader_mid_batch_loses_no_events() {
     bounded(async {
         let env = env("sequencer_killed_mid_batch").await;
@@ -573,7 +571,6 @@ async fn depth_metric_tracks_backlog() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn only_admin_roles_run_it() {
     bounded(async {
         let env = env("sequencer_roles").await;
@@ -631,7 +628,6 @@ async fn deposed_leader_run_is_fenced_and_moves_nothing() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn fenced_leader_gives_up_and_the_next_epoch_continues() {
     bounded(async {
         let env = env("sequencer_fenced_rerun").await;

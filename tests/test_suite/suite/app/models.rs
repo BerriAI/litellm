@@ -102,7 +102,6 @@ async fn access_world(case: &str) -> Rig {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn lists_only_accessible_groups() {
     bounded(async {
         let rig = access_world("models_accessible").await;
@@ -125,7 +124,6 @@ async fn lists_only_accessible_groups() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn hidden_groups_are_not_found() {
     bounded(async {
         let rig = access_world("models_hidden").await;
@@ -181,7 +179,6 @@ fn wildcard(discover: Discover, policy: UnknownModelPolicy, allow: &[&str]) -> W
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn wildcard_expansion() {
     bounded(async {
         let mut rig = Rig::open("models_wildcard", Setup::default()).await;
@@ -275,7 +272,6 @@ async fn wildcard_expansion() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn x_litellm_fields_from_catalog() {
     bounded(async {
         let mut rig = Rig::open("models_x_litellm", Setup::default()).await;
@@ -345,7 +341,6 @@ async fn x_litellm_fields_from_catalog() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn listed_wildcard_models_are_requestable() {
     bounded(async {
         let mut rig = Rig::open("models_requestable", Setup::default()).await;
@@ -383,7 +378,6 @@ async fn listed_wildcard_models_are_requestable() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn a_smart_router_group_is_listed_by_its_own_name() {
     bounded(async {
         let mut rig = Rig::open(

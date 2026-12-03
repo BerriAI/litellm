@@ -48,7 +48,6 @@ fn unauthenticated(rig: &Rig, body: Value) -> litellm_app::inference::Inbound {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn utils_token_counter_uses_capability_tokenizer_and_marks_estimated() {
     bounded(async {
         let mut rig = Rig::open("utils_counter", limited(100)).await;
@@ -100,7 +99,6 @@ async fn utils_token_counter_uses_capability_tokenizer_and_marks_estimated() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn utils_transform_request_requires_inference_key() {
     bounded(async {
         let mut rig = Rig::open("utils_transform", limited(100)).await;
@@ -151,7 +149,6 @@ async fn utils_transform_request_requires_inference_key() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn utils_supported_params_is_the_intersection_inside_the_union() {
     bounded(async {
         let mut rig = Rig::open("utils_params", limited(100)).await;
@@ -192,7 +189,6 @@ async fn principal(rig: &Rig) -> Arc<Principal> {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn utils_model_info_hides_upstream_url_and_credentials() {
     bounded(async {
         let mut rig = Rig::open("utils_model_info", limited(100)).await;
@@ -221,7 +217,6 @@ async fn utils_model_info_hides_upstream_url_and_credentials() {
 const MESSAGES_MODEL: &str = "anthropic.claude-3-5-haiku-20241022-v1:0";
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn utils_transform_request_is_refused_without_the_transform_debug_capability() {
     bounded(async {
         let mut rig = Rig::open("utils_transform_gate", limited(100)).await;
@@ -280,7 +275,6 @@ async fn utils_transform_request_is_refused_without_the_transform_debug_capabili
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn utils_transform_request_previews_chat_and_bridged_requests_without_secrets() {
     bounded(async {
         let mut rig = Rig::open("utils_transform_bridged", limited(100)).await;

@@ -427,7 +427,6 @@ fn tester(
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn test_endpoint_response_is_redacted() {
     bounded(async {
         let env = setup("config_test_redacted").await;
@@ -481,7 +480,6 @@ async fn test_endpoint_response_is_redacted() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn debug_and_logs_never_carry_destination_secrets() {
     bounded(async {
         const TOKEN: &str = "tok-s3cr3t-77aa11bb22cc";
@@ -532,7 +530,6 @@ impl litellm_ports::integration::DeliveryEntitlement for Denied {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn test_send_applies_the_license_gate_and_the_egress_policy() {
     bounded(async {
         let env = setup("config_test_gates").await;

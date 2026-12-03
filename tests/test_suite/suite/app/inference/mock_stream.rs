@@ -59,7 +59,6 @@ fn payloads(frames: &[String]) -> Vec<Value> {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn chat_mock_streams_fixed_size_chunks_and_settles_at_zero() {
     bounded(async {
         let (rig, proxy) = mocked_rig(
@@ -135,7 +134,6 @@ async fn chat_mock_streams_fixed_size_chunks_and_settles_at_zero() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn chat_mock_stream_sends_usage_only_when_asked_and_carries_tool_calls() {
     bounded(async {
         let (rig, _proxy) = mocked_rig(
@@ -188,7 +186,6 @@ async fn chat_mock_stream_sends_usage_only_when_asked_and_carries_tool_calls() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn a_client_that_leaves_a_mock_stream_is_still_settled_at_zero() {
     bounded(async {
         let (rig, _proxy) = mocked_rig(
@@ -221,7 +218,6 @@ async fn a_client_that_leaves_a_mock_stream_is_still_settled_at_zero() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn a_mock_timeout_is_refused_before_a_stream_opens() {
     bounded(async {
         let (rig, proxy) = mocked_rig("mock_stream_timeout", "mocked", "mistral", "mistral-small-latest").await;
@@ -241,7 +237,6 @@ async fn a_mock_timeout_is_refused_before_a_stream_opens() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn completions_and_messages_mocks_stream_in_their_own_shape() {
     bounded(async {
         let (rig, _proxy) =

@@ -84,7 +84,6 @@ async fn settled(env: &Env, id: HarnessSessionId) {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn a_turn_streams_the_runner_events_in_order_and_is_settled_within_the_time_the_session_saw()
 {
     bounded(async {
@@ -121,7 +120,6 @@ async fn a_turn_streams_the_runner_events_in_order_and_is_settled_within_the_tim
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn a_client_that_disconnects_mid_turn_interrupts_it_and_settles_partial_evidence() {
     bounded(async {
         let env = env("harness_turn_disconnect", session_config()).await;
@@ -155,7 +153,6 @@ async fn a_client_that_disconnects_mid_turn_interrupts_it_and_settles_partial_ev
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn a_runner_that_cannot_start_the_turn_fails_it_unbilled_and_leaves_the_session_usable() {
     bounded(async {
         let env = env("harness_turn_runner_down", session_config()).await;
@@ -190,7 +187,6 @@ async fn a_runner_that_cannot_start_the_turn_fails_it_unbilled_and_leaves_the_se
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn a_stream_that_ends_without_done_ends_the_turn_with_a_runtime_error() {
     bounded(async {
         let env = env("harness_turn_no_done", session_config()).await;
@@ -224,7 +220,6 @@ async fn a_stream_that_ends_without_done_ends_the_turn_with_a_runtime_error() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn a_second_turn_while_one_runs_is_refused() {
     bounded(async {
         let env = env("harness_turn_overlap", session_config()).await;
@@ -251,7 +246,6 @@ async fn a_second_turn_while_one_runs_is_refused() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn interrupt_reaches_the_runner_only_while_a_turn_runs() {
     bounded(async {
         let env = env("harness_turn_interrupt", session_config()).await;
@@ -277,7 +271,6 @@ async fn interrupt_reaches_the_runner_only_while_a_turn_runs() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn workspace_files_are_read_only_by_a_plain_relative_path() {
     bounded(async {
         let env = env("harness_turn_files", session_config()).await;
@@ -318,7 +311,6 @@ async fn workspace_files_are_read_only_by_a_plain_relative_path() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn a_session_of_another_team_answers_not_found_on_every_endpoint_and_reaches_no_runner() {
     bounded(async {
         let env = env("harness_turn_foreign", session_config()).await;
@@ -368,7 +360,6 @@ async fn a_session_of_another_team_answers_not_found_on_every_endpoint_and_reach
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn an_approval_is_answered_by_the_creator_during_a_running_turn_only() {
     bounded(async {
         let env = env("harness_turn_approval", session_config()).await;
@@ -415,7 +406,6 @@ async fn an_approval_is_answered_by_the_creator_during_a_running_turn_only() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn the_harness_listing_holds_only_what_the_key_may_start() {
     bounded(async {
         let env = env("harness_turn_listing", session_config()).await;

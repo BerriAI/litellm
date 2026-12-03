@@ -78,7 +78,6 @@ async fn parts_of(rig: &Rig, request_id: RequestId) -> Vec<i64> {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn each_round_is_its_own_operation_under_one_request_id() {
     bounded(async {
         let rig = stocked("mcp_round_parts", Setup::default()).await;
@@ -96,7 +95,6 @@ async fn each_round_is_its_own_operation_under_one_request_id() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn a_round_the_budget_cannot_hold_is_denied_and_earlier_rounds_stay_booked() {
     bounded(async {
         let rig = stocked(
@@ -124,7 +122,6 @@ async fn a_round_the_budget_cannot_hold_is_denied_and_earlier_rounds_stay_booked
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn a_cancelled_loop_makes_no_call() {
     bounded(async {
         let rig = stocked("mcp_round_cancel", Setup::default()).await;
@@ -300,7 +297,6 @@ async fn tool_events(reply: ToolLoopReply) -> Vec<Value> {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn gateway_credentials_and_cookies_are_consumed_and_never_forwardable_to_tool_servers() {
     bounded(async {
         let rig = stocked("mcp_loop_credentials", Setup::default()).await;
@@ -340,7 +336,6 @@ async fn gateway_credentials_and_cookies_are_consumed_and_never_forwardable_to_t
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn each_tool_call_is_its_own_operation_and_each_round_a_separate_attempt_sequence() {
     bounded(async {
         let rig = stocked("mcp_loop_operations", Setup::default()).await;
@@ -381,7 +376,6 @@ async fn each_tool_call_is_its_own_operation_and_each_round_a_separate_attempt_s
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn hard_budget_exhaustion_mid_loop_returns_402_for_the_next_round_and_keeps_settled_rounds() {
     bounded(async {
         let rig = stocked(
@@ -524,7 +518,6 @@ pub(crate) async fn guard_key(rig: &mut Rig) {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn a_block_guardrail_on_a_later_round_refuses_that_round_and_keeps_earlier_rounds() {
     bounded(async {
         let mut rig = stocked("mcp_loop_guard_block", Setup::default()).await;
@@ -600,7 +593,6 @@ async fn streamed_events(rig: &Rig) -> Vec<Value> {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn tool_events_stream_their_content_only_when_no_guardrail_applies() {
     bounded(async {
         let rig = stocked("mcp_loop_events_free", Setup::default()).await;
@@ -617,7 +609,6 @@ async fn tool_events_stream_their_content_only_when_no_guardrail_applies() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn tool_events_are_withheld_when_a_guardrail_is_bound() {
     bounded(async {
         let mut rig = stocked("mcp_loop_events_bound", Setup::default()).await;
@@ -636,7 +627,6 @@ async fn tool_events_are_withheld_when_a_guardrail_is_bound() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn tool_events_are_withheld_when_the_guardrails_cannot_be_resolved() {
     bounded(async {
         let rig = stocked("mcp_loop_events_unknown", Setup::default()).await;
@@ -654,7 +644,6 @@ async fn tool_events_are_withheld_when_the_guardrails_cannot_be_resolved() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn a_responses_loop_runs_rounds_under_one_request_with_function_items() {
     bounded(async {
         let rig = stocked("mcp_loop_responses", Setup::default()).await;
@@ -790,7 +779,6 @@ async fn responses_stream(rig: &Rig) -> Vec<(String, Value)> {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn a_streamed_responses_loop_emits_tool_events_then_output_items_and_completion() {
     bounded(async {
         let rig = stocked("mcp_loop_responses_stream", Setup::default()).await;
@@ -826,7 +814,6 @@ async fn a_streamed_responses_loop_emits_tool_events_then_output_items_and_compl
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn streamed_responses_tool_events_are_withheld_when_a_guardrail_is_bound() {
     bounded(async {
         let mut rig = stocked("mcp_loop_responses_stream_bound", Setup::default()).await;

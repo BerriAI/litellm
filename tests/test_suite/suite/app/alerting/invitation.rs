@@ -166,7 +166,6 @@ async fn rows_holding(rig: &Rig, needle: &str) -> i64 {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn invitation_link_is_never_stored_or_returned() {
     bounded(async {
         let rig = Rig::new("invitation_mail_link").await;
@@ -193,7 +192,6 @@ async fn invitation_link_is_never_stored_or_returned() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn smtp_failure_rolls_back_the_invitation() {
     bounded(async {
         let rig = Rig::new("invitation_mail_smtp_down").await;
@@ -213,7 +211,6 @@ async fn smtp_failure_rolls_back_the_invitation() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn no_email_channel_means_invite_fails_closed() {
     bounded(async {
         let rig = Rig::new("invitation_mail_no_channel").await;
@@ -227,7 +224,6 @@ async fn no_email_channel_means_invite_fails_closed() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn link_goes_only_to_the_invited_address() {
     bounded(async {
         let rig = Rig::new("invitation_mail_recipient").await;
@@ -244,7 +240,6 @@ async fn link_goes_only_to_the_invited_address() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn disabled_user_invited_setting_fails_the_invite_instead_of_dropping_it() {
     bounded(async {
         let rig = Rig::new("invitation_mail_switched_off").await;

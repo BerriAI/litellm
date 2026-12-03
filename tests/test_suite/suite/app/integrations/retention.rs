@@ -244,7 +244,6 @@ pub(crate) const MARCH_5_NOON: &str = "2026-03-05T12:00:00Z";
 pub(crate) const DROPPED_HIGH: i64 = 60;
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn partition_dropped_only_after_all_cursors_pass() {
     bounded(async {
         let env = setup("retention_after_cursors").await;
@@ -289,7 +288,6 @@ async fn partition_dropped_only_after_all_cursors_pass() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn lagging_destination_is_stalled_and_gap_recorded() {
     bounded(async {
         let env = setup("retention_stalled_gap").await;
@@ -416,7 +414,6 @@ async fn lagging_destination_is_stalled_and_gap_recorded() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn stalled_destination_is_fenced_out_and_never_claimed() {
     bounded(async {
         let env = setup("retention_stalled_fence").await;
@@ -461,7 +458,6 @@ async fn stalled_destination_is_fenced_out_and_never_claimed() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn stalled_destination_resumes_and_never_reads_dropped_partitions() {
     bounded(async {
         let env = setup("retention_resume").await;
@@ -499,7 +495,6 @@ async fn stalled_destination_resumes_and_never_reads_dropped_partitions() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn cursor_at_head_blocks_no_drop() {
     bounded(async {
         let env = setup("retention_head").await;
@@ -532,7 +527,6 @@ async fn cursor_at_head_blocks_no_drop() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn deferred_cursor_never_triggers_integration_stalled() {
     bounded(async {
         let env = setup("retention_deferred_alert").await;
@@ -559,7 +553,6 @@ async fn deferred_cursor_never_triggers_integration_stalled() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn deferred_cursor_does_not_block_partition_drop_and_gap_reason_is_deferred_evicted() {
     bounded(async {
         let env = setup("retention_deferred_drop").await;
@@ -682,7 +675,6 @@ async fn utc_pools(env: &Env) -> PgPools {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn retention_boundary_is_exact_across_months_years_and_leap_days() {
     bounded(async {
         {
@@ -814,7 +806,6 @@ async fn stray_rows(pool: &PgPool) -> i64 {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn partition_names_outside_the_rule_are_never_dropped() {
     bounded(async {
         let env = setup("retention_stray_names").await;
@@ -859,7 +850,6 @@ async fn partition_names_outside_the_rule_are_never_dropped() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn a_partition_name_the_drop_would_act_on_but_the_rule_rejects_stops_everything() {
     bounded(async {
         let env = setup("retention_refused_name").await;
@@ -926,7 +916,6 @@ async fn a_partition_name_the_drop_would_act_on_but_the_rule_rejects_stops_every
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn retention_failure_text_carries_no_sql_or_connection_details() {
     bounded(async {
         let env = setup("retention_error_text").await;
@@ -973,7 +962,6 @@ async fn retention_failure_text_carries_no_sql_or_connection_details() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn a_deposed_leader_changes_nothing() {
     bounded(async {
         let env = setup("retention_fenced").await;
@@ -1010,7 +998,6 @@ async fn a_deposed_leader_changes_nothing() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn expired_dedup_rows_are_deleted_by_the_retention_job() {
     bounded(async {
         let env = setup("retention_dedup").await;
@@ -1053,7 +1040,6 @@ async fn expired_dedup_rows_are_deleted_by_the_retention_job() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn purges_work_off_a_backlog_in_batches() {
     bounded(async {
         let env = setup("retention_backlog").await;
@@ -1145,7 +1131,6 @@ fn sorted(mut refs: Vec<Uuid>) -> Vec<Uuid> {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn payloads_expire_on_schedule() {
     bounded(async {
         let env = setup("retention_payloads").await;
@@ -1198,7 +1183,6 @@ async fn payloads_expire_on_schedule() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn payload_deletion_is_isolated_between_teams() {
     bounded(async {
         let env = setup("retention_payload_teams").await;
@@ -1267,7 +1251,6 @@ async fn payload_deletion_is_isolated_between_teams() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn payload_outlives_the_event_log_partition_of_its_day() {
     bounded(async {
         let env = setup("retention_payload_outlives").await;
@@ -1299,7 +1282,6 @@ async fn payload_outlives_the_event_log_partition_of_its_day() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn partition_lead_is_set_per_granularity() {
     bounded(async {
         let env = setup("retention_partition_lead").await;

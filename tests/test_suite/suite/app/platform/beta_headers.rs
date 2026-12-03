@@ -250,7 +250,6 @@ async fn wait_for_beta_catalog(handle: &SnapshotHandle, sha256: &str) {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn integrity_failure_keeps_the_last_good_version() {
     bounded(async {
         let e = env("beta_integrity").await;
@@ -299,7 +298,6 @@ fn audit() -> litellm_ports::tenancy::AuditEntry {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn unchanged_hash_does_not_activate_a_new_version() {
     bounded(async {
         let e = env("beta_unchanged").await;
@@ -326,7 +324,6 @@ async fn unchanged_hash_does_not_activate_a_new_version() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn price_catalog_and_beta_catalog_have_independent_active_versions() {
     bounded(async {
         let e = env("beta_independent").await;
@@ -355,7 +352,6 @@ async fn price_catalog_and_beta_catalog_have_independent_active_versions() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn activation_reaches_all_instances_via_config_revision_without_force_reload_polling() {
     bounded(async {
         let e = env("beta_propagation").await;
@@ -428,7 +424,6 @@ async fn activation_reaches_all_instances_via_config_revision_without_force_relo
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn a_version_that_does_not_load_keeps_the_last_good_catalog_in_the_snapshot() {
     bounded(async {
         let e = env("beta_snapshot_last_good").await;
@@ -487,7 +482,6 @@ async fn a_version_that_does_not_load_keeps_the_last_good_catalog_in_the_snapsho
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn status_last_and_next_run_are_global_and_agree_across_instances() {
     bounded(async {
         let e = env("beta_status").await;
@@ -536,7 +530,6 @@ async fn status_last_and_next_run_are_global_and_agree_across_instances() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn unconfigured_schedule_never_runs_the_job() {
     bounded(async {
         let e = env("beta_unscheduled").await;
@@ -566,7 +559,6 @@ async fn unconfigured_schedule_never_runs_the_job() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn remote_fetch_goes_through_url_policy_with_a_size_limit() {
     bounded(async {
         let e = env("beta_fetch_policy").await;
@@ -601,7 +593,6 @@ async fn remote_fetch_goes_through_url_policy_with_a_size_limit() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn reload_requires_platform_admin_and_status_allows_viewer() {
     bounded(async {
         let e = env("beta_rbac").await;
@@ -639,7 +630,6 @@ async fn reload_requires_platform_admin_and_status_allows_viewer() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn schedule_needs_a_source_and_a_sane_interval() {
     bounded(async {
         let e = env("beta_schedule_bounds").await;
@@ -700,7 +690,6 @@ impl litellm_ports::clock::Clock for SteppedClock {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn refresh_fetches_only_once_the_interval_has_elapsed_and_keeps_the_old_version_on_failure() {
     bounded(async {
         let e = env("beta_interval").await;

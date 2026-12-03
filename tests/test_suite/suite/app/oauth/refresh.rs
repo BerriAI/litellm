@@ -196,7 +196,6 @@ async fn setup(e: &Env) -> Setup {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn refresh_survives_redis_outage_because_pg_is_the_fact() {
     bounded(async {
         let e = env("oauth_refresh_outage").await;
@@ -252,7 +251,6 @@ async fn refresh_survives_redis_outage_because_pg_is_the_fact() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn concurrent_refresh_of_the_same_token_yields_exactly_one_success() {
     bounded(async {
         let e = env("oauth_refresh_race").await;

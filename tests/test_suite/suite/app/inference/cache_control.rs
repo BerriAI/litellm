@@ -225,7 +225,6 @@ fn is_marked(messages: &[Value]) -> bool {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn an_attempt_served_by_anthropic_carries_the_groups_cache_control() {
     bounded(async {
         let sent = sent_messages(
@@ -246,7 +245,6 @@ async fn an_attempt_served_by_anthropic_carries_the_groups_cache_control() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn an_attempt_served_by_openai_itself_carries_the_breakpoint_dialect() {
     bounded(async {
         let base = Url::parse("https://api.openai.com/v1").unwrap();
@@ -263,7 +261,6 @@ async fn an_attempt_served_by_openai_itself_carries_the_breakpoint_dialect() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn an_attempt_served_by_another_provider_id_is_left_unmarked() {
     bounded(async {
         let sent = sent_messages("cc_other", STUB, closed_base(), CLAUDE, true, |r| &r.stub).await;
@@ -274,7 +271,6 @@ async fn an_attempt_served_by_another_provider_id_is_left_unmarked() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn an_openai_compatible_deployment_on_another_host_is_left_unmarked() {
     bounded(async {
         let base = Url::parse("https://openai-compatible.example.test/v1").unwrap();
@@ -294,7 +290,6 @@ async fn an_openai_compatible_deployment_on_another_host_is_left_unmarked() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn a_group_with_no_injection_policy_is_left_unmarked_on_both_providers() {
     bounded(async {
         let sent = sent_messages(
@@ -346,7 +341,6 @@ async fn sent_for_messages_call(
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn a_messages_request_served_by_anthropic_carries_the_groups_cache_control() {
     bounded(async {
         let sent =
@@ -360,7 +354,6 @@ async fn a_messages_request_served_by_anthropic_carries_the_groups_cache_control
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn the_same_messages_request_through_another_provider_id_stays_unmarked() {
     bounded(async {
         let sent = sent_for_messages_call("cc_msg_other", STUB, |r| &r.stub).await;
@@ -433,7 +426,6 @@ async fn sent_to_native_messages_stub(name: &str, native_anthropic: bool) -> Vec
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn a_messages_native_anthropic_deployment_receives_the_groups_cache_control() {
     bounded(async {
         let sent = sent_to_native_messages_stub("cc_msg_native_anthropic", true).await;
@@ -446,7 +438,6 @@ async fn a_messages_native_anthropic_deployment_receives_the_groups_cache_contro
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn a_messages_native_deployment_under_another_provider_id_is_left_unmarked() {
     bounded(async {
         let sent = sent_to_native_messages_stub("cc_msg_native_other", false).await;

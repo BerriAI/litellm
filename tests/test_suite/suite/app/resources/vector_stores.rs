@@ -476,7 +476,6 @@ fn dump<T: serde::Serialize>(value: &T) -> String {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn every_vector_store_entry_point_enforces_ownership() {
     bounded(async {
         let mut v = vs_world("vs_ownership", 2, true).await;
@@ -621,7 +620,6 @@ fn update_req(name: &str) -> UpdateRequest {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn vector_store_lives_on_single_deployment_and_is_not_replicated() {
     bounded(async {
         let v = vs_world("vs_single", 3, true).await;
@@ -644,7 +642,6 @@ async fn vector_store_lives_on_single_deployment_and_is_not_replicated() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn vector_store_file_without_binding_on_same_deployment_streams_a_copy_from_active_source() {
     bounded(async {
         let v = vs_world("vs_copy", 2, true).await;
@@ -695,7 +692,6 @@ async fn vector_store_file_without_binding_on_same_deployment_streams_a_copy_fro
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn a_failed_copy_or_a_missing_copier_never_forwards_the_file() {
     bounded(async {
         let v = vs_world("vs_copy_fail", 2, true).await;
@@ -739,7 +735,6 @@ async fn a_failed_copy_or_a_missing_copier_never_forwards_the_file() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn client_file_ids_never_reach_the_provider_unrewritten() {
     bounded(async {
         let mut v = vs_world("vs_rewrite", 2, true).await;
@@ -803,7 +798,6 @@ async fn client_file_ids_never_reach_the_provider_unrewritten() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn search_query_and_filters_travel_in_the_body_not_the_path() {
     bounded(async {
         let v = vs_world("vs_search_body", 2, true).await;
@@ -825,7 +819,6 @@ async fn search_query_and_filters_travel_in_the_body_not_the_path() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn search_results_file_ids_become_gateway_ids_and_foreign_ids_are_withheld() {
     bounded(async {
         let mut v = vs_world("vs_search_rewrite", 2, true).await;
@@ -886,7 +879,6 @@ async fn search_results_file_ids_become_gateway_ids_and_foreign_ids_are_withheld
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn deleting_a_store_cascades_its_files_and_leaves_other_tenants_alone() {
     bounded(async {
         let mut v = vs_world("vs_cascade", 2, true).await;
@@ -967,7 +959,6 @@ async fn deleting_a_store_cascades_its_files_and_leaves_other_tenants_alone() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn vector_store_file_state_refreshes_from_the_provider_on_get() {
     bounded(async {
         let v = vs_world("vs_file_state", 2, true).await;
@@ -988,7 +979,6 @@ async fn vector_store_file_state_refreshes_from_the_provider_on_get() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn listings_and_updates_speak_gateway_ids_only() {
     bounded(async {
         let v = vs_world("vs_lists", 2, true).await;
@@ -1044,7 +1034,6 @@ async fn listings_and_updates_speak_gateway_ids_only() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn deleting_a_file_detaches_it_with_both_provider_ids_and_keeps_the_file() {
     bounded(async {
         let v = vs_world("vs_detach", 2, true).await;
@@ -1079,7 +1068,6 @@ async fn deleting_a_file_detaches_it_with_both_provider_ids_and_keeps_the_file()
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn a_failed_attachment_during_creation_removes_the_store_and_hides_the_provider_error() {
     bounded(async {
         let v = vs_world("vs_create_rollback", 2, true).await;
@@ -1104,7 +1092,6 @@ async fn a_failed_attachment_during_creation_removes_the_store_and_hides_the_pro
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn a_file_cannot_be_attached_twice() {
     bounded(async {
         let v = vs_world("vs_duplicate", 2, true).await;
@@ -1123,7 +1110,6 @@ async fn a_file_cannot_be_attached_twice() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn a_refused_store_delete_leaves_its_files_untouched() {
     bounded(async {
         let mut v = vs_world("vs_delete_checks_first", 2, true).await;
@@ -1301,7 +1287,6 @@ fn lease() -> litellm_ports::jobs::LeaderLease {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn storage_meter_accrues_once_per_resource_per_utc_day() {
     use litellm_app::jobs::Job;
     bounded(async {
@@ -1331,7 +1316,6 @@ async fn storage_meter_accrues_once_per_resource_per_utc_day() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn storage_meter_falls_back_to_the_recorded_size_and_fails_when_it_has_none() {
     use litellm_app::jobs::Job;
     use litellm_ports::resources::NewResource;
@@ -1392,7 +1376,6 @@ async fn storage_meter_falls_back_to_the_recorded_size_and_fails_when_it_has_non
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn the_provider_reported_size_is_what_the_meter_reads() {
     use litellm_app::resources::vector_stores::VectorStoreSizes;
     bounded(async {
@@ -1430,7 +1413,6 @@ async fn search_operations(v: &Vs, team: litellm_domain::ids::TeamId) -> i64 {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn a_search_is_a_billable_operation_of_the_owner_and_a_foreign_search_creates_none() {
     bounded(async {
         let mut v = vs_world("vs_search_billed", 2, true).await;
@@ -1730,7 +1712,6 @@ impl Cp {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn a_copy_streams_the_recorded_bytes_to_the_stores_deployment_and_binds_the_copy() {
     bounded(async {
         let c = cp_world("vs_cp_happy", false).await;
@@ -1772,7 +1753,6 @@ async fn a_copy_streams_the_recorded_bytes_to_the_stores_deployment_and_binds_th
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn repeated_attach_is_refused_once_and_never_copies_the_file_twice() {
     bounded(async {
         let c = cp_world("vs_cp_repeat", false).await;
@@ -1802,7 +1782,6 @@ async fn repeated_attach_is_refused_once_and_never_copies_the_file_twice() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn concurrent_attaches_of_one_file_leave_exactly_one_live_copy() {
     bounded(async {
         let c = cp_world("vs_cp_race", false).await;
@@ -1838,7 +1817,6 @@ async fn concurrent_attaches_of_one_file_leave_exactly_one_live_copy() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn a_failed_download_or_upload_leaves_no_copy_and_no_binding_and_a_retry_succeeds() {
     bounded(async {
         let c = cp_world("vs_cp_steps", false).await;
@@ -1874,7 +1852,6 @@ async fn a_failed_download_or_upload_leaves_no_copy_and_no_binding_and_a_retry_s
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn a_source_that_disagrees_with_the_recorded_size_is_never_kept() {
     bounded(async {
         let c = cp_world("vs_cp_size", false).await;
@@ -1910,7 +1887,6 @@ async fn a_source_that_disagrees_with_the_recorded_size_is_never_kept() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn a_binding_that_cannot_be_written_deletes_the_copy() {
     bounded(async {
         let c = cp_world("vs_cp_bind", false).await;
@@ -1942,7 +1918,6 @@ async fn a_binding_that_cannot_be_written_deletes_the_copy() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn a_copy_that_lost_the_binding_race_is_deleted_and_the_winners_copy_is_used() {
     bounded(async {
         let c = cp_world("vs_cp_lost", true).await;
@@ -1970,7 +1945,6 @@ async fn a_copy_that_lost_the_binding_race_is_deleted_and_the_winners_copy_is_us
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn only_the_owners_file_is_copied_and_every_other_id_is_not_found() {
     bounded(async {
         let mut c = cp_world("vs_cp_tenancy", false).await;
@@ -2015,7 +1989,6 @@ async fn only_the_owners_file_is_copied_and_every_other_id_is_not_found() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn a_deployment_without_a_credential_is_never_read_from_or_written_to() {
     bounded(async {
         let c = cp_world("vs_cp_credentials", false).await;
@@ -2049,7 +2022,6 @@ async fn a_deployment_without_a_credential_is_never_read_from_or_written_to() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn the_copier_refuses_a_deployment_of_another_organization() {
     bounded(async {
         let c = cp_world("vs_cp_scope", false).await;
@@ -2110,7 +2082,6 @@ async fn the_copier_refuses_a_deployment_of_another_organization() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn a_provider_margin_prices_the_vector_store_search_bound_and_settlement() {
     use litellm_domain::money::Money;
     bounded(async {
@@ -2216,7 +2187,6 @@ fn admin_over(v: &Vs, audit: &Arc<RecordedAudit>) -> VectorStoreAdmin {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn an_org_admin_lists_reads_and_deletes_the_stores_of_its_own_organization() {
     use litellm_domain::authz::{Role, RoleScope};
     bounded(async {
@@ -2275,7 +2245,6 @@ async fn an_org_admin_lists_reads_and_deletes_the_stores_of_its_own_organization
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn an_administrator_outside_the_owners_scope_sees_and_deletes_nothing() {
     use litellm_domain::authz::{Role, RoleScope};
     bounded(async {
@@ -2339,7 +2308,6 @@ async fn an_administrator_outside_the_owners_scope_sees_and_deletes_nothing() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn a_platform_viewer_reads_every_store_and_a_team_admin_deletes_its_own_teams_store() {
     use litellm_domain::authz::{Role, RoleScope};
     bounded(async {
@@ -2373,7 +2341,6 @@ async fn a_platform_viewer_reads_every_store_and_a_team_admin_deletes_its_own_te
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn a_file_id_or_another_kind_of_resource_is_not_a_vector_store_to_the_management_api() {
     use litellm_domain::authz::{Role, RoleScope};
     bounded(async {

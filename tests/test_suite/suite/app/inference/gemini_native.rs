@@ -31,7 +31,7 @@ use serde_json::{Value, json};
 
 use super::rig::{
     COUNTED, Rig, STUB, STUB_COUNT, STUB_MESSAGES, STUB_RESPONSES, Scripted, TOKENIZING,
-    closed_base, default_script, delta, finish, usage_chunk,
+    closed_base, delta, finish, usage_chunk,
 };
 use super::stream::{all_frames, basis_of, quick, settled_operations, usage_of, written};
 use super::success::PRICED_MODEL;
@@ -258,7 +258,6 @@ fn frames_of(
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn generate_content_native_and_bridged_bill_like_chat() {
     bounded(async {
         let mut rig = Rig::open("gc_bills", Setup::default()).await;
@@ -318,7 +317,6 @@ async fn generate_content_native_and_bridged_bill_like_chat() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn generate_content_downstream_max_output_tokens_is_always_sent() {
     bounded(async {
         let mut rig = Rig::open("gc_cap", Setup::default()).await;
@@ -352,7 +350,6 @@ async fn generate_content_downstream_max_output_tokens_is_always_sent() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn stream_generate_content_commit_point_is_first_candidate_with_parts() {
     bounded(async {
         let mut rig = Rig::open("gc_commit", Setup::default()).await;
@@ -403,7 +400,6 @@ async fn stream_generate_content_commit_point_is_first_candidate_with_parts() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn server_tool_calls_are_metered_separately() {
     bounded(async {
         let mut rig = Rig::open("gc_tools", Setup::default()).await;
@@ -432,7 +428,6 @@ async fn server_tool_calls_are_metered_separately() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn gemini_count_tokens_creates_no_operation_only_rpm() {
     bounded(async {
         let mut rig = Rig::open("gc_count", super::count_tokens::limited(100)).await;
@@ -563,7 +558,6 @@ fn invalid(error: &AppError) -> bool {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn media_gate_covers_every_gemini_entry_point() {
     bounded(async {
         let mut rig = Rig::open("gc_gate", Setup::default()).await;
@@ -694,7 +688,6 @@ fn anthropic_shapes() -> Vec<(String, Value)> {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn messages_count_gate_covers_every_carrier_and_never_reaches_the_native_adapter() {
     bounded(async {
         let mut rig = Rig::open("gc_messages_gate", super::count_tokens::limited(100)).await;
@@ -818,7 +811,6 @@ fn duplicate_shapes() -> Vec<(String, String)> {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn repeated_keys_are_refused_at_every_entry_point() {
     bounded(async {
         let mut rig = Rig::open("gc_duplicates", super::count_tokens::limited(1000)).await;
@@ -901,7 +893,7 @@ async fn group_on(rig: &mut Rig, name: &str, provider: &str) {
 }
 
 /// The JSON of every `data:` line of the frames.
-fn payloads(frames: &[String]) -> Vec<Value> {
+fn data_payloads(frames: &[String]) -> Vec<Value> {
     frames
         .iter()
         .flat_map(|frame| frame.lines())
@@ -1008,7 +1000,6 @@ fn responses_answer(text: &str, usage: &Usage) -> Vec<Scripted> {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn stream_generate_content_through_a_chat_deployment_is_chunked_and_settles_the_reported_usage()
  {
     bounded(async {
@@ -1019,9 +1010,9 @@ async fn stream_generate_content_through_a_chat_deployment_is_chunked_and_settle
             .scripts
             .lock()
             .unwrap()
-            .push_back(default_script(&usage));
+            .push_back(super::rig::default_script(&usage));
         let frames = all_frames(frames_of(run(&rig, streamed("chatg")).await.unwrap())).await;
-        let chunks = payloads(&frames);
+        let chunks = data_payloads(&frames);
         assert_eq!(text_of(&chunks), "hello", "{frames:?}");
         assert!(
             !frames.iter().any(|frame| frame.contains("[DONE]")),
@@ -1050,7 +1041,6 @@ async fn stream_generate_content_through_a_chat_deployment_is_chunked_and_settle
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn stream_generate_content_gets_the_usage_a_chat_upstream_reports_out_of_band() {
     bounded(async {
         let mut rig = Rig::open("gc_bridge_out_of_band", Setup::default()).await;
@@ -1063,7 +1053,7 @@ async fn stream_generate_content_gets_the_usage_a_chat_upstream_reports_out_of_b
             Scripted::Usage(usage.clone()),
         ]);
         let frames = all_frames(frames_of(run(&rig, streamed("chatg")).await.unwrap())).await;
-        let chunks = payloads(&frames);
+        let chunks = data_payloads(&frames);
         let metadata = chunks
             .iter()
             .rev()
@@ -1081,7 +1071,6 @@ async fn stream_generate_content_gets_the_usage_a_chat_upstream_reports_out_of_b
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn thought_parts_reach_the_client_only_when_the_request_includes_thoughts() {
     bounded(async {
         let mut rig = Rig::open("gc_bridge_thoughts", Setup::default()).await;
@@ -1099,7 +1088,7 @@ async fn thought_parts_reach_the_client_only_when_the_request_includes_thoughts(
         };
         rig.stub.scripts.lock().unwrap().push_back(thinking());
         let frames = all_frames(frames_of(run(&rig, streamed("chatg")).await.unwrap())).await;
-        let chunks = payloads(&frames);
+        let chunks = data_payloads(&frames);
         assert_eq!(text_of(&chunks), "hello");
         assert!(
             !parts(&chunks).iter().any(|part| part["thought"] == true)
@@ -1112,7 +1101,7 @@ async fn thought_parts_reach_the_client_only_when_the_request_includes_thoughts(
             run(&rig, with_thoughts(streamed("chatg"))).await.unwrap(),
         ))
         .await;
-        let chunks = payloads(&frames);
+        let chunks = data_payloads(&frames);
         assert!(
             parts(&chunks)
                 .iter()
@@ -1126,7 +1115,6 @@ async fn thought_parts_reach_the_client_only_when_the_request_includes_thoughts(
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn a_cut_bridged_generate_content_stream_ends_with_a_google_error_and_settles_partial() {
     bounded(async {
         let mut rig = Rig::open("gc_bridge_cut", Setup::default()).await;
@@ -1152,7 +1140,6 @@ async fn a_cut_bridged_generate_content_stream_ends_with_a_google_error_and_sett
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn an_upstream_failure_of_a_bridged_generate_content_call_is_an_upstream_error() {
     bounded(async {
         let mut rig = Rig::open("gc_bridge_failure", Setup::default()).await;
@@ -1166,7 +1153,6 @@ async fn an_upstream_failure_of_a_bridged_generate_content_call_is_an_upstream_e
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn generate_content_through_a_responses_deployment_is_answered_whole_and_streamed() {
     bounded(async {
         let mut rig = Rig::open("gc_bridge_responses", Setup::default()).await;
@@ -1185,7 +1171,7 @@ async fn generate_content_through_a_responses_deployment_is_answered_whole_and_s
         rig.stub_responses
             .script(responses_answer("streamed", &usage));
         let frames = all_frames(frames_of(run(&rig, streamed("respg")).await.unwrap())).await;
-        let chunks = payloads(&frames);
+        let chunks = data_payloads(&frames);
         assert_eq!(text_of(&chunks), "streamed", "{frames:?}");
         assert_eq!(
             rig.stub_responses.requests()[1].stream,
@@ -1207,7 +1193,6 @@ async fn generate_content_through_a_responses_deployment_is_answered_whole_and_s
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn stream_generate_content_through_a_messages_deployment_maps_top_k_and_settles_the_reported_usage()
  {
     bounded(async {
@@ -1222,7 +1207,7 @@ async fn stream_generate_content_through_a_messages_deployment_maps_top_k_and_se
         let mut body = streamed("msgg");
         body["generationConfig"] = json!({ "topK": 5 });
         let frames = all_frames(frames_of(run(&rig, body).await.unwrap())).await;
-        let chunks = payloads(&frames);
+        let chunks = data_payloads(&frames);
         assert_eq!(text_of(&chunks), "hello", "{frames:?}");
         let sent = rig.stub_messages.seen.lock().unwrap().clone();
         assert_eq!(sent.len(), 1);
@@ -1240,7 +1225,6 @@ async fn stream_generate_content_through_a_messages_deployment_maps_top_k_and_se
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn a_generate_content_request_the_bridge_refuses_is_the_clients_error_and_nothing_is_sent() {
     bounded(async {
         let mut rig = Rig::open("gc_bridge_refused", Setup::default()).await;

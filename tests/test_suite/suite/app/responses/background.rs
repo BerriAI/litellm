@@ -226,7 +226,6 @@ async fn cancel_stops_only_the_local_execution_of_that_response() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn events_are_batched_by_250ms_or_64_and_sequence_is_dense() {
     bounded(async {
         let w = world("bg_batches").await;
@@ -258,7 +257,6 @@ async fn events_are_batched_by_250ms_or_64_and_sequence_is_dense() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn events_reach_the_store_within_the_flush_interval_and_open_the_response() {
     bounded(async {
         let w = world("bg_interval").await;
@@ -292,7 +290,6 @@ async fn events_reach_the_store_within_the_flush_interval_and_open_the_response(
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn a_late_executor_writes_no_events_after_the_response_ended() {
     bounded(async {
         let w = world("bg_late_events").await;
@@ -317,7 +314,6 @@ async fn a_late_executor_writes_no_events_after_the_response_ended() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn poll_returns_partial_output_folded_from_persisted_events() {
     bounded(async {
         let w = world("bg_poll").await;
@@ -345,7 +341,6 @@ async fn poll_returns_partial_output_folded_from_persisted_events() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn second_instance_resumes_stream_with_starting_after_with_continuous_seq() {
     bounded(async {
         let w = world("bg_resume").await;
@@ -411,7 +406,6 @@ fn unreachable_wake(prefix: &str) -> RedisEventWake {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn redis_down_falls_back_to_pg_polling() {
     bounded(async {
         let w = world("bg_redis_down").await;
@@ -438,7 +432,6 @@ async fn redis_down_falls_back_to_pg_polling() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn terminal_deletes_events_and_replay_from_row_keeps_original_seq() {
     bounded(async {
         let w = world("bg_replay").await;
@@ -517,7 +510,6 @@ async fn terminal_deletes_events_and_replay_from_row_keeps_original_seq() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn request_cancel_marks_the_row_and_stops_the_local_execution() {
     bounded(async {
         let w = world("bg_request_cancel").await;
@@ -554,7 +546,6 @@ async fn request_cancel_marks_the_row_and_stops_the_local_execution() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn a_cancel_announced_on_pg_stops_the_execution_of_another_instance() {
     bounded(async {
         let w = world("bg_cancel_notify").await;
@@ -654,7 +645,6 @@ async fn basis_of_operations(w: &World) -> Vec<String> {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn create_returns_queued_after_admission_commit_and_no_id_on_admission_failure() {
     bounded(async {
         let w = super::world_limited("bg_create_limited", 1).await;
@@ -684,7 +674,6 @@ async fn create_returns_queued_after_admission_commit_and_no_id_on_admission_fai
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn background_requires_store_and_an_owner() {
     bounded(async {
         let w = world("bg_requires_store").await;
@@ -707,7 +696,6 @@ async fn background_requires_store_and_an_owner() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn client_disconnect_does_not_stop_execution() {
     bounded(async {
         let w = world("bg_disconnect").await;
@@ -742,7 +730,6 @@ async fn client_disconnect_does_not_stop_execution() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn completed_background_response_replays_with_the_seq_of_its_live_events() {
     bounded(async {
         let w = world("bg_seq_table").await;
@@ -813,7 +800,6 @@ async fn completed_background_response_replays_with_the_seq_of_its_live_events()
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn cancel_terminates_upstream_and_settles_partial() {
     bounded(async {
         let w = world("bg_cancel").await;
@@ -854,7 +840,6 @@ async fn cancel_terminates_upstream_and_settles_partial() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn cancel_is_400_on_non_background_and_foreign_viewer_is_404() {
     bounded(async {
         let mut w = world("bg_cancel_rules").await;
@@ -902,7 +887,6 @@ async fn cancel_is_400_on_non_background_and_foreign_viewer_is_404() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn foreground_in_flight_resource_is_identified_by_its_operation() {
     bounded(async {
         let mut w = world("bg_in_flight").await;
@@ -954,7 +938,6 @@ async fn foreground_in_flight_resource_is_identified_by_its_operation() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn a_background_call_that_fails_before_its_stream_fails_the_row() {
     bounded(async {
         let w = world("bg_fails").await;
@@ -979,7 +962,6 @@ async fn a_background_call_that_fails_before_its_stream_fails_the_row() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn shutdown_grace_cancels_and_settles() {
     bounded(async {
         let w = world("bg_shutdown").await;
@@ -1013,7 +995,6 @@ async fn shutdown_grace_cancels_and_settles() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn over_max_background_executions_is_429_and_nothing_is_admitted() {
     bounded(async {
         let w = world("bg_capacity").await;
@@ -1045,7 +1026,6 @@ async fn over_max_background_executions_is_429_and_nothing_is_admitted() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn following_a_running_background_response_ends_with_its_closing_event() {
     bounded(async {
         let w = world("bg_follow_pipeline").await;
@@ -1111,7 +1091,6 @@ fn client_message_never_carries_internal_detail() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn a_failed_background_response_stores_only_the_client_safe_message() {
     bounded(async {
         let w = world("bg_safe_message").await;
@@ -1136,7 +1115,6 @@ async fn a_failed_background_response_stores_only_the_client_safe_message() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn concurrency_permit_is_renewed_for_the_whole_execution() {
     bounded(async {
         let setup = crate::app::admission::e2e::Setup {

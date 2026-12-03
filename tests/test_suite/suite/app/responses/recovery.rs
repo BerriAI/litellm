@@ -60,7 +60,6 @@ async fn generating_with_output(w: &World, status: &str) -> ResponseId {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn executor_loss_marks_uncertain_and_failed() {
     bounded(async {
         let w = world("bg_recovery_lost").await;
@@ -104,7 +103,6 @@ async fn executor_loss_marks_uncertain_and_failed() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn a_lost_executor_with_a_cancel_request_ends_cancelled_unconfirmed() {
     bounded(async {
         let w = world("bg_recovery_lost_cancel").await;
@@ -128,7 +126,6 @@ async fn a_lost_executor_with_a_cancel_request_ends_cancelled_unconfirmed() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn recovery_hook_leaves_already_terminal_response_untouched() {
     bounded(async {
         let w = world("bg_recovery_terminal").await;
@@ -146,7 +143,6 @@ async fn recovery_hook_leaves_already_terminal_response_untouched() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn the_hook_ignores_operations_without_a_background_resource() {
     bounded(async {
         let w = world("bg_recovery_foreground").await;
@@ -184,7 +180,6 @@ async fn request_cancel_at(w: &World, id: &ResponseId, seconds_ago: i64) {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn cancel_without_executor_response_in_10s_marks_cancelled_unconfirmed() {
     bounded(async {
         let w = world("bg_sweeper").await;
@@ -227,7 +222,6 @@ async fn cancel_without_executor_response_in_10s_marks_cancelled_unconfirmed() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn the_sweeper_leaves_a_response_the_executor_ended_first() {
     bounded(async {
         let w = world("bg_sweeper_race").await;
@@ -274,7 +268,6 @@ async fn persisted(w: &World, id: &ResponseId) {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn late_settlement_after_delete_does_not_resurrect() {
     bounded(async {
         let w = world("bg_late_settle_deleted").await;
@@ -331,7 +324,6 @@ async fn late_settlement_after_delete_does_not_resurrect() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn executor_loss_through_a_real_expired_ledger_operation() {
     bounded(async {
         let w = world("bg_recovery_real_ledger").await;

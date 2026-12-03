@@ -72,7 +72,6 @@ pub(super) async fn records(sink: &Recorder, n: usize) -> Vec<RequestLogRecord> 
 const CHAT: &str = "/v1/chat/completions";
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn a_served_call_and_a_bad_key_each_produce_exactly_one_record() {
     bounded(async {
         let mut site = Site::open("rl_mw_classes", Setup::default(), 100).await;
@@ -129,7 +128,6 @@ async fn a_served_call_and_a_bad_key_each_produce_exactly_one_record() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn enqueue_happens_after_the_last_response_byte() {
     bounded(async {
         let mut site = Site::open("rl_mw_after_bytes", Setup::default(), 100).await;
@@ -164,7 +162,6 @@ impl RequestLogMetrics for Counting {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn a_full_queue_never_fails_or_delays_the_request() {
     bounded(async {
         let mut site = Site::open("rl_mw_full_queue", Setup::default(), 100).await;
@@ -193,7 +190,6 @@ async fn a_full_queue_never_fails_or_delays_the_request() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn flood_of_bad_keys_increments_rollups_and_caps_detail_rows() {
     bounded(async {
         let site = Site::open("rl_mw_flood", Setup::default(), 100).await;
@@ -237,7 +233,6 @@ fn streamed(model: &str) -> serde_json::Value {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn a_completed_stream_records_route_usage_and_cost_from_its_settlement() {
     bounded(async {
         let mut site = Site::open("rl_mw_stream_done", Setup::default(), 100).await;
@@ -266,7 +261,6 @@ async fn a_completed_stream_records_route_usage_and_cost_from_its_settlement() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn a_stream_the_client_cuts_is_recorded_as_cancelled_after_it_settled() {
     bounded(async {
         let mut site = Site::open("rl_mw_stream_cut", Setup::default(), 100).await;
@@ -360,7 +354,6 @@ async fn one_call_with(
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn bodies_are_stored_only_under_a_policy_that_keeps_them_and_a_masked_only_policy_without_a_masked_version_keeps_none()
  {
     use litellm_domain::admin::settings::BodyMode;
@@ -410,7 +403,6 @@ async fn bodies_are_stored_only_under_a_policy_that_keeps_them_and_a_masked_only
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn a_request_that_asks_for_redaction_keeps_no_body_in_the_log_under_a_policy_that_keeps_bodies()
  {
     use litellm_domain::admin::settings::BodyMode;
@@ -469,7 +461,6 @@ impl litellm_ports::alerting::OpsAlertWriter for NoAlerts {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn the_real_team_sealer_seals_a_served_calls_bodies_and_opens_them_again() {
     use base64::Engine;
     use base64::engine::general_purpose::STANDARD;
@@ -593,7 +584,6 @@ async fn the_only_record(
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn a_forbidden_a_budget_refusal_and_an_unavailable_limiter_each_leave_one_record_with_their_outcome()
  {
     use crate::app::admission::e2e::{RedisChoice, policy, rates};
@@ -677,7 +667,6 @@ impl RequestLogSink for Stamped {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn the_record_is_enqueued_after_the_ledger_settled_the_call() {
     bounded(async {
         let mut site = Site::open("rl_mw_step_order", Setup::default(), 100).await;
@@ -718,7 +707,6 @@ async fn the_record_is_enqueued_after_the_ledger_settled_the_call() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn a_stream_response_body_is_kept_whole_within_the_bound_and_never_when_over_it_or_cut() {
     use litellm_domain::admin::settings::BodyMode;
     use litellm_domain::request_log::RetentionPolicy;
@@ -805,7 +793,6 @@ async fn wait_one(sink: &Bodies) -> (RequestLogRecord, Option<BodyPayload>) {
 const TRACEPARENT: &str = "00-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-01";
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn session_trace_and_requested_model_are_recorded_for_a_served_call_and_a_refused_one() {
     bounded(async {
         let mut site = Site::open("rl_mw_ids", Setup::default(), 100).await;
@@ -846,7 +833,6 @@ async fn session_trace_and_requested_model_are_recorded_for_a_served_call_and_a_
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn a_malformed_body_a_rate_limited_call_and_a_stream_that_fails_midway_each_leave_one_record()
 {
     use crate::app::admission::e2e::{policy, rates};

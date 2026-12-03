@@ -148,7 +148,6 @@ fn same_part(part_index: u32) -> SubCallOpts {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn same_part_subcalls_share_the_request_id_with_increasing_part_index() {
     bounded(async {
         let rig = stocked("subcall_same_part", Setup::default()).await;
@@ -176,7 +175,6 @@ async fn same_part_subcalls_share_the_request_id_with_increasing_part_index() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn a_same_part_subcall_needs_a_parent_request_and_never_takes_part_zero() {
     bounded(async {
         let rig = stocked("subcall_same_part_refused", Setup::default()).await;
@@ -206,7 +204,6 @@ async fn a_same_part_subcall_needs_a_parent_request_and_never_takes_part_zero() 
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn subcall_usage_event_carries_origin_and_parent_request_id() {
     bounded(async {
         let rig = stocked("subcall_origin", Setup::default()).await;
@@ -232,7 +229,6 @@ async fn subcall_usage_event_carries_origin_and_parent_request_id() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn subcall_bills_to_the_parent_principal_team_and_key() {
     bounded(async {
         let rig = stocked("subcall_principal", Setup::default()).await;
@@ -260,7 +256,6 @@ async fn subcall_bills_to_the_parent_principal_team_and_key() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn hard_budget_denies_the_subcall_not_bypasses_it() {
     bounded(async {
         let rig = stocked(
@@ -293,7 +288,6 @@ async fn hard_budget_denies_the_subcall_not_bypasses_it() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn subcall_never_retries_and_never_falls_back() {
     bounded(async {
         let rig = stocked("subcall_single", Setup::default()).await;
@@ -315,7 +309,6 @@ async fn subcall_never_retries_and_never_falls_back() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn subcall_failure_is_typed_and_never_a_panic() {
     bounded(async {
         let rig = stocked("subcall_typed", Setup::default()).await;
@@ -344,7 +337,6 @@ async fn subcall_failure_is_typed_and_never_a_panic() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn subcall_timeout_is_enforced_even_if_the_upstream_hangs() {
     bounded(async {
         let rig = stocked("subcall_timeout", Setup::default()).await;
@@ -366,7 +358,6 @@ async fn subcall_timeout_is_enforced_even_if_the_upstream_hangs() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn an_expired_parent_deadline_is_a_timeout_before_any_call() {
     bounded(async {
         let rig = stocked("subcall_deadline", Setup::default()).await;
@@ -381,7 +372,6 @@ async fn an_expired_parent_deadline_is_a_timeout_before_any_call() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn a_parent_deadline_shorter_than_the_timeout_bounds_the_call() {
     bounded(async {
         let rig = stocked("subcall_window", Setup::default()).await;
@@ -400,7 +390,6 @@ async fn a_parent_deadline_shorter_than_the_timeout_bounds_the_call() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn parent_cancel_cancels_the_in_flight_subcall_and_settles_partial_evidence() {
     bounded(async {
         let rig = stocked("subcall_cancel", Setup::default()).await;
@@ -427,7 +416,6 @@ async fn parent_cancel_cancels_the_in_flight_subcall_and_settles_partial_evidenc
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn requests_counter_counts_only_origin_user() {
     bounded(async {
         let rig = stocked("subcall_requests", Setup::default()).await;
@@ -456,7 +444,6 @@ async fn requests_counter_counts_only_origin_user() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn embed_returns_float_vectors_in_input_order_as_a_child_call() {
     bounded(async {
         let rig = stocked("subcall_embed", Setup::default()).await;
@@ -562,7 +549,6 @@ pub(crate) async fn org_system_team(rig: &Rig, org: litellm_domain::ids::OrgId) 
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn system_subcall_bills_org_system_for_private_resources() {
     bounded(async {
         let (mut rig, _) = open_with_chat("subcall_org_system").await;
@@ -602,7 +588,6 @@ async fn system_subcall_bills_org_system_for_private_resources() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn system_subcall_bills_platform_system_for_global_resources() {
     bounded(async {
         let (mut rig, group) = open_with_chat("subcall_platform_system").await;
@@ -647,7 +632,6 @@ async fn system_subcall_bills_platform_system_for_global_resources() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn system_parent_without_a_usable_system_team_is_refused() {
     bounded(async {
         let (mut rig, _) = open_with_chat("subcall_no_system").await;
@@ -773,7 +757,6 @@ mod sampling {
     }
 
     #[tokio::test]
-    #[serial_test::serial(pg_heavy)]
     async fn sampling_is_booked_as_a_child_of_the_tool_call_and_to_the_callers_team() {
         bounded(async {
             let rig = stocked("sampling_billing", Setup::default()).await;
@@ -802,7 +785,6 @@ mod sampling {
     }
 
     #[tokio::test]
-    #[serial_test::serial(pg_heavy)]
     async fn a_spent_hard_budget_refuses_sampling_and_nothing_reaches_the_model() {
         bounded(async {
             let rig = stocked(
@@ -838,7 +820,6 @@ mod sampling {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn subcalls_are_counted_by_the_origin_of_their_usage_and_how_they_ended() {
     bounded(async {
         let rig = stocked("subcall_metric", Setup::default()).await;

@@ -12,7 +12,6 @@ use crate::app::inference::rig::{STUB, chat, closed_base};
 use crate::support::bounded;
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn a_served_call_names_its_group_and_deployment_and_reports_no_fallback_without_leaking_the_upstream_url()
  {
     bounded(async {

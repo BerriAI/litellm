@@ -411,7 +411,6 @@ fn endless(chunk: usize, pulled: &Arc<AtomicUsize>) -> Body {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn request_id_generated_and_client_id_recorded() {
     bounded(async {
         let spans = SpanCapture::install();
@@ -479,7 +478,6 @@ async fn request_id_generated_and_client_id_recorded() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn invalid_trace_context_is_ignored() {
     bounded(async {
         let spans = SpanCapture::install();
@@ -523,7 +521,6 @@ async fn invalid_trace_context_is_ignored() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn alias_model_from_path_conflict_400() {
     bounded(async {
         let mut site = Site::open("http_alias", Setup::default(), 100).await;
@@ -575,7 +572,6 @@ async fn alias_model_from_path_conflict_400() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn errors_follow_the_request_protocol() {
     bounded(async {
         let site = Site::open("http_error_dialect", Setup::default(), 100).await;
@@ -609,7 +605,6 @@ async fn errors_follow_the_request_protocol() {
 const EVENT_LOGGING: &str = "/api/event_logging/batch";
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn event_logging_is_unauthenticated_and_bounded() {
     bounded(async {
         let site = Site::open("http_event_logging", Setup::default(), 100).await;
@@ -656,7 +651,6 @@ async fn event_logging_is_unauthenticated_and_bounded() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn event_logging_is_limited_per_ip() {
     bounded(async {
         let site = Site::open("http_event_limit", Setup::default(), 3).await;
@@ -682,7 +676,6 @@ async fn event_logging_is_limited_per_ip() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn event_logging_saturation_does_not_throttle_authentication() {
     bounded(async {
         let site = Site::open("http_event_auth", Setup::default(), 25).await;
@@ -722,7 +715,6 @@ async fn event_logging_saturation_does_not_throttle_authentication() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn event_logging_fails_closed_when_the_throttle_is_down() {
     bounded(async {
         let site = Site::open("http_event_closed", Setup::default(), 100).await;
@@ -763,7 +755,6 @@ async fn event_logging_fails_closed_when_the_throttle_is_down() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn payload_over_32mib_is_413() {
     bounded(async {
         let mut site = Site::open("http_payload", Setup::default(), 100).await;
@@ -797,7 +788,6 @@ async fn payload_over_32mib_is_413() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn payload_limit_holds_behind_the_outer_body_limit() {
     bounded(async {
         let mut site = Site::open("http_payload_outer", Setup::default(), 100).await;
@@ -830,7 +820,6 @@ async fn payload_limit_holds_behind_the_outer_body_limit() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn stream_return_does_not_cancel_the_call() {
     bounded(async {
         let mut site = Site::open("http_stream_cancel", Setup::default(), 100).await;
@@ -924,7 +913,6 @@ pub(super) async fn trip(site: &Site, deployment: DeploymentId, cooldown_ms: u64
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn retry_after_is_earliest_recovery() {
     bounded(async {
         let mut site = Site::open("http_retry_after", Setup::default(), 100).await;
@@ -966,7 +954,6 @@ async fn retry_after_is_earliest_recovery() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn models_list_only_accessible_and_get_hides_existence() {
     bounded(async {
         let mut site = Site::open(
@@ -1072,7 +1059,6 @@ async fn models_list_only_accessible_and_get_hides_existence() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn embeddings_and_count_tokens_routes_answer() {
     bounded(async {
         let mut site = Site::open("http_embeddings", Setup::default(), 100).await;
@@ -1197,7 +1183,6 @@ async fn embeddings_and_count_tokens_routes_answer() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn the_shutdown_token_cancels_a_stream_in_flight() {
     bounded(async {
         let mut site = Site::open("http_shutdown_token", Setup::default(), 100).await;
@@ -1247,7 +1232,6 @@ async fn the_shutdown_token_cancels_a_stream_in_flight() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn the_api_version_query_and_the_beta_header_reach_the_provider_call() {
     bounded(async {
         let mut site = Site::open("http_client_headers", Setup::default(), 100).await;
@@ -1294,7 +1278,6 @@ async fn the_api_version_query_and_the_beta_header_reach_the_provider_call() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn completions_are_served_on_every_path_and_the_alias_path_names_the_model() {
     bounded(async {
         let mut site = Site::open("http_completions_paths", Setup::default(), 100).await;
@@ -1353,7 +1336,6 @@ async fn completions_are_served_on_every_path_and_the_alias_path_names_the_model
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn messages_route_answers_in_the_anthropic_shape_and_refuses_in_it() {
     bounded(async {
         let mut site = Site::open("http_messages_route", Setup::default(), 100).await;

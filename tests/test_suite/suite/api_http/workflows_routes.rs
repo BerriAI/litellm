@@ -109,7 +109,6 @@ async fn call(
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn runs_events_and_messages_round_trip_over_http() {
     bounded(async {
         let site = Site::open("http_workflows_crud", Setup::default(), 100).await;
@@ -237,7 +236,6 @@ async fn runs_events_and_messages_round_trip_over_http() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn a_key_without_the_write_scope_reads_but_cannot_write() {
     bounded(async {
         let site = Site::open("http_workflows_scope", Setup::default(), 100).await;
@@ -289,7 +287,6 @@ async fn a_key_without_the_write_scope_reads_but_cannot_write() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn default_limits_and_caps_apply_to_every_listing() {
     bounded(async {
         let site = Site::open("http_workflows_limits", Setup::default(), 100).await;
@@ -360,7 +357,6 @@ async fn default_limits_and_caps_apply_to_every_listing() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn malformed_and_oversized_requests_are_refused_without_echoing_them() {
     bounded(async {
         let site = Site::open("http_workflows_bad", Setup::default(), 100).await;

@@ -6,7 +6,6 @@ use super::replay_all::Scenario;
 use super::{cells_recorded, last_body, matches_expectation, per_sample};
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn two_requests_same_cache_entry_settle_zero() {
     let test = "e2e::recorded::cache::two_requests_same_cache_entry_settle_zero";
     let cell = "openai/chat/non_stream";

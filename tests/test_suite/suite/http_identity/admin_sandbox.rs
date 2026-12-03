@@ -133,7 +133,6 @@ async fn code_of(reply: axum::response::Response) -> String {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn profiles_are_registered_granted_derived_and_shown() {
     bounded(async {
         let env = env("sandbox_http_profiles").await;
@@ -218,7 +217,6 @@ async fn profiles_are_registered_granted_derived_and_shown() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn a_profile_put_needs_if_match_and_shows_the_new_settings() {
     bounded(async {
         let env = env("sandbox_http_put").await;
@@ -272,7 +270,6 @@ async fn a_profile_put_needs_if_match_and_shows_the_new_settings() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn a_tool_reply_never_shows_a_credential_and_one_is_refused_on_write() {
     bounded(async {
         let env = env("sandbox_http_tools").await;

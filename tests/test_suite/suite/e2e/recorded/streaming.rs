@@ -45,7 +45,6 @@ fn cut_after(sample: &Sample, connections: usize) -> Option<Scenario> {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn pre_commit_overload_falls_back() {
     let test = test_name("pre_commit_overload_falls_back");
     let cell = "anthropic/msg/non_stream";
@@ -93,7 +92,6 @@ fn retried_expectation(sample: &Sample) -> litellm_test_suite::replay::Expect {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn pre_commit_cut_retries() {
     let test = test_name("pre_commit_cut_retries");
     if !cells_recorded(&test, &[CHAT_STREAM]) {
@@ -148,7 +146,6 @@ fn cut_ends(protocol: &str, replayed: &Replayed) -> Result<(), String> {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn post_commit_cut_ends_per_protocol() {
     let test = test_name("post_commit_cut_ends_per_protocol");
     if !cells_recorded(&test, &[CHAT_STREAM, MSG_STREAM, RESP_STREAM]) {
@@ -177,7 +174,6 @@ async fn post_commit_cut_ends_per_protocol() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn hedge_loser_settles_partial_recorded() {
     let test = test_name("hedge_loser_settles_partial_recorded");
     if !cells_recorded(&test, &[CHAT_STREAM]) {
@@ -342,7 +338,6 @@ fn continuation_check(
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn mid_stream_continuation_chat_is_seamless() {
     continuation(
         &test_name("mid_stream_continuation_chat_is_seamless"),
@@ -354,7 +349,6 @@ async fn mid_stream_continuation_chat_is_seamless() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn mid_stream_continuation_messages_is_seamless() {
     continuation(
         &test_name("mid_stream_continuation_messages_is_seamless"),
@@ -366,7 +360,6 @@ async fn mid_stream_continuation_messages_is_seamless() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn mid_stream_continuation_disabled_ends_with_error() {
     continuation(
         &test_name("mid_stream_continuation_disabled_ends_with_error"),
@@ -387,7 +380,6 @@ fn usage_chunks(body: &str) -> usize {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn stream_usage_not_requested_is_stripped_but_billed() {
     let test = test_name("stream_usage_not_requested_is_stripped_but_billed");
     if !cells_recorded(&test, &[CHAT_STREAM]) {
@@ -427,7 +419,6 @@ async fn stream_usage_not_requested_is_stripped_but_billed() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn stream_truncation_samples_partial_evidence() {
     let test = test_name("stream_truncation_samples_partial_evidence");
     if !cells_recorded(&test, &[CHAT_STREAM]) {

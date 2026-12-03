@@ -336,7 +336,6 @@ fn reason_of(verdict: &PreVerdict) -> &str {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn pre_mcp_call_blocks_rewrites_and_leaves_clean_arguments_alone() {
     bounded(async {
         let probe = McpProbe::new("mcp_probe", Style::Markers);
@@ -381,7 +380,6 @@ async fn pre_mcp_call_blocks_rewrites_and_leaves_clean_arguments_alone() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn a_flag_never_discards_the_edits_of_another_guardrail() {
     bounded(async {
         let flagger = McpProbe::new("mcp_flagger", Style::AlwaysFlag);
@@ -407,7 +405,6 @@ async fn a_flag_never_discards_the_edits_of_another_guardrail() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn post_mcp_call_redacts_text_blocks_and_refuses_what_it_cannot_scan() {
     bounded(async {
         let probe = McpProbe::new("mcp_probe_post", Style::Markers);
@@ -459,7 +456,6 @@ async fn post_mcp_call_redacts_text_blocks_and_refuses_what_it_cannot_scan() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn during_mcp_call_aborts_on_a_block_and_passes_otherwise() {
     bounded(async {
         let probe = McpProbe::new("mcp_probe_during", Style::Markers);
@@ -485,7 +481,6 @@ async fn during_mcp_call_aborts_on_a_block_and_passes_otherwise() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn a_failing_guardrail_refuses_in_every_mode() {
     bounded(async {
         let probe = McpProbe::new("mcp_probe_boom", Style::Markers);
@@ -505,7 +500,6 @@ async fn a_failing_guardrail_refuses_in_every_mode() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn instances_not_mounted_for_an_mcp_mode_do_not_check_it() {
     bounded(async {
         let probe = McpProbe::new("mcp_probe_pre_only", Style::Markers);
@@ -543,7 +537,6 @@ async fn instances_not_mounted_for_an_mcp_mode_do_not_check_it() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn a_metered_driver_cannot_check_an_mcp_call() {
     bounded(async {
         let probe = McpProbe::metered("mcp_probe_metered");
@@ -560,7 +553,6 @@ async fn a_metered_driver_cannot_check_an_mcp_call() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn an_enforced_gateway_instance_without_consent_refuses_and_with_consent_checks() {
     bounded(async {
         let probe = McpProbe::new("mcp_probe_enforced", Style::Markers);
@@ -621,7 +613,6 @@ fn tool(name: &str, description: &str, schema_note: Option<&str>) -> ToolDef {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn description_scan_reports_a_version_only_with_a_scanning_instance_and_judges_each_tool() {
     bounded(async {
         let probe = McpProbe::new("mcp_probe_scan", Style::Markers);

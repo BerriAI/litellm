@@ -221,7 +221,6 @@ impl Env {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn only_a_platform_admin_registers_a_global_tool_and_an_org_admin_only_its_own() {
     bounded(async {
         let env = env("search_register_rights").await;
@@ -245,7 +244,6 @@ async fn only_a_platform_admin_registers_a_global_tool_and_an_org_admin_only_its
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn an_unserved_provider_and_secret_settings_are_refused_and_store_nothing() {
     bounded(async {
         let env = env("search_refusals").await;
@@ -273,7 +271,6 @@ async fn an_unserved_provider_and_secret_settings_are_refused_and_store_nothing(
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn a_credential_must_belong_to_the_tools_owner_and_allow_its_provider() {
     bounded(async {
         let env = env("search_credentials").await;
@@ -384,7 +381,6 @@ async fn a_credential_must_belong_to_the_tools_owner_and_allow_its_provider() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn a_name_is_unique_per_owner_and_an_org_may_reuse_a_global_name() {
     bounded(async {
         let env = env("search_names").await;
@@ -413,7 +409,6 @@ async fn a_name_is_unique_per_owner_and_an_org_may_reuse_a_global_name() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn an_org_private_tool_shadows_a_granted_global_tool_of_the_same_name() {
     bounded(async {
         let env = env("search_shadowing").await;
@@ -461,7 +456,6 @@ async fn an_org_private_tool_shadows_a_granted_global_tool_of_the_same_name() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn a_tool_of_another_org_or_an_ungranted_global_tool_is_not_found() {
     bounded(async {
         let env = env("search_tenancy").await;
@@ -544,7 +538,6 @@ async fn a_tool_of_another_org_or_an_ungranted_global_tool_is_not_found() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn the_callers_allowance_decides_which_tools_resolve_and_list() {
     bounded(async {
         let env = env("search_allowance").await;
@@ -582,7 +575,6 @@ async fn the_callers_allowance_decides_which_tools_resolve_and_list() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn writes_bump_the_config_revision_of_their_scope_and_delete_drops_the_grants() {
     bounded(async {
         let env = env("search_revisions").await;
@@ -664,7 +656,6 @@ async fn writes_bump_the_config_revision_of_their_scope_and_delete_drops_the_gra
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn an_update_needs_the_version_it_was_read_at() {
     bounded(async {
         let env = env("search_versions").await;

@@ -168,7 +168,6 @@ fn server(name: &str) -> RouteScope {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn an_org_private_name_looks_like_an_unused_one_to_a_user_of_another_org() {
     bounded(async {
         let e = env("oauth_resources_private_name").await;

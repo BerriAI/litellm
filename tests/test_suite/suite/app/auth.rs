@@ -355,7 +355,6 @@ async fn master_audit_rows(fx: &Fx) -> i64 {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn valid_key_yields_principal_with_effective_limits() {
     bounded(async {
         let fx = fixture("auth_valid_key").await;
@@ -404,7 +403,6 @@ async fn valid_key_yields_principal_with_effective_limits() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn header_variants_are_equivalent() {
     bounded(async {
         let fx = fixture("auth_headers").await;
@@ -428,7 +426,6 @@ async fn header_variants_are_equivalent() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn malformed_token_never_queries_pg() {
     bounded(async {
         let fx = fixture("auth_malformed").await;
@@ -451,7 +448,6 @@ async fn malformed_token_never_queries_pg() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn unknown_hash_is_negatively_cached() {
     bounded(async {
         let fx = fixture("auth_negative").await;
@@ -482,7 +478,6 @@ async fn unknown_hash_is_negatively_cached() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn failure_flood_from_one_ip_is_throttled() {
     bounded(async {
         let fx = fixture("auth_flood").await;
@@ -520,7 +515,6 @@ async fn failure_flood_from_one_ip_is_throttled() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn revoked_key_stops_after_invalidation() {
     bounded(async {
         let fx = fixture("auth_revoked").await;
@@ -543,7 +537,6 @@ async fn revoked_key_stops_after_invalidation() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn listen_loss_clears_cache_and_refuses_until_reload() {
     bounded(async {
         let fx = fixture("auth_listen_loss").await;
@@ -578,7 +571,6 @@ async fn listen_loss_clears_cache_and_refuses_until_reload() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn rotating_key_authenticates_until_grace_elapses() {
     bounded(async {
         let fx = fixture("auth_rotating").await;
@@ -630,7 +622,6 @@ async fn rotating_key_authenticates_until_grace_elapses() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn blocked_team_or_disabled_owner_rejects() {
     bounded(async {
         let fx = fixture("auth_blocked").await;
@@ -663,7 +654,6 @@ async fn blocked_team_or_disabled_owner_rejects() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn admin_role_follows_current_user_role() {
     bounded(async {
         let fx = fixture("auth_admin_role").await;
@@ -781,7 +771,6 @@ async fn admin_role_follows_current_user_role() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn bootstrap_once_then_master_key_is_break_glass_only() {
     bounded(async {
         let fx = fixture("auth_bootstrap").await;
@@ -926,7 +915,6 @@ async fn bootstrap_once_then_master_key_is_break_glass_only() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn pending_claim_never_authenticates() {
     bounded(async {
         let fx = fixture("auth_pending").await;
@@ -964,7 +952,6 @@ async fn pending_claim_never_authenticates() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn master_key_guessing_is_throttled_and_not_an_oracle() {
     bounded(async {
         let fx = fixture("auth_master_guess").await;
@@ -1071,7 +1058,6 @@ async fn master_key_guessing_is_throttled_and_not_an_oracle() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn key_without_inference_scope_is_forbidden_for_inference() {
     bounded(async {
         let fx = fixture("auth_no_inference").await;
@@ -1110,7 +1096,6 @@ fn same_prefix_failures(prefix: &str, count: u8) -> Vec<SecretValue> {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn cached_key_survives_an_attack_on_its_prefix() {
     bounded(async {
         let fx = fixture("auth_prefix_attack").await;
@@ -1148,7 +1133,6 @@ async fn cached_key_survives_an_attack_on_its_prefix() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn failures_are_throttled_locally_while_redis_is_down() {
     bounded(async {
         let fx = fixture("auth_redis_down").await;
@@ -1171,7 +1155,6 @@ async fn failures_are_throttled_locally_while_redis_is_down() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn concurrent_bootstraps_conflict() {
     bounded(async {
         let fx = fixture("auth_bootstrap_race").await;
@@ -1269,7 +1252,6 @@ fn names(list: &[&str]) -> Vec<String> {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn search_tool_layers_of_key_team_and_user_intersect() {
     bounded(async {
         let fx = fixture("auth_search_layers").await;
@@ -1316,7 +1298,6 @@ async fn search_tool_layers_of_key_team_and_user_intersect() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn deny_by_default_needs_every_layer_to_list_the_search_tool() {
     bounded(async {
         let fx = fixture("auth_search_deny").await;
@@ -1370,7 +1351,6 @@ async fn deny_by_default_needs_every_layer_to_list_the_search_tool() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn key_cache_control_list_reaches_the_principal_and_an_empty_list_allows_none() {
     bounded(async {
         let fx = fixture("auth_cache_controls").await;

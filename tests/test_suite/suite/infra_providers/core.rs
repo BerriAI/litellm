@@ -940,7 +940,8 @@ async fn send_credentialed(http: HttpClients, scope: Option<RequestId>) -> Deplo
     let mut secret = http::HeaderValue::from_static(TENANT_SECRET);
     secret.set_sensitive(true);
     req.headers_mut().insert("x-tenant-token", secret);
-    let sent = transport.send(req, &Timeouts::default());
+    let timeouts = Timeouts::default();
+    let sent = transport.send(req, &timeouts);
     let sent = match scope {
         Some(request_id) => within_request(request_id, sent).await,
         None => sent.await,

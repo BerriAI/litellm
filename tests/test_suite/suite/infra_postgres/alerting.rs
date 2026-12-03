@@ -6,7 +6,6 @@ use std::collections::BTreeSet;
 use crate::support::bounded;
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn deliveries_row_has_no_body_or_secret_columns() {
     bounded(async {
         let db = TestDb::fresh("alert_deliveries_columns").unwrap();

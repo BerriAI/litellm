@@ -190,7 +190,6 @@ fn app(site: &Site, listing: &Arc<Listing>) -> axum::Router {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn the_agent_listing_authenticates_parses_its_query_and_shows_no_secret() {
     bounded(async {
         let site = Site::open("http_agents_list", Setup::default(), 100).await;

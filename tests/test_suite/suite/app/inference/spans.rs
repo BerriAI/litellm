@@ -16,7 +16,6 @@ fn parents(cap: &SpanCapture, name: &str) -> Vec<String> {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn request_admission_attempt_provider_nesting() {
     bounded(async {
         let mut rig = Rig::open("span_tree", Setup::default()).await;
@@ -47,7 +46,6 @@ async fn request_admission_attempt_provider_nesting() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn a_stream_keeps_its_attempt_under_the_request() {
     bounded(async {
         let mut rig = Rig::open("span_stream", Setup::default()).await;

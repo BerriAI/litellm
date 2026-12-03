@@ -220,7 +220,6 @@ async fn served_by(w: &World, body: Value) -> Result<Option<DeploymentId>, AppEr
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn a_referenced_resource_limits_the_call_to_deployments_with_an_active_binding() {
     bounded(async {
         let w = world("res_pipeline_filter").await;
@@ -246,7 +245,6 @@ async fn a_referenced_resource_limits_the_call_to_deployments_with_an_active_bin
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn a_resource_of_another_team_is_not_found_before_any_deployment_is_tried() {
     bounded(async {
         let mut w = world("res_pipeline_foreign").await;

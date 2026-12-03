@@ -297,7 +297,6 @@ async fn viewer(rig: &Rig) -> Actor {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn ack_is_capped_at_30_days_and_expired_ack_reappears() {
     bounded(async {
         let rig = rig("system_ack_cap").await;
@@ -335,7 +334,6 @@ async fn ack_is_capped_at_30_days_and_expired_ack_reappears() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn ack_is_per_warning_and_audited() {
     bounded(async {
         let rig = rig("system_ack_audit").await;
@@ -371,7 +369,6 @@ async fn ack_is_per_warning_and_audited() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn dependency_and_secret_backend_tests_use_bootstrap_targets_only() {
     bounded(async {
         let rig = rig("system_tests_targets").await;
@@ -389,7 +386,6 @@ async fn dependency_and_secret_backend_tests_use_bootstrap_targets_only() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn kek_post_requires_a_loaded_target_and_platform_admin() {
     bounded(async {
         let rig = rig("system_kek_post").await;
@@ -433,7 +429,6 @@ async fn kek_post_requires_a_loaded_target_and_platform_admin() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn kek_state_lists_each_instances_loaded_kek_ids() {
     bounded(async {
         let rig = rig("system_kek_state").await;
@@ -463,7 +458,6 @@ async fn kek_state_lists_each_instances_loaded_kek_ids() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn platform_viewer_reads_but_cannot_ack_or_rotate() {
     bounded(async {
         let rig = rig("system_viewer").await;
@@ -491,7 +485,6 @@ async fn platform_viewer_reads_but_cannot_ack_or_rotate() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn org_admin_gets_403_on_every_system_route() {
     bounded(async {
         let rig = rig("system_org_admin").await;
@@ -564,7 +557,6 @@ fn drops_inside_the_window_above_the_threshold_raise_the_warning_and_zero_drops_
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn default_partition_data_of_the_request_log_tables_is_visible_to_the_system_warning_input() {
     bounded(async {
         let rig = rig("system_default_partitions").await;

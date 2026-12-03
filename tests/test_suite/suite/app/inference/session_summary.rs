@@ -57,7 +57,6 @@ async fn summary(rig: &Rig, session: &str, requests: u64) -> SessionSummary {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn every_served_call_adds_one_request_and_its_cost_under_the_group_name() {
     bounded(async {
         let mut rig = Rig::open("sess_sum_served", Setup::default()).await;
@@ -85,7 +84,6 @@ async fn every_served_call_adds_one_request_and_its_cost_under_the_group_name() 
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn a_completed_stream_is_counted_once_and_a_failed_call_not_at_all() {
     bounded(async {
         let mut rig = Rig::open("sess_sum_stream", Setup::default()).await;
@@ -122,7 +120,6 @@ async fn a_completed_stream_is_counted_once_and_a_failed_call_not_at_all() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn a_mock_response_counts_at_zero_cost() {
     bounded(async {
         let mut rig = Rig::open("sess_sum_mock", Setup::default()).await;
@@ -146,7 +143,6 @@ async fn a_mock_response_counts_at_zero_cost() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn calls_without_a_usable_session_id_write_nothing() {
     bounded(async {
         let mut rig = Rig::open("sess_sum_none", Setup::default()).await;
@@ -167,7 +163,6 @@ async fn calls_without_a_usable_session_id_write_nothing() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn write_failure_never_fails_the_request_or_settlement() {
     bounded(async {
         let logs = LogBuf::default();
@@ -208,7 +203,6 @@ async fn write_failure_never_fails_the_request_or_settlement() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn a_stream_the_client_left_writes_no_summary() {
     bounded(async {
         let mut rig = Rig::open("sess_sum_left", Setup::default()).await;

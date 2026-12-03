@@ -11,7 +11,6 @@ use super::{PASSWORD, body_bytes, body_json};
 use crate::support::bounded;
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn legacy_invitation_routes_parity() {
     bounded(async {
         let rig = AdminRig::new("admin_invitations").await;
@@ -120,7 +119,6 @@ async fn legacy_invitation_routes_parity() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn withheld_creation_mounts_no_invite_route_and_sends_nothing() {
     bounded(async {
         let rig =
@@ -158,7 +156,6 @@ async fn withheld_creation_mounts_no_invite_route_and_sends_nothing() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn resend_answers_id_and_expiry_only_and_replaces_the_link() {
     bounded(async {
         let rig = AdminRig::new("admin_invitations_resend").await;
@@ -201,7 +198,6 @@ async fn resend_answers_id_and_expiry_only_and_replaces_the_link() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn accept_without_a_verified_single_sign_on_session_is_404_invalid_token() {
     bounded(async {
         let rig = AdminRig::new("admin_invitations_accept").await;

@@ -1797,7 +1797,6 @@ mod banned_keywords_license {
     }
 
     #[tokio::test]
-    #[serial_test::serial(pg_heavy)]
     async fn unlicensed_banned_keywords_preset_blocks_in_scope_requests_with_403() {
         bounded(async {
             let mut w = GuardrailWorld::new("gr_banned_keywords_license").await;

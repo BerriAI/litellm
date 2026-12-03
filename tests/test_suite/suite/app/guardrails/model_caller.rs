@@ -230,7 +230,6 @@ async fn through_the_pipeline(case: &str, ask: Ask, tweak: impl FnOnce(&Rig)) ->
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn a_judge_call_made_for_the_request_never_replaces_the_requested_model_of_its_record() {
     bounded(async {
         let run = through_the_pipeline("mc_log_model", Ask::Embed(vec!["1"]), |_| {}).await;
@@ -265,7 +264,6 @@ async fn system_children(run: &Run) -> i64 {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn an_embedding_call_is_a_billed_child_and_returns_one_vector_per_input() {
     bounded(async {
         let run = through_the_pipeline("mc_embed", Ask::Embed(vec!["1", "2", "3"]), |_| {}).await;
@@ -289,7 +287,6 @@ async fn an_embedding_call_is_a_billed_child_and_returns_one_vector_per_input() 
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn an_embedding_reply_with_a_missing_vector_is_a_failure_not_a_short_answer() {
     bounded(async {
         let run = through_the_pipeline("mc_embed_short", Ask::Embed(vec!["1", "2"]), |rig| {
@@ -312,7 +309,6 @@ async fn an_embedding_reply_with_a_missing_vector_is_a_failure_not_a_short_answe
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn a_decisions_call_is_a_billed_child_and_answers_each_question_by_name() {
     bounded(async {
         let run = through_the_pipeline(

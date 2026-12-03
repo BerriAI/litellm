@@ -32,7 +32,6 @@ fn post(path: &str, key: &str, body: &Value) -> axum::http::Request<Body> {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn legacy_per_provider_alias_routes_resolve_to_same_handler() {
     bounded(async {
         let site = Site::open("http_misc_prefixes", Setup::default(), 100).await;
@@ -95,7 +94,6 @@ async fn legacy_per_provider_alias_routes_resolve_to_same_handler() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn update_bodies_with_a_field_the_gateway_does_not_forward_are_400_before_any_lookup() {
     bounded(async {
         let site = Site::open("http_misc_update_fields", Setup::default(), 100).await;
@@ -142,7 +140,6 @@ async fn update_bodies_with_a_field_the_gateway_does_not_forward_are_400_before_
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn every_vector_store_route_authenticates_first_and_answers_a_foreign_id_with_one_404() {
     bounded(async {
         let site = Site::open("http_vector_store_routes", Setup::default(), 100).await;
@@ -226,7 +223,6 @@ async fn every_vector_store_route_authenticates_first_and_answers_a_foreign_id_w
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn collection_routes_authenticate_first_list_what_the_caller_owns_and_refuse_a_malformed_body()
  {
     bounded(async {

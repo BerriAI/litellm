@@ -201,7 +201,6 @@ async fn visible_runs(env: &Env, caller: &Principal) -> BTreeSet<WorkflowRunId> 
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn a_run_records_its_owner_team_and_payload() {
     bounded(async {
         let env = env("workflow_create").await;
@@ -275,7 +274,6 @@ async fn a_run_records_its_owner_team_and_payload() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn concurrent_event_inserts_get_dense_monotonic_sequences_without_409() {
     bounded(async {
         let env = env("workflow_sequences").await;
@@ -328,7 +326,6 @@ async fn concurrent_event_inserts_get_dense_monotonic_sequences_without_409() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn event_kinds_drive_status_as_mapped_and_completed_is_patch_only() {
     bounded(async {
         let env = env("workflow_status").await;
@@ -392,7 +389,6 @@ async fn event_kinds_drive_status_as_mapped_and_completed_is_patch_only() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn event_insert_and_status_update_are_one_transaction() {
     bounded(async {
         let env = env("workflow_atomic").await;
@@ -443,7 +439,6 @@ async fn event_insert_and_status_update_are_one_transaction() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn writing_needs_the_workflows_write_scope_and_an_administrator_or_service_account() {
     bounded(async {
         let env = env("workflow_write_gate").await;
@@ -536,7 +531,6 @@ async fn writing_needs_the_workflows_write_scope_and_an_administrator_or_service
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn reads_are_scoped_to_principal_then_team_admin_then_platform_viewer() {
     bounded(async {
         let env = env("workflow_reads").await;
@@ -673,7 +667,6 @@ async fn reads_are_scoped_to_principal_then_team_admin_then_platform_viewer() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn foreign_run_is_404() {
     bounded(async {
         let env = env("workflow_foreign").await;
@@ -732,7 +725,6 @@ async fn foreign_run_is_404() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn key_rotation_keeps_run_access() {
     bounded(async {
         let env = env("workflow_rotation").await;
@@ -773,7 +765,6 @@ async fn key_rotation_keeps_run_access() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn limits_are_enforced_and_runs_filter_by_type_and_status_newest_first() {
     bounded(async {
         let env = env("workflow_limits").await;
@@ -882,7 +873,6 @@ async fn limits_are_enforced_and_runs_filter_by_type_and_status_newest_first() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn names_and_payload_sizes_are_bounded_and_nothing_is_stored_when_refused() {
     bounded(async {
         let env = env("workflow_bounds").await;
@@ -993,7 +983,6 @@ async fn admin_visible(
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn management_reads_cover_exactly_the_visible_scope_of_the_workflows_resource() {
     bounded(async {
         let env = env("workflow_admin_scope").await;
@@ -1104,7 +1093,6 @@ async fn management_reads_cover_exactly_the_visible_scope_of_the_workflows_resou
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn management_reads_of_an_invisible_run_are_not_found_and_keys_need_the_read_scope() {
     bounded(async {
         let env = env("workflow_admin_hidden").await;
@@ -1171,7 +1159,6 @@ async fn management_reads_of_an_invisible_run_are_not_found_and_keys_need_the_re
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn management_reads_filter_by_type_and_status_and_bound_every_limit() {
     bounded(async {
         let env = env("workflow_admin_filters").await;
@@ -1270,7 +1257,6 @@ async fn raw_run(env: &Env, team: TeamId, owner: &str) -> WorkflowRunId {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn own_object_reads_are_limited_to_the_teams_whose_grants_allow_them() {
     bounded(async {
         let env = env("workflow_admin_own_teams").await;

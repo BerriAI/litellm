@@ -483,7 +483,6 @@ fn is_not_found<T: std::fmt::Debug>(result: Result<T, AgentError>) -> bool {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn kill_switch_to_a_private_range_or_metadata_address_is_refused() {
     bounded(async {
         let env = env("agent_kill_refused").await;
@@ -533,7 +532,6 @@ async fn kill_switch_to_a_private_range_or_metadata_address_is_refused() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn kill_switch_does_not_follow_redirects() {
     bounded(async {
         let env = env("agent_kill_redirect").await;
@@ -571,7 +569,6 @@ async fn kill_switch_does_not_follow_redirects() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn kill_switch_response_is_truncated_to_2000_chars_and_audited() {
     bounded(async {
         let env = env("agent_kill_truncate").await;
@@ -610,7 +607,6 @@ async fn kill_switch_response_is_truncated_to_2000_chars_and_audited() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn kill_switch_default_leaves_the_agent_enabled() {
     bounded(async {
         let env = env("agent_kill_default").await;
@@ -638,7 +634,6 @@ async fn kill_switch_default_leaves_the_agent_enabled() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn disable_on_fire_disables_in_the_same_transaction() {
     bounded(async {
         let env = env("agent_kill_disable").await;
@@ -671,7 +666,6 @@ async fn disable_on_fire_disables_in_the_same_transaction() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn an_agent_without_a_kill_switch_fires_nothing_and_records_nothing() {
     bounded(async {
         let env = env("agent_kill_unconfigured").await;
@@ -697,7 +691,6 @@ async fn an_agent_without_a_kill_switch_fires_nothing_and_records_nothing() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn kill_switch_secret_comes_from_the_credential_in_the_configured_form() {
     bounded(async {
         let env = env("agent_kill_auth").await;
@@ -760,7 +753,6 @@ async fn kill_switch_secret_comes_from_the_credential_in_the_configured_form() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn agent_secrets_never_reach_logs_or_audit_details() {
     bounded(async {
         let env = env("agent_secrets").await;
@@ -809,7 +801,6 @@ async fn agent_secrets_never_reach_logs_or_audit_details() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn make_public_requires_platform_admin_and_a_global_agent() {
     bounded(async {
         let env = env("agent_make_public").await;
@@ -851,7 +842,6 @@ async fn make_public_requires_platform_admin_and_a_global_agent() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn org_private_agent_never_appears_in_public_listings() {
     bounded(async {
         let env = env("agent_public_listing").await;
@@ -891,7 +881,6 @@ fn card_of(name: &str) -> Value {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn discover_by_org_admin_is_limited_to_org_private_and_url_policy() {
     bounded(async {
         let env = env("agent_discover").await;
@@ -951,7 +940,6 @@ async fn discover_by_org_admin_is_limited_to_org_private_and_url_policy() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn discover_tries_the_fallback_paths_and_the_langgraph_query() {
     bounded(async {
         let env = env("agent_discover_paths").await;
@@ -1001,7 +989,6 @@ async fn discover_tries_the_fallback_paths_and_the_langgraph_query() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn static_header_values_are_restored_from_the_stored_secret_when_masked() {
     bounded(async {
         let env = env("agent_mask").await;
@@ -1044,7 +1031,6 @@ async fn static_header_values_are_restored_from_the_stored_secret_when_masked() 
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn credential_edits_keep_clear_or_set_the_reference() {
     bounded(async {
         let env = env("agent_credential_edit").await;
@@ -1108,7 +1094,6 @@ async fn credential_edits_keep_clear_or_set_the_reference() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn foreign_org_agent_is_404() {
     bounded(async {
         let env = env("agent_foreign").await;
@@ -1154,7 +1139,6 @@ async fn foreign_org_agent_is_404() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn writes_are_limited_to_the_owner_and_checked_before_they_are_stored() {
     bounded(async {
         let env = env("agent_write_rules").await;
@@ -1238,7 +1222,6 @@ async fn writes_are_limited_to_the_owner_and_checked_before_they_are_stored() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn agent_name_is_unique_per_owner_org() {
     bounded(async {
         let env = env("agent_unique").await;
@@ -1274,7 +1257,6 @@ async fn agent_name_is_unique_per_owner_org() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn agent_grants_and_access_group_membership_roundtrip() {
     bounded(async {
         let env = env("agent_grants").await;
@@ -1446,7 +1428,6 @@ async fn grant_to_org(env: &Env, agent: AgentId) {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn agent_search_ranks_by_cosine_over_visible_agents_only() {
     bounded(async {
         let env = env("agent_search").await;
@@ -1505,7 +1486,6 @@ async fn agent_search_ranks_by_cosine_over_visible_agents_only() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn query_embedding_is_billed_to_the_caller_and_maintenance_embeddings_to_the_system_team() {
     bounded(async {
         let env = env("agent_search_billing").await;
@@ -1560,7 +1540,6 @@ async fn query_embedding_is_billed_to_the_caller_and_maintenance_embeddings_to_t
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn search_needs_an_embedding_model_and_an_edit_re_embeds_the_agent() {
     bounded(async {
         let env = env("agent_search_model").await;
@@ -1614,7 +1593,6 @@ async fn search_needs_an_embedding_model_and_an_edit_re_embeds_the_agent() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn listing_shows_enabled_visible_agents_and_health_check_filters_unreachable_ones() {
     bounded(async {
         let env = env("agent_health").await;
@@ -1703,7 +1681,6 @@ async fn listing_shows_enabled_visible_agents_and_health_check_filters_unreachab
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn a_reader_sees_only_the_grants_of_its_own_organizations() {
     bounded(async {
         let env = env("agent_grants_scoped").await;
@@ -1741,7 +1718,6 @@ async fn a_reader_sees_only_the_grants_of_its_own_organizations() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn a_masked_kill_switch_body_value_keeps_the_stored_secret() {
     bounded(async {
         let env = env("agent_mask_body").await;
@@ -1797,7 +1773,6 @@ async fn a_masked_kill_switch_body_value_keeps_the_stored_secret() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn stored_secrets_are_only_reused_for_the_address_they_were_stored_for() {
     bounded(async {
         let env = env("agent_origin_binding").await;
@@ -1937,7 +1912,6 @@ async fn stored_secrets_are_only_reused_for_the_address_they_were_stored_for() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn secrets_are_sealed_at_rest_under_the_owners_system_team() {
     bounded(async {
         let env = env("agent_sealed").await;
@@ -2011,7 +1985,6 @@ async fn secrets_are_sealed_at_rest_under_the_owners_system_team() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn create_with_an_idempotency_key_is_replayed_and_a_different_request_is_refused() {
     bounded(async {
         let env = env("agent_idempotency").await;
@@ -2096,7 +2069,6 @@ async fn create_with_an_idempotency_key_is_replayed_and_a_different_request_is_r
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn a_changed_embedding_model_re_embeds_the_agents() {
     bounded(async {
         let env = env("agent_model_change").await;
@@ -2160,7 +2132,6 @@ impl litellm_ports::platform::AgentSealer for StaleAgentSealer {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn a_stale_kek_while_sealing_agent_secrets_is_kek_rotating_and_stores_nothing() {
     bounded(async {
         let env = env("agent_stale_kek").await;

@@ -11,7 +11,6 @@ use super::{ORG_A, ORG_B, PLATFORM, Site};
 use crate::support::bounded;
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn alerting_settings_read_is_scoped_and_not_gated_by_the_license() {
     bounded(async {
         let s = Site::open("alerting_settings_read").await;

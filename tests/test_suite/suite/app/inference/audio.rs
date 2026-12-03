@@ -299,7 +299,6 @@ async fn staged_upload(
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn transcription_without_usage_settles_on_the_header_seconds() {
     bounded(async {
         let mut rig = Rig::open("audio_unary", Setup::default()).await;
@@ -345,7 +344,6 @@ async fn transcription_without_usage_settles_on_the_header_seconds() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn translation_settles_on_the_header_seconds_and_never_streams() {
     bounded(async {
         let mut rig = Rig::open("audio_translate", Setup::default()).await;
@@ -403,7 +401,6 @@ fn transcript(value: Value) -> Step<TranscriptEvent> {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn transcription_stream_cut_settles_the_whole_input_duration() {
     bounded(async {
         let mut rig = Rig::open("audio_cut", Setup::default()).await;
@@ -459,7 +456,6 @@ fn speech_event(value: Value) -> Step<Bytes> {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn speech_bound_uses_declared_audio_tokens_per_character() {
     bounded(async {
         let mut rig = Rig::open("audio_speech_bound", Setup::default()).await;
@@ -493,7 +489,6 @@ async fn speech_bound_uses_declared_audio_tokens_per_character() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn speech_answers_with_the_audio_bytes_and_settles_on_the_characters() {
     bounded(async {
         let mut rig = Rig::open("audio_speech_bytes", Setup::default()).await;
@@ -553,7 +548,6 @@ async fn speech_answers_with_the_audio_bytes_and_settles_on_the_characters() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn speech_first_byte_is_commit_point_and_interrupt_settles_partial() {
     bounded(async {
         let mut rig = Rig::open("audio_speech_commit", Setup::default()).await;
@@ -607,7 +601,6 @@ async fn speech_first_byte_is_commit_point_and_interrupt_settles_partial() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn a_finished_speech_stream_settles_on_the_upstream_usage() {
     bounded(async {
         let mut rig = Rig::open("audio_speech_done", Setup::default()).await;

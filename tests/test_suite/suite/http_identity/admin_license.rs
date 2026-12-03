@@ -43,7 +43,6 @@ pub(crate) async fn core_http_survives(
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn get_license_reports_state() {
     bounded(async {
         let rig = AdminRig::new("admin_license_state").await;
@@ -81,7 +80,6 @@ async fn get_license_reports_state() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn import_requires_idempotency_key_and_platform_admin() {
     bounded(async {
         let rig = AdminRig::new("admin_license_import").await;
@@ -206,7 +204,6 @@ async fn import_requires_idempotency_key_and_platform_admin() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn entitlements_visible_to_any_admin_caller_without_licensee() {
     bounded(async {
         let rig = AdminRig::new("admin_license_entitlements").await;
@@ -252,7 +249,6 @@ async fn entitlements_visible_to_any_admin_caller_without_licensee() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn gated_configs_lists_p6_sources() {
     bounded(async {
         let rig = AdminRig::new("admin_license_gated").await;
@@ -346,7 +342,6 @@ async fn gated_configs_lists_p6_sources() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn revocation_list_is_imported_by_platform_admins_and_read_back() {
     bounded(async {
         let rig = AdminRig::new("admin_license_revocations").await;

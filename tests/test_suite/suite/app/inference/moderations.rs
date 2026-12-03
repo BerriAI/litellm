@@ -67,7 +67,6 @@ fn a_moderation_input_is_text_or_inline_images_only() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn moderations_zero_priced_still_creates_operation() {
     bounded(async {
         let mut rig = Rig::open("moderations_op", Setup::default()).await;
@@ -107,7 +106,6 @@ async fn moderations_zero_priced_still_creates_operation() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn a_moderation_without_a_model_is_served_by_the_default() {
     bounded(async {
         let mut rig = Rig::open("moderations_default", Setup::default()).await;

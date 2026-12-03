@@ -81,7 +81,6 @@ async fn response_ids(w: &World) -> BTreeSet<String> {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn cleanup_reclaims_items_without_touching_ledger() {
     bounded(async {
         let w = world("resp_cleanup").await;
@@ -144,7 +143,6 @@ async fn cleanup_reclaims_items_without_touching_ledger() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn cleanup_removes_residual_events_of_terminal_resources_only() {
     bounded(async {
         let w = world("resp_cleanup_events").await;
@@ -201,7 +199,6 @@ fn record_of(row: &ResponseRow) -> ResponseRecord {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn a_swept_response_is_not_revived_by_a_late_settlement() {
     bounded(async {
         let w = world("resp_cleanup_resurrection").await;
@@ -239,7 +236,6 @@ async fn a_swept_response_is_not_revived_by_a_late_settlement() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn org_delete_makes_responses_unreadable_and_keeps_ledger() {
     bounded(async {
         use litellm_app::admin::keys::OwnerRef;

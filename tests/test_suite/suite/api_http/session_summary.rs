@@ -80,7 +80,6 @@ fn shape(
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn route_returns_the_callers_own_session() {
     bounded(async {
         let mut site = Site::open("http_sess_own", Setup::default(), 100).await;
@@ -119,7 +118,6 @@ async fn route_returns_the_callers_own_session() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn other_owner_gets_404_identical_to_missing() {
     bounded(async {
         let mut site = Site::open("http_sess_foreign", Setup::default(), 100).await;
@@ -160,7 +158,6 @@ async fn other_owner_gets_404_identical_to_missing() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn a_session_id_sent_by_another_principal_cannot_poison_the_owners_summary() {
     bounded(async {
         let mut site = Site::open("http_sess_poison", Setup::default(), 100).await;
@@ -198,7 +195,6 @@ async fn a_session_id_sent_by_another_principal_cannot_poison_the_owners_summary
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn response_has_no_content_or_identity_fields() {
     bounded(async {
         let mut site = Site::open("http_sess_fields", Setup::default(), 100).await;
@@ -233,7 +229,6 @@ async fn response_has_no_content_or_identity_fields() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn unauthenticated_is_401_and_route_counts_against_rpm() {
     bounded(async {
         let site = Site::open(
@@ -267,7 +262,6 @@ async fn unauthenticated_is_401_and_route_counts_against_rpm() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn redis_miss_with_default_fallback_is_404_and_fallback_port_is_consulted() {
     bounded(async {
         let mut site = Site::open("http_sess_fallback", Setup::default(), 100).await;

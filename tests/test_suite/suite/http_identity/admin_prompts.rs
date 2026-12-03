@@ -133,7 +133,6 @@ async fn code_of(reply: axum::response::Response) -> String {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn create_read_list_and_versions_show_what_was_written() {
     bounded(async {
         let env = env("prompt_http_basic").await;
@@ -181,7 +180,6 @@ async fn create_read_list_and_versions_show_what_was_written() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn put_and_patch_need_if_match_and_a_stale_one_is_a_conflict() {
     bounded(async {
         let env = env("prompt_http_preconditions").await;
@@ -251,7 +249,6 @@ async fn put_and_patch_need_if_match_and_a_stale_one_is_a_conflict() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn writes_are_mapped_to_their_statuses() {
     bounded(async {
         let env = env("prompt_http_errors").await;
@@ -320,7 +317,6 @@ async fn writes_are_mapped_to_their_statuses() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn a_seed_managed_prompt_answers_409_and_a_delete_answers_204() {
     bounded(async {
         let env = env("prompt_http_seed_delete").await;
@@ -380,7 +376,6 @@ async fn a_seed_managed_prompt_answers_409_and_a_delete_answers_204() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn a_create_with_an_idempotency_key_replays_with_200_and_a_changed_body_is_refused() {
     bounded(async {
         let env = env("prompt_http_idempotency").await;
@@ -409,7 +404,6 @@ async fn a_create_with_an_idempotency_key_replays_with_200_and_a_changed_body_is
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn test_and_convert_answer_without_storing_anything() {
     bounded(async {
         let env = env("prompt_http_test_convert").await;
@@ -460,7 +454,6 @@ async fn test_and_convert_answer_without_storing_anything() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn a_prompt_with_an_external_source_is_created_without_a_template() {
     bounded(async {
         let env = env("prompt_http_sourced").await;
@@ -529,7 +522,6 @@ async fn a_prompt_with_an_external_source_is_created_without_a_template() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn a_member_reads_the_templates_and_a_viewer_reads_only_the_metadata() {
     bounded(async {
         let env = env("prompt_http_member_viewer").await;
@@ -597,7 +589,6 @@ async fn a_member_reads_the_templates_and_a_viewer_reads_only_the_metadata() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn prompts_test_route_refuses_a_caller_who_cannot_write_the_org_and_bad_input() {
     bounded(async {
         let env = env("prompt_http_test_refusals").await;
@@ -653,7 +644,6 @@ async fn prompts_test_route_refuses_a_caller_who_cannot_write_the_org_and_bad_in
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn deleting_a_prompt_removes_it_and_its_versions_and_only_a_writer_may() {
     bounded(async {
         let env = env("prompt_http_delete").await;
@@ -727,7 +717,6 @@ async fn deleting_a_prompt_removes_it_and_its_versions_and_only_a_writer_may() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn convert_dotprompt_splits_front_matter_and_rejects_bad_yaml_and_alias_bombs() {
     bounded(async {
         let env = env("prompt_http_convert").await;

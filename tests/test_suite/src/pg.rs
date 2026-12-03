@@ -10,8 +10,10 @@ use xtask::db::{DbKind, DbTarget, owned_db_name};
 use crate::{SupportError, check_case, env::TestEnv, workspace_root};
 
 /// Whether this process already rebuilt the template database (per process only: concurrent
-/// test processes of one workspace share the template name, so run one suite at a time). The lock is also held while a
-/// case database is cloned, because `createdb -T` needs exclusive access to the template.
+/// test processes of one workspace share the template name, so run one suite at a time). The lock
+/// is held only while the template is checked and rebuilt. Case databases are cloned after it is
+/// released: `createdb -T` needs the template to have no open connection, not exclusive use, so
+/// several clones of the same template run at once.
 static TEMPLATE_BUILT: Mutex<bool> = Mutex::new(false);
 
 /// Connection cap per test pool; the shared server has a limited `max_connections` budget.
@@ -52,12 +54,14 @@ impl TestDb {
             admin_url: env.pg_admin_url.clone(),
             name: owned_db_name(&env.workspace_tag, &DbKind::Case(ulid::Ulid::new())),
         };
-        let mut built = TEMPLATE_BUILT
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        if !*built {
-            xtask::db::reset(&workspace_root(), &template)?;
-            *built = true;
+        {
+            let mut built = TEMPLATE_BUILT
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            if !*built {
+                xtask::db::reset(&workspace_root(), &template)?;
+                *built = true;
+            }
         }
         xtask::db::create(&target, Some(&template.name))?;
         Ok(TestDb { target })

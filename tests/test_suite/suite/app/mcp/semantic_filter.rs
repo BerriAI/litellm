@@ -316,7 +316,6 @@ fn last_user_query_reads_chat_and_responses_shapes() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn semantic_filter_keeps_top_k_above_threshold_and_only_over_min_tools() {
     bounded(async {
         let m = mount("sf_top_k", settings(true), EMBED_MODEL, false).await;
@@ -378,7 +377,6 @@ async fn semantic_filter_keeps_top_k_above_threshold_and_only_over_min_tools() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn semantic_filter_sends_everything_when_no_tool_reaches_the_threshold() {
     bounded(async {
         let strict = SemanticFilterSettings {
@@ -395,7 +393,6 @@ async fn semantic_filter_sends_everything_when_no_tool_reaches_the_threshold() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn semantic_filter_embedding_is_an_attached_operation_billed_to_embedding_group() {
     bounded(async {
         let m = mount("sf_billed", settings(true), EMBED_MODEL, false).await;
@@ -420,7 +417,6 @@ async fn semantic_filter_embedding_is_an_attached_operation_billed_to_embedding_
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn semantic_filter_embedding_group_without_a_price_refuses_the_request() {
     bounded(async {
         let m = mount("sf_unpriced", settings(true), UNPRICED_MODEL, false).await;
@@ -440,7 +436,6 @@ async fn semantic_filter_embedding_group_without_a_price_refuses_the_request() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn semantic_filter_context_overflow_falls_back_to_no_filter_with_alert() {
     bounded(async {
         let m = mount("sf_overflow", settings(true), EMBED_MODEL, true).await;
@@ -469,7 +464,6 @@ async fn semantic_filter_context_overflow_falls_back_to_no_filter_with_alert() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn semantic_filter_disabled_or_missing_query_does_nothing() {
     bounded(async {
         let m = mount("sf_disabled", settings(false), EMBED_MODEL, false).await;
@@ -492,7 +486,6 @@ async fn semantic_filter_disabled_or_missing_query_does_nothing() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn semantic_filter_header_off_requires_permission() {
     bounded(async {
         let m = mount("sf_off", settings(true), EMBED_MODEL, false).await;
@@ -545,7 +538,6 @@ async fn semantic_filter_header_off_requires_permission() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn semantic_filter_index_keys_are_scoped_to_the_organization_and_embedding_group() {
     bounded(async {
         let m = mount("sf_scope", settings(true), EMBED_MODEL, false).await;

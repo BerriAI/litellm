@@ -754,7 +754,6 @@ mod openai_moderations_license {
     }
 
     #[tokio::test]
-    #[serial_test::serial(pg_heavy)]
     async fn unlicensed_openai_moderations_preset_blocks_in_scope_requests_with_403() {
         bounded(async {
             let mut w = GuardrailWorld::new("gr_openai_moderations_license").await;

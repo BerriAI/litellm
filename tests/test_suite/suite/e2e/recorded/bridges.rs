@@ -20,7 +20,6 @@ fn cells() -> Vec<String> {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn two_successes_per_bridge_and_mode() {
     let test = "e2e::recorded::bridges::two_successes_per_bridge_and_mode";
     let cells = cells();

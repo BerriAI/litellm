@@ -96,7 +96,6 @@ async fn world(case: &str, content: &Arc<Recording>) -> Rig {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn a_request_that_asks_for_redaction_keeps_at_most_redacted_content_and_never_widens() {
     bounded(async {
         let full = Recording::under(policy(ContentMode::Full, false));
@@ -123,7 +122,6 @@ async fn a_request_that_asks_for_redaction_keeps_at_most_redacted_content_and_ne
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn switching_redaction_off_needs_the_capability_and_a_policy_that_allows_it_and_stops_at_redacted()
  {
     bounded(async {
@@ -169,7 +167,6 @@ async fn switching_redaction_off_needs_the_capability_and_a_policy_that_allows_i
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn the_disable_message_redaction_header_is_the_same_opt_out_and_fails_closed() {
     bounded(async {
         let allowing = Recording::under(policy(ContentMode::None, true));

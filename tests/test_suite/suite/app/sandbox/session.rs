@@ -570,7 +570,6 @@ struct KeyRow {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn the_session_key_is_inference_only_route_limited_and_narrowed_to_the_declared_models() {
     bounded(async {
         let env = env("harness_key_scope", session_config()).await;
@@ -601,7 +600,6 @@ async fn the_session_key_is_inference_only_route_limited_and_narrowed_to_the_dec
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn declared_models_the_parent_does_not_allow_are_refused_not_widened() {
     bounded(async {
         let env = env("harness_models_refused", session_config()).await;
@@ -619,7 +617,6 @@ async fn declared_models_the_parent_does_not_allow_are_refused_not_widened() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn the_key_plaintext_reaches_the_runner_and_is_never_stored() {
     bounded(async {
         let env = env("harness_plaintext", session_config()).await;
@@ -651,7 +648,6 @@ async fn the_key_plaintext_reaches_the_runner_and_is_never_stored() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn a_runner_that_is_down_fails_the_create_and_leaves_no_key_or_session() {
     bounded(async {
         let env = env("harness_runner_down", session_config()).await;
@@ -685,7 +681,6 @@ async fn a_runner_that_is_down_fails_the_create_and_leaves_no_key_or_session() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn a_harness_the_profile_or_key_does_not_allow_is_forbidden() {
     bounded(async {
         let env = env("harness_not_allowed", session_config()).await;
@@ -718,7 +713,6 @@ async fn a_harness_the_profile_or_key_does_not_allow_is_forbidden() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn a_profile_the_org_was_not_granted_does_not_exist_for_it() {
     bounded(async {
         let env = env("harness_profile_not_granted", session_config()).await;
@@ -732,7 +726,6 @@ async fn a_profile_the_org_was_not_granted_does_not_exist_for_it() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn only_the_creator_and_a_team_admin_see_a_session_and_others_get_not_found() {
     bounded(async {
         let env = env("harness_visibility", session_config()).await;
@@ -770,7 +763,6 @@ async fn only_the_creator_and_a_team_admin_see_a_session_and_others_get_not_foun
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn closing_a_session_revokes_its_key_in_the_same_step_and_is_idempotent() {
     bounded(async {
         let env = env("harness_close", session_config()).await;
@@ -794,7 +786,6 @@ async fn closing_a_session_revokes_its_key_in_the_same_step_and_is_idempotent() 
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn revoking_the_parent_key_ends_its_sessions_and_their_keys() {
     bounded(async {
         let env = env("harness_parent_revoked", session_config()).await;
@@ -828,7 +819,6 @@ async fn revoking_the_parent_key_ends_its_sessions_and_their_keys() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn interrupting_an_idle_session_is_a_noop() {
     bounded(async {
         let env = env("harness_interrupt_idle", session_config()).await;
@@ -845,7 +835,6 @@ async fn interrupting_an_idle_session_is_a_noop() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn a_silent_runner_marks_the_session_lost_and_an_overdue_one_expired() {
     bounded(async {
         let env = env("harness_reaper", session_config()).await;
@@ -917,7 +906,6 @@ async fn a_silent_runner_marks_the_session_lost_and_an_overdue_one_expired() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn an_expired_session_cannot_be_resumed() {
     bounded(async {
         let env = env("harness_resume", session_config()).await;
@@ -962,7 +950,6 @@ fn armed() -> SessionBillingState {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn second_turn_while_one_is_running_is_refused() {
     bounded(async {
         let env = env("harness_second_turn", session_config()).await;
@@ -986,7 +973,6 @@ async fn second_turn_while_one_is_running_is_refused() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn a_settled_turn_moves_the_billing_cursor_and_returns_the_session_to_idle() {
     bounded(async {
         let env = env("harness_turn_cursor", session_config()).await;
@@ -1017,7 +1003,6 @@ async fn a_settled_turn_moves_the_billing_cursor_and_returns_the_session_to_idle
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn a_turn_after_which_nothing_is_reserved_ends_the_session_and_revokes_its_key() {
     bounded(async {
         let env = env("harness_turn_exhausted", session_config()).await;
@@ -1055,7 +1040,6 @@ async fn a_turn_after_which_nothing_is_reserved_ends_the_session_and_revokes_its
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn only_the_owner_can_report_a_turn() {
     bounded(async {
         let env = env("harness_turn_owner", session_config()).await;
@@ -1081,7 +1065,6 @@ async fn only_the_owner_can_report_a_turn() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn revoking_the_parent_revokes_the_session_key_even_when_settlement_fails() {
     bounded(async {
         let env = env("harness_revoke_settlement_fails", session_config()).await;
@@ -1123,7 +1106,6 @@ async fn revoking_the_parent_revokes_the_session_key_even_when_settlement_fails(
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn a_session_key_cannot_start_a_session() {
     bounded(async {
         let env = env("harness_session_key_creates", session_config()).await;
@@ -1145,7 +1127,6 @@ async fn a_session_key_cannot_start_a_session() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn turn_seconds_are_held_to_the_time_the_turn_has_been_open() {
     bounded(async {
         let env = env("harness_turn_time_bound", session_config()).await;
@@ -1285,7 +1266,6 @@ impl HarnessSessionRepo for BrokenListings {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn a_reap_tick_whose_billing_listings_fail_still_ends_a_silent_session_and_revokes_its_key() {
     bounded(async {
         let env = env("harness_reap_billing_down", session_config()).await;
@@ -1326,7 +1306,6 @@ async fn a_reap_tick_whose_billing_listings_fail_still_ends_a_silent_session_and
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn sessions_whose_settlement_keeps_failing_do_not_starve_a_healthy_one() {
     bounded(async {
         let cfg = SessionConfig {
@@ -1360,7 +1339,6 @@ async fn sessions_whose_settlement_keeps_failing_do_not_starve_a_healthy_one() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn the_runner_gets_the_profile_limits_the_declared_model_and_the_gateway_callback() {
     bounded(async {
         let env = env("harness_runner_request", session_config()).await;
@@ -1387,7 +1365,6 @@ async fn the_runner_gets_the_profile_limits_the_declared_model_and_the_gateway_c
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn a_session_that_names_no_model_and_inherits_none_is_refused() {
     bounded(async {
         let env = env("harness_no_model", session_config()).await;
@@ -1406,7 +1383,6 @@ async fn a_session_that_names_no_model_and_inherits_none_is_refused() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn a_silent_session_is_lost_only_when_the_runner_no_longer_holds_it() {
     bounded(async {
         let env = env("harness_reaper_probe", session_config()).await;
@@ -1454,7 +1430,6 @@ async fn a_silent_session_is_lost_only_when_the_runner_no_longer_holds_it() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn the_harness_session_gauge_reports_every_state_under_the_closed_state_label() {
     bounded(async {
         let env = env("harness_session_gauge", session_config()).await;

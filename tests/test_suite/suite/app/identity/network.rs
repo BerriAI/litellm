@@ -389,7 +389,6 @@ impl Rig {
 const LICENSED: [&str; 2] = ["scoped_ip_allowlist", "key_route_acl"];
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn layers_are_intersected() {
     bounded(async {
         let rig = Rig::new("net_layers").await;
@@ -450,7 +449,6 @@ async fn layers_are_intersected() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn existing_scoped_allowlist_keeps_enforcing_without_license() {
     bounded(async {
         let rig = Rig::new("net_license_removed").await;
@@ -542,7 +540,6 @@ fn route_at(client: &str, path: &str) -> RequestContext {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn platform_allowlist_is_core() {
     bounded(async {
         let cfg = AuthConfig {
@@ -604,7 +601,6 @@ async fn platform_allowlist_is_core() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn route_acl_and_admin_only_routes() {
     bounded(async {
         let cfg = AuthConfig {
@@ -707,7 +703,6 @@ async fn route_acl_and_admin_only_routes() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn denials_count_toward_ip_throttle() {
     bounded(async {
         let rig = Rig::new("net_throttle").await;
@@ -761,7 +756,6 @@ async fn denials_count_toward_ip_throttle() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn rotation_copies_allowlist_and_routes() {
     bounded(async {
         let rig = Rig::new("net_rotation").await;
@@ -826,7 +820,6 @@ async fn rotation_copies_allowlist_and_routes() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn ipv4_mapped_clients_match_ipv4_allowlists() {
     bounded(async {
         let rig = Rig::new("net_mapped").await;
@@ -873,7 +866,6 @@ async fn ipv4_mapped_clients_match_ipv4_allowlists() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn key_writes_refuse_entries_that_can_never_match() {
     bounded(async {
         let rig = Rig::new("net_write_validation").await;
@@ -916,7 +908,6 @@ async fn key_writes_refuse_entries_that_can_never_match() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn gated_configs_list_key_allowlists_and_routes() {
     bounded(async {
         let rig = Rig::new("net_gated_configs").await;
@@ -966,7 +957,6 @@ async fn gated_configs_list_key_allowlists_and_routes() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn selected_entities_are_held_to_the_same_layers() {
     bounded(async {
         let rig = Rig::new("net_selected").await;
@@ -1040,7 +1030,6 @@ type Login = LocalLogin<
 >;
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn login_endpoint_allowlist() {
     bounded(async {
         let case = "net_login";
@@ -1154,7 +1143,6 @@ async fn login_endpoint_allowlist() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn restricted_keys_issue_only_keys_within_their_own_controls() {
     bounded(async {
         let rig = Rig::new("net_confinement").await;
@@ -1249,7 +1237,6 @@ async fn restricted_keys_issue_only_keys_within_their_own_controls() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn empty_key_allowlist_denies_everything() {
     bounded(async {
         let rig = Rig::new("net_empty_key_list").await;
@@ -1273,7 +1260,6 @@ async fn empty_key_allowlist_denies_everything() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn a_harness_session_key_reaches_only_the_harness_inference_routes_on_every_entry() {
     bounded(async {
         let cfg = AuthConfig {

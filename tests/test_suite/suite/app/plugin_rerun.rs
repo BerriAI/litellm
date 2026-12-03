@@ -117,7 +117,6 @@ fn view_of(principal: &Principal, request: Value) -> CallContextView {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn a_plugin_rerun_does_not_re_enter_the_plugin_that_asked_for_it() {
     bounded(async {
         let (counts, binding) = counting();
@@ -156,7 +155,6 @@ async fn a_plugin_rerun_does_not_re_enter_the_plugin_that_asked_for_it() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn a_tool_loop_round_is_seen_by_the_gateway_plugins() {
     bounded(async {
         let (counts, binding) = counting();
@@ -184,7 +182,6 @@ async fn a_tool_loop_round_is_seen_by_the_gateway_plugins() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn a_guardrail_judge_call_is_not_seen_by_a_gateway_plugin() {
     bounded(async {
         let (counts, binding) = counting();
@@ -220,7 +217,6 @@ async fn a_guardrail_judge_call_is_not_seen_by_a_gateway_plugin() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn a_sub_call_is_not_seen_by_a_gateway_plugin() {
     bounded(async {
         let (counts, binding) = counting();
@@ -269,7 +265,6 @@ fn rerun_body(text: &str) -> Value {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn a_plugin_rerun_at_a_later_part_runs_the_requests_guardrails() {
     bounded(async {
         let mut rig = stocked_with("plugin_rerun_guardrails", Setup::default(), Vec::new()).await;

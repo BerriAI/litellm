@@ -84,7 +84,6 @@ async fn seed(site: &Site, trace: &str, key: Option<ulid::Ulid>, outcome: &str) 
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn trace_routes_are_authenticated_scoped_and_carry_no_body() {
     bounded(async {
         let site = Site::open("http_traces", Setup::default(), 100).await;
@@ -188,7 +187,6 @@ async fn trace_routes_are_authenticated_scoped_and_carry_no_body() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn an_instance_without_a_request_log_answers_501_traces_not_configured() {
     bounded(async {
         let site = Site::open("http_traces_unconfigured", Setup::default(), 100).await;
@@ -207,7 +205,6 @@ async fn an_instance_without_a_request_log_answers_501_traces_not_configured() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn the_trace_reads_and_the_telemetry_intake_share_the_paths_without_overlapping() {
     bounded(async {
         let site = Site::open("http_trace_intake_paths", Setup::default(), 100).await;

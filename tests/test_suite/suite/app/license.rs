@@ -2133,7 +2133,6 @@ async fn audit_rows(pool: &PgPool, action: &str) -> i64 {
 /// succeed and are audited. A key allowlist and route ACL can only be written when a key is
 /// created, so for those two only the create class has a write point.
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn gate_matrix_p6_owned_features() {
     let enable = ProviderPatch {
         enabled: Some(true),
@@ -2526,7 +2525,6 @@ async fn core_survives(condition: Condition) {
 /// whose signature no longer verifies. The platform OIDC sign-in is the Keycloak case
 /// `app::identity::sso` (live, skipped without Keycloak).
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn l1_core_capabilities_survive_every_license_state() {
     for condition in Condition::UNLICENSED {
         bounded(core_survives(condition)).await;
@@ -2555,7 +2553,6 @@ async fn content_digest(pool: &PgPool) -> String {
 
 /// L-2: losing the license changes no stored identity data.
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn license_loss_never_mutates_data() {
     bounded(async {
         let env = providers::setup("license_loss_data").await;

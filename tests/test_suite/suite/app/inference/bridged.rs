@@ -159,7 +159,6 @@ fn assert_ledger_usage(rig: &Rig, expected: &Usage) {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn messages_through_a_chat_deployment_is_answered_as_a_message() {
     bounded(async {
         let rig = open("bridged_messages_complete").await;
@@ -186,7 +185,6 @@ async fn messages_through_a_chat_deployment_is_answered_as_a_message() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn messages_stream_through_a_chat_deployment_keeps_the_events_and_the_usage() {
     bounded(async {
         let rig = open("bridged_messages_stream").await;
@@ -235,7 +233,6 @@ async fn messages_stream_through_a_chat_deployment_keeps_the_events_and_the_usag
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn a_bridged_stream_gets_the_usage_an_upstream_reports_out_of_band() {
     bounded(async {
         let rig = open("bridged_messages_out_of_band").await;
@@ -266,7 +263,6 @@ async fn a_bridged_stream_gets_the_usage_an_upstream_reports_out_of_band() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn a_cut_bridged_stream_ends_with_the_endpoints_error_and_settles_partial() {
     bounded(async {
         let rig = open("bridged_messages_cut").await;
@@ -299,7 +295,6 @@ async fn a_cut_bridged_stream_ends_with_the_endpoints_error_and_settles_partial(
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn a_request_the_bridge_refuses_is_the_clients_error_and_nothing_is_sent() {
     bounded(async {
         let rig = open("bridged_messages_refused").await;
@@ -316,7 +311,6 @@ async fn a_request_the_bridge_refuses_is_the_clients_error_and_nothing_is_sent()
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn an_upstream_failure_of_a_bridged_call_is_an_upstream_error() {
     bounded(async {
         let rig = open("bridged_messages_failure").await;
@@ -331,7 +325,6 @@ async fn an_upstream_failure_of_a_bridged_call_is_an_upstream_error() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn responses_through_a_chat_deployment_is_answered_as_a_response() {
     bounded(async {
         let rig = open("bridged_responses_complete").await;
@@ -357,7 +350,6 @@ async fn responses_through_a_chat_deployment_is_answered_as_a_response() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn responses_stream_through_a_chat_deployment_keeps_the_events_and_the_usage() {
     bounded(async {
         let rig = open("bridged_responses_stream").await;
@@ -405,7 +397,6 @@ async fn responses_stream_through_a_chat_deployment_keeps_the_events_and_the_usa
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn a_responses_request_the_bridge_refuses_is_the_clients_error() {
     bounded(async {
         let rig = open("bridged_responses_refused").await;
@@ -427,7 +418,6 @@ async fn a_responses_request_the_bridge_refuses_is_the_clients_error() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn a_deployment_that_needs_an_unserved_bridge_is_still_unavailable() {
     bounded(async {
         let mut rig = Rig::open("bridged_unserved", Setup::default()).await;
@@ -467,7 +457,6 @@ fn tool_history() -> Value {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn a_tool_call_id_survives_a_bridged_round_trip_unchanged() {
     bounded(async {
         let rig = open("bridged_tool_ids").await;
@@ -508,7 +497,6 @@ async fn a_tool_call_id_survives_a_bridged_round_trip_unchanged() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn lossy_fields_are_counted_once_per_bridged_request() {
     bounded(async {
         let rig = open("bridged_lossy_counted").await;
@@ -526,7 +514,6 @@ async fn lossy_fields_are_counted_once_per_bridged_request() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn exact_bridges_do_not_count() {
     bounded(async {
         let rig = open("bridged_exact_not_counted").await;

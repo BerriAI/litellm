@@ -79,7 +79,6 @@ pub(super) fn series_labels(group: &str) -> String {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn a_served_call_counts_one_request_with_its_tokens_spend_and_durations() {
     bounded(async {
         let mut rig = Rig::open("met_ok", Setup::default()).await;
@@ -147,7 +146,6 @@ async fn a_served_call_counts_one_request_with_its_tokens_spend_and_durations() 
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn a_stream_adds_its_first_token_time_and_counts_once() {
     bounded(async {
         let mut rig = Rig::open("met_stream", Setup::default()).await;
@@ -204,7 +202,6 @@ pub(super) async fn wait_for_series(rig: &Rig, series: &str) -> String {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn a_client_that_leaves_a_stream_is_cancelled_not_failed() {
     bounded(async {
         let mut rig = Rig::open("met_stream_left", Setup::default()).await;
@@ -245,7 +242,6 @@ async fn a_client_that_leaves_a_stream_is_cancelled_not_failed() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn a_client_that_leaves_before_dispatch_is_cancelled_not_failed() {
     bounded(async {
         let mut rig = Rig::open("met_plain_left", Setup::default()).await;
@@ -277,7 +273,6 @@ async fn a_client_that_leaves_before_dispatch_is_cancelled_not_failed() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn affinity_decisions_are_counted_as_hits_and_misses() {
     bounded(async {
         let mut rig = Rig::open("met_affinity", Setup::default()).await;
@@ -327,7 +322,6 @@ async fn affinity_decisions_are_counted_as_hits_and_misses() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn a_cache_hit_is_counted_under_the_provider_of_its_cache_lookup() {
     bounded(async {
         let mut rig = Rig::open("met_cache_labels", Setup::default()).await;
@@ -385,7 +379,6 @@ fn sum_of(text: &str, name: &str) -> f64 {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn deployment_counters_and_latency_per_output_token_follow_attempt_settlement() {
     bounded(async {
         let mut rig = Rig::open("met_attempts", Setup::default()).await;
@@ -445,7 +438,6 @@ async fn deployment_counters_and_latency_per_output_token_follow_attempt_settlem
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn a_fallback_that_serves_or_fails_is_counted_once() {
     bounded(async {
         let mut rig = Rig::open("met_fallback", Setup::default()).await;
@@ -510,7 +502,6 @@ async fn a_fallback_that_serves_or_fails_is_counted_once() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn zero_cost_counter_excludes_cache_hits() {
     bounded(async {
         let mut rig = Rig::open("met_zero_cost", Setup::default()).await;
@@ -559,7 +550,6 @@ async fn zero_cost_counter_excludes_cache_hits() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn a_rate_limit_refusal_is_counted_by_scope_type() {
     bounded(async {
         let mut rig = Rig::open(
@@ -624,7 +614,6 @@ fn forged_end_user(model: &str) -> serde_json::Value {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn a_whitelisted_callers_team_and_user_label_the_request_counters_but_not_the_end_user() {
     bounded(async {
         let mut rig = open_tenant_rig("met_tenant", true).await;
@@ -645,7 +634,6 @@ async fn a_whitelisted_callers_team_and_user_label_the_request_counters_but_not_
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn a_caller_outside_the_whitelist_gets_org_private_tenant_labels() {
     bounded(async {
         let mut rig = open_tenant_rig("met_tenant_private", false).await;
@@ -695,7 +683,6 @@ async fn wait_for_sum(rig: &Rig, name: &str, want: f64) -> String {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn a_stream_and_a_plain_call_carry_the_same_tenant_labels() {
     bounded(async {
         for (case, whitelisted) in [
@@ -733,7 +720,6 @@ async fn a_stream_and_a_plain_call_carry_the_same_tenant_labels() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn the_extra_token_directions_count_for_plain_calls_and_streams() {
     bounded(async {
         let mut rig = Rig::open("met_directions", Setup::default()).await;
@@ -790,7 +776,6 @@ async fn the_extra_token_directions_count_for_plain_calls_and_streams() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn a_stream_counts_latency_zero_cost_and_media_units_like_a_plain_call() {
     bounded(async {
         let mut rig = Rig::open("met_stream_service", Setup::default()).await;

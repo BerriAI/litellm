@@ -43,7 +43,6 @@ fn priced(w: &super::World, input: u64, output: u64) -> rust_decimal::Decimal {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn completed_job_settles_at_the_price_of_its_usage_and_releases_the_rest() {
     bounded(async {
         let w = world("jobs_finish_price").await;
@@ -73,7 +72,6 @@ async fn completed_job_settles_at_the_price_of_its_usage_and_releases_the_rest()
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn finalize_failure_retries_inside_deadline() {
     bounded(async {
         let w = world("jobs_finalize_retry").await;
@@ -107,7 +105,6 @@ async fn finalize_failure_retries_inside_deadline() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn cancel_keeps_reservation_until_finalize() {
     bounded(async {
         let w = world("jobs_cancel_reservation").await;
@@ -156,7 +153,6 @@ async fn cancel_keeps_reservation_until_finalize() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn a_cancel_the_provider_finds_already_over_goes_straight_to_finalizing() {
     bounded(async {
         let w = world("jobs_cancel_already_over").await;
@@ -179,7 +175,6 @@ async fn a_cancel_the_provider_finds_already_over_goes_straight_to_finalizing() 
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn deadline_marks_timed_out_and_operation_uncertain() {
     bounded(async {
         let w = world("jobs_deadline").await;
@@ -217,7 +212,6 @@ async fn deadline_marks_timed_out_and_operation_uncertain() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn timed_out_job_still_polled_every_6h_and_late_usage_settles_via_submit_evidence() {
     bounded(async {
         let w = world("jobs_late_usage").await;
@@ -264,7 +258,6 @@ async fn timed_out_job_still_polled_every_6h_and_late_usage_settles_via_submit_e
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn provider_not_found_marks_lost_and_uncertain() {
     bounded(async {
         let w = world("jobs_lost").await;
@@ -284,7 +277,6 @@ async fn provider_not_found_marks_lost_and_uncertain() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn credential_401_records_last_error_without_changing_billing_state() {
     bounded(async {
         let w = world("jobs_credential_refused").await;
@@ -308,7 +300,6 @@ async fn credential_401_records_last_error_without_changing_billing_state() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn derived_resources_register_in_finish_transaction() {
     bounded(async {
         let w = world("jobs_derived").await;
@@ -357,7 +348,6 @@ async fn derived_resources_register_in_finish_transaction() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn poll_metric_counts_each_poll_by_closed_outcome() {
     bounded(async {
         let w = world("jobs_poll_metric").await;
@@ -402,7 +392,6 @@ async fn poll_metric_counts_each_poll_by_closed_outcome() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn slow_poller_cannot_overwrite_a_newer_claim() {
     bounded(async {
         let w = Arc::new(world("jobs_slow_poller").await);
@@ -491,7 +480,6 @@ async fn settled_with_margin(
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn a_polled_job_settles_under_the_margin_in_force_at_its_recorded_instant() {
     bounded(async {
         // The margin ended before the poll; the job was priced while it was in force.
@@ -505,7 +493,6 @@ async fn a_polled_job_settles_under_the_margin_in_force_at_its_recorded_instant(
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn a_margin_that_starts_after_a_job_was_priced_does_not_price_its_settlement() {
     bounded(async {
         // The margin is in force when the job is polled; the job was priced before it started.
@@ -521,7 +508,6 @@ async fn a_margin_that_starts_after_a_job_was_priced_does_not_price_its_settleme
 /// returns, its claim lapses, another instance takes the job over, finishes it and settles it once,
 /// and nothing is left uncertain.
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn a_job_whose_instance_ended_mid_poll_is_finished_by_another_instance() {
     bounded(async {
         let w = Arc::new(world("jobs_instance_ended").await);

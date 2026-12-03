@@ -220,7 +220,6 @@ fn end_user_and_spend_metadata_are_open_controls_with_their_limits() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn request_fallbacks_are_honoured_only_in_a_group_that_opted_in() {
     bounded(async {
         let mut rig = Rig::open("rows_request_fallbacks", Setup::default()).await;

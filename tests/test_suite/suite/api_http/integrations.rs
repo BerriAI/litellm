@@ -529,7 +529,6 @@ fn error_code(body: &Value) -> &str {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn org_admin_manages_only_own_org_integrations() {
     bounded(async {
         let site = Site::open("itg_api_own_org").await;
@@ -581,7 +580,6 @@ async fn org_admin_manages_only_own_org_integrations() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn team_scope_requires_scoped_callbacks_feature() {
     bounded(async {
         let site = Site::open("itg_api_scoped").await;
@@ -677,7 +675,6 @@ async fn credential(site: &Site) -> CredentialId {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn secret_values_never_appear_in_any_response_or_audit_row() {
     bounded(async {
         let site = Site::open("itg_api_no_secrets").await;
@@ -741,7 +738,6 @@ async fn secret_values_never_appear_in_any_response_or_audit_row() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn unknown_kind_and_bad_config_are_422_with_schema_paths() {
     bounded(async {
         let site = Site::open("itg_api_422").await;
@@ -828,7 +824,6 @@ impl InternalConsumer for Noop {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn an_internal_consumer_is_invisible_and_untouchable_through_the_admin_api() {
     bounded(async {
         let site = Site::open("itg_api_internal").await;
@@ -876,7 +871,6 @@ async fn an_internal_consumer_is_invisible_and_untouchable_through_the_admin_api
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn rewind_beyond_retention_is_409() {
     bounded(async {
         let site = Site::open("itg_api_rewind").await;
@@ -914,7 +908,6 @@ async fn rewind_beyond_retention_is_409() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn pause_stops_claims_and_resume_continues_from_cursor() {
     bounded(async {
         let site = Site::open("itg_api_pause").await;
@@ -957,7 +950,6 @@ async fn pause_stops_claims_and_resume_continues_from_cursor() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn status_reports_lag_and_breaker() {
     bounded(async {
         let site = Site::open("itg_api_status").await;
@@ -999,7 +991,6 @@ async fn seqs(log: &PgEventLog, scope: IntegrationScope) -> Vec<u64> {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn suppress_inherited_blocks_team_destination_for_that_key() {
     bounded(async {
         let site = Site::open("itg_api_suppress").await;
@@ -1047,7 +1038,6 @@ async fn suppress_inherited_blocks_team_destination_for_that_key() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn idempotency_key_replays_the_same_create() {
     bounded(async {
         let site = Site::open("itg_api_idem").await;
@@ -1087,7 +1077,6 @@ async fn idempotency_key_replays_the_same_create() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn kinds_endpoint_matches_the_manifest() {
     bounded(async {
         let site = Site::open("itg_api_kinds").await;
@@ -1124,7 +1113,6 @@ async fn kinds_endpoint_matches_the_manifest() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn health_services_row_is_covered_by_the_test_endpoint() {
     bounded(async {
         let site = Site::open("itg_api_health").await;
@@ -1154,7 +1142,6 @@ async fn health_services_row_is_covered_by_the_test_endpoint() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn test_send_authorizes_the_credential_before_opening_it() {
     bounded(async {
         let site = Site::open("itg_api_authorize_first").await;
@@ -1184,7 +1171,6 @@ async fn test_send_authorizes_the_credential_before_opening_it() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn dead_letters_list_replay_and_discard_stay_inside_the_org() {
     bounded(async {
         let site = Site::open("itg_api_dlq").await;
@@ -1229,7 +1215,6 @@ async fn dead_letters_list_replay_and_discard_stay_inside_the_org() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn export_runs_are_listed_by_visibility_and_started_through_the_runner() {
     bounded(async {
         let site = Site::open("itg_api_exports").await;
@@ -1277,7 +1262,6 @@ async fn export_runs_are_listed_by_visibility_and_started_through_the_runner() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn logging_policy_is_scoped_to_its_owner() {
     bounded(async {
         let site = Site::open("itg_api_policy").await;
@@ -1324,7 +1308,6 @@ async fn logging_policy_is_scoped_to_its_owner() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn plugin_consents_belong_to_their_org_and_name_platform_targets() {
     bounded(async {
         let site = Site::open("itg_api_consents").await;
@@ -1435,7 +1418,6 @@ fn probes() -> Vec<Probe> {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn another_orgs_integration_answers_exactly_like_a_missing_one() {
     bounded(async {
         let site = Site::open("itg_api_404_equality").await;
@@ -1562,7 +1544,6 @@ async fn another_orgs_integration_answers_exactly_like_a_missing_one() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn management_authentication_takes_keys_and_sessions_with_the_csrf_rule() {
     bounded(async {
         let site = Site::open("integrations_api_session_rules").await;

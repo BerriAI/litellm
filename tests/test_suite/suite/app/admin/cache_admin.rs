@@ -99,7 +99,6 @@ fn command_count(info: &str, command: &str) -> u64 {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn flush_retires_one_namespace_and_leaves_others_readable() {
     bounded(async {
         let rig = rig("cache_flush_one").await;
@@ -149,7 +148,6 @@ async fn flush_retires_one_namespace_and_leaves_others_readable() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn flush_never_issues_flushall_or_keys_commands() {
     bounded(async {
         let rig = rig("cache_flush_commands").await;
@@ -173,7 +171,6 @@ async fn flush_never_issues_flushall_or_keys_commands() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn info_exposes_only_the_fixed_field_subset() {
     bounded(async {
         let rig = rig("cache_info").await;
@@ -186,7 +183,6 @@ async fn info_exposes_only_the_fixed_field_subset() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn ping_reports_unavailable_when_redis_is_down() {
     bounded(async {
         let rig = rig("cache_ping_down").await;
@@ -210,7 +206,6 @@ async fn ping_reports_unavailable_when_redis_is_down() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn only_platform_admin_writes_and_platform_viewer_reads() {
     bounded(async {
         let rig = rig("cache_roles").await;
@@ -246,7 +241,6 @@ async fn only_platform_admin_writes_and_platform_viewer_reads() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn flush_requires_an_idempotency_key_and_delete_removes_one_entry() {
     bounded(async {
         let rig = rig("cache_idem_delete").await;
@@ -282,7 +276,6 @@ fn cache_key_text_names_a_team_and_a_32_byte_digest() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn flush_clears_the_exact_object_and_semantic_layers_of_one_team() {
     use std::sync::Arc;
 
@@ -416,7 +409,6 @@ async fn flush_clears_the_exact_object_and_semantic_layers_of_one_team() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn delete_key_reaches_the_configured_object_l2_as_well_as_redis() {
     use std::sync::Arc;
 

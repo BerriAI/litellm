@@ -77,7 +77,6 @@ async fn org_admin(rig: &AdminRig, org: OrgId, email: &str) -> Browser {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn scim_group_links_crud_and_scope() {
     bounded(async {
         let rig = AdminRig::new("admin_scim_links").await;
@@ -215,7 +214,6 @@ fn token_of(body: &Value) -> String {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn scim_token_rotation_issues_a_successor_once() {
     bounded(async {
         let rig = AdminRig::new("admin_scim_rotate").await;
@@ -323,7 +321,6 @@ async fn scim_token_rotation_issues_a_successor_once() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn scim_token_plaintext_is_in_the_creating_response_only() {
     bounded(async {
         let rig = AdminRig::new("admin_scim_plaintext_once").await;

@@ -94,7 +94,6 @@ fn scope_of(rig: &Rig, deployment: DeploymentId) -> ObservationScope {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn a_completed_anthropic_call_records_its_prefix_under_the_callers_team() {
     bounded(async {
         let mut rig =
@@ -148,7 +147,6 @@ async fn a_completed_anthropic_call_records_its_prefix_under_the_callers_team() 
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn a_call_to_another_provider_or_without_cache_usage_records_nothing() {
     bounded(async {
         let mut rig =

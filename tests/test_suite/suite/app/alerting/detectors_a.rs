@@ -113,7 +113,6 @@ impl Rig {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn outage_alert_fires_once_per_window_at_5_and_10() {
     bounded(async {
         let rig = rig("detectors_outage", &[None]).await;
@@ -149,7 +148,6 @@ async fn outage_alert_fires_once_per_window_at_5_and_10() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn region_outage_aggregates_deployments_and_dedups_per_window() {
     bounded(async {
         let rig = rig("detectors_region", &[Some("eu"), Some("eu"), Some("us")]).await;
@@ -186,7 +184,6 @@ async fn region_outage_aggregates_deployments_and_dedups_per_window() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn slow_alert_reports_counts_and_the_slowest_never_a_prompt() {
     bounded(async {
         let rig = rig("detectors_slow", &[None]).await;

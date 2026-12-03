@@ -123,7 +123,6 @@ async fn code_of(reply: axum::response::Response) -> String {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn tools_are_created_granted_updated_and_shown_without_a_credential() {
     bounded(async {
         let env = env("search_http_lifecycle").await;
@@ -231,7 +230,6 @@ async fn tools_are_created_granted_updated_and_shown_without_a_credential() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn refusals_are_mapped_and_the_provider_list_names_the_served_providers() {
     bounded(async {
         let env = env("search_http_refusals").await;

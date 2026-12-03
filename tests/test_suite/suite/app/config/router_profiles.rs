@@ -195,7 +195,6 @@ async fn wait_for_version(handle: &SnapshotHandle, org: OrgId, id: RouterProfile
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn router_profile_change_bumps_the_org_revision_and_reaches_other_instances() {
     bounded(async {
         let e = env("router_profile_revision").await;
@@ -242,7 +241,6 @@ async fn router_profile_change_bumps_the_org_revision_and_reaches_other_instance
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn router_profiles_and_smart_router_groups_are_loaded_per_scope() {
     bounded(async {
         let e = env("router_profile_shards").await;
@@ -294,7 +292,6 @@ async fn router_profiles_and_smart_router_groups_are_loaded_per_scope() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn a_stored_profile_that_does_not_load_stays_listed_without_a_config() {
     bounded(async {
         let e = env("router_profile_isolated").await;

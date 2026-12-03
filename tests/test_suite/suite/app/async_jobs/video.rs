@@ -371,7 +371,6 @@ impl Clips {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn video_failed_charged_settles_authoritative_at_creation_price() {
     bounded(async {
         let c = clips_world("video_charged", Some(FailedJobBilling::Charged)).await;
@@ -396,7 +395,6 @@ async fn video_failed_charged_settles_authoritative_at_creation_price() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn video_failed_free_settles_proven_zero() {
     bounded(async {
         let c = clips_world("video_free", Some(FailedJobBilling::Free)).await;
@@ -413,7 +411,6 @@ async fn video_failed_free_settles_proven_zero() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn video_deployment_without_declaration_is_a_config_error() {
     bounded(async {
         let c = clips_world("video_undeclared", None).await;
@@ -435,7 +432,6 @@ async fn video_deployment_without_declaration_is_a_config_error() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn a_declaration_removed_after_creation_leaves_a_failed_job_unsettled() {
     bounded(async {
         let mut c = clips_world("video_undeclared_later", Some(FailedJobBilling::Free)).await;
@@ -460,7 +456,6 @@ async fn a_declaration_removed_after_creation_leaves_a_failed_job_unsettled() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn video_bound_uses_the_configured_maximum_when_seconds_are_absent() {
     bounded(async {
         let c = clips_world("video_bound", Some(FailedJobBilling::Charged)).await;
@@ -490,7 +485,6 @@ async fn video_bound_uses_the_configured_maximum_when_seconds_are_absent() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn video_completed_settles_the_seconds_the_provider_reports() {
     bounded(async {
         let c = clips_world("video_completed", Some(FailedJobBilling::Charged)).await;
@@ -509,7 +503,6 @@ async fn video_completed_settles_the_seconds_the_provider_reports() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn a_completed_clip_without_reported_seconds_is_never_settled_at_zero() {
     bounded(async {
         let c = clips_world("video_no_seconds", Some(FailedJobBilling::Free)).await;
@@ -532,7 +525,6 @@ async fn a_completed_clip_without_reported_seconds_is_never_settled_at_zero() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn video_request_allow_list_refuses_everything_else() {
     bounded(async {
         let c = clips_world("video_allow_list", Some(FailedJobBilling::Charged)).await;
@@ -572,7 +564,6 @@ async fn video_request_allow_list_refuses_everything_else() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn remix_edit_and_extension_run_where_the_source_lives_with_its_own_id() {
     bounded(async {
         let mut c = clips_world("video_derived", Some(FailedJobBilling::Charged)).await;
@@ -679,7 +670,6 @@ async fn remix_of(c: &Clips, p: &Principal, id: &str) -> Result<video::Video, Ap
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn a_source_must_be_finished_and_completed() {
     bounded(async {
         let c = clips_world("video_source_state", Some(FailedJobBilling::Free)).await;
@@ -705,7 +695,6 @@ async fn a_source_must_be_finished_and_completed() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn every_video_entry_point_enforces_ownership() {
     bounded(async {
         let mut c = clips_world("video_ownership", Some(FailedJobBilling::Charged)).await;
@@ -808,7 +797,6 @@ async fn every_video_entry_point_enforces_ownership() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn content_streams_only_for_a_completed_clip_and_delete_hides_the_job() {
     bounded(async {
         let c = clips_world("video_content", Some(FailedJobBilling::Charged)).await;
@@ -914,7 +902,6 @@ fn upload(texts: &[(&str, &str)], files: &[(&str, &str, &str, &[u8])]) -> (Heade
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn a_multipart_create_takes_text_fields_and_one_reference_file() {
     bounded(async {
         let c = clips_world("video_form", Some(FailedJobBilling::Charged)).await;
@@ -995,7 +982,6 @@ async fn a_multipart_create_takes_text_fields_and_one_reference_file() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn a_reference_upload_reaches_the_provider_and_is_bounded_like_a_plain_create() {
     bounded(async {
         let c = clips_world("video_reference", Some(FailedJobBilling::Charged)).await;
@@ -1047,7 +1033,6 @@ async fn priced_for_input(c: &Clips) {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn a_character_is_metered_by_the_seconds_of_its_clip_and_settles_on_them() {
     bounded(async {
         let c = clips_world("video_character", Some(FailedJobBilling::Charged)).await;
@@ -1089,7 +1074,6 @@ async fn a_character_is_metered_by_the_seconds_of_its_clip_and_settles_on_them()
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn a_character_without_an_input_price_is_refused_at_admission() {
     bounded(async {
         let c = clips_world("video_character_unpriced", Some(FailedJobBilling::Charged)).await;
@@ -1109,7 +1093,6 @@ async fn a_character_without_an_input_price_is_refused_at_admission() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn a_character_needs_a_named_video_whose_length_its_header_declares() {
     bounded(async {
         let c = clips_world("video_character_input", Some(FailedJobBilling::Charged)).await;
@@ -1166,7 +1149,6 @@ async fn a_character_needs_a_named_video_whose_length_its_header_declares() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn a_character_is_private_to_its_owner_and_is_never_taken_for_a_video() {
     bounded(async {
         let mut c = clips_world("video_character_scope", Some(FailedJobBilling::Charged)).await;
@@ -1255,7 +1237,6 @@ async fn derive_all(
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn a_derived_job_is_judged_against_what_the_caller_may_use_now() {
     bounded(async {
         let c = clips_world("video_reauthorize", Some(FailedJobBilling::Charged)).await;

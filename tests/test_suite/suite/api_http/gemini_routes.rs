@@ -49,7 +49,6 @@ fn contents() -> Value {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn generate_content_route_takes_model_from_the_path_and_key_from_goog_header() {
     bounded(async {
         let site = gemini_site("gc_http_generate").await;
@@ -121,7 +120,6 @@ fn frames_script() -> Vec<
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn stream_alt_sse_and_json_array_both_commit_correctly() {
     bounded(async {
         let site = gemini_site("gc_http_stream").await;
@@ -165,7 +163,6 @@ async fn stream_alt_sse_and_json_array_both_commit_correctly() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn count_tokens_and_utils_routes_need_a_key_and_answer_in_their_shapes() {
     bounded(async {
         let mut site = gemini_site("gc_http_utils").await;

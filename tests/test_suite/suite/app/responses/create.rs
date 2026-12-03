@@ -26,7 +26,6 @@ use super::{
 use crate::support::bounded;
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn store_true_persists_full_record_fields() {
     bounded(async {
         let w = world("resp_store_true").await;
@@ -86,7 +85,6 @@ async fn store_true_persists_full_record_fields() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn store_false_creates_no_resource_but_keeps_billing_facts() {
     bounded(async {
         let w = world("resp_store_false").await;
@@ -112,7 +110,6 @@ async fn store_false_creates_no_resource_but_keeps_billing_facts() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn team_force_false_overrides_sdk_default_store_true() {
     bounded(async {
         let mut w = world("resp_force_false").await;
@@ -155,7 +152,6 @@ pub(super) fn answered(status: &str, extra: Value) -> Value {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn incomplete_and_failed_terminals_are_stored_and_readable() {
     bounded(async {
         let w = world("resp_terminals").await;
@@ -190,7 +186,6 @@ async fn incomplete_and_failed_terminals_are_stored_and_readable() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn output_rejected_by_plugin_never_enters_stored_body() {
     bounded(async {
         let w = world_with("resp_plugin_reject", vec![binding(Edit::RejectAnswer)]).await;
@@ -208,7 +203,6 @@ async fn output_rejected_by_plugin_never_enters_stored_body() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn cache_hit_returns_new_id_and_own_metadata() {
     bounded(async {
         let w = world("resp_cache_hit").await;
@@ -276,7 +270,6 @@ async fn cache_hit_returns_new_id_and_own_metadata() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn responses_cache_allows_only_stateless_text_output() {
     bounded(async {
         let w = world("resp_cache_text_only").await;
@@ -339,7 +332,6 @@ async fn other_family(w: &mut super::World) {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn unstoredable_provider_state_is_rejected_on_unsupported_bridge_or_fallback() {
     bounded(async {
         let mut w = world("resp_state_pinned").await;
@@ -388,7 +380,6 @@ async fn unstoredable_provider_state_is_rejected_on_unsupported_bridge_or_fallba
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn codex_style_store_false_with_encrypted_content_routes_by_provenance() {
     bounded(async {
         let mut w = world("resp_codex_style").await;
@@ -436,7 +427,6 @@ async fn codex_style_store_false_with_encrypted_content_routes_by_provenance() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn stream_final_event_waits_for_resource_commit() {
     bounded(async {
         let w = world("resp_stream_commit").await;
@@ -487,7 +477,6 @@ async fn stream_final_event_waits_for_resource_commit() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn uncertain_cost_still_persists_confirmed_terminal() {
     bounded(async {
         let w = world("resp_uncertain").await;
@@ -517,7 +506,6 @@ async fn uncertain_cost_still_persists_confirmed_terminal() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn client_disconnect_mid_stream_settles_partial_and_saves_partial_incomplete() {
     bounded(async {
         let w = world("resp_stream_cut").await;
@@ -596,7 +584,6 @@ fn response_ids_from_production_generator_have_no_sequential_random_part() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn compat_adapter_forces_store_false_upstream() {
     bounded(async {
         let mut rig = Rig::open(

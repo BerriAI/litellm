@@ -107,7 +107,6 @@ async fn run(test: &str, fault: Option<(Fault, Window)>) -> Option<(Vec<Sample>,
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn embeddings_max_batch_1_is_2_plus_1_txns() {
     let test = "e2e::recorded::embeddings_cases::embeddings_max_batch_1_is_2_plus_1_txns";
     let Some((samples, replayed)) = run(test, None).await else {
@@ -135,7 +134,6 @@ async fn embeddings_max_batch_1_is_2_plus_1_txns() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn embeddings_sub_batch_failure_fails_whole_and_bills_successes() {
     let test = "e2e::recorded::embeddings_cases::embeddings_sub_batch_failure_fails_whole_and_bills_successes";
     // The second upstream connection is reset; the first is served and billed.

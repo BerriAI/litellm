@@ -903,7 +903,6 @@ async fn resolution_requires_a_user_behind_the_caller() {
 /// A resolution while PostgreSQL is unreachable fails as a persistence error before any
 /// authorization decision is taken on a guessed target.
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn resolution_reports_unreachable_storage() {
     bounded(async {
         let l = Ledger::open("app_billing_resolve_down", 2).await;
@@ -993,7 +992,6 @@ fn stack_detail(s: &Stack, usage: Usage) -> UsageDetail {
 /// never sent upstream) costs nothing and settles at zero as `proven_zero` through
 /// `AdmissionService::settle`; a partial end is refused before anything is written.
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn settle_item_for_end_proven_zero_is_zero_cost() {
     bounded(async {
         let s = Stack::open("billing_item_proven_zero", Setup::default()).await;
@@ -1057,7 +1055,6 @@ async fn settle_item_for_end_proven_zero_is_zero_cost() {
 /// an estimated usage source, and carries its evidence into the spend event; without a reported
 /// input the admitted prompt (900) is used.
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn settle_item_partial_prices_partial_usage() {
     bounded(async {
         let s = Stack::open("billing_item_partial", Setup::default()).await;
