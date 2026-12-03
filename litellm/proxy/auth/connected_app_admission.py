@@ -1,6 +1,7 @@
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from enum import Enum
+from re import fullmatch
 from time import monotonic
 from types import MappingProxyType
 from typing import Final
@@ -9,10 +10,11 @@ from urllib.parse import urlsplit
 from fastapi import Request
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
-from litellm.proxy._types import ProxyException
+from litellm.proxy._types import LitellmUserRoles, ProxyException, UserAPIKeyAuth
 from litellm.proxy.auth.auth_utils import get_request_route
 from litellm.proxy.auth.connected_app_oauth import (
     configured_issuer,
+    connected_execution_enabled,
     repository,
     reserved_value,
     resource_error,
@@ -31,6 +33,9 @@ class ConnectedRoute(Enum):
     CHAT = ("POST", "/v1/chat/completions", "models:invoke")
     RESPONSES = ("POST", "/v1/responses", "models:invoke")
     COMPACT = ("POST", "/v1/responses/compact", "models:invoke")
+    SKILLS = ("GET", "/skill-hub/skills", "skills:read")
+    SKILL = ("GET", "/skill-hub/skills/{name}", "skills:read")
+    SKILL_ARCHIVE = ("GET", "/skill-hub/skills/{name}/archive", "skills:read")
 
     @property
     def required_scope(self) -> str:
@@ -38,6 +43,10 @@ class ConnectedRoute(Enum):
 
 
 _ROUTES: Final = {(method, path): route for route in ConnectedRoute for method, path, _ in (route.value,)}
+CONNECTED_MODEL_ROUTES: Final = frozenset(
+    {ConnectedRoute.MODELS, ConnectedRoute.CHAT, ConnectedRoute.RESPONSES, ConnectedRoute.COMPACT}
+)
+CONNECTED_SKILL_ROUTES: Final = frozenset({ConnectedRoute.SKILLS, ConnectedRoute.SKILL, ConnectedRoute.SKILL_ARCHIVE})
 _ALTERNATE_HEADERS: Final = SpecialHeaders.litellm_credential_header_names() - {"authorization"}
 _PROTOCOL_PATHS: Final = frozenset({"/connected_apps/pairing/verify", "/token", "/revoke"})
 _RESERVED_RESPONSE_HEADERS: Final = frozenset({b"x-litellm-connected-app-admission", b"dpop-nonce"})
@@ -81,6 +90,7 @@ class ConnectedDecision:
     admission_expires_at: str
     model_policy: ConnectedModelPolicy | None
     local_deadline: float
+    skill_names: frozenset[str] = frozenset()
 
     @property
     def registry_generation(self) -> str:
@@ -107,7 +117,43 @@ class ConnectedDecision:
 
 
 def connected_route(request: Request) -> ConnectedRoute | None:
-    return _ROUTES.get((request.method, get_request_route(request)))
+    path: Final = get_request_route(request)
+    if request.method == "GET":
+        if fullmatch(r"/skill-hub/skills/[^/]+/archive", path):
+            return ConnectedRoute.SKILL_ARCHIVE
+        if fullmatch(r"/skill-hub/skills/[^/]+", path):
+            return ConnectedRoute.SKILL
+    return _ROUTES.get((request.method, path))
+
+
+async def authenticate_connected_resource(
+    request: Request, route: ConnectedRoute, custom_header: str | None
+) -> UserAPIKeyAuth:
+    try:
+        if not connected_execution_enabled():
+            raise ConnectedAdmissionError("gateway_capability_unsupported", 404)
+        decision: Final = await admit_connected_request(request, route, custom_header)
+        return UserAPIKeyAuth(
+            user_id=str(decision.record["user_id"]),
+            team_id=str(team_id) if (team_id := decision.record["team_id"]) is not None else None,
+            user_role=LitellmUserRoles.INTERNAL_USER,
+            request_route=route.value[1],
+        )
+    except Exception as exc:
+        error: Final = connected_admission_error(exc)
+        if error is not None:
+            raise error from exc
+        raise
+
+
+async def verify_connected_resource(decision: ConnectedDecision) -> None:
+    try:
+        await decision.verify_current()
+    except Exception as exc:
+        error: Final = connected_admission_error(exc)
+        if error is not None:
+            raise error from exc
+        raise
 
 
 def _carrier_names(custom_header: str | None) -> frozenset[str]:
@@ -179,6 +225,10 @@ class ConnectedAppBoundary:
 async def admit_connected_request(
     request: Request, route: ConnectedRoute, custom_header: str | None
 ) -> ConnectedDecision:
+    from litellm.proxy.anthropic_endpoints.claude_code_endpoints.claude_code_skill_access import (
+        read_connected_skill_names,
+    )
+
     local_deadline: Final = monotonic() + _MAX_DECISION_SECONDS
     if connected_route(request) is not route:
         raise InvalidGrant("Connected credential is not accepted on this route")
@@ -208,8 +258,13 @@ async def admit_connected_request(
                 user_id=str(record["user_id"]),
                 team_id=str(record["team_id"]) if record["team_id"] is not None else None,
             )
-            if route is not ConnectedRoute.IDENTITY and isinstance(scopes, list) and route.required_scope in scopes
+            if route in CONNECTED_MODEL_ROUTES and isinstance(scopes, list) and route.required_scope in scopes
             else None
+        )
+        skill_names: Final = (
+            await read_connected_skill_names(tx, str(record["user_id"]), record["team_id"])
+            if route in CONNECTED_SKILL_ROUTES and isinstance(scopes, list) and route.required_scope in scopes
+            else frozenset()
         )
     if not isinstance(record["scopes"], list) or route.required_scope not in record["scopes"]:
         raise ConnectedScopeDenied(route.required_scope)
@@ -232,6 +287,7 @@ async def admit_connected_request(
         deadline,
         model_policy,
         local_deadline,
+        skill_names,
     )
     decision.require_unexpired(monotonic())
     request.state.connected_app_decision = decision

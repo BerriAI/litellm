@@ -21,6 +21,27 @@ if TYPE_CHECKING:
     from prisma.types import LiteLLM_ClaudeCodePluginTableWhereInput
 
     from litellm.proxy._types import LiteLLM_TeamTable, LiteLLM_UserTable
+    from litellm.proxy.db.prisma_client import PrismaTransaction
+
+
+async def read_connected_skill_names(tx: "PrismaTransaction", user_id: str, team_id: object) -> frozenset[str]:
+    rows: Final = await tx.query_raw(
+        """SELECT unnest(op.skills) AS name
+           FROM "LiteLLM_UserTable" u
+           LEFT JOIN "LiteLLM_TeamTable" t ON t.team_id = $2
+           JOIN "LiteLLM_ObjectPermissionTable" op ON op.object_permission_id IN (
+               u.object_permission_id, t.object_permission_id)
+           WHERE u.user_id = $1
+           UNION
+           SELECT unnest(ag.access_skill_names) AS name
+           FROM "LiteLLM_TeamTable" t
+           JOIN "LiteLLM_AccessGroupTable" ag
+             ON ag.access_group_id = ANY(t.access_group_ids) OR t.team_id = ANY(ag.assigned_team_ids)
+           WHERE t.team_id = $2""",
+        user_id,
+        team_id,
+    )
+    return frozenset(str(row["name"]) for row in rows)
 
 
 class _SkillRecord(Protocol):

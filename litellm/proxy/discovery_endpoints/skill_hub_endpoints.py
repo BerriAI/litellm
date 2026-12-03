@@ -48,8 +48,17 @@ from litellm.proxy.anthropic_endpoints.claude_code_endpoints.claude_code_marketp
     validate_plugin_installation_preference,
     validate_plugin_source,
 )
-from litellm.proxy.anthropic_endpoints.claude_code_endpoints.claude_code_skill_access import resolve_skill_visibility
+from litellm.proxy.anthropic_endpoints.claude_code_endpoints.claude_code_skill_access import (
+    SkillVisibility,
+    resolve_skill_visibility,
+)
 from litellm.proxy.anthropic_endpoints.claude_code_endpoints.skill_upload_archive import build_uploaded_skill_archive
+from litellm.proxy.auth.connected_app_admission import (
+    ConnectedAdmissionError,
+    ConnectedDecision,
+    is_connected_attempt,
+    verify_connected_resource,
+)
 from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
 from litellm.proxy.common_utils.claude_code_marketplace_auth import (
     marketplace_auth_required,
@@ -182,7 +191,12 @@ async def list_skills(
     enabled_only: bool = False,
 ) -> SkillHubList:
     """Browse the caller's public and granted private skills."""
-    catalog: Final = await list_visible_plugins(enabled_only=enabled_only, user_api_key_dict=caller)
+    decision: Final = _connected_skill_decision(request)
+    catalog: Final = await list_visible_plugins(
+        enabled_only=enabled_only,
+        user_api_key_dict=caller,
+        connected_visibility=_connected_visibility(decision) if decision is not None else None,
+    )
     needle: Final = query.strip().casefold()
     selected_tag: Final = tag.strip().casefold()
     matched: Final = tuple(
@@ -218,6 +232,8 @@ async def list_skills(
         if sort_by != "download_count"
         else counts
     )
+    if decision is not None:
+        await verify_connected_resource(decision)
     return SkillHubList(
         skills=tuple(_skill_response(request, plugin, page_counts.get(plugin.id)) for plugin in page),
         count=len(matched),
@@ -254,8 +270,13 @@ async def get_skill(
     """Read one visible skill and its portable download URL."""
     store: Final = _require_store(uploads)
     metadata: Final = await store.get_metadata(name)
-    if metadata is None or not (await resolve_skill_visibility(caller)).allows(metadata):
+    decision: Final = _connected_skill_decision(request)
+    if metadata is None or not (await _request_visibility(request, caller)).allows(metadata):
+        if decision is not None:
+            raise ConnectedAdmissionError("gateway_permission_denied", 403)
         raise HTTPException(404, "Skill not found")
+    if decision is not None:
+        await verify_connected_resource(decision)
     return skill_metadata_response(request, metadata)
 
 
@@ -902,14 +923,32 @@ async def restore_skill_version(
     return skill_publication_response(request, publication, published)
 
 
+def _connected_skill_decision(request: Request) -> ConnectedDecision | None:
+    decision: Final = getattr(request.state, "connected_app_decision", None)
+    return decision if isinstance(decision, ConnectedDecision) else None
+
+
+def _connected_visibility(decision: ConnectedDecision) -> SkillVisibility:
+    return SkillVisibility(granted=decision.skill_names, sees_private=False)
+
+
+async def _request_visibility(request: Request, caller: UserAPIKeyAuth | None) -> SkillVisibility:
+    decision: Final = _connected_skill_decision(request)
+    return _connected_visibility(decision) if decision is not None else await resolve_skill_visibility(caller)
+
+
 async def _visible_archive(request: Request, name: str, uploads: PluginUploadStore | None) -> VisibleSkillArchive:
     anonymous_allowed: Final = litellm.public_skills_index is True and not marketplace_auth_required()
     caller: Final = (
-        await header_key_caller(request) if marketplace_key_header_present(request) or not anonymous_allowed else None
+        await header_key_caller(request)
+        if is_connected_attempt(request) or marketplace_key_header_present(request) or not anonymous_allowed
+        else None
     )
     store: Final = _require_store(uploads)
     metadata: Final = await store.get_metadata(name)
-    if metadata is None or not (await resolve_skill_visibility(caller)).allows(metadata):
+    if metadata is None or not (await _request_visibility(request, caller)).allows(metadata):
+        if _connected_skill_decision(request) is not None:
+            raise ConnectedAdmissionError("gateway_permission_denied", 403)
         raise HTTPException(404, "Skill not found")
     if not plugin_archive_source_matches(
         request,
@@ -941,6 +980,9 @@ async def download_skill(
     archive: Final = visible.archive
     if digest is not None and digest != archive.digest:
         raise HTTPException(404, "Skill archive version not found")
+    decision: Final = _connected_skill_decision(request)
+    if decision is not None:
+        await verify_connected_resource(decision)
     require_download_recorded(
         await _require_store(uploads).record_download(
             visible.metadata, archive.digest.removeprefix("sha256:"), visible.downloader

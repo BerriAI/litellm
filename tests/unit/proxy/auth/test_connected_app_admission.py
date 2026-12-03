@@ -37,6 +37,11 @@ def test_connected_decision_rejects_dispatch_at_local_deadline():
         ("POST", "/responses/compact", None),
         ("POST", "/v1/responses/compact/", None),
         ("GET", "/spend/logs/v2", None),
+        ("GET", "/skill-hub/skills", ConnectedRoute.SKILLS),
+        ("GET", "/skill-hub/skills/notes", ConnectedRoute.SKILL),
+        ("GET", "/skill-hub/skills/notes/archive", ConnectedRoute.SKILL_ARCHIVE),
+        ("GET", "/skill-hub/skills/notes/versions", None),
+        ("POST", "/skill-hub/skills/notes/archive", None),
     ],
 )
 def test_connected_resource_requires_exact_method_and_path_under_mount(method, path, route):

@@ -54,6 +54,7 @@ from litellm.proxy.anthropic_endpoints.claude_code_endpoints.skill_upload_archiv
     build_uploaded_skill_archive,
 )
 from litellm.proxy.auth.auth_exception_handler import DB_UNAVAILABLE_FALLBACK_USER_ID
+from litellm.proxy.auth.connected_app_admission import ConnectedAdmissionError
 from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
 from litellm.proxy.common_utils.claude_code_marketplace_auth import (
     marketplace_auth_required,
@@ -170,7 +171,7 @@ async def header_key_caller(request: Request) -> UserAPIKeyAuth:
             custom_litellm_key_header=request.headers.get(SpecialHeaders.custom_litellm_api_key.value),
         )
     except ProxyException as e:
-        if e.code != "401":
+        if isinstance(e, ConnectedAdmissionError) or e.code != "401":
             raise
         raise ProxyException(
             message=e.message,
@@ -704,12 +705,17 @@ async def list_plugins(
     )
 
 
-async def list_visible_plugins(enabled_only: bool, user_api_key_dict: UserAPIKeyAuth) -> ListPluginsResponse:
+async def list_visible_plugins(
+    enabled_only: bool, user_api_key_dict: UserAPIKeyAuth, *, connected_visibility: SkillVisibility | None = None
+) -> ListPluginsResponse:
     try:
         prisma_client: Final = await get_prisma_client()
 
-        visibility: Final[SkillVisibility] = await resolve_skill_visibility(user_api_key_dict)
-        plugins: Final[Sequence[_PluginRecord]] = await ClaudeCodePluginRepository(prisma_client).table.find_many(
+        visibility: Final = (
+            await resolve_skill_visibility(user_api_key_dict) if connected_visibility is None else connected_visibility
+        )
+        repository: Final = ClaudeCodePluginRepository(prisma_client, use_writer=connected_visibility is not None)
+        plugins: Final[Sequence[_PluginRecord]] = await repository.table.find_many(
             where={"enabled": True} if enabled_only else visibility.where()
         )
 

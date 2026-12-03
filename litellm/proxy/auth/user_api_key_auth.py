@@ -3731,13 +3731,21 @@ async def user_api_key_auth(
     Parent function to authenticate user api key / jwt token.
     """
 
-    from litellm.proxy.auth.connected_app_admission import is_connected_attempt
+    from litellm.proxy.auth.connected_app_admission import (
+        CONNECTED_SKILL_ROUTES,
+        authenticate_connected_resource,
+        connected_route,
+        is_connected_attempt,
+    )
     from litellm.proxy.auth.connected_app_models import authenticate_connected_model
     from litellm.proxy.proxy_server import general_settings as proxy_general_settings
 
     configured_header: Final = proxy_general_settings.get("litellm_key_header_name")
     custom_header: Final = configured_header if isinstance(configured_header, str) else None
     if is_connected_attempt(request, custom_header):
+        route = connected_route(request)
+        if route is not None and route in CONNECTED_SKILL_ROUTES:
+            return await authenticate_connected_resource(request, route, custom_header)
         return await authenticate_connected_model(request, custom_header)
 
     # Create the SERVER span and stash it on request.state BEFORE reading the

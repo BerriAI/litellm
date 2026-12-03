@@ -24,6 +24,7 @@ import litellm
 from litellm.caching.caching import DualCache
 from litellm.proxy import proxy_server
 from litellm.proxy._types import LiteLLM_ObjectPermissionTable, UserAPIKeyAuth
+from litellm.proxy.auth import connected_app_oauth
 from litellm.proxy.proxy_server import UserApiKeyCache
 from litellm.proxy.deps.repositories import get_plugin_upload_repository, get_skill_submission_repository
 from litellm.proxy.discovery_endpoints.agent_skills_archive import (
@@ -163,6 +164,19 @@ async def hub(monkeypatch: pytest.MonkeyPatch) -> AsyncIterator[HubClient]:
             import_http_client: lambda: source_client,
         })
         yield HubClient(client, plugins, archives, downloads, prisma.db.execute_raw, upstream, clock, prisma.db)
+
+
+@pytest.mark.asyncio
+async def test_connected_skill_archive_does_not_fall_back_to_public_download(
+    hub: HubClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setitem(proxy_server.general_settings, "enable_connected_apps", True)
+    monkeypatch.setenv("PROXY_BASE_URL", "https://localhost")
+    monkeypatch.setattr(connected_app_oauth, "_qualification_issuer", "https://localhost")
+    response: Final = await hub.client.get(f"{HUB}/{NAME}/archive", headers={"DPoP": "invalid"})
+    assert response.status_code == 401
+    assert response.headers["x-litellm-connected-app-admission"] == "denied"
+    hub.plugins.find_unique.assert_not_awaited()
 
 
 async def _upload(
