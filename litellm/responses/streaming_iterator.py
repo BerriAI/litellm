@@ -4,7 +4,10 @@ import asyncio
 import contextlib
 import copy
 import inspect
+import itertools
 import json
+import socket
+import threading
 import time
 import traceback
 import uuid
@@ -16,12 +19,13 @@ from collections.abc import (
     Callable,
     Coroutine,
     Iterable,
+    Iterator,
     Mapping,
     Sequence,
 )
 from dataclasses import dataclass, field
 from datetime import datetime
-from functools import lru_cache
+from functools import lru_cache, partial
 from types import MappingProxyType
 from typing import (
     TYPE_CHECKING,
@@ -36,9 +40,10 @@ from typing import (
 )
 
 import anyio
+import httpcore
 import httpx
 from openai._streaming import ServerSentEvent, SSEDecoder
-from pydantic import BaseModel, TypeAdapter, ValidationError
+from pydantic import BaseModel, ConfigDict, TypeAdapter, ValidationError
 from typing_extensions import TypeIs
 
 import litellm
@@ -209,6 +214,7 @@ _UNMASK_PII_TEXT_ATTR: Final = "_unmask_pii_text"
 _DECODED_JSON: Final = TypeAdapter(object)
 _HIDDEN_PARAMS: Final = TypeAdapter(dict[str, object])
 _JSON_OBJECT: Final = TypeAdapter(dict[str, object])
+_UPSTREAM_SOCKET: Final = TypeAdapter(socket.socket, config=ConfigDict(arbitrary_types_allowed=True))
 
 
 def _required_attribute(source: object, name: str) -> object:
@@ -338,6 +344,42 @@ async def _release_upstream_after_terminal_event(
 def _close_upstream_now(response: httpx.Response) -> None:
     with contextlib.suppress(httpx.HTTPError, httpx.StreamError):
         response.close()
+
+
+def _abortable_upstream_socket(response: httpx.Response) -> socket.socket | None:
+    network_stream: Final[object] = response.extensions.get("network_stream")
+    if response.http_version != "HTTP/1.1" or not isinstance(network_stream, httpcore.NetworkStream):
+        return None
+    try:
+        return _UPSTREAM_SOCKET.validate_python(network_stream.get_extra_info("socket"))
+    except ValidationError:
+        return None
+
+
+def _shut_down_unless_closed(upstream_socket: socket.socket, response: httpx.Response) -> None:
+    if response.is_closed:
+        return
+    with contextlib.suppress(OSError):
+        upstream_socket.shutdown(socket.SHUT_RDWR)
+
+
+def _release_upstream_after_terminal_event_sync(upstream_bytes: Iterator[bytes], response: httpx.Response) -> None:
+    upstream_socket: Final = None if response.is_closed else _abortable_upstream_socket(response)
+    if upstream_socket is None:
+        _close_upstream_now(response)
+        return
+    deadline: Final = threading.Timer(
+        _UPSTREAM_RELEASE_GRACE_SECONDS, partial(_shut_down_unless_closed, upstream_socket, response)
+    )
+    deadline.start()
+    try:
+        for _ in itertools.islice(upstream_bytes, _MAX_CHUNKS_READ_AFTER_TERMINAL_EVENT):
+            pass
+    except (httpx.HTTPError, httpx.StreamError) as e:
+        verbose_logger.debug("Upstream Responses stream stayed open after its terminal event, closing it: %s", e)
+    finally:
+        deadline.cancel()
+        _close_upstream_now(response)
 
 
 def _spawn_upstream_release(
@@ -1613,7 +1655,8 @@ class SyncResponsesAPIStreamingIterator(BaseResponsesAPIStreamingIterator):
             call_type,
         )
         self._replays_stored_stream = replays_stored_stream
-        self.stream_iterator = SSEDecoder().iter_bytes(response.iter_bytes())
+        self._upstream_bytes: Final = response.iter_bytes()
+        self.stream_iterator = SSEDecoder().iter_bytes(self._upstream_bytes)
 
     def __iter__(self):
         return self
@@ -1624,6 +1667,7 @@ class SyncResponsesAPIStreamingIterator(BaseResponsesAPIStreamingIterator):
     def __next__(self):
         if self.completed_response is not None:
             self.finished = True
+            _release_upstream_after_terminal_event_sync(self._upstream_bytes, self.response)
             raise StopIteration
         try:
             self._check_max_streaming_duration()
@@ -1638,7 +1682,7 @@ class SyncResponsesAPIStreamingIterator(BaseResponsesAPIStreamingIterator):
 
                 self._check_max_streaming_duration()
                 result = self._process_chunk(sse.data)
-                if self.completed_response is not None:
+                if self.completed_response is not None and self.completed_response.type == "response.failed":
                     _close_upstream_now(self.response)
 
                 if self.finished:

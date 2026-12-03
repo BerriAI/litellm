@@ -7,6 +7,8 @@ import asyncio, importlib
 import functools
 import gc
 import json
+import queue
+import socket
 import threading
 import time
 import warnings
@@ -526,6 +528,108 @@ def test_sync_upstream_heartbeats_after_completed_event_are_cut_off_and_closed()
     assert seen[-1] == ResponsesAPIStreamEvents.RESPONSE_COMPLETED
     assert closed.is_set()
     assert len(list(heartbeats)) == _HEARTBEATS_SENT, "the stream read the upstream past its terminal event"
+
+
+_FAILED_EVENT: Final = _sse_event(
+    {"type": "response.failed", "response": {"error": {"code": "server_error", "message": "boom"}}}
+)
+
+
+class _LocalSseUpstream:
+    def __init__(self, events: tuple[bytes, ...], ends_body: bool) -> None:
+        self._listener: Final = socket.create_server(("127.0.0.1", 0))
+        self._events: Final = events
+        self._ends_body: Final = ends_body
+        self.url: Final = f"http://127.0.0.1:{self._listener.getsockname()[1]}/v1/responses"
+        self.connections: Final[queue.SimpleQueue[socket.socket]] = queue.SimpleQueue()
+        self.closed_by_client: Final = threading.Event()
+        threading.Thread(target=self._accept, daemon=True).start()
+
+    def _accept(self) -> None:
+        while True:
+            connection, _ = self._listener.accept()
+            self.connections.put(connection)
+            threading.Thread(target=self._serve, args=(connection,), daemon=True).start()
+
+    def _serve(self, connection: socket.socket) -> None:
+        reader: Final = connection.makefile("rb")
+        while _read_request(reader):
+            connection.sendall(
+                b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n"
+                + b"".join(b"%x\r\n%s\r\n" % (len(event), event) for event in self._events)
+            )
+            if not self._ends_body:
+                break
+            time.sleep(_UPSTREAM_RELEASE_GRACE_SECONDS / 10)
+            connection.sendall(b"0\r\n\r\n")
+        while connection.recv(65536):
+            pass
+        self.closed_by_client.set()
+
+
+def _read_request(reader) -> bool:
+    headers: Final = tuple(iter(reader.readline, b"\r\n"))
+    if not headers or headers[-1] == b"":
+        return False
+    lengths: Final = tuple(int(line.split(b":")[1]) for line in headers if line.lower().startswith(b"content-length:"))
+    reader.read(lengths[0] if lengths else 0)
+    return True
+
+
+def _sync_stream_from(client: httpx.Client, upstream: _LocalSseUpstream) -> SyncResponsesAPIStreamingIterator:
+    return SyncResponsesAPIStreamingIterator(
+        response=client.send(client.build_request("POST", upstream.url, content=b"{}"), stream=True),
+        model="gpt-4o-mini",
+        responses_api_provider_config=_mock_config(),
+        logging_obj=_logging_obj_stub(),
+        litellm_metadata={},
+        custom_llm_provider="openai",
+    )
+
+
+def test_sync_upstream_ending_soon_after_completed_event_is_read_to_its_end_so_its_connection_is_reused():
+    upstream: Final = _LocalSseUpstream(tuple(_COMPLETE_STREAM_EVENTS), ends_body=True)
+
+    with httpx.Client(timeout=30) as client:
+        seen: Final = tuple([event.type for event in _sync_stream_from(client, upstream)] for _ in range(2))
+
+    assert all(types[-1] == ResponsesAPIStreamEvents.RESPONSE_COMPLETED for types in seen)
+    assert upstream.connections.qsize() == 1
+
+
+def test_sync_stream_ends_soon_after_completed_event_on_a_socket_the_upstream_holds_open():
+    upstream: Final = _LocalSseUpstream(tuple(_COMPLETE_STREAM_EVENTS), ends_body=False)
+
+    with httpx.Client(timeout=30) as client:
+        started: Final = time.monotonic()
+        seen: Final = [event.type for event in _sync_stream_from(client, upstream)]
+        waited: Final = time.monotonic() - started
+        upstream_closed: Final = upstream.closed_by_client.wait(timeout=5)
+
+    assert seen[-1] == ResponsesAPIStreamEvents.RESPONSE_COMPLETED
+    assert waited < _UPSTREAM_RELEASE_TIMEOUT_SECONDS * 5
+    assert upstream_closed, "the stream ended with the held-open upstream still open"
+
+
+def _seconds_to_raise_at_failed_event(client: httpx.Client, upstream: _LocalSseUpstream) -> float:
+    iterator: Final = _sync_stream_from(client, upstream)
+    for _ in _COMPLETE_STREAM_EVENTS[:-1]:
+        next(iterator)
+    started: Final = time.monotonic()
+    with pytest.raises(MidStreamFallbackError):
+        next(iterator)
+    return time.monotonic() - started
+
+
+def test_sync_failed_event_on_a_socket_the_upstream_holds_open_raises_for_fallback_without_waiting():
+    upstream: Final = _LocalSseUpstream((*_COMPLETE_STREAM_EVENTS[:-1], _FAILED_EVENT), ends_body=False)
+
+    with httpx.Client(timeout=30) as client:
+        waited: Final = tuple(_seconds_to_raise_at_failed_event(client, upstream) for _ in range(2))
+        upstream_closed: Final = upstream.closed_by_client.wait(timeout=5)
+
+    assert waited[-1] < _UPSTREAM_RELEASE_GRACE_SECONDS
+    assert upstream_closed
 
 
 @pytest.mark.asyncio
