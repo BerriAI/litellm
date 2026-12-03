@@ -3,7 +3,7 @@ import re
 import time
 from collections.abc import Callable, Iterable, Mapping, Sequence, Set
 from dataclasses import dataclass
-from itertools import chain, takewhile
+from itertools import chain
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Annotated, Any, ClassVar, Final, NoReturn, cast
 
@@ -27,7 +27,6 @@ from litellm.constants import (
 )
 from litellm.litellm_core_utils.allowed_tools_tool_choice import HostedMcpToolHandling
 from litellm.litellm_core_utils.core_helpers import as_str_mapping, drops_unsupported_params, map_finish_reason
-from litellm.litellm_core_utils.hidden_params import get_or_create_hidden_params
 from litellm.litellm_core_utils.llm_cost_calc.guardrail_cost import object_mapping
 from litellm.litellm_core_utils.prompt_templates.common_utils import (
     defs_unpacked,
@@ -62,9 +61,10 @@ from litellm.litellm_core_utils.thinking_text_layout import (
     TextRun,
     ThinkingRun,
     ThinkingTextLayout,
+    ToolCallRun,
     interleaved_layout,
     layout_hidden_param,
-    streamed_layout,
+    record_streamed_layout,
 )
 from litellm.litellm_core_utils.tool_fields import tool_params_without_hosted_mcp
 from litellm.llms.base_llm.base_utils import (
@@ -656,22 +656,15 @@ def _layout_runs_of_block(block: object) -> tuple[LayoutRun, ...] | None:
             return (SearchRun(call_id=call_id),)
         case {"type": str() as block_type} if block_type.endswith("_tool_result"):
             return ()
+        case {"type": "tool_use", "id": str() as call_id}:
+            return (ToolCallRun(call_id=call_id),)
         case _:
             return None
 
 
-def _is_client_tool_use(block: object) -> bool:
-    match block:
-        case {"type": "tool_use"}:
-            return True
-        case _:
-            return False
-
-
 def _thinking_text_layout(completion_response: Mapping[str, object]) -> ThinkingTextLayout | None:
     blocks: Final = _CONTENT_BLOCKS_ADAPTER.validate_python(completion_response.get("content") or ())
-    trailing_tool_uses: Final = sum(1 for _ in takewhile(_is_client_tool_use, reversed(blocks)))
-    runs_per_block: Final = tuple(map(_layout_runs_of_block, blocks[: len(blocks) - trailing_tool_uses]))
+    runs_per_block: Final = tuple(map(_layout_runs_of_block, blocks))
     known_runs: Final = tuple(runs for runs in runs_per_block if runs is not None)
     if len(known_runs) != len(runs_per_block):
         return None
@@ -3529,9 +3522,7 @@ class AnthropicConfig(AnthropicModelInfo, BaseConfig):
         return model_response
 
     def apply_assembled_streaming_response_metadata(self, response: ModelResponse, chunks: Sequence[object]) -> None:
-        layout: Final = streamed_layout(chunks)
-        if layout is not None:
-            get_or_create_hidden_params(response)[THINKING_TEXT_LAYOUT_KEY] = layout_hidden_param(layout)
+        record_streamed_layout(response, chunks)
 
     @staticmethod
     def _convert_tool_response_to_message(
