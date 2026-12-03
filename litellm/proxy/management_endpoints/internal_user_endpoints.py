@@ -926,7 +926,7 @@ class _UserInfoDataClient(Protocol):
         user_id: str | None,
         table_name: Literal["key"],
         query_type: Literal["find_all"],
-    ) -> "Sequence[prisma_models.LiteLLM_VerificationToken] | None": ...
+    ) -> "Sequence[_KeyRow] | None": ...
 
     @overload
     async def get_data(
@@ -948,7 +948,7 @@ async def _get_user_info_row(
 async def _get_user_info_keys(
     prisma_client: "_UserInfoDataClient",
     user_id: str | None,
-) -> "Sequence[prisma_models.LiteLLM_VerificationToken] | None":
+) -> "Sequence[_KeyRow] | None":
     return await prisma_client.get_data(
         user_id=user_id,
         table_name="key",

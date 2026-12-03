@@ -407,6 +407,7 @@ if TYPE_CHECKING:
     from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
     from litellm.llms.base_llm.guardrail_translation.base_translation import BaseTranslation
     from litellm.models.team import LiteLLM_TeamTableCachedObj
+    from litellm.models.verification_token import LiteLLM_VerificationToken
     from litellm.proxy.db.autorouter_session_rollup import AutoRouterTurnTransaction, UnwrittenTurns
     from litellm.proxy.db.baseline_accounting import BaselineAccountingRecord
     from litellm.proxy.db.model_usage_rollup import ModelUsageTransaction
@@ -445,6 +446,7 @@ _VIEW_SETUP_GATE_PROBE_ROWS: Final = TypeAdapter(tuple[Mapping[str, bool], ...])
 _DELEGATED_ATTRIBUTE: Final = TypeAdapter(object)
 _DECODED_JSON: Final = TypeAdapter(object)
 
+_KeyRow: TypeAlias = "LiteLLM_VerificationToken | prisma_models.LiteLLM_VerificationToken"
 _ViewSetupOutcome: TypeAlias = Literal["ready", "timed_out"]
 _ViewSetupAttempt: TypeAlias = Literal["ready", "table_missing"] | Exception
 
@@ -6951,7 +6953,7 @@ class PrismaClient:
         token: str,
         table_name: Literal["key"],
         query_type: Literal["find_unique"] = "find_unique",
-    ) -> "prisma_models.LiteLLM_VerificationToken": ...
+    ) -> _KeyRow: ...
 
     @overload
     async def get_data(
@@ -6965,7 +6967,7 @@ class PrismaClient:
         expires: datetime | None = None,
         reset_at: datetime | None = None,
         limit: int | None = None,
-    ) -> "Sequence[prisma_models.LiteLLM_VerificationToken] | None": ...
+    ) -> "Sequence[_KeyRow] | None": ...
 
     @overload
     async def get_data(

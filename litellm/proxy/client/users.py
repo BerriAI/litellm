@@ -9,6 +9,7 @@ from litellm.litellm_core_utils.core_helpers import require_get
 from .exceptions import NotFoundError, UnauthorizedError
 
 _JSON_VALUE: Final = TypeAdapter(object, config=ConfigDict(strict=True, hide_input_in_errors=True))
+_USER_ROWS: Final = TypeAdapter(list[dict[str, object]], config=ConfigDict(strict=True, hide_input_in_errors=True))
 _JSON_OBJECT: Final = TypeAdapter(dict[str, object], config=ConfigDict(strict=True, hide_input_in_errors=True))
 
 
@@ -26,16 +27,15 @@ class UsersManagementClient:
 
     def list_users(
         self, params: Mapping[str, str | bytes | int | float | Iterable[str | bytes | int | float] | None] | None = None
-    ) -> object:
+    ) -> list[dict[str, object]]:
         """List users (GET /user/list)"""
         url: Final = f"{self.base_url}/user/list"
         response: Final = requests.get(url, headers=self._get_headers(), params=params, timeout=self.timeout)
         if response.status_code == 401:
             raise UnauthorizedError(response.text)
         response.raise_for_status()
-        return require_get(_JSON_VALUE.validate_python(response.json())).get(
-            "users", _JSON_VALUE.validate_python(response.json())
-        )
+        body: Final = _JSON_VALUE.validate_python(response.json())
+        return _USER_ROWS.validate_python(require_get(body).get("users", body))
 
     def get_user(self, user_id: str | None = None) -> dict[str, object]:
         """Get user info (GET /user/info)"""
