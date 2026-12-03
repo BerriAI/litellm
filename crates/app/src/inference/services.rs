@@ -31,8 +31,8 @@ use super::InferenceConfig;
 use super::attached::AttachedRuntime;
 use super::prompt::PromptExpander;
 use crate::admission::{
-    AdmissionFailure, AdmissionService, AdmissionShape, CallPlan, NotArmed, SessionLimits,
-    SettleError, Ticket,
+    AdmissionFailure, AdmissionService, AdmissionShape, CallPlan, JobBudget, NotArmed,
+    SessionLimits, SettleError, Ticket,
 };
 use crate::auth::Principal;
 use crate::cache::{
@@ -105,6 +105,14 @@ pub trait CallAdmission: Send + Sync {
         shape: AdmissionShape,
         plan: CallPlan,
         session: &'a SessionLimits,
+    ) -> BoxFuture<'a, Result<Ticket, AdmissionFailure>>;
+
+    fn admit_job<'a>(
+        &'a self,
+        p: &'a Principal,
+        shape: AdmissionShape,
+        plan: CallPlan,
+        job: &'a JobBudget,
     ) -> BoxFuture<'a, Result<Ticket, AdmissionFailure>>;
 
     fn dispatch<'a>(
@@ -229,6 +237,16 @@ where
         Box::pin(AdmissionService::admit_session(
             self, p, shape, plan, session,
         ))
+    }
+
+    fn admit_job<'a>(
+        &'a self,
+        p: &'a Principal,
+        shape: AdmissionShape,
+        plan: CallPlan,
+        job: &'a JobBudget,
+    ) -> BoxFuture<'a, Result<Ticket, AdmissionFailure>> {
+        Box::pin(AdmissionService::admit_job(self, p, shape, plan, job))
     }
 
     fn dispatch<'a>(
@@ -445,6 +463,8 @@ pub struct PipelineServices<A: ApiAuthentication> {
     pub prompt_cache: Option<Arc<super::PromptCacheObservations>>,
     /// Step 0: picks the group a smart router group routes to (§8.24.1).
     pub smart: Arc<dyn crate::router::smart::hook::SmartRouting>,
+    /// Stages the replay body of a call of a shadowed target (§8.24.7).
+    pub shadow: Arc<dyn crate::router::smart::shadow_stage::ShadowStaging>,
 }
 
 /// A cache whose lookup ends after `lookup_timeout`: a slow store is a miss (`StoreUnavailable`),

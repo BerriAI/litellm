@@ -424,10 +424,11 @@ CREATE TABLE shadow_eval_attempts (
   outcome text NOT NULL CHECK (outcome IN ('real','shadow','tie','error')), router_group_id uuid REFERENCES model_groups (id),
   tier text, real_model text, shadow_model text, confidence double precision CHECK (confidence >= 0 AND confidence <= 1),
   judge_cost numeric NOT NULL DEFAULT 0, shadow_cost numeric NOT NULL DEFAULT 0, real_cost numeric,
-  real_classifier_cost numeric NOT NULL DEFAULT 0, shadow_classifier_cost numeric NOT NULL DEFAULT 0,
+  real_classifier_cost numeric, shadow_classifier_cost numeric,
   real_cache_hit boolean NOT NULL DEFAULT false, error text, created_at timestamptz NOT NULL DEFAULT now()
 );
 CREATE INDEX shadow_eval_attempts_job ON shadow_eval_attempts (job_id);
+CREATE UNIQUE INDEX shadow_eval_attempts_one_per_arm ON shadow_eval_attempts (job_id, request_id, router_group_id);
 CREATE TABLE shadow_eval_funnel (
   job_id uuid PRIMARY KEY REFERENCES shadow_eval_jobs (id), not_sampled bigint NOT NULL DEFAULT 0 CHECK (not_sampled >= 0),
   unjudgeable bigint NOT NULL DEFAULT 0 CHECK (unjudgeable >= 0), shed bigint NOT NULL DEFAULT 0 CHECK (shed >= 0),

@@ -753,6 +753,12 @@ default_timeout = "10s"
 # How long one routing test (`POST /admin/v1/router-profiles/test-routing`) lets the router take,
 # its classifier and embedding calls included (1 to 120 seconds).
 # test_routing_timeout = "30s"
+# How many shadow evaluation replays one instance runs at once; the rest are counted as shed
+# (1 to 256).
+# shadow_eval_concurrency = 16
+# How long one call of a shadow evaluation replay (an arm or the judge) may take (1 to 600
+# seconds).
+# shadow_eval_call_timeout = "60s"
 
 # Facts about this deployment that the console shows (`GET /admin/v1/system/egress-ips`).
 [system]

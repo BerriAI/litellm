@@ -202,6 +202,7 @@ impl<A: ApiAuthentication + 'static> ModelCaller for RequestCaller<A> {
                     part_index: 0,
                     guarded: false,
                     run_gateway_plugins: false,
+                    job_budget: None,
                 },
             );
             let CallResponse { body, .. } = tokio::time::timeout(CALL_TIMEOUT, run)
@@ -237,6 +238,7 @@ impl<A: ApiAuthentication + 'static> ModelCaller for RequestCaller<A> {
                     part_index: 0,
                     guarded: false,
                     run_gateway_plugins: false,
+                    job_budget: None,
                 },
             );
             let CallResponse { body, .. } = tokio::time::timeout(CALL_TIMEOUT, run)
@@ -278,6 +280,7 @@ impl<A: ApiAuthentication + 'static> ModelCaller for RequestCaller<A> {
                     part_index: 0,
                     guarded: false,
                     run_gateway_plugins: false,
+                    job_budget: None,
                 },
             );
             let CallResponse { body, .. } = tokio::time::timeout(CALL_TIMEOUT, run)

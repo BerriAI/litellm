@@ -657,6 +657,16 @@ async fn smart_routing_durations_are_bounded() {
         ("ttl_long", "smart_routing.session_state_ttl", "31d"),
         ("test_zero", "smart_routing.test_routing_timeout", "0s"),
         ("test_long", "smart_routing.test_routing_timeout", "121s"),
+        (
+            "replay_timeout_zero",
+            "smart_routing.shadow_eval_call_timeout",
+            "0s",
+        ),
+        (
+            "replay_timeout_long",
+            "smart_routing.shadow_eval_call_timeout",
+            "601s",
+        ),
     ] {
         let mut config = fx.config();
         set(&mut config, key, toml::Value::String(value.to_owned()));

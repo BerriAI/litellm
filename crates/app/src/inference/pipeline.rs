@@ -56,7 +56,7 @@ use super::settle::{Admitted, OwnedPricing, llm_detail, settle_with_retries, tok
 use super::{
     CallEndpoint, CallResponse, Inbound, Prepared, PreparedMeta, ResponseBody, ResponseHeaders,
 };
-use crate::admission::{AdmissionFailure, AdmissionShape, CallPlan, PlannedOp, Ticket};
+use crate::admission::{AdmissionFailure, AdmissionShape, CallPlan, JobBudget, PlannedOp, Ticket};
 use crate::auth::{AuthError, Principal, resolve_requested_model};
 use crate::billing::settle_item_mock;
 use crate::cache::{CacheDecision, CacheRequest, MissReason};
@@ -72,8 +72,10 @@ use crate::responses::background::{BackgroundRun, Close, Stop, close_generating}
 use crate::router::smart::hook::{
     SmartFailure, SmartRequest, SmartState, SmartTurn, bound_rows, serves,
 };
+use crate::router::smart::shadow_stage::PendingShadow;
 use crate::router::{RoutingControls, group_deployments, group_row};
 use litellm_domain::responses::background::is_generating;
+use litellm_domain::smart_routing::shadow::Surface as ShadowSurface;
 use litellm_ports::billing::EventMeta;
 
 /// Where a call's request comes from: the JSON the client sent, or a request the edge built
@@ -339,6 +341,9 @@ pub struct InternalCall {
     /// plugin, a sub call is not the client's request, and the rerun a plugin asked for would
     /// meet that plugin. A call that is not internal always runs them.
     pub run_gateway_plugins: bool,
+    /// The hard budget of a shadow evaluation leg the call is also admitted against; every other
+    /// call has none.
+    pub job_budget: Option<JobBudget>,
 }
 
 impl InternalCall {
@@ -1315,14 +1320,16 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
         let excluded = BTreeSet::new();
         let route_request = self.route_request(&f, &f.requested, &excluded);
         let (ticket, affinity) = tokio::join!(
-            svc.admission
-                .admit(&f.principal, self.shape, plan)
+            self.admit_plan(&f, plan)
                 .instrument(tracing::info_span!("admission")),
             svc.router.affinity_lookup(&route_request)
         );
         let (f, ticket) = self.run_pre_phase(f, ticket?).await?;
         if f.smart.is_none() {
-            return self.serve_admitted(f, row, ticket, affinity, seen).await;
+            let pending = self.shadow_pending(&f, None);
+            let served = self.serve_admitted(f, row, ticket, affinity, seen).await;
+            self.stage_shadow(pending, &row.name, &served);
+            return served;
         }
         // ⓪ (§8.24.1): the router group was admitted at the bound over its candidates, and the
         // ticket now carries the call to the group the strategy chose; the difference between
@@ -1330,12 +1337,17 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
         match Box::pin(self.route_smart(f, row)).await {
             Ok((f, target, affinity)) => {
                 let turn = self.smart_turn(&f, &target);
+                let pending = self.shadow_pending(
+                    &f,
+                    f.smart.as_ref().and_then(|state| state.decision.as_ref()),
+                );
                 let served = self
                     .serve_admitted(f, &target, ticket, affinity, seen)
                     .await;
                 if let Some(turn) = turn {
                     self.observe_smart(turn, &served);
                 }
+                self.stage_shadow(pending, &target.name, &served);
                 served
             }
             Err(error) => {
@@ -1374,6 +1386,24 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
             Cached::Miss(ticket) => {
                 Box::pin(self.serve_upstream(f, row, ticket, affinity, seen)).await
             }
+        }
+    }
+
+    /// Admits `plan` as the pipeline's call: against the hard budget of a shadow evaluation leg as
+    /// well when the call belongs to one, so the leg is never taken past its limit.
+    pub(super) fn admit_plan<'a>(
+        &'a self,
+        f: &'a Frozen<E>,
+        plan: CallPlan,
+    ) -> futures_util::future::BoxFuture<'a, Result<Ticket, AdmissionFailure>> {
+        let admission = &self.svc.admission;
+        match f
+            .internal
+            .as_ref()
+            .and_then(|call| call.job_budget.as_ref())
+        {
+            Some(job) => admission.admit_job(&f.principal, self.shape, plan, job),
+            None => admission.admit(&f.principal, self.shape, plan),
         }
     }
 
@@ -1578,6 +1608,83 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
         self.svc
             .tasks
             .spawn(async move { smart.observe(turn).await });
+    }
+
+    /// What a call of a shadowed target keeps for its replay (§8.24.7), taken before the call runs
+    /// because the call consumes its request. `None` for a call of the gateway itself (a replay is
+    /// never replayed), one no active leg targets and an endpoint the evaluation does not sample.
+    fn shadow_pending(
+        &self,
+        f: &Frozen<E>,
+        decision: Option<&litellm_domain::smart_routing::decision::RoutingDecision>,
+    ) -> Option<PendingShadow> {
+        if f.internal.is_some() || !self.svc.shadow.wants(&f.principal) {
+            return None;
+        }
+        let surface = match E::PROTOCOL {
+            Protocol::Chat => ShadowSurface::Chat,
+            Protocol::Messages => ShadowSurface::Messages,
+            Protocol::Responses => ShadowSurface::Responses,
+            _ => return None,
+        };
+        let chat = (!f.streaming).then(|| self.shadow_chat(f)).flatten();
+        Some(PendingShadow {
+            principal: Arc::clone(&f.principal),
+            request_id: f.request_id,
+            controls: f.event_controls.clone(),
+            surface,
+            chat,
+            requested_model: f.requested_name.clone(),
+            router: decision.map(|decision| decision.router_group_id),
+            tier: decision.and_then(|decision| decision.tier.clone()),
+            classifier_cost: decision
+                .and_then(|decision| decision.classifier_cost)
+                .map(|cost| cost.amount()),
+        })
+    }
+
+    /// The request as a chat request: the body itself for the chat endpoint, the bridge's chat
+    /// form for the others; `None` when it has none.
+    fn shadow_chat(&self, f: &Frozen<E>) -> Option<Value> {
+        if E::PROTOCOL == Protocol::Chat {
+            return Some(f.body.clone());
+        }
+        let cx = crate::bridge::BridgeCx {
+            target_model: &f.requested_name,
+            target_model_caps: crate::bridge::ModelCaps::default(),
+            same_provider_family: false,
+            unsupported: litellm_domain::router::policy::UnsupportedPolicy::default(),
+            catalog_max_output: None,
+            effort_table: &self.svc.effort,
+        };
+        let (chat, _) = E::to_chat(&f.req, &cx)?.ok()?;
+        serde_json::to_value(chat).ok()
+    }
+
+    /// Stages the finished call of a shadowed target on a task of its own. A call that failed has
+    /// no reply and no settled usage, so nothing is staged for it.
+    fn stage_shadow(
+        &self,
+        pending: Option<PendingShadow>,
+        served_model: &str,
+        served: &Result<CallResponse<E>, AppError>,
+    ) {
+        let Some(pending) = pending else {
+            return;
+        };
+        let response = match served {
+            Ok(CallResponse {
+                body: ResponseBody::Complete(response),
+                ..
+            }) => serde_json::to_value(response).ok(),
+            Ok(_) => None,
+            Err(_) => return,
+        };
+        let turn = pending.into_turn(served_model, response.as_ref());
+        let shadow = Arc::clone(&self.svc.shadow);
+        self.svc
+            .tasks
+            .spawn(async move { shadow.stage(turn).await });
     }
 
     /// The output cap the admission bound of the call is taken at: the group's own cap, and for a

@@ -313,6 +313,8 @@ pub(crate) struct P8Parts<'a> {
     pub(crate) metrics: Arc<MetricsRegistry>,
     pub(crate) instance: InstanceId,
     pub(crate) openai_bill_key: Option<SecretValue>,
+    /// Samples the settled user turns for shadow evaluations; `None` without smart routing.
+    pub(crate) shadow_consumer: Option<Arc<dyn InternalConsumer>>,
 }
 
 /// The P8 services of one instance.
@@ -335,6 +337,7 @@ pub(crate) struct P8 {
     guardrail_logging: Arc<GuardrailLogging>,
     logging_only: Arc<LoggingOnlyChecks>,
     smart_rollup: Arc<SmartRollupConsumer<PgSmartRollupStore>>,
+    shadow_consumer: Option<Arc<dyn InternalConsumer>>,
     worker: Arc<PgDelivery>,
     integrations: PgIntegrations,
     sidecar: Arc<AlertSidecar>,
@@ -529,7 +532,10 @@ pub(crate) async fn build(parts: P8Parts<'_>, core: Core) -> Result<P8, StartupE
                 Arc::clone(&guardrail_logging) as Arc<dyn InternalConsumer>,
                 Arc::clone(&logging_only) as Arc<dyn InternalConsumer>,
                 Arc::clone(&smart_rollup) as Arc<dyn InternalConsumer>,
-            ],
+            ]
+            .into_iter()
+            .chain(parts.shadow_consumer.clone())
+            .collect(),
             egress: Arc::clone(&egress_provider),
             secrets: Arc::clone(&core.secrets),
             entitlement: Arc::clone(&entitlement),
@@ -697,6 +703,7 @@ pub(crate) async fn build(parts: P8Parts<'_>, core: Core) -> Result<P8, StartupE
         guardrail_logging,
         logging_only,
         smart_rollup,
+        shadow_consumer: parts.shadow_consumer,
         worker,
         integrations,
         sidecar,
@@ -937,12 +944,15 @@ impl P8 {
         if !matches!(role, Role::All | Role::DataPlane) {
             return;
         }
-        let consumers: [&dyn InternalConsumer; 4] = [
-            &*self.router,
+        let consumers: Vec<&dyn InternalConsumer> = [
+            &*self.router as &dyn InternalConsumer,
             &*self.guardrail_logging,
             &*self.logging_only,
             &*self.smart_rollup,
-        ];
+        ]
+        .into_iter()
+        .chain(self.shadow_consumer.as_deref())
+        .collect();
         for consumer in consumers {
             if let Err(error) = ensure_internal_consumer(&self.integrations, consumer).await {
                 tracing::error!(%error, "internal_consumer_not_registered");
