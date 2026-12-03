@@ -1604,7 +1604,7 @@ class VertexAIFilesConfig(VertexBase, BaseFilesConfig):
     def get_error_class(self, error_message: str, status_code: int, headers: dict | Headers) -> BaseLLMException:
         return VertexAIError(status_code=status_code, message=error_message, headers=headers)
 
-    def _parse_gcs_uri(self, file_id: str, litellm_params: Mapping[str, object] | None = None) -> tuple[str, str]:
+    def parse_gcs_uri(self, file_id: str, litellm_params: Mapping[str, object] | None = None) -> tuple[str, str]:
         """
         Validate a managed GCS file_id and return (bucket, url-encoded-object-path).
         """
@@ -1624,7 +1624,7 @@ class VertexAIFilesConfig(VertexBase, BaseFilesConfig):
         optional_params: dict,
         litellm_params: Mapping[str, object],
     ) -> tuple[str, dict]:
-        bucket, encoded_object = self._parse_gcs_uri(file_id, litellm_params)
+        bucket, encoded_object = self.parse_gcs_uri(file_id, litellm_params)
         url: Final = f"https://storage.googleapis.com/storage/v1/b/{bucket}/o/{encoded_object}"
         return url, {}
 
@@ -1654,7 +1654,7 @@ class VertexAIFilesConfig(VertexBase, BaseFilesConfig):
         optional_params: dict,
         litellm_params: Mapping[str, object],
     ) -> tuple[str, dict]:
-        bucket, encoded_object = self._parse_gcs_uri(file_id, litellm_params)
+        bucket, encoded_object = self.parse_gcs_uri(file_id, litellm_params)
         url: Final = f"https://storage.googleapis.com/storage/v1/b/{bucket}/o/{encoded_object}"
         return url, {}
 
@@ -1698,7 +1698,7 @@ class VertexAIFilesConfig(VertexBase, BaseFilesConfig):
         litellm_params: Mapping[str, object],
     ) -> tuple[str, dict]:
         file_id: Final = file_content_request.get("file_id", "")
-        bucket, encoded_object = self._parse_gcs_uri(file_id, litellm_params)
+        bucket, encoded_object = self.parse_gcs_uri(file_id, litellm_params)
         url: Final = f"https://storage.googleapis.com/storage/v1/b/{bucket}/o/{encoded_object}?alt=media"
         return url, {}
 

@@ -7,6 +7,7 @@ ARN unified_object_id) batches with no managed unified id.
 """
 
 import asyncio
+import base64
 import json
 import logging
 from contextlib import contextmanager
@@ -18,14 +19,18 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 from fastapi import HTTPException
+from litellm_enterprise.proxy.common_utils.check_batch_cost import CheckBatchCost
 
+from litellm.proxy.pass_through_endpoints.llm_provider_handlers.batch_attribution import unified_batch_object_id
 from litellm.types.utils import LiteLLMBatch
 
 if TYPE_CHECKING:
     from litellm.batches.batch_utils import BatchCostUsageResult
 
 _IS_B64 = "litellm.proxy.openai_files_endpoints.common_utils._is_base64_encoded_unified_file_id"
-_CLAIM_UNIFIED_BATCH_ID = "dW5pZmllZF9iYXRjaF9pZA=="
+_CLAIM_UNIFIED_BATCH_ID = (
+    base64.urlsafe_b64encode(b"litellm_proxy;model_id:model-123;llm_batch_id:batch-456").decode().rstrip("=")
+)
 _CLAIM_OUTPUT_FILE_ID = "file-output-123"
 
 
@@ -1691,6 +1696,13 @@ class TestCheckBatchCost:
         assert mock_response.error_file_id == fake_managed_error_id
 
 
+@pytest.fixture
+def _vertex_files_bucket(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("GCS_BUCKET_NAME", "bucket")
+    monkeypatch.delenv("GCS_BATCH_BUCKET_NAME", raising=False)
+
+
+@pytest.mark.usefixtures("_vertex_files_bucket")
 class TestUnmanagedVertexRouting:
     """Routing of unmanaged Vertex batches whose unified_object_id is a raw provider job id."""
 
@@ -1749,6 +1761,25 @@ class TestUnmanagedVertexRouting:
         # bare model name (trailing GCS segment), not the full publishers/.. path
         router.resolve_model_name_from_model_id.assert_called_once_with("gemini-2.5-flash")
         router.get_model_ids.assert_called_once_with(model_name="gemini-2.5-flash")
+
+    def test_flag_on_skips_a_batch_whose_output_bucket_the_config_does_not_read(self):
+        router = MagicMock()
+        router.resolve_model_name_from_model_id.return_value = "gemini-2.5-flash"
+        router.get_model_ids.return_value = ["deploy-1"]
+        router.get_deployment = MagicMock(return_value=self._vertex_deployment())
+        instance = self._instance(track_unmanaged=True, router=router)
+        prom = MagicMock()
+        job = self._job(
+            file_object=_unmanaged_vertex_file_object(
+                input_file_id="gs://other-bucket/litellm-vertex-files/publishers/google/models/gemini-2.5-flash/abc.jsonl"
+            )
+        )
+
+        with patch(_IS_B64, return_value=False):
+            result = instance._resolve_job_routing(job, prom)
+
+        assert result is None
+        prom.record_check_batch_cost_error.assert_called_once_with("unmanaged_output_unreadable")
 
     def test_flag_on_routes_fine_tuned_endpoint_to_vertex_deployment(self):
         """A fine-tuned Gemini batch stores `endpoints/<id>` in the gs:// path; the bare model
@@ -2217,6 +2248,7 @@ class TestUnmanagedBedrockRouting:
         assert update_data["status"] == "complete"
 
 
+@pytest.mark.usefixtures("_vertex_files_bucket")
 class TestUnmanagedBatchCostFlagIsGeneralized:
     """The single track_unmanaged_batch_cost flag must cover both Vertex and Bedrock, not
     just the provider it was originally added for."""
@@ -2998,6 +3030,7 @@ class _FakeManagedObjectTable:
     def __init__(self, row: _FakeManagedObjectRow, journal: list):
         self.row = row
         self.journal = journal
+        self.loaded: list[str] = []
         self.update_many = AsyncMock(side_effect=self._update_many)
         self.update = AsyncMock(side_effect=self._update)
         self.find_many = AsyncMock(side_effect=self._find_many)
@@ -3007,6 +3040,10 @@ class _FakeManagedObjectTable:
         for key, value in where.items():
             if key == "created_at":
                 if "lt" in value and not self.row.created_at < value["lt"]:
+                    return False
+                continue
+            if key == "unified_object_id":
+                if not self.row.unified_object_id.startswith(value["startswith"]):
                     return False
                 continue
             if key == "status":
@@ -3035,7 +3072,10 @@ class _FakeManagedObjectTable:
             setattr(self.row, key, value)
 
     async def _find_many(self, *, where: dict, take=None, order=None) -> list:
-        return [self.row] if self._matches(where) else []
+        if not self._matches(where):
+            return []
+        self.loaded.append(self.row.id)
+        return [self.row]
 
 
 class TestMultiPodBatchCostClaim:
@@ -4534,32 +4574,31 @@ def test_a_404_without_an_output_identity_remains_retryable(output_file_id: str 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("track_unmanaged_batch_cost", "input_file_id", "db_status", "after_the_poll"),
+    ("input_file_id", "db_status", "after_the_poll"),
     (
-        (False, _UNMANAGED_VERTEX_INPUT_FILE_ID, "completed", ("completed", True)),
-        (False, _UNMANAGED_VERTEX_INPUT_FILE_ID, "validating", ("validating", True)),
-        (True, "file-abc-123", "completed", ("completed", True)),
-        (True, "file-abc-123", "validating", ("validating", True)),
-        (True, _UNMANAGED_VERTEX_INPUT_FILE_ID, "completed", ("completed", False)),
-        (True, _UNMANAGED_VERTEX_INPUT_FILE_ID, "validating", ("validating", False)),
+        ("file-abc-123", "completed", ("completed", True)),
+        ("file-abc-123", "validating", ("validating", True)),
+        (_UNMANAGED_VERTEX_INPUT_FILE_ID, "completed", ("completed", False)),
+        (_UNMANAGED_VERTEX_INPUT_FILE_ID, "validating", ("validating", False)),
+        (
+            "s3://bucket/litellm-bedrock-files-us.anthropic.claude-sonnet-4-6-74b61828-9191-4d80-addb-5a0f9ab0ec6a.jsonl",
+            "validating",
+            ("validating", False),
+        ),
     ),
     ids=(
-        "finished_with_unmanaged_tracking_off",
-        "unfinished_with_unmanaged_tracking_off",
         "finished_without_a_model_in_its_input_file",
         "unfinished_without_a_model_in_its_input_file",
         "finished_without_a_matching_deployment_yet",
         "unfinished_without_a_matching_deployment_yet",
+        "unfinished_bedrock_batch_without_a_matching_deployment_yet",
     ),
 )
-async def test_an_unmanaged_batch_the_poller_never_costs_leaves_the_poll_page(
-    track_unmanaged_batch_cost: bool,
+async def test_a_tracked_unmanaged_batch_the_poller_cannot_cost_leaves_the_poll_page_only_without_a_model(
     input_file_id: str,
     db_status: str,
     after_the_poll: tuple[str, bool],
 ) -> None:
-    from litellm_enterprise.proxy.common_utils.check_batch_cost import CheckBatchCost
-
     row: Final = _FakeManagedObjectRow()
     row.status = db_status
     row.unified_object_id = "8823717160934178816"
@@ -4569,16 +4608,10 @@ async def test_an_unmanaged_batch_the_poller_never_costs_leaves_the_poll_page(
     router.get_model_list.return_value = []
     router.get_deployment.return_value = None
     router.aretrieve_batch = AsyncMock()
-    proxy_logging_obj: Final = MagicMock()
-    proxy_logging_obj.get_proxy_hook.return_value = None
-    poller: Final = CheckBatchCost(
-        proxy_logging_obj=proxy_logging_obj,
-        prisma_client=TestMultiPodBatchCostClaim._prisma(row, []),
-        llm_router=router,
-        track_unmanaged_batch_cost=track_unmanaged_batch_cost,
-    )
 
-    await poller.check_batch_cost()
+    await _unmanaged_tracking_poller(
+        TestMultiPodBatchCostClaim._prisma(row, []), router, track_unmanaged_batch_cost=True
+    ).check_batch_cost()
 
     assert (row.status, row.batch_processed) == after_the_poll
     router.aretrieve_batch.assert_not_awaited()
@@ -4591,28 +4624,176 @@ class _FakeManagedObjectTableWithoutBatchProcessed(_FakeManagedObjectTable):
         return await super()._find_many(where=where, take=take, order=order)
 
 
-@pytest.mark.asyncio
-async def test_on_a_schema_without_batch_processed_an_unfinished_unmanaged_batch_keeps_its_status() -> None:
-    from litellm_enterprise.proxy.common_utils.check_batch_cost import CheckBatchCost
-
-    row: Final = _FakeManagedObjectRow()
-    row.status = "validating"
-    row.unified_object_id = "8823717160934178816"
-    row.file_object = _unmanaged_vertex_file_object(status="validating")
-    prisma: Final = TestMultiPodBatchCostClaim._prisma(row, [])
-    prisma.db.litellm_managedobjecttable = _FakeManagedObjectTableWithoutBatchProcessed(row, [])
-    router: Final = MagicMock()
-    router.aretrieve_batch = AsyncMock()
+def _unmanaged_tracking_poller(
+    prisma: MagicMock, router: MagicMock, *, track_unmanaged_batch_cost: bool
+) -> CheckBatchCost:
     proxy_logging_obj: Final = MagicMock()
     proxy_logging_obj.get_proxy_hook.return_value = None
-    poller: Final = CheckBatchCost(
+    return CheckBatchCost(
         proxy_logging_obj=proxy_logging_obj,
         prisma_client=prisma,
         llm_router=router,
-        track_unmanaged_batch_cost=False,
+        track_unmanaged_batch_cost=track_unmanaged_batch_cost,
     )
 
-    await poller.check_batch_cost()
 
+def _vertex_batch_router(bucket_name: str) -> MagicMock:
+    router: Final = TestMultiPodBatchCostClaim._router()
+    router.get_deployment_credentials_with_provider.return_value = {"api_key": "sk-test", "gcs_bucket_name": bucket_name}
+    return router
+
+
+def _unmanaged_vertex_row(input_file_id: str, status: str) -> _FakeManagedObjectRow:
+    row: Final = _FakeManagedObjectRow()
+    row.status = status
+    row.unified_object_id = "8823717160934178816"
+    row.file_object = json.dumps(
+        {
+            **json.loads(_unmanaged_vertex_file_object(input_file_id=input_file_id, status=status)),
+            "model_id": "model-123",
+        }
+    )
+    return row
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("has_batch_processed_column", "db_status"),
+    ((True, "completed"), (True, "validating"), (False, "validating")),
+    ids=("finished", "unfinished", "unfinished_on_a_schema_without_batch_processed"),
+)
+async def test_with_unmanaged_tracking_off_the_poll_neither_loads_nor_writes_an_unmanaged_batch(
+    has_batch_processed_column: bool, db_status: str
+) -> None:
+    row: Final = _unmanaged_vertex_row(_UNMANAGED_VERTEX_INPUT_FILE_ID, db_status)
+    journal: Final = []
+    prisma: Final = TestMultiPodBatchCostClaim._prisma(row, journal)
+    table: Final = (
+        _FakeManagedObjectTable(row, journal)
+        if has_batch_processed_column
+        else _FakeManagedObjectTableWithoutBatchProcessed(row, journal)
+    )
+    prisma.db.litellm_managedobjecttable = table
+    router: Final = _vertex_batch_router("bucket")
+
+    await _unmanaged_tracking_poller(prisma, router, track_unmanaged_batch_cost=False).check_batch_cost()
+
+    assert table.loaded == []
+    assert journal == []
+    assert (row.status, row.batch_processed) == (db_status, False)
+    router.aretrieve_batch.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_an_unmanaged_batch_polled_while_tracking_was_off_is_billed_once_tracking_is_turned_on() -> None:
+    row: Final = _unmanaged_vertex_row(_UNMANAGED_VERTEX_INPUT_FILE_ID, "in_progress")
+    journal: Final = []
+    prisma: Final = TestMultiPodBatchCostClaim._prisma(row, journal)
+    router: Final = _vertex_batch_router("bucket")
+
+    with TestMultiPodBatchCostClaim._billing_patches(journal):
+        await _unmanaged_tracking_poller(prisma, router, track_unmanaged_batch_cost=False).check_batch_cost()
+        await _unmanaged_tracking_poller(prisma, router, track_unmanaged_batch_cost=True).check_batch_cost()
+
+    assert journal == ["fetch", "claim", "bill"]
+    assert row.batch_processed is True
+    assert router.aretrieve_batch.await_args.kwargs["batch_id"] == "8823717160934178816"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("track_unmanaged_batch_cost", (False, True), ids=("tracking_off", "tracking_on"))
+@pytest.mark.parametrize(
+    ("unified_object_id", "is_managed"),
+    (
+        (unified_batch_object_id("model-123", "batch_abc123"), True),
+        (unified_batch_object_id("vertex-deployment", "8823717160934178816"), True),
+        (unified_batch_object_id("anthropic/claude-sonnet-4-6", "msgbatch_01"), True),
+        ("8823717160934178816", False),
+        ("arn:aws:bedrock:us-east-1:298249409318:model-invocation-job/1ofb47x17jua", False),
+        ("batch_abc123", False),
+    ),
+    ids=(
+        "managed_openai",
+        "managed_vertex",
+        "managed_anthropic",
+        "unmanaged_vertex",
+        "unmanaged_bedrock",
+        "unmanaged_openai",
+    ),
+)
+async def test_the_poll_loads_an_unmanaged_batch_only_while_unmanaged_tracking_is_on(
+    unified_object_id: str, is_managed: bool, track_unmanaged_batch_cost: bool
+) -> None:
+    row: Final = _FakeManagedObjectRow()
+    row.unified_object_id = unified_object_id
+    prisma: Final = TestMultiPodBatchCostClaim._prisma(row, [])
+    router: Final = TestMultiPodBatchCostClaim._router()
+    router.aretrieve_batch = AsyncMock(
+        return_value=LiteLLMBatch(
+            id="batch-456",
+            status="in_progress",
+            created_at=1,
+            completion_window="24h",
+            endpoint="/v1/chat/completions",
+            input_file_id="file-input-1",
+            object="batch",
+        )
+    )
+
+    await _unmanaged_tracking_poller(
+        prisma, router, track_unmanaged_batch_cost=track_unmanaged_batch_cost
+    ).check_batch_cost()
+
+    assert set(prisma.db.litellm_managedobjecttable.loaded) == (
+        {row.id} if is_managed or track_unmanaged_batch_cost else set()
+    )
+
+
+@pytest.mark.asyncio
+async def test_a_tracked_unmanaged_vertex_batch_in_a_bucket_the_config_does_not_read_is_skipped_without_a_write() -> None:
+    row: Final = _unmanaged_vertex_row(
+        "gs://other-bucket/litellm-vertex-files/publishers/google/models/gemini-2.5-flash/abc.jsonl", "in_progress"
+    )
+    journal: Final = []
+    router: Final = _vertex_batch_router("bucket")
+
+    await _unmanaged_tracking_poller(
+        TestMultiPodBatchCostClaim._prisma(row, journal), router, track_unmanaged_batch_cost=True
+    ).check_batch_cost()
+
+    router.aretrieve_batch.assert_not_awaited()
+    assert journal == []
+    assert (row.status, row.batch_processed) == ("in_progress", False)
+
+
+@pytest.mark.asyncio
+async def test_a_tracked_unmanaged_vertex_batch_outside_the_litellm_upload_prefix_is_retired() -> None:
+    row: Final = _unmanaged_vertex_row(
+        "gs://bucket/batches/publishers/google/models/gemini-2.5-flash/batch.jsonl", "in_progress"
+    )
+    router: Final = _vertex_batch_router("bucket")
+
+    await _unmanaged_tracking_poller(
+        TestMultiPodBatchCostClaim._prisma(row, []), router, track_unmanaged_batch_cost=True
+    ).check_batch_cost()
+
+    router.aretrieve_batch.assert_not_awaited()
+    assert (row.status, row.batch_processed) == ("in_progress", True)
+
+
+@pytest.mark.asyncio
+async def test_on_a_schema_without_batch_processed_a_tracked_unmanaged_batch_without_a_model_keeps_its_status() -> None:
+    row: Final = _FakeManagedObjectRow()
+    row.status = "validating"
+    row.unified_object_id = "8823717160934178816"
+    row.file_object = _unmanaged_vertex_file_object(input_file_id="file-abc-123", status="validating")
+    journal: Final = []
+    prisma: Final = TestMultiPodBatchCostClaim._prisma(row, journal)
+    prisma.db.litellm_managedobjecttable = _FakeManagedObjectTableWithoutBatchProcessed(row, journal)
+    router: Final = TestMultiPodBatchCostClaim._router()
+
+    await _unmanaged_tracking_poller(prisma, router, track_unmanaged_batch_cost=True).check_batch_cost()
+
+    assert journal == []
     assert row.status == "validating"
     router.aretrieve_batch.assert_not_awaited()

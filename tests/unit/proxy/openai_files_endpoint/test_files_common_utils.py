@@ -234,7 +234,6 @@ def _unmanaged_batch_poller_setup(
     batch_processed: bool,
     deployed_model: str,
     status: str = "validating",
-    vertex_files_bucket_name: str | None = "bucket",
 ) -> tuple[MagicMock, _OneUnmanagedBatchRowTable]:
     import litellm.constants
     import litellm.proxy.proxy_server as proxy_server_module
@@ -256,7 +255,6 @@ def _unmanaged_batch_poller_setup(
             ]
         ),
         track_unmanaged_batch_cost=track_unmanaged_batch_cost,
-        vertex_files_bucket_name=vertex_files_bucket_name,
     )
     poller.batch_processed_support_confirmed = True
     monkeypatch.setattr(litellm.constants, "PROXY_BATCH_POLLING_ENABLED", True, raising=False)
@@ -303,7 +301,7 @@ async def test_the_cost_poller_owns_an_unmanaged_batch_it_can_route_and_has_not_
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("input_file_id", "vertex_files_bucket_name", "poller_owns_it"),
+    ("input_file_id", "files_bucket_name", "poller_owns_it"),
     (
         (_MANAGED_GEMINI_BATCH_INPUT, "bucket", True),
         (_MANAGED_GEMINI_BATCH_INPUT, "bucket/team-a", False),
@@ -320,17 +318,21 @@ async def test_the_cost_poller_owns_an_unmanaged_batch_it_can_route_and_has_not_
     ),
 )
 async def test_the_cost_poller_owns_a_vertex_batch_only_when_it_can_read_the_output(
-    monkeypatch, input_file_id, vertex_files_bucket_name, poller_owns_it
+    monkeypatch, input_file_id, files_bucket_name, poller_owns_it
 ):
     from litellm.proxy.openai_files_endpoints.common_utils import batch_cost_poller_owns_unmanaged_batch
 
+    monkeypatch.delenv("GCS_BATCH_BUCKET_NAME", raising=False)
+    if files_bucket_name is None:
+        monkeypatch.delenv("GCS_BUCKET_NAME", raising=False)
+    else:
+        monkeypatch.setenv("GCS_BUCKET_NAME", files_bucket_name)
     prisma_client, _ = _unmanaged_batch_poller_setup(
         monkeypatch,
         track_unmanaged_batch_cost=True,
         input_file_id=input_file_id,
         batch_processed=False,
         deployed_model=_GEMINI_MODEL,
-        vertex_files_bucket_name=vertex_files_bucket_name,
     )
 
     assert await batch_cost_poller_owns_unmanaged_batch("8823717160934178816", prisma_client) is poller_owns_it

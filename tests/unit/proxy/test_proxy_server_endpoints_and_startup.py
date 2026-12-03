@@ -8380,14 +8380,24 @@ async def test_batch_cost_poller_is_confirmed_before_serving(monkeypatch):
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("files_bucket_name", "poller_owns_it"),
-    (("bucket", True), ("other-bucket", False)),
-    ids=("input_in_the_files_bucket", "input_in_another_bucket"),
+    ("input_bucket_name", "deployment_params", "poller_owns_it"),
+    (
+        ("batch-bucket", {}, True),
+        ("logs-bucket", {}, False),
+        ("team-bucket", {"gcs_bucket_name": "team-bucket"}, True),
+    ),
+    ids=(
+        "input_in_the_batch_bucket",
+        "input_in_the_logging_bucket_the_batch_bucket_overrides",
+        "input_in_the_deployment_bucket",
+    ),
 )
-async def test_the_started_batch_cost_poller_owns_a_vertex_batch_only_in_the_files_bucket(
-    monkeypatch, files_bucket_name, poller_owns_it
+async def test_the_started_batch_cost_poller_owns_a_vertex_batch_only_in_the_bucket_its_output_read_uses(
+    monkeypatch, input_bucket_name, deployment_params, poller_owns_it
 ):
     monkeypatch.delenv("STORE_MODEL_IN_DB", raising=False)
+    monkeypatch.setenv("GCS_BUCKET_NAME", "logs-bucket")
+    monkeypatch.setenv("GCS_BATCH_BUCKET_NAME", "batch-bucket")
     from litellm.files.main import vertex_ai_files_instance
     from litellm.proxy.proxy_server import ProxyStartupEvent
     from litellm.proxy.utils import ProxyLogging
@@ -8404,7 +8414,7 @@ async def test_the_started_batch_cost_poller_owns_a_vertex_batch_only_in_the_fil
         model_list=[
             {
                 "model_name": "gemini-3.5-flash-lite",
-                "litellm_params": {"model": "vertex_ai/gemini-3.5-flash-lite"},
+                "litellm_params": {"model": "vertex_ai/gemini-3.5-flash-lite", **deployment_params},
                 "model_info": {"id": "batch-deployment"},
             }
         ]
@@ -8419,7 +8429,9 @@ async def test_the_started_batch_cost_poller_owns_a_vertex_batch_only_in_the_fil
         completion_window="24h",
         created_at=1,
         endpoint="/v1/chat/completions",
-        input_file_id="gs://bucket/litellm-vertex-files/publishers/google/models/gemini-3.5-flash-lite/batch-input",
+        input_file_id=(
+            f"gs://{input_bucket_name}/litellm-vertex-files/publishers/google/models/gemini-3.5-flash-lite/batch-input"
+        ),
         object="batch",
         status="validating",
     ).model_dump_json()
@@ -8431,7 +8443,7 @@ async def test_the_started_batch_cost_poller_owns_a_vertex_batch_only_in_the_fil
         patch("litellm.proxy.proxy_server.PROXY_BATCH_POLLING_ENABLED", True),
         patch("litellm.constants.PROXY_BATCH_POLLING_ENABLED", True),
         patch("litellm.proxy.proxy_server.get_secret_bool", return_value=False),
-        patch.object(vertex_ai_files_instance, "BUCKET_NAME", files_bucket_name),
+        patch.object(vertex_ai_files_instance, "BUCKET_NAME", "logs-bucket"),
     ):
         await ProxyStartupEvent.initialize_scheduled_background_jobs(
             general_settings={"track_unmanaged_batch_cost": True},

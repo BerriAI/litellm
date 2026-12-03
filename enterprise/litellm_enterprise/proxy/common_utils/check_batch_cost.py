@@ -3,6 +3,7 @@ Polls LiteLLM_ManagedObjectTable to check if the batch job is complete, and if t
 """
 
 import asyncio
+import base64
 import json
 import re
 from collections.abc import Mapping, Sequence
@@ -11,6 +12,7 @@ from dataclasses import replace as dataclasses_replace
 from datetime import datetime, timedelta, timezone
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Final, List, Literal, Optional, Protocol, Tuple, cast
+from urllib.parse import unquote
 from pydantic import TypeAdapter, ValidationError
 
 from litellm_enterprise.proxy.common_utils.managed_object_attribution import (
@@ -26,13 +28,11 @@ from litellm.constants import (
     MANAGED_OBJECT_STALENESS_CUTOFF_DAYS,
     MAX_OBJECTS_PER_POLL_CYCLE,
 )
-from litellm.litellm_core_utils.cloud_storage_security import (
-    VERTEX_AI_MANAGED_GCS_PREFIX,
-    validate_managed_cloud_file_id,
-)
+from litellm.litellm_core_utils.cloud_storage_security import VERTEX_AI_MANAGED_GCS_PREFIX
 from litellm.repositories.table_repositories import ManagedObjectRepository
 from litellm.repositories.team_repository import TeamRepository
 from litellm.repositories.verification_token_repository import VerificationTokenRepository
+from litellm.types.utils import SpecialEnums
 
 if TYPE_CHECKING:
     from prisma import models as prisma_models
@@ -53,6 +53,10 @@ def _error_names_resource(error: Exception, resource_id: str) -> bool:
 CHECK_BATCH_COST_USER_AGENT = "LiteLLM Proxy/CheckBatchCost"
 RECENT_BATCH_POLL_WINDOW: Final = timedelta(hours=48)
 _FILE_OBJECT_ADAPTER: Final[TypeAdapter[dict[str, object]]] = TypeAdapter(dict[str, object])
+_MANAGED_ID_PREFIX_BYTES: Final = SpecialEnums.LITELM_MANAGED_FILE_ID_PREFIX.value.encode()
+MANAGED_UNIFIED_ID_B64_PREFIX: Final = base64.urlsafe_b64encode(
+    _MANAGED_ID_PREFIX_BYTES[: len(_MANAGED_ID_PREFIX_BYTES) - len(_MANAGED_ID_PREFIX_BYTES) % 3]
+).decode()
 
 PROVIDER_TERMINAL_BATCH_STATUSES: Final[Tuple[str, ...]] = (
     "completed",
@@ -118,7 +122,6 @@ class CheckBatchCost:
         prisma_client: "PrismaClient",
         llm_router: "Router",
         track_unmanaged_batch_cost: bool = False,
-        vertex_files_bucket_name: str | None = None,
     ):
         from litellm.proxy.utils import PrismaClient, ProxyLogging
         from litellm.router import Router
@@ -127,7 +130,6 @@ class CheckBatchCost:
         self.prisma_client: PrismaClient = prisma_client
         self.llm_router: Router = llm_router
         self.tracks_unmanaged_batch_cost: Final = track_unmanaged_batch_cost
-        self._vertex_files_bucket_name: Final = vertex_files_bucket_name
         self._creator_attribution: Final = ManagedObjectCreatorAttribution(prisma_client, "CheckBatchCost")
         # Cached after the first poll cycle. Once we know the column is absent we skip
         # the guaranteed-failing primary query on every subsequent cycle.
@@ -190,10 +192,16 @@ class CheckBatchCost:
                 f"(older than {MANAGED_OBJECT_STALENESS_CUTOFF_DAYS} days) as stale_expired"
             )
 
+    def _polled_unified_ids(self) -> Mapping[str, object]:
+        if self.tracks_unmanaged_batch_cost:
+            return {}
+        return {"unified_object_id": {"startswith": MANAGED_UNIFIED_ID_B64_PREFIX}}
+
     async def _fallback_find_jobs(self) -> "Sequence[ManagedObjectRow]":
         """Query batch jobs without the batch_processed filter (for older schemas)."""
         return await self._find_jobs(
             where={
+                **self._polled_unified_ids(),
                 "file_purpose": "batch",
                 "status": {
                     "not_in": [
@@ -263,8 +271,14 @@ class CheckBatchCost:
         if self._has_unified_id_without_model(job):
             await self._retire_job(job, "unified object id has no model id")
             return
-        if self._has_batch_processed_column and self._never_costs_unmanaged_batch(job):
-            await self._retire_job(job, "it is an unmanaged batch this poller never costs")
+        if not self._has_batch_processed_column or not self.tracks_unmanaged_batch_cost:
+            return
+        unmanaged_model: Final = self._unmanaged_batch_model(job)
+        if unmanaged_model is None:
+            await self._retire_job(job, "it is an unmanaged batch whose input file names no model")
+            return
+        if self._is_outside_the_vertex_upload_prefix(unmanaged_model):
+            await self._retire_job(job, "its input file is outside LiteLLM's upload prefix, so its output is unreadable")
 
     async def _retire_job(self, job: "ManagedObjectRow", reason: str) -> None:
         """
@@ -499,36 +513,48 @@ class CheckBatchCost:
             self._record_error(prom_logger, "unmanaged_no_matching_deployment")
             return None
 
+        if not self._can_read_batch_output(unmanaged_model, deployment_id):
+            verbose_proxy_logger.info(
+                f"Skipping unmanaged {unmanaged_model.llm_provider} batch {unified_object_id}: deployment "
+                f"{deployment_id} cannot read the output next to its input file {unmanaged_model.input_file_id}"
+            )
+            self._record_error(prom_logger, "unmanaged_output_unreadable")
+            return None
+
         return deployment_id, unified_object_id
 
     def owns_unmanaged_batch_cost(self, job: "ManagedObjectRow") -> bool:
         if not self.tracks_unmanaged_batch_cost or job.batch_processed or job.status in UNPOLLED_BATCH_STATUSES:
             return False
         unmanaged_model: Final = self._unmanaged_batch_model(job)
-        return (
-            unmanaged_model is not None
-            and self._can_read_batch_output(unmanaged_model)
-            and self._unmanaged_batch_deployment_id(job, unmanaged_model) is not None
-        )
+        if unmanaged_model is None:
+            return False
+        deployment_id: Final = self._unmanaged_batch_deployment_id(job, unmanaged_model)
+        return deployment_id is not None and self._can_read_batch_output(unmanaged_model, deployment_id)
 
-    def _can_read_batch_output(self, unmanaged_model: _UnmanagedBatchModel) -> bool:
+    def _deployment_file_access(self, model_id: str) -> Mapping[str, object]:
+        credentials: Final = self.llm_router.get_deployment_credentials_with_provider(model_id) or {}
+        return {**credentials, "_litellm_internal_model_credentials": MappingProxyType(dict(credentials))}
+
+    def _can_read_batch_output(self, unmanaged_model: _UnmanagedBatchModel, deployment_id: str) -> bool:
+        from litellm.llms.vertex_ai.files.transformation import VertexAIFilesConfig
+
         if unmanaged_model.llm_provider != "vertex_ai":
             return True
-        if self._vertex_files_bucket_name is None:
-            return False
         try:
-            validate_managed_cloud_file_id(
-                file_id=unmanaged_model.input_file_id,
-                scheme="gs://",
-                configured_bucket_name=self._vertex_files_bucket_name,
-                allowed_object_prefixes=(VERTEX_AI_MANAGED_GCS_PREFIX,),
-            )
+            VertexAIFilesConfig().parse_gcs_uri(unmanaged_model.input_file_id, self._deployment_file_access(deployment_id))
         except ValueError:
             return False
         return True
 
-    def _never_costs_unmanaged_batch(self, job: "ManagedObjectRow") -> bool:
-        return not self.tracks_unmanaged_batch_cost or self._unmanaged_batch_model(job) is None
+    @staticmethod
+    def _is_outside_the_vertex_upload_prefix(unmanaged_model: _UnmanagedBatchModel) -> bool:
+        if unmanaged_model.llm_provider != "vertex_ai":
+            return False
+        object_path: Final = unquote(unmanaged_model.input_file_id).removeprefix("gs://").partition("/")[2]
+        return not (
+            object_path.startswith(VERTEX_AI_MANAGED_GCS_PREFIX) or f"/{VERTEX_AI_MANAGED_GCS_PREFIX}" in object_path
+        )
 
     @classmethod
     def _unmanaged_batch_model(cls, job: "ManagedObjectRow") -> _UnmanagedBatchModel | None:
@@ -864,10 +890,7 @@ class CheckBatchCost:
         error_file_failed_requests: Final = await count_error_file_failed_requests(
             response,
             custom_llm_provider=batch_file_provider,
-            litellm_params={
-                **credentials,
-                "_litellm_internal_model_credentials": MappingProxyType(dict(credentials)),
-            },
+            litellm_params=self._deployment_file_access(model_id),
         )
         batch_result: Final = (
             output_file_result
@@ -1026,11 +1049,7 @@ class CheckBatchCost:
                 custom_llm_provider=deployment_info.litellm_params.custom_llm_provider,
             )
             cost_provider: Final = cast(BatchFileProvider, llm_provider)
-            credentials: Final = self.llm_router.get_deployment_credentials_with_provider(model_id) or {}
-            file_access: Final = {
-                **credentials,
-                "_litellm_internal_model_credentials": MappingProxyType(dict(credentials)),
-            }
+            file_access: Final = self._deployment_file_access(model_id)
             output_content: Final = (
                 await fetch_batch_managed_file_content(
                     response.output_file_id, custom_llm_provider=cost_provider, litellm_params=file_access
@@ -1184,6 +1203,7 @@ class CheckBatchCost:
                 # already prevents reprocessing finished batches.
                 jobs = await self._find_jobs(
                     where={
+                        **self._polled_unified_ids(),
                         "file_purpose": "batch",
                         "batch_processed": False,
                         "status": {"not_in": list(UNPOLLED_BATCH_STATUSES)},
