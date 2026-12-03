@@ -42,8 +42,6 @@ export interface KeyEditFormValues {
   throttle_on_budget_exceeded?: boolean;
   enable_prompt_caching?: boolean;
   max_parallel_requests?: number | string | null;
-  model_tpm_limit?: string;
-  model_rpm_limit?: string;
   default_estimated_output_tokens?: number | string | null;
   default_estimated_output_tokens_per_model?: string;
   guardrails?: string[];
@@ -93,8 +91,6 @@ export const toKeyEditFormValues = (keyData: KeyResponse): KeyEditFormValues => 
   throttle_on_budget_exceeded: Boolean(readMetadata(keyData, "throttle_on_budget_exceeded")),
   enable_prompt_caching: Boolean(readMetadata(keyData, "enable_prompt_caching")),
   max_parallel_requests: keyData.max_parallel_requests,
-  model_tpm_limit: (keyData as { model_tpm_limit?: string }).model_tpm_limit,
-  model_rpm_limit: (keyData as { model_rpm_limit?: string }).model_rpm_limit,
   ...(estimateFields(keyData.metadata as Record<string, unknown> | null | undefined) as {
     default_estimated_output_tokens?: number | string | null;
     default_estimated_output_tokens_per_model?: string;
@@ -152,8 +148,6 @@ export const keyEditFormSchema = z.object({
   throttle_on_budget_exceeded: z.custom<boolean | undefined>().optional(),
   enable_prompt_caching: z.custom<boolean | undefined>().optional(),
   max_parallel_requests: z.custom<number | string | null | undefined>().optional(),
-  model_tpm_limit: z.custom<string | undefined>().optional(),
-  model_rpm_limit: z.custom<string | undefined>().optional(),
   default_estimated_output_tokens: z
     .custom<number | string | null | undefined>()
     .refine(estimateChecks.positive.isValid, { error: () => i18n.t(estimateChecks.positive.messageKey) })
@@ -210,8 +204,6 @@ export const toSubmittedValues = (
   throttle_on_budget_exceeded: values.throttle_on_budget_exceeded,
   enable_prompt_caching: values.enable_prompt_caching,
   max_parallel_requests: values.max_parallel_requests,
-  model_tpm_limit: values.model_tpm_limit,
-  model_rpm_limit: values.model_rpm_limit,
   default_estimated_output_tokens: values.default_estimated_output_tokens,
   default_estimated_output_tokens_per_model: values.default_estimated_output_tokens_per_model,
   guardrails: values.guardrails,
