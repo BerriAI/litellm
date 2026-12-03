@@ -1,0 +1,20 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT scope AS \"scope!\" FROM autorouter_baseline_observations ORDER BY scope",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "scope!",
+        "type_info": "Text"
+      }
+    ],
+    "parameters": {
+      "Left": []
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "b0c3e03f3ae6719391e4782779699a49bad11dfffb361ddaf37f6a48e6b2ff7b"
+}
