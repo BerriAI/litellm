@@ -728,7 +728,7 @@ mod tests {
         current: Arc<Served>,
     ) -> Result<Served, Error> {
         let state = current.state.next(&config).await?;
-        let admit = Admit::new(&config, &state, stored);
+        let admit = Admit::new(&config, &state, stored, crate::Companion::Python);
         Ok(Served::new(state, Some(Arc::new(admit)), rust()))
     }
 
@@ -754,7 +754,12 @@ mod tests {
         let state = AppState::build(&loaded.config, &Environment::default())
             .await
             .unwrap();
-        let admit = Admit::new(&loaded.config, &state, loaded.stored);
+        let admit = Admit::new(
+            &loaded.config,
+            &state,
+            loaded.stored,
+            crate::Companion::Python,
+        );
         let live = Live::new(Served::new(state, Some(Arc::new(admit)), rust()));
         let reading = Reading {
             booted: booted_document(&document, served.as_ref()),
