@@ -1,6 +1,6 @@
 from collections.abc import AsyncIterator, Mapping
 from contextlib import asynccontextmanager
-from datetime import UTC, datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 from typing import Final
 
@@ -162,7 +162,7 @@ def test_cross_origin_privacy_accepts_only_dashboard_session_keys(
     client: Final = _client(LitellmUserRoles.INTERNAL_USER)
     db: Final = _ExclusionsDB()
     db.allow_opt_out = True
-    now: Final = datetime(2026, 11, 25, 12, tzinfo=UTC)
+    now: Final = datetime(2026, 11, 25, 12, tzinfo=timezone.utc)
     key: Final = "-".join(("sk", "privacy", "session", "fixture"))
     hashed: Final = hash_token(key)
     install_rust_auth_stores(
