@@ -1376,6 +1376,7 @@ impl JwtRig {
             ),
             directory.clone(),
             fx.clock.clone(),
+            Arc::new(litellm_infra_postgres::audit::PgAuditSink::new(&fx.h.pools)),
         );
         let sessions = Arc::new(sessions);
         let orchestrator =

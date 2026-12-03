@@ -1045,6 +1045,7 @@ async fn login_endpoint_allowlist() {
             RedisSessionStore::new(client.clone(), keys()),
             directory.clone(),
             fx.clock.clone(),
+            Arc::new(litellm_infra_postgres::audit::PgAuditSink::new(&fx.h.pools)),
         ));
         let login: Login = LocalLogin::new(
             Argon2Hasher::new(),

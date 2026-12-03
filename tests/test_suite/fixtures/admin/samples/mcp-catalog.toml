@@ -1,0 +1,73 @@
+# What reaches an MCP server and what a call costs (design §8.10.7, §8.10.16): toolsets, grants,
+# permission rows and per-tool prices, over one organization server of this file. `=org` captures
+# the literal subject kind of the permission routes, whose path names it.
+
+[[step]]
+method = "POST"
+path = "/admin/v1/mcp-servers"
+body = { owner_org = "${org}", name = "mcpcat_server", transport = "http", url = "https://mcp.example.test/catalog", auth = { kind = "none" } }
+status = 201
+audit_rows = 1
+capture = { mcpcat_server = "id", mcpcat_kind = "=org" }
+
+[[step]]
+method = "POST"
+path = "/admin/v1/mcp-toolsets"
+body = { owner_org = "${org}", name = "mcpcat_toolset", tools = {} }
+status = 201
+audit_rows = 1
+capture = { mcpcat_toolset = "id", mcpcat_toolset_v = "version" }
+
+[[step]]
+method = "PUT"
+path = "/admin/v1/mcp-toolsets/${mcpcat_toolset}"
+if_match = "${mcpcat_toolset_v}"
+body = { tools = {} }
+status = 200
+audit_rows = 1
+
+[[step]]
+method = "DELETE"
+path = "/admin/v1/mcp-toolsets/${mcpcat_toolset}"
+status = 204
+audit_rows = 1
+
+[[step]]
+method = "POST"
+path = "/admin/v1/mcp-grants"
+body = { mcp_server_id = "${mcpcat_server}", team_id = "${team}" }
+status = 201
+audit_rows = 1
+capture = { mcpcat_grant = "id" }
+
+[[step]]
+method = "DELETE"
+path = "/admin/v1/mcp-grants/${mcpcat_grant}"
+status = 204
+audit_rows = 1
+
+[[step]]
+method = "PUT"
+path = "/admin/v1/mcp-permissions/${mcpcat_kind}/${org}"
+body = { servers = ["${mcpcat_server}"] }
+status = 201
+audit_rows = 1
+
+[[step]]
+method = "DELETE"
+path = "/admin/v1/mcp-permissions/${mcpcat_kind}/${org}"
+status = 204
+audit_rows = 1
+
+[[step]]
+method = "PUT"
+path = "/admin/v1/mcp-tool-prices"
+body = { server_id = "${mcpcat_server}", tool = "echo", unit_price = "0.01" }
+status = 200
+audit_rows = 1
+
+[[step]]
+method = "DELETE"
+path = "/admin/v1/mcp-tool-prices?server_id=${mcpcat_server}&tool=echo"
+status = 204
+audit_rows = 1

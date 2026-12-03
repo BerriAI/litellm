@@ -121,3 +121,26 @@ async fn me_never_includes_other_users_or_secrets() {
     let anonymous = super::Req::get("/admin/v1/me").send(&rig.app).await;
     assert_eq!(anonymous.status(), StatusCode::UNAUTHORIZED);
 }
+
+#[tokio::test]
+async fn openapi_document_requires_authentication_and_is_the_subcommand_document() {
+    let rig = AdminRig::new("openapi_document").await;
+    rig.bootstrap().await;
+
+    let anonymous = super::Req::get("/admin/v1/openapi.json")
+        .send(&rig.app)
+        .await;
+    assert_eq!(anonymous.status(), StatusCode::UNAUTHORIZED);
+
+    let plain = rig.browser_with("plain@example.test", None, false).await;
+    let reply = plain.get("/admin/v1/openapi.json").send(&rig.app).await;
+    assert_eq!(reply.status(), StatusCode::OK, "no permission gate");
+    assert_eq!(
+        reply.headers().get(http::header::CONTENT_TYPE).unwrap(),
+        "application/json"
+    );
+    let served = body_json(reply).await;
+    let built: Value =
+        serde_json::from_str(&litellm_api_http::admin::openapi::admin_document().unwrap()).unwrap();
+    assert_eq!(served, built);
+}

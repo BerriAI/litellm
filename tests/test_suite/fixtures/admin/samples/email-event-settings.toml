@@ -1,0 +1,19 @@
+# The platform switches one event mail off and then restores every event to its default
+# (design §8.22). Each write is one audit row (`email_event_setting.update` and `.reset`). The
+# routes are the alerting router's.
+
+[[step]]
+method = "PATCH"
+path = "/admin/v1/email-event-settings"
+caller = "platform"
+body = { event = "key_created", enabled = false }
+status = 200
+audit_rows = 1
+
+[[step]]
+method = "POST"
+path = "/admin/v1/email-event-settings/reset"
+caller = "platform"
+body = {}
+status = 204
+audit_rows = 1

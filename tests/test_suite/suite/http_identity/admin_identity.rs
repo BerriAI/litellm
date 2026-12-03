@@ -80,6 +80,8 @@ pub(super) struct AdminRig {
     /// The gateway authorization server's grants and keys; its admission is attached to the
     /// authenticator, so a token it issues is admitted at `/admin/v1`.
     pub(super) oauth: crate::app::oauth::support::Rig,
+    /// The receiver the sample integrations deliver to; it lives as long as the rig.
+    pub(super) webhook: litellm_test_suite::fake_destination::FakeDestination,
 }
 
 struct NoWebhookSecrets;
@@ -624,8 +626,12 @@ impl AdminRig {
             )),
             public_edge.clone(),
         );
-        let ops_routes =
-            super::admin_ops::routes(&base, snapshot, admin_auth.clone(), public_edge.clone());
+        let ops_routes = super::admin_ops::routes(
+            &base,
+            snapshot.clone(),
+            admin_auth.clone(),
+            public_edge.clone(),
+        );
         let models_routes =
             super::admin_models::routes(&base, admin_auth.clone(), public_edge.clone());
         let health_routes = super::admin_models::legacy_routes::health_routes(
@@ -677,13 +683,19 @@ impl AdminRig {
             admin_auth.clone(),
             public_edge.clone(),
         );
+        let (integration_routes, webhook) = crate::api_http::integrations::routes(
+            &base.pools,
+            Arc::new(gate()),
+            admin_auth.clone(),
+        )
+        .await;
         let app = admin_router(state)
             .merge(workflow_routes)
             .merge(compliance_routes)
             .merge(me_routes)
             .merge(ops_routes)
             .merge(playground_router(
-                admin_auth,
+                admin_auth.clone(),
                 Arc::clone(&playground_keys),
                 public_edge.clone(),
             ))
@@ -709,6 +721,72 @@ impl AdminRig {
             .merge(routing_subscription_routes)
             .merge(beta_header_routes)
             .merge(provider_budget_routes)
+            .merge(super::admin_search_tools::routes(
+                &base,
+                admin_auth.clone(),
+                public_edge.clone(),
+            ))
+            .merge(super::admin_sandbox::routes(
+                &base,
+                admin_auth.clone(),
+                public_edge.clone(),
+            ))
+            .merge(super::admin_prompts::routes(
+                &base,
+                admin_auth.clone(),
+                public_edge.clone(),
+            ))
+            .merge(super::admin_claude_code_plugin_read::routes(
+                &base,
+                admin_auth.clone(),
+                public_edge.clone(),
+            ))
+            .merge(crate::http_mcp::admin_servers::routes(
+                &base,
+                admin_auth.clone(),
+                public_edge.clone(),
+            ))
+            .merge(crate::http_mcp::admin_catalog::routes(
+                &base,
+                admin_auth.clone(),
+                public_edge.clone(),
+            ))
+            .merge(crate::http_mcp::admin::sessions_routes(
+                &base,
+                admin_auth.clone(),
+                public_edge.clone(),
+            ))
+            .merge(super::admin_mcp_stdio::routes(
+                &base,
+                admin_auth.clone(),
+                public_edge.clone(),
+            ))
+            .merge(crate::api_http::alerting::routes(
+                &base.pools,
+                Arc::new(gate()),
+                admin_auth.clone(),
+            ))
+            .merge(crate::api_http::guardrails::routes(
+                &base.pools,
+                gate(),
+                admin_auth.clone(),
+            ))
+            .merge(crate::api_http::guardrail_lists::routes(
+                &base.pools,
+                admin_auth.clone(),
+            ))
+            .merge(integration_routes)
+            .merge(super::admin_policies::rig_routes(
+                &base,
+                snapshot,
+                admin_auth.clone(),
+                public_edge.clone(),
+            ))
+            .merge(super::admin_policy_templates::rig_routes(
+                &base,
+                admin_auth.clone(),
+                public_edge.clone(),
+            ))
             .merge(public);
         AdminRig {
             base,
@@ -716,6 +794,7 @@ impl AdminRig {
             delivery,
             plugins,
             oauth,
+            webhook,
         }
     }
 

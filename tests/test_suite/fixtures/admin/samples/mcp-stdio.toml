@@ -1,0 +1,19 @@
+# Immutable versions of the specs a stdio server runs (design §8.10.15): a platform administrator
+# creates a version and deprecates it. The rig allows the command `npx`.
+
+[[step]]
+method = "POST"
+path = "/admin/v1/mcp-stdio-specs"
+caller = "platform"
+body = { name = "mcpstdio_files", runtime = { kind = "package", ecosystem = "npm", package = "@scope/files-mcp", exact_version = "1.2.3", integrity = "sha512-AAAA" }, command = "npx", args = ["-y", "@scope/files-mcp"], env = [{ kind = "literal", name = "LOG_LEVEL", value = "info" }], variables = {}, isolation = "shared", resources = { cpu_millis = 500, memory_mib = 256, pids = 64, tmp_disk_mib = 128, max_lifetime_secs = 3600, idle_ttl_secs = 600 }, egress = [{ host = "api.example.com", port = 443 }] }
+status = 201
+audit_rows = 1
+capture = { mcpstdio_spec = "id" }
+
+[[step]]
+method = "POST"
+path = "/admin/v1/mcp-stdio-specs/${mcpstdio_spec}/deprecate"
+caller = "platform"
+body = {}
+status = 200
+audit_rows = 1

@@ -266,6 +266,7 @@ impl Base {
             RedisSessionStore::new(client.clone(), KeySpace::new(redis.prefix())),
             directory.clone(),
             SystemClock,
+            Arc::new(litellm_infra_postgres::audit::PgAuditSink::new(&pools)),
         ));
         Base {
             _db: db,

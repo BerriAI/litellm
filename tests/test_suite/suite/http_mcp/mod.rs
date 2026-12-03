@@ -35,10 +35,10 @@ use ulid::Ulid;
 
 use crate::app::mcp::features::mcp_principal;
 
-mod admin;
-mod admin_catalog;
+pub(crate) mod admin;
+pub(crate) mod admin_catalog;
 mod admin_me;
-mod admin_servers;
+pub(crate) mod admin_servers;
 mod downstream;
 mod legacy;
 mod oauth;

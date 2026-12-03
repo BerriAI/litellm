@@ -14,13 +14,17 @@ use std::sync::Arc;
 use litellm_domain::authz::{
     Action, AdminResource, Decision, OwnerReach, Target, authorize, owner_reach,
 };
-use litellm_domain::ids::{OrgId, UserId};
+use litellm_domain::ids::{EventId, OrgId, UserId};
 use litellm_domain::mcp::session::SessionId;
+use litellm_ports::audit::{AuditEntry, AuditSink};
 pub use litellm_ports::mcp::SessionSummary;
 use litellm_ports::mcp::{
     IdentifiedSession, McpSessionStore, McpStoreError, SessionRevoker, UserRoles,
 };
 use litellm_ports::tenancy::Actor;
+use serde_json::json;
+
+use crate::admin::tenancy::audit_entry;
 
 /// The shortest `session_id_prefix` that selects sessions: the shown prefix is 8 characters, so a
 /// shorter one would be a guess.
@@ -81,10 +85,11 @@ pub trait SessionAdminFlows: Send + Sync + 'static {
     ) -> impl Future<Output = Result<Vec<SessionSummary>, SessionAdminError>> + Send;
 }
 
-pub struct SessionAdminService<S, R> {
+pub struct SessionAdminService<S, R, A> {
     store: S,
     roles: R,
     revoker: Option<Arc<dyn SessionRevoker>>,
+    audit: A,
 }
 
 fn permitted(
@@ -103,17 +108,21 @@ fn permitted(
     matches!(authorize(&actor.subject, &action, &target), Decision::Allow)
 }
 
-impl<S: McpSessionStore, R: UserRoles> SessionAdminService<S, R> {
-    pub fn new(store: S, roles: R) -> SessionAdminService<S, R> {
+impl<S: McpSessionStore, R: UserRoles, A: AuditSink> SessionAdminService<S, R, A> {
+    pub fn new(store: S, roles: R, audit: A) -> SessionAdminService<S, R, A> {
         SessionAdminService {
             store,
             roles,
             revoker: None,
+            audit,
         }
     }
 
     /// Closes the streams of a terminated session on the instance that holds them at once.
-    pub fn with_revoker(mut self, revoker: Arc<dyn SessionRevoker>) -> SessionAdminService<S, R> {
+    pub fn with_revoker(
+        mut self,
+        revoker: Arc<dyn SessionRevoker>,
+    ) -> SessionAdminService<S, R, A> {
         self.revoker = Some(revoker);
         self
     }
@@ -176,8 +185,8 @@ impl<S: McpSessionStore, R: UserRoles> SessionAdminService<S, R> {
     }
 }
 
-impl<S: McpSessionStore + 'static, R: UserRoles + 'static> SessionAdminFlows
-    for SessionAdminService<S, R>
+impl<S: McpSessionStore + 'static, R: UserRoles + 'static, A: AuditSink + 'static> SessionAdminFlows
+    for SessionAdminService<S, R, A>
 {
     async fn list(
         &self,
@@ -288,6 +297,24 @@ impl<S: McpSessionStore + 'static, R: UserRoles + 'static> SessionAdminFlows
                 "an administrator ended a gateway session"
             );
             ended.push(entry.summary);
+        }
+        // One row per request (design §8.9): what the selector ended, which may be nothing.
+        let base = audit_entry(actor, EventId::new(ulid::Ulid::new()));
+        let entry = AuditEntry {
+            id: base.id,
+            actor_kind: base.actor_kind,
+            actor_id: base.actor_id,
+            action: "mcp_session.terminate",
+            target_kind: "mcp_session",
+            target_id: org.to_string(),
+            org: Some(org),
+            details: json!({
+                "ended": ended.iter().map(|session| session.sid_prefix.clone()).collect::<Vec<_>>(),
+                "user": selector.user.map(|user| user.to_string()),
+            }),
+        };
+        if self.audit.record(entry).await.is_err() {
+            tracing::error!(event = "mcp_session_terminate_audit_failed", org = %org);
         }
         Ok(ended)
     }

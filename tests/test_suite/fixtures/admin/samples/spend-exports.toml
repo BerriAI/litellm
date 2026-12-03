@@ -1,0 +1,10 @@
+# A spend export of the fixture organization (design §8.11 exports): queued, written by a job.
+
+[[step]]
+method = "POST"
+path = "/admin/v1/spend/exports"
+caller = "platform"
+headers = { idempotency-key = "closure-spend-export" }
+body = { org_id = "${org}", format = "csv", from = "2026-03-01", to = "2026-04-01" }
+status = 201
+audit_rows = 1

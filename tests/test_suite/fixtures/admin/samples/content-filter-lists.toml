@@ -1,0 +1,25 @@
+# Content filter lists (design §8.22.6): a list of blocked words is checked, created for the
+# fixture organization and deleted. A check writes nothing; a creation and a deletion are one audit
+# row each (`content_filter_list.create` and `.delete`). The content is a JSON document carried as
+# a string, the shape the list kind `blocked_words` takes.
+
+[[step]]
+method = "POST"
+path = "/admin/v1/content-filter-lists/validate"
+body = { kind = "blocked_words", content = '{"blocked_words":[{"keyword":"alpha","action":"BLOCK"},{"keyword":"beta","action":"MASK","description":"d"}]}' }
+status = 200
+audit_rows = 0
+
+[[step]]
+method = "POST"
+path = "/admin/v1/content-filter-lists"
+body = { owner_org = "${org}", kind = "blocked_words", name = "closure-words", content = '{"blocked_words":[{"keyword":"alpha","action":"BLOCK"},{"keyword":"beta","action":"MASK","description":"d"}]}' }
+status = 201
+audit_rows = 1
+capture = { lists_words = "id" }
+
+[[step]]
+method = "DELETE"
+path = "/admin/v1/content-filter-lists/${lists_words}"
+status = 204
+audit_rows = 1

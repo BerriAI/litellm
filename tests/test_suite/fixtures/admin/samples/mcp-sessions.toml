@@ -1,0 +1,9 @@
+# Ending live downstream sessions (design §8.10.5). The rig opens no session, so the user selector
+# names a user that holds none: the call is accepted and ends nothing. The request writes one
+# `mcp_session.terminate` audit row that lists what it ended (design §8.9).
+
+[[step]]
+method = "DELETE"
+path = "/admin/v1/mcp-sessions?org_id=${org}&user_id=01ARZ3NDEKTSV4RRFFQ69G5FAV"
+status = 200
+audit_rows = 1

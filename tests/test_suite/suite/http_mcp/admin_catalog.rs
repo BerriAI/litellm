@@ -1636,3 +1636,48 @@ async fn tool_logs_refuse_a_tool_the_caller_cannot_read_before_any_log_is_read()
     assert_eq!(w.log_reads.load(Ordering::SeqCst), 1);
     w.close().await;
 }
+
+/// The catalog routes of the management API over the services of `base`: toolsets, grants,
+/// permissions, tool prices and the MCP settings of the platform and of an organization.
+pub(crate) fn routes<Au: litellm_api_http::admin::extract::AdminAuthority>(
+    base: &crate::http_identity::Base,
+    auth: Au,
+    edge: PublicEdge,
+) -> Router {
+    let repo = || PgMcpCatalogRepo::new(&base.pools);
+    let settings = Arc::new(litellm_app::mcp::settings::SettingsService::new(
+        litellm_infra_postgres::mcp_settings::PgMcpSettingsRepo::new(&base.pools),
+        UlidGen,
+    ));
+    mcp_toolsets::router(
+        auth.clone(),
+        Arc::new(ToolsetService::new(
+            PgMcpToolsetRepo::new(&base.pools),
+            UlidGen,
+        )),
+        edge.clone(),
+    )
+    .merge(mcp_catalog::grants_router(
+        auth.clone(),
+        Arc::new(GrantService::new(repo(), UlidGen)),
+        edge.clone(),
+    ))
+    .merge(mcp_catalog::permissions_router(
+        auth.clone(),
+        Arc::new(PermissionService::new(repo(), repo(), UlidGen)),
+        edge.clone(),
+    ))
+    .merge(mcp_catalog::tool_prices_router(
+        auth.clone(),
+        Arc::new(ToolPriceService::new(repo(), UlidGen)),
+        edge.clone(),
+    ))
+    .merge(litellm_api_http::admin::mcp_settings::router(
+        auth.clone(),
+        Arc::clone(&settings),
+        edge.clone(),
+    ))
+    .merge(litellm_api_http::admin::mcp_settings::sections_router(
+        auth, settings, edge,
+    ))
+}

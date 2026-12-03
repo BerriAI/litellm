@@ -1,0 +1,60 @@
+# Price overrides, cost adjustments and the estimate (design §8.11.4, §8.8). Gateway-wide entries
+# are the platform's. Each override or adjustment write is one audit row; an estimate changes
+# nothing and writes none. The estimate prices against `${catalog_first}`, the price catalog
+# version the runner seeds and activates (the rig starts without one).
+
+[[step]]
+method = "POST"
+path = "/admin/v1/price-overrides"
+caller = "platform"
+body = { key = "samples-priced-model", price = { input_cost_per_token = 0.001, output_cost_per_token = 0.002 } }
+status = 201
+audit_rows = 1
+capture = { pricing_key = "key" }
+
+[[step]]
+method = "PATCH"
+path = "/admin/v1/price-overrides/${pricing_key}"
+caller = "platform"
+body = { price = { output_cost_per_token = 0.004 } }
+status = 200
+audit_rows = 1
+
+[[step]]
+method = "DELETE"
+path = "/admin/v1/price-overrides/${pricing_key}"
+caller = "platform"
+status = 200
+audit_rows = 1
+
+[[step]]
+method = "POST"
+path = "/admin/v1/cost-adjustments"
+caller = "platform"
+body = { provider = "openai", margin = "0.1", discount = "0", effective_from = "2026-01-01T00:00:00Z" }
+status = 201
+audit_rows = 1
+capture = { adjustment_id = "id", adjustment_version = "version" }
+
+[[step]]
+method = "PATCH"
+path = "/admin/v1/cost-adjustments/${adjustment_id}"
+caller = "platform"
+body = { margin = "0.2" }
+if_match = "${adjustment_version}"
+status = 200
+audit_rows = 1
+
+[[step]]
+method = "DELETE"
+path = "/admin/v1/cost-adjustments/${adjustment_id}"
+caller = "platform"
+status = 204
+audit_rows = 1
+
+[[step]]
+method = "POST"
+path = "/admin/v1/pricing/estimate"
+body = { model = "gpt-4o", usage = { input_uncached = 1000, output_text = 500 }, price_version = { catalog_version_id = "${catalog_first}" } }
+status = 200
+audit_rows = 0

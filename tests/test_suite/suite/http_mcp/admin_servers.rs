@@ -461,6 +461,73 @@ async fn world(case: &str) -> World {
     }
 }
 
+/// The server routes of the management API over the services of `base`: the registration and
+/// review of servers, their operations (import, tests, pins, drafts) and the OpenAPI
+/// specifications. The upstream is a probe that lists one tool, and the specification host is a
+/// fetcher that serves `SPEC`.
+pub(crate) fn routes<Au: litellm_api_http::admin::extract::AdminAuthority>(
+    base: &crate::http_identity::Base,
+    auth: Au,
+    edge: PublicEdge,
+) -> Router {
+    let probe = Arc::new(ProbeLog {
+        calls: Mutex::new(Vec::new()),
+        answer: Mutex::new(Ok(vec![echo_tool()])),
+    });
+    let drafts = RecordingDrafts {
+        inner: Arc::new(RedisMcpDrafts::new(
+            base.client.clone(),
+            KeySpace::new(base.redis.prefix()),
+        )),
+        ttls: Arc::default(),
+        blobs: Arc::default(),
+    };
+    let sealing = Arc::new(CredentialService::new(
+        PgCredentialRepo::new(&base.pools),
+        key_ring(),
+        Arc::new(PlaintextCache::new(Duration::from_secs(60), 16)),
+    ));
+    let ops = Arc::new(ServerOps::new(
+        PgMcpServerRepo::new(&base.pools),
+        UlidGen,
+        FakeProbe(probe),
+        drafts,
+        Ring,
+        CredentialDraftTokens::new(
+            RecordedTokens::default(),
+            sealing,
+            PgKekStore::new(&base.pools),
+        ),
+        ServerOpsConfig {
+            instance: INSTANCE.to_owned(),
+            health_min_interval: Duration::from_secs(60),
+            import_max: 10,
+        },
+    ));
+    let specs = Arc::new(OpenApiSpecService::new(
+        PgOpenApiSpecRepo::new(&base.pools),
+        FakeFetcher {
+            scopes: Arc::default(),
+            body: Arc::new(Mutex::new(SPEC.to_owned())),
+        },
+        UlidGen,
+        1024 * 1024,
+    ));
+    litellm_api_http::admin::mcp_servers::router(
+        auth.clone(),
+        Arc::new(ServerService::new(PgMcpServerRepo::new(&base.pools), UlidGen)),
+        edge.clone(),
+    )
+    .merge(litellm_api_http::admin::mcp_server_ops::router(
+        auth.clone(),
+        ops,
+        edge.clone(),
+    ))
+    .merge(litellm_api_http::admin::mcp_server_ops::specs_router(
+        auth, specs, edge,
+    ))
+}
+
 fn server(name: &str, org: Option<OrgId>, url: &str) -> Value {
     json!({
         "owner_org": org.map(|org| org.to_string()),

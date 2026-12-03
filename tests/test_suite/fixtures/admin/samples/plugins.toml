@@ -1,0 +1,25 @@
+# A plugin instance of the fixture organization (design §8.6, §8.11.4): created under an
+# idempotency key, patched under the version the create reply carried, deleted.
+
+[[step]]
+method = "POST"
+path = "/admin/v1/plugins"
+headers = { idempotency-key = "closure-plugin-create" }
+body = { owner_org = "${org}", kind = "compress", position = 1 }
+status = 201
+audit_rows = 1
+capture = { plg_plugin = "id", plg_version = "version" }
+
+[[step]]
+method = "PATCH"
+path = "/admin/v1/plugins/${plg_plugin}"
+headers = { if-match = "${plg_version}" }
+body = { enabled = false, position = 2 }
+status = 200
+audit_rows = 1
+
+[[step]]
+method = "DELETE"
+path = "/admin/v1/plugins/${plg_plugin}"
+status = 204
+audit_rows = 1

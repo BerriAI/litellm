@@ -1,9 +1,16 @@
-# The sample requests of the P10 closure checks (plan Task 48). The steps run in order against a
-# gateway as the administrator of the fixture organization. `${org}` is that organization and
-# `${canary}` a secret planted in the credential, which must reach no response, no audit row and
-# no request log row. A step answers `status` and writes exactly `audit_rows` audit rows (a read
-# writes none); `capture` names response members later steps use as `${name}`, and `if_match` is
-# sent as `If-Match`.
+# The sample requests of the P10 closure checks (plan Task 48). The files run in name order, the
+# steps of a file in order, against one gateway rig (`http_identity::admin_samples`). `${org}` and
+# `${team}` are the fixture organization and team, `${canary}` a secret planted in the credential
+# of this file, which must reach no response, no audit row and no request log row.
+#
+# A step names `method`, `path` (no query string is needed to match the document; one may be
+# added), an optional `body`, and the `status` it answers and the `audit_rows` it writes (a read
+# writes none). `caller` is `org_admin` (the default: the administrator of the fixture
+# organization), `platform` (the first administrator that `00-bootstrap.toml` created) or `master`
+# (the master key). `headers` are sent as written (`if_match = "..."` is the `If-Match` header).
+# `capture = { name = "member" }` keeps a member of the response body, a dotted path through
+# objects and array indexes (`items.0.id`), or `@etag` for a response header, as `${name}` for
+# the later steps of every file. Variable names are unique across files: prefix them.
 
 [[step]]
 method = "POST"

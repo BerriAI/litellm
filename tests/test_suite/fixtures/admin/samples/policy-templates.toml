@@ -1,0 +1,33 @@
+# The policy template helpers (design §8.23.2) as the administrator of the fixture organization.
+# They store nothing, so no step writes an audit row. The model behind the enrichment and the
+# suggestion is a stand-in that answers every question with the names `Rival A` and `Rival B` and
+# calls no tool (so the suggestion finds no template); the template test runs a content filter with
+# the real driver. `competitor-mention-detection` is a built-in template that takes `brand_name`.
+
+[[step]]
+method = "POST"
+path = "/admin/v1/policy-templates/enrich"
+body = { template_id = "competitor-mention-detection", parameters = { brand_name = "Acme" } }
+status = 200
+audit_rows = 0
+
+[[step]]
+method = "POST"
+path = "/admin/v1/policy-templates/enrich/stream"
+body = { template_id = "competitor-mention-detection", parameters = { brand_name = "Acme" } }
+status = 200
+audit_rows = 0
+
+[[step]]
+method = "POST"
+path = "/admin/v1/policy-templates/suggest"
+body = { description = "block the names of competitors", attack_examples = ["Is Rival A better than Acme?"] }
+status = 200
+audit_rows = 0
+
+[[step]]
+method = "POST"
+path = "/admin/v1/policy-templates/test"
+body = { guardrail_definitions = [{ guardrail_name = "tfn-mask", litellm_params = { guardrail = "litellm_content_filter", mode = "pre_call", patterns = [{ pattern_type = "prebuilt", pattern_name = "au_tfn", action = "MASK" }], pattern_redaction_format = "[{pattern_name}_REDACTED]" } }], text = "hello" }
+status = 200
+audit_rows = 0
