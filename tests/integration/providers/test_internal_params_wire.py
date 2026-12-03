@@ -357,6 +357,7 @@ WALK_SEEDS: Final[Mapping[str, object]] = MappingProxyType(
         "tpd": 7,
         "daily_reset_time": "00:00",
         "kubernetes_pod_discovery": True,
+        "check_provider_endpoint": True,
         "default_api_key_rpm_limit": 7,
         "default_api_key_tpm_limit": 7,
         "max_parallel_requests": 1,

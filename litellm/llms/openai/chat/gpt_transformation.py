@@ -238,12 +238,10 @@ def _litellm_params_ssl_verify(litellm_params: Mapping[str, object] | None) -> b
 
 
 def _deployment_headers(litellm_params: Mapping[str, object] | None) -> Mapping[str, object] | None:
-    headers: Final = _litellm_params_mapping(litellm_params, "headers") or _OBJECT_MAPPING.validate_python(
-        litellm.headers or {}
-    )
+    headers: Final = _litellm_params_mapping(litellm_params, "headers") or {}
     extra_headers: Final = _litellm_params_mapping(litellm_params, "extra_headers") or {}
     if not headers and not extra_headers:
-        return None
+        return _OBJECT_MAPPING.validate_python(litellm.headers) if litellm.headers else None
     overridden: Final = frozenset(name.lower() for name in extra_headers)
     kept: Final = {name: value for name, value in headers.items() if name.lower() not in overridden}
     return MappingProxyType({**kept, **extra_headers})

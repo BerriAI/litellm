@@ -3265,6 +3265,22 @@ def test_openai_discover_models_sends_the_global_headers_like_chat(
     assert route.calls.last.request.headers["x-tenant"] == "global-tenant"
 
 
+def test_openai_discover_models_skips_the_global_headers_when_the_deployment_sets_extra_headers_like_chat(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(litellm, "headers", {"X-Global-Secret": "global-only"})
+    route: Final = respx_mock.get("http://gw.test:8317/gw/v1/models").mock(
+        return_value=Response(200, json={"data": [{"id": "gemini-4-example"}]})
+    )
+
+    OpenAIGPTConfig().discover_models(
+        {"api_base": "http://gw.test:8317/gw/v1", "api_key": "gw-key", "extra_headers": {"X-Tenant": "t1"}}
+    )
+
+    sent: Final = route.calls.last.request.headers
+    assert (sent["x-tenant"], "x-global-secret" in sent) == ("t1", False)
+
+
 def test_openai_discover_models_sends_no_oauth_token_without_an_explicit_api_base(
     respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
 ) -> None:
