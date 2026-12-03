@@ -1829,6 +1829,30 @@ async def test_get_user_object_still_reports_a_non_outage_read_failure_as_a_miss
 
 
 @pytest.mark.asyncio
+async def test_lens_reads_the_owner_from_the_writer_on_a_cache_miss(
+    rust_auth_stores: RustAuthStores, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    user_id: Final = "lens-replica-lag"
+    reader_row: Final = LiteLLM_UserTable(user_id=user_id, metadata={})
+    writer_row: Final = reader_row.model_copy(update={"metadata": {"lens_admin_excluded": True}})
+    prisma: Final = MagicMock()
+    _rust_stores_over_prisma(rust_auth_stores, prisma)
+    prisma.db.litellm_usertable.find_unique = AsyncMock(return_value=reader_row)
+    prisma.writer_db.litellm_usertable.find_unique = AsyncMock(return_value=writer_row)
+    monkeypatch.setenv("LITELLM_LENS_URL", "https://lens.example.test")
+    cache: Final = UserApiKeyCache()
+
+    owner: Final = await get_user_object(user_id, prisma, cache, user_id_upsert=False)
+    assert owner is not None
+    assert owner.metadata == {"lens_admin_excluded": True}
+    cached: Final = await get_user_object(user_id, prisma, cache, user_id_upsert=False)
+    assert cached is not None
+    assert cached.metadata == owner.metadata
+    prisma.writer_db.litellm_usertable.find_unique.assert_awaited_once()
+    prisma.db.litellm_usertable.find_unique.assert_not_awaited()
+
+
+@pytest.mark.asyncio
 async def test_get_user_object_check_db_only_ignores_recent_miss(rust_auth_stores: RustAuthStores, monkeypatch):
     """A database-only read is never answered by the per-worker negative memo: a row created after a miss on
     this worker is returned within db_cache_expiry seconds instead of raising UserNotFoundError, so the token

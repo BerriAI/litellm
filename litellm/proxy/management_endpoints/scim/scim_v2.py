@@ -30,6 +30,8 @@ import litellm
 from litellm._logging import verbose_proxy_logger
 from litellm._uuid import uuid
 from litellm.constants import SCIM_GROUP_MEMBER_LOOKUP_BATCH_SIZE
+from litellm.integrations.lens.policy import LENS_USER_PRIVACY_FIELDS
+from litellm.litellm_core_utils.core_helpers import as_str_mapping, require_attributes
 from litellm.litellm_core_utils.safe_json_dumps import safe_dumps
 from litellm.models.user import SCIMPlaceholder
 from litellm.proxy._types import (
@@ -189,6 +191,25 @@ def _table(
     return repository.table
 
 
+_LOCK_SCIM_USER_METADATA_SQL: Final = 'SELECT metadata FROM "LiteLLM_UserTable" WHERE user_id = $1::text FOR UPDATE'
+_METADATA_ROWS: Final = TypeAdapter(tuple[dict[str, object], ...])
+
+
+async def _update_scim_user(prisma_client: PrismaClient, user_id: str, data: Mapping[str, object]) -> LiteLLM_UserTable:
+    async with prisma_client.tx() as tx:
+        rows: Final = _METADATA_ROWS.validate_python(await tx.query_raw(_LOCK_SCIM_USER_METADATA_SQL, user_id))
+        table: Final = require_attributes(user_tx_db(tx), _UserTableClient, "update")
+        if not rows:
+            raise HTTPException(status_code=404, detail={"error": f"User not found with ID: {user_id}"})
+        stored: Final = as_str_mapping(rows[0].get("metadata")) or {}
+        incoming: Final = as_str_mapping(data.get("metadata")) or {}
+        metadata: Final = {
+            **{key: value for key, value in incoming.items() if key not in LENS_USER_PRIVACY_FIELDS},
+            **{flag: stored[flag] for flag in LENS_USER_PRIVACY_FIELDS if flag in stored},
+        }
+        return await table.update(where={"user_id": user_id}, data={**data, "metadata": safe_dumps(metadata)})
+
+
 class UserProvisionerHelpers:
     """Helper methods for user provisioning operations."""
 
@@ -254,12 +275,13 @@ class UserProvisionerHelpers:
             new_teams=new_teams,
         )
 
-        updated_user: Final = await _table(UserRepository(prisma_client)).update(
-            where={"user_id": existing_user.user_id},
+        updated_user: Final = await _update_scim_user(
+            prisma_client,
+            existing_user.user_id,
             data={
                 "user_email": new_user_request.user_email,
                 "user_alias": new_user_request.user_alias,
-                "metadata": safe_dumps(new_user_request.metadata),
+                "metadata": new_user_request.metadata,
                 **({"user_role": new_user_request.user_role} if admin_group is not None else {}),
             },
         )
@@ -2013,11 +2035,11 @@ async def update_user(
             requested_teams=target_teams,
         )
 
-        update_data: Final = {
+        update_data: Final[dict[str, object]] = {
             "user_email": user_data["user_email"],
             "user_alias": user_data["user_alias"],
             "sso_user_id": user_data["sso_user_id"],
-            "metadata": safe_dumps(metadata),
+            "metadata": metadata,
         }
 
         admin_group: Final = await _get_scim_admin_group()
@@ -2026,10 +2048,7 @@ async def update_user(
                 user.groups or [], admin_group, _default_scim_user_role()
             )
 
-        updated_user: Final = await _table(UserRepository(prisma_client)).update(
-            where={"user_id": user_id},
-            data=update_data,
-        )
+        updated_user: Final = await _update_scim_user(prisma_client, user_id, update_data)
         from litellm.proxy.proxy_server import user_api_key_cache
 
         await evict_and_broadcast(cache_keys=(user_id,), user_api_key_cache=user_api_key_cache)
@@ -2587,6 +2606,8 @@ def _apply_enterprise_updates(
 
 def _handle_generic_metadata(path: str, op_type: str, value: object, metadata: dict[str, object]) -> None:
     """Handle generic metadata operations for unknown paths."""
+    if path in LENS_USER_PRIVACY_FIELDS:
+        return
     if op_type == "remove":
         metadata.pop(path, None)
     else:
@@ -2872,16 +2893,7 @@ async def patch_user(
                 _default_scim_user_role(),
             )
 
-        # Serialize metadata to JSON string for Prisma to avoid GraphQL parsing issues
-        if "metadata" in update_data and isinstance(update_data["metadata"], dict):
-            from litellm.litellm_core_utils.safe_json_dumps import safe_dumps
-
-            update_data["metadata"] = safe_dumps(update_data["metadata"])
-
-        updated_user: Final = await _table(UserRepository(prisma_client)).update(
-            where={"user_id": user_id},
-            data=update_data,
-        )
+        updated_user: Final = await _update_scim_user(prisma_client, user_id, update_data)
         from litellm.proxy.proxy_server import user_api_key_cache
 
         await evict_and_broadcast(cache_keys=(user_id,), user_api_key_cache=user_api_key_cache)
