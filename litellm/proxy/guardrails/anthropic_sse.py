@@ -129,6 +129,13 @@ def _rewritten_message_delta_fields(
     )
 
 
+def _delta_with_rewritten_fields(
+    delta: Mapping[str, object], unchanged_tool_use_ids: frozenset[str], keep_explanations: bool
+) -> Mapping[str, object]:
+    fields: Final = _rewritten_message_delta_fields(delta, unchanged_tool_use_ids, keep_explanations)
+    return {key: fields.get(key, value) for key, value in delta.items() if fields.get(key, "") is not None}
+
+
 _MESSAGE_END_EVENT_TYPES: Final = frozenset({"message_delta", "message_stop"})
 
 
@@ -204,15 +211,109 @@ def _reads_as_scanned(chunks: Sequence[object]) -> bool:
 
 def anthropic_sse_chunks_as_scanned(scanned: ModelResponse, source_chunks: Sequence[object]) -> Sequence[object]:
     """What goes out for a stream a guardrail scanned and left as it was: the upstream's own frames when every
-    client reads them as the guardrail did, else only what the guardrail read."""
-    if anthropic_sse_error_events(source_chunks):
-        return anthropic_sse_chunks_from_response(scanned, source_chunks, keep_explanations=True)
-    if _reads_as_scanned(source_chunks):
+    client reads them as the guardrail did, else only what the guardrail read, which for a stream an upstream error
+    ended is what came before the failure and then that error."""
+    if not anthropic_sse_error_events(source_chunks) and _reads_as_scanned(source_chunks):
         return source_chunks
     frames_as_scanned: Final = anthropic_sse_frames_as_read(source_chunks)
     if _reads_as_scanned(frames_as_scanned):
         return frames_as_scanned
     return anthropic_sse_chunks_from_response(scanned, source_chunks, keep_explanations=True)
+
+
+@dataclass(frozen=True, slots=True)
+class _CallReplacement:
+    texts: Mapping[int, str]
+    dropped: frozenset[int]
+    kept_tool_use_ids: frozenset[str]
+    tool_use_left: bool
+
+
+def _call_replacement(
+    started: Mapping[int, Mapping[str, object]], replacement_texts: Mapping[str, str]
+) -> _CallReplacement:
+    texts: Final = MappingProxyType(
+        {
+            index: replacement_texts[block_id]
+            for index, block in started.items()
+            if isinstance(block_id := block.get("id"), str) and block_id in replacement_texts
+        }
+    )
+    dropped: Final = frozenset(
+        index for index, block in started.items() if block.get("tool_use_id") in replacement_texts
+    ).difference(texts)
+    kept: Final = MappingProxyType(
+        {index: block for index, block in started.items() if index not in texts and index not in dropped}
+    )
+    return _CallReplacement(
+        texts=texts,
+        dropped=dropped,
+        kept_tool_use_ids=frozenset(kept_id for block in kept.values() if isinstance(kept_id := block.get("id"), str)),
+        tool_use_left=any(block.get("type") == "tool_use" for block in kept.values()),
+    )
+
+
+def _message_delta_with_calls_replaced(frame: AnthropicSseFrame, replacement: _CallReplacement) -> str:
+    delta: Final = as_str_mapping(frame.event.get("delta")) or {}
+    kept: Final = _delta_with_rewritten_fields(delta, replacement.kept_tool_use_ids, keep_explanations=True)
+    ends_the_turn: Final = kept.get("stop_reason") == "tool_use" and not replacement.tool_use_left
+    rewritten: Final = {**kept, "stop_reason": "end_turn"} if ends_the_turn else kept
+    return frame.raw if rewritten == delta else _sse_event({**frame.event, "delta": rewritten})
+
+
+def _block_frame_with_calls_replaced(
+    frame: AnthropicSseFrame, index: int, replacement: _CallReplacement
+) -> Iterator[str]:
+    if index in replacement.dropped:
+        return
+    new_index: Final = index - sum(1 for dropped_index in replacement.dropped if dropped_index < index)
+    text: Final = replacement.texts.get(index)
+    match frame.event.get("type"):
+        case "content_block_start" if text is not None:
+            yield _sse_event(
+                {"type": "content_block_start", "index": new_index, "content_block": {"type": "text", "text": ""}}
+            )
+            yield _block_delta(new_index, {"type": "text_delta", "text": text})
+        case "content_block_delta" if text is not None:
+            return
+        case _ if new_index == index:
+            yield frame.raw
+        case _:
+            yield _sse_event({**frame.event, "index": new_index})
+
+
+def _frame_with_calls_replaced(frame: AnthropicSseFrame, replacement: _CallReplacement) -> Iterator[str]:
+    index: Final = frame.event.get("index")
+    match frame.event.get("type"):
+        case "message_delta" if replacement.texts:
+            yield _message_delta_with_calls_replaced(frame, replacement)
+        case "content_block_start" | "content_block_delta" | "content_block_stop" if isinstance(index, int):
+            yield from _block_frame_with_calls_replaced(frame, index, replacement)
+        case _:
+            yield frame.raw
+
+
+def anthropic_sse_chunks_with_calls_replaced(
+    source_chunks: Sequence[object], replacement_texts: Mapping[str, str]
+) -> tuple[bytes, ...] | None:
+    """The stream as its guardrail read it, with each tool call ``replacement_texts`` names by id sent as a text block.
+
+    Every other frame keeps every field the upstream sent, so the client still reads the upstream message id, usage,
+    null keys, each call's ``caller`` and block types assembly has no slot for. A replaced server tool call's result
+    block is left out with it, the blocks after it move up, ``message_delta`` keeps only the verdicts on calls the
+    client still gets, and a ``tool_use`` stop reason becomes ``end_turn`` once no ``tool_use`` block is left.
+    None when some client would read the result differently from the guardrail.
+    """
+    frames_as_read: Final = anthropic_sse_frames_as_read(source_chunks)
+    replacement: Final = _call_replacement(anthropic_sse_started_blocks(frames_as_read), replacement_texts)
+    replaced: Final = anthropic_sse_chunks_of_events(
+        tuple(
+            chain.from_iterable(
+                _frame_with_calls_replaced(frame, replacement) for frame in anthropic_sse_frames(frames_as_read)
+            )
+        )
+    )
+    return replaced if _reads_as_scanned(replaced) else None
 
 
 def _rebuilt_sse_chunks(
@@ -361,8 +462,7 @@ def _rewritten_delta(frame: AnthropicSseFrame, block: AnthropicSseBlock | None, 
 
 def _rewritten_message_delta(frame: AnthropicSseFrame, rewrite: _SseRewrite) -> str:
     delta: Final = as_str_mapping(frame.event.get("delta")) or {}
-    fields: Final = _rewritten_message_delta_fields(delta, rewrite.unchanged_tool_use_ids, keep_explanations=False)
-    kept: Final = {key: fields.get(key, value) for key, value in delta.items() if fields.get(key, "") is not None}
+    kept: Final = _delta_with_rewritten_fields(delta, rewrite.unchanged_tool_use_ids, keep_explanations=False)
     return frame.raw if kept == delta else _replaced_event(frame, {**frame.event, "delta": kept})
 
 

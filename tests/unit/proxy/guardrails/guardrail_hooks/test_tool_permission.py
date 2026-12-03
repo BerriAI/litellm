@@ -14,7 +14,7 @@ from unittest.mock import patch
 import anthropic
 import httpx
 import pytest
-from anthropic.types import Message, ToolUseBlock
+from anthropic.types import Message, TextBlock, ToolUseBlock
 
 from litellm.caching.dual_cache import DualCache
 
@@ -3632,13 +3632,7 @@ class TestToolPermissionGuardrailAnthropicMessages:
         assert '"stop_reason": "tool_use"' not in body
 
     @pytest.mark.asyncio
-    async def test_rewrite_mode_keeps_the_stream_identity_it_had_before_the_shared_helper(self):
-        """Well-formed SSE must round-trip exactly as it did before the helpers were shared.
-
-        The shared module can stamp the upstream message id onto the assembled response for
-        callers that ask for it; this path never did, and a client reads those bytes. The model,
-        though, is now the upstream's, matching what the untouched passthrough shows clients.
-        """
+    async def test_rewrite_mode_keeps_the_upstream_message_id_and_model(self):
         with patch.object(self.rewriting, "should_run_guardrail", return_value=True):
             out = await self._drain(self.rewriting, self._sse_chunks("Read"))
 
@@ -3648,8 +3642,8 @@ class TestToolPermissionGuardrailAnthropicMessages:
             for line in body.splitlines()
             if line.startswith("data: ") and json.loads(line[6:]).get("type") == "message_start"
         )["message"]
-        assert message_start["id"].startswith("chatcmpl-"), "the rewritten stream must not adopt the upstream message id"
-        assert message_start["model"] == "claude-sonnet-4-5", "the rewritten stream reports the model the upstream served"
+        assert message_start["id"] == "msg_1"
+        assert message_start["model"] == "claude-sonnet-4-5"
 
     @pytest.mark.asyncio
     async def test_rewrite_mode_keeps_the_allowed_tool_use_verdict_with_its_explanation(self):
@@ -3786,7 +3780,9 @@ class TestToolPermissionGuardrailAnthropicMessages:
         ['{"command" "ls"', "3", "[1]", "[" * 200_000 + "]" * 200_000],
         ids=["not-json", "number", "list", "nested-too-deep"],
     )
-    async def test_finished_tool_call_the_rewrite_cannot_rebuild_gets_the_upstream_error_alone(self, tool_input: str):
+    async def test_finished_call_with_unparseable_input_reaches_the_client_as_sent_before_the_upstream_error(
+        self, tool_input: str
+    ):
         sse_chunks: Final = self._sse_chunks("Bash")
         input_delta: Final = {"type": "input_json_delta", "partial_json": tool_input}
         bad_input: Final = json.dumps({"type": "content_block_delta", "index": 1, "delta": input_delta})
@@ -3796,7 +3792,7 @@ class TestToolPermissionGuardrailAnthropicMessages:
 
         out: Final = await self._drain(self.blocking, chunks)
 
-        assert self._events(out) == [self.UPSTREAM_ERROR]
+        assert b"".join(out) == b"".join(chunks)
 
     @pytest.mark.asyncio
     async def test_param_rule_denies_a_tool_input_nested_too_deep_to_parse(self):
@@ -3836,14 +3832,13 @@ class TestToolPermissionGuardrailAnthropicMessages:
         assert out == chunks
 
     @pytest.mark.asyncio
-    async def test_non_object_data_frame_in_a_stream_ended_by_an_upstream_error_is_left_out(self):
+    async def test_non_object_data_frame_in_a_stream_ended_by_an_upstream_error_stays_as_sent(self):
         sse_chunks: Final = self._sse_chunks("Bash")
         chunks: Final = self._ended_by_upstream_error([sse_chunks[0], b"data: 5\n\n", *sse_chunks[1:3]])
 
         out: Final = await self._drain(self.blocking, chunks)
 
-        assert self._client_blocks(out) == self._client_blocks(sse_chunks[:3])
-        assert b"data: 5" not in b"".join(out)
+        assert b"".join(out) == b"".join(chunks)
 
     @pytest.mark.asyncio
     async def test_allowed_stream_led_by_a_non_object_data_line_is_passed_through_verbatim(self):
@@ -3948,7 +3943,6 @@ class TestToolPermissionGuardrailAnthropicMessages:
     ERROR_WITH_CR_LINE_ENDS: Final = f"event: error\rdata: {json.dumps(UPSTREAM_ERROR)}\r\r".encode()
     DENIED_CALLS_ASSEMBLY_CANNOT_READ: Final = {
         "reused-block-index": (*DENIED_CALL[:2], THINKING_AT_THE_SAME_INDEX),
-        "finished-mcp-call": tuple(frame.replace(b'"tool_use"', b'"mcp_tool_use"') for frame in DENIED_CALL),
         "behind-a-form-feed": tuple(
             b'data: {"type": "ping"}\x0c' + frame.split(b"\n", 1)[1] for frame in DENIED_CALL
         ),
@@ -3970,6 +3964,16 @@ class TestToolPermissionGuardrailAnthropicMessages:
         out: Final = await self._drain(self.blocking, chunks)
 
         assert b"Read" not in b"".join(out)
+        assert self._events(out)[-1] == self.UPSTREAM_ERROR
+
+    @pytest.mark.asyncio
+    async def test_finished_mcp_call_reaches_the_client_past_an_upstream_error_as_on_a_healthy_stream(self):
+        mcp_call: Final = tuple(frame.replace(b'"tool_use"', b'"mcp_tool_use"') for frame in self.DENIED_CALL)
+        healthy: Final = [self._sse_chunks("Read")[0], *mcp_call]
+
+        out: Final = await self._drain(self.blocking, self._ended_by_upstream_error(healthy))
+
+        assert self._client_blocks(out) == self._client_blocks(await self._drain(self.blocking, healthy))
         assert self._events(out)[-1] == self.UPSTREAM_ERROR
 
     @pytest.mark.asyncio
@@ -4438,6 +4442,88 @@ _READ_AND_LS_IN_BLOCK_ORDER: Final = _stream(
         )
     )
 )
+def _block_frames(index: int, content_block: dict[str, object], *deltas: dict[str, object]) -> tuple[bytes, ...]:
+    return tuple(
+        _sse_frame(event)
+        for event in (
+            {"type": "content_block_start", "index": index, "content_block": content_block},
+            *({"type": "content_block_delta", "index": index, "delta": delta} for delta in deltas),
+            _block_stop(index),
+        )
+    )
+
+
+_FULL_USAGE: Final = {
+    "input_tokens": 3018,
+    "cache_creation_input_tokens": 0,
+    "cache_read_input_tokens": 2048,
+    "service_tier": "standard",
+    "inference_geo": "us",
+}
+_FULL_MESSAGE_START: Final = _sse_frame(
+    {
+        "type": "message_start",
+        "message": {
+            "id": "msg_01full",
+            "type": "message",
+            "role": "assistant",
+            "model": "claude-sonnet-4-5",
+            "content": [],
+            "stop_reason": None,
+            "stop_sequence": None,
+            "stop_details": None,
+            "container": None,
+            "usage": {**_FULL_USAGE, "output_tokens": 1},
+        },
+    }
+)
+_WEB_SEARCH_BLOCKS: Final = (
+    *_block_frames(
+        1,
+        {"type": "server_tool_use", "id": "srvtoolu_1", "name": "web_search", "input": {}, "caller": {"type": "direct"}},
+        {"type": "input_json_delta", "partial_json": '{"query": "litellm proxy"}'},
+    ),
+    *_block_frames(
+        2,
+        {
+            "type": "web_search_tool_result",
+            "tool_use_id": "srvtoolu_1",
+            "content": [{"type": "web_search_result", "url": "https://docs.litellm.ai", "title": "LiteLLM", "encrypted_content": "Eo8B", "page_age": None}],
+            "caller": {"type": "direct"},
+        },
+    ),
+)
+_FULL_ALLOWED_BLOCKS: Final = (
+    *_block_frames(0, {"type": "redacted_thinking", "data": "EmwKAhgBEgy3va3pzix"}),
+    *_WEB_SEARCH_BLOCKS,
+    *_block_frames(
+        3,
+        {"type": "mcp_tool_use", "id": "mcptoolu_1", "name": "search_docs", "server_name": "docs", "input": {}},
+        {"type": "input_json_delta", "partial_json": '{"q": "proxy"}'},
+    ),
+    *_block_frames(4, {"type": "text", "text": "", "citations": None}, {"type": "text_delta", "text": "Reading it"}),
+    *_block_frames(
+        5,
+        {"type": "tool_use", "id": "tu_5", "name": "Read", "input": {}, "caller": {"type": "direct"}},
+        {"type": "input_json_delta", "partial_json": json.dumps(_READ_A)},
+    ),
+)
+_DENIED_RM_RF_BLOCK: Final = _block_frames(
+    6,
+    {"type": "tool_use", "id": "tu_6", "name": "Bash", "input": {}, "caller": {"type": "direct"}},
+    {"type": "input_json_delta", "partial_json": json.dumps(_RM_RF)},
+)
+_FULL_MESSAGE_END: Final = (
+    _sse_frame(
+        {
+            "type": "message_delta",
+            "delta": {"stop_reason": "tool_use", "stop_sequence": None, "stop_details": None, "container": None},
+            "usage": {**_FULL_USAGE, "output_tokens": 230, "server_tool_use": {"web_search_requests": 1}},
+        }
+    ),
+    _sse_frame({"type": "message_stop"}),
+)
+_OVERLOADED_FRAME: Final = _sse_frame({"type": "error", "error": {"type": "overloaded_error", "message": "Overloaded"}})
 _READ_AND_LS_OUT_OF_BLOCK_ORDER: Final = {
     "interleaved-input-deltas": _stream(
         *(
@@ -4601,6 +4687,11 @@ def _data_line_event(line: str) -> dict[str, object] | None:
     return event if isinstance(event, dict) else None
 
 
+def _client_events(chunks: Sequence[object]) -> list[dict[str, object]]:
+    lines: Final = httpx.Response(200, content=_body(chunks)).iter_lines()
+    return [event for line in lines if (event := _data_line_event(line)) is not None]
+
+
 def _is_tool_use_start(event: dict[str, object]) -> bool:
     block: Final = event.get("content_block")
     return event.get("type") == "content_block_start" and isinstance(block, dict) and block.get("type") == "tool_use"
@@ -4758,7 +4849,7 @@ class TestToolPermissionGuardrailAnthropicStreamShapes:
     @pytest.mark.parametrize(
         "chunks", _SHAPES_WHOSE_CALL_THE_CHECK_DENIES.values(), ids=_SHAPES_WHOSE_CALL_THE_CHECK_DENIES
     )
-    async def test_denied_reply_keeps_the_upstream_message_id_only_when_the_plain_stream_would(
+    async def test_denied_reply_keeps_the_upstream_message_id_whatever_shape_the_call_came_in(
         self, chunks: tuple[bytes, ...]
     ):
         guardrail: Final = self._bash_ls_only("rewrite")
@@ -4767,7 +4858,76 @@ class TestToolPermissionGuardrailAnthropicStreamShapes:
         plain_id: Final = _sdk_message(await self._drain(guardrail, _stream(*_RM_RF_CALL))).id
         shaped_id: Final = _sdk_message(await self._drain(guardrail, chunks)).id
 
-        assert (shaped_id == upstream_id) == (plain_id == upstream_id)
+        assert plain_id == shaped_id == upstream_id
+
+    def _web_search_read_and_bash_ls(self, on_disallowed_action: Literal["block", "rewrite"]) -> ToolPermissionGuardrail:
+        return ToolPermissionGuardrail(
+            guardrail_name=f"anthropic-web-search-read-bash-ls-{on_disallowed_action}",
+            rules=[
+                {"id": "web_search_any", "tool_name": r"^web_search$", "decision": "allow"},
+                {"id": "read_any", "tool_name": r"^Read$", "decision": "allow"},
+                {
+                    "id": "bash_ls_only",
+                    "tool_name": r"^Bash$",
+                    "decision": "allow",
+                    "allowed_param_patterns": {"command": r"^ls$"},
+                },
+            ],
+            default_action="deny",
+            on_disallowed_action=on_disallowed_action,
+        )
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "ending", [_FULL_MESSAGE_END, (_OVERLOADED_FRAME,)], ids=["finished", "ended-by-an-upstream-error"]
+    )
+    async def test_denied_call_becomes_a_text_block_and_every_other_upstream_event_reaches_the_client_as_sent(
+        self, ending: tuple[bytes, ...]
+    ):
+        upstream: Final = (_FULL_MESSAGE_START, *_FULL_ALLOWED_BLOCKS, *_DENIED_RM_RF_BLOCK, *ending)
+
+        out: Final = await self._drain(self._web_search_read_and_bash_ls("rewrite"), upstream)
+
+        delivered: Final = _client_events(out)
+        denial: Final = [event for event in delivered if event.get("index") == 6]
+        assert [event for event in delivered if event.get("index") != 6] == [
+            event for event in _client_events(upstream) if event.get("index") != 6
+        ]
+        assert [event["type"] for event in denial] == ["content_block_start", "content_block_delta", "content_block_stop"]
+        assert denial[0]["content_block"] == {"type": "text", "text": ""}
+        assert _tool_inputs_read_line_by_line(out) == [_READ_A]
+
+    @pytest.mark.asyncio
+    async def test_denied_server_tool_call_drops_its_result_and_the_later_blocks_move_up(self):
+        answer: Final = _block_frames(3, {"type": "text", "text": ""}, {"type": "text_delta", "text": "found it"})
+
+        out: Final = await self._drain(self._bash_ls_only("rewrite"), _stream(*_WEB_SEARCH_BLOCKS, *answer))
+
+        message: Final = _sdk_message(out)
+        assert [block.type for block in message.content] == ["text", "text", "text"]
+        assert message.content[2].text == "found it"
+        assert message.stop_reason == "end_turn"
+        assert b"srvtoolu_1" not in _body(out)
+
+    @pytest.mark.asyncio
+    async def test_denied_call_at_a_skipped_block_index_still_reaches_the_sdk_as_a_reply_it_reads(self):
+        skipped_index: Final = _stream(
+            *(_sse_frame(event) for event in (_tool_start(2, "Bash"), _input_delta(2, json.dumps(_RM_RF)), _block_stop(2)))
+        )
+
+        out: Final = await self._drain(self._bash_ls_only("rewrite"), skipped_index)
+
+        message: Final = _sdk_message(out)
+        assert "Permission denied" in "".join(block.text for block in message.content if isinstance(block, TextBlock))
+        assert message.stop_reason == "end_turn"
+
+    @pytest.mark.asyncio
+    async def test_allowed_stream_an_upstream_error_ended_reaches_the_client_as_sent(self):
+        upstream: Final = (_FULL_MESSAGE_START, *_FULL_ALLOWED_BLOCKS, _OVERLOADED_FRAME)
+
+        out: Final = await self._drain(self._web_search_read_and_bash_ls("block"), upstream)
+
+        assert _body(out) == _body(upstream)
 
     @pytest.mark.asyncio
     async def test_check_denies_a_hosted_call_whose_block_the_next_block_starts_without_a_stop(self):
