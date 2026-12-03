@@ -84,7 +84,7 @@ pub struct Sessions<L, S, C, I> {
     directory: IdentityDirectory<I>,
     clock: C,
     on_logout: Option<Arc<dyn LogoutHook>>,
-    audit: Option<Arc<dyn AuditSink>>,
+    audit: Arc<dyn AuditSink>,
 }
 
 pub(crate) fn random_token() -> SecretValue {
@@ -172,6 +172,7 @@ where
         store: S,
         directory: IdentityDirectory<I>,
         clock: C,
+        audit: Arc<dyn AuditSink>,
     ) -> Sessions<L, S, C, I> {
         Sessions {
             repo,
@@ -179,19 +180,13 @@ where
             directory,
             clock,
             on_logout: None,
-            audit: None,
+            audit,
         }
     }
 
     /// Runs `hook` for the user of every session that ends by logout.
     pub fn with_logout_hook(mut self, hook: Arc<dyn LogoutHook>) -> Sessions<L, S, C, I> {
         self.on_logout = Some(hook);
-        self
-    }
-
-    /// Records every administrator revocation of a session in `audit_log` through `sink`.
-    pub fn with_audit(mut self, sink: Arc<dyn AuditSink>) -> Sessions<L, S, C, I> {
-        self.audit = Some(sink);
         self
     }
 
@@ -494,9 +489,6 @@ where
     /// The `audit_log` row of an administrator ending a session. A failed write is logged: the
     /// session is already gone.
     async fn record_revocation(&self, actor: &Actor, session: &SessionHash, user: UserId) {
-        let Some(sink) = &self.audit else {
-            return;
-        };
         let base = audit_entry(actor, EventId::new(ulid::Ulid::new()));
         let hash: String = session.0.iter().map(|byte| format!("{byte:02x}")).collect();
         let entry = AuditEntry {
@@ -509,7 +501,7 @@ where
             org: None,
             details: serde_json::json!({"user": user.to_string()}),
         };
-        if sink.record(entry).await.is_err() {
+        if self.audit.record(entry).await.is_err() {
             tracing::error!(event = "session_revoke_audit_failed", user = %user);
         }
     }

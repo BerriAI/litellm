@@ -202,6 +202,7 @@ impl Rig {
             RedisSessionStore::new(connect(&redis).await, KeySpace::new(redis.prefix())),
             directory.clone(),
             fx.clock.clone(),
+            Arc::new(litellm_infra_postgres::audit::PgAuditSink::new(&fx.h.pools)),
         );
         let admin = ProviderAdmin::new(
             identity.clone(),
