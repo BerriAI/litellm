@@ -76,7 +76,6 @@ async fn stored_binding(rig: &Rig, team: TeamId) -> BTreeSet<String> {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn a_prompt_is_allowed_only_when_the_key_and_the_team_both_list_it() {
     bounded(async {
         let mut rig = Rig::new("prompt_bind_layers").await;
@@ -99,7 +98,6 @@ async fn a_prompt_is_allowed_only_when_the_key_and_the_team_both_list_it() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn a_key_or_a_team_with_no_binding_may_use_no_prompt() {
     bounded(async {
         let mut rig = Rig::new("prompt_bind_fail_closed").await;
@@ -134,7 +132,6 @@ async fn a_key_or_a_team_with_no_binding_may_use_no_prompt() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn binding_a_key_to_prompts_needs_the_scoped_prompts_license() {
     bounded(async {
         let rig = Rig::new("prompt_bind_key_license").await;
@@ -169,7 +166,6 @@ async fn binding_a_key_to_prompts_needs_the_scoped_prompts_license() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn a_rotated_key_keeps_the_prompts_of_its_predecessor() {
     bounded(async {
         let rig = Rig::new("prompt_bind_rotation").await;
@@ -194,7 +190,6 @@ async fn a_rotated_key_keeps_the_prompts_of_its_predecessor() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn a_key_refuses_prompt_names_that_a_request_could_not_use() {
     bounded(async {
         let rig = Rig::new("prompt_bind_key_names").await;
@@ -224,7 +219,6 @@ async fn a_key_refuses_prompt_names_that_a_request_could_not_use() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn only_an_org_admin_of_the_team_changes_its_binding() {
     bounded(async {
         let rig = Rig::new("prompt_bind_roles").await;
@@ -276,7 +270,6 @@ async fn only_an_org_admin_of_the_team_changes_its_binding() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn a_team_binding_is_gated_by_license_and_only_narrowing_is_free() {
     bounded(async {
         let rig = Rig::new("prompt_bind_team_gate").await;
@@ -311,7 +304,6 @@ async fn a_team_binding_is_gated_by_license_and_only_narrowing_is_free() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn invalid_or_excessive_names_are_refused_and_change_nothing() {
     bounded(async {
         let rig = Rig::new("prompt_bind_team_names").await;
@@ -338,7 +330,6 @@ async fn invalid_or_excessive_names_are_refused_and_change_nothing() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn a_stale_expectation_is_a_conflict_and_the_audit_holds_hashes_only() {
     bounded(async {
         let rig = Rig::new("prompt_bind_team_audit").await;

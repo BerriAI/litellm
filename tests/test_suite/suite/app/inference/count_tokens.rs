@@ -63,7 +63,6 @@ pub(super) fn limited(rpm: u64) -> Setup {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn counts_rpm_only_no_operation() {
     bounded(async {
         let mut rig = Rig::open("ct_rpm", limited(100)).await;
@@ -91,7 +90,6 @@ async fn counts_rpm_only_no_operation() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn estimated_header_for_non_native() {
     bounded(async {
         let mut rig = Rig::open("ct_estimate", limited(100)).await;
@@ -130,7 +128,6 @@ async fn estimated_header_for_non_native() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn a_failed_native_count_is_returned_without_retry_or_fallback() {
     bounded(async {
         let mut rig = Rig::open("ct_fail", limited(100)).await;
@@ -181,7 +178,6 @@ async fn a_failed_native_count_is_returned_without_retry_or_fallback() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn the_litellm_controls_never_reach_the_adapter() {
     bounded(async {
         let mut rig = Rig::open("ct_controls", limited(100)).await;
@@ -202,7 +198,6 @@ async fn the_litellm_controls_never_reach_the_adapter() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn count_tokens_needs_authentication() {
     bounded(async {
         let mut rig = Rig::open("ct_auth", limited(100)).await;
@@ -228,7 +223,6 @@ async fn count_tokens_needs_authentication() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn the_request_rate_limit_applies() {
     bounded(async {
         let mut rig = Rig::open("ct_throttle", limited(1)).await;
@@ -255,7 +249,6 @@ async fn the_request_rate_limit_applies() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn key_models_and_private_groups_gate_counts_like_calls() {
     bounded(async {
         let mut rig = Rig::open(
@@ -293,7 +286,6 @@ async fn key_models_and_private_groups_gate_counts_like_calls() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn malformed_counts_are_refused() {
     bounded(async {
         let mut rig = Rig::open("ct_malformed", limited(100)).await;
@@ -321,7 +313,6 @@ async fn malformed_counts_are_refused() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn a_count_is_a_request_of_its_own_surface() {
     bounded(async {
         let mut rig = Rig::open("ct_metrics", Setup::default()).await;
@@ -360,7 +351,6 @@ async fn a_count_is_a_request_of_its_own_surface() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn a_count_the_upstream_refuses_is_a_failed_request() {
     bounded(async {
         let mut rig = Rig::open("ct_metrics_fail", Setup::default()).await;

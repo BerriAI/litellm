@@ -734,7 +734,6 @@ async fn pending_claim_survives_restart_and_has_no_secret() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn claim_is_issued_at_most_once_and_never_persists_plaintext() {
     bounded(async {
         let fx = fixture("keys_claim_once").await;
@@ -1183,7 +1182,6 @@ async fn lifecycle_transitions_apply_only_when_due() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn issuing_racing_a_team_deletion_never_leaves_a_live_key() {
     bounded(async {
         let fx = fixture("keys_race_team_delete").await;

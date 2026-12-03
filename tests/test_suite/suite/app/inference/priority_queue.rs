@@ -51,7 +51,6 @@ fn once(model: &str) -> serde_json::Value {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn both_class_admission_and_priority_queue_apply_in_that_order() {
     bounded(async {
         let mut rig = Rig::open_queued("inf_queue_order", Setup::default(), limits()).await;
@@ -96,7 +95,6 @@ async fn both_class_admission_and_priority_queue_apply_in_that_order() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn the_user_agent_regex_rule_matches_with_no_request_log() {
     bounded(async {
         let mut rig = Rig::open(

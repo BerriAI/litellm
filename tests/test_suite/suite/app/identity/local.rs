@@ -263,7 +263,6 @@ impl Rig {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn login_issues_session_and_csrf() {
     bounded(async {
         let rig = Rig::new("local_session_csrf").await;
@@ -330,7 +329,6 @@ async fn login_issues_session_and_csrf() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn unknown_user_and_wrong_password_are_indistinguishable() {
     bounded(async {
         let capture = SpanCapture::install();
@@ -364,7 +362,6 @@ async fn unknown_user_and_wrong_password_are_indistinguishable() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn throttle_bans_after_ten_and_survives_restart_of_app_objects() {
     bounded(async {
         let mut rig = Rig::new("local_throttle_ban").await;
@@ -412,7 +409,6 @@ async fn throttle_bans_after_ten_and_survives_restart_of_app_objects() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn failed_logins_wait_for_the_throttle_delay_and_successes_do_not() {
     bounded(async {
         let rig = Rig::new("local_throttle_delay").await;
@@ -450,7 +446,6 @@ async fn failed_logins_wait_for_the_throttle_delay_and_successes_do_not() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn sso_enforced_org_blocks_password_but_not_platform_admin() {
     bounded(async {
         let rig = Rig::new("local_sso_enforced").await;
@@ -496,7 +491,6 @@ async fn sso_enforced_org_blocks_password_but_not_platform_admin() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn session_epoch_bump_invalidates_existing_sessions() {
     bounded(async {
         let rig = Rig::new("local_epoch").await;
@@ -527,7 +521,6 @@ async fn session_epoch_bump_invalidates_existing_sessions() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn password_change_kills_other_sessions_and_reissues_current() {
     bounded(async {
         let rig = Rig::new("local_password_change").await;
@@ -601,7 +594,6 @@ async fn password_change_kills_other_sessions_and_reissues_current() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn idle_and_absolute_timeouts() {
     bounded(async {
         let rig = Rig::new("local_timeouts").await;
@@ -637,7 +629,6 @@ async fn idle_and_absolute_timeouts() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn login_code_exchange_is_single_use() {
     bounded(async {
         let rig = Rig::new("local_login_code").await;
@@ -680,7 +671,6 @@ async fn login_code_exchange_is_single_use() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn bootstrap_sets_initial_password_and_admin_can_log_in() {
     bounded(async {
         let rig = Rig::new("local_bootstrap_login").await;
@@ -718,7 +708,6 @@ async fn bootstrap_sets_initial_password_and_admin_can_log_in() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn weaker_stored_hash_is_upgraded_without_ending_sessions() {
     bounded(async {
         let rig = Rig::new("local_rehash").await;
@@ -769,7 +758,6 @@ fn weak_phc(password: &str) -> String {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn login_ip_allowlist_refuses_other_addresses() {
     bounded(async {
         let rig = Rig::new("local_login_allowlist").await;
@@ -791,7 +779,6 @@ async fn login_ip_allowlist_refuses_other_addresses() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn sessions_can_be_listed_and_revoked_by_their_owner_only() {
     bounded(async {
         let rig = Rig::new("local_session_admin").await;
@@ -837,7 +824,6 @@ async fn sessions_can_be_listed_and_revoked_by_their_owner_only() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn org_admin_reaches_sessions_of_users_inside_the_organization_only() {
     bounded(async {
         let rig = Rig::new("local_session_org_admin").await;
@@ -931,7 +917,6 @@ async fn org_admin_reaches_sessions_of_users_inside_the_organization_only() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn hibp_rejects_breached_password() {
     bounded(async {
         let Some(_) = litellm_test_suite::live::require(
@@ -975,7 +960,6 @@ async fn hibp_rejects_breached_password() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn session_material_never_logged() {
     bounded(async {
         let logs = LogBuf::default();
@@ -1033,7 +1017,6 @@ async fn session_material_never_logged() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn status_change_alone_invalidates_existing_sessions() {
     bounded(async {
         let rig = Rig::new("local_status_only").await;
@@ -1057,7 +1040,6 @@ async fn status_change_alone_invalidates_existing_sessions() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn platform_admin_of_an_sso_enforced_org_is_still_allowlisted_and_throttled() {
     bounded(async {
         let rig = Rig::new("local_admin_controls").await;
@@ -1211,7 +1193,6 @@ async fn flaky_sessions(rig: &Rig) -> (FlakySessions, Arc<StoreSwitches>) {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn a_session_store_outage_is_unavailable_never_unauthenticated() {
     bounded(async {
         let rig = Rig::new("local_store_outage").await;
@@ -1275,7 +1256,6 @@ async fn a_session_store_outage_is_unavailable_never_unauthenticated() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn renewal_trouble_never_ends_a_session_but_a_vanished_one_is_unauthenticated() {
     bounded(async {
         let rig = Rig::new("local_renewal_trouble").await;
@@ -1306,7 +1286,6 @@ async fn renewal_trouble_never_ends_a_session_but_a_vanished_one_is_unauthentica
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn a_disabled_user_is_never_issued_a_session() {
     bounded(async {
         let rig = Rig::new("local_issue_disabled").await;
@@ -1328,7 +1307,6 @@ async fn a_disabled_user_is_never_issued_a_session() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn an_oversized_password_is_refused_without_being_hashed() {
     bounded(async {
         let capture = SpanCapture::install();
@@ -1356,7 +1334,6 @@ async fn an_oversized_password_is_refused_without_being_hashed() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn only_a_session_can_change_a_password() {
     bounded(async {
         let rig = Rig::new("local_change_password_caller").await;
@@ -1384,7 +1361,6 @@ async fn only_a_session_can_change_a_password() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn a_session_subject_read_failure_is_unavailable_and_keeps_the_session() {
     bounded(async {
         let rig = Rig::new("local_subject_outage").await;

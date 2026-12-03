@@ -117,7 +117,6 @@ fn usage_of(item: &SettleItem) -> litellm_domain::usage::Usage {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn unparseable_response_falls_back_to_cost_per_request_estimated() {
     bounded(async {
         let w = world("pt_unparsed").await;
@@ -227,7 +226,6 @@ async fn unparseable_response_falls_back_to_cost_per_request_estimated() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn parser_mismatch_does_not_charge_more_than_declared_max_cost() {
     bounded(async {
         let w = world("pt_capped").await;
@@ -290,7 +288,6 @@ async fn parser_mismatch_does_not_charge_more_than_declared_max_cost() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn error_response_reported_cost_is_adopted() {
     bounded(async {
         let w = world("pt_error_cost").await;
@@ -397,7 +394,6 @@ fn priced_like_the_catalog(w: &World, item: &SettleItem, provider: &str, model: 
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn provider_usage_is_priced_under_the_catalog_and_capped_at_the_declared_maximum() {
     bounded(async {
         let w = world("pt_priced").await;
@@ -486,7 +482,6 @@ async fn provider_usage_is_priced_under_the_catalog_and_capped_at_the_declared_m
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn stream_usage_is_aggregated_and_billed_from_the_final_event() {
     bounded(async {
         let w = world("pt_stream_usage").await;
@@ -518,7 +513,6 @@ async fn stream_usage_is_aggregated_and_billed_from_the_final_event() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn stream_interrupt_settles_partial_evidence() {
     bounded(async {
         let w = world("pt_stream_cut").await;
@@ -634,7 +628,6 @@ async fn jobs(w: &World) -> Vec<Job> {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn provider_batch_create_registers_async_job_with_inherited_owner() {
     bounded(async {
         let BatchWorld { mut w, target, deployment } = batch_world("pt_batch", true).await;
@@ -687,7 +680,6 @@ async fn provider_batch_create_registers_async_job_with_inherited_owner() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn batch_ids_on_other_routes_are_never_registered() {
     bounded(async {
         let BatchWorld { w, target, .. } = batch_world("pt_batch_routes", true).await;
@@ -752,7 +744,6 @@ async fn batch_ids_on_other_routes_are_never_registered() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn batch_response_without_a_batch_is_billed_at_the_declared_bound() {
     bounded(async {
         let BatchWorld { w, target, .. } = batch_world("pt_batch_unregistered", true).await;
@@ -808,7 +799,6 @@ fn enqueued_cap(cap: u64) -> Setup {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn batch_is_admitted_like_the_batches_endpoint_before_it_is_sent() {
     bounded(async {
         let BatchWorld { w, target, .. } =
@@ -865,7 +855,6 @@ async fn batch_is_admitted_like_the_batches_endpoint_before_it_is_sent() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn batch_that_cannot_be_registered_is_refused_before_it_is_sent() {
     bounded(async {
         let BatchWorld { w, target, .. } = batch_world("pt_batch_refused", false).await;
@@ -902,7 +891,6 @@ async fn batch_that_cannot_be_registered_is_refused_before_it_is_sent() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn request_derived_usage_of_an_unkept_or_malformed_request_is_billed_at_the_bound() {
     bounded(async {
         let w = world("pt_request_derived").await;
@@ -962,7 +950,6 @@ async fn request_derived_usage_of_an_unkept_or_malformed_request_is_billed_at_th
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn batch_token_estimate_is_the_request_body_size_in_bytes() {
     bounded(async {
         let body = json!({"requests": [], "pad": "x".repeat(200)}).to_string();
@@ -1004,7 +991,6 @@ async fn batch_token_estimate_is_the_request_body_size_in_bytes() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn anthropic_request_is_bounded_by_its_own_size_and_max_tokens() {
     use litellm_domain::limits::{Budget, BudgetPeriod};
     use litellm_domain::money::Money;
@@ -1185,7 +1171,6 @@ fn catalog_price(w: &World, item: &SettleItem, usage: &litellm_domain::usage::Us
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn a_provider_margin_prices_the_passthrough_bound_and_settlement() {
     bounded(async {
         let (w, target) = anthropic_endpoint("pt_margin").await;
@@ -1230,7 +1215,6 @@ async fn a_provider_margin_prices_the_passthrough_bound_and_settlement() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn a_margin_that_starts_after_admission_does_not_price_the_passthrough_settlement() {
     bounded(async {
         let (w, target) = anthropic_endpoint("pt_window_boundary").await;

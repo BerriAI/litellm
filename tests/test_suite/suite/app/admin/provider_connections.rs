@@ -345,7 +345,6 @@ async fn rows(rig: &Rig) -> i64 {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn start_poll_connected_flow_against_a_local_fake_device_endpoint() {
     bounded(async {
         let rig = rig("pc_flow").await;
@@ -384,7 +383,6 @@ async fn start_poll_connected_flow_against_a_local_fake_device_endpoint() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn poll_states_cover_the_documented_set() {
     bounded(async {
         let rig = rig("pc_states").await;
@@ -434,7 +432,6 @@ async fn poll_states_cover_the_documented_set() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn flow_handle_is_bound_to_user_credential_and_host_and_expires() {
     bounded(async {
         let rig = rig("pc_handle").await;
@@ -498,7 +495,6 @@ async fn flow_handle_is_bound_to_user_credential_and_host_and_expires() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn delete_invalidates_cache_then_row_and_is_idempotent() {
     bounded(async {
         let rig = rig("pc_delete").await;
@@ -530,7 +526,6 @@ async fn delete_invalidates_cache_then_row_and_is_idempotent() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn token_never_returned_or_logged() {
     bounded(async {
         let rig = rig("pc_secret").await;
@@ -562,7 +557,6 @@ async fn token_never_returned_or_logged() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn only_credentials_marked_per_user_oauth_can_be_connected() {
     bounded(async {
         let rig = rig("pc_marked").await;
@@ -594,7 +588,6 @@ async fn only_credentials_marked_per_user_oauth_can_be_connected() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn other_users_connections_are_hidden() {
     bounded(async {
         let rig = rig("pc_hidden").await;
@@ -654,7 +647,6 @@ async fn other_users_connections_are_hidden() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn a_stale_kek_while_sealing_a_flow_handle_is_kek_rotating() {
     bounded(async {
         let rig = rig("pc_stale_kek").await;

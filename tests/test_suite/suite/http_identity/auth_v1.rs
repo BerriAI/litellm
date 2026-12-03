@@ -109,7 +109,6 @@ async fn oidc_round_trip(
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn local_login_sets_secure_cookies_and_csrf() {
     bounded(async {
         let base = Base::new("http_local_cookies").await;
@@ -188,7 +187,6 @@ async fn local_login_sets_secure_cookies_and_csrf() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn local_login_code_is_exchanged_once_for_the_session() {
     bounded(async {
         let base = Base::new("http_local_exchange").await;
@@ -235,7 +233,6 @@ async fn local_login_code_is_exchanged_once_for_the_session() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn xff_from_trusted_proxy_drives_throttle_key() {
     bounded(async {
         let base = Base::new("http_xff_throttle").await;
@@ -317,7 +314,6 @@ async fn xff_from_trusted_proxy_drives_throttle_key() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn oidc_callback_never_redirects_off_origin() {
     bounded(async {
         let base = Base::new("http_oidc_return").await;
@@ -366,7 +362,6 @@ async fn oidc_callback_never_redirects_off_origin() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn a_login_that_names_no_path_ends_at_the_configured_default() {
     bounded(async {
         let base = Base::new("http_oidc_default_return").await;
@@ -391,7 +386,6 @@ async fn a_login_that_names_no_path_ends_at_the_configured_default() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn oidc_callback_without_the_binding_of_this_browser_ends_at_the_login_page() {
     bounded(async {
         let base = Base::new("http_oidc_binding").await;
@@ -447,7 +441,6 @@ async fn oidc_callback_without_the_binding_of_this_browser_ends_at_the_login_pag
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn providers_lists_the_licensed_platform_providers_only() {
     bounded(async {
         let base = Base::new("http_providers").await;
@@ -494,7 +487,6 @@ async fn providers_lists_the_licensed_platform_providers_only() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn saml_acs_body_limit() {
     bounded(async {
         let base = Base::new("http_saml_body").await;
@@ -532,7 +524,6 @@ async fn saml_acs_body_limit() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn saml_routes_need_the_license_and_use_the_per_provider_acs() {
     bounded(async {
         let base = Base::new("http_saml_license").await;
@@ -678,7 +669,6 @@ async fn saml_routes_need_the_license_and_use_the_per_provider_acs() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn logout_clears_cookies_and_session() {
     bounded(async {
         let base = Base::new("http_logout").await;
@@ -743,7 +733,6 @@ async fn logout_clears_cookies_and_session() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-#[serial_test::serial(pg_heavy)]
 async fn oidc_and_saml_full_browser_flows() {
     use litellm_test_suite::browser::{Browser, saml_post_form};
     use litellm_test_suite::keycloak::{KeycloakAdmin, OidcClientSpec, SamlClientSpec, UserSpec};

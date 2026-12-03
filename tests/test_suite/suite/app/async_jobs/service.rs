@@ -17,7 +17,6 @@ fn is_not_found(error: &AppError) -> bool {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn create_hands_off_after_the_commit_and_seals_the_provider_reference() {
     bounded(async {
         let w = world("jobs_create").await;
@@ -49,7 +48,6 @@ async fn create_hands_off_after_the_commit_and_seals_the_provider_reference() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn submit_timeout_is_unknown_and_never_retried() {
     bounded(async {
         let w = world("jobs_submit_timeout").await;
@@ -84,7 +82,6 @@ async fn submit_timeout_is_unknown_and_never_retried() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn a_refusal_the_provider_does_not_bill_settles_proven_zero() {
     bounded(async {
         let w = world("jobs_submit_refused").await;
@@ -110,7 +107,6 @@ async fn a_refusal_the_provider_does_not_bill_settles_proven_zero() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn a_deployment_outside_the_group_is_refused_before_anything_is_reserved() {
     bounded(async {
         let w = world("jobs_foreign_deployment").await;
@@ -147,7 +143,6 @@ async fn a_deployment_outside_the_group_is_refused_before_anything_is_reserved()
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn cancel_is_idempotent_and_does_not_wait_for_provider() {
     bounded(async {
         let w = world("jobs_cancel_idempotent").await;
@@ -190,7 +185,6 @@ async fn cancel_is_idempotent_and_does_not_wait_for_provider() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn cancel_on_terminal_job_is_409_job_not_cancellable() {
     bounded(async {
         let w = world("jobs_cancel_terminal").await;
@@ -234,7 +228,6 @@ async fn cancel_on_terminal_job_is_409_job_not_cancellable() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn get_seeing_terminal_only_wakes_the_poller() {
     bounded(async {
         let w = world("jobs_get_wakes").await;
@@ -266,7 +259,6 @@ async fn get_seeing_terminal_only_wakes_the_poller() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn webhook_only_wakes_never_settles() {
     bounded(async {
         let w = world("jobs_webhook").await;
@@ -292,7 +284,6 @@ async fn webhook_only_wakes_never_settles() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn job_visibility_follows_resource_rule() {
     bounded(async {
         let mut w = world("jobs_visibility").await;
@@ -329,7 +320,6 @@ async fn job_visibility_follows_resource_rule() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn every_job_entry_point_enforces_ownership() {
     bounded(async {
         let mut w = world("jobs_ownership_table").await;
@@ -410,7 +400,6 @@ async fn every_job_entry_point_enforces_ownership() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn provider_job_ref_never_in_debug_or_logs() {
     bounded(async {
         let w = world("jobs_ref_secrecy").await;
@@ -451,7 +440,6 @@ async fn provider_job_ref_never_in_debug_or_logs() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn a_job_on_a_covered_deployment_is_admitted_metered_only() {
     crate::support::bounded(async {
         let mut w = world("job_covered").await;

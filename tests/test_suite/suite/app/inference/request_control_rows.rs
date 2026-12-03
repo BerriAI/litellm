@@ -331,7 +331,6 @@ const REJECTED: &[(&str, &str)] = &[
 ];
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn legacy_name_with_a_successor_is_refused_naming_it_before_any_upstream_call() {
     bounded(async {
         let (rig, _) = world("rows_successor").await;
@@ -358,7 +357,6 @@ async fn legacy_name_with_a_successor_is_refused_naming_it_before_any_upstream_c
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn legacy_name_without_a_successor_is_refused_as_rejected_before_any_upstream_call() {
     bounded(async {
         let (rig, _) = world("rows_rejected").await;
@@ -383,7 +381,6 @@ async fn legacy_name_without_a_successor_is_refused_as_rejected_before_any_upstr
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn reserved_gateway_metadata_keys_are_refused_in_the_metadata_container() {
     bounded(async {
         let (rig, _) = world("rows_reserved_metadata").await;
@@ -412,7 +409,6 @@ async fn reserved_gateway_metadata_keys_are_refused_in_the_metadata_container() 
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn narrow_controls_refuse_a_wider_value_than_the_group_configures() {
     bounded(async {
         let (rig, _) = world("rows_narrow").await;
@@ -437,7 +433,6 @@ async fn narrow_controls_refuse_a_wider_value_than_the_group_configures() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn group_opt_controls_are_refused_while_the_group_has_not_opted_in() {
     bounded(async {
         let (rig, _) = world("rows_group_opt").await;
@@ -494,7 +489,6 @@ async fn group_opt_controls_are_refused_while_the_group_has_not_opted_in() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn capability_controls_are_refused_without_the_grant() {
     bounded(async {
         let (rig, deployment) = world("rows_capability").await;
@@ -528,7 +522,6 @@ async fn capability_controls_are_refused_without_the_grant() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn a_header_and_the_body_with_different_values_conflict_per_row() {
     bounded(async {
         let (rig, _) = world("rows_conflict").await;
@@ -589,7 +582,6 @@ async fn a_header_and_the_body_with_different_values_conflict_per_row() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn open_controls_are_accepted_and_the_litellm_object_never_reaches_the_provider() {
     bounded(async {
         // Request tags stay under tag trust (design §6.1): the key may use the tags the call names,
@@ -659,7 +651,6 @@ fn at_root(name: &str) -> Value {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn legacy_root_body_field_is_refused_naming_its_successor_or_as_rejected() {
     bounded(async {
         let (rig, _) = world("rows_root_fields").await;

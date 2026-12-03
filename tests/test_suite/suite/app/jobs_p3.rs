@@ -219,7 +219,6 @@ fn the_periods_are_the_design_defaults() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn discovery_writes_discovered_models() {
     bounded(async {
         let mut rig = Rig::open("jobs_p3_discovery", Setup::default()).await;
@@ -319,7 +318,6 @@ fn what_an_upstream_lists_is_checked_before_it_is_stored() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn untrusted_names_never_reach_the_store() {
     bounded(async {
         let mut rig = Rig::open("jobs_p3_untrusted", Setup::default()).await;
@@ -368,7 +366,6 @@ async fn insert_credential(rig: &Rig, owner: Option<OrgId>, name: &str) -> Crede
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn one_list_call_serves_the_deployments_that_share_a_source() {
     bounded(async {
         let mut rig = Rig::open("jobs_p3_dedupe", Setup::default()).await;
@@ -417,7 +414,6 @@ async fn one_list_call_serves_the_deployments_that_share_a_source() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn discovered_models_do_not_bypass_the_group_rules_or_ownership() {
     bounded(async {
         let mut rig = Rig::open("jobs_p3_access", Setup::default()).await;
@@ -477,7 +473,6 @@ async fn discovered_models_do_not_bypass_the_group_rules_or_ownership() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn a_source_that_fails_does_not_stop_the_others_and_fails_the_run() {
     bounded(async {
         let mut rig = Rig::open("jobs_p3_partial", Setup::default()).await;
@@ -503,7 +498,6 @@ async fn a_source_that_fails_does_not_stop_the_others_and_fails_the_run() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn a_deposed_leader_stores_nothing() {
     bounded(async {
         let mut rig = Rig::open("jobs_p3_fenced", Setup::default()).await;
@@ -528,7 +522,6 @@ async fn a_deposed_leader_stores_nothing() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn exact_groups_and_catalog_only_groups_are_not_listed() {
     bounded(async {
         let mut rig = Rig::open("jobs_p3_scope", Setup::default()).await;
@@ -791,7 +784,6 @@ fn answer(counts: Option<(u64, u64)>) -> Behavior {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn probe_bills_system_team() {
     bounded(async {
         let world = probe_world("jobs_p3_probe_bills", Some(30), answer(Some((4, 1)))).await;
@@ -863,7 +855,6 @@ async fn probe_bills_system_team() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn only_cooling_deployments_of_groups_that_ask_are_probed_once_per_interval() {
     bounded(async {
         let world = probe_world(
@@ -923,7 +914,6 @@ async fn only_cooling_deployments_of_groups_that_ask_are_probed_once_per_interva
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn a_failed_probe_keeps_the_deployment_cooling_and_settles_like_any_call() {
     bounded(async {
         let world = probe_world(
@@ -961,7 +951,6 @@ async fn a_failed_probe_keeps_the_deployment_cooling_and_settles_like_any_call()
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn probes_of_a_failing_upstream_leave_no_uncertain_backlog() {
     bounded(async {
         let world = probe_world(
@@ -1001,7 +990,6 @@ async fn probes_of_a_failing_upstream_leave_no_uncertain_backlog() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn a_probe_whose_operation_cannot_be_settled_is_not_repeated() {
     bounded(async {
         let world = probe_world(
@@ -1104,7 +1092,6 @@ impl HealthStore for NoProbeRight {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn a_probe_right_that_cannot_be_taken_leaves_no_dispatched_operation() {
     bounded(async {
         let world = probe_world("jobs_p3_probe_right", Some(30), answer(Some((4, 1)))).await;
@@ -1394,7 +1381,6 @@ impl BillingRepo for LedgerDown {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn a_probe_that_never_left_settles_as_proven_zero() {
     bounded(async {
         let world = probe_world("jobs_p3_probe_unsent", Some(30), answer(Some((4, 1)))).await;
@@ -1428,7 +1414,6 @@ async fn a_probe_that_never_left_settles_as_proven_zero() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn a_probe_that_cannot_be_prepared_is_not_sent_holds_no_right_and_waits_an_interval() {
     bounded(async {
         let world = probe_world("jobs_p3_probe_unbilled", Some(30), answer(Some((4, 1)))).await;
@@ -1477,7 +1462,6 @@ impl SystemTeamRepo for Bogus {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn a_failing_admission_sends_nothing_reports_nothing_and_holds_no_right() {
     bounded(async {
         let world = probe_world("jobs_p3_probe_admit", Some(30), answer(Some((4, 1)))).await;
@@ -1501,7 +1485,6 @@ async fn a_failing_admission_sends_nothing_reports_nothing_and_holds_no_right() 
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn a_provider_without_chat_is_probed_with_an_embedding() {
     bounded(async {
         let world = probe_world(
@@ -1617,7 +1600,6 @@ fn rate_limited() -> litellm_app::router::health::Outcome {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn manual_check_creates_an_operation_billed_to_the_system_team() {
     bounded(async {
         let world = probe_world("jobs_p3_manual_bills", None, answer(Some((4, 1)))).await;
@@ -1648,7 +1630,6 @@ async fn manual_check_creates_an_operation_billed_to_the_system_team() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn probe_and_circuit_transitions_write_rows_best_effort() {
     bounded(async {
         let world = probe_world("jobs_p3_rows", Some(30), answer(Some((4, 1)))).await;
@@ -1683,7 +1664,6 @@ async fn probe_and_circuit_transitions_write_rows_best_effort() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn write_failure_does_not_change_breaker_state_or_probe_result() {
     bounded(async {
         let world = probe_world("jobs_p3_rows_refused", Some(30), answer(Some((4, 1)))).await;
@@ -1754,7 +1734,6 @@ async fn probed_with_margin(
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn a_margin_prices_the_probe_bound_and_settlement() {
     bounded(async {
         let (cost, bound) =
@@ -1766,7 +1745,6 @@ async fn a_margin_prices_the_probe_bound_and_settlement() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn a_probe_settles_at_the_instant_it_was_priced_by_the_clock_not_the_ledgers_event_time() {
     bounded(async {
         // The world's clock runs an hour ahead of the ledger's: the margin starts between the

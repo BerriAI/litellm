@@ -954,7 +954,6 @@ fn degraded_limiter_enforces_and_compensates_priority_classes() {
 /// unreachable is logged and keeps the last snapshot; at shutdown the alert writes still in
 /// flight are completed.
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn backlog_failures_are_logged_and_alerts_retried() {
     bounded(async {
         let l = Ledger::open("app_admission_backlog_failures", 2).await;
@@ -1131,7 +1130,6 @@ fn shared_group_setup(licensed: bool) -> e2e::Setup {
 /// per hour and group; with it the share is enforced as before (`e2e::
 /// ptu_and_priority_shares_are_enforced_by_admission` has the same data).
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn d_p4_unlicensed_priority_reservation_falls_back_to_fair_share() {
     bounded(async {
         let feature = FeatureId::PriorityReservation;
@@ -1236,7 +1234,6 @@ fn rate_limited(failure: AdmissionFailure) -> RateLimitRejection {
 /// on the server's own scope, and no token anywhere; the server's cap rejects on the server's
 /// scope and the rejection leaves the principal's counters as the held call left them.
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn tool_call_checks_principal_and_server_rpm_and_concurrency_without_tpm() {
     bounded(async {
         let s = e2e::Stack::open("adm_tool_limits", tool_limits_setup(Some(2), Some(1))).await;
@@ -1288,7 +1285,6 @@ async fn tool_call_checks_principal_and_server_rpm_and_concurrency_without_tpm()
 /// one Redis share its permits, the third concurrent call is refused by whichever asks, and a
 /// permit given back is taken by the other instance.
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn server_concurrency_cap_is_global_across_two_admission_instances() {
     bounded(async {
         let s = e2e::Stack::open("adm_tool_global_cap", tool_limits_setup(None, Some(2))).await;
@@ -1331,7 +1327,6 @@ async fn server_concurrency_cap_is_global_across_two_admission_instances() {
 /// §8.2: with Redis gone a permit is always refused, and a rate limit without a permit follows
 /// `fail_open`: refused when closed, judged on this instance's counters when open.
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn tool_call_fails_closed_when_redis_is_down() {
     bounded(async {
         let permit = e2e::Stack::open(
@@ -1385,7 +1380,6 @@ async fn tool_call_fails_closed_when_redis_is_down() {
 /// §8.10.16: a priced call reserves its bound in one admission transaction, on the team's and the
 /// key's budgets.
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn priced_call_reserves_in_one_pg_transaction_across_principal_budgets() {
     bounded(async {
         let s = e2e::Stack::open(
@@ -1456,7 +1450,6 @@ async fn reserved_by_resource(s: &e2e::Stack) -> Vec<(String, Option<String>, De
 /// A budget on `(mcp_server, id)` is counted by the tool calls of that server (P2 ledger contract,
 /// design §8.10.8): the second call that would pass the hard limit is refused with a 402.
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn hard_budget_by_mcp_server_denies_402() {
     bounded(async {
         let mut s = e2e::Stack::open("adm_tool_server_budget", e2e::Setup::default()).await;
@@ -1507,7 +1500,6 @@ async fn hard_budget_by_mcp_server_denies_402() {
 /// The budget of one server never counts the calls of another: a reservation on a second server
 /// takes nothing from the first server's account and is not held to its limit.
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn a_server_budget_reserves_only_its_own_servers_calls() {
     bounded(async {
         let mut s = e2e::Stack::open("adm_tool_server_budget_cross", e2e::Setup::default()).await;
@@ -1583,7 +1575,6 @@ async fn a_server_budget_reserves_only_its_own_servers_calls() {
 /// §8.10.8 step 5: a call with no price and no hard budget never reaches PostgreSQL, so it is
 /// admitted while the database is down. A priced call is not.
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn unpriced_call_without_budget_skips_pg() {
     bounded(async {
         let s = e2e::Stack::open("adm_tool_skip_pg", e2e::Setup::default()).await;
@@ -1626,7 +1617,6 @@ async fn unpriced_call_without_budget_skips_pg() {
 /// An unpriced call under a hard budget is still admitted in the ledger: its zero-bound operation
 /// is what makes the budget judge it.
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn unpriced_call_under_a_hard_budget_is_admitted_in_the_ledger() {
     bounded(async {
         let s = e2e::Stack::open(
@@ -1657,7 +1647,6 @@ async fn unpriced_call_under_a_hard_budget_is_admitted_in_the_ledger() {
 /// shape that creates no operation, a priced call without its operation, and an operation that is
 /// not a price contract on the call's tool.
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn contradicting_tool_plans_are_invalid() {
     bounded(async {
         let s = e2e::Stack::open("adm_tool_bad_plan", tool_limits_setup(None, Some(1))).await;
@@ -1691,7 +1680,6 @@ async fn contradicting_tool_plans_are_invalid() {
 /// tool error, a guardrail abort during the call, and a timeout or a downstream cancel whose
 /// usage is unknown. A zero settlement of a dispatched call is refused.
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn tool_price_settles_authoritative_for_every_dispatched_outcome() {
     bounded(async {
         let s = e2e::Stack::open("adm_tool_outcomes", e2e::Setup::default()).await;
@@ -1760,7 +1748,6 @@ async fn tool_price_settles_authoritative_for_every_dispatched_outcome() {
 /// §8.10.8 step 6: a call refused before dispatch settles `ProvenZero` at zero, its reservation
 /// released and its budget untouched.
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn pre_dispatch_failure_settles_proven_zero() {
     bounded(async {
         let s = e2e::Stack::open(
@@ -1810,7 +1797,6 @@ async fn pre_dispatch_failure_settles_proven_zero() {
 /// §8.10.16: a gateway that dies after dispatch leaves a price-contract operation that recovery
 /// settles at its price, `Authoritative`, instead of making it uncertain.
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn crash_after_dispatch_settles_price_contract_without_uncertain() {
     bounded(async {
         let s = e2e::Stack::open("adm_tool_crash", e2e::Setup::default()).await;
@@ -1841,7 +1827,6 @@ async fn crash_after_dispatch_settles_price_contract_without_uncertain() {
 /// caller asks for: an unknown server, another organization's private one and a disabled one are
 /// `Forbidden`, and so is a key that holds no `mcp` scope. Nothing is counted for any of them.
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn tool_call_needs_the_mcp_scope_and_a_server_the_caller_may_run() {
     bounded(async {
         let s = e2e::Stack::open("adm_tool_forbidden", tool_limits_setup(None, Some(1))).await;

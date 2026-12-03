@@ -76,7 +76,8 @@ not a pass.
 
 ## PostgreSQL connection budget
 
-The shared server has the default `max_connections = 100` and other projects use it. Rules:
+The shared server needs `max_connections = 200` (Homebrew `postgresql.conf`, restart required);
+other projects use it too. Rules:
 
 - `TestDb::pool()` uses `max_connections = 2`.
 - Test `PgPools` always use `litellm_test_suite::pg::test_pool_sizes()`, which returns a
@@ -85,7 +86,11 @@ The shared server has the default `max_connections = 100` and other projects use
   `[postgres.pools]` values.
 - These groups run mutually exclusive via `#[serial_test::serial(pg_heavy)]`: `server::*`,
   `app::config_reload::*`, `app::scheduler::*`, `app::kek_rotation::*`, `app::dek_shred::*`,
-  `app::catalog_refresh::*`, `infra_postgres::jobs::*`. All other PG tests run in parallel.
+  `app::catalog_refresh::*`, `infra_postgres::jobs::*`, `infra_postgres::billing::concurrency::*`,
+  `app::billing::{recovery,crash}::*`, `app::jobs_p2::*`, `app::admission::e2e::*`, `bench*`, and
+  every case that starts child processes (a `litellm-server`, a drill probe, the sandbox runner
+  harness, `node`/`npm` or vitest). All other PG tests run in parallel: at the default thread
+  count (one per CPU) and about 8 to 10 connections per test they stay inside the 200 budget.
 - On `too many clients`, rerun with `RUST_TEST_THREADS=4`.
 
 ## Server subprocess tests

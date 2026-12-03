@@ -186,7 +186,6 @@ fn token_query(link: &str) -> String {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn legacy_field_names_round_trip() {
     bounded(async {
         let rig = Rig::new("http_onboarding_legacy").await;
@@ -232,7 +231,6 @@ async fn legacy_field_names_round_trip() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn bad_requests_get_fixed_error_codes() {
     bounded(async {
         let rig = Rig::new("http_onboarding_errors").await;
@@ -281,7 +279,6 @@ async fn bad_requests_get_fixed_error_codes() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn a_source_presenting_bad_tokens_is_throttled() {
     bounded(async {
         let rig = Rig::new("http_onboarding_throttle").await;

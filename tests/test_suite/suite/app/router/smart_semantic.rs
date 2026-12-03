@@ -471,7 +471,6 @@ fn job(rig: &Rig) -> Job {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn query_embedding_is_attached_and_billed_to_the_caller() {
     bounded(async {
         let rig = stocked("smart_semantic_query", Setup::default()).await;
@@ -540,7 +539,6 @@ async fn query_embedding_is_attached_and_billed_to_the_caller() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn classifier_budget_denial_routes_to_default_and_never_fails_the_parent() {
     bounded(async {
         let rig = stocked(
@@ -612,7 +610,6 @@ async fn classifier_budget_denial_routes_to_default_and_never_fails_the_parent()
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn utterance_embedding_is_billed_to_the_owner_system_team() {
     bounded(async {
         let mut rig = stocked("smart_semantic_job_billing", Setup::default()).await;
@@ -679,7 +676,6 @@ async fn utterance_embedding_is_billed_to_the_owner_system_team() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn embeddings_job_runs_only_on_the_leader() {
     bounded(async {
         let mut rig = stocked("smart_semantic_job_leader", Setup::default()).await;
@@ -727,7 +723,6 @@ async fn embeddings_job_runs_only_on_the_leader() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn a_profile_that_cannot_be_embedded_does_not_stop_the_others() {
     bounded(async {
         let mut rig = stocked("smart_semantic_job_isolation", Setup::default()).await;

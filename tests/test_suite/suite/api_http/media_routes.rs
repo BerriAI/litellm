@@ -65,7 +65,6 @@ fn wav() -> Vec<u8> {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn speech_route_answers_with_the_audio_bytes_and_their_media_type() {
     bounded(async {
         let (site, app) = media_site("media_http_speech", &[("sp", TTS)]).await;
@@ -86,7 +85,6 @@ async fn speech_route_answers_with_the_audio_bytes_and_their_media_type() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn json_routes_serve_each_family_under_every_path() {
     bounded(async {
         let (site, app) = media_site(
@@ -167,7 +165,6 @@ async fn json_routes_serve_each_family_under_every_path() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn multipart_routes_authenticate_before_the_upload_is_read() {
     bounded(async {
         let (site, app) = media_site(
@@ -269,7 +266,6 @@ async fn multipart_routes_authenticate_before_the_upload_is_read() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn ocr_route_takes_an_inline_document_and_refuses_a_stored_file() {
     bounded(async {
         let (site, app) = media_site("media_http_ocr", &[("ocr", OCR_MODEL)]).await;
@@ -295,7 +291,6 @@ async fn ocr_route_takes_an_inline_document_and_refuses_a_stored_file() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn an_ocr_document_is_fetched_for_the_callers_organization_only() {
     use litellm_ports::media::{DocumentFetcher, FetchScope};
     bounded(async {
@@ -330,7 +325,6 @@ async fn an_ocr_document_is_fetched_for_the_callers_organization_only() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn deployment_image_edit_and_variation_routes_take_the_model_from_the_path() {
     bounded(async {
         let (site, app) = media_site("media_http_deployment_images", &[("img", IMAGE_MODEL)]).await;

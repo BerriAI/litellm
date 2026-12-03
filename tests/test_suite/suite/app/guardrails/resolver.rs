@@ -966,7 +966,6 @@ async fn an_instance_of_an_unregistered_driver_refuses_the_request() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn enforced_global_instance_refuses_an_unconsented_org_and_mounts_for_a_consenting_one() {
     bounded(async {
         let mut w = GuardrailWorld::new("gr_resolver_enforced_consent").await;
@@ -994,7 +993,6 @@ async fn enforced_global_instance_refuses_an_unconsented_org_and_mounts_for_a_co
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn team_and_key_controls_come_from_the_snapshot_and_remove_only_default_on_members() {
     bounded(async {
         let mut w = GuardrailWorld::new("gr_resolver_stored_controls").await;

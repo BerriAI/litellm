@@ -236,7 +236,6 @@ fn code(body: &Value) -> &str {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn platform_channel_is_platform_admin_only() {
     bounded(async {
         let s = Site::open("alerting_api_channels").await;
@@ -287,7 +286,6 @@ async fn platform_channel_is_platform_admin_only() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn org_admin_routes_only_own_scope_and_cannot_touch_platform_types() {
     bounded(async {
         let s = Site::open("alerting_api_routes").await;
@@ -339,7 +337,6 @@ async fn org_admin_routes_only_own_scope_and_cannot_touch_platform_types() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn silence_roundtrip_and_expiry() {
     bounded(async {
         let s = Site::open("alerting_api_silences").await;
@@ -391,7 +388,6 @@ async fn silence_roundtrip_and_expiry() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn alert_history_joins_state_and_deliveries_without_bodies() {
     bounded(async {
         let s = Site::open("alerting_api_history").await;
@@ -436,7 +432,6 @@ async fn alert_history_joins_state_and_deliveries_without_bodies() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn detector_patch_validates_ranges_and_scopes_org_budget_thresholds() {
     bounded(async {
         let s = Site::open("alerting_api_detectors").await;
@@ -525,7 +520,6 @@ async fn detector_patch_validates_ranges_and_scopes_org_budget_thresholds() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn channel_test_endpoint_is_redacted_and_rate_limited() {
     bounded(async {
         let s = Site::open("alerting_api_test_channel").await;
@@ -564,7 +558,6 @@ async fn channel_test_endpoint_is_redacted_and_rate_limited() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn secrets_never_appear_in_responses_or_audit_rows() {
     bounded(async {
         let s = Site::open("alerting_api_no_secrets").await;
@@ -607,7 +600,6 @@ async fn secrets_never_appear_in_responses_or_audit_rows() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn gated_channels_return_license_required_for_new_config() {
     bounded(async {
         let s = Site::open("alerting_api_license").await;
@@ -648,7 +640,6 @@ async fn gated_channels_return_license_required_for_new_config() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn event_email_settings_reset_restores_defaults() {
     bounded(async {
         let s = Site::open("alerting_api_email_events").await;
@@ -697,7 +688,6 @@ async fn event_email_settings_reset_restores_defaults() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn channel_patch_revalidates_and_stays_in_its_owner_scope() {
     bounded(async {
         let s = Site::open("alerting_api_patch").await;
@@ -749,7 +739,6 @@ async fn channel_patch_revalidates_and_stays_in_its_owner_scope() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn management_authentication_takes_keys_and_sessions_with_the_csrf_rule() {
     bounded(async {
         let s = Site::open("alerting_api_session_rules").await;
@@ -774,7 +763,6 @@ async fn management_authentication_takes_keys_and_sessions_with_the_csrf_rule() 
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn channel_listing_and_removal_stay_available_when_the_license_lapses() {
     bounded(async {
         let s = Site::open("alerting_api_lapsed_listing").await;
@@ -826,7 +814,6 @@ async fn channel_listing_and_removal_stay_available_when_the_license_lapses() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn email_event_template_needs_the_branding_license_and_switching_does_not() {
     bounded(async {
         let s = Site::open("alerting_api_email_branding").await;

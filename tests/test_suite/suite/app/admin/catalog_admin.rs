@@ -126,7 +126,6 @@ fn refresh_failed(failure: &AdminFailure) -> bool {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn activate_and_rollback_bump_global_revision_and_snapshot_follows() {
     bounded(async {
         let env = env("catalog_admin_activate").await;
@@ -344,7 +343,6 @@ async fn platform_only() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn refresh_url_goes_through_url_policy() {
     bounded(async {
         let env = env("catalog_admin_refresh_policy").await;
@@ -395,7 +393,6 @@ async fn refresh_url_goes_through_url_policy() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn refresh_failure_keeps_the_active_version() {
     bounded(async {
         let env = env("catalog_admin_refresh_failure").await;

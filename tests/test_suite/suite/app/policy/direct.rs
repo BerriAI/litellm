@@ -29,7 +29,6 @@ async fn publish(pool: &PgPool, org: OrgId) {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn direct_policies_reach_the_principal_once_each_in_layer_order() {
     bounded(async {
         let mut rig = Rig::new("pol_direct_principal").await;
@@ -83,7 +82,6 @@ async fn direct_policies_reach_the_principal_once_each_in_layer_order() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn attaching_policies_to_a_key_needs_the_scoped_policies_license() {
     bounded(async {
         let rig = Rig::new("pol_direct_key_license").await;
@@ -159,7 +157,6 @@ async fn attaching_policies_to_a_key_needs_the_scoped_policies_license() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn a_key_refuses_policy_names_a_request_could_not_carry() {
     bounded(async {
         let rig = Rig::new("pol_direct_key_names").await;

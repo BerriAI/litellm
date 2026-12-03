@@ -290,7 +290,6 @@ fn alice() -> FakeUser {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn oidc_end_to_end_platform_jit() {
     bounded(async {
         let s = SsoRig::new("sso_end_to_end").await;
@@ -328,7 +327,6 @@ async fn oidc_end_to_end_platform_jit() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn state_replay_is_rejected() {
     bounded(async {
         let s = SsoRig::new("sso_state_replay").await;
@@ -361,7 +359,6 @@ async fn state_replay_is_rejected() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn a_callback_from_another_browser_does_not_sign_in() {
     bounded(async {
         let s = SsoRig::new("sso_login_csrf").await;
@@ -396,7 +393,6 @@ fn victim_with(attacker: &OidcStarted, victim: &OidcStarted) -> OidcStarted {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn bad_id_tokens_end_the_login_with_the_failed_check() {
     bounded(async {
         let s = SsoRig::new("sso_bad_tokens").await;
@@ -437,7 +433,6 @@ async fn bad_id_tokens_end_the_login_with_the_failed_check() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn a_failed_exchange_still_burns_the_state() {
     bounded(async {
         let s = SsoRig::new("sso_failed_exchange").await;
@@ -464,7 +459,6 @@ async fn a_failed_exchange_still_burns_the_state() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn email_verified_false_is_untrusted() {
     bounded(async {
         let s = SsoRig::new("sso_email_unverified").await;
@@ -486,7 +480,6 @@ async fn email_verified_false_is_untrusted() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn hd_pinning() {
     bounded(async {
         let s = SsoRig::with(
@@ -516,7 +509,6 @@ async fn hd_pinning() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn an_invitation_is_consumed_through_the_whole_oidc_flow_only_for_a_verified_email() {
     bounded(async {
         let s = SsoRig::new("sso_invitation").await;
@@ -557,7 +549,6 @@ async fn an_invitation_is_consumed_through_the_whole_oidc_flow_only_for_a_verifi
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn unlicensed_org_idp_blocks_login_but_platform_oidc_works() {
     bounded(async {
         let s = SsoRig::new("sso_org_license").await;
@@ -625,7 +616,6 @@ async fn unlicensed_org_idp_blocks_login_but_platform_oidc_works() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn only_enabled_active_oidc_providers_start_a_login() {
     bounded(async {
         let s = SsoRig::new("sso_provider_kinds").await;
@@ -668,7 +658,6 @@ async fn only_enabled_active_oidc_providers_start_a_login() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn a_provider_disabled_mid_flow_ends_the_flow() {
     bounded(async {
         let s = SsoRig::new("sso_disabled_mid_flow").await;
@@ -691,7 +680,6 @@ async fn a_provider_disabled_mid_flow_ends_the_flow() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn return_to_must_be_a_same_origin_path() {
     bounded(async {
         let s = SsoRig::new("sso_return_to").await;
@@ -722,7 +710,6 @@ async fn return_to_must_be_a_same_origin_path() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn every_login_gets_a_fresh_session_id() {
     bounded(async {
         let s = SsoRig::new("sso_fresh_session").await;
@@ -744,7 +731,6 @@ async fn every_login_gets_a_fresh_session_id() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn the_login_allowlist_covers_single_sign_on() {
     bounded(async {
         let s = SsoRig::new("sso_allowlist").await;
@@ -768,7 +754,6 @@ async fn the_login_allowlist_covers_single_sign_on() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn refusals_do_not_reveal_whether_an_account_exists() {
     bounded(async {
         let s = SsoRig::new("sso_no_enumeration").await;
@@ -924,7 +909,6 @@ impl KeycloakFlow {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-#[serial_test::serial(pg_heavy)]
 async fn oidc_end_to_end_platform_jit_keycloak() {
     let Some(admin) = litellm_test_suite::keycloak::KeycloakAdmin::connect(
         "app::identity::sso::oidc_end_to_end_platform_jit_keycloak",
@@ -943,7 +927,6 @@ async fn oidc_end_to_end_platform_jit_keycloak() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-#[serial_test::serial(pg_heavy)]
 async fn pkce_s256_is_always_sent_keycloak() {
     let Some(admin) = litellm_test_suite::keycloak::KeycloakAdmin::connect(
         "app::identity::sso::pkce_s256_is_always_sent_keycloak",
@@ -963,7 +946,6 @@ async fn pkce_s256_is_always_sent_keycloak() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-#[serial_test::serial(pg_heavy)]
 async fn email_verified_false_is_untrusted_keycloak() {
     let Some(admin) = litellm_test_suite::keycloak::KeycloakAdmin::connect(
         "app::identity::sso::email_verified_false_is_untrusted_keycloak",
@@ -981,7 +963,6 @@ async fn email_verified_false_is_untrusted_keycloak() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-#[serial_test::serial(pg_heavy)]
 async fn hd_pinning_keycloak() {
     let Some(admin) = litellm_test_suite::keycloak::KeycloakAdmin::connect(
         "app::identity::sso::hd_pinning_keycloak",
@@ -1255,7 +1236,6 @@ fn refusal(error: SsoError) -> SamlRejection {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn saml_end_to_end_with_sp_signed_authn_request() {
     bounded(async {
         let sp_keys = SpKeys {
@@ -1312,7 +1292,6 @@ async fn saml_end_to_end_with_sp_signed_authn_request() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn saml_replay_rejected_across_two_instances() {
     bounded(async {
         let s = SamlRig::with(
@@ -1357,7 +1336,6 @@ async fn saml_replay_rejected_across_two_instances() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn the_same_assertion_id_at_two_providers_is_not_a_replay() {
     bounded(async {
         let s = SamlRig::with(
@@ -1401,7 +1379,6 @@ async fn the_same_assertion_id_at_two_providers_is_not_a_replay() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn idp_initiated_off_by_default() {
     bounded(async {
         let s = SamlRig::new("sso_saml_unsolicited").await;
@@ -1448,7 +1425,6 @@ async fn idp_initiated_off_by_default() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn a_request_started_for_another_provider_is_refused() {
     bounded(async {
         let s = SamlRig::new("sso_saml_other_provider").await;
@@ -1483,7 +1459,6 @@ async fn a_request_started_for_another_provider_is_refused() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn non_success_status_rejected() {
     bounded(async {
         let s = SamlRig::new("sso_saml_status").await;
@@ -1506,7 +1481,6 @@ async fn non_success_status_rejected() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn the_error_a_browser_sees_names_no_reason() {
     bounded(async {
         let s = SamlRig::new("sso_saml_uniform").await;
@@ -1540,7 +1514,6 @@ async fn the_error_a_browser_sees_names_no_reason() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn saml_requires_the_licensed_features() {
     bounded(async {
         let rig = rig("sso_saml_license").await;
@@ -1615,7 +1588,6 @@ async fn saml_requires_the_licensed_features() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn saml_email_trusted_only_when_covered_by_signature() {
     bounded(async {
         let s = SamlRig::new("sso_saml_email_trust").await;
@@ -1666,7 +1638,6 @@ fn saml_cfg_of(json: &Value) -> litellm_domain::identity::provider::SamlConfig {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn saml_org_jit_still_requires_verified_domain() {
     bounded(async {
         let s = SamlRig::new("sso_saml_org_domain").await;
@@ -1743,7 +1714,6 @@ async fn saml_org_jit_still_requires_verified_domain() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn saml_email_in_use_does_not_auto_link() {
     bounded(async {
         let s = SamlRig::with(
@@ -1794,7 +1764,6 @@ async fn saml_email_in_use_does_not_auto_link() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn saml_email_normalized_by_domain_function() {
     bounded(async {
         let s = SamlRig::with(
@@ -1847,7 +1816,6 @@ async fn saml_email_normalized_by_domain_function() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn saml_login_consumes_an_invitation_only_for_the_inviting_orgs_verified_domain() {
     bounded(async {
         let s = SamlRig::new("sso_saml_invitation").await;
@@ -2006,7 +1974,6 @@ async fn saml_end_to_end_keycloak() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn saml_acs_needs_the_binding_of_the_browser_that_started_the_login() {
     bounded(async {
         let s = SamlRig::new("sso_saml_binding").await;
@@ -2051,7 +2018,6 @@ async fn saml_acs_needs_the_binding_of_the_browser_that_started_the_login() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn the_default_return_path_is_configurable_and_same_origin_only() {
     bounded(async {
         let s = SsoRig::new("sso_default_return_to").await;
@@ -2092,7 +2058,6 @@ impl LoginCaptureSink for Captured {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn completed_oidc_login_hands_the_idp_tokens_to_the_capture_sink() {
     bounded(async {
         let s = SsoRig::new("sso_login_capture").await;

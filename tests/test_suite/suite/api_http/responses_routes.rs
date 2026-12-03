@@ -61,7 +61,6 @@ async fn get(site: &Site, path: &str, key: &str) -> (StatusCode, HeaderMap, axum
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn reads_are_served_under_every_prefix() {
     bounded(async {
         let site = site("http_resp_prefixes").await;
@@ -108,7 +107,6 @@ async fn reads_are_served_under_every_prefix() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn reads_need_authentication_and_valid_queries() {
     bounded(async {
         let site = site("http_resp_auth").await;
@@ -133,7 +131,6 @@ async fn reads_need_authentication_and_valid_queries() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn not_found_bodies_are_byte_identical_and_timing_within_bound() {
     bounded(async {
         let mut site = site("http_resp_uniform").await;
@@ -227,7 +224,6 @@ async fn not_found_bodies_are_byte_identical_and_timing_within_bound() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn input_tokens_is_served_under_every_prefix() {
     bounded(async {
         let site = site("http_resp_input_tokens").await;
@@ -255,7 +251,6 @@ async fn input_tokens_is_served_under_every_prefix() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn compact_without_a_declaring_deployment_is_400() {
     bounded(async {
         let site = site("http_resp_compact").await;
@@ -275,7 +270,6 @@ async fn compact_without_a_declaring_deployment_is_400() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn background_controls_exist_under_every_prefix_with_the_read_visibility_rule() {
     bounded(async {
         let site = site("http_resp_background").await;
@@ -324,7 +318,6 @@ async fn background_controls_exist_under_every_prefix_with_the_read_visibility_r
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn create_is_served_under_every_prefix_and_authenticates_first() {
     bounded(async {
         let site = site("http_resp_create").await;

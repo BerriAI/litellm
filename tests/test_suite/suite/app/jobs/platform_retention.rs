@@ -194,7 +194,6 @@ impl Harness {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn retention_job_deletes_expired_baseline_rows_only() {
     bounded(async {
         let h = harness("platform_retention_expired").await;
@@ -227,7 +226,6 @@ async fn retention_job_deletes_expired_baseline_rows_only() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn retention_job_keeps_a_comparison_that_still_has_observations() {
     bounded(async {
         let h = harness("platform_retention_comparison").await;
@@ -254,7 +252,6 @@ async fn retention_job_keeps_a_comparison_that_still_has_observations() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn a_deposed_leader_removes_nothing() {
     bounded(async {
         let h = harness("platform_retention_fenced").await;

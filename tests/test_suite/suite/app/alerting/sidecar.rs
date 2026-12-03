@@ -85,7 +85,6 @@ async fn world_with_platform_channel(case: &str) -> (World, litellm_domain::ids:
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn pg_down_still_delivers_one_alert_per_window_across_instances() {
     bounded(async {
         let (w, channel) = world_with_platform_channel("sidecar_two_instances").await;
@@ -124,7 +123,6 @@ async fn pg_down_still_delivers_one_alert_per_window_across_instances() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn sidecar_queue_is_bounded_at_1000() {
     bounded(async {
         let (w, channel) = world_with_platform_channel("sidecar_bounded").await;
@@ -149,7 +147,6 @@ async fn sidecar_queue_is_bounded_at_1000() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn redis_down_dedups_per_instance_only() {
     bounded(async {
         let (w, channel) = world_with_platform_channel("sidecar_redis_down").await;
@@ -174,7 +171,6 @@ async fn redis_down_dedups_per_instance_only() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn route_comes_from_the_last_snapshot_when_pg_is_unreachable() {
     bounded(async {
         let (w, channel) = world_with_platform_channel("sidecar_snapshot").await;
@@ -219,7 +215,6 @@ async fn route_comes_from_the_last_snapshot_when_pg_is_unreachable() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn error_text_is_redacted_and_truncated() {
     bounded(async {
         let (w, channel) = world_with_platform_channel("sidecar_redaction").await;
@@ -247,7 +242,6 @@ async fn error_text_is_redacted_and_truncated() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn recovery_backfills_through_the_outbox_marked_sidecar_and_event_log_has_one_writer() {
     bounded(async {
         let (w, _channel) = world_with_platform_channel("sidecar_backfill").await;
@@ -307,7 +301,6 @@ async fn recovery_backfills_through_the_outbox_marked_sidecar_and_event_log_has_
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn transaction_errors_are_classified_by_what_they_say_about_the_database() {
     bounded(async {
         let w = World::open("sidecar_classes").await;
@@ -344,7 +337,6 @@ async fn transaction_errors_are_classified_by_what_they_say_about_the_database()
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn three_consecutive_settlement_failures_emit_failed_tracking_spend_once_per_hour() {
     bounded(async {
         let (w, channel) = world_with_platform_channel("sidecar_settle_counter").await;
@@ -403,7 +395,6 @@ async fn router_cursor(w: &World, cursor: i64) {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn stalled_alert_router_is_reported_through_the_sidecar() {
     bounded(async {
         let (w, channel) = world_with_platform_channel("sidecar_watchdog").await;

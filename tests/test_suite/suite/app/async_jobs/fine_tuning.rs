@@ -359,7 +359,6 @@ fn dec(text: &str) -> Decimal {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn fine_tune_bound_is_tokens_times_epochs_and_auto_uses_the_configured_maximum() {
     bounded(async {
         let t = tune_world("ft_bound", true).await;
@@ -388,7 +387,6 @@ async fn fine_tune_bound_is_tokens_times_epochs_and_auto_uses_the_configured_max
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn fine_tune_without_a_training_price_is_unboundable_and_refused_under_a_hard_budget() {
     bounded(async {
         let t = tune_world("ft_unpriced", false).await;
@@ -406,7 +404,6 @@ async fn fine_tune_without_a_training_price_is_unboundable_and_refused_under_a_h
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn the_provider_is_sent_its_own_ids_and_never_a_field_the_gateway_did_not_check() {
     bounded(async {
         let t = tune_world("ft_provider_ids", true).await;
@@ -432,7 +429,6 @@ async fn the_provider_is_sent_its_own_ids_and_never_a_field_the_gateway_did_not_
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn fine_tune_request_allow_list_refuses_everything_else() {
     bounded(async {
         let t = tune_world("ft_allow_list", true).await;
@@ -490,7 +486,6 @@ async fn fine_tune_request_allow_list_refuses_everything_else() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn every_fine_tune_entry_point_enforces_ownership_and_purpose() {
     bounded(async {
         let mut t = tune_world("ft_ownership", true).await;
@@ -552,7 +547,6 @@ async fn every_fine_tune_entry_point_enforces_ownership_and_purpose() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn fine_tune_succeeded_settles_the_trained_tokens_and_registers_the_model() {
     bounded(async {
         let t = tune_world("ft_succeeded", true).await;
@@ -594,7 +588,6 @@ async fn fine_tune_succeeded_settles_the_trained_tokens_and_registers_the_model(
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn fine_tune_cancelled_without_trained_tokens_settles_partial_by_epochs() {
     bounded(async {
         let t = tune_world("ft_partial", true).await;
@@ -623,7 +616,6 @@ async fn fine_tune_cancelled_without_trained_tokens_settles_partial_by_epochs() 
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn fine_tune_cancelled_with_trained_tokens_settles_those_tokens() {
     bounded(async {
         let t = tune_world("ft_cancel_tokens", true).await;
@@ -647,7 +639,6 @@ async fn fine_tune_cancelled_with_trained_tokens_settles_those_tokens() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn fine_tune_failed_before_training_is_proven_zero() {
     bounded(async {
         let t = tune_world("ft_failed", true).await;
@@ -668,7 +659,6 @@ async fn fine_tune_failed_before_training_is_proven_zero() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn an_outcome_the_provider_cannot_prove_is_never_settled_at_a_guess() {
     bounded(async {
         let t = tune_world("ft_unprovable", true).await;
@@ -714,7 +704,6 @@ async fn an_outcome_the_provider_cannot_prove_is_never_settled_at_a_guess() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn fine_tune_is_not_license_gated() {
     bounded(async {
         let t = tune_world("ft_not_gated", true).await;
@@ -766,7 +755,6 @@ fn a_job_body_that_repeats_a_key_is_refused_before_anything_reads_it() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn fine_tune_epochs_are_priced_at_the_most_the_provider_may_run_for_every_spelling() {
     bounded(async {
         let t = tune_world("ft_epochs_table", true).await;

@@ -627,7 +627,6 @@ fn smtp_config(smtp: &FakeSmtp, cap: Option<usize>) -> Value {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn budget_email_goes_only_to_configured_recipients_up_to_the_cap() {
     bounded(async {
         let db = Db::open("alert_budget_mail").await;
@@ -672,7 +671,6 @@ async fn budget_email_goes_only_to_configured_recipients_up_to_the_cap() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn smtp_channel_sends_nothing_without_recipients_or_for_other_alert_types() {
     bounded(async {
         let db = Db::open("alert_budget_mail_refusals").await;
@@ -712,7 +710,6 @@ async fn smtp_channel_sends_nothing_without_recipients_or_for_other_alert_types(
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn smtp_partial_failure_is_not_retried_into_duplicates() {
     bounded(async {
         let db = Db::open("alert_budget_mail_partial").await;
@@ -824,7 +821,6 @@ pub(crate) async fn every_designed_alert_type_reaches_a_webhook_without_a_licens
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn all_twenty_seven_types_deliver_with_no_license() {
     bounded(every_designed_alert_type_reaches_a_webhook_without_a_license()).await;
 }
@@ -858,7 +854,6 @@ fn test_message() -> RenderedAlert {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn a_channel_test_opens_the_channel_with_its_owner_scope_and_keeps_the_private_range_closed()
 {
     bounded(async {

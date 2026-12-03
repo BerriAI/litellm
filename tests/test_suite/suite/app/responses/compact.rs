@@ -24,7 +24,6 @@ fn declares_compact() -> DeploymentParams {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn compact_without_declared_capability_is_400() {
     bounded(async {
         let w = world("resp_compact_undeclared").await;
@@ -49,7 +48,6 @@ async fn compact_without_declared_capability_is_400() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn compact_is_served_by_the_declaring_deployment_and_billed() {
     bounded(async {
         let w = world_declaring("resp_compact", &declares_compact()).await;
@@ -127,7 +125,6 @@ async fn compact_is_served_by_the_declaring_deployment_and_billed() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn input_tokens_counts_rpm_only_no_operation() {
     bounded(async {
         let w = world_limited("resp_input_tokens", 100).await;

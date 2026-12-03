@@ -40,7 +40,6 @@ fn opts() -> SubCallOpts {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn every_subcall_kind_settles_partial_evidence_when_its_parent_is_cancelled() {
     bounded(async {
         let rig = stocked("p9_cancel_kinds", Setup::default()).await;

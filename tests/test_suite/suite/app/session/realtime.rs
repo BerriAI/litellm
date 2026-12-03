@@ -86,7 +86,6 @@ fn hard(amount: Money) -> Budget {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn next_turn_is_admitted_before_settle_commits() {
     bounded(async {
         let w = open("rt_boundary").await;
@@ -117,7 +116,6 @@ async fn next_turn_is_admitted_before_settle_commits() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn server_vad_auto_reply_turn_already_has_committed_intent() {
     bounded(async {
         let w = open("rt_vad").await;
@@ -161,7 +159,6 @@ async fn server_vad_auto_reply_turn_already_has_committed_intent() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn budget_exhaustion_closes_upstream_before_client_error() {
     bounded(async {
         let one_window = window_bound(&cfg(), false);
@@ -199,7 +196,6 @@ async fn budget_exhaustion_closes_upstream_before_client_error() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn crash_leaves_armed_window_uncertain() {
     bounded(async {
         let setup = Setup {
@@ -254,7 +250,6 @@ async fn crash_leaves_armed_window_uncertain() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn client_disconnect_mid_turn_settles_partial_and_cancels_upstream() {
     bounded(async {
         use base64::Engine;
@@ -287,7 +282,6 @@ async fn client_disconnect_mid_turn_settles_partial_and_cancels_upstream() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn client_disconnect_idle_window_settles_zero_with_evidence() {
     bounded(async {
         let w = open("rt_zero").await;
@@ -310,7 +304,6 @@ async fn client_disconnect_idle_window_settles_zero_with_evidence() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn upstream_error_selects_row_by_observed_events() {
     bounded(async {
         let w = open("rt_upstream_end").await;
@@ -349,7 +342,6 @@ async fn upstream_error_selects_row_by_observed_events() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn gemini_live_turn_settles_usage_metadata_at_turn_complete() {
     bounded(async {
         let w = open("rt_gemini").await;
@@ -400,7 +392,6 @@ async fn gemini_live_turn_settles_usage_metadata_at_turn_complete() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn xai_per_message_pricing_settles_text_message_unit() {
     bounded(async {
         let w = World::open("rt_xai", Setup::default(), "xai/grok-voice-3.0", Some(CAP)).await;
@@ -447,7 +438,6 @@ async fn xai_per_message_pricing_settles_text_message_unit() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn transcription_session_window_ends_on_each_completion() {
     bounded(async {
         let w = open("rt_transcription").await;
@@ -477,7 +467,6 @@ async fn transcription_session_window_ends_on_each_completion() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn part_index_is_monotonic_per_session() {
     bounded(async {
         let w = open("rt_parts").await;
@@ -507,7 +496,6 @@ async fn part_index_is_monotonic_per_session() {
 /// Every entry point that reaches the session engine arms window 0 before it connects the
 /// upstream, and the gateway's cap on output stands whatever the client's `session.update` says.
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn every_entry_point_arms_before_connect_and_keeps_the_cap() {
     bounded(async {
         let w = open("rt_entries").await;
@@ -567,7 +555,6 @@ async fn every_entry_point_arms_before_connect_and_keeps_the_cap() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn invalid_client_frames_are_not_forwarded() {
     bounded(async {
         let w = open("rt_invalid").await;
@@ -592,7 +579,6 @@ async fn invalid_client_frames_are_not_forwarded() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn unbounded_window_is_refused_under_a_hard_budget() {
     bounded(async {
         let setup = Setup {
@@ -619,7 +605,6 @@ async fn unbounded_window_is_refused_under_a_hard_budget() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn connect_failure_settles_the_armed_window_as_not_invoked() {
     bounded(async {
         let w = open("rt_connect_fail").await;
@@ -756,7 +741,6 @@ async fn settle_events() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn a_response_waits_for_the_transcription_and_starts_when_the_check_allows_it() {
     bounded(async {
         let w = open("rt_transcript_allow").await;
@@ -791,7 +775,6 @@ async fn a_response_waits_for_the_transcription_and_starts_when_the_check_allows
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn a_refused_or_missing_transcription_never_starts_a_response() {
     bounded(async {
         for (name, transcript, allow) in [
@@ -825,7 +808,6 @@ async fn a_refused_or_missing_transcription_never_starts_a_response() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn without_an_inspecting_check_the_response_starts_at_the_commit() {
     bounded(async {
         let w = open("rt_transcript_none").await;
@@ -871,7 +853,6 @@ async fn first_window(w: &World, run: &mut super::Running) -> (Decimal, Decimal)
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn a_session_prices_under_the_margin_in_force_when_it_connected() {
     bounded(async {
         let w = open("rt_margin_anchor").await;
@@ -915,7 +896,6 @@ async fn a_session_prices_under_the_margin_in_force_when_it_connected() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn a_window_on_a_covered_deployment_is_admitted_metered_only() {
     bounded(async {
         let mut w = open("rt_covered").await;

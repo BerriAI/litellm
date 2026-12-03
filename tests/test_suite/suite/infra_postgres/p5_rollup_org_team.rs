@@ -79,7 +79,6 @@ async fn org_team_costs(l: &Ledger, org: Ulid, period: &str) -> Vec<(String, Dec
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn org_team_rollups_add_up_to_the_org_rollup_and_each_equals_its_team() {
     bounded(async {
         let l = Ledger::open("p5_rollup_org_team", POOL).await;

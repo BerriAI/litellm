@@ -21,7 +21,6 @@ fn message_of(body: &Value) -> &str {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn a_query_without_a_key_is_401_on_both_paths() {
     bounded(async {
         let mut site = Site::open("http_rag_auth", Setup::default(), 100).await;
@@ -41,7 +40,6 @@ async fn a_query_without_a_key_is_401_on_both_paths() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn a_body_that_is_not_a_retrieval_query_is_400_on_both_paths_before_the_pipeline_runs() {
     bounded(async {
         let mut site = Site::open("http_rag_shape", Setup::default(), 100).await;

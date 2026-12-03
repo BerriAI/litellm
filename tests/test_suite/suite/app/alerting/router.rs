@@ -335,7 +335,6 @@ impl World {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn burst_of_identical_alerts_yields_one_delivery_with_count() {
     bounded(async {
         let w = World::open("alert_burst").await;
@@ -352,7 +351,6 @@ async fn burst_of_identical_alerts_yields_one_delivery_with_count() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn silence_suppresses_delivery_but_keeps_state() {
     bounded(async {
         let w = World::open("alert_silence").await;
@@ -384,7 +382,6 @@ async fn silence_suppresses_delivery_but_keeps_state() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn digest_window_emits_one_summary_with_first_message_and_span() {
     bounded(async {
         let w = World::open("alert_digest").await;
@@ -414,7 +411,6 @@ async fn digest_window_emits_one_summary_with_first_message_and_span() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn open_channel_breaker_reroutes_and_raises_channel_down() {
     bounded(async {
         let w = World::open("alert_breaker").await;
@@ -455,7 +451,6 @@ async fn open_channel_breaker_reroutes_and_raises_channel_down() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn dedup_survives_the_sequencer_pass_for_budget_hour_and_day_windows() {
     bounded(async {
         let w = World::open("alert_windows").await;
@@ -510,7 +505,6 @@ async fn dedup_survives_the_sequencer_pass_for_budget_hour_and_day_windows() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn org_scoped_route_receives_only_its_org_alerts() {
     bounded(async {
         let w = World::open("alert_org_scope").await;
@@ -595,7 +589,6 @@ fn org_admin_cannot_route_platform_alerts() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn two_routes_to_one_channel_deliver_once() {
     bounded(async {
         let w = World::open("alert_two_routes").await;
@@ -612,7 +605,6 @@ async fn two_routes_to_one_channel_deliver_once() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn alert_payload_references_request_id_only() {
     bounded(async {
         let w = World::open("alert_payload").await;
@@ -646,7 +638,6 @@ async fn alert_payload_references_request_id_only() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn a_route_with_a_cel_filter_matches_only_the_alerts_the_filter_names() {
     bounded(async {
         let w = World::open("alert_cel_route").await;
@@ -692,7 +683,6 @@ async fn a_route_with_a_cel_filter_matches_only_the_alerts_the_filter_names() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn an_ops_alert_that_says_it_resolved_is_delivered_as_resolved() {
     bounded(async {
         let w = World::open("alert_resolved").await;
@@ -722,7 +712,6 @@ async fn an_ops_alert_that_says_it_resolved_is_delivered_as_resolved() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn each_of_the_45_types_is_delivered_once_at_its_default_level_and_a_repeat_inside_the_window_is_not()
  {
     bounded(async {
@@ -764,7 +753,6 @@ async fn each_of_the_45_types_is_delivered_once_at_its_default_level_and_a_repea
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn key_team_user_model_and_break_glass_rows_are_delivered_as_their_alerts_and_other_audit_rows_are_not()
  {
     bounded(async {
@@ -835,7 +823,6 @@ async fn key_team_user_model_and_break_glass_rows_are_delivered_as_their_alerts_
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn an_org_route_receives_the_org_owned_types_of_its_org_and_a_silence_by_type_mutes_only_that_type()
  {
     bounded(async {

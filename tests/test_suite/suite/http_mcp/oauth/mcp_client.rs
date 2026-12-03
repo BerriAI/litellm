@@ -312,8 +312,9 @@ async fn mcp_client_discovers_authorizes_and_calls_tools_end_to_end() {
         .send()
         .await
         .unwrap()
-        .json()
+        .bytes()
         .await
+        .map(|body| serde_json::from_slice::<Value>(&body).unwrap())
         .unwrap();
     assert_eq!(resource["resource"], format!("{base}/mcp"));
     let issuer = resource["authorization_servers"][0]
@@ -325,8 +326,9 @@ async fn mcp_client_discovers_authorizes_and_calls_tools_end_to_end() {
         .send()
         .await
         .unwrap()
-        .json()
+        .bytes()
         .await
+        .map(|body| serde_json::from_slice::<Value>(&body).unwrap())
         .unwrap();
     assert_eq!(server_metadata["issuer"], issuer);
     assert_eq!(
@@ -338,12 +340,14 @@ async fn mcp_client_discovers_authorizes_and_calls_tools_end_to_end() {
     // 3. Dynamic registration of a public client.
     let registered: Value = http
         .post(endpoint("registration_endpoint"))
-        .json(&json!({"redirect_uris": [REDIRECT], "client_name": "End To End Client"}))
+        .header("content-type", "application/json")
+        .body(json!({"redirect_uris": [REDIRECT], "client_name": "End To End Client"}).to_string())
         .send()
         .await
         .unwrap()
-        .json()
+        .bytes()
         .await
+        .map(|body| serde_json::from_slice::<Value>(&body).unwrap())
         .unwrap();
     let client = registered["client_id"].as_str().unwrap().to_owned();
 
@@ -409,8 +413,9 @@ async fn mcp_client_discovers_authorizes_and_calls_tools_end_to_end() {
         .send()
         .await
         .unwrap()
-        .json()
+        .bytes()
         .await
+        .map(|body| serde_json::from_slice::<Value>(&body).unwrap())
         .unwrap();
     let access = tokens["access_token"].as_str().unwrap().to_owned();
     let refresh = tokens["refresh_token"].as_str().unwrap().to_owned();

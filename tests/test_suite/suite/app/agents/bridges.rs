@@ -50,7 +50,6 @@ fn result_text(value: &Value) -> &str {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn a_bridged_agent_is_served_billed_and_attributed_like_an_a2a_agent() {
     bounded(async {
         let w = bridged_world("bridge_send").await;
@@ -111,7 +110,6 @@ async fn a_bridged_agent_is_served_billed_and_attributed_like_an_a2a_agent() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn a_bridged_agent_streams_its_whole_answer_as_a2a_events_and_settles_once() {
     bounded(async {
         let w = bridged_world("bridge_stream").await;
@@ -153,7 +151,6 @@ async fn a_bridged_agent_streams_its_whole_answer_as_a2a_events_and_settles_once
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn a_chat_to_a_bridged_agent_enters_the_same_path_and_is_answered_with_a_completion() {
     bounded(async {
         let w = bridged_world("bridge_chat").await;
@@ -178,7 +175,6 @@ async fn a_chat_to_a_bridged_agent_enters_the_same_path_and_is_answered_with_a_c
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn a_bridged_agent_that_cannot_be_called_is_refused_before_anything_is_admitted() {
     bounded(async {
         let w = bridged_world("bridge_refused").await;
@@ -223,7 +219,6 @@ async fn a_bridged_agent_that_cannot_be_called_is_refused_before_anything_is_adm
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn a_bridged_agent_has_no_tasks_and_answers_those_methods_with_method_not_found() {
     bounded(async {
         let w = bridged_world("bridge_tasks").await;
@@ -246,7 +241,6 @@ async fn a_bridged_agent_has_no_tasks_and_answers_those_methods_with_method_not_
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn an_answer_the_gateway_cannot_read_and_a_platform_error_are_not_passed_on() {
     bounded(async {
         let w = bridged_world("bridge_unreadable").await;
@@ -288,7 +282,6 @@ async fn an_answer_the_gateway_cannot_read_and_a_platform_error_are_not_passed_o
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn an_organizations_bridged_agent_resolves_its_credential_as_the_organization_and_reaches_no_internal_address()
  {
     bounded(async {
@@ -322,7 +315,6 @@ async fn an_organizations_bridged_agent_resolves_its_credential_as_the_organizat
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn a_bridged_conversation_id_is_bound_to_the_calling_key() {
     bounded(async {
         let w = bridged_world("bridge_session").await;
@@ -396,7 +388,6 @@ fn responses_answer(text: &str, usage: Option<Value>) -> Reply {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn usage_the_platform_reports_settles_authoritatively_and_an_answer_without_it_is_estimated()
 {
     bounded(async {
@@ -457,7 +448,6 @@ async fn usage_the_platform_reports_settles_authoritatively_and_an_answer_withou
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn a_streamed_bridged_answer_settles_from_the_usage_the_platform_reported() {
     bounded(async {
         let w = bridged_world("bridge_usage_stream").await;
@@ -591,7 +581,6 @@ impl litellm_ports::a2a::AgentBridge for Reporting {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn usage_an_organizations_endpoint_reports_never_settles_below_the_estimate() {
     bounded(async {
         let usage = litellm_ports::a2a::BridgeUsage {

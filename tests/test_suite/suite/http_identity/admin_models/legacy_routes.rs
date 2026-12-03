@@ -131,7 +131,6 @@ fn etag(version: u64) -> String {
 /// `GET /credentials/by_model/{model_id}`, `POST /model_group/make_public`,
 /// `GET /model/settings` at their routes, for an organization's private model.
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn organization_model_lifecycle_answers_alike_unlicensed_lapsed_and_licensed() {
     under_every_license("legacy_model_life", |rig, setup| async move {
         ensure_kek(&rig).await;
@@ -299,7 +298,6 @@ async fn organization_model_lifecycle_answers_alike_unlicensed_lapsed_and_licens
 /// `PATCH /credentials/{credential_name:path}` and `DELETE /credentials/{credential_name:path}`
 /// at `/admin/v1/credentials/{id}`.
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn credential_rename_and_delete_follow_ownership_and_versions() {
     let rig = AdminRig::new("legacy_credential_write").await;
     ensure_kek(&rig).await;
@@ -351,7 +349,6 @@ async fn credential_rename_and_delete_follow_ownership_and_versions() {
 /// /v1/unified_access_group/{id}` and `DELETE /v1/unified_access_group/{id}`: one resource, so
 /// each family renames with the version last read and deletes the same way.
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn access_group_rename_and_delete_serve_every_legacy_family() {
     under_every_license("legacy_access_group", |rig, setup| async move {
         let c = cast(&rig).await;
@@ -448,7 +445,6 @@ async fn access_group_rename_and_delete_serve_every_legacy_family() {
 /// `POST /model_hub/update_useful_links` at `PUT /admin/v1/hub-settings`: links are https only,
 /// and only a platform administrator writes them.
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn hub_useful_links_are_https_only_and_platform_written() {
     let rig = AdminRig::new("legacy_hub_links").await;
     let c = cast(&rig).await;
@@ -506,7 +502,6 @@ async fn hub_useful_links_are_https_only_and_platform_written() {
 /// `GET [/v1]/model/deprecations`: the deprecation date is a capability of the model group, read
 /// with the group (null when the catalog has none, null for a group with nothing to price).
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn model_group_reads_carry_the_catalog_deprecation_date() {
     let rig = AdminRig::new("legacy_deprecations").await;
     let c = cast(&rig).await;
@@ -555,7 +550,6 @@ async fn model_group_reads_carry_the_catalog_deprecation_date() {
 /// longer than the limit is refused. `GET /router/fields` names that limit and
 /// `GET /router/settings` is the platform's routing defaults.
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn fallback_chains_are_set_read_cleared_and_bounded() {
     under_every_license("legacy_fallbacks", |rig, setup| async move {
         let c = cast(&rig).await;
@@ -687,7 +681,6 @@ async fn fallback_chains_are_set_read_cleared_and_bounded() {
 /// callers read a fresh lookup; other callers, a deployment that is not a Kubernetes Service and
 /// an unknown deployment are refused alike what the design says.
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn kubernetes_pods_are_read_by_platform_callers_only() {
     let rig = AdminRig::new("legacy_k8s_pods").await;
     let c = cast(&rig).await;

@@ -45,7 +45,6 @@ fn went_to_the_same_deployment(replayed: &Replayed) -> Result<(), String> {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn codex_store_false_encrypted_reasoning_returns_to_origin() {
     let test = "e2e::recorded::routing::codex_store_false_encrypted_reasoning_returns_to_origin";
     let cell = "openai/resp/non_stream";
@@ -82,7 +81,6 @@ async fn codex_store_false_encrypted_reasoning_returns_to_origin() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn affinity_keeps_cache_read() {
     let test = "e2e::recorded::routing::affinity_keeps_cache_read";
     let cell = "anthropic/msg/non_stream";
@@ -161,7 +159,6 @@ async fn fallback_cell(test: &str, cell: &str) {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn fallback_patterns_per_adr_010() {
     let test = "e2e::recorded::routing::fallback_patterns_per_adr_010";
     let cells = ["openai/chat/non_stream", "anthropic/msg/non_stream"];

@@ -59,7 +59,6 @@ fn embedding_request() -> embeddings::Request {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn every_subcall_kind_has_its_own_operation_origin_role_and_a_budget_denial_path() {
     bounded(async {
         let rig = stocked(
@@ -151,7 +150,6 @@ async fn every_subcall_kind_has_its_own_operation_origin_role_and_a_budget_denia
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn request_level_aggregate_equals_the_sum_of_events_for_a_request_with_subcalls() {
     bounded(async {
         let rig = stocked("p9_subcall_total", Setup::default()).await;

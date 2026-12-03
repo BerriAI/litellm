@@ -196,7 +196,6 @@ fn app_logged(
 const RPC: &str = r#"{"jsonrpc":"2.0","id":1,"method":"message/send","params":{}}"#;
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn every_route_authenticates_and_the_card_names_the_gateway() {
     bounded(async {
         let site = Site::open("http_a2a_routes", Setup::default(), 100).await;
@@ -271,7 +270,6 @@ async fn every_route_authenticates_and_the_card_names_the_gateway() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn an_unknown_agent_is_a_json_rpc_404_on_the_invoke_routes_and_the_error_envelope_on_the_card()
  {
     bounded(async {
@@ -305,7 +303,6 @@ async fn an_unknown_agent_is_a_json_rpc_404_on_the_invoke_routes_and_the_error_e
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn event_streams_are_served_as_sse_and_idle_ones_get_keepalive_comments() {
     bounded(async {
         let site = Site::open("http_a2a_sse", Setup::default(), 100).await;
@@ -352,7 +349,6 @@ async fn event_streams_are_served_as_sse_and_idle_ones_get_keepalive_comments() 
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn a_body_over_the_limit_is_413_and_never_reaches_the_service() {
     bounded(async {
         let site = Site::open("http_a2a_limit", Setup::default(), 100).await;
@@ -372,7 +368,6 @@ async fn a_body_over_the_limit_is_413_and_never_reaches_the_service() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn a_chat_for_an_agent_model_enters_the_agent_path_on_the_shared_chat_route() {
     bounded(async {
         let site = Site::open("http_a2a_chat_prefix", Setup::default(), 100).await;
@@ -452,7 +447,6 @@ async fn a_chat_for_an_agent_model_enters_the_agent_path_on_the_shared_chat_rout
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn a_chat_for_an_agent_is_admitted_as_a_call_to_the_a2a_route() {
     bounded(async {
         let mut site = Site::open("http_a2a_chat_acl", Setup::default(), 100).await;
@@ -524,7 +518,6 @@ async fn a_chat_for_an_agent_is_admitted_as_a_call_to_the_a2a_route() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn a_card_and_a_call_are_recorded_on_the_a2a_surface_with_their_principal() {
     use super::request_log_mw::{Recorder, hook, records};
     use litellm_domain::request_log::{Outcome, Surface};
@@ -592,7 +585,6 @@ async fn a_card_and_a_call_are_recorded_on_the_a2a_surface_with_their_principal(
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn the_agent_a_call_and_an_agent_chat_resolved_to_is_recorded() {
     use super::request_log_mw::{Recorder, hook, records};
     bounded(async {

@@ -99,7 +99,6 @@ fn ctx(client: [u8; 4]) -> RequestContext {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn virtual_key_principal_reports_its_method() {
     bounded(async {
         let fx = fixture("api_auth_method").await;
@@ -132,7 +131,6 @@ async fn virtual_key_principal_reports_its_method() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn client_ip_from_context_feeds_failure_throttle() {
     bounded(async {
         let fx = fixture("api_auth_client_ip").await;
@@ -170,7 +168,6 @@ async fn client_ip_from_context_feeds_failure_throttle() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn no_credentials_is_unauthenticated() {
     bounded(async {
         let fx = fixture("api_auth_no_creds").await;
@@ -402,7 +399,6 @@ fn member_grant(team: TeamId) -> Vec<RoleGrant> {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn webhook_selects_existing_entities_only() {
     bounded(async {
         let fx = fixture("api_auth_wh_select").await;
@@ -522,7 +518,6 @@ async fn webhook_selects_existing_entities_only() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn webhook_cannot_escalate() {
     bounded(async {
         let fx = fixture("api_auth_wh_escalate").await;
@@ -589,7 +584,6 @@ async fn webhook_cannot_escalate() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn webhook_timeout_fails_closed() {
     bounded(async {
         let fx = fixture("api_auth_wh_timeout").await;
@@ -639,7 +633,6 @@ async fn webhook_timeout_fails_closed() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn webhook_does_not_receive_raw_credential_by_default() {
     bounded(async {
         let fx = fixture("api_auth_wh_raw").await;
@@ -689,7 +682,6 @@ async fn webhook_does_not_receive_raw_credential_by_default() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn webhook_receives_only_allowlisted_headers() {
     bounded(async {
         let fx = fixture("api_auth_wh_headers").await;
@@ -720,7 +712,6 @@ async fn webhook_receives_only_allowlisted_headers() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn webhook_results_are_cached_by_credential_digest() {
     bounded(async {
         let fx = fixture("api_auth_wh_cache").await;
@@ -796,7 +787,6 @@ fn http_context(peer: [u8; 4], headers: &[(&str, &str)], names: &[&str]) -> Requ
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn trusted_headers_from_untrusted_peer_are_stripped() {
     bounded(async {
         let fx = fixture("api_auth_th_strip").await;
@@ -886,7 +876,6 @@ async fn trusted_headers_from_untrusted_peer_are_stripped() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn trusted_header_role_is_never_read() {
     bounded(async {
         let fx = fixture("api_auth_th_role").await;
@@ -927,7 +916,6 @@ async fn trusted_header_role_is_never_read() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn shadow_providers_never_authenticate() {
     bounded(async {
         let fx = fixture("api_auth_shadow").await;
@@ -976,7 +964,6 @@ async fn shadow_providers_never_authenticate() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn directory_serves_only_active_providers_by_kind() {
     bounded(async {
         let fx = fixture("api_auth_dir_shadow").await;
@@ -1028,7 +1015,6 @@ async fn directory_serves_only_active_providers_by_kind() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn webhook_denials_count_against_the_source_ip() {
     bounded(async {
         let fx = fixture("api_auth_wh_throttle").await;
@@ -1065,7 +1051,6 @@ async fn webhook_denials_count_against_the_source_ip() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn unavailable_entities_are_refused_on_both_paths() {
     bounded(async {
         let fx = fixture("api_auth_unavailable").await;
@@ -1196,7 +1181,6 @@ async fn unavailable_entities_are_refused_on_both_paths() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn directory_serves_no_disabled_provider() {
     bounded(async {
         let fx = fixture("api_auth_dir_disabled").await;
@@ -1683,7 +1667,6 @@ fn jwt_method(provider: IdentityProviderId) -> AuthMethod {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn jwt_principal_is_keyless_with_team_limits() {
     bounded(async {
         let rig = JwtRig::new("api_auth_jwt_keyless").await;
@@ -1728,7 +1711,6 @@ async fn jwt_principal_is_keyless_with_team_limits() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn unregistered_user_and_team_follow_the_provider() {
     bounded(async {
         let rig = JwtRig::new("api_auth_jwt_unregistered").await;
@@ -1772,7 +1754,6 @@ async fn unregistered_user_and_team_follow_the_provider() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn org_provider_cannot_map_other_org_team_or_key() {
     bounded(async {
         let rig = JwtRig::new("api_auth_jwt_org_scope").await;
@@ -1877,7 +1858,6 @@ async fn org_provider_cannot_map_other_org_team_or_key() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn multi_tenant_issuer_requires_tenant_pin() {
     bounded(async {
         let rig = JwtRig::new("api_auth_jwt_tenant").await;
@@ -1923,7 +1903,6 @@ async fn multi_tenant_issuer_requires_tenant_pin() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn jwt_key_mapping_uses_mapped_key_limits() {
     bounded(async {
         let rig = JwtRig::new("api_auth_jwt_key_map").await;
@@ -1985,7 +1964,6 @@ async fn jwt_key_mapping_uses_mapped_key_limits() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn exchange_assertions_are_judged_like_bearer_tokens_and_a_mapping_selects_the_key() {
     bounded(async {
         let rig = JwtRig::new("api_auth_exchange_assertions").await;
@@ -2124,7 +2102,6 @@ async fn exchange_assertions_are_judged_like_bearer_tokens_and_a_mapping_selects
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn jwt_verdict_is_cached_for_sixty_seconds() {
     bounded(async {
         let rig = JwtRig::new("api_auth_jwt_cache").await;
@@ -2170,7 +2147,6 @@ async fn jwt_verdict_is_cached_for_sixty_seconds() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn format_match_but_invalid_never_falls_through() {
     bounded(async {
         let rig = JwtRig::new("api_auth_jwt_no_fallthrough").await;
@@ -2219,7 +2195,6 @@ async fn format_match_but_invalid_never_falls_through() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn unlicensed_jwt_auth_blocks_but_virtual_keys_work() {
     bounded(async {
         let rig = JwtRig::new("api_auth_jwt_unlicensed").await;
@@ -2256,7 +2231,6 @@ async fn unlicensed_jwt_auth_blocks_but_virtual_keys_work() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn unlicensed_jwt_key_mapping_blocks_only_the_mapping() {
     bounded(async {
         let rig = JwtRig::new("api_auth_jwt_unlicensed_map").await;
@@ -2299,7 +2273,6 @@ async fn unlicensed_jwt_key_mapping_blocks_only_the_mapping() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn jwks_outage_is_503_and_bad_tokens_count_against_the_ip() {
     bounded(async {
         let rig = JwtRig::new("api_auth_jwt_outage").await;
@@ -2351,7 +2324,6 @@ async fn jwks_outage_is_503_and_bad_tokens_count_against_the_ip() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn shadow_jwt_provider_never_authenticates() {
     bounded(async {
         let rig = JwtRig::new("api_auth_jwt_shadow").await;
@@ -2384,7 +2356,6 @@ async fn shadow_jwt_provider_never_authenticates() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn jwt_scopes_are_gated_and_intersect_the_roles() {
     bounded(async {
         let rig = JwtRig::new("api_auth_jwt_scopes").await;
@@ -2431,7 +2402,6 @@ async fn jwt_scopes_are_gated_and_intersect_the_roles() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn jwt_roles_go_through_mappings_and_the_provider_ceiling() {
     bounded(async {
         let rig = JwtRig::new("api_auth_jwt_roles").await;
@@ -2487,7 +2457,6 @@ async fn jwt_roles_go_through_mappings_and_the_provider_ceiling() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn user_id_upsert_is_a_hard_limit_jit_with_no_verified_placeholder() {
     bounded(async {
         let rig = JwtRig::new("api_auth_jwt_upsert").await;
@@ -2542,7 +2511,6 @@ async fn user_id_upsert_is_a_hard_limit_jit_with_no_verified_placeholder() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn introspection_active_and_cache() {
     bounded(async {
         let rig = JwtRig::new("api_auth_introspect").await;
@@ -2629,7 +2597,6 @@ async fn introspection_active_and_cache() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn introspection_endpoint_failure_is_503() {
     bounded(async {
         let rig = JwtRig::new("api_auth_introspect_down").await;
@@ -2668,7 +2635,6 @@ async fn introspection_endpoint_failure_is_503() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn introspection_role_field_is_not_trusted() {
     bounded(async {
         let rig = JwtRig::new("api_auth_introspect_role").await;
@@ -2695,7 +2661,6 @@ async fn introspection_role_field_is_not_trusted() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn introspection_checks_what_it_is_configured_to_check() {
     bounded(async {
         let rig = JwtRig::new("api_auth_introspect_checks").await;
@@ -2762,7 +2727,6 @@ async fn introspection_checks_what_it_is_configured_to_check() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn tokens_never_reach_logs_or_errors() {
     bounded(async {
         let rig = JwtRig::new("api_auth_jwt_secrecy").await;
@@ -2818,7 +2782,6 @@ async fn tokens_never_reach_logs_or_errors() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-#[serial_test::serial(pg_heavy)]
 async fn introspection_active_and_cache_keycloak() {
     let Some(admin) = litellm_test_suite::keycloak::KeycloakAdmin::connect(
         "app::identity::api_auth::introspection_active_and_cache_keycloak",
@@ -2878,7 +2841,6 @@ fn org_jwt_config(rig: &JwtRig, extra: Value) -> Value {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn jwt_fallback_team_is_confined_to_the_provider_org() {
     bounded(async {
         let rig = JwtRig::new("api_auth_jwt_fallback_scope").await;
@@ -2932,7 +2894,6 @@ async fn jwt_fallback_team_is_confined_to_the_provider_org() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn default_team_outside_the_provider_org_is_refused() {
     bounded(async {
         let rig = JwtRig::new("api_auth_jwt_default_scope").await;
@@ -2974,7 +2935,6 @@ async fn default_team_outside_the_provider_org_is_refused() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn verdict_cache_is_dropped_when_the_directory_is_rebuilt() {
     bounded(async {
         let rig = JwtRig::new("api_auth_jwt_cache_generation").await;
@@ -3011,7 +2971,6 @@ async fn verdict_cache_is_dropped_when_the_directory_is_rebuilt() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn a_removed_issuer_does_not_keep_its_jwt_verdict() {
     bounded(async {
         let rig = JwtRig::new("api_auth_jwt_cache_method").await;
@@ -3058,7 +3017,6 @@ async fn no_bearer_and_no_external_methods_fail_closed() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn a_shared_authenticator_answers_like_the_one_it_wraps() {
     bounded(async {
         let fx = fixture("api_auth_arc").await;
@@ -3085,7 +3043,6 @@ async fn a_shared_authenticator_answers_like_the_one_it_wraps() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn fallback_after_keys_asks_the_webhook_only_after_the_key_is_refused() {
     bounded(async {
         let fx = fixture("api_auth_wh_fallback").await;
@@ -3142,7 +3099,6 @@ async fn map_groups(rig: &JwtRig, provider: IdentityProviderId, groups: &[&str])
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn role_claims_of_every_scalar_shape_are_matched_as_text_and_other_shapes_are_ignored() {
     bounded(async {
         let rig = JwtRig::new("api_auth_jwt_claim_shapes").await;
@@ -3193,7 +3149,6 @@ async fn role_claims_of_every_scalar_shape_are_matched_as_text_and_other_shapes_
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn email_verified_as_text_is_honored_only_when_it_says_true() {
     bounded(async {
         let rig = JwtRig::new("api_auth_jwt_email_verified_text").await;
@@ -3282,7 +3237,6 @@ async fn scoped_key(fx: &Fx, idem: &str, scopes: &[KeyScope]) -> (ApiKeyId, Secr
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn mcp_key_needs_mcp_scope_and_inference_only_key_is_forbidden() {
     bounded(async {
         let fx = fixture("api_auth_mcp_scope").await;
@@ -3311,7 +3265,6 @@ async fn mcp_key_needs_mcp_scope_and_inference_only_key_is_forbidden() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn inference_key_without_mcp_scope_cannot_use_mcp_and_mcp_key_cannot_infer() {
     bounded(async {
         let fx = fixture("api_auth_mcp_both_ways").await;
@@ -3356,7 +3309,6 @@ async fn inference_key_without_mcp_scope_cannot_use_mcp_and_mcp_key_cannot_infer
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn scope_denied_key_is_not_cached() {
     bounded(async {
         let fx = fixture("api_auth_mcp_not_cached").await;
@@ -3389,7 +3341,6 @@ async fn scope_denied_key_is_not_cached() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn entity_selected_by_an_external_method_needs_the_mcp_scope_too() {
     bounded(async {
         let fx = fixture("api_auth_mcp_selected").await;
@@ -3446,7 +3397,6 @@ fn granted(entity: Selected, grant: OAuthGrantId) -> GrantedMcp {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn a_grant_for_a_key_carries_the_keys_standing_and_ends_with_the_key() {
     bounded(async {
         let fx = fixture("api_auth_granted_key").await;
@@ -3507,7 +3457,6 @@ async fn a_grant_for_a_key_carries_the_keys_standing_and_ends_with_the_key() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn a_grant_for_a_user_holds_only_the_mcp_scope_and_ends_with_the_user() {
     bounded(async {
         let fx = fixture("api_auth_granted_user").await;
@@ -3562,7 +3511,6 @@ async fn a_grant_for_a_user_holds_only_the_mcp_scope_and_ends_with_the_user() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn a_bridge_envelope_alone_serves_a_user_of_one_team_and_refuses_a_user_of_several() {
     bounded(async {
         let fx = fixture("api_auth_envelope_team").await;
@@ -3614,7 +3562,6 @@ async fn a_bridge_envelope_alone_serves_a_user_of_one_team_and_refuses_a_user_of
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn authenticate_mcp_carries_the_upstream_credential_and_the_consumed_headers() {
     bounded(async {
         let fx = fixture("api_auth_mcp_carry").await;
@@ -3827,7 +3774,6 @@ impl BearerAuthentication for SystemBearer {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn a_system_method_selected_from_outside_is_unauthenticated_on_every_surface() {
     bounded(async {
         let fx = fixture("api_auth_system_method").await;
@@ -3892,7 +3838,6 @@ fn auth_method_system_appears_only_where_the_gateway_builds_or_matches_it() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn refused_gateway_credentials_count_against_the_source_ip_like_refused_keys() {
     use crate::app::oauth::admission::{admission, gateway, issue, mcp, seal};
     use crate::app::oauth::support::rig;
@@ -3980,7 +3925,6 @@ async fn refused_gateway_credentials_count_against_the_source_ip_like_refused_ke
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn a_bridge_envelope_made_for_a_team_serves_that_team_until_the_membership_ends() {
     bounded(async {
         let fx = fixture("api_auth_envelope_chosen_team").await;

@@ -74,7 +74,6 @@ async fn charge_policy(rig: &Rig, request: litellm_domain::ids::RequestId) -> (S
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn a_covered_deployment_settles_metered_only_and_stays_out_of_the_budget_account() {
     bounded(async {
         let mut rig = Rig::open("sub_covered", budgeted()).await;
@@ -106,7 +105,6 @@ async fn a_covered_deployment_settles_metered_only_and_stays_out_of_the_budget_a
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn an_uncovered_deployment_still_bills() {
     bounded(async {
         let mut rig = Rig::open("sub_uncovered", budgeted()).await;

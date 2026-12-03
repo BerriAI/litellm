@@ -391,7 +391,6 @@ impl Exec {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn small_batch_admits_every_line_in_one_transaction() {
     crate::support::bounded(async {
         let e = plain("exec_small", config(1000, 4)).await;
@@ -427,7 +426,6 @@ async fn small_batch_admits_every_line_in_one_transaction() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn fifty_thousand_lines_admit_in_bounded_shards() {
     let limit = Duration::from_secs(600);
     tokio::time::timeout(limit, async {
@@ -453,7 +451,6 @@ async fn fifty_thousand_lines_admit_in_bounded_shards() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn shard_budget_failure_releases_earlier_shards() {
     crate::support::bounded(async {
         let probe = plain("exec_budget_probe", config(2, 1)).await;
@@ -500,7 +497,6 @@ async fn shard_budget_failure_releases_earlier_shards() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn each_line_settles_independently_and_failed_line_does_not_stop_others() {
     crate::support::bounded(async {
         let e = plain("exec_independent", config(1000, 1)).await;
@@ -557,7 +553,6 @@ async fn each_line_settles_independently_and_failed_line_does_not_stop_others() 
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn finished_parts_of_a_shard_settle_in_one_transaction() {
     crate::support::bounded(async {
         let e = plain("exec_one_settlement", config(3, 2)).await;
@@ -578,7 +573,6 @@ async fn finished_parts_of_a_shard_settle_in_one_transaction() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn parent_operation_is_zero_cost_and_settles_last() {
     crate::support::bounded(async {
         let e = plain("exec_parent", config(2, 2)).await;
@@ -621,7 +615,6 @@ async fn parent_operation_is_zero_cost_and_settles_last() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn runner_loss_leaves_unfinished_parts_uncertain() {
     crate::support::bounded(async {
         let e = plain("exec_runner_loss", config(1000, 1)).await;
@@ -680,7 +673,6 @@ async fn runner_loss_leaves_unfinished_parts_uncertain() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn line_authorisation_is_per_line() {
     crate::support::bounded(async {
         let e = plain("exec_authorisation", config(1000, 4)).await;
@@ -726,7 +718,6 @@ async fn line_authorisation_is_per_line() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn lines_the_gateway_cannot_run_are_refused_before_anything_is_reserved() {
     crate::support::bounded(async {
         let e = plain("exec_refused_lines", config(1000, 4)).await;
@@ -784,7 +775,6 @@ async fn lines_the_gateway_cannot_run_are_refused_before_anything_is_reserved() 
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn output_file_contains_one_result_per_line_in_custom_id_order() {
     crate::support::bounded(async {
         let e = plain("exec_output_order", config(2, 3)).await;
@@ -815,7 +805,6 @@ async fn output_file_contains_one_result_per_line_in_custom_id_order() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn cancel_stops_remaining_lines_and_releases_their_reservations() {
     crate::support::bounded(async {
         let e = plain("exec_cancel", config(1000, 1)).await;
@@ -861,7 +850,6 @@ async fn cancel_stops_remaining_lines_and_releases_their_reservations() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn every_end_of_an_executed_batch_releases_its_enqueued_tokens() {
     crate::support::bounded(async {
         let rate = RateLimits {
@@ -909,7 +897,6 @@ async fn every_end_of_an_executed_batch_releases_its_enqueued_tokens() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn a_refused_shard_leaves_no_enqueued_tokens_behind() {
     crate::support::bounded(async {
         let rate = RateLimits {
@@ -935,7 +922,6 @@ async fn a_refused_shard_leaves_no_enqueued_tokens_behind() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn executed_batch_belongs_to_its_creator_alone() {
     crate::support::bounded(async {
         let mut e = plain("exec_ownership", config(1000, 2)).await;
@@ -979,7 +965,6 @@ async fn executed_batch_belongs_to_its_creator_alone() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn lines_of_a_group_whose_deployments_are_all_covered_settle_metered_only() {
     crate::support::bounded(async {
         let mut e = plain("exec_covered", config(1000, 4)).await;

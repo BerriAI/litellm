@@ -263,7 +263,6 @@ async fn wait_watch(rx: &mut tokio::sync::watch::Receiver<bool>, want: bool, wit
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn missing_active_kek_makes_instance_not_ready() {
     bounded(async {
         let logs = LogBuf::default();
@@ -308,7 +307,6 @@ async fn missing_active_kek_makes_instance_not_ready() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn publisher_feeds_watch() {
     bounded(async {
         let mut e = env("ready_publisher").await;
@@ -336,7 +334,6 @@ async fn publisher_feeds_watch() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn live_is_200_until_shutdown() {
     bounded(async {
         let e = env("ready_live").await;
@@ -357,7 +354,6 @@ async fn live_is_200_until_shutdown() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn ready_is_503_while_starting_and_200_after_sync() {
     bounded(async {
         let mut e = env("ready_starting").await;
@@ -389,7 +385,6 @@ async fn ready_is_503_while_starting_and_200_after_sync() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn ready_requires_recent_postgres_probe() {
     bounded(async {
         let mut e = env("ready_probe_age").await;
@@ -413,7 +408,6 @@ async fn ready_requires_recent_postgres_probe() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn sync_replication_unavailable_is_not_ready() {
     bounded(async {
         let mut e = env("ready_sync_repl").await;
@@ -442,7 +436,6 @@ async fn sync_replication_unavailable_is_not_ready() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn redis_down_is_degraded_but_ready() {
     bounded(async {
         let mut e = env("ready_redis").await;
@@ -461,7 +454,6 @@ async fn redis_down_is_degraded_but_ready() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn stale_config_after_deadline_is_not_ready() {
     bounded(async {
         let mut e = env("ready_stale").await;
@@ -491,7 +483,6 @@ async fn stale_config_after_deadline_is_not_ready() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn shutting_down_makes_both_probes_503() {
     bounded(async {
         let mut e = env("ready_shutdown").await;
@@ -525,7 +516,6 @@ fn assert_options_headers(headers: &HeaderMap, path: &str) {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn options_return_allow_header() {
     bounded(async {
         let e = env("ready_options").await;
@@ -564,7 +554,6 @@ fn post_request(path: &str, body: Body, content_length: Option<usize>) -> Reques
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn body_over_limit_is_413() {
     bounded(async {
         let e = env("inbound_body").await;
@@ -632,7 +621,6 @@ async fn hang(gate: Arc<Gate>) -> &'static str {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn concurrency_limit_sheds_with_503_but_health_is_exempt() {
     bounded(async {
         let e = env("inbound_concurrency").await;
@@ -676,7 +664,6 @@ async fn concurrency_limit_sheds_with_503_but_health_is_exempt() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn streaming_body_holds_its_concurrency_slot() {
     bounded(async {
         let e = env("inbound_streaming").await;
@@ -751,7 +738,6 @@ fn cors_headers(headers: &HeaderMap) -> Vec<String> {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn cors_default_adds_no_headers_and_configured_origin_is_allowed() {
     bounded(async {
         let e = env("inbound_cors").await;

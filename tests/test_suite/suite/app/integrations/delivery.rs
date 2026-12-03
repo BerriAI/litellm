@@ -620,7 +620,6 @@ pub(crate) fn micros(t: Timestamp) -> i64 {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn success_advances_cursor_in_one_transaction() {
     bounded(async {
         let env = setup("delivery_success").await;
@@ -649,7 +648,6 @@ async fn success_advances_cursor_in_one_transaction() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn retryable_backs_off_and_does_not_advance() {
     bounded(async {
         let env = setup("delivery_retry").await;
@@ -695,7 +693,6 @@ async fn retryable_backs_off_and_does_not_advance() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn redelivery_after_crash_carries_the_same_event_ids() {
     bounded(async {
         let env = setup("delivery_crash").await;
@@ -738,7 +735,6 @@ async fn redelivery_after_crash_carries_the_same_event_ids() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn permanent_batch_pauses_destination_and_raises_misconfigured() {
     bounded(async {
         let env = setup("delivery_permanent").await;
@@ -780,7 +776,6 @@ async fn permanent_batch_pauses_destination_and_raises_misconfigured() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn breaker_opens_after_ten_failures_and_isolates_other_destinations() {
     bounded(async {
         let env = setup("delivery_breaker").await;
@@ -830,7 +825,6 @@ async fn breaker_opens_after_ten_failures_and_isolates_other_destinations() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn slow_destination_holds_at_most_one_slot() {
     bounded(async {
         let env = setup("delivery_slots").await;
@@ -915,7 +909,6 @@ async fn settle_like(env: &Env, run: &str, count: usize) -> (Vec<Duration>, i64)
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn settlement_transactions_unchanged_with_all_destinations_failing() {
     bounded(async {
         let env = setup("delivery_settlement").await;
@@ -961,7 +954,6 @@ async fn settlement_transactions_unchanged_with_all_destinations_failing() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn batches_respect_max_events_and_max_bytes() {
     bounded(async {
         let by_count = BatchPolicy {
@@ -1014,7 +1006,6 @@ async fn batches_respect_max_events_and_max_bytes() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn scope_filter_matches_org_team_key_destinations() {
     bounded(async {
         let env = setup("delivery_scopes").await;
@@ -1075,7 +1066,6 @@ async fn scope_filter_matches_org_team_key_destinations() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn org_destination_cannot_reach_loopback_even_when_the_platform_allows_it() {
     bounded(async {
         let env = setup("delivery_org_ssrf").await;
@@ -1099,7 +1089,6 @@ async fn org_destination_cannot_reach_loopback_even_when_the_platform_allows_it(
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn lease_is_renewed_during_a_two_minute_send_and_no_second_holder_appears() {
     bounded(async {
         let env = setup("delivery_renewal").await;
@@ -1146,7 +1135,6 @@ async fn lease_is_renewed_during_a_two_minute_send_and_no_second_holder_appears(
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn lost_lease_aborts_without_advancing() {
     bounded(async {
         let env = setup("delivery_lost_lease").await;
@@ -1189,7 +1177,6 @@ async fn lost_lease_aborts_without_advancing() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn round_budget_releases_the_lease_and_backs_off() {
     bounded(async {
         let env = setup("delivery_budget").await;
@@ -1223,7 +1210,6 @@ async fn round_budget_releases_the_lease_and_backs_off() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn shutdown_releases_leases_and_leaves_cursor_untouched() {
     bounded(async {
         let env = setup("delivery_shutdown").await;
@@ -1254,7 +1240,6 @@ async fn shutdown_releases_leases_and_leaves_cursor_untouched() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn secrets_exist_only_inside_send() {
     bounded(async {
         const TOKEN: &str = "tok-s3cr3t-9f2a61c7";
@@ -1301,7 +1286,6 @@ async fn secrets_exist_only_inside_send() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn permanent_event_with_index_is_parked_and_the_rest_delivered() {
     bounded(async {
         let env = setup("delivery_poison_index").await;
@@ -1336,7 +1320,6 @@ async fn permanent_event_with_index_is_parked_and_the_rest_delivered() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn partial_batch_waits_max_linger_and_coalesces_late_events() {
     bounded(async {
         let env = setup("delivery_linger").await;
@@ -1580,7 +1563,6 @@ impl OpenerFixture {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn secret_opener_opens_the_destinations_own_credential() {
     bounded(async {
         let fx = opener_fixture("delivery_opener").await;
@@ -1615,7 +1597,6 @@ async fn secret_opener_opens_the_destinations_own_credential() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn credential_of_another_scope_is_refused_without_revealing_existence() {
     bounded(async {
         let fx = opener_fixture("delivery_opener_scope").await;
@@ -1654,7 +1635,6 @@ async fn credential_of_another_scope_is_refused_without_revealing_existence() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn endpoint_outside_allowed_origins_is_refused_before_decrypting() {
     bounded(async {
         let fx = opener_fixture("delivery_opener_origin").await;
@@ -1691,7 +1671,6 @@ async fn endpoint_outside_allowed_origins_is_refused_before_decrypting() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn updated_endpoint_is_checked_again_on_the_next_open() {
     bounded(async {
         let fx = opener_fixture("delivery_opener_update").await;

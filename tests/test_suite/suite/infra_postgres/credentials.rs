@@ -120,7 +120,6 @@ async fn stored(pool: &PgPool, id: CredentialId) -> (Vec<u8>, i64) {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn insert_stores_the_row_and_bumps_only_its_scope() {
     bounded(async {
         let h = harness("cred_repo_insert").await;
@@ -160,7 +159,6 @@ async fn insert_stores_the_row_and_bumps_only_its_scope() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn duplicate_name_is_rejected_without_bumping() {
     bounded(async {
         let h = harness("cred_repo_duplicate").await;
@@ -197,7 +195,6 @@ async fn duplicate_name_is_rejected_without_bumping() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn owner_user_requires_org_is_enforced_by_the_database() {
     bounded(async {
         let h = harness("cred_repo_owner_user").await;
@@ -219,7 +216,6 @@ async fn owner_user_requires_org_is_enforced_by_the_database() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn replace_sealed_checks_version_and_bumps_the_owner_scope() {
     bounded(async {
         let h = harness("cred_repo_replace").await;
@@ -275,7 +271,6 @@ async fn replace_sealed_checks_version_and_bumps_the_owner_scope() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn replace_sealed_requires_the_stored_owner_and_kind() {
     bounded(async {
         let h = harness("cred_repo_owner_bound").await;
@@ -319,7 +314,6 @@ async fn replace_sealed_requires_the_stored_owner_and_kind() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn concurrent_replace_sealed_has_exactly_one_winner() {
     bounded(async {
         let h = harness("cred_repo_concurrent").await;

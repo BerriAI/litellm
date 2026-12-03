@@ -330,7 +330,6 @@ pub(super) fn reached_upstream(outcome: &Result<impl std::fmt::Debug, AppError>)
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn route_verdict_reauthorizes_and_recomputes_the_bound() {
     bounded(async {
         let mut rig = Rig::open("binder_route_auth", Setup::default()).await;
@@ -397,7 +396,6 @@ async fn route_verdict_reauthorizes_and_recomputes_the_bound() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn route_is_sticky_per_session_and_tenant_isolated() {
     bounded(async {
         let mut rig = Rig::open("binder_route_sticky", Setup::default()).await;
@@ -454,7 +452,6 @@ async fn route_is_sticky_per_session_and_tenant_isolated() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn first_route_wins_and_applies_after_all_guardrails() {
     bounded(async {
         let mut rig = Rig::open("binder_route_first", Setup::default()).await;
@@ -501,7 +498,6 @@ async fn first_route_wins_and_applies_after_all_guardrails() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn bindings_are_appended_after_static_plugins() {
     bounded(async {
         let mut rig = Rig::open_full(
@@ -548,7 +544,6 @@ async fn bindings_are_appended_after_static_plugins() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn pipeline_without_guardrails_is_unchanged() {
     bounded(async {
         let mut rig = Rig::open("binder_none", Setup::default()).await;
@@ -592,7 +587,6 @@ async fn pipeline_without_guardrails_is_unchanged() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn a_guardrail_config_field_of_the_body_never_reaches_the_upstream() {
     bounded(async {
         let mut rig = Rig::open("binder_config_field", Setup::default()).await;
@@ -618,7 +612,6 @@ async fn a_guardrail_config_field_of_the_body_never_reaches_the_upstream() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn a_litellm_guardrail_config_is_refused_naming_the_field_and_reaches_no_upstream() {
     bounded(async {
         let mut rig = Rig::open("binder_litellm_config", Setup::default()).await;
@@ -647,7 +640,6 @@ async fn a_litellm_guardrail_config_is_refused_naming_the_field_and_reaches_no_u
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn litellm_metadata_never_reaches_the_upstream() {
     bounded(async {
         let mut rig = Rig::open("binder_litellm_metadata", Setup::default()).await;
@@ -739,7 +731,6 @@ impl GuardrailDriver for JudgeDriver {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn a_guardrail_model_call_is_billed_to_the_caller_and_not_guardrailed_again() {
     bounded(async {
         let mut rig = Rig::open("binder_model_call", Setup::default()).await;
@@ -883,7 +874,6 @@ impl EgressProvider for RecordedEndpoints {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn drivers_see_who_sent_the_request_and_a_preset_endpoint_without_api_base() {
     bounded(async {
         let mut rig = Rig::open("binder_facts", Setup::default()).await;
@@ -1050,7 +1040,6 @@ fn names(facts: &RequestFacts) -> Vec<String> {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn an_undeclared_category_sends_nothing_of_the_caller() {
     bounded(async {
         let (_, facts) = disclosed(
@@ -1073,7 +1062,6 @@ async fn an_undeclared_category_sends_nothing_of_the_caller() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn declared_categories_send_the_end_user_and_the_headers_but_never_a_credential() {
     bounded(async {
         let (_, facts) = disclosed(
@@ -1120,7 +1108,6 @@ async fn declared_categories_send_the_end_user_and_the_headers_but_never_a_crede
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn a_gateway_wide_guardrail_gets_the_caller_only_for_the_classes_the_org_consented_to() {
     bounded(async {
         let (_, unconsented) = disclosed(
@@ -1198,7 +1185,6 @@ async fn sensitive_instance(rig: &Rig, name: &str, on: ModelGroupId, target: Mod
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn sensitive_data_routing_is_authorized_by_the_binder_and_pins_the_session() {
     bounded(async {
         let mut rig = Rig::open("binder_sensitive_routing", Setup::default()).await;
@@ -1349,7 +1335,6 @@ async fn recorded_call(
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn finished_request_records_each_check_with_ids_status_and_sources() {
     bounded(async {
         let (verdicts, failures, guardrail, org) = recorded_call(false).await;
@@ -1366,7 +1351,6 @@ async fn finished_request_records_each_check_with_ids_status_and_sources() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn failed_verdict_write_leaves_the_request_alone_and_is_counted() {
     bounded(async {
         let (verdicts, failures, _, _) = recorded_call(true).await;
@@ -1466,7 +1450,6 @@ async fn vault_rig(name: &str, modes: &[&str]) -> (Rig, Arc<Mutex<Vec<(Mode, boo
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn a_request_has_one_vault_for_its_pre_and_post_checks_and_no_other_request_sees_it() {
     bounded(async {
         let (rig, seen) = vault_rig("binder_vault", &["pre_call", "post_call"]).await;
@@ -1489,7 +1472,6 @@ async fn a_request_has_one_vault_for_its_pre_and_post_checks_and_no_other_reques
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn a_reversible_instance_not_mounted_for_both_pre_and_post_call_refuses_the_request() {
     bounded(async {
         for modes in [&["pre_call"][..], &["post_call"][..]] {
@@ -1508,7 +1490,6 @@ async fn a_reversible_instance_not_mounted_for_both_pre_and_post_call_refuses_th
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn a_streamed_response_of_a_reversible_instance_reaches_the_client_restored() {
     bounded(async {
         let (rig, _seen) = vault_rig("binder_vault_stream", &["pre_call", "post_call"]).await;
@@ -1639,7 +1620,6 @@ async fn transcription_world(
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn guardrails_mounted_for_realtime_input_transcription_judge_the_transcript() {
     use litellm_app::session::{TranscriptionCheck, TranscriptionCx};
     bounded(async {
@@ -1664,7 +1644,6 @@ async fn guardrails_mounted_for_realtime_input_transcription_judge_the_transcrip
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn guardrails_not_mounted_for_the_transcription_mode_neither_hold_nor_refuse_a_session() {
     use litellm_app::session::{TranscriptionCheck, TranscriptionCx};
     bounded(async {
@@ -1748,7 +1727,6 @@ async fn pipeline_in(rig: &mut Rig, mode: &str, step: Value, driver: Arc<dyn Gua
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn pipeline_managed_guardrail_is_not_also_run_standalone() {
     bounded(async {
         let mut rig = Rig::open("binder_pipeline_managed", Setup::default()).await;
@@ -1772,7 +1750,6 @@ async fn pipeline_managed_guardrail_is_not_also_run_standalone() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn a_pipeline_block_reaches_the_client_as_guardrail_pipeline_error() {
     bounded(async {
         let mut rig = Rig::open("binder_pipeline_block", Setup::default()).await;
@@ -1843,7 +1820,6 @@ impl GuardrailDriver for PaidProbe {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn a_guardrail_that_costs_money_cannot_be_a_pipeline_step() {
     bounded(async {
         let mut rig = Rig::open("binder_pipeline_paid", Setup::default()).await;
@@ -1988,7 +1964,6 @@ async fn streamed_frames(rig: &Rig, model: &str, text: [&str; 2]) -> Vec<String>
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn a_post_call_pipeline_releases_a_clean_streamed_response_after_its_verdict() {
     bounded(async {
         let mut rig = Rig::open("binder_pipeline_stream_clean", Setup::default()).await;
@@ -2020,7 +1995,6 @@ async fn a_post_call_pipeline_releases_a_clean_streamed_response_after_its_verdi
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn a_blocked_streamed_response_ends_with_a_protocol_error_event_and_sends_no_text() {
     bounded(async {
         let mut rig = Rig::open("binder_pipeline_stream_block", Setup::default()).await;
@@ -2052,7 +2026,6 @@ async fn a_blocked_streamed_response_ends_with_a_protocol_error_event_and_sends_
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn modify_response_after_first_content_event_ends_with_a_protocol_error_event() {
     bounded(async {
         let mut rig = Rig::open("binder_pipeline_stream_modify", Setup::default()).await;
@@ -2085,7 +2058,6 @@ async fn modify_response_after_first_content_event_ends_with_a_protocol_error_ev
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn a_pipeline_steps_guardrail_is_not_also_checked_on_the_stream_by_itself() {
     bounded(async {
         let mut rig = Rig::open("binder_pipeline_stream_managed", Setup::default()).await;
@@ -2118,7 +2090,6 @@ async fn a_pipeline_steps_guardrail_is_not_also_checked_on_the_stream_by_itself(
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn a_streamed_request_that_offers_tools_is_refused_while_a_post_call_pipeline_checks_the_response()
  {
     bounded(async {
@@ -2164,7 +2135,6 @@ async fn a_streamed_request_that_offers_tools_is_refused_while_a_post_call_pipel
 /// Whether anything guardrails the principal's own scopes before its model is known: the request
 /// log keeps the body read before the plugin stage only when the answer is none.
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn guardrails_of_the_principals_scopes_are_known_before_the_model_is() {
     bounded(async {
         let mut rig = Rig::open("binder_none_apply", Setup::default()).await;
@@ -2311,7 +2281,6 @@ async fn body_kept_for_a_refused_call(rig: &Rig) -> Option<String> {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn a_refusal_before_the_guardrails_are_bound_keeps_no_body_that_a_guardrail_of_the_key_may_mask()
  {
     bounded(async {
@@ -2361,7 +2330,6 @@ async fn a_refusal_before_the_guardrails_are_bound_keeps_no_body_that_a_guardrai
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn a_refusal_for_a_principal_without_guardrails_keeps_its_body() {
     bounded(async {
         let mut rig = Rig::open("binder_body_free", Setup::default()).await;

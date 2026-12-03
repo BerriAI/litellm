@@ -48,7 +48,6 @@ fn unsent(error: &AppError) -> bool {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn target_to_private_range_is_refused() {
     bounded(async {
         let w = world("pt_private").await;
@@ -92,7 +91,6 @@ async fn target_to_private_range_is_refused() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn hostname_resolving_to_private_address_is_refused_once_resolved() {
     bounded(async {
         let w = world("pt_resolved").await;
@@ -115,7 +113,6 @@ async fn hostname_resolving_to_private_address_is_refused_once_resolved() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn redirect_to_private_range_is_not_followed() {
     bounded(async {
         let w = world("pt_redirect").await;
@@ -149,7 +146,6 @@ async fn redirect_to_private_range_is_not_followed() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn injected_credential_reaches_upstream_and_never_logs_or_debug() {
     bounded(async {
         let w = world("pt_inject").await;
@@ -199,7 +195,6 @@ async fn injected_credential_reaches_upstream_and_never_logs_or_debug() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn oversized_body_is_413() {
     bounded(async {
         let w = world("pt_413").await;
@@ -220,7 +215,6 @@ async fn oversized_body_is_413() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn auth_none_is_platform_admin_only_and_ip_limited() {
     bounded(async {
         let w = world_with("pt_anon", Setup::default(), 2).await;
@@ -305,7 +299,6 @@ async fn auth_none_is_platform_admin_only_and_ip_limited() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn key_with_denied_route_gets_403_and_allowed_route_passes() {
     bounded(async {
         let w = world("pt_acl").await;
@@ -337,7 +330,6 @@ async fn key_with_denied_route_gets_403_and_allowed_route_passes() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn unresolvable_cost_under_hard_budget_is_unboundable_402() {
     bounded(async {
         let budget = Budget {
@@ -384,7 +376,6 @@ async fn unresolvable_cost_under_hard_budget_is_unboundable_402() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn cost_per_request_default_zero_prefers_upstream_reported_usage() {
     bounded(async {
         let w = world("pt_cost").await;
@@ -470,7 +461,6 @@ async fn cost_per_request_default_zero_prefers_upstream_reported_usage() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn client_disconnect_mid_stream_settles_partial_and_drops_upstream() {
     bounded(async {
         let w = world("pt_disconnect").await;
@@ -569,7 +559,6 @@ impl ResourceEndpoint for FileKind {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn managed_resource_ids_in_body_are_rewritten_both_ways() {
     bounded(async {
         let mut w = world("pt_ids").await;
@@ -726,7 +715,6 @@ impl World {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn org_endpoint_of_another_org_is_not_found() {
     bounded(async {
         let w = world("pt_other_org").await;

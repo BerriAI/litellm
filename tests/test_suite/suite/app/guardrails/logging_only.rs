@@ -895,7 +895,6 @@ impl Billed {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn priced_check_is_run_and_settled_on_the_original_request() {
     bounded(async {
         let b = billed("gr_logging_only_billed", "100.00", PRICED_ROW, true).await;
@@ -962,7 +961,6 @@ async fn priced_check_is_run_and_settled_on_the_original_request() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn hard_budget_exceeded_only_alerts_and_blocks_new_admissions() {
     bounded(async {
         let b = billed("gr_logging_only_budget", "0.0000000001", PRICED_ROW, true).await;
@@ -991,7 +989,6 @@ async fn hard_budget_exceeded_only_alerts_and_blocks_new_admissions() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn a_unit_with_no_price_is_never_run() {
     bounded(async {
         let b = billed(
@@ -1017,7 +1014,6 @@ async fn a_unit_with_no_price_is_never_run() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn a_check_with_no_principal_to_bill_is_not_run() {
     bounded(async {
         let b = billed("gr_logging_only_nobody", "100.00", PRICED_ROW, false).await;
@@ -1107,7 +1103,6 @@ fn ledger(rig: &crate::app::inference::rig::Rig) -> Arc<dyn LoggedPrincipals> {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn a_priced_check_settles_on_the_scope_read_from_the_main_operation() {
     bounded(async {
         let b = billed_with("gr_logging_only_ledger", "100.00", PRICED_ROW, |rig, _| {
@@ -1147,7 +1142,6 @@ async fn a_priced_check_settles_on_the_scope_read_from_the_main_operation() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn a_missing_main_operation_records_not_run() {
     bounded(async {
         let b = billed_with("gr_logging_only_no_main", "100.00", PRICED_ROW, |rig, _| {
@@ -1181,7 +1175,6 @@ impl litellm_ports::billing::BillingScopes for StoredScope {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn the_scope_read_never_consults_credentials() {
     bounded(async {
         // The key the ledger names was never issued: no key or authentication repository could
@@ -1235,7 +1228,6 @@ async fn the_scope_read_never_consults_credentials() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn a_key_over_its_hard_budget_gets_no_check_while_its_org_and_team_are_under_budget() {
     bounded(async {
         // The only budget in the setup is the key's. It is below the cost of any check, and the
@@ -1272,7 +1264,6 @@ async fn a_key_over_its_hard_budget_gets_no_check_while_its_org_and_team_are_und
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn an_end_user_over_its_hard_budget_gets_no_check_while_key_team_and_org_are_under_budget() {
     bounded(async {
         use crate::app::admission::e2e::policy;

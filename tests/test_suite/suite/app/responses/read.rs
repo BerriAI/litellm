@@ -53,7 +53,6 @@ async fn all_not_found(
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn get_delete_input_items_share_one_visibility_rule() {
     bounded(async {
         let mut w = world("resp_read_visibility").await;
@@ -95,7 +94,6 @@ async fn get_delete_input_items_share_one_visibility_rule() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn legacy_response_id_is_404() {
     bounded(async {
         let w = world("resp_read_legacy").await;
@@ -116,7 +114,6 @@ async fn legacy_response_id_is_404() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn a_resource_of_another_protocol_is_not_a_response() {
     bounded(async {
         let w = world("resp_read_protocol").await;
@@ -141,7 +138,6 @@ async fn a_resource_of_another_protocol_is_not_a_response() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn get_returns_failed_and_incomplete_with_partial_output() {
     bounded(async {
         let w = world("resp_read_terminals").await;
@@ -172,7 +168,6 @@ async fn get_returns_failed_and_incomplete_with_partial_output() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn get_returns_what_the_client_saw_and_no_internal_columns() {
     bounded(async {
         let w = world("resp_read_shape").await;
@@ -218,7 +213,6 @@ async fn get_returns_what_the_client_saw_and_no_internal_columns() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn generating_resource_polls_for_its_owner_and_refuses_delete() {
     bounded(async {
         let mut w = world("resp_read_generating").await;
@@ -255,7 +249,6 @@ async fn generating_resource_polls_for_its_owner_and_refuses_delete() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn input_items_work_while_generating() {
     bounded(async {
         let w = world("resp_read_generating_items").await;
@@ -279,7 +272,6 @@ async fn input_items_work_while_generating() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn delete_soft_deletes_and_forbids_new_references_immediately() {
     bounded(async {
         let w = world("resp_read_delete").await;
@@ -318,7 +310,6 @@ async fn delete_soft_deletes_and_forbids_new_references_immediately() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn expired_resource_is_unreadable_before_cleanup_runs() {
     bounded(async {
         let w = world("resp_read_expired").await;
@@ -344,7 +335,6 @@ async fn expired_resource_is_unreadable_before_cleanup_runs() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn delete_does_not_fail_in_flight_continuation_that_passed_the_check() {
     bounded(async {
         let w = world("resp_read_delete_in_flight").await;
@@ -382,7 +372,6 @@ async fn delete_does_not_fail_in_flight_continuation_that_passed_the_check() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn service_account_continues_after_key_rotation() {
     bounded(async {
         use litellm_app::admin::keys::OwnerRef;
@@ -449,7 +438,6 @@ async fn service_account_continues_after_key_rotation() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn input_items_pagination_order_and_limit_bounds() {
     bounded(async {
         let w = world("resp_read_pagination").await;
@@ -573,7 +561,6 @@ async fn input_items_pagination_order_and_limit_bounds() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn reads_count_in_the_request_rate_only_for_an_addressable_resource() {
     bounded(async {
         let w = world_limited("resp_read_rpm", 100).await;

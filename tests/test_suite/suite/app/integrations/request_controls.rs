@@ -120,7 +120,6 @@ async fn settled_controls(rig: &Rig, body: Value, headers: &[(&str, &str)]) -> O
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn disable_header_needs_policy_and_feature() {
     bounded(async {
         let rig = rig("req_ctl_policy_feature").await;
@@ -145,7 +144,6 @@ async fn disable_header_needs_policy_and_feature() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn unlicensed_override_is_ignored_with_an_alert() {
     bounded(async {
         let rig = rig("req_ctl_unlicensed").await;
@@ -173,7 +171,6 @@ async fn unlicensed_override_is_ignored_with_an_alert() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn the_global_switch_turns_the_no_log_shorthand_off() {
     bounded(async {
         let rig = rig("req_ctl_global_switch").await;
@@ -191,7 +188,6 @@ async fn the_global_switch_turns_the_no_log_shorthand_off() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn the_masks_travel_with_the_event_without_any_policy() {
     bounded(async {
         let rig = rig("req_ctl_masks").await;
@@ -338,7 +334,6 @@ pub(super) async fn log_audit(env: &super::delivery::Env, seq: i64, ids: &Fixtur
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn the_delivery_worker_leaves_out_what_the_request_names_and_keeps_audit_and_billing() {
     bounded(async {
         let env = setup("req_ctl_delivery").await;
@@ -474,7 +469,6 @@ fn a_request_end_event_is_left_out_like_the_usage_events_of_its_request() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn a_key_scoped_destination_gets_the_request_end_unless_the_request_disabled_it() {
     bounded(async {
         let env = setup("req_ctl_request_end").await;
@@ -554,7 +548,6 @@ async fn request_ends(rig: &Rig) -> Vec<litellm_domain::usage::event::RequestEnd
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn the_request_end_carries_the_key_and_the_controls_and_no_log_writes_none() {
     bounded(async {
         let rig = rig("req_ctl_request_end").await;

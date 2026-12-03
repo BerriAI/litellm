@@ -48,7 +48,6 @@ async fn init_org(site: &Site, kind: &str, config: Value) -> IntegrationId {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn finops_export_init_stores_the_kind_and_only_platform_admin_creates_global() {
     bounded(async {
         let site = Site::open("itg_finops_init").await;
@@ -76,7 +75,6 @@ async fn finops_export_init_stores_the_kind_and_only_platform_admin_creates_glob
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn finops_export_settings_read_and_update_validate_the_config_schema() {
     bounded(async {
         let site = Site::open("itg_finops_settings").await;
@@ -153,7 +151,6 @@ async fn finops_export_settings_read_and_update_validate_the_config_schema() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn finops_export_dry_run_goes_through_the_test_route_and_is_audited() {
     bounded(async {
         let site = Site::open("itg_finops_dry_run").await;
@@ -177,7 +174,6 @@ async fn finops_export_dry_run_goes_through_the_test_route_and_is_audited() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn finops_export_run_starts_the_runner_only_for_a_permitted_caller() {
     bounded(async {
         let site = Site::open("itg_finops_run").await;
@@ -201,7 +197,6 @@ async fn finops_export_run_starts_the_runner_only_for_a_permitted_caller() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn finops_export_delete_removes_the_destination_and_is_scoped_to_its_org() {
     bounded(async {
         let site = Site::open("itg_finops_delete").await;

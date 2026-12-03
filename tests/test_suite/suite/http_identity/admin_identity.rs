@@ -902,7 +902,6 @@ fn oidc_body(name: &str) -> Value {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn bootstrap_then_login_then_manage() {
     bounded(async {
         let rig = AdminRig::new("admin_bootstrap_flow").await;
@@ -969,7 +968,6 @@ async fn bootstrap_then_login_then_manage() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn csrf_required_for_cookie_writes_only() {
     bounded(async {
         let rig = AdminRig::new("admin_csrf").await;
@@ -1026,7 +1024,6 @@ async fn csrf_required_for_cookie_writes_only() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn scim_token_plaintext_only_once() {
     bounded(async {
         let rig = AdminRig::new("admin_scim_token").await;
@@ -1111,7 +1108,6 @@ async fn scim_token_plaintext_only_once() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn version_conflict_is_409() {
     bounded(async {
         let rig = AdminRig::new("admin_version_conflict").await;
@@ -1167,7 +1163,6 @@ async fn version_conflict_is_409() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn lists_are_paged_by_cursor() {
     bounded(async {
         let rig = AdminRig::new("admin_paging").await;
@@ -1210,7 +1205,6 @@ async fn lists_are_paged_by_cursor() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn legacy_jwt_mapping_and_sso_settings_parity() {
     bounded(async {
         let rig = AdminRig::new("admin_legacy_parity").await;
@@ -1414,7 +1408,6 @@ async fn legacy_jwt_mapping_and_sso_settings_parity() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn authorization_reads_rows_and_enforces_the_role_ceiling() {
     bounded(async {
         let rig = AdminRig::new("admin_authz_rows").await;
@@ -1556,7 +1549,6 @@ async fn authorization_reads_rows_and_enforces_the_role_ceiling() {
 /// organization-owned provider: platform_admin (yes, yes), platform_viewer (yes, no), org_admin of
 /// the owning org (yes, yes), every other role (no, no).
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn a_read_only_role_cannot_update_an_org_identity_provider() {
     bounded(async {
         let rig = AdminRig::new("admin_read_only_provider").await;
@@ -1666,7 +1658,6 @@ async fn a_read_only_role_cannot_update_an_org_identity_provider() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn mappings_settings_policy_guard_domains_and_links_are_served_through_the_admin_api() {
     bounded(async {
         let rig = AdminRig::new("admin_api_surface").await;

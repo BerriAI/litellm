@@ -209,7 +209,6 @@ fn ids(skills: Vec<litellm_ports::platform::Skill>) -> Vec<SkillId> {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn a_skill_round_trips_and_its_blob_is_deleted_with_it() {
     bounded(async {
         let env = env("skill_roundtrip").await;
@@ -241,7 +240,6 @@ async fn a_skill_round_trips_and_its_blob_is_deleted_with_it() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn foreign_team_skill_read_and_delete_are_404() {
     bounded(async {
         let env = env("skill_foreign").await;
@@ -272,7 +270,6 @@ async fn foreign_team_skill_read_and_delete_are_404() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn team_admin_lists_team_org_admin_lists_org() {
     bounded(async {
         let env = env("skill_admins").await;
@@ -326,7 +323,6 @@ async fn team_admin_lists_team_org_admin_lists_org() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn invalid_zip_is_400_and_stores_no_blob() {
     bounded(async {
         let env = env("skill_invalid_zip").await;
@@ -358,7 +354,6 @@ async fn invalid_zip_is_400_and_stores_no_blob() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn zip_without_skill_md_readme_or_instructions_is_400() {
     bounded(async {
         let env = env("skill_no_content").await;
@@ -396,7 +391,6 @@ async fn zip_without_skill_md_readme_or_instructions_is_400() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn skill_over_64mib_is_413_before_buffering() {
     bounded(async {
         let env = env("skill_too_large").await;
@@ -433,7 +427,6 @@ async fn skill_over_64mib_is_413_before_buffering() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn org_over_10000_skills_is_rejected_and_names_are_unique() {
     bounded(async {
         let env = env("skill_org_cap").await;
@@ -476,7 +469,6 @@ async fn org_over_10000_skills_is_rejected_and_names_are_unique() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn skill_name_is_unique_per_organization() {
     bounded(async {
         let env = env("skill_unique").await;
@@ -511,7 +503,6 @@ fn described(name: &str, description: &str) -> SkillUpload<'static> {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn search_ranks_by_cosine_over_visible_skills_only() {
     bounded(async {
         let env = env("skill_search").await;
@@ -556,7 +547,6 @@ async fn search_ranks_by_cosine_over_visible_skills_only() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn write_time_embedding_is_billed_to_the_system_team_and_the_query_to_the_caller() {
     bounded(async {
         let env = env("skill_billing").await;
@@ -595,7 +585,6 @@ async fn write_time_embedding_is_billed_to_the_system_team_and_the_query_to_the_
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn search_without_a_model_is_refused_and_a_late_model_backfills() {
     bounded(async {
         let env = env("skill_backfill").await;
@@ -626,7 +615,6 @@ async fn search_without_a_model_is_refused_and_a_late_model_backfills() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn skill_instructions_are_not_written_to_logs_or_audit() {
     bounded(async {
         let env = env("skill_audit").await;
@@ -678,7 +666,6 @@ async fn org_name(env: &Env) -> String {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn private_skill_never_appears_in_the_public_index() {
     bounded(async {
         let env = env("skill_index_private").await;
@@ -699,7 +686,6 @@ async fn private_skill_never_appears_in_the_public_index() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn org_without_public_skills_index_is_not_listed_even_if_skill_is_public() {
     bounded(async {
         let env = env("skill_index_flag").await;
@@ -727,7 +713,6 @@ async fn org_without_public_skills_index_is_not_listed_even_if_skill_is_public()
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn archive_download_requires_the_skill_to_be_listed() {
     bounded(async {
         let env = env("skill_index_archive").await;
@@ -772,7 +757,6 @@ async fn archive_download_requires_the_skill_to_be_listed() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn public_index_is_capped_at_1000() {
     bounded(async {
         let env = env("skill_index_cap").await;
@@ -790,7 +774,6 @@ async fn public_index_is_capped_at_1000() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn an_admin_role_reaches_the_organization_it_is_granted_for_and_no_other() {
     bounded(async {
         let env = env("skill_roaming_admin").await;
@@ -819,7 +802,6 @@ async fn an_admin_role_reaches_the_organization_it_is_granted_for_and_no_other()
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn a_changed_embedding_model_re_embeds_the_skills() {
     bounded(async {
         let env = env("skill_model_change").await;
@@ -861,7 +843,6 @@ fn platform_admin(env: &Env) -> Arc<Principal> {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn only_a_platform_admin_can_publish_a_skill() {
     bounded(async {
         let env = env("skill_publish").await;
@@ -924,7 +905,6 @@ async fn only_a_platform_admin_can_publish_a_skill() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn a_public_archive_is_cut_off_with_an_error_past_its_recorded_size() {
     bounded(async {
         let env = env("skill_outbound_cap").await;

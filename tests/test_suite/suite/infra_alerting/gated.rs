@@ -332,7 +332,6 @@ async fn results(db: &Db, channel: ChannelId) -> Vec<String> {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn unlicensed_gated_route_also_reaches_core_channel() {
     bounded(async {
         let (rig, ids, _gate) = rig(
@@ -361,7 +360,6 @@ async fn unlicensed_gated_route_also_reaches_core_channel() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn rerouted_alert_is_delivered_once_per_core_channel() {
     bounded(async {
         let (rig, ids, _gate) = rig(
@@ -388,7 +386,6 @@ async fn rerouted_alert_is_delivered_once_per_core_channel() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn reroute_uses_every_core_channel_when_no_route_reaches_the_level() {
     bounded(async {
         let (rig, ids, _gate) = rig(
@@ -412,7 +409,6 @@ async fn reroute_uses_every_core_channel_when_no_route_reaches_the_level() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn licensed_gated_route_delivers_to_the_gated_channel_and_not_also_to_core_twice() {
     bounded(async {
         let (rig, ids, _gate) = rig(
@@ -438,7 +434,6 @@ async fn licensed_gated_route_delivers_to_the_gated_channel_and_not_also_to_core
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn basic_channels_are_unaffected_by_license_state() {
     bounded(async {
         let (rig, ids, gate) = rig(
@@ -465,7 +460,6 @@ async fn basic_channels_are_unaffected_by_license_state() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn event_email_settings_default_on_and_reset() {
     bounded(async {
         let db = Db::open("alert_email_settings").await;
@@ -501,7 +495,6 @@ async fn event_email_settings_default_on_and_reset() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn disabled_event_email_is_not_sent_and_budget_alerts_still_route() {
     bounded(async {
         let (rig, ids, _gate) = rig(
@@ -550,7 +543,6 @@ impl RuntimeGate for OnlyFeature {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn each_controlled_channel_is_delivered_only_under_its_own_license_feature() {
     bounded(async {
         let cases = [

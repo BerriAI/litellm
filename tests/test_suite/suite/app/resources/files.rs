@@ -542,7 +542,6 @@ fn small(quota: u64) -> FilesConfig {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn upload_stores_the_file_on_every_target_and_answers_with_the_gateway_id() {
     bounded(async {
         let f = F::open("files_happy", 2, FilesConfig::default()).await;
@@ -581,7 +580,6 @@ async fn upload_stores_the_file_on_every_target_and_answers_with_the_gateway_id(
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn non_batch_upload_writes_no_bounds() {
     bounded(async {
         let f = F::open("files_no_bounds", 1, FilesConfig::default()).await;
@@ -602,7 +600,6 @@ async fn non_batch_upload_writes_no_bounds() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn a_batch_file_commits_its_bounds_with_the_activation() {
     bounded(async {
         let f = F::open("files_batch_bounds", 2, FilesConfig::default()).await;
@@ -638,7 +635,6 @@ async fn a_batch_file_commits_its_bounds_with_the_activation() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn bounds_and_file_commit_in_one_transaction() {
     bounded(async {
         let f = F::open("files_one_txn", 1, FilesConfig::default()).await;
@@ -796,7 +792,6 @@ impl ResourceEndpoint for FailingFinish {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn a_failed_activation_write_deletes_the_provider_copies() {
     bounded(async {
         let w = world("files_activation_fails", 2).await;
@@ -830,7 +825,6 @@ async fn a_failed_activation_write_deletes_the_provider_copies() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn batch_rules_refuse_the_file_and_leave_nothing_behind() {
     bounded(async {
         let mut f = F::open("files_batch_rules", 2, FilesConfig::default()).await;
@@ -901,7 +895,6 @@ async fn batch_rules_refuse_the_file_and_leave_nothing_behind() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn names_types_and_purposes_are_refused_before_anything_is_stored() {
     bounded(async {
         let f = F::open("files_refusals", 2, FilesConfig::default()).await;
@@ -1022,7 +1015,6 @@ async fn names_types_and_purposes_are_refused_before_anything_is_stored() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn content_length_is_not_trusted_for_the_file_bytes() {
     bounded(async {
         let f = F::open("files_declared_length", 2, FilesConfig::default()).await;
@@ -1052,7 +1044,6 @@ async fn content_length_is_not_trusted_for_the_file_bytes() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn upload_expiry_is_applied_from_the_gateway_clock() {
     bounded(async {
         let f = F::open("files_expiry", 1, FilesConfig::default()).await;
@@ -1079,7 +1070,6 @@ async fn upload_expiry_is_applied_from_the_gateway_clock() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn a_trailing_part_after_the_file_removes_the_file_again() {
     bounded(async {
         let f = F::open("files_trailing", 2, FilesConfig::default()).await;
@@ -1102,7 +1092,6 @@ async fn a_trailing_part_after_the_file_removes_the_file_again() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn one_target_failing_fails_the_upload_and_removes_the_other_copy() {
     bounded(async {
         let f = F::open("files_one_target_fails", 2, FilesConfig::default()).await;
@@ -1130,7 +1119,6 @@ async fn one_target_failing_fails_the_upload_and_removes_the_other_copy() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn provider_alias_places_on_that_providers_deployments() {
     bounded(async {
         let mut w = world("files_alias", 2).await;
@@ -1173,7 +1161,6 @@ async fn provider_alias_places_on_that_providers_deployments() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn files_content_streams_from_any_active_binding() {
     bounded(async {
         let f = F::open("files_content", 2, FilesConfig::default()).await;
@@ -1225,7 +1212,6 @@ async fn through(f: &F, entry: Entry, id: &str, who: &Arc<Principal>) -> Result<
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn every_file_entry_point_judges_ownership_on_the_row() {
     bounded(async {
         let mut f = F::open("files_ownership", 1, FilesConfig::default()).await;
@@ -1324,7 +1310,6 @@ async fn make_child(
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn every_entry_that_accepts_file_bytes_enforces_the_ownership_gate() {
     bounded(async {
         let mut w = world("files_entry_gates", 1).await;
@@ -1377,7 +1362,6 @@ async fn every_entry_that_accepts_file_bytes_enforces_the_ownership_gate() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn the_storage_meter_counts_by_owner_and_gives_deletions_back() {
     bounded(async {
         let f = F::open("files_meter", 1, small(3_000)).await;
@@ -1441,7 +1425,6 @@ async fn the_storage_meter_counts_by_owner_and_gives_deletions_back() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn concurrent_uploads_cannot_overshoot_the_owner_quota() {
     bounded(async {
         let f = F::open("files_meter_race", 1, small(3_000)).await;
@@ -1469,7 +1452,6 @@ async fn concurrent_uploads_cannot_overshoot_the_owner_quota() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn concurrent_upload_and_delete_neither_leak_nor_double_count() {
     bounded(async {
         let f = F::open("files_meter_delete_race", 1, small(2_200)).await;
@@ -1532,7 +1514,6 @@ impl F {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn an_inline_upstream_gets_the_validated_lines_that_were_kept_sealed_and_go_with_the_file() {
     bounded(async {
         let f = F::open_inline("files_inline_lines", 1).await;
@@ -1579,7 +1560,6 @@ async fn an_inline_upstream_gets_the_validated_lines_that_were_kept_sealed_and_g
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn lines_are_kept_only_for_a_batch_file_with_a_target_that_takes_them_inline() {
     bounded(async {
         let plain = F::open("files_no_inline", 1, FilesConfig::default()).await;
@@ -1601,7 +1581,6 @@ async fn lines_are_kept_only_for_a_batch_file_with_a_target_that_takes_them_inli
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn an_inline_batch_serves_the_one_model_group_its_deployment_belongs_to() {
     bounded(async {
         let mut f = F::open_inline("files_inline_groups", 1).await;
@@ -1649,7 +1628,6 @@ fn invalid_reason(error: AppError) -> String {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn an_inline_upstream_refuses_the_whole_file_naming_the_line_with_a_custom_id_it_cannot_take()
 {
     bounded(async {
@@ -1700,7 +1678,6 @@ async fn an_inline_upstream_refuses_the_whole_file_naming_the_line_with_a_custom
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn an_upstream_that_takes_files_as_they_are_keeps_every_custom_id() {
     bounded(async {
         let f = F::open("files_plain_custom_id", 1, FilesConfig::default()).await;

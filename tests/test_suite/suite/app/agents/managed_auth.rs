@@ -290,7 +290,6 @@ async fn chain(case: &str, global: bool) -> Chain {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn a_managed_token_acts_as_its_agent_in_its_owners_organization() {
     bounded(async {
         let c = chain("managed_ok", false).await;
@@ -323,7 +322,6 @@ async fn a_managed_token_acts_as_its_agent_in_its_owners_organization() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn a_managed_token_never_reaches_another_route_or_the_management_api() {
     bounded(async {
         let c = chain("managed_routes", false).await;
@@ -353,7 +351,6 @@ async fn a_managed_token_never_reaches_another_route_or_the_management_api() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn an_unbound_disabled_stale_or_global_identity_is_401() {
     bounded(async {
         let c = chain("managed_refused", false).await;
@@ -412,7 +409,6 @@ async fn an_unbound_disabled_stale_or_global_identity_is_401() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn an_agent_keys_principal_carries_its_agent_and_an_ordinary_keys_does_not() {
     bounded(async {
         let rig = Rig::open("agent_key_principal", Setup::default()).await;

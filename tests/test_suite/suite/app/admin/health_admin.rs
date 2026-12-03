@@ -235,7 +235,6 @@ fn error_message_is_redacted_and_bounded() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn manual_check_delegates_to_the_probe_with_the_requester() {
     bounded(async {
         let rig = rig("health_manual_delegates").await;
@@ -258,7 +257,6 @@ async fn manual_check_delegates_to_the_probe_with_the_requester() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn manual_check_is_limited_to_once_per_minute_per_deployment() {
     bounded(async {
         let rig = rig("health_manual_limit").await;
@@ -278,7 +276,6 @@ async fn manual_check_is_limited_to_once_per_minute_per_deployment() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn the_manual_check_window_holds_across_instances_sharing_redis() {
     bounded(async {
         let first = rig("health_manual_two_instances").await;
@@ -321,7 +318,6 @@ async fn the_manual_check_window_holds_across_instances_sharing_redis() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn latest_merges_the_db_row_and_the_redis_breaker_state() {
     bounded(async {
         let rig = rig("health_latest").await;
@@ -357,7 +353,6 @@ async fn latest_merges_the_db_row_and_the_redis_breaker_state() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn org_admin_sees_only_own_org_deployments() {
     bounded(async {
         let rig = rig("health_org_scope").await;
@@ -413,7 +408,6 @@ async fn org_admin_sees_only_own_org_deployments() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn member_gets_403() {
     bounded(async {
         let rig = rig("health_member").await;
@@ -452,7 +446,6 @@ async fn pause(rig: &Rig, id: DeploymentId) {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn clear_contract_pause_lifts_the_pause_audits_and_requires_idempotency_key() {
     bounded(async {
         let rig = rig("health_pause_clear").await;
@@ -488,7 +481,6 @@ async fn clear_contract_pause_lifts_the_pause_audits_and_requires_idempotency_ke
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn clear_contract_pause_is_denied_for_org_admin_and_noop_without_a_pause() {
     bounded(async {
         let rig = rig("health_pause_denied").await;
@@ -515,7 +507,6 @@ async fn clear_contract_pause_is_denied_for_org_admin_and_noop_without_a_pause()
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn k8s_pods_is_platform_only() {
     bounded(async {
         let rig = rig("health_k8s_platform").await;
@@ -539,7 +530,6 @@ async fn k8s_pods_is_platform_only() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn not_k8s_service_is_400_and_each_call_looks_up_afresh() {
     bounded(async {
         let rig = rig("health_k8s_fresh").await;

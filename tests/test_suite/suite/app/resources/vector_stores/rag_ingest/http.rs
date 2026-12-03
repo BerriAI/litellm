@@ -132,7 +132,6 @@ fn inline(store: &str, name: &str, content: &str) -> Value {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn an_ingest_without_a_key_is_401_on_both_paths_and_stores_nothing() {
     bounded(async {
         let w = ingesting("ingest_http_auth", |_| {}).await;
@@ -148,7 +147,6 @@ async fn an_ingest_without_a_key_is_401_on_both_paths_and_stores_nothing() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn a_body_that_does_not_describe_exactly_one_document_is_400_on_both_paths() {
     bounded(async {
         let w = ingesting("ingest_http_shape", |_| {}).await;
@@ -191,7 +189,6 @@ async fn a_body_that_does_not_describe_exactly_one_document_is_400_on_both_paths
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn an_inline_text_document_is_stored_and_attached_to_the_callers_store_on_both_paths() {
     bounded(async {
         let w = ingesting("ingest_http_success", |_| {}).await;
@@ -222,7 +219,6 @@ async fn an_inline_text_document_is_stored_and_attached_to_the_callers_store_on_
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn another_teams_store_is_404_malware_is_400_and_an_oversized_document_is_413_and_nothing_is_stored()
  {
     bounded(async {
@@ -308,7 +304,6 @@ async fn post_multipart(app: &Router, path: &str, key: &str, body: Vec<u8>) -> (
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn a_multipart_file_part_is_stored_and_attached_to_the_callers_store_on_both_paths() {
     bounded(async {
         let w = ingesting("ingest_http_multipart", |_| {}).await;
@@ -339,7 +334,6 @@ async fn a_multipart_file_part_is_stored_and_attached_to_the_callers_store_on_bo
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn an_oversized_multipart_file_part_is_413_on_both_paths_and_nothing_is_stored() {
     bounded(async {
         let w = ingesting("ingest_http_multipart_big", |limits| limits.max_bytes = 100).await;

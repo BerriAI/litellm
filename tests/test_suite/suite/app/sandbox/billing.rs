@@ -228,7 +228,6 @@ fn next_of(settlement: TurnSettlement) -> SessionBillingState {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn create_reserves_the_session_upper_bound_and_denies_when_the_hard_budget_is_short() {
     bounded(async {
         let f = fixture(
@@ -264,7 +263,6 @@ async fn create_reserves_the_session_upper_bound_and_denies_when_the_hard_budget
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn a_profile_without_a_price_is_refused_before_anything_is_reserved() {
     bounded(async {
         let f = fixture("sandbox_billing_unpriced_refused", None, "10.00").await;
@@ -284,7 +282,6 @@ async fn a_profile_without_a_price_is_refused_before_anything_is_reserved() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn each_turn_settles_actual_seconds_with_an_incrementing_part_index() {
     bounded(async {
         let f = fixture(
@@ -318,7 +315,6 @@ async fn each_turn_settles_actual_seconds_with_an_incrementing_part_index() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn runner_report_above_the_remaining_reservation_is_clamped() {
     bounded(async {
         let f = fixture(
@@ -347,7 +343,6 @@ async fn runner_report_above_the_remaining_reservation_is_clamped() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn a_report_beyond_what_earlier_turns_left_is_clamped_to_the_rest() {
     bounded(async {
         let f = fixture(
@@ -378,7 +373,6 @@ async fn a_report_beyond_what_earlier_turns_left_is_clamped_to_the_rest() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn lost_runner_settles_partial_evidence_up_to_the_last_heartbeat() {
     bounded(async {
         let f = fixture(
@@ -407,7 +401,6 @@ async fn lost_runner_settles_partial_evidence_up_to_the_last_heartbeat() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn unpriced_profile_settles_zero_cost_but_records_the_metered_units() {
     bounded(async {
         let f = fixture(
@@ -445,7 +438,6 @@ async fn unpriced_profile_settles_zero_cost_but_records_the_metered_units() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn closing_a_session_releases_the_unused_reservation() {
     bounded(async {
         let f = fixture(
@@ -474,7 +466,6 @@ async fn closing_a_session_releases_the_unused_reservation() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn session_without_any_turn_settles_only_the_session_price() {
     bounded(async {
         let f = fixture(
@@ -501,7 +492,6 @@ async fn session_without_any_turn_settles_only_the_session_price() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn duplicate_turn_report_is_idempotent() {
     bounded(async {
         let f = fixture(
@@ -529,7 +519,6 @@ async fn duplicate_turn_report_is_idempotent() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn a_report_for_a_turn_not_yet_due_is_refused() {
     bounded(async {
         let f = fixture(
@@ -564,7 +553,6 @@ async fn a_report_for_a_turn_not_yet_due_is_refused() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn the_next_turn_that_the_hard_budget_cannot_hold_ends_the_budget_not_the_ledger() {
     bounded(async {
         let f = fixture(
@@ -601,7 +589,6 @@ async fn the_next_turn_that_the_hard_budget_cannot_hold_ends_the_budget_not_the_
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn the_reservation_is_renewed_by_any_instance_and_only_for_its_own_session() {
     bounded(async {
         let f = fixture(
@@ -683,7 +670,6 @@ fn with_margin(
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn a_margin_prices_the_session_bound_and_each_turn_settlement() {
     bounded(async {
         let price = priced("0.01", "0.50");
@@ -713,7 +699,6 @@ async fn a_margin_prices_the_session_bound_and_each_turn_settlement() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn a_turn_settles_at_the_instant_its_operation_was_priced_not_when_it_settles() {
     bounded(async {
         let price = priced("0.01", "0.50");
@@ -751,7 +736,6 @@ fn execution_of(f: &Fixture, session: HarnessSessionId) -> ExecutionScope {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn a_code_execution_reserves_its_bound_next_to_the_model_call_and_settles_the_seconds_run() {
     bounded(async {
         let f = fixture(
@@ -786,7 +770,6 @@ async fn a_code_execution_reserves_its_bound_next_to_the_model_call_and_settles_
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn seconds_above_the_reservation_are_clamped_and_a_run_that_never_started_costs_nothing() {
     bounded(async {
         let f = fixture(
@@ -816,7 +799,6 @@ async fn seconds_above_the_reservation_are_clamped_and_a_run_that_never_started_
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn an_execution_the_hard_budget_cannot_hold_or_a_profile_without_a_price_is_refused() {
     bounded(async {
         let f = fixture(

@@ -65,7 +65,6 @@ fn model_ids(body: &Bytes) -> BTreeSet<String> {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn traces_and_logs_ingest_return_410() {
     bounded(async {
         let site = Site::open("http_cc_gateway_410", Setup::default(), 100).await;
@@ -85,7 +84,6 @@ async fn traces_and_logs_ingest_return_410() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn claude_code_gateway_telemetry_posts_are_200_discard_with_a_valid_key_and_401_without() {
     bounded(async {
         let site = Site::open("http_cc_gateway_sink", Setup::default(), 100).await;
@@ -114,7 +112,6 @@ async fn claude_code_gateway_telemetry_posts_are_200_discard_with_a_valid_key_an
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn telemetry_body_over_the_cap_is_413_and_never_buffered_beyond_the_cap() {
     bounded(async {
         let site = Site::open("http_cc_gateway_cap", Setup::default(), 100).await;
@@ -158,7 +155,6 @@ async fn telemetry_body_over_the_cap_is_413_and_never_buffered_beyond_the_cap() 
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn gateway_aliases_use_the_same_auth_admission_and_billing_as_the_canonical_routes() {
     bounded(async {
         let mut site = Site::open("http_cc_gateway_alias", Setup::default(), 100).await;

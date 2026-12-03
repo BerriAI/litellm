@@ -622,7 +622,6 @@ async fn credential(w: &World) -> CredentialId {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn ws_passthrough_credentials_are_injected_and_client_credentials_stripped() {
     bounded(async {
         let h = harness("pt_ws_cred").await;
@@ -699,7 +698,6 @@ async fn ws_passthrough_credentials_are_injected_and_client_credentials_stripped
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn openai_ws_passthrough_parses_turn_usage_as_authoritative() {
     bounded(async {
         let h = harness("pt_ws_openai").await;
@@ -742,7 +740,6 @@ async fn openai_ws_passthrough_parses_turn_usage_as_authoritative() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn deepgram_session_meters_audio_seconds_per_window() {
     bounded(async {
         let h = harness("pt_ws_deepgram").await;
@@ -816,7 +813,6 @@ async fn deepgram_session_meters_audio_seconds_per_window() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn unparseable_ws_passthrough_settles_estimated_at_declared_bound() {
     bounded(async {
         let h = harness("pt_ws_unparsed").await;
@@ -904,7 +900,6 @@ fn limit_config(
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn ws_passthrough_limits_match_realtime() {
     bounded(async {
         let h = harness("pt_ws_limits").await;
@@ -964,7 +959,6 @@ async fn ws_passthrough_limits_match_realtime() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn ws_passthrough_client_disconnect_settles_partial_and_closes_upstream_first() {
     bounded(async {
         let h = harness("pt_ws_disconnect").await;
@@ -1010,7 +1004,6 @@ fn hard(amount: Money) -> Budget {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn ws_passthrough_budget_exhaustion_closes_upstream_before_client_error() {
     bounded(async {
         let setup = Setup {
@@ -1058,7 +1051,6 @@ async fn ws_passthrough_budget_exhaustion_closes_upstream_before_client_error() 
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn ws_passthrough_frames_with_repeated_keys_or_managed_ids_are_rejected() {
     bounded(async {
         let h = harness("pt_ws_frames").await;
@@ -1109,7 +1101,6 @@ async fn ws_passthrough_frames_with_repeated_keys_or_managed_ids_are_rejected() 
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn ws_passthrough_refusals_leave_nothing_reserved_and_nothing_connected() {
     bounded(async {
         let h = harness("pt_ws_refused").await;
@@ -1160,7 +1151,6 @@ async fn ws_passthrough_refusals_leave_nothing_reserved_and_nothing_connected() 
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn ws_passthrough_redirect_and_private_targets_are_never_followed() {
     bounded(async {
         let h = harness("pt_ws_egress").await;

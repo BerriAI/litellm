@@ -153,7 +153,6 @@ fn user(spend: &str, baseline: &str, month: &str) -> UserSpend {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn user_threshold_and_anomaly_once_per_user_and_period() {
     bounded(async {
         let db = Db::open("detectors_user_spend").await;
@@ -197,7 +196,6 @@ async fn user_threshold_and_anomaly_once_per_user_and_period() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn user_thresholds_left_unset_never_alert() {
     bounded(async {
         let db = Db::open("detectors_user_unset").await;
@@ -229,7 +227,6 @@ fn ranked() -> Vec<SpendRank> {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn weekly_and_monthly_reports_dedup_by_period_start() {
     bounded(async {
         let db = Db::open("detectors_reports").await;
@@ -285,7 +282,6 @@ async fn weekly_and_monthly_reports_dedup_by_period_start() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn fallback_report_counts_requested_vs_served_without_prometheus() {
     bounded(async {
         let db = Db::open("detectors_fallback").await;
@@ -352,7 +348,6 @@ async fn deprecation_world(models: &[(&str, &str)]) -> litellm_app::config::Snap
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn deprecation_warnings_split_deprecated_and_upcoming() {
     bounded(async {
         let db = Db::open("detectors_deprecation").await;
@@ -425,7 +420,6 @@ fn account(settled: &str, limit: &str, period: &str, start: &str) -> ProjectedAc
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn projected_limit_alert_extrapolates_current_period() {
     bounded(async {
         let db = Db::open("detectors_projection").await;
@@ -455,7 +449,6 @@ async fn projected_limit_alert_extrapolates_current_period() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn price_missing_and_default_partition_sources_emit_failed_tracking_spend_hourly() {
     bounded(async {
         let db = Db::open("detectors_tracking").await;
@@ -536,7 +529,6 @@ fn busy_world() -> (Vec<DeploymentId>, Vec<DeploymentDay>) {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn the_daily_report_ranks_the_top_five_failures_and_the_five_slowest_per_output_token() {
     bounded(async {
         let db = Db::open("detectors_daily_report").await;
@@ -593,7 +585,6 @@ async fn the_daily_report_ranks_the_top_five_failures_and_the_five_slowest_per_o
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn the_midnight_daily_report_covers_the_previous_day_and_a_rerun_in_the_window_repeats_nothing()
  {
     bounded(async {
@@ -634,7 +625,6 @@ async fn the_midnight_daily_report_covers_the_previous_day_and_a_rerun_in_the_wi
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn a_window_without_failures_or_output_tokens_sends_no_daily_report() {
     bounded(async {
         let db = Db::open("detectors_daily_empty").await;

@@ -157,7 +157,6 @@ fn a_pdf_page_count_is_never_lower_than_what_the_file_shows() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn rerank_search_units_ceil_per_100_documents() {
     bounded(async {
         let mut rig = Rig::open("rerank_units", Setup::default()).await;
@@ -234,7 +233,6 @@ async fn rerank_search_units_ceil_per_100_documents() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn ocr_settles_on_the_pages_the_request_is_billed() {
     bounded(async {
         let mut rig = Rig::open("ocr_pages", Setup::default()).await;
@@ -534,7 +532,6 @@ async fn ocr_document_resolution_refuses_what_it_must_not_fetch() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn a_fetched_document_reaches_the_upstream_inline_and_not_by_the_clients_address() {
     bounded(async {
         let server = serve().await;
@@ -565,7 +562,6 @@ async fn a_fetched_document_reaches_the_upstream_inline_and_not_by_the_clients_a
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn token_metered_rerank_without_a_billed_figure_settles_at_the_admission_bound() {
     use litellm_domain::cost::meter::{InputUnit, Meter, TokenKind};
     bounded(async {

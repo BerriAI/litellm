@@ -319,7 +319,6 @@ fn rate(tpd: Option<u64>, enqueued: Option<u64>) -> RateLimits {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn create_reserves_batch_price_tier_bound_from_stored_bounds() {
     bounded(async {
         let b = batches_world("batch_bound", hard("100"), None).await;
@@ -353,7 +352,6 @@ async fn create_reserves_batch_price_tier_bound_from_stored_bounds() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn create_without_bounds_is_refused_under_hard_budget_and_conservative_under_soft() {
     bounded(async {
         let hard_world = batches_world("batch_nobounds_hard", hard("100"), None).await;
@@ -384,7 +382,6 @@ async fn create_without_bounds_is_refused_under_hard_budget_and_conservative_und
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn create_without_stored_bounds_for_foreign_uploaded_file() {
     bounded(async {
         let mut b = batches_world("batch_foreign_file", hard("100"), None).await;
@@ -416,7 +413,6 @@ async fn create_without_stored_bounds_for_foreign_uploaded_file() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn price_tier_fallback_is_recorded_when_batch_price_missing() {
     bounded(async {
         let b = batches_world("batch_fallback", hard("100"), None).await;
@@ -465,7 +461,6 @@ async fn price_tier_fallback_is_recorded_when_batch_price_missing() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn d_bt1_batch_over_tpd_is_429_tokens_tpd() {
     bounded(async {
         let b = batches_world("batch_tpd", hard("100"), Some(rate(Some(40_000), None))).await;
@@ -490,7 +485,6 @@ async fn d_bt1_batch_over_tpd_is_429_tokens_tpd() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn enqueued_tokens_cap_is_429_and_a_finished_batch_frees_the_room() {
     bounded(async {
         let b = batches_world(
@@ -526,7 +520,6 @@ async fn enqueued_tokens_cap_is_429_and_a_finished_batch_frees_the_room() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn d_bt2_expired_batch_releases_enqueued_tokens_in_settlement_transaction() {
     bounded(async {
         let b = batches_world("batch_expired", hard("100"), Some(rate(None, Some(40_000)))).await;
@@ -546,7 +539,6 @@ async fn d_bt2_expired_batch_releases_enqueued_tokens_in_settlement_transaction(
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn every_terminal_end_releases_the_reservation() {
     bounded(async {
         let b = batches_world(
@@ -576,7 +568,6 @@ async fn every_terminal_end_releases_the_reservation() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn terminal_difference_is_released_after_finalize() {
     bounded(async {
         let b = batches_world("batch_difference", hard("100"), None).await;
@@ -598,7 +589,6 @@ async fn terminal_difference_is_released_after_finalize() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn failed_validation_batch_is_proven_zero() {
     bounded(async {
         let b = batches_world("batch_failed", hard("100"), None).await;
@@ -624,7 +614,6 @@ async fn failed_validation_batch_is_proven_zero() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn cancelled_partial_lines_settle_authoritative() {
     bounded(async {
         let b = batches_world("batch_cancelled", hard("100"), None).await;
@@ -643,7 +632,6 @@ async fn cancelled_partial_lines_settle_authoritative() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn line_model_without_grant_is_403() {
     bounded(async {
         let b = batches_world("batch_no_grant", hard("100"), None).await;
@@ -669,7 +657,6 @@ async fn line_model_without_grant_is_403() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn output_file_is_registered_as_derived_resource_with_inherited_owner() {
     bounded(async {
         let b = batches_world("batch_output", hard("100"), None).await;
@@ -709,7 +696,6 @@ async fn output_file_is_registered_as_derived_resource_with_inherited_owner() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn every_batch_entry_point_enforces_ownership() {
     bounded(async {
         let mut b = batches_world("batch_ownership", hard("100"), None).await;
@@ -857,7 +843,6 @@ async fn both_entries(name: &str, case: Case) -> (Verdict, Verdict) {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn create_and_passthrough_batch_registration_admit_alike() {
     bounded(async {
         let table = [
@@ -884,7 +869,6 @@ async fn create_and_passthrough_batch_registration_admit_alike() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn a_margin_prices_a_batch_bound_and_a_batch_priced_before_it_settles_without_it() {
     bounded(async {
         let b = batches_world("batch_margin", hard("100"), None).await;

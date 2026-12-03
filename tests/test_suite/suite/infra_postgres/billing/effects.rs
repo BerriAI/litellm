@@ -199,7 +199,6 @@ async fn settle_saving(l: &Ledger, op: OperationId, lease: Lease, record: &Respo
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn parent_lock_refuses_continuation_after_committed_delete() {
     bounded(async {
         let (l, repo) = open("effects_parent_deleted").await;
@@ -243,7 +242,6 @@ async fn parent_lock_refuses_continuation_after_committed_delete() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn parent_lock_answers_not_found_alike_for_foreign_expired_and_missing() {
     bounded(async {
         let (l, repo) = open("effects_parent_uniform").await;
@@ -281,7 +279,6 @@ async fn parent_lock_answers_not_found_alike_for_foreign_expired_and_missing() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn parent_lock_makes_delete_wait_for_running_admission() {
     bounded(async {
         let (l, repo) = open("effects_delete_waits").await;
@@ -326,7 +323,6 @@ async fn parent_lock_makes_delete_wait_for_running_admission() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn parent_not_completed_refuses_admission_and_rolls_back_reservations() {
     bounded(async {
         let (l, repo) = open("effects_parent_not_completed").await;
@@ -362,7 +358,6 @@ async fn parent_not_completed_refuses_admission_and_rolls_back_reservations() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn queued_response_row_commits_with_admission() {
     bounded(async {
         let (l, _) = open("effects_queued_commits").await;
@@ -390,7 +385,6 @@ async fn queued_response_row_commits_with_admission() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn queued_response_insert_is_idempotent_on_replayed_admission() {
     bounded(async {
         let (l, _) = open("effects_queued_replay").await;
@@ -414,7 +408,6 @@ async fn queued_response_insert_is_idempotent_on_replayed_admission() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn effect_failure_rolls_back_the_whole_admission() {
     bounded(async {
         let (l, _) = open("effects_admission_rollback").await;
@@ -444,7 +437,6 @@ async fn effect_failure_rolls_back_the_whole_admission() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn effects_without_operations_are_refused() {
     bounded(async {
         let (l, _) = open("effects_without_operations").await;
@@ -462,7 +454,6 @@ async fn effects_without_operations_are_refused() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn save_response_commits_with_settlement() {
     bounded(async {
         let (l, _) = open("effects_save_commits").await;
@@ -481,7 +472,6 @@ async fn save_response_commits_with_settlement() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn rollback_discards_the_saved_response() {
     bounded(async {
         let (l, _) = open("effects_save_rollback").await;
@@ -527,7 +517,6 @@ async fn rollback_discards_the_saved_response() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn late_settlement_does_not_resurrect_deleted_response() {
     bounded(async {
         let (l, repo) = open("effects_no_resurrection").await;
@@ -570,7 +559,6 @@ async fn late_settlement_does_not_resurrect_deleted_response() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn already_saved_operation_skips_effect() {
     bounded(async {
         let (l, _) = open("effects_already_saved").await;
@@ -588,7 +576,6 @@ async fn already_saved_operation_skips_effect() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn effect_naming_an_operation_outside_the_batch_is_refused() {
     bounded(async {
         let (l, _) = open("effects_outside_batch").await;
@@ -624,7 +611,6 @@ async fn effect_naming_an_operation_outside_the_batch_is_refused() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn apply_effects_saves_for_an_uncertain_operation_without_settling_it() {
     bounded(async {
         let (l, _) = open("effects_uncertain").await;
@@ -779,7 +765,6 @@ fn conversation(
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn first_use_of_a_conversation_is_recorded_and_never_rewritten() {
     bounded(async {
         let (l, repo) = open("effects_conversation").await;
@@ -807,7 +792,6 @@ async fn first_use_of_a_conversation_is_recorded_and_never_rewritten() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn conversation_record_commits_with_the_settlement() {
     bounded(async {
         let (l, repo) = open("effects_conversation_tx").await;
@@ -834,7 +818,6 @@ async fn conversation_record_commits_with_the_settlement() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn bind_response_marks_the_operations_and_identifies_the_in_flight_resource() {
     bounded(async {
         let (l, repo) = open("effects_bind_response").await;

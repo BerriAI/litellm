@@ -24,7 +24,6 @@ fn ids(body: &Value) -> Vec<String> {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn team_admin_adds_lists_and_deletes_only_its_own_team_callbacks() {
     bounded(async {
         let site = Site::open("itg_team_callbacks").await;
@@ -69,7 +68,6 @@ async fn team_admin_adds_lists_and_deletes_only_its_own_team_callbacks() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn team_callback_without_the_scoped_callbacks_license_is_refused() {
     bounded(async {
         let site = Site::open("itg_team_callbacks_license").await;
@@ -107,7 +105,6 @@ async fn team_callback_without_the_scoped_callbacks_license_is_refused() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn paused_callback_is_listed_as_disabled_and_resume_makes_it_active_again() {
     bounded(async {
         let site = Site::open("itg_active_callbacks").await;
@@ -130,7 +127,6 @@ async fn paused_callback_is_listed_as_disabled_and_resume_makes_it_active_again(
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn team_logging_off_is_a_team_policy_its_org_admin_sets_and_other_orgs_cannot() {
     bounded(async {
         let site = Site::open("itg_team_disable_logging").await;
@@ -161,7 +157,6 @@ async fn team_logging_off_is_a_team_policy_its_org_admin_sets_and_other_orgs_can
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn callback_kinds_list_needs_a_login_and_names_the_logging_destinations() {
     bounded(async {
         let site = Site::open("itg_callback_kinds").await;

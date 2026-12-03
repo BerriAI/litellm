@@ -80,7 +80,6 @@ async fn stubbed(rig: &mut Rig, name: &str) -> litellm_domain::ids::DeploymentId
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn success_settles_at_the_priced_amount_and_sets_the_headers() {
     bounded(async {
         let mut rig = Rig::open("inf_ok", Setup::default()).await;
@@ -108,7 +107,6 @@ async fn success_settles_at_the_priced_amount_and_sets_the_headers() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn a_fallback_success_is_marked_and_names_the_serving_group() {
     bounded(async {
         let mut rig = Rig::open("inf_ok_fallback", Setup::default()).await;
@@ -147,7 +145,6 @@ async fn a_fallback_success_is_marked_and_names_the_serving_group() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn a_cache_hit_settles_at_zero_without_calling_the_provider() {
     bounded(async {
         let mut rig = Rig::open("inf_ok_cache", Setup::default()).await;
@@ -174,7 +171,6 @@ async fn a_cache_hit_settles_at_zero_without_calling_the_provider() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn post_call_plugins_rewrite_the_answer_but_not_the_cached_result() {
     bounded(async {
         let mut rig = Rig::open_full(
@@ -196,7 +192,6 @@ async fn post_call_plugins_rewrite_the_answer_but_not_the_cached_result() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn unconfirmed_settlements_are_retried_three_times_then_refused() {
     bounded(async {
         let mut rig = Rig::open("inf_ok_retry", Setup::default()).await;
@@ -220,7 +215,6 @@ async fn unconfirmed_settlements_are_retried_three_times_then_refused() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn an_unauthorized_fallback_target_is_skipped() {
     bounded(async {
         let mut rig = Rig::open("inf_ok_skip", Setup::default()).await;
@@ -293,7 +287,6 @@ fn byok_capability(rig: &Rig) {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn usage_events_record_mock_controls_credential_source_and_routing() {
     bounded(async {
         let mut rig = Rig::open("inf_events", Setup::default()).await;
@@ -329,7 +322,6 @@ async fn usage_events_record_mock_controls_credential_source_and_routing() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn only_statuses_the_adapter_declares_settle_as_proven_zero() {
     bounded(async {
         let mut rig = Rig::open("inf_proven", Setup::default()).await;
@@ -361,7 +353,6 @@ async fn only_statuses_the_adapter_declares_settle_as_proven_zero() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn request_credential_failures_do_not_cool_down_the_shared_deployment() {
     bounded(async {
         use litellm_domain::router::health::HealthState;
@@ -424,7 +415,6 @@ async fn request_credential_failures_do_not_cool_down_the_shared_deployment() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn both_output_caps_are_tightened() {
     bounded(async {
         let mut rig = Rig::open("inf_both_caps", Setup::default()).await;
@@ -459,7 +449,6 @@ async fn both_output_caps_are_tightened() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn a_rejected_answer_is_still_settled() {
     bounded(async {
         let mut rig = Rig::open_full(
@@ -488,7 +477,6 @@ async fn a_rejected_answer_is_still_settled() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn a_guardrail_post_call_block_is_a_typed_error_still_settled_and_not_cached() {
     bounded(async {
         let mut rig = Rig::open_full(
@@ -513,7 +501,6 @@ async fn a_guardrail_post_call_block_is_a_typed_error_still_settled_and_not_cach
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn a_fail_open_guardrail_whose_edit_cannot_be_applied_never_reaches_upstream() {
     bounded(async {
         let mut rig = Rig::open_full(
@@ -536,7 +523,6 @@ async fn a_fail_open_guardrail_whose_edit_cannot_be_applied_never_reaches_upstre
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn the_price_version_carries_the_snapshots_override_revision() {
     bounded(async {
         let mut rig = Rig::open("inf_overrides", Setup::default()).await;
@@ -555,7 +541,6 @@ async fn the_price_version_carries_the_snapshots_override_revision() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn byok_bases_are_held_to_the_allowed_origins_and_cache_controls_pass() {
     bounded(async {
         use litellm_domain::router::policy::{ClientCredentials, ClientCredentialsMode, DeploymentParams};
@@ -604,7 +589,6 @@ async fn byok_bases_are_held_to_the_allowed_origins_and_cache_controls_pass() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn a_reload_mid_call_does_not_change_the_pricing_snapshot() {
     bounded(async {
         let mut rig = Rig::open("inf_reload_price", Setup::default()).await;
@@ -632,7 +616,6 @@ async fn a_reload_mid_call_does_not_change_the_pricing_snapshot() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn a_call_that_cannot_be_priced_is_settled_uncertain_not_left_dispatched() {
     bounded(async {
         let mut rig = Rig::open("inf_unpriceable", Setup::default()).await;
@@ -656,7 +639,6 @@ async fn a_call_that_cannot_be_priced_is_settled_uncertain_not_left_dispatched()
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn the_frozen_request_keeps_no_litellm_object_or_request_key() {
     bounded(async {
         let mut rig = Rig::open("inf_raw", Setup::default()).await;
@@ -695,7 +677,6 @@ async fn the_frozen_request_keeps_no_litellm_object_or_request_key() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn a_blocking_plugin_that_stops_the_upstream_settles_the_attempt_uncertain() {
     bounded(async {
         use litellm_test_suite::faults::{Fault, FaultProxy};
@@ -758,7 +739,6 @@ async fn a_blocking_plugin_that_stops_the_upstream_settles_the_attempt_uncertain
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn a_wildcard_deployment_event_records_the_model_it_served() {
     bounded(async {
         use litellm_domain::admission::models::WildcardPolicy;
@@ -791,7 +771,6 @@ async fn a_wildcard_deployment_event_records_the_model_it_served() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn the_clients_api_version_and_betas_reach_the_provider_call() {
     bounded(async {
         let mut rig = Rig::open("inf_client_headers", Setup::default()).await;

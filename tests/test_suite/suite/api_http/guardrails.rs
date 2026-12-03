@@ -429,7 +429,6 @@ fn id_of(body: &Value) -> String {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn org_admin_instance_goes_pending_and_global_approval_flips_it() {
     bounded(async {
         let site = Site::open("gr_admin_review").await;
@@ -550,7 +549,6 @@ async fn org_admin_instance_goes_pending_and_global_approval_flips_it() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn writes_are_validated_audited_and_published() {
     bounded(async {
         let site = Site::open("gr_admin_write").await;
@@ -618,7 +616,6 @@ async fn writes_are_validated_audited_and_published() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn create_with_an_idempotency_key_replays_the_same_request_and_refuses_another() {
     bounded(async {
         let site = Site::open("gr_admin_idem").await;
@@ -678,7 +675,6 @@ async fn create_with_an_idempotency_key_replays_the_same_request_and_refuses_ano
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn test_endpoint_does_not_bill_and_runs_the_draft_once() {
     bounded(async {
         let site = Site::open("gr_admin_trial").await;
@@ -735,7 +731,6 @@ async fn test_endpoint_does_not_bill_and_runs_the_draft_once() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn driver_listing_matches_the_manifest_and_marks_p7_owned_entries() {
     bounded(async {
         let site = Site::open("gr_admin_drivers").await;
@@ -786,7 +781,6 @@ async fn driver_listing_matches_the_manifest_and_marks_p7_owned_entries() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn unlicensed_scoped_mount_writes_follow_check_write_create_expand_denied_narrow_delete_allowed()
  {
     bounded(async {
@@ -878,7 +872,6 @@ async fn unlicensed_scoped_mount_writes_follow_check_write_create_expand_denied_
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn a_licensed_driver_cannot_be_created_without_its_license() {
     bounded(async {
         let site = Site::open("gr_admin_license").await;
@@ -898,7 +891,6 @@ async fn a_licensed_driver_cannot_be_created_without_its_license() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn test_endpoint_refuses_a_cel_draft_over_the_cost_limit_and_runs_a_cheap_one() {
     bounded(async {
         let site = Site::open("gr_admin_trial_cel_cost").await;
@@ -941,7 +933,6 @@ async fn test_endpoint_refuses_a_cel_draft_over_the_cost_limit_and_runs_a_cheap_
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn a_retired_legacy_driver_is_refused_with_a_code_that_names_the_replacement() {
     bounded(async {
         let site = Site::open("gr_admin_retired").await;
@@ -964,7 +955,6 @@ async fn a_retired_legacy_driver_is_refused_with_a_code_that_names_the_replaceme
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn management_authentication_takes_keys_and_sessions_with_the_csrf_rule() {
     bounded(async {
         let site = Site::open("guardrails_api_session_rules").await;
@@ -989,7 +979,6 @@ async fn management_authentication_takes_keys_and_sessions_with_the_csrf_rule() 
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn a_price_override_must_be_a_non_negative_price_for_a_metered_unit() {
     bounded(async {
         let site = Site::open("gr_admin_price_override").await;
@@ -1021,7 +1010,6 @@ async fn a_price_override_must_be_a_non_negative_price_for_a_metered_unit() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn delete_removes_the_guardrail_only_for_its_owner_and_audits_and_publishes() {
     bounded(async {
         let site = Site::open("gr_admin_delete").await;

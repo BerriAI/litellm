@@ -268,7 +268,6 @@ fn id_of(body: &Value) -> String {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn uploaded_files_are_visible_only_to_their_organization() {
     bounded(async {
         let site = Site::open("cfl_visibility").await;
@@ -353,7 +352,6 @@ async fn uploaded_files_are_visible_only_to_their_organization() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn invalid_files_are_refused_and_validation_names_each_bad_entry() {
     bounded(async {
         let site = Site::open("cfl_validation").await;
@@ -429,7 +427,6 @@ async fn invalid_files_are_refused_and_validation_names_each_bad_entry() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn shipped_files_are_readable_and_a_shipped_category_passes_validation() {
     bounded(async {
         let site = Site::open("cfl_builtin").await;
@@ -494,7 +491,6 @@ async fn shipped_files_are_readable_and_a_shipped_category_passes_validation() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn usage_is_scoped_to_the_organizations_the_caller_reads() {
     bounded(async {
         let site = Site::open("cfl_usage").await;
@@ -580,7 +576,6 @@ async fn usage_is_scoped_to_the_organizations_the_caller_reads() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn result_log_pages_cover_every_row_once_and_respect_organizations() {
     bounded(async {
         let site = Site::open("cfl_logs").await;
@@ -692,7 +687,6 @@ async fn logged_events(site: &Site) -> Vec<IntegrationEvent> {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn recorded_verdicts_reach_the_usage_api_through_the_consumer() {
     bounded(async {
         let site = Site::open("cfl_verdict_flow").await;
@@ -761,7 +755,6 @@ async fn recorded_verdicts_reach_the_usage_api_through_the_consumer() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn management_authentication_takes_keys_and_sessions_with_the_csrf_rule() {
     bounded(async {
         let site = Site::open("cfl_session_rules").await;
@@ -816,7 +809,6 @@ async fn settled_guardrail_cost(
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn result_rows_carry_what_the_ledger_settled_for_the_check() {
     bounded(async {
         let site = Site::open("cfl_verdict_cost").await;

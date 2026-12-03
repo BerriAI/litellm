@@ -238,7 +238,6 @@ async fn make_user_row(env: &Env, key: &str) {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn a_memory_round_trips_with_its_value_sealed_at_rest() {
     bounded(async {
         let env = env("memory_roundtrip").await;
@@ -284,7 +283,6 @@ async fn a_memory_round_trips_with_its_value_sealed_at_rest() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn same_key_in_two_orgs_neither_conflicts_nor_leaks_existence_via_409() {
     bounded(async {
         let env = env("memory_two_orgs").await;
@@ -348,7 +346,6 @@ async fn same_key_in_two_orgs_neither_conflicts_nor_leaks_existence_via_409() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn user_row_decrypts_with_the_recorded_dek_team_even_after_the_keys_team_changed() {
     bounded(async {
         let env = env("memory_dek_team").await;
@@ -373,7 +370,6 @@ async fn user_row_decrypts_with_the_recorded_dek_team_even_after_the_keys_team_c
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn member_reads_own_rows_and_own_team_rows_only() {
     bounded(async {
         let env = env("memory_member_reads").await;
@@ -411,7 +407,6 @@ async fn member_reads_own_rows_and_own_team_rows_only() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn team_admin_reads_team_and_org_admin_reads_org() {
     bounded(async {
         let env = env("memory_admin_reads").await;
@@ -468,7 +463,6 @@ async fn team_admin_reads_team_and_org_admin_reads_org() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn cannot_create_a_row_for_another_user_or_a_foreign_team_403() {
     bounded(async {
         let env = env("memory_create_scope").await;
@@ -556,7 +550,6 @@ async fn cannot_create_a_row_for_another_user_or_a_foreign_team_403() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn seeing_a_row_is_not_authority_to_change_it() {
     bounded(async {
         let env = env("memory_write_authority").await;
@@ -611,7 +604,6 @@ async fn seeing_a_row_is_not_authority_to_change_it() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn a_row_of_another_org_or_an_invisible_one_is_404_on_delete_and_409_on_put() {
     bounded(async {
         let env = env("memory_foreign_row").await;
@@ -654,7 +646,6 @@ async fn a_row_of_another_org_or_an_invisible_one_is_404_on_delete_and_409_on_pu
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn key_prefix_with_like_metacharacters_is_matched_literally() {
     bounded(async {
         let env = env("memory_like").await;
@@ -691,7 +682,6 @@ async fn key_prefix_with_like_metacharacters_is_matched_literally() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn search_matches_key_and_id_never_the_value() {
     bounded(async {
         let env = env("memory_search").await;
@@ -747,7 +737,6 @@ async fn search_matches_key_and_id_never_the_value() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn pages_are_ordered_by_recent_update_and_bounded() {
     bounded(async {
         let env = env("memory_pages").await;
@@ -808,7 +797,6 @@ async fn pages_are_ordered_by_recent_update_and_bounded() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn put_is_upsert_and_bumps_version() {
     bounded(async {
         let env = env("memory_upsert").await;
@@ -866,7 +854,6 @@ async fn put_is_upsert_and_bumps_version() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn concurrent_puts_of_a_new_key_all_succeed_on_one_row() {
     bounded(async {
         let env = env("memory_upsert_race").await;
@@ -894,7 +881,6 @@ async fn concurrent_puts_of_a_new_key_all_succeed_on_one_row() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn keys_values_and_metadata_have_bounds() {
     bounded(async {
         let env = env("memory_bounds").await;
@@ -943,7 +929,6 @@ async fn keys_values_and_metadata_have_bounds() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn a_value_moved_to_another_row_fails_authentication() {
     bounded(async {
         let env = env("memory_swapped").await;
@@ -983,7 +968,6 @@ async fn a_value_moved_to_another_row_fails_authentication() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn memory_values_never_reach_logs_or_audit_details() {
     bounded(async {
         let env = env("memory_no_leak").await;
@@ -1073,7 +1057,6 @@ impl litellm_ports::blob::ChunkSealer for StaleSealer {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn a_stale_kek_while_sealing_a_value_is_kek_rotating_and_stores_nothing() {
     bounded(async {
         let env = env("memory_stale_kek").await;

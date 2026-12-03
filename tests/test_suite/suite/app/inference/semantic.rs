@@ -82,7 +82,6 @@ async fn children_of(
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn semantic_hit_settles_zero_cost_for_main_and_still_bills_the_embedding_operation() {
     bounded(async {
         let (rig, store) = open("sem_hit").await;
@@ -128,7 +127,6 @@ async fn semantic_hit_settles_zero_cost_for_main_and_still_bills_the_embedding_o
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn a_dissimilar_question_misses_and_a_refused_embedding_does_not_fail_the_call() {
     bounded(async {
         let (rig, store) = open("sem_miss").await;
@@ -164,7 +162,6 @@ async fn a_dissimilar_question_misses_and_a_refused_embedding_does_not_fail_the_
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn stream_requests_neither_read_nor_write_the_semantic_cache() {
     bounded(async {
         let (rig, store) = open("sem_stream").await;

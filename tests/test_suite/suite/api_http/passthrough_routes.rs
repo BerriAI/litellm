@@ -39,7 +39,6 @@ async fn open(case: &str, anonymous_per_minute: u64) -> Fixture {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn registered_path_is_served_before_the_router_and_other_paths_still_route() {
     bounded(async {
         let s = open("http_pt_serve", 100).await;
@@ -130,7 +129,6 @@ async fn registered_path_is_served_before_the_router_and_other_paths_still_route
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn open_endpoint_needs_no_key_and_is_limited_per_address() {
     bounded(async {
         let s = open("http_pt_open", 2).await;
@@ -153,7 +151,6 @@ async fn open_endpoint_needs_no_key_and_is_limited_per_address() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn body_over_the_endpoint_limit_is_413() {
     bounded(async {
         let s = open("http_pt_413", 100).await;
@@ -180,7 +177,6 @@ async fn body_over_the_endpoint_limit_is_413() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn organization_routes_never_answer_an_unauthenticated_request() {
     bounded(async {
         let s = open("http_pt_org_routes", 100).await;
@@ -248,7 +244,6 @@ async fn organization_routes_never_answer_an_unauthenticated_request() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn provider_route_needs_a_key_and_never_takes_a_path_the_router_serves() {
     bounded(async {
         let mut s = open("http_pt_provider", 100).await;
@@ -355,7 +350,6 @@ async fn provider_route_needs_a_key_and_never_takes_a_path_the_router_serves() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn forged_gateway_headers_from_an_upstream_change_nothing_in_the_log_and_never_reach_the_client()
  {
     use std::sync::{Arc, Mutex};
@@ -460,7 +454,6 @@ async fn forged_gateway_headers_from_an_upstream_change_nothing_in_the_log_and_n
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn switching_passthrough_off_refuses_registered_and_provider_routes_before_any_upstream_call()
 {
     bounded(async {
@@ -645,7 +638,6 @@ const UNNAMED: [(&str, &str); 14] = [
 ];
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn builtin_provider_routes_serve_the_group_the_request_names_after_authentication() {
     bounded(async {
         let mut s = open("http_pt_builtin_named", 100).await;
@@ -777,7 +769,6 @@ async fn sweep(app: &axum::Router, key: &str) -> Vec<(&'static str, StatusCode, 
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn builtin_provider_routes_without_a_readable_model_are_refused_before_any_upstream_call() {
     bounded(async {
         let mut s = open("http_pt_builtin_unnamed", 100).await;

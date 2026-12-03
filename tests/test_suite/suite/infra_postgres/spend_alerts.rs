@@ -96,7 +96,6 @@ async fn event(
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn user_spend_sums_the_day_the_month_and_the_baseline() {
     bounded(async {
         let env = env("spend_alerts_user").await;
@@ -149,7 +148,6 @@ async fn user_spend_sums_the_day_the_month_and_the_baseline() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn fallbacks_unpriced_events_and_the_default_partition() {
     bounded(async {
         let env = env("spend_alerts_events").await;
@@ -263,7 +261,6 @@ async fn fallbacks_unpriced_events_and_the_default_partition() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn top_spend_ranks_by_team_key_and_model_group() {
     bounded(async {
         let env = env("spend_alerts_top").await;
@@ -309,7 +306,6 @@ async fn top_spend_ranks_by_team_key_and_model_group() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn accounts_with_a_hard_limit_carry_their_organization_and_adjusted_limit() {
     bounded(async {
         let env = env("spend_alerts_accounts").await;
@@ -359,7 +355,6 @@ async fn accounts_with_a_hard_limit_carry_their_organization_and_adjusted_limit(
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn captured_sums_one_provider_day_and_the_check_row_is_idempotent() {
     bounded(async {
         let env = env("spend_alerts_capture_rows").await;

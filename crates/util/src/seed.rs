@@ -15,9 +15,10 @@ use serde::de::DeserializeOwned;
 
 use crate::error::value_free_de_message;
 
-/// A parsed seed file.
+/// A parsed seed file. The `bound` replaces the `E: Default` that serde would infer from the
+/// `#[serde(default)]` on `deployments`: only the vector defaults, never an endpoint.
 #[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[serde(deny_unknown_fields, bound(deserialize = "E: Deserialize<'de>"))]
 pub struct SeedDocument<E = toml::Value> {
     #[serde(default)]
     pub credentials: Vec<SeedCredential>,

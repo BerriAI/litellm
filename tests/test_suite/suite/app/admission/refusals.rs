@@ -96,7 +96,6 @@ fn plan_with_attachment(s: &Stack) -> (CallPlan, [OperationKey; 2]) {
 /// Maintenance refuses a tool call, a session call and a held listen like a model call, before
 /// any limiter or ledger write (`billing.maintenance`).
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn maintenance_refuses_tool_session_and_listen_admission() {
     bounded(async {
         let s = Stack::open("adm_maintenance_entries", limited()).await;
@@ -135,7 +134,6 @@ async fn maintenance_refuses_tool_session_and_listen_admission() {
 /// permit back, and a server the organization may not run (another organization's private one, a
 /// disabled one) is refused before the limiter is asked.
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn a_listen_holds_one_server_permit_and_refuses_servers_the_caller_may_not_run() {
     bounded(async {
         let s = Stack::open("adm_listen", super::tool_limits_setup(Some(10), Some(1))).await;
@@ -168,7 +166,6 @@ async fn a_listen_holds_one_server_permit_and_refuses_servers_the_caller_may_not
 /// A session call whose iteration counter cannot be asked is refused (`RateLimiterUnavailable`)
 /// before any operation exists; a session without an iteration cap never asks the limiter.
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn an_iteration_counter_that_cannot_answer_refuses_the_session_call() {
     bounded(async {
         let s = Stack::open(
@@ -206,7 +203,6 @@ async fn an_iteration_counter_that_cannot_answer_refuses_the_session_call() {
 /// limits it was granted are given back, and in a turn boundary the ended turn is left
 /// unfinished (nothing settled) so it can still settle on its own.
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn a_turn_without_billable_operations_is_not_armed_and_the_ended_turn_stays_open() {
     bounded(async {
         let s = Stack::open("adm_arm_unbillable", limited()).await;
@@ -263,7 +259,6 @@ async fn a_turn_without_billable_operations_is_not_armed_and_the_ended_turn_stay
 /// An asynchronous job is handed off only for a dispatched operation: for a reserved one the
 /// hand-off is an invalid plan, the operation is cancelled and the limiter is given back.
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn an_async_hand_off_of_an_undispatched_operation_is_refused_and_released() {
     bounded(async {
         let s = Stack::open("adm_accept_undispatched", limited()).await;
@@ -305,7 +300,6 @@ async fn an_async_hand_off_of_an_undispatched_operation_is_refused_and_released(
 /// its permits released, and the failure is the 503 `PersistenceUnavailable`; the operation stays
 /// dispatched for recovery.
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn an_async_hand_off_that_is_never_confirmed_gives_the_ticket_up() {
     bounded(async {
         let s = Stack::open("adm_accept_unconfirmed", limited()).await;
@@ -353,7 +347,6 @@ async fn an_async_hand_off_that_is_never_confirmed_gives_the_ticket_up() {
 /// cancels the operations it never dispatched, in one transaction; the call's permit is given
 /// back.
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn abandon_settles_the_recorded_attachment_and_cancels_the_rest() {
     bounded(async {
         let s = Stack::open("adm_abandon_recorded", limited()).await;
@@ -387,7 +380,6 @@ async fn abandon_settles_the_recorded_attachment_and_cancels_the_rest() {
 /// When the ledger is down at that exit the recorded settlement is not lost silently: it is
 /// logged, the operations stay as they were for recovery, and the permit is still given back.
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn abandon_with_the_ledger_down_logs_the_recorded_settlement_it_could_not_write() {
     bounded(async {
         let s = Stack::open("adm_abandon_recorded_down", limited()).await;
@@ -430,7 +422,6 @@ impl SettledSpend for SpendLog {
 /// After a settlement commits, the budget windows are told what the model calls charged on each
 /// deployment and nothing else: a call that cost nothing and a cache hit add no spend.
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn a_committed_settlement_tells_the_budget_windows_only_what_model_calls_charged() {
     bounded(async {
         let s = Stack::open("adm_settled_spend", limited()).await;

@@ -167,7 +167,6 @@ async fn version_of(env: &Env, actor: &Actor, id: PromptId) -> u64 {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn a_global_prompt_is_written_by_the_platform_admin_and_a_private_one_by_its_org_admin() {
     bounded(async {
         let env = env("prompt_svc_write_rights").await;
@@ -195,7 +194,6 @@ async fn a_global_prompt_is_written_by_the_platform_admin_and_a_private_one_by_i
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn another_organization_cannot_tell_a_private_prompt_exists() {
     bounded(async {
         let env = env("prompt_svc_isolation").await;
@@ -226,7 +224,6 @@ async fn another_organization_cannot_tell_a_private_prompt_exists() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn a_global_prompt_is_visible_only_with_a_grant_and_never_writable_by_an_org_admin() {
     bounded(async {
         let env = env("prompt_svc_global_grant").await;
@@ -268,7 +265,6 @@ async fn a_global_prompt_is_visible_only_with_a_grant_and_never_writable_by_an_o
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn allowed_prompts_filters_the_list_and_hides_an_unlisted_prompt_as_not_found() {
     bounded(async {
         let env = env("prompt_svc_allowed").await;
@@ -300,7 +296,6 @@ async fn allowed_prompts_filters_the_list_and_hides_an_unlisted_prompt_as_not_fo
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn put_appends_and_patch_edits_in_place_with_before_and_after_hashes_in_the_audit() {
     bounded(async {
         let env = env("prompt_svc_put_patch").await;
@@ -361,7 +356,6 @@ async fn put_appends_and_patch_edits_in_place_with_before_and_after_hashes_in_th
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn a_stale_precondition_is_rejected() {
     bounded(async {
         let env = env("prompt_svc_stale").await;
@@ -387,7 +381,6 @@ async fn a_stale_precondition_is_rejected() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn a_template_that_does_not_compile_is_refused_at_write_with_its_line_and_stores_nothing() {
     bounded(async {
         let env = env("prompt_svc_compile").await;
@@ -447,7 +440,6 @@ async fn a_template_that_does_not_compile_is_refused_at_write_with_its_line_and_
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn names_environments_and_source_kinds_are_checked() {
     bounded(async {
         let env = env("prompt_svc_inputs").await;
@@ -494,7 +486,6 @@ async fn names_environments_and_source_kinds_are_checked() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn a_seed_managed_prompt_cannot_be_changed_through_the_use_cases() {
     bounded(async {
         let env = env("prompt_svc_seed").await;
@@ -531,7 +522,6 @@ async fn a_seed_managed_prompt_cannot_be_changed_through_the_use_cases() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn a_delete_hides_the_prompt_and_every_version_and_frees_the_name() {
     bounded(async {
         let env = env("prompt_svc_delete").await;
@@ -559,7 +549,6 @@ async fn a_delete_hides_the_prompt_and_every_version_and_frees_the_name() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn a_create_with_the_same_key_answers_with_the_first_prompt() {
     bounded(async {
         let env = env("prompt_svc_idempotent").await;
@@ -603,7 +592,6 @@ fn test_request(source: &str, variables: Value, org: Option<OrgId>) -> TestPromp
 const GREETING: &str = "---\nmodel: gpt-4o\ntemperature: 0.7\ninput:\n  schema:\n    name: string\n---\n\nSystem: Be brief.\nUser: Hello {{name}}";
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn a_test_render_returns_the_streamed_request_the_template_describes() {
     bounded(async {
         let env = env("prompt_svc_test_render").await;
@@ -641,7 +629,6 @@ async fn a_test_render_returns_the_streamed_request_the_template_describes() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn a_test_render_refuses_what_a_request_could_not_send() {
     bounded(async {
         let env = env("prompt_svc_test_refusals").await;
@@ -685,7 +672,6 @@ async fn a_test_render_refuses_what_a_request_could_not_send() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn convert_reads_front_matter_into_the_stored_shape() {
     bounded(async {
         let env = env("prompt_svc_convert").await;
@@ -731,7 +717,6 @@ fn gitlab_config(base: &str) -> Value {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn a_sourced_prompt_is_created_without_a_version_by_whoever_may_write_prompts() {
     bounded(async {
         let env = env("prompt_svc_sourced_create").await;
@@ -806,7 +791,6 @@ async fn a_sourced_prompt_is_created_without_a_version_by_whoever_may_write_prom
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn a_sourced_prompt_that_could_reach_further_than_its_owner_may_is_refused() {
     bounded(async {
         let env = env("prompt_svc_sourced_refusals").await;
@@ -924,7 +908,6 @@ async fn a_sourced_prompt_that_could_reach_further_than_its_owner_may_is_refused
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn a_credential_that_belongs_to_the_prompts_owner_is_accepted() {
     bounded(async {
         let env = env("prompt_svc_sourced_credential").await;
@@ -979,7 +962,6 @@ fn team_actor(env_user: Ulid, role: Role, team: Ulid) -> Actor {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn member_reads_content_viewer_reads_metadata_only() {
     bounded(async {
         let env = env("prompt_svc_member_viewer").await;
@@ -1050,7 +1032,6 @@ async fn member_reads_content_viewer_reads_metadata_only() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn member_and_viewer_never_write_and_a_team_reaches_only_its_own_organization() {
     bounded(async {
         let env = env("prompt_svc_member_no_write").await;
@@ -1120,7 +1101,6 @@ async fn project_in_team(env: &Env, team: Ulid, org: Ulid) -> ProjectId {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn team_admin_reads_its_teams_prompts_with_content_and_never_another_teams_or_writes() {
     bounded(async {
         let env = env("prompt_svc_team_admin").await;
@@ -1200,7 +1180,6 @@ async fn team_admin_reads_its_teams_prompts_with_content_and_never_another_teams
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn project_admin_reads_only_its_projects_prompts_and_never_writes() {
     bounded(async {
         let env = env("prompt_svc_project_admin").await;
@@ -1280,7 +1259,6 @@ async fn project_admin_reads_only_its_projects_prompts_and_never_writes() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn a_key_without_the_admin_read_scope_lists_nothing_whatever_its_owner_may_read() {
     bounded(async {
         let env = env("prompt_svc_key_scope").await;
@@ -1379,7 +1357,6 @@ fn run_of(
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn the_sync_status_lists_the_external_prompts_a_caller_may_read_and_nothing_else() {
     use litellm_app::prompts::PromptSyncStatusFlows;
     bounded(async {
@@ -1456,7 +1433,6 @@ async fn the_sync_status_lists_the_external_prompts_a_caller_may_read_and_nothin
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn the_last_sync_of_a_prompt_keeps_the_time_of_its_last_success_through_failures() {
     use litellm_app::prompts::PromptSyncStatusFlows;
     use litellm_ports::platform::PromptSyncRepo;
@@ -1532,7 +1508,6 @@ async fn the_last_sync_of_a_prompt_keeps_the_time_of_its_last_success_through_fa
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn a_deposed_leader_records_no_sync_result() {
     use litellm_ports::platform::PromptSyncRepo;
     bounded(async {

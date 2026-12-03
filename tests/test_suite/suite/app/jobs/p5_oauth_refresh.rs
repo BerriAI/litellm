@@ -705,7 +705,6 @@ async fn a_github_copilot_credential_exchanges_its_token_and_is_never_rotated() 
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn two_instances_never_refresh_the_same_credential_concurrently() {
     bounded(async {
         let e = env("p5_oauth_two_instances").await;

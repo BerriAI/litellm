@@ -167,7 +167,6 @@ fn names(plugins: Vec<ClaudeCodePlugin>) -> Vec<String> {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn an_anonymous_reader_sees_only_enabled_global_plugins() {
     bounded(async {
         let env = env("marketplace_anonymous").await;
@@ -182,7 +181,6 @@ async fn an_anonymous_reader_sees_only_enabled_global_plugins() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn a_keyed_reader_sees_its_organizations_plugins_and_never_another_organizations() {
     bounded(async {
         let env = env("marketplace_tenancy").await;
@@ -207,7 +205,6 @@ async fn a_keyed_reader_sees_its_organizations_plugins_and_never_another_organiz
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn a_key_outside_its_teams_allowed_list_sees_nothing() {
     bounded(async {
         let env = env("marketplace_allowed_lists").await;
@@ -268,7 +265,6 @@ async fn a_key_outside_its_teams_allowed_list_sees_nothing() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn a_disabled_plugin_needs_a_grant_for_the_reader_and_nobody_elses_grant_counts() {
     bounded(async {
         let env = env("marketplace_grants").await;
@@ -295,7 +291,6 @@ async fn a_disabled_plugin_needs_a_grant_for_the_reader_and_nobody_elses_grant_c
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn a_reader_the_gateway_cannot_find_is_served_nothing() {
     bounded(async {
         let env = env("marketplace_unknown_reader").await;
@@ -315,7 +310,6 @@ async fn a_reader_the_gateway_cannot_find_is_served_nothing() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn auth_required_refuses_an_anonymous_reader_and_a_key_in_the_url() {
     bounded(async {
         let env = env("marketplace_auth_required").await;
@@ -349,7 +343,6 @@ async fn auth_required_refuses_an_anonymous_reader_and_a_key_in_the_url() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn an_organizations_auth_required_binds_its_own_keys_only() {
     bounded(async {
         let env = env("marketplace_org_auth_required").await;
@@ -381,7 +374,6 @@ async fn an_organizations_auth_required_binds_its_own_keys_only() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn an_unreadable_setting_serves_nothing() {
     bounded(async {
         let env = env("marketplace_bad_setting").await;
@@ -410,7 +402,6 @@ async fn an_unreadable_setting_serves_nothing() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn the_skill_hub_is_off_until_the_hub_settings_publish_the_catalog() {
     bounded(async {
         let env = env("marketplace_hub_switch").await;
@@ -490,7 +481,6 @@ impl Env {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn a_disabled_plugin_in_a_granted_access_group_is_visible_and_another_organizations_group_is_not()
  {
     bounded(async {
@@ -597,7 +587,6 @@ impl Env {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn key_in_the_query_string_is_redacted_from_logs_and_metric_labels() {
     bounded(async {
         let (logs, _guard) = capture_traces();
@@ -633,7 +622,6 @@ async fn key_in_the_query_string_is_redacted_from_logs_and_metric_labels() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn gateway_never_fetches_plugin_sources() {
     bounded(async {
         let sources = RecordingServer::start().await.unwrap();

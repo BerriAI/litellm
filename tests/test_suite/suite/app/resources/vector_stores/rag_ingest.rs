@@ -238,7 +238,6 @@ async fn ingest(
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn a_text_document_is_stored_and_attached_to_the_callers_store() {
     bounded(async {
         let w = ingesting("ingest_text", |_| {}).await;
@@ -266,7 +265,6 @@ async fn a_text_document_is_stored_and_attached_to_the_callers_store() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn foreign_vector_store_id_anywhere_in_the_request_is_404_before_any_byte_is_read() {
     bounded(async {
         let mut w = ingesting("ingest_foreign_store", |_| {}).await;
@@ -310,7 +308,6 @@ async fn foreign_vector_store_id_anywhere_in_the_request_is_404_before_any_byte_
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn file_id_of_another_team_is_404() {
     bounded(async {
         let mut w = ingesting("ingest_foreign_file", |_| {}).await;
@@ -344,7 +341,6 @@ async fn file_id_of_another_team_is_404() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn file_url_to_a_private_range_is_refused_and_nothing_is_stored() {
     bounded(async {
         let w = ingesting("ingest_private_url", |_| {}).await;
@@ -374,7 +370,6 @@ async fn file_url_to_a_private_range_is_refused_and_nothing_is_stored() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn eicar_and_an_upload_over_the_cap_are_refused_and_nothing_is_stored() {
     bounded(async {
         let w = ingesting("ingest_refusals", |limits| limits.max_bytes = 100).await;
@@ -412,7 +407,6 @@ async fn eicar_and_an_upload_over_the_cap_are_refused_and_nothing_is_stored() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn pdf_over_the_buffer_limit_is_413_and_a_malformed_pdf_is_a_400() {
     bounded(async {
         let w = ingesting("ingest_pdf_refusals", |limits| {
@@ -455,7 +449,6 @@ async fn pdf_over_the_buffer_limit_is_413_and_a_malformed_pdf_is_a_400() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn managed_resource_write_failure_is_500_and_the_stored_file_is_cleaned_up() {
     bounded(async {
         let w = ingesting("ingest_attach_failure", |_| {}).await;
@@ -489,7 +482,6 @@ async fn managed_resource_write_failure_is_500_and_the_stored_file_is_cleaned_up
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn hard_budget_denial_mid_ingest_stops_and_stores_nothing() {
     bounded(async {
         let mut w = ingesting("ingest_budget", |_| {}).await;
@@ -535,7 +527,6 @@ async fn hard_budget_denial_mid_ingest_stops_and_stores_nothing() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn concurrent_ingests_into_one_store_do_not_lose_attached_files() {
     bounded(async {
         let w = ingesting("ingest_concurrent", |_| {}).await;
@@ -569,7 +560,6 @@ async fn concurrent_ingests_into_one_store_do_not_lose_attached_files() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn document_content_is_never_logged() {
     bounded(async {
         let w = ingesting("ingest_no_content_logs", |_| {}).await;

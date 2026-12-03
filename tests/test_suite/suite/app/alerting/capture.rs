@@ -207,7 +207,6 @@ fn billed(amount: &str) -> Option<Arc<dyn BillingSource>> {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn unconfigured_provider_does_not_run_and_clears_the_gauge() {
     bounded(async {
         let rig = rig("capture_unconfigured").await;
@@ -230,7 +229,6 @@ async fn unconfigured_provider_does_not_run_and_clears_the_gauge() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn ratio_below_threshold_alerts_and_writes_the_check_row() {
     bounded(async {
         let rig = rig("capture_ratio").await;
@@ -274,7 +272,6 @@ async fn ratio_below_threshold_alerts_and_writes_the_check_row() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn missed_day_is_not_backfilled_silently() {
     bounded(async {
         let rig = rig("capture_missed").await;
@@ -298,7 +295,6 @@ async fn missed_day_is_not_backfilled_silently() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn a_zero_bill_has_no_ratio_and_no_alert() {
     bounded(async {
         let rig = rig("capture_zero_bill").await;

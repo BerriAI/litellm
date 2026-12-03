@@ -39,7 +39,6 @@ fn id() -> PassthroughEndpointId {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn endpoints_round_trip_with_versioned_writes_and_owner_scoped_paths() {
     bounded(async {
         let l = Ledger::open("pt_pg_registry", 4).await;
@@ -104,7 +103,6 @@ async fn endpoints_round_trip_with_versioned_writes_and_owner_scoped_paths() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn credential_owner_and_key_route_lists_are_read_from_their_rows() {
     bounded(async {
         let l = Ledger::open("pt_pg_acl", 4).await;

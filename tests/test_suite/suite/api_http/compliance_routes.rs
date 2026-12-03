@@ -62,7 +62,6 @@ fn sample() -> Value {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn both_checks_answer_any_key_with_the_rules_of_the_reference() {
     bounded(async {
         let site = Site::open("http_compliance_checks", Setup::default(), 100).await;
@@ -127,7 +126,6 @@ async fn both_checks_answer_any_key_with_the_rules_of_the_reference() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn the_mode_shapes_and_the_dead_statuses_follow_the_reference() {
     bounded(async {
         let site = Site::open("http_compliance_modes", Setup::default(), 100).await;
@@ -187,7 +185,6 @@ async fn the_mode_shapes_and_the_dead_statuses_follow_the_reference() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn malformed_and_oversized_bodies_are_refused() {
     bounded(async {
         let site = Site::open("http_compliance_bodies", Setup::default(), 100).await;

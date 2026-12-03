@@ -406,7 +406,6 @@ pub(super) fn basis(item: &SettleItem) -> Option<SettlementBasis> {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn message_send_goes_to_the_agent_and_is_billed_at_its_flat_price_as_contract_estimated() {
     bounded(async {
         let w = world("a2a_send").await;
@@ -460,7 +459,6 @@ async fn message_send_goes_to_the_agent_and_is_billed_at_its_flat_price_as_contr
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn an_error_answer_from_the_agent_is_returned_and_bills_nothing() {
     bounded(async {
         let w = world("a2a_error_answer").await;
@@ -486,7 +484,6 @@ async fn an_error_answer_from_the_agent_is_returned_and_bills_nothing() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn an_agent_the_caller_cannot_reach_is_not_found_and_never_called() {
     bounded(async {
         let w = world("a2a_reach").await;
@@ -601,7 +598,6 @@ impl AgentRepo for Down {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn a_registry_that_cannot_answer_is_a_503_and_nothing_is_sent() {
     bounded(async {
         let w = world("a2a_registry_down").await;
@@ -644,7 +640,6 @@ async fn a_registry_that_cannot_answer_is_a_503_and_nothing_is_sent() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn a_hard_budget_denies_before_dispatch_and_an_unbounded_token_price_is_refused() {
     bounded(async {
         let budget = Budget {
@@ -721,7 +716,6 @@ fn metered_price() -> Option<AgentPrice> {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn client_headers_never_reach_the_agent_and_its_own_credential_wins() {
     bounded(async {
         let w = world("a2a_headers").await;
@@ -778,7 +772,6 @@ async fn client_headers_never_reach_the_agent_and_its_own_credential_wins() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn message_stream_relays_events_and_settles_when_the_stream_has_ended() {
     bounded(async {
         let w = world("a2a_stream").await;
@@ -808,7 +801,6 @@ async fn message_stream_relays_events_and_settles_when_the_stream_has_ended() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn an_error_after_the_first_event_ends_the_stream_with_an_error_event_and_partial_evidence() {
     bounded(async {
         let limits = A2aLimits {
@@ -846,7 +838,6 @@ async fn an_error_after_the_first_event_ends_the_stream_with_an_error_event_and_
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn a_stream_that_fails_before_its_first_event_is_an_error_response_and_bills_nothing() {
     bounded(async {
         let w = world("a2a_stream_refused").await;
@@ -870,7 +861,6 @@ async fn a_stream_that_fails_before_its_first_event_is_an_error_response_and_bil
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn a_client_that_leaves_mid_stream_settles_partial_evidence() {
     bounded(async {
         let w = world("a2a_stream_gone").await;
@@ -897,7 +887,6 @@ async fn a_client_that_leaves_mid_stream_settles_partial_evidence() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn forwarded_methods_are_not_billed_and_push_urls_must_be_https_and_public() {
     bounded(async {
         let w = world("a2a_push").await;
@@ -949,7 +938,6 @@ async fn forwarded_methods_are_not_billed_and_push_urls_must_be_https_and_public
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn a_forwarded_method_that_outlasts_the_forward_timeout_is_a_504() {
     bounded(async {
         assert_eq!(
@@ -995,7 +983,6 @@ async fn a_forwarded_method_that_outlasts_the_forward_timeout_is_a_504() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn the_extended_card_is_served_with_the_gateway_address_and_no_backend_address() {
     bounded(async {
         let w = world("a2a_extended_card").await;
@@ -1022,7 +1009,6 @@ async fn the_extended_card_is_served_with_the_gateway_address_and_no_backend_add
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn agents_the_gateway_cannot_serve_faithfully_are_refused_before_any_call() {
     bounded(async {
         let w = world("a2a_refused").await;
@@ -1064,7 +1050,6 @@ async fn agents_the_gateway_cannot_serve_faithfully_are_refused_before_any_call(
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn malformed_json_rpc_requests_are_refused_with_the_rpc_error_codes() {
     bounded(async {
         let w = world("a2a_malformed").await;
@@ -1131,7 +1116,6 @@ async fn slow_agent(w: &World, name: &str) -> tokio::task::JoinHandle<()> {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn a_client_that_leaves_while_the_stream_opens_settles_partial_evidence_not_unsent() {
     bounded(async {
         let w = world("a2a_stream_open_cancel").await;
@@ -1159,7 +1143,6 @@ async fn a_client_that_leaves_while_the_stream_opens_settles_partial_evidence_no
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn a_relayed_resubscribe_stream_holds_a_concurrency_permit_until_it_ends() {
     bounded(async {
         let rate = litellm_domain::limits::RateLimits {
@@ -1243,7 +1226,6 @@ pub(super) fn completion_text(response: AgentChatResponse) -> String {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn model_a2a_route_enters_the_same_agent_path() {
     bounded(async {
         let w = world("a2a_chat_entry").await;
@@ -1324,7 +1306,6 @@ async fn model_a2a_route_enters_the_same_agent_path() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn settlement_total_equals_the_sum_of_events_for_a_bridged_agent() {
     bounded(async {
         let w = world("a2a_chat_settlement").await;
@@ -1384,7 +1365,6 @@ async fn world_with_policy(
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn message_send_is_denied_for_an_agent_outside_the_key_and_team_intersection() {
     bounded(async {
         let w = world("a2a_grants").await;
@@ -1426,7 +1406,6 @@ async fn message_send_is_denied_for_an_agent_outside_the_key_and_team_intersecti
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn grants_that_cannot_be_read_or_are_empty_deny_every_agent() {
     bounded(async {
         let blind = world_with_policy(
@@ -1467,7 +1446,6 @@ async fn grants_that_cannot_be_read_or_are_empty_deny_every_agent() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn agent_guardrails_check_the_message_and_refuse_when_they_block_or_cannot_run() {
     bounded(async {
         for (answer, status) in [
@@ -1541,7 +1519,6 @@ async fn agent_guardrails_check_the_message_and_refuse_when_they_block_or_cannot
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn the_agent_a_key_acts_as_is_the_actor_of_the_settlement() {
     bounded(async {
         let w = world("a2a_actor").await;
@@ -1576,7 +1553,6 @@ async fn guarded_world(case: &str, guards: Arc<Guards>) -> World {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn an_answer_a_guardrail_refuses_or_cannot_check_is_never_returned() {
     bounded(async {
         for (answer, status) in [
@@ -1626,7 +1602,6 @@ async fn an_answer_a_guardrail_refuses_or_cannot_check_is_never_returned() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn a_stream_of_an_agent_with_an_output_check_is_held_whole_and_sent_only_when_allowed() {
     bounded(async {
         let event = |text: &str| {

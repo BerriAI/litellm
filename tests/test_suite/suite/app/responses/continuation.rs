@@ -29,7 +29,6 @@ fn follow_up(parent: &str) -> serde_json::Value {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn continuation_requires_same_team_and_owner() {
     bounded(async {
         let mut w = world("resp_visibility").await;
@@ -65,7 +64,6 @@ async fn continuation_requires_same_team_and_owner() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn only_completed_can_continue_else_400_previous_response_not_completed() {
     bounded(async {
         let mut w = world("resp_only_completed").await;
@@ -101,7 +99,6 @@ async fn only_completed_can_continue_else_400_previous_response_not_completed() 
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn instructions_are_not_inherited_from_parent() {
     bounded(async {
         let w = world("resp_instructions").await;
@@ -150,7 +147,6 @@ async fn instructions_are_not_inherited_from_parent() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn depth_over_limit_is_rejected_before_admission() {
     bounded(async {
         let w = world("resp_depth").await;
@@ -180,7 +176,6 @@ async fn depth_over_limit_is_rejected_before_admission() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn snapshot_is_read_once_not_ancestor_walk() {
     bounded(async {
         let w = world("resp_snapshot_once").await;
@@ -213,7 +208,6 @@ async fn snapshot_is_read_once_not_ancestor_walk() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn continuation_parent_deleted_between_prepare_and_admit_is_404() {
     bounded(async {
         let w = world("resp_delete_race").await;

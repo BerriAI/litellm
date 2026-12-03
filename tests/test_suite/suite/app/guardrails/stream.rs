@@ -1710,7 +1710,6 @@ async fn a_stream_that_was_never_checked_reports_no_vendor_call() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn a_stored_stream_keeps_the_text_the_guardrail_masked() {
     bounded(async {
         let mut w = responses::world("gr_stream_store_masked").await;

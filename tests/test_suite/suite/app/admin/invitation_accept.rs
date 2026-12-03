@@ -60,7 +60,6 @@ async fn accept(
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn existing_verified_account_gains_membership_only() {
     bounded(async {
         let rig = Rig::new("accept_membership_only").await;
@@ -83,7 +82,6 @@ async fn existing_verified_account_gains_membership_only() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn local_password_session_is_refused_and_sso_without_verified_email_is_refused() {
     bounded(async {
         let rig = Rig::new("accept_local_refused").await;
@@ -100,7 +98,6 @@ async fn local_password_session_is_refused_and_sso_without_verified_email_is_ref
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn session_records_the_verified_email_only_when_the_login_asserts_it() {
     bounded(async {
         let rig = Rig::new("accept_session_email").await;
@@ -119,7 +116,6 @@ async fn session_records_the_verified_email_only_when_the_login_asserts_it() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn email_mismatch_is_invalid_token() {
     bounded(async {
         let rig = Rig::new("accept_mismatch").await;
@@ -136,7 +132,6 @@ async fn email_mismatch_is_invalid_token() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn response_is_uniform_for_missing_expired_used_and_foreign_tokens() {
     bounded(async {
         let rig = Rig::new("accept_uniform").await;
@@ -185,7 +180,6 @@ async fn response_is_uniform_for_missing_expired_used_and_foreign_tokens() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn role_above_inviter_ceiling_at_accept_time_is_refused() {
     bounded(async {
         let rig = Rig::new("accept_ceiling").await;
@@ -218,7 +212,6 @@ async fn role_above_inviter_ceiling_at_accept_time_is_refused() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn single_use_under_concurrency() {
     bounded(async {
         let rig = Rig::new("accept_concurrent").await;
@@ -237,7 +230,6 @@ async fn single_use_under_concurrency() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn sso_enforced_org_still_requires_an_sso_identity() {
     bounded(async {
         let rig = Rig::new("accept_sso_enforced").await;
@@ -255,7 +247,6 @@ async fn sso_enforced_org_still_requires_an_sso_identity() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn already_member_is_conflict() {
     bounded(async {
         let rig = Rig::new("accept_already_member").await;
@@ -278,7 +269,6 @@ async fn already_member_is_conflict() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn a_key_caller_cannot_accept() {
     bounded(async {
         let rig = Rig::new("accept_not_session").await;
@@ -302,7 +292,6 @@ async fn a_key_caller_cannot_accept() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn old_link_stops_working_and_new_link_is_only_delivered() {
     bounded(async {
         let rig = Rig::new("resend_rotates").await;
@@ -332,7 +321,6 @@ async fn old_link_stops_working_and_new_link_is_only_delivered() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn delivery_failure_rolls_back_the_token_rotation() {
     bounded(async {
         let rig = Rig::new("resend_rollback").await;
@@ -359,7 +347,6 @@ async fn delivery_failure_rolls_back_the_token_rotation() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn team_admin_resends_only_own_team_invitations() {
     bounded(async {
         let rig = Rig::new("resend_team_admin").await;
