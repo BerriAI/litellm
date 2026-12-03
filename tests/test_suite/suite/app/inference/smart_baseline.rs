@@ -25,6 +25,7 @@ use litellm_protocol::messages::CountTokensRequest;
 use litellm_test_suite::tenant::GroupPolicy;
 use serde_json::{Value, json};
 use ulid::Ulid;
+use zeroize::Zeroizing;
 
 use super::rig::{ANTHROPIC_STUB, Rig, STUB, closed_base};
 use super::success::PRICED_MODEL;
@@ -36,6 +37,8 @@ const SECRET: &str = "TOPSECRET-PROMPT-TEXT";
 /// Answers the count the test chooses, remembers what it was asked and how many asks ran at once.
 struct Counting {
     answer: Mutex<Result<u64, CountFailure>>,
+    /// Answers by what is asked instead of `answer` when set.
+    rule: Option<fn(&CountTokensRequest) -> Result<u64, CountFailure>>,
     delay: Duration,
     calls: AtomicUsize,
     running: AtomicUsize,
@@ -47,6 +50,22 @@ impl Counting {
     fn new(answer: Result<u64, CountFailure>, delay: Duration) -> Arc<Counting> {
         Arc::new(Counting {
             answer: Mutex::new(answer),
+            rule: None,
+            delay,
+            calls: AtomicUsize::new(0),
+            running: AtomicUsize::new(0),
+            most_running: AtomicUsize::new(0),
+            asked: Mutex::new(Vec::new()),
+        })
+    }
+
+    fn by_rule(
+        rule: fn(&CountTokensRequest) -> Result<u64, CountFailure>,
+        delay: Duration,
+    ) -> Arc<Counting> {
+        Arc::new(Counting {
+            answer: Mutex::new(Ok(0)),
+            rule: Some(rule),
             delay,
             calls: AtomicUsize::new(0),
             running: AtomicUsize::new(0),
@@ -64,6 +83,7 @@ impl BaselineCounter for Counting {
     ) -> BoxFuture<'a, Result<u64, CountFailure>> {
         Box::pin(async move {
             self.calls.fetch_add(1, Ordering::SeqCst);
+            let ruled = self.rule.map(|rule| rule(&request));
             self.asked
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner)
@@ -72,7 +92,7 @@ impl BaselineCounter for Counting {
             self.most_running.fetch_max(now, Ordering::SeqCst);
             tokio::time::sleep(self.delay).await;
             self.running.fetch_sub(1, Ordering::SeqCst);
-            *self.answer.lock().unwrap_or_else(PoisonError::into_inner)
+            ruled.unwrap_or_else(|| *self.answer.lock().unwrap_or_else(PoisonError::into_inner))
         })
     }
 }
@@ -129,6 +149,7 @@ fn recorder(
         PgAutorouterBaselineStore::new(world.rig.pools()),
         world.rig.services().snapshot.clone(),
         Arc::clone(counter) as Arc<dyn BaselineCounter>,
+        Some(Zeroizing::new([7u8; 32])),
     )
 }
 
@@ -417,9 +438,172 @@ async fn a_count_that_outlasts_its_deadline_is_a_timeout_and_a_failed_count_is_u
         let slow_data = stored(&world, slow_id).await.unwrap().1;
         assert_eq!(slow_data["reason"], "token_count_timeout", "{slow_data}");
         assert_eq!(slow_data["baseline_input_tokens"], Value::Null);
-        assert_eq!(slow_data["outcome"], "complete");
+        assert_eq!(slow_data["outcome"], "uncertain");
         let broken_data = stored(&world, broken_id).await.unwrap().1;
         assert_eq!(broken_data["reason"], "token_count_unavailable");
+        world.rig.close().await;
+    })
+    .await;
+}
+
+/// What a count of a request asks for: its size, so a longer prompt counts more tokens.
+fn by_size(request: &CountTokensRequest) -> Result<u64, CountFailure> {
+    Ok(serde_json::to_string(request).map_or(0, |text| text.len() as u64))
+}
+
+/// Counts the whole request and refuses a prefix that stops before the tail block.
+fn total_only(request: &CountTokensRequest) -> Result<u64, CountFailure> {
+    match serde_json::to_string(request) {
+        Ok(text) if text.contains("tail-block") => Ok(text.len() as u64),
+        _ => Err(CountFailure::Unavailable),
+    }
+}
+
+fn marked(text: &str) -> Value {
+    json!({"type": "text", "text": text, "cache_control": {"type": "ephemeral"}})
+}
+
+/// A turn whose request carries `blocks` as the content of its one user message.
+async fn turn_with_blocks(world: &World, text: &str, blocks: Vec<Value>) -> SmartTurn {
+    let mut call = turn(world, text).await;
+    call.body["messages"] = json!([{"role": "user", "content": blocks}]);
+    call
+}
+
+#[tokio::test]
+async fn a_cache_plan_is_counted_and_stored_with_the_total_and_every_prefix() {
+    bounded(async {
+        let world = open("baseline_plan_counted").await;
+        let counter = Counting::by_rule(by_size, Duration::ZERO);
+        let recorder = recorder(&world, &counter);
+        let call = turn_with_blocks(
+            &world,
+            "x",
+            vec![
+                marked("head-block"),
+                json!({"type": "text", "text": "tail-block"}),
+            ],
+        )
+        .await;
+        let request = call.request_id;
+
+        recorder.learn(call).await;
+
+        let data = stored(&world, request).await.unwrap().1;
+        assert_eq!(data["outcome"], "complete", "{data}");
+        let plan = &data["cache_plan"];
+        let breakpoints = plan["breakpoints"].as_array().unwrap();
+        assert_eq!(breakpoints.len(), 1, "{data}");
+        let total = plan["total_tokens"].as_u64().unwrap();
+        let prefix = breakpoints[0]["prefix_tokens"].as_u64().unwrap();
+        assert!(0 < prefix && prefix < total, "{data}");
+        assert_eq!(breakpoints[0]["ttl_seconds"], 300);
+        assert!(breakpoints[0]["fingerprint"].is_string());
+        assert_eq!(data["baseline_input_tokens"], total);
+        assert_eq!(counter.calls.load(Ordering::SeqCst), 2);
+        world.rig.close().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_request_whose_cache_plan_is_refused_is_uncertain_and_never_counted() {
+    bounded(async {
+        let world = open("baseline_plan_refused").await;
+        let counter = Counting::by_rule(by_size, Duration::ZERO);
+        let recorder = recorder(&world, &counter);
+        let five = (0..5).map(|n| marked(&format!("block {n}"))).collect();
+        let call = turn_with_blocks(&world, "x", five).await;
+        let request = call.request_id;
+
+        recorder.learn(call).await;
+
+        let data = stored(&world, request).await.unwrap().1;
+        assert_eq!(data["outcome"], "uncertain", "{data}");
+        assert_eq!(data["reason"], "too_many_cache_breakpoints");
+        assert_eq!(data["cache_plan"], Value::Null);
+        assert_eq!(data["baseline_input_tokens"], Value::Null);
+        assert_eq!(counter.calls.load(Ordering::SeqCst), 0);
+        world.rig.close().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_prefix_the_provider_cannot_count_makes_the_comparison_uncertain_not_zero() {
+    bounded(async {
+        let world = open("baseline_plan_prefix_failed").await;
+        let counter = Counting::by_rule(total_only, Duration::ZERO);
+        let recorder = recorder(&world, &counter);
+        let call = turn_with_blocks(
+            &world,
+            "x",
+            vec![
+                marked("head-block"),
+                json!({"type": "text", "text": "tail-block"}),
+            ],
+        )
+        .await;
+        let request = call.request_id;
+
+        recorder.learn(call).await;
+
+        let data = stored(&world, request).await.unwrap().1;
+        assert_eq!(data["outcome"], "uncertain", "{data}");
+        assert_eq!(data["reason"], "token_count_unavailable");
+        assert_eq!(data["cache_plan"], Value::Null);
+        assert_eq!(data["baseline_input_tokens"], Value::Null);
+        world.rig.close().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn the_total_and_the_prefix_counts_share_the_eight_slots() {
+    bounded(async {
+        let world = open("baseline_plan_concurrency").await;
+        let counter = Counting::by_rule(by_size, Duration::from_millis(150));
+        let recorder = recorder(&world, &counter);
+        let mut calls = Vec::new();
+        for index in 0..4 {
+            let blocks = (0..4)
+                .map(|n| marked(&format!("comparison {index} block {n}")))
+                .collect();
+            calls.push(turn_with_blocks(&world, "x", blocks).await);
+        }
+
+        join_all(calls.into_iter().map(|call| recorder.learn(call))).await;
+
+        assert_eq!(counter.calls.load(Ordering::SeqCst), 20);
+        assert_eq!(counter.most_running.load(Ordering::SeqCst), 8);
+        world.rig.close().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn thinking_blocks_on_a_model_the_catalog_does_not_vouch_for_make_the_comparison_uncertain() {
+    bounded(async {
+        let world = open("baseline_plan_thinking").await;
+        world.rig.swap_catalog_without(PRICED_MODEL).await;
+        let counter = Counting::by_rule(by_size, Duration::ZERO);
+        let recorder = recorder(&world, &counter);
+        let mut call = turn(&world, "x").await;
+        call.body["messages"] = json!([
+            {"role": "user", "content": [marked("question")]},
+            {"role": "assistant", "content": [
+                {"type": "text", "text": "answer"},
+                {"type": "thinking", "thinking": "hm", "signature": "sig"}
+            ]},
+        ]);
+        let request = call.request_id;
+
+        recorder.learn(call).await;
+
+        let data = stored(&world, request).await.unwrap().1;
+        assert_eq!(data["outcome"], "uncertain", "{data}");
+        assert_eq!(data["reason"], "unsupported_thinking_cache_semantics");
+        assert_eq!(counter.calls.load(Ordering::SeqCst), 0);
         world.rig.close().await;
     })
     .await;

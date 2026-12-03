@@ -12,7 +12,8 @@
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use futures_util::future::BoxFuture;
+use futures_util::future::{BoxFuture, join_all};
+use litellm_domain::cache::prefix::{CountedCachePlan, PlanRefusal, cache_plan};
 use litellm_domain::ids::{DeploymentId, OrgId};
 use litellm_domain::router::Timeouts;
 use litellm_domain::smart_routing::baseline::{
@@ -29,8 +30,10 @@ use litellm_protocol::messages::CountTokensRequest;
 use serde_json::{Map, Value, json};
 use tokio::sync::Semaphore;
 use tokio_util::sync::CancellationToken;
+use zeroize::Zeroizing;
 
 use super::hook::{SmartFeedback, SmartTurn};
+use crate::catalog::lookup;
 use crate::config::{Snapshot, SnapshotHandle};
 use crate::inference::CredentialResolver;
 use crate::inference::deployment_url;
@@ -128,6 +131,7 @@ pub struct AutorouterBaselineRecorder<S> {
     counter: Arc<dyn BaselineCounter>,
     slots: Semaphore,
     counts: Mutex<CountCache>,
+    fingerprint_key: Option<Zeroizing<[u8; 32]>>,
     epoch: Instant,
 }
 
@@ -136,6 +140,7 @@ impl<S: AutorouterBaselineStore> AutorouterBaselineRecorder<S> {
         store: S,
         snapshot: SnapshotHandle,
         counter: Arc<dyn BaselineCounter>,
+        fingerprint_key: Option<Zeroizing<[u8; 32]>>,
     ) -> AutorouterBaselineRecorder<S> {
         AutorouterBaselineRecorder {
             store,
@@ -143,6 +148,7 @@ impl<S: AutorouterBaselineStore> AutorouterBaselineRecorder<S> {
             counter,
             slots: Semaphore::new(COUNT_CONCURRENCY),
             counts: Mutex::new(CountCache::default()),
+            fingerprint_key,
             epoch: Instant::now(),
         }
     }
@@ -235,56 +241,97 @@ impl<S: AutorouterBaselineStore> AutorouterBaselineRecorder<S> {
         let baseline_digest = baseline::native_body_digest(&projected);
         let same = served.as_ref().is_some_and(|row| row.id == baseline.id)
             && selected_digest == baseline_digest;
-        let (baseline_input_tokens, why) = match self.count(baseline, &projected).await {
-            Ok(tokens) => (Some(tokens), None),
-            Err(why) => (None, Some(why)),
+        let plan = match self.count_plan(snapshot, baseline, &projected).await {
+            Ok(plan) => plan,
+            Err(why) => {
+                return Observation {
+                    usage,
+                    ..uncertain(why)
+                };
+            }
         };
         Observation {
             version: Observation::VERSION,
             outcome: Outcome::Complete,
             baseline_equivalent: same,
-            reason: why,
+            reason: None,
             started_at_micros: started,
             available_at_micros: available,
             selected_digest: Some(selected_digest),
             baseline_digest: Some(baseline_digest),
             usage,
-            baseline_input_tokens,
+            baseline_input_tokens: Some(plan.total_tokens),
+            cache_plan: Some(plan),
         }
     }
 
-    /// The input tokens of `projected` on the baseline deployment: remembered for an hour by the
-    /// digest of what is counted, at most eight counts at a time, all within the count deadline.
-    async fn count(
+    /// The cache plan of `projected` on the baseline deployment with the input tokens of the whole
+    /// request and of every breakpoint prefix (the port of `count_cache_plan`): the thinking
+    /// check against the catalog, then one count of the total and one per prefix, all in parallel
+    /// under the recorder's slots and within one deadline. A refusal or a count that is missing is
+    /// the reason the comparison is uncertain, never a zero.
+    async fn count_plan(
         &self,
+        snapshot: &Snapshot,
         baseline: &DeploymentRow,
         projected: &Map<String, Value>,
-    ) -> Result<u64, &'static str> {
+    ) -> Result<CountedCachePlan, &'static str> {
+        let key = self
+            .fingerprint_key
+            .as_deref()
+            .ok_or(reason::FINGERPRINT_KEY_UNAVAILABLE)?;
         let model = upstream_model_of(baseline, None);
         let body = Value::Object(baseline::count_body(projected, &model));
+        let plan = cache_plan(&body, key).map_err(PlanRefusal::as_str)?;
+        if plan.has_thinking() && !preserves_thinking_cache(snapshot, baseline, &model) {
+            return Err(PlanRefusal::UnsupportedThinkingCacheSemantics.as_str());
+        }
+        let counting = async {
+            let total = self.count(baseline, plan.full_body.clone());
+            let prefixes =
+                join_all(plan.breakpoints.iter().map(|boundary| {
+                    self.count(baseline, with_model(&boundary.prefix_body, &model))
+                }));
+            futures_util::future::join(total, prefixes).await
+        };
+        let (total, prefixes) =
+            tokio::time::timeout(Duration::from_millis(COUNT_TIMEOUT_MILLIS), counting)
+                .await
+                .map_err(|_| reason::TOKEN_COUNT_TIMEOUT)?;
+        if let Some(why) = total
+            .err()
+            .or_else(|| prefixes.iter().find_map(|count| count.err()))
+        {
+            return Err(why);
+        }
+        let prefixes: Vec<Option<u64>> = prefixes.iter().map(|count| count.ok()).collect();
+        plan.counted(total.ok(), &prefixes)
+            .map_err(PlanRefusal::as_str)
+    }
+
+    /// The input tokens of the count request `body`: remembered for an hour by the digest of what
+    /// is counted, at most eight counts at a time (the total and the prefixes of every comparison
+    /// share the slots).
+    async fn count(&self, baseline: &DeploymentRow, body: Value) -> Result<u64, &'static str> {
+        let model = upstream_model_of(baseline, None);
         let key = baseline::digest(&json!([model, baseline.id.to_string(), body]));
         if let Some(tokens) = self.remembered(&key) {
             return Ok(tokens);
         }
         let request: CountTokensRequest =
             serde_json::from_value(body).map_err(|_| reason::UNSUPPORTED_SETTINGS)?;
-        let counting = async {
-            let _slot = self
-                .slots
-                .acquire()
-                .await
-                .map_err(|_| reason::TOKEN_COUNT_UNAVAILABLE)?;
-            self.counter
-                .input_tokens(baseline, request)
-                .await
-                .map_err(|failure| match failure {
+        let _slot = self
+            .slots
+            .acquire()
+            .await
+            .map_err(|_| reason::TOKEN_COUNT_UNAVAILABLE)?;
+        let tokens =
+            self.counter.input_tokens(baseline, request).await.map_err(
+                |failure| match failure {
                     CountFailure::Unsupported => reason::UNSUPPORTED_PROVIDER,
                     CountFailure::Unavailable => reason::TOKEN_COUNT_UNAVAILABLE,
-                })
-        };
-        let tokens = tokio::time::timeout(Duration::from_millis(COUNT_TIMEOUT_MILLIS), counting)
-            .await
-            .map_err(|_| reason::TOKEN_COUNT_TIMEOUT)??;
+                },
+            )?;
         self.counts.lock().unwrap_or_else(|e| e.into_inner()).put(
             key,
             tokens,
@@ -331,4 +378,25 @@ fn price_identity(snapshot: &Snapshot) -> Option<Value> {
         "catalog": catalog.id.to_string(),
         "overrides": snapshot.global.overrides_revision,
     }))
+}
+
+/// `model` set on a prefix body, which a count asks for beside the blocks.
+fn with_model(prefix_body: &Value, model: &str) -> Value {
+    let mut body = prefix_body.clone();
+    if let Some(object) = body.as_object_mut() {
+        object.insert("model".to_owned(), Value::String(model.to_owned()));
+    }
+    body
+}
+
+/// Whether the catalog says `model` keeps thinking blocks in its prompt cache.
+fn preserves_thinking_cache(snapshot: &Snapshot, deployment: &DeploymentRow, model: &str) -> bool {
+    snapshot.catalog.as_deref().is_some_and(|catalog| {
+        lookup(catalog, &deployment.provider, model).is_some_and(|entry| {
+            entry
+                .capabilities
+                .supports
+                .contains("thinking_cache_preservation")
+        })
+    })
 }
