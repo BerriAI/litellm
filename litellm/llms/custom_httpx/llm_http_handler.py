@@ -1783,8 +1783,10 @@ class BaseLLMHTTPHandler:
         api_key: str | None,
     ) -> TranscriptionResponse:
         """Shared logic for transforming audio transcription responses."""
-        transformed: Final = provider_config.transform_audio_transcription_response(
+        transformed: Final = provider_config.transform_audio_transcription_response_for_request(
+            model=model,
             raw_response=response,
+            optional_params=optional_params,
         )
         set_provider_response_headers_in_hidden_params(transformed, response.headers)
         if not provider_config.supports_subtitle_synthesis:
@@ -2503,6 +2505,7 @@ class BaseLLMHTTPHandler:
                 return AnthropicMessagesStreamingResponse(
                     completion_stream=completion_stream,
                     hidden_params=stream_hidden_params,
+                    litellm_logging_obj=logging_obj,
                 )
 
             from litellm.llms.anthropic.pass_through.messages.agentic_streaming_iterator import (
@@ -2529,6 +2532,7 @@ class BaseLLMHTTPHandler:
             return AnthropicMessagesStreamingResponse(
                 completion_stream=initial_response,
                 hidden_params=stream_hidden_params,
+                litellm_logging_obj=logging_obj,
             )
         else:
             initial_response = anthropic_messages_provider_config.transform_anthropic_messages_response(

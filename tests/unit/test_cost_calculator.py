@@ -10569,3 +10569,30 @@ def test_a_nested_base_model_with_its_own_cost_map_row_keeps_that_rows_price(
     )
 
     assert cost == pytest.approx(1000 * input_rate + 500 * output_rate)
+
+
+@pytest.mark.parametrize(
+    ("case", "pricing", "expected"),
+    [
+        ("per-query", {"input_cost_per_query": 0.002}, 0.002),
+        ("per-query-unset-token", {"input_cost_per_query": 0.002, "input_cost_per_token": None}, 0.002),
+        ("per-token", {"input_cost_per_token": 0.00005}, 42 * 0.00005),
+        ("both", {"input_cost_per_query": 0.002, "input_cost_per_token": 0.00005}, 42 * 0.00005),
+        ("free-tokens", {"input_cost_per_query": 0.002, "input_cost_per_token": 0.0}, 0.002),
+        ("free-everything", {"input_cost_per_query": 0.0, "input_cost_per_token": 0.0}, 0.0),
+    ],
+)
+def test_hosted_vllm_rerank_cost_preserves_configured_pricing_mode(
+    case: str, pricing: dict[str, float | None], expected: float
+) -> None:
+    model: Final = f"hosted_vllm/test-rerank-pricing-mode-{case}"
+    litellm.register_model({model: {"litellm_provider": "hosted_vllm", "mode": "rerank", **pricing}})
+    response: Final = RerankResponse(
+        id="rerank-pricing-mode", results=[], meta={"billed_units": {"search_units": 1, "total_tokens": 42}}
+    )
+
+    cost: Final = completion_cost(
+        completion_response=response, model=model, custom_llm_provider="hosted_vllm", call_type="rerank"
+    )
+
+    assert cost == pytest.approx(expected)
