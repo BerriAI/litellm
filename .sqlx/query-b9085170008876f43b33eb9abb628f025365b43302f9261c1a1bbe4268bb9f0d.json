@@ -1,0 +1,20 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT routing_decision AS \"decision!\" FROM spend_events\n           WHERE kind = 'usage' AND origin = 'user' ORDER BY event_at",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "decision!",
+        "type_info": "Jsonb"
+      }
+    ],
+    "parameters": {
+      "Left": []
+    },
+    "nullable": [
+      true
+    ]
+  },
+  "hash": "b9085170008876f43b33eb9abb628f025365b43302f9261c1a1bbe4268bb9f0d"
+}

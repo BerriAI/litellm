@@ -13817,6 +13817,38 @@
         }
       }
     },
+    "/admin/v1/openapi.json": {
+      "get": {
+        "tags": [
+          "console"
+        ],
+        "summary": "console: serve document",
+        "operationId": "get_admin_v1_openapi_json",
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "string",
+                  "format": "binary"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/admin/v1/org-email-domains": {
       "get": {
         "tags": [
@@ -18586,6 +18618,65 @@
           },
           "404": {
             "description": "No flushed turn of the session under the caller's identity",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/admin/v1/router-profiles/test-routing": {
+      "post": {
+        "tags": [
+          "router-profiles"
+        ],
+        "operationId": "router_profiles_test_routing",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/RoutingTestBody"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Where the router would send the request; nothing is sent to the target and the classifier's calls are billed to the team",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RoutingTestReply"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "The caller may not act in the team, or no target is allowed",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No router group of that name is usable by the team",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          },
+          "422": {
             "content": {
               "application/json": {
                 "schema": {
@@ -38509,6 +38600,76 @@
             "type": "integer",
             "format": "int64",
             "minimum": 0
+          }
+        }
+      },
+      "RoutingTestBody": {
+        "type": "object",
+        "description": "A request to route without sending it: the conversation as `messages`, or one user turn as\n`prompt`, with the `system` prompt and `tools` a surface carries beside it.",
+        "required": [
+          "model",
+          "team_id"
+        ],
+        "properties": {
+          "messages": {
+            "type": [
+              "array",
+              "null"
+            ],
+            "items": {
+              "type": "object"
+            }
+          },
+          "model": {
+            "type": "string",
+            "description": "The router group, by the name a request would use."
+          },
+          "prompt": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "system": {
+            "type": [
+              "object",
+              "null"
+            ]
+          },
+          "team_id": {
+            "type": "string",
+            "description": "The team the test is made as; the caller must be able to act in it."
+          },
+          "tools": {
+            "type": [
+              "array",
+              "null"
+            ],
+            "items": {
+              "type": "object"
+            }
+          }
+        },
+        "additionalProperties": false
+      },
+      "RoutingTestReply": {
+        "type": "object",
+        "description": "Where the router sent the request.",
+        "required": [
+          "router",
+          "routed_model",
+          "routing_decision"
+        ],
+        "properties": {
+          "routed_model": {
+            "type": "string"
+          },
+          "router": {
+            "type": "string"
+          },
+          "routing_decision": {
+            "type": "object",
+            "description": "The decision as a request would record it; no savings baseline is derived for a test."
           }
         }
       },

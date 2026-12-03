@@ -4519,6 +4519,35 @@ pub struct RoutingPolicyReply {
     pub routing_policy: ::serde_json::Map<::std::string::String, ::serde_json::Value>,
     pub version: i64,
 }
+#[doc = "A request to route without sending it: the conversation as `messages`, or one user turn as\n`prompt`, with the `system` prompt and `tools` a surface carries beside it."]
+#[derive(:: serde :: Deserialize, :: serde :: Serialize, Clone, Debug)]
+pub struct RoutingTestBody {
+    #[serde(skip_serializing_if = "::std::option::Option::is_none")]
+    pub messages: ::std::option::Option<
+        ::std::vec::Vec<::serde_json::Map<::std::string::String, ::serde_json::Value>>,
+    >,
+    #[doc = "The router group, by the name a request would use."]
+    pub model: ::std::string::String,
+    #[serde(skip_serializing_if = "::std::option::Option::is_none")]
+    pub prompt: ::std::option::Option<::std::string::String>,
+    #[serde(skip_serializing_if = "::std::option::Option::is_none")]
+    pub system:
+        ::std::option::Option<::serde_json::Map<::std::string::String, ::serde_json::Value>>,
+    #[doc = "The team the test is made as; the caller must be able to act in it."]
+    pub team_id: ::std::string::String,
+    #[serde(skip_serializing_if = "::std::option::Option::is_none")]
+    pub tools: ::std::option::Option<
+        ::std::vec::Vec<::serde_json::Map<::std::string::String, ::serde_json::Value>>,
+    >,
+}
+#[doc = "Where the router sent the request."]
+#[derive(:: serde :: Deserialize, :: serde :: Serialize, Clone, Debug)]
+pub struct RoutingTestReply {
+    pub routed_model: ::std::string::String,
+    pub router: ::std::string::String,
+    #[doc = "The decision as a request would record it; no savings baseline is derived for a test."]
+    pub routing_decision: ::serde_json::Map<::std::string::String, ::serde_json::Value>,
+}
 #[doc = "What a sandbox may reach: `mode` is `deny_all_except_gateway` or `allowlist` (with `targets`)."]
 #[derive(:: serde :: Deserialize, :: serde :: Serialize, Clone, Debug)]
 pub struct SandboxEgressPolicy {

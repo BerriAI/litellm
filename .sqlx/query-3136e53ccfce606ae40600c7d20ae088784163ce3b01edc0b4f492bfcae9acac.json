@@ -1,0 +1,34 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT hard_limit AS \"hard_limit!\", settled, reserved\n               FROM budget_accounts WHERE scope_kind = 'shadow_eval_job' AND scope_id = $1",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "hard_limit!",
+        "type_info": "Numeric"
+      },
+      {
+        "ordinal": 1,
+        "name": "settled",
+        "type_info": "Numeric"
+      },
+      {
+        "ordinal": 2,
+        "name": "reserved",
+        "type_info": "Numeric"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Text"
+      ]
+    },
+    "nullable": [
+      true,
+      false,
+      false
+    ]
+  },
+  "hash": "3136e53ccfce606ae40600c7d20ae088784163ce3b01edc0b4f492bfcae9acac"
+}

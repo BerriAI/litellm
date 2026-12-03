@@ -1,0 +1,40 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT not_sampled AS \"not_sampled!\", unjudgeable AS \"unjudgeable!\", shed AS \"shed!\",\n                  withheld AS \"withheld!\" FROM shadow_eval_funnel WHERE job_id = $1",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "not_sampled!",
+        "type_info": "Int8"
+      },
+      {
+        "ordinal": 1,
+        "name": "unjudgeable!",
+        "type_info": "Int8"
+      },
+      {
+        "ordinal": 2,
+        "name": "shed!",
+        "type_info": "Int8"
+      },
+      {
+        "ordinal": 3,
+        "name": "withheld!",
+        "type_info": "Int8"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      false,
+      false,
+      false,
+      false
+    ]
+  },
+  "hash": "f25c3490b83a302b8f52d168744cc9940a1023c057811a807223c179a9c66937"
+}

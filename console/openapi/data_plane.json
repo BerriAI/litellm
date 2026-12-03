@@ -12565,6 +12565,23 @@
         }
       }
     },
+    "/v1/openapi.json": {
+      "get": {
+        "tags": [
+          "operations"
+        ],
+        "summary": "GET /v1/openapi.json",
+        "operationId": "get_v1_openapi_json",
+        "responses": {
+          "200": {
+            "description": "Success"
+          },
+          "default": {
+            "description": "Error"
+          }
+        }
+      }
+    },
     "/v1/rag/ingest": {
       "post": {
         "tags": [

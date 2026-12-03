@@ -1,0 +1,29 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO adaptive_router_sessions\n                 (router_profile_id, org_id, session_hash, model_group_id, classified_type,\n                  misalignment_count, stagnation_count, disengagement_count, satisfaction_count,\n                  failure_count, loop_count, exhaustion_count, turn_count, last_processed_turn,\n                  clean_credit_awarded, terminal_status)\n               SELECT $1::uuid, $2::uuid, $3::text, mg.id, $4::text,\n                      $5::int4, $6::int4, $7::int4, $8::int4, $9::int4, $10::int4, $11::int4,\n                      $12::int4, $13::int4, $14::bool, $15::int4\n               FROM model_groups mg JOIN router_profiles rp ON rp.id = $1::uuid\n               WHERE mg.name = $16::text AND mg.deleted_at IS NULL\n                 AND (mg.owner_org IS NOT DISTINCT FROM rp.owner_org\n                      OR (rp.owner_org IS NOT NULL AND mg.owner_org IS NULL))\n               ORDER BY (mg.owner_org IS NULL)\n               LIMIT 1\n               ON CONFLICT (router_profile_id, org_id, session_hash, model_group_id) DO UPDATE SET\n                 classified_type = EXCLUDED.classified_type,\n                 misalignment_count = adaptive_router_sessions.misalignment_count + EXCLUDED.misalignment_count,\n                 stagnation_count = adaptive_router_sessions.stagnation_count + EXCLUDED.stagnation_count,\n                 disengagement_count = adaptive_router_sessions.disengagement_count + EXCLUDED.disengagement_count,\n                 satisfaction_count = adaptive_router_sessions.satisfaction_count + EXCLUDED.satisfaction_count,\n                 failure_count = adaptive_router_sessions.failure_count + EXCLUDED.failure_count,\n                 loop_count = adaptive_router_sessions.loop_count + EXCLUDED.loop_count,\n                 exhaustion_count = adaptive_router_sessions.exhaustion_count + EXCLUDED.exhaustion_count,\n                 turn_count = adaptive_router_sessions.turn_count + EXCLUDED.turn_count,\n                 last_processed_turn = GREATEST(adaptive_router_sessions.last_processed_turn, EXCLUDED.last_processed_turn),\n                 clean_credit_awarded = adaptive_router_sessions.clean_credit_awarded OR EXCLUDED.clean_credit_awarded,\n                 terminal_status = COALESCE(EXCLUDED.terminal_status, adaptive_router_sessions.terminal_status),\n                 last_activity_at = now()",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid",
+        "Text",
+        "Text",
+        "Int4",
+        "Int4",
+        "Int4",
+        "Int4",
+        "Int4",
+        "Int4",
+        "Int4",
+        "Int4",
+        "Int4",
+        "Bool",
+        "Int4",
+        "Text"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "43c0b38531642a0cd9f86083a11540a2b727fffeef61be4a7827000a47a24c41"
+}
