@@ -688,7 +688,7 @@ async fn embeddings_job_runs_only_on_the_leader() {
         rig.bump_org(org).await;
         rig.publish().await;
         let job = job(&rig);
-        assert!(litellm_app::jobs::Job::admin_only(&job));
+        assert!(!litellm_app::jobs::Job::admin_only(&job));
         assert_eq!(
             litellm_app::jobs::Job::schedule(&job),
             litellm_app::jobs::Schedule::Every(EMBEDDINGS_PERIOD)

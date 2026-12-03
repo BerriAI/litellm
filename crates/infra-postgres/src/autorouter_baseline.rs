@@ -3,27 +3,38 @@
 use litellm_ports::autorouter_baseline::{
     AutorouterBaselineStore, BaselineStoreError, NewObservation, Observation, Purged, RecordOutcome,
 };
+use litellm_ports::jobs::{JobError, LeaderLease};
 use sqlx::PgPool;
 
 use crate::ids::{from_uuid, to_uuid, ts_from_micros, ts_to_micros};
+use crate::jobs::fence;
 use crate::pools::PgPools;
 
-/// The comparisons through the admin pool.
+/// The comparisons through the admin pool; the leader's purge runs on the jobs pool.
 #[derive(Debug, Clone)]
 pub struct PgAutorouterBaselineStore {
     pool: PgPool,
+    jobs: PgPool,
 }
 
 impl PgAutorouterBaselineStore {
     pub fn new(pools: &PgPools) -> PgAutorouterBaselineStore {
         PgAutorouterBaselineStore {
             pool: pools.admin().clone(),
+            jobs: pools.jobs().clone(),
         }
     }
 }
 
 fn db(error: impl std::fmt::Display) -> BaselineStoreError {
     BaselineStoreError::Db(error.to_string())
+}
+
+fn fenced(error: JobError) -> BaselineStoreError {
+    match error {
+        JobError::Fenced { mine, current } => BaselineStoreError::Fenced { mine, current },
+        other => db(other),
+    }
 }
 
 fn corrupt(column: &'static str) -> BaselineStoreError {
@@ -123,9 +134,14 @@ impl AutorouterBaselineStore for PgAutorouterBaselineStore {
         .collect()
     }
 
-    async fn purge_before(&self, cutoff: jiff::Timestamp) -> Result<Purged, BaselineStoreError> {
+    async fn purge_before(
+        &self,
+        lease: &LeaderLease,
+        cutoff: jiff::Timestamp,
+    ) -> Result<Purged, BaselineStoreError> {
         let micros = ts_to_micros(cutoff);
-        let mut tx = self.pool.begin().await.map_err(db)?;
+        let mut tx = self.jobs.begin().await.map_err(db)?;
+        fence(&mut tx, lease).await.map_err(fenced)?;
         let observations = sqlx::query!(
             "DELETE FROM autorouter_baseline_observations
              WHERE started_at < timestamptz 'epoch' + $1::bigint * interval '1 microsecond'",

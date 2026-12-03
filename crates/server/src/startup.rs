@@ -54,8 +54,8 @@ use litellm_app::integrations::{
 use litellm_app::jobs::{
     ActiveProbe, BillingArchive, DEFAULT_AHEAD_MONTHS, DEFAULT_ARCHIVE_BATCH, DynJob,
     IdempotencyCleanup, JobScheduler, KeyLifecycle, MODEL_INFO_PERIOD, ModelDiscovery,
-    ModelInfoCache, ModelInfoRefresh, OauthRefreshJob, PartitionMaintenance, PriceBackfill,
-    ProbeServices, PtuAccrual, partitions_ahead,
+    ModelInfoCache, ModelInfoRefresh, OauthRefreshJob, PartitionMaintenance, PlatformRetention,
+    PlatformRetentionDays, PriceBackfill, ProbeServices, PtuAccrual, partitions_ahead,
 };
 use litellm_app::license::{GateCounters, LicenseHandle, RuntimeGate};
 use litellm_app::mcp::semantic_filter::{
@@ -85,6 +85,7 @@ use litellm_app::router::deployment_metrics::{DeploymentCapacitySource, Deployme
 use litellm_app::router::health::HealthView;
 use litellm_app::router::queue::QueueRuntime;
 use litellm_app::router::smart::adaptive::{AdaptiveAccumulator, AdaptiveFlusher, FLUSH_PERIOD};
+use litellm_app::router::smart::embeddings_job::RouterEmbeddingsJob;
 use litellm_app::sandbox::HarnessReaper;
 use litellm_app::secrets::kek::KekRewrapJob;
 use litellm_app::secrets::{CredentialService, OauthTokenVault, PlaintextCache, TeamSealer};
@@ -113,6 +114,7 @@ use litellm_infra_postgres::admin_models::PgModelAdminRepo;
 use litellm_infra_postgres::agents::PgAgentRepo;
 use litellm_infra_postgres::audit::PgAuditSink;
 use litellm_infra_postgres::auth::PgPrincipalRepo;
+use litellm_infra_postgres::autorouter_baseline::PgAutorouterBaselineStore;
 use litellm_infra_postgres::beta_headers::PgBetaHeaderRepo;
 use litellm_infra_postgres::billing::PgBillingRepo;
 use litellm_infra_postgres::catalog::PgCatalogStore;
@@ -139,12 +141,14 @@ use litellm_infra_postgres::prompts::PgPromptRepo;
 use litellm_infra_postgres::provider_budgets::PgProviderBudgetRepo;
 use litellm_infra_postgres::responses::PgResponseRepo;
 use litellm_infra_postgres::restore_gate::{Applied, PgRestoreGate, Resource, ResourceState};
+use litellm_infra_postgres::router_embeddings::PgRouterEmbeddings;
 use litellm_infra_postgres::schema::{
     InitError, InitOutcome, SCHEMA_SHA256, SchemaError, init_empty, verify_schema,
 };
 use litellm_infra_postgres::scrape_stats::{PgJobRunStats, PgLedgerStats};
 use litellm_infra_postgres::search_tools::PgSearchToolRepo;
 use litellm_infra_postgres::seed::PgSeedRepo;
+use litellm_infra_postgres::smart_rollups::PgSmartRollupStore;
 use litellm_infra_postgres::snapshot::PgSnapshotSource;
 use litellm_infra_postgres::spec_attestations::PgSpecAttestationRepo;
 use litellm_infra_postgres::spend_exports::PgSpendExports;
@@ -974,6 +978,21 @@ async fn start(
         jobs.register(Box::new(HarnessReaper {
             service: Arc::clone(service),
         }));
+        metrics.register_source(
+            "harness_sessions",
+            Arc::new(litellm_app::sandbox::HarnessSessionSource::new(
+                litellm_infra_postgres::harness_sessions::PgHarnessSessionRepo::new(&pools),
+            )),
+        );
+    }
+    // The leader embeds through the inference pipeline, so only roles that serve one register it.
+    let router_embedder = PipelineEmbedder::default();
+    if matches!(role, Role::All | Role::DataPlane) {
+        jobs.register(Box::new(RouterEmbeddingsJob {
+            snapshot: snapshot.clone(),
+            store: PgRouterEmbeddings::new(&pools),
+            embedder: router_embedder.clone(),
+        }));
     }
     let logged_content: Arc<dyn litellm_app::guardrails::logging::LoggedContent> =
         Arc::new(litellm_app::guardrails::logging::StoredContent::new(
@@ -1104,6 +1123,7 @@ async fn start(
                 live,
                 readiness: readiness.handle.clone(),
                 metrics: Arc::clone(&metrics),
+                router_embedder,
                 harness,
                 code_runner,
                 p8: &p8,
@@ -1439,6 +1459,8 @@ struct InferenceParts<'a> {
     live: watch::Receiver<u32>,
     readiness: ReadinessHandle,
     metrics: Arc<MetricsRegistry>,
+    /// Bound to the pipeline once it exists; the router embeddings job embeds through it.
+    router_embedder: PipelineEmbedder,
     harness: Option<Arc<p9_wiring::PgSessionService>>,
     code_runner: Option<Arc<litellm_infra_sandbox_client::client::SandboxClient>>,
     p8: &'a P8,
@@ -1447,6 +1469,10 @@ struct InferenceParts<'a> {
     credential_service: &'a Arc<CredentialService<PgCredentialRepo, Arc<KeyRing>>>,
     cache_backends: p9_wiring::CacheBackends,
 }
+
+/// The embedder of the router profile utterances: bound to the pipeline once it exists.
+type PipelineEmbedder =
+    litellm_app::plugins::runtime::Late<dyn litellm_app::router::smart::Embedder>;
 
 /// The sealer of team data keys over the PostgreSQL key store.
 type PgTeamSealer = TeamSealer<Arc<KeyRing>, PgTeamDekRepo>;
@@ -1695,6 +1721,7 @@ fn inference(parts: InferenceParts<'_>) -> Result<Inference, StartupError> {
         live,
         readiness,
         metrics,
+        router_embedder,
         harness,
         code_runner,
         p8,
@@ -2001,6 +2028,9 @@ fn inference(parts: InferenceParts<'_>) -> Result<Inference, StartupError> {
         pools,
         Arc::clone(&team_sealer) as Arc<dyn litellm_ports::blob::ChunkSealer>,
     );
+    router_embedder.bind(Arc::new(litellm_app::subcall::SubCallRunner::new(
+        Arc::clone(&services),
+    )));
     let drain = DrainState::new();
     let event_log: Arc<dyn EventLogGate> = Arc::new(EventLogThrottle::new(
         Arc::clone(&limiter),
@@ -2793,6 +2823,15 @@ fn scheduler(
     }));
     jobs.register(Box::new(SpendExportCleanup {
         repo: PgSpendExports::new(pools),
+    }));
+    jobs.register(Box::new(PlatformRetention {
+        baseline: PgAutorouterBaselineStore::new(pools),
+        rollups: PgSmartRollupStore::new(pools),
+        clock: SystemClock,
+        days: PlatformRetentionDays {
+            autorouter_baseline: cfg.retention.autorouter_baseline_days,
+            smart_rollup_events: cfg.retention.smart_rollup_event_days,
+        },
     }));
     for job in p4_wiring::leader_jobs(cfg, pools, billing, &upstream.snapshot) {
         jobs.register(job);

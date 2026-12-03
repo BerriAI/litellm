@@ -485,10 +485,13 @@ pub(crate) async fn build(parts: P8Parts<'_>, core: Core) -> Result<P8, StartupE
     let resolver = Arc::new(GuardrailResolver::new(
         parts.snapshot.clone(),
         Arc::clone(&gate),
-        Arc::new(SnapshotPolicySource::new(
-            parts.snapshot.clone(),
-            policy_resolver(cfg, parts.pools, Arc::clone(&gate)),
-        )),
+        Arc::new(
+            SnapshotPolicySource::new(
+                parts.snapshot.clone(),
+                policy_resolver(cfg, parts.pools, Arc::clone(&gate)),
+            )
+            .with_metrics(Arc::clone(&metrics)),
+        ),
         Arc::new(ManifestDrivers),
         draw,
     ));

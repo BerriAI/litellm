@@ -5,6 +5,7 @@ use std::time::Duration;
 
 use futures_util::future::BoxFuture;
 use litellm_domain::alerting::{AlertType, Level};
+use litellm_domain::billing::UsageOrigin;
 use litellm_domain::guardrails::Mode;
 use litellm_domain::guardrails::failure::GuardrailStatus;
 use litellm_domain::ids::OrgId;
@@ -211,6 +212,74 @@ pub const MEDIA_IMAGES_GENERATED: &str = "images_generated";
 /// The `kind` of [`ServiceMetrics::media_units`] for generated video seconds.
 pub const MEDIA_VIDEO_SECONDS: &str = "video_seconds";
 
+/// How a booked subcall ended, as `litellm_subcall_total` labels it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SubCallOutcome {
+    Ok,
+    /// Admission refused it (budget, rate limit, ...).
+    Denied,
+    Timeout,
+    Upstream,
+    Cancelled,
+    Failed,
+}
+
+impl SubCallOutcome {
+    pub const ALL: [SubCallOutcome; 6] = [
+        SubCallOutcome::Ok,
+        SubCallOutcome::Denied,
+        SubCallOutcome::Timeout,
+        SubCallOutcome::Upstream,
+        SubCallOutcome::Cancelled,
+        SubCallOutcome::Failed,
+    ];
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Ok => "ok",
+            Self::Denied => "denied",
+            Self::Timeout => "timeout",
+            Self::Upstream => "upstream",
+            Self::Cancelled => "cancelled",
+            Self::Failed => "failed",
+        }
+    }
+}
+
+/// What collecting the policies of a request came to, as `litellm_policy_resolution_total` labels
+/// it: at least one policy applies, none does, or why none could be decided.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PolicyResolutionOutcome {
+    Applied,
+    NoPolicy,
+    Unresolvable,
+    UnknownPolicy,
+    TestForbidden,
+    LicenseRequired,
+}
+
+impl PolicyResolutionOutcome {
+    pub const ALL: [PolicyResolutionOutcome; 6] = [
+        PolicyResolutionOutcome::Applied,
+        PolicyResolutionOutcome::NoPolicy,
+        PolicyResolutionOutcome::Unresolvable,
+        PolicyResolutionOutcome::UnknownPolicy,
+        PolicyResolutionOutcome::TestForbidden,
+        PolicyResolutionOutcome::LicenseRequired,
+    ];
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Applied => "applied",
+            Self::NoPolicy => "no_policy",
+            Self::Unresolvable => "unresolvable",
+            Self::UnknownPolicy => "unknown_policy",
+            Self::TestForbidden => "test_forbidden",
+            Self::LicenseRequired => "license_required",
+        }
+    }
+}
+
 /// Integration, guardrail, alert and routing-health metrics (plan D1). Kept apart from
 /// [`Metrics`] so the request hot path and its implementers do not change. Every `kind` and
 /// `driver` comes from a closed set (a generated enum's `name()`), never free text.
@@ -281,6 +350,13 @@ pub trait ServiceMetrics: Send + Sync {
     /// A streamed response whose body was not kept because it outgrew the policy's bound
     /// (`litellm_request_log_stream_body_over_bound_total`).
     fn request_log_stream_body_over_bound(&self) {}
+
+    /// A booked subcall finished (`litellm_subcall_total{origin,outcome}`); both labels come from
+    /// closed sets, never from tenant text.
+    fn subcall(&self, _origin: UsageOrigin, _outcome: SubCallOutcome) {}
+
+    /// The policies of a request were collected (`litellm_policy_resolution_total{outcome}`).
+    fn policy_resolution(&self, _outcome: PolicyResolutionOutcome) {}
 }
 
 /// Discards every sample: the [`ServiceMetrics`] of a process whose registry does not yet

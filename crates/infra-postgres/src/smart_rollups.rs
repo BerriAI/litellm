@@ -11,6 +11,7 @@ use litellm_domain::smart_routing::rollup::{
     Bucket, CACHE_TTL_1H_SECONDS, CACHE_TTL_5M_SECONDS, Miss, ModelClock, SessionState, apply,
     classify_turn,
 };
+use litellm_ports::jobs::{JobError, LeaderLease};
 use litellm_ports::smart_rollups::{RollupStoreError, RollupTurn, SmartRollupStore, TurnOutcome};
 use rust_decimal::Decimal;
 use serde_json::{Map, Value, json};
@@ -18,24 +19,34 @@ use sqlx::{PgConnection, PgPool};
 use uuid::Uuid;
 
 use crate::ids::{to_uuid, ts_to_micros};
+use crate::jobs::fence;
 use crate::pools::PgPools;
 
-/// The rollups through the admin pool.
+/// The rollups through the admin pool; the leader's purge runs on the jobs pool.
 #[derive(Debug, Clone)]
 pub struct PgSmartRollupStore {
     pool: PgPool,
+    jobs: PgPool,
 }
 
 impl PgSmartRollupStore {
     pub fn new(pools: &PgPools) -> PgSmartRollupStore {
         PgSmartRollupStore {
             pool: pools.admin().clone(),
+            jobs: pools.jobs().clone(),
         }
     }
 }
 
 fn db(error: impl std::fmt::Display) -> RollupStoreError {
     RollupStoreError::Db(error.to_string())
+}
+
+fn fenced(error: JobError) -> RollupStoreError {
+    match error {
+        JobError::Fenced { mine, current } => RollupStoreError::Fenced { mine, current },
+        other => db(other),
+    }
 }
 
 fn corrupt(column: &'static str) -> RollupStoreError {
@@ -445,15 +456,23 @@ impl SmartRollupStore for PgSmartRollupStore {
         Ok(TurnOutcome::Applied)
     }
 
-    async fn purge_applied_before(&self, cutoff: jiff::Timestamp) -> Result<u64, RollupStoreError> {
-        Ok(sqlx::query!(
+    async fn purge_applied_before(
+        &self,
+        lease: &LeaderLease,
+        cutoff: jiff::Timestamp,
+    ) -> Result<u64, RollupStoreError> {
+        let mut tx = self.jobs.begin().await.map_err(db)?;
+        fence(&mut tx, lease).await.map_err(fenced)?;
+        let purged = sqlx::query!(
             "DELETE FROM smart_router_rollup_events
              WHERE applied_at < timestamptz 'epoch' + $1::bigint * interval '1 microsecond'",
             ts_to_micros(cutoff),
         )
-        .execute(&self.pool)
+        .execute(&mut *tx)
         .await
         .map_err(db)?
-        .rows_affected())
+        .rows_affected();
+        tx.commit().await.map_err(db)?;
+        Ok(purged)
     }
 }

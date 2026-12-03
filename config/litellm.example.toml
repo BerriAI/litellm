@@ -369,6 +369,11 @@ lookup_timeout = "200ms"
 request_log_days = 30
 # Days request and response bodies are kept for a team that sets no retention. 0 keeps nothing.
 body_days = 7
+# Days the autorouter baseline observations are kept; at least 1.
+autorouter_baseline_days = 30
+# Days the folded-event markers of the smart router rollups are kept; at least 1 and not shorter
+# than integrations.event_log_retention, or a replayed event would be folded twice.
+smart_rollup_event_days = 30
 
 [admin.rate_limit]
 # Management API calls per minute per principal: reads, writes, and the expensive operations

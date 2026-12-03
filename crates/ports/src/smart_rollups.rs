@@ -4,6 +4,7 @@
 
 use std::future::Future;
 
+use crate::jobs::{LeaderEpoch, LeaderLease};
 use jiff::Timestamp;
 use litellm_domain::ids::{ApiKeyId, EventId, ModelGroupId, OrgId, UserId};
 use litellm_domain::smart_routing::rollup::CacheFacts;
@@ -11,6 +12,12 @@ use rust_decimal::Decimal;
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum RollupStoreError {
+    /// A newer leader was elected; nothing was removed.
+    #[error("leader epoch {mine} is stale, the current epoch is {current}")]
+    Fenced {
+        mine: LeaderEpoch,
+        current: LeaderEpoch,
+    },
     #[error("smart router rollup storage failed: {0}")]
     Db(String),
     #[error("stored smart router rollup data is unreadable: {0}")]
@@ -49,9 +56,10 @@ pub trait SmartRollupStore: Send + Sync {
         turn: &RollupTurn,
     ) -> impl Future<Output = Result<TurnOutcome, RollupStoreError>> + Send;
 
-    /// Forgets the folded-event markers older than `cutoff`.
+    /// Forgets the folded-event markers older than `cutoff`, as the leader holding `lease`.
     fn purge_applied_before(
         &self,
+        lease: &LeaderLease,
         cutoff: Timestamp,
     ) -> impl Future<Output = Result<u64, RollupStoreError>> + Send;
 }
