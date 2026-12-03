@@ -104,6 +104,28 @@ def test_personal_scope_leaves_a_viewers_model_access_as_it_was(gateway: Gateway
         assert statuses == {None: 200, "personal": 200}
 
 
+@pytest.mark.parametrize("alias", ("/openai/deployments/{model}", "/engines/{model}"))
+def test_personal_key_calls_models_through_the_deployment_and_engine_aliases(gateway: Gateway, alias: str) -> None:
+    with gateway.scenario() as scenario:
+        model: Final = scenario.model()
+        owner: Final = scenario.user(user_role="internal_user")
+        uncapped: Final = scenario.key(user_id=owner, models=[model])
+        personal: Final = scenario.key(user_id=owner, models=[model], allowed_scope="personal")
+        prefix: Final = alias.format(model=model)
+        chat_body: Final = {"model": model, "messages": [{"role": "user", "content": "alias control"}]}
+        embedding_body: Final = {"model": model, "input": "alias control"}
+
+        chat: Final = gateway.request("POST", f"{prefix}/chat/completions", chat_body, key=personal)
+        assert chat.status_code == 200, chat.text
+        embeddings: Final = {
+            name: gateway.request("POST", f"{prefix}/embeddings", embedding_body, key=key)
+            for name, key in (("uncapped", uncapped), ("personal", personal))
+        }
+        assert embeddings["personal"].status_code == embeddings["uncapped"].status_code, embeddings["personal"].text
+        assert not _denied_by_scope(embeddings["personal"]), embeddings["personal"].text
+        assert _denied_by_scope(gateway.request("POST", "/v1/rerank", {"model": model}, key=personal))
+
+
 def test_personal_key_keeps_its_narrower_allowed_routes(gateway: Gateway) -> None:
     with gateway.scenario() as scenario:
         model: Final = scenario.model()
@@ -191,6 +213,43 @@ def test_only_an_uncapped_proxy_admin_grants_or_clears_personal_scope(gateway: G
         assert _denied_by_scope(gateway.request("GET", "/key/list", key=member_key))
         gateway.post("/key/update", {"key": member_key, "allowed_scope": None}, key=admin_key)
         assert gateway.request("GET", "/key/list", key=member_key).is_success
+
+
+def test_a_null_scope_that_changes_nothing_is_handled_like_an_omitted_one(gateway: Gateway) -> None:
+    with gateway.scenario() as scenario:
+        team: Final = scenario.team()
+        team_admin: Final = scenario.member(team, role="admin")
+        admin_key: Final = scenario.key(user_id=team_admin, team_id=team)
+        unscoped: Final = scenario.key(user_id=team_admin, team_id=team)
+        personal: Final = scenario.key(user_id=team_admin, team_id=team, allowed_scope="personal")
+
+        generated: Final = gateway.request(
+            "POST", "/key/generate", {"team_id": team, "allowed_scope": None}, key=admin_key
+        )
+        assert generated.status_code == 200, generated.text
+        scenario.cleanups.callback(scenario.delete_key, str(generated.json()["key"]))
+        outcomes: Final = {
+            name: gateway.request("POST", "/key/update", {"key": unscoped, "tpm_limit": 10, **fields}, key=admin_key)
+            for name, fields in (("omitted", {}), ("null", {"allowed_scope": None}))
+        }
+        assert outcomes["null"].status_code == outcomes["omitted"].status_code == 200, outcomes["null"].text
+
+        refusals: Final = {
+            "set": gateway.request(
+                "POST", "/key/update", {"key": unscoped, "allowed_scope": "personal"}, key=admin_key
+            ),
+            "clear": gateway.request("POST", "/key/update", {"key": personal, "allowed_scope": None}, key=admin_key),
+            "mint": gateway.request(
+                "POST", "/key/generate", {"team_id": team, "allowed_scope": "personal"}, key=admin_key
+            ),
+        }
+        assert {
+            name: (response.status_code, response.json()["error"]["param"]) for name, response in refusals.items()
+        } == {
+            "set": (403, "allowed_scope"),
+            "clear": (403, "allowed_scope"),
+            "mint": (403, "allowed_scope"),
+        }, {name: response.text for name, response in refusals.items()}
 
 
 def test_personal_scope_needs_an_owner_that_is_a_stored_user(gateway: Gateway) -> None:

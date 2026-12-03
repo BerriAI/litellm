@@ -1009,7 +1009,9 @@ async def test_virtual_key_max_budget_decides_a_queued_chat_call(monkeypatch, sp
     monkeypatch.setattr(litellm.proxy.proxy_server, "master_key", MASTER_KEY)
     monkeypatch.setattr(litellm.proxy.proxy_server, "prisma_client", _NoMembershipRowPrisma())
 
-    headers: Final = [(b"authorization", b"Bearer sk-ant-oat-test"), (b"x-litellm-api-key", key.encode())] if oauth else []
+    headers: Final = (
+        [(b"authorization", b"Bearer sk-ant-oat-test"), (b"x-litellm-api-key", key.encode())] if oauth else []
+    )
     request: Final = Request(scope={"type": "http", "method": "POST", "path": route, "headers": headers})
     request._url = URL(url=route)
 
@@ -3276,33 +3278,36 @@ async def test_customer_model_access_is_checked_against_the_model_the_route_serv
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("writer_row", "code"),
-    [
-        (RustDatabaseFailure("connection refused"), "503"),
-        (DBLookupDeadlineExceeded("key_scope", 1.0), "503"),
-        (None, "403"),
-    ],
+    "writer",
+    [{}, {"down": RustDatabaseFailure("connection refused")}, {"stalled": DBLookupDeadlineExceeded("key", 1.0)}],
 )
-async def test_stored_key_whose_scope_cannot_be_read_is_refused_even_when_requests_pass_on_db_unavailable(
-    monkeypatch: pytest.MonkeyPatch, rust_auth_stores: RustAuthStores, writer_row: Exception | None, code: str
+async def test_key_scope_is_decided_from_the_authenticated_key_without_asking_the_writer(
+    monkeypatch: pytest.MonkeyPatch, rust_auth_stores: RustAuthStores, writer: dict[str, Exception]
 ) -> None:
     server: Final = litellm.proxy.proxy_server
-    key: Final = "sk-scope-unreadable"
-    token: Final = server.hash_token(key)
-    rust_auth_stores.key.rows[token] = {"token": token, "user_id": "owner"}
-    rust_auth_stores.key.writer = {} if writer_row is None else {token: writer_row}
+    tokens: Final = {scope: server.hash_token(f"sk-scope-{scope}") for scope in (None, "personal")}
+    rust_auth_stores.key.rows.update(
+        {token: {"token": token, "user_id": "owner", "allowed_scope": scope} for scope, token in tokens.items()}
+    )
+    rust_auth_stores.key.writer = {token: failure for token in tokens.values() for failure in writer.values()}
     monkeypatch.setattr(server, "master_key", MASTER_KEY)
-    monkeypatch.setattr(server, "general_settings", {"allow_requests_on_db_unavailable": True})
+    monkeypatch.setattr(server, "general_settings", {})
     monkeypatch.setattr(server, "user_api_key_cache", UserApiKeyCache())
     monkeypatch.setattr(server, "prisma_client", prisma_with_empty_config())
     monkeypatch.setattr(server, "llm_router", None)
     monkeypatch.setattr(server, "user_custom_auth", None)
-    request: Final = StarletteRequest({"type": "http", "method": "GET", "path": "/key/list", "headers": []})
 
-    with pytest.raises(ProxyException) as refused:
-        await user_api_key_auth(request=request, api_key=f"Bearer {key}")
+    def request() -> StarletteRequest:
+        return StarletteRequest({"type": "http", "method": "GET", "path": "/key/info", "headers": []})
 
-    assert (refused.value.code, refused.value.param) == (code, "allowed_scope")
+    unscoped: Final = await user_api_key_auth(request=request(), api_key="Bearer sk-scope-None")
+    assert (unscoped.token, unscoped.allowed_scope) == (tokens[None], None)
+    with pytest.raises(ProxyException) as denied:
+        await user_api_key_auth(
+            request=StarletteRequest({"type": "http", "method": "GET", "path": "/key/list", "headers": []}),
+            api_key="Bearer sk-scope-personal",
+        )
+    assert (denied.value.code, denied.value.param) == ("403", "allowed_scope")
 
 
 @pytest.mark.asyncio

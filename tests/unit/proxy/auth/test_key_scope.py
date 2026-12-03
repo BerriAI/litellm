@@ -1,5 +1,3 @@
-from collections.abc import Awaitable, Callable
-
 import pytest
 
 from litellm.proxy._types import LitellmUserRoles, ProxyException
@@ -9,12 +7,7 @@ from litellm.proxy.auth.key_scope import (
     is_personal_model_route,
     personal_scope_denial,
 )
-from litellm.proxy.db.db_lookup_gate import DBLookupDeadlineExceeded
-from litellm.proxy.db.exception_handler import PrismaDBExceptionHandler
 from litellm.proxy.utils import hash_token
-from litellm.repositories.rust_database import NoDatabaseConnected
-from litellm.repositories.verification_token_repository import StoredKeyScope
-from litellm.rust_bridge._rust import RustDatabaseFailure
 from litellm.types.proxy.auth.user_api_key_auth import UserAPIKeyAuth
 
 OWN_TOKEN = hash_token("sk-own")
@@ -24,32 +17,6 @@ def _key(allowed_scope: str | None = None, is_session_token: bool = False) -> Us
     return UserAPIKeyAuth(
         token=OWN_TOKEN, user_id="owner", allowed_scope=allowed_scope, is_session_token=is_session_token
     )
-
-
-class _StoredScope:
-    def __init__(self, scope: str | None, user_id: str | None = "owner") -> None:
-        self.row: StoredKeyScope | None = StoredKeyScope(user_id=user_id, allowed_scope=scope)
-        self.reads: list[str] = []
-
-    async def __call__(self, hashed_token: str) -> StoredKeyScope | None:
-        self.reads.append(hashed_token)
-        return self.row
-
-
-async def _no_row(hashed_token: str) -> StoredKeyScope | None:
-    return None
-
-
-async def _database_is_down(hashed_token: str) -> StoredKeyScope | None:
-    raise RustDatabaseFailure("connection refused")
-
-
-async def _no_database_is_open(hashed_token: str) -> StoredKeyScope | None:
-    raise NoDatabaseConnected()
-
-
-async def _database_is_stalled(hashed_token: str) -> StoredKeyScope | None:
-    raise DBLookupDeadlineExceeded("key_scope", 1.0)
 
 
 @pytest.mark.parametrize(
@@ -102,6 +69,39 @@ def test_other_llm_api_routes_are_not_personal_model_routes(method: str | None, 
 
 
 @pytest.mark.parametrize(
+    "route",
+    [
+        "/openai/deployments/gpt-4o/chat/completions",
+        "/openai/deployments/gpt-4o/completions",
+        "/openai/deployments/gpt-4o/embeddings",
+        "/engines/gpt-4o/chat/completions",
+        "/engines/gpt-4o/completions",
+        "/engines/gpt-4o/embeddings",
+    ],
+)
+def test_deployment_and_engine_aliases_of_a_model_call_are_personal_model_routes(route: str):
+    assert is_personal_model_route(route, "POST") is True
+    assert is_personal_model_route(route, "GET") is False
+
+
+@pytest.mark.parametrize(
+    "route",
+    [
+        "/cursor/chat/completions",
+        "/openai/v1/responses",
+        "/engines/gpt-4o/responses",
+        "/openai/deployments/gpt-4o/extra/chat/completions",
+        "/openai/deployments/gpt-4o/images/generations",
+        "/anthropic/v1/messages",
+        "/claude_code_gateway/v1/messages",
+        "/v1/skills",
+    ],
+)
+def test_other_routes_that_end_like_a_model_call_are_not_personal_model_routes(route: str):
+    assert is_personal_model_route(route, "POST") is False
+
+
+@pytest.mark.parametrize(
     ("method", "route", "query"),
     [
         ("POST", "/v1/chat/completions", {}),
@@ -139,102 +139,59 @@ def test_personal_key_without_an_owner_reads_no_daily_activity():
     assert personal_scope_denial("/user/daily/activity", "GET", {}, ownerless) is not None
 
 
-@pytest.mark.asyncio
-@pytest.mark.parametrize("cached_scope", [None, "personal"])
-async def test_model_call_is_served_from_the_cached_key_without_a_scope_read(cached_scope: str | None):
-    stored = _StoredScope("personal")
-    key = _key(allowed_scope=cached_scope)
-    assert await enforce_key_scope(key, "/v1/chat/completions", "POST", b"", False, stored) is key
-    assert stored.reads == []
+@pytest.mark.parametrize(
+    ("method", "route", "query"),
+    [
+        ("POST", "/v1/chat/completions", b""),
+        ("POST", "/openai/deployments/gpt-4o/chat/completions", b""),
+        ("GET", "/v1/models", b""),
+        ("GET", "/key/info", b""),
+        ("GET", "/key/info", b"key=sk-own"),
+        ("GET", "/user/daily/activity", b"user_id=owner"),
+    ],
+)
+def test_personal_key_is_served_on_the_routes_its_scope_covers(method: str, route: str, query: bytes):
+    key = _key(allowed_scope="personal")
+    assert enforce_key_scope(key, route, method, query, False) is key
 
 
-@pytest.mark.asyncio
-async def test_key_capped_after_it_was_cached_is_denied_management_routes():
-    stored = _StoredScope("personal")
+@pytest.mark.parametrize(
+    ("method", "route", "query"),
+    [
+        ("GET", "/user/list", b""),
+        ("POST", "/v1/rerank", b""),
+        ("POST", "/key/generate", b""),
+        ("GET", "/key/info", b"key=sk-sibling"),
+        ("GET", "/user/daily/activity", b"user_id=someone-else"),
+    ],
+)
+def test_personal_key_is_refused_outside_its_scope_and_an_unscoped_key_is_not(method: str, route: str, query: bytes):
+    unscoped = _key()
+    assert enforce_key_scope(unscoped, route, method, query, False) is unscoped
     with pytest.raises(ProxyException) as denied:
-        await enforce_key_scope(_key(allowed_scope=None), "/user/list", "GET", b"", False, stored)
-    assert (denied.value.code, denied.value.param) == ("403", "allowed_scope")
-    assert stored.reads == [OWN_TOKEN]
-
-
-@pytest.mark.asyncio
-async def test_key_uncapped_after_it_was_cached_regains_management_routes():
-    allowed = await enforce_key_scope(
-        _key(allowed_scope="personal"), "/user/list", "GET", b"", False, _StoredScope(None)
-    )
-    assert allowed.allowed_scope is None
-
-
-@pytest.mark.asyncio
-async def test_self_read_carries_the_stored_scope_to_the_handler():
-    allowed = await enforce_key_scope(
-        _key(allowed_scope=None), "/user/daily/activity", "GET", b"", False, _StoredScope("personal")
-    )
-    assert allowed.allowed_scope == "personal"
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("route", ["/key/info", "/v1/models"])
-async def test_personal_key_cannot_impersonate_even_on_routes_it_may_call(route: str):
-    with pytest.raises(ProxyException) as denied:
-        await enforce_key_scope(_key(), route, "GET", b"", True, _StoredScope("personal"))
-    assert denied.value.code == "403"
-
-
-@pytest.mark.asyncio
-async def test_uncapped_key_may_still_impersonate():
-    key = _key()
-    assert await enforce_key_scope(key, "/key/info", "GET", b"", True, _StoredScope(None)) is key
-
-
-@pytest.mark.asyncio
-async def test_scope_this_proxy_does_not_know_is_denied_outside_model_routes():
-    with pytest.raises(ProxyException) as denied:
-        await enforce_key_scope(_key(), "/key/info", "GET", b"", False, _StoredScope("from-a-newer-version"))
-    assert denied.value.code == "403"
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("cached_scope", [None, "personal"])
-async def test_key_whose_stored_row_is_gone_is_denied_rather_than_read_as_uncapped(cached_scope: str | None):
-    with pytest.raises(ProxyException) as denied:
-        await enforce_key_scope(_key(allowed_scope=cached_scope), "/user/list", "GET", b"", False, _no_row)
+        enforce_key_scope(_key(allowed_scope="personal"), route, method, query, False)
     assert (denied.value.code, denied.value.param) == ("403", "allowed_scope")
 
 
-@pytest.mark.asyncio
-@pytest.mark.parametrize("read", [_database_is_down, _database_is_stalled, _no_database_is_open])
-@pytest.mark.parametrize("cached_scope", [None, "personal"])
-async def test_scope_read_failure_is_a_refusal_the_db_unavailable_fallback_does_not_answer(
-    read: Callable[[str], Awaitable[StoredKeyScope | None]], cached_scope: str | None
-):
-    with pytest.raises(ProxyException) as refused:
-        await enforce_key_scope(_key(allowed_scope=cached_scope), "/user/list", "GET", b"", False, read)
-    assert (refused.value.code, refused.value.param) == ("503", "allowed_scope")
-    assert PrismaDBExceptionHandler.is_database_connection_error(refused.value) is False
-    assert refused.value.__cause__ is None
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("route", ["/user/daily/activity", "/key/info"])
-async def test_personal_key_cached_under_a_previous_owner_reads_nothing_until_it_is_refreshed(route: str):
+@pytest.mark.parametrize(("method", "route"), [("GET", "/key/info"), ("GET", "/v1/models"), ("POST", "/v1/messages")])
+def test_personal_key_cannot_impersonate_even_on_routes_it_may_call(method: str, route: str):
+    unscoped = _key()
+    assert enforce_key_scope(unscoped, route, method, b"", True) is unscoped
     with pytest.raises(ProxyException) as denied:
-        await enforce_key_scope(_key(), route, "GET", b"", False, _StoredScope("personal", user_id="new-owner"))
-    assert denied.value.code == "403"
+        enforce_key_scope(_key(allowed_scope="personal"), route, method, b"", True)
+    assert (denied.value.code, denied.value.param) == ("403", "allowed_scope")
 
 
-@pytest.mark.asyncio
-async def test_uncapped_key_is_not_denied_for_an_owner_change():
-    key = _key()
-    assert await enforce_key_scope(key, "/user/list", "GET", b"", False, _StoredScope(None, user_id="new-owner")) is key
+@pytest.mark.parametrize(("method", "route"), [("GET", "/key/info"), ("POST", "/v1/chat/completions")])
+def test_scope_this_proxy_does_not_know_is_refused_on_every_route(method: str, route: str):
+    with pytest.raises(ProxyException) as denied:
+        enforce_key_scope(_key(allowed_scope="from-a-newer-version"), route, method, b"", False)
+    assert (denied.value.code, denied.value.param) == ("403", "allowed_scope")
 
 
-@pytest.mark.asyncio
-async def test_session_token_is_not_a_stored_key_and_reads_no_scope():
-    stored = _StoredScope("personal")
-    session = _key(is_session_token=True)
-    assert await enforce_key_scope(session, "/user/list", "GET", b"", False, stored) is session
-    assert stored.reads == []
+def test_session_token_is_not_held_to_a_key_scope():
+    session = _key(allowed_scope="personal", is_session_token=True)
+    assert enforce_key_scope(session, "/user/list", "GET", b"", False) is session
 
 
 ADMIN = UserAPIKeyAuth(user_role=LitellmUserRoles.PROXY_ADMIN)

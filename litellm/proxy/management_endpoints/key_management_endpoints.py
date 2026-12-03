@@ -1706,7 +1706,7 @@ async def _common_key_generation_helper(
     validated_customer_key_metadata(data.metadata, None, user_api_key_dict)
     check_allowed_scope_change(
         user_api_key_dict,
-        "allowed_scope" in data.model_fields_set,
+        data.allowed_scope is not None,
         data.allowed_scope,
         data.user_id,
         data.metadata,  # pyright: ignore[reportUnknownMemberType, reportUnknownArgumentType]  # request models declare `metadata` as bare dict
@@ -3522,7 +3522,7 @@ async def prepare_key_update_data(
         owner_id: Final = data.user_id if "user_id" in data.model_fields_set else existing_key_row.user_id
         check_allowed_scope_change(
             user_api_key_dict,
-            "allowed_scope" in data.model_fields_set,
+            scope != existing_key_row.allowed_scope,
             scope,
             owner_id,
             data.metadata if "metadata" in data.model_fields_set else existing_key_row.metadata,  # pyright: ignore[reportUnknownMemberType, reportUnknownArgumentType]  # request and row models declare `metadata` as bare dict

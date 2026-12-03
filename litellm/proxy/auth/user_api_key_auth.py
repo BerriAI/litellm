@@ -184,7 +184,7 @@ from litellm.proxy.common_utils.realtime_utils import (  # noqa: F401  # legacy 
     realtime_request_body,
 )
 from litellm.proxy.common_utils.user_api_key_cache import UserApiKeyCache
-from litellm.proxy.db.db_lookup_gate import bounded_db_lookup, db_lookup_gate
+from litellm.proxy.db.db_lookup_gate import bounded_db_lookup
 from litellm.proxy.db.exception_handler import PrismaDBExceptionHandler
 from litellm.proxy.litellm_pre_call_utils import (
     LiteLLMProxyRequestSetup,
@@ -218,7 +218,6 @@ from litellm.redis.stores.spend_counters import (
     SpendCounterStore,
 )
 from litellm.repositories.user_repository import UserRepository
-from litellm.repositories.verification_token_repository import StoredKeyScope, find_stored_key_scope
 from litellm.router_api import (
     RoutingContext,
     fallbacks_disabled,
@@ -2167,14 +2166,20 @@ async def user_api_key_auth_builder(
         if actor_is_master_key is None:
             return authenticated
         if not actor_is_master_key:
-            denied_key = authenticated  # rebind-ok: see above
+            denied_key = authenticated  # rebind-ok: a scope refusal is logged with the key it refused
         impersonation: Final = read_impersonation_request(
             Headers(scope=request.scope) if "headers" in request.scope else Headers()
         )
         actor: Final = (
             authenticated
             if actor_is_master_key
-            else await _within_key_scope(authenticated, request, route, impersonation is not None)
+            else enforce_key_scope(
+                authenticated,
+                route,
+                RouteChecks.get_request_method(request=request),
+                request.scope.get("query_string", b""),
+                impersonation is not None,
+            )
         )
         return await _apply_impersonation_if_requested(
             actor=actor,
@@ -2204,27 +2209,6 @@ async def user_api_key_auth_builder(
 
 
 _user_api_key_auth_builder: Final = user_api_key_auth_builder
-
-
-async def _fetch_key_scope(hashed_token: str) -> StoredKeyScope | None:
-    async with db_lookup_gate.current():
-        return await find_stored_key_scope(hashed_token)
-
-
-async def _within_key_scope(
-    key: UserAPIKeyAuth, request: Request, route: str, is_impersonating: bool
-) -> UserAPIKeyAuth:
-    async def stored_scope(hashed_token: str) -> StoredKeyScope | None:
-        return await bounded_db_lookup(_fetch_key_scope(hashed_token), name="key_scope")
-
-    return await enforce_key_scope(
-        key,
-        route,
-        RouteChecks.get_request_method(request=request),
-        request.scope.get("query_string", b""),
-        is_impersonating,
-        stored_scope,
-    )
 
 
 def _impersonation_actor_is_master_key(outcome: "RustAuthOutcome", api_key: str, master_key: str | None) -> bool | None:

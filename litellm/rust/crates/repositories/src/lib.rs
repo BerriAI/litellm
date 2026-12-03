@@ -55,7 +55,7 @@ pub use end_user::{EndUserRecord, EndUserRepository};
 pub use gateway_request::{GatewayRequestCount, GatewayRequestRepository};
 pub use inserted::Inserted;
 pub use jwt_key_mapping::{JwtKeyMappingRepository, MappedClaim, NewKeyMapping};
-pub use key::{FetchedKey, KeyRepository, KeyScope, KeyView};
+pub use key::{FetchedKey, KeyRepository, KeyView};
 pub use key_owners::{KeyOwnerIds, KeyOwners, KeyOwnersRepository};
 pub use mcp_server::McpServerRepository;
 pub use model_access_group::{ModelAccessGroupBudget, ModelAccessGroupRepository};

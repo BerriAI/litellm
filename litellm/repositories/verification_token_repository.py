@@ -4,7 +4,6 @@ VerificationToken repository for database operations on LiteLLM_VerificationToke
 
 import json
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass
 from datetime import datetime
 from types import TracebackType
 from typing import TYPE_CHECKING, Final, Protocol
@@ -23,7 +22,7 @@ from litellm.repositories.base_repository import (
     record_to_dict,
 )
 from litellm.repositories.prisma_protocols import TableActions
-from litellm.rust_bridge._rust import RustDatabaseFailure, RustKeyRepository
+from litellm.rust_bridge._rust import RustKeyRepository
 
 if TYPE_CHECKING:
     from prisma.models import (
@@ -64,14 +63,6 @@ class _PrismaClientView(Protocol):
     def db(self) -> _PrismaVerificationTokenDb: ...
 
 
-@dataclass(frozen=True, slots=True)
-class StoredKeyScope:
-    user_id: str | None
-    allowed_scope: str | None
-
-
-STORED_KEY_SCOPE_READ_FAILURES: Final = (RustDatabaseFailure, rust_database.NoDatabaseConnected)
-
 _CACHED_KEY: Final[TypeAdapter[Mapping[str, object] | None]] = TypeAdapter(Mapping[str, object] | None)
 
 _JSON_ENCODED_TOKEN_FIELDS: Final = (
@@ -85,13 +76,6 @@ _JSON_ENCODED_TOKEN_FIELDS: Final = (
     "budget_limits",
     "litellm_budget_table",
 )
-
-
-async def find_stored_key_scope(hashed_token: str) -> StoredKeyScope | None:
-    """The owner and ``allowed_scope`` the writer holds for the key, or None when no key has the hash. A hash
-    rotated away from a key within its grace period answers with the active key."""
-    found: Final = await rust_database.required_repository(RustKeyRepository).find_scope(hashed_token)
-    return None if found is None else StoredKeyScope(user_id=found[0], allowed_scope=found[1])
 
 
 class VerificationTokenRepository(BaseRepository[LiteLLM_VerificationToken]):

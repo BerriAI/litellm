@@ -12,19 +12,13 @@ use serde::Serialize;
 
 use super::{
     memory::DeprecatedKeys,
-    queries::{self, KeyScope, KeyView},
+    queries::{self, KeyView},
 };
 use crate::{Database, Side};
 
 const KEY_VIEW: Call = Call {
     call_type: "get_data",
     table: Some("combined_view"),
-    operation: None,
-};
-
-const KEY_SCOPE: Call = Call {
-    call_type: "get_data",
-    table: Some("LiteLLM_VerificationToken"),
     operation: None,
 };
 
@@ -95,34 +89,6 @@ impl KeyRepository {
         Ok(queries::find_key_view(session.executor(), &active_token)
             .await?
             .map(|row| FetchedKey::new(row, now)))
-    }
-
-    /// The owner and scope cap the writer holds for the key whose hash is `token`, or `None` when neither a key
-    /// nor a rotated-away hash in its grace period has it. Every step reads the writer and a failed step fails
-    /// the read, so a caller never takes a cap as absent on a row it could not read.
-    pub async fn find_scope(&self, token: &str) -> Result<Option<KeyScope>, litellm_db::Error> {
-        let now = SystemTime::now();
-        self.database
-            .run(KEY_SCOPE, || self.find_scope_once(token, now))
-            .await
-    }
-
-    async fn find_scope_once(
-        &self,
-        token: &str,
-        now: SystemTime,
-    ) -> Result<Option<KeyScope>, litellm_db::Error> {
-        let mut session = self.database.open_session(Side::Writer).await?;
-        if let Some(scope) = queries::find_key_scope(session.executor(), token).await? {
-            return Ok(Some(scope));
-        }
-        let at = DateTime::<Utc>::from(now).naive_utc();
-        match queries::find_deprecated_key(session.executor(), token, at).await? {
-            Some(deprecated) => {
-                queries::find_key_scope(session.executor(), &deprecated.active_token_id).await
-            }
-            None => Ok(None),
-        }
     }
 
     fn deprecated_keys(&self) -> std::sync::MutexGuard<'_, DeprecatedKeys> {

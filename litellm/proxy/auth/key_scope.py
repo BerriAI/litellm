@@ -1,32 +1,27 @@
-import asyncio
 import re
-from collections.abc import Awaitable, Callable, Mapping
+from collections.abc import Mapping
 from typing import Final
 
 from fastapi import status
 from starlette.datastructures import QueryParams
 
-from litellm._logging import verbose_proxy_logger
-from litellm.proxy._types import LitellmUserRoles, ProxyErrorTypes, ProxyException
+from litellm.proxy._types import LiteLLMRoutes, LitellmUserRoles, ProxyErrorTypes, ProxyException
+from litellm.proxy.auth.route_checks import RouteChecks
 from litellm.proxy.utils import hash_token_if_needed
-from litellm.repositories.verification_token_repository import STORED_KEY_SCOPE_READ_FAILURES, StoredKeyScope
 from litellm.types.proxy.auth.user_api_key_auth import UserAPIKeyAuth
 
 PERSONAL_KEY_SCOPE: Final = "personal"
 
-_MODEL_INVOCATION_ROUTES: Final = frozenset(
-    {
-        "/chat/completions",
-        "/v1/chat/completions",
-        "/completions",
-        "/v1/completions",
-        "/responses",
-        "/v1/responses",
-        "/embeddings",
-        "/v1/embeddings",
-        "/v1/messages",
-        "/v1/messages/count_tokens",
-    }
+_MODEL_CALL_MOUNTS: Final = ("", "/v1", "/engines/{model}", "/openai/deployments/{model}")
+_MODEL_CALLS: Final = ("/chat/completions", "/completions", "/embeddings", "/responses")
+_MODEL_INVOCATION_ROUTES: Final = tuple(
+    pattern
+    for pattern in LiteLLMRoutes.openai_routes.value
+    if any(pattern == mount + call for mount in _MODEL_CALL_MOUNTS for call in _MODEL_CALLS)
+) + tuple(
+    pattern
+    for pattern in LiteLLMRoutes.anthropic_routes.value
+    if pattern in ("/v1/messages", "/v1/messages/count_tokens")
 )
 _MODEL_DISCOVERY_ROUTES: Final = frozenset({"/models", "/v1/models"})
 _MODEL_RETRIEVE_ROUTE: Final = re.compile(r"/(?:v1/)?models/[^/]+")
@@ -36,7 +31,7 @@ _OWN_ACTIVITY_ROUTE: Final = "/user/daily/activity"
 
 def is_personal_model_route(route: str, method: str | None) -> bool:
     if method == "POST":
-        return route in _MODEL_INVOCATION_ROUTES
+        return any(RouteChecks._route_matches_pattern(route, pattern) for pattern in _MODEL_INVOCATION_ROUTES)
     if method == "GET":
         return route in _MODEL_DISCOVERY_ROUTES or _MODEL_RETRIEVE_ROUTE.fullmatch(route) is not None
     return False
@@ -58,71 +53,26 @@ def personal_scope_denial(route: str, method: str | None, query: Mapping[str, st
     return f"a personal key cannot call {method or 'this method on'} {route}"
 
 
-def _refusal(message: str, code: int) -> ProxyException:
-    return ProxyException(message=message, type=ProxyErrorTypes.auth_error, param="allowed_scope", code=code)
-
-
-async def _stored_scope(
-    token: str, read_stored_scope: Callable[[str], Awaitable[StoredKeyScope | None]]
-) -> StoredKeyScope:
-    try:
-        stored: Final = await read_stored_scope(token)
-    except (*STORED_KEY_SCOPE_READ_FAILURES, asyncio.TimeoutError) as e:
-        verbose_proxy_logger.warning("Auth: key scope could not be read, refusing the request: %s", type(e).__name__)
-        # Raised with no cause and as an auth error, so allow_requests_on_db_unavailable never answers it with
-        # its uncapped fallback identity.
-        raise _refusal("The key's allowed_scope could not be verified.", status.HTTP_503_SERVICE_UNAVAILABLE) from None
-    if stored is None:
-        raise _refusal("The key's stored row was not found.", status.HTTP_403_FORBIDDEN)
-    return stored
-
-
-def _stored_scope_denial(
-    stored: StoredKeyScope,
-    key: UserAPIKeyAuth,
-    route: str,
-    method: str | None,
-    query_string: bytes,
-    is_impersonating: bool,
-) -> str | None:
-    if stored.allowed_scope is None:
-        return None
-    if is_impersonating:
-        return "a personal key cannot impersonate a user"
-    if stored.allowed_scope != PERSONAL_KEY_SCOPE:
-        return f"key scope {stored.allowed_scope!r} is not served by this proxy"
-    if stored.user_id != key.user_id:
-        return "the key's owner changed, retry once the key is refreshed"
-    return personal_scope_denial(route, method, QueryParams(query_string), key)
-
-
-async def enforce_key_scope(
-    key: UserAPIKeyAuth,
-    route: str,
-    method: str | None,
-    query_string: bytes,
-    is_impersonating: bool,
-    read_stored_scope: Callable[[str], Awaitable[StoredKeyScope | None]],
+def enforce_key_scope(
+    key: UserAPIKeyAuth, route: str, method: str | None, query_string: bytes, is_impersonating: bool
 ) -> UserAPIKeyAuth:
-    """`key` with the scope its stored row holds now, or a refusal when that scope leaves this request out.
-
-    A personal model route is allowed with or without the cap, so it is answered from the cached key with no
-    read. Every other request reads the owner and scope from the database writer, because the cache may still
-    hold the key as it was before the cap was set or cleared.
-    """
-    if key.token is None or key.is_session_token:
+    if key.token is None or key.is_session_token or key.allowed_scope is None:
         return key
-    if is_personal_model_route(route, method) and not is_impersonating:
-        return key
-    stored: Final = await _stored_scope(key.token, read_stored_scope)
-    denial: Final = _stored_scope_denial(stored, key, route, method, query_string, is_impersonating)
-    if denial is not None:
-        raise _refusal(denial, status.HTTP_403_FORBIDDEN)
-    return (
-        key
-        if stored.allowed_scope == key.allowed_scope
-        else key.model_copy(update={"allowed_scope": stored.allowed_scope})
+    denial: Final = (
+        "a personal key cannot impersonate a user"
+        if is_impersonating
+        else f"key scope {key.allowed_scope!r} is not served by this proxy"
+        if key.allowed_scope != PERSONAL_KEY_SCOPE
+        else personal_scope_denial(route, method, QueryParams(query_string), key)
     )
+    if denial is not None:
+        raise ProxyException(
+            message=denial,
+            type=ProxyErrorTypes.auth_error,
+            param="allowed_scope",
+            code=status.HTTP_403_FORBIDDEN,
+        )
+    return key
 
 
 def check_allowed_scope_change(
