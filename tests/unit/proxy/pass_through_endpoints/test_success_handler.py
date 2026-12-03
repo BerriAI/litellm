@@ -876,3 +876,25 @@ def test_safe_response_text_returns_empty_when_body_exceeds_max_bytes() -> None:
     assert _safe_response_text(small, max_bytes=512) == '{"ok": true}'
     assert _safe_response_text(large, max_bytes=512) == ""
     assert _safe_response_text(large, max_bytes=None).startswith('{"b64": "')
+
+
+def test_strip_response_body_for_logging_removes_provider_body_while_keeping_usage() -> None:
+    from litellm.proxy.pass_through_endpoints.success_handler import strip_response_body_for_logging
+    from litellm.types.utils import Choices, Message, ModelResponse, StandardPassThroughResponseObject, Usage
+
+    model_response: Final = ModelResponse(
+        id="chatcmpl-1",
+        model="gpt-4o-mini",
+        choices=[Choices(index=0, message=Message(role="assistant", content="SECRET-BODY"), finish_reason="stop")],
+        usage=Usage(prompt_tokens=10, completion_tokens=5, total_tokens=15),
+    )
+    stripped: Final = strip_response_body_for_logging(model_response)
+    assert isinstance(stripped, ModelResponse)
+    assert stripped.choices == []
+    assert stripped.usage is not None
+    assert stripped.usage.prompt_tokens == 10
+    assert stripped.usage.completion_tokens == 5
+    assert stripped.model == "gpt-4o-mini"
+
+    generic: Final = strip_response_body_for_logging(StandardPassThroughResponseObject(response="SECRET"))
+    assert generic == {"response": ""}

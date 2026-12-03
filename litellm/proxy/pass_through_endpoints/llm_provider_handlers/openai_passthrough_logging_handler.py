@@ -874,6 +874,9 @@ class OpenAIPassthroughLoggingHandler(BasePassthroughLoggingHandler):
             logging_obj.model_call_details["model"] = model
             logging_obj.model_call_details["custom_llm_provider"] = custom_llm_provider
             logging_obj.model_call_details["response_cost"] = response_cost
+            if is_image_generation or is_image_editing:
+                image_call_type: Final = PassthroughCallTypes.passthrough_image_generation.value
+                logging_obj.model_call_details["call_type"] = image_call_type  # rebind-ok: spend rows read it here
             logging_obj.model_call_details[SETTLES_BACKGROUND_RESPONSE_KWARG] = (  # rebind-ok: spend rows read it here
                 BackgroundResponseSettlement.SETTLES if responses_billing == "background_settlement" else None
             )

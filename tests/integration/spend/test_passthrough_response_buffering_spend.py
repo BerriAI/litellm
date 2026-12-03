@@ -63,7 +63,11 @@ def _codex_handler(request: Request) -> Reply:
         body = json.dumps(
             {
                 "created": 1700000000,
-                "data": [{"b64_json": "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII="}],
+                "data": [
+                    {
+                        "b64_json": "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII="
+                    }
+                ],
                 "usage": {
                     "input_tokens": 100,
                     "output_tokens": 500,
@@ -259,9 +263,7 @@ def test_passthrough_log_body_false_skips_body_logging_and_still_records_spend(
         assert created.status_code == 200, created.text
         endpoint_id: Final = created.json()["endpoints"][0]["id"]
         scenario.cleanups.callback(
-            lambda: passthrough_rig.proxy.request(
-                "DELETE", _MANAGEMENT_ROUTE, params={"endpoint_id": str(endpoint_id)}
-            )
+            lambda: passthrough_rig.proxy.request("DELETE", _MANAGEMENT_ROUTE, params={"endpoint_id": str(endpoint_id)})
         )
         stored: Final = passthrough_rig.proxy.request("GET", _MANAGEMENT_ROUTE, params={"endpoint_id": endpoint_id})
         assert stored.status_code == 200, stored.text
@@ -285,4 +287,10 @@ def test_codex_passthrough_image_generation_tracks_spend(
         row: Final = _spend_row_for_key(passthrough_rig.proxy, key)
         assert row["status"] == "success", row
         assert row["call_type"] == "passthrough-image-generation", row
-        assert float(row["spend"]) == pytest.approx(100 * 5e-6 + 500 * 3e-5), row
+        import litellm
+
+        model_info: Final = litellm.model_cost[_IMAGE_MODEL]
+        expected_spend: Final = 100 * float(model_info["input_cost_per_token"]) + 500 * float(
+            model_info["output_cost_per_image_token"]
+        )
+        assert float(row["spend"]) == pytest.approx(expected_spend), row

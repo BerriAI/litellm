@@ -5395,6 +5395,13 @@ def test_codex_image_routes_are_recognized_for_openai_passthrough_billing(
 
 
 def test_image_generation_cost_uses_token_usage_for_token_priced_models() -> None:
+    import litellm
+
+    model: Final = "gpt-image-2.6-sunburst"
+    model_info: Final = litellm.model_cost[model]
+    expected_cost: Final = 100 * float(model_info["input_cost_per_token"]) + 500 * float(
+        model_info["output_cost_per_image_token"]
+    )
     response_body: Final[dict[str, object]] = {
         "created": 1700000000,
         "data": [{"b64_json": "AAAA"}],
@@ -5406,8 +5413,8 @@ def test_image_generation_cost_uses_token_usage_for_token_priced_models() -> Non
         },
     }
     cost: Final = OpenAIPassthroughLoggingHandler._calculate_image_generation_cost(
-        model="gpt-image-2.6-sunburst",
+        model=model,
         response_body=response_body,
-        request_body={"model": "gpt-image-2.6-sunburst", "prompt": "square"},
+        request_body={"model": model, "prompt": "square"},
     )
-    assert cost == pytest.approx(100 * 5e-6 + 500 * 3e-5)
+    assert cost == pytest.approx(expected_cost)

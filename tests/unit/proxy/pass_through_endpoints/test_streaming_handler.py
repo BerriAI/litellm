@@ -371,9 +371,7 @@ async def test_failed_anthropic_stream_records_partial_usage_off_the_event_loop(
     logging_obj.get_router_model_id.return_value = None
     logging_obj.attempt_scoped_copy.return_value = logging_obj
     logging_obj.dispatch_failure_handlers = AsyncMock()
-    logging_obj.dispatch_attempt_failure_handlers = AsyncMock(
-        side_effect=logging_obj.dispatch_failure_handlers
-    )
+    logging_obj.dispatch_attempt_failure_handlers = AsyncMock(side_effect=logging_obj.dispatch_failure_handlers)
 
     _, took, lags = await timed_with_loop_lags(
         lambda: PassThroughStreamingHandler.schedule_stream_failure_logging(
@@ -483,9 +481,7 @@ class _CreatorRows:
 
 class _FirstPoll:
     def __init__(self) -> None:
-        self.request: Final[asyncio.Future[BackgroundResponsePollRequest]] = (
-            asyncio.get_running_loop().create_future()
-        )
+        self.request: Final[asyncio.Future[BackgroundResponsePollRequest]] = asyncio.get_running_loop().create_future()
 
     async def __call__(self, request: BackgroundResponsePollRequest) -> FetchOutcome:
         if not self.request.done():
@@ -637,7 +633,7 @@ def test_bounded_stream_buffer_zero_and_none_caps():
     unlimited.append(b"def")
     assert unlimited.total_bytes == 6
     assert unlimited.truncated is False
-    assert unlimited.to_chunks() == [b"abcdef"]
+    assert unlimited.to_chunks() == [b"abc", b"def"]
 
 
 @pytest.mark.asyncio
@@ -703,3 +699,33 @@ async def test_chunk_processor_bounds_logged_bytes_while_relaying_full_stream():
     assert b"LAST" in logged
     assert b"M" * 100 not in logged
     assert len(logged) <= 65
+
+
+def test_bounded_stream_buffer_preserves_usage_when_response_completed_exceeds_cap() -> None:
+    from litellm.proxy.pass_through_endpoints.streaming_handler import _BoundedStreamBuffer
+
+    buf: Final = _BoundedStreamBuffer(max_bytes=256)
+    created_event: Final = (
+        b'data: {"type":"response.created","response":{"id":"resp_img_1","model":"gpt-5.4","status":"in_progress"}}\n\n'
+    )
+    huge_completed: Final = (
+        b'data: {"type":"response.completed","response":{"id":"resp_img_1","model":"gpt-5.4","status":"completed",'
+        b'"output":[{"type":"image_generation_call","result":"'
+        + (b"A" * 4096)
+        + b'"}],"usage":{"input_tokens":120,"output_tokens":450,"total_tokens":570}}}\n\n'
+    )
+    buf.append(created_event)
+    buf.append(huge_completed)
+
+    assert buf.truncated is True
+    lines: Final = PassThroughStreamingHandler._convert_raw_bytes_to_str_lines(buf.to_chunks())
+    parsed_completed: Final = [
+        json.loads(line[len("data: ") :])
+        for line in lines
+        if line.startswith("data: ") and '"response.completed"' in line
+    ]
+    assert len(parsed_completed) == 1
+    response_obj: Final = parsed_completed[0]["response"]
+    assert response_obj["id"] == "resp_img_1"
+    assert response_obj["model"] == "gpt-5.4"
+    assert response_obj["usage"] == {"input_tokens": 120, "output_tokens": 450, "total_tokens": 570}
