@@ -1642,12 +1642,15 @@ def _llama_client_chunks(events: Sequence[Mapping[str, object]]) -> list[object]
     )
     assert isinstance(chunks, CustomStreamWrapper)
     return [
-        (
-            [(choice.delta.content, choice.finish_reason) for choice in chunk.choices],
-            None if chunk.usage is None else (chunk.usage.prompt_tokens, chunk.usage.completion_tokens),
-        )
+        ([(choice.delta.content, choice.finish_reason) for choice in chunk.choices], _usage_counts(chunk))
         for chunk in chunks
     ]
+
+
+def _usage_counts(chunk: ModelResponseStream) -> tuple[int, int] | None:
+    usage: Final = chunk.get("usage")
+    assert usage is None or isinstance(usage, litellm.Usage), usage
+    return None if usage is None else (usage.prompt_tokens, usage.completion_tokens)
 
 
 @pytest.mark.parametrize("generation", ["", "Hi"])
