@@ -145,6 +145,43 @@ class TestOCICohereToolCalls:
         assert params["grid"].type == "List[List[int]]"
         assert params["anything"].type == "List[Dict]"
 
+    def test_cohere_tool_keeps_parameters_named_title(self):
+        tools: Final = [
+            {
+                "type": "function",
+                "function": {
+                    "name": "create_issue",
+                    "description": "Open an issue",
+                    "parameters": {
+                        "title": "CreateIssue",
+                        "type": "object",
+                        "properties": {
+                            "title": {"type": "string", "title": "Title"},
+                            "labels": {
+                                "type": "array",
+                                "items": {
+                                    "type": "object",
+                                    "properties": {"title": {"type": "string"}, "color": {"type": "string"}},
+                                    "required": ["title"],
+                                },
+                            },
+                        },
+                        "required": ["title"],
+                    },
+                },
+            }
+        ]
+
+        params: Final = adapt_tool_definitions_to_cohere_standard(tools)[0].parameterDefinitions
+
+        assert params["title"].isRequired is True
+        assert params["title"].type == "str"
+        assert json.loads(params["labels"].description.split("Item schema: ", 1)[1]) == {
+            "type": "object",
+            "properties": {"title": {"type": "string"}, "color": {"type": "string"}},
+            "required": ["title"],
+        }
+
     def test_cohere_request_with_tools(self):
         """Test request transformation for Cohere models with tools"""
         config = OCIChatConfig()
