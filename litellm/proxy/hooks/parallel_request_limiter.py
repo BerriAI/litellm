@@ -869,6 +869,8 @@ class _PROXY_MaxParallelRequestsHandler(CustomLogger):
                         litellm_parent_otel_span=litellm_parent_otel_span,
                     )
 
+                if _admission_write.get() is None:
+                    return
                 precise_minute: Final = _precise_minute(self._clock())
                 counter_owners: Final = tuple(owner for owner in (user_api_key, team_id) if owner is not None)
                 for owner in counter_owners:
