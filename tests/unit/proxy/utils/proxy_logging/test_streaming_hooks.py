@@ -10,6 +10,7 @@ Covers ``_wrap_streaming_iterator_with_enrichment``,
 from __future__ import annotations
 
 import asyncio
+import json
 from collections.abc import AsyncGenerator, AsyncIterator
 from datetime import datetime
 from typing import Any, Dict, Final, List
@@ -19,9 +20,10 @@ import pytest
 from fastapi import HTTPException
 
 import litellm
-from litellm.exceptions import GuardrailRaisedException
+from litellm.exceptions import BlockedPiiEntityError, GuardrailRaisedException
 from litellm.integrations.custom_guardrail import CustomGuardrail
 from litellm.integrations.custom_logger import CustomLogger
+from litellm.litellm_core_utils.add_retry_fallback_headers import prepare_response_for_header_attachment
 from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
 from litellm.litellm_core_utils.streaming_handler import CustomStreamWrapper
 from litellm.llms.anthropic.messages.native.streaming_iterator import (
@@ -29,10 +31,11 @@ from litellm.llms.anthropic.messages.native.streaming_iterator import (
 )
 from litellm.proxy._types import UserAPIKeyAuth
 from litellm.proxy.utils import ProxyLogging
-from litellm.router_utils.add_retry_fallback_headers import prepare_response_for_header_attachment
+from litellm.responses.streaming_iterator import drain_logging_tasks
 from litellm.text_completions.streaming_iterator import TextCompletionStreamWrapper
 from litellm.types.guardrails import GuardrailEventHooks
-from litellm.types.utils import Usage
+from litellm.types.utils import ModelResponseStream, Usage
+from tests.unit.litellm_core_utils.weakly_parked_logger import weakly_parked_logger
 
 
 @pytest.fixture(autouse=True)
@@ -335,6 +338,29 @@ async def test_wrap_streaming_iterator_missing_attribute_still_raises(proxy_logg
     assert request_data["metadata"]["applied_guardrails"] == ["hook-bug"]
 
 
+@pytest.mark.asyncio
+async def test_messages_stream_hook_reads_upstream_attributes(proxy_logging, make_user_api_key_auth, monkeypatch):
+    class _ModelIdTagger(CustomLogger):
+        async def async_post_call_streaming_iterator_hook(
+            self, user_api_key_dict: UserAPIKeyAuth, response: AsyncIterator[object], request_data: dict[str, object]
+        ) -> AsyncGenerator[object, None]:
+            async for chunk in response:
+                yield f"{response._hidden_params['model_id']}:{chunk}"
+
+    monkeypatch.setattr(litellm, "callbacks", [_ModelIdTagger()])
+
+    served = [
+        chunk
+        async for chunk in proxy_logging.async_post_call_streaming_iterator_hook(
+            response=_AttributeStream(),
+            user_api_key_dict=make_user_api_key_auth(request_route="/v1/messages"),
+            request_data={"metadata": {}},
+        )
+    ]
+
+    assert served == ["m-1:chunk-1", "m-1:chunk-2"]
+
+
 # ---------------------------------------------------------------------------
 # async_post_call_streaming_hook
 # ---------------------------------------------------------------------------
@@ -369,14 +395,13 @@ async def test_async_post_call_streaming_hook_invokes_per_chunk_callback(proxy_l
     cb = _Per()
     monkeypatch.setattr(litellm, "callbacks", [cb])
 
-    from litellm import ModelResponse
+    from litellm.types.utils import ModelResponseStream
 
-    fake_resp = ModelResponse(
+    fake_resp = ModelResponseStream(
         id="rid",
         choices=[{"index": 0, "delta": {"role": "assistant", "content": "hi"}, "finish_reason": None}],
         created=0,
         model="gpt-4o-mini",
-        object="chat.completion.chunk",
     )
     out = await proxy_logging.async_post_call_streaming_hook(
         data={},
@@ -395,14 +420,13 @@ async def test_async_post_call_streaming_hook_callback_error_raises(proxy_loggin
 
     monkeypatch.setattr(litellm, "callbacks", [_Per()])
 
-    from litellm import ModelResponse
+    from litellm.types.utils import ModelResponseStream
 
-    fake_resp = ModelResponse(
+    fake_resp = ModelResponseStream(
         id="rid",
         choices=[{"index": 0, "delta": {"role": "assistant", "content": "hi"}, "finish_reason": None}],
         created=0,
         model="gpt-4o-mini",
-        object="chat.completion.chunk",
     )
     with pytest.raises(RuntimeError):
         await proxy_logging.async_post_call_streaming_hook(
@@ -410,6 +434,49 @@ async def test_async_post_call_streaming_hook_callback_error_raises(proxy_loggin
             response=fake_resp,
             user_api_key_dict=make_user_api_key_auth(),
         )
+
+
+class _RecordsCheckedText(CustomLogger):
+    checked: tuple[str, ...] = ()
+
+    async def async_post_call_streaming_hook(self, user_api_key_dict: UserAPIKeyAuth, response: str) -> object:
+        self.checked = (*self.checked, response)
+        return None
+
+
+@pytest.mark.asyncio
+async def test_tool_call_chunks_after_text_do_not_ask_the_streaming_hook_about_the_same_text_again(
+    make_user_api_key_auth, monkeypatch
+):
+    from litellm.proxy.proxy_server import async_data_generator
+    from litellm.types.utils import Delta, ModelResponseStream, StreamingChoices
+
+    hook: Final = _RecordsCheckedText()
+    monkeypatch.setattr(litellm, "callbacks", [hook])
+    arguments: Final = ('{"city": ', '"Paris"', "}")
+
+    async def upstream() -> AsyncIterator[ModelResponseStream]:
+        yield ModelResponseStream(
+            choices=[StreamingChoices(index=0, delta=Delta(content="Let me look that up.", role="assistant"))]
+        )
+        for part in arguments:
+            yield ModelResponseStream(
+                choices=[
+                    StreamingChoices(
+                        index=0,
+                        delta=Delta(tool_calls=[{"index": 0, "type": "function", "function": {"arguments": part}}]),
+                    )
+                ]
+            )
+
+    served: Final = async_data_generator(upstream(), make_user_api_key_auth(), {})
+    frames: Final = [frame.decode() if isinstance(frame, bytes) else str(frame) async for frame in served]
+    events: Final = [json.loads(frame.removeprefix("data: ")) for frame in frames if frame.startswith("data: {")]
+
+    assert hook.checked == ("Let me look that up.",)
+    assert "".join(event["choices"][0]["delta"]["tool_calls"][0]["function"]["arguments"] for event in events[1:]) == (
+        "".join(arguments)
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -566,8 +633,12 @@ async def test_native_messages_stream_logging_fires_after_guardrail_end_of_strea
         request_data=request_data,
     ):
         pass
-    await asyncio.sleep(0)
-    await asyncio.sleep(0)
+
+    async def logging_dispatched() -> None:
+        while len(events) < 2:
+            await asyncio.sleep(0.01)
+
+    await asyncio.wait_for(logging_dispatched(), timeout=5)
 
     assert events == ["scan_appended", ("logging_dispatched", "post_call_entry_visible", True)]
 
@@ -660,8 +731,19 @@ def _raising_at_end_of_stream(error: Exception) -> CustomLogger:
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "block",
+    [
+        GuardrailRaisedException(guardrail_name="g", message="blocked"),
+        BlockedPiiEntityError(entity_type="PHONE_NUMBER", guardrail_name="g"),
+    ],
+    ids=["guardrail_raised", "presidio_blocked_entity"],
+)
+@pytest.mark.parametrize(
+    "route", ["/chat/completions", "/v1/messages"], ids=["chat_completions", "messages_bridged_to_chat"]
+)
 async def test_chat_stream_guardrail_block_after_stream_end_logs_failure_not_success(
-    proxy_logging, make_user_api_key_auth, monkeypatch
+    proxy_logging, make_user_api_key_auth, monkeypatch, block, route
 ):
     """
     A guardrail that raises ``GuardrailRaisedException`` at end of a
@@ -672,36 +754,147 @@ async def test_chat_stream_guardrail_block_after_stream_end_logs_failure_not_suc
     events: list[str] = []
     request_data: dict[str, object] = {"metadata": {}}
     logging_obj, upstream = _armed_chat_stream("test_chat_stream_guardrail_block", request_data, events)
-    monkeypatch.setattr(
-        litellm,
-        "callbacks",
-        [_raising_at_end_of_stream(GuardrailRaisedException(guardrail_name="g", message="blocked"))],
-    )
+    failures: Final[list[dict[str, object]]] = []
 
-    with pytest.raises(GuardrailRaisedException):
+    class _FailureRecorder(CustomLogger):
+        async def async_log_failure_event(self, kwargs, response_obj, start_time, end_time):
+            failures.append(kwargs["standard_logging_object"])
+
+    monkeypatch.setattr(litellm, "callbacks", [_raising_at_end_of_stream(block)])
+    logging_obj.dynamic_async_failure_callbacks = [_FailureRecorder()]
+    proxy_logging.alert_types = []
+    user_api_key_dict: Final = make_user_api_key_auth(request_route=route)
+
+    with pytest.raises(type(block)) as raised:
         async for _ in proxy_logging.async_post_call_streaming_iterator_hook(
             response=upstream,
-            user_api_key_dict=make_user_api_key_auth(),
+            user_api_key_dict=user_api_key_dict,
             request_data=request_data,
         ):
             pass
     await asyncio.sleep(0)
     await asyncio.sleep(0)
+    await proxy_logging.post_call_failure_hook(
+        request_data=request_data,
+        original_exception=raised.value,
+        user_api_key_dict=user_api_key_dict,
+        route=route,
+    )
 
     snapshot = {
         "events": events,
         "callback_cleared": logging_obj._on_deferred_stream_complete is None,
         "args_cleared": logging_obj._deferred_stream_complete_args is None,
-        "combined_usage_total_tokens": logging_obj.model_call_details["combined_usage_object"].total_tokens,
-        "response_cost_positive": logging_obj.model_call_details["response_cost"] > 0,
+        "failure_rows_total_tokens": [row["total_tokens"] for row in failures],
+        "failure_billed": all(row["response_cost"] > 0 for row in failures),
     }
     assert snapshot == {
         "events": [],
         "callback_cleared": True,
         "args_cleared": True,
-        "combined_usage_total_tokens": 8,
-        "response_cost_positive": True,
+        "failure_rows_total_tokens": [8],
+        "failure_billed": True,
     }
+
+
+@pytest.mark.asyncio
+async def test_chat_stream_refused_by_presidio_logs_its_failure_masked_by_logging_only_guardrails(
+    proxy_logging, make_user_api_key_auth, monkeypatch
+):
+    events: Final[list[str]] = []
+    request_data: Final[dict[str, object]] = {
+        "metadata": {},
+        "messages": [{"role": "user", "content": "my phone is 555-0100"}],
+    }
+    logging_obj, upstream = _armed_chat_stream("test_chat_stream_refused_masked", request_data, events)
+    logged: Final[list[tuple[object, object]]] = []
+
+    class _MaskingGuardrail(CustomGuardrail):
+        async def async_logging_hook(self, kwargs, result, call_type):
+            return {**kwargs, "messages": [{**m, "content": "<masked>"} for m in kwargs["messages"]]}, result
+
+    class _FailureRecorder(CustomLogger):
+        async def async_log_failure_event(self, kwargs, response_obj, start_time, end_time):
+            logged.append((kwargs["messages"], kwargs["standard_logging_object"]["messages"]))
+
+    block: Final = BlockedPiiEntityError(entity_type="PHONE_NUMBER", guardrail_name="pii-output")
+    monkeypatch.setattr(litellm, "callbacks", [_raising_at_end_of_stream(block)])
+    monkeypatch.setattr(
+        litellm,
+        "_async_failure_callback",
+        [_MaskingGuardrail(guardrail_name="mask-logs", event_hook=GuardrailEventHooks.logging_only, default_on=True)],
+    )
+    logging_obj.dynamic_async_failure_callbacks = [_FailureRecorder()]
+    proxy_logging.alert_types = []
+    user_api_key_dict: Final = make_user_api_key_auth(request_route="/chat/completions")
+
+    with pytest.raises(BlockedPiiEntityError) as raised:
+        async for _ in proxy_logging.async_post_call_streaming_iterator_hook(
+            response=upstream,
+            user_api_key_dict=user_api_key_dict,
+            request_data=request_data,
+        ):
+            pass
+    await proxy_logging.post_call_failure_hook(
+        request_data=request_data,
+        original_exception=raised.value,
+        user_api_key_dict=user_api_key_dict,
+        route="/chat/completions",
+    )
+
+    masked: Final = [{"role": "user", "content": "<masked>"}]
+    assert logged == [(masked, masked)]
+
+
+@pytest.mark.asyncio
+async def test_chat_stream_refused_with_message_logging_off_keeps_the_prompt_from_logging_only_guardrails(
+    proxy_logging, make_user_api_key_auth, monkeypatch
+):
+    events: Final[list[str]] = []
+    request_data: Final[dict[str, object]] = {
+        "metadata": {},
+        "messages": [{"role": "user", "content": "my phone is 555-0100"}],
+    }
+    logging_obj, upstream = _armed_chat_stream("test_chat_stream_refused_redacted", request_data, events)
+    seen_by_guardrail: Final[list[object]] = []
+    failures: Final[list[object]] = []
+
+    class _RecordingGuardrail(CustomGuardrail):
+        async def async_logging_hook(self, kwargs, result, call_type):
+            seen_by_guardrail.append(kwargs.get("messages"))
+            return kwargs, result
+
+    class _FailureRecorder(CustomLogger):
+        async def async_log_failure_event(self, kwargs, response_obj, start_time, end_time):
+            failures.append(kwargs["standard_logging_object"]["messages"])
+
+    block: Final = BlockedPiiEntityError(entity_type="PHONE_NUMBER", guardrail_name="pii-output")
+    monkeypatch.setattr(litellm, "turn_off_message_logging", True)
+    monkeypatch.setattr(litellm, "callbacks", [_raising_at_end_of_stream(block)])
+    monkeypatch.setattr(
+        litellm,
+        "_async_failure_callback",
+        [_RecordingGuardrail(guardrail_name="scan-logs", event_hook=GuardrailEventHooks.logging_only, default_on=True)],
+    )
+    logging_obj.dynamic_async_failure_callbacks = [_FailureRecorder()]
+    proxy_logging.alert_types = []
+    user_api_key_dict: Final = make_user_api_key_auth(request_route="/chat/completions")
+
+    with pytest.raises(BlockedPiiEntityError) as raised:
+        async for _ in proxy_logging.async_post_call_streaming_iterator_hook(
+            response=upstream,
+            user_api_key_dict=user_api_key_dict,
+            request_data=request_data,
+        ):
+            pass
+    await proxy_logging.post_call_failure_hook(
+        request_data=request_data,
+        original_exception=raised.value,
+        user_api_key_dict=user_api_key_dict,
+        route="/chat/completions",
+    )
+
+    assert ("555-0100" in repr(seen_by_guardrail), len(failures), "555-0100" in repr(failures)) == (False, 1, False)
 
 
 @pytest.mark.asyncio
@@ -710,7 +903,8 @@ async def test_chat_stream_generic_callback_error_after_stream_end_still_flushes
 ):
     """
     ``post_call_failure_hook`` only routes proxy-level errors (HTTPException,
-    ProxyException, GuardrailRaisedException) through failure logging. A
+    ProxyException, GuardrailRaisedException, or a BlockedPiiEntityError that refused a stream) through failure
+    logging. A
     callback that dies with any other exception after the stream completed
     must keep flushing the parked success dispatch, or the request ends with
     no terminal log at all.
@@ -738,6 +932,7 @@ async def test_chat_stream_generic_callback_error_after_stream_end_still_flushes
     assert snapshot == {"events": ["success_dispatched"], "args_cleared": True, "failure_usage_recorded": False}
 
 
+_CUT_MODEL: Final = "gpt-6-luna"
 _CUT_PROMPT: Final = "Tell me about the lighthouse keeper"
 _CUT_REPLY: Final = "The lighthouse keeper lights the lamp at dusk and keeps it burning until dawn."
 
@@ -746,7 +941,7 @@ async def _mock_provider_stream(endpoint: str) -> tuple[object, LiteLLMLoggingOb
     match endpoint:
         case "chat":
             chat: Final = await litellm.acompletion(
-                model="gpt-4o-mini",
+                model=_CUT_MODEL,
                 messages=[{"role": "user", "content": _CUT_PROMPT}],
                 stream=True,
                 mock_response=_CUT_REPLY,
@@ -755,7 +950,7 @@ async def _mock_provider_stream(endpoint: str) -> tuple[object, LiteLLMLoggingOb
             return chat, chat.logging_obj
         case _:
             text: Final = await litellm.atext_completion(
-                model="gpt-4o-mini", prompt=_CUT_PROMPT, stream=True, mock_response=_CUT_REPLY
+                model=_CUT_MODEL, prompt=_CUT_PROMPT, stream=True, mock_response=_CUT_REPLY
             )
             assert isinstance(text, TextCompletionStreamWrapper)
             assert isinstance(text.source_stream, CustomStreamWrapper)
@@ -782,9 +977,9 @@ class _BlocksOnSecondChunk(CustomLogger):
         raise self.error
 
 
-async def _raw_provider_stream() -> AsyncGenerator[dict[str, object], None]:
-    yield {"id": "c1", "choices": [{"index": 0, "delta": {"content": "The"}, "finish_reason": None}]}
-    yield {"id": "c1", "choices": [{"index": 0, "delta": {"content": " keeper"}, "finish_reason": None}]}
+async def _raw_provider_stream() -> AsyncGenerator[ModelResponseStream, None]:
+    for content in ("The", " keeper"):
+        yield ModelResponseStream(id="c1", choices=[{"index": 0, "delta": {"content": content}, "finish_reason": None}])
 
 
 def _client_stream(shape: str, provider_stream: object) -> object:
@@ -792,7 +987,7 @@ def _client_stream(shape: str, provider_stream: object) -> object:
         case "raw":
             return _raw_provider_stream()
         case "text_without_provider_stream":
-            return TextCompletionStreamWrapper(completion_stream=_raw_provider_stream(), model="gpt-4o-mini")
+            return TextCompletionStreamWrapper(completion_stream=_raw_provider_stream(), model=_CUT_MODEL)
         case _:
             return provider_stream
 
@@ -810,23 +1005,34 @@ async def _drain(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("endpoint", ["chat", "text_completion"])
+@pytest.mark.parametrize(
+    "error",
+    [
+        pytest.param(HTTPException(status_code=400, detail="blocked"), id="content_filter_block"),
+        pytest.param(BlockedPiiEntityError(entity_type="EMAIL", guardrail_name="pii"), id="pii_block"),
+    ],
+)
 async def test_stream_blocked_mid_stream_bills_what_the_provider_already_streamed(
-    proxy_logging: ProxyLogging, make_user_api_key_auth, monkeypatch: pytest.MonkeyPatch, endpoint: str
+    proxy_logging: ProxyLogging,
+    make_user_api_key_auth,
+    monkeypatch: pytest.MonkeyPatch,
+    endpoint: str,
+    error: Exception,
 ) -> None:
     events: Final[list[str]] = []
     stream, logging_obj = await _mock_provider_stream(endpoint)
     _arm_success_dispatch(logging_obj, events)
-    monkeypatch.setattr(litellm, "callbacks", [_BlocksOnSecondChunk(HTTPException(status_code=400, detail="blocked"))])
+    monkeypatch.setattr(litellm, "callbacks", [_BlocksOnSecondChunk(error)])
 
-    with pytest.raises(HTTPException):
+    with pytest.raises(type(error)):
         await _drain(proxy_logging, stream, make_user_api_key_auth(), logging_obj)
     await asyncio.sleep(0)
 
     usage: Final = logging_obj.model_call_details["combined_usage_object"]
-    rates: Final = litellm.model_cost["gpt-4o-mini"]
+    rates: Final = litellm.model_cost[_CUT_MODEL]
     assert events == []
     assert usage.prompt_tokens > 0
-    assert 0 < usage.completion_tokens < litellm.token_counter(model="gpt-4o-mini", text=_CUT_REPLY)
+    assert 0 < usage.completion_tokens < litellm.token_counter(model=_CUT_MODEL, text=_CUT_REPLY)
     assert logging_obj.model_call_details["response_cost"] == pytest.approx(
         usage.prompt_tokens * rates["input_cost_per_token"] + usage.completion_tokens * rates["output_cost_per_token"]
     )
@@ -895,6 +1101,24 @@ async def test_fire_deferred_stream_logging_fires_callback():
         "args_cleared": logging_obj._deferred_stream_complete_args is None,
     }
     assert snapshot == {"arg": "payload", "callback_cleared": True, "args_cleared": True}
+
+
+@pytest.mark.asyncio
+async def test_fired_deferred_stream_logging_survives_garbage_collection_while_pending():
+    async with weakly_parked_logger() as parked:
+        logging_obj: Final = MagicMock()
+
+        async def deferred(assembled_response: object, cache_hit: object) -> None:
+            await parked.park()
+
+        logging_obj._on_deferred_stream_complete = deferred
+        logging_obj._deferred_stream_complete_args = ("assembled", None)
+
+        ProxyLogging.fire_deferred_stream_logging(request_data={"litellm_logging_obj": logging_obj})
+        survived: Final = await parked.survives_collection()
+        await drain_logging_tasks()
+
+        assert (survived, parked.parks, parked.finished.is_set()) == (True, 1, True)
 
 
 def test_fire_deferred_stream_logging_no_logging_obj_no_error():
