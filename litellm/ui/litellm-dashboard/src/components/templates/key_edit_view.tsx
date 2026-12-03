@@ -58,6 +58,14 @@ import {
   storedEndUserBudgetId,
 } from "../key_team_helpers/endUserBudgetPayload";
 import { ModelMaxBudgetField } from "../key_team_helpers/ModelMaxBudgetEditor";
+import {
+  ModelRateLimitEditor,
+  type ModelRateLimitEntry,
+  modelLimitsToRows,
+  modelRowsToLimits,
+  perModelLimitOptions,
+  sameModelLimits,
+} from "../key_team_helpers/ModelRateLimitEditor";
 import { useModelMaxBudgetField } from "../key_team_helpers/useModelMaxBudgetField";
 import { BudgetWindowEntry, BudgetWindowsEditor } from "../key_team_helpers/BudgetWindowsEditor";
 import {
@@ -140,6 +148,9 @@ function KeyEditSession({
   );
   const [tagRateLimits, setTagRateLimits] = useState<TagRateLimitEntry[]>(
     tagLimitsToRows(keyData.metadata?.tag_rpm_limit),
+  );
+  const [modelRateLimits, setModelRateLimits] = useState<ModelRateLimitEntry[]>(
+    modelLimitsToRows(keyData.metadata?.model_tpm_limit, keyData.metadata?.model_rpm_limit),
   );
   const [budgetFallbacks, setBudgetFallbacks] = useState<Record<string, string[]>>(
     keyData.budget_fallbacks && typeof keyData.budget_fallbacks === "object" ? keyData.budget_fallbacks : {},
@@ -297,6 +308,13 @@ function KeyEditSession({
       // clears the stored limits ({} overwrites the metadata field).
       const { tag_rpm_limit } = tagRowsToLimits(tagRateLimits);
       values.tag_rpm_limit = tag_rpm_limit;
+      const modelLimits = modelRowsToLimits(modelRateLimits);
+      const storedModelLimits = modelRowsToLimits(
+        modelLimitsToRows(keyData.metadata?.model_tpm_limit, keyData.metadata?.model_rpm_limit),
+      );
+      if (!sameModelLimits(modelLimits, storedModelLimits)) {
+        Object.assign(values, modelLimits);
+      }
 
       const hadExistingFallbacks = keyData.budget_fallbacks != null && Object.keys(keyData.budget_fallbacks).length > 0;
       if (Object.keys(budgetFallbacks).length > 0) {
@@ -587,35 +605,19 @@ function KeyEditSession({
             {({ ref: _ref, ...field }) => <NumericalInput {...field} value={field.value ?? ""} min={0} />}
           </FormField>
 
-          <FormField
-            control={form.control}
-            name="model_tpm_limit"
-            label={t("keyDetail.keyEditView.fields.modelTpmLimit")}
-          >
-            {(field) => (
-              <Textarea
-                {...field}
-                value={(field.value as string | undefined) ?? ""}
-                rows={4}
-                placeholder={codeSamples.models.perModelLimitsJson}
-              />
-            )}
-          </FormField>
-
-          <FormField
-            control={form.control}
-            name="model_rpm_limit"
-            label={t("keyDetail.keyEditView.fields.modelRpmLimit")}
-          >
-            {(field) => (
-              <Textarea
-                {...field}
-                value={(field.value as string | undefined) ?? ""}
-                rows={4}
-                placeholder={codeSamples.models.perModelLimitsJson}
-              />
-            )}
-          </FormField>
+          <Field>
+            <FieldLabel>
+              {labelWithHint(
+                t("keyDetail.keyEditView.fields.perModelRateLimits"),
+                t("keyDetail.keyEditView.fields.perModelRateLimitsHint"),
+              )}
+            </FieldLabel>
+            <ModelRateLimitEditor
+              value={modelRateLimits}
+              onChange={setModelRateLimits}
+              availableModels={perModelLimitOptions(availableModels)}
+            />
+          </Field>
 
           <FormField
             control={form.control}
