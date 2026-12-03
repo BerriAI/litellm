@@ -1243,6 +1243,44 @@ _STORY_WEATHER_TOOL: Final = {
     "name": "get_weather",
     "parameters": {"type": "object", "properties": {"city": {"type": "string"}}},
 }
+_STORY_SEARCH: Final = {
+    "type": "server_tool_use",
+    "id": "srvtoolu_01StoryMarks",
+    "name": "web_search",
+    "input": {"query": "watchmaker marks inside casebacks"},
+}
+_STORY_SEARCH_RESULT: Final = {
+    "type": "web_search_tool_result",
+    "tool_use_id": "srvtoolu_01StoryMarks",
+    "content": [
+        {
+            "type": "web_search_result",
+            "title": "Caseback marks",
+            "url": "https://example.com/caseback-marks",
+            "encrypted_content": "EsoNCioIFhgCIiRkMDA4MWYy",
+            "page_age": None,
+        }
+    ],
+}
+_STORY_SECOND_SEARCH: Final = {
+    **_STORY_SEARCH,
+    "id": "srvtoolu_01StoryEnding",
+    "input": {"query": "restarting a stopped watch"},
+}
+_STORY_SECOND_SEARCH_RESULT: Final = {**_STORY_SEARCH_RESULT, "tool_use_id": "srvtoolu_01StoryEnding"}
+_SEARCH_CITED_TWIST_TEXT: Final = {
+    **_TWIST_TEXT,
+    "citations": [
+        {
+            "type": "web_search_result_location",
+            "cited_text": "Watchmakers scratched their marks inside casebacks.",
+            "url": "https://example.com/caseback-marks",
+            "title": "Caseback marks",
+            "encrypted_index": "EpIBCioIFhgCIiRkMDA4",
+        }
+    ],
+}
+_HOSTED_SEARCH_PREFIX: Final = "Hosted web search: "
 
 
 def _omitted(block: Mapping[str, object]) -> Mapping[str, object]:
@@ -1266,6 +1304,19 @@ _INTERLEAVED_TURNS: Final = pytest.mark.parametrize(
         (_FIRST_THINKING, _FIRST_TEXT, _TWIST_THINKING, _TWIST_TEXT, _STORY_WEATHER_CALL),
         (_FIRST_TEXT, _TWIST_THINKING, _TWIST_TEXT),
         (_FIRST_THINKING, _CITED_FIRST_TEXT, _TWIST_THINKING, _TWIST_TEXT),
+        (_FIRST_THINKING, _FIRST_TEXT, _STORY_SEARCH, _STORY_SEARCH_RESULT, _TWIST_THINKING, _SEARCH_CITED_TWIST_TEXT),
+        (
+            _FIRST_THINKING,
+            _STORY_SEARCH,
+            _STORY_SEARCH_RESULT,
+            _TWIST_THINKING,
+            _STORY_SECOND_SEARCH,
+            _STORY_SECOND_SEARCH_RESULT,
+            _ENDING_THINKING,
+            _ENDING_TEXT,
+        ),
+        (_FIRST_TEXT, _STORY_SEARCH, _STORY_SEARCH_RESULT, _TWIST_THINKING, _TWIST_TEXT),
+        (_STORY_SEARCH, _STORY_SEARCH_RESULT, _TWIST_THINKING, _TWIST_TEXT),
     ],
     ids=[
         "display_summarized",
@@ -1274,6 +1325,10 @@ _INTERLEAVED_TURNS: Final = pytest.mark.parametrize(
         "trailing_client_tool_call",
         "text_first",
         "cited_text",
+        "text_search_thinking",
+        "thinking_search_thinking",
+        "text_first_search_thinking",
+        "search_first",
     ],
 )
 
@@ -1312,7 +1367,7 @@ def _streamed_block(index: int, block: Mapping[str, object]) -> tuple[Mapping[st
                 *({"type": "citations_delta", "citation": citation} for citation in block.get("citations", ())),
                 *({"type": "text_delta", "text": part} for part in (text[:20], text[20:])),
             )
-        case {"type": "tool_use", "input": tool_input}:
+        case {"type": "tool_use" | "server_tool_use", "input": tool_input}:
             start = {**block, "input": {}}
             deltas = ({"type": "input_json_delta", "partial_json": json.dumps(tool_input)},)
         case _:
@@ -1374,8 +1429,34 @@ def _replayed_story(output: Sequence[BaseModel]) -> list[object]:
 
 
 def _runs_as_output_types(content: Sequence[Mapping[str, object]]) -> list[str]:
-    output_types: Final = {"thinking": "reasoning", "redacted_thinking": "reasoning", "text": "message"}
-    return [output_types.get(str(block["type"]), "function_call") for block in content]
+    output_types: Final = {
+        "thinking": "reasoning",
+        "redacted_thinking": "reasoning",
+        "text": "message",
+        "server_tool_use": "web_search_call",
+        "tool_use": "function_call",
+    }
+    return [output_types[str(block["type"])] for block in content if block["type"] != "web_search_tool_result"]
+
+
+def _without_citations(block: Mapping[str, object]) -> Mapping[str, object]:
+    return {key: value for key, value in block.items() if key != "citations"}
+
+
+def _resent_from_output(block: Mapping[str, object]) -> object:
+    match block:
+        case {"type": "server_tool_use", "id": str() as call_id}:
+            return f"ws_{call_id}"
+        case _:
+            return _without_citations(block)
+
+
+def _hosted_search_as_call_id(block: Mapping[str, object]) -> object:
+    match block:
+        case {"type": "text", "text": str() as text} if text.startswith(_HOSTED_SEARCH_PREFIX):
+            return json.loads(text.removeprefix(_HOSTED_SEARCH_PREFIX))["id"]
+        case _:
+            return block
 
 
 @pytest.mark.parametrize(
@@ -1441,8 +1522,8 @@ def test_responses_over_anthropic_send_interleaved_thinking_back_in_its_original
     litellm.responses(model=_MODEL, input=_replayed_story(output), tools=[_STORY_WEATHER_TOOL], api_key="mock_api_key")
 
     assert [item.type for item in output] == _runs_as_output_types(content)
-    assert _sent_assistant_content(route) == [
-        {key: value for key, value in block.items() if key != "citations"} for block in content
+    assert [_hosted_search_as_call_id(block) for block in _sent_assistant_content(route)] == [
+        _resent_from_output(block) for block in content if block["type"] != "web_search_tool_result"
     ]
 
 
@@ -1472,6 +1553,9 @@ async def test_streamed_interleaved_thinking_opens_one_item_per_run_and_complete
     deltas: Final = (
         *_item_events(events, ResponsesAPIStreamEvents.REASONING_SUMMARY_TEXT_DELTA),
         *_item_events(events, ResponsesAPIStreamEvents.OUTPUT_TEXT_DELTA),
+        *_item_events(events, ResponsesAPIStreamEvents.WEB_SEARCH_CALL_IN_PROGRESS),
+        *_item_events(events, ResponsesAPIStreamEvents.WEB_SEARCH_CALL_SEARCHING),
+        *_item_events(events, ResponsesAPIStreamEvents.WEB_SEARCH_CALL_COMPLETED),
     )
     text_done: Final = _item_events(events, ResponsesAPIStreamEvents.OUTPUT_TEXT_DONE)
     reasoning_items: Final = [item for item in output if item.type == "reasoning"]
@@ -1657,9 +1741,7 @@ async def test_previous_response_id_sends_a_stored_interleaved_turn_back_in_its_
             client=AsyncHTTPHandler(transport=httpx.AsyncHTTPTransport()),
         )
 
-    assert _sent_assistant_content(route) == [
-        {key: value for key, value in block.items() if key != "citations"} for block in content
-    ]
+    assert _sent_assistant_content(route) == list(map(_without_citations, content))
 
 
 @pytest.mark.parametrize("stream", [False, True], ids=["non_streaming", "streaming"])
