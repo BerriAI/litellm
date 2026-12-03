@@ -44,8 +44,9 @@ _VOICE_HEADERS: Final = MappingProxyType(
         "x-codex-turn-metadata": '{"turn_id":"desktop-turn"}',
     }
 )
+_VOICE_MODEL: Final = "gpt-live-1.1-codex"
 _VOICE_BODY: Final[Mapping[str, JsonValue]] = MappingProxyType(
-    {"sdp": "v=0\r\ns=offer\r\n", "session": {"model": "gpt-live-1.1-codex"}}
+    {"sdp": "v=0\r\ns=offer\r\n", "session": {"model": _VOICE_MODEL}}
 )
 _VOICE_ANSWER: Final = {"sdp": "v=0\r\ns=answer\r\n"}
 _VOICE_OPTIONS: Final = {"voices": [{"id": "test-voice"}]}
@@ -272,6 +273,19 @@ def test_native_and_bound_bearer_requests_share_the_keys_rate_limit(rig: _Rig) -
         _ = _forwarded(rig, "POST", _TRANSCRIBE, token)
 
         denied: Final = _dictation(rig, token)
+        assert denied.status_code == 429, denied.text
+        assert rig.wire.drain() == ()
+
+
+def test_bound_voice_call_obeys_its_session_models_request_limit(rig: _Rig) -> None:
+    with rig.gateway.scenario() as scenario:
+        token: Final = _bind_bearer(rig, key=scenario.key(user_id=rig.user, model_rpm_limit={_VOICE_MODEL: 1}))
+        accepted: Final = rig.gateway.client.post(_VOICE_CALL, headers=_bearer(token), json=dict(_VOICE_BODY))
+        assert accepted.status_code == 201, accepted.text
+        forwarded: Final = _forwarded(rig, "POST", _VOICE_CALL, token)
+        assert responses_vendor.JSON_OBJECT.validate_json(forwarded.body) == _VOICE_BODY
+
+        denied: Final = rig.gateway.client.post(_VOICE_CALL, headers=_bearer(token), json=dict(_VOICE_BODY))
         assert denied.status_code == 429, denied.text
         assert rig.wire.drain() == ()
 

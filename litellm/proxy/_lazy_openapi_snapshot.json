@@ -9825,6 +9825,7 @@
       },
       "/backend-api/settings/voices": {
         "get": {
+          "description": "Forward the request using the ChatGPT bearer and its bound LiteLLM key.",
           "operationId": "chatgpt_webview_passthrough_backend_api_settings_voices_get",
           "responses": {
             "200": {
@@ -9844,12 +9845,45 @@
       },
       "/backend-api/transcribe": {
         "post": {
+          "description": "Transcribe a Codex Desktop audio recording.",
           "operationId": "chatgpt_webview_passthrough_backend_api_transcribe_post",
+          "requestBody": {
+            "content": {
+              "multipart/form-data": {
+                "schema": {
+                  "properties": {
+                    "file": {
+                      "format": "binary",
+                      "type": "string"
+                    },
+                    "language": {
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "file"
+                  ],
+                  "type": "object"
+                }
+              }
+            },
+            "required": true
+          },
           "responses": {
             "200": {
               "content": {
                 "application/json": {
-                  "schema": {}
+                  "schema": {
+                    "properties": {
+                      "text": {
+                        "type": "string"
+                      }
+                    },
+                    "required": [
+                      "text"
+                    ],
+                    "type": "object"
+                  }
                 }
               },
               "description": "Successful Response"
@@ -9863,7 +9897,26 @@
       },
       "/backend-api/wham/realtime/calls": {
         "post": {
+          "description": "Start a Codex Desktop Voice Chat session.",
           "operationId": "chatgpt_webview_passthrough_backend_api_wham_realtime_calls_post",
+          "requestBody": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "properties": {
+                    "sdp": {
+                      "type": "string"
+                    },
+                    "session": {
+                      "type": "object"
+                    }
+                  },
+                  "type": "object"
+                }
+              }
+            },
+            "required": true
+          },
           "responses": {
             "200": {
               "content": {
@@ -9872,6 +9925,21 @@
                 }
               },
               "description": "Successful Response"
+            },
+            "201": {
+              "content": {
+                "application/json": {
+                  "schema": {
+                    "properties": {
+                      "sdp": {
+                        "type": "string"
+                      }
+                    },
+                    "type": "object"
+                  }
+                }
+              },
+              "description": "Created"
             }
           },
           "summary": "Chatgpt Webview Passthrough",
@@ -9882,6 +9950,7 @@
       },
       "/backend-api/{path}": {
         "delete": {
+          "description": "Relay a ChatGPT webview request. The target endpoint defines the request and response formats.",
           "operationId": "chatgpt_webview_fallback_backend_api__path__delete",
           "parameters": [
             {
@@ -9894,14 +9963,39 @@
               }
             }
           ],
+          "requestBody": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "type": "object"
+                }
+              },
+              "application/octet-stream": {
+                "schema": {
+                  "format": "binary",
+                  "type": "string"
+                }
+              }
+            }
+          },
           "responses": {
             "200": {
               "content": {
                 "application/json": {
-                  "schema": {}
+                  "schema": {
+                    "additionalProperties": true,
+                    "type": "object"
+                  }
+                },
+                "application/octet-stream": {
+                  "schema": {
+                    "format": "binary",
+                    "type": "string"
+                  }
                 }
               },
-              "description": "Successful Response"
+              "description": "Response from the requested ChatGPT endpoint"
             },
             "422": {
               "content": {
@@ -9920,6 +10014,7 @@
           ]
         },
         "get": {
+          "description": "Relay a ChatGPT webview request. The target endpoint defines the request and response formats.",
           "operationId": "chatgpt_webview_fallback_backend_api__path__get",
           "parameters": [
             {
@@ -9932,14 +10027,39 @@
               }
             }
           ],
+          "requestBody": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "type": "object"
+                }
+              },
+              "application/octet-stream": {
+                "schema": {
+                  "format": "binary",
+                  "type": "string"
+                }
+              }
+            }
+          },
           "responses": {
             "200": {
               "content": {
                 "application/json": {
-                  "schema": {}
+                  "schema": {
+                    "additionalProperties": true,
+                    "type": "object"
+                  }
+                },
+                "application/octet-stream": {
+                  "schema": {
+                    "format": "binary",
+                    "type": "string"
+                  }
                 }
               },
-              "description": "Successful Response"
+              "description": "Response from the requested ChatGPT endpoint"
             },
             "422": {
               "content": {
@@ -9958,6 +10078,7 @@
           ]
         },
         "head": {
+          "description": "Relay a ChatGPT webview request. The target endpoint defines the request and response formats.",
           "operationId": "chatgpt_webview_fallback_backend_api__path__head",
           "parameters": [
             {
@@ -9970,14 +10091,39 @@
               }
             }
           ],
+          "requestBody": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "type": "object"
+                }
+              },
+              "application/octet-stream": {
+                "schema": {
+                  "format": "binary",
+                  "type": "string"
+                }
+              }
+            }
+          },
           "responses": {
             "200": {
               "content": {
                 "application/json": {
-                  "schema": {}
+                  "schema": {
+                    "additionalProperties": true,
+                    "type": "object"
+                  }
+                },
+                "application/octet-stream": {
+                  "schema": {
+                    "format": "binary",
+                    "type": "string"
+                  }
                 }
               },
-              "description": "Successful Response"
+              "description": "Response from the requested ChatGPT endpoint"
             },
             "422": {
               "content": {
@@ -9996,6 +10142,7 @@
           ]
         },
         "options": {
+          "description": "Relay a ChatGPT webview request. The target endpoint defines the request and response formats.",
           "operationId": "chatgpt_webview_fallback_backend_api__path__options",
           "parameters": [
             {
@@ -10008,14 +10155,39 @@
               }
             }
           ],
+          "requestBody": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "type": "object"
+                }
+              },
+              "application/octet-stream": {
+                "schema": {
+                  "format": "binary",
+                  "type": "string"
+                }
+              }
+            }
+          },
           "responses": {
             "200": {
               "content": {
                 "application/json": {
-                  "schema": {}
+                  "schema": {
+                    "additionalProperties": true,
+                    "type": "object"
+                  }
+                },
+                "application/octet-stream": {
+                  "schema": {
+                    "format": "binary",
+                    "type": "string"
+                  }
                 }
               },
-              "description": "Successful Response"
+              "description": "Response from the requested ChatGPT endpoint"
             },
             "422": {
               "content": {
@@ -10034,6 +10206,7 @@
           ]
         },
         "patch": {
+          "description": "Relay a ChatGPT webview request. The target endpoint defines the request and response formats.",
           "operationId": "chatgpt_webview_fallback_backend_api__path__patch",
           "parameters": [
             {
@@ -10046,14 +10219,39 @@
               }
             }
           ],
+          "requestBody": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "type": "object"
+                }
+              },
+              "application/octet-stream": {
+                "schema": {
+                  "format": "binary",
+                  "type": "string"
+                }
+              }
+            }
+          },
           "responses": {
             "200": {
               "content": {
                 "application/json": {
-                  "schema": {}
+                  "schema": {
+                    "additionalProperties": true,
+                    "type": "object"
+                  }
+                },
+                "application/octet-stream": {
+                  "schema": {
+                    "format": "binary",
+                    "type": "string"
+                  }
                 }
               },
-              "description": "Successful Response"
+              "description": "Response from the requested ChatGPT endpoint"
             },
             "422": {
               "content": {
@@ -10072,6 +10270,7 @@
           ]
         },
         "post": {
+          "description": "Relay a ChatGPT webview request. The target endpoint defines the request and response formats.",
           "operationId": "chatgpt_webview_fallback_backend_api__path__post",
           "parameters": [
             {
@@ -10084,14 +10283,39 @@
               }
             }
           ],
+          "requestBody": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "type": "object"
+                }
+              },
+              "application/octet-stream": {
+                "schema": {
+                  "format": "binary",
+                  "type": "string"
+                }
+              }
+            }
+          },
           "responses": {
             "200": {
               "content": {
                 "application/json": {
-                  "schema": {}
+                  "schema": {
+                    "additionalProperties": true,
+                    "type": "object"
+                  }
+                },
+                "application/octet-stream": {
+                  "schema": {
+                    "format": "binary",
+                    "type": "string"
+                  }
                 }
               },
-              "description": "Successful Response"
+              "description": "Response from the requested ChatGPT endpoint"
             },
             "422": {
               "content": {
@@ -10110,6 +10334,7 @@
           ]
         },
         "put": {
+          "description": "Relay a ChatGPT webview request. The target endpoint defines the request and response formats.",
           "operationId": "chatgpt_webview_fallback_backend_api__path__put",
           "parameters": [
             {
@@ -10122,14 +10347,39 @@
               }
             }
           ],
+          "requestBody": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "type": "object"
+                }
+              },
+              "application/octet-stream": {
+                "schema": {
+                  "format": "binary",
+                  "type": "string"
+                }
+              }
+            }
+          },
           "responses": {
             "200": {
               "content": {
                 "application/json": {
-                  "schema": {}
+                  "schema": {
+                    "additionalProperties": true,
+                    "type": "object"
+                  }
+                },
+                "application/octet-stream": {
+                  "schema": {
+                    "format": "binary",
+                    "type": "string"
+                  }
                 }
               },
-              "description": "Successful Response"
+              "description": "Response from the requested ChatGPT endpoint"
             },
             "422": {
               "content": {

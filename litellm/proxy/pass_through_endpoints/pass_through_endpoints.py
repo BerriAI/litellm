@@ -1395,6 +1395,39 @@ def _raw_pass_through_body(request: Request) -> str | bytes | None:
     return value if isinstance(value, (str, bytes)) else None
 
 
+@dataclass(frozen=True)
+class _RelayRequestBody:
+    raw: str | bytes | None
+    parsed: Mapping[str, object]
+    multipart: bool
+
+
+async def _prepare_relay_request_body(
+    request: Request, custom_body: Mapping[str, object] | None, opaque_request_body: bytes | None
+) -> _RelayRequestBody:
+    raw: Final = _raw_pass_through_body(request) if opaque_request_body is None else opaque_request_body
+    multipart: Final = HttpPassThroughEndpointHelpers.is_multipart(request) and not custom_body
+    if multipart or opaque_request_body is not None:
+        return _RelayRequestBody(raw, {}, multipart)
+    if custom_body:
+        return _RelayRequestBody(raw, custom_body, multipart)
+    parsed: Final = TypeAdapter(Mapping[str, object]).validate_python(await read_request_body(request))
+    return _RelayRequestBody(raw, parsed, multipart)
+
+
+def _pass_through_client(timeout: float | None, follow_redirects: bool) -> httpx.AsyncClient:
+    resolved_timeout: Final = resolve_pass_through_request_timeout(timeout)
+    return get_async_httpx_client(
+        llm_provider=httpxSpecialProvider.PassThroughEndpoint,
+        params={"timeout": resolved_timeout, **({} if follow_redirects else {"follow_redirects": False})},
+    ).client
+
+
+def _check_opaque_request_guardrails(opaque_body: bytes | None, has_guardrails: bool) -> None:
+    if opaque_body is not None and has_guardrails:
+        raise HTTPException(status_code=403, detail="Opaque passthrough cannot inspect content for guardrails")
+
+
 def _v2_requires_inference_controls(callback: object) -> bool:
     from litellm.integrations.custom_logger_v2 import HOOK_SPECS, CustomLoggerV2, Hook
 
@@ -1407,8 +1440,8 @@ def _v2_requires_inference_controls(callback: object) -> bool:
     )
 
 
-def _check_opaque_content(opaque: bool) -> None:
-    if not opaque:
+def _check_opaque_content(raw_response: bool, opaque_body: bytes | None) -> None:
+    if not raw_response and opaque_body is None:
         return
     from litellm.proxy.policy_engine.policy_registry import get_policy_registry
     from litellm.proxy.utils import ProxyLogging
@@ -1728,31 +1761,17 @@ async def pass_through_request(
             str(url), custom_llm_provider
         )
 
-        raw_body: Final = _raw_pass_through_body(request) if opaque_request_body is None else opaque_request_body
-
-        # Skip body parsing for multipart requests - make_multipart_http_request will handle it
-        # But if custom_body is provided (e.g., JSON parsed despite multipart content-type), use it
-        is_multipart: Final = HttpPassThroughEndpointHelpers.is_multipart(request) and not custom_body
-
-        if opaque_request_body is not None:
-            _parsed_body = {}
-        elif custom_body:
-            _parsed_body = dict(custom_body)
-        elif is_multipart:
-            # Don't parse multipart body here - it will be handled by make_multipart_http_request
-            _parsed_body = {}
-        else:
-            _parsed_body = await read_request_body(request)  # rebind-ok: pre-existing rebinding on a rename-only line
+        relay_body: Final = await _prepare_relay_request_body(request, custom_body, opaque_request_body)
+        is_multipart: Final = relay_body.multipart
+        raw_body: Final = relay_body.raw
         verbose_proxy_logger.debug(
             "Pass through endpoint sending request to \nURL %s\nheaders: %s\nbody: %s\n",
             url,
             get_masked_values(upstream_headers),
-            _parsed_body,
+            relay_body.parsed,
         )
 
-        client_body: Final = _prepare_passthrough_client_body(
-            TypeAdapter(Mapping[str, object]).validate_python(_parsed_body), user_api_key_dict, custom_llm_provider
-        )
+        client_body: Final = _prepare_passthrough_client_body(relay_body.parsed, user_api_key_dict, custom_llm_provider)
         _parsed_body = dict(client_body.body)
 
         customer_request: Final = await _customer_passthrough_request_auth(request, client_body.body, user_api_key_dict)
@@ -1765,8 +1784,7 @@ async def pass_through_request(
             user_api_key_dict=user_api_key_dict,
             passthrough_guardrails_config=guardrails_config,
         )
-        if opaque_request_body is not None and guardrails_to_run:
-            raise HTTPException(status_code=403, detail="Opaque passthrough cannot inspect content for guardrails")
+        _check_opaque_request_guardrails(opaque_request_body, bool(guardrails_to_run))
 
         # Add guardrails to metadata if any should run
         if guardrails_to_run and len(guardrails_to_run) > 0:
@@ -1819,7 +1837,7 @@ async def pass_through_request(
         typed_body: Final[Mapping[str, object]] = cast(Mapping[str, object], _parsed_body)  # cast-ok: json
         _parsed_body = guardrail_request_data_with_streaming(typed_body, is_streaming=is_streaming_pass_through)
 
-        _check_opaque_content(raw_response or opaque_request_body is not None)
+        _check_opaque_content(raw_response, opaque_request_body)
 
         ### CALL HOOKS ### - modify incoming data / reject request before calling the model
         _parsed_body = await proxy_logging_obj.pre_call_hook(
@@ -1850,12 +1868,7 @@ async def pass_through_request(
                     TypeAdapter(Mapping[str, object]).validate_python(_parsed_body), client_body.eu_jev_body
                 )
             )
-        resolved_timeout: Final = resolve_pass_through_request_timeout(timeout)
-        async_client_obj: Final = get_async_httpx_client(
-            llm_provider=httpxSpecialProvider.PassThroughEndpoint,
-            params={"timeout": resolved_timeout, **({} if follow_redirects else {"follow_redirects": False})},
-        )
-        async_client: Final = async_client_obj.client
+        async_client: Final = _pass_through_client(timeout, follow_redirects)
         passthrough_logging_payload: Final = PassthroughStandardLoggingPayload(
             url=str(url),
             request_body=_parsed_body,

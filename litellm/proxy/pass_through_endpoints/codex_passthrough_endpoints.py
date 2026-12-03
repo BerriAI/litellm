@@ -47,7 +47,7 @@ from litellm.proxy.common_utils.http_parsing_utils import (
     read_request_body,  # pyright: ignore[reportUnknownVariableType]  # returns a bare dict, validated at the call
 )
 from litellm.proxy.litellm_pre_call_utils import should_auto_drop_params_for_agentic_cli
-from litellm.proxy.pass_through_endpoints.pass_through_endpoints import pass_through_request
+from litellm.proxy.pass_through_endpoints.pass_through_endpoints import UpstreamRequest, pass_through_request
 from litellm.proxy.response_api_endpoints.endpoints import responses_api
 from litellm.responses.additional_tools import with_additional_tools_hoisted
 from litellm.responses.litellm_completion_transformation.reasoning_items import is_other_provider_reasoning_item
@@ -63,6 +63,7 @@ if TYPE_CHECKING:
 router: Final = APIRouter()
 _CHATGPT_PROVIDER: Final = "chatgpt"
 _BACKEND_API: Final = "/backend-api/"
+_VOICE_CALL: Final = f"{_BACKEND_API}wham/realtime/calls"
 _NATIVE_MODELS: Final = f"{_BACKEND_API}codex/models"
 _NATIVE_RESPONSES: Final = f"{_BACKEND_API}codex/responses"
 _WEBVIEW_METHODS: Final = ("GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS")
@@ -802,7 +803,7 @@ async def resolve_chatgpt_webview_key(request: Request) -> UserAPIKeyAuth:
     user: Final = key.model_copy(update={"api_key": key.token})
     data: Final = await _webview_admission_body(request, route)
     authorized: Final = await authorize_authenticated_request(
-        user, request, data, route, user.token or "", force_virtual_key_checks=True
+        user, request, dict(data), route, user.token or "", force_virtual_key_checks=True
     )
     return authorized or user
 
@@ -815,21 +816,78 @@ def _webview_is_json(media_type: str) -> bool:
     return media_type == "application/json" or media_type.endswith("+json")
 
 
-async def _webview_admission_body(request: Request, route: str) -> dict[str, object]:
+async def _webview_admission_body(request: Request, route: str) -> Mapping[str, object]:
     if not _webview_is_json(_webview_media_type(request)):
         return {}
     body: Final = TypeAdapter(dict[str, object]).validate_python(await read_request_body(request))
-    session: Final = as_str_mapping(body.get("session")) if route == f"{_BACKEND_API}wham/realtime/calls" else None
-    return {**body, "model": session["model"]} if session and "model" in session else body
+    return _project_voice_model(body, route)
 
 
-@router.post(f"{_BACKEND_API}transcribe", tags=["ChatGPT Pass-through", "pass-through"], response_model=None)
-@router.post(f"{_BACKEND_API}wham/realtime/calls", tags=["ChatGPT Pass-through", "pass-through"], response_model=None)
+def _project_voice_model(body: Mapping[str, object], route: str) -> Mapping[str, object]:
+    session: Final = as_str_mapping(body.get("session")) if route == _VOICE_CALL else None
+    model: Final = session.get("model") if session is not None else None
+    return {**body, "model": model} if isinstance(model, str) and model and model != body.get("model") else body
+
+
+@router.post(
+    f"{_BACKEND_API}transcribe",
+    tags=["ChatGPT Pass-through", "pass-through"],
+    description="Transcribe a Codex Desktop audio recording.",
+    response_model=None,
+    openapi_extra={
+        "requestBody": {
+            "required": True,
+            "content": {
+                "multipart/form-data": {
+                    "schema": {
+                        "type": "object",
+                        "required": ["file"],
+                        "properties": {"file": {"type": "string", "format": "binary"}, "language": {"type": "string"}},
+                    }
+                }
+            },
+        }
+    },
+    responses={
+        200: {
+            "content": {
+                "application/json": {
+                    "schema": {"type": "object", "required": ["text"], "properties": {"text": {"type": "string"}}}
+                }
+            }
+        }
+    },
+)
+@router.post(
+    _VOICE_CALL,
+    tags=["ChatGPT Pass-through", "pass-through"],
+    description="Start a Codex Desktop Voice Chat session.",
+    response_model=None,
+    openapi_extra={
+        "requestBody": {
+            "required": True,
+            "content": {
+                "application/json": {
+                    "schema": {
+                        "type": "object",
+                        "properties": {"sdp": {"type": "string"}, "session": {"type": "object"}},
+                    }
+                }
+            },
+        }
+    },
+    responses={
+        201: {
+            "content": {"application/json": {"schema": {"type": "object", "properties": {"sdp": {"type": "string"}}}}}
+        }
+    },
+)
 @router.get(f"{_BACKEND_API}settings/voices", tags=["ChatGPT Pass-through", "pass-through"], response_model=None)
 async def chatgpt_webview_passthrough(
     request: Request,
     user: Annotated[UserAPIKeyAuth, Depends(resolve_chatgpt_webview_key)],
 ) -> Response:
+    """Forward the request using the ChatGPT bearer and its bound LiteLLM key."""
     return await relay_chatgpt_webview(request, user, get_request_route(request))
 
 
@@ -838,12 +896,30 @@ async def chatgpt_webview_passthrough(
     methods=list(_WEBVIEW_METHODS),
     tags=["ChatGPT Pass-through", "pass-through"],
     response_model=None,
+    openapi_extra={
+        "requestBody": {
+            "content": {
+                "application/json": {"schema": {"type": "object", "additionalProperties": True}},
+                "application/octet-stream": {"schema": {"type": "string", "format": "binary"}},
+            }
+        }
+    },
+    responses={
+        200: {
+            "description": "Response from the requested ChatGPT endpoint",
+            "content": {
+                "application/json": {"schema": {"type": "object", "additionalProperties": True}},
+                "application/octet-stream": {"schema": {"type": "string", "format": "binary"}},
+            },
+        }
+    },
 )
 async def chatgpt_webview_fallback(
     path: str,
     request: Request,
     user: Annotated[UserAPIKeyAuth, Depends(resolve_chatgpt_webview_key)],
 ) -> Response:
+    """Relay a ChatGPT webview request. The target endpoint defines the request and response formats."""
     return await relay_chatgpt_webview(request, user, f"{_BACKEND_API}{path}")
 
 
@@ -863,13 +939,32 @@ async def relay_chatgpt_webview(request: Request, user: UserAPIKeyAuth, path: st
     headers: Final = MappingProxyType(
         {name: value for name, value in request.headers.items() if name in allowed_headers}
     )
+    original: Final = (
+        TypeAdapter(dict[str, object]).validate_python(await read_request_body(request))
+        if path == _VOICE_CALL and _webview_is_json(media_type)
+        else {}
+    )
+    projected: Final = _project_voice_model(original, path)
+
+    def restore_wire_model(
+        outgoing_headers: Mapping[str, str], body: Mapping[str, object] | None, _: Mapping[str, object]
+    ) -> UpstreamRequest:
+        if body is None or projected is original:
+            return outgoing_headers, body
+        return outgoing_headers, {
+            **{name: value for name, value in body.items() if name != "model"},
+            **({"model": original["model"]} if "model" in original else {}),
+        }
+
     return await pass_through_request(
         request=request,
         target=str(target),
         custom_headers=dict(headers),
         user_api_key_dict=user,
+        custom_body=projected if projected is not original else None,
         custom_llm_provider=_CHATGPT_PROVIDER,
         upstream_headers_filter=lambda _: headers,
+        upstream_request_filter=restore_wire_model,
         keep_target_query=True,
         follow_redirects=False,
         opaque_request_body=opaque_body,

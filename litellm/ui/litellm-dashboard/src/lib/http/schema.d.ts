@@ -2037,7 +2037,10 @@ export interface paths {
             path?: never;
             cookie?: never;
         };
-        /** Chatgpt Webview Passthrough */
+        /**
+         * Chatgpt Webview Passthrough
+         * @description Forward the request using the ChatGPT bearer and its bound LiteLLM key.
+         */
         get: operations["chatgpt_webview_passthrough_backend_api_settings_voices_get"];
         put?: never;
         post?: never;
@@ -2056,7 +2059,10 @@ export interface paths {
         };
         get?: never;
         put?: never;
-        /** Chatgpt Webview Passthrough */
+        /**
+         * Chatgpt Webview Passthrough
+         * @description Transcribe a Codex Desktop audio recording.
+         */
         post: operations["chatgpt_webview_passthrough_backend_api_transcribe_post"];
         delete?: never;
         options?: never;
@@ -2073,7 +2079,10 @@ export interface paths {
         };
         get?: never;
         put?: never;
-        /** Chatgpt Webview Passthrough */
+        /**
+         * Chatgpt Webview Passthrough
+         * @description Start a Codex Desktop Voice Chat session.
+         */
         post: operations["chatgpt_webview_passthrough_backend_api_wham_realtime_calls_post"];
         delete?: never;
         options?: never;
@@ -2088,19 +2097,40 @@ export interface paths {
             path?: never;
             cookie?: never;
         };
-        /** Chatgpt Webview Fallback */
+        /**
+         * Chatgpt Webview Fallback
+         * @description Relay a ChatGPT webview request. The target endpoint defines the request and response formats.
+         */
         get: operations["chatgpt_webview_fallback_backend_api__path__get"];
-        /** Chatgpt Webview Fallback */
+        /**
+         * Chatgpt Webview Fallback
+         * @description Relay a ChatGPT webview request. The target endpoint defines the request and response formats.
+         */
         put: operations["chatgpt_webview_fallback_backend_api__path__put"];
-        /** Chatgpt Webview Fallback */
+        /**
+         * Chatgpt Webview Fallback
+         * @description Relay a ChatGPT webview request. The target endpoint defines the request and response formats.
+         */
         post: operations["chatgpt_webview_fallback_backend_api__path__post"];
-        /** Chatgpt Webview Fallback */
+        /**
+         * Chatgpt Webview Fallback
+         * @description Relay a ChatGPT webview request. The target endpoint defines the request and response formats.
+         */
         delete: operations["chatgpt_webview_fallback_backend_api__path__delete"];
-        /** Chatgpt Webview Fallback */
+        /**
+         * Chatgpt Webview Fallback
+         * @description Relay a ChatGPT webview request. The target endpoint defines the request and response formats.
+         */
         options: operations["chatgpt_webview_fallback_backend_api__path__options"];
-        /** Chatgpt Webview Fallback */
+        /**
+         * Chatgpt Webview Fallback
+         * @description Relay a ChatGPT webview request. The target endpoint defines the request and response formats.
+         */
         head: operations["chatgpt_webview_fallback_backend_api__path__head"];
-        /** Chatgpt Webview Fallback */
+        /**
+         * Chatgpt Webview Fallback
+         * @description Relay a ChatGPT webview request. The target endpoint defines the request and response formats.
+         */
         patch: operations["chatgpt_webview_fallback_backend_api__path__patch"];
         trace?: never;
     };
@@ -60788,7 +60818,15 @@ export interface operations {
             path?: never;
             cookie?: never;
         };
-        requestBody?: never;
+        requestBody: {
+            content: {
+                "multipart/form-data": {
+                    /** Format: binary */
+                    file: string;
+                    language?: string;
+                };
+            };
+        };
         responses: {
             /** @description Successful Response */
             200: {
@@ -60796,7 +60834,9 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": unknown;
+                    "application/json": {
+                        text: string;
+                    };
                 };
             };
         };
@@ -60808,7 +60848,14 @@ export interface operations {
             path?: never;
             cookie?: never;
         };
-        requestBody?: never;
+        requestBody: {
+            content: {
+                "application/json": {
+                    sdp?: string;
+                    session?: Record<string, never>;
+                };
+            };
+        };
         responses: {
             /** @description Successful Response */
             200: {
@@ -60817,6 +60864,17 @@ export interface operations {
                 };
                 content: {
                     "application/json": unknown;
+                };
+            };
+            /** @description Created */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        sdp?: string;
+                    };
                 };
             };
         };
@@ -60830,15 +60888,25 @@ export interface operations {
             };
             cookie?: never;
         };
-        requestBody?: never;
+        requestBody?: {
+            content: {
+                "application/json": {
+                    [key: string]: unknown;
+                };
+                "application/octet-stream": string;
+            };
+        };
         responses: {
-            /** @description Successful Response */
+            /** @description Response from the requested ChatGPT endpoint */
             200: {
                 headers: {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": unknown;
+                    "application/json": {
+                        [key: string]: unknown;
+                    };
+                    "application/octet-stream": string;
                 };
             };
             /** @description Validation Error */
@@ -60861,15 +60929,25 @@ export interface operations {
             };
             cookie?: never;
         };
-        requestBody?: never;
+        requestBody?: {
+            content: {
+                "application/json": {
+                    [key: string]: unknown;
+                };
+                "application/octet-stream": string;
+            };
+        };
         responses: {
-            /** @description Successful Response */
+            /** @description Response from the requested ChatGPT endpoint */
             200: {
                 headers: {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": unknown;
+                    "application/json": {
+                        [key: string]: unknown;
+                    };
+                    "application/octet-stream": string;
                 };
             };
             /** @description Validation Error */
@@ -60892,15 +60970,25 @@ export interface operations {
             };
             cookie?: never;
         };
-        requestBody?: never;
+        requestBody?: {
+            content: {
+                "application/json": {
+                    [key: string]: unknown;
+                };
+                "application/octet-stream": string;
+            };
+        };
         responses: {
-            /** @description Successful Response */
+            /** @description Response from the requested ChatGPT endpoint */
             200: {
                 headers: {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": unknown;
+                    "application/json": {
+                        [key: string]: unknown;
+                    };
+                    "application/octet-stream": string;
                 };
             };
             /** @description Validation Error */
@@ -60923,15 +61011,25 @@ export interface operations {
             };
             cookie?: never;
         };
-        requestBody?: never;
+        requestBody?: {
+            content: {
+                "application/json": {
+                    [key: string]: unknown;
+                };
+                "application/octet-stream": string;
+            };
+        };
         responses: {
-            /** @description Successful Response */
+            /** @description Response from the requested ChatGPT endpoint */
             200: {
                 headers: {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": unknown;
+                    "application/json": {
+                        [key: string]: unknown;
+                    };
+                    "application/octet-stream": string;
                 };
             };
             /** @description Validation Error */
@@ -60954,15 +61052,25 @@ export interface operations {
             };
             cookie?: never;
         };
-        requestBody?: never;
+        requestBody?: {
+            content: {
+                "application/json": {
+                    [key: string]: unknown;
+                };
+                "application/octet-stream": string;
+            };
+        };
         responses: {
-            /** @description Successful Response */
+            /** @description Response from the requested ChatGPT endpoint */
             200: {
                 headers: {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": unknown;
+                    "application/json": {
+                        [key: string]: unknown;
+                    };
+                    "application/octet-stream": string;
                 };
             };
             /** @description Validation Error */
@@ -60985,15 +61093,25 @@ export interface operations {
             };
             cookie?: never;
         };
-        requestBody?: never;
+        requestBody?: {
+            content: {
+                "application/json": {
+                    [key: string]: unknown;
+                };
+                "application/octet-stream": string;
+            };
+        };
         responses: {
-            /** @description Successful Response */
+            /** @description Response from the requested ChatGPT endpoint */
             200: {
                 headers: {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": unknown;
+                    "application/json": {
+                        [key: string]: unknown;
+                    };
+                    "application/octet-stream": string;
                 };
             };
             /** @description Validation Error */
@@ -61016,15 +61134,25 @@ export interface operations {
             };
             cookie?: never;
         };
-        requestBody?: never;
+        requestBody?: {
+            content: {
+                "application/json": {
+                    [key: string]: unknown;
+                };
+                "application/octet-stream": string;
+            };
+        };
         responses: {
-            /** @description Successful Response */
+            /** @description Response from the requested ChatGPT endpoint */
             200: {
                 headers: {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": unknown;
+                    "application/json": {
+                        [key: string]: unknown;
+                    };
+                    "application/octet-stream": string;
                 };
             };
             /** @description Validation Error */
