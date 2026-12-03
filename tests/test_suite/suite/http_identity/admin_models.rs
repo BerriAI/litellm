@@ -927,6 +927,79 @@ async fn deployment_test_connection_uses_url_policy_for_org_callers() {
     );
 }
 
+/// The legacy `POST /health/test_connection` (an enterprise row) is served by the deployment
+/// test-connection routes, which no license feature controls: a licensed deployment, a community
+/// one and one whose license lapsed get the same answers (design §8.17.2, the row of
+/// `models-and-endpoints` that names no feature).
+#[tokio::test]
+async fn deployment_test_connection_answers_alike_licensed_and_unlicensed() {
+    use crate::support::license_kit::Condition;
+
+    const FEATURES: [&str; 2] = ["scim", "saml_sso"];
+    for case in [None, Some(Condition::Community), Some(Condition::Lapsed)] {
+        let rig = AdminRig::new("models_http_probe_license").await;
+        let c = cast(&rig).await;
+        match case {
+            None => rig.base.grant(&FEATURES).await,
+            Some(condition) => rig.base.condition(condition, &FEATURES).await,
+        }
+        let upstream = HttpFixture::start(None).await.unwrap();
+        let local = format!("http://127.0.0.1:{}/", upstream.port());
+        let draft = |owner: Option<&str>, base_url: &str| {
+            let mut body =
+                json!({"provider": "ollama", "endpoint": {"kind": "url", "base_url": base_url}});
+            if let Some(owner) = owner {
+                body["owner_org_id"] = json!(owner);
+            }
+            body
+        };
+        let draft_uri = "/admin/v1/deployments:test-connection";
+        let refused = post(
+            &rig,
+            &c.org_admin,
+            draft_uri,
+            &draft(Some(&c.org), "http://10.0.0.5:11434"),
+        )
+        .await;
+        assert_eq!(
+            (refused.status, code(&refused.body)),
+            (StatusCode::UNPROCESSABLE_ENTITY, "validation_failed"),
+            "{case:?}"
+        );
+        let allowed = post(&rig, &c.platform, draft_uri, &draft(None, &local)).await;
+        assert_eq!(allowed.status, StatusCode::OK, "{case:?}");
+        assert_eq!(allowed.body["reachable"], json!(true), "{case:?}");
+        assert_eq!(allowed.body["status"], json!(200), "{case:?}");
+
+        let group = post(
+            &rig,
+            &c.platform,
+            "/admin/v1/model-groups",
+            &group_body(None, "global"),
+        )
+        .await;
+        let saved = post(
+            &rig,
+            &c.platform,
+            "/admin/v1/deployments",
+            &deployment_body(&id(&group), &local),
+        )
+        .await;
+        let uri = format!("/admin/v1/deployments/{}/test-connection", id(&saved));
+        for (who, expected) in [
+            (&c.platform, StatusCode::OK),
+            (&c.org_admin, StatusCode::FORBIDDEN),
+            (&c.viewer, StatusCode::FORBIDDEN),
+        ] {
+            assert_eq!(
+                post(&rig, who, &uri, &json!({})).await.status,
+                expected,
+                "{case:?}"
+            );
+        }
+    }
+}
+
 #[tokio::test]
 async fn meta_providers_lists_aliases_without_a_second_adapter_entry() {
     let rig = AdminRig::new("models_http_meta").await;
