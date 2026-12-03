@@ -4,10 +4,13 @@
 //!
 //! Each attempt is read as Python's logger reads it, off the call's `StandardLoggingPayload`,
 //! which the gateway builds from the call's record for the hook, through the fields of
-//! [`logged_fields`]. The logger runs with its default settings, since `admit` leaves a config
-//! that sets any Prometheus setting to Python. Every call the gateway serves is recorded, and
-//! `/metrics` is mounted in both modes, where `admit` leaves the scrape to Python in front of it,
-//! since Python merges every process's files. Accepted differences: Python's registry also holds the client's
+//! [`logged_fields`]. The logger runs with its default settings but
+//! `prometheus_emit_stream_label`, since `admit` leaves a config that sets any other Prometheus
+//! setting to Python. As Python's logger snapshots its label names when it starts, the families
+//! take the `stream` label from the config the process booted with, and each config's flag decides
+//! the value. Every call the gateway serves is recorded, and `/metrics` is mounted in both modes,
+//! where `admit` leaves the scrape to Python in front of it, since Python merges every process's
+//! files. Accepted differences: Python's registry also holds the client's
 //! `process_*`, `python_*` and `platform` collectors, which a Rust process has no counterpart of;
 //! the metrics the proxy records outside the success and failure logs and the proxy failure hook
 //! (budgets, the dynamic limiter's shares, and the fallback counters the router's fallback events
@@ -15,7 +18,7 @@
 //! that asks for OpenMetrics still reads it.
 
 use std::{
-    sync::Arc,
+    sync::{Arc, OnceLock},
     time::{SystemTime, UNIX_EPOCH},
 };
 
@@ -43,11 +46,11 @@ use litellm_callbacks_prometheus::{
     ops::{self, DeploymentFailure, DeploymentState, OpFacts, ProxyFailure},
     store::OVERFLOW_LABEL_VALUE,
 };
-use litellm_config::{Config, Environment, LitellmRole};
+use litellm_config::{Config, Environment, IsTrueFlag, LitellmRole};
 use litellm_env::Lookup;
 use litellm_gateway_auth::Auth;
 use litellm_gateway_auth_core::{Allowlists, Model};
-use litellm_python_compat::truthy::json_truthy;
+use litellm_python_compat::{json::loaded_str, truthy::json_truthy};
 use litellm_router_core::{
     Router,
     registry::{DeploymentFilter, ResolveScope},
@@ -104,30 +107,36 @@ pub struct Metrics {
 }
 
 impl Metrics {
-    /// The logger's families with its default settings, and whether a scrape writes the
-    /// `_created` series, which `environment` decides. With `PROMETHEUS_MULTIPROC_DIR` every
-    /// series is also written to this process's files there, where Python's workers write
-    /// theirs, so `MultiProcessCollector` merges them.
+    /// The logger's families with its default settings and the `stream` label when `config`
+    /// asks for it, and whether a scrape writes the `_created` series, which `environment`
+    /// decides. With `PROMETHEUS_MULTIPROC_DIR` every series is also written to this process's
+    /// files there, where Python's workers write theirs, so `MultiProcessCollector` merges them.
     pub fn new(
         environment: &dyn Lookup,
         variables: &Environment,
+        config: &Config,
     ) -> Result<Arc<Self>, FamiliesError> {
         let files = variables
             .prometheus_multiproc_dir
             .as_ref()
             .map(|directory| Files::new(directory, std::process::id()));
+        let emit_stream_label = settings(config).emit_stream_label;
         let store = default_store(
             SeriesLimits::default(),
             Box::new(SystemClock::default()),
             files,
+            emit_stream_label,
         )?;
         Ok(Arc::new(Self::over(
             store,
             exposition::is_created_written(environment.get(DISABLE_CREATED).as_deref()),
+            emit_stream_label,
         )))
     }
 
-    fn over(store: Store, is_created_written: bool) -> Self {
+    /// With `emit_stream_label` the logger also reads the body at the pre-call hook, for the
+    /// `stream` it sent, which only the body tells apart from a `stream` left out.
+    fn over(store: Store, is_created_written: bool, emit_stream_label: bool) -> Self {
         let reads: Vec<Field> = READS
             .into_iter()
             .chain([Field::StandardLoggingPayload])
@@ -152,18 +161,27 @@ impl Metrics {
                         ]),
                         ..Subscription::on(Hook::PostCallFailure)
                     },
-                ],
-                has_request_state: false,
+                ]
+                .into_iter()
+                .chain(emit_stream_label.then(|| Subscription {
+                    reads: FieldSet::of(&[Field::RequestBody]),
+                    ..Subscription::on(Hook::PreCall)
+                }))
+                .collect(),
+                has_request_state: emit_stream_label,
             },
             is_created_written,
         }
     }
 
-    /// The logger as a callback of a config whose model names `router` recognizes.
-    pub(crate) fn to_registered(self: &Arc<Self>, router: Router) -> Registered {
+    /// The logger as a callback of `config`, whose model names `router` recognizes.
+    pub(crate) fn to_registered(self: &Arc<Self>, router: Router, config: &Config) -> Registered {
         let recording = Recording {
             metrics: self.clone(),
-            is_recognized: Box::new(move |name| is_recognized(&router, name)),
+            configured: Configured {
+                settings: settings(config),
+                is_recognized: Box::new(move |name| is_recognized(&router, name)),
+            },
         };
         Registered::from(Arc::new(recording) as Arc<dyn litellm_callbacks::ErasedCallback>)
     }
@@ -171,7 +189,7 @@ impl Metrics {
     /// Records the attempt `input` ends, read as the logger reads it: what the logging payload
     /// logs of it, and of the deployment and its group what the request's params hold. A failed
     /// call also counts against its deployment, as `set_llm_deployment_failure_metrics` counts it.
-    fn attempt_ended(&self, input: &HookInput, is_recognized: &Recognized) -> HookOutput {
+    fn attempt_ended(&self, input: &HookInput, configured: &Configured) -> HookOutput {
         let Some(payload) = input.fields.raw(Field::StandardLoggingPayload)?.cloned() else {
             return Ok(None);
         };
@@ -182,7 +200,9 @@ impl Metrics {
             fields,
             call: input.call.clone(),
         };
-        let Some((outcome, mut facts)) = AttemptFacts::read(&logged, host_facts(&payload))? else {
+        let Some((outcome, mut facts)) =
+            AttemptFacts::read(&logged, host_facts(&payload, &configured.settings))?
+        else {
             return Ok(None);
         };
         facts.model = Value::from(routed_model(&payload));
@@ -194,7 +214,7 @@ impl Metrics {
             .run(&Attempt { event, facts })
             .map_err(CallbackError::from)?;
         if event == Event::Failure {
-            self.deployment_failed(&payload, is_recognized)?;
+            self.deployment_failed(&payload, configured)?;
         }
         Ok(None)
     }
@@ -205,8 +225,9 @@ impl Metrics {
     fn deployment_failed(
         &self,
         payload: &Value,
-        is_recognized: &Recognized,
+        configured: &Configured,
     ) -> Result<(), CallbackError> {
+        let is_recognized = &configured.is_recognized;
         let metadata = &payload["metadata"];
         let information = &payload["error_information"];
         let model = routed_model(payload);
@@ -282,24 +303,38 @@ impl Metrics {
         ];
         values.extend(names.into_iter().map(str::to_owned).zip(deployment));
         if is_selected {
-            self.record(&OpFacts::DeploymentState(DeploymentState {
-                litellm_model_name: Value::from(model),
-                model_id: model_id.clone(),
-                api_base: payload["api_base"].clone(),
-                api_provider: provider,
-                state: Value::from(1),
-            }))?;
+            self.record(
+                &configured.settings,
+                &OpFacts::DeploymentState(DeploymentState {
+                    litellm_model_name: Value::from(model),
+                    model_id: model_id.clone(),
+                    api_base: payload["api_base"].clone(),
+                    api_provider: provider,
+                    state: Value::from(1),
+                }),
+            )?;
         }
-        self.record(&OpFacts::DeploymentFailure(DeploymentFailure {
-            values: LabelValues::from_enum(&values),
-            has_exception: true,
-        }))
+        self.record(
+            &configured.settings,
+            &OpFacts::DeploymentFailure(DeploymentFailure {
+                values: LabelValues::from_enum(&values),
+                has_exception: true,
+            }),
+        )
     }
 
     /// `async_post_call_failure_hook`: the call the proxy answered with an error is counted as
     /// failed and as a request, labelled with the status it was answered with and the client's
-    /// address and user agent the proxy stamped on the request's metadata.
-    fn post_call_failure(&self, input: &HookInput, is_recognized: &Recognized) -> HookOutput {
+    /// address and user agent the proxy stamped on the request's metadata. With
+    /// `prometheus_emit_stream_label` on it is also labelled with the `stream` the request sent,
+    /// as `str(request_data.get("stream"))` reads it: what the pre-call hook saw in the body, or
+    /// for a call refused before that hook, what the payload's `model_parameters` keep of it.
+    fn post_call_failure(
+        &self,
+        input: &HookInput,
+        configured: &Configured,
+        sent: Option<&SentStream>,
+    ) -> HookOutput {
         let Some(payload) = input.fields.raw(Field::StandardLoggingPayload)? else {
             return Ok(None);
         };
@@ -333,7 +368,7 @@ impl Metrics {
             "team_alias": metadata["user_api_key_team_alias"],
             "org_id": metadata["user_api_key_org_id"],
             "org_alias": metadata["user_api_key_org_alias"],
-            "requested_model": bounded_requested_model_label(&requested, is_recognized),
+            "requested_model": bounded_requested_model_label(&requested, &configured.is_recognized),
             "status_code": status,
             "exception_status": status,
             "exception_class": exception_class(information),
@@ -345,15 +380,25 @@ impl Metrics {
             "user_agent": metadata["user_agent"],
             "model_id": payload["model_id"],
             "api_provider": payload["custom_llm_provider"],
+            "stream": match configured.settings.emit_stream_label {
+                true => Value::from(
+                    sent.and_then(|sent| sent.0.get().cloned())
+                        .unwrap_or_else(|| loaded_str(&payload["model_parameters"]["stream"])),
+                ),
+                false => Value::Null,
+            },
         });
         let values = LabelValues::deserialize(values)
             .map_err(|error| CallbackError::Failed(format!("prometheus proxy_failure: {error}")))?;
-        self.record(&OpFacts::ProxyFailure(ProxyFailure { values }))?;
+        self.record(
+            &configured.settings,
+            &OpFacts::ProxyFailure(ProxyFailure { values }),
+        )?;
         Ok(None)
     }
 
-    fn record(&self, op: &OpFacts) -> Result<(), CallbackError> {
-        ops::record(self.logger.store(), &Settings::default(), op).map_err(|error| {
+    fn record(&self, settings: &Settings, op: &OpFacts) -> Result<(), CallbackError> {
+        ops::record(self.logger.store(), settings, op).map_err(|error| {
             let name: &'static str = op.name().into();
             CallbackError::Failed(format!("prometheus {name}: {}", error.message))
         })
@@ -444,9 +489,9 @@ fn or_empty(value: &Value) -> Value {
     }
 }
 
-/// The deployment labels the logging payload carries, and the logger's clock, which stands in for
-/// an end time the call did not log.
-fn host_facts(payload: &Value) -> HostFacts {
+/// The logger's `settings`, the deployment labels the logging payload carries, and the logger's
+/// clock, which stands in for an end time the call did not log.
+fn host_facts(payload: &Value, settings: &Settings) -> HostFacts {
     let deployment_labels = ["model_group", "model_id", "api_base", "custom_llm_provider"]
         .into_iter()
         .map(|name| {
@@ -457,7 +502,7 @@ fn host_facts(payload: &Value) -> HostFacts {
         })
         .collect();
     HostFacts {
-        settings: litellm_callbacks_prometheus::labels::Settings::default(),
+        settings: settings.clone(),
         deployment_labels,
         now: Some(now()),
     }
@@ -473,33 +518,75 @@ fn now() -> Moment {
     }
 }
 
-/// The logger as one config's callback: the process's metrics, and the config's router, which
-/// says whether a model the client named is labelled with its own name.
-struct Recording {
-    metrics: Arc<Metrics>,
+/// The logger's settings `config` sets: `prometheus_emit_stream_label`, which `admit` refuses where
+/// it reads on here and off in the proxy.
+fn settings(config: &Config) -> Settings {
+    Settings {
+        emit_stream_label: config
+            .litellm_settings
+            .prometheus_emit_stream_label
+            .is_some_and(IsTrueFlag::is_on),
+        ..Settings::default()
+    }
+}
+
+/// The `stream` one request's body sent, as `str()` writes it, once its pre-call hook ran.
+#[derive(Default)]
+struct SentStream(OnceLock<String>);
+
+/// What one config decides of how the logger labels a call: its settings, and whether its router
+/// recognizes a model the client named, which is then labelled with its own name.
+struct Configured {
+    settings: Settings,
     is_recognized: Recognized,
 }
 
+/// The logger as one config's callback: the process's metrics, and what the config decides.
+struct Recording {
+    metrics: Arc<Metrics>,
+    configured: Configured,
+}
+
 impl Callback for Recording {
-    type State = ();
+    type State = SentStream;
 
     fn manifest(&self) -> &Manifest {
         &self.metrics.manifest
     }
 
+    fn request_state(&self) -> Option<SentStream> {
+        self.configured
+            .settings
+            .emit_stream_label
+            .then(SentStream::default)
+    }
+
     fn handle<'a>(
         &'a self,
         input: &'a HookInput,
-        _state: Option<&'a Self::State>,
+        state: Option<&'a SentStream>,
     ) -> BoxFuture<'a, HookOutput> {
         Box::pin(async move {
             match input.hook {
-                Hook::AttemptEnded => self.metrics.attempt_ended(input, &self.is_recognized),
-                Hook::PostCallFailure => self.metrics.post_call_failure(input, &self.is_recognized),
+                Hook::PreCall => pre_call(input, state),
+                Hook::AttemptEnded => self.metrics.attempt_ended(input, &self.configured),
+                Hook::PostCallFailure => {
+                    self.metrics
+                        .post_call_failure(input, &self.configured, state)
+                }
                 _ => Ok(None),
             }
         })
     }
+}
+
+/// Keeps the `stream` the body sends for the proxy failure hook.
+fn pre_call(input: &HookInput, sent: Option<&SentStream>) -> HookOutput {
+    let (Some(sent), Some(body)) = (sent, input.fields.raw(Field::RequestBody)?) else {
+        return Ok(None);
+    };
+    let _ = sent.0.set(loaded_str(&body["stream"]));
+    Ok(None)
 }
 
 /// `/metrics` as the proxy mounts it, behind `PrometheusAuthMiddleware`, which authenticates every
@@ -613,18 +700,26 @@ mod tests {
 
     use super::*;
 
-    fn every_model() -> Recognized {
-        Box::new(|_| true)
+    fn every_model() -> Configured {
+        Configured {
+            settings: Settings::default(),
+            is_recognized: Box::new(|_| true),
+        }
     }
 
     fn metrics() -> Metrics {
+        stream_metrics(false)
+    }
+
+    fn stream_metrics(emit_stream_label: bool) -> Metrics {
         let store = default_store(
             SeriesLimits::default(),
             Box::new(ManualClock::default()),
             None,
+            emit_stream_label,
         )
         .unwrap_or_else(|error| panic!("{error}"));
-        Metrics::over(store, false)
+        Metrics::over(store, false, emit_stream_label)
     }
 
     /// The payload document of a call the master key made, as the gateway builds it.
@@ -853,8 +948,11 @@ mod tests {
         payload["model"] = json!("claude");
         let mut input = ended("failure", Vec::new());
         input.fields.insert(Field::StandardLoggingPayload, payload);
-        let is_recognized: Recognized = Box::new(move |_| known);
-        let _ = metrics.attempt_ended(&input, &is_recognized);
+        let configured = Configured {
+            settings: Settings::default(),
+            is_recognized: Box::new(move |_| known),
+        };
+        let _ = metrics.attempt_ended(&input, &configured);
         let text = metrics.scrape(Vec::new());
         let failures = sample(&text, "litellm_deployment_failure_responses_total");
         assert!(failures[0].contains(requested), "{text}");
@@ -889,7 +987,7 @@ mod tests {
             fields,
             call: Some(CallFacts::default()),
         };
-        let ran = metrics.post_call_failure(&input, &every_model());
+        let ran = metrics.post_call_failure(&input, &every_model(), None);
         assert!(matches!(ran, Ok(None)), "{ran:?}");
         let text = metrics.scrape(Vec::new());
         let failed = sample(&text, "litellm_proxy_failed_requests_metric_total");
