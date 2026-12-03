@@ -46,7 +46,9 @@ def _stream(parts: Iterable[Mapping[str, object]], first_index: int = 0) -> tupl
     )
 
 
-def _call(name: str | None = None, *partial_args: Mapping[str, object], will_continue: bool = True) -> dict:
+def _call(
+    name: str | None = None, *partial_args: Mapping[str, object], will_continue: bool = True
+) -> dict[str, object]:
     return {
         "functionCall": {
             **({} if name is None else {"name": name}),
@@ -56,7 +58,7 @@ def _call(name: str | None = None, *partial_args: Mapping[str, object], will_con
     }
 
 
-def _text(path: str, value: str, will_continue: bool = False) -> dict:
+def _text(path: str, value: str, will_continue: bool = False) -> dict[str, object]:
     return {"jsonPath": path, "stringValue": value, **({"willContinue": True} if will_continue else {})}
 
 
@@ -112,7 +114,7 @@ def test_arguments_arrive_before_the_call_ends():
         ),
     ],
 )
-def test_name_and_first_partial_args_in_one_part(parts: list[dict]):
+def test_name_and_first_partial_args_in_one_part(parts: list[dict[str, object]]):
     calls: Final = _stream(parts)
 
     assert [(c.headers[0].name, c.arguments) for c in calls] == [("get_weather", '{"place": {"city": "Oslo"}}')]
@@ -195,7 +197,7 @@ def test_string_pieces_are_escaped_independently_and_join_to_the_original_text()
         pytest.param([_call("list_files", will_continue=False)], id="name-without-will-continue"),
     ],
 )
-def test_call_without_arguments_streams_an_empty_object(parts: list[dict]):
+def test_call_without_arguments_streams_an_empty_object(parts: list[dict[str, object]]):
     calls: Final = _stream(parts)
 
     assert [(c.headers[0].name, c.arguments) for c in calls] == [("list_files", "{}")]
@@ -333,7 +335,7 @@ def test_new_name_while_a_call_is_open_closes_that_call_first():
     ],
 )
 def test_entries_that_cannot_be_appended_are_dropped_with_a_warning_and_the_call_stays_valid_json(
-    entries: list[dict], expected: dict, caplog: pytest.LogCaptureFixture
+    entries: list[dict[str, object]], expected: dict[str, object], caplog: pytest.LogCaptureFixture
 ):
     with caplog.at_level(logging.WARNING, logger=verbose_logger.name):
         calls: Final = _stream([_call("f"), *(_call(None, entry) for entry in entries), END])
@@ -350,7 +352,9 @@ def test_entries_that_cannot_be_appended_are_dropped_with_a_warning_and_the_call
         pytest.param([{"jsonPath": "$.rows[0]{}"}, {"jsonPath": "$.rows[1]{}"}], '{"rows": [{}, {}]}', id="in-array"),
     ],
 )
-def test_value_less_path_ending_in_brackets_or_braces_writes_an_empty_container(entries: list[dict], arguments: str):
+def test_value_less_path_ending_in_brackets_or_braces_writes_an_empty_container(
+    entries: list[dict[str, object]], arguments: str
+):
     calls: Final = _stream([_call("create_event"), _call(None, *entries), END])
 
     assert calls[0].arguments == arguments
@@ -435,7 +439,7 @@ def _path(segments: tuple[str | int, ...]) -> str:
     )
 
 
-def _leaf_entries(path: str, leaf: JsonLeaf, cuts: list[int]) -> Iterable[dict]:
+def _leaf_entries(path: str, leaf: JsonLeaf, cuts: list[int]) -> Iterable[dict[str, object]]:
     if isinstance(leaf, str):
         bounds: Final = sorted({0, len(leaf), *(cut % (len(leaf) + 1) for cut in cuts)})
         yield from (_text(path, leaf[start:end], True) for start, end in zip(bounds, bounds[1:]))
@@ -448,7 +452,9 @@ def _leaf_entries(path: str, leaf: JsonLeaf, cuts: list[int]) -> Iterable[dict]:
         yield {"jsonPath": path, "numberValue": leaf}
 
 
-def _entries(value: JsonValue, segments: tuple[str | int, ...], cuts: list[int], end_markers: bool) -> Iterable[dict]:
+def _entries(
+    value: JsonValue, segments: tuple[str | int, ...], cuts: list[int], end_markers: bool
+) -> Iterable[dict[str, object]]:
     if not isinstance(value, dict | list):
         yield from _leaf_entries(_path(segments), value, cuts)
         return
@@ -466,7 +472,7 @@ def _entries(value: JsonValue, segments: tuple[str | int, ...], cuts: list[int],
     end_markers=st.booleans(),
 )
 def test_any_argument_object_streams_to_the_same_text_as_the_whole_call(
-    arguments: dict, cuts: list[int], end_markers: bool
+    arguments: dict[str, JsonValue], cuts: list[int], end_markers: bool
 ):
     parts: Final = [_call("f"), *(_call(None, entry) for entry in _entries(arguments, (), cuts, end_markers)), END]
 
