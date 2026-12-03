@@ -1798,6 +1798,19 @@ pub struct DueSession {
     pub event: litellm_domain::sandbox::session::SessionEvent,
 }
 
+/// How many harness sessions are in each state, for the scrape-time gauge.
+pub trait HarnessSessionStats: Send + Sync {
+    /// Every state with at least one session, with its count.
+    fn state_counts(
+        &self,
+    ) -> impl Future<
+        Output = Result<
+            Vec<(litellm_domain::sandbox::session::HarnessSessionState, u64)>,
+            HarnessRepoError,
+        >,
+    > + Send;
+}
+
 /// Harness sessions and their callback keys. A session and the key it runs under are written in
 /// one transaction, and a session that ends revokes its key in the transaction that ends it.
 pub trait HarnessSessionRepo: Send + Sync {

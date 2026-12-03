@@ -836,3 +836,41 @@ mod sampling {
         .await;
     }
 }
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn subcalls_are_counted_by_the_origin_of_their_usage_and_how_they_ended() {
+    bounded(async {
+        let rig = stocked("subcall_metric", Setup::default()).await;
+        let parent = parent_of(&rig, UsageOrigin::Judge).await;
+        runner(&rig)
+            .chat(&parent, request("chat"), opts())
+            .await
+            .unwrap();
+        *rig.stub.fail.lock().unwrap() = Some(server_failure());
+        let failed = runner(&rig).chat(&parent, request("chat"), opts()).await;
+        assert!(
+            matches!(failed, Err(SubCallError::Upstream(_))),
+            "{failed:?}"
+        );
+
+        let text = rig.metrics.render();
+        for outcome in ["ok", "upstream"] {
+            assert!(
+                text.contains(&format!(
+                    r#"litellm_subcall_total{{origin="judge",outcome="{outcome}"}} 1"#
+                )),
+                "{outcome}: {text}"
+            );
+        }
+        assert_eq!(
+            text.lines()
+                .filter(|line| line.starts_with("litellm_subcall_total{"))
+                .count(),
+            2,
+            "the parent request is not a subcall: {text}"
+        );
+        rig.close().await;
+    })
+    .await;
+}

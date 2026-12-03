@@ -20,6 +20,7 @@ use litellm_ports::provider::{
     Call, ClientHeaders, DeploymentView, Protocol, ProviderId, ProviderPorts, ResolvedCredentials,
     UnaryResult, UpstreamError, upstream_model_of,
 };
+use litellm_ports::telemetry::SubCallOutcome;
 use litellm_protocol::{chat, embeddings, ocr, rerank};
 use serde_json::{Value, json};
 use tokio::sync::oneshot;
@@ -222,7 +223,21 @@ impl<A: ApiAuthentication + 'static> SubCallRunner<A> {
         Ok(opts.timeout.min(left))
     }
 
+    /// Runs the call and counts how it ended under the origin of its usage.
     async fn run<E: crate::inference::CallEndpoint>(
+        &self,
+        parent: &SubCallParent,
+        request: E::Req,
+        opts: SubCallOpts,
+    ) -> Result<CallResponse<E>, SubCallError> {
+        let result = self.dispatch::<E>(parent, request, opts).await;
+        self.services
+            .service_metrics
+            .subcall(parent.origin, outcome_of(&result));
+        result
+    }
+
+    async fn dispatch<E: crate::inference::CallEndpoint>(
         &self,
         parent: &SubCallParent,
         request: E::Req,
@@ -327,6 +342,18 @@ impl<A: ApiAuthentication + 'static> SubCallRunner<A> {
                 .collect::<Vec<_>>()
                 .join("\n\n"),
         })
+    }
+}
+
+/// The metric outcome of a subcall result.
+fn outcome_of<T>(result: &Result<T, SubCallError>) -> SubCallOutcome {
+    match result {
+        Ok(_) => SubCallOutcome::Ok,
+        Err(SubCallError::BudgetDenied(_)) => SubCallOutcome::Denied,
+        Err(SubCallError::Timeout) => SubCallOutcome::Timeout,
+        Err(SubCallError::Upstream(_)) => SubCallOutcome::Upstream,
+        Err(SubCallError::Cancelled) => SubCallOutcome::Cancelled,
+        Err(SubCallError::Internal(_)) => SubCallOutcome::Failed,
     }
 }
 
