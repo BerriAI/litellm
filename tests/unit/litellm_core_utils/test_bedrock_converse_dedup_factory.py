@@ -578,3 +578,110 @@ async def test_bedrock_converse_content_ordering_sync_async_parity():
         messages, MODEL, PROVIDER
     )
     assert sync_result == async_result
+
+
+_CLAUDE_MODEL = "us.anthropic.claude-opus-5-5"
+
+
+def _thinking(text: str) -> dict:
+    return {"type": "thinking", "thinking": text, "signature": f"sig-{text}"}
+
+
+def _tool_call(call_id: str) -> dict:
+    return {"id": call_id, "type": "function", "function": {"name": "get_weather", "arguments": '{"city": "c1"}'}}
+
+
+def _assistant(thinking: str, content: str | None, call_id: str | None) -> dict:
+    return {
+        "role": "assistant",
+        "content": content,
+        "thinking_blocks": [_thinking(thinking)],
+        **({"tool_calls": [_tool_call(call_id)]} if call_id else {}),
+    }
+
+
+def _block_label(block: dict) -> str:
+    if "reasoningContent" in block:
+        return block["reasoningContent"]["reasoningText"]["text"]
+    if "toolUse" in block:
+        return block["toolUse"]["toolUseId"]
+    return block["text"]
+
+
+_INTERLEAVED_ASSISTANT_TURNS = pytest.mark.parametrize(
+    ("assistant_turns", "expected_order"),
+    [
+        (
+            [_assistant("t1", None, "tooluse_1"), _assistant("t2", None, "tooluse_2")],
+            ["t1", "tooluse_1", "t2", "tooluse_2"],
+        ),
+        (
+            [_assistant("t1", "a1", "tooluse_1"), _assistant("t2", "a2", None)],
+            ["t1", "a1", "tooluse_1", "t2", "a2"],
+        ),
+        (
+            [_assistant("t1", "a1", None), _assistant("t2", "a2", None)],
+            ["t1", "a1", "t2", "a2"],
+        ),
+    ],
+    ids=["thinking_between_tool_calls", "text_and_tool_call_between_runs", "text_between_runs"],
+)
+
+
+def _interleaved_messages(assistant_turns: list[dict]) -> list[dict]:
+    call_ids = [call["id"] for turn in assistant_turns for call in turn.get("tool_calls", [])]
+    return [
+        {"role": "user", "content": "q1"},
+        *assistant_turns,
+        *({"role": "tool", "tool_call_id": call_id, "content": "ok"} for call_id in call_ids),
+        {"role": "user", "content": "q2"},
+    ]
+
+
+def _assistant_order(converse_messages: list) -> list[list[str]]:
+    return [
+        [_block_label(block) for block in message["content"]]
+        for message in converse_messages
+        if message["role"] == "assistant"
+    ]
+
+
+@_INTERLEAVED_ASSISTANT_TURNS
+def test_bedrock_converse_merges_interleaved_assistant_turns_in_their_original_order_sync(
+    assistant_turns: list[dict], expected_order: list[str]
+) -> None:
+    result = _bedrock_converse_messages_pt(_interleaved_messages(assistant_turns), _CLAUDE_MODEL, PROVIDER)
+
+    assert _assistant_order(result) == [expected_order]
+
+
+@_INTERLEAVED_ASSISTANT_TURNS
+@pytest.mark.asyncio
+async def test_bedrock_converse_merges_interleaved_assistant_turns_in_their_original_order_async(
+    assistant_turns: list[dict], expected_order: list[str]
+) -> None:
+    result = await BedrockConverseMessagesProcessor._bedrock_converse_messages_pt_async(
+        _interleaved_messages(assistant_turns), _CLAUDE_MODEL, PROVIDER
+    )
+
+    assert _assistant_order(result) == [expected_order]
+
+
+def test_sort_bedrock_assistant_content_blocks_keeps_a_later_thinking_run_after_the_tool_call_before_it():
+    blocks = [
+        {"toolUse": {"toolUseId": "tooluse_0", "name": "fn_a", "input": {}}},
+        {"reasoningContent": {"reasoningText": {"text": "t1"}}},
+        {"text": "a1"},
+        {"reasoningContent": {"reasoningText": {"text": "t2"}}},
+        {"toolUse": {"toolUseId": "tooluse_1", "name": "fn_a", "input": {}}},
+        {"text": "a2"},
+    ]
+
+    assert [_block_label(block) for block in _sort_bedrock_assistant_content_blocks(blocks)] == [
+        "t1",
+        "a1",
+        "tooluse_0",
+        "t2",
+        "a2",
+        "tooluse_1",
+    ]
