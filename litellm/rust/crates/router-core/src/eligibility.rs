@@ -1,7 +1,7 @@
 //! Which deployments may serve a request's endpoint: a port of
 //! `litellm/router_utils/endpoint_eligibility.py`. A deployment that sets
-//! `enforce_supported_endpoints` and lists none of the chat-shaped endpoints serves none of them;
-//! the host names the endpoint for the calls `endpoint_selection` wraps.
+//! `enforce_supported_endpoints` and lists none of the chat-shaped endpoints serves none of them,
+//! and neither does a decisions model that declares no endpoints; the host names the endpoint for the calls `endpoint_selection` wraps.
 
 use std::{collections::BTreeSet, sync::Arc};
 
@@ -59,10 +59,17 @@ fn enforced_endpoints(model_info: &Map<String, Value>) -> Option<Vec<String>> {
     }
 }
 
+/// The endpoints a decisions model serves when it declares none of its own.
+const DECISIONS_ENDPOINTS: [&str; 2] = ["/v1/decisions", "/v1/systemone"];
+
 /// `non_chat_endpoints`: what a deployment serves when it serves no chat-shaped endpoint, else
 /// `None`.
 fn non_chat_endpoints(deployment: &Deployment) -> Option<BTreeSet<String>> {
-    let declared = enforced_endpoints(&deployment.model_info.raw)?;
+    let declared = enforced_endpoints(&deployment.model_info.raw).or_else(|| {
+        deployment
+            .is_decisions_model()
+            .then(|| DECISIONS_ENDPOINTS.map(str::to_owned).to_vec())
+    })?;
     let chat = declared
         .iter()
         .any(|endpoint| CHAT_ENDPOINTS.contains(&endpoint_path(endpoint).as_str()));
@@ -190,6 +197,33 @@ mod tests {
         let declared = deployment("declared", info);
         let eligible = eligible_deployments("g", chat(), vec![declared, open]).unwrap();
         assert_eq!(eligible.len(), if kept { 2 } else { 1 });
+    }
+
+    #[rstest]
+    #[case::decisions(json!({"mode": "decisions"}), false)]
+    #[case::evaluation(json!({"mode": "evaluation"}), false)]
+    #[case::chat(json!({"mode": "chat"}), true)]
+    #[case::an_explicit_chat_declaration_wins(
+        json!({"mode": "decisions", "enforce_supported_endpoints": true, "supported_endpoints": ["/v1/chat/completions"]}),
+        true
+    )]
+    fn a_decisions_model_serves_no_chat_endpoint(#[case] info: Value, #[case] kept: bool) {
+        let open = deployment("open", json!({}));
+        let declared = deployment("declared", info);
+        let eligible = eligible_deployments("g", chat(), vec![declared, open]).unwrap();
+        assert_eq!(eligible.len(), if kept { 2 } else { 1 });
+    }
+
+    #[test]
+    fn a_decisions_only_group_refuses_chat_naming_its_endpoints() {
+        let declared = deployment("d", json!({"mode": "decisions"}));
+        let refused = eligible_deployments("g", chat(), vec![declared]);
+        assert!(matches!(
+            refused,
+            Err(Error::EndpointNotSupported { message, .. })
+                if message == "/v1/chat/completions is not supported by model=g. \
+                    Supported endpoints: /v1/decisions, /v1/systemone"
+        ));
     }
 
     #[test]

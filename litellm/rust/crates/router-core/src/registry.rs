@@ -280,6 +280,14 @@ impl Deployment {
         self.model_info.raw.get("mode").and_then(Value::as_str) == Some("batch")
     }
 
+    /// `is_decisions_model_mode`: declared `model_info.mode` of `decisions` or `evaluation`.
+    pub(crate) fn is_decisions_model(&self) -> bool {
+        matches!(
+            self.model_info.raw.get("mode").and_then(Value::as_str),
+            Some("decisions" | "evaluation")
+        )
+    }
+
     fn is_azure(&self) -> bool {
         let provider = self.params.custom_llm_provider.as_deref().or_else(|| {
             self.params
