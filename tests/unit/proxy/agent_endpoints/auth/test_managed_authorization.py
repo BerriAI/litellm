@@ -547,7 +547,7 @@ async def test_admitted_managed_actor_requires_fresh_policy_so_revocations_bind_
     assert "authenticated_by_custom_auth" not in auth.model_dump()
     await admit_managed_actor(auth, AgentIdentityStore.from_client(database))
     assert auth.requires_fresh_policy is True
-    assert auth.requires_delegated_budget_reservation is False
+    assert auth.is_delegated is False
 
 
 async def test_jwt_delegation_verification_is_consumed_once_and_cannot_be_supplied_by_a_caller(

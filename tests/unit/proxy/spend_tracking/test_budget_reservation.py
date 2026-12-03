@@ -51,7 +51,7 @@ from litellm.proxy.spend_tracking.input_tokens import count_input_tokens_for_mod
 from litellm.proxy.utils import ProxyLogging
 from litellm.redis.stores.auth_cache import AuthObject
 from litellm.redis.stores.connection import connect
-from litellm.redis.stores.spend_counters import SpendCounterStore, user_window_counter
+from litellm.redis.stores.spend_counters import SpendCounterStore, user_counter, user_window_counter
 from litellm.router import Router
 from litellm.types.proxy.auth.customer_hierarchy import CustomerHierarchyAuth, CustomerScopeAuth
 from litellm.types.router import Deployment, LiteLLM_Params, ModelInfo
@@ -260,18 +260,24 @@ async def test_subscription_hold_uses_consumed_credential_and_prepared_model(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("team, apply, expected", [(False, False, 2), (True, False, 0), (True, True, 2)])
+@pytest.mark.parametrize(
+    "team, apply, delegated, expected",
+    [(False, False, False, 3), (True, False, False, 0), (True, True, False, 3), (True, False, True, 3)],
+)
 async def test_user_reservation_includes_each_window_only_when_user_budget_applies(
-    team: bool, apply: bool, expected: int
+    team: bool, apply: bool, delegated: bool, expected: int
 ) -> None:
     cache: Final = UserApiKeyCache()
+    token: Final = UserAPIKeyAuth()
+    token.is_delegated = delegated
     counters: Final = await _get_budget_counters(
         request_body={},
-        valid_token=UserAPIKeyAuth(),
+        valid_token=token,
         team_object=LiteLLM_TeamTable(team_id="t") if team else None,
         user_object=LiteLLM_UserTable.model_validate(
             {
                 "user_id": "u",
+                "max_budget": 150.0,
                 "budget_limits": [
                     {"budget_duration": "1h", "max_budget": 5.0, "reset_at": "2026-08-01T01:00:00Z"},
                     {"budget_duration": "30d", "max_budget": 100.0, "reset_at": "2026-08-31T00:00:00Z"},
@@ -285,7 +291,7 @@ async def test_user_reservation_includes_each_window_only_when_user_budget_appli
     )
     assert len(counters) == expected
     assert {counter.counter_key for counter in counters} == (
-        {user_window_counter("u", "1h"), user_window_counter("u", "30d")} if expected else set()
+        {user_counter("u"), user_window_counter("u", "1h"), user_window_counter("u", "30d")} if expected else set()
     )
 
 
@@ -346,10 +352,10 @@ async def _reserve(route: str) -> dict | None:
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("outcome", ["no estimate", "failed hold", "held"])
+@pytest.mark.parametrize("outcome", ["no estimate", "failed hold", "held", "model listing"])
 async def test_shared_delegated_reservation_is_required(outcome: str, monkeypatch: pytest.MonkeyPatch) -> None:
     auth: Final = _budgeted_token()
-    auth.requires_delegated_budget_reservation = True
+    auth.is_delegated = True
     reservation: Final = {"reserved_cost": 1.0}
     hold: Final = AsyncMock(return_value=reservation if outcome == "held" else None)
     monkeypatch.setattr(budget_reservation, "_native_budget_plan", hold)
@@ -358,7 +364,7 @@ async def test_shared_delegated_reservation_is_required(outcome: str, monkeypatc
     async def reserve() -> None:
         await reserve_budget_after_common_checks(
             request_data={"model": model, "messages": ANTHROPIC_MESSAGES, "max_tokens": 2},
-            route="/chat/completions",
+            route="/v1/models" if outcome == "model listing" else "/chat/completions",
             llm_router=None,
             user_api_key_auth_obj=auth,
             team_object=None,
@@ -374,12 +380,15 @@ async def test_shared_delegated_reservation_is_required(outcome: str, monkeypatc
         await reserve()
         await reserve()
         assert auth.budget_reservation is reservation
+    elif outcome == "model listing":
+        await reserve()
+        assert auth.budget_reservation is None
     else:
         with pytest.raises(HTTPException) as unavailable:
             await reserve()
         assert unavailable.value.status_code == 503
         assert auth.budget_reservation is None
-    assert hold.await_count == (0 if outcome == "no estimate" else 1)
+    assert hold.await_count == (0 if outcome in {"model listing", "no estimate"} else 1)
 
 
 ANTHROPIC_MESSAGES: Final = [{"role": "user", "content": "hello!!!"}]

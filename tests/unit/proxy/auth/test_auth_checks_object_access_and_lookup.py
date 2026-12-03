@@ -529,7 +529,7 @@ async def test_only_delegated_team_requests_intersect_user_models(
     monkeypatch.setattr(proxy_server, "prisma_client", MagicMock())
     monkeypatch.setattr(proxy_server, "user_api_key_cache", cache)
     token = UserAPIKeyAuth(user_id="user", team_id="selected-team", user_role=LitellmUserRoles.INTERNAL_USER)
-    token.requires_delegated_model_scope = delegated
+    token.is_delegated = delegated
     request = Request({"type": "http", "method": "POST", "path": "/v1/chat/completions", "headers": []})
 
     check = common_checks(
@@ -552,6 +552,34 @@ async def test_only_delegated_team_requests_intersect_user_models(
         with pytest.raises(ModelAccessDeniedProxyException) as error:
             await check
         assert error.value.code == "403"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("delegated", [False, True])
+async def test_delegated_model_scope_does_not_inherit_stored_admin_role(delegated: bool) -> None:
+    user = LiteLLM_UserTable(user_id="admin", user_role=LitellmUserRoles.PROXY_ADMIN)
+    token = UserAPIKeyAuth(user_id=user.user_id, user_role=LitellmUserRoles.INTERNAL_USER)
+    token.is_delegated = delegated
+    request = Request({"type": "http", "method": "POST", "path": "/organization/new", "headers": []})
+    check = common_checks(
+        request_body={},
+        team_object=None,
+        user_object=user,
+        end_user_object=None,
+        global_proxy_spend=None,
+        general_settings={},
+        route="/organization/new",
+        llm_router=None,
+        proxy_logging_obj=ProxyLogging(user_api_key_cache=None),
+        valid_token=token,
+        request=request,
+        skip_budget_checks=True,
+    )
+    if delegated:
+        with pytest.raises(ProxyException, match="Only proxy admins can create new organizations"):
+            await check
+    else:
+        assert await check is True
 
 
 @pytest.mark.asyncio

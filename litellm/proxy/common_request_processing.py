@@ -4334,7 +4334,9 @@ class ProxyBaseLLMRequestProcessing:
             ### ROUTE THE REQUEST ###
             # Do not change this - it should be a constant time fetch - ALWAYS
             llm_call: Final = (
-                dispatch_connected_model(request, _REQUEST_FIELDS.validate_python(self.data), route_type, llm_router)
+                dispatch_connected_model(
+                    request, _REQUEST_FIELDS.validate_python(self.data), route_type, llm_router, user_api_key_dict
+                )
                 if connected_resource_decision(request) is not None
                 else await route_request(
                     data=self.data,

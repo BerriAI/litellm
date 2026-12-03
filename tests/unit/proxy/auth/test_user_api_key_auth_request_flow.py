@@ -8887,7 +8887,7 @@ class TestCheckTeamMemberModelBudgetWithFallback:
         caps = {"gpt-4o": {"max_budget": 0.0, "budget_duration": "1d"}}
         token = UserAPIKeyAuth(user_id="user", team_id="team-1", team_member_model_max_budget=caps)
         token.requires_fresh_policy = True
-        token.requires_delegated_budget_reservation = True
+        token.is_delegated = True
         limiter = PROXY_VirtualKeyModelMaxBudgetLimiter(dual_cache=DualCache())
         router = self._router(fallbacks=[{"gpt-4o": ["gpt-4o-mini"]}])
         request_data = {"model": "gpt-4o"}
@@ -8947,7 +8947,7 @@ class TestCheckTeamMemberModelBudgetWithFallback:
         else:
             token.requires_fresh_policy = True
         assert token.requires_fresh_policy
-        assert not token.requires_delegated_budget_reservation
+        assert not token.is_delegated
         limiter, _ = await _real_model_budget_limiter(member_spend={"gpt-4o": 10.0, "gpt-4o-mini": 1.0})
         request_data = {"model": "gpt-4o"}
         call = _check_team_member_model_budget_with_fallback(

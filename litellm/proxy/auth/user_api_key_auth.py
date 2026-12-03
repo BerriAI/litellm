@@ -1188,12 +1188,9 @@ async def _check_team_member_model_budget_for_model(
             strict=strict,
         )
     except litellm.BudgetExceededError:
-        if (
-            valid_token.requires_delegated_budget_reservation
-            or request_data.get("model") != model_name
-            or llm_router is None
-            or fallbacks_disabled(request_data)
-        ):
+        if valid_token.is_delegated or llm_router is None:
+            raise
+        if request_data.get("model") != model_name or fallbacks_disabled(request_data):
             raise
         fallback_succeeded: Final = await _try_team_member_model_budget_fallback(
             user_id=user_id,
@@ -3132,7 +3129,9 @@ async def run_centralized_common_checks(
     # username/password login) keeps the row's personal budget (max_budget,
     # and user_email for budget alerts) so common_checks enforces it; every
     # other field keeps its default.
-    if user_api_key_auth_obj.user_role == LitellmUserRoles.PROXY_ADMIN:
+    if user_api_key_auth_obj.is_delegated:
+        user_api_key_auth_obj.user_role = LitellmUserRoles.INTERNAL_USER
+    elif user_api_key_auth_obj.user_role == LitellmUserRoles.PROXY_ADMIN:
         budget_row: Final = (
             user_object
             if isinstance(user_object, LiteLLM_UserTable) and user_api_key_auth_obj.user_id != litellm_proxy_admin_name
@@ -3445,12 +3444,14 @@ async def reserve_budget_after_common_checks(
     request: Request | None = None,
     connected_policy: "ConnectedModelPolicy | None" = None,
 ) -> None:
-    delegated_hold: Final = user_api_key_auth_obj.requires_delegated_budget_reservation
-    if not delegated_hold:
+    delegated: Final = user_api_key_auth_obj.is_delegated
+    if not delegated:
         user_api_key_auth_obj.budget_reservation = None
     should_reserve: Final = (
-        user_api_key_auth_obj.budget_reservation is None
-        if delegated_hold
+        RouteChecks.runs_inference_checks(route)
+        and not RouteChecks.is_unbilled_route(route)
+        and user_api_key_auth_obj.budget_reservation is None
+        if delegated
         else not skip_budget_checks and general_settings.get("disable_budget_reservation") is not True
     )
     if should_reserve:

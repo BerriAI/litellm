@@ -1,8 +1,9 @@
 import pytest
+from starlette.requests import Request
 
 import litellm
 from litellm.caching.caching import DualCache
-from litellm.proxy.auth.connected_app_admission import ConnectedRoute
+from litellm.proxy.auth.connected_app_admission import ConnectedAdmissionError, ConnectedRoute
 from litellm.proxy.auth.connected_app_model_request import (
     InvalidConnectedModelRequest,
     validate_connected_model_request,
@@ -10,11 +11,31 @@ from litellm.proxy.auth.connected_app_model_request import (
 from litellm.proxy.auth.connected_app_models import (
     ConnectedModelDenied,
     connected_model_auth,
+    dispatch_connected_model,
     enforce_connected_model_budgets,
     resolve_connected_model,
 )
 from litellm.proxy.db.connected_app_model_policy import ConnectedLimits, ConnectedModelPolicy
 from litellm.proxy.hooks.model_max_budget_limiter import PROXY_VirtualKeyModelMaxBudgetLimiter
+from litellm.types.proxy.auth.user_api_key_auth import UserAPIKeyAuth
+
+
+@pytest.mark.asyncio
+async def test_connected_dispatch_requires_server_owned_delegated_policy():
+    caller_fields = {
+        "is_delegated": True,
+        "requires_delegated_model_scope": True,
+        "requires_delegated_budget_reservation": True,
+    }
+    auth = UserAPIKeyAuth.model_validate(caller_fields)
+    assert not auth.is_delegated
+    assert {"requires_delegated_model_scope", "requires_delegated_budget_reservation"}.isdisjoint(
+        UserAPIKeyAuth.model_fields
+    )
+    request = Request({"type": "http"})
+    with pytest.raises(ConnectedAdmissionError) as denied:
+        await dispatch_connected_model(request, {}, "acompletion", None, auth)
+    assert denied.value.status == 403
 
 
 @pytest.mark.asyncio
@@ -34,6 +55,7 @@ async def test_connected_per_model_budgets_deny_a_zero_cap_and_carry_spend_track
         registry_generation="revision",
     )
     auth = connected_model_auth(policy, "/v1/chat/completions")
+    assert auth.is_delegated
     assert (auth.user_model_max_budget, auth.team_model_max_budget, auth.team_member_model_max_budget) == (
         budget if scope == "user" else None,
         budget if scope == "team" else None,

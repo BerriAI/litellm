@@ -125,7 +125,7 @@ def connected_model_auth(policy: "ConnectedModelPolicy", route: str) -> UserAPIK
     team_metadata: Final = team.metadata if team else None
     if team_metadata and team_metadata.get("model_config"):
         raise ConnectedAppPolicyUnavailable("Team credential overrides are not supported for connected models")
-    return UserAPIKeyAuth(
+    auth: Final = UserAPIKeyAuth(
         user_id=policy.user_id,
         user_role=LitellmUserRoles.INTERNAL_USER,
         team_id=policy.team_id,
@@ -161,6 +161,8 @@ def connected_model_auth(policy: "ConnectedModelPolicy", route: str) -> UserAPIK
         organization_rpm_limit=org.rpm_limit if org else None,
         organization_tpm_limit=org.tpm_limit if org else None,
     )
+    auth.is_delegated = True
+    return auth
 
 
 async def enforce_connected_model_budgets(
@@ -240,7 +242,6 @@ async def _authenticate_connected_model(request: Request, custom_header: str | N
         raise ConnectedAppPolicyUnavailable("Missing connected model policy")
     router: Final = require_connected_router(decision, proxy.llm_router)
     auth: Final = connected_model_auth(policy, route.value[1])
-    auth.requires_delegated_budget_reservation = True
     if route is ConnectedRoute.MODELS:
         return auth
     try:
@@ -310,8 +311,14 @@ async def verify_connected_model_dispatch(request: Request, router: litellm.Rout
 
 
 async def dispatch_connected_model(
-    request: Request, data: Mapping[str, object], route_type: "RouteType", router: litellm.Router | None
+    request: Request,
+    data: Mapping[str, object],
+    route_type: "RouteType",
+    router: litellm.Router | None,
+    auth: UserAPIKeyAuth,
 ) -> object:
+    if not auth.is_delegated:
+        raise ConnectedAdmissionError("gateway_permission_denied", 403)
     active_router: Final = await verify_connected_model_dispatch(request, router)
     decision: Final[ConnectedDecision] = request.state.connected_app_decision
     if decision.model_policy is None:

@@ -1357,6 +1357,13 @@ async def common_checks(
     from litellm.proxy.litellm_pre_call_utils import LiteLLMProxyRequestSetup, metadata_variable_name_for_request
     from litellm.proxy.proxy_server import prisma_client, user_api_key_cache
 
+    delegated_model_scope: Final = valid_token is not None and valid_token.is_delegated
+    role_user: Final = (
+        user_object.model_copy(update={"user_role": LitellmUserRoles.INTERNAL_USER, "organization_memberships": None})
+        if delegated_model_scope and user_object is not None
+        else user_object
+    )
+
     _model: Final[str | list[str] | None] = get_model_from_request(
         request_data=request_body,
         route=route,
@@ -1625,35 +1632,26 @@ async def common_checks(
         proxy_logging_obj=proxy_logging_obj,
     )
 
-    if (
-        _model
-        and team_object is not None
-        and user_object is not None
-        and valid_token is not None
-        and valid_token.requires_delegated_model_scope
-    ):
-        can_object_call_model(
-            model=_model,
-            llm_router=llm_router,
-            models=[name for name in user_object.models if name != SpecialModelNames.no_default_models.value],
-            team_id=team_object.team_id,
-            object_type="user",
-        )
-
-    ## 2.1 If user can call model (if personal key)
-    if (
-        _model
-        and team_object is None
-        and user_object is not None
-        and not (_is_dashboard_session(valid_token) and personal_key_team_model_access_applies(valid_token))
-    ):
-        with tracer.trace("litellm.proxy.auth.common_checks.can_user_call_model"):
-            await can_user_call_model(
+    if _model and user_object is not None:
+        if team_object is not None and delegated_model_scope:
+            can_object_call_model(
                 model=_model,
                 llm_router=llm_router,
-                user_object=user_object,
-                key_model_aliases=key_model_aliases_for_auth_check(valid_token),
+                models=[name for name in user_object.models if name != SpecialModelNames.no_default_models.value],
+                team_id=team_object.team_id,
+                object_type="user",
             )
+
+        elif team_object is None and not (
+            _is_dashboard_session(valid_token) and personal_key_team_model_access_applies(valid_token)
+        ):
+            with tracer.trace("litellm.proxy.auth.common_checks.can_user_call_model"):
+                await can_user_call_model(
+                    model=_model,
+                    llm_router=llm_router,
+                    user_object=user_object,
+                    key_model_aliases=key_model_aliases_for_auth_check(valid_token),
+                )
 
     if end_user_object is not None and end_user_object.models:
         with tracer.trace("litellm.proxy.auth.common_checks.can_customer_call_model"):
@@ -1734,7 +1732,11 @@ async def common_checks(
             if user_object is None:
                 return
             is_team_key: Final = team_object is not None and team_object.team_id is not None
-            if is_team_key and general_settings.get("apply_user_budget_to_team_keys") is not True:
+            if (
+                is_team_key
+                and not delegated_model_scope
+                and general_settings.get("apply_user_budget_to_team_keys") is not True
+            ):
                 return
 
             await _user_multi_budget_check(user_object)
@@ -1855,7 +1857,7 @@ async def common_checks(
     guardrail_modification_check(_typed_request_body(request_body), team_object)
 
     # 10 [OPTIONAL] Organization RBAC checks
-    organization_role_based_access_check(user_object=user_object, route=route, request_body=request_body)
+    organization_role_based_access_check(user_object=role_user, route=route, request_body=request_body)
 
     async def _fetch_team_org_id(team_id: str) -> str | None:
         try:
@@ -1884,7 +1886,7 @@ async def common_checks(
         request=request,
         request_data=request_body_for_route_check,
         valid_token=valid_token,
-        user_obj=user_object,
+        user_obj=role_user,
     )
 
     # 11. [OPTIONAL] Vector store checks - is the object allowed to access the vector store

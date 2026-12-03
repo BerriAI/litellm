@@ -293,7 +293,7 @@ async def reserve_budget_for_request(
     model: Final = get_model_from_request(request_body, route, llm_router=llm_router, path_params=path_params)
     if model is None:
         return None
-    requires_hold: Final = valid_token.requires_delegated_budget_reservation
+    requires_hold: Final = valid_token.is_delegated
     if (
         not requires_hold
         and isinstance(model, str)
@@ -759,7 +759,8 @@ async def _get_budget_counters(
         )
 
     is_team_key: Final = team_object is not None and team_object.team_id is not None
-    if (not is_team_key or apply_user_budget_to_team_keys) and user_object is not None:
+    include_user_budget: Final = not is_team_key or apply_user_budget_to_team_keys or valid_token.is_delegated
+    if include_user_budget and user_object is not None:
         counters.extend(
             _get_budget_limit_counters(
                 window_counter=partial(user_window_counter, user_object.user_id),
@@ -771,7 +772,7 @@ async def _get_budget_counters(
         )
     user_budget: Final = user_object.effective_max_budget() if user_object is not None else None
     if (
-        (not is_team_key or apply_user_budget_to_team_keys)
+        include_user_budget
         and user_object is not None
         and user_object.user_id is not None
         and user_budget is not None
