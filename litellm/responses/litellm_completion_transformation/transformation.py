@@ -188,6 +188,7 @@ from litellm.types.utils import (
 )
 
 from .client_tool_search import client_tool_search_chat_tool
+from .code_execution_results import converted_with_code_runs_replayed
 from .compaction_items import (
     carries_only_compaction,
     compaction_output_item,
@@ -1394,6 +1395,15 @@ def _output_call_id(item: object) -> str | None:
     return call_id if isinstance(call_id, str) else None
 
 
+def _call_output_items(
+    call_id: str, tool_items: Sequence[_ToolOutputItem], web_search_calls: Mapping[str, ResponseFunctionWebSearch]
+) -> tuple[_ToolOutputItem, ...]:
+    web_search_call: Final = web_search_calls.get(call_id)
+    if web_search_call is not None:
+        return (web_search_call,)
+    return tuple(item for item in tool_items if _output_call_id(item) == call_id)
+
+
 class LiteLLMCompletionResponsesConfig:
     @staticmethod
     def get_supported_openai_params(model: str) -> list[str]:
@@ -1703,6 +1713,9 @@ class LiteLLMCompletionResponsesConfig:
             request_input, context_management
         ) and provider_takes_compaction_blocks(model, custom_llm_provider)
         numbered_input: Final = request_input if caller_input is None else caller_input
+        builds_anthropic_request: Final = chat_config_builds_anthropic_request(
+            _resolved_chat_config(model, custom_llm_provider)
+        )
         input_messages: Final = LiteLLMCompletionResponsesConfig.transform_responses_api_input_to_messages(
             input=request_input,
             responses_api_request=responses_api_request,
@@ -1713,13 +1726,12 @@ class LiteLLMCompletionResponsesConfig:
             only_since_compaction=not native_compaction,
             replay_tool_search=holds_tool_search_items(request_input)
             and request_runs_tool_search(request_tools or (), model, custom_llm_provider),
+            replay_claude_code_runs=builds_anthropic_request,
             caller_input=numbered_input,
             route_fills_empty_user_turns=partial(
                 target_fills_empty_user_turns, model, custom_llm_provider, _routed_base_model(request_kwargs)
             ),
-            keep_tool_references=chat_config_builds_anthropic_request(
-                _resolved_chat_config(model, custom_llm_provider)
-            ),
+            keep_tool_references=builds_anthropic_request,
         )
         converted_messages: Final = (
             input_messages
@@ -1820,6 +1832,7 @@ class LiteLLMCompletionResponsesConfig:
         native_compaction: bool = False,
         only_since_compaction: bool = False,
         replay_tool_search: bool = False,
+        replay_claude_code_runs: bool = False,
         caller_input: str | ResponseInputParam | None = None,
         member_name: Callable[[str, str], str] = chat_member_name,
         tool_names: SentToolNames | None = None,
@@ -1898,7 +1911,7 @@ class LiteLLMCompletionResponsesConfig:
                 LiteLLMCompletionResponsesConfig.request_tools(responses_api_request), member_name
             )
         )
-        convert_input: Final = partial(
+        convert_items: Final = partial(
             LiteLLMCompletionResponsesConfig._transform_response_input_param_to_chat_completion_message,
             replay_reasoning=replay_reasoning,
             native_compaction=native_compaction,
@@ -1906,6 +1919,11 @@ class LiteLLMCompletionResponsesConfig:
             member_chat_names=names.member_chat_names,
             member_name=member_name,
             keep_tool_references=keep_tool_references,
+        )
+        convert_input: Final = (
+            partial(converted_with_code_runs_replayed, convert=convert_items)
+            if replay_claude_code_runs
+            else convert_items
         )
         try:
             converted: Final = (
@@ -4265,16 +4283,16 @@ class LiteLLMCompletionResponsesConfig:
         web_search_calls: Final = LiteLLMCompletionResponsesConfig._web_search_calls_by_call_id(
             chat_completion_response
         )
-        tool_call_items: Final = MappingProxyType(
+        call_items: Final = MappingProxyType(
             {
-                run.call_id: tuple(item for item in tool_items if _output_call_id(item) == run.call_id)
+                run.call_id: _call_output_items(run.call_id, tool_items, web_search_calls)
                 for run in layout
-                if isinstance(run, ToolCallRun)
+                if isinstance(run, SearchRun | ToolCallRun)
             }
         )
         if emitted_layout is None and (
             not LiteLLMCompletionResponsesConfig._splits_into_runs(choice, layout, web_search_calls)
-            or not all(tool_call_items.values())
+            or not all(call_items.values())
         ):
             return None
         run_messages: Final = split_message_by_layout(choice.message, layout)
@@ -4286,8 +4304,7 @@ class LiteLLMCompletionResponsesConfig:
                     chat_completion_response,
                     choice.model_copy(update={"message": message}),
                     run,
-                    web_search_calls,
-                    tool_call_items,
+                    call_items,
                 )
                 for run, message in _refusal_after_last_run(run_messages, choice.message)
             )
@@ -4304,7 +4321,7 @@ class LiteLLMCompletionResponsesConfig:
             and not attribute_or_none(message, "annotations")
             and not LiteLLMCompletionResponsesConfig._extract_compaction_output_items((choice,))
             and frozenset(call.id for call in anthropic_server_tool_calls(message)) == search_ids
-            and frozenset(web_search_calls) == search_ids
+            and frozenset(web_search_calls) <= search_ids
         )
 
     @staticmethod
@@ -4312,8 +4329,7 @@ class LiteLLMCompletionResponsesConfig:
         chat_completion_response: ModelResponse,
         run_choice: Choices,
         run: LayoutRun,
-        web_search_calls: Mapping[str, ResponseFunctionWebSearch],
-        tool_call_items: Mapping[str, Sequence[_ToolOutputItem]],
+        call_items: Mapping[str, Sequence[_ToolOutputItem]],
     ) -> Sequence[_RunOutputItem]:
         match run:
             case ThinkingRun():
@@ -4324,10 +4340,8 @@ class LiteLLMCompletionResponsesConfig:
                 return LiteLLMCompletionResponsesConfig._extract_message_output_items(
                     chat_completion_response, (run_choice,)
                 )
-            case SearchRun(call_id=call_id):
-                return (web_search_calls[call_id],)
-            case ToolCallRun(call_id=call_id):
-                return tool_call_items[call_id]
+            case SearchRun(call_id=call_id) | ToolCallRun(call_id=call_id):
+                return call_items[call_id]
 
     @staticmethod
     def _unclaimed_web_search_calls(

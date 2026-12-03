@@ -3407,6 +3407,106 @@ async def test_previous_response_id_sends_each_hosted_tool_of_a_stored_turn_back
     assert _sent_assistant_content(route) == list(content)
 
 
+_CODE_EXECUTION_TOOL: Final = {"type": "code_execution_20250825", "name": "code_execution"}
+_HOSTED_TOOL_TURNS: Final = pytest.mark.parametrize(
+    ("content", "tools", "output_types"),
+    [
+        (
+            (_short_thinking(1), _short_text(1), _SEARCH_USE, _SEARCH_RESULT, _short_thinking(2), _short_text(2)),
+            _SEARCHABLE_TOOLS,
+            ["reasoning", "message", "tool_search_call", "tool_search_output", "reasoning", "message"],
+        ),
+        (
+            (_SEARCH_USE, _SEARCH_RESULT, _short_thinking(1), _short_text(1), _short_thinking(2), _short_text(2)),
+            _SEARCHABLE_TOOLS,
+            ["tool_search_call", "tool_search_output", "reasoning", "message", "reasoning", "message"],
+        ),
+        (
+            (_short_thinking(1), _short_text(1), _CODE_RUN, _CODE_RUN_RESULT, _short_thinking(2), _short_text(2)),
+            (_CODE_EXECUTION_TOOL,),
+            ["reasoning", "message", "code_interpreter_call", "reasoning", "message"],
+        ),
+        (
+            (_CODE_RUN, _CODE_RUN_RESULT, _short_thinking(1), _short_text(1), _short_thinking(2), _short_text(2)),
+            (_CODE_EXECUTION_TOOL,),
+            ["code_interpreter_call", "reasoning", "message", "reasoning", "message"],
+        ),
+    ],
+    ids=["tool_search_between_runs", "tool_search_first", "code_execution_between_runs", "code_execution_first"],
+)
+
+
+@_HOSTED_TOOL_TURNS
+@pytest.mark.parametrize("stream", [False, True], ids=["non_streaming", "streaming"])
+def test_responses_over_anthropic_split_around_each_hosted_tool_and_send_it_back_where_claude_ran_it(
+    respx_mock: respx.MockRouter,
+    content: Sequence[Mapping[str, object]],
+    tools: Sequence[Mapping[str, object]],
+    output_types: list[str],
+    stream: bool,
+) -> None:
+    route: Final = _story_output(respx_mock, content, stream)
+
+    result: Final = litellm.responses(
+        model=_MODEL, input=list(_STORY_REQUEST), tools=list(tools), stream=stream, api_key="mock_api_key"
+    )
+    output: Final = tuple(result)[-1].response.output if stream else result.output
+    litellm.responses(model=_MODEL, input=_replayed_story(output), tools=list(tools), api_key="mock_api_key")
+
+    assert _sent_assistant_content(route) == list(content)
+    assert [item.type for item in output] == output_types
+
+
+@_HOSTED_TOOL_TURNS
+def test_streamed_hosted_tool_items_open_where_claude_ran_them_and_match_the_completed_output(
+    respx_mock: respx.MockRouter,
+    content: Sequence[Mapping[str, object]],
+    tools: Sequence[Mapping[str, object]],
+    output_types: list[str],
+) -> None:
+    _story_output(respx_mock, content, stream=True)
+
+    events: Final = tuple(
+        litellm.responses(model=_MODEL, input=list(_STORY_REQUEST), tools=list(tools), stream=True, api_key="k")
+    )
+
+    added: Final = _item_events(events, ResponsesAPIStreamEvents.OUTPUT_ITEM_ADDED)
+    done: Final = _item_events(events, ResponsesAPIStreamEvents.OUTPUT_ITEM_DONE)
+    assert [(event.output_index, event.item.type) for _, event in added] == list(enumerate(output_types))
+    assert sorted(event.output_index for _, event in done) == list(range(len(output_types)))
+    assert [(item.type, item.id) for item in events[-1].response.output] == [
+        (event.item.type, event.item.id) for _, event in added
+    ]
+
+
+@pytest.mark.parametrize(
+    "code_run",
+    [
+        {"type": "code_interpreter_call", "code": "c1", "status": "completed", "outputs": [], "container_id": "c1"},
+        {"type": "code_interpreter_call", "id": "srvtoolu_01Run", "code": "c1", "status": "w1", "container_id": "c1"},
+        {"type": "code_interpreter_call", "id": "srvtoolu_01Run", "code": "c1", "status": "in_progress"},
+        {"type": "code_interpreter_call", "id": "ci_01Run", "code": "c1", "status": "completed", "outputs": []},
+    ],
+    ids=["no_id", "unknown_status", "unfinished", "not_from_claude"],
+)
+def test_resent_code_interpreter_call_that_is_not_a_finished_claude_run_sends_no_tool_use_to_anthropic(
+    respx_mock: respx.MockRouter, code_run: Mapping[str, object]
+) -> None:
+    route: Final = respx_mock.post(_ANTHROPIC_MESSAGES_URL).mock(
+        return_value=_anthropic_message({"type": "text", "text": "a2"})
+    )
+
+    result: Final = litellm.responses(
+        model=_MODEL,
+        input=[{"role": "user", "content": "t1"}, code_run, {"role": "user", "content": "t2"}],
+        tools=[_CODE_EXECUTION_TOOL],
+        api_key="mock_api_key",
+    )
+
+    assert result.output[-1].content[0].text == "a2"
+    assert "tool_use" not in route.calls.last.request.content.decode()
+
+
 _CONVERSE_MODEL: Final = "bedrock/us.anthropic.claude-opus-5-5"
 _CONVERSE_URL: Final = "https://bedrock-runtime.us-east-1.amazonaws.com/model/us.anthropic.claude-opus-5-5"
 _CONVERSE_CREDENTIALS: Final = {

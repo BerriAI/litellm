@@ -102,7 +102,7 @@ from litellm.types.llms.openai import (
     WebSearchCallInProgressEvent,
     WebSearchCallSearchingEvent,
 )
-from litellm.types.responses.main import GenericResponseOutputItemContentAnnotation
+from litellm.types.responses.main import GenericResponseOutputItemContentAnnotation, OutputCodeInterpreterCall
 from litellm.types.utils import Delta as ChatCompletionDelta
 from litellm.types.utils import (
     ModelResponse,
@@ -295,8 +295,9 @@ class LiteLLMCompletionStreamingIterator(ResponsesAPIStreamingIterator):
         self._rolled_reasoning_slots: tuple[tuple[str, int], ...] = ()
         self._rolled_runs: ThinkingTextLayout = ()
         self._rolled_text_chars: int = 0
-        self._followed_web_search_ids: tuple[str, ...] = ()
-        self._deferred_web_search_ids: tuple[str, ...] = ()
+        self._followed_hosted_tool_ids: tuple[str, ...] = ()
+        self._deferred_hosted_tool_ids: tuple[str, ...] = ()
+        self._server_tool_call_ids: tuple[str, ...] = ()
         self._deferred_at_text_chars: int = 0
         self._segment_thinking: ThinkingRun = ThinkingRun(blocks=0, chars=0)
         self._segment_text_chars: int = 0
@@ -392,6 +393,30 @@ class LiteLLMCompletionStreamingIterator(ResponsesAPIStreamingIterator):
                 type=ResponsesAPIStreamEvents.OUTPUT_ITEM_DONE,
                 output_index=output_index,
                 item=BaseLiteLLMOpenAIResponseObject(**item.model_dump()),
+            )
+        )
+
+    def _queue_arrived_code_interpreter_calls(self) -> None:
+        results: Final = parts_of(self._accumulated_provider_specific_fields.get("code_interpreter_results"))
+        arrived: Final = tuple(
+            call
+            for call in map(OutputCodeInterpreterCall.model_validate, results)
+            if call.id not in self._tool_output_index_by_call_id
+        )
+        for call in arrived:
+            self._queue_code_interpreter_call(call)
+
+    def _queue_code_interpreter_call(self, call: OutputCodeInterpreterCall) -> None:
+        output_index: Final = self._get_or_assign_tool_output_index(call.id)
+        self._queue_output_item_added(
+            output_index,
+            BaseLiteLLMOpenAIResponseObject(**call.model_copy(update={"status": "in_progress"}).model_dump()),
+        )
+        self._pending_tool_events.append(
+            OutputItemDoneEvent(
+                type=ResponsesAPIStreamEvents.OUTPUT_ITEM_DONE,
+                output_index=output_index,
+                item=BaseLiteLLMOpenAIResponseObject(**call.model_dump()),
             )
         )
 
@@ -1430,9 +1455,12 @@ class LiteLLMCompletionStreamingIterator(ResponsesAPIStreamingIterator):
         delta: Final = _first_delta(chunk)
         if delta is None or not self._splits_interleaved_runs or not self._replays_runs_in_order():
             return
+        self._server_tool_call_ids = tuple(
+            dict.fromkeys((*self._server_tool_call_ids, *(call.id for call in anthropic_server_tool_calls(delta))))
+        )
         opens_reasoning: Final = _delta_opens_reasoning(delta)
-        if self._web_search_calls:
-            self._follow_web_searches(opens_reasoning, bool(delta.content))
+        if self._hosted_tool_call_ids():
+            self._follow_hosted_tools(opens_reasoning, bool(delta.content))
         if opens_reasoning and self._opens_another_reasoning_item() and self._rolls_over_in_plain_stream():
             self._roll_over_to_next_reasoning_item()
         if opens_reasoning:
@@ -1448,11 +1476,11 @@ class LiteLLMCompletionStreamingIterator(ResponsesAPIStreamingIterator):
         ]
 
     def _opens_another_reasoning_item(self) -> bool:
-        follows_web_search: Final = bool(self._rolled_runs) and isinstance(self._rolled_runs[-1], SearchRun)
+        follows_hosted_tool: Final = bool(self._rolled_runs) and isinstance(self._rolled_runs[-1], SearchRun)
         return (
             self._segment_text_chars > 0
             or len(self._function_call_names) > self._rolled_function_calls
-            or (follows_web_search and self._reasoning_output_index is None)
+            or (follows_hosted_tool and self._reasoning_output_index is None)
         )
 
     def _rolled_function_call_ids(self) -> tuple[str, ...]:
@@ -1461,7 +1489,10 @@ class LiteLLMCompletionStreamingIterator(ResponsesAPIStreamingIterator):
     def _segment_function_call_ids(self) -> tuple[str, ...]:
         return tuple(self._function_call_names)[self._rolled_function_calls :]
 
-    def _placed_web_search_ids(self) -> tuple[str, ...]:
+    def _hosted_tool_call_ids(self) -> tuple[str, ...]:
+        return tuple(dict.fromkeys((*self._web_search_calls, *self._server_tool_call_ids)))
+
+    def _placed_hosted_tool_ids(self) -> tuple[str, ...]:
         return tuple(run.call_id for run in self._rolled_runs if isinstance(run, SearchRun))
 
     def _saw_thinking(self) -> bool:
@@ -1469,52 +1500,53 @@ class LiteLLMCompletionStreamingIterator(ResponsesAPIStreamingIterator):
             blocks=0, chars=0
         )
 
-    def _follow_web_searches(self, opens_reasoning: bool, carries_text: bool) -> None:
+    def _follow_hosted_tools(self, opens_reasoning: bool, carries_text: bool) -> None:
         started: Final = tuple(
-            call_id for call_id in self._web_search_calls if call_id not in self._followed_web_search_ids
+            call_id for call_id in self._hosted_tool_call_ids() if call_id not in self._followed_hosted_tool_ids
         )
         for call_id in started:
             if not (opens_reasoning or carries_text):
-                self._place_or_defer_web_search(call_id)
-            self._followed_web_search_ids = (*self._followed_web_search_ids, call_id)
-        if opens_reasoning and self._places_deferred_web_searches():
-            self._roll_over_to_web_searches(*self._deferred_web_search_ids)
-            self._deferred_web_search_ids = ()
+                self._place_or_defer_hosted_tool(call_id)
+            self._followed_hosted_tool_ids = (*self._followed_hosted_tool_ids, call_id)
+        if opens_reasoning and self._places_deferred_hosted_tools():
+            self._roll_over_to_hosted_tools(*self._deferred_hosted_tool_ids)
+            self._deferred_hosted_tool_ids = ()
         self._queue_finished_web_searches()
 
-    def _place_or_defer_web_search(self, call_id: str) -> None:
+    def _place_or_defer_hosted_tool(self, call_id: str) -> None:
         if self._rolls_over_in_plain_stream() and (self._saw_thinking() or self._segment_text_chars == 0):
-            self._roll_over_to_web_searches(call_id)
+            self._roll_over_to_hosted_tools(call_id)
             return
-        if self._defers_web_search():
-            self._deferred_web_search_ids = (*self._deferred_web_search_ids, call_id)
+        if self._defers_hosted_tool():
+            self._deferred_hosted_tool_ids = (*self._deferred_hosted_tool_ids, call_id)
             self._deferred_at_text_chars = self._segment_text_chars
 
-    def _unplaced_web_search_ids(self) -> tuple[str, ...]:
-        placed: Final = self._placed_web_search_ids()
-        return tuple(call_id for call_id in self._followed_web_search_ids if call_id not in placed)
+    def _unplaced_hosted_tool_ids(self) -> tuple[str, ...]:
+        placed: Final = self._placed_hosted_tool_ids()
+        return tuple(call_id for call_id in self._followed_hosted_tool_ids if call_id not in placed)
 
-    def _defers_web_search(self) -> bool:
+    def _defers_hosted_tool(self) -> bool:
         return (
             self._plain_stream()
             and not self._saw_thinking()
-            and self._unplaced_web_search_ids() == self._deferred_web_search_ids
-            and (not self._deferred_web_search_ids or self._segment_text_chars == self._deferred_at_text_chars)
+            and self._unplaced_hosted_tool_ids() == self._deferred_hosted_tool_ids
+            and (not self._deferred_hosted_tool_ids or self._segment_text_chars == self._deferred_at_text_chars)
         )
 
-    def _places_deferred_web_searches(self) -> bool:
+    def _places_deferred_hosted_tools(self) -> bool:
         return (
-            bool(self._deferred_web_search_ids)
+            bool(self._deferred_hosted_tool_ids)
             and self._plain_stream()
-            and self._unplaced_web_search_ids() == self._deferred_web_search_ids
+            and self._unplaced_hosted_tool_ids() == self._deferred_hosted_tool_ids
             and self._segment_text_chars == self._deferred_at_text_chars
         )
 
     def _queue_finished_web_searches(self) -> None:
         finished: Final = tuple(
             call_id
-            for call_id in self._placed_web_search_ids()
-            if call_id not in self._queued_web_search_call_ids
+            for call_id in self._placed_hosted_tool_ids()
+            if call_id in self._web_search_calls
+            and call_id not in self._queued_web_search_call_ids
             and _web_search_status(self._web_search_calls[call_id]) != "in_progress"
         )
         for call_id in finished:
@@ -1522,14 +1554,14 @@ class LiteLLMCompletionStreamingIterator(ResponsesAPIStreamingIterator):
             self._queued_web_search_call_ids.add(call_id)
 
     def _rolls_over_in_plain_stream(self) -> bool:
-        return self._plain_stream() and not self._unplaced_web_search_ids()
+        return self._plain_stream() and not self._unplaced_hosted_tool_ids()
 
     def _plain_stream(self) -> bool:
         return (
             self._compaction_output_index is None
             and not self._tool_calls_held_behind_text
             and self._tool_output_index_by_call_id.keys()
-            <= self._web_search_calls.keys() | self._function_call_names.keys()
+            <= self._web_search_calls.keys() | self._function_call_names.keys() | set(self._server_tool_call_ids)
             and not self._ambiguous_tool_call_indexes
             and not (self.tool_call_provider_fields and self._function_call_names)
             and not self._annotations_awaiting_message
@@ -1542,7 +1574,7 @@ class LiteLLMCompletionStreamingIterator(ResponsesAPIStreamingIterator):
             self._route_replays_thinking_in_order = _replays_thinking_in_order(self.model, self.custom_llm_provider)
         return self._route_replays_thinking_in_order
 
-    def _close_segment(self, *web_searches: SearchRun) -> None:
+    def _close_segment(self, *hosted_tools: SearchRun) -> None:
         segment_text: Final = self._segment_text()
         if self.sent_message_item_added_event:
             self._pending_response_events.extend(
@@ -1576,7 +1608,7 @@ class LiteLLMCompletionStreamingIterator(ResponsesAPIStreamingIterator):
                 self._segment_thinking,
                 TextRun(chars=len(segment_text)),
                 *map(ToolCallRun, function_call_ids),
-                *web_searches,
+                *hosted_tools,
             ),
             self._rolled_runs,
         )
@@ -1590,7 +1622,7 @@ class LiteLLMCompletionStreamingIterator(ResponsesAPIStreamingIterator):
         self.sent_message_item_added_event = False
         self.sent_content_part_added_event = False
 
-    def _roll_over_to_web_searches(self, *call_ids: str) -> None:
+    def _roll_over_to_hosted_tools(self, *call_ids: str) -> None:
         self._queue_reasoning_done_events()
         self._close_segment(*(SearchRun(call_id=call_id) for call_id in call_ids))
         self._reasoning_output_index = None
@@ -1622,7 +1654,7 @@ class LiteLLMCompletionStreamingIterator(ResponsesAPIStreamingIterator):
         )
 
     def _streamed_layout(self) -> ThinkingTextLayout | None:
-        if not frozenset(self._web_search_calls).issubset(self._placed_web_search_ids()):
+        if not frozenset(self._hosted_tool_call_ids()).issubset(self._placed_hosted_tool_ids()):
             return None
         return self._emitted_layout()
 
@@ -1719,6 +1751,7 @@ class LiteLLMCompletionStreamingIterator(ResponsesAPIStreamingIterator):
                                 self._merge_provider_specific_fields(src)
                                 self._reserve_web_search_indexes(src)
                                 self._queue_arrived_tool_search_outputs()
+                                self._queue_arrived_code_interpreter_calls()
                         self._queue_web_search_calls_opening_the_output(chunk)
                         self._ensure_output_item_for_chunk(chunk)
                         # Proceed to transformation
@@ -1786,6 +1819,7 @@ class LiteLLMCompletionStreamingIterator(ResponsesAPIStreamingIterator):
                             self._merge_provider_specific_fields(src)
                             self._reserve_web_search_indexes(src)
                             self._queue_arrived_tool_search_outputs()
+                            self._queue_arrived_code_interpreter_calls()
                     self._queue_web_search_calls_opening_the_output(chunk)
                     self._ensure_output_item_for_chunk(chunk)
                     # Always snapshot before returning any pending events so that
