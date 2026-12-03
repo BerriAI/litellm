@@ -1,0 +1,97 @@
+import { registerBaseUrlGetter } from "@/lib/http/runtime";
+import { fireEvent, renderWithProviders, screen, testQueryClient, waitFor } from "@/../tests/test-utils";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { LensExclusions } from "./LensExclusions";
+import { LensPrivacyPreference } from "./LensPrivacyPreference";
+
+const network = vi.fn<typeof fetch>();
+const preference = (allowed: boolean, excluded: boolean, optedOut: boolean) =>
+  Response.json({ allow_lens_self_opt_out: allowed, excluded, opted_out: optedOut });
+const optOutName = "Opt out of Lens collection";
+const exclusionLabel = "Excluded by an admin";
+
+beforeEach(() => {
+  network.mockReset();
+  vi.stubGlobal("fetch", network);
+  registerBaseUrlGetter(() => "http://localhost");
+});
+
+afterEach(() => {
+  testQueryClient.clear();
+  registerBaseUrlGetter(() => "");
+  vi.unstubAllGlobals();
+});
+
+describe("Lens privacy preference", () => {
+  it("shows the admin exclusion without showing a personal switch when self-service is off", async () => {
+    network.mockResolvedValueOnce(preference(false, true, false));
+    renderWithProviders(<LensPrivacyPreference userId="member" />);
+    expect(await screen.findByText(exclusionLabel)).toBeVisible();
+    expect(screen.queryByRole("switch", { name: optOutName })).not.toBeInTheDocument();
+  });
+
+  it("changes the user's preference independently of an admin exclusion", async () => {
+    network.mockResolvedValueOnce(preference(true, true, false)).mockResolvedValueOnce(preference(true, true, true));
+    renderWithProviders(<LensPrivacyPreference userId="member" />);
+
+    const toggle = await screen.findByRole("switch", { name: optOutName });
+    expect(toggle).not.toBeChecked();
+    expect(screen.getByText(exclusionLabel)).toBeVisible();
+    fireEvent.click(toggle);
+    await waitFor(() => expect(toggle).toBeChecked());
+    expect(screen.getByText(exclusionLabel)).toBeVisible();
+
+    const [request] = network.mock.calls[1];
+    const patch = new Request(request);
+    expect(patch.method).toBe("PATCH");
+    expect(new URL(patch.url).pathname).toBe("/lens/privacy/me");
+    expect(patch.credentials).toBe("same-origin");
+    expect(await patch.json()).toEqual({ opted_out: true });
+  });
+});
+
+describe("Lens exclusions", () => {
+  it("adds a user, refreshes the table, and removes that user's exclusion", async () => {
+    let users = ["kept-user"];
+    const writes: string[] = [];
+    network.mockImplementation(async (input) => {
+      const request = new Request(input);
+      const { pathname } = new URL(request.url);
+      if (pathname === "/lens/admin/privacy/exclusions" && request.method === "GET") {
+        return Response.json({ user_ids: users, next_cursor: null });
+      }
+      if (pathname !== "/lens/admin/privacy/exclusions/qa%40example.test") {
+        return Response.json({ detail: "Not found" }, { status: 404 });
+      }
+      writes.push(request.method);
+      const excluded = request.method === "PUT";
+      users = excluded ? [...users, "qa@example.test"] : ["kept-user"];
+      return Response.json({ user_id: "qa@example.test", excluded });
+    });
+
+    renderWithProviders(<LensExclusions adminId="admin" />);
+    expect(await screen.findByRole("cell", { name: "kept-user" })).toBeVisible();
+    const add = screen.getByRole("button", { name: "Add exclusion" });
+    expect(add).toBeDisabled();
+    fireEvent.change(screen.getByRole("textbox", { name: "User ID" }), { target: { value: " qa@example.test " } });
+    fireEvent.click(add);
+    expect(await screen.findByRole("cell", { name: "qa@example.test" })).toBeVisible();
+    fireEvent.click(screen.getByRole("button", { name: "Remove exclusion for qa@example.test" }));
+    await waitFor(() => expect(screen.queryByRole("cell", { name: "qa@example.test" })).not.toBeInTheDocument());
+    expect(screen.getByRole("cell", { name: "kept-user" })).toBeVisible();
+    expect(writes).toEqual(["PUT", "DELETE"]);
+  });
+
+  it("loads the next cursor without dropping exclusions from the first page", async () => {
+    network.mockResolvedValueOnce(Response.json({ user_ids: ["first"], next_cursor: "first" }));
+    network.mockResolvedValueOnce(Response.json({ user_ids: ["second"], next_cursor: null }));
+    renderWithProviders(<LensExclusions adminId="admin" />);
+
+    fireEvent.click(await screen.findByRole("button", { name: "Load more" }));
+    expect(await screen.findByRole("cell", { name: "second" })).toBeVisible();
+    expect(screen.getByRole("cell", { name: "first" })).toBeVisible();
+    expect(screen.queryByRole("button", { name: "Load more" })).not.toBeInTheDocument();
+    const [request] = network.mock.calls[1];
+    expect(new URL(new Request(request).url).searchParams.get("cursor")).toBe("first");
+  });
+});
