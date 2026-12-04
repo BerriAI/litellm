@@ -20,6 +20,7 @@ from pydantic import TypeAdapter
 from typing_extensions import ReadOnly, Required
 
 import litellm
+from litellm._logging import verbose_logger
 from litellm._uuid import uuid
 from litellm.constants import DEFAULT_CHAT_COMPLETION_PARAM_VALUES, RESPONSE_FORMAT_TOOL_NAME
 from litellm.exceptions import UnsupportedParamsError
@@ -975,7 +976,8 @@ def _bigquery_loadable_schema(json_schema: Mapping[str, object], drop_params: bo
     )
     match json_schema_with_branch_keys_aligned(loadable):
         case UnloadableJsonSchema(reason=reason):
-            raise ValueError(reason)
+            verbose_logger.debug("Vertex AI batch: sending json_schema as is, so its row fails: %s", reason)
+            return loadable
         case aligned:
             return aligned
 
@@ -992,7 +994,7 @@ def _with_json_schema_config_in_its_own_column(
     Keys next to a `$ref` that do not carry over to its inlined target follow the same drop_params rule.
     BigQuery also merges the keys of every schema in one `anyOf` (or `oneOf`, `allOf`, `prefixItems`), so a schema
     missing a key a sibling sets gets an empty title, description, readOnly, or nullable, or a copy of a key that does
-    not apply to its type, and the upload is refused otherwise.
+    not apply to its type, and otherwise the schema goes as is, so only its row fails.
     """
     generation_config: Final = vertex_request_body.get("generationConfig")
     if not isinstance(generation_config, Mapping) or "response_json_schema" not in generation_config:

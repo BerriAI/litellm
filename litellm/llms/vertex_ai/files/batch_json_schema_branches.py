@@ -47,6 +47,7 @@ _KEYWORDS_VERTEX_REFUSES_AS_NULL: Final = frozenset({"type", *_NEUTRAL_FILLERS, 
 _SUBSCHEMA_KEYWORDS: Final = frozenset({"items", "additionalProperties"})
 _SUBSCHEMA_LIST_KEYWORDS: Final = frozenset({"anyOf", "oneOf", "allOf", "prefixItems"})
 _MISSING: Final = object()
+_CACHED_SCHEMA_MAX_CHARS: Final = 65_536
 
 
 @dataclass(frozen=True, slots=True)
@@ -313,7 +314,6 @@ def _aligned_schema_lists(
     return tuple(list(aligned[start:end]) for start, end in bounds)
 
 
-@lru_cache(maxsize=8)
 def _aligned_schema_json(schema_json: str) -> str | UnloadableJsonSchema:
     json_schema: Final = _JSON_OBJECT.validate_json(schema_json)
     if _nests_deeper_than(json_schema, DEFAULT_MAX_RECURSE_DEPTH):
@@ -324,12 +324,23 @@ def _aligned_schema_json(schema_json: str) -> str | UnloadableJsonSchema:
     return json.dumps(aligned[0])
 
 
+@lru_cache(maxsize=8)
+def _cached_aligned_schema_json(schema_json: str) -> str | UnloadableJsonSchema | None:
+    aligned: Final = _aligned_schema_json(schema_json)
+    return None if isinstance(aligned, str) and len(aligned) > _CACHED_SCHEMA_MAX_CHARS else aligned
+
+
+def _reused_aligned_schema_json(schema_json: str) -> str | UnloadableJsonSchema:
+    cached: Final = _cached_aligned_schema_json(schema_json) if len(schema_json) <= _CACHED_SCHEMA_MAX_CHARS else None
+    return _aligned_schema_json(schema_json) if cached is None else cached
+
+
 def json_schema_with_branch_keys_aligned(
     json_schema: Mapping[str, object],
 ) -> Mapping[str, object] | UnloadableJsonSchema:
     if not _holds_schema_lists(json_schema, DEFAULT_MAX_RECURSE_DEPTH):
         return json_schema
-    aligned: Final = _aligned_schema_json(json.dumps(json_schema))
+    aligned: Final = _reused_aligned_schema_json(json.dumps(json_schema))
     if isinstance(aligned, UnloadableJsonSchema):
         return aligned
     return _JSON_OBJECT.validate_json(aligned)
