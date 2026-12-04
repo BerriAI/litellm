@@ -520,6 +520,8 @@ def _redirect_to_litellm_login(request: Request) -> RedirectResponse:
 _OAUTH_STATE_COOKIE_PREFIX: Final = "mcp_oauth_state_"
 _OAUTH_STATE_COOKIE_TTL_SECONDS: Final = 600
 _OAUTH_STATE_HANDLE_BYTES: Final = 32
+_OAUTH_STATE_REDIS_KEY_PREFIX: Final = "mcp_oauth_state:"
+_OAUTH_STATE_REDIS_COOKIE_MARKER: Final = "redis"
 
 
 def _oauth_state_cookie_name(relay_state: str) -> str:
@@ -549,6 +551,47 @@ def _set_oauth_state_cookie(
     )
 
 
+@runtime_checkable
+class _OAuthStateRedisCache(Protocol):
+    async def async_set_cache(self, key: str, value: str, *, ttl: float | None = None) -> object: ...
+    async def async_get_cache(self, key: str) -> object | None: ...
+    async def async_delete_cache(self, key: str) -> object: ...
+
+
+def _oauth_state_redis_cache() -> _OAuthStateRedisCache | None:
+    from litellm.proxy.proxy_server import (  # noqa: PLC0415  # circular import at module load
+        mcp_state_cache,
+        redis_usage_cache,
+    )
+
+    cache: Final[object] = redis_usage_cache or getattr(mcp_state_cache, "redis_cache", None)
+    return cache if isinstance(cache, _OAuthStateRedisCache) else None
+
+
+async def _store_oauth_state(
+    response: Response,
+    request: Request,
+    relay_state: str,
+    encoded_state: str,
+) -> None:
+    """Store encrypted OAuth state in Redis (600s TTL) with a tiny browser-binding cookie,
+    falling back to the inline cookie when Redis is absent or unreachable."""
+    redis_cache: Final = _oauth_state_redis_cache()
+    if redis_cache is not None:
+        try:
+            await redis_cache.async_set_cache(
+                key=f"{_OAUTH_STATE_REDIS_KEY_PREFIX}{relay_state}",
+                value=encoded_state,
+                ttl=_OAUTH_STATE_COOKIE_TTL_SECONDS,
+            )
+        except Exception as e:  # noqa: BLE001  # fall back to the stateless cookie if Redis is unreachable
+            verbose_logger.warning("mcp oauth state: redis write failed, falling back to cookie: %s", e)
+        else:
+            _set_oauth_state_cookie(response, request, relay_state, _OAUTH_STATE_REDIS_COOKIE_MARKER)
+            return
+    _set_oauth_state_cookie(response, request, relay_state, encoded_state)
+
+
 def _resolve_encoded_oauth_state(request: Request, state: str) -> str:
     """Return the encrypted OAuth session for a ``/callback`` request.
 
@@ -560,6 +603,24 @@ def _resolve_encoded_oauth_state(request: Request, state: str) -> str:
     """
     cookie_value: Final = request.cookies.get(_oauth_state_cookie_name(state))
     return cookie_value if cookie_value else state
+
+
+async def _load_encoded_oauth_state(request: Request, state: str) -> str:
+    """Load the encrypted OAuth state for callback from Redis (single-use) or the cookie."""
+    if request.cookies.get(_oauth_state_cookie_name(state)) == _OAUTH_STATE_REDIS_COOKIE_MARKER:
+        redis_cache: Final = _oauth_state_redis_cache()
+        if redis_cache is None:
+            return state
+        redis_key: Final = f"{_OAUTH_STATE_REDIS_KEY_PREFIX}{state}"
+        try:
+            stored: Final = await redis_cache.async_get_cache(key=redis_key)
+            if isinstance(stored, str) and stored:
+                await redis_cache.async_delete_cache(key=redis_key)
+                return stored
+        except Exception as e:  # noqa: BLE001  # Redis fault rejects callback cleanly rather than 500
+            verbose_logger.warning("mcp oauth state: redis read failed, rejecting callback: %s", e)
+        return state
+    return _resolve_encoded_oauth_state(request, state)
 
 
 def _clear_oauth_state_cookie(response: Response, request: Request, state: str) -> None:
@@ -1249,7 +1310,7 @@ async def authorize_with_server(
     response: Final = RedirectResponse(
         build_upstream_authorize_url(resolved_server.effective_authorization_url, params)
     )
-    _set_oauth_state_cookie(response, request, relay_state, encoded_state)
+    await _store_oauth_state(response, request, relay_state, encoded_state)
     return response
 
 
@@ -2795,7 +2856,7 @@ async def callback(
             error_description,
         )
         if state:
-            encoded_state = _resolve_encoded_oauth_state(request, state)
+            encoded_state = await _load_encoded_oauth_state(request, state)
             try:
                 state_data = decode_state_hash(encoded_state)
                 error_issuer_state: Final = TypeAdapter(dict[str, object]).validate_python(state_data)
@@ -2842,7 +2903,7 @@ async def callback(
 
     # 3. Successful authorization response.
     try:
-        encoded_state = _resolve_encoded_oauth_state(request, state)
+        encoded_state = await _load_encoded_oauth_state(request, state)
         state_data = decode_state_hash(encoded_state)
         original_state = state_data["original_state"]
 
