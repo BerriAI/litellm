@@ -78,6 +78,7 @@ from litellm.integrations.otel.plumbing.context import (
     request_user_id,
     suppressed_backends,
 )
+from litellm.integrations.otel.plumbing.metric_reader import periodic_metric_reader
 from litellm.integrations.otel.plumbing.named_trace import NamedTraceSpanProcessor, named_trace_id_of
 from litellm.integrations.otel.plumbing.otlp_tls import resolve_otlp_http_tls
 
@@ -1537,8 +1538,7 @@ def build_metric_reader(config: OpenTelemetryV2Config) -> "MetricReader":
     """Build a metric reader mirroring v1's exporter selection.
 
     ``console`` (and any unrecognized kind) exports to the console; ``otlp_http``
-    and ``otlp_grpc`` export over OTLP with the configured endpoint/headers. The
-    reader exports on a 5s period, matching v1.
+    and ``otlp_grpc`` export over OTLP with the configured endpoint/headers.
 
     Histograms keep the SDK's default cumulative temporality. Prometheus-backed
     OTLP receivers (Grafana Cloud / Mimir, and the Prometheus OTLP endpoint)
@@ -1547,10 +1547,7 @@ def build_metric_reader(config: OpenTelemetryV2Config) -> "MetricReader":
     prefer delta still accept cumulative. The enterprise billing exporter
     already relies on the same default.
     """
-    from opentelemetry.sdk.metrics.export import (
-        ConsoleMetricExporter,
-        PeriodicExportingMetricReader,
-    )
+    from opentelemetry.sdk.metrics.export import ConsoleMetricExporter, MetricExporter
 
     kind: Final = (config.exporter or "console").lower()
     if kind in ("otlp_http", "http", "http/protobuf", "http/json"):
@@ -1559,7 +1556,7 @@ def build_metric_reader(config: OpenTelemetryV2Config) -> "MetricReader":
         )
 
         tls: Final = resolve_otlp_http_tls("METRICS")
-        exporter: object = HTTPMetricExporter(
+        exporter: MetricExporter = HTTPMetricExporter(
             endpoint=_otlp_metrics_endpoint(config.endpoint),
             headers=parse_headers(config.headers),
             certificate_file=tls.certificate_file,
@@ -1583,7 +1580,7 @@ def build_metric_reader(config: OpenTelemetryV2Config) -> "MetricReader":
     else:
         exporter = ConsoleMetricExporter()
 
-    return PeriodicExportingMetricReader(exporter, export_interval_millis=5000)
+    return periodic_metric_reader(exporter)
 
 
 def _otlp_logs_endpoint(endpoint: str | None) -> str | None:

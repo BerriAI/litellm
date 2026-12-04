@@ -138,12 +138,12 @@ async def test_budget_alerts_webhook_only_forwards_to_slack_alerting_instance(pr
 
 
 @pytest.mark.asyncio
-async def test_budget_alerts_email_only_skips_slack_alerting_instance(proxy_logging):
+async def test_budget_alerts_email_only_reaches_hard_budget_sender(proxy_logging):
     proxy_logging.alerting = ["email"]
     proxy_logging.slack_alerting_instance = MagicMock(budget_alerts=AsyncMock())
     proxy_logging.email_logging_instance = MagicMock(budget_alerts=AsyncMock())
     await proxy_logging.budget_alerts(type="user_budget", user_info=_user_info())
-    proxy_logging.slack_alerting_instance.budget_alerts.assert_not_called()
+    proxy_logging.slack_alerting_instance.budget_alerts.assert_called_once()
     proxy_logging.email_logging_instance.budget_alerts.assert_called_once()
 
 
