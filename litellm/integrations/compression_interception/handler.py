@@ -187,12 +187,11 @@ class CompressionInterceptionLogger(CustomLogger):
         skip_reason: Final = cast(str | None, compressed.get("compression_skipped_reason"))
         compressed_tools: Final = cast(list[dict[str, object]], compressed.get("tools", []))
 
-        # Only mutate kwargs when compression actually produced a result.
-        # If compression was a no-op (below trigger, invalid tool sequence, etc.),
-        # leave ``messages`` and ``tools`` untouched — injecting an empty
-        # ``tools: []`` onto a request that originally had no tools breaks
-        # Anthropic Messages requests.
-        if cache:
+        # Only mutate kwargs when compression ran. If it was skipped (below
+        # trigger, invalid tool sequence, etc.), leave ``messages`` and ``tools``
+        # untouched, since injecting an empty ``tools: []`` onto a request that
+        # originally had no tools breaks Anthropic Messages requests.
+        if skip_reason is None:
             kwargs["messages"] = compressed["messages"]
             if compressed_tools:
                 kwargs["tools"] = self._merge_tools(
@@ -207,7 +206,8 @@ class CompressionInterceptionLogger(CustomLogger):
             if not call_id:
                 call_id = str(uuid.uuid4())
                 kwargs["litellm_call_id"] = call_id
-            self._compression_cache_by_call_id[call_id] = (cache, time.time())
+            if cache:
+                self._compression_cache_by_call_id[call_id] = (cache, time.time())
             savings: Final = _compression_savings_from_counts(
                 original_tokens=compressed.get("original_tokens"),
                 compressed_tokens=compressed.get("compressed_tokens"),
@@ -221,7 +221,7 @@ class CompressionInterceptionLogger(CustomLogger):
                 compressed.get("compressed_tokens"),
                 len(cache),
             )
-        elif skip_reason is not None:
+        else:
             verbose_logger.debug(
                 "CompressionInterception: compression skipped [reason=%s original=%d compressed=%d]",
                 skip_reason,

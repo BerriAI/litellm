@@ -287,6 +287,7 @@ def test_embedding_scorer(respx_mock: respx.MockRouter) -> None:
 
 _TRUNCATION_TRIGGER: Final = 5_000
 _TRUNCATION_TARGET: Final = 2_000
+_ONE_LINE_RECORDS: Final = "".join(f"record {i} shipped; " for i in range(6_000))
 
 
 def _compress_single_relevant_message(history: str) -> str:
@@ -302,8 +303,8 @@ def _compress_single_relevant_message(history: str) -> str:
         compression_target=_TRUNCATION_TARGET,
     )
     assert result["cache"] == {}, "the relevant message must be truncated, not stubbed"
-    assert result["compressed_tokens"] <= _TRUNCATION_TARGET, (
-        f"compressed to {result['compressed_tokens']} tokens, over the {_TRUNCATION_TARGET} target"
+    assert _TRUNCATION_TARGET // 2 < result["compressed_tokens"] <= _TRUNCATION_TARGET, (
+        f"compressed to {result['compressed_tokens']} tokens, expected most of the {_TRUNCATION_TARGET} target used"
     )
     return cast(str, result["messages"][0]["content"])
 
@@ -311,16 +312,23 @@ def _compress_single_relevant_message(history: str) -> str:
 @pytest.mark.parametrize(
     "history",
     [
-        pytest.param("".join(f"record {i} shipped; " for i in range(6_000)), id="single_line"),
+        pytest.param(_ONE_LINE_RECORDS, id="single_line"),
         pytest.param(
-            "\n".join(f"record {i} shipped" for i in range(20))
-            + "\n"
-            + "".join(f"record {i} shipped; " for i in range(6_000)),
+            "\n".join(f"record {i} shipped" for i in range(20)) + "\n" + _ONE_LINE_RECORDS,
             id="one_giant_line_after_short_lines",
+        ),
+        pytest.param("```json\n" + _ONE_LINE_RECORDS + "\n```", id="giant_line_in_a_code_fence"),
+        pytest.param(
+            "Response from the records API:\n" + _ONE_LINE_RECORDS + "\nDone in 2.1s",
+            id="giant_line_between_a_header_and_a_footer",
+        ),
+        pytest.param(
+            "\n".join(f"record {i} shipped to the warehouse" for i in range(3_000)),
+            id="many_short_lines",
         ),
     ],
 )
-def test_relevant_message_with_overlong_lines_is_truncated_to_budget(history: str) -> None:
+def test_relevant_message_is_truncated_to_fill_the_budget(history: str) -> None:
     truncated: Final = _compress_single_relevant_message(history)
 
     head, tail = truncated.split(_TRUNCATION_MARKER)
@@ -329,12 +337,11 @@ def test_relevant_message_with_overlong_lines_is_truncated_to_budget(history: st
 
 
 def test_less_relevant_message_is_stubbed_once_truncation_fills_the_budget() -> None:
-    relevant: Final = "".join(f"record {i} shipped; " for i in range(6_000))
     unrelated: Final = "".join(f"weather note {i} sunny; " for i in range(6_000))
 
     result: Final = compress(
         [
-            {"role": "user", "content": relevant},
+            {"role": "user", "content": _ONE_LINE_RECORDS},
             {"role": "user", "content": unrelated},
             {"role": "assistant", "content": "ok"},
             {"role": "user", "content": "which record shipped"},
@@ -349,10 +356,23 @@ def test_less_relevant_message_is_stubbed_once_truncation_fills_the_budget() -> 
     assert _TRUNCATION_MARKER in cast(str, result["messages"][0]["content"])
 
 
-def test_relevant_multiline_message_is_truncated_on_line_boundaries() -> None:
-    history: Final = "\n".join(f"record {i} shipped to the warehouse" for i in range(3_000))
+def test_budget_left_after_truncation_still_keeps_a_smaller_message() -> None:
+    short_aside: Final = "the weather was sunny today"
 
-    truncated: Final = _compress_single_relevant_message(history)
+    result: Final = compress(
+        [
+            {"role": "user", "content": _ONE_LINE_RECORDS},
+            {"role": "user", "content": short_aside},
+            {"role": "assistant", "content": "ok"},
+            {"role": "user", "content": "which record shipped"},
+        ],
+        model="gpt-4o",
+        call_type=CallTypes.completion,
+        compression_trigger=_TRUNCATION_TRIGGER,
+        compression_target=_TRUNCATION_TARGET,
+    )
 
-    head, tail = truncated.split(_TRUNCATION_MARKER)
-    assert history.startswith(head + "\n") and history.endswith("\n" + tail), "lines must not be cut mid-line"
+    assert _TRUNCATION_MARKER in cast(str, result["messages"][0]["content"])
+    assert result["messages"][1] == {"role": "user", "content": short_aside}
+    assert result["cache"] == {}
+    assert result["compressed_tokens"] <= _TRUNCATION_TARGET

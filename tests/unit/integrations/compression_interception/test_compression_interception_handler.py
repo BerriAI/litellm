@@ -168,6 +168,36 @@ async def test_pre_call_hook_below_trigger_does_not_inject_empty_tools(monkeypat
 
 
 @pytest.mark.asyncio
+async def test_pre_call_hook_applies_a_compression_that_only_truncated():
+    """
+    A request whose only compressible message is too big to keep whole gets that
+    message truncated and nothing stubbed. The hook must still send the
+    truncated messages instead of the original request.
+    """
+    logger = CompressionInterceptionLogger(compression_trigger=5_000, compression_target=2_000)
+    one_line_history = "".join(f"record {i} shipped; " for i in range(6_000))
+    messages = [
+        {"role": "user", "content": one_line_history},
+        {"role": "assistant", "content": "ok"},
+        {"role": "user", "content": "which record shipped"},
+    ]
+
+    result = await logger.async_pre_call_deployment_hook(
+        kwargs={"model": "anthropic/claude-fable-5", "messages": messages},
+        call_type=CallTypes.anthropic_messages,
+    )
+
+    assert result is not None
+    truncated = result["messages"][0]["content"]
+    assert "[truncated for context window]" in truncated
+    assert len(truncated) < len(one_line_history) // 10
+    assert result["messages"][1:] == messages[1:]
+    assert "tools" not in result
+    assert result["litellm_call_id"] not in logger._compression_cache_by_call_id
+    assert result["litellm_metadata"]["compression_savings"]["tokens_saved"] > 0
+
+
+@pytest.mark.asyncio
 async def test_should_run_agentic_loop_detects_retrieval_tool_use():
     """Test should-run hook returns tool calls for retrieval tool_use blocks."""
     logger = CompressionInterceptionLogger()

@@ -328,7 +328,7 @@ def _select_kept_indices_for_budget(
             # Fits entirely
             kept_indices.update(indices)
             current_tokens += msg_tokens
-        elif can_truncate and len(indices) == 1 and remaining >= 100:
+        elif can_truncate and remaining >= 100 and not truncated_overrides:
             # Too large to fit whole single message, but we have budget — truncate it.
             idx = indices[0]
             truncated = truncate_message(original_messages[idx], remaining)
@@ -338,7 +338,7 @@ def _select_kept_indices_for_budget(
             )
             truncated_overrides[idx] = truncated
             kept_indices.add(idx)
-            current_tokens += max(truncated_tokens, remaining)
+            current_tokens += truncated_tokens
 
     return kept_indices, truncated_overrides
 

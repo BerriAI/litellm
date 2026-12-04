@@ -3,8 +3,6 @@ Replace messages with compact stubs and extract human-readable keys.
 """
 
 import re
-from collections.abc import Iterable
-from itertools import accumulate
 from typing import Final
 
 from litellm.compression.content_detection import detect_content_type
@@ -77,18 +75,14 @@ def stub_message(message: dict, key: str) -> dict[str, object]:
     return {**message, "content": stub_content}
 
 
-def _count_lines_within(lines: Iterable[str], char_budget: int) -> int:
-    return sum(1 for used in accumulate(len(line) + 1 for line in lines) if used <= char_budget)
-
-
 def truncate_message(message: dict, max_tokens: int) -> dict:
     """
     Truncate a message's content to at most max_tokens * 3 characters by keeping
     a 70% head and a 30% tail with a separator in between.
 
-    Whole lines are kept to preserve code structure. When a line is too long
-    for either side, as with minified JSON or one-line logs, it cuts by
-    characters instead so the result still fits.
+    It cuts by characters so the result fills the budget whatever the line
+    layout: many short lines, one long line such as minified JSON, or a long
+    line between short ones such as a fenced code block.
 
     Used when a message is too large to fit entirely in the budget but
     too relevant to fully stub out.
@@ -106,13 +100,5 @@ def truncate_message(message: dict, max_tokens: int) -> dict:
     head_chars: Final = kept_chars * 7 // 10
     tail_chars: Final = kept_chars - head_chars
 
-    lines: Final = content.split("\n")
-    head_lines: Final = _count_lines_within(lines, head_chars)
-    tail_lines: Final = _count_lines_within(reversed(lines), tail_chars)
-
-    truncated: Final = (
-        "\n".join(lines[:head_lines]) + _TRUNCATION_MARKER + "\n".join(lines[-tail_lines:])
-        if head_lines and tail_lines
-        else content[:head_chars] + _TRUNCATION_MARKER + content[len(content) - tail_chars :]
-    )
+    truncated: Final = content[:head_chars] + _TRUNCATION_MARKER + content[len(content) - tail_chars :]
     return {**message, "content": truncated}
