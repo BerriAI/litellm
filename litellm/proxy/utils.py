@@ -6280,6 +6280,13 @@ _PRISMA_DEFAULT_TX_MAX_WAIT: Final = timedelta(seconds=2)
 _TEAM_DELETE_TX_BUDGET: Final = timedelta(seconds=TEAM_DELETE_TRANSACTION_TIMEOUT_SECONDS)
 _SPEND_LOG_READ_STATEMENT_TIMEOUT: Final = timedelta(seconds=SPEND_LOG_READ_STATEMENT_TIMEOUT_SECONDS)
 _STATEMENT_TIMEOUT_TRANSACTION_GRACE: Final = timedelta(seconds=5)
+# The proxy's Prisma client passes no HttpConfig, so every statement it sends gets prisma-client-py's default 30s HTTP
+# timeout (0.11.0, prisma/http_abstract.py DEFAULT_CONFIG, read 2026-12-04).
+_PRISMA_HTTP_STATEMENT_TIMEOUT: Final = timedelta(seconds=30)
+# A metadata write that keeps the budget reset record waits for the row lock inside an interactive transaction, which
+# Prisma expires after 5s by default. The single update it replaced could wait for the whole statement timeout, so the
+# transaction gets that bound plus the commit grace.
+_RESET_RECORD_TX_TIMEOUT: Final = _PRISMA_HTTP_STATEMENT_TIMEOUT + _STATEMENT_TIMEOUT_TRANSACTION_GRACE
 
 
 class _ReadTransactionClient(Protocol):
@@ -6747,7 +6754,8 @@ class PrismaClient:
     ) -> "contextlib.AbstractAsyncContextManager[budget_limits_repository.ResetRecordTransaction]":
         """A writer transaction typed for the budget reset record helper."""
         return cast(  # cast-ok: Prisma's transaction implements raw queries and these table actions
-            "contextlib.AbstractAsyncContextManager[budget_limits_repository.ResetRecordTransaction]", self.tx()
+            "contextlib.AbstractAsyncContextManager[budget_limits_repository.ResetRecordTransaction]",
+            self.tx(timeout=_RESET_RECORD_TX_TIMEOUT),
         )
 
     def get_request_status(self, payload: dict | SpendLogsPayload) -> Literal["success", "failure"]:
@@ -7492,14 +7500,18 @@ class PrismaClient:
                         user_id,
                         update_key_values,
                         lambda tx, preserved: tx.litellm_usertable.upsert(
-                            where={"user_id": user_id}, data={"create": {**db_data}, "update": {**preserved}}
+                            where={"user_id": user_id},
+                            data={
+                                "create": {**budget_limits_repository.without_reset_record(db_data)},
+                                "update": {**preserved},
+                            },
                         ),
                     )
                     if "metadata" in update_key_values
                     else await UserRepository(self).table.upsert(
                         where={"user_id": user_id},
                         data={
-                            "create": {**db_data},
+                            "create": {**budget_limits_repository.without_reset_record(db_data)},
                             "update": {**update_key_values},  # just update user-specified values, if it already exists
                         },
                     )
@@ -7531,14 +7543,18 @@ class PrismaClient:
                         team_id,
                         update_key_values,
                         lambda tx, preserved: tx.litellm_teamtable.upsert(
-                            where={"team_id": team_id}, data={"create": {**db_data}, "update": {**preserved}}
+                            where={"team_id": team_id},
+                            data={
+                                "create": {**budget_limits_repository.without_reset_record(db_data)},
+                                "update": {**preserved},
+                            },
                         ),
                     )
                     if "metadata" in update_key_values and team_id is not None
                     else await TeamRepository(self).table.upsert(
                         where={"team_id": team_id},
                         data={
-                            "create": {**db_data},
+                            "create": {**budget_limits_repository.without_reset_record(db_data)},
                             "update": {**update_key_values},  # just update user-specified values, if it already exists
                         },
                     )

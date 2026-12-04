@@ -21448,7 +21448,7 @@ from litellm.proxy.management_helpers.access_group_key_sync import (
 ACCESS_GROUP_SYNC_TOKEN = "0d62f396c1317066f55a96086517047c737087c61eb2bf016b72e6298927b15b"
 
 
-def _access_group_table_mocks(monkeypatch, mock_prisma_client, access_groups):
+def _access_group_table_mocks(monkeypatch, mock_prisma_client, access_groups, reset_record=None):
     """
     Back the access group table with an in-memory dict so the sync's writes are observable.
 
@@ -21499,7 +21499,7 @@ def _access_group_table_mocks(monkeypatch, mock_prisma_client, access_groups):
 
     async def _query_raw(query, *args):
         if "litellm_budget_reset" in query and query.rstrip().endswith("FOR UPDATE"):
-            return []
+            return [] if reset_record is None else [{"record": reset_record}]
         if query == _REPOINT_KEY_SQL:
             moved = _repoint(*args)
         elif query == _ATTACH_KEY_SQL:
@@ -21888,11 +21888,16 @@ async def test_regenerate_key_repoints_access_group_assigned_key_ids(monkeypatch
     from litellm.proxy.utils import hash_token
 
     new_token_hash = hash_token("sk-newtoken1234ab12")
+    stored_record = {"closed": "2030-01-02T00:00:00.000", "sig": "record-the-locked-row-holds"}
     existing_key = LiteLLM_VerificationToken(
         token="abc123",
         user_id="user-1",
         models=["gpt-4"],
         access_group_ids=["ag-keep"],
+        metadata={
+            "owner": "platform",
+            "litellm_budget_reset": {"closed": "2030-01-01T00:00:00.000", "sig": "record-read-before-the-lock"},
+        },
     )
     access_groups = {
         "ag-keep": {
@@ -21902,7 +21907,7 @@ async def test_regenerate_key_repoints_access_group_assigned_key_ids(monkeypatch
     }
 
     mock_prisma_client = _make_regenerate_mock_prisma()
-    raw_queries = _access_group_table_mocks(monkeypatch, mock_prisma_client, access_groups)
+    _access_group_table_mocks(monkeypatch, mock_prisma_client, access_groups, reset_record=stored_record)
 
     with (
         patch(
@@ -21946,11 +21951,14 @@ async def test_regenerate_key_repoints_access_group_assigned_key_ids(monkeypatch
     assert (
         await _authorized_models_for_key(access_groups, "abc123", ["ag-keep"]) == []
     )
-    assert [
-        call.args[1:]
-        for call in raw_queries.await_args_list
-        if "litellm_budget_reset" in call.args[0]
-    ] == [("abc123",)]
+    (saved,) = [
+        call.kwargs["data"]["metadata"]
+        for call in mock_prisma_client.db.litellm_verificationtoken.update.await_args_list
+        if call.kwargs["where"] == {"token": "abc123"}
+    ]
+    saved_metadata = json.loads(saved) if isinstance(saved, str) else saved
+    assert saved_metadata["owner"] == "platform"
+    assert saved_metadata["litellm_budget_reset"] == stored_record
 
 
 @pytest.mark.asyncio

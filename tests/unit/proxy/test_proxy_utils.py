@@ -1,6 +1,9 @@
 import asyncio
 import json
-from datetime import datetime
+from collections.abc import AsyncIterator, Mapping, Sequence
+from contextlib import AbstractAsyncContextManager, asynccontextmanager
+from datetime import datetime, timedelta
+from types import SimpleNamespace
 from typing import Any, Dict, Final, List, Optional, TypeAlias, Union
 from unittest.mock import Mock
 
@@ -11,7 +14,7 @@ from starlette.datastructures import State
 from litellm.exceptions import BlockedPiiEntityError, GuardrailRaisedException
 from litellm.integrations.custom_guardrail import CustomGuardrail
 from litellm.integrations.custom_logger import CustomLogger
-from litellm.proxy.utils import get_docs_url, get_openapi_url
+from litellm.proxy.utils import PrismaClient, get_docs_url, get_openapi_url
 from litellm.types.guardrails import GuardrailEventHooks
 
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -3685,8 +3688,6 @@ async def test_evict_config_param_clears_the_local_layer_and_survives_a_redis_ou
 
 @pytest.mark.asyncio
 async def test_query_raw_within_statement_timeout_has_postgres_cancel_the_read_at_30s() -> None:
-    from datetime import timedelta
-
     from litellm.proxy.utils import query_raw_within_statement_timeout
     from tests.unit.proxy.db.fake_prisma_engine import statement_timeout_reads
 
@@ -4186,3 +4187,82 @@ async def test_refused_messages_stream_closes_the_provider_stream_still_sending(
     assert provider_closed
     assert [row[:2] for row in rows] == [("failure", 30)]
     assert rows[0][3] > 0
+
+
+class _TransactionExpired(Exception):
+    pass
+
+
+class _RowLockedDb:
+    """A Prisma `db` whose interactive transaction expires, as Prisma's does, once the row lock its first statement
+    waits for is held longer than the transaction's timeout. The locked row holds no reset record."""
+
+    def __init__(self, table_attr: str, lock_held_for: timedelta) -> None:
+        self.upserts: Final[list[Mapping[str, Mapping[str, object]]]] = []  # mutable-ok: records writes in order
+        self._table_attr: Final = table_attr
+        self._lock_held_for: Final = lock_held_for
+
+    def tx(self, *, max_wait: timedelta, timeout: timedelta) -> AbstractAsyncContextManager[SimpleNamespace]:
+        return self._transaction(timeout)
+
+    @asynccontextmanager
+    async def _transaction(self, timeout: timedelta) -> AsyncIterator[SimpleNamespace]:
+        async def lock(query: str, row_id: str) -> Sequence[Mapping[str, object]]:
+            if self._lock_held_for > timeout:
+                raise _TransactionExpired(f"waited {self._lock_held_for} for {row_id}, past the {timeout} limit")
+            return []
+
+        async def upsert(*, where: Mapping[str, str], data: Mapping[str, Mapping[str, object]]) -> Mapping[str, str]:
+            self.upserts.append(data)
+            return where
+
+        yield SimpleNamespace(query_raw=lock, **{self._table_attr: SimpleNamespace(upsert=upsert)})
+
+
+def _client_on(db: _RowLockedDb) -> PrismaClient:
+    client: Final = PrismaClient.__new__(PrismaClient)
+    client.db = db
+    return client
+
+
+@pytest.mark.asyncio
+async def test_a_metadata_write_waits_out_a_row_lock_longer_than_the_default_transaction_timeout():
+    from litellm.repositories import budget_limits_repository
+
+    db: Final = _RowLockedDb("litellm_usertable", lock_held_for=timedelta(seconds=6))
+
+    written: Final = await budget_limits_repository.write_preserving_reset_record(
+        _client_on(db),
+        "LiteLLM_UserTable",
+        "user-1",
+        {"metadata": json.dumps({"owner": "platform"}), "max_budget": 25.0},
+        lambda tx, preserved: tx.litellm_usertable.upsert(
+            where={"user_id": "user-1"}, data={"create": preserved, "update": preserved}
+        ),
+    )
+
+    assert written == {"user_id": "user-1"}
+    assert [json.loads(upsert["update"]["metadata"]) for upsert in db.upserts] == [{"owner": "platform"}]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("table_name", "table_attr", "id_field"),
+    [("user", "litellm_usertable", "user_id"), ("team", "litellm_teamtable", "team_id")],
+)
+async def test_an_update_that_creates_the_row_cannot_store_a_caller_supplied_reset_record(
+    table_name, table_attr, id_field
+):
+    db: Final = _RowLockedDb(table_attr, lock_held_for=timedelta(0))
+    forged: Final = {"closed": "2030-01-01T00:00:00.000", "sig": "record-the-caller-sent"}
+
+    await _client_on(db).update_data(
+        **{id_field: "missing-row"},
+        data={"metadata": {"owner": "platform", "litellm_budget_reset": forged}, "max_budget": 25.0},
+        table_name=table_name,
+    )
+
+    (upsert,) = db.upserts
+    assert json.loads(upsert["create"]["metadata"]) == {"owner": "platform"}
+    assert json.loads(upsert["update"]["metadata"]) == {"owner": "platform"}
+    assert upsert["create"]["max_budget"] == upsert["update"]["max_budget"] == 25.0

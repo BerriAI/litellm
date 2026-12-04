@@ -189,6 +189,17 @@ def _stored_record(rows: Sequence[Mapping[str, object]]) -> Mapping[str, object]
     return _metadata_object(rows[0].get("record")) if rows else None
 
 
+def without_reset_record(data: Mapping[str, object]) -> Mapping[str, object]:
+    """The payload with any caller-supplied reset record removed from its JSON-object metadata, for writes that may
+    create the row and so have no stored record to keep."""
+    requested: Final = data.get("metadata")
+    replacement: Final = _metadata_object(requested) if "metadata" in data else None
+    if replacement is None or _RESET_RECORD_KEY not in replacement:
+        return data
+    stripped: Final = {key: value for key, value in replacement.items() if key != _RESET_RECORD_KEY}
+    return {**data, "metadata": json.dumps(stripped) if isinstance(requested, str) else stripped}
+
+
 async def preserve_reset_record(
     transaction: BudgetLimitsTransaction, table: ResetRecordTable, row_id: str, data: Mapping[str, object]
 ) -> Mapping[str, object]:
