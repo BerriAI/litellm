@@ -1,5 +1,6 @@
 import asyncio
 import json
+from collections.abc import AsyncIterator, Iterator, Sequence
 from datetime import datetime
 from typing import Final
 from unittest.mock import MagicMock
@@ -376,3 +377,114 @@ async def test_a_disconnect_while_the_end_of_stream_log_is_in_flight_waits_for_i
     await drain_logging_tasks()
 
     assert (success_event_dispatched, len(recorder.logged)) == (True, 1)
+
+
+_GEMINI_STREAM_REQUEST: Final = httpx.Request(
+    "POST", "https://generativelanguage.googleapis.com/v1beta/models/gemini-3.8-flash:streamGenerateContent?alt=sse"
+)
+
+
+class _EventsThenConnectionLost(httpx.AsyncByteStream, httpx.SyncByteStream):
+    def __init__(self, events: Sequence[str]) -> None:
+        self.events: Final = events
+
+    async def __aiter__(self) -> AsyncIterator[bytes]:
+        for event in self.events:
+            yield event.encode()
+        raise httpx.ReadError("Response payload is not completed", request=_GEMINI_STREAM_REQUEST)
+
+    def __iter__(self) -> Iterator[bytes]:
+        yield from (event.encode() for event in self.events)
+        raise httpx.RemoteProtocolError(
+            "peer closed connection without sending complete message body", request=_GEMINI_STREAM_REQUEST
+        )
+
+
+def _two_candidate_event(finish_reasons: Sequence[str | None]) -> str:
+    candidates: Final = tuple(
+        {
+            "content": {"role": "model", "parts": [{"text": f"answer {index}"}]},
+            "index": index,
+            **({"finishReason": finish_reason} if finish_reason else {}),
+        }
+        for index, finish_reason in enumerate(finish_reasons)
+    )
+    return f"data: {json.dumps({'candidates': candidates})}\n\n"
+
+
+def _stream_cut_after(
+    events: Sequence[str], recorder: CustomLogger | None = None
+) -> AsyncGoogleGenAIGenerateContentStreamingIterator:
+    return AsyncGoogleGenAIGenerateContentStreamingIterator(
+        response=httpx.Response(200, stream=_EventsThenConnectionLost(events)),
+        model="gemini-3.8-flash",
+        logging_obj=_logging_obj(recorder=recorder),
+        generate_content_provider_config=MagicMock(),
+        litellm_metadata={},
+        custom_llm_provider="gemini",
+    )
+
+
+def _sync_stream_cut_after(events: Sequence[str]) -> GoogleGenAIGenerateContentStreamingIterator:
+    return GoogleGenAIGenerateContentStreamingIterator(
+        response=httpx.Response(200, stream=_EventsThenConnectionLost(events)),
+        model="gemini-3.8-flash",
+        logging_obj=_logging_obj(),
+        generate_content_provider_config=MagicMock(),
+        litellm_metadata={},
+        custom_llm_provider="gemini",
+    )
+
+
+_FINISHED_STREAMS: Final = (
+    pytest.param((_gemini_event("Hel"), _gemini_event("lo", "STOP")), id="one-candidate"),
+    pytest.param(
+        (_two_candidate_event((None, None)), _two_candidate_event(("STOP", None)), _two_candidate_event((None, "STOP"))),
+        id="two-candidates-in-separate-events",
+    ),
+)
+_UNFINISHED_STREAMS: Final = (
+    pytest.param((), id="before-any-event"),
+    pytest.param((_gemini_event("Hel"),), id="before-any-finish"),
+    pytest.param((_gemini_event("Hel"), _gemini_event("lo", "FINISH_REASON_UNSPECIFIED")), id="unspecified-finish"),
+    pytest.param((_two_candidate_event((None, None)), _two_candidate_event(("STOP", None))), id="second-unfinished"),
+    pytest.param(
+        (f"data: {json.dumps({'candidates': [{'finishReason': 'STOP'}, {}]})}\n\n",),
+        id="second-unfinished-without-index",
+    ),
+)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("events", _FINISHED_STREAMS)
+async def test_async_stream_cut_after_every_candidate_finishes_ends_normally_and_logs_success(
+    events: Sequence[str],
+) -> None:
+    recorder: Final = _SuccessRecorder()
+    iterator: Final = _stream_cut_after(events, recorder)
+
+    received: Final = [chunk async for chunk in iterator]
+    await drain_logging_tasks()
+
+    assert received == [event.encode() for event in events]
+    assert len(recorder.logged) == 1
+
+
+@pytest.mark.parametrize("events", _FINISHED_STREAMS)
+def test_sync_stream_cut_after_every_candidate_finishes_ends_normally(events: Sequence[str]) -> None:
+    assert list(_sync_stream_cut_after(events)) == [event.encode() for event in events]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("events", _UNFINISHED_STREAMS)
+async def test_async_stream_cut_before_every_candidate_finishes_still_raises(events: Sequence[str]) -> None:
+    iterator: Final = _stream_cut_after(events)
+
+    with pytest.raises(httpx.ReadError):
+        _ = [chunk async for chunk in iterator]
+
+
+@pytest.mark.parametrize("events", _UNFINISHED_STREAMS)
+def test_sync_stream_cut_before_every_candidate_finishes_still_raises(events: Sequence[str]) -> None:
+    with pytest.raises(httpx.RemoteProtocolError):
+        _ = list(_sync_stream_cut_after(events))

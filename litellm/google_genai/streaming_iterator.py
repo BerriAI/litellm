@@ -1,13 +1,19 @@
 import asyncio
+import json
+import re
 from collections.abc import AsyncIterator, Iterator, Mapping
 from datetime import datetime
+from itertools import chain, groupby
 from typing import TYPE_CHECKING, Any, Final
 
 import httpx
+from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 import litellm
+from litellm._logging import verbose_logger
 from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
 from litellm.llms.custom_httpx.sse_lines import aiter_sse_lines, iter_sse_lines
+from litellm.proxy.common_utils.sse_keepalive import split_complete_sse_frames
 from litellm.proxy.pass_through_endpoints.success_handler import (
     PassThroughEndpointLogging,
 )
@@ -22,6 +28,102 @@ else:
     BaseGoogleGenAIGenerateContentConfig = Any
 
 GLOBAL_PASS_THROUGH_SUCCESS_HANDLER_OBJ: Final = PassThroughEndpointLogging()
+UPSTREAM_CONNECTION_LOST: Final = (httpx.ReadError, httpx.RemoteProtocolError)
+_SSE_LINE_BREAK: Final = re.compile(r"\r\n|\r|\n")
+_JSON_DECODER: Final = json.JSONDecoder()
+_JSON_ARRAY_SEPARATORS: Final = re.compile(r"[\s,]*")
+
+
+class _StreamedCandidate(BaseModel):
+    model_config = ConfigDict(frozen=True)
+
+    index: int | None = None
+    finish_reason: str | None = Field(default=None, alias="finishReason")
+
+    @property
+    def names_its_finish(self) -> bool:
+        return bool(self.finish_reason) and self.finish_reason != "FINISH_REASON_UNSPECIFIED"
+
+
+class _StreamedEvent(BaseModel):
+    model_config = ConfigDict(frozen=True)
+
+    candidates: tuple[_StreamedCandidate, ...] = ()
+
+
+def _sse_event_payloads(stream: bytes) -> Iterator[str]:
+    complete_events, _ = split_complete_sse_frames(stream)
+    lines: Final = _SSE_LINE_BREAK.split(complete_events.decode("utf-8", errors="replace"))
+    for is_event_line, event_lines in groupby(lines, key=bool):
+        if is_event_line:
+            yield "\n".join(
+                line.removeprefix("data:").removeprefix(" ") for line in event_lines if line.startswith("data:")
+            )
+
+
+def _candidate_finishes(payload: str) -> tuple[tuple[int, bool], ...]:
+    try:
+        parsed: Final = _StreamedEvent.model_validate_json(payload)
+    except ValidationError:
+        return ()
+    return tuple(
+        (candidate.index if candidate.index is not None else position, candidate.names_its_finish)
+        for position, candidate in enumerate(parsed.candidates)
+    )
+
+
+def _after_json_array_separators(text: str, position: int) -> int:
+    separators: Final = _JSON_ARRAY_SEPARATORS.match(text, position)
+    return separators.end() if separators is not None else position
+
+
+def _json_item_end(text: str, start: int) -> int | None:
+    try:
+        return _JSON_DECODER.raw_decode(text, start)[1]
+    except json.JSONDecodeError:
+        return None
+
+
+def _json_array_item_spans(text: str) -> Iterator[tuple[int, int]]:
+    start = _after_json_array_separators(text, text.index("[") + 1)  # rebind-ok: walks the array one item at a time
+    while (end := _json_item_end(text, start)) is not None:
+        yield start, end
+        start = _after_json_array_separators(text, end)
+
+
+def _is_json_array(stream: bytes) -> bool:
+    return stream.lstrip().startswith(b"[")
+
+
+def _json_array_item_payloads(stream: bytes) -> Iterator[str]:
+    text: Final = stream.decode("utf-8", errors="replace")
+    return (text[start:end] for start, end in _json_array_item_spans(text))
+
+
+def _event_payloads(stream: bytes) -> Iterator[str]:
+    return _json_array_item_payloads(stream) if _is_json_array(stream) else _sse_event_payloads(stream)
+
+
+def closing_bytes_for_cut_stream(stream: bytes) -> bytes | None:
+    if not _is_json_array(stream):
+        _, unterminated_tail = split_complete_sse_frames(stream)
+        return None if unterminated_tail.strip() else b""
+    text: Final = stream.decode("utf-8", errors="replace")
+    last_end: Final = max((end for _, end in _json_array_item_spans(text)), default=text.index("[") + 1)
+    match text[last_end:].strip():
+        case "":
+            return b"]"
+        case "]":
+            return b""
+        case _:
+            return None
+
+
+def every_candidate_finished(stream: bytes) -> bool:
+    candidates: Final = tuple(chain.from_iterable(map(_candidate_finishes, _event_payloads(stream))))
+    streamed: Final = frozenset(index for index, _ in candidates)
+    finished: Final = frozenset(index for index, names_its_finish in candidates if names_its_finish)
+    return bool(streamed) and streamed <= finished
 
 
 def _encode_google_genai_sse_event(event_lines: list[str]) -> bytes:
@@ -123,6 +225,17 @@ class BaseGoogleGenAIGenerateContentStreamingIterator:
         """Handle the logging after all chunks have been collected."""
         _ = self._start_stream_logging()
 
+    def _upstream_finished_every_candidate(self, error: httpx.HTTPError) -> bool:
+        if not every_candidate_finished(b"".join(self.collected_chunks)):
+            return False
+        verbose_logger.warning(
+            "%s stream lost its upstream connection after every candidate finished, ending it normally: %s: %s",
+            self.custom_llm_provider,
+            type(error).__name__,
+            error,
+        )
+        return True
+
 
 class GoogleGenAIGenerateContentStreamingIterator(BaseGoogleGenAIGenerateContentStreamingIterator):
     """
@@ -165,6 +278,10 @@ class GoogleGenAIGenerateContentStreamingIterator(BaseGoogleGenAIGenerateContent
             return chunk
         except StopIteration:
             raise StopIteration
+        except UPSTREAM_CONNECTION_LOST as e:
+            if not self._upstream_finished_every_candidate(e):
+                raise
+            raise StopIteration from e
 
     def __aiter__(self):
         return self
@@ -219,3 +336,8 @@ class AsyncGoogleGenAIGenerateContentStreamingIterator(BaseGoogleGenAIGenerateCo
         except StopAsyncIteration:
             await self._handle_async_streaming_logging()
             raise StopAsyncIteration
+        except UPSTREAM_CONNECTION_LOST as e:
+            if not self._upstream_finished_every_candidate(e):
+                raise
+            await self._handle_async_streaming_logging()
+            raise StopAsyncIteration from e
