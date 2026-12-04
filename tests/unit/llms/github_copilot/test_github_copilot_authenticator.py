@@ -491,7 +491,9 @@ async def test_async_attach_skips_the_shared_login_lookup_for_other_providers(
     logged_in_token_dir: tuple[Path, str],
 ) -> None:
     with respx.mock(assert_all_called=False) as router:
-        route: Final = router.get(COPILOT_USER_URL).respond(json={"endpoints": {"api": TENANT_API}})
+        route: Final = router.get(COPILOT_USER_URL).mock(
+            return_value=httpx.Response(200, json={"endpoints": {"api": TENANT_API}})
+        )
         await aattach_github_copilot_user_session({}, "openai/gpt-4o")
 
     assert route.call_count == 0
@@ -502,7 +504,7 @@ async def test_async_failed_shared_login_lookup_is_not_repeated_on_the_event_loo
     logged_in_token_dir: tuple[Path, str],
 ) -> None:
     with respx.mock(assert_all_called=True) as router:
-        route: Final = router.get(COPILOT_USER_URL).respond(status_code=503)
+        route: Final = router.get(COPILOT_USER_URL).mock(return_value=httpx.Response(503))
         await aattach_github_copilot_user_session({}, "github_copilot/gpt-4o")
         assert Authenticator().get_api_base() is None
 
