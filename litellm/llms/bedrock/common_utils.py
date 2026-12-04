@@ -61,8 +61,8 @@ from litellm.types.llms.anthropic import ANTHROPIC_BETA_HEADER_VALUES
 from litellm.types.llms.bedrock import (
     AWS_AUTH_PARAM_KEYS,
     AwsAuthParams,
+    BedrockConverseReasoningSigner,
     BedrockConverseReasoningTarget,
-    BedrockConverseRedactedReasoningSigner,
 )
 
 if TYPE_CHECKING:
@@ -1646,22 +1646,22 @@ def bedrock_model_name_without_provider(model: str) -> str:
 
 def bedrock_converse_reasoning_target(model: str, base_model: str | None) -> BedrockConverseReasoningTarget:
     """
-    Whose rules a Converse request follows for replayed ``reasoningContent.redactedContent``.
+    Whose rules a Converse request follows for replayed signed reasoning.
 
-    Claude takes back base64 of its own ``data``. A model whose cost map entry sets
-    ``bedrock_converse_redacted_reasoning_signer`` takes back only the ``redactedContent`` that signer signed, since
-    GPT, Ergo and Grok 400 on each other's (us-east-1, 2026-12-03 and 2026-12-04). Nova, Llama, DeepSeek and gpt-oss
-    400 on it (checked live in us-west-2 on 2026-10-14), so every other target drops the block. A model id or an
-    inference profile ARN that names its model decides on its own. An ARN that hides its model, like an application
+    Claude takes back base64 of its own ``data``. A model whose cost map entry sets ``bedrock_converse_reasoning_signer``
+    takes back only the ``redactedContent`` and ``reasoningText.signature`` that signer signed, since GPT, Ergo, Grok and
+    Claude 400 on each other's (us-east-1, 2026-12-03 and 2026-12-04). Nova, Llama, DeepSeek and gpt-oss 400 on
+    ``redactedContent`` (checked live in us-west-2 on 2026-10-14), so every other target drops the block. A model id or
+    an inference profile ARN that names its model decides on its own. An ARN that hides its model, like an application
     inference profile, falls back to the deployment's ``base_model`` and is ``"other"`` without one.
     """
     target: Final = _converse_target_model(model, base_model)
     if _is_claude(target):
         return "claude"
     signer: Final = _bedrock_price_map_str(
-        extract_model_name_from_bedrock_arn(target), "bedrock_converse_redacted_reasoning_signer"
+        extract_model_name_from_bedrock_arn(target), "bedrock_converse_reasoning_signer"
     )
-    return "other" if signer is None else BedrockConverseRedactedReasoningSigner(name=signer)
+    return "other" if signer is None else BedrockConverseReasoningSigner(name=signer)
 
 
 def bedrock_converse_rejects_signed_thinking(model: str, base_model: str | None) -> bool:

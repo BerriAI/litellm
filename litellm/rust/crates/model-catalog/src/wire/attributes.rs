@@ -52,8 +52,7 @@ attributes! {
     /// Other names this entry is served under.
     aliases: Vec<String>,
     audio_transcription_config: String,
-    /// Signer whose Bedrock Converse redactedContent this model takes back: oai or amazon.
-    bedrock_converse_redacted_reasoning_signer: String,
+    bedrock_converse_reasoning_signer: String,
     bedrock_converse_supports_strict_tools: bool,
     /// Highest reasoning effort the Bedrock output_config accepts for this model.
     bedrock_output_config_effort_ceiling: EffortLevel,

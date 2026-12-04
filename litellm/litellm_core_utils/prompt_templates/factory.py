@@ -91,7 +91,11 @@ from .common_utils import (
 )
 from .image_handling import convert_url_to_base64, is_pdf_media_type
 from .json_schema_utils import schema_with_root_ref_resolved, schema_without_unreferenced_defs
-from .reasoning_utils import converse_redacted_reasoning_signers, is_converse_signed_redacted_reasoning
+from .reasoning_utils import (
+    converse_reasoning_signature_signers,
+    converse_redacted_reasoning_signers,
+    is_converse_signed_redacted_reasoning,
+)
 
 
 def default_pt(messages):
@@ -4540,9 +4544,9 @@ import httpx
 
 from litellm.types.llms.bedrock import (
     BedrockConverseReasoningContentBlock,
+    BedrockConverseReasoningSigner,
     BedrockConverseReasoningTarget,
     BedrockConverseReasoningTextBlock,
-    BedrockConverseRedactedReasoningSigner,
     BedrockToolSpec,
     SearchResultBlock,
 )
@@ -6075,7 +6079,10 @@ class BedrockConverseMessagesProcessor:
                             model_info=model_info,
                         )
                         if _cache_point_block is not None and BedrockConverseMessagesProcessor.keeps_cache_point(
-                            element, drop_params=drop_params, drop_signed=drop_signed_thinking
+                            element,
+                            drop_params=drop_params,
+                            reasoning_target=reasoning_target,
+                            drop_signed=drop_signed_thinking,
                         ):
                             assistants_parts.append(_cache_point_block)
                     assistant_content.extend(assistants_parts)
@@ -6148,24 +6155,51 @@ class BedrockConverseMessagesProcessor:
             )
             for thinking_block in thinking_blocks
             if not (reasoning_target == "claude" and is_encrypted_reasoning_block(thinking_block))
-            and not (drop_signed and BedrockConverseMessagesProcessor._is_signed(thinking_block))
+            and BedrockConverseMessagesProcessor._keeps_signature(
+                thinking_block, reasoning_target=reasoning_target, drop_signed=drop_signed
+            )
         ]
 
     @staticmethod
-    def keeps_cache_point(element: object, *, drop_params: bool, drop_signed: bool) -> bool:
+    def keeps_cache_point(
+        element: object,
+        *,
+        drop_params: bool,
+        reasoning_target: BedrockConverseReasoningTarget,
+        drop_signed: bool,
+    ) -> bool:
         match _as_thinking_block(element):
             case None:
                 return True
             case thinking_block:
-                return not (
-                    drop_params or (drop_signed and BedrockConverseMessagesProcessor._is_signed(thinking_block))
+                return not drop_params and BedrockConverseMessagesProcessor._keeps_signature(
+                    thinking_block, reasoning_target=reasoning_target, drop_signed=drop_signed
                 )
 
     @staticmethod
-    def _is_signed(thinking_block: ChatCompletionThinkingBlock | ChatCompletionRedactedThinkingBlock) -> bool:
+    def _keeps_signature(
+        thinking_block: ChatCompletionThinkingBlock | ChatCompletionRedactedThinkingBlock,
+        *,
+        reasoning_target: BedrockConverseReasoningTarget,
+        drop_signed: bool,
+    ) -> bool:
         match thinking_block:
-            case {"signature": signature} if signature:
+            case {"signature": str() as signature} if signature:
+                return BedrockConverseMessagesProcessor._replays_signature(
+                    signature, reasoning_target=reasoning_target, drop_signed=drop_signed
+                )
+            case _:
                 return True
+
+    @staticmethod
+    def _replays_signature(
+        signature: str, *, reasoning_target: BedrockConverseReasoningTarget, drop_signed: bool
+    ) -> bool:
+        match converse_reasoning_signature_signers(signature), reasoning_target:
+            case None, _:
+                return not drop_signed
+            case signers, BedrockConverseReasoningSigner(name=signer):
+                return signer in signers
             case _:
                 return False
 
@@ -6180,9 +6214,9 @@ class BedrockConverseMessagesProcessor:
                 is_converse_signed_redacted_reasoning(data)
             ):
                 return BedrockConverseReasoningContentBlock(redactedContent=converse_redacted_content(data))
-            case {"type": "redacted_thinking", "data": str() as data}, BedrockConverseRedactedReasoningSigner(
-                name=signer
-            ) if signer in converse_redacted_reasoning_signers(data):
+            case {"type": "redacted_thinking", "data": str() as data}, BedrockConverseReasoningSigner(name=signer) if (
+                signer in converse_redacted_reasoning_signers(data)
+            ):
                 return BedrockConverseReasoningContentBlock(redactedContent=data)
             case {"signature": signature}, _ if signature is not None:
                 return BedrockConverseReasoningContentBlock(
@@ -6568,7 +6602,10 @@ def _bedrock_converse_messages_pt(
                             model_info=model_info,
                         )
                         if _cache_point_block is not None and BedrockConverseMessagesProcessor.keeps_cache_point(
-                            element, drop_params=drop_params, drop_signed=drop_signed_thinking
+                            element,
+                            drop_params=drop_params,
+                            reasoning_target=reasoning_target,
+                            drop_signed=drop_signed_thinking,
                         ):
                             assistants_parts.append(_cache_point_block)
                 assistant_content.extend(assistants_parts)
