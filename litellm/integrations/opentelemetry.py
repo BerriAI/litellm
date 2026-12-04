@@ -66,6 +66,8 @@ from litellm.types.utils import (
 if TYPE_CHECKING:
     from opentelemetry._logs import Logger as _OTelLogger
     from opentelemetry.metrics import Meter as _Meter
+    from opentelemetry.sdk.metrics.export import MetricExporter as _MetricExporter
+    from opentelemetry.sdk.metrics.export import PeriodicExportingMetricReader as _PeriodicExportingMetricReader
     from opentelemetry.sdk.resources import Resource as _Resource
     from opentelemetry.sdk.trace import SpanProcessor as _SpanProcessor
     from opentelemetry.sdk.trace import TracerProvider as _SDKTracerProvider
@@ -3452,7 +3454,7 @@ class OpenTelemetry(OTELGenAISemconvMixin, CustomLogger):
 
             return ConsoleLogExporter()
 
-    def _get_metric_reader(self):
+    def _get_metric_reader(self) -> "_PeriodicExportingMetricReader":
         """
         Get the appropriate metric reader based on the configuration.
 
@@ -3460,10 +3462,12 @@ class OpenTelemetry(OTELGenAISemconvMixin, CustomLogger):
         OTLP receivers reject delta histograms and drop the whole batch, while
         backends that prefer delta still accept cumulative.
         """
-        from opentelemetry.sdk.metrics.export import (
-            ConsoleMetricExporter,
-            PeriodicExportingMetricReader,
-        )
+        from litellm.integrations.otel.plumbing.metric_reader import periodic_metric_reader
+
+        return periodic_metric_reader(self._get_metric_exporter())
+
+    def _get_metric_exporter(self) -> "_MetricExporter":
+        from opentelemetry.sdk.metrics.export import ConsoleMetricExporter
 
         verbose_logger.debug(
             "OpenTelemetry Logger, initializing metric reader\nself.OTEL_EXPORTER: %s\nself.OTEL_ENDPOINT: %s\nself.OTEL_HEADERS: %s",
@@ -3476,8 +3480,7 @@ class OpenTelemetry(OTELGenAISemconvMixin, CustomLogger):
         normalized_endpoint: Final = self._normalize_otel_endpoint(self.OTEL_ENDPOINT, "metrics")
 
         if self.OTEL_EXPORTER == "console":
-            exporter = ConsoleMetricExporter()
-            return PeriodicExportingMetricReader(exporter, export_interval_millis=5000)
+            return ConsoleMetricExporter()
 
         elif (
             self.OTEL_EXPORTER == "otlp_http"
@@ -3489,13 +3492,12 @@ class OpenTelemetry(OTELGenAISemconvMixin, CustomLogger):
             )
 
             tls: Final = resolve_otlp_http_tls("METRICS")
-            exporter = OTLPMetricExporter(
+            return OTLPMetricExporter(
                 endpoint=normalized_endpoint,
                 headers=_split_otel_headers,
                 certificate_file=tls.certificate_file,
                 session=tls.session,
             )
-            return PeriodicExportingMetricReader(exporter, export_interval_millis=5000)
 
         elif self.OTEL_EXPORTER == "otlp_grpc" or self.OTEL_EXPORTER == "grpc":
             try:
@@ -3508,19 +3510,17 @@ class OpenTelemetry(OTELGenAISemconvMixin, CustomLogger):
                     "`opentelemetry-exporter-otlp` and `grpcio` (or `litellm[grpc]`)."
                 ) from exc
 
-            exporter = OTLPMetricExporter(
+            return OTLPMetricExporter(
                 endpoint=normalized_endpoint,
                 headers=_split_otel_headers,
             )
-            return PeriodicExportingMetricReader(exporter, export_interval_millis=5000)
 
         else:
             verbose_logger.warning(
                 "OpenTelemetry: Unknown metric exporter '%s', defaulting to console. Supported: console, otlp_http, otlp_grpc",
                 self.OTEL_EXPORTER,
             )
-            exporter = ConsoleMetricExporter()
-            return PeriodicExportingMetricReader(exporter, export_interval_millis=5000)
+            return ConsoleMetricExporter()
 
     def _normalize_otel_endpoint(self, endpoint: str | None, signal_type: str) -> str | None:
         """

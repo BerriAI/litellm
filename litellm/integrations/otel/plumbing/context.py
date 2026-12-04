@@ -554,6 +554,26 @@ def request_metadata() -> Mapping[str, str]:
     return _request_metadata.get()
 
 
+_ending_span_masked_observations: Final["ContextVar[frozenset[str]]"] = ContextVar(
+    "litellm_otel_ending_span_masked_observations", default=frozenset()
+)
+
+
+@contextmanager
+def ending_with_masked_observations(observations: frozenset[str]) -> Generator[None]:
+    """Hand the span ending inside this block's masked Langfuse observations to each ``SpanProcessor.on_end`` it
+    fires, without the attribute slots a span at its limit cannot spare."""
+    token: Final = _ending_span_masked_observations.set(observations)
+    try:
+        yield
+    finally:
+        _ending_span_masked_observations.reset(token)
+
+
+def ending_span_masked_observations() -> frozenset[str]:
+    return _ending_span_masked_observations.get()
+
+
 #: ``litellm_settings: otel_tenant_destination_mode`` and its env equivalent.
 ADDITIVE_DESTINATION_MODE: Final = "additive"
 OTEL_TENANT_DESTINATION_MODE_ENV: Final = "LITELLM_OTEL_TENANT_DESTINATION_MODE"

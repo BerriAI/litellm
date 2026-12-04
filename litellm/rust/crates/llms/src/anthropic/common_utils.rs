@@ -1376,7 +1376,8 @@ fn drop_raw_advisor_blocks(message: Value) -> Option<Value> {
     })
 }
 
-fn is_raw_encrypted_reasoning_block(block: &Value) -> bool {
+/// Whether [`strip_raw_encrypted_reasoning_blocks`] takes `block` out.
+pub fn is_raw_encrypted_reasoning_block(block: &Value) -> bool {
     let field = match raw_block_type(block) {
         Some("thinking") => block.get("signature"),
         Some("redacted_thinking") => block.get("data"),
