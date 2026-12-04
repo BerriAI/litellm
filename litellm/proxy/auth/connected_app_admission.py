@@ -187,7 +187,10 @@ async def authenticate_connected_resource(
             async with global_manager().catalog.operation() as snapshot:
                 await run_centralized_common_checks(auth, policy_request, dict(body), route.value[1])
                 if is_zero_cost_mcp_tool_call(route.value[1], body):
-                    request.state.connected_mcp_admission_catalog = (snapshot.revision, snapshot.identity)
+                    request.state.connected_mcp_admission_catalog = (  # rebind-ok: pass the budget waiver snapshot to MCP dispatch
+                        snapshot.revision,
+                        snapshot.identity,
+                    )
         else:
             await run_centralized_common_checks(auth, policy_request, {}, route.value[1])
     except Exception as exc:
