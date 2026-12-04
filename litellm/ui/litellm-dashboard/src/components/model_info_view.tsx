@@ -17,7 +17,7 @@ import { useEffect, useMemo, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { copyToClipboard as utilCopyToClipboard } from "../utils/dataUtils";
 import { stripMaskedSecrets } from "../utils/maskedSecretUtils";
-import { editableModelExtraParams, parseModelExtraParams } from "../utils/modelEditParams";
+import { changedRoutingParams, editableModelExtraParams, parseModelExtraParams } from "../utils/modelEditParams";
 import { truncateString } from "../utils/textUtils";
 import AutoRouterConnectionTest from "./add_model/auto_router_connection_test";
 import { buildSavedJevConnectionTestRequest } from "./add_model/build_auto_router_routing_test_request";
@@ -67,9 +67,6 @@ interface ModelInfoViewProps {
   onModelUpdate?: (updatedModel: any) => void;
   modelAccessGroups: string[] | null;
 }
-
-const numericRoutingParam = (value: string | number | null | undefined): number | null =>
-  value === undefined || value === null || value === "" ? null : Number(value);
 
 export default function ModelInfoView({
   modelId,
@@ -288,19 +285,8 @@ export default function ModelInfoView({
         timeout: values.timeout,
         stream_timeout: values.stream_timeout,
         tags: values.tags,
+        ...changedRoutingParams(values, localModelData?.litellm_params ?? {}),
       };
-
-      // Weight/Order are only sent when actually changed, so an untouched save
-      // never clears a stored value. A changed-but-empty value sends null, which
-      // the backend treats as an explicit clear.
-      const storedWeight: string | number | null = localModelData?.litellm_params?.weight ?? null;
-      const storedOrder: string | number | null = localModelData?.litellm_params?.order ?? null;
-      if (numericRoutingParam(values.weight) !== numericRoutingParam(storedWeight)) {
-        updatedLitellmParams.weight = numericRoutingParam(values.weight);
-      }
-      if (numericRoutingParam(values.order) !== numericRoutingParam(storedOrder)) {
-        updatedLitellmParams.order = numericRoutingParam(values.order);
-      }
 
       if (isFieldTouched("input_cost")) {
         updatedLitellmParams.input_cost_per_token = values.input_cost;
