@@ -486,6 +486,22 @@ def test_client_disabled_thinking_drops_clear_thinking_edit_with_drop_params(mod
     assert result["context_management"] == {"edits": [CLEAR_TOOL_USES_EDIT]}
 
 
+def test_effort_turning_disabled_thinking_back_on_keeps_clear_thinking_edit_with_drop_params() -> None:
+    result: Final = _transform(
+        "claude-haiku-4-5",
+        {
+            "max_tokens": 8192,
+            "thinking": {"type": "disabled"},
+            "output_config": {"effort": "high"},
+            "context_management": {"edits": [CLEAR_THINKING_EDIT, CLEAR_TOOL_USES_EDIT]},
+        },
+        GenericLiteLLMParams(drop_params=True),
+    )
+
+    assert result["thinking"]["type"] == "enabled"
+    assert result["context_management"] == {"edits": [CLEAR_THINKING_EDIT, CLEAR_TOOL_USES_EDIT]}
+
+
 @pytest.mark.parametrize(
     "model",
     [

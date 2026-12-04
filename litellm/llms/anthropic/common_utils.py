@@ -2115,6 +2115,28 @@ def drop_clear_thinking_edits_for_dropped_thinking(
     drop_clear_thinking_edits_for_model(params, model, custom_llm_provider)
 
 
+def effort_none_pin_drops_clear_thinking_edits(
+    model: str, custom_llm_provider: str, request_params: Mapping[str, object], max_tokens: object
+) -> bool:
+    if not _has_clear_thinking_edit(request_params) or not _thinking_keeps_clear_thinking_edits(
+        request_params, model, custom_llm_provider
+    ):
+        return False
+    provider: Final = next((member for member in LlmProviders if member.value == custom_llm_provider), None)
+    if provider is None:
+        return False
+    from litellm.llms.anthropic.pass_through.messages.transformation import AnthropicMessagesConfig
+    from litellm.utils import ProviderConfigManager
+
+    config: Final = ProviderConfigManager.get_provider_anthropic_messages_config(model=model, provider=provider)
+    return isinstance(config, AnthropicMessagesConfig) and not config.keeps_clear_thinking_edits_under_effort_none(
+        request_params["context_management"],
+        model,
+        custom_llm_provider,
+        max_tokens if isinstance(max_tokens, int) else None,
+    )
+
+
 def _mapping_field(params: Mapping[str, object], key: str, field: str) -> object:
     value: Final = params.get(key)
     return OBJECT_MAPPING_ADAPTER.validate_python(value).get(field) if isinstance(value, dict) else None

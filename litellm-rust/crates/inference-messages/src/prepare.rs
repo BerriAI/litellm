@@ -348,6 +348,19 @@ mod tests {
             "tools": [{"name": "lookup", "input_schema": {"type": "object"}}]
         }),
     )]
+    #[case::dropped_thinking_takes_clear_thinking_edit_when_effort_is_none(
+        json!({
+            "max_tokens": 4096,
+            "thinking": {"type": "enabled", "budget_tokens": 2048},
+            "reasoning_effort": "none",
+            "context_management": {"edits": [{"type": "clear_thinking_20251015"}, {"type": "clear_tool_uses_20250919"}]}
+        }),
+        &["thinking"],
+        json!({
+            "max_tokens": 4096,
+            "context_management": {"edits": [{"type": "clear_tool_uses_20250919"}]}
+        }),
+    )]
     #[case::no_paths(
         json!({"max_tokens": 16, "safeguards": [{"type": "dangerous_tool_use"}]}),
         &[],

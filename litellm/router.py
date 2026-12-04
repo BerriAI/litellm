@@ -14740,7 +14740,7 @@ class Router:
         self,
         model: str,
         tier_litellm_params: Mapping[str, object] | None,
-        request_kwargs: dict,
+        request_kwargs: dict[str, object],
         responses_call: bool,
     ) -> bool:
         """Apply a routing strategy's per-tier litellm_params on top of the request and report
@@ -14752,9 +14752,36 @@ class Router:
         surface_tier_params: Final = self._tier_ceiling_under_the_surface_name(
             accepted_tier_params, responses_call=responses_call
         )
-        self._drop_client_carriers_a_tier_pin_supersedes(model, request_kwargs, surface_tier_params)
+        if surface_tier_params.get("reasoning_effort") == "none" and self._effort_none_pin_breaks_clear_thinking_edits(
+            model, request_kwargs, surface_tier_params.get("max_tokens", request_kwargs.get("max_tokens"))
+        ):
+            Router._drop_clear_thinking_edits_for_superseded_thinking(model, request_kwargs)
+        self._drop_client_carriers_a_tier_pin_supersedes(request_kwargs, surface_tier_params)
         request_kwargs.update(surface_tier_params)
         return not OUTPUT_TOKEN_CEILING_PARAMS.isdisjoint(surface_tier_params)
+
+    def _effort_none_pin_breaks_clear_thinking_edits(
+        self, model: str, request_kwargs: Mapping[str, object], max_tokens: object
+    ) -> bool:
+        from litellm.llms.anthropic.common_utils import effort_none_pin_drops_clear_thinking_edits
+
+        deployments: Final = self.get_model_list(model_name=model) or ()
+        upstreams: Final = (Router._deployment_upstream(deployment, model) for deployment in deployments)
+        return any(
+            effort_none_pin_drops_clear_thinking_edits(*upstream, request_kwargs, max_tokens)
+            for upstream in upstreams
+            if upstream is not None
+        )
+
+    @staticmethod
+    def _deployment_upstream(deployment: DeploymentTypedDict, group: str) -> tuple[str, str] | None:
+        deployment_params: Final = deployment.get("litellm_params")
+        if not deployment_params:
+            return None
+        try:
+            return Router._capability_model_and_provider(deployment_params, group)
+        except Exception:  # noqa: BLE001  # best-effort lookup: an unresolvable provider has no upstream to ask
+            return None
 
     @staticmethod
     def _restore_client_ceiling_no_tier_pins(request_kwargs: MutableMapping[str, object]) -> None:
@@ -14789,11 +14816,10 @@ class Router:
     def _drop_clear_thinking_edits_for_superseded_thinking(
         model: str,
         request_kwargs: MutableMapping[str, object],  # mutable-ok: removes the edit from the request in place
-        client_thinking: object,
     ) -> None:
-        from litellm.llms.anthropic.common_utils import drop_clear_thinking_edits, requests_thinking
+        from litellm.llms.anthropic.common_utils import drop_clear_thinking_edits
 
-        if requests_thinking(client_thinking) and drop_clear_thinking_edits(request_kwargs):
+        if drop_clear_thinking_edits(request_kwargs):
             verbose_router_logger.warning(
                 "litellm.router.py: removed the clear_thinking context-management edit for model=%s because the tier "
                 "pins reasoning_effort=none over the client's thinking",
@@ -14802,7 +14828,6 @@ class Router:
 
     @staticmethod
     def _drop_client_carriers_a_tier_pin_supersedes(
-        model: str,
         request_kwargs: dict[str, object],
         tier_litellm_params: Mapping[str, object],
     ) -> None:
@@ -14830,9 +14855,7 @@ class Router:
                 request_kwargs.pop(carrier, None)
         if "reasoning_effort" not in tier_litellm_params:
             return
-        client_thinking: Final = request_kwargs.pop("thinking", None)
-        if tier_litellm_params["reasoning_effort"] == "none":
-            Router._drop_clear_thinking_edits_for_superseded_thinking(model, request_kwargs, client_thinking)
+        request_kwargs.pop("thinking", None)
         Router._pop_effort_from_nested_carrier(request_kwargs, "output_config")
         Router._pop_effort_from_nested_carrier(request_kwargs, "reasoning")
 

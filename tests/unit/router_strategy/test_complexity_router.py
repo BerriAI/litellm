@@ -4848,6 +4848,11 @@ class TestLLMClassifier:
         assert call_kwargs["metadata"] == {**request_metadata, "internal_call_origin": "autorouter_classifier"}
 
 
+SONNET_4_6: Final = "anthropic/claude-sonnet-4-6"
+BEDROCK_INVOKE_SONNET_4_6: Final = "bedrock/us.anthropic.claude-sonnet-4-6"
+ADAPTIVE: Final = {"thinking": {"type": "adaptive"}}
+
+
 class TestRouterPreRoutingAliasOverrides:
     """
     Regression tests for: litellm_params configured on a complexity-router alias
@@ -5040,16 +5045,30 @@ class TestRouterPreRoutingAliasOverrides:
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize(
-        ("reasoning_effort", "client_thinking", "keeps_edit"),
+        ("small_models", "reasoning_effort", "client_thinking", "keeps_edit"),
         [
-            pytest.param("none", {"thinking": {"type": "adaptive"}}, False, id="none-over-requested-thinking"),
-            pytest.param("none", {}, True, id="none-without-client-thinking"),
-            pytest.param("none", {"thinking": {"type": "disabled"}}, True, id="none-over-disabled-thinking"),
-            pytest.param("low", {"thinking": {"type": "adaptive"}}, True, id="low-keeps-thinking-on"),
+            pytest.param((SONNET_4_6,), "none", ADAPTIVE, False, id="none-over-requested-thinking"),
+            pytest.param(("anthropic/claude-sonnet-5",), "none", {}, False, id="none-over-default-thinking"),
+            pytest.param((SONNET_4_6,), "none", {}, True, id="none-without-client-thinking"),
+            pytest.param((SONNET_4_6,), "none", {"thinking": {"type": "disabled"}}, True, id="none-over-disabled-thinking"),
+            pytest.param((SONNET_4_6,), "low", ADAPTIVE, True, id="low-keeps-thinking-on"),
+            pytest.param(("anthropic/claude-fable-5",), "none", ADAPTIVE, True, id="always-on-model-still-thinks"),
+            pytest.param(("anthropic/claude-sonnet-5-5",), "none", ADAPTIVE, False, id="none-maps-to-between-tools"),
+            pytest.param(
+                (BEDROCK_INVOKE_SONNET_4_6,), "none", ADAPTIVE, True, id="bedrock-invoke-turns-thinking-back-on"
+            ),
+            pytest.param(("openai/gpt-5.6",), "none", ADAPTIVE, True, id="provider-without-the-edit"),
+            pytest.param(
+                (BEDROCK_INVOKE_SONNET_4_6, SONNET_4_6),
+                "none",
+                ADAPTIVE,
+                False,
+                id="one-deployment-would-reject-the-edit",
+            ),
         ],
     )
-    async def test_tier_pinning_effort_none_over_client_thinking_removes_the_clear_thinking_edit(
-        self, reasoning_effort: str, client_thinking: Dict, keeps_edit: bool
+    async def test_tier_pinning_effort_none_removes_the_clear_thinking_edit_only_where_a_deployment_would_reject_it(
+        self, small_models: tuple[str, ...], reasoning_effort: str, client_thinking: Dict, keeps_edit: bool
     ):
         clear_thinking_edit: Final = {"type": "clear_thinking_20251015", "keep": "all"}
         clear_tool_uses_edit: Final = {"type": "clear_tool_uses_20250919"}
@@ -5062,17 +5081,17 @@ class TestRouterPreRoutingAliasOverrides:
                         "complexity_router_config": {
                             "tiers": {
                                 "SIMPLE": {
-                                    "model_name": "claude-sonnet-4-6",
+                                    "model_name": "small",
                                     "litellm_params": {"reasoning_effort": reasoning_effort},
                                 }
                             }
                         },
                     },
                 },
-                {
-                    "model_name": "claude-sonnet-4-6",
-                    "litellm_params": {"model": "anthropic/claude-sonnet-4-6", "use_in_pass_through": True},
-                },
+                *(
+                    {"model_name": "small", "litellm_params": {"model": model, "use_in_pass_through": True}}
+                    for model in small_models
+                ),
             ]
         )
         request_kwargs: Final[Dict] = {
@@ -5093,13 +5112,11 @@ class TestRouterPreRoutingAliasOverrides:
 
     def test_drop_client_effort_carriers_helper_edge_shapes(self):
         no_pin: Dict = {"thinking": {"type": "adaptive"}}
-        Router._drop_client_carriers_a_tier_pin_supersedes("gpt-5-mini", no_pin, {"temperature": 0.1})
+        Router._drop_client_carriers_a_tier_pin_supersedes(no_pin, {"temperature": 0.1})
         assert no_pin == {"thinking": {"type": "adaptive"}}
 
         non_dict_carriers: Dict = {"output_config": "max", "reasoning": 3}
-        Router._drop_client_carriers_a_tier_pin_supersedes(
-            "gpt-5-mini", non_dict_carriers, {"reasoning_effort": "low"}
-        )
+        Router._drop_client_carriers_a_tier_pin_supersedes(non_dict_carriers, {"reasoning_effort": "low"})
         assert non_dict_carriers == {"output_config": "max", "reasoning": 3}
 
         effort_only: Dict = {"output_config": {"effort": "max"}, "reasoning": {"effort": "high"}}
