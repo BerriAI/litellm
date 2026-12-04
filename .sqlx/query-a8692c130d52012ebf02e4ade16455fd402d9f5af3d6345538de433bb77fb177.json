@@ -1,0 +1,22 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "WITH idle AS (\n             SELECT i.id\n               FROM unnest($1::uuid[]) AS i(id)\n              WHERE NOT EXISTS (SELECT 1 FROM budget_reservations r\n                                 WHERE r.account_id = i.id AND r.state = 'held')\n                AND NOT EXISTS (SELECT 1 FROM budget_adjustments j WHERE j.account_id = i.id)),\n           released AS (\n             DELETE FROM budget_reservations r USING idle WHERE r.account_id = idle.id),\n           gone AS (\n             DELETE FROM budget_accounts a USING idle WHERE a.id = idle.id RETURNING a.id)\n           SELECT count(*) AS \"deleted!\" FROM gone",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "deleted!",
+        "type_info": "Int8"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "UuidArray"
+      ]
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "a8692c130d52012ebf02e4ade16455fd402d9f5af3d6345538de433bb77fb177"
+}

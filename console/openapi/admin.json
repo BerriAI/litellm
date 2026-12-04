@@ -18589,6 +18589,110 @@
         }
       }
     },
+    "/admin/v1/router-profiles/classifier-prompt": {
+      "get": {
+        "tags": [
+          "router-profiles"
+        ],
+        "operationId": "router_profiles_classifier_prompt",
+        "parameters": [
+          {
+            "name": "context_window_size",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "format": "int32",
+              "minimum": 0
+            }
+          },
+          {
+            "name": "tier_labels",
+            "in": "query",
+            "description": "a JSON object of tier name to display name",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "classification_rubric",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The system prompt a router with these settings sends to its LLM classifier",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ClassifierPromptReply"
+                }
+              }
+            }
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          }
+        }
+      },
+      "post": {
+        "tags": [
+          "router-profiles"
+        ],
+        "operationId": "router_profiles_classifier_prompt_edited",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ClassifierPromptBody"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "The system prompt an edited tier set sends; the operator's text travels in the body, never in a URL",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ClassifierPromptReply"
+                }
+              }
+            }
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/admin/v1/router-profiles/session": {
       "get": {
         "tags": [
@@ -27383,6 +27487,68 @@
           }
         },
         "additionalProperties": false
+      },
+      "ClassifierPromptBody": {
+        "type": "object",
+        "properties": {
+          "classification_examples": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "classification_prompt": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "classification_rubric": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "`legacy`, `agentic`, `chat` or `business`."
+          },
+          "context_window_size": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "minimum": 0
+          },
+          "tier_definitions": {
+            "type": [
+              "array",
+              "null"
+            ],
+            "items": {
+              "type": "object"
+            },
+            "description": "An operator-defined tier set; absent for the built-in tiers."
+          },
+          "tier_labels": {
+            "type": [
+              "object",
+              "null"
+            ],
+            "description": "Display names of the built-in tiers, by canonical tier name."
+          }
+        },
+        "additionalProperties": false
+      },
+      "ClassifierPromptReply": {
+        "type": "object",
+        "description": "The system prompt an LLM classifier sends.",
+        "required": [
+          "system_prompt"
+        ],
+        "properties": {
+          "system_prompt": {
+            "type": "string"
+          }
+        }
       },
       "ClaudeCodePluginBody": {
         "type": "object",

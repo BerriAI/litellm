@@ -1,0 +1,15 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE budget_accounts SET updated_at = clock_timestamp() - $2::bigint * interval '1 hour'\n          WHERE scope_kind = 'agent_session' AND scope_id = $1",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Int8"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "78b3558cfefa8468130a85dc17c0b90f1c740a2add45320bd2a5cdae95a4f39a"
+}

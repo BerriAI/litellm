@@ -435,6 +435,8 @@ pub const OPS: &[Op] = &[
     Op { id: "router_profiles_create", method: "POST", path: "/admin/v1/router-profiles" },
     Op { id: "router_profiles_adaptive_states", method: "GET", path: "/admin/v1/router-profiles/adaptive-state" },
     Op { id: "router_profiles_availability", method: "POST", path: "/admin/v1/router-profiles/availability" },
+    Op { id: "router_profiles_classifier_prompt", method: "GET", path: "/admin/v1/router-profiles/classifier-prompt" },
+    Op { id: "router_profiles_classifier_prompt_edited", method: "POST", path: "/admin/v1/router-profiles/classifier-prompt" },
     Op { id: "router_profiles_session", method: "GET", path: "/admin/v1/router-profiles/session" },
     Op { id: "router_profiles_test_routing", method: "POST", path: "/admin/v1/router-profiles/test-routing" },
     Op { id: "router_profiles_validate", method: "POST", path: "/admin/v1/router-profiles/validate" },
