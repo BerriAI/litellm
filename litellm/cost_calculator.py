@@ -53,7 +53,7 @@ from litellm.litellm_core_utils.llm_cost_calc.image_generation_cost_calculator i
     ProviderImageGenerationCostCalculator,
 )
 from litellm.litellm_core_utils.llm_cost_calc.image_generation_cost_calculator import (
-    default_image_cost_calculator as default_image_cost_calculator,
+    default_image_cost_calculator as _default_image_cost_calculator,
 )
 from litellm.litellm_core_utils.llm_cost_calc.pricing_bridge import (
     AdjustFacts,
@@ -97,7 +97,7 @@ from litellm.litellm_core_utils.llm_cost_calc.video_generation_cost_calculator i
     VideoGenerationCostRequest,
 )
 from litellm.litellm_core_utils.llm_cost_calc.video_generation_cost_calculator import (
-    default_video_cost_calculator as default_video_cost_calculator,
+    default_video_cost_calculator as _default_video_cost_calculator,
 )
 from litellm.litellm_core_utils.llm_response_utils.response_metadata import response_ms_since_logging_start
 from litellm.litellm_core_utils.redact_messages import should_redact_message_logging
@@ -232,6 +232,9 @@ _RUST_PRICED_CALL_TYPES: Final = frozenset(
 )
 _RUST_PRICED_PROVIDERS: Final = frozenset({"anthropic", "bedrock", "vertex_ai", "azure_ai"})
 _MCP_CALL_TYPE: Final = CallTypes.call_mcp_tool.value
+
+default_image_cost_calculator: Final = _default_image_cost_calculator
+default_video_cost_calculator: Final = _default_video_cost_calculator
 
 _CHAT_COST_CALCULATOR: Final[ChatCostCalculator] = ProviderChatCostCalculator(GenericChatCostCalculator())
 _IMAGE_COST_CALCULATOR: Final[ImageGenerationCostCalculator] = ProviderImageGenerationCostCalculator()
