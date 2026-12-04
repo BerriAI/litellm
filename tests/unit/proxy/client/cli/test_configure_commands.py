@@ -27,10 +27,10 @@ VALID_KEY = "sk-virtual-key"
 LISTED_MODELS = ("claude-auto", "gpt-5.6-luna")
 
 
-def _mock_models():
+def _mock_models(listed=LISTED_MODELS):
     responses.get(
         f"{PROXY}/v1/models",
-        json={"data": [{"id": model, "object": "model"} for model in LISTED_MODELS]},
+        json={"data": [{"id": model, "object": "model"} for model in listed]},
         match=[responses.matchers.header_matcher({"Authorization": f"Bearer {VALID_KEY}"})],
     )
     responses.get(f"{PROXY}/v1/models", status=401)
@@ -725,11 +725,20 @@ class TestClaudeCodeView:
         assert json.loads(settings_path.read_text())["model"] == "emitted"
 
     @responses.activate
-    def test_counts_what_an_older_proxy_lets_the_picker_show(self, runner, paths):
-        _mock_models()
+    @pytest.mark.parametrize(
+        "listed,expected",
+        [
+            (LISTED_MODELS, "/model will list 1 of the proxy's 2 models: Claude Code shows only ids containing"),
+            (("Claude-Auto", "ANTHROPIC-fast", "gpt-5.6-luna"), "/model will list 2 of the proxy's 3 models:"),
+            (("claude-auto", "anthropic-fast"), "/model will list all 2 of the proxy's models."),
+        ],
+        ids=["one_of_two", "picker_words_in_any_case", "all_shown"],
+    )
+    def test_counts_what_an_older_proxy_lets_the_picker_show(self, runner, paths, listed, expected):
+        _mock_models(listed)
         result = _configure(runner, "--api-key", VALID_KEY)
         assert result.exit_code == 0, result.output
-        assert "/model will list 1 of the proxy's 2 models: Claude Code shows only ids containing" in result.output
+        assert expected in result.output
 
 
 def _saved_profile_path(target: Literal["claude", "codex"], settings_path: Path) -> Path:

@@ -525,11 +525,14 @@ async def test_team_member_reservation_counter_honours_temp_budget_increase(
     [
         (2.0, timedelta(days=1), 3.0),
         (2.0, timedelta(days=-1), 2.0),
-        (0.0, timedelta(days=1), None),
+        (0.0, timedelta(days=1), 1.0),
+        (None, timedelta(days=1), 1.0),
+        (0.0, timedelta(days=-1), None),
+        (None, timedelta(days=-1), None),
     ],
 )
 async def test_team_member_reservation_counter_adds_temp_increase_to_live_team_default(
-    default_cap: float, expiry_offset: timedelta, expected_max_budget: float | None
+    default_cap: float | None, expiry_offset: timedelta, expected_max_budget: float | None
 ) -> None:
     user_id: Final = "member-bare"
     team_id: Final = "team-bare"

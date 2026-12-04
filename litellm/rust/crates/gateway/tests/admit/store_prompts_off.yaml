@@ -1,0 +1,17 @@
+# The native spend log stores no prompt, which is what a config that keeps prompts out of the spend
+# logs asks for, so a plain request stays native.
+config:
+  model_list:
+    - model_name: claude
+      litellm_params:
+        model: anthropic/claude-haiku-5-5
+        api_key: provider-key
+  general_settings:
+    master_key: gateway-key
+    store_prompts_in_spend_logs: false
+
+requests:
+  - name: plain
+    headers: {authorization: Bearer gateway-key}
+    body: {model: claude, max_tokens: 16, messages: []}
+    expect: rust

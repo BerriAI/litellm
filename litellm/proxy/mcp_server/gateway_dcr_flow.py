@@ -766,7 +766,7 @@ def aggregate_authorize(
         if resource is not None and resource_scoped_server is None and not _is_aggregate_resource(request, resource)
         else None,
     )
-    connect_url: Final = _append_query_params(f"{base_url}/ui/connect", (("connect_flow", handle),))
+    connect_url: Final = _append_query_params(f"{base_url}/ui/connect/", (("connect_flow", handle),))
     response: Final = RedirectResponse(connect_url, status_code=303)
     _set_flow_cookie(response, request, handle, flow)
     return response

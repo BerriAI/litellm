@@ -11,12 +11,12 @@
      Say what the PR does for users and why, then anything that keeps it working over time (a sync job, a config someone owns)
      No bullets, tables, or code names here. Caveats come right below this section, and everything else goes inside the Details block
      One exception for agents: when the PR breaks a supported public contract (see the conventional commits rule in AGENTS.md),
-     add one sentence here starting "Breaking change:" naming who is affected and what to change before upgrading, and put `!`
+     add one sentence here, on its own line with a blank line before it, starting "Breaking change:" naming who is affected and what to change before upgrading, and put `!`
      after the type or scope in the title, e.g. `refactor(proxy)!: ...`. Never add either one to a PR that does not meet that bar -->
 
 [insert handwritten description here]
 
-## Caveats (if any)
+## Caveats
 
 <!-- Group caveats under severity subheadings (### Severe, ### High, ### Medium, ### Low), with
      short bullet points inside each, just like the TLDR: one line per bullet, roughly 10 words max

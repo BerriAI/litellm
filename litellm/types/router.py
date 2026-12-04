@@ -364,6 +364,8 @@ class ModelInfo(MirroredPricingParams):
 
     max_embedding_batch_size: Annotated[int, Field(gt=0)] | None = None
 
+    batch_enqueued_token_limit: Annotated[int, Field(gt=0)] | None = None
+
     # deployments that set the same value share one provider encryption boundary, so encrypted reasoning
     # minted on one can be replayed to another (e.g. regional endpoints of one OpenAI organization)
     encrypted_content_boundary: Annotated[str, Field(min_length=1)] | None = None

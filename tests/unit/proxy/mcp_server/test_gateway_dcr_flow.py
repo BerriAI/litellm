@@ -330,7 +330,7 @@ async def test_authorize_with_session_hands_browser_to_connect_page_with_flow_co
     response = _authorize(client_id, session_user_id="u1")
     assert response.status_code == 303
     location = urlparse(response.headers["location"])
-    assert location.path == "/ui/connect"
+    assert location.path == "/ui/connect/"
     params = parse_qs(location.query)
     handle = params["connect_flow"][0]
     assert set(params) == {"connect_flow"}
@@ -1236,7 +1236,7 @@ async def test_scoped_authorize_runs_connect_page_with_sealed_scope():
         response = _scoped_authorize(client_id, SCOPED_RESOURCE)
     assert response.status_code == 303
     location = urlparse(response.headers["location"])
-    assert location.path == "/ui/connect"
+    assert location.path == "/ui/connect/"
     assert set(parse_qs(location.query)) == {"connect_flow"}
     _, cookies = _flow_cookie_from(response)
     assert _sealed_wire_json(next(iter(cookies.values())), "", "gateway_connect_flow")["resource_server_id"] == (
@@ -1515,7 +1515,7 @@ async def test_unscoped_resources_leave_flow_and_token_byte_identical(resource, 
         response = _scoped_authorize(client_id, resource)
     assert response.status_code == 303
     location = urlparse(response.headers["location"])
-    assert location.path == "/ui/connect"
+    assert location.path == "/ui/connect/"
     assert set(parse_qs(location.query)) == {"connect_flow"}
     _, cookies = _flow_cookie_from(response)
     assert "resource_server_ids" not in _sealed_wire_json(next(iter(cookies.values())), "", "gateway_connect_flow")
@@ -1548,7 +1548,7 @@ async def test_scoped_authorize_delegate_server_stays_unscoped():
         manager.get_mcp_server_by_identifier.return_value = _scoped_mcp_server(delegate_auth_to_upstream=True)
         response = _scoped_authorize(client_id, SCOPED_RESOURCE)
     location = urlparse(response.headers["location"])
-    assert location.path == "/ui/connect"
+    assert location.path == "/ui/connect/"
     assert set(parse_qs(location.query)) == {"connect_flow"}
     assert json.loads((await _describe_page(response)).body)["server_id"] is None
     code = await _finish_connect_page(response)

@@ -2638,12 +2638,13 @@ def test_is_bedrock_native_output_rejection_matches_only_the_400s_that_reject_na
     [
         ("us.anthropic.claude-opus-4-8", None, False),
         ("global.anthropic.claude-sonnet-5", None, False),
-        ("us-gov.anthropic.claude-opus-4-8", None, True),
+        ("us-gov.anthropic.claude-opus-4-8", None, False),
+        ("us-gov.anthropic.claude-opus-5-5", None, True),
         ("us.anthropic.claude-opus-4-8", {"supports_bedrock_native_structured_output": False}, False),
         ("us.anthropic.claude-opus-5-5", {"supports_bedrock_native_structured_output": True}, False),
         ("us.anthropic.claude-sonnet-4-6", {"supports_bedrock_native_structured_output": True}, False),
     ],
-    ids=["opus_4_8", "sonnet_5", "govcloud_opus_4_8", "deployment_opt_out", "deployment_opt_in", "native_model"],
+    ids=["opus_4_8", "sonnet_5", "govcloud_opus_4_8", "govcloud_opus_5_5", "deployment_opt_out", "deployment_opt_in", "native_model"],
 )
 def test_bedrock_native_output_is_opt_in_only_where_the_opt_in_key_turns_native_output_on(
     local_model_cost_map, model, model_info, expected
@@ -2756,8 +2757,9 @@ def test_bedrock_strict_tools_fallback_drops_only_strict_and_keeps_everything_el
         {"maxTokens": 16},
         {"tools": [{"type": "function", "function": {"name": "plain", "parameters": {}}}]},
         {"tools": [{"toolSpec": {"name": "spec", "inputSchema": {"json": {}}}}]},
+        {"maxTokens": 16, "extra_body": {"tools": None}},
     ],
-    ids=["no_tools", "no_strict_tool", "no_strict_tool_spec"],
+    ids=["no_tools", "no_strict_tool", "no_strict_tool_spec", "null_extra_body_tools"],
 )
 def test_bedrock_strict_tools_fallback_is_none_without_a_strict_tool(optional_params: dict[str, object]) -> None:
     assert bedrock_strict_tools_fallback("us.anthropic.claude-sonnet-4-6", optional_params, {}) is None

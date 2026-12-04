@@ -12,6 +12,7 @@ import re
 import warnings
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
+from itertools import chain, repeat
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Final, Literal, Protocol, TypeAlias
 
@@ -525,17 +526,33 @@ def _sends_strict(tool: Mapping[str, object], supports_strict_tools: bool) -> bo
     return supports_strict_tools and bool(_TOOL_SPEC_ADAPTER.validate_python(tool["function"]).get("strict"))
 
 
+def _without_strict_tools(params: Mapping[str, object], supports_strict_tools: bool) -> Mapping[str, object] | None:
+    tools: Final = _TOOLS_ADAPTER.validate_python(params.get("tools") or ())
+    if not any(_sends_strict(tool, supports_strict_tools) for tool in tools):
+        return None
+    return {**params, "tools": [_without_strict(tool) for tool in tools]}
+
+
 def bedrock_strict_tools_fallback(
     model: str, optional_params: Mapping[str, object], litellm_params: Mapping[str, object]
 ) -> NativeOutputFallback | None:
-    tools: Final = _TOOLS_ADAPTER.validate_python(optional_params.get("tools", ()))
     supports_strict_tools: Final = bedrock_converse_supports_strict_tools(
         bedrock_capability_model(model, litellm_params.get("base_model"))
     )
-    if not any(_sends_strict(tool, supports_strict_tools) for tool in tools):
+    extra_body: Final = optional_params.get("extra_body")
+    extra_body_without_strict: Final = (
+        _without_strict_tools(_JSON_OBJECT.validate_python(extra_body), supports_strict_tools)
+        if isinstance(extra_body, Mapping)
+        else None
+    )
+    without_strict: Final = _without_strict_tools(optional_params, supports_strict_tools)
+    if without_strict is None and extra_body_without_strict is None:
         return None
     return NativeOutputFallback(
-        optional_params={**optional_params, "tools": [_without_strict(tool) for tool in tools]},
+        optional_params={
+            **(optional_params if without_strict is None else without_strict),
+            **({} if extra_body_without_strict is None else {"extra_body": extra_body_without_strict}),
+        },
         litellm_params=litellm_params,
     )
 
@@ -1752,7 +1769,35 @@ def _declared_marker_support(model: str, model_info: Mapping[str, object] | None
 
 
 def _documents_cache_checkpoints(model: str) -> bool:
-    return _is_claude(model) or get_bedrock_base_model(model).startswith("amazon.nova")
+    return _is_claude(model) or _is_nova(model)
+
+
+def _is_nova(model: str) -> bool:
+    return get_bedrock_base_model(model).startswith("amazon.nova")
+
+
+def _names_nova(model: str) -> bool:
+    return _is_nova(model) or "amazon.nova" in model.lower()
+
+
+_TOOL_CACHE_POINT_FLAG: Final = "supports_bedrock_tool_cache_point"
+
+
+def _tool_cache_point_flags(model: str, model_info: Mapping[str, object] | None) -> tuple[object, ...]:
+    flags: Final = (entry.get(_TOOL_CACHE_POINT_FLAG) for entry in _cache_point_flag_entries(model, model_info))
+    return tuple(flag for flag in flags if flag is not None)
+
+
+def bedrock_model_accepts_tool_cache_points(
+    model: str | None, deployment_model: str | None = None, model_info: Mapping[str, object] | None = None
+) -> bool:
+    candidates: Final = tuple(candidate for candidate in (deployment_model, model) if candidate is not None)
+    declared: Final = next(
+        (flag is True for flag in chain.from_iterable(map(_tool_cache_point_flags, candidates, repeat(model_info)))),
+        None,
+    )
+    tools_cacheable: Final = declared if declared is not None else not any(map(_names_nova, candidates))
+    return tools_cacheable and bedrock_model_accepts_cache_points(model, deployment_model, model_info)
 
 
 _CACHE_POINT_FLAG: Final = "supports_bedrock_converse_cache_point"
@@ -1835,6 +1880,15 @@ def bedrock_supports_per_turn_control(model: str, model_info: Mapping[str, objec
     if isinstance(deployment_flag, bool):
         return deployment_flag
     return AnthropicModelInfo.supports_model_capability(model, "supports_per_turn_control", "bedrock")
+
+
+def bedrock_supports_per_turn_effort(model: str, litellm_params: object) -> bool:
+    from litellm.llms.anthropic.common_utils import supports_per_turn_effort
+    from litellm.utils import deployment_base_model
+
+    return supports_per_turn_effort(
+        bedrock_capability_model(model, deployment_base_model(litellm_params)), "bedrock", litellm_params
+    )
 
 
 def supports_bedrock_prompt_cache_ttl(model: str) -> bool:

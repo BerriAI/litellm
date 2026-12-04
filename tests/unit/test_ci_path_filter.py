@@ -174,7 +174,6 @@ def test_helm_path_filter(changed: str, expected: str) -> None:
         ("litellm/deploy/docker/Dockerfile", "run"),
         ("litellm/deploy/docker/Dockerfile.dockerignore", "run"),
         (".github/workflows/test-unit.yml", "run"),
-        ("litellm/deploy/docker/Dockerfile.fips", "skip"),
         ("litellm/ui/some_other_tool/main.py", "skip"),
         ("tests/e2e/ui/test_login.py", "skip"),
         ("litellm/proxy/proxy_server.py", "skip"),

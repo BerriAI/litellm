@@ -1296,7 +1296,7 @@ class _PROXY_VirtualKeyModelMaxBudgetLimiter(RouterBudgetLimiting):
         _metadata: Final[dict] = StandardLoggingPayloadSetup.merge_litellm_metadata(
             _litellm_params  # pyright: ignore[reportUnknownArgumentType]  # callback metadata is partially untyped
         )
-        payload_metadata: Final = standard_logging_payload.get("metadata") or {}
+        payload_metadata: Final = standard_logging_payload.get("metadata") or _metadata
 
         model: Final = _requested_model_name(
             metadata=_metadata,  # pyright: ignore[reportUnknownArgumentType]  # callback metadata is partially untyped
