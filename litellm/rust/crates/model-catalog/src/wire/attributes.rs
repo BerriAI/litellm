@@ -348,6 +348,7 @@ mod tests {
     #[case::responses_framing_as_a_flag("token_count_responses_framing", json!(false), false)]
     #[case::responses_tool_framing("token_count_responses_tool_framing", json!(267), true)]
     #[case::responses_tool_framing_written_as_text("token_count_responses_tool_framing", json!("267"), false)]
+    #[case::grok_4_1_tool_template("token_count_tool_template", json!("grok-4.1"), true)]
     #[case::tool_template("token_count_tool_template", json!("grok-4.3"), true)]
     #[case::unknown_tool_template("token_count_tool_template", json!("grok-9"), false)]
     fn each_attribute_reads_its_own_type(
