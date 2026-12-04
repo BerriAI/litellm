@@ -86,6 +86,20 @@ def test_gemini_live_translate_bills_only_audio_tokens(local_model_cost_map: Non
     )
 
 
+@pytest.mark.parametrize("model", ("groq/openai/gpt-oss-20b", "groq/openai/gpt-oss-safeguard-20b"))
+def test_groq_gpt_oss_20b_bills_uncached_cached_and_output_tokens(local_model_cost_map: None, model: str) -> None:
+    usage: Final = Usage(
+        prompt_tokens=2000,
+        completion_tokens=1000,
+        prompt_tokens_details=PromptTokensDetailsWrapper(cached_tokens=1000),
+    )
+
+    # Groq's model cards list $0.17 input and $0.36 output per million tokens,
+    # and https://console.groq.com/docs/prompt-caching lists a 50% cache discount.
+    # Verified against both cards on 2026-12-04.
+    assert litellm.cost_per_token(model=model, usage_object=usage) == pytest.approx((0.000255, 0.00036))
+
+
 @pytest.mark.parametrize(
     "model",
     ("gpt-6.2-astra", "gpt-6.2-sol", "gpt-image-2.5-flare", "gpt-image-2.5-sunburst"),
