@@ -88,7 +88,9 @@ _REQUEST_API_BASE_LOOKUP: Final[ContextVar[tuple[str, str | None] | None]] = Con
 )
 
 
-_UNFINISHED_API_BASE_LOOKUPS: Final[dict[tuple[int, str], "asyncio.Future[str | None]"]] = {}
+_UNFINISHED_API_BASE_LOOKUPS: Final[  # mutable-ok: lookups in flight, added and removed as they start and finish
+    dict[tuple[int, str], "asyncio.Future[str | None]"]
+] = {}
 
 
 def _api_base_cache_key(access_token: str, endpoints: "GithubHostEndpoints") -> str:
