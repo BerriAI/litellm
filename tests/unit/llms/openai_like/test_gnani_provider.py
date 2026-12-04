@@ -6,6 +6,8 @@ import pytest
 import respx
 
 import litellm
+from litellm.llms.openai_like.dynamic_config import create_config_class
+from litellm.llms.openai_like.json_loader import JSONProviderRegistry
 
 
 def test_evon_chat_uses_gnani_credentials_and_returns_tool_calls(
@@ -67,9 +69,10 @@ def test_evon_chat_adds_the_v1_path_to_a_configured_gnani_host(
     respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch, configured_base: str, from_env: bool
 ) -> None:
     monkeypatch.setenv("GNANI_API_KEY", "gnani-test-value")
-    monkeypatch.setenv("GNANI_API_BASE", configured_base) if from_env else monkeypatch.delenv(
-        "GNANI_API_BASE", raising=False
-    )
+    if from_env:
+        monkeypatch.setenv("GNANI_API_BASE", configured_base)
+    else:
+        monkeypatch.delenv("GNANI_API_BASE", raising=False)
     route: Final = respx_mock.post("https://gnani.example.test/v1/chat/completions").respond(
         json={
             "id": "chatcmpl-test",
@@ -87,3 +90,20 @@ def test_evon_chat_adds_the_v1_path_to_a_configured_gnani_host(
     assert route.called
     assert isinstance(result, litellm.ModelResponse)
     assert result.choices[0].message.content == "mango"
+
+
+@pytest.mark.parametrize(
+    ("api_base", "expected_url"),
+    [
+        (None, "https://api.vachana.ai/v1/chat/completions"),
+        ("https://gnani.example.test", "https://gnani.example.test/v1/chat/completions"),
+        ("https://gnani.example.test/v1/", "https://gnani.example.test/v1/chat/completions"),
+    ],
+)
+def test_evon_chat_url_from_the_provider_config_carries_the_v1_path(api_base: str | None, expected_url: str) -> None:
+    provider: Final = JSONProviderRegistry.get("gnani")
+    assert provider is not None
+    url: Final = create_config_class(provider)().get_complete_url(
+        api_base=api_base, api_key=None, model="gnani/evon-v3.5", optional_params={}, litellm_params={}
+    )
+    assert url == expected_url
