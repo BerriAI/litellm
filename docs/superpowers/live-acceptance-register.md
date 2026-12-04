@@ -1489,7 +1489,7 @@ google_pse、duckduckgo、gdc、pg_vector 与 snowflake 的 `/messages` 来自�
 |---|---|---|
 | mongodb sidecar 检索 | sidecar 地址与 Bearer 密钥，既有 Atlas 集合与向量索引 | sidecar 是参考实现的 BETA 服务，答复形状（OpenAI 形检索页）与 `timeout_ms` 语义未核实；`mongodb_num_candidates` 缺省为结果数的 10 倍落在 100 至 10000 |
 | opensearch knn 检索 | AWS 身份（`es` 或 `aoss`），既有 k-NN 索引 | knn 查询体、`_source.excludes` 与命中字段映射未核实；Serverless 按账户端点需要集合头而被拒；basic 认证未实现 |
-| valkey `FT.SEARCH` | 服务器地址与密码，既有带向量字段的索引 | KNN 表达式、`DIALECT 2`、距离转分数 `1 - vector_distance` 未核实；`rediss`（TLS）未支持 |
+| valkey `FT.SEARCH` | 服务器地址与密码，既有带向量字段的索引 | KNN 表达式、`DIALECT 2`、距离转分数 `1 - vector_distance` 未核实；`rediss` 走平台根证书校验，明文 `redis` 只给平台部署连回环或允许的私网，托管服务（证书主机名与 SNI）待实机核对 |
 | milvus 检索 | Milvus 或 Zilliz 端点与 Bearer 密钥，既有集合 | 向量字段与文本字段由部署给出；`code` 非 0 的错误码表、`distance` 的方向（越大越近或越小越近随度量而定）未核实 |
 | s3_vectors `QueryVectors` | AWS 身份（`s3vectors`），既有向量桶与索引 | 只保留带 `metadata.source_text` 的命中，`topK` 缺省 5，分数 `1 - distance` 截在 0 至 1；元数据字段名沿用参考实现写入时的约定，未核实 |
 | Bedrock 知识库 Retrieve | AWS 身份（`bedrock`），既有知识库 | 过滤运算符映射与 `andAll`/`orAll` 至少两个元素的规则来自参考实现与 AWS 文档描述，未对实机核对；命中的 `x-amz-bedrock-kb-*` 元数据键未核实 |

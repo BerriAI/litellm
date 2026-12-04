@@ -5,21 +5,32 @@
 //! search engine refuses to sort on the KNN alias) and the document key is both the file id and
 //! the file name.
 //!
-//! The endpoint is the deployment's `redis://host[:port]` (6379 by default); the host is judged
-//! the way an HTTP host is (every IPv4 spelling normalised), every address it resolves to must
-//! pass the deployment's address policy (an organization's deployment reaches public addresses
-//! only), and the gateway connects to the checked address itself, so no second lookup can lead
-//! elsewhere. The credential is the server's password. Only the commands in [`ALLOWED_COMMANDS`]
-//! are ever issued. `rediss://` (TLS) is not served: the workspace's Redis client is built without
-//! TLS, so such a deployment is refused as misconfigured (DESIGN-GAP).
+//! The endpoint is the deployment's `rediss://host[:port]` or `redis://host[:port]` (6379 by
+//! default); the host is judged the way an HTTP host is (every IPv4 spelling normalised), every
+//! address it resolves to must pass the deployment's address policy (an organization's deployment
+//! reaches public addresses only), and the gateway connects to the checked address itself, so no
+//! second lookup can lead elsewhere. `rediss` is TLS with the platform's roots and full
+//! certificate and host name verification (no option turns it off). Plain `redis` carries the
+//! password and the query vector unencrypted, so it is served only for a gateway-wide deployment
+//! reaching a loopback address or a private network its policy names; an organization's
+//! deployment never uses it. The credential is the server's password. Only the commands in
+//! [`ALLOWED_COMMANDS`] are ever issued, and the reply is bounded while it is read: the
+//! connection fails once more than [`MAX_RESPONSE_BYTES`] arrived, and a reply with more
+//! documents or fields than the search asked for fails closed.
 
+use std::io;
 use std::net::{IpAddr, SocketAddr};
+use std::pin::Pin;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::task::{Context, Poll};
 use std::time::Instant;
 
 use litellm_domain::cost::bound::{Unboundable, UpperBound};
 use litellm_domain::cost::version::PriceVersion;
 use litellm_domain::router::UpstreamErrorClass;
 use litellm_domain::usage::Usage;
+use litellm_infra_http::ws::tls_config;
 use litellm_infra_http::{PolicyViolation, UrlPolicy};
 use litellm_infra_providers_core::deadline::{attempt_deadline, complete_by};
 use litellm_infra_providers_core::error::transport_error;
@@ -34,7 +45,12 @@ use litellm_ports::provider::{
 };
 use litellm_protocol::vector_stores::{SearchRequest, SearchResponse, SearchResult};
 use litellm_util::secret::SecretValue;
-use redis::{ConnectionAddr, ErrorKind, IntoConnectionInfo, RedisConnectionInfo, RedisError};
+use redis::aio::MultiplexedConnection;
+use redis::{ErrorKind, RedisConnectionInfo, RedisError};
+use rustls::pki_types::ServerName;
+use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
+use tokio::net::TcpStream;
+use tokio_rustls::TlsConnector;
 use url::{Host, Url};
 
 use crate::VectorDeps;
@@ -50,21 +66,115 @@ pub const ALLOWED_COMMANDS: [&str; 1] = [SEARCH_COMMAND];
 pub const PASSWORD: &str = "password";
 const SEARCH_COMMAND: &str = "FT.SEARCH";
 const SCHEME: &str = "redis";
+const TLS_SCHEME: &str = "rediss";
 const DEFAULT_PORT: u16 = 6379;
 const DEFAULT_TEXT_FIELD: &str = "text";
 const DEFAULT_EMBEDDING_FIELD: &str = "embedding";
 const DISTANCE_FIELD: &str = "vector_distance";
+/// The fields a document of the reply carries: the text field and the distance, each a name and
+/// a value.
+const FIELDS_PER_DOCUMENT: usize = 4;
 
 /// The Valkey vector store adapter.
 pub struct ValkeyAdapter {
     global_policy: UrlPolicy,
+    /// `None` when the TLS configuration could not be built; a `rediss` deployment is then
+    /// refused.
+    tls: Option<Arc<rustls::ClientConfig>>,
 }
 
 impl ValkeyAdapter {
     pub fn new(deps: &VectorDeps) -> ValkeyAdapter {
+        let tls = match tls_config() {
+            Ok(config) => Some(Arc::new(config)),
+            Err(error) => {
+                tracing::error!(%error, "valkey_tls_configuration_failed");
+                None
+            }
+        };
         ValkeyAdapter {
             global_policy: deps.global_policy.clone(),
+            tls,
         }
+    }
+}
+
+/// Where the gateway connects: the checked address, and the name its certificate must carry
+/// when the endpoint is `rediss`.
+struct Endpoint {
+    address: SocketAddr,
+    tls: Option<ServerName<'static>>,
+}
+
+/// A connection stream of either kind.
+trait Duplex: AsyncRead + AsyncWrite + Send + Unpin {}
+
+impl<S: AsyncRead + AsyncWrite + Send + Unpin> Duplex for S {}
+
+/// A stream whose reads fail once more than [`MAX_RESPONSE_BYTES`] arrived over it, so no reply
+/// is ever buffered past the cap; `exceeded` tells the caller why the connection failed.
+struct Capped {
+    inner: Box<dyn Duplex>,
+    read: usize,
+    exceeded: Arc<AtomicBool>,
+}
+
+impl AsyncRead for Capped {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        let before = buf.filled().len();
+        let this = &mut *self;
+        let polled = Pin::new(&mut this.inner).poll_read(cx, buf);
+        if let Poll::Ready(Ok(())) = polled {
+            let arrived = buf.filled().len().saturating_sub(before);
+            this.read = this.read.saturating_add(arrived);
+            if this.read > MAX_RESPONSE_BYTES {
+                this.exceeded.store(true, Ordering::SeqCst);
+                return Poll::Ready(Err(io::Error::other("valkey reply over the size cap")));
+            }
+        }
+        polled
+    }
+}
+
+impl AsyncWrite for Capped {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        Pin::new(&mut self.inner).poll_write(cx, buf)
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.inner).poll_flush(cx)
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.inner).poll_shutdown(cx)
+    }
+}
+
+/// Plain TCP carries the password and the query vector unencrypted: it is allowed only for a
+/// gateway-wide deployment reaching a loopback address or a private network its policy names.
+fn plain_allowed(d: &DeploymentView<'_>, policy: &UrlPolicy, ip: IpAddr) -> bool {
+    let ip = ip.to_canonical();
+    d.row.owner_org.is_none()
+        && (ip.is_loopback() || policy.allow_private.iter().any(|net| net.contains(&ip)))
+}
+
+/// The name a `rediss` server's certificate must carry: the endpoint's host name or IP.
+fn server_name(judged: &Url) -> Result<ServerName<'static>, UpstreamError> {
+    match judged.host() {
+        Some(Host::Domain(name)) => {
+            ServerName::try_from(name.to_owned()).map_err(|_| misconfigured("valkey tls host"))
+        }
+        Some(Host::Ipv4(ip)) => Ok(ServerName::IpAddress(IpAddr::V4(ip).into())),
+        Some(Host::Ipv6(ip)) => Ok(ServerName::IpAddress(IpAddr::V6(ip).into())),
+        None => Err(misconfigured("valkey tls host")),
     }
 }
 
@@ -121,17 +231,22 @@ fn password_of(credentials: &ResolvedCredentials) -> Result<Option<&SecretValue>
 }
 
 impl ValkeyAdapter {
-    /// The address connected to: the deployment's `redis://host[:port]`, every address the host
-    /// resolves to checked by the deployment's address policy, the first one used.
-    async fn target(&self, d: &DeploymentView<'_>) -> Result<SocketAddr, UpstreamError> {
+    /// Where the gateway connects: the deployment's `rediss://host[:port]` or
+    /// `redis://host[:port]`, every address the host resolves to checked by the deployment's
+    /// address policy, the first one used. Plain `redis` is refused unless [`plain_allowed`].
+    async fn endpoint(&self, d: &DeploymentView<'_>) -> Result<Endpoint, UpstreamError> {
         let base = d.base_url;
-        let plain = base.scheme() == SCHEME
-            && base.username().is_empty()
+        let tls = match base.scheme() {
+            TLS_SCHEME => true,
+            SCHEME => false,
+            _ => return Err(misconfigured("valkey endpoint")),
+        };
+        let bare = base.username().is_empty()
             && base.password().is_none()
             && base.query().is_none()
             && base.fragment().is_none()
             && matches!(base.path(), "" | "/");
-        let host = base.host_str().filter(|_| plain);
+        let host = base.host_str().filter(|_| bare);
         let Some(host) = host else {
             return Err(misconfigured("valkey endpoint"));
         };
@@ -155,7 +270,54 @@ impl ValkeyAdapter {
         for address in &addresses {
             policy.check_ip(address.ip()).map_err(policy_refused)?;
         }
-        addresses.first().copied().ok_or_else(unreachable)
+        let address = addresses.first().copied().ok_or_else(unreachable)?;
+        if !tls && !plain_allowed(d, &policy, address.ip()) {
+            tracing::error!(
+                deployment = %d.row.id,
+                "valkey_plaintext_to_a_remote_address_refused"
+            );
+            return Err(misconfigured("valkey plaintext endpoint"));
+        }
+        let tls = if tls {
+            Some(server_name(&judged)?)
+        } else {
+            None
+        };
+        Ok(Endpoint { address, tls })
+    }
+
+    /// The capped stream to `endpoint`: TLS with full verification for `rediss`, plain TCP
+    /// otherwise.
+    async fn open(
+        &self,
+        endpoint: Endpoint,
+        exceeded: &Arc<AtomicBool>,
+    ) -> Result<Capped, UpstreamError> {
+        let tcp = TcpStream::connect(endpoint.address)
+            .await
+            .map_err(|_| unreachable())?;
+        let inner: Box<dyn Duplex> = match endpoint.tls {
+            None => Box::new(tcp),
+            Some(name) => {
+                let config = self
+                    .tls
+                    .clone()
+                    .ok_or_else(|| misconfigured("valkey tls configuration"))?;
+                let stream = TlsConnector::from(config)
+                    .connect(name, tcp)
+                    .await
+                    .map_err(|error| {
+                        tracing::warn!(%error, "valkey_tls_handshake_failed");
+                        unreachable()
+                    })?;
+                Box::new(stream)
+            }
+        };
+        Ok(Capped {
+            inner,
+            read: 0,
+            exceeded: Arc::clone(exceeded),
+        })
     }
 }
 
@@ -196,6 +358,9 @@ fn document(
     let redis::Value::Array(fields) = fields else {
         return None;
     };
+    if fields.len() > FIELDS_PER_DOCUMENT {
+        return None;
+    }
     let mut text = None;
     let mut distance = None;
     for pair in fields.chunks(2) {
@@ -221,11 +386,12 @@ fn document(
 }
 
 /// The `FT.SEARCH` reply (`[total, key, [field, value, …], …]`) as a search page ordered by
-/// score; any other shape, or more text than an answer may hold, fails closed.
+/// score; any other shape, or more than the `k` documents the search asked for, fails closed.
 fn answer_of(
     reply: &redis::Value,
     query: &str,
     text_field: &str,
+    k: u32,
 ) -> Result<SearchResponse, UpstreamError> {
     let unreadable = || {
         tracing::warn!(provider = PROVIDER_ID, "vector_store_answer_unreadable");
@@ -237,17 +403,16 @@ fn answer_of(
     let Some((redis::Value::Int(_), documents)) = items.split_first() else {
         return Err(unreadable());
     };
+    let most = usize::try_from(k).unwrap_or(usize::MAX).saturating_mul(2);
+    if documents.len() > most {
+        return Err(unreadable());
+    }
     let mut found = Vec::new();
-    let mut bytes = 0_usize;
     for pair in documents.chunks(2) {
         let [key, fields] = pair else {
             return Err(unreadable());
         };
         let (score, result) = document(key, fields, text_field).ok_or_else(unreadable)?;
-        bytes = bytes.saturating_add(serde_json::to_vec(&result).map_or(usize::MAX, |b| b.len()));
-        if bytes > MAX_RESPONSE_BYTES {
-            return Err(unreadable());
-        }
         found.push((score, result));
     }
     found.sort_by(|(a, _), (b, _)| b.total_cmp(a));
@@ -271,16 +436,11 @@ impl ValkeyAdapter {
         let embedding_field =
             plain_field(named_param(d, PARAM_EMBEDDING_FIELD)?.unwrap_or(DEFAULT_EMBEDDING_FIELD))?;
         let password = password_of(call.credentials)?;
-        let address = self.target(d).await?;
+        let endpoint = self.endpoint(d).await?;
         let mut settings = RedisConnectionInfo::default().set_skip_set_lib_name();
         if let Some(password) = password {
             settings = settings.set_password(password.expose());
         }
-        let info = ConnectionAddr::Tcp(address.ip().to_string(), address.port())
-            .into_connection_info()
-            .map_err(|error| redis_failure(&error, false))?
-            .set_redis_settings(settings);
-        let client = redis::Client::open(info).map_err(|error| redis_failure(&error, false))?;
         let packed: Vec<u8> = vector.iter().flat_map(|value| value.to_le_bytes()).collect();
         let mut search = command(SEARCH_COMMAND)?;
         search
@@ -304,21 +464,37 @@ impl ValkeyAdapter {
             call.timeouts.total_non_stream,
             call.request_budget,
         );
+        let exceeded = Arc::new(AtomicBool::new(false));
         let reply = complete_by(
             async {
-                let mut connection = client
-                    .get_multiplexed_async_connection()
+                let stream = self.open(endpoint, &exceeded).await?;
+                let (mut connection, driver) = MultiplexedConnection::new(&settings, stream)
                     .await
                     .map_err(|error| redis_failure(&error, false))?;
-                search
-                    .query_async::<redis::Value>(&mut connection)
-                    .await
-                    .map_err(|error| redis_failure(&error, true))
+                tokio::select! {
+                    reply = search.query_async::<redis::Value>(&mut connection) => {
+                        reply.map_err(|error| redis_failure(&error, true))
+                    }
+                    () = driver => Err(UpstreamError {
+                        class: UpstreamErrorClass::Server,
+                        sent: true,
+                        ..refused()
+                    }),
+                }
             },
             deadline,
         )
-        .await?;
-        Ok((answer_of(&reply, &call.request.text, text_field)?, search_usage()))
+        .await;
+        let reply = reply.map_err(|error| {
+            if exceeded.load(Ordering::SeqCst) {
+                tracing::warn!(provider = PROVIDER_ID, "valkey_reply_over_the_size_cap");
+                malformed()
+            } else {
+                error
+            }
+        })?;
+        let answer = answer_of(&reply, &call.request.text, text_field, k)?;
+        Ok((answer, search_usage()))
     }
 }
 

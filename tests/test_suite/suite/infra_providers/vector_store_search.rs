@@ -600,7 +600,8 @@ struct Resp {
 }
 
 impl Resp {
-    async fn start(search_reply: &'static [u8]) -> Resp {
+    async fn start(search_reply: &[u8]) -> Resp {
+        let search_reply: Arc<[u8]> = Arc::from(search_reply);
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
         let commands = Commands::default();
@@ -609,7 +610,7 @@ impl Resp {
         let task = tokio::spawn(async move {
             while let Ok((socket, _)) = listener.accept().await {
                 accepted.fetch_add(1, Ordering::SeqCst);
-                tokio::spawn(serve(socket, Arc::clone(&seen), search_reply));
+                tokio::spawn(serve(socket, Arc::clone(&seen), Arc::clone(&search_reply)));
             }
         });
         Resp {
@@ -638,7 +639,7 @@ impl Drop for Resp {
     }
 }
 
-async fn serve(socket: TcpStream, seen: Commands, search_reply: &'static [u8]) {
+async fn serve(socket: TcpStream, seen: Commands, search_reply: Arc<[u8]>) {
     let (read, mut write) = socket.into_split();
     let mut reader = BufReader::new(read);
     while let Some(command) = read_command(&mut reader).await {
@@ -648,7 +649,7 @@ async fn serve(socket: TcpStream, seen: Commands, search_reply: &'static [u8]) {
         seen.lock()
             .unwrap_or_else(PoisonError::into_inner)
             .push(command);
-        let reply: &[u8] = if is_search { search_reply } else { b"+OK\r\n" };
+        let reply: &[u8] = if is_search { &search_reply } else { b"+OK\r\n" };
         if write.write_all(reply).await.is_err() {
             return;
         }
@@ -764,9 +765,9 @@ async fn valkey_address_outside_the_deployment_policy_is_refused_before_connecti
 }
 
 #[tokio::test]
-async fn valkey_tls_userinfo_database_path_or_query_endpoints_are_misconfigured() {
+async fn valkey_userinfo_database_path_query_or_other_scheme_endpoints_are_misconfigured() {
     for base in [
-        "rediss://127.0.0.1:6380",
+        "rediss://user:pw@127.0.0.1:6380",
         "redis://user:pw@127.0.0.1:6379",
         "redis://127.0.0.1:6379/2",
         "redis://127.0.0.1:6379?db=1",
@@ -812,6 +813,78 @@ async fn valkey_key_is_the_server_password_and_a_header_credential_is_refused() 
         .unwrap_err();
     assert_eq!(unsent(&error), (UpstreamErrorClass::Auth, false));
     assert_eq!(resp.connections.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn valkey_plain_tcp_is_refused_for_a_public_address_and_for_every_organization_deployment() {
+    let resp = Resp::start(SEARCH_REPLY).await;
+    let platform_public = target("valkey", "redis://8.8.8.8:6379", &[]);
+    let mut organization_public = target("valkey", "redis://8.8.8.8:6379", &[]);
+    organization_public.row.owner_org = Some(OrgId::new(Ulid::new()));
+    for t in [platform_public, organization_public] {
+        let error = search(&ValkeyAdapter::new(&deps()), &t, STORE, json!({"query": "q"}), &password("pw"))
+            .await
+            .unwrap_err();
+        assert_eq!(unsent(&error), (UpstreamErrorClass::Server, false));
+    }
+    assert_eq!(resp.connections.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn valkey_rediss_dials_tls_to_the_checked_address_and_fails_closed_without_a_valid_certificate() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let first = tokio::spawn(async move {
+        let (mut socket, _) = listener.accept().await.unwrap();
+        let mut byte = [0_u8; 1];
+        socket.read_exact(&mut byte).await.unwrap();
+        byte[0]
+    });
+    let t = target("valkey", &format!("rediss://127.0.0.1:{port}"), &[]);
+    let error = search(&ValkeyAdapter::new(&deps()), &t, STORE, json!({"query": "q"}), &password("pw"))
+        .await
+        .unwrap_err();
+    assert_eq!(unsent(&error), (UpstreamErrorClass::Connection, false));
+    // 0x16 opens a TLS handshake record: the password never went out in the clear.
+    assert_eq!(first.await.unwrap(), 0x16);
+}
+
+#[tokio::test]
+async fn valkey_reply_over_the_size_cap_fails_closed_while_it_is_read() {
+    let mut huge = b"*3\r\n:1\r\n$100000000\r\n".to_vec();
+    huge.resize(huge.len() + 20 * 1024 * 1024, b'x');
+    let resp = Resp::start(&huge).await;
+    let t = target("valkey", &resp.base(), &[]);
+    let error = search(&ValkeyAdapter::new(&deps()), &t, STORE, json!({"query": "q"}), &ResolvedCredentials::None)
+        .await
+        .unwrap_err();
+    // Buffering the declared 100 MB would outlast the attempt and end as a timeout instead.
+    assert_eq!(unsent(&error), (UpstreamErrorClass::Server, true));
+}
+
+#[tokio::test]
+async fn valkey_reply_with_more_documents_than_asked_for_is_refused() {
+    let resp = Resp::start(SEARCH_REPLY).await;
+    let t = target("valkey", &resp.base(), &[]);
+    let body = json!({"query": "q", "max_num_results": 1});
+    let error = search(&ValkeyAdapter::new(&deps()), &t, STORE, body, &ResolvedCredentials::None)
+        .await
+        .unwrap_err();
+    assert_eq!(unsent(&error), (UpstreamErrorClass::Server, true));
+}
+
+#[tokio::test]
+async fn valkey_document_with_more_fields_than_returned_is_refused() {
+    let resp = Resp::start(
+        b"*3\r\n:1\r\n$5\r\ndoc:1\r\n*6\r\n$4\r\ntext\r\n$1\r\na\r\n\
+$15\r\nvector_distance\r\n$3\r\n0.5\r\n$5\r\nextra\r\n$1\r\nb\r\n",
+    )
+    .await;
+    let t = target("valkey", &resp.base(), &[]);
+    let error = search(&ValkeyAdapter::new(&deps()), &t, STORE, json!({"query": "q"}), &ResolvedCredentials::None)
+        .await
+        .unwrap_err();
+    assert_eq!(unsent(&error), (UpstreamErrorClass::Server, true));
 }
 
 // ---- Milvus ----
