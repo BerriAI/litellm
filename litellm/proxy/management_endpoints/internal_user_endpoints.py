@@ -2341,6 +2341,7 @@ async def bulk_user_update(
             async with prisma_client.tx() as transaction:
                 lock_tx: Final = cast("BudgetLimitsTransaction", transaction)  # cast-ok: Prisma implements raw queries
                 lock_rows: Final = await lock_tx.query_raw(_LOCK_ALL_USERS_SQL)
+                user_filter: Final[Mapping[str, object]]
                 if "metadata" in non_default_values:
                     locked_user_ids: Final = tuple(
                         row["user_id"] for row in _LOCKED_USER_IDS.validate_python(lock_rows)
