@@ -2220,7 +2220,7 @@ def delete_responses(
         # get provider config
         responses_api_provider_config: Final[BaseResponsesAPIConfig | None] = (
             ProviderConfigManager.get_provider_responses_api_config(
-                model=None,
+                model=str_param(kwargs, "model"),
                 provider=custom_llm_provider,
                 api_base=litellm_params.api_base,
             )
@@ -2452,7 +2452,7 @@ def get_responses(
         # get provider config
         responses_api_provider_config: Final[BaseResponsesAPIConfig | None] = (
             ProviderConfigManager.get_provider_responses_api_config(
-                model=None,
+                model=str_param(kwargs, "model"),
                 provider=custom_llm_provider,
                 api_base=litellm_params.api_base,
             )
@@ -2645,7 +2645,7 @@ def list_input_items(
 
         responses_api_provider_config: Final[BaseResponsesAPIConfig | None] = (
             ProviderConfigManager.get_provider_responses_api_config(
-                model=None,
+                model=str_param(kwargs, "model"),
                 provider=custom_llm_provider,
                 api_base=litellm_params.api_base,
             )
@@ -2810,7 +2810,7 @@ def cancel_responses(
         # get provider config
         responses_api_provider_config: Final[BaseResponsesAPIConfig | None] = (
             ProviderConfigManager.get_provider_responses_api_config(
-                model=None,
+                model=str_param(kwargs, "model"),
                 provider=custom_llm_provider,
                 api_base=litellm_params.api_base,
             )

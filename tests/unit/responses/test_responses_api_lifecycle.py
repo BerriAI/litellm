@@ -1,7 +1,7 @@
 import json
 import queue
 import threading
-from collections.abc import AsyncIterator, Iterator
+from collections.abc import AsyncIterator, Callable, Iterator
 from dataclasses import dataclass, field
 from typing import Final, Literal, TypeAlias
 
@@ -77,6 +77,27 @@ def test_unsupported_response_lifecycle_operation_fails_before_http(provider: Pr
     assert exc_info.value.status_code == 500
     assert f"not supported for {provider}" in str(exc_info.value)
     assert calls == ()
+
+
+@pytest.mark.parametrize(
+    "operation",
+    (litellm.delete_responses, litellm.get_responses, litellm.cancel_responses, litellm.list_input_items),
+)
+def test_azure_ai_claude_response_operation_by_id_fails_before_http(operation: Callable[..., object]) -> None:
+    with respx.mock() as mock_router:
+        with pytest.raises(litellm.APIConnectionError) as exc_info:
+            operation(
+                response_id="chatcmpl-bridged",
+                custom_llm_provider="azure_ai",
+                model="claude-sonnet-4-6",
+                api_base="https://example-resource.services.ai.azure.com",
+                api_key="test-key",
+            )
+        calls: Final = tuple(mock_router.calls)
+
+    assert exc_info.value.status_code == 500
+    assert "not supported for azure_ai" in str(exc_info.value)
+    assert calls == (), "an azure_ai Claude deployment has no native Responses API to forward the id to"
 
 
 @pytest.mark.parametrize(
