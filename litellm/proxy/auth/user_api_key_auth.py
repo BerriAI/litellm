@@ -48,7 +48,10 @@ from litellm.litellm_core_utils.routing_common_utils import resolve_model_group_
 from litellm.models.end_user import LiteLLM_EndUserTable
 from litellm.models.team import LiteLLM_TeamRebuiltFromToken
 from litellm.proxy._types import *
-from litellm.proxy.agent_endpoints.auth.agent_caller import agent_caller_from_headers
+from litellm.proxy.agent_endpoints.auth.agent_caller import (
+    agent_caller_from_headers,
+    resolve_caller_user_attribution,
+)
 from litellm.proxy.auth import core
 from litellm.proxy.auth import denial as auth_denial
 from litellm.proxy.auth.access_group_rules import access_group_ids_for_identity
@@ -202,6 +205,7 @@ from litellm.proxy.litellm_pre_call_utils import (
     sanitize_for_log,
 )
 from litellm.proxy.request_auth_context import REQUEST_AUTH
+from litellm.proxy.spend_tracking.agent_budget import AgentBudgetStore, resolve_request_agent_id
 from litellm.proxy.spend_tracking.carried_budget_state import (
     carry_committed_budget_spend,
     carry_team_and_user_budget_state,
@@ -3161,6 +3165,21 @@ async def run_centralized_common_checks(
                 project_object if isinstance(project_object, LiteLLM_ProjectTableCachedObj) else None
             )
             if not route_skips_budget_checks(route=route):
+                if prisma_client is not None and RouteChecks.runs_inference_checks(route):
+                    tool_headers: Final = cast(  # cast-ok: the header helper returns an unparameterized dict
+                        Mapping[str, object], safe_get_request_headers(request)
+                    )
+                    resolved_agent_id: Final = resolve_request_agent_id(
+                        user_api_key_auth_obj.agent_id,
+                        user_api_key_auth_obj.invoked_agent_id,
+                        tool_headers,
+                    )
+                    if resolved_agent_id is not None and AgentBudgetStore.is_available(prisma_client):
+                        await AgentBudgetStore(prisma_client).check(
+                            agent_id=resolved_agent_id,
+                            team_id=user_api_key_auth_obj.team_id,
+                            user_id=user_api_key_auth_obj.user_id,
+                        )
                 await _check_team_member_model_budget_with_fallback(
                     valid_token=user_api_key_auth_obj,
                     model_max_budget_limiter=model_max_budget_limiter,
@@ -3800,9 +3819,10 @@ async def user_api_key_auth(
         )
 
         settings: Final = _GENERAL_SETTINGS_ADAPTER.validate_python(general_settings)
-        request_auth: Final = authenticated.model_copy() if settings.get("access_group_rules") else authenticated
-        request_auth.budget_reservation = None
-        request_auth.agent_caller = agent_caller_from_headers(safe_get_request_headers(request), request_auth)
+        base_auth: Final = authenticated.model_copy() if settings.get("access_group_rules") else authenticated
+        base_auth.budget_reservation = None
+        base_auth.agent_caller = agent_caller_from_headers(safe_get_request_headers(request), base_auth)
+        request_auth: Final = await resolve_caller_user_attribution(base_auth)
         _seed_request_destinations(request_auth, request)
         _seed_request_user_id(
             request_auth,

@@ -249,6 +249,15 @@ class SpendLogHost:
     def after_write(self, request: Mapping[str, object]) -> None:
         from litellm.proxy.proxy_server import prisma_client, proxy_logging_obj
 
+        writer: Final = proxy_logging_obj.db_spend_update_writer
+        row: Final = _written_row(request)
+        team_id: Final = _text(request.get("team_id"))
+        billable_cost: Final = _cost(request.get("billable_cost"))
+        _spawn(
+            writer.record_agent_spend(
+                prisma_client, _text(row.get("agent_id")), team_id, _text(row.get("user")), billable_cost
+            )
+        )
         _spawn(
             proxy_logging_obj.db_spend_update_writer.record_after_ledger_row(
                 payload=_payload(_written_row(request)),

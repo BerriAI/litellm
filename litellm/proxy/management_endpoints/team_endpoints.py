@@ -247,6 +247,10 @@ from litellm.proxy.management_helpers.utils import (
     budget_windows_json,
     management_endpoint_wrapper,
 )
+from litellm.proxy.spend_tracking.agent_budget import (
+    AgentBudgetStore,
+    build_agent_budget_usage_map,
+)
 from litellm.proxy.spend_tracking.committed_spend import drop_committed_spend
 from litellm.proxy.spend_tracking.spend_log_api_key_scope import spend_log_api_keys_for_teams
 from litellm.proxy.utils import (
@@ -2708,6 +2712,8 @@ async def update_team(
     - enforced_file_expires_after: Optional[dict] - Enforced file expiration policy for the team. Keys created under this team will inherit this policy for file uploads. Example - {"anchor": "created_at", "days": 30}.
     - enforced_batch_output_expires_after: Optional[dict] - Enforced batch output file expiration policy for the team. Keys created under this team will inherit this policy for batch output files. Example - {"anchor": "created_at", "days": 30}.
     - budget_limits: Optional[list] - List of concurrent budget windows for the team. Each window specifies a budget_limit, time_period, and optional budget_duration. Example - [{"budget_limit": 10.0, "time_period": "1d"}, {"budget_limit": 50.0, "time_period": "7d"}].
+    - agent_max_budget: Optional[Dict[str, dict]] - Shared team max budget per agent or client ID (or '*' for unregistered shadow agents). Example - {"code-gen-agent": {"budget_limit": 1000.0, "time_period": "30d"}}.
+    - team_member_agent_max_budget: Optional[Dict[str, dict]] - Default per-member max budget per agent or client ID (or '*' for unregistered shadow agents). Example - {"code-gen-agent": {"budget_limit": 25.0, "time_period": "30d"}}.
     - default_team_member_models: Optional[List[str]] - Default models assigned to new team members when they join this team. Must be a subset of the team's models.
 
     ```
@@ -3203,6 +3209,12 @@ async def update_team(
         if "router_settings" in updated_kv and updated_kv["router_settings"] is not None:
             updated_kv["router_settings"] = safe_dumps(updated_kv["router_settings"])
 
+        # Drop agent_max_budget / team_member_agent_max_budget (stored in LiteLLM_TeamAgentSpend).
+        if "agent_max_budget" in updated_kv:
+            del updated_kv["agent_max_budget"]
+        if "team_member_agent_max_budget" in updated_kv:
+            del updated_kv["team_member_agent_max_budget"]
+
         updated_kv = prisma_client.jsonify_team_object(db_data=updated_kv)
         team_update_data: Final[Mapping[str, object]] = updated_kv
         team_row: Final = await _write_team_update(
@@ -3214,6 +3226,16 @@ async def update_team(
                 status_code=400,
                 detail={"error": f"Team doesn't exist. Got={team_row}"},
             )
+
+        if data.agent_max_budget is not None or data.team_member_agent_max_budget is not None:
+            try:
+                await AgentBudgetStore(prisma_client).apply_team_agent_max_budget(
+                    team_id=team_row.team_id,
+                    agent_max_budget=data.agent_max_budget,
+                    team_member_agent_max_budget=data.team_member_agent_max_budget,
+                )
+            except (ValueError, TypeError) as exc:
+                raise HTTPException(status_code=400, detail=str(exc)) from exc
 
         verbose_proxy_logger.info("Successfully updated team - %s, info", team_row.team_id)
         await sync_team_access_group_membership(prisma_client=prisma_client, team_id=team_row.team_id)
@@ -4583,6 +4605,16 @@ async def team_member_update(
             budget_patch=budget_patch,
             team_default_budget_id=team_default_budget_id,
         )
+    if data.agent_max_budget is not None:
+        try:
+            await AgentBudgetStore(prisma_client).apply_team_member_agent_max_budget(
+                team_id=data.team_id,
+                user_id=received_user_id,
+                agent_max_budget=data.agent_max_budget,
+            )
+        except (ValueError, TypeError) as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
     if budget_patch:
         await invalidate_team_member_spend_state(
             user_id=received_user_id,
@@ -4613,6 +4645,7 @@ async def team_member_update(
         temp_budget_increase=data.temp_budget_increase,
         temp_budget_expiry=data.temp_budget_expiry,
         model_max_budget=data.model_max_budget,
+        agent_max_budget=data.agent_max_budget,
     )
 
 
@@ -5863,6 +5896,21 @@ async def team_info(
             if include_members
             else ()
         )
+        agent_budget_available: Final = AgentBudgetStore.is_available(prisma_client)
+        agent_budget_store: Final = AgentBudgetStore(prisma_client) if agent_budget_available else None
+        team_agent_usage: Final[Mapping[str, Mapping[str, object]]] = (
+            build_agent_budget_usage_map(await agent_budget_store.list_team(team_id))
+            if agent_budget_store is not None
+            else {}
+        )
+        member_agent_usage: Final[Mapping[str, Mapping[str, Mapping[str, object]]]] = (
+            {
+                tm.user_id: build_agent_budget_usage_map(await agent_budget_store.list_team_member(team_id, tm.user_id))
+                for tm in returned_tm
+            }
+            if agent_budget_store is not None
+            else {}
+        )
         hydrated_team_info: Final = resolved_team_info.model_copy(
             update={
                 "members_with_roles": hydrated_members,
@@ -5873,6 +5921,7 @@ async def team_info(
                     model_max_budget=resolved_team_info.model_max_budget,
                     cache=model_max_budget_limiter.dual_cache,
                 ),
+                "agent_max_budget_usage": team_agent_usage,
                 "budget_limits_usage": await build_budget_limits_usage(
                     budget_limits=resolved_team_info.budget_limits,
                     counter_key=lambda duration: team_window_counter(team_id, duration),
@@ -5894,6 +5943,7 @@ async def team_info(
                             **tm.model_dump(),
                             **tm.rollover_usage(get_utc_datetime()),
                             "budget_source": member_budget_source(tm.budget_id, active_default_budget_id),
+                            "agent_max_budget_usage": member_agent_usage.get(tm.user_id),
                         }
                     )
                 )

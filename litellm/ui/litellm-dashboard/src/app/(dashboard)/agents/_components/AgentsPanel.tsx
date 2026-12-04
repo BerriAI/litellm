@@ -8,6 +8,7 @@ import { getAgentsList, deleteAgentCall } from "@/components/networking";
 import AddAgentForm from "./add_agent_form";
 import { isAdminRole } from "@/utils/roles";
 import AgentInfoView from "./agent_info";
+import { AgentCatalogConsumers } from "./AgentCatalogConsumers";
 import AgentsTable from "./AgentsTable";
 import { toast } from "@/lib/toast";
 import { Agent } from "@/components/agents/types";
@@ -174,16 +175,19 @@ const AgentsPanel: React.FC<AgentsPanelProps> = ({ accessToken, userRole, teams 
           isAdmin={isAdmin}
         />
       ) : (
-        <AgentsTable
-          agents={agentsList}
-          isLoading={isLoading}
-          isAdmin={isAdmin}
-          healthCheckEnabled={healthCheckEnabled}
-          isHealthCheckLoading={isHealthCheckLoading}
-          onHealthCheckToggle={handleHealthCheckToggle}
-          onAgentClick={(id) => setSelectedAgentId(id)}
-          onDeleteClick={handleDeleteClick}
-        />
+        <div className="space-y-6">
+          <AgentsTable
+            agents={agentsList}
+            isLoading={isLoading}
+            isAdmin={isAdmin}
+            healthCheckEnabled={healthCheckEnabled}
+            isHealthCheckLoading={isHealthCheckLoading}
+            onHealthCheckToggle={handleHealthCheckToggle}
+            onAgentClick={(id) => setSelectedAgentId(id)}
+            onDeleteClick={handleDeleteClick}
+          />
+          <AgentCatalogConsumers />
+        </div>
       )}
 
       <AddAgentForm

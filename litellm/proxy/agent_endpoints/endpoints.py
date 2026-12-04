@@ -542,6 +542,63 @@ async def get_agents(
         raise HTTPException(status_code=500, detail={"error": f"Internal server error: {e}"})
 
 
+from litellm.proxy.spend_tracking.agent_budget import (
+    AgentBudgetStore,
+    AgentConsumersResponse,
+    DiscoveredAgent,
+)
+
+
+@router.get(
+    "/v1/agents/search",
+    tags=["[beta] A2A Agents"],
+    dependencies=[Depends(user_api_key_auth)],
+    response_model=list[DiscoveredAgent],
+)
+async def search_agents_catalog(
+    user_api_key_dict: Annotated[UserAPIKeyAuth, Depends(user_api_key_auth)],
+    search: Annotated[
+        str | None,
+        Query(description="Substring filter matching agent_id or agent_name (case-insensitive)."),
+    ] = None,
+    include_discovered: Annotated[
+        bool,
+        Query(description="Include unregistered shadow agents discovered from spend logs."),
+    ] = True,
+    limit: Annotated[int, Query(ge=1, le=200)] = 50,
+    offset: Annotated[int, Query(ge=0)] = 0,
+) -> tuple[DiscoveredAgent, ...]:
+    from litellm.proxy.proxy_server import prisma_client
+
+    await check_feature_access_for_user(user_api_key_dict, "agents")
+    if prisma_client is None:
+        return ()
+    return await AgentBudgetStore(prisma_client).search_agents(
+        search=search,
+        include_discovered=include_discovered,
+        limit=limit,
+        offset=offset,
+    )
+
+
+@router.get(
+    "/v1/agents/{agent_id}/consumers",
+    tags=["[beta] A2A Agents"],
+    dependencies=[Depends(user_api_key_auth)],
+    response_model=AgentConsumersResponse,
+)
+async def get_agent_consumers(
+    agent_id: str,
+    user_api_key_dict: Annotated[UserAPIKeyAuth, Depends(user_api_key_auth)],
+) -> AgentConsumersResponse:
+    from litellm.proxy.proxy_server import prisma_client
+
+    await check_feature_access_for_user(user_api_key_dict, "agents")
+    if prisma_client is None:
+        return AgentConsumersResponse(agent_id=agent_id, registered=False, spend=0.0)
+    return await AgentBudgetStore(prisma_client).list_consumers(agent_id)
+
+
 #### CRUD ENDPOINTS FOR AGENTS ####
 
 from litellm.proxy.agent_endpoints.agent_registry import (

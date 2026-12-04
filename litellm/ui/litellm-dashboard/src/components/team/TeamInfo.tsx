@@ -149,6 +149,7 @@ import { Alert, AlertDescription } from "@/components/shared/Alert";
 import { BudgetAlertEmailsEditor } from "../key_team_helpers/BudgetAlertEmailsEditor";
 import { TeamVirtualKeysTable } from "./TeamVirtualKeysTable";
 import ResetMemberBudgetsDialog from "./ResetMemberBudgetsDialog";
+import { AgentBudgets } from "./AgentBudgets";
 import { customBudgetMemberUserIds, shouldPromptMemberBudgetReset } from "./memberBudgetReset";
 import { useMemberBudgetReset } from "./useMemberBudgetReset";
 import { fetchClient } from "@/lib/http/api";
@@ -1989,6 +1990,11 @@ const TeamInfoView: React.FC<TeamInfoProps> = ({
           setIsAddMemberModalVisible={setIsAddMemberModalVisible}
         />
       ),
+    },
+    {
+      key: TEAM_INFO_TAB_KEYS.AGENT_BUDGETS,
+      label: t(TEAM_INFO_TAB_LABELS[TEAM_INFO_TAB_KEYS.AGENT_BUDGETS]),
+      children: <AgentBudgets key={`agent-${teamId}`} teamId={teamId} />,
     },
     {
       key: TEAM_INFO_TAB_KEYS.MEMBER_DEFAULTS,

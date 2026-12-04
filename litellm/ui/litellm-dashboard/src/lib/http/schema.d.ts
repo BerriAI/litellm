@@ -19413,6 +19413,8 @@ export interface paths {
          *     - enforced_file_expires_after: Optional[dict] - Enforced file expiration policy for the team. Keys created under this team will inherit this policy for file uploads. Example - {"anchor": "created_at", "days": 30}.
          *     - enforced_batch_output_expires_after: Optional[dict] - Enforced batch output file expiration policy for the team. Keys created under this team will inherit this policy for batch output files. Example - {"anchor": "created_at", "days": 30}.
          *     - budget_limits: Optional[list] - List of concurrent budget windows for the team. Each window specifies a budget_limit, time_period, and optional budget_duration. Example - [{"budget_limit": 10.0, "time_period": "1d"}, {"budget_limit": 50.0, "time_period": "7d"}].
+         *     - agent_max_budget: Optional[Dict[str, dict]] - Shared team max budget per agent or client ID (or '*' for unregistered shadow agents). Example - {"code-gen-agent": {"budget_limit": 1000.0, "time_period": "30d"}}.
+         *     - team_member_agent_max_budget: Optional[Dict[str, dict]] - Default per-member max budget per agent or client ID (or '*' for unregistered shadow agents). Example - {"code-gen-agent": {"budget_limit": 25.0, "time_period": "30d"}}.
          *     - default_team_member_models: Optional[List[str]] - Default models assigned to new team members when they join this team. Must be a subset of the team's models.
          *
          *     ```
@@ -20967,6 +20969,7 @@ export interface paths {
          *         - metadata: Optional[dict] - Metadata for user, store information for user. Example metadata = {"team": "core-infra", "app": "app2", "email": "ishaan@berri.ai" }
          *         - max_parallel_requests: Optional[int] - Rate limit a user based on the number of parallel requests. Raises 429 error, if user's parallel requests > x.
          *         - model_max_budget: Optional[dict] - Model-specific max budget for user, keyed by model name, `*` pattern, or model access group. [Docs](https://docs.litellm.ai/docs/proxy/users#add-model-specific-budgets-to-keys)
+         *         - agent_max_budget: Optional[dict] - Per-agent or client max budget for user (or `*` for unregistered shadow agents), e.g. {"code-gen-agent": {"budget_limit": 50.0, "time_period": "30d"}}.
          *         - budget_fallbacks: Optional[Dict[str, List[str]]] - Per-model fallback chain tried in order when that model's own `model_max_budget` is exceeded, e.g. {"gpt-4o": ["gpt-4o-mini"]}.
          *         - model_rpm_limit: Optional[float] - Model-specific rpm limit for user. [Docs](https://docs.litellm.ai/docs/proxy/users#add-model-specific-limits-to-keys)
          *         - mcp_rpm_limit: Optional[dict] - Per-MCP-server rpm limit, keyed by MCP server name {"github": 100, "slack": 200}. Enforced for keys and teams only; values set on a user are stored but not enforced per user.
@@ -21386,6 +21389,23 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/v1/agents/search": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Search Agents Catalog */
+        get: operations["search_agents_catalog_v1_agents_search_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/v1/agents/{agent_id}": {
         parameters: {
             query?: never;
@@ -21487,6 +21507,23 @@ export interface paths {
          *     ```
          */
         patch: operations["patch_agent_v1_agents__agent_id__patch"];
+        trace?: never;
+    };
+    "/v1/agents/{agent_id}/consumers": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Get Agent Consumers */
+        get: operations["get_agent_consumers_v1_agents__agent_id__consumers_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
         trace?: never;
     };
     "/v1/agents/{agent_id}/identity": {
@@ -27966,6 +28003,8 @@ export interface components {
             agent_card_params?: components["schemas"]["AgentCard"];
             /** Agent Name */
             agent_name: string;
+            /** Budget Duration */
+            budget_duration?: string | null;
             /** Enabled */
             enabled?: boolean;
             /**
@@ -27981,6 +28020,8 @@ export interface components {
             litellm_params?: {
                 [key: string]: unknown;
             };
+            /** Max Budget */
+            max_budget?: number | null;
             object_permission?: components["schemas"]["AgentObjectPermission"];
             /** Rpm Limit */
             rpm_limit?: number | null;
@@ -27994,6 +28035,56 @@ export interface components {
             } | null;
             /** Tpm Limit */
             tpm_limit?: number | null;
+        };
+        /** AgentConsumerSpend */
+        AgentConsumerSpend: {
+            /** Budget Duration */
+            budget_duration?: ("1d" | "7d" | "30d") | null;
+            /** Default Member Max Budget */
+            default_member_max_budget?: number | null;
+            /** Max Budget */
+            max_budget?: number | null;
+            /**
+             * Scope
+             * @enum {string}
+             */
+            scope: "user" | "team" | "team_member";
+            /** Spend */
+            spend: number;
+            /** Team Id */
+            team_id?: string | null;
+            /** User Id */
+            user_id?: string | null;
+        };
+        /** AgentConsumersResponse */
+        AgentConsumersResponse: {
+            /** Agent Id */
+            agent_id: string;
+            /** Agent Name */
+            agent_name?: string | null;
+            /** Budget Duration */
+            budget_duration?: ("1d" | "7d" | "30d") | null;
+            /** Max Budget */
+            max_budget?: number | null;
+            /** Registered */
+            registered: boolean;
+            /** Spend */
+            spend: number;
+            /**
+             * Team Members
+             * @default []
+             */
+            team_members: components["schemas"]["AgentConsumerSpend"][];
+            /**
+             * Teams
+             * @default []
+             */
+            teams: components["schemas"]["AgentConsumerSpend"][];
+            /**
+             * Users
+             * @default []
+             */
+            users: components["schemas"]["AgentConsumerSpend"][];
         };
         /** AgentCreateInfo */
         AgentCreateInfo: {
@@ -28271,6 +28362,10 @@ export interface components {
             agent_id: string;
             /** Agent Name */
             agent_name: string;
+            /** Budget Duration */
+            budget_duration?: string | null;
+            /** Budget Reset At */
+            budget_reset_at?: string | null;
             /** Created At */
             created_at?: string | null;
             /** Created By */
@@ -28306,6 +28401,8 @@ export interface components {
             litellm_params?: {
                 [key: string]: unknown;
             } | null;
+            /** Max Budget */
+            max_budget?: number | null;
             /** Object Permission */
             object_permission?: {
                 [key: string]: unknown;
@@ -35629,6 +35726,34 @@ export interface components {
             };
             /** Url */
             url: string;
+        };
+        /** DiscoveredAgent */
+        DiscoveredAgent: {
+            /** Agent Id */
+            agent_id: string;
+            /** Agent Name */
+            agent_name?: string | null;
+            /** Budget Duration */
+            budget_duration?: ("1d" | "7d" | "30d") | null;
+            /** Max Budget */
+            max_budget?: number | null;
+            /** Registered */
+            registered: boolean;
+            /**
+             * Spend
+             * @default 0
+             */
+            spend: number;
+            /**
+             * Team Count
+             * @default 0
+             */
+            team_count: number;
+            /**
+             * User Count
+             * @default 0
+             */
+            user_count: number;
         };
         /**
          * DiscoveryMode
@@ -45189,6 +45314,8 @@ export interface components {
             agent_card_params?: components["schemas"]["AgentCard"];
             /** Agent Name */
             agent_name?: string;
+            /** Budget Duration */
+            budget_duration?: string | null;
             /** Enabled */
             enabled?: boolean;
             /**
@@ -45204,6 +45331,8 @@ export interface components {
             litellm_params?: {
                 [key: string]: unknown;
             };
+            /** Max Budget */
+            max_budget?: number | null;
             object_permission?: components["schemas"]["AgentObjectPermission"];
             /** Rpm Limit */
             rpm_limit?: number | null;
@@ -45258,6 +45387,13 @@ export interface components {
         PatchTeamRequest: {
             /** Access Group Ids */
             access_group_ids?: string[] | null;
+            /**
+             * Agent Max Budget
+             * @description Shared team max budget per agent or client ID (or '*' for unregistered shadow agents), e.g. {'code-gen-agent': {'budget_limit': 1000, 'time_period': '30d'}}
+             */
+            agent_max_budget?: {
+                [key: string]: components["schemas"]["BudgetConfig"];
+            } | null;
             /** Allowed Passthrough Routes */
             allowed_passthrough_routes?: unknown[] | null;
             /** Allowed Vector Store Indexes */
@@ -45350,6 +45486,13 @@ export interface components {
             team_alias?: string | null;
             /** Team Id */
             team_id?: string | null;
+            /**
+             * Team Member Agent Max Budget
+             * @description Default per-member max budget per agent or client ID (or '*' for unregistered shadow agents), e.g. {'code-gen-agent': {'budget_limit': 25, 'time_period': '30d'}}
+             */
+            team_member_agent_max_budget?: {
+                [key: string]: components["schemas"]["BudgetConfig"];
+            } | null;
             /** Team Member Budget */
             team_member_budget?: number | null;
             /** Team Member Budget Duration */
@@ -52712,6 +52855,13 @@ export interface components {
         /** TeamMemberUpdateRequest */
         TeamMemberUpdateRequest: {
             /**
+             * Agent Max Budget
+             * @description Per-agent spend caps for this team member (or '*' catch-all). Overrides the team's default member cap for that agent.
+             */
+            agent_max_budget?: {
+                [key: string]: components["schemas"]["BudgetConfig"];
+            } | null;
+            /**
              * Allowed Models
              * @description List of models this team member can access. Pass an empty list to remove per-member model restrictions.
              */
@@ -52761,6 +52911,10 @@ export interface components {
         };
         /** TeamMemberUpdateResponse */
         TeamMemberUpdateResponse: {
+            /** Agent Max Budget */
+            agent_max_budget?: {
+                [key: string]: components["schemas"]["BudgetConfig"];
+            } | null;
             /** Allowed Models */
             allowed_models?: string[] | null;
             /** Budget Duration */
@@ -54920,6 +55074,13 @@ export interface components {
         UpdateTeamRequest: {
             /** Access Group Ids */
             access_group_ids?: string[] | null;
+            /**
+             * Agent Max Budget
+             * @description Shared team max budget per agent or client ID (or '*' for unregistered shadow agents), e.g. {'code-gen-agent': {'budget_limit': 1000, 'time_period': '30d'}}
+             */
+            agent_max_budget?: {
+                [key: string]: components["schemas"]["BudgetConfig"];
+            } | null;
             /** Allowed Passthrough Routes */
             allowed_passthrough_routes?: unknown[] | null;
             /** Allowed Vector Store Indexes */
@@ -55012,6 +55173,13 @@ export interface components {
             team_alias?: string | null;
             /** Team Id */
             team_id: string;
+            /**
+             * Team Member Agent Max Budget
+             * @description Default per-member max budget per agent or client ID (or '*' for unregistered shadow agents), e.g. {'code-gen-agent': {'budget_limit': 25, 'time_period': '30d'}}
+             */
+            team_member_agent_max_budget?: {
+                [key: string]: components["schemas"]["BudgetConfig"];
+            } | null;
             /** Team Member Budget */
             team_member_budget?: number | null;
             /** Team Member Budget Duration */
@@ -55052,6 +55220,10 @@ export interface components {
         UpdateUserRequest: {
             /** Agent Id */
             agent_id?: string | null;
+            /** Agent Max Budget */
+            agent_max_budget?: {
+                [key: string]: unknown;
+            } | null;
             /**
              * Aliases
              * @default {}
@@ -55160,6 +55332,10 @@ export interface components {
         UpdateUserRequestNoUserIDorEmail: {
             /** Agent Id */
             agent_id?: string | null;
+            /** Agent Max Budget */
+            agent_max_budget?: {
+                [key: string]: unknown;
+            } | null;
             /**
              * Aliases
              * @default {}
@@ -56012,6 +56188,12 @@ export interface components {
          *     This is a lightweight alternative to UserInfoResponse.
          */
         UserInfoV2Response: {
+            /** Agent Max Budget Usage */
+            agent_max_budget_usage?: {
+                [key: string]: {
+                    [key: string]: unknown;
+                };
+            } | null;
             /** Budget Duration */
             budget_duration?: string | null;
             /** Budget Limits */
@@ -88219,6 +88401,42 @@ export interface operations {
             };
         };
     };
+    search_agents_catalog_v1_agents_search_get: {
+        parameters: {
+            query?: {
+                /** @description Substring filter matching agent_id or agent_name (case-insensitive). */
+                search?: string | null;
+                /** @description Include unregistered shadow agents discovered from spend logs. */
+                include_discovered?: boolean;
+                limit?: number;
+                offset?: number;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["DiscoveredAgent"][];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
     get_agent_by_id_v1_agents__agent_id__get: {
         parameters: {
             query?: never;
@@ -88338,6 +88556,37 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["AgentResponse"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    get_agent_consumers_v1_agents__agent_id__consumers_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                agent_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AgentConsumersResponse"];
                 };
             };
             /** @description Validation Error */

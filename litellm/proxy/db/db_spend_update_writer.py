@@ -85,6 +85,7 @@ from litellm.proxy.db.model_usage_rollup import build_model_usage_transaction, u
 from litellm.proxy.db.request_error_tracking import request_error_accumulator
 from litellm.proxy.db.rollup_lock_timeout import apply_rollup_lock_timeout
 from litellm.proxy.route_llm_request import spend_endpoint
+from litellm.proxy.spend_tracking.agent_budget import AgentBudgetStore
 from litellm.proxy.spend_tracking.compression_savings import (
     extract_compression_saved_tokens,
 )
@@ -1029,6 +1030,14 @@ class DBSpendUpdateWriter:
             ):
                 return False
 
+            payload_agent_id: Final[object] = TypeAdapter(Mapping[str, object]).validate_python(payload).get("agent_id")
+            await self.record_agent_spend(
+                prisma_client,
+                payload_agent_id if isinstance(payload_agent_id, str) else None,
+                team_id,
+                user_id,
+                billable_cost,
+            )
             # The auto-router router-day rollup is an aggregate like the daily spend tables, so it is
             # written whether or not per-request spend logs are kept; per-session rows are not.
             await self._enqueue_autorouter_turn_transaction(
@@ -1122,6 +1131,28 @@ class DBSpendUpdateWriter:
         self._enqueue_tool_registry_upsert(  # pyright: ignore[reportUnknownMemberType]  # the step takes the untyped kwargs dict
             kwargs=dict(kwargs), completion_response=completion_response, hashed_token=hashed_token, team_id=team_id
         )
+
+    async def record_agent_spend(
+        self,
+        prisma_client: "PrismaClient | None",
+        agent_id: str | None,
+        team_id: str | None,
+        user_id: str | None,
+        spend: float | None,
+    ) -> None:
+        if prisma_client is None or not agent_id:
+            return
+        if not spend or spend <= 0:
+            return
+        try:
+            await AgentBudgetStore(prisma_client).record_spend(
+                agent_id=agent_id,
+                team_id=team_id,
+                user_id=user_id,
+                spend=spend,
+            )
+        except Exception:  # noqa: BLE001  # optional agent spend accounting cannot interrupt core spend updates
+            verbose_proxy_logger.debug("Failed to record agent budget spend for agent_id=%s", agent_id)
 
     async def _record_session_spend(
         self, api_key: str | None, spend: float, request_fields: Mapping[str, object]

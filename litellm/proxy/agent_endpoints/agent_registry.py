@@ -58,6 +58,8 @@ class AgentRecordDump(TypedDict):
     access_group_ids: ReadOnly[Sequence[str] | None]
     object_permission: dict[str, object] | None
     spend: float
+    max_budget: ReadOnly[float | None]
+    budget_duration: ReadOnly[str | None]
     tpm_limit: int | None
     rpm_limit: int | None
     session_tpm_limit: int | None
@@ -694,6 +696,8 @@ class AgentRegistry:
                 "rpm_limit",
                 "session_tpm_limit",
                 "session_rpm_limit",
+                "max_budget",
+                "budget_duration",
             ):
                 _val = agent.get(rate_field)
                 if _val is not None:
@@ -798,6 +802,8 @@ class AgentRegistry:
                 "rpm_limit",
                 "session_tpm_limit",
                 "session_rpm_limit",
+                "max_budget",
+                "budget_duration",
             ):
                 if rate_field in agent:
                     update_data[rate_field] = agent.get(rate_field)
@@ -908,6 +914,8 @@ class AgentRegistry:
                 "rpm_limit",
                 "session_tpm_limit",
                 "session_rpm_limit",
+                "max_budget",
+                "budget_duration",
             ):
                 _val = agent.get(rate_field)
                 if _val is not None:

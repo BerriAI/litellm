@@ -2170,6 +2170,20 @@ class UpdateTeamRequest(LiteLLMPydanticObjectBase):
             "(e.g. {'gpt-4o': {'max_budget': 10, 'budget_duration': '1d'}})"
         ),
     )
+    agent_max_budget: GenericBudgetConfigType | None = Field(
+        default=None,
+        description=(
+            "Shared team max budget per agent or client ID (or '*' for unregistered shadow agents), "
+            "e.g. {'code-gen-agent': {'budget_limit': 1000, 'time_period': '30d'}}"
+        ),
+    )
+    team_member_agent_max_budget: GenericBudgetConfigType | None = Field(
+        default=None,
+        description=(
+            "Default per-member max budget per agent or client ID (or '*' for unregistered shadow agents), "
+            "e.g. {'code-gen-agent': {'budget_limit': 25, 'time_period': '30d'}}"
+        ),
+    )
 
 
 class PatchTeamRequest(UpdateTeamRequest):
@@ -3527,6 +3541,7 @@ class UserInfoV2Response(LiteLLMPydanticObjectBase):
     object_permission: LiteLLM_ObjectPermissionTable | None = None
     model_max_budget: Mapping[str, object] | None = None
     model_max_budget_usage: Mapping[str, Mapping[str, object]] | None = None
+    agent_max_budget_usage: Mapping[str, Mapping[str, object]] | None = None
     budget_limits_usage: Mapping[str, Mapping[str, object]] | None = None
 
 
@@ -4660,6 +4675,13 @@ class TeamMemberUpdateRequest(TeamMemberDeleteRequest):
             "Overrides the team's default per-model member budget. Pass an empty dict to fall back to the team default."
         ),
     )
+    agent_max_budget: GenericBudgetConfigType | None = Field(
+        default=None,
+        description=(
+            "Per-agent spend caps for this team member (or '*' catch-all). "
+            "Overrides the team's default member cap for that agent."
+        ),
+    )
 
     @model_validator(mode="after")
     def validate_temp_budget(self) -> "TeamMemberUpdateRequest":
@@ -4679,6 +4701,7 @@ class TeamMemberUpdateResponse(MemberUpdateResponse):
     temp_budget_increase: float | None = None
     temp_budget_expiry: datetime | None = None
     model_max_budget: GenericBudgetConfigType | None = None
+    agent_max_budget: GenericBudgetConfigType | None = None
 
 
 class TeamModelAddRequest(LiteLLMBaseModel):
@@ -4786,6 +4809,7 @@ class TeamInfoResponseObjectTeamTable(LiteLLM_TeamTable):
     # None = no org or not a manager; [] or ["all-proxy-models"] = no ceiling.
     organization_models: list[str] | None = None
     model_max_budget_usage: Mapping[str, Mapping[str, object]] | None = None
+    agent_max_budget_usage: Mapping[str, Mapping[str, object]] | None = None
     budget_limits_usage: Mapping[str, Mapping[str, object]] | None = None
     caller_edit_access: TeamEditAccess = Field(default_factory=TeamEditNone)
 
@@ -4796,6 +4820,7 @@ TeamMemberBudgetSource: TypeAlias = Literal["team_default", "custom", "none"]
 class TeamInfoMembership(LiteLLM_TeamMembership):
     budget_source: TeamMemberBudgetSource
     effective_max_budget: float | None = Field(default=None, exclude_if=lambda value: value is None)
+    agent_max_budget_usage: Mapping[str, Mapping[str, object]] | None = None
 
 
 class TeamInfoResponseObject(TypedDict):
@@ -5253,6 +5278,11 @@ class IdJagRequestingApp(LiteLLMBaseModel):
         default=None,
         min_length=1,
         description="Shared secret the app must present at the gateway's token endpoint. Omit for a public client.",
+    )
+    agent_id: str | None = Field(
+        default=None,
+        min_length=1,
+        description="Optional LiteLLM agent_id bound server-side onto every credential minted for this requesting app.",
     )
 
 

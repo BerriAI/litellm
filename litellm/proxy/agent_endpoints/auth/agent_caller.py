@@ -11,6 +11,9 @@ from collections.abc import Mapping
 from types import MappingProxyType
 from typing import Final
 
+from fastapi import HTTPException
+from pydantic import TypeAdapter
+
 from litellm._logging import verbose_proxy_logger
 from litellm.proxy._types import LiteLLM_TeamTable, LiteLLM_UserTable, UserAPIKeyAuth
 from litellm.types.agents import (
@@ -86,3 +89,53 @@ async def load_agent_caller_user(user_api_key_auth: UserAPIKeyAuth) -> LiteLLM_U
     if user_object is None:
         verbose_proxy_logger.debug("agent caller user %r not found; no user ceiling applied", caller.user_id)
     return user_object
+
+
+_METADATA_ADAPTER: Final[TypeAdapter[Mapping[str, object]]] = TypeAdapter(Mapping[str, object])
+
+
+def allows_caller_user_attribution(user_api_key_auth: UserAPIKeyAuth) -> bool:
+    """Whether this agent key explicitly opted into billing and budget attribution to the calling user."""
+    if not user_api_key_auth.agent_id:
+        return False
+    metadata: Final[object] = getattr(user_api_key_auth, "metadata", None)
+    if not isinstance(metadata, Mapping):
+        return False
+    return _METADATA_ADAPTER.validate_python(metadata).get("allow_caller_user_attribution") is True
+
+
+async def resolve_caller_user_attribution(user_api_key_auth: UserAPIKeyAuth) -> UserAPIKeyAuth:
+    """Bind the invoking internal user (and validated team) onto an opted-in agent key's auth context
+    so pre-call budgets and post-call spend apply to both the internal user and the agent."""
+    caller: Final = user_api_key_auth.agent_caller
+    if caller is None or caller.user_id is None or not allows_caller_user_attribution(user_api_key_auth):
+        return user_api_key_auth
+    user_object: Final = await load_agent_caller_user(user_api_key_auth)
+    if user_object is None:
+        raise HTTPException(
+            status_code=403,
+            detail=f"Agent caller user '{caller.user_id}' not found",
+        )
+    user_teams: Final = frozenset(user_object.teams or ())
+    if caller.team_id is not None and caller.team_id not in user_teams:
+        raise HTTPException(
+            status_code=403,
+            detail=f"Agent caller user '{caller.user_id}' is not a member of team '{caller.team_id}'",
+        )
+    resolved_team_id: Final[str | None] = (
+        caller.team_id
+        if caller.team_id is not None
+        else (
+            user_api_key_auth.team_id
+            if user_api_key_auth.team_id is not None and user_api_key_auth.team_id in user_teams
+            else None
+        )
+    )
+    return user_api_key_auth.model_copy(
+        update=MappingProxyType(
+            {
+                "user_id": user_object.user_id,
+                "team_id": resolved_team_id,
+            }
+        )
+    )

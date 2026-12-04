@@ -279,6 +279,11 @@ model LiteLLM_AgentsTable {
   object_permission_id String?
   object_permission LiteLLM_ObjectPermissionTable? @relation(fields: [object_permission_id], references: [object_permission_id])
   spend      Float    @default(0.0)
+  max_budget Float?
+  budget_duration String?
+  budget_reset_at DateTime?
+  window_spend Float?  @default(0.0)
+  window_end DateTime?
   identity_managed Boolean @default(false)
   enabled Boolean @default(true)
   execution_mode String @default("autonomous")
@@ -417,6 +422,7 @@ model LiteLLM_TeamTable {
     object_permission LiteLLM_ObjectPermissionTable?   @relation(fields: [object_permission_id], references: [object_permission_id])
     projects LiteLLM_ProjectTable[]
     ai_tool_spend LiteLLM_TeamAIToolSpend[]
+    agent_spend LiteLLM_TeamAgentSpend[]
 
     @@index([organization_id])
     @@index([team_alias])
@@ -539,6 +545,7 @@ model LiteLLM_UserTable {
     invitations_updated LiteLLM_InvitationLink[] @relation("UpdatedBy")
     invitations_user    LiteLLM_InvitationLink[] @relation("UserId")
     object_permission LiteLLM_ObjectPermissionTable?   @relation(fields: [object_permission_id], references: [object_permission_id])
+    agent_spend LiteLLM_UserAgentSpend[]
 }
 
 model LiteLLM_ObjectPermissionTable {
@@ -1021,6 +1028,7 @@ model LiteLLM_TeamMembership {
   budget_id String?
   litellm_budget_table LiteLLM_BudgetTable?   @relation(fields: [budget_id], references: [budget_id])
   ai_tool_spend LiteLLM_TeamMemberAIToolSpend[]
+  agent_spend LiteLLM_TeamMemberAgentSpend[]
   @@id([user_id, team_id])
 }
 
@@ -1048,6 +1056,44 @@ model LiteLLM_TeamMemberAIToolSpend {
   window_end DateTime?
   membership LiteLLM_TeamMembership @relation(fields: [user_id, team_id], references: [user_id, team_id], onDelete: Cascade)
   @@id([team_id, user_id, tool_id])
+}
+
+model LiteLLM_TeamAgentSpend {
+  team_id    String
+  agent_id   String
+  spend      Float @default(0)
+  max_budget Float?
+  default_member_max_budget Float?
+  budget_duration String?
+  window_spend Float @default(0)
+  window_end DateTime?
+  team       LiteLLM_TeamTable @relation(fields: [team_id], references: [team_id], onDelete: Cascade)
+  @@id([team_id, agent_id])
+}
+
+model LiteLLM_TeamMemberAgentSpend {
+  team_id    String
+  user_id    String
+  agent_id   String
+  spend      Float @default(0)
+  max_budget Float?
+  budget_duration String?
+  window_spend Float @default(0)
+  window_end DateTime?
+  membership LiteLLM_TeamMembership @relation(fields: [user_id, team_id], references: [user_id, team_id], onDelete: Cascade)
+  @@id([team_id, user_id, agent_id])
+}
+
+model LiteLLM_UserAgentSpend {
+  user_id    String
+  agent_id   String
+  spend      Float @default(0)
+  max_budget Float?
+  budget_duration String?
+  window_spend Float @default(0)
+  window_end DateTime?
+  user       LiteLLM_UserTable @relation(fields: [user_id], references: [user_id], onDelete: Cascade)
+  @@id([user_id, agent_id])
 }
 
 model LiteLLM_OrganizationMembership {

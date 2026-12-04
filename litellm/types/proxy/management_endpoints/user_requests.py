@@ -79,6 +79,7 @@ class UpdateUserRequestNoUserIDorEmail(GenerateRequestBase):  # shared with Bulk
     ) = None
     max_budget: float | None = None
     rollover_max_budget: BudgetRolloverCap | None = None
+    agent_max_budget: Mapping[str, object] | None = None
 
 
 class UpdateUserRequest(UpdateUserRequestNoUserIDorEmail):

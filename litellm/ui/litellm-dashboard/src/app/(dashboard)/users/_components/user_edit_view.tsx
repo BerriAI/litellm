@@ -5,6 +5,7 @@ import { z } from "zod";
 import { availableRoleDisplayLabel, all_admin_roles, isProxyAdminRole } from "@/utils/roles";
 import BudgetDurationDropdown from "@/components/common_components/budget_duration_dropdown";
 import { ModelMaxBudget, ModelMaxBudgetField } from "@/components/key_team_helpers/ModelMaxBudgetEditor";
+import { AgentBudgets } from "@/components/team/AgentBudgets";
 import { modelMaxBudgetUpdate } from "@/components/key_team_helpers/modelMaxBudgetPayload";
 import { useSeededState } from "@/components/key_team_helpers/useSeededState";
 import { getModelDisplayName } from "@/components/key_team_helpers/fetch_available_models_team_key";
@@ -405,15 +406,18 @@ export function UserEditView({
           {/* Bulk edit forwards a fixed field list and has no single stored budget to
               diff against, so the editor would silently discard whatever was typed. */}
           {!isBulkEdit && (
-            <ModelMaxBudgetField
-              key={userData.user_id}
-              premiumUser={premiumUser}
-              value={modelMaxBudget}
-              onChange={setModelMaxBudget}
-              availableModels={userModels}
-              usage={userData.user_info?.model_max_budget_usage}
-              hint={t("users.editView.fields.modelMaxBudgetHint")}
-            />
+            <>
+              <ModelMaxBudgetField
+                key={userData.user_id}
+                premiumUser={premiumUser}
+                value={modelMaxBudget}
+                onChange={setModelMaxBudget}
+                availableModels={userModels}
+                usage={userData.user_info?.model_max_budget_usage}
+                hint={t("users.editView.fields.modelMaxBudgetHint")}
+              />
+              <AgentBudgets key={`user-agents-${userData.user_id}`} userId={userData.user_id} />
+            </>
           )}
 
           <FormField control={form.control} name="metadata" label={t("users.editView.fields.metadata")}>

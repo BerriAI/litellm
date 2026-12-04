@@ -2786,6 +2786,17 @@
               "title": "Agent Name",
               "type": "string"
             },
+            "budget_duration": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Budget Duration"
+            },
             "enabled": {
               "title": "Enabled",
               "type": "boolean"
@@ -2837,6 +2848,17 @@
               "additionalProperties": true,
               "title": "Litellm Params",
               "type": "object"
+            },
+            "max_budget": {
+              "anyOf": [
+                {
+                  "type": "number"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Max Budget"
             },
             "object_permission": {
               "$ref": "#/components/schemas/AgentObjectPermission"
@@ -2904,6 +2926,174 @@
             "agent_name"
           ],
           "title": "AgentConfig",
+          "type": "object"
+        },
+        "AgentConsumerSpend": {
+          "properties": {
+            "budget_duration": {
+              "anyOf": [
+                {
+                  "enum": [
+                    "1d",
+                    "7d",
+                    "30d"
+                  ],
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Budget Duration"
+            },
+            "default_member_max_budget": {
+              "anyOf": [
+                {
+                  "type": "number"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Default Member Max Budget"
+            },
+            "max_budget": {
+              "anyOf": [
+                {
+                  "type": "number"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Max Budget"
+            },
+            "scope": {
+              "enum": [
+                "user",
+                "team",
+                "team_member"
+              ],
+              "title": "Scope",
+              "type": "string"
+            },
+            "spend": {
+              "title": "Spend",
+              "type": "number"
+            },
+            "team_id": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Team Id"
+            },
+            "user_id": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "User Id"
+            }
+          },
+          "required": [
+            "scope",
+            "spend"
+          ],
+          "title": "AgentConsumerSpend",
+          "type": "object"
+        },
+        "AgentConsumersResponse": {
+          "properties": {
+            "agent_id": {
+              "title": "Agent Id",
+              "type": "string"
+            },
+            "agent_name": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Agent Name"
+            },
+            "budget_duration": {
+              "anyOf": [
+                {
+                  "enum": [
+                    "1d",
+                    "7d",
+                    "30d"
+                  ],
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Budget Duration"
+            },
+            "max_budget": {
+              "anyOf": [
+                {
+                  "type": "number"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Max Budget"
+            },
+            "registered": {
+              "title": "Registered",
+              "type": "boolean"
+            },
+            "spend": {
+              "title": "Spend",
+              "type": "number"
+            },
+            "team_members": {
+              "default": [],
+              "items": {
+                "$ref": "#/components/schemas/AgentConsumerSpend"
+              },
+              "title": "Team Members",
+              "type": "array"
+            },
+            "teams": {
+              "default": [],
+              "items": {
+                "$ref": "#/components/schemas/AgentConsumerSpend"
+              },
+              "title": "Teams",
+              "type": "array"
+            },
+            "users": {
+              "default": [],
+              "items": {
+                "$ref": "#/components/schemas/AgentConsumerSpend"
+              },
+              "title": "Users",
+              "type": "array"
+            }
+          },
+          "required": [
+            "agent_id",
+            "registered",
+            "spend"
+          ],
+          "title": "AgentConsumersResponse",
           "type": "object"
         },
         "AgentExtension": {
@@ -3464,6 +3654,29 @@
               "title": "Agent Name",
               "type": "string"
             },
+            "budget_duration": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Budget Duration"
+            },
+            "budget_reset_at": {
+              "anyOf": [
+                {
+                  "format": "date-time",
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Budget Reset At"
+            },
             "created_at": {
               "anyOf": [
                 {
@@ -3571,6 +3784,17 @@
                 }
               ],
               "title": "Litellm Params"
+            },
+            "max_budget": {
+              "anyOf": [
+                {
+                  "type": "number"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Max Budget"
             },
             "object_permission": {
               "anyOf": [
@@ -4095,6 +4319,77 @@
             }
           },
           "title": "DailySpendMetadata",
+          "type": "object"
+        },
+        "DiscoveredAgent": {
+          "properties": {
+            "agent_id": {
+              "title": "Agent Id",
+              "type": "string"
+            },
+            "agent_name": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Agent Name"
+            },
+            "budget_duration": {
+              "anyOf": [
+                {
+                  "enum": [
+                    "1d",
+                    "7d",
+                    "30d"
+                  ],
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Budget Duration"
+            },
+            "max_budget": {
+              "anyOf": [
+                {
+                  "type": "number"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Max Budget"
+            },
+            "registered": {
+              "title": "Registered",
+              "type": "boolean"
+            },
+            "spend": {
+              "default": 0.0,
+              "title": "Spend",
+              "type": "number"
+            },
+            "team_count": {
+              "default": 0,
+              "title": "Team Count",
+              "type": "integer"
+            },
+            "user_count": {
+              "default": 0,
+              "title": "User Count",
+              "type": "integer"
+            }
+          },
+          "required": [
+            "agent_id",
+            "registered"
+          ],
+          "title": "DiscoveredAgent",
           "type": "object"
         },
         "EntraIdentityConfig": {
@@ -4754,6 +5049,17 @@
               "title": "Agent Name",
               "type": "string"
             },
+            "budget_duration": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Budget Duration"
+            },
             "enabled": {
               "title": "Enabled",
               "type": "boolean"
@@ -4805,6 +5111,17 @@
               "additionalProperties": true,
               "title": "Litellm Params",
               "type": "object"
+            },
+            "max_budget": {
+              "anyOf": [
+                {
+                  "type": "number"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Max Budget"
             },
             "object_permission": {
               "$ref": "#/components/schemas/AgentObjectPermission"
@@ -6312,6 +6629,101 @@
           ]
         }
       },
+      "/v1/agents/search": {
+        "get": {
+          "operationId": "search_agents_catalog_v1_agents_search_get",
+          "parameters": [
+            {
+              "description": "Substring filter matching agent_id or agent_name (case-insensitive).",
+              "in": "query",
+              "name": "search",
+              "required": false,
+              "schema": {
+                "anyOf": [
+                  {
+                    "type": "string"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "description": "Substring filter matching agent_id or agent_name (case-insensitive).",
+                "title": "Search"
+              }
+            },
+            {
+              "description": "Include unregistered shadow agents discovered from spend logs.",
+              "in": "query",
+              "name": "include_discovered",
+              "required": false,
+              "schema": {
+                "default": true,
+                "description": "Include unregistered shadow agents discovered from spend logs.",
+                "title": "Include Discovered",
+                "type": "boolean"
+              }
+            },
+            {
+              "in": "query",
+              "name": "limit",
+              "required": false,
+              "schema": {
+                "default": 50,
+                "maximum": 200,
+                "minimum": 1,
+                "title": "Limit",
+                "type": "integer"
+              }
+            },
+            {
+              "in": "query",
+              "name": "offset",
+              "required": false,
+              "schema": {
+                "default": 0,
+                "minimum": 0,
+                "title": "Offset",
+                "type": "integer"
+              }
+            }
+          ],
+          "responses": {
+            "200": {
+              "content": {
+                "application/json": {
+                  "schema": {
+                    "items": {
+                      "$ref": "#/components/schemas/DiscoveredAgent"
+                    },
+                    "title": "Response Search Agents Catalog V1 Agents Search Get",
+                    "type": "array"
+                  }
+                }
+              },
+              "description": "Successful Response"
+            },
+            "422": {
+              "content": {
+                "application/json": {
+                  "schema": {
+                    "$ref": "#/components/schemas/HTTPValidationError"
+                  }
+                }
+              },
+              "description": "Validation Error"
+            }
+          },
+          "security": [
+            {
+              "APIKeyHeader": []
+            }
+          ],
+          "summary": "Search Agents Catalog",
+          "tags": [
+            "agents"
+          ]
+        }
+      },
       "/v1/agents/{agent_id}": {
         "delete": {
           "description": "Delete an agent\n\nExample Request:\n```bash\ncurl -X DELETE \"http://localhost:4000/v1/agents/123e4567-e89b-12d3-a456-426614174000\" \\\n    -H \"Authorization: Bearer <your_api_key>\"\n```\n\nExample Response:\n```json\n{\n    \"message\": \"Agent 123e4567-e89b-12d3-a456-426614174000 deleted successfully\"\n}\n```",
@@ -6511,6 +6923,53 @@
             }
           ],
           "summary": "Update Agent",
+          "tags": [
+            "agents"
+          ]
+        }
+      },
+      "/v1/agents/{agent_id}/consumers": {
+        "get": {
+          "operationId": "get_agent_consumers_v1_agents__agent_id__consumers_get",
+          "parameters": [
+            {
+              "in": "path",
+              "name": "agent_id",
+              "required": true,
+              "schema": {
+                "title": "Agent Id",
+                "type": "string"
+              }
+            }
+          ],
+          "responses": {
+            "200": {
+              "content": {
+                "application/json": {
+                  "schema": {
+                    "$ref": "#/components/schemas/AgentConsumersResponse"
+                  }
+                }
+              },
+              "description": "Successful Response"
+            },
+            "422": {
+              "content": {
+                "application/json": {
+                  "schema": {
+                    "$ref": "#/components/schemas/HTTPValidationError"
+                  }
+                }
+              },
+              "description": "Validation Error"
+            }
+          },
+          "security": [
+            {
+              "APIKeyHeader": []
+            }
+          ],
+          "summary": "Get Agent Consumers",
           "tags": [
             "agents"
           ]

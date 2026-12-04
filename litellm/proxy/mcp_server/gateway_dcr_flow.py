@@ -190,6 +190,7 @@ class MintedProxyCredential(LiteLLMBaseModel):
     expires_in: int = Field(gt=0)
     user_id: str = Field(min_length=1)
     team_id: str | None = None
+    agent_id: str | None = None
 
 
 class MintProxyCredential(Protocol):
@@ -198,7 +199,13 @@ class MintProxyCredential(Protocol):
     and mints the same credential ``lite login`` mints."""
 
     def __call__(
-        self, user_id: str, team_id: str | None, /, *, allowed_routes: Sequence[str] | None = None
+        self,
+        user_id: str,
+        team_id: str | None,
+        /,
+        *,
+        allowed_routes: Sequence[str] | None = None,
+        agent_id: str | None = None,
     ) -> Awaitable[MintedProxyCredential | ProxyCredentialMintFailure]: ...
 
 
@@ -264,6 +271,7 @@ class AssertionIdentity(SubjectIdentity):
     replay_ttl_seconds: int = Field(gt=0)
     scope: str | None = None
     allowed_routes: tuple[str, ...] | None = None
+    agent_id: str | None = None
 
 
 class ExchangeSubjectToken(Protocol):
@@ -297,7 +305,11 @@ class LookupConsentTeams(Protocol):
 
 
 async def _refuse_proxy_credential(
-    user_id: str, team_id: str | None, *, allowed_routes: Sequence[str] | None = None
+    user_id: str,
+    team_id: str | None,
+    *,
+    allowed_routes: Sequence[str] | None = None,
+    agent_id: str | None = None,
 ) -> ProxyCredentialMintFailure:
     return "unresolvable"
 
@@ -1534,6 +1546,7 @@ class _ProxyCredentialTokenResponse(TypedDict):
     refresh_token: NotRequired[ReadOnly[str]]
     user_id: ReadOnly[str]
     team_id: ReadOnly[str | None]
+    agent_id: NotRequired[ReadOnly[str]]
     issued_token_type: NotRequired[ReadOnly[_IssuedTokenType]]
     scope: NotRequired[ReadOnly[str]]
 
@@ -1581,7 +1594,10 @@ def assertion_credential_response(minted: MintedProxyCredential, scope: str | No
         "user_id": minted.user_id,
         "team_id": minted.team_id,
     }
-    credential: Final[_ProxyCredentialTokenResponse] = unscoped if scope is None else {**unscoped, "scope": scope}
+    with_agent: Final[_ProxyCredentialTokenResponse] = (
+        unscoped if minted.agent_id is None else {**unscoped, "agent_id": minted.agent_id}
+    )
+    credential: Final[_ProxyCredentialTokenResponse] = with_agent if scope is None else {**with_agent, "scope": scope}
     return JSONResponse(status_code=200, content=credential, headers=TOKEN_NO_CACHE_HEADERS)
 
 
@@ -1871,8 +1887,19 @@ class _GrantIssuer:
         )
         if refused is not None:
             return refused
-        minted: Final = await self._mint_proxy_credential(
-            identity.user_id, identity.team_id, allowed_routes=identity.allowed_routes
+        minted: Final = (
+            await self._mint_proxy_credential(
+                identity.user_id,
+                identity.team_id,
+                allowed_routes=identity.allowed_routes,
+                agent_id=identity.agent_id,
+            )
+            if identity.agent_id is not None
+            else await self._mint_proxy_credential(
+                identity.user_id,
+                identity.team_id,
+                allowed_routes=identity.allowed_routes,
+            )
         )
         if not isinstance(minted, MintedProxyCredential):
             return _mint_failure_response(minted)

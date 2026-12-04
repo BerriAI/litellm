@@ -105,6 +105,10 @@ from litellm.proxy.management_helpers.utils import (
     budget_windows_json,
     management_endpoint_wrapper,
 )
+from litellm.proxy.spend_tracking.agent_budget import (
+    AgentBudgetStore,
+    build_agent_budget_usage_map,
+)
 from litellm.proxy.utils import handle_exception_on_proxy, hash_password, query_raw_rows, run_off_loop_if_fips
 from litellm.redis.stores.auth_cache import AuthObject
 from litellm.redis.stores.spend_counters import (
@@ -1039,6 +1043,7 @@ def _build_user_info_response(
     team_list: list[TeamListResponseObject],
     teams_1: list[TeamListResponseObject] | None,
     model_max_budget_usage: dict[str, dict[str, object]] | None = None,
+    agent_max_budget_usage: Mapping[str, Mapping[str, object]] | None = None,
     budget_limits_usage: Mapping[str, Mapping[str, object]] | None = None,
 ) -> UserInfoResponse:
     """Create UserInfoResponse while filtering sensitive fields."""
@@ -1063,6 +1068,8 @@ def _build_user_info_response(
         info_fields["metadata"] = _redact_scim_enterprise_metadata(info_fields.get("metadata"))
         if model_max_budget_usage is not None:
             info_fields["model_max_budget_usage"] = model_max_budget_usage
+        if agent_max_budget_usage is not None:
+            info_fields["agent_max_budget_usage"] = agent_max_budget_usage
         if budget_limits_usage is not None:
             info_fields["budget_limits_usage"] = budget_limits_usage
 
@@ -1166,6 +1173,11 @@ async def user_info(
                 entity_id=user_id,
                 model_max_budget=getattr(user_info, "model_max_budget", None),
                 cache=model_max_budget_limiter.dual_cache,
+            ),
+            agent_max_budget_usage=(
+                build_agent_budget_usage_map(await AgentBudgetStore(prisma_client).list_user(user_id))
+                if user_id and AgentBudgetStore.is_available(prisma_client)
+                else None
             ),
             budget_limits_usage=await _user_budget_limits_usage(user_id, getattr(user_info, "budget_limits", None)),
         )
@@ -1841,6 +1853,7 @@ async def _update_single_user_helper(
             "rollover_max_budget",
             "budget_limits",
             "model_max_budget",
+            "agent_max_budget",
             "soft_budget",
             "spend",
             "object_permission",
@@ -1902,6 +1915,10 @@ async def _update_single_user_helper(
         # the link is dropped instead, which is what makes the documented clear actually clear.
         non_default_values["object_permission_id"] = None
 
+    # Drop agent_max_budget before writing to LiteLLM_UserTable (stored in LiteLLM_UserAgentSpend).
+    if "agent_max_budget" in non_default_values:
+        del non_default_values["agent_max_budget"]
+
     # Perform the update
     response: Mapping[str, object] | None = None
 
@@ -1940,6 +1957,18 @@ async def _update_single_user_helper(
             response = inserted_user_row  # pyright: ignore[reportAssignmentType]  # insert_data returns a prisma row
 
     if response is not None:
+        if user_request.agent_max_budget is not None:
+            target_agent_user_id: Final[object] = (
+                TypeAdapter(Mapping[str, object]).validate_python(non_default_values).get("user_id")
+            )
+            if isinstance(target_agent_user_id, str):
+                try:
+                    await AgentBudgetStore(prisma_client).apply_user_agent_max_budget(
+                        user_id=target_agent_user_id,
+                        agent_max_budget=user_request.agent_max_budget,
+                    )
+                except (ValueError, TypeError) as exc:
+                    raise HTTPException(status_code=400, detail=str(exc)) from exc
         if "password" in non_default_values:
             # An admin set this user's password, which implies the old one may be
             # compromised; kill every existing UI session for the target. Revoke-all
@@ -2063,6 +2092,7 @@ async def user_update(
         - metadata: Optional[dict] - Metadata for user, store information for user. Example metadata = {"team": "core-infra", "app": "app2", "email": "ishaan@berri.ai" }
         - max_parallel_requests: Optional[int] - Rate limit a user based on the number of parallel requests. Raises 429 error, if user's parallel requests > x.
         - model_max_budget: Optional[dict] - Model-specific max budget for user, keyed by model name, `*` pattern, or model access group. [Docs](https://docs.litellm.ai/docs/proxy/users#add-model-specific-budgets-to-keys)
+        - agent_max_budget: Optional[dict] - Per-agent or client max budget for user (or `*` for unregistered shadow agents), e.g. {"code-gen-agent": {"budget_limit": 50.0, "time_period": "30d"}}.
         - budget_fallbacks: Optional[Dict[str, List[str]]] - Per-model fallback chain tried in order when that model's own `model_max_budget` is exceeded, e.g. {"gpt-4o": ["gpt-4o-mini"]}.
         - model_rpm_limit: Optional[float] - Model-specific rpm limit for user. [Docs](https://docs.litellm.ai/docs/proxy/users#add-model-specific-limits-to-keys)
         - mcp_rpm_limit: Optional[dict] - Per-MCP-server rpm limit, keyed by MCP server name {"github": 100, "slack": 200}. Enforced for keys and teams only; values set on a user are stored but not enforced per user.
