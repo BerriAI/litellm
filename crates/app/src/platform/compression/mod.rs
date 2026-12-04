@@ -14,7 +14,7 @@ use serde_json::{Value, json};
 
 pub use messages::{content_to_text, control_entry};
 pub use plugin::{CompressionDeps, CompressionPlugin, PLUGIN_ID};
-pub use vault::OriginalsVault;
+pub use vault::{OriginalsUnreadable, OriginalsVault};
 
 /// The reference trigger: only requests with more input tokens are compressed.
 pub const DEFAULT_TRIGGER_TOKENS: u64 = 200_000;

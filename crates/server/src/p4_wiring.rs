@@ -336,6 +336,9 @@ pub(crate) struct OwnerRouteParts<'a> {
     pub(crate) seats: Arc<dyn litellm_app::auth::OwnerSeats>,
 }
 
+/// A function that mounts a service on the routes of a router.
+type RouteMount = Arc<dyn Fn(Router) -> Router + Send + Sync>;
+
 /// The services of the families' routes, the passthrough and the loops that run beside them.
 pub(crate) struct Surface {
     files: Arc<FilesService>,
@@ -343,7 +346,7 @@ pub(crate) struct Surface {
     uploads: Arc<MediaUploads>,
     documents: Arc<OcrDocuments>,
     /// Mounts the RAG ingest service on the routes of a router.
-    rag_ingest: Arc<dyn Fn(Router) -> Router + Send + Sync>,
+    rag_ingest: RouteMount,
     /// Builds the management routes that ingest into and search a store as its owner.
     vector_store_owner: Arc<dyn for<'a> Fn(OwnerRouteParts<'a>) -> Router + Send + Sync>,
     batches: Arc<BatchesService>,
@@ -679,10 +682,7 @@ fn rag_ingest_mount<A>(
     (files, copier): (Arc<FilesService>, Arc<dyn FileCopier>),
     (parser, limits): (Arc<MultipartUploadParser>, BodyLimits),
     (cfg, http): (&BootstrapConfig, &HttpClients),
-) -> (
-    Arc<dyn Fn(Router) -> Router + Send + Sync>,
-    Arc<litellm_app::inference::rag::RagIngest<A>>,
-)
+) -> (RouteMount, Arc<litellm_app::inference::rag::RagIngest<A>>)
 where
     A: litellm_app::identity::api_auth::ApiAuthentication + 'static,
 {
