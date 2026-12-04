@@ -1,5 +1,5 @@
 import type { Panel, PageSpec } from '../kit/types';
-import { form, id, json, list, names, num, remove, report, row, secretJson, setting, text, unavailable, widget } from './helpers';
+import { form, id, json, list, names, num, remove, report, row, secretJson, setting, text, widget } from './helpers';
 
 const GROUPS = '/admin/v1/model-groups';
 const DEPLOYMENTS = '/admin/v1/deployments';
@@ -186,7 +186,19 @@ export const modelSpecs: Readonly<Record<string, PageSpec>> = {
         needs: 'router_profiles:write',
         fields: [text('kind', true), json('config', true), text('default_target'), text('org_id')],
       }),
-      unavailable('/admin/v1/router-profiles/test-routing'),
+      // No `needs`: a team administrator tests in their own team; the gateway refuses everyone else.
+      form('test_routing', {
+        method: 'POST',
+        path: `${ROUTER_PROFILES}/test-routing`,
+        fields: [
+          text('model', true),
+          text('team_id', true),
+          text('prompt'),
+          json('messages'),
+          json('system'),
+          { name: 'tools', label: 'routing_tools', type: 'json' },
+        ],
+      }),
     ],
     passthrough_endpoints: [
       list(PASSTHROUGH, {
