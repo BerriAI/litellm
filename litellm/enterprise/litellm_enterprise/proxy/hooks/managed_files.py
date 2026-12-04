@@ -199,10 +199,13 @@ def _stored_model_provider(row: "PrismaManagedObjectRow", llm_router: Router) ->
     if batch_obj is None or batch_obj.model is None:
         return None
     registry: Final = llm_router.registry()
-    providers: Final = frozenset(
+    named: Final = frozenset(
         _deployment_provider(deployment)
         for model_id in registry.names(batch_obj.model, kind="ids")
         if (deployment := registry.deployment(model_id)) is not None
+    )
+    providers: Final = named or frozenset(
+        _model_list_entry_provider(entry) for entry in registry.deployments(batch_obj.model, source="wildcard")
     )
     return next(iter(providers)) if len(providers) == 1 else None
 
@@ -1873,12 +1876,17 @@ class _PROXY_LiteLLMManagedFiles(CustomLogger, BaseFileEndpoints):
             return build_list_page([])
 
         where_clause: Dict[str, object] = {"file_purpose": "batch", **owner_filter}
+        keep_row: Final = (
+            partial(_batch_row_on_provider, provider=provider, llm_router=llm_router)
+            if provider and llm_router
+            else None
+        )
 
         if after:
             cursor_row = await _managed_object_table(self.prisma_client).find_first(
                 where={**where_clause, "unified_object_id": after}
             )
-            if cursor_row is None:
+            if cursor_row is None or (keep_row is not None and not keep_row(cursor_row)):
                 raise HTTPException(
                     status_code=400,
                     detail=f"Invalid 'after' cursor: no batch found with id '{after}'.",
@@ -1892,9 +1900,7 @@ class _PROXY_LiteLLMManagedFiles(CustomLogger, BaseFileEndpoints):
             after=after,
             wanted=page_size + 1,
             user_api_key_dict=user_api_key_dict,
-            keep_row=partial(_batch_row_on_provider, provider=provider, llm_router=llm_router)
-            if provider and llm_router
-            else None,
+            keep_row=keep_row,
         )
         return build_list_page(list(matches[:page_size]), has_more=len(matches) > page_size)
 

@@ -1503,7 +1503,9 @@ async def _flush_spend_around_logging_drain_on_shutdown(
     clock: Callable[[], float] = time.monotonic,
     drain_tasks: Callable[[float], Awaitable[None]] = drain_logging_tasks,
     drain_deferred_rows: Callable[[float], Awaitable[None]] = openai_agents_turn_biller.drain,
+    drain_batches: Callable[[], Awaitable[None]] = drain_litellm_executed_batches,
 ) -> None:
+    await drain_batches()
     await flush_spend()
     remaining: Final = GracefulShutdownManager.remaining(clock=clock)
     callback_timeout: Final = max(0.0, remaining - GRACEFUL_SHUTDOWN_TEARDOWN_HEADROOM_SECONDS)
@@ -1551,7 +1553,6 @@ async def _flush_request_accumulators(prisma: PrismaClient) -> None:
 async def proxy_shutdown_event(worker_heartbeat: ProxyWorkerHeartbeat | None = None) -> None:
     global prisma_client, master_key, user_custom_auth, user_custom_key_generate, user_custom_key_update
     verbose_proxy_logger.info("Shutting down LiteLLM Proxy Server")
-    await drain_litellm_executed_batches()
     if worker_heartbeat is not None and prisma_client:
         await worker_heartbeat.deregister()
     if prisma_client:

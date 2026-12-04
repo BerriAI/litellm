@@ -20,7 +20,7 @@ from litellm._logging import verbose_proxy_logger
 from litellm._uuid import uuid as uuid_module
 from litellm.constants import LITELLM_EXECUTED_BATCH_CONCURRENCY
 from litellm.integrations.prometheus import PrometheusLogger
-from litellm.litellm_core_utils.core_helpers import normalize_drop_params
+from litellm.litellm_core_utils.core_helpers import drops_unsupported_params
 from litellm.llms.base_llm.files.litellm_db_storage_backend import LITELLM_DB_STORAGE_BACKEND_NAME
 from litellm.llms.base_llm.files.storage_backend import BaseFileStorageBackend
 from litellm.llms.base_llm.files.storage_backend_factory import get_storage_backend
@@ -29,7 +29,10 @@ from litellm.models.managed_files import LiteLLM_ManagedFileTable
 from litellm.proxy._types import ProxyErrorTypes, ProxyException, UserAPIKeyAuth
 from litellm.proxy.auth.auth_utils import is_request_body_safe
 from litellm.proxy.litellm_pre_call_utils import LiteLLMProxyRequestSetup
-from litellm.proxy.openai_files_endpoints.common_utils import LITELLM_EXECUTED_BATCH_ID_PREFIX, configured_drop_params
+from litellm.proxy.openai_files_endpoints.common_utils import (
+    LITELLM_EXECUTED_BATCH_ID_PREFIX,
+    router_default_drop_params,
+)
 from litellm.proxy.openai_files_endpoints.storage_backend_service import StorageBackendFileService
 from litellm.proxy.utils import PrismaClient, ProxyLogging
 from litellm.repositories.managed_batch_repository import ManagedBatchRepository
@@ -359,11 +362,9 @@ def batch_error(status_code: int, message: str) -> ProxyException:
     return ProxyException(message=message, type=error_type, param=None, code=status_code)
 
 
-def _drops_params(create_request: Mapping[str, object], configured: Mapping[str, bool | str]) -> bool:
-    return any(
-        normalize_drop_params(setting) is True
-        for setting in (create_request.get("drop_params"), configured.get("drop_params"), litellm.drop_params)
-    )
+def _drops_params(create_request: Mapping[str, object], configured: object) -> bool:
+    requested: Final = create_request.get("drop_params")
+    return drops_unsupported_params(configured if requested is None else requested)
 
 
 def _region_fields(source: Mapping[str, object]) -> Mapping[str, object]:
@@ -381,16 +382,17 @@ def _candidate_litellm_params(llm_router: "Router", model: str, team_id: str | N
     if wildcard:
         return tuple(_BODY_ADAPTER.validate_python(deployment.get("litellm_params") or {}) for deployment in wildcard)
     fallback: Final = registry.credentials(model, form="deployment", team_id=team_id)
-    return () if fallback is None else (fallback.litellm_params.model_extra or _NO_FIELDS,)
-
-
-def _configured_region(
-    llm_router: "Router", model: str, team_id: str | None, drops_params: bool
-) -> Mapping[str, object]:
-    regions: Final = tuple(
-        _fireworks_region_params(_region_fields(params), drops_params)
-        for params in _candidate_litellm_params(llm_router, model, team_id)
+    if fallback is None:
+        return ()
+    return (
+        MappingProxyType(
+            {**(fallback.litellm_params.model_extra or _NO_FIELDS), "drop_params": fallback.litellm_params.drop_params}
+        ),
     )
+
+
+def _configured_region(model: str, candidates: Sequence[tuple[Mapping[str, object], bool]]) -> Mapping[str, object]:
+    regions: Final = tuple(_fireworks_region_params(_region_fields(params), drops) for params, drops in candidates)
     if any(region != regions[0] for region in regions[1:]):
         raise batch_error(
             400,
@@ -404,9 +406,16 @@ def _configured_region(
 def _fireworks_line_params(
     llm_router: "Router", create_request: LiteLLMBatchCreateRequest, model: str, team_id: str | None
 ) -> Mapping[str, object]:
-    drops_params: Final = _drops_params(create_request, configured_drop_params(llm_router, model, create_request))
-    requested: Final = _fireworks_region_params(_region_fields(create_request), drops_params)
-    return requested or _configured_region(llm_router, model, team_id, drops_params)
+    router_default: Final = router_default_drop_params(llm_router, create_request).get("drop_params")
+    candidates: Final = tuple(
+        (params, _drops_params(create_request, params.get("drop_params") if router_default is None else router_default))
+        for params in _candidate_litellm_params(llm_router, model, team_id)
+    )
+    every_deployment_drops: Final = (
+        all(drops for _, drops in candidates) if candidates else _drops_params(create_request, router_default)
+    )
+    requested: Final = _fireworks_region_params(_region_fields(create_request), every_deployment_drops)
+    return requested or _configured_region(model, candidates)
 
 
 def _fireworks_region_params(region: Mapping[str, object], drops_params: bool) -> Mapping[str, object]:

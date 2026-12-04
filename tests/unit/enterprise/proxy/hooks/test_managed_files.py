@@ -5004,6 +5004,81 @@ async def test_list_batches_on_a_provider_route_keeps_batches_from_an_edited_dep
     assert [batch.id for batch in page["data"]] == [rows[0].unified_object_id]
 
 
+@pytest.mark.parametrize(
+    ("wildcard", "fireworks_model", "batch_model"),
+    [
+        ("fireworks_ai/*", "fireworks_ai/*", "fireworks_ai/accounts/fireworks/models/deepseek-v4p1-flash"),
+        ("fw-routers/*", "fireworks_ai/accounts/fireworks/routers/*", "fw-routers/deepseek-v4p1-flash-us"),
+    ],
+    ids=["provider wildcard", "aliased wildcard"],
+)
+@pytest.mark.asyncio
+async def test_list_batches_on_a_provider_route_lists_a_batch_run_on_a_wildcard_deployment(
+    wildcard, fireworks_model, batch_model
+):
+    from litellm.proxy._types import UserAPIKeyAuth
+
+    router = Router(
+        model_list=[
+            {"model_name": wildcard, "litellm_params": {"model": fireworks_model}, "model_info": {"id": "fw-wildcard"}},
+            {
+                "model_name": "openai-model",
+                "litellm_params": {"model": "openai/gpt-4o-mini"},
+                "model_info": {"id": "openai-deployment"},
+            },
+        ]
+    )
+    wildcard_row = _managed_batch_row_on(0, batch_model)
+    wildcard_row.file_object = json.dumps({**json.loads(wildcard_row.file_object), "model": batch_model})
+    rows = [wildcard_row, _managed_batch_row_on(1, "openai-deployment")]
+    proxy_managed_files = PROXY_LiteLLMManagedFiles(DualCache(), prisma_client=_fake_managed_object_table(rows))
+
+    pages = {
+        provider: await proxy_managed_files.list_user_batches(
+            user_api_key_dict=UserAPIKeyAuth(user_id="test-user"), limit=20, provider=provider, llm_router=router
+        )
+        for provider in ("fireworks_ai", "openai")
+    }
+
+    assert [batch.id for batch in pages["fireworks_ai"]["data"]] == [wildcard_row.unified_object_id]
+    assert [batch.id for batch in pages["openai"]["data"]] == [rows[1].unified_object_id]
+
+
+@pytest.mark.asyncio
+async def test_list_batches_on_a_provider_route_rejects_an_after_cursor_from_another_provider():
+    from fastapi import HTTPException
+
+    from litellm.proxy._types import UserAPIKeyAuth
+
+    router = Router(
+        model_list=[
+            {
+                "model_name": "fw-model",
+                "litellm_params": {"model": "fireworks_ai/accounts/fireworks/models/deepseek-v4p1-flash"},
+                "model_info": {"id": "fw-deployment"},
+            },
+            {
+                "model_name": "openai-model",
+                "litellm_params": {"model": "openai/gpt-4o-mini"},
+                "model_info": {"id": "openai-deployment"},
+            },
+        ]
+    )
+    rows = [_managed_batch_row_on(0, "fw-deployment"), _managed_batch_row_on(1, "openai-deployment")]
+    proxy_managed_files = PROXY_LiteLLMManagedFiles(DualCache(), prisma_client=_fake_managed_object_table(rows))
+
+    with pytest.raises(HTTPException) as raised:
+        await proxy_managed_files.list_user_batches(
+            user_api_key_dict=UserAPIKeyAuth(user_id="test-user"),
+            limit=20,
+            after=rows[1].unified_object_id,
+            provider="fireworks_ai",
+            llm_router=router,
+        )
+
+    assert raised.value.status_code == 400
+
+
 @pytest.mark.parametrize("provider", ["fireworks_ai", "openai"])
 @pytest.mark.asyncio
 async def test_list_batches_on_a_provider_route_skips_an_edited_batch_whose_model_name_spans_providers(provider):

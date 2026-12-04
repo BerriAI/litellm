@@ -326,9 +326,10 @@ class FakeRegistry:
         usable: Final = (
             params for owner, params in self.router.other_deployments if owner is None or owner == caller_team
         )
+        primary: Final = {"drop_params": self.router.deployment_drop_params, **self.router.deployment_params}
         return [
             {"model_name": BATCH_MODEL, "litellm_params": {"model": "fireworks_ai/batch-model", **params}}
-            for params in (self.router.deployment_params, *usable)
+            for params in (primary, *usable)
         ]
 
 
@@ -1096,6 +1097,40 @@ async def test_fireworks_batch_keeps_the_model_config_region_when_it_drops_the_c
 
     assert finished.status == "completed"
     assert dispatched_geos(harness.router) == {"hi 1": "us", "hi 2": "us"}
+
+
+async def test_fireworks_batch_drops_a_config_placement_by_its_own_deployments_drop_params() -> None:
+    harness = make_runner(
+        router=FakeRouter(
+            other_deployments=((None, {"placement": {"region": "US_VIRGINIA_1"}, "drop_params": True}),)
+        )
+    )
+
+    finished = await run_fireworks_batch(harness, {})
+
+    assert finished.status == "completed"
+    assert dispatched_geos(harness.router) == {"hi 1": None, "hi 2": None}
+
+
+async def test_fireworks_batch_rejects_a_config_placement_whose_own_deployment_keeps_params() -> None:
+    harness = make_runner(
+        router=FakeRouter(
+            deployment_drop_params=True, other_deployments=((None, {"placement": {"region": "US_VIRGINIA_1"}}),)
+        )
+    )
+    with pytest.raises(ProxyException) as raised:
+        await harness.create(provider="fireworks_ai")
+    assert raised.value.code == "400"
+    assert 'asks for placement {"region": "US_VIRGINIA_1"}' in raised.value.message
+    assert harness.router.acompletion.await_count == 0
+
+
+async def test_fireworks_batch_rejects_a_create_placement_that_only_some_deployments_drop() -> None:
+    harness = make_runner(router=FakeRouter(deployment_drop_params=True, other_deployments=((None, {}),)))
+    with pytest.raises(ProxyException) as raised:
+        await harness.create(extra={"placement": {"region": "US_VIRGINIA_1"}}, provider="fireworks_ai")
+    assert raised.value.code == "400"
+    assert harness.router.acompletion.await_count == 0
 
 
 async def test_fireworks_batch_region_from_the_create_body_wins_over_the_model_config() -> None:
