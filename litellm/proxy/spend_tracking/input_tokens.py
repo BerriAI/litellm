@@ -97,22 +97,34 @@ _UTF8_BYTE_BOUND: Final = _Counting(
     use_default_image_token_count=True,
 )
 
-_INPUT_SIZE_FIELDS: Final = (
-    "messages",
-    "prompt",
-    "input",
-    "query",
-    "documents",
-    "tools",
-    "tool_choice",
-    "contents",
-    "system",
-    "instructions",
-    "systemInstruction",
-    "system_instruction",
-    "toolConfig",
-    "tool_config",
-    *GOOGLE_GENAI_CONFIG_FIELDS,
+_UNREAD_INPUT_FIELDS: Final = MappingProxyType(
+    {
+        "messages": ("system", "response_format", "output_format", "output_config"),
+        "input": ("instructions", "tools", "text"),
+    }
+)
+
+_INPUT_SIZE_FIELDS: Final = tuple(
+    dict.fromkeys(
+        (
+            "messages",
+            "prompt",
+            "input",
+            "query",
+            "documents",
+            "tools",
+            "tool_choice",
+            "contents",
+            "system",
+            "instructions",
+            "systemInstruction",
+            "system_instruction",
+            "toolConfig",
+            "tool_config",
+            *GOOGLE_GENAI_CONFIG_FIELDS,
+            *chain.from_iterable(_UNREAD_INPUT_FIELDS.values()),
+        )
+    )
 )
 
 
@@ -260,12 +272,6 @@ async def count_unread_input_tokens(request_body: Mapping[str, object], models: 
     return await asyncio.to_thread(count)
 
 
-_UNREAD_INPUT_FIELDS: Final = MappingProxyType(
-    {
-        "messages": ("system", "response_format", "output_format", "output_config"),
-        "input": ("instructions", "tools", "text"),
-    }
-)
 _PROMPT_FIELDS: Final = (("messages",), ("prompt",), ("input",), ("query", "documents"), ("contents",))
 
 
@@ -601,7 +607,9 @@ def _count_text_tokens(model: str, text: object, custom_tokenizer: SelectTokeniz
             stack.extend(item)
             continue
         if isinstance(item, dict):
-            token_count += litellm.token_counter(model=model, custom_tokenizer=custom_tokenizer, text=json.dumps(item))
+            token_count += litellm.token_counter(
+                model=model, custom_tokenizer=custom_tokenizer, text=json.dumps(item, ensure_ascii=False)
+            )
             continue
         token_count += litellm.token_counter(model=model, custom_tokenizer=custom_tokenizer, text=str(item))
     return token_count

@@ -1,5 +1,5 @@
-//! `json.dumps(value)` with Python's default arguments: `", "` and `": "`
-//! separators, `ensure_ascii=True`, and keys in insertion order.
+//! `json.dumps(value, ensure_ascii=False)`: `", "` and `": "` separators,
+//! non-ASCII text unescaped, and keys in insertion order.
 
 use std::io::{self, Write};
 
@@ -57,8 +57,7 @@ fn quoted_len(value: &str) -> usize {
         len + match character {
             '"' | '\\' | '\u{0008}' | '\u{000c}' | '\n' | '\r' | '\t' => 2,
             '\u{0000}'..='\u{001f}' => 6,
-            ' '..='~' => 1,
-            _ => character.len_utf16() * 6,
+            _ => character.len_utf8(),
         }
     })
 }
@@ -92,23 +91,6 @@ impl Formatter for PythonFormatter {
     {
         writer.write_all(b": ")
     }
-
-    fn write_string_fragment<W>(&mut self, writer: &mut W, fragment: &str) -> io::Result<()>
-    where
-        W: ?Sized + Write,
-    {
-        for character in fragment.chars() {
-            if (' '..='~').contains(&character) {
-                write!(writer, "{character}")?;
-                continue;
-            }
-            let mut units = [0u16; 2];
-            for unit in character.encode_utf16(&mut units) {
-                write!(writer, "\\u{unit:04x}")?;
-            }
-        }
-        Ok(())
-    }
 }
 
 #[cfg(test)]
@@ -128,9 +110,10 @@ mod tests {
         r#"{"first":1,"second":{"ok":true,"none":null},"third":[false,2]}"#,
         r#"{"first": 1, "second": {"ok": true, "none": null}, "third": [false, 2]}"#
     )]
-    #[case::string_escaping(
-        r#""caf\u00e9 \u2014 \ud83d\ude00 \"q\" \\ \n\t\u0001\u007f ~ /""#,
-        r#""caf\u00e9 \u2014 \ud83d\ude00 \"q\" \\ \n\t\u0001\u007f ~ /""#
+    #[case::string_escaping(r#""\"q\" \\ \n\t\u0001 ~ /""#, r#""\"q\" \\ \n\t\u0001 ~ /""#)]
+    #[case::non_ascii_unescaped(
+        r#""caf\u00e9 \u2014 \ud83d\ude00 \u007f""#,
+        "\"caf\u{e9} \u{2014} \u{1f600} \u{7f}\""
     )]
     #[case::short_control_escapes(r#""\b\f\r""#, r#""\b\f\r""#)]
     fn matches_python_json_dumps(#[case] input: &str, #[case] expected: &str) {

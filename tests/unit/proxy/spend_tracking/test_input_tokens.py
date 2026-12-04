@@ -314,7 +314,9 @@ def _pdf_upload_bodies(with_pdf: bool) -> tuple[dict[str, object], dict[str, obj
     pdf: Final = f"data:application/pdf;base64,{_one_page_pdf_base64()}"
     responses_file: Final = ({"type": "input_file", "filename": "report.pdf", "file_data": pdf},) if with_pdf else ()
     chat_file: Final = ({"type": "file", "file": {"filename": "report.pdf", "file_data": pdf}},) if with_pdf else ()
-    responses: Final = {"input": [{"role": "user", "content": [{"type": "input_text", "text": "Sum."}, *responses_file]}]}
+    responses: Final = {
+        "input": [{"role": "user", "content": [{"type": "input_text", "text": "Sum."}, *responses_file]}]
+    }
     chat: Final = {"messages": [{"role": "user", "content": [{"type": "text", "text": "Sum."}, *chat_file]}]}
     return responses, chat
 
@@ -473,7 +475,9 @@ def test_gemini_function_declarations_are_counted() -> None:
 def test_a_gemini_response_schema_is_counted(config_field: str, schema_field: str) -> None:
     schema: Final = {
         "type": "OBJECT",
-        "properties": {f"field_{index}": {"type": "STRING", "description": "A customer note. " * 5} for index in range(10)},
+        "properties": {
+            f"field_{index}": {"type": "STRING", "description": "A customer note. " * 5} for index in range(10)
+        },
     }
     question: Final = _user({"text": "Fill the form."})
 
@@ -484,11 +488,15 @@ def test_a_gemini_response_schema_is_counted(config_field: str, schema_field: st
     assert with_schema - without_schema == litellm.token_counter(model=GEMINI_MODEL, text=json.dumps(schema))
 
 
-@pytest.mark.parametrize(("first", "later"), [("config", "generationConfig"), ("generationConfig", "generation_config")])
+@pytest.mark.parametrize(
+    ("first", "later"), [("config", "generationConfig"), ("generationConfig", "generation_config")]
+)
 def test_a_gemini_response_schema_under_a_later_config_name_is_counted(first: str, later: str) -> None:
     schema: Final = {
         "type": "OBJECT",
-        "properties": {f"field_{index}": {"type": "STRING", "description": "A customer note. " * 5} for index in range(10)},
+        "properties": {
+            f"field_{index}": {"type": "STRING", "description": "A customer note. " * 5} for index in range(10)
+        },
     }
     question: Final = _user({"text": "Fill the form."})
     capped: Final = {"maxOutputTokens": 64}
@@ -512,7 +520,10 @@ async def test_a_large_gemini_response_schema_is_counted_without_blocking_the_ev
             for index in range(TOKENIZE_OFF_EVENT_LOOP_MIN_CHARS // 50)
         },
     }
-    request_body: Final = {"contents": [_user({"text": "Fill the form."})], "generationConfig": {"responseSchema": schema}}
+    request_body: Final = {
+        "contents": [_user({"text": "Fill the form."})],
+        "generationConfig": {"responseSchema": schema},
+    }
 
     counting: Final = asyncio.create_task(
         count_input_tokens(request_body=request_body, raw_body=None, models=(GEMINI_MODEL,))
@@ -600,8 +611,14 @@ def test_a_gemini_body_for_an_alias_mixing_native_and_adapter_deployments_holds_
 @pytest.mark.parametrize(
     "part",
     [
-        pytest.param({"fileData": {"mimeType": "application/pdf", "fileUri": "https://files.example.invalid/a.pdf"}}, id="remote-pdf"),
-        pytest.param({"fileData": {"mimeType": "image/png", "fileUri": "https://files.example.invalid/cat.png"}}, id="remote-image"),
+        pytest.param(
+            {"fileData": {"mimeType": "application/pdf", "fileUri": "https://files.example.invalid/a.pdf"}},
+            id="remote-pdf",
+        ),
+        pytest.param(
+            {"fileData": {"mimeType": "image/png", "fileUri": "https://files.example.invalid/cat.png"}},
+            id="remote-image",
+        ),
         pytest.param({"fileData": {"fileUri": "gs://b/report.pdf"}}, id="remote-file-without-mime"),
         pytest.param({"inlineData": {"mimeType": "audio/wav", "data": _wav_base64(60)}}, id="inline-audio"),
         pytest.param({"inlineData": {"mimeType": "video/mp4", "data": "AAAA"}}, id="inline-video"),
@@ -632,7 +649,9 @@ def test_a_gemini_body_an_openai_deployment_cannot_be_sent_is_left_unsized() -> 
 def test_a_gemini_response_schema_for_an_openai_deployment_is_counted() -> None:
     schema: Final = {
         "type": "OBJECT",
-        "properties": {f"field_{index}": {"type": "STRING", "description": "A customer note. " * 5} for index in range(10)},
+        "properties": {
+            f"field_{index}": {"type": "STRING", "description": "A customer note. " * 5} for index in range(10)
+        },
     }
     contents: Final = [_user({"text": "Fill the form."})]
     capped: Final = {"maxOutputTokens": 64, "responseMimeType": "application/json"}
@@ -652,7 +671,9 @@ def test_a_gemini_response_schema_for_an_openai_deployment_is_counted() -> None:
 def test_inline_gemini_audio_counts_by_its_duration() -> None:
     question: Final = {"text": "Transcribe this."}
     text_only: Final = _gemini_tokens(_user(question))
-    two_seconds: Final = _gemini_tokens(_user(question, {"inlineData": {"mimeType": "audio/wav", "data": _wav_base64(2)}}))
+    two_seconds: Final = _gemini_tokens(
+        _user(question, {"inlineData": {"mimeType": "audio/wav", "data": _wav_base64(2)}})
+    )
     four_seconds: Final = _gemini_tokens(
         _user(question, {"inline_data": {"mime_type": "audio/wav", "data": _wav_base64(4)}})
     )
@@ -666,7 +687,10 @@ def test_inline_gemini_audio_counts_by_its_duration() -> None:
     "fields",
     [
         pytest.param(
-            {"text": "Check the weather first. " * 20, "functionCall": {"name": "get_weather", "args": {"city": "Paris"}}},
+            {
+                "text": "Check the weather first. " * 20,
+                "functionCall": {"name": "get_weather", "args": {"city": "Paris"}},
+            },
             id="text-beside-a-function-call",
         ),
         pytest.param(
@@ -726,7 +750,13 @@ _PNG_PIXEL: Final = base64.b64encode(
         pytest.param({"file_data": {"mime_type": "video/mp4", "file_uri": "gs://b/clip.mp4"}}, {}, id="file-video"),
         pytest.param({"fileData": {"fileUri": "gs://b/report.pdf"}}, {}, id="file-without-mime"),
         pytest.param(
-            {"functionResponse": {"name": "snap", "response": {}, "parts": [{"inlineData": {"mimeType": "image/png", "data": _PNG_PIXEL}}]}},
+            {
+                "functionResponse": {
+                    "name": "snap",
+                    "response": {},
+                    "parts": [{"inlineData": {"mimeType": "image/png", "data": _PNG_PIXEL}}],
+                }
+            },
             {},
             id="image-in-function-response",
         ),
@@ -755,3 +785,63 @@ async def test_a_gemini_body_with_a_raw_body_is_counted_in_python_when_rust_decl
 
     assert counts == {GEMINI_MODEL: count_input_tokens_for_model(request_body=request_body, model=GEMINI_MODEL)}
     assert counts[GEMINI_MODEL] > 0
+
+
+@pytest.mark.parametrize(
+    ("prompt_field", "schema_field"),
+    [("messages", "response_format"), ("messages", "output_format"), ("messages", "output_config"), ("input", "text")],
+)
+@pytest.mark.asyncio
+async def test_a_large_response_schema_is_held_without_blocking_the_event_loop(
+    prompt_field: str, schema_field: str
+) -> None:
+    schema: Final = {
+        "type": "object",
+        "properties": {
+            f"field_{index}": {"type": "string", "description": "A customer note. " * 5}
+            for index in range(TOKENIZE_OFF_EVENT_LOOP_MIN_CHARS // 50)
+        },
+    }
+    request_body: Final = {
+        prompt_field: [{"role": "user", "content": "Fill the form."}],
+        schema_field: {"format": {"type": "json_schema", "schema": schema}},
+    }
+
+    counting: Final = asyncio.create_task(count_unread_input_tokens(request_body, ("claude-sonnet-5-5",)))
+    bounding: Final = asyncio.create_task(count_input_token_bounds(request_body, ("claude-sonnet-5-5",)))
+    await asyncio.sleep(0)
+
+    assert not counting.done() and not bounding.done()
+    assert (await bounding)["claude-sonnet-5-5"] >= len(json.dumps(schema))
+    assert (await counting)["claude-sonnet-5-5"] > 0
+
+
+def _wrapped_in_blocks(text: str) -> tuple[dict[str, object], dict[str, object]]:
+    return (
+        {"messages": [{"role": "user", "content": "Hi"}], "system": [{"type": "text", "text": text}]},
+        {"input": [{"role": "user", "content": [{"type": "input_text", "text": text}]}]},
+    )
+
+
+@pytest.mark.asyncio
+async def test_non_ascii_text_in_content_blocks_counts_like_the_same_ascii_text_would() -> None:
+    model: Final = "claude-sonnet-5-5"
+    chinese: Final = "预算已超出请联系管理员" * 400
+    ascii_of_same_count: Final = " ".join(["budget"] * len(chinese))
+
+    async def strict_hold_input(body: dict[str, object]) -> int:
+        counted = await count_input_tokens(request_body=body, raw_body=None, models=(model,))
+        unread = await count_unread_input_tokens(body, (model,))
+        return counted[model] + unread.get(model, 0)
+
+    async def wrapper_overhead(text: str) -> tuple[int, ...]:
+        bare_system, bare_input = {"messages": [{"role": "user", "content": "Hi"}], "system": text}, {"input": text}
+        system_blocks, input_blocks = _wrapped_in_blocks(text)
+        return (
+            await strict_hold_input(system_blocks) - await strict_hold_input(bare_system),
+            await strict_hold_input(input_blocks) - await strict_hold_input(bare_input),
+        )
+
+    chinese_overhead: Final = await wrapper_overhead(chinese)
+    ascii_overhead: Final = await wrapper_overhead(ascii_of_same_count)
+    assert all(abs(c - a) <= 4 for c, a in zip(chinese_overhead, ascii_overhead))
