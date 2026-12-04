@@ -28,6 +28,8 @@ TOKENIZER_LOAD_REUSE_SECONDS: Final = 60.0
 TOKENIZER_LOAD_MAX_RUNNING: Final = 4
 TOKENIZER_LOAD_MAX_WAITING: Final = DEFAULT_MAX_LRU_CACHE_SIZE
 CUSTOM_TOKENIZER_LOAD_WAIT_SECONDS: Final = 30.0
+CUSTOM_TOKENIZER_LOAD_MAX_RUNNING: Final = DEFAULT_MAX_LRU_CACHE_SIZE
+CUSTOM_TOKENIZER_RETRY_SECONDS: Final = 5
 
 
 class _UpstreamErrorDetail(BaseModel):
@@ -274,12 +276,13 @@ def custom_tokenizer_not_loaded(identifier: str, still_loading: bool) -> ProxyEx
             "so try the count again shortly. If this keeps happening, check that the proxy can reach the hub"
             if still_loading
             else f"The custom tokenizer {identifier} in model_info.custom_tokenizer could not be loaded from Hugging "
-            f"Face. A count {TOKENIZER_LOAD_REUSE_SECONDS:g} s after this failure loads it again, so check that the "
+            f"Face. A count {CUSTOM_TOKENIZER_RETRY_SECONDS} s after this failure loads it again, so check that the "
             "proxy can reach the hub and that the repo id, revision and auth_token are right"
         ),
         type="service_unavailable_error",
         param="model",
         code=503,
+        headers={"Retry-After": str(CUSTOM_TOKENIZER_RETRY_SECONDS)},
     )
 
 

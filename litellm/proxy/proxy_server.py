@@ -193,7 +193,9 @@ from litellm.proxy.common_utils.realtime_utils import (  # noqa: F401, RUF100  #
     realtime_request_body,
 )
 from litellm.proxy.common_utils.token_count_settings import (
+    CUSTOM_TOKENIZER_LOAD_MAX_RUNNING,
     CUSTOM_TOKENIZER_LOAD_WAIT_SECONDS,
+    CUSTOM_TOKENIZER_RETRY_SECONDS,
     TOKENIZER_LOAD_MAX_RUNNING,
     TOKENIZER_LOAD_MAX_WAITING,
     TOKENIZER_LOAD_REUSE_SECONDS,
@@ -15810,11 +15812,11 @@ class _TokenizerLoadOutcome:
     tokenizer: SelectTokenizerResponse | BaseException
     finished_at: float
 
-    def reusable(self, now: float) -> bool:
+    def reusable(self, now: float, reuse_seconds: float) -> bool:
         huggingface_loaded: Final = (
             not isinstance(self.tokenizer, BaseException) and self.tokenizer["type"] == "huggingface_tokenizer"
         )
-        return huggingface_loaded or now - self.finished_at < TOKENIZER_LOAD_REUSE_SECONDS
+        return huggingface_loaded or now - self.finished_at < reuse_seconds
 
 
 @dataclass(frozen=True, slots=True)
@@ -15823,8 +15825,8 @@ class _SharedTokenizerLoad:
     queued_at: float
     began_at: asyncio.Future[float]
 
-    def reusable(self, now: float) -> bool:
-        return not self.outcome.done() or self.outcome.result().reusable(now)
+    def reusable(self, now: float, reuse_seconds: float) -> bool:
+        return not self.outcome.done() or self.outcome.result().reusable(now, reuse_seconds)
 
 
 def _selected_tokenizer_once_begun(
@@ -15902,13 +15904,11 @@ _CUSTOM_TOKENIZER_LOADS: Final = anyio.lowlevel.RunVar[_TokenizerLoads]("litellm
 _BASE_MODEL_TOKENIZER_LOADS: Final = anyio.lowlevel.RunVar[_TokenizerLoads]("litellm_proxy_base_model_tokenizer_loads")
 
 
-def _tokenizer_loads_for_this_loop(loads: anyio.lowlevel.RunVar[_TokenizerLoads]) -> _TokenizerLoads:
+def _tokenizer_loads_for_this_loop(loads: anyio.lowlevel.RunVar[_TokenizerLoads], max_running: int) -> _TokenizerLoads:
     existing: Final = loads.get(None)
     if existing is not None:
         return existing
-    created: Final = _TokenizerLoads(
-        threads=anyio.CapacityLimiter(TOKENIZER_LOAD_MAX_RUNNING), unfinished=MappingProxyType({})
-    )
+    created: Final = _TokenizerLoads(threads=anyio.CapacityLimiter(max_running), unfinished=MappingProxyType({}))
     loads.set(created)
     return created
 
@@ -15927,7 +15927,7 @@ class _TokenizerLoadSlot:
         when_busy: _WhenTokenizerLoadsBusy,
     ) -> _SharedTokenizerLoad | None:
         current: Final = self.current
-        if current is not None and current.reusable(loop.time()):
+        if current is not None and current.reusable(loop.time(), _failed_tokenizer_load_reuse_seconds(when_busy)):
             return current
         self.current = loads.start(self.key, model, custom_tokenizer, loop, when_busy)
         return self.current
@@ -15975,12 +15975,20 @@ def _tokenizer_load_wait_seconds(when_busy: _WhenTokenizerLoadsBusy) -> float:
             return CUSTOM_TOKENIZER_LOAD_WAIT_SECONDS
 
 
+def _failed_tokenizer_load_reuse_seconds(when_busy: _WhenTokenizerLoadsBusy) -> float:
+    match when_busy:
+        case "fall_back":
+            return TOKENIZER_LOAD_REUSE_SECONDS
+        case "wait_for_a_slot":
+            return CUSTOM_TOKENIZER_RETRY_SECONDS
+
+
 def _model_tokenizer_loads(when_busy: _WhenTokenizerLoadsBusy) -> _TokenizerLoads:
     match when_busy:
         case "fall_back":
-            return _tokenizer_loads_for_this_loop(_TOKENIZER_LOADS)
+            return _tokenizer_loads_for_this_loop(_TOKENIZER_LOADS, TOKENIZER_LOAD_MAX_RUNNING)
         case "wait_for_a_slot":
-            return _tokenizer_loads_for_this_loop(_CUSTOM_TOKENIZER_LOADS)
+            return _tokenizer_loads_for_this_loop(_CUSTOM_TOKENIZER_LOADS, CUSTOM_TOKENIZER_LOAD_MAX_RUNNING)
 
 
 async def _load_outcome_within_wait(
@@ -16066,7 +16074,7 @@ async def _tokenizer_model(model: str, base_model: str | None) -> str:
     loaded: Final = await _tokenizer_within_load_wait(
         base_model,
         None,
-        _tokenizer_loads_for_this_loop(_BASE_MODEL_TOKENIZER_LOADS),
+        _tokenizer_loads_for_this_loop(_BASE_MODEL_TOKENIZER_LOADS, TOKENIZER_LOAD_MAX_RUNNING),
         partial(_base_model_tokenizer_load_slot, base_kind),
         "fall_back",
     )
