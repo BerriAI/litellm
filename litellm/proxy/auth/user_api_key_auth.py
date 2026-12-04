@@ -2374,7 +2374,7 @@ async def user_api_key_auth_builder(
         actor_is_master_key: Final = _impersonation_actor_is_master_key(outcome, api_key, master_key)
         if actor_is_master_key is None:
             return authenticated
-        if not actor_is_master_key:
+        if not actor_is_master_key and authenticated.allowed_scope is not None:
             denied_key = authenticated  # rebind-ok: a scope refusal is logged with the key it refused
         impersonation: Final = read_impersonation_request(
             Headers(scope=request.scope) if "headers" in request.scope else Headers()
@@ -3064,7 +3064,9 @@ async def run_centralized_common_checks(
             budget_limits=budget_row.budget_limits if budget_row is not None else None,
             user_email=budget_row.user_email if budget_row is not None else None,
             teams=(
-                budget_row.teams if budget_row is not None and user_api_key_auth_obj.allowed_scope is not None else []
+                user_object.teams
+                if isinstance(user_object, LiteLLM_UserTable) and user_api_key_auth_obj.allowed_scope is not None
+                else []
             ),
             object_permission_id=(
                 user_object.object_permission_id if isinstance(user_object, LiteLLM_UserTable) else None

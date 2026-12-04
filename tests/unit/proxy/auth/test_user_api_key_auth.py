@@ -3312,6 +3312,43 @@ async def test_key_scope_is_decided_from_the_authenticated_key_without_asking_th
 
 
 @pytest.mark.asyncio
+async def test_refused_request_is_attributed_to_the_key_only_when_its_scope_refused_it(
+    monkeypatch: pytest.MonkeyPatch, rust_auth_stores: RustAuthStores
+) -> None:
+    server: Final = litellm.proxy.proxy_server
+    tokens: Final = {scope: server.hash_token(f"sk-attributed-{scope}") for scope in (None, "personal")}
+    rust_auth_stores.key.rows.update(
+        {token: {"token": token, "user_id": "owner", "allowed_scope": scope} for scope, token in tokens.items()}
+    )
+    failure_hook: Final = AsyncMock(return_value=None)
+    monkeypatch.setattr(server, "master_key", MASTER_KEY)
+    monkeypatch.setattr(server, "general_settings", {})
+    monkeypatch.setattr(server, "user_api_key_cache", UserApiKeyCache())
+    monkeypatch.setattr(server, "prisma_client", prisma_with_empty_config())
+    monkeypatch.setattr(server, "llm_router", None)
+    monkeypatch.setattr(server, "user_custom_auth", None)
+    monkeypatch.setattr(server.proxy_logging_obj, "post_call_failure_hook", failure_hook)
+
+    async def refused_owner(scope: str | None) -> str | None:
+        failure_hook.reset_mock()
+        with pytest.raises(ProxyException):
+            await user_api_key_auth(
+                request=StarletteRequest(
+                    {
+                        "type": "http",
+                        "method": "GET",
+                        "path": "/user/info",
+                        "headers": [(IMPERSONATE_USER_HEADER.lower().encode(), b"another-user")],
+                    }
+                ),
+                api_key=f"Bearer sk-attributed-{scope}",
+            )
+        return failure_hook.call_args.kwargs["user_api_key_dict"].user_id
+
+    assert (await refused_owner("personal"), await refused_owner(None)) == ("owner", None)
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("blocked", [False, True])
 @pytest.mark.parametrize("cached_team", [False, True])
 @pytest.mark.parametrize("last_refreshed_at", [None, 1])

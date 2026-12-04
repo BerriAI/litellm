@@ -3774,6 +3774,28 @@ async def test_centralized_common_checks_admin_name_ignores_its_row_window_budge
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(("allowed_scope", "teams"), [("personal", ["owner-team"]), (None, [])])
+async def test_centralized_common_checks_admin_name_keeps_its_row_teams_only_on_a_scoped_key(
+    allowed_scope: str | None, teams: list[str]
+) -> None:
+    db_user: Final = LiteLLM_UserTable.model_validate(
+        {
+            "user_id": "admin",
+            "user_role": "proxy_admin",
+            "teams": ["owner-team"],
+            "budget_limits": [{"budget_duration": "1h", "max_budget": 0.0}],
+        }
+    )
+    token: Final = UserAPIKeyAuth(
+        api_key="sk-ui-session", user_id="admin", user_role=LitellmUserRoles.PROXY_ADMIN, allowed_scope=allowed_scope
+    )
+    with patch("litellm.proxy.auth.user_api_key_auth.common_checks", new_callable=AsyncMock) as checks:
+        await _run_checks_for_cached_user(db_user, token)
+    checked_user: Final = checks.await_args.kwargs["user_object"]
+    assert (checked_user.teams, checked_user.budget_limits) == (teams, None)
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("row_models", [["no-default-models"], ["claude-haiku-4-5"]])
 async def test_centralized_common_checks_proxy_admin_token_ignores_row_model_list(row_models):
     """A proxy_admin token keeps every model when its DB row carries a personal

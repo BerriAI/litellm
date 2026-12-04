@@ -225,22 +225,36 @@ class TestCheckUserAccessToResponseId:
 
     def test_check_user_access_admin_can_access_any_response(self, responses_id_security):
         """Test that proxy admin can access any response ID"""
-        from litellm.proxy._types import LitellmUserRoles
+        from litellm.proxy._types import LitellmUserRoles, UserAPIKeyAuth
 
-        # Create a mock admin user
-        mock_admin_auth = MagicMock()
-        mock_admin_auth.user_id = "admin-user"
-        mock_admin_auth.team_id = "admin-team"
-        mock_admin_auth.user_role = LitellmUserRoles.PROXY_ADMIN.value
+        admin_auth = UserAPIKeyAuth(
+            user_id="admin-user", team_id="admin-team", user_role=LitellmUserRoles.PROXY_ADMIN.value
+        )
 
-        # Admin should be able to access response from different team and different user
         result = responses_id_security.check_user_access_to_response_id(
             response_id_user_id="some-other-user",
             response_id_team_id="some-other-team",
-            user_api_key_dict=mock_admin_auth,
+            user_api_key_dict=admin_auth,
         )
 
         assert result is True
+
+    def test_personal_scoped_admin_key_is_held_to_response_ownership_like_an_internal_user(self, responses_id_security):
+        from litellm.proxy._types import LitellmUserRoles, UserAPIKeyAuth
+
+        def access(role: LitellmUserRoles, response_owner: str) -> bool:
+            return responses_id_security.check_user_access_to_response_id(
+                response_id_user_id=response_owner,
+                response_id_team_id=None,
+                user_api_key_dict=UserAPIKeyAuth(user_id="owner", user_role=role, allowed_scope="personal"),
+            )
+
+        with patch("litellm.proxy.proxy_server.general_settings", {}):
+            assert access(LitellmUserRoles.PROXY_ADMIN, "owner") is True
+            for role in (LitellmUserRoles.PROXY_ADMIN, LitellmUserRoles.INTERNAL_USER):
+                with pytest.raises(HTTPException) as refusal:
+                    access(role, "some-other-user")
+                assert refusal.value.status_code == 403
 
     def test_check_user_access_security_disabled(self, responses_id_security, mock_user_api_key_dict):
         """Test that when security is disabled, any user can access any response"""
