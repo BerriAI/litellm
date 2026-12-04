@@ -2988,7 +2988,7 @@ key 创建、rotate、claim 必须带 `Idempotency-Key`，记录只保存请求�
 | `settings/{namespace}` | GET、PUT。namespace 枚举为 `pricing`（无价格模型拒绝）、`routing-defaults`、`request-logging`（§8.26）、`websearch-interception`、`observability`（trace URL 模板）、`release-check` | `settings:read/write` | P（O 可写组织覆盖的子集） | —（核心：各 namespace 在 §8.17.4 表 A 均无对应判定点） |
 | 数据面工具端点 | `/v1/utils/{token_counter,tokenize,detokenize,cost,supported_params,transform_request}`（附录 A.4.1） | 推理 key | — | — |
 
-**设置类资源的存储 [设计方决定]**：`settings/{namespace}` 与 `ui-settings` 存入单表 `settings`（namespace 为主键，JSONB 值，`version`）。每个 namespace 的结构在 domain 中定义并校验（不接受未知字段）。会影响请求处理的 namespace（`pricing`、`routing-defaults`、`websearch-interception`）写入时递增 `config_revision`（§8.12），进入配置快照。认证相关的平台设置在 `platform_settings`（§8.21.3），MCP 设置在 `mcp-settings`（§8.10.23），不进入本表。
+**设置类资源的存储 [设计方决定]**：`settings/{namespace}` 与 `ui-settings` 存入单表 `settings`（namespace 为主键，JSONB 值，`version`）。每个 namespace 的结构在 domain 中定义并校验（不接受未知字段）。会影响请求处理的 namespace（`pricing`、`routing-defaults`、`websearch-interception`）写入时递增 `config_revision`（§8.12），进入配置快照。认证相关的平台设置在 `platform_settings`（§8.21.3），MCP 设置在 `mcp-settings`（§8.10.23），不进入本表。**实现期回写（P10 Task 33，计划 D18）** **[设计方决定]**：`settings` 的键为 `(namespace, owner_org, owner_team)`（`UNIQUE NULLS NOT DISTINCT`，`owner_team` 非空时 `owner_org` 必非空），全局行两者皆空，原因是 §8.11.9 要求 O 可写组织覆盖、§8.26.4 要求组织与 team 可设置更严格的请求日志保留，单 namespace 主键无法同时满足；`tenant-defaults.team` 与 `tenant-defaults.user` 是 `settings` 的两个 namespace，不另建表。组织覆盖当前一律拒绝（`Forbidden`），待请求日志的"只能收紧"校验（Task 27，pending merge of feature/p10-reqlogs）落地后开放。
 
 **明确不提供运行时编辑的旧能力 [设计方决定]**：旧 `/config/update`、`/config/field/*`、`/config/yaml`、`/config/list` 直接改写 YAML 或 DB 中的 `general_settings`。新系统中，这些字段要么已有类型化资源（上表），要么属于引导配置（监听地址、PG/Redis 连接、secret 后端、KEK、OTel 端点，§8.12），只能通过部署变更。旧 `/cache/settings`、`/coordination_redis/settings`、`/config_overrides/{hashicorp_vault,cyberark}` 修改的是基础设施连接，按 §8.12 的启动顺序，它们在连接 PG 之前就要初始化，所以只提供只读状态与连接测试（`system/dependencies`、`system/secret-backends`）。附录 A.2 的这些条目按"由引导配置取代"验收。
 
@@ -3003,6 +3003,14 @@ key 创建、rotate、claim 必须带 `Idempotency-Key`，记录只保存请求�
 5. **安全发现与修复（Task 8、13b）**：`visible_scope` 自有对象放宽（`SelfOnly(user)`）已改为 `Own { user, teams }`，只含授权允许自有对象访问的 team（`domain::visible_scope::own_object_scope_is_limited_to_the_teams_whose_grants_allow_it`）；`budget-balances?scope=me` 授权绕过已修：console 会话只读自己的成员关系与所有 key 账户，且需要对应 grant 的 `spend:read`，API key 只读自己谱系根账户并需要 `admin:read`，External 与 master key 一律拒绝（`app::admin::budget_scope`）。
 6. **设置（Task 33）**：品牌类写入（主题、横幅、导航、页面访问、logo、favicon）经 `Gate::check_write(UiCustomization)`，恢复默认与收窄不需许可，`AdminFailure::LicenseRequired`（403 `license_required`，`details.feature_id`）；`routing-defaults`、`request-logging`（§8.26.4 的 `body_mode`、`body_retention_days` 1 至 30、`max_body_bytes`、`redaction`、`store_upstream_request`、`success_sample_rate`）、`websearch-interception`（设计未给字段，取旧设置的 `enabled`、`enabled_providers`、`search_tool_name`）均为 `deny_unknown_fields` 的类型化形状；保留上限由 `[retention].body_retention_cap_days`（默认 30，至少 1）配置；logo 与 favicon 只收位图（魔数嗅探，≤ 512 KiB），公共路由带 `nosniff`、`default-src 'none'; sandbox`、ETag 与 304；`GET /ui/v1/config` 固定键集（`brand`、`default_language`、`login`、`bootstrap`、`public_catalog`、`features`、`data_plane_base_url`），`no-cache`，不含任何秘密。
 7. **控制台工程（Task 34 至 36）**：TypeScript 取 5.9.3 而非 7.0.2（`openapi-typescript` 7.13.0 的 peer 要求 `typescript ^5`）；vitest 5.1.0 不再把 JSON 报告写到 stdout，harness 以 `--outputFile.json` 读文件。
+
+**docs-closeout 补充（2026-12-01 main 快照中的裁定，并入 merge-all 时保留；状态以本节上文、各自章节与附录 A.2 为准）**：
+
+8. **请求日志正文只有 platform_admin（Task 3，协调方裁定 2026-12-01）**：设计 §8.11.8 原文的 `O；T；M` 与已钉死的 P 阶段用例 `domain::authz::oa_body`（`org_admin` 不可 `ReadRequestLogBody`）冲突，取更严读法，已改 §8.11.8 的 `request-logs` 行。
+9. **TeamAdmin、ProjectAdmin 读 prompt（用户裁定 2026-12-01）**：范围只限自己的 team 或 project，内容与 Member 相同，无写与 test；已写入 §8.23.1 的"授权矩阵"段。org 范围的 prompt 对该组织的 team 成员可见（与 Member 规则一致），因此跨组织的 team 或 project 列表看到的是它自己组织的 prompt。
+10. **控制台（Task 34 至 36、44、45）**：`console::pages_shell` 与 `console::aria` 只有在 `LITELLM_TEST_NETWORK=1` 时才执行，默认 `local` 模式 skip 并写入 `skipped.tsv`，skip 不算绿灯。最终门禁发现 vitest 套件此前从未真正执行：harness 改为 `--outputFile.json` 读文件（vitest 5.1.0 不再把 JSON 报告写到 stdout），shell 用例的焦点顺序期望与 aria 用例的邀请角色（角色上限 403，改邀请进种子 team，网关没有邮件传输时在一条审计行后 503）按真实行为修正，均为测试代码缺陷。
+
+**随 main 合入的非 P10 项**（状态已写在各自章节，此处只做指针）：UD-44（assistants run 的 `stream=true` 不再创建前拒绝，设计 §8.18.6.8 第 11 条；ruling D7：流式 `submit_tool_outputs` 不是第二个 `CallEndpoint`，由 `AssistantsRunsService::submit_tool_outputs_stream` 经 `AsyncJobService::continue_with` 增量预留，用例 `app::async_jobs::runs`），UD-36（流式 fan-out 合并，设计 B7：各 part 同时运行、按 part 序给客户端、`inference.part_buffer` 默认 256、`choices[].index = part_index * n + i`、有 `include_usage` 才给一条汇总 usage），A2A（共享 `/v1/chat/completions` 把 `model: a2a/<agent>` 交给 `AgentCaller::chat`，只在精确的 chat 路由，先按 `/a2a` 路由重新认证：key 路由 ACL、仅管理员路由、harness 规则；`backend_kind` 非 a2a 仍 501，见下），提供方裁定（UD-33、UD-39、UD-41、UD-43、`strands_decider`，见 §8.23.3 的 decisions 透传与 strands_decider 条和 P9 ledger 末行），vsix 打包（P11 Task 27，`client::vscode` 6/6，三个产物变异全由具名用例杀死）。live 欠账见 `docs/superpowers/live-acceptance-register.md` 第 92 至 95 节。
 
 ### 8.12 配置与热更新
 
@@ -7665,6 +7673,8 @@ P9 已写入的正式 ADR（实现期回写（P9 Task 56，2026-12-02，记录�
 
 P11 已写入的正式 ADR（2026-12-02 补写）：`adr_043`（单一加密 provider，P11 Task 5）、`adr_044`（交付物与发布：CLI 退出码与输出、凭证存储、探针子命令、`db init` 幂等、版本一致性，未裁定项单列，§8.27）、`adr_045`（`litellm-client` 的发布整体推迟，等设计方在发布 `litellm-protocol` 与 `litellm-util` 或让 client 自带类型之间裁定，P11 OD-16）。`adr_050`（P12：台账、源码 tip 规则、严格发布模式，同日写入）。
 
+P10 已写入的正式 ADR（实现期回写（P10），计划 Task 47）：`adr_046`（请求与错误日志异步批量写入、尽力而为、不走 outbox，金额只从账本读取，§8.26.3，设计 ADR-040 → `adr_046_request_log_best_effort.md`；P10 从 `adr_046` 起编号，`adr_044`、`adr_045` 不属 P10）。该 ADR 记录的是设计 §8.26.3 的决定；其实现（请求日志写入器、管线第 10 步入队）在 `feature/p10-reqlogs`，尚未合入，ADR 的实现位置与度量数字待该分支合入后核对（TODO(pending merge of feature/p10-reqlogs)）。
+
 **两套编号的对应**：正文中 `ADR-0xx` 一律指下表的设计编号；`adr_0xx` 一律指 `docs/adrs/` 下的正式文件。已有文件的设计编号：ADR-003 → `adr_002_calendar_aligned_budget_periods.md`；ADR-009 → `adr_003_delete_old_implementation_on_branch.md`；ADR-019 → `adr_008_mcp_session_resumption_with_rmcp.md`（实现方案）；ADR-021 → `adr_004_disjoint_usage_fields.md`；ADR-023 → `adr_005_settlement_basis_matrix.md`；ADR-028 → `adr_006_full_replacement_zero_python.md`；**P1 写入**：ADR-006 → `adr_011_db_config_listen_notify_snapshots.md`，ADR-007 → `adr_012_credential_envelope_encryption.md`，ADR-013 → `adr_013_runtime_environment_assumptions.md`，ADR-020 → `adr_014_job_scheduler_advisory_lock_leader_epoch.md`，ADR-025 → `adr_015_price_version_catalog_content.md`，ADR-026 → `adr_016_scoped_config_revision.md`；**P2 写入**（实现期回写（P2），计划 Task 24）：ADR-004 → `adr_017_pg_sole_budget_and_ledger_authority.md`，ADR-005 → `adr_018_per_attempt_operation_and_unpartitioned_idempotency.md`，ADR-010 → `adr_019_global_and_org_private_resource_ownership.md`，ADR-012 → `adr_020_intent_before_call_and_settle_before_success.md`，ADR-027 → `adr_021_fan_out_parts_batched_admission.md`；**P3 写入**（实现期回写（P3），计划 Task 45）：ADR-001 → `adr_023_direct_async_provider_traits.md`，ADR-002 → `adr_024_protocol_families_and_explicit_bridges.md`，ADR-008 → `adr_025_compile_time_plugins.md`，ADR-015 → `adr_026_cache_separate_from_responses.md`，ADR-016 → `adr_027_single_hop_bridges.md`，ADR-017 → `adr_028_candidate_selection_order.md`，ADR-018 → `adr_029_streaming_commit_point.md`，ADR-024 → `adr_030_continuity_domains_and_sealed_provenance.md`，ADR-036 → `adr_031_request_controls_namespace.md`，ADR-037 → `adr_032_declarative_provider_specs.md`；**P6 写入**（实现期回写（P6），计划 Task 32）：ADR-030 → `adr_033_offline_license_mechanism.md`。`adr_001`（provider 专有 usage 字段作为 usage extras，参考仓库既有）、`adr_007`、`adr_009`、`adr_010`、`adr_022`（G3 先以事务级驱动测量，修订 `adr_007` §6 G3 与 §7，计划 D2）、`adr_034`（SAML 验签改走纯 Rust，取代 `adr_009`）没有对应的设计编号。其余设计编号尚无文件，按路线图"ADR 归属"表在所属阶段写入，届时在本段补充对应。
 
 | ADR | 决定 |
@@ -8826,7 +8836,7 @@ P11 已写入的正式 ADR（2026-12-02 补写）：`adr_043`（单一加密 pro
 | POST | `/key/bulk_update` | `P/management_endpoints/key_management_endpoints.py` |  | 已验收（用例 `http_identity::admin_keys::bulk_update_applies_each_item_alone_and_a_retry_cannot_apply_twice`） |
 | POST | `/key/delete` | `P/management_endpoints/key_management_endpoints.py` |  | 已验收（用例 `http_identity::admin_keys::rotate_claim_revoke_block_unblock_flow`；新路径 `POST`） |
 | POST | `/key/generate` | `P/management_endpoints/key_management_endpoints.py` |  | 已验收（用例 `http_identity::admin_keys::create_requires_idempotency_key_and_returns_the_secret_exactly_once`、`http_identity::admin_routing_subscriptions::an_agent_key_needs_the_agent_and_its_owner_to_match_the_keys_organization`，用例在未合入分支 feature/routing-subscriptions，合入后生效；新路径 `POST`） |
-| POST | `/key/health` | `P/management_endpoints/key_management_endpoints.py` |  | 未开始 |
+| POST | `/key/health` | `P/management_endpoints/key_management_endpoints.py` |  | 其他阶段（P8：key 的 guardrail 与 logging callback 健康检查）；g26 fixture 把该行的方法写作 GET，与本表 POST 不一致，待 P12 `xtask parity` 对账时统一 |
 | GET | `/key/info` | `P/management_endpoints/key_management_endpoints.py` |  | 已验收（用例 `http_identity::admin_keys::opting_a_key_out_of_global_guardrails_needs_an_organization_admin`，用例在未合入分支 feature/p6-p8-residuals，合入后生效；新路径 `GET`） |
 | GET | `/key/list` | `P/management_endpoints/key_management_endpoints.py` |  | 已验收（用例 `http_identity::admin_legacy_management_routes::key_list_alias_search_and_info_show_each_caller_only_its_visible_keys`） |
 | POST | `/key/regenerate` | `P/management_endpoints/key_management_endpoints.py` | ENT | 已验收（用例 `http_identity::admin_legacy_management_routes::key_rotation_and_update_answer_alike_for_community_lapsed_and_licensed_gateways`） |
@@ -9310,11 +9320,11 @@ P11 已写入的正式 ADR（2026-12-02 补写）：`adr_043`（单一加密 pro
 | 方法 | 旧路径 | 来源 | 企业 | 状态 |
 |---|---|---|---|---|
 | GET | `/` | `P/proxy_server.py` |  | 已验收（用例 `console::serving::root_swagger_redoc_redirects_and_next_prefixes_are_404`） |
-| MOUNT | `/_next` | `P/proxy_server.py` |  | 未开始 |
+| MOUNT | `/_next` | `P/proxy_server.py` |  | 不适用（P10 Task 35，用例 `console::serving::root_swagger_redoc_redirects_and_next_prefixes_are_404`；Next.js 构建产物前缀，控制台是 Vite 构建，资源在 `/ui/assets`） |
 | GET | `/get_favicon` | `P/proxy_server.py` |  | 已验收（用例 `http_identity::admin_settings::logo_upload_limits_types_and_public_headers`） |
 | GET | `/get_image` | `P/proxy_server.py` |  | 已验收（用例 `http_identity::admin_settings::logo_upload_limits_types_and_public_headers`） |
 | GET | `/get_logo_url` | `P/proxy_server.py` |  | 已验收（用例 `http_identity::admin_settings::logo_upload_limits_types_and_public_headers`） |
-| MOUNT | `/litellm-asset-prefix/_next` | `P/proxy_server.py` |  | 未开始 |
+| MOUNT | `/litellm-asset-prefix/_next` | `P/proxy_server.py` |  | 不适用（P10 Task 35，用例 `console::serving::root_swagger_redoc_redirects_and_next_prefixes_are_404`；Next.js 构建产物前缀） |
 | MOUNT | `/swagger` | `P/proxy_server.py` |  | 已验收（用例 `console::serving::root_swagger_redoc_redirects_and_next_prefixes_are_404`） |
 | MOUNT | `/ui` | `P/proxy_server.py` |  | 已验收（用例 `console::serving::index_is_no_cache_with_etag_and_304_and_assets_are_immutable`） |
 
