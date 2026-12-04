@@ -2,6 +2,7 @@ import asyncio
 import json
 from collections.abc import Mapping, Sequence
 from copy import deepcopy
+from itertools import groupby
 from types import MappingProxyType
 from typing import Final, Literal, cast
 
@@ -7758,22 +7759,82 @@ def _call_turn(*call_ids: str | None, content: str | None = None) -> dict[str, o
     }
 
 
+_STALE_OUTPUT: Final = {"role": "tool", "tool_call_id": "stale", "content": "output of stale"}
+
+
 @pytest.mark.parametrize(
-    ("later_turn", "kept"),
+    ("between", "later_turn", "kept"),
     (
-        pytest.param(_call_turn("a"), False, id="repeats_an_earlier_call"),
-        pytest.param(_call_turn("a", "b"), True, id="adds_a_new_call"),
-        pytest.param(_call_turn("a", content="Checking again."), True, id="carries_text"),
-        pytest.param(_call_turn(None), True, id="call_without_an_id"),
+        pytest.param((_STALE_OUTPUT,), _call_turn("a"), False, id="repeats_a_call_still_waiting_for_its_output"),
+        pytest.param((), _call_turn("a"), False, id="repeats_the_call_right_before_it"),
+        pytest.param((_STALE_OUTPUT,), _call_turn("a", "b"), True, id="adds_a_new_call"),
+        pytest.param((_STALE_OUTPUT,), _call_turn("a", content="Checking again."), True, id="carries_text"),
+        pytest.param((_STALE_OUTPUT,), _call_turn(None), True, id="call_without_an_id"),
+        pytest.param(
+            ({"role": "tool", "tool_call_id": "a", "content": "output of a"},),
+            _call_turn("a"),
+            True,
+            id="repeats_a_call_already_answered",
+        ),
+        pytest.param(
+            ({"role": "user", "content": "also check hidden files"},),
+            _call_turn("a"),
+            True,
+            id="repeats_a_call_after_a_user_turn",
+        ),
     ),
 )
-def test_only_an_assistant_turn_that_repeats_earlier_tool_calls_and_nothing_else_is_dropped(
-    later_turn: dict[str, object], kept: bool
+def test_only_an_assistant_turn_that_repeats_tool_calls_still_waiting_for_their_output_is_dropped(
+    between: tuple[dict[str, object], ...], later_turn: dict[str, object], kept: bool
 ) -> None:
     history: Final = (
         {"role": "user", "content": "list the files"},
         _call_turn("a", None),
-        {"role": "tool", "tool_call_id": "a", "content": "output of a"},
+        *between,
         later_turn,
+        {"role": "tool", "tool_call_id": "a", "content": "output of a"},
     )
-    assert without_repeated_tool_call_turns(history) == (history if kept else history[:-1])
+    expected: Final = history if kept else (*history[:-2], history[-1])
+    assert without_repeated_tool_call_turns(history) == expected
+
+
+def test_a_tool_output_resent_after_its_answer_reaches_the_model_as_one_result_per_call() -> None:
+    async def session_lookup(previous_response_id: str) -> ChatCompletionSession:
+        return ChatCompletionSession(
+            messages=[
+                {"role": "user", "content": "list the files"},
+                _STORED_SHELL_TURN,
+                _stored_tool_output("a", "output of a"),
+            ],
+            litellm_session_id=None,
+        )
+
+    input_items: Final = cast(ResponseInputParam, [_shell_output("a")])
+    TOOL_CALLS_CACHE.set_cache(key="a", value=_STORED_SHELL_CALL)
+    try:
+        chat_request: Final = (
+            LiteLLMCompletionResponsesConfig.transform_responses_api_request_to_chat_completion_request(
+                model="anthropic/claude-opus-5-5",
+                input=input_items,
+                responses_api_request={"previous_response_id": "resp_stored", "tools": [_SHELL_TOOL]},
+                custom_llm_provider="anthropic",
+            )
+        )
+        request: Final = asyncio.run(
+            LiteLLMCompletionResponsesConfig.async_responses_api_session_handler(
+                previous_response_id="resp_stored",
+                litellm_completion_request=chat_request,
+                instructions=None,
+                session_lookup=session_lookup,
+                request_input=input_items,
+            )
+        )
+    finally:
+        TOOL_CALLS_CACHE.delete_cache(key="a")
+    tool_runs: Final = [
+        [message_field(message, "tool_call_id") for message in run]
+        for is_tool_run, run in groupby(request["messages"], key=lambda message: message_field(message, "role") == "tool")
+        if is_tool_run
+    ]
+    assert tool_runs
+    assert all(len(set(run)) == len(run) for run in tool_runs)

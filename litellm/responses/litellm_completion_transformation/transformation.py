@@ -669,27 +669,46 @@ def _call_ids_at_turn(indexed_message: tuple[int, object]) -> tuple[tuple[str | 
     return tuple((_str_field(call, "id"), index) for call in _assistant_tool_calls(message))
 
 
-def _only_repeats_calls_made_before(
-    message: object, turn: int, first_turn_by_call_id: Mapping[str | None, int]
-) -> bool:
-    call_ids: Final = tuple(_str_field(call, "id") for call in _assistant_tool_calls(message))
-    return (
-        bool(call_ids)
-        and not message_field(message, "content")
-        and None not in call_ids
-        and all(first_turn_by_call_id[call_id] < turn for call_id in call_ids)
-    )
+def _output_call_ids_at_turn(indexed_message: tuple[int, object]) -> tuple[tuple[str | None, int], ...]:
+    index, message = indexed_message
+    call_id: Final = _tool_output_call_id(message)
+    return ((call_id, index),) if call_id else ()
+
+
+def _latest_turn_outside_tool_runs(latest: int, indexed_message: tuple[int, object]) -> int:
+    index, message = indexed_message
+    return latest if message_field(message, "role") in ("assistant", "tool") else index
+
+
+def _first_turn_by_call_id(call_ids_at_turns: Iterable[tuple[str | None, int]]) -> Mapping[str | None, int]:
+    return MappingProxyType(dict(reversed(tuple(call_ids_at_turns))))
+
+
+@dataclass(frozen=True, slots=True)
+class _ToolCallTurns:
+    first_call: Mapping[str | None, int]
+    first_output: Mapping[str | None, int]
+    latest_turn_outside_tool_runs: tuple[int, ...]
+
+    def only_repeats_open_calls(self, message: object, turn: int) -> bool:
+        call_ids: Final = tuple(_str_field(call, "id") for call in _assistant_tool_calls(message))
+        return (
+            bool(call_ids)
+            and not message_field(message, "content")
+            and None not in call_ids
+            and all(self.first_call[call_id] < turn <= self.first_output.get(call_id, turn) for call_id in call_ids)
+            and self.latest_turn_outside_tool_runs[turn] < min(self.first_call[call_id] for call_id in call_ids)
+        )
 
 
 def without_repeated_tool_call_turns(messages: Sequence[_MessageT]) -> tuple[_MessageT, ...]:
-    first_turn_by_call_id: Final = MappingProxyType(
-        dict(reversed(tuple(chain.from_iterable(map(_call_ids_at_turn, enumerate(messages))))))
+    indexed: Final = tuple(enumerate(messages))
+    turns: Final = _ToolCallTurns(
+        first_call=_first_turn_by_call_id(chain.from_iterable(map(_call_ids_at_turn, indexed))),
+        first_output=_first_turn_by_call_id(chain.from_iterable(map(_output_call_ids_at_turn, indexed))),
+        latest_turn_outside_tool_runs=tuple(accumulate(indexed, _latest_turn_outside_tool_runs, initial=-1)),
     )
-    return tuple(
-        message
-        for turn, message in enumerate(messages)
-        if not _only_repeats_calls_made_before(message, turn, first_turn_by_call_id)
-    )
+    return tuple(message for turn, message in indexed if not turns.only_repeats_open_calls(message, turn))
 
 
 def _tool_output_as_user_turn(tool_message: object) -> ChatCompletionUserMessage:
