@@ -2055,6 +2055,21 @@ def _count_file_tokens(
     )
 
 
+def count_file_tokens(
+    model: str,
+    file_value: Mapping[str, object],
+    custom_tokenizer: SelectTokenizerResponse | None = None,
+    use_default_image_token_count: bool = False,
+) -> int:
+    """`token_counter`'s count for a chat `file` block whose `file` is `file_value`, without the message around it."""
+    return _count_file_tokens(
+        file_value,
+        _get_count_function(model, custom_tokenizer),
+        use_default_image_token_count,
+        pdf_page_pricing(model),
+    )
+
+
 _ANTHROPIC_SERVER_TOOL_FIELDS: Final = MappingProxyType(
     {
         "server_tool_use": ("name", "input"),

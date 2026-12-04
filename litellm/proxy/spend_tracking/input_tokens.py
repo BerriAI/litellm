@@ -41,6 +41,7 @@ from litellm.litellm_core_utils.deployment_pricing import (
 from litellm.litellm_core_utils.prompt_templates.tpm_media_utils import split_media_for_tpm
 from litellm.litellm_core_utils.token_counter import (
     calculate_img_tokens,
+    count_file_tokens,
     deployment_openai_model,
     is_openai_model,
     pdf_page_pricing,
@@ -476,10 +477,21 @@ def count_input_tokens_for_model(
 
 def _count_responses_input_tokens(model: str, value: object, counting: _Counting) -> int:
     text_tokens: Final = _count_text_tokens(
-        model=model, text=_without_input_images(value), custom_tokenizer=counting.custom_tokenizer
+        model=model, text=_without_media(value), custom_tokenizer=counting.custom_tokenizer
     )
-    images: Final = (part for part in _content_parts(value) if _is_input_image(part))
-    return text_tokens + sum(_input_image_tokens(image, counting) for image in images)
+    parts: Final = tuple(_content_parts(value))
+    image_tokens: Final = sum(_input_image_tokens(part, counting) for part in parts if _is_input_image(part))
+    pdf_tokens: Final = sum(
+        count_file_tokens(
+            model=model,
+            file_value=part,
+            custom_tokenizer=counting.custom_tokenizer,
+            use_default_image_token_count=counting.use_default_image_token_count,
+        )
+        for part in parts
+        if _is_inline_pdf_input_file(part)
+    )
+    return text_tokens + image_tokens + pdf_tokens
 
 
 def _input_image_tokens(part: Mapping[str, object], counting: _Counting) -> int:
@@ -493,22 +505,31 @@ def _input_image_tokens(part: Mapping[str, object], counting: _Counting) -> int:
     return tokens or DEFAULT_IMAGE_TOKEN_COUNT
 
 
-def _without_input_images(value: object) -> object:
+def _without_media(value: object) -> object:
     items: Final = _as_list(value)
-    return tuple(map(_item_without_input_images, items)) if isinstance(value, list) else value
+    return tuple(map(_item_without_media, items)) if isinstance(value, list) else value
 
 
-def _item_without_input_images(item: object) -> object:
+def _item_without_media(item: object) -> object:
     fields: Final = str_keyed(item)
     content: Final = fields.get("content")
     parts: Final = _as_list(content)
     if not isinstance(content, list):
         return item
-    return {**fields, "content": tuple(part for part in parts if not _is_input_image(part))}
+    return {**fields, "content": tuple(part for part in parts if not _is_media(str_keyed(part)))}
 
 
-def _is_input_image(part: object) -> bool:
-    return str_keyed(part).get("type") == "input_image"
+def _is_media(part: Mapping[str, object]) -> bool:
+    return _is_input_image(part) or _is_inline_pdf_input_file(part)
+
+
+def _is_input_image(part: Mapping[str, object]) -> bool:
+    return part.get("type") == "input_image"
+
+
+def _is_inline_pdf_input_file(part: Mapping[str, object]) -> bool:
+    file_data: Final = part.get("file_data")
+    return part.get("type") == "input_file" and isinstance(file_data, str) and file_data.startswith(PDF_DATA_URL_PREFIX)
 
 
 def _count_contents_tokens(

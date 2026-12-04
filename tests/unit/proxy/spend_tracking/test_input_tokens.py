@@ -310,6 +310,31 @@ async def test_a_responses_image_is_counted_and_bounded_at_the_same_count_whatev
     assert small_bound == large_bound
 
 
+def _pdf_upload_bodies(with_pdf: bool) -> tuple[dict[str, object], dict[str, object]]:
+    pdf: Final = f"data:application/pdf;base64,{_one_page_pdf_base64()}"
+    responses_file: Final = ({"type": "input_file", "filename": "report.pdf", "file_data": pdf},) if with_pdf else ()
+    chat_file: Final = ({"type": "file", "file": {"filename": "report.pdf", "file_data": pdf}},) if with_pdf else ()
+    responses: Final = {"input": [{"role": "user", "content": [{"type": "input_text", "text": "Sum."}, *responses_file]}]}
+    chat: Final = {"messages": [{"role": "user", "content": [{"type": "text", "text": "Sum."}, *chat_file]}]}
+    return responses, chat
+
+
+@pytest.mark.parametrize("model", [CL100K_MODEL, "claude-sonnet-5-5"])
+@pytest.mark.asyncio
+async def test_a_responses_pdf_upload_adds_what_the_same_pdf_adds_to_a_chat_completion(model: str) -> None:
+    responses_with, chat_with = _pdf_upload_bodies(with_pdf=True)
+    responses_without, chat_without = _pdf_upload_bodies(with_pdf=False)
+
+    async def added_by_pdf(with_pdf: dict[str, object], without_pdf: dict[str, object]) -> tuple[int, int]:
+        counted: Final = await count_input_tokens(request_body=with_pdf, raw_body=None, models=(model,))
+        counted_without: Final = await count_input_tokens(request_body=without_pdf, raw_body=None, models=(model,))
+        bound: Final = await count_input_token_bounds(with_pdf, (model,))
+        bound_without: Final = await count_input_token_bounds(without_pdf, (model,))
+        return counted[model] - counted_without[model], bound[model] - bound_without[model]
+
+    assert await added_by_pdf(responses_with, responses_without) == await added_by_pdf(chat_with, chat_without)
+
+
 def _compaction_item_carrying(extra_block_fields: dict[str, str]) -> dict[str, str]:
     return {
         "type": "compaction",
