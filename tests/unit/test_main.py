@@ -14062,6 +14062,36 @@ def test_drop_params_drops_gemini_slices_sent_to_another_provider(
     )
 
 
+@pytest.mark.parametrize("drop_params", [True, False])
+def test_drop_params_drops_video_url_slices_sent_to_another_provider(
+    respx_mock: respx.MockRouter, drop_params: bool
+) -> None:
+    api_base: Final = "http://localhost:12363/v1"
+    _mock_pdf_chat_route(respx_mock, api_base)
+    video_url: Final = {"url": "https://example.com/clip.mp4"}
+    video_slice: Final = {"start_offset": "35s", "end_offset": "59s", "content_layers": ["FRAMES"]}
+
+    litellm.completion(
+        model="openai/qa-video-model",
+        messages=[
+            {
+                "role": "user",
+                "content": [
+                    _SUMMARIZE_TEXT_PART,
+                    {"type": "video_url", "video_url": {**video_url, "video_metadata": video_slice}},
+                ],
+            }
+        ],
+        api_base=api_base,
+        api_key="fake_openai_api_key",
+        drop_params=drop_params,
+    )
+
+    assert _sent_messages(respx_mock)[0]["content"][1]["video_url"] == (
+        video_url if drop_params else {**video_url, "video_metadata": video_slice}
+    )
+
+
 def test_drop_params_keeps_gemini_slices_sent_to_another_litellm_proxy(respx_mock: respx.MockRouter) -> None:
     api_base: Final = "http://localhost:12362"
     _mock_pdf_chat_route(respx_mock, api_base)
