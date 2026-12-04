@@ -84,6 +84,8 @@ pub(super) struct AdminRig {
     pub(super) webhook: litellm_test_suite::fake_destination::FakeDestination,
     /// The sandbox runner behind the sample instance routes; an instance listed here is live.
     pub(super) sandbox_runner: super::admin_mcp_stdio::FakeRunner,
+    /// The sealer and credential rows behind the sample JWT signer servers' signing-key routes.
+    pub(super) signing: crate::http_mcp::admin_servers::SampleSigning,
     /// The remote catalog servers of the sample rig; they live as long as the rig.
     _remote: Option<super::admin_collab_remote::Remote>,
 }
@@ -718,6 +720,10 @@ impl AdminRig {
             admin_auth.clone(),
         )
         .await;
+        let signing = crate::http_mcp::admin_servers::SampleSigning::new(
+            &base,
+            litellm_ports::secrets::KekId(super::admin_models::KEK.to_owned()),
+        );
         let sandbox_runner = super::admin_mcp_stdio::FakeRunner::default();
         let app = admin_router(state)
             .merge(workflow_routes)
@@ -775,6 +781,7 @@ impl AdminRig {
                 &base,
                 admin_auth.clone(),
                 public_edge.clone(),
+                &signing,
             ))
             .merge(crate::http_mcp::admin_catalog::routes(
                 &base,
@@ -846,6 +853,7 @@ impl AdminRig {
             oauth,
             webhook,
             sandbox_runner,
+            signing,
             _remote: remote,
         }
     }

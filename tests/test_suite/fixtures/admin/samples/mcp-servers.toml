@@ -162,25 +162,8 @@ audit_rows = 1
 
 # A gateway-wide JWT signer server rotates its signing key in two phases (design §8.10.9 E-JWT-4):
 # the next key is published first, then promoted, which retires the old key for the overlap. The
-# two RSA keys are made by the rig for the run.
-[[step]]
-method = "POST"
-path = "/admin/v1/credentials"
-caller = "platform"
-body = { name = "mcpsrv-signing-a", kind = "oauth_private_key", payload = { private_key_pem = "${signing_key_pem_a}", key_id = "samples-signing-a" } }
-status = 201
-audit_rows = 1
-capture = { mcpsrv_signing_a = "id" }
-
-[[step]]
-method = "POST"
-path = "/admin/v1/credentials"
-caller = "platform"
-body = { name = "mcpsrv-signing-b", kind = "oauth_private_key", payload = { private_key_pem = "${signing_key_pem_b}", key_id = "samples-signing-b" } }
-status = 201
-audit_rows = 1
-capture = { mcpsrv_signing_b = "id" }
-
+# two RSA keys (`mcpsrv_signing_a`, `mcpsrv_signing_b`) are stored by the rig: no management route
+# makes an `oauth_private_key` credential.
 [[step]]
 method = "POST"
 path = "/admin/v1/mcp-servers"
