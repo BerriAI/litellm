@@ -382,6 +382,13 @@ def _db_url_with_token(token: str, query: str = "") -> str:
     return f"postgresql://u:{urllib.parse.quote(token, safe='')}@pg.postgres.database.azure.com:5432/litellm_db{query}"
 
 
+def _entra_minted_db_url(token: str, query: str = "") -> str:
+    return (
+        f"postgresql://litellm%40contoso.onmicrosoft.com:{urllib.parse.quote(token, safe='')}"
+        f"@pg.postgres.database.azure.com:5432/litellm_db{query}"
+    )
+
+
 def _record_db_url_at_connect(wrapper: PrismaWrapper) -> list[str | None]:
     seen: Final[list[str | None]] = []
 
@@ -416,10 +423,9 @@ async def test_respawned_worker_connects_with_a_fresh_token_instead_of_the_inher
 
     await wrapper.connect()
 
-    assert len(seen) == 1, seen
-    assert urllib.parse.quote(new_token, safe="") in seen[0], f"connected with {seen[0]}, not the new token"
-    query: Final = urllib.parse.parse_qs(urllib.parse.urlsplit(seen[0]).query)
-    assert query == {"connection_limit": ["10"]}, f"the inherited URL's params were lost: {seen[0]}"
+    assert seen == [_entra_minted_db_url(new_token, "?connection_limit=10")], (
+        f"connected with {seen}, not a fresh token carrying the inherited URL's params"
+    )
 
 
 @pytest.mark.asyncio
@@ -494,7 +500,10 @@ async def test_refresh_loop_still_replaces_the_main_engine_after_a_second_client
     with patch("asyncio.sleep", _record_sleep_then_stop):
         await main._token_refresh_loop()
 
-    assert sleeps[0] == PrismaWrapper.TOKEN_REFRESH_MIN_SLEEP_SECONDS, sleeps
+    assert sleeps == [
+        PrismaWrapper.TOKEN_REFRESH_MIN_SLEEP_SECONDS,
+        3600 - PrismaWrapper.TOKEN_REFRESH_BUFFER_SECONDS,
+    ], f"expected a short retry and then a sleep off the new token, slept {sleeps}"
     assert main._original_prisma is mock_prisma_binary.Prisma.return_value, "the main engine kept its expired token"
 
 
@@ -545,7 +554,10 @@ async def test_a_refreshed_engine_schedules_its_next_refresh_off_its_new_token(
 
     await wrapper._safe_refresh_token()
 
-    assert wrapper._calculate_seconds_until_refresh() == 3600 - PrismaWrapper.TOKEN_REFRESH_BUFFER_SECONDS
+    next_refresh: Final = wrapper._calculate_seconds_until_refresh()
+    assert next_refresh == 3600 - PrismaWrapper.TOKEN_REFRESH_BUFFER_SECONDS, (
+        f"next refresh in {next_refresh}s, scheduled off the replaced engine's token"
+    )
 
 
 @pytest.mark.asyncio
@@ -563,7 +575,10 @@ async def test_a_recreated_engine_schedules_its_next_refresh_off_the_url_it_reco
 
     await wrapper.recreate_prisma_client(fresh_url)
 
-    assert wrapper._calculate_seconds_until_refresh() == 3600 - PrismaWrapper.TOKEN_REFRESH_BUFFER_SECONDS
+    next_refresh: Final = wrapper._calculate_seconds_until_refresh()
+    assert next_refresh == 3600 - PrismaWrapper.TOKEN_REFRESH_BUFFER_SECONDS, (
+        f"next refresh in {next_refresh}s, scheduled off the replaced engine's token"
+    )
 
 
 @pytest.mark.asyncio
@@ -591,8 +606,7 @@ async def test_connect_mints_a_new_token_when_the_inherited_one_is_about_to_expi
 
     await wrapper.connect()
 
-    assert len(seen) == 1, seen
-    assert urllib.parse.quote(new_token, safe="") in seen[0], f"connected with {seen[0]}, not the new token"
+    assert seen == [_entra_minted_db_url(new_token)], f"connected with {seen}, not the fresh token"
 
 
 @pytest.mark.asyncio
