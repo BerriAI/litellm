@@ -1261,6 +1261,48 @@ async def test_jev_budget_uses_effective_headers_and_every_deployment(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(("mode", "sends_system"), [("omit", False), ("include", True)])
+async def test_jev_budget_measures_only_the_system_prompt_the_mode_sends(
+    mode: str, sends_system: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    monkeypatch.setitem(litellm.model_cost, "typesafe/jev-latest", deepcopy(litellm.model_cost["typesafe/jev-latest"]))
+    router: Final = litellm.Router(
+        model_list=[
+            {
+                "model_name": "budget-model",
+                "litellm_params": {"model": "typesafe/jev-latest", "api_key": "test", "api_base": "https://budget.test"},
+                "model_info": {"max_input_tokens": 1024},
+            }
+        ],
+        num_retries=0,
+    )
+    classifier: Final = ComplexityRouter(
+        "bounded-classifier",
+        router,
+        {
+            "classifier_type": "oss_classifier",
+            "opensource_classifier_config": {"deployment_name": "budget-model"},
+            "classifier_caller_system_prompt": mode,
+            "tiers": {"SIMPLE": "cheap"},
+        },
+        derive_savings_baseline=False,
+    )
+    harness_system_prompt: Final = "HARNESS_SYSTEM_PROMPT " + "word001 word002 word003 " * 2000
+    with respx.mock(assert_all_called=True) as upstream:
+        route: Final = upstream.route(method="POST").respond(json={"answers": {"tier": _answer().model_dump()}})
+        outcome: Final = await classifier.aclassify("ok, go ahead", harness_system_prompt)
+    assert outcome.cause == "jev_classifier"
+    telemetry: Final = outcome.classifier_input_telemetry
+    assert telemetry is not None
+    assert telemetry["classifier_input_truncated"] is sends_system
+    assert telemetry["classifier_input_budget_status"] == ("truncated" if sends_system else "within_budget")
+    sent: Final = JevSystemOneRequest.model_validate_json(route.calls[0].request.content)
+    assert "ok, go ahead" in sent.state
+    assert ("word001" in sent.state) is sends_system
+
+
+@pytest.mark.asyncio
 async def test_jev_budget_keeps_known_limits_when_drop_params_drops_a_bad_header(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

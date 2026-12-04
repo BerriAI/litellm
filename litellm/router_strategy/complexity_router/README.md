@@ -724,7 +724,8 @@ client-identity field and retains that generic behavior, so use the real client 
 
 Set `omit` when the router fronts other coding agents or harnesses whose system prompt is a per-session constant,
 since quoting the same instructions on every request tells the classifier nothing about the request itself. Set
-`include` to quote system text for every client, Claude Code included
+`include` to quote system text for every client, Claude Code included. Only `include` also quotes the top-level
+`system` of a `/v1/messages` request, which is where Claude Code sends its system prompt
 
 ```yaml
 classifier_type: llm

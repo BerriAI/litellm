@@ -577,6 +577,30 @@ def _estimated_conversation_tokens(messages: Sequence[Mapping[str, object]] | No
     return sum(sum(_conversation_text_lengths(message.get("content"))) // 4 for message in messages or ())
 
 
+class _MessagesApiSystemBody(BaseModel, frozen=True):
+    system: object = None
+
+
+class _MessagesApiProxyRequest(BaseModel, frozen=True):
+    body: _MessagesApiSystemBody | None = None
+
+
+class _MessagesApiSystemCarrier(BaseModel, frozen=True):
+    system: object = None
+    proxy_server_request: _MessagesApiProxyRequest | None = None
+
+
+def _top_level_system_prompt(request_kwargs: Mapping[str, object] | None) -> str | None:
+    if request_kwargs is None:
+        return None
+    try:
+        carrier: Final = _MessagesApiSystemCarrier.model_validate(request_kwargs)
+    except ValidationError:
+        return None
+    body: Final = carrier.proxy_server_request.body if carrier.proxy_server_request else None
+    return _message_text(carrier.system or (body.system if body else None)) or None
+
+
 def _inline_image_part(part: Mapping[str, object]) -> ChatCompletionImageObject | None:
     """One image content part safe to hand the classifier, or None.
 
@@ -2408,7 +2432,11 @@ class ComplexityRouter(CustomLogger):
             )
 
         budgeted: Final = await offload_token_count(fit_jev_request)(
-            build_request, prompt, system_prompt, jev_input_targets(self.ctx, config), _truncate
+            build_request,
+            prompt,
+            self._classifier_caller_constraints(system_prompt, request_kwargs),
+            jev_input_targets(self.ctx, config),
+            _truncate,
         )
         request: Final = budgeted.request
         if request is None:
@@ -2664,7 +2692,10 @@ class ComplexityRouter(CustomLogger):
     ) -> str | None:
         match self.config.classifier_caller_system_prompt:
             case "include":
-                return system_prompt
+                return (
+                    "\n\n".join(text for text in (_top_level_system_prompt(request_kwargs), system_prompt) if text)
+                    or None
+                )
             case "omit":
                 return None
             case "auto":
@@ -2678,7 +2709,7 @@ class ComplexityRouter(CustomLogger):
     def _classifier_context_payload(
         self,
         prompt: str,
-        system_prompt: str | None,
+        caller_constraints: str | None,
         request_kwargs: Mapping[str, object] | None,
         messages: Sequence[Mapping[str, object]] | None,
         *,
@@ -2708,7 +2739,7 @@ class ComplexityRouter(CustomLogger):
         )
         return self._build_classifier_user_payload(
             prompt="The delegated task in the following agent_message." if encrypted_task else prompt,
-            system_prompt=self._classifier_caller_constraints(system_prompt, request_kwargs),
+            system_prompt=caller_constraints,
             prior_turns=prior_turns,
             messages=messages,
             has_prior_conversation=has_prior_conversation,
@@ -2744,7 +2775,11 @@ class ComplexityRouter(CustomLogger):
         marker_pairs: Final = self._reminder_markers_for_request(request_kwargs or {})
         encrypted_task: Final = _encrypted_classifier_task(request_kwargs, marker_pairs)
         user_payload: Final = self._classifier_context_payload(
-            prompt, system_prompt, request_kwargs, messages, encrypted_task=encrypted_task is not None
+            prompt,
+            self._classifier_caller_constraints(system_prompt, request_kwargs),
+            request_kwargs,
+            messages,
+            encrypted_task=encrypted_task is not None,
         )
 
         image_parts: Final = self._classifier_image_parts(messages)

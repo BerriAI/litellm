@@ -1468,7 +1468,9 @@ class ComplexityRouterConfig(LiteLLMBaseModel):
             "tool catalogs rather than the task, and includes it for every other client. 'omit' never "
             "sends it, which suits any coding agent or harness whose system prompt is a per-session "
             "constant that says nothing about the request being routed. 'include' always sends it, "
-            "Claude Code included. The routed completion receives the original system prompt in every "
+            "Claude Code included, and is the only mode that also sends the top-level system of a "
+            "/v1/messages request. "
+            "The routed completion receives the original system prompt in every "
             "mode. Applies to LLM and JEV classification."
         ),
     )
