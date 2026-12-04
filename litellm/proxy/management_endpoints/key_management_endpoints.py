@@ -781,6 +781,11 @@ def _is_allowed_to_make_key_request(
 
     Relevant issue: https://github.com/BerriAI/litellm/issues/7336
     """
+    from litellm.proxy.auth.mcp_rbac import is_scoped_mcp_role
+
+    if is_scoped_mcp_role(user_api_key_dict.user_role):
+        return False
+
     ## BASE CASE - PROXY ADMIN
     if user_api_key_dict.user_role is not None and user_api_key_dict.user_role == LitellmUserRoles.PROXY_ADMIN.value:
         return True

@@ -14,6 +14,10 @@ interface OrganizationMembership {
 export const old_admin_roles = ["Admin", "Admin Viewer"];
 export const v2_admin_role_names = ["proxy_admin", "proxy_admin_viewer", "org_admin"];
 export const all_admin_roles = [...old_admin_roles, ...v2_admin_role_names];
+export const mcp_scoped_roles = ["mcp_admin", "mcp_operator", "mcp_security_reviewer", "mcp_auditor"];
+
+export const isMcpScopedRole = (role: string | null | undefined): boolean =>
+  role != null && mcp_scoped_roles.includes(role);
 
 export const internalUserRoles = ["Internal User", "Internal Viewer", "internal_user", "internal_user_viewer"];
 export const rolesWithWriteAccess = ["Internal User", "Admin", "proxy_admin"];

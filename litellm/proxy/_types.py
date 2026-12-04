@@ -1827,7 +1827,12 @@ class NewUserResponse(GenerateKeyResponse):
             LitellmUserRoles.PROXY_ADMIN_VIEW_ONLY,
             LitellmUserRoles.INTERNAL_USER,
             LitellmUserRoles.INTERNAL_USER_VIEW_ONLY,
+            LitellmUserRoles.MCP_ADMIN,
+            LitellmUserRoles.MCP_OPERATOR,
+            LitellmUserRoles.MCP_SECURITY_REVIEWER,
+            LitellmUserRoles.MCP_AUDITOR,
         ]
+        | str
         | None
     ) = None
     teams: list | None = None
@@ -2646,6 +2651,10 @@ class ConfigGeneralSettings(LiteLLMPydanticObjectBase):
     ldap_sync: LDAPSyncSettings | None = Field(
         None,
         description="Periodically synchronize LDAP groups to teams and existing users' memberships. Requires Redis.",
+    )
+    mcp_rbac: Mapping[str, object] | None = Field(
+        None,
+        description="Configuration for capability-based MCP RBAC, custom roles, strict audit mode, and delegated destination allowlists.",
     )
 
     access_group_rules: tuple[AccessGroupRule, ...] | None = None

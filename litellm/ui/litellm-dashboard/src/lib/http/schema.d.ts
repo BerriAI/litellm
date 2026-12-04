@@ -31329,7 +31329,7 @@ export interface components {
             /** User Id */
             user_id?: string | null;
             /** User Role */
-            user_role?: ("proxy_admin" | "proxy_admin_viewer" | "internal_user" | "internal_user_viewer") | null;
+            user_role?: ("proxy_admin" | "proxy_admin_viewer" | "internal_user" | "internal_user_viewer" | "mcp_admin" | "mcp_operator" | "mcp_security_reviewer" | "mcp_auditor") | string | null;
         };
         /** BulkNewUserMeta */
         BulkNewUserMeta: {
@@ -33643,6 +33643,13 @@ export interface components {
              * @description When true, a gateway-managed OAuth2 MCP server whose authorization server advertises Client ID Metadata Document support identifies itself with the gateway's public metadata document URL even when that authorization server also offers dynamic client registration. Requires a public HTTPS PROXY_BASE_URL the authorization server can fetch. Default false: dynamic client registration is used whenever the authorization server offers it, and the metadata document only when it does not.
              */
             mcp_prefer_client_id_metadata_document?: boolean | null;
+            /**
+             * Mcp Rbac
+             * @description Configuration for capability-based MCP RBAC, custom roles, strict audit mode, and delegated destination allowlists.
+             */
+            mcp_rbac?: {
+                [key: string]: unknown;
+            } | null;
             /**
              * Mcp Require Explicit Server Scope
              * @description Require aggregate MCP requests to include x-mcp-servers unless a toolset or gateway OAuth session already scopes the server. Off by default.
@@ -41502,7 +41509,7 @@ export interface components {
          *     CUSTOMER: External users -> these are customers
          * @enum {string}
          */
-        LitellmUserRoles: "proxy_admin" | "proxy_admin_viewer" | "org_admin" | "internal_user" | "internal_user_viewer" | "team" | "customer";
+        LitellmUserRoles: "proxy_admin" | "proxy_admin_viewer" | "org_admin" | "internal_user" | "internal_user_viewer" | "team" | "customer" | "mcp_admin" | "mcp_operator" | "mcp_security_reviewer" | "mcp_auditor";
         /** LocalEnvironment */
         LocalEnvironment: {
             /** Skills */
@@ -43909,7 +43916,7 @@ export interface components {
             /** User Id */
             user_id?: string | null;
             /** User Role */
-            user_role?: ("proxy_admin" | "proxy_admin_viewer" | "internal_user" | "internal_user_viewer") | null;
+            user_role?: ("proxy_admin" | "proxy_admin_viewer" | "internal_user" | "internal_user_viewer" | "mcp_admin" | "mcp_operator" | "mcp_security_reviewer" | "mcp_auditor") | string | null;
         };
         /** NewUserRequestTeam */
         NewUserRequestTeam: {
@@ -55156,7 +55163,7 @@ export interface components {
             /** User Id */
             user_id?: string | null;
             /** User Role */
-            user_role?: ("proxy_admin" | "proxy_admin_viewer" | "internal_user" | "internal_user_viewer") | null;
+            user_role?: ("proxy_admin" | "proxy_admin_viewer" | "internal_user" | "internal_user_viewer" | "mcp_admin" | "mcp_operator" | "mcp_security_reviewer" | "mcp_auditor") | string | null;
         };
         /** UpdateUserRequestNoUserIDorEmail */
         UpdateUserRequestNoUserIDorEmail: {
@@ -55262,7 +55269,7 @@ export interface components {
             /** User Id */
             user_id?: string | null;
             /** User Role */
-            user_role?: ("proxy_admin" | "proxy_admin_viewer" | "internal_user" | "internal_user_viewer") | null;
+            user_role?: ("proxy_admin" | "proxy_admin_viewer" | "internal_user" | "internal_user_viewer" | "mcp_admin" | "mcp_operator" | "mcp_security_reviewer" | "mcp_auditor") | string | null;
         };
         /** UploadPluginRequest */
         UploadPluginRequest: {
@@ -55804,7 +55811,8 @@ export interface components {
             user_model_max_budget?: {
                 [key: string]: unknown;
             } | null;
-            user_role?: components["schemas"]["LitellmUserRoles"] | null;
+            /** User Role */
+            user_role?: components["schemas"]["LitellmUserRoles"] | string | null;
             /** User Rpm Limit */
             user_rpm_limit?: number | null;
             /** User Spend */

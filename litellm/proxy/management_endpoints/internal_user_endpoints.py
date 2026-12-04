@@ -567,6 +567,39 @@ def enforce_user_semantic_cache_admin(caller: UserAPIKeyAuth, requested: object,
     validate_semantic_cache_metadata(requested, stored)
 
 
+def _validate_new_user_scoped_mcp_role(
+    data: NewUserRequest,
+    user_api_key_dict: UserAPIKeyAuth | object,
+) -> None:
+    if data.user_role is None:
+        return
+    from litellm.proxy.auth.mcp_rbac import LEGACY_BUILTIN_ROLES, is_valid_assignable_mcp_role
+
+    role_str: Final = (
+        data.user_role.value if isinstance(data.user_role, LitellmUserRoles) else str(data.user_role)
+    )
+    if role_str in LEGACY_BUILTIN_ROLES:
+        return
+    if not is_valid_assignable_mcp_role(role_str):
+        raise HTTPException(
+            status_code=400,
+            detail=f"Invalid or disabled user_role: {role_str!r}.",
+        )
+    if isinstance(user_api_key_dict, UserAPIKeyAuth) and user_api_key_dict.user_role != LitellmUserRoles.PROXY_ADMIN:
+        raise HTTPException(
+            status_code=403,
+            detail=(
+                f"Only proxy admins can assign scoped MCP roles. "
+                f"Attempted to create user with role: {role_str}. Your role: {user_api_key_dict.user_role}"
+            ),
+        )
+    if data.auto_create_key:
+        raise HTTPException(
+            status_code=400,
+            detail="Scoped MCP management roles cannot be created with auto_create_key=True.",
+        )
+
+
 @router.post(
     "/user/new",
     tags=["Internal User management"],
@@ -667,9 +700,11 @@ async def new_user(
                 detail="License is over limit. Please contact support@berri.ai to upgrade your license.",
             )
 
-        # Only proxy admins can create administrative users
+        # Only proxy admins can create administrative or scoped MCP users
         # Check if user_api_key_dict is actually a UserAPIKeyAuth instance (not a Depends object)
         # This can happen when the function is called directly in tests
+        _validate_new_user_scoped_mcp_role(data, user_api_key_dict)
+
         if (
             data.user_role in [LitellmUserRoles.PROXY_ADMIN, LitellmUserRoles.PROXY_ADMIN_VIEW_ONLY]
             and isinstance(user_api_key_dict, UserAPIKeyAuth)
@@ -826,6 +861,9 @@ async def ui_get_available_role(
                 "description": role.description,
                 "ui_label": role.ui_label,
             }
+    from litellm.proxy.auth.mcp_rbac import get_assignable_mcp_roles
+
+    _data_to_return.update(get_assignable_mcp_roles())
     return _data_to_return
 
 
@@ -1637,8 +1675,18 @@ def _check_user_update_authz(
     existing_user_row: BaseModel | None,
 ) -> None:
     """Authorization checks for /user/update — raises HTTPException on failure."""
-    if user_request.user_role is not None and user_api_key_dict.user_role != LitellmUserRoles.PROXY_ADMIN.value:
-        raise HTTPException(status_code=403, detail="Only proxy admins can modify user roles.")
+    if user_request.user_role is not None:
+        if user_api_key_dict.user_role != LitellmUserRoles.PROXY_ADMIN.value:
+            raise HTTPException(status_code=403, detail="Only proxy admins can modify user roles.")
+        from litellm.proxy.auth.mcp_rbac import LEGACY_BUILTIN_ROLES, is_valid_assignable_mcp_role
+
+        role_str: Final = (
+            user_request.user_role.value
+            if isinstance(user_request.user_role, LitellmUserRoles)
+            else str(user_request.user_role)
+        )
+        if role_str not in LEGACY_BUILTIN_ROLES and not is_valid_assignable_mcp_role(role_str):
+            raise HTTPException(status_code=400, detail=f"Invalid or disabled user_role: {role_str!r}.")
 
     if existing_user_row is not None:
         typed_row: Final = LiteLLM_UserTable.model_validate(existing_user_row.model_dump(exclude_none=True))

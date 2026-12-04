@@ -2498,6 +2498,15 @@ async def _impersonate_or_raise(
     route: str,
     actor_is_master_key: bool = False,
 ) -> UserAPIKeyAuth:
+    from litellm.proxy.auth.mcp_rbac import is_scoped_mcp_role
+
+    if is_scoped_mcp_role(actor.user_role):
+        raise ProxyException(
+            message="Scoped MCP management identities cannot impersonate other users.",
+            type=ProxyErrorTypes.auth_error,
+            param=IMPERSONATE_USER_HEADER,
+            code=403,
+        )
     if RouteChecks.is_llm_api_route(route=route):
         raise ProxyException(
             message=f"Impersonation is not allowed on LLM API route {route}",
@@ -2515,6 +2524,13 @@ async def _impersonate_or_raise(
     result: Final = await impersonate(actor, impersonation, lookup, actor_is_master_key=actor_is_master_key)
     match result:
         case UserAPIKeyAuth():
+            if is_scoped_mcp_role(result.user_role):
+                raise ProxyException(
+                    message="Impersonating a scoped MCP management identity is not allowed.",
+                    type=ProxyErrorTypes.auth_error,
+                    param=IMPERSONATE_USER_HEADER,
+                    code=403,
+                )
             if result.user_role != LitellmUserRoles.PROXY_ADMIN:
                 RouteChecks.non_proxy_admin_allowed_routes_check(
                     user_obj=await lookup(impersonation.user_id),

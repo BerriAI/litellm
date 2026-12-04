@@ -22,6 +22,7 @@ from litellm.proxy.mcp_server.gateway_dcr_flow import (
     ProxyCredentialMintFailure,
     ReloadUserFailure,
 )
+from litellm.types.proxy.auth.user_roles import LitellmUserRoles
 
 
 async def lookup_consent_teams(user_id: str) -> tuple[ConsentTeam, ...] | ReloadUserFailure:
@@ -85,9 +86,12 @@ async def mint_proxy_credential(
     selected: Final = selected_cli_sso_team_detail(details, team_id)
     if selected is None:
         return "not_a_member"
+    resolved_role: Final = effective_user_role(user.user_role)
     key: Final = ExperimentalUIJWTToken.get_cli_jwt_auth_token(
         user_info=LiteLLM_UserTable(
-            user_id=user.user_id, user_role=effective_user_role(user.user_role).value, models=user.models
+            user_id=user.user_id,
+            user_role=resolved_role.value if isinstance(resolved_role, LitellmUserRoles) else resolved_role,
+            models=user.models,
         ),
         team_id=team_id,
         team_alias=selected.team_alias,

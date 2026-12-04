@@ -31,6 +31,17 @@ from .auth_checks_organization import (  # noqa: F401  # legacy module exports
     user_is_org_admin,
 )
 
+
+def _extract_mcp_resource_id(raw_path_params: object) -> str | None:
+    if not isinstance(raw_path_params, Mapping):
+        return None
+    for key in ("server_id", "toolset_id"):
+        candidate: object = raw_path_params.get(key)  # pyright: ignore[reportUnknownMemberType, reportUnknownVariableType]  # Starlette path_params Mapping is untyped
+        if isinstance(candidate, str) and candidate:
+            return candidate
+    return None
+
+
 # Management write routes denied to PROXY_ADMIN_VIEW_ONLY. Adding a new write
 # endpoint to a management router REQUIRES adding it here too — the surrounding
 # check falls through to "allow" if the route is not matched, which previously
@@ -369,6 +380,37 @@ class RouteChecks:
         RouteChecks.custom_admin_only_route_check(
             route=route,
         )
+
+        # Gate scoped/custom MCP management identities before any legacy allowances
+        from litellm.proxy.auth.auth_utils import get_request_route_template
+        from litellm.proxy.auth.mcp_rbac import (
+            check_scoped_mcp_route_access,
+            is_scoped_mcp_role,
+        )
+
+        effective_role: Final = (
+            _user_role.value
+            if isinstance(_user_role, LitellmUserRoles)
+            else valid_token.user_role
+        )
+        if is_scoped_mcp_role(effective_role):
+            raw_path_params: Final[object] = getattr(request, "path_params", None)
+            resource_id: Final[str | None] = _extract_mcp_resource_id(raw_path_params)
+            scoped_auth: Final = (
+                valid_token
+                if valid_token.user_role == effective_role
+                else valid_token.model_copy(update={"user_role": effective_role})
+            )
+            request_method: Final = RouteChecks.get_request_method(request=request) or "GET"
+            check_scoped_mcp_route_access(
+                scoped_auth,
+                method=request_method,
+                route_template=get_request_route_template(request),
+                request_path=route,
+                query_user_id=request.query_params.get("user_id") if hasattr(request, "query_params") else None,
+                resource_id=resource_id,
+            )
+            return
 
         if RouteChecks.is_auth_enforced_pass_through_route(
             route=route,

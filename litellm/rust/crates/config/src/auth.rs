@@ -115,6 +115,18 @@ pub enum LitellmRole {
     #[serde(rename = "customer")]
     #[strum(serialize = "customer")]
     Customer,
+    #[serde(rename = "mcp_admin")]
+    #[strum(serialize = "mcp_admin")]
+    McpAdmin,
+    #[serde(rename = "mcp_operator")]
+    #[strum(serialize = "mcp_operator")]
+    McpOperator,
+    #[serde(rename = "mcp_security_reviewer")]
+    #[strum(serialize = "mcp_security_reviewer")]
+    McpSecurityReviewer,
+    #[serde(rename = "mcp_auditor")]
+    #[strum(serialize = "mcp_auditor")]
+    McpAuditor,
 }
 
 #[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq, strum::IntoStaticStr)]
@@ -399,5 +411,23 @@ impl JwtAuthSettings {
         self.issuer(issuer)
             .and_then(|config| config.unregistered_jwt_client_behavior)
             .unwrap_or(self.unregistered_jwt_client_behavior)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use rstest::rstest;
+
+    use super::LitellmRole;
+
+    #[rstest]
+    #[case::mcp_admin(LitellmRole::McpAdmin, "mcp_admin")]
+    #[case::mcp_operator(LitellmRole::McpOperator, "mcp_operator")]
+    #[case::mcp_security_reviewer(LitellmRole::McpSecurityReviewer, "mcp_security_reviewer")]
+    #[case::mcp_auditor(LitellmRole::McpAuditor, "mcp_auditor")]
+    fn mcp_roles_roundtrip_serde_and_strum(#[case] role: LitellmRole, #[case] wire: &str) {
+        assert_eq!(<&'static str>::from(role), wire);
+        let parsed: LitellmRole = serde_json::from_str(&format!("\"{wire}\"")).unwrap();
+        assert_eq!(parsed, role);
     }
 }

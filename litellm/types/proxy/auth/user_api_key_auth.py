@@ -216,7 +216,7 @@ class UserAPIKeyAuth(LiteLLM_VerificationTokenView):  # the expected response ob
             self._access_group_rule_grants = frozenset(grants)
             self.access_group_ids = list(dict.fromkeys((*(self.access_group_ids or ()), *grants)))
 
-    user_role: LitellmUserRoles | None = None
+    user_role: LitellmUserRoles | str | None = None
     allowed_model_region: AllowedModelRegion | None = None
     parent_otel_span: Span | None = None
     rpm_limit_per_model: dict[str, int] | None = None

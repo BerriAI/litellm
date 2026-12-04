@@ -391,15 +391,20 @@ if MCP_AVAILABLE:
 
     _VALID_MCP_REQUIRED_FIELDS: Final[frozenset[str]] = frozenset(NewMCPServerRequest.model_fields)
 
+    _STRING_OBJECT_MAP_ADAPTER: Final[TypeAdapter[Mapping[str, object]]] = TypeAdapter(Mapping[str, object])
+    _STRING_TUPLE_ADAPTER: Final[TypeAdapter[tuple[str, ...]]] = TypeAdapter(tuple[str, ...])
+
+    def _get_proxy_general_settings() -> Mapping[str, object]:
+        from litellm.proxy.proxy_server import general_settings as proxy_general_settings
+
+        return _STRING_OBJECT_MAP_ADAPTER.validate_python(proxy_general_settings)
+
     def _validate_mcp_required_fields(payload: NewMCPServerRequest) -> None:
         """Validate submission payload against admin-configured mcp_required_fields."""
-        from litellm.proxy.proxy_server import (
-            general_settings as proxy_general_settings,
-        )
-
-        required_fields: Final[list[str] | None] = proxy_general_settings.get("mcp_required_fields")
-        if not required_fields:
+        raw_required: Final[object] = _get_proxy_general_settings().get("mcp_required_fields")
+        if not raw_required:
             return
+        required_fields: Final[tuple[str, ...]] = _STRING_TUPLE_ADAPTER.validate_python(raw_required)
 
         # Fail fast on unknown field names — a typo in the config would silently
         # block every submission with a confusing "missing fields" error.
@@ -439,11 +444,7 @@ if MCP_AVAILABLE:
             )
 
     def _is_public_registry_enabled() -> bool:
-        from litellm.proxy.proxy_server import (
-            general_settings as proxy_general_settings,
-        )
-
-        return bool(proxy_general_settings.get("enable_mcp_registry"))
+        return bool(_get_proxy_general_settings().get("enable_mcp_registry"))
 
     def _build_registry_remote_url(base_url: str, path: str) -> str:
         normalized_base: Final = base_url.rstrip("/")
@@ -1213,11 +1214,7 @@ if MCP_AVAILABLE:
         return ((server.server_name or server.alias or server.server_id).lower(), server.server_id)
 
     def _get_user_mcp_management_mode() -> UserMCPManagementMode:
-        from litellm.proxy.proxy_server import (
-            general_settings as proxy_general_settings,
-        )
-
-        mode: Final = proxy_general_settings.get("user_mcp_management_mode")
+        mode: Final[object] = _get_proxy_general_settings().get("user_mcp_management_mode")
         if mode == "view_all":
             return "view_all"
         return "restricted"
@@ -1434,6 +1431,26 @@ if MCP_AVAILABLE:
         ```
         """
 
+        from litellm.proxy.auth.mcp_rbac import (
+            MCPCapability,
+            has_capability,
+            is_scoped_mcp_role,
+            project_server_for_scoped_role,
+            require_capability,
+        )
+
+        if is_scoped_mcp_role(user_api_key_dict.user_role):
+            require_capability(user_api_key_dict, MCPCapability.MCP_INVENTORY_READ)
+            prisma_client: Final = get_prisma_client_or_throw(
+                "Database not connected. Connect a database to your proxy"
+            )
+            db_servers: Final = await get_all_mcp_servers(prisma_client)
+            include_config: Final = has_capability(user_api_key_dict, MCPCapability.MCP_CONFIG_READ)
+            return [
+                project_server_for_scoped_role(server, include_config=include_config)
+                for server in db_servers
+            ]
+
         # If team_id is provided, return team-scoped servers + allow_all_keys servers
         is_restricted_virtual_key: Final = _is_restricted_virtual_key_request(user_api_key_dict)
         if team_id is not None and isinstance(team_id, str) and team_id.strip():
@@ -1452,13 +1469,15 @@ if MCP_AVAILABLE:
             if not is_admin:
                 from litellm.proxy.auth.auth_checks import get_team_object
                 from litellm.proxy.proxy_server import (
-                    prisma_client,
+                    prisma_client as proxy_prisma_client,
+                )
+                from litellm.proxy.proxy_server import (
                     user_api_key_cache,
                 )
 
                 team_obj: Final = await get_team_object(
                     team_id=sanitized_team_id,
-                    prisma_client=prisma_client,
+                    prisma_client=proxy_prisma_client,
                     user_api_key_cache=user_api_key_cache,
                     check_db_only=True,
                 )
@@ -1559,6 +1578,28 @@ if MCP_AVAILABLE:
         --header 'Authorization: Bearer your_api_key_here'
         ```
         """
+        from litellm.proxy.auth.mcp_rbac import (
+            MCPCapability,
+            is_scoped_mcp_role,
+            require_capability,
+        )
+
+        if is_scoped_mcp_role(user_api_key_dict.user_role):
+            require_capability(user_api_key_dict, MCPCapability.MCP_HEALTH_READ)
+            requested_ids: Final = set(server_ids) if server_ids else None
+            registered_servers: Final = list(global_mcp_server_manager.get_registry().values())
+            return [
+                {
+                    "server_id": server.server_id,
+                    "status": _mcp_health_status_for_response(
+                        getattr(server, "status", None) or "unknown",
+                        include_reachability,
+                    ),
+                }
+                for server in registered_servers
+                if requested_ids is None or server.server_id in requested_ids
+            ]
+
         user_mcp_management_mode: Final = _get_user_mcp_management_mode()
 
         if user_mcp_management_mode == "view_all" and not _is_restricted_virtual_key_request(user_api_key_dict):
@@ -1737,7 +1778,21 @@ if MCP_AVAILABLE:
         """
         Admin-only endpoint to view all user-submitted MCP servers pending review.
         """
-        if user_api_key_dict.user_role not in (
+        from litellm.proxy.auth.mcp_rbac import (
+            MCPCapability,
+            has_capability,
+            is_scoped_mcp_role,
+            project_server_for_scoped_role,
+        )
+
+        is_scoped_viewer: Final = is_scoped_mcp_role(user_api_key_dict.user_role)
+        if is_scoped_viewer:
+            if not has_capability(user_api_key_dict, MCPCapability.MCP_SUBMISSION_READ):
+                raise HTTPException(
+                    status_code=status.HTTP_403_FORBIDDEN,
+                    detail={"error": "Missing mcp.submission.read capability to view MCP server submissions."},
+                )
+        elif user_api_key_dict.user_role not in (
             LitellmUserRoles.PROXY_ADMIN,
             LitellmUserRoles.PROXY_ADMIN_VIEW_ONLY,
         ):
@@ -1749,6 +1804,11 @@ if MCP_AVAILABLE:
         prisma_client: Final = get_prisma_client_or_throw("Database not connected. Connect a database to your proxy")
 
         submissions: Final = await get_mcp_submissions(prisma_client)
+        if is_scoped_viewer:
+            submissions.items = [
+                project_server_for_scoped_role(item, include_config=True) for item in submissions.items
+            ]
+            return submissions
         submissions.items = _redact_mcp_credentials_list(submissions.items)
         if not _user_is_full_admin(user_api_key_dict):
             submissions.items = _sanitize_mcp_server_list_for_non_admin(submissions.items)
@@ -1852,7 +1912,23 @@ if MCP_AVAILABLE:
         """
         Admin approves a pending or previously-rejected MCP server — sets approval_status=active and loads it into the runtime registry.
         """
-        if LitellmUserRoles.PROXY_ADMIN != user_api_key_dict.user_role:
+        from litellm.proxy.auth.mcp_rbac import (
+            MCPCapability,
+            assert_reviewable_submission,
+            get_mcp_rbac_settings,
+            has_capability,
+            is_scoped_mcp_role,
+            project_server_for_scoped_role,
+        )
+
+        is_scoped_reviewer: Final = is_scoped_mcp_role(user_api_key_dict.user_role)
+        if is_scoped_reviewer:
+            if not has_capability(user_api_key_dict, MCPCapability.MCP_SUBMISSION_DECIDE, resource_id=server_id):
+                raise HTTPException(
+                    status_code=status.HTTP_403_FORBIDDEN,
+                    detail={"error": "Missing mcp.submission.decide capability to approve MCP server submissions."},
+                )
+        elif LitellmUserRoles.PROXY_ADMIN != user_api_key_dict.user_role:
             raise HTTPException(
                 status_code=status.HTTP_403_FORBIDDEN,
                 detail={"error": "Admin access required to approve MCP server submissions."},
@@ -1866,20 +1942,31 @@ if MCP_AVAILABLE:
                 status_code=status.HTTP_404_NOT_FOUND,
                 detail={"error": f"MCP server '{server_id}' not found."},
             )
+        if is_scoped_reviewer:
+            assert_reviewable_submission(existing)
         if existing.approval_status == MCPApprovalStatus.active:
             raise HTTPException(
                 status_code=status.HTTP_400_BAD_REQUEST,
                 detail={"error": "MCP server is already active."},
             )
 
+        rbac_settings: Final = get_mcp_rbac_settings()
+        strict_actor: Final = (
+            (user_api_key_dict.user_id or LITELLM_PROXY_ADMIN_NAME)
+            if (rbac_settings.strict_audit or is_scoped_reviewer)
+            else None
+        )
         approved: Final = await approve_mcp_server(
             prisma_client,
             server_id,
             touched_by=user_api_key_dict.user_id or LITELLM_PROXY_ADMIN_NAME,
+            strict_audit_actor=strict_actor,
         )
         await global_mcp_server_manager.invalidate_byom_submitted_servers_cache(approved.submitted_by)
         await global_mcp_server_manager.reload_servers_from_database()
 
+        if is_scoped_reviewer:
+            return project_server_for_scoped_role(approved, include_config=True)
         return _redact_mcp_credentials(approved)
 
     @router.put(
@@ -1897,7 +1984,23 @@ if MCP_AVAILABLE:
         """
         Admin rejects a pending MCP server — sets approval_status=rejected with optional review_notes.
         """
-        if LitellmUserRoles.PROXY_ADMIN != user_api_key_dict.user_role:
+        from litellm.proxy.auth.mcp_rbac import (
+            MCPCapability,
+            assert_reviewable_submission,
+            get_mcp_rbac_settings,
+            has_capability,
+            is_scoped_mcp_role,
+            project_server_for_scoped_role,
+        )
+
+        is_scoped_reviewer: Final = is_scoped_mcp_role(user_api_key_dict.user_role)
+        if is_scoped_reviewer:
+            if not has_capability(user_api_key_dict, MCPCapability.MCP_SUBMISSION_DECIDE, resource_id=server_id):
+                raise HTTPException(
+                    status_code=status.HTTP_403_FORBIDDEN,
+                    detail={"error": "Missing mcp.submission.decide capability to reject MCP server submissions."},
+                )
+        elif LitellmUserRoles.PROXY_ADMIN != user_api_key_dict.user_role:
             raise HTTPException(
                 status_code=status.HTTP_403_FORBIDDEN,
                 detail={"error": "Admin access required to reject MCP server submissions."},
@@ -1911,6 +2014,8 @@ if MCP_AVAILABLE:
                 status_code=status.HTTP_404_NOT_FOUND,
                 detail={"error": f"MCP server '{server_id}' not found."},
             )
+        if is_scoped_reviewer:
+            assert_reviewable_submission(existing)
         if existing.approval_status == MCPApprovalStatus.rejected:
             raise HTTPException(
                 status_code=status.HTTP_400_BAD_REQUEST,
@@ -1918,15 +2023,24 @@ if MCP_AVAILABLE:
             )
 
         was_active: Final = existing.approval_status == MCPApprovalStatus.active
+        rbac_settings: Final = get_mcp_rbac_settings()
+        strict_actor: Final = (
+            (user_api_key_dict.user_id or LITELLM_PROXY_ADMIN_NAME)
+            if (rbac_settings.strict_audit or is_scoped_reviewer)
+            else None
+        )
         rejected: Final = await reject_mcp_server(
             prisma_client,
             server_id,
             touched_by=user_api_key_dict.user_id or LITELLM_PROXY_ADMIN_NAME,
             review_notes=payload.review_notes,
+            strict_audit_actor=strict_actor,
         )
         # Only evict from the runtime registry if the server was previously active
         if was_active:
             await global_mcp_server_manager.reload_servers_from_database()
+        if is_scoped_reviewer:
+            return project_server_for_scoped_role(rejected, include_config=True)
         return _redact_mcp_credentials(rejected)
 
     @router.get(
@@ -1955,6 +2069,23 @@ if MCP_AVAILABLE:
         ```
         """
         prisma_client: Final = get_prisma_client_or_throw("Database not connected. Connect a database to your proxy")
+
+        from litellm.proxy.auth.mcp_rbac import (
+            MCPCapability,
+            is_scoped_mcp_role,
+            project_server_for_scoped_role,
+            require_capability,
+        )
+
+        if is_scoped_mcp_role(user_api_key_dict.user_role):
+            require_capability(user_api_key_dict, MCPCapability.MCP_CONFIG_READ, resource_id=server_id)
+            scoped_server: Final = await get_mcp_server(prisma_client, server_id)
+            if scoped_server is None:
+                raise HTTPException(
+                    status_code=status.HTTP_404_NOT_FOUND,
+                    detail={"error": f"MCP Server with id {server_id} not found"},
+                )
+            return project_server_for_scoped_role(scoped_server, include_config=True)
 
         from litellm.proxy.auth.ip_address_utils import IPAddressUtils
 
@@ -2044,8 +2175,23 @@ if MCP_AVAILABLE:
         validate_and_normalize_mcp_server_payload(payload)
         stamp_omitted_oauth2_flow(payload)
 
-        # AuthZ - restrict only proxy admins to create mcp servers
-        if LitellmUserRoles.PROXY_ADMIN != user_api_key_dict.user_role:
+        from litellm.proxy.auth.mcp_rbac import (
+            MCPCapability,
+            get_mcp_rbac_settings,
+            has_capability,
+            is_scoped_mcp_role,
+            validate_delegated_create_payload,
+        )
+
+        is_scoped_writer: Final = is_scoped_mcp_role(user_api_key_dict.user_role)
+        if is_scoped_writer:
+            if not has_capability(user_api_key_dict, MCPCapability.MCP_REGISTRY_WRITE):
+                raise HTTPException(
+                    status_code=status.HTTP_403_FORBIDDEN,
+                    detail={"error": "Missing mcp.registry.write capability to create MCP servers."},
+                )
+            validate_delegated_create_payload(payload)
+        elif LitellmUserRoles.PROXY_ADMIN != user_api_key_dict.user_role:
             raise HTTPException(
                 status_code=status.HTTP_403_FORBIDDEN,
                 detail={
@@ -2086,11 +2232,18 @@ if MCP_AVAILABLE:
 
         # The database write is the commit point: if it fails nothing was
         # persisted and the request is a genuine failure.
+        rbac_settings: Final = get_mcp_rbac_settings()
+        strict_actor: Final = (
+            (user_api_key_dict.user_id or LITELLM_PROXY_ADMIN_NAME)
+            if (rbac_settings.strict_audit or is_scoped_writer)
+            else None
+        )
         try:
             new_mcp_server: Final = await create_mcp_server_if_identifier_free(
                 prisma_client,
                 payload,
                 touched_by=user_api_key_dict.user_id or LITELLM_PROXY_ADMIN_NAME,
+                strict_audit_actor=strict_actor,
             )
         except Exception as e:
             verbose_proxy_logger.exception("Error creating mcp server: %s", e)
@@ -2372,8 +2525,13 @@ if MCP_AVAILABLE:
                     # grants must NOT bypass auth (see comment above).
                     path_lower: Final = get_request_route(request).rstrip("/").lower()
                     if path_lower.endswith("/token"):
-                        body_data: Final = await read_request_body(request=request)
-                        grant_type: Final = (body_data or {}).get("grant_type", "")
+                        body_raw: Final = await read_request_body(request=request)
+                        body_data: Final[Mapping[str, object]] = (
+                            _STRING_OBJECT_MAP_ADAPTER.validate_python(body_raw)
+                            if body_raw
+                            else {}
+                        )
+                        grant_type: Final[object] = body_data.get("grant_type", "")
                         if grant_type != "authorization_code":
                             # Fall through to normal LiteLLM auth (will 401 if
                             # no key supplied).
@@ -2621,8 +2779,29 @@ if MCP_AVAILABLE:
             "Database not connected. Connect a database to your proxy - https://docs.litellm.ai/docs/simple_proxy#managing-auth---virtual-keys"
         )
 
-        # Authz - restrict only admins to delete mcp servers
-        if LitellmUserRoles.PROXY_ADMIN != user_api_key_dict.user_role:
+        from litellm.proxy.auth.mcp_rbac import (
+            MCPCapability,
+            assert_delegated_server_eligible,
+            get_mcp_rbac_settings,
+            has_capability,
+            is_scoped_mcp_role,
+        )
+
+        is_scoped_writer: Final = is_scoped_mcp_role(user_api_key_dict.user_role)
+        if is_scoped_writer:
+            if not has_capability(user_api_key_dict, MCPCapability.MCP_REGISTRY_WRITE, resource_id=server_id):
+                raise HTTPException(
+                    status_code=status.HTTP_403_FORBIDDEN,
+                    detail={"error": "Missing mcp.registry.write capability to delete MCP servers."},
+                )
+            existing_to_delete: Final = await get_mcp_server(prisma_client, server_id)
+            if existing_to_delete is None:
+                raise HTTPException(
+                    status_code=status.HTTP_404_NOT_FOUND,
+                    detail={"error": f"MCP Server not found, passed server_id={server_id}"},
+                )
+            assert_delegated_server_eligible(existing_to_delete)
+        elif LitellmUserRoles.PROXY_ADMIN != user_api_key_dict.user_role:
             raise HTTPException(
                 status_code=status.HTTP_403_FORBIDDEN,
                 detail={
@@ -2632,8 +2811,17 @@ if MCP_AVAILABLE:
                 },
             )
 
-        # try to delete the mcp server
-        mcp_server_record_deleted: Final = await delete_mcp_server(prisma_client, server_id)
+        rbac_settings: Final = get_mcp_rbac_settings()
+        strict_actor: Final = (
+            (user_api_key_dict.user_id or LITELLM_PROXY_ADMIN_NAME)
+            if (rbac_settings.strict_audit or is_scoped_writer)
+            else None
+        )
+        mcp_server_record_deleted: Final = await delete_mcp_server(
+            prisma_client,
+            server_id,
+            strict_audit_actor=strict_actor,
+        )
 
         if mcp_server_record_deleted is None:
             raise HTTPException(
@@ -3214,6 +3402,53 @@ if MCP_AVAILABLE:
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
+    def _authorize_mcp_server_update_caller(
+        user_api_key_dict: UserAPIKeyAuth,
+        server_id: str,
+    ) -> bool:
+        from litellm.proxy.auth.mcp_rbac import MCPCapability, has_capability, is_scoped_mcp_role
+
+        if is_scoped_mcp_role(user_api_key_dict.user_role):
+            if not has_capability(
+                user_api_key_dict,
+                MCPCapability.MCP_REGISTRY_WRITE,
+                resource_id=server_id,
+            ):
+                raise HTTPException(
+                    status_code=status.HTTP_403_FORBIDDEN,
+                    detail={"error": "Missing mcp.registry.write capability to update MCP servers."},
+                )
+            return True
+        if LitellmUserRoles.PROXY_ADMIN != user_api_key_dict.user_role:
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail={
+                    "error": "Call not allowed to update MCP server. User is not a proxy admin. route={}".format(
+                        "PUT /v1/mcp/server"
+                    )
+                },
+            )
+        return False
+
+    def _validate_scoped_mcp_server_update(
+        *,
+        payload: UpdateMCPServerRequest,
+        fields_set: frozenset[str],
+        old_server_record: LiteLLM_MCPServerTable | None,
+    ) -> None:
+        from litellm.proxy.auth.mcp_rbac import validate_delegated_update_payload
+
+        if old_server_record is None:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail={"error": f"MCP Server not found, passed server_id={payload.server_id}"},
+            )
+        validate_delegated_update_payload(
+            payload,
+            fields_set=fields_set,
+            existing=old_server_record,
+        )
+
     @router.put(
         "/server",
         description="Allows deleting mcp serves in the db",
@@ -3251,16 +3486,9 @@ if MCP_AVAILABLE:
         # Validate and normalize payload fields
         validate_and_normalize_mcp_server_payload(payload)
 
-        # Authz - restrict only admins to delete mcp servers
-        if LitellmUserRoles.PROXY_ADMIN != user_api_key_dict.user_role:
-            raise HTTPException(
-                status_code=status.HTTP_403_FORBIDDEN,
-                detail={
-                    "error": "Call not allowed to update MCP server. User is not a proxy admin. route={}".format(
-                        "PUT /v1/mcp/server"
-                    )
-                },
-            )
+        from litellm.proxy.auth.mcp_rbac import get_mcp_rbac_settings
+
+        is_scoped_writer: Final = _authorize_mcp_server_update_caller(user_api_key_dict, payload.server_id)
 
         # Snapshot stored configuration for protocol validation and mint-relevant changes below.
         # Protocol or transport edits require this read; other edits may continue on read failure
@@ -3269,6 +3497,11 @@ if MCP_AVAILABLE:
             old_server_record = await get_mcp_server(prisma_client, payload.server_id)
             old_server_record_read_failed = False
         except Exception as exc:  # noqa: BLE001 - advisory read; invalidation is best-effort end-to-end
+            if is_scoped_writer:
+                raise HTTPException(
+                    status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+                    detail={"error": f"Failed to load existing MCP server for delegated update: {exc}"},
+                ) from exc
             verbose_logger.warning(
                 "MCP server %s: could not snapshot the pre-update record; skipping the stale-token check: %s",
                 payload.server_id,
@@ -3276,6 +3509,12 @@ if MCP_AVAILABLE:
             )
             old_server_record = None
             old_server_record_read_failed = True
+        if is_scoped_writer:
+            _validate_scoped_mcp_server_update(
+                payload=payload,
+                fields_set=frozenset(payload_fields_set),
+                old_server_record=old_server_record,
+            )
 
         _validate_mcp_protocol_update(payload, payload_fields_set, old_server_record, old_server_record_read_failed)
 
@@ -3320,12 +3559,18 @@ if MCP_AVAILABLE:
                     },
                 )
 
-        # try to update the mcp server
+        rbac_settings: Final = get_mcp_rbac_settings()
+        strict_actor: Final = (
+            (user_api_key_dict.user_id or LITELLM_PROXY_ADMIN_NAME)
+            if (rbac_settings.strict_audit or is_scoped_writer)
+            else None
+        )
         mcp_server_record_updated: Final = await update_mcp_server(
             prisma_client,
             payload,
             touched_by=user_api_key_dict.user_id or LITELLM_PROXY_ADMIN_NAME,
             fields_set=payload_fields_set,
+            strict_audit_actor=strict_actor,
         )
 
         if isinstance(mcp_server_record_updated, McpIdentifierConflict):
@@ -3613,6 +3858,11 @@ if MCP_AVAILABLE:
     ):
         """Return toolsets the calling key is allowed to access."""
         prisma_client: Final = get_prisma_client_or_throw("Database not connected. Connect a database to your proxy")
+        from litellm.proxy.auth.mcp_rbac import MCPCapability, is_scoped_mcp_role, require_capability
+
+        if is_scoped_mcp_role(user_api_key_dict.user_role):
+            require_capability(user_api_key_dict, MCPCapability.MCP_TOOLSET_READ)
+            return await list_mcp_toolsets(prisma_client)
         if user_api_key_has_admin_view(user_api_key_dict):
             op: Final = user_api_key_dict.object_permission
             if op is None or not op.mcp_toolsets:
@@ -3633,7 +3883,11 @@ if MCP_AVAILABLE:
         user_api_key_dict: UserAPIKeyAuth = Depends(user_api_key_auth),
     ):
         prisma_client: Final = get_prisma_client_or_throw("Database not connected. Connect a database to your proxy")
-        if not user_api_key_has_admin_view(user_api_key_dict) and toolset_id not in await granted_toolset_ids(
+        from litellm.proxy.auth.mcp_rbac import MCPCapability, is_scoped_mcp_role, require_capability
+
+        if is_scoped_mcp_role(user_api_key_dict.user_role):
+            require_capability(user_api_key_dict, MCPCapability.MCP_TOOLSET_READ, resource_id=toolset_id)
+        elif not user_api_key_has_admin_view(user_api_key_dict) and toolset_id not in await granted_toolset_ids(
             user_api_key_dict
         ):
             raise HTTPException(
@@ -3728,3 +3982,137 @@ if MCP_AVAILABLE:
 
         global_mcp_server_manager.invalidate_toolset_cache(toolset_id)
         return Response(status_code=status.HTTP_202_ACCEPTED)
+
+    @router.get(
+        "/management/capabilities",
+        description="Return the effective MCP management capabilities for the authenticated caller.",
+        dependencies=[Depends(user_api_key_auth)],
+    )
+    @management_endpoint_wrapper
+    async def get_mcp_management_capabilities(
+        user_api_key_dict: Annotated[UserAPIKeyAuth, Depends(user_api_key_auth)],
+    ) -> Mapping[str, object]:
+        from litellm.proxy.auth.mcp_rbac import (
+            get_assignable_mcp_roles,
+            get_mcp_rbac_settings,
+            is_scoped_mcp_role,
+            resolve_user_capabilities,
+        )
+
+        settings: Final = get_mcp_rbac_settings()
+        caps: Final = sorted(cap.value for cap in resolve_user_capabilities(user_api_key_dict))
+        return {
+            "role": user_api_key_dict.user_role,
+            "is_scoped_role": is_scoped_mcp_role(user_api_key_dict.user_role),
+            "mcp_rbac_enabled": settings.enabled,
+            "strict_audit": settings.strict_audit,
+            "capabilities": caps,
+            "allowed_destinations": list(settings.allowed_destinations),
+            "assignable_roles": get_assignable_mcp_roles(),
+        }
+
+    async def _probe_registered_mcp_server(server_id: str) -> tuple[str, str | None]:
+        try:
+            checked: Final = await global_mcp_server_manager.get_all_mcp_servers_with_health_unfiltered(
+                server_ids=[server_id]
+            )
+            return (str(checked[0].status or "unknown") if checked else "unknown"), None
+        except Exception as exc:  # noqa: BLE001  # diagnostics captures any upstream connectivity error as class name only
+            return "unhealthy", type(exc).__name__
+
+    @router.post(
+        "/server/{server_id}/diagnostics",
+        description="Run a bounded, redacted connectivity diagnostic against an existing registered MCP server.",
+        dependencies=[Depends(user_api_key_auth)],
+    )
+    @management_endpoint_wrapper
+    async def run_mcp_server_diagnostics(
+        server_id: str,
+        user_api_key_dict: Annotated[UserAPIKeyAuth, Depends(user_api_key_auth)],
+    ) -> Mapping[str, object]:
+        import time
+
+        from litellm.proxy.auth.mcp_rbac import (
+            MCPCapability,
+            check_diagnostics_rate_limit,
+            require_capability,
+            sanitize_server_origin,
+        )
+
+        require_capability(user_api_key_dict, MCPCapability.MCP_DIAGNOSTICS_RUN, resource_id=server_id)
+        actor_key: Final = user_api_key_dict.user_id or user_api_key_dict.api_key or "anonymous"
+        check_diagnostics_rate_limit(actor_key)
+
+        prisma_client: Final = get_prisma_client_or_throw("Database not connected. Connect a database to your proxy")
+        stored_server: Final = await get_mcp_server(prisma_client, server_id)
+        if stored_server is None:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail={"error": f"MCP server '{server_id}' not found."},
+            )
+
+        started: Final = time.monotonic()
+        probe_status, error_summary = await _probe_registered_mcp_server(server_id)
+        latency_ms: Final = round((time.monotonic() - started) * 1000.0, 2)
+        return {
+            "server_id": stored_server.server_id,
+            "server_name": stored_server.server_name,
+            "alias": stored_server.alias,
+            "transport": stored_server.transport,
+            "origin": sanitize_server_origin(stored_server.url),
+            "status": probe_status,
+            "latency_ms": latency_ms,
+            "error_summary": error_summary,
+        }
+
+    @router.get(
+        "/audit",
+        description="List MCP-only audit log entries.",
+        dependencies=[Depends(user_api_key_auth)],
+    )
+    @management_endpoint_wrapper
+    async def list_mcp_audit_logs(
+        user_api_key_dict: Annotated[UserAPIKeyAuth, Depends(user_api_key_auth)],
+        server_id: Annotated[str | None, Query(description="Filter by MCP server ID")] = None,
+        action: Annotated[str | None, Query(description="Filter by audit action")] = None,
+        actor_id: Annotated[str | None, Query(description="Filter by actor ID")] = None,
+        page: Annotated[int, Query(ge=1)] = 1,
+        page_size: Annotated[int, Query(ge=1, le=200)] = 50,
+    ) -> Mapping[str, object]:
+        from litellm.proxy.auth.mcp_rbac import MCPCapability, require_capability
+        from litellm.proxy.mcp_server.audit import query_mcp_audit_logs
+
+        require_capability(user_api_key_dict, MCPCapability.MCP_AUDIT_READ, resource_id=server_id)
+        prisma_client: Final = get_prisma_client_or_throw("Database not connected. Connect a database to your proxy")
+        result: Final = await query_mcp_audit_logs(
+            prisma_client,
+            object_id=server_id,
+            action=action,
+            changed_by=actor_id,
+            page=page,
+            page_size=page_size,
+        )
+        return result.model_dump(mode="json")
+
+    @router.get(
+        "/audit/{audit_id}",
+        description="Fetch a single MCP-only audit log entry by ID.",
+        dependencies=[Depends(user_api_key_auth)],
+    )
+    @management_endpoint_wrapper
+    async def get_mcp_audit_log_detail(
+        audit_id: str,
+        user_api_key_dict: Annotated[UserAPIKeyAuth, Depends(user_api_key_auth)],
+    ) -> Mapping[str, object]:
+        from litellm.proxy.auth.mcp_rbac import MCPCapability, require_capability
+        from litellm.proxy.mcp_server.audit import get_mcp_audit_log_by_id
+
+        require_capability(user_api_key_dict, MCPCapability.MCP_AUDIT_READ, resource_id=audit_id)
+        prisma_client: Final = get_prisma_client_or_throw("Database not connected. Connect a database to your proxy")
+        entry: Final = await get_mcp_audit_log_by_id(prisma_client, audit_id)
+        if entry is None:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail={"error": f"MCP audit log '{audit_id}' not found."},
+            )
+        return entry.model_dump(mode="json")

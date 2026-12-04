@@ -1485,6 +1485,13 @@ class MCPRequestHandler:
             raise HTTPException(status_code=401, detail="Invalid or expired credential")
         if isinstance(user_object.metadata, dict) and user_object.metadata.get("scim_active") is False:
             raise HTTPException(status_code=401, detail="Invalid or expired credential")
+        from litellm.proxy.auth.mcp_rbac import is_scoped_mcp_role
+
+        if is_scoped_mcp_role(user_object.user_role):
+            raise HTTPException(
+                status_code=403,
+                detail="Scoped MCP management identities cannot execute MCP data-plane requests.",
+            )
         admitted: Final = UserAPIKeyAuth(
             user_id=user_object.user_id,
             user_role=user_object.user_role,

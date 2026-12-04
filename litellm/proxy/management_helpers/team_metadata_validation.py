@@ -21,6 +21,7 @@ from pydantic import JsonValue, TypeAdapter
 from litellm.integrations.lens.policy import lens_logging_metadata_error
 from litellm.proxy._types import CommonProxyErrors, UserAPIKeyAuth
 from litellm.types.llms.base import LiteLLMBaseModel
+from litellm.types.proxy.auth.user_roles import LitellmUserRoles
 from litellm.types.proxy.management_endpoints.team_endpoints import (
     TeamMetadataFieldSchema,
 )
@@ -183,7 +184,11 @@ async def validate_team_metadata_if_configured(
         requester=TeamMetadataRequester(
             user_id=user_api_key_dict.user_id,
             user_email=user_api_key_dict.user_email,
-            user_role=user_api_key_dict.user_role.value if user_api_key_dict.user_role is not None else None,
+            user_role=(
+                user_api_key_dict.user_role.value
+                if isinstance(user_api_key_dict.user_role, LitellmUserRoles)
+                else user_api_key_dict.user_role
+            ),
         ),
     )
     await run_team_metadata_validation(

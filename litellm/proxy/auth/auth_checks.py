@@ -1905,16 +1905,23 @@ def _default_role_for_unset_user_role() -> LitellmUserRoles:
     return LitellmUserRoles.INTERNAL_USER
 
 
-def effective_user_role(user_role: str | None) -> LitellmUserRoles:
+def effective_user_role(user_role: str | None) -> LitellmUserRoles | str:
     try:
         return LitellmUserRoles(user_role)
     except ValueError:
+        if isinstance(user_role, str):
+            normalized: Final = user_role.strip()
+            if normalized:
+                from litellm.proxy.auth.mcp_rbac import get_mcp_rbac_settings
+
+                if normalized in get_mcp_rbac_settings().custom_roles:
+                    return normalized
         return _default_role_for_unset_user_role()
 
 
 def get_user_role(
     user_obj: LiteLLM_UserTable | None,
-) -> LitellmUserRoles | None:
+) -> LitellmUserRoles | str | None:
     if user_obj is None:
         return None
     return effective_user_role(user_obj.user_role)
@@ -4322,7 +4329,7 @@ class ExperimentalUIJWTToken:
             team_id="litellm-dashboard",
             models=user_info.models,
             max_parallel_requests=None,
-            user_role=LitellmUserRoles(user_info.user_role),
+            user_role=effective_user_role(user_info.user_role),
         )
 
         return encrypt_bearer_token(valid_token.model_dump_json(exclude_none=True), prefix=LITELLM_SESSION_TOKEN_PREFIX)
@@ -4401,7 +4408,7 @@ class ExperimentalUIJWTToken:
             team_model_aliases=dict(team_model_aliases) if team_model_aliases is not None else None,
             models=[] if _team_id is not None else user_info.models,
             max_parallel_requests=None,
-            user_role=LitellmUserRoles(user_info.user_role),
+            user_role=effective_user_role(user_info.user_role),
             is_session_token=True,
             allowed_routes=list(allowed_routes) if allowed_routes is not None else None,
             metadata={DPOP_JKT_METADATA_KEY: dpop_jkt} if dpop_jkt is not None else {},
