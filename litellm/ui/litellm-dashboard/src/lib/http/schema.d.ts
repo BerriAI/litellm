@@ -30416,7 +30416,7 @@ export interface components {
              */
             passthrough: boolean;
             /** Purpose */
-            purpose: string;
+            purpose?: string | null;
             /**
              * Target Model Names
              * @default
@@ -30445,7 +30445,7 @@ export interface components {
              */
             passthrough: boolean;
             /** Purpose */
-            purpose: string;
+            purpose?: string | null;
             /**
              * Target Model Names
              * @default
@@ -30474,7 +30474,7 @@ export interface components {
              */
             passthrough: boolean;
             /** Purpose */
-            purpose: string;
+            purpose?: string | null;
             /**
              * Target Model Names
              * @default
@@ -30940,6 +30940,8 @@ export interface components {
             max_budget: number;
             /** Reset At */
             reset_at?: string | null;
+            /** @description Recurring local wall-clock period this window applies to. Its budget_duration is derived. */
+            schedule?: components["schemas"]["BudgetSchedule"] | null;
             /**
              * Window Start
              * @description Server-managed start of the current spend window.
@@ -30988,6 +30990,34 @@ export interface components {
         BudgetRequest: {
             /** Budgets */
             budgets: string[];
+        };
+        /** BudgetSchedule */
+        BudgetSchedule: {
+            /**
+             * Days
+             * @default [
+             *       "mon",
+             *       "tue",
+             *       "wed",
+             *       "thu",
+             *       "fri",
+             *       "sat",
+             *       "sun"
+             *     ]
+             */
+            days: ("mon" | "tue" | "wed" | "thu" | "fri" | "sat" | "sun")[];
+            /**
+             * End
+             * Format: time
+             */
+            end: string;
+            /**
+             * Start
+             * Format: time
+             */
+            start: string;
+            /** Timezone */
+            timezone: string;
         };
         /** BudgetTemplate */
         BudgetTemplate: {
