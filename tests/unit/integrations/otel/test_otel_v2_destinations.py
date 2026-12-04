@@ -25,6 +25,7 @@ from opentelemetry.sdk.trace.id_generator import RandomIdGenerator
 from opentelemetry.trace import Link, SpanContext, Status, StatusCode
 
 import litellm
+from litellm.constants import REDACTED_BY_LITELLM
 from litellm.integrations.custom_logger import CustomLogger
 from litellm.integrations.otel import GenAIOperation
 from litellm.integrations.otel import logger as otel_logger
@@ -35,7 +36,7 @@ from litellm.integrations.otel.logger import (
     fan_out_provider,
     publish_global_otel_v2_provider,
 )
-from litellm.integrations.otel.mappers import resolve_mappers
+from litellm.integrations.otel.mappers import OpenInferenceMapper, resolve_mappers
 from litellm.integrations.otel.mappers.langfuse import LANGFUSE_REQUEST_METADATA_ATTRIBUTES, LangfuseMapper
 from litellm.integrations.otel.model.config import (
     CaptureMessageContent,
@@ -4028,6 +4029,71 @@ class TestLangfuseDestinationFields:
         assert len(squeezed) == len(whole) - 1
         assert whole.keys() - squeezed.keys() <= LANGFUSE_REQUEST_METADATA_ATTRIBUTES
         assert squeezed["langfuse.observation.type"] == "generation"
+
+    def test_a_masked_call_at_its_attribute_limit_keeps_every_generic_attribute(self) -> None:
+        call: Final = replace(_MODEL_CALL_WITH_CONTENT, trace=TraceControls(mask_input=True, mask_output=True))
+        generic: Final = self._attributes((), None, call)
+
+        assert self._attributes((LANGFUSE_DEST,), len(generic), call) == generic
+
+    def test_a_masked_call_at_its_attribute_limit_reaches_the_langfuse_destination_masked(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        call: Final = replace(_MODEL_CALL_WITH_CONTENT, trace=TraceControls(mask_input=True, mask_output=True))
+        monkeypatch.setenv("OTEL_SPAN_ATTRIBUTE_COUNT_LIMIT", str(len(self._attributes((), None, call))))
+        credential_less_proxy(monkeypatch)
+        capture: Final = _ExporterCapture()
+        for kind in ("otlp_grpc", "otlp_http", "console"):
+            monkeypatch.setitem(otel_providers._EXPORTER_FACTORIES, kind, capture.build)  # pyright: ignore[reportPrivateUsage]  # the factory table is the seam for capturing each exporter
+        config: Final = OpenTelemetryV2Config()
+        provider: Final = build_tracer_provider(config, tenant_overrides=True, console_default=True)
+        attach_tenant_fan_out(provider, config)
+        destination: Final = destination_for(
+            "langfuse_otel",
+            StandardCallbackDynamicParams(langfuse_public_key="pk", langfuse_secret_key="sk"),
+            capture_message_content="span_only",
+        )
+        assert destination is not None
+
+        def with_destination() -> None:
+            set_request_destinations(deliverable_destinations((destination,), provider))
+            SpanEmitter(get_tracer(provider, "litellm"), config).emit(SpanRole.LLM_CALL, call)
+
+        in_fresh_context(with_destination)
+        provider.force_flush()
+        received: Final = {
+            headers: dict(exporter.get_finished_spans()[0].attributes or {}) for headers, exporter in capture.built
+        }[destination.header_string()]
+
+        assert received["langfuse.observation.input"] == REDACTED_BY_LITELLM
+        assert received["langfuse.observation.output"] == REDACTED_BY_LITELLM
+        assert not [key for key, value in received.items() if _SECRET in str(value)]
+
+    def test_a_masked_call_reaches_the_operators_langfuse_masked_at_every_attribute_limit(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setenv("LANGFUSE_PUBLIC_KEY", "pk-operator")
+        monkeypatch.setenv("LANGFUSE_SECRET_KEY", "sk-operator")
+        call: Final = replace(_MODEL_CALL_WITH_CONTENT, trace=TraceControls(mask_input=True, mask_output=True))
+        config: Final = langfuse_preset(
+            config_overrides=OpenTelemetryV2Config(mapper_names=["langfuse", "openinference"])
+        )
+        emitted: Final = len(self._attributes((), None, call)) + len(OpenInferenceMapper().map(call))
+
+        def exported(limit: int) -> dict[str, object]:
+            monkeypatch.setenv("OTEL_SPAN_ATTRIBUTE_COUNT_LIMIT", str(limit))
+            capture: Final = _ExporterCapture()
+            monkeypatch.setitem(otel_providers._EXPORTER_FACTORIES, "otlp_http", capture.build)  # pyright: ignore[reportPrivateUsage]  # the factory table is the seam for capturing each exporter
+            provider: Final = build_tracer_provider(config)
+            SpanEmitter(get_tracer(provider, "litellm"), config).emit(SpanRole.LLM_CALL, call)
+            provider.force_flush()
+            return dict(capture.built[0][1].get_finished_spans()[0].attributes or {})
+
+        assert [
+            limit
+            for limit in range(1, emitted + 1)
+            if any(_SECRET in str(value) for value in exported(limit).values())
+        ] == []
 
 
 class TestContextIsolation:

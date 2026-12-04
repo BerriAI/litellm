@@ -943,7 +943,7 @@ async def test_send_daily_reports_all_zero_or_none():
 )
 @pytest.mark.asyncio
 async def test_send_token_budget_crossed_alerts(alerting_type):
-    slack_alerting = SlackAlerting()
+    slack_alerting = SlackAlerting(alerting=["slack"])
 
     with patch.object(slack_alerting, "send_alert", new=AsyncMock()) as mock_send_alert:
         user_info = {
