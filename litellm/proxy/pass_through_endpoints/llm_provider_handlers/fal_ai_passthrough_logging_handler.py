@@ -1,4 +1,5 @@
 from collections.abc import Mapping, Sequence
+from types import MappingProxyType
 from typing import Final
 from urllib.parse import urlparse
 
@@ -7,7 +8,11 @@ import httpx
 import litellm
 from litellm._logging import verbose_proxy_logger
 from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
-from litellm.llms.fal_ai.cost_calculator import fal_ai_passthrough_cost, fal_ai_queue_base
+from litellm.llms.fal_ai.cost_calculator import (
+    fal_ai_passthrough_cost,
+    fal_ai_passthrough_result_cost,
+    fal_ai_queue_base,
+)
 from litellm.proxy._types import PassThroughEndpointLoggingTypedDict
 from litellm.types.utils import ImageObject, ImageResponse
 
@@ -22,6 +27,17 @@ def _url_parts(value: object) -> tuple[Mapping[str, object], ...]:
     return ()
 
 
+def _upstream_path(url_route: str) -> str:
+    base_path: Final = httpx.URL(fal_ai_queue_base()).path.strip("/")
+    raw_path: Final = urlparse(url_route).path.strip("/")
+    return raw_path.removeprefix(f"{base_path}/") if base_path else raw_path
+
+
+def _is_result_path(upstream_path: str) -> bool:
+    request_path: Final = upstream_path.partition("/requests/")[2]
+    return bool(request_path) and "/" not in request_path
+
+
 class FalAIPassthroughLoggingHandler:
     @staticmethod
     def is_fal_ai_route(url_route: str, custom_llm_provider: str | None) -> bool:
@@ -34,12 +50,15 @@ class FalAIPassthroughLoggingHandler:
         logging_obj: LiteLLMLoggingObj,
         url_route: str,
         kwargs: Mapping[str, object],
+        response_headers: Mapping[str, str] = MappingProxyType({}),
+        settles_job: bool = False,
     ) -> PassThroughEndpointLoggingTypedDict:
-        base_path: Final = httpx.URL(fal_ai_queue_base()).path.strip("/")
-        raw_path: Final = urlparse(url_route).path.strip("/")
-        upstream_path: Final = raw_path.removeprefix(f"{base_path}/") if base_path else raw_path
-        model: Final = upstream_path.partition("/requests/")[0]
+        upstream_path: Final = _upstream_path(url_route)
+        app: Final = upstream_path.partition("/requests/")[0]
+        submitted_model: Final = request_body.get("model")
+        model: Final = submitted_model if settles_job and isinstance(submitted_model, str) else app
         is_submit: Final = "/requests/" not in upstream_path
+        is_result: Final = settles_job and _is_result_path(upstream_path)
         response: Final = ImageResponse(
             data=tuple(
                 ImageObject(url=url)
@@ -48,7 +67,13 @@ class FalAIPassthroughLoggingHandler:
                 if isinstance((url := part.get("url")), str)
             )
         )
-        response_cost: Final = fal_ai_passthrough_cost(model, request_body) if is_submit else None
+        response_cost: Final = (
+            fal_ai_passthrough_cost(model, request_body)
+            if is_submit
+            else fal_ai_passthrough_result_cost(app, response_headers)
+            if is_result
+            else None
+        )
         response._hidden_params["response_cost"] = response_cost  # pyright: ignore[reportPrivateUsage]  # the logger reads a precomputed cost off the response's hidden params
         logging_obj.model = model  # rebind-ok: the spend logger reads model and cost off the shared logging object
         logging_obj.model_call_details["model"] = model  # rebind-ok: same shared logging object

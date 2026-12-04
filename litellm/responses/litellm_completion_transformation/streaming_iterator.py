@@ -3,7 +3,7 @@ import uuid
 from collections.abc import Mapping, Sequence
 from itertools import filterfalse
 from types import MappingProxyType
-from typing import Any, Final, Protocol, cast
+from typing import Final, Protocol, cast
 
 from pydantic import TypeAdapter
 
@@ -200,7 +200,7 @@ class LiteLLMCompletionStreamingIterator(ResponsesAPIStreamingIterator):
         request_input: str | ResponseInputParam,
         responses_api_request: ResponsesAPIOptionalRequestParams,
         custom_llm_provider: str | None = None,
-        litellm_metadata: dict[str, object] | None = None,
+        litellm_metadata: Mapping[str, object] | None = None,
         tool_call_provider_fields: bool = False,
         compaction_summary: CompactionSummaryStream | None = None,
     ):
@@ -209,7 +209,7 @@ class LiteLLMCompletionStreamingIterator(ResponsesAPIStreamingIterator):
         self.request_input: str | ResponseInputParam = request_input
         self.responses_api_request: ResponsesAPIOptionalRequestParams = responses_api_request
         self.custom_llm_provider: str | None = custom_llm_provider
-        self.litellm_metadata: dict[str, object] | None = litellm_metadata or {}
+        self.litellm_metadata: Mapping[str, object] | None = litellm_metadata or {}
         self.tool_call_provider_fields: Final = tool_call_provider_fields
         self._compaction_summary: Final = compaction_summary
         # Store lightweight dict snapshots for stream_chunk_builder to reduce
@@ -1678,7 +1678,7 @@ class LiteLLMCompletionStreamingIterator(ResponsesAPIStreamingIterator):
         chat_completion_delta: Final[ChatCompletionDelta] = choice.delta
         return chat_completion_delta.content or ""
 
-    def _output_with_streamed_item_ids(self, responses_api_response: ResponsesAPIResponse) -> tuple[Any, ...]:
+    def _output_with_streamed_item_ids(self, responses_api_response: ResponsesAPIResponse) -> tuple[object, ...]:
         """
         Reuse the item IDs already emitted by the incremental streaming events in the
         ``response.completed`` snapshot, so a streaming client that replays the snapshot
@@ -1798,12 +1798,14 @@ class LiteLLMCompletionStreamingIterator(ResponsesAPIStreamingIterator):
             if self._cached_response_id:
                 responses_api_response.id = self._cached_response_id
 
-            responses_api_response.output = list(self._output_with_streamed_item_ids(responses_api_response))
+            aligned_response: Final = responses_api_response.model_copy(
+                update={"output": list(self._output_with_streamed_item_ids(responses_api_response))}
+            )
 
             # Encode the response ID to match non-streaming behavior
-            encoded_response: Final = self._with_encoded_response_id(responses_api_response)
+            encoded_response: Final = self._with_encoded_response_id(aligned_response)
 
-            if responses_api_response.status == "incomplete":
+            if aligned_response.status == "incomplete":
                 return ResponseIncompleteEvent(
                     type=ResponsesAPIStreamEvents.RESPONSE_INCOMPLETE,
                     response=encoded_response,

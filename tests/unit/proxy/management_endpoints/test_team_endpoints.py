@@ -16570,6 +16570,105 @@ async def test_new_team_batch_enqueued_token_limit_rejected_for_non_admin():
     assert "on a team" in str(exc.value.message)
 
 
+_TEAM_ALLOCATION: Final = "model_batch_enqueued_token_limit"
+
+
+def _wire_pooled_team_update(stack: ExitStack, stored_allocation: dict[str, int] | None) -> MagicMock:
+    from litellm import Router
+
+    prisma: Final = _wire_update_team(stack, {} if stored_allocation is None else {_TEAM_ALLOCATION: stored_allocation})
+    stack.enter_context(
+        patch(
+            "litellm.proxy.proxy_server.llm_router",
+            Router(
+                model_list=[
+                    {
+                        "model_name": "gpt-5.5",
+                        "litellm_params": {"model": "openai/gpt-5.5", "api_key": "sk-fake"},
+                        "model_info": {"id": "pooled-gpt-5.5", "batch_enqueued_token_limit": 2000},
+                    }
+                ]
+            ),
+        )
+    )
+    prisma.writer_db.query_raw = AsyncMock(
+        return_value=[{"allocations": json.dumps({"gpt-5.5": 1000})}, {"allocations": json.dumps({"gpt-5.5": 500})}]
+    )
+    return prisma
+
+
+async def _update_team_allocation(allocation: object) -> None:
+    from unittest.mock import Mock
+
+    from fastapi import Request
+
+    from litellm.proxy._types import UpdateTeamRequest
+    from litellm.proxy.management_endpoints.team_endpoints import update_team
+
+    await update_team(
+        data=UpdateTeamRequest(team_id="test_team_id", metadata={_TEAM_ALLOCATION: allocation}),
+        http_request=Mock(spec=Request),
+        user_api_key_dict=UserAPIKeyAuth(
+            user_role=LitellmUserRoles.PROXY_ADMIN, api_key="sk-proxy-admin", user_id="admin"
+        ),
+    )
+
+
+@pytest.mark.asyncio
+async def test_update_team_refuses_an_allocation_that_would_overcommit_the_models_pool(
+    disable_audit_logging_for_mocked_team: None,
+) -> None:
+    with ExitStack() as stack:
+        prisma: Final = _wire_pooled_team_update(stack, None)
+        with pytest.raises(ProxyException) as exc:
+            await _update_team_allocation({"gpt-5.5": 1000})
+
+    assert str(exc.value.code) == "400"
+    assert str(exc.value.message).startswith(
+        "Team allocations in model_batch_enqueued_token_limit for model gpt-5.5 would add up to 2500 enqueued tokens"
+    )
+    assert "pool of 2000" in str(exc.value.message)
+    assert prisma.writer_db.query_raw.await_args.args[1:] == (_TEAM_ALLOCATION, "test_team_id")
+    assert not prisma.db.litellm_teamtable.update.called
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("stored_allocation", "requested_allocation"),
+    [(None, {"gpt-5.5": 500}), ({"gpt-5.5": 1000}, {"gpt-5.5": 800})],
+    ids=["fills the pool exactly", "lowers an already overcommitted allocation"],
+)
+async def test_update_team_saves_an_allocation_the_models_pool_allows(
+    disable_audit_logging_for_mocked_team: None,
+    stored_allocation: dict[str, int] | None,
+    requested_allocation: dict[str, int],
+) -> None:
+    with ExitStack() as stack:
+        prisma: Final = _wire_pooled_team_update(stack, stored_allocation)
+        await _update_team_allocation(requested_allocation)
+
+    assert prisma.db.litellm_teamtable.update.called
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "allocation",
+    [{"gpt-5.5": 0}, {"gpt-5.5": "lots"}, [1000], 1000],
+    ids=["zero", "non-numeric", "a list", "a scalar"],
+)
+async def test_update_team_refuses_an_allocation_map_it_cannot_enforce(
+    disable_audit_logging_for_mocked_team: None, allocation: object
+) -> None:
+    with ExitStack() as stack:
+        prisma: Final = _wire_pooled_team_update(stack, None)
+        with pytest.raises(ProxyException) as exc:
+            await _update_team_allocation(allocation)
+
+    assert str(exc.value.code) == "400"
+    assert "model_batch_enqueued_token_limit must map each model name to a positive integer" in str(exc.value.message)
+    assert not prisma.db.litellm_teamtable.update.called
+
+
 def _wire_new_team_prisma(mock_db_client):
     mock_db_client.jsonify_team_object = lambda db_data: db_data
     mock_db_client.get_data = AsyncMock(return_value=None)

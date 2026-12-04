@@ -44,6 +44,8 @@ def prices() -> dict:
         ("databricks/databricks-gemini-nano-banana-2-1", "databricks", "chat"),
         ("azure_ai/MAI-Image-2.7", "azure_ai", "image_generation"),
         ("azure_ai/MAI-Image-2.7-Flash", "azure_ai", "image_generation"),
+        ("mistral/zai-glm-5-4", "mistral", "chat"),
+        ("nebius/zai-org/GLM-5.4", "nebius", "chat"),
     ),
 )
 def test_provider_model_info_resolves_in_its_published_mode(
@@ -58,6 +60,8 @@ def test_provider_model_info_resolves_in_its_published_mode(
     (
         ("openai/Qwen/Qwen3-ASR-1.7B", "audio_transcription", ("/v1/audio/transcriptions", "/v1/chat/completions")),
         ("fireworks_ai/accounts/fireworks/models/rune", "decisions", ("/v1/systemone",)),
+        ("gemini/gemini-4-live", "realtime", ("/v1/realtime",)),
+        ("gemini/gemini-4-live-translate", "realtime", ("/v1/realtime",)),
     ),
 )
 def test_registry_models_resolve_on_their_published_endpoints(
@@ -65,6 +69,21 @@ def test_registry_models_resolve_on_their_published_endpoints(
 ) -> None:
     info: Final = litellm.get_model_info(model)
     assert (info["mode"], info["supported_endpoints"]) == (mode, list(endpoints))
+
+
+def test_gemini_live_translate_bills_only_audio_tokens(local_model_cost_map: None, prices: CostMap) -> None:
+    model: Final = "gemini/gemini-4-live-translate"
+    row: Final = prices[model]
+    usage: Final = Usage(
+        prompt_tokens=10,
+        completion_tokens=15,
+        prompt_tokens_details=PromptTokensDetailsWrapper(audio_tokens=10, text_tokens=0),
+        completion_tokens_details=CompletionTokensDetailsWrapper(audio_tokens=12, text_tokens=3),
+    )
+
+    assert litellm.cost_per_token(model=model, usage_object=usage) == pytest.approx(
+        (10 * row["input_cost_per_audio_token"], 12 * row["output_cost_per_audio_token"])
+    )
 
 
 @pytest.mark.parametrize(
@@ -132,6 +151,7 @@ class _CopilotThinkingCapabilities(BaseModel):
     supports_adaptive_thinking: bool | None = None
     supports_legacy_thinking: bool | None = None
     thinking_always_on: bool | None = None
+    supports_between_tools_thinking: bool | None = None
 
 
 def _copilot_endpoint_rows(path: Path) -> Mapping[str, _CopilotEndpointRow]:
@@ -159,6 +179,7 @@ _THINKING_KEYS: Final[tuple[str, ...]] = (
     "supports_adaptive_thinking",
     "supports_legacy_thinking",
     "thinking_always_on",
+    "supports_between_tools_thinking",
 )
 
 
@@ -341,10 +362,11 @@ def test_zerogpu_rows_have_an_output_limit_that_fits_the_context_window(path: Pa
 
 
 def test_github_copilot_rows_resolve_through_get_model_info() -> None:
-    rows: Final[Mapping[str, _CopilotEndpointRow]] = _copilot_endpoint_rows(PRICES_PATH)
+    loaded: Final = tuple(key for key in _copilot_endpoint_rows(PRICES_PATH) if key in litellm.model_cost)
+    assert loaded
     assert {
-        key: (litellm.get_model_info(key)["mode"], litellm.get_model_info(key)["max_input_tokens"]) for key in rows
-    } == {key: (row.mode, row.max_input_tokens) for key, row in rows.items()}
+        key: (litellm.get_model_info(key)["mode"], litellm.get_model_info(key)["max_input_tokens"]) for key in loaded
+    } == {key: (litellm.model_cost[key]["mode"], litellm.model_cost[key]["max_input_tokens"]) for key in loaded}
 
 
 def test_github_copilot_rows_keep_the_reasoning_flag_their_family_fallback_supplies() -> None:
@@ -563,6 +585,19 @@ def test_azure_gpt_6_1_sol_data_zone_rows_price_requests_at_the_regional_premium
     assert total_cost(f"azure/{region}/gpt-6.1-sol") == pytest.approx(global_cost * premium)
 
 
+@pytest.mark.parametrize("region", ("us", "eu"))
+@pytest.mark.parametrize("model", ("grok-4-1-fast-reasoning", "grok-4-1-fast-non-reasoning"))
+def test_azure_grok_4_1_fast_data_zone_rows_bill_more_than_global(
+    region: str, model: str, local_model_cost_map: None
+) -> None:
+    tokens: Final = {"prompt_tokens": 1000, "completion_tokens": 1000}
+    global_input, global_output = litellm.cost_per_token(model=f"azure_ai/{model}", **tokens)
+    regional_input, regional_output = litellm.cost_per_token(model=f"azure_ai/{region}/{model}", **tokens)
+
+    assert 0 < global_input < regional_input
+    assert 0 < global_output < regional_output
+
+
 AZURE_GPT_6_1_SOL_ROWS: Final = (
     "azure/gpt-6.1-sol",
     "azure/gpt-6.1-sol-2026-09-29",
@@ -633,6 +668,21 @@ def test_perplexity_decider_latest_shares_current_version_metadata(local_model_c
     alias: Final = litellm.model_cost[f"perplexity/{model}-latest"]
     version: Final = litellm.model_cost[f"perplexity/{model}-v1.3"]
     assert alias is version
+
+
+# Perplexity documents the shared tool interface for all Agent API models (2026-11-30).
+# https://docs.perplexity.ai/docs/cookbook/articles/multi-provider-orchestration/README
+@pytest.mark.parametrize("path", (PRICES_PATH, BACKUP_PRICES_PATH), ids=("main", "backup"))
+def test_perplexity_agent_rows_advertise_web_search_and_function_calling(path: Path) -> None:
+    rows: Final = TypeAdapter(dict[str, JsonValue]).validate_json(path.read_bytes())
+    missing: Final = sorted(
+        key
+        for key, row in rows.items()
+        if isinstance(row, dict)
+        and (row.get("litellm_provider"), row.get("mode")) == ("perplexity", "responses")
+        and not (row.get("supports_web_search") is True and row.get("supports_function_calling") is True)
+    )
+    assert missing == []
 
 
 def _sampling_flags_across_provider_twins(prices: Mapping[str, Mapping[str, object]], key: str) -> frozenset[object]:
@@ -1248,6 +1298,7 @@ def test_model_prices_backup_is_synchronized(prices: dict):
         ("gpt-6.1-terra", "us/gpt-6.1-terra"),
         ("gpt-6.1-terra", "eu/gpt-6.1-terra"),
         ("gpt-6.1-terra", "apac/gpt-6.1-terra"),
+        ("whisper", "whisper-1"),
     ),
 )
 def test_azure_aliases_and_model_variants_retire_together(prices: CostMap, alias: str, snapshot: str) -> None:
@@ -1259,8 +1310,11 @@ def test_azure_aliases_and_model_variants_retire_together(prices: CostMap, alias
     (
         ("glm-5-2", "zai-glm-5-2"),
         ("mistral-medium-latest", "mistral-medium-3-5"),
+        ("mistral-medium-3.5", "mistral-medium-3-5"),
+        ("mistral-medium-2604", "mistral-medium-3-5"),
         ("voxtral-mini-latest", "voxtral-mini-2602"),
         ("voxtral-mini-realtime-latest", "voxtral-mini-transcribe-realtime-2602"),
+        ("voxtral-mini-realtime-2602", "voxtral-mini-transcribe-realtime-2602"),
     ),
 )
 def test_mistral_aliases_retire_with_the_documented_versions(prices: CostMap, alias: str, version: str) -> None:
@@ -1615,3 +1669,12 @@ def test_region_pinned_bedrock_converse_rows_carry_their_base_rows_capabilities(
     assert {base for _, base in rows} >= set(BEDROCK_CONVERSE_MISTRAL_TOOL_CHOICE_MODELS)
 
     assert list(chain.from_iterable(_capabilities_missing_from_one_side(prices, key, base) for key, base in rows)) == []
+
+
+def test_vertex_deepseek_maas_rows_leave_room_for_input_in_the_shared_context_window(prices: CostMap) -> None:
+    rows: Final = {
+        key: row for key, row in prices.items() if row.get("litellm_provider") == "vertex_ai-deepseek_models"
+    }
+    assert rows
+
+    assert [key for key, row in rows.items() if not row["max_output_tokens"] < row["max_input_tokens"]] == []

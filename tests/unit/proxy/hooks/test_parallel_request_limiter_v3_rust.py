@@ -46,6 +46,7 @@ from litellm.proxy._types import UserAPIKeyAuth
 from litellm.proxy.common_utils.proxy_rate_limit_error import ProxyRateLimitError
 from litellm.proxy.common_utils.user_api_key_cache import UserApiKeyCache
 from litellm.proxy.hooks.parallel_request_limiter_v3 import (
+    _merge_ratelimit_statuses_into_additional_headers,  # pyright: ignore[reportPrivateUsage]  # the header merge has no public entry point
     PARALLEL_REQUEST_SLOT_TTL_SECONDS,
     RATE_LIMIT_UNVERIFIABLE_MESSAGE,
     ParallelSlotAcquisition,
@@ -66,6 +67,8 @@ from litellm.proxy.hooks.parallel_request_limiter_v3 import (
     no_max_tokens_output_floor,
     raise_if_over_limit_before_body,
     request_capacity,
+    RateLimitStatus,
+    resolve_deployment_id_group,
     should_rate_limit,
 )
 from litellm._internal_context import nested_tool_call_failure
@@ -7427,6 +7430,78 @@ async def test_model_rpm_limit_keyed_by_the_alias_name_still_limits_alias_reques
     await _rpm_request(handler, cache, auth, "target")
 
 
+def _deployment_id_handler(cache: DualCache) -> _PROXY_MaxParallelRequestsHandler:
+    router: Final = Router(
+        model_list=[
+            {
+                "model_name": "group",
+                "litellm_params": {"model": "openai/gpt-5", "api_key": "sk-unused"},
+                "model_info": {"id": deployment_id},
+            }
+            for deployment_id in ("deployment-id", "other-deployment-id")
+        ]
+    )
+    return _PROXY_MaxParallelRequestsHandler(
+        internal_usage_cache=InternalUsageCache(cache),
+        model_group_resolver=lambda _model: None,
+        deployment_id_group_resolver=partial(resolve_deployment_id_group, router),
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "limits, counter_scope",
+    [
+        ({"metadata": {"model_rpm_limit": {"group": 1}}}, "model_per_key"),
+        ({"team_id": "t", "team_metadata": {"model_rpm_limit": {"group": 1}}}, "model_per_key"),
+        ({"org_id": "o", "organization_metadata": {"model_rpm_limit": {"group": 1}}}, "model_per_organization"),
+        ({"project_id": "p", "project_metadata": {"model_rpm_limit": {"group": 1}}}, "model_per_project"),
+    ],
+    ids=["key_metadata", "team_metadata", "organization_metadata", "project_metadata"],
+)
+@pytest.mark.parametrize(
+    "first_name, second_name",
+    [("group", "deployment-id"), ("deployment-id", "group"), ("deployment-id", "deployment-id")],
+    ids=["group_then_id", "id_then_group", "id_twice"],
+)
+async def test_deployment_id_shares_model_rpm_bucket_with_its_model_group(
+    limits: dict[str, object], counter_scope: str, first_name: str, second_name: str
+) -> None:
+    cache: Final = DualCache()
+    handler: Final = _deployment_id_handler(cache)
+    auth: Final = UserAPIKeyAuth(api_key=hash_token("sk-deployment-id"), **limits)
+
+    await _rpm_request(handler, cache, auth, first_name)
+    with pytest.raises(HTTPException) as exc:
+        await _rpm_request(handler, cache, auth, second_name)
+
+    assert exc.value.status_code == 429
+    assert counter_scope in str(exc.value.detail)
+    assert ":group" in str(exc.value.detail)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "model_rpm_limit, allowed",
+    [({"group": 1, "deployment-id": 3}, 1), ({"group": 3, "deployment-id": 1}, 1), ({"deployment-id": 2}, 2)],
+    ids=["group_limit_is_lower", "id_limit_is_lower", "id_limit_only"],
+)
+async def test_deployment_id_requests_get_the_lower_of_the_id_and_model_group_rpm_limits(
+    model_rpm_limit: dict[str, int], allowed: int
+) -> None:
+    cache: Final = DualCache()
+    handler: Final = _deployment_id_handler(cache)
+    auth: Final = UserAPIKeyAuth(
+        api_key=hash_token("sk-deployment-id-lower"), metadata={"model_rpm_limit": model_rpm_limit}
+    )
+
+    await asyncio.gather(*(_rpm_request(handler, cache, auth, "deployment-id") for _ in range(allowed)))
+    with pytest.raises(HTTPException) as exc:
+        await _rpm_request(handler, cache, auth, "deployment-id")
+
+    assert exc.value.status_code == 429
+
+
 # --- a team's PTU share on a shared Azure provisioned deployment ---------------------------
 
 
@@ -8870,3 +8945,45 @@ async def test_a_responses_websocket_whose_relay_crashed_refunds_its_whole_reser
     await socket.close("relay_failed")
 
     assert socket.key_and_ptu_tokens() == key_and_ptu_tokens_after_close
+
+
+@pytest.mark.asyncio
+async def test_deployment_ids_of_one_model_group_keep_separate_buckets_for_their_own_rpm_limits() -> None:
+    cache: Final = DualCache()
+    handler: Final = _deployment_id_handler(cache)
+    auth: Final = UserAPIKeyAuth(
+        api_key=hash_token("sk-deployment-id-separate"),
+        metadata={"model_rpm_limit": {"deployment-id": 1, "other-deployment-id": 1}},
+    )
+
+    await _rpm_request(handler, cache, auth, "deployment-id")
+    await _rpm_request(handler, cache, auth, "group")
+    await _rpm_request(handler, cache, auth, "other-deployment-id")
+    with pytest.raises(HTTPException) as exc:
+        await _rpm_request(handler, cache, auth, "other-deployment-id")
+
+    assert exc.value.status_code == 429
+    assert ":other-deployment-id" in str(exc.value.detail)
+
+
+@pytest.mark.parametrize("counters", [((3, 5), (0, 2)), ((0, 2), (3, 5))], ids=["tightest_last", "tightest_first"])
+def test_ratelimit_headers_report_the_tightest_counter_sharing_a_descriptor_key(
+    counters: tuple[tuple[int, int], ...],
+) -> None:
+    statuses: Final[list[RateLimitStatus]] = [
+        {
+            "code": "OK",
+            "current_limit": limit,
+            "limit_remaining": remaining,
+            "rate_limit_type": "requests",
+            "descriptor_key": "model_per_key",
+        }
+        for remaining, limit in counters
+    ]
+
+    headers: Final = _merge_ratelimit_statuses_into_additional_headers({}, statuses)
+
+    assert headers == {
+        "x-ratelimit-model_per_key-remaining-requests": 0,
+        "x-ratelimit-model_per_key-limit-requests": 2,
+    }

@@ -1056,13 +1056,15 @@ def test_langfuse_mapper_redacts_user_api_key_fields(monkeypatch: pytest.MonkeyP
         {
             "user_api_key_alias": "prod-key",
             "user_api_key_team_id": "team-9",
+            "user_api_key_team_alias": "team nine",
             "requester_ip_address": "10.0.0.1",
         }
     )
 
     assert "langfuse.observation.metadata" not in attrs
     assert not [key for key in attrs if key.startswith("langfuse.trace.metadata.user_api_key_")]
-    assert attrs["langfuse.trace.metadata.team_id"] == "team-9"
+    assert "langfuse.trace.metadata.team_id" not in attrs
+    assert "langfuse.trace.metadata.team_alias" not in attrs
 
 
 def test_langfuse_mapper_omits_observation_metadata_without_payload_metadata():
