@@ -2197,6 +2197,26 @@ def test_vertex_tool_result_video_offsets_are_dropped_as_before(media: Mapping[s
     ]
 
 
+def test_gemini_tool_result_image_url_video_offsets_reach_gemini() -> None:
+    clip: Final = {
+        "type": "image_url",
+        "image_url": {
+            "url": "data:video/mp4;base64,AAAAGGZ0eXA=",
+            "video_metadata": {"start_offset": "5s", "end_offset": "30s"},
+        },
+    }
+    contents: Final = gemini_convert_messages_with_history(
+        [_FIND_CLIP_CALL, _find_clip_result_with(clip)], model="gemini-4-argon", custom_llm_provider="gemini"
+    )
+
+    assert contents[-1]["parts"][0]["function_response"]["parts"] == [
+        {
+            "inline_data": {"data": "AAAAGGZ0eXA=", "mime_type": "video/mp4"},
+            "video_metadata": {"startOffset": "5s", "endOffset": "30s"},
+        }
+    ]
+
+
 @_VERTEX_IGNORED_TOOL_FILE_SETTINGS
 def test_drop_params_sends_vertex_tool_result_files_without_their_settings(
     media: Mapping[str, object], ignored: str, kept: Mapping[str, object]

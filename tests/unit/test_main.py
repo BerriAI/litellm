@@ -738,6 +738,37 @@ def test_drop_params_drops_gemini_slices_sent_to_another_provider(
     )
 
 
+@pytest.mark.parametrize("drop_params", [True, False])
+def test_drop_params_drops_video_url_slices_sent_to_another_provider(
+    respx_mock: respx.MockRouter, openai_api_response: dict[str, object], drop_params: bool
+) -> None:
+    route: Final = respx_mock.post(url__regex=r"http://localhost:12363/.*chat/completions.*").mock(
+        return_value=httpx.Response(status_code=200, json=openai_api_response)
+    )
+    video_url: Final = {"url": "https://example.com/clip.mp4"}
+    video_slice: Final = {"start_offset": "35s", "end_offset": "59s", "content_layers": ["FRAMES"]}
+
+    litellm.completion(
+        model="openai/qa-video-model",
+        messages=[
+            {
+                "role": "user",
+                "content": [
+                    {"type": "text", "text": "Summarize this."},
+                    {"type": "video_url", "video_url": {**video_url, "video_metadata": video_slice}},
+                ],
+            }
+        ],
+        api_base="http://localhost:12363/v1",
+        api_key="fake_openai_api_key",
+        drop_params=drop_params,
+    )
+
+    assert json.loads(route.calls.last.request.read())["messages"][0]["content"][1]["video_url"] == (
+        video_url if drop_params else {**video_url, "video_metadata": video_slice}
+    )
+
+
 def test_drop_params_keeps_gemini_slices_sent_to_another_litellm_proxy(
     respx_mock: respx.MockRouter, openai_api_response: dict[str, object]
 ) -> None:

@@ -457,7 +457,7 @@ _MessageT: Final = TypeVar("_MessageT")
 def _media_part_fields(part: object) -> tuple[Mapping[str, object], str, Mapping[str, object] | None] | None:
     fields: Final = as_str_mapping(part)
     media_key: Final = None if fields is None else fields.get("type")
-    if fields is None or media_key not in ("file", "image_url", "input_audio"):
+    if fields is None or media_key not in ("file", "image_url", "input_audio", "video_url"):
         return None
     return fields, media_key, as_str_mapping(fields.get(media_key))
 

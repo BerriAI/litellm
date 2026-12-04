@@ -482,6 +482,51 @@ _TOP_LEVEL_SLICES: Final = pytest.mark.parametrize(
             },
             id="image_url-video-content-layers",
         ),
+        pytest.param(
+            {"type": "file", "file": {"file_data": _SOUND_DATA_URL}, "audio_metadata": _AUDIO_SLICE},
+            "audio_metadata",
+            {"inline_data": {"data": "c291bmQ=", "mime_type": "audio/mpeg"}, "audio_metadata": _GEMINI_AUDIO_SLICE},
+            {"inline_data": {"data": "c291bmQ=", "mime_type": "audio/mpeg"}},
+            id="audio-beside-file",
+        ),
+        pytest.param(
+            {
+                "type": "file",
+                "file": {"file_data": "data:application/pdf;base64,JVBERg=="},
+                "document_metadata": {"start_page": 2, "end_page": 3},
+            },
+            "document_metadata",
+            {
+                "inline_data": {"data": "JVBERg==", "mime_type": "application/pdf"},
+                "document_metadata": {"startPage": 2, "endPage": 3},
+            },
+            {"inline_data": {"data": "JVBERg==", "mime_type": "application/pdf"}},
+            id="document-beside-file",
+        ),
+        pytest.param(
+            {"type": "image_url", "image_url": {"url": _SOUND_DATA_URL}, "audio_metadata": _AUDIO_SLICE},
+            "audio_metadata",
+            {"inline_data": {"data": "c291bmQ=", "mime_type": "audio/mpeg"}, "audio_metadata": _GEMINI_AUDIO_SLICE},
+            {"inline_data": {"data": "c291bmQ=", "mime_type": "audio/mpeg"}},
+            id="audio-beside-image_url",
+        ),
+        pytest.param(
+            {
+                "type": "image_url",
+                "image_url": _CLIP_DATA_URL,
+                "video_metadata": {"start_offset": "5s", "end_offset": "30s", "content_layers": ["AUDIO"]},
+            },
+            "video_metadata.content_layers",
+            {
+                "inline_data": {"data": "AAAAGGZ0eXA=", "mime_type": "video/mp4"},
+                "video_metadata": {"startOffset": "5s", "endOffset": "30s", "contentLayers": ["AUDIO"]},
+            },
+            {
+                "inline_data": {"data": "AAAAGGZ0eXA=", "mime_type": "video/mp4"},
+                "video_metadata": {"startOffset": "5s", "endOffset": "30s"},
+            },
+            id="video-beside-image_url-string",
+        ),
     ],
 )
 

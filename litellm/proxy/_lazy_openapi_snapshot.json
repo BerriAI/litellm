@@ -46934,9 +46934,6 @@
               "title": "Audio Metadata",
               "type": "object"
             },
-            "cache_control": {
-              "$ref": "#/components/schemas/ChatCompletionCachedContent"
-            },
             "input_audio": {
               "$ref": "#/components/schemas/ChatCompletionInputAudio"
             },

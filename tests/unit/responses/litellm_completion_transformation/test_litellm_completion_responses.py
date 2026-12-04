@@ -7729,6 +7729,32 @@ def test_responses_bridge_sends_gemini_slice_fields_only_to_gemini_models(
     ) == (keeps_slices,) * 5
 
 
+@pytest.mark.parametrize(
+    ("model", "custom_llm_provider", "keeps_slices"),
+    [("gemini-4-argon", "gemini", True), ("mistral-large-latest", "mistral", False)],
+)
+def test_responses_bridge_sends_an_input_image_video_slice_only_to_gemini_models(
+    model: str, custom_llm_provider: str, keeps_slices: bool
+) -> None:
+    clip: Final = "https://example.com/clip.mp4"
+    video_slice: Final = {"start_offset": "35s", "end_offset": "59s"}
+    request: Final = LiteLLMCompletionResponsesConfig.transform_responses_api_request_to_chat_completion_request(
+        model=model,
+        input=cast(
+            ResponseInputParam,
+            [{"role": "user", "content": [{"type": "input_image", "image_url": clip, "video_metadata": video_slice}]}],
+        ),
+        responses_api_request={},
+        custom_llm_provider=custom_llm_provider,
+    )
+
+    assert request["messages"][0]["content"][0]["image_url"] == {
+        "url": clip,
+        "detail": "auto",
+        **({"video_metadata": video_slice} if keeps_slices else {}),
+    }
+
+
 def test_responses_bridge_media_input_for_github_copilot_starts_no_device_login(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path, respx_mock: respx.MockRouter
 ) -> None:

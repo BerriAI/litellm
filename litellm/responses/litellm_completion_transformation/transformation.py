@@ -251,6 +251,7 @@ _STR_KEY_DICT_ADAPTER: Final = TypeAdapter(dict[str, object])
 _OBJECT_LIST_ADAPTER: Final = TypeAdapter(list[object])
 _OBJECT_ADAPTER: Final = TypeAdapter(object)
 _RESPONSES_FILE_INSPECTION_KEYS: Final = ("video_metadata", *sorted(GEMINI_FILE_INSPECTION_KEYS))
+_RESPONSES_IMAGE_SLICE_KEYS: Final = ("video_metadata", "audio_metadata")
 
 
 _CONTENT_TYPE_ADAPTER: Final[TypeAdapter[ValidChatCompletionMessageContentTypesLiteral]] = TypeAdapter(
@@ -2536,12 +2537,12 @@ class LiteLLMCompletionResponsesConfig:
         media_format: Final = item.get("format")
         if media_format is not None:
             image_url_obj["format"] = media_format
-        audio_metadata: Final[object] = item.get("audio_metadata")
+        slices: Final = {key: item[key] for key in _RESPONSES_IMAGE_SLICE_KEYS if item.get(key) is not None}
         sent_image_url: Final = (
             image_url_obj
-            if audio_metadata is None
+            if not slices
             else cast(  # cast-ok: a slice that is not an object goes on as sent, so the chat route refuses or drops it
-                S3MediaImageUrlObject, {**image_url_obj, "audio_metadata": audio_metadata}
+                S3MediaImageUrlObject, {**image_url_obj, **slices}
             )
         )
 

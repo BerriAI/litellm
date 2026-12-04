@@ -1616,9 +1616,17 @@ def _gemini_tool_inline_image_part(
     inline_part: Final = FunctionResponsePartType(
         inline_data=BlobType(data=image_obj["data"], mime_type=image_obj["media_type"])
     )
-    if "audio_metadata" not in image_metadata:
-        return inline_part
-    return {**inline_part, "audio_metadata": image_metadata["audio_metadata"]}
+    clip: Final = (
+        FunctionResponsePartType(video_metadata=image_metadata["video_metadata"])
+        if "video_metadata" in image_metadata
+        else FunctionResponsePartType()
+    )
+    audio: Final = (
+        FunctionResponsePartType(audio_metadata=image_metadata["audio_metadata"])
+        if "audio_metadata" in image_metadata
+        else FunctionResponsePartType()
+    )
+    return inline_part | clip | audio
 
 
 def _gemini_anthropic_tool_image_part(source: object) -> FunctionResponsePartType | None:

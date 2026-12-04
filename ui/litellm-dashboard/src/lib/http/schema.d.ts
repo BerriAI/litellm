@@ -28650,7 +28650,6 @@ export interface components {
             audio_metadata?: {
                 [key: string]: unknown;
             };
-            cache_control?: components["schemas"]["ChatCompletionCachedContent"];
             input_audio: components["schemas"]["ChatCompletionInputAudio"];
             /**
              * Type

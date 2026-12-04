@@ -221,6 +221,12 @@ def _supported_media_fields(
     return {**kept, "video_metadata": {key: value for key, value in video_metadata.items() if key != "content_layers"}}
 
 
+def _media_fields_with_part_slices(
+    part: Mapping[str, object], media: Mapping[str, object], slice_keys: tuple[str, ...]
+) -> Mapping[str, object]:
+    return {**{key: part[key] for key in slice_keys if key in part}, **media}
+
+
 def _get_highest_media_resolution(current: str | None, new_detail: str | None) -> str | None:
     """
     Compare two media resolution values and return the highest one.
@@ -1252,7 +1258,9 @@ def gemini_convert_messages_with_history(
                             else:
                                 image_url = raw_image_url
                             image_fields = _supported_media_fields(
-                                as_str_mapping(raw_image_url) or {},
+                                _media_fields_with_part_slices(
+                                    img_element, as_str_mapping(raw_image_url) or {}, GEMINI_URL_SLICE_KEYS
+                                ),
                                 GEMINI_URL_SLICE_KEYS,
                                 model=model,
                                 custom_llm_provider=custom_llm_provider,
@@ -1326,7 +1334,7 @@ def gemini_convert_messages_with_history(
                             if passed_file is None:
                                 raise Exception("Unknown file type. Please pass in a file_id or file_data")
                             sent_file = _supported_media_fields(
-                                file_dict,
+                                _media_fields_with_part_slices(file_element, file_dict, GEMINI_FILE_SLICE_KEYS),
                                 GEMINI_FILE_SLICE_KEYS,
                                 model=model,
                                 custom_llm_provider=custom_llm_provider,
