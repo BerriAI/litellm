@@ -54,7 +54,7 @@ from typing import (
 
 import anyio
 import httpx
-from typing_extensions import Never, ReadOnly, TypedDict, Unpack
+from typing_extensions import LiteralString, Never, ReadOnly, TypedDict, Unpack
 
 from litellm import _custom_logger_compatible_callbacks_literal
 from litellm.constants import (
@@ -102,6 +102,10 @@ from litellm.proxy.common_utils.openai_error_payload import (
     error_status_code,
     openai_shaped_proxy_exception,
     with_litellm_call_id,
+)
+from litellm.proxy.db.entity_spend_bulk_update import (
+    END_USER_SPEND_UPSERT_SQL,
+    serialize_end_user_spend_rows,
 )
 from litellm.proxy.spend_tracking.spend_log_error_logger import spend_log_error
 from litellm.responses.litellm_completion_transformation.compaction_items import messages_since_newest_compaction
@@ -453,11 +457,6 @@ class _EndUserBatchTable(Protocol):
     def upsert(self, *, where: Mapping[str, object], data: Mapping[str, object]) -> None: ...
 
 
-class _EndUserSpendBatch(Protocol):
-    @property
-    def litellm_endusertable(self) -> _EndUserBatchTable: ...
-
-
 class _BatchUpdateTable(Protocol):
     def update(self, *, where: Mapping[str, object], data: Mapping[str, object]) -> None: ...
 
@@ -492,7 +491,7 @@ def query_raw_rows(
 
 
 class _EndUserSpendTransaction(Protocol):
-    def batch_(self) -> contextlib.AbstractAsyncContextManager[_EndUserSpendBatch]: ...
+    async def execute_raw(self, query: LiteralString, *args: object) -> int: ...
 
 
 def _end_user_spend_transaction(
@@ -9417,6 +9416,9 @@ class ProxyUpdateSpend:
         end_user_list_transactions: dict[str, float],
         outer_transaction: _EndUserSpendTransaction | None = None,
     ):
+        if not end_user_list_transactions:
+            return
+        payload: Final = serialize_end_user_spend_rows(end_user_list_transactions)
         for i in range(n_retry_times + 1):
             start_time = time.time()
             try:
@@ -9428,23 +9430,7 @@ class ProxyUpdateSpend:
                         else _end_user_spend_transaction(prisma_client.db, timedelta(seconds=60))
                     ) as transaction,
                 ):
-                    batcher: _EndUserSpendBatch
-                    async with transaction.batch_() as batcher:
-                        # Sort by end_user_id for consistent lock ordering across pods to prevent deadlocks.
-                        for end_user_id, response_cost in sorted(end_user_list_transactions.items()):
-                            if litellm.max_end_user_budget is not None:
-                                pass
-                            batcher.litellm_endusertable.upsert(
-                                where={"user_id": end_user_id},
-                                data={
-                                    "create": {
-                                        "user_id": end_user_id,
-                                        "spend": response_cost,
-                                        "blocked": False,
-                                    },
-                                    "update": {"spend": {"increment": response_cost}},
-                                },
-                            )
+                    _ = await transaction.execute_raw(END_USER_SPEND_UPSERT_SQL, payload)
 
                 break
             except Exception as e:
