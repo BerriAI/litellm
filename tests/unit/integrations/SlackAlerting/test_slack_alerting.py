@@ -1165,6 +1165,7 @@ async def test_send_daily_reports_all_zero_or_none():
         ("webhook", 101, Litellm_EntityType.KEY, None),
         ("slack", 101, Litellm_EntityType.USER, None),
         ("slack", 101, Litellm_EntityType.KEY, None),
+        ("ms_teams", 101, Litellm_EntityType.KEY, None),
     ],
 )
 async def test_send_token_budget_crossed_alerts(
@@ -1174,8 +1175,10 @@ async def test_send_token_budget_crossed_alerts(
     spend: int,
     group: Litellm_EntityType,
     email: str | None,
+    caplog: pytest.LogCaptureFixture,
 ) -> None:
     slack_alerting: Final = budget_io.alerts([transport] if email else [transport, "email"])
+    slack_alerting.alerting_args.log_to_console = True
     requests: Final = budget_io.requests
     user_info: Final = CallInfo(
         token="budget-key",
@@ -1192,6 +1195,7 @@ async def test_send_token_budget_crossed_alerts(
         await slack_alerting.budget_alerts(type=alerting_type, user_info=user_info)
     assert len(requests) == 1
     assert "Budget key" in requests[0].content.decode()
+    assert caplog.text.count("{'text': ") == (transport != "webhook")
     if transport == "webhook":
         assert json.loads(requests[0].content)["event"] == "budget_crossed"
     if alerting_type == "user_budget" and spend == 101:

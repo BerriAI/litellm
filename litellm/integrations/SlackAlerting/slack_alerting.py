@@ -1471,7 +1471,9 @@ Model Info:
             (
                 self._budget_chat_delivery[channel],
                 channel + ":" + _destination_digest(url or ""),
-                partial(self._post_budget_alert, url, headers, payload),
+                partial(
+                    self._post_budget_alert, url, headers, payload, chat_message if channel == "ms_teams" else None
+                ),
             )
             for channel, url, headers, payload in endpoints
             if channel in alerting
@@ -1523,6 +1525,7 @@ Model Info:
                     url,
                     {"Content-type": "application/json"},
                     json.dumps({"text": chat_message}),
+                    chat_message,
                 ),
             )
             for url in (tuple(urls) if isinstance(urls, list) else (urls,))
@@ -1583,12 +1586,18 @@ Model Info:
         accepted: Final = await send_email(receiver_email=address, subject=subject, html=html)
         return "sent" if accepted else "failed"
 
-    async def _post_budget_alert(self, url: str | None, headers: Mapping[str, str], payload: str) -> DeliveryOutcome:
+    async def _post_budget_alert(
+        self, url: str | None, headers: Mapping[str, str], payload: str, chat_text: str | None = None
+    ) -> DeliveryOutcome:
         if url is None:
             verbose_proxy_logger.warning("Budget alert destination has no configured webhook URL")
             return "failed"
-        response: Final = await self.async_http_handler.post(url=url, headers=dict(headers), data=payload)
-        return "sent" if response.is_success else "failed"
+        try:
+            response: Final = await self.async_http_handler.post(url=url, headers=dict(headers), data=payload)
+            return "sent" if response.is_success else "failed"
+        finally:
+            if chat_text is not None and self.alerting_args.log_to_console:
+                verbose_proxy_logger.warning({"text": chat_text})
 
     async def _queue_budget_digest(
         self,
