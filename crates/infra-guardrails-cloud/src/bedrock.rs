@@ -6,8 +6,14 @@
 //! The shape of the call is from the public API reference (`ApplyGuardrail`,
 //! `GuardrailContentBlock`, `GuardrailTextBlock`). Not taken from it, and so declared here and
 //! marked unverified: the signing name. `api_base` is required (the host depends on the region and
-//! the gateway pins its egress to the configured origin). Images are not sent: the reference
-//! does not say how their bytes are encoded.
+//! the gateway pins its egress to the configured origin).
+//!
+//! Images (`GuardrailImageBlock`: `format` png or jpeg, `source.bytes` as base64, the shape the
+//! reference implementation sends, at most 20 images per call) are sent only when the instance
+//! declares the `images` data category, so that the organization's consent covers them. An image
+//! the guardrail cannot be shown (category not declared, bytes the request does not carry inline,
+//! a format other than png or jpeg) fails the check closed, as do more calls than the instance
+//! may make; an intervention on an image blocks, since an image cannot be rewritten.
 
 use std::num::NonZeroU64;
 use std::time::SystemTime;
@@ -17,9 +23,11 @@ use futures_util::future::BoxFuture;
 use http::Method;
 use http::header::CONTENT_TYPE;
 use litellm_domain::guardrails::Mode;
+use litellm_domain::guardrails::driver_kind::DriverKind;
 use litellm_domain::guardrails::failure::DriverFailure;
 use litellm_domain::guardrails::input::{Direction, TextRef};
 use litellm_domain::guardrails::verdict::Verdict;
+use litellm_domain::integrations::consent::{DataCategory, declared_categories};
 use litellm_domain::usage::GuardrailUnitName;
 use litellm_infra_cloud_auth::aws::{AwsAuth, AwsAuthConfig, is_valid_region};
 use litellm_infra_guardrails_core::config::{invalid, parse};
@@ -64,6 +72,10 @@ const USAGE_UNITS: [&str; 8] = [
 ];
 const CATALOG_PROVIDER: &str = "bedrock";
 const CATALOG_MODEL: &str = "guardrails";
+/// Images `ApplyGuardrail` takes in one call (the reference implementation's bound).
+const MAX_IMAGES_PER_CALL: usize = 20;
+/// The media types of an inline image and the `GuardrailImageBlock` format each is sent as.
+const IMAGE_FORMATS: [(&str, &str); 2] = [("image/png", "png"), ("image/jpeg", "jpeg")];
 const ANONYMIZED: &str = "ANONYMIZED";
 const NONE: &str = "NONE";
 
@@ -194,11 +206,41 @@ fn static_auth(cfg: &ResolvedGuardrail, region: &str) -> Result<AwsAuth, DriverF
     .map_err(|_| DriverFailure::Error)
 }
 
-fn apply_body(source: &str, texts: &[&str]) -> Value {
-    json!({
-        "source": source,
-        "content": texts.iter().map(|t| json!({ "text": { "text": t } })).collect::<Vec<_>>(),
-    })
+fn apply_body(source: &str, content: Vec<Value>) -> Value {
+    json!({ "source": source, "content": content })
+}
+
+fn text_blocks(texts: &[&str]) -> Vec<Value> {
+    texts
+        .iter()
+        .map(|t| json!({ "text": { "text": t } }))
+        .collect()
+}
+
+/// The request's images as `GuardrailImageBlock`s. Fails closed on an image the guardrail cannot
+/// be shown: the instance has not declared the `images` data category, the request does not carry
+/// the bytes inline, or the format is not one the API takes.
+fn image_blocks(cx: &GuardrailCx<'_>) -> Result<Vec<Value>, DriverFailure> {
+    let images = &cx.input.images;
+    if images.is_empty() {
+        return Ok(Vec::new());
+    }
+    let categories = declared_categories(DriverKind::Bedrock.data_categories(), &cx.cfg.config)
+        .map_err(|_| DriverFailure::Error)?;
+    if !categories.contains(&DataCategory::Images) {
+        return Err(DriverFailure::Error);
+    }
+    images
+        .iter()
+        .map(|image| {
+            let content = image.content.as_ref().ok_or(DriverFailure::Error)?;
+            let (_, format) = IMAGE_FORMATS
+                .iter()
+                .find(|(media_type, _)| *media_type == content.media_type())
+                .ok_or(DriverFailure::Error)?;
+            Ok(json!({ "image": { "format": format, "source": { "bytes": content.base64() } } }))
+        })
+        .collect()
 }
 
 /// Consecutive pieces packed into calls of at most `max` characters each.
@@ -278,11 +320,28 @@ impl BedrockDriver {
         Self
     }
 
+    /// One call for up to [`MAX_IMAGES_PER_CALL`] images. An image cannot be rewritten, so any
+    /// intervention blocks; an answer that is neither `NONE` nor an intervention is a failure.
+    async fn check_images(
+        &self,
+        cx: &GuardrailCx<'_>,
+        s: &Settings,
+        blocks: &[Value],
+    ) -> Result<Option<Verdict>, DriverFailure> {
+        let answer = self.apply(cx, s, blocks.to_vec()).await?;
+        report_usage(cx, &answer);
+        match answer.get("action").and_then(Value::as_str) {
+            Some(NONE) => Ok(None),
+            Some("GUARDRAIL_INTERVENED") => Ok(Some(blocked(self.name(), CATEGORY))),
+            _ => Err(DriverFailure::Error),
+        }
+    }
+
     async fn apply(
         &self,
         cx: &GuardrailCx<'_>,
         s: &Settings,
-        texts: &[&str],
+        content: Vec<Value>,
     ) -> Result<Value, DriverFailure> {
         let source = match cx.input.direction {
             Direction::Request => "INPUT",
@@ -295,7 +354,7 @@ impl BedrockDriver {
         );
         let url = endpoint(&s.base, &path)?;
         let payload =
-            serde_json::to_vec(&apply_body(source, texts)).map_err(|_| DriverFailure::Error)?;
+            serde_json::to_vec(&apply_body(source, content)).map_err(|_| DriverFailure::Error)?;
         let mut request = http::Request::builder()
             .method(Method::POST)
             .uri(url.as_str())
@@ -387,7 +446,16 @@ impl GuardrailDriver for BedrockDriver {
             let pieces = pieces(&texts, s.max_chunk_chars);
             let mut replaced: Vec<Option<String>> = vec![None; pieces.len()];
             let planned = calls(&pieces, s.max_chunk_chars);
-            within_bound(planned.len(), s.max_calls)?;
+            let images = image_blocks(cx)?;
+            within_bound(
+                planned.len() + images.len().div_ceil(MAX_IMAGES_PER_CALL),
+                s.max_calls,
+            )?;
+            for chunk in images.chunks(MAX_IMAGES_PER_CALL) {
+                if let Some(verdict) = self.check_images(cx, &s, chunk).await? {
+                    return Ok(verdict);
+                }
+            }
             for call in planned {
                 let bodies: Vec<&str> = pieces
                     .get(call.clone())
@@ -395,7 +463,7 @@ impl GuardrailDriver for BedrockDriver {
                     .iter()
                     .map(|p| p.body.as_str())
                     .collect();
-                let answer = self.apply(cx, &s, &bodies).await?;
+                let answer = self.apply(cx, &s, text_blocks(&bodies)).await?;
                 report_usage(cx, &answer);
                 match answer.get("action").and_then(Value::as_str) {
                     Some(NONE) => {}
