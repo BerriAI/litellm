@@ -898,7 +898,12 @@ def _ui_setting_source(
     value: object,
     settings: SettingsStore,
     settings_class: type[BaseModel],
+    stored: Mapping[str, object],
 ) -> FieldSource:
+    if key == "allow_lens_self_opt_out":
+        return "db" if key in stored else "default"
+    if key in stored and key not in settings:
+        return "db"
     if key == ENABLE_PTU_COST_ATTRIBUTION_UI_SETTING:
         configured_value: Final = get_secret(PTU_COST_ATTRIBUTION_ENV_VAR, None)
         return "config" if configured_value is not None or value is True else "default"
@@ -2088,7 +2093,11 @@ async def get_ui_settings():
     effective_ui_settings: Final[Mapping[str, object]] = MappingProxyType(
         {
             **ui_settings,
-            **{key: proxy_config.settings[key] for key in ALLOWED_UI_SETTINGS_FIELDS if key in proxy_config.settings},
+            **{
+                key: proxy_config.settings[key]
+                for key in ALLOWED_UI_SETTINGS_FIELDS - {"allow_lens_self_opt_out"}
+                if key in proxy_config.settings
+            },
         }
     )
     config: Final[Mapping[str, object]] = MappingProxyType(
@@ -2113,12 +2122,8 @@ async def get_ui_settings():
     )
     source: Final[Mapping[str, FieldSource]] = MappingProxyType(
         {
-            key: (
-                _ui_setting_source(key, values[key], proxy_config.settings, settings_class)
-                if key in proxy_config.settings or key not in ui_settings
-                else "db"
-            )
-            for key in values
+            key: _ui_setting_source(key, value, proxy_config.settings, settings_class, ui_settings)
+            for key, value in values.items()
         }
     )
     response_cache: Final = litellm.cache
