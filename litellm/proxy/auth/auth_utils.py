@@ -2945,7 +2945,7 @@ def get_model_from_request(
         return model if nvidia_nim_model is None else nvidia_nim_model
 
     if route.startswith("/watsonx/"):
-        watsonx_model: Final = watsonx_pass_through_model_group(
+        return watsonx_pass_through_model_group(
             select_watsonx_pass_through_deployment(
                 llm_router.registry().deployments() if llm_router else None,
                 request_data,
@@ -2954,7 +2954,6 @@ def get_model_from_request(
                 with_named_credential,
             )
         )
-        return model if watsonx_model is None else watsonx_model
 
     return model
 

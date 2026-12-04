@@ -914,7 +914,11 @@ async def test_watsonx_route_selects_by_the_model_form_field_of_a_multipart_requ
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("body", [{"input": "hi"}, _generation()], ids=["no-model-id", "path-over-model-id"])
-async def test_watsonx_route_selects_the_deployment_the_endpoint_path_names(monkeypatch, body):
+@pytest.mark.parametrize(
+    "endpoint",
+    ["ml/v1/deployments/dep-b/text/generation", "ml/v4/deployments/dep-b/predictions", "ml/v4/deployments/dep-b"],
+)
+async def test_watsonx_route_selects_the_deployment_the_endpoint_path_names(monkeypatch, body, endpoint):
     llm_router = litellm.Router(
         model_list=[
             _flagged("wx-granite", _EU_DE, "key-granite"),
@@ -927,10 +931,10 @@ async def test_watsonx_route_selects_the_deployment_the_endpoint_path_names(monk
         llm_router,
         env={},
         body=body,
-        endpoint="ml/v1/deployments/dep-b/text/generation",
+        endpoint=endpoint,
     )
 
-    assert (target, iam_apikey) == (f"{_US_SOUTH}/ml/v1/deployments/dep-b/text/generation", "key-dep-b")
+    assert (target, iam_apikey) == (f"{_US_SOUTH}/{endpoint}", "key-dep-b")
 
 
 @pytest.mark.asyncio
@@ -942,6 +946,9 @@ async def test_watsonx_route_selects_the_deployment_the_endpoint_path_names(monk
         "ml/v1/deployments/./dep-b/text/generation",
         "ml/v1/deployments/dep-a/%2e%2e/dep-b/text/generation",
         "ml/v1//deployments/dep-b/text/generation",
+        "ml/v1/deployments/dep-a%2f..%2fdep-b/text/generation",
+        "ml/v1/deployments/dep-a/%252e%252e/dep-b/text/generation",
+        f"ml/v1/deployments/dep-a/%{'25' * 9}2e%{'25' * 9}2e/dep-b/text/generation",
     ],
 )
 @pytest.mark.parametrize(
