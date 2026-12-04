@@ -32,7 +32,7 @@ from litellm.proxy.spend_tracking.spend_counter_batch import (
     record_spend_counter_value,
 )
 from litellm.redis.stores.spend_counters import END_USER_COUNTER_PREFIX, SPEND_COUNTERS_TARGET, SpendCounterStore
-from litellm.redis.stores.spend_counters.types import parse_customer_window_counter
+from litellm.redis.stores.spend_counters.types import TeamMemberCounterKey, parse_customer_window_counter
 from litellm.repositories.end_user_repository import EndUserRepository
 from litellm.repositories.organization_repository import OrganizationRepository
 from litellm.repositories.project_repository import ProjectRepository
@@ -52,7 +52,7 @@ from litellm.repositories.verification_token_repository import (
 
 if TYPE_CHECKING:
     from prisma.models import LiteLLM_BudgetWindowSpend
-    from prisma.types import LiteLLM_EndUserTableWhereUniqueInput, LiteLLM_TeamMembershipWhereInput
+    from prisma.types import LiteLLM_EndUserTableWhereUniqueInput
 
     from litellm.proxy.utils import PrismaClient
 
@@ -103,14 +103,6 @@ _CUSTOMER_COUNTER: Final = re.compile(
     r"spend:(customer_org|customer_team|customer_member|app|app_customer_org|app_customer_member|app_group|app_group_customer_org):(.+):"
     r"(lifetime|\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,6})?(?:Z|[+-]\d{2}:\d{2})?)"
 )
-
-
-def _earlier_colon_id_pairs(suffix: str) -> tuple["LiteLLM_TeamMembershipWhereInput", ...]:
-    return tuple(
-        {"user_id": suffix[:index], "team_id": suffix[index + 1 :]}
-        for index, char in enumerate(suffix)
-        if char == ":" and index != suffix.rindex(":")
-    )
 
 
 def _customer_counter_period_matches(row: object, period: str) -> bool:
@@ -224,19 +216,17 @@ class SpendCounterReseed:
         )
 
     @staticmethod
-    async def _team_member_row(prisma_client: "PrismaClient", suffix: str) -> object | None:
-        if ":" not in suffix:
-            return None
-        user_id, team_id = suffix.rsplit(":", 1)
-        table: Final = TeamMembershipRepository(prisma_client).table
-        last_colon_owner: Final = await table.find_unique(
-            where={"user_id_team_id": {"user_id": user_id, "team_id": team_id}}
+    async def _team_member_row(prisma_client: "PrismaClient", counter_key: str) -> object | None:
+        ids: Final = (
+            (counter_key.user_id, counter_key.team_id)
+            if isinstance(counter_key, TeamMemberCounterKey)
+            else counter_key[len("spend:team_member:") :].rsplit(":", 1)
         )
-        earlier_pairs: Final = _earlier_colon_id_pairs(suffix)
-        if last_colon_owner is not None or not earlier_pairs:
-            return last_colon_owner
-        memberships: Final = await table.find_many(where={"OR": list(earlier_pairs)}, take=2)
-        return memberships[0] if len(memberships) == 1 else None
+        if len(ids) != 2:
+            return None
+        return await TeamMembershipRepository(prisma_client).table.find_unique(
+            where={"user_id_team_id": {"user_id": ids[0], "team_id": ids[1]}}
+        )
 
     @staticmethod
     async def _counter_row(prisma_client: "PrismaClient", counter_key: str) -> object | None:
@@ -290,9 +280,7 @@ class SpendCounterReseed:
                 token: Final = counter_key[len("spend:key:") :]
                 return await VerificationTokenRepository(prisma_client).table.find_unique(where={"token": token})
             if counter_key.startswith("spend:team_member:"):
-                return await SpendCounterReseed._team_member_row(
-                    prisma_client, counter_key[len("spend:team_member:") :]
-                )
+                return await SpendCounterReseed._team_member_row(prisma_client, counter_key)
             if counter_key.startswith("spend:team:"):
                 return await TeamRepository(prisma_client).table.find_unique(
                     where={"team_id": counter_key[len("spend:team:") :]}

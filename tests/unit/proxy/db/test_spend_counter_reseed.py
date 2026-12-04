@@ -532,9 +532,6 @@ class _FakeMembershipTable:
             None,
         )
 
-    async def find_many(self, where: dict[str, list[dict[str, str]]], take: int) -> list[SimpleNamespace]:
-        return [row for row in self._rows if {"user_id": row.user_id, "team_id": row.team_id} in where["OR"]][:take]
-
 
 def _membership(user_id: str, team_id: str, spend: float) -> SimpleNamespace:
     return SimpleNamespace(user_id=user_id, team_id=team_id, spend=spend)
@@ -562,22 +559,39 @@ async def test_from_db_reseeds_a_team_member_counter_whichever_id_holds_a_colon(
     assert await SpendCounterReseed.from_db(prisma, team_member_counter(user_id, team_id)) == 3.5
 
 
+_COLLIDING_MEMBERSHIPS: Final = (
+    _membership("alice", "org:eu:engineering", 1.0),
+    _membership("alice:org", "eu:engineering", 2.0),
+    _membership("alice:org:eu", "engineering", 4.0),
+)
+
+
 @pytest.mark.parametrize(
-    ("rows", "expected"),
+    ("user_id", "team_id", "rows", "expected"),
     [
-        ((), None),
-        ((_membership("alice", "org:eu:engineering", 1.0), _membership("alice:org", "eu:engineering", 2.0)), None),
-        ((_membership("alice", "org:eu:engineering", 1.0), _membership("alice:org:eu", "engineering", 2.0)), 2.0),
+        ("alice:org", "x", (_membership("alice", "org:x", 100.0),), None),
+        ("alice", "org:x", (_membership("alice:org", "x", 100.0),), None),
+        ("alice", "org:eu:engineering", _COLLIDING_MEMBERSHIPS, 1.0),
+        ("alice:org", "eu:engineering", _COLLIDING_MEMBERSHIPS, 2.0),
+        ("alice:org:eu", "engineering", _COLLIDING_MEMBERSHIPS, 4.0),
     ],
-    ids=["no_membership", "two_memberships_neither_split_at_the_last_colon", "last_colon_split_keeps_the_counter"],
 )
 @pytest.mark.asyncio
-async def test_from_db_seeds_a_shared_team_member_counter_only_from_its_last_colon_split(
-    rows: tuple[SimpleNamespace, ...], expected: float | None
+async def test_from_db_never_seeds_a_team_member_counter_from_another_membership_that_joins_to_the_same_key(
+    user_id: str, team_id: str, rows: tuple[SimpleNamespace, ...], expected: float | None
 ) -> None:
     prisma: Final = SimpleNamespace(db=SimpleNamespace(litellm_teammembership=_FakeMembershipTable(rows)))
 
-    assert await SpendCounterReseed.from_db(prisma, team_member_counter("alice", "org:eu:engineering")) == expected
+    assert await SpendCounterReseed.from_db(prisma, team_member_counter(user_id, team_id)) == expected
+
+
+@pytest.mark.asyncio
+async def test_from_db_splits_a_team_member_key_that_lost_its_ids_at_the_last_colon() -> None:
+    prisma: Final = SimpleNamespace(
+        db=SimpleNamespace(litellm_teammembership=_FakeMembershipTable(_COLLIDING_MEMBERSHIPS))
+    )
+
+    assert await SpendCounterReseed.from_db(prisma, str(team_member_counter("alice", "org:eu:engineering"))) == 4.0
 
 
 @pytest.mark.asyncio
