@@ -36,7 +36,6 @@ from litellm.llms.bedrock.chat.converse_transformation import AmazonConverseConf
 from litellm.llms.bedrock.common_utils import (
     BEDROCK_NATIVE_OUTPUT_MAX_PROPERTIES,
     BedrockError,
-    bedrock_rejects_stop_sequences,
 )
 from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler, HTTPHandler
 from litellm.types.llms.bedrock import ContentBlock, ConverseTokenUsageBlock, RequestObject
@@ -1589,6 +1588,10 @@ def test_amazon_ergo_inference_profile_arn_reads_the_profile_row(local_model_cos
     config: Final = AmazonConverseConfig()
     model: Final = "bedrock/converse/arn:aws:bedrock:us-east-1:123456789012:inference-profile/us.amazon.ergo-1.0"
 
+    with pytest.raises(litellm.utils.UnsupportedParamsError, match="stop"):
+        litellm.utils.get_optional_params(
+            model=model.removeprefix("bedrock/"), custom_llm_provider="bedrock", stop=["END"], max_tokens=2048
+        )
     optional_params: Final = config.map_openai_params(
         non_default_params={"reasoning_effort": "high", "temperature": 0.2, "stop": ["END"], "max_tokens": 2048},
         optional_params={},
@@ -1598,6 +1601,31 @@ def test_amazon_ergo_inference_profile_arn_reads_the_profile_row(local_model_cos
     inference_params, additional_request_params, _, _ = config._prepare_request_params(optional_params, model)
     assert inference_params == {"maxTokens": 2048}
     assert additional_request_params == {"reasoning": {"effort": "high"}}
+
+
+@pytest.mark.parametrize("param", [{"stop": ["END"]}, {"temperature": 0.2}])
+def test_amazon_ergo_application_profile_refuses_or_drops_what_its_base_model_rejects(
+    param: dict[str, object], local_model_cost_map: None
+) -> None:
+    """An application inference profile ARN names no model, so its ``base_model`` row decides, and a param that row
+    rejects gets the same 400 or drop as on the bare id instead of vanishing silently."""
+    arn: Final = "converse/arn:aws:bedrock:us-east-1:123456789012:application-inference-profile/abc123"
+    name: Final = next(iter(param))
+
+    with pytest.raises(litellm.utils.UnsupportedParamsError, match=name):
+        litellm.utils.get_optional_params(
+            model=arn, custom_llm_provider="bedrock", base_model="bedrock/us.amazon.ergo-1.0", max_tokens=64, **param
+        )
+    optional_params: Final = litellm.utils.get_optional_params(
+        model=arn,
+        custom_llm_provider="bedrock",
+        base_model="bedrock/us.amazon.ergo-1.0",
+        max_tokens=64,
+        drop_params=True,
+        **param,
+    )
+    assert name not in optional_params
+    assert "stopSequences" not in optional_params
 
 
 @pytest.mark.parametrize(("flagged", "request_field"), [(True, "reasoning"), (False, "thinking")])
