@@ -82,7 +82,6 @@ from litellm.proxy._types import (
     ProxyException,
     SpendLogsMetadata,
     SpendLogsPayload,
-    StreamingCallbackError,
 )
 from litellm.proxy.bug_report_config import build_proxy_bug_report
 from litellm.proxy.common_utils.openai_error_payload import (
@@ -140,7 +139,6 @@ from litellm.caching.caching import DualCache, RedisCache
 from litellm.caching.dual_cache import LimitedSizeOrderedDict
 from litellm.caching.in_memory_cache import InMemoryCache
 from litellm.exceptions import (
-    BlockedPiiEntityError,
     GuardrailRaisedException,
     RejectedRequestError,
     SensitiveDataRouteException,
@@ -1619,7 +1617,6 @@ def _call_type_for_route(route: str | None, *, method: str | None = None) -> str
 
 
 _PROXY_ONLY_LLM_API_ERRORS: Final = (HTTPException, ProxyException, GuardrailRaisedException)
-_STREAM_REFUSAL_ERRORS: Final = (*_PROXY_ONLY_LLM_API_ERRORS, BlockedPiiEntityError, StreamingCallbackError)
 _PROXY_ONLY_ERROR_LOGGED_FIELDS: Final = frozenset(
     {"model", "messages", "input", "prompt", "user", "stream", "litellm_call_id"}
 )
@@ -5143,19 +5140,18 @@ class ProxyLogging:
     async def bill_stream_ended_by_proxy_error(
         request_data: Mapping[str, object], stream: object, error: Exception
     ) -> bool:
-        """Bill a stream a proxy-side refusal ended on its failure row. Returns False when a parked success dispatch
-        should still be flushed by the caller."""
+        """Bill a stream a proxy-side error ended on its failure row: a refusal moves a parked success there, and any
+        error that cut the stream mid-flight bills what streamed before the cut. Returns False when a parked success
+        dispatch should still be flushed by the caller."""
         if ProxyLogging._discard_deferred_stream_logging_for_failure(request_data, error):
             return True
-        await ProxyLogging._record_cut_stream_usage_for_failure(request_data, stream, error)
+        await ProxyLogging._record_cut_stream_usage_for_failure(request_data, stream)
         return False
 
     @staticmethod
-    async def _record_cut_stream_usage_for_failure(
-        request_data: Mapping[str, object], stream: object, error: Exception
-    ) -> None:
+    async def _record_cut_stream_usage_for_failure(request_data: Mapping[str, object], stream: object) -> None:
         logging_obj: Final = request_data.get("litellm_logging_obj")
-        if not isinstance(error, _STREAM_REFUSAL_ERRORS) or not isinstance(logging_obj, Logging):
+        if not isinstance(logging_obj, Logging):
             return
         if getattr(logging_obj, "_on_deferred_stream_complete", None) is None:
             return

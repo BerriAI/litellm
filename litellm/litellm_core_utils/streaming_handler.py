@@ -2523,9 +2523,16 @@ class CustomStreamWrapper:
         """
         if self.logging_obj is None or not self.chunks:
             return
+        streamed: Final = cast(  # cast-ok: chunks is a bare list that only ever collects ModelResponseStream frames
+            list[ModelResponseStream], self.chunks
+        )
         try:
             partial_response: Final = litellm.stream_chunk_builder(
-                chunks=self.chunks,
+                chunks=(
+                    [chunk.model_copy(update={"usage": None}) for chunk in streamed]
+                    if self.custom_llm_provider == "cached_response"
+                    else streamed
+                ),
                 messages=self.messages if isinstance(self.messages, list) else None,
                 logging_obj=self.logging_obj,
                 count_prompt_tokens=self.count_prompt_tokens,
