@@ -334,8 +334,12 @@ impl OpenAiFamilies {
                 .map_err(|()| refused(UpstreamErrorClass::Server))?;
             path.pop_if_empty();
             match self.flavor {
-                Flavor::Azure => path.extend(AZURE_PREFIX),
-                Flavor::PgVector => path.extend(PG_VECTOR_PREFIX),
+                Flavor::Azure => {
+                    path.extend(AZURE_PREFIX);
+                }
+                Flavor::PgVector => {
+                    path.extend(PG_VECTOR_PREFIX);
+                }
                 Flavor::OpenAi => {}
             }
         }

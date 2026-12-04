@@ -1152,6 +1152,7 @@ async fn start(
                 cache_backends,
                 adaptive: Arc::clone(&adaptive),
                 seats: Arc::clone(&auth) as Arc<dyn litellm_app::auth::OwnerSeats>,
+                rerun: rerun.clone(),
             })?;
             life.inference = Some(inference.shutdown_handles());
             inference.surface.load_routes().await.map_err(fail(
@@ -1508,6 +1509,9 @@ struct InferenceParts<'a> {
     adaptive: Arc<AdaptiveAccumulator>,
     /// Where the management calls that run as a store's owner take the owner's seat.
     seats: Arc<dyn litellm_app::auth::OwnerSeats>,
+    /// The model the plugins ask through, shared with the guardrail retrieve tool of `p8`; bound
+    /// once the pipeline services exist.
+    rerun: litellm_app::plugins::runtime::Late<dyn litellm_app::plugins::rerun::RerunModel>,
 }
 
 /// The embedder of the router profile utterances: bound to the pipeline once it exists.
@@ -1773,6 +1777,7 @@ fn inference(parts: InferenceParts<'_>) -> Result<Inference, StartupError> {
         cache_backends,
         adaptive,
         seats,
+        rerun,
     } = parts;
     let cfg = &boot.loaded.config;
     let clock: Arc<dyn Clock> = Arc::new(SystemClock);
