@@ -2689,6 +2689,13 @@ pub struct McpImportResult {
 pub struct McpKeyBody {
     pub key: ::std::string::String,
 }
+#[doc = "The linked client a server body names."]
+#[derive(:: serde :: Deserialize, :: serde :: Serialize, Clone, Debug)]
+pub struct McpLinkedClientBody {
+    pub client_id: ::std::string::String,
+    #[serde(skip_serializing_if = "::std::option::Option::is_none")]
+    pub credential_id: ::std::option::Option<::std::string::String>,
+}
 #[doc = "Whether the server shows in the public catalog."]
 #[derive(:: serde :: Deserialize, :: serde :: Serialize, Clone, Debug)]
 pub struct McpListingBody {
@@ -2820,11 +2827,16 @@ pub struct McpServerBody {
     #[serde(skip_serializing_if = "::std::option::Option::is_none")]
     pub alias: ::std::option::Option<::std::string::String>,
     pub auth: ::serde_json::Map<::std::string::String, ::serde_json::Value>,
+    #[doc = "The credential the auth uses, by reference only: a credential of the server's owner whose\nkind the auth variant takes, which the caller may use. A create or submission sets it, an\nupdate keeps it when absent and removes it with `null`; an import or a draft refuses it."]
+    #[serde(skip_serializing_if = "::std::option::Option::is_none")]
+    pub credential_id: ::std::option::Option<::std::string::String>,
     #[serde(default, skip_serializing_if = "::std::vec::Vec::is_empty")]
     pub forward_headers: ::std::vec::Vec<::std::string::String>,
     pub name: ::std::string::String,
     #[serde(skip_serializing_if = "::std::option::Option::is_none")]
     pub network_exposure: ::std::option::Option<::std::string::String>,
+    #[serde(skip_serializing_if = "::std::option::Option::is_none")]
+    pub oauth_client: ::std::option::Option<McpLinkedClientBody>,
     #[serde(skip_serializing_if = "::std::option::Option::is_none")]
     pub openapi_spec_id: ::std::option::Option<::std::string::String>,
     #[serde(skip_serializing_if = "::std::option::Option::is_none")]
@@ -2842,6 +2854,9 @@ pub struct McpServerBody {
     pub transport: ::std::string::String,
     #[serde(skip_serializing_if = "::std::option::Option::is_none")]
     pub url: ::std::option::Option<::std::string::String>,
+    #[doc = "The `integration_secret` credential whose key/value map holds the values of the global\nvariables, by reference only and under the same rules as `credential_id`. A read shows the\nnames of the global variables, never their values."]
+    #[serde(skip_serializing_if = "::std::option::Option::is_none")]
+    pub variables_credential_id: ::std::option::Option<::std::string::String>,
     #[serde(skip_serializing_if = "::std::option::Option::is_none")]
     pub visibility: ::std::option::Option<::std::string::String>,
 }
@@ -2860,8 +2875,16 @@ pub struct McpServerView {
     pub allow_sampling: bool,
     pub approval_status: ::std::string::String,
     pub auth: ::serde_json::Map<::std::string::String, ::serde_json::Value>,
+    #[doc = "The id of the credential the auth uses; never its contents."]
+    #[serde(skip_serializing_if = "::std::option::Option::is_none")]
+    pub credential_id: ::std::option::Option<::std::string::String>,
     pub forward_headers: ::std::vec::Vec<::std::string::String>,
+    #[doc = "The names of the global variables; their values are never shown."]
+    pub global_variable_names: ::std::vec::Vec<::std::string::String>,
     pub id: ::std::string::String,
+    #[doc = "The id of the upstream OAuth client linked to the server; never its secret or key."]
+    #[serde(skip_serializing_if = "::std::option::Option::is_none")]
+    pub linked_client_id: ::std::option::Option<::std::string::String>,
     #[serde(skip_serializing_if = "::std::option::Option::is_none")]
     pub max_concurrent_requests: ::std::option::Option<i32>,
     pub name: ::std::string::String,
@@ -2887,6 +2910,9 @@ pub struct McpServerView {
     pub transport: ::std::string::String,
     #[serde(skip_serializing_if = "::std::option::Option::is_none")]
     pub url: ::std::option::Option<::std::string::String>,
+    #[doc = "The id of the credential that holds the global variables' values; never its contents."]
+    #[serde(skip_serializing_if = "::std::option::Option::is_none")]
+    pub variables_credential_id: ::std::option::Option<::std::string::String>,
     pub version: i64,
     pub visibility: ::std::string::String,
 }
@@ -2929,6 +2955,28 @@ pub struct McpSessionView {
 #[derive(:: serde :: Deserialize, :: serde :: Serialize, Clone, Debug)]
 pub struct McpSessionsTerminated {
     pub terminated: ::std::vec::Vec<McpSessionView>,
+}
+#[doc = "The next signing key to add: an `oauth_private_key` credential of the server's owner holding\nan RSA key of at least 2048 bits and a `key_id` the server does not use."]
+#[derive(:: serde :: Deserialize, :: serde :: Serialize, Clone, Debug)]
+pub struct McpSigningKeyBody {
+    pub credential_id: ::std::string::String,
+}
+#[doc = "The signing keys of a server: the current key first, then the next key, then the retired keys\nnewest first."]
+#[derive(:: serde :: Deserialize, :: serde :: Serialize, Clone, Debug)]
+pub struct McpSigningKeyList {
+    pub keys: ::std::vec::Vec<McpSigningKeyView>,
+}
+#[doc = "A signing key of a server: its role, credential and `kid`, never key material.\n`publish_until` is when a retired key leaves the JWK Set."]
+#[derive(:: serde :: Deserialize, :: serde :: Serialize, Clone, Debug)]
+pub struct McpSigningKeyView {
+    pub credential_id: ::std::string::String,
+    #[serde(skip_serializing_if = "::std::option::Option::is_none")]
+    pub kid: ::std::option::Option<::std::string::String>,
+    #[serde(skip_serializing_if = "::std::option::Option::is_none")]
+    pub publish_until: ::std::option::Option<::std::string::String>,
+    #[serde(skip_serializing_if = "::std::option::Option::is_none")]
+    pub retired_at: ::std::option::Option<::std::string::String>,
+    pub state: ::std::string::String,
 }
 #[doc = "A tool of an upstream server: its name, description and JSON Schema of the arguments."]
 #[derive(:: serde :: Deserialize, :: serde :: Serialize, Clone, Debug)]

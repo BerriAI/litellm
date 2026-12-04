@@ -3104,6 +3104,41 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/admin/v1/mcp-servers/{id}/signing-keys": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** mcp-servers: list signing keys */
+        get: operations["get_admin_v1_mcp_servers_id_signing_keys"];
+        put?: never;
+        /** mcp-servers: add signing key */
+        post: operations["post_admin_v1_mcp_servers_id_signing_keys"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/admin/v1/mcp-servers/{id}/signing-keys/promote": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** mcp-servers: promote signing key */
+        post: operations["post_admin_v1_mcp_servers_id_signing_keys_promote"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/admin/v1/mcp-servers/{id}/tools": {
         parameters: {
             query?: never;
@@ -8790,6 +8825,11 @@ export interface components {
         McpKeyBody: {
             key: string;
         };
+        /** @description The linked client a server body names. */
+        McpLinkedClientBody: {
+            client_id: string;
+            credential_id?: string | null;
+        };
         /** @description Whether the server shows in the public catalog. */
         McpListingBody: {
             public_listing: boolean;
@@ -8898,9 +8938,16 @@ export interface components {
         McpServerBody: {
             alias?: string | null;
             auth: Record<string, never>;
+            /**
+             * @description The credential the auth uses, by reference only: a credential of the server's owner whose
+             *     kind the auth variant takes, which the caller may use. A create or submission sets it, an
+             *     update keeps it when absent and removes it with `null`; an import or a draft refuses it.
+             */
+            credential_id?: string | null;
             forward_headers?: string[];
             name: string;
             network_exposure?: string | null;
+            oauth_client?: components["schemas"]["McpLinkedClientBody"] | null;
             openapi_spec_id?: string | null;
             owner_org?: string | null;
             protocol_version?: string | null;
@@ -8912,6 +8959,12 @@ export interface components {
             stdio_spec_id?: string | null;
             transport: string;
             url?: string | null;
+            /**
+             * @description The `integration_secret` credential whose key/value map holds the values of the global
+             *     variables, by reference only and under the same rules as `credential_id`. A read shows the
+             *     names of the global variables, never their values.
+             */
+            variables_credential_id?: string | null;
             visibility?: string | null;
         };
         /**
@@ -8932,8 +8985,14 @@ export interface components {
             allow_sampling: boolean;
             approval_status: string;
             auth: Record<string, never>;
+            /** @description The id of the credential the auth uses; never its contents. */
+            credential_id?: string | null;
             forward_headers: string[];
+            /** @description The names of the global variables; their values are never shown. */
+            global_variable_names: string[];
             id: string;
+            /** @description The id of the upstream OAuth client linked to the server; never its secret or key. */
+            linked_client_id?: string | null;
             /** Format: int32 */
             max_concurrent_requests?: number | null;
             name: string;
@@ -8953,6 +9012,8 @@ export interface components {
             timeout_ms: number;
             transport: string;
             url?: string | null;
+            /** @description The id of the credential that holds the global variables' values; never its contents. */
+            variables_credential_id?: string | null;
             /** Format: int64 */
             version: number;
             visibility: string;
@@ -8993,6 +9054,31 @@ export interface components {
         /** @description The sessions a termination ended. */
         McpSessionsTerminated: {
             terminated: components["schemas"]["McpSessionView"][];
+        };
+        /**
+         * @description The next signing key to add: an `oauth_private_key` credential of the server's owner holding
+         *     an RSA key of at least 2048 bits and a `key_id` the server does not use.
+         */
+        McpSigningKeyBody: {
+            credential_id: string;
+        };
+        /**
+         * @description The signing keys of a server: the current key first, then the next key, then the retired keys
+         *     newest first.
+         */
+        McpSigningKeyList: {
+            keys: components["schemas"]["McpSigningKeyView"][];
+        };
+        /**
+         * @description A signing key of a server: its role, credential and `kid`, never key material.
+         *     `publish_until` is when a retired key leaves the JWK Set.
+         */
+        McpSigningKeyView: {
+            credential_id: string;
+            kid?: string | null;
+            publish_until?: string | null;
+            retired_at?: string | null;
+            state: string;
         };
         /** @description A tool of an upstream server: its name, description and JSON Schema of the arguments. */
         McpToolDefView: {
@@ -19833,6 +19919,103 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content?: never;
+            };
+            /** @description Error */
+            default: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+        };
+    };
+    get_admin_v1_mcp_servers_id_signing_keys: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Success */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["McpSigningKeyList"];
+                };
+            };
+            /** @description Error */
+            default: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+        };
+    };
+    post_admin_v1_mcp_servers_id_signing_keys: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["McpSigningKeyBody"];
+            };
+        };
+        responses: {
+            /** @description Created */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["McpSigningKeyList"];
+                };
+            };
+            /** @description Error */
+            default: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+        };
+    };
+    post_admin_v1_mcp_servers_id_signing_keys_promote: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Success */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["McpSigningKeyList"];
+                };
             };
             /** @description Error */
             default: {
