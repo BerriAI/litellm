@@ -21,7 +21,7 @@ const INPUT: &str = "litellm/files/01input";
 fn params() -> Vec<(&'static str, &'static str)> {
     vec![
         ("region", "us-east-1"),
-        ("s3_bucket", BUCKET),
+        ("s3_bucket_name", BUCKET),
         ("role_arn", ROLE),
     ]
 }
@@ -225,7 +225,7 @@ async fn a_deployment_without_a_valid_bucket_cannot_hold_files() {
         let target = Target::new(
             &fake.base,
             CLAUDE,
-            &[("region", "us-east-1"), ("s3_bucket", bucket)],
+            &[("region", "us-east-1"), ("s3_bucket_name", bucket)],
         );
         let error = create_file(&target, request(), &sigv4()).await.unwrap_err();
         assert_eq!(
@@ -338,7 +338,10 @@ async fn another_organizations_file_id_only_ever_names_an_object_in_this_deploym
     let theirs = Target::new(
         &fake.base,
         CLAUDE,
-        &[("region", "us-east-1"), ("s3_bucket", "other-org-bucket")],
+        &[
+            ("region", "us-east-1"),
+            ("s3_bucket_name", "other-org-bucket"),
+        ],
     );
     get_file(&theirs, foreign).await.unwrap_err();
     assert_eq!(
@@ -481,6 +484,100 @@ async fn a_batch_is_translated_to_converse_records_staged_in_s3_and_created() {
     assert_eq!(job.expose(), format!("{id}|{ARN}"));
 }
 
+/// User ruling 25 (2026-12-04): the bucket is the deployment's `s3_bucket_name` and the role its
+/// `role_arn`, read from the deployment's own parameters only; a client never names a bucket or an
+/// `s3://` address, and an organization's deployment reaches S3 only through the URL policy.
+#[tokio::test]
+async fn bedrock_batch_and_files_use_the_declared_s3_locations_through_url_policy() {
+    let input = format!("{}\n", input_line("only", "hi"));
+    let mut script = vec![empty(200)];
+    script.extend(submit_script(&input));
+    let fake = Fake::start(script).await;
+    let target = target(&fake);
+    let upload = upload_of(json!({"purpose": "batch"}), vec![part("file", &input)]);
+    create_file(&target, upload, &sigv4()).await.unwrap();
+    submit_batch(&target, batch_request(INPUT), &sigv4())
+        .await
+        .unwrap();
+    let sent = fake.requests();
+    assert_eq!(sent.len(), 5);
+    for recorded in &sent[..4] {
+        assert!(
+            recorded.path.starts_with(&format!("/{BUCKET}/litellm/")),
+            "{}",
+            recorded.path
+        );
+    }
+    let body = sent[4].json();
+    assert_eq!(body["roleArn"], json!(ROLE));
+    for pointer in [
+        "/inputDataConfig/s3InputDataConfig/s3Uri",
+        "/outputDataConfig/s3OutputDataConfig/s3Uri",
+    ] {
+        let uri = body.pointer(pointer).and_then(Value::as_str).unwrap();
+        assert!(uri.starts_with(&format!("s3://{BUCKET}/litellm/")), "{uri}");
+    }
+
+    for client in [
+        "s3://other-bucket/litellm/files/x",
+        "s3://bkt-test/litellm/files/x",
+    ] {
+        assert_eq!(
+            unsent(&get_file(&target, client).await.unwrap_err()),
+            refused(),
+            "{client}"
+        );
+        let error = submit_batch(&target, batch_request(client), &sigv4())
+            .await
+            .unwrap_err();
+        assert_eq!(unsent(&error), refused(), "{client}");
+    }
+    let named_by_client = upload_of(
+        json!({"purpose": "batch", "s3_bucket_name": "other-bucket"}),
+        vec![part("file", &input)],
+    );
+    let error = create_file(&target, named_by_client, &sigv4())
+        .await
+        .unwrap_err();
+    assert_eq!(unsent(&error), refused());
+    let batch_named_by_client: batches::CreateRequest = serde_json::from_value(json!({
+        "input_file_id": INPUT, "endpoint": "/v1/chat/completions",
+        "completion_window": "24h", "s3_bucket_name": "other-bucket"
+    }))
+    .unwrap();
+    let error = submit_batch(&target, batch_named_by_client, &sigv4())
+        .await
+        .unwrap_err();
+    assert_eq!(unsent(&error), refused());
+
+    let under_another_key = Target::new(
+        &fake.base,
+        CLAUDE,
+        &[
+            ("region", "us-east-1"),
+            ("s3_bucket", BUCKET),
+            ("role_arn", ROLE),
+        ],
+    );
+    let upload = upload_of(json!({"purpose": "batch"}), vec![part("file", &input)]);
+    let error = create_file(&under_another_key, upload, &sigv4())
+        .await
+        .unwrap_err();
+    assert_eq!(unsent(&error), (UpstreamErrorClass::Server, false));
+    let error = submit_batch(&under_another_key, batch_request(INPUT), &sigv4())
+        .await
+        .unwrap_err();
+    assert_eq!(unsent(&error), (UpstreamErrorClass::Server, false));
+
+    let mut organization = target;
+    organization.row.owner_org = Some(OrgId::new(Ulid::new()));
+    let error = submit_batch(&organization, batch_request(INPUT), &sigv4())
+        .await
+        .unwrap_err();
+    assert_eq!(unsent(&error), (UpstreamErrorClass::Server, false));
+    assert_eq!(fake.requests().len(), 5, "nothing else was sent");
+}
+
 #[tokio::test]
 async fn the_control_plane_host_is_derived_from_the_runtime_host() {
     let base = Url::parse("https://bedrock-runtime.us-east-1.amazonaws.com").unwrap();
@@ -507,7 +604,7 @@ fn s3_urls_are_virtual_hosted_for_an_official_endpoint_and_path_style_otherwise(
         let target = Target::new(base, CLAUDE, params);
         litellm_infra_providers_aws::s3_object_url(&target.view(), key, query).unwrap()
     };
-    let region = [("s3_bucket", BUCKET)];
+    let region = [("s3_bucket_name", BUCKET)];
     assert_eq!(
         url(
             "https://bedrock-runtime.eu-west-1.amazonaws.com",
@@ -529,7 +626,7 @@ fn s3_urls_are_virtual_hosted_for_an_official_endpoint_and_path_style_otherwise(
     assert_eq!(
         url(
             "http://127.0.0.1:9000/",
-            &[("s3_bucket", BUCKET), ("region", "us-east-1")],
+            &[("s3_bucket_name", BUCKET), ("region", "us-east-1")],
             "litellm/files/x",
             None
         ),
@@ -591,7 +688,7 @@ async fn a_batch_needs_a_valid_role_and_an_aws_identity() {
             CLAUDE,
             &[
                 ("region", "us-east-1"),
-                ("s3_bucket", BUCKET),
+                ("s3_bucket_name", BUCKET),
                 ("role_arn", role),
             ],
         );
@@ -607,7 +704,7 @@ async fn a_batch_needs_a_valid_role_and_an_aws_identity() {
     let no_role = Target::new(
         &fake.base,
         CLAUDE,
-        &[("region", "us-east-1"), ("s3_bucket", BUCKET)],
+        &[("region", "us-east-1"), ("s3_bucket_name", BUCKET)],
     );
     let error = submit_batch(&no_role, batch_request(INPUT), &sigv4())
         .await
@@ -967,6 +1064,11 @@ async fn finalize_sums_the_answered_rows_and_counts_an_unreadable_row_as_one_req
     .unwrap();
     assert_eq!((usage.input_uncached, usage.output_text), (10, 5));
     assert_eq!(usage.requests, 2);
+    assert_eq!(
+        usage.usage_source,
+        litellm_domain::usage::UsageSource::Estimated,
+        "an unreadable answered row sends the batch to its admitted bound"
+    );
     let sent = fake.requests();
     assert_eq!(sent.len(), 2);
     assert_eq!(sent[0].path, format!("/{BUCKET}/"));
@@ -975,6 +1077,39 @@ async fn finalize_sums_the_answered_rows_and_counts_an_unreadable_row_as_one_req
         Some(format!("list-type=2&prefix=litellm%2Fbatch-out%2F{BATCH_ID}%2F").as_str())
     );
     assert_eq!(sent[1].path, object_path(&out_key("a.jsonl.out")));
+}
+
+#[tokio::test]
+async fn finalize_with_every_answered_row_readable_reports_upstream_usage() {
+    let output: String = [
+        json!({"recordId": "00000000000", "modelInput": {}, "modelOutput": converse_output("hello", Some((10, 5)))}),
+        json!({"recordId": "00000000001", "modelInput": {}, "error": {"errorCode": 400, "errorMessage": "internal detail"}}),
+    ]
+    .iter()
+    .map(|row| format!("{row}\n"))
+    .collect();
+    let fake = Fake::start(vec![
+        listing(&[&out_key("a.jsonl.out")], None),
+        bytes_reply(200, &output),
+    ])
+    .await;
+    let target = target(&fake);
+    let view = target.view();
+    let usage = BatchesProvider::finalize(
+        &target.adapter,
+        &view,
+        &sigv4(),
+        &job_ref(),
+        &running_status(),
+    )
+    .await
+    .unwrap();
+    assert_eq!((usage.input_uncached, usage.output_text), (10, 5));
+    assert_eq!(usage.requests, 1, "a failed row is not billed");
+    assert_eq!(
+        usage.usage_source,
+        litellm_domain::usage::UsageSource::Upstream
+    );
 }
 
 #[tokio::test]

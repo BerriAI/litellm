@@ -1,6 +1,6 @@
 //! The S3 objects of a Bedrock deployment (design §7.4.2 E-P5T21-6). Bedrock batch inference
 //! reads and writes `s3://` objects, so the gateway keeps its files in one bucket the deployment
-//! names (`s3_bucket`), under the `litellm/` prefix it alone chooses. An object name is always
+//! names (`s3_bucket_name`), under the `litellm/` prefix it alone chooses. An object name is always
 //! built here from a generated id and every name a caller or the upstream hands back is checked
 //! against the same grammar before it reaches a URL, so a client-supplied `s3://` address never
 //! leaves the gateway and a name outside the prefix is refused. Every S3 request is signed with
@@ -17,8 +17,10 @@ use url::Url;
 use crate::transport::{Attempt, Host, Wire, encode_segment, region_of};
 use crate::{BedrockAdapter, MAX_RESPONSE_BYTES, malformed, refused};
 
-/// Deployment parameter: the bucket that holds the gateway's files for this deployment.
-pub const PARAM_S3_BUCKET: &str = "s3_bucket";
+/// Deployment parameter: the bucket that holds the gateway's files for this deployment. It is read
+/// only from the deployment's own parameters (configuration or the stored deployment), never from
+/// the environment or a request.
+pub const PARAM_S3_BUCKET: &str = "s3_bucket_name";
 pub(crate) const PREFIX: &str = "litellm/";
 const S3_SERVICE: &str = "s3";
 const OBJECT_STREAM: &str = "application/octet-stream";
@@ -68,7 +70,7 @@ pub(crate) fn bucket_of<'a>(d: &'a DeploymentView<'_>) -> Result<&'a str, Upstre
         .get(PARAM_S3_BUCKET)
         .map(String::as_str)
         .filter(|name| is_bucket(name))
-        .ok_or_else(|| misconfigured("bedrock_s3_bucket"))
+        .ok_or_else(|| misconfigured("bedrock_s3_bucket_name"))
 }
 
 pub(crate) fn uri(bucket: &str, object: &str) -> String {
