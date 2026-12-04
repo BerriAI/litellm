@@ -45,7 +45,7 @@ async def test_connected_dispatch_requires_server_owned_delegated_policy():
     )
     request = Request({"type": "http"})
     with pytest.raises(ConnectedAdmissionError) as denied:
-        await dispatch_connected_model(request, {}, "acompletion", None, auth)
+        await dispatch_connected_model(request, {}, "acompletion", auth)
     assert denied.value.status == 403
 
 

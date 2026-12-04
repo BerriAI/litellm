@@ -96,7 +96,8 @@ claims deny. No Redis or local replay fallback. Capable failover must preserve a
 OAuth errors use `OAuthError` (400 for invalid requests, invalid grants, invalid scopes/targets, and invalid
 proofs, 401 for invalid client authentication, 503 for unavailable authority). Resource admission uses
 `GatewayError` without changing successful resource wire formats. Use 401 with DPoP authentication challenges,
-403 for scope or policy denial, 429 for limits, and 503 for unavailable policy. Use `Retry-After` where known.
+403 for scope or policy denial, 429 for rate limits, and 503 for unavailable policy. Budget denials use
+`budget_exceeded` and the Gateway's configured budget status (422 by default). Use `Retry-After` where known.
 
 | Condition | Resource header and envelope code |
 | --- | --- |
@@ -161,13 +162,12 @@ The grant can read its own identity. No other credential management routes accep
   their Gateway error status and DPoP challenge, not a successful JSON-RPC HTTP 200. Moyai treats send as a
   potential write with local approvals.
 
-## Current policy at dispatch
+## Request authorization
 
-Every new admission and protected step uses authoritative policy no older than 30 seconds, including primary
-grant state, user and team incarnation, applicable budgets and rates, resource policy, and matching registry
-generation. DB changes take effect at the transactional revision commit. Stale registries deny, and immutable
-YAML/env changes take effect after the coordinated drain, reload, and verified reopen. An expired policy
-snapshot cannot authorize another step. This does not undo completed actions or stop an admitted stream.
+Each new request checks the connected grant and route scope before applying Gateway authorization and
+budget checks for the selected user and team. Model and policy changes follow the Gateway's normal update
+timing. A policy change does not interrupt an already admitted request.
+An MCP call that skips budget checks because it is free must execute against the same catalog snapshot used to establish that price.
 
 Team membership requires both the user's team array and an explicit stable user-ID roster entry. The membership
 budget row is optional. Authoritative absence preserves ordinary policy. Unavailable or contradictory evidence

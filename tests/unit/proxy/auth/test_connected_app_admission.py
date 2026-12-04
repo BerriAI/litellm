@@ -1,31 +1,41 @@
+import json
+
 import httpx
 import pytest
+from fastapi import HTTPException
 from starlette.requests import Request
 from starlette.responses import Response
 from starlette.types import Receive, Scope, Send
 
+import litellm
 from litellm.proxy.auth.connected_app_admission import (
     ConnectedAppBoundary,
-    ConnectedDecision,
     ConnectedRoute,
     admit_connected_request,
+    connected_admission_error,
     connected_route,
     is_connected_attempt,
 )
 from litellm.proxy.auth.connected_app_oauth import resource_error
 from litellm.proxy.db.connected_app_tokens import InvalidGrant
-from litellm.proxy.db.connected_apps import ConnectedAppPolicyUnavailable
 
 
 def _request(method, path, *headers, root_path=""):
     return Request({"type": "http", "method": method, "path": path, "headers": headers, "root_path": root_path})
 
 
-def test_connected_decision_rejects_dispatch_at_local_deadline():
-    decision = ConnectedDecision({}, "gateway", 1, "2026-01-01T00:00:00Z", "2026-01-01T00:10:00Z", 25.0)
-    decision.require_unexpired(24.99)
-    with pytest.raises(ConnectedAppPolicyUnavailable, match="decision is stale"):
-        decision.require_unexpired(25.0)
+@pytest.mark.parametrize("budget_status", [422, 429])
+def test_connected_budget_denial_is_not_a_rate_limit(monkeypatch, budget_status):
+    monkeypatch.setattr(litellm, "budget_exceeded_status_code", budget_status)
+    budget = connected_admission_error(litellm.BudgetExceededError(current_cost=3, max_budget=2))
+    rate = connected_admission_error(HTTPException(429, "Rate limit exceeded"))
+    assert budget is not None and rate is not None
+    response = resource_error(_request("POST", "/v1/chat/completions"), budget.error, budget.status)
+    assert response.status_code == budget_status
+    assert json.loads(response.body)["error"] == {
+        "code": "budget_exceeded", "message": "budget exceeded", "retryable": False,
+    }
+    assert (rate.status, rate.error) == (429, "rate_limit_exceeded")
 
 
 @pytest.mark.parametrize(

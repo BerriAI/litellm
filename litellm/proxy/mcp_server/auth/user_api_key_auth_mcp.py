@@ -2234,7 +2234,6 @@ class MCPRequestHandler:
                 keyless_source=keyless_source
                 or bool(
                     user_api_key_auth
-                    and user_api_key_auth.requires_fresh_policy
                     and user_api_key_auth.mcp_explicit_grants_only
                 ),
             )
@@ -3290,7 +3289,7 @@ class MCPRequestHandler:
             deny_all: Final = (
                 unreadable_entitlement
                 or keyless_source
-                or (user_api_key_auth.requires_fresh_policy and user_api_key_auth.mcp_explicit_grants_only)
+                or user_api_key_auth.mcp_explicit_grants_only
                 or is_mcp_admitted_user_subject(user_api_key_auth)
                 or personal_key_inherits_team_grants(user_api_key_auth)
             )
@@ -3430,9 +3429,7 @@ class MCPRequestHandler:
             except Exception as e:  # noqa: BLE001  # unresolvable org ceiling, decided per caller shape
                 # A ceiling the org NAMES but that cannot be read denies at every caller shape; only an
                 # INDETERMINATE fault (we cannot tell whether a ceiling exists) keeps key auth open.
-                connected_policy: Final = (
-                    user_api_key_auth.requires_fresh_policy and user_api_key_auth.mcp_explicit_grants_only
-                )
+                connected_policy: Final = user_api_key_auth.mcp_explicit_grants_only
                 if keyless_source or isinstance(e, UnloadableEntitlementError) or connected_policy:
                     raise
                 verbose_logger.warning(
@@ -3648,7 +3645,7 @@ class MCPRequestHandler:
             return list(MCPRequestHandler._server_grants_with_group_scope(set(all_servers), key_object_permission))
         except Exception as e:
             verbose_logger.warning("Failed to get allowed MCP servers for key: %s", e)
-            if user_api_key_auth.requires_fresh_policy and user_api_key_auth.mcp_explicit_grants_only:
+            if user_api_key_auth.mcp_explicit_grants_only:
                 raise
             return []
 
@@ -3909,7 +3906,6 @@ class MCPRequestHandler:
 
         # A team's organization_id can point at a deleted or not-yet-synced row; get_org_object raises
         # OrganizationNotFoundError for that. That is a determinate ABSENCE (no ceiling), handled below.
-        strict: Final = user_api_key_auth.mcp_explicit_grants_only and user_api_key_auth.requires_fresh_policy
         try:
             org_obj: Final = await get_org_object(
                 org_id=user_api_key_auth.org_id,
@@ -3917,19 +3913,14 @@ class MCPRequestHandler:
                 user_api_key_cache=user_api_key_cache,
                 parent_otel_span=user_api_key_auth.parent_otel_span,
                 proxy_logging_obj=proxy_logging_obj,
-                check_db_only=strict,
             )
         except OrganizationNotFoundError as e:
-            if strict:
-                raise UnloadableEntitlementError("MCP organization policy is unavailable") from e
             # CONFIRMED absent: places no ceiling. Every OTHER exception propagates as an unresolvable
             # ceiling (denies for a keyless source, fail-open for a key); catching bare Exception here
             # would treat a DB outage as "no org" and silently drop a real ceiling for its duration.
             verbose_logger.debug("MCP org ceiling: org %r does not exist: %s", user_api_key_auth.org_id, e)
             return None
 
-        if strict and org_obj is not None:
-            return org_obj.object_permission
         return await MCPRequestHandler._load_org_permission(
             user_api_key_auth, prisma_client, org_obj.object_permission_id if org_obj is not None else None
         )

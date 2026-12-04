@@ -7,11 +7,7 @@ from pydantic import BaseModel, ConfigDict, Field, StringConstraints, Validation
 
 from litellm.litellm_core_utils.core_helpers import as_object_list, as_str_mapping
 from litellm.proxy.agent_endpoints.auth.agent_permission_handler import AgentRequestHandler, RestrictedAgentAccess
-from litellm.proxy.auth.connected_app_admission import (
-    ConnectedAdmissionError,
-    ConnectedDecision,
-    verify_connected_resource,
-)
+from litellm.proxy.auth.connected_app_admission import ConnectedAdmissionError
 from litellm.proxy.auth.connected_app_oauth import configured_issuer
 from litellm.proxy.mcp_server.auth.user_api_key_auth_mcp import MCPRequestHandler
 from litellm.repositories.chunked_in import find_many_in
@@ -59,22 +55,22 @@ async def validate_connected_send(request: Request) -> ConnectedSend:
 
 
 async def connected_agents(
-    decision: ConnectedDecision, auth: UserAPIKeyAuth, agent_id: str | None = None
+    auth: UserAPIKeyAuth, agent_id: str | None = None
 ) -> tuple[AgentResponse, ...]:
     from litellm.proxy.proxy_server import prisma_client
 
     try:
         auth.apply_object_permission(await MCPRequestHandler.key_object_permission_hydrated(auth))
         access: Final = (
-            await AgentRequestHandler.resolve_key_team_agent_access(auth, strict=True)
+            await AgentRequestHandler.resolve_key_team_agent_access(auth)
             if agent_id is None
-            else await AgentRequestHandler.resolve_agent_access(auth, strict=True)
+            else await AgentRequestHandler.resolve_agent_access(auth)
         )
         ids: Final[frozenset[str]] = access.agent_ids if isinstance(access, RestrictedAgentAccess) else frozenset()
         selected: Final = sorted(ids if agent_id is None else ids.intersection((agent_id,)))
         rows: Final = (
             await find_many_in(
-                AgentsRepository(prisma_client, use_writer=True).table,
+                AgentsRepository(prisma_client).table,
                 "agent_id",
                 selected,
                 where={"enabled": True, "identity_managed": False},
@@ -87,12 +83,11 @@ async def connected_agents(
         )
     except Exception as exc:
         raise ConnectedAdmissionError("gateway_policy_unavailable", 503) from exc
-    await verify_connected_resource(decision)
     return agents
 
 
-async def connected_agent(decision: ConnectedDecision, auth: UserAPIKeyAuth, agent_id: str) -> AgentResponse:
-    agents: Final = await connected_agents(decision, auth, agent_id)
+async def connected_agent(auth: UserAPIKeyAuth, agent_id: str) -> AgentResponse:
+    agents: Final = await connected_agents(auth, agent_id)
     if not agents:
         raise ConnectedAdmissionError("gateway_permission_denied", 403)
     return agents[0]

@@ -2898,7 +2898,8 @@ async def run_centralized_common_checks(
     )
 
     strict: Final = user_api_key_auth_obj.requires_fresh_policy
-    enforce_checks: Final = force_virtual_key_checks or strict
+    delegated: Final = user_api_key_auth_obj.is_delegated
+    enforce_checks: Final = force_virtual_key_checks or strict or delegated
     if strict and user_api_key_auth_obj.team_id == UI_TEAM_ID:
         raise HTTPException(status_code=403, detail="Strict policy requires a persisted team")
 
@@ -3125,13 +3126,11 @@ async def run_centralized_common_checks(
 
     user_object: LiteLLM_UserTable | None = user_result if isinstance(user_result, LiteLLM_UserTable) else None
     delegated_model_path: Final = (
-        user_api_key_auth_obj.is_delegated
+        delegated
         and (route if route.startswith("/v1/") else f"/v1{route}") in _DELEGATED_MODEL_PATHS
     )
     delegated_membership_loaded: Final = (
-        strict
-        and user_api_key_auth_obj.is_delegated
-        and team_object is not None
+        delegated and team_object is not None
         and user_api_key_auth_obj.user_id is not None
     )
     delegated_membership: Final = (
@@ -3141,38 +3140,38 @@ async def run_centralized_common_checks(
             prisma_client=prisma_client,
             user_api_key_cache=user_api_key_cache,
             proxy_logging_obj=proxy_logging_obj,
-            check_db_only=True,
+            check_db_only=strict,
         )
         if delegated_membership_loaded and team_object is not None and user_api_key_auth_obj.user_id is not None
         else None
     )
     access_groups: tuple[LiteLLM_AccessGroupTable, ...] = ()
-    if strict:
-        user_object, access_groups = await _load_strict_principal_permissions(
-            user_api_key_auth_obj, team_object, user_object, prisma_client, user_api_key_cache
+    if strict or delegated:
+        user_object, access_groups = await _load_principal_permissions(
+            user_api_key_auth_obj, team_object, user_object, prisma_client, user_api_key_cache, strict=strict
         )
-        if user_api_key_auth_obj.is_delegated and team_object is not None:
-            try:
-                grants: Final = team_grants(
-                    team_object, delegated_membership, user_api_key_auth_obj.user_id, strict=True
-                )
-            except ValueError as exc:
-                raise HTTPException(status_code=503, detail="Invalid delegated team policy") from exc
-            metadata: Final = grants.get("team_metadata")
-            if delegated_model_path and metadata and metadata.get("model_config"):
-                raise HTTPException(
-                    status_code=503, detail="Team credential overrides are not supported for delegated models"
-                )
-            if team_object.object_permission_id is not None:
-                team_permission: Final = await get_object_permission(
-                    team_object.object_permission_id, prisma_client, user_api_key_cache, check_db_only=True
-                )
-                team_object = team_object.model_copy(update={"object_permission": team_permission})
-            user_api_key_auth_obj.apply_delegated_team_grants(grants, object_permission=team_object.object_permission)
+    if delegated and team_object is not None:
+        try:
+            grants: Final = team_grants(
+                team_object, delegated_membership, user_api_key_auth_obj.user_id, strict=strict
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=503, detail="Invalid delegated team policy") from exc
+        metadata: Final = grants.get("team_metadata")
+        if delegated_model_path and metadata and metadata.get("model_config"):
+            raise HTTPException(
+                status_code=503, detail="Team credential overrides are not supported for delegated models"
+            )
+        if team_object.object_permission_id is not None:
+            team_permission: Final = await get_object_permission(
+                team_object.object_permission_id, prisma_client, user_api_key_cache, check_db_only=strict
+            )
+            team_object = team_object.model_copy(update={"object_permission": team_permission})
+        user_api_key_auth_obj.apply_delegated_team_grants(grants, object_permission=team_object.object_permission)
     if user_object is not None:
         if user_api_key_auth_obj.is_delegated:
             user_api_key_auth_obj.apply_delegated_user_rate_limits(user_object.rpm_limit, user_object.tpm_limit)
-        if strict:
+        if strict or delegated:
             user_api_key_auth_obj.apply_user_model_max_budget(user_object.model_max_budget)
         user_api_key_auth_obj.apply_user_semantic_cache_params(
             semantic_cache_params(attribute_or_none(user_object, "metadata"))
@@ -3199,14 +3198,14 @@ async def run_centralized_common_checks(
     )
     delegated_permissions: Final = (
         DelegatedModelPermissions(user_object, team_object, org_object, delegated_membership, access_groups)
-        if strict and delegated_model_path
+        if delegated_model_path
         else None
     )
     if delegated_permissions is not None:
         await normalize_model_for_auth(request_data, user_api_key_auth_obj, request, route)
         from litellm.proxy.auth.connected_app_models import bind_connected_deployment_ceiling
 
-        bind_connected_deployment_ceiling(request, request_data, user_api_key_auth_obj, llm_router)
+        bind_connected_deployment_ceiling(request, request_data, user_api_key_auth_obj)
     if delegated_model_path and org_object is not None and RouteChecks.runs_inference_checks(route):
         org_budget: Final = org_object.litellm_budget_table
         if org_budget is not None and org_budget.model_max_budget and not RouteChecks.is_unbilled_route(route):
@@ -3352,8 +3351,8 @@ async def run_centralized_common_checks(
                     team_id=user_api_key_auth_obj.team_id,
                 )
             )
-            if strict:
-                await check_user_model_budget(user_api_key_auth_obj, model_max_budget_limiter, models, strict=True)
+            if strict or delegated:
+                await check_user_model_budget(user_api_key_auth_obj, model_max_budget_limiter, models, strict=strict)
             await _check_team_model_budget(
                 valid_token=user_api_key_auth_obj,
                 model_max_budget_limiter=model_max_budget_limiter,
@@ -3456,25 +3455,27 @@ def _require_policy_row(policy_id: str | None, result: object) -> None:
         raise HTTPException(status_code=403, detail="Referenced principal policy does not exist")
 
 
-async def _load_strict_principal_permissions(
+async def _load_principal_permissions(
     auth: UserAPIKeyAuth,
     team: LiteLLM_TeamTableCachedObj | None,
     user: LiteLLM_UserTable | None,
     prisma_client: PrismaClient | None,
     cache: UserApiKeyCache,
+    *,
+    strict: bool,
 ) -> tuple[LiteLLM_UserTable | None, tuple[LiteLLM_AccessGroupTable, ...]]:
     if prisma_client is None:
         raise HTTPException(status_code=503, detail="Principal policy is unavailable")
     if auth.object_permission_id is not None:
         auth.apply_object_permission(
-            await get_object_permission(auth.object_permission_id, prisma_client, cache, check_db_only=True)
+            await get_object_permission(auth.object_permission_id, prisma_client, cache, check_db_only=strict)
         )
     try:
         access_groups: Final = await get_access_group_tables(
             tuple(dict.fromkeys([*(auth.access_group_ids or ()), *((team.access_group_ids or ()) if team else ())])),
             prisma_client=prisma_client,
             user_api_key_cache=cache,
-            check_db_only=True,
+            check_db_only=strict,
             missing="raise",
         )
     except AccessGroupNotFoundError as exc:
@@ -3483,7 +3484,7 @@ async def _load_strict_principal_permissions(
         raise
     if user is None or user.object_permission_id is None:
         return user, access_groups
-    permission: Final = await get_object_permission(user.object_permission_id, prisma_client, cache, check_db_only=True)
+    permission: Final = await get_object_permission(user.object_permission_id, prisma_client, cache, check_db_only=strict)
     return user.model_copy(update={"object_permission": permission}), access_groups
 
 
@@ -3587,6 +3588,7 @@ async def reserve_budget_after_common_checks(
             fail_closed_budget_enforcement=(
                 general_settings.get("fail_closed_budget_enforcement") is True
                 or user_api_key_auth_obj.billing_agent_policy is not None
+                or delegated
                 or user_api_key_auth_obj.requires_fresh_policy
             ),
             raw_body=await read_raw_json_body(request=request),

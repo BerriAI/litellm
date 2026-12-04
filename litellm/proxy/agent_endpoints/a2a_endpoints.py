@@ -55,7 +55,6 @@ from litellm.proxy.agent_endpoints.utils import merge_agent_headers
 from litellm.proxy.auth.connected_app_admission import (
     ConnectedAdmissionError,
     connected_resource_decision,
-    verify_connected_resource,
 )
 from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
 from litellm.proxy.common_utils.custom_openapi_spec import inline_request_body
@@ -775,10 +774,10 @@ async def get_agent_card(
         AgentRequestHandler,
     )
 
-    if (decision := connected_resource_decision(request)) is not None:
+    if connected_resource_decision(request) is not None:
         if request.query_params:
             raise ConnectedAdmissionError("invalid_request", 400)
-        return JSONResponse(connected_agent_card(await connected_agent(decision, user_api_key_dict, agent_id)))
+        return JSONResponse(connected_agent_card(await connected_agent(user_api_key_dict, agent_id)))
 
     try:
         agent: Final = await _get_agent(agent_id)
@@ -874,10 +873,6 @@ async def invoke_agent_a2a(
     decision: Final = connected_resource_decision(request)
     connected_send: Final = await validate_connected_send(request) if decision is not None else None
 
-    async def verify_dispatch() -> None:
-        if decision is not None:
-            await verify_connected_resource(decision)
-
     try:
         body = connected_send.model_dump() if connected_send is not None else await request.json()
         request_data = body
@@ -913,7 +908,7 @@ async def invoke_agent_a2a(
 
         # Find the agent
         agent: Final = (
-            await connected_agent(decision, user_api_key_dict, agent_id)
+            await connected_agent(user_api_key_dict, agent_id)
             if decision is not None
             else await _get_agent(agent_id)
         )
@@ -1062,7 +1057,6 @@ async def invoke_agent_a2a(
             dynamic_headers=dynamic_headers or None,
             static_headers=static_headers or None,
         )
-        await verify_dispatch()
         backend_auth: Final = await _resolve_backend_auth(litellm_params, custom_llm_provider, merged_agent_headers)
         agent_extra_headers: Final = _forwarding_headers(
             caller_identity=caller_identity,
@@ -1120,7 +1114,6 @@ async def invoke_agent_a2a(
                 proxy_server_request=data.get("proxy_server_request"),
                 litellm_logging_obj=logging_obj,
                 agent_extra_headers=agent_extra_headers,
-                dispatch_guard=verify_dispatch if decision is not None else None,
             )
 
             try:

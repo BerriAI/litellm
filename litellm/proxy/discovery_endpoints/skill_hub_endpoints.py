@@ -56,7 +56,6 @@ from litellm.proxy.auth.connected_app_admission import (
     ConnectedAdmissionError,
     ConnectedDecision,
     is_connected_attempt,
-    verify_connected_resource,
 )
 from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
 from litellm.proxy.common_utils.claude_code_marketplace_auth import (
@@ -190,7 +189,6 @@ async def list_skills(
     enabled_only: bool = False,
 ) -> SkillHubList:
     """Browse the caller's public and granted private skills."""
-    decision: Final = _connected_skill_decision(request)
     catalog: Final = await list_visible_plugins(
         enabled_only=enabled_only,
         user_api_key_dict=caller,
@@ -230,8 +228,6 @@ async def list_skills(
         if sort_by != "download_count"
         else counts
     )
-    if decision is not None:
-        await verify_connected_resource(decision)
     return SkillHubList(
         skills=tuple(_skill_response(request, plugin, page_counts.get(plugin.id)) for plugin in page),
         count=len(matched),
@@ -273,8 +269,6 @@ async def get_skill(
         if decision is not None:
             raise ConnectedAdmissionError("gateway_permission_denied", 403)
         raise HTTPException(404, "Skill not found")
-    if decision is not None:
-        await verify_connected_resource(decision)
     return skill_metadata_response(request, metadata)
 
 
@@ -969,9 +963,6 @@ async def download_skill(
     archive: Final = visible.archive
     if digest is not None and digest != archive.digest:
         raise HTTPException(404, "Skill archive version not found")
-    decision: Final = _connected_skill_decision(request)
-    if decision is not None:
-        await verify_connected_resource(decision)
     require_download_recorded(
         await _require_store(uploads).record_download(
             visible.metadata, archive.digest.removeprefix("sha256:"), visible.downloader

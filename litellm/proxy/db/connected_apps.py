@@ -156,7 +156,6 @@ class ConnectedAppRepository:
                     key.jkt,
                 )
                 await self._invalidate_client(tx, client_id)
-            await tx.execute_raw("SELECT connected_app_bump_revision()")
             await self._audit(tx, f"{kind}_key_replaced", client_id, actor_id)
             return "ok"
 
@@ -168,7 +167,6 @@ class ConnectedAppRepository:
                 client_id,
             )
             if changed:
-                await tx.execute_raw("SELECT connected_app_bump_revision()")
                 await self._invalidate_client(tx, client_id)
                 await self._audit(tx, "client_disabled", client_id, actor_id)
 
@@ -176,7 +174,7 @@ class ConnectedAppRepository:
     async def lock_identity(
         tx: "PrismaTransaction", client_id: str, user_id: str, team_id: str | None
     ) -> ConnectedIdentity:
-        # Issuance locks client -> team -> user -> optional limits -> revision before storing a code/grant.
+        # Issuance locks client -> team -> user -> optional limits before storing a code/grant.
         client: Final = await tx.query_first(
             """SELECT allowed_team_ids FROM "LiteLLM_ConnectedAppClient"
                WHERE client_id = $1 AND disabled_at IS NULL AND CASE WHEN $2::text IS NULL

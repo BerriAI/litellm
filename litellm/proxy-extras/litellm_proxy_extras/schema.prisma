@@ -1019,7 +1019,6 @@ model LiteLLM_ConnectedAppGateway {
   issuer String?
   resource String?
   approved_config_digest String?
-  authorization_revision BigInt @default(0)
   security_epoch BigInt @default(0)
   clients LiteLLM_ConnectedAppClient[]
   replay_claims LiteLLM_ConnectedAppReplayClaim[]

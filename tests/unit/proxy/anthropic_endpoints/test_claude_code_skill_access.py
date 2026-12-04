@@ -72,14 +72,15 @@ def test_visibility_enabled_plugin_is_public_for_everyone():
 
 
 @pytest.mark.parametrize("unresolved", [False, True])
-def test_delegated_visibility_requires_explicit_grants_even_for_enabled_plugins(unresolved):
-    caller = _key(None, None)
-    caller.is_delegated = True
-    visibility = skill_visibility(caller, AccessGroupSkills(key=frozenset({"granted"}), unresolved=unresolved))
-
-    assert not visibility.allows(_plugin("public-skill", enabled=True))
-    assert visibility.allows(_plugin("granted", enabled=False)) is not unresolved
-    assert visibility.granted == (frozenset() if unresolved else frozenset({"granted"}))
+def test_public_and_granted_private_skill_visibility_matches_for_connected_and_key_callers(unresolved):
+    groups = AccessGroupSkills(key=frozenset({"granted"}), unresolved=unresolved)
+    for connected in (False, True):
+        caller = _key(None, None)
+        caller.is_delegated = connected
+        visibility = skill_visibility(caller, groups)
+        assert visibility.allows(_plugin("public-skill", enabled=True))
+        assert visibility.allows(_plugin("granted", enabled=False)) is not unresolved
+        assert not visibility.allows(_plugin("ungranted", enabled=False))
 
 
 def test_visibility_disabled_plugin_needs_grant_or_admin():

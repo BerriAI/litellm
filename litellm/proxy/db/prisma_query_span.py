@@ -45,9 +45,6 @@ _SETTING: Final = re.compile(r"(?:\\[nrt]|\s)*SET\s+(?:LOCAL\s+|SESSION\s+)?([A-
 _SET_CONFIG: Final = re.compile(r"(?:\\[nrt]|\s)*SELECT\s+set_config\(\s*'([A-Za-z_.]+)'", re.IGNORECASE)
 _CATALOG: Final = re.compile(r"\bpg_\w+|\bto_regclass\b|\binformation_schema\b|\bcurrent_setting\s*\(|^\s*SHOW\b")
 _PROBE: Final = re.compile(r"(?:\\[nrt]|\s)*SELECT\s+\d+\s*;?(?:\\[nrt]|\s)*$", re.IGNORECASE)
-_CONNECTED_REVISION_UPDATE: Final = re.compile(
-    r"(?:\\[nrt]|\s)*SELECT\s+connected_app_bump_revision\(\)\s*;?(?:\\[nrt]|\s)*$", re.IGNORECASE
-)
 _CTE_WRITE: Final = re.compile(r"\b(UPDATE|INSERT|DELETE)\s+(?:INTO\s+|FROM\s+)?(?:\\?\")", re.IGNORECASE)
 _RELATION: Final = re.compile(
     r"\b(?:" + "|".join(sorted(map(re.escape, PRISMA_RELATIONS), key=len, reverse=True)) + r")\b"
@@ -102,8 +99,6 @@ def sql_operation(sql: str) -> tuple[str | None, str | None]:
     the setting it changes."""
     if _PROBE.match(sql):
         return "ping", None
-    if _CONNECTED_REVISION_UPDATE.match(sql):
-        return "update", "LiteLLM_ConnectedAppGateway"
     set_config: Final = _SET_CONFIG.match(sql)
     if set_config is not None:
         return "set", set_config.group(1).lower()

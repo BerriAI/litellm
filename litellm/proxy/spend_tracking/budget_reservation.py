@@ -764,7 +764,7 @@ async def _get_budget_counters(
         )
 
     is_team_key: Final = team_object is not None and team_object.team_id is not None
-    include_user_budget: Final = not is_team_key or apply_user_budget_to_team_keys or valid_token.is_delegated
+    include_user_budget: Final = not is_team_key or apply_user_budget_to_team_keys
     if include_user_budget and user_object is not None:
         counters.extend(
             _get_budget_limit_counters(

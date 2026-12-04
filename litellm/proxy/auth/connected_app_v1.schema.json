@@ -509,6 +509,7 @@
                 "gateway_policy_unavailable",
                 "gateway_capability_unsupported",
                 "rate_limit_exceeded",
+                "budget_exceeded",
                 "not_found",
                 "conflict"
               ]

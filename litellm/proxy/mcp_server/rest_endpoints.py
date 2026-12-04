@@ -35,7 +35,6 @@ from litellm.proxy._types import (
 from litellm.proxy.auth.connected_app_admission import (
     ConnectedAdmissionError,
     connected_resource_decision,
-    verify_connected_resource,
 )
 from litellm.proxy.auth.ip_address_utils import IPAddressUtils
 from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
@@ -677,7 +676,6 @@ if MCP_AVAILABLE:
                 access: Final = await MCPRequestHandler.get_mcp_server_access(auth, require_readable_team_policy=True)
             except Exception as exc:
                 raise ConnectedAdmissionError("gateway_policy_unavailable", 503) from exc
-            await _verify_connected_mcp(request)
             return set(access.server_ids)
         allowed: Final = set[str]()
         for context in await build_effective_auth_contexts(auth):
@@ -685,24 +683,13 @@ if MCP_AVAILABLE:
         return allowed
 
     async def _verify_connected_mcp(request: Request) -> None:
-        decision: Final = connected_resource_decision(request)
-        if decision is None:
+        admitted_catalog: Final[object] = getattr(request.state, "connected_mcp_admission_catalog", None)
+        if admitted_catalog is None:
             return
-        from litellm.proxy.mcp_server.db import get_mcp_catalog_revision
-        from litellm.proxy.proxy_server import prisma_client, should_load_db_object
 
         snapshot: Final = global_mcp_server_manager.catalog.current()
-        admitted_catalog: Final[object] = getattr(request.state, "connected_mcp_admission_catalog", None)
-        if request.method == "POST" and (
-            snapshot is None or admitted_catalog != (snapshot.revision, snapshot.identity)
-        ):
+        if snapshot is None or admitted_catalog != (snapshot.revision, snapshot.identity):
             raise ConnectedAdmissionError("gateway_policy_unavailable", 503)
-        if should_load_db_object("mcp"):
-            if prisma_client is None or snapshot is None or snapshot.revision is None:
-                raise ConnectedAdmissionError("gateway_policy_unavailable", 503)
-            if snapshot.revision != await get_mcp_catalog_revision(prisma_client):
-                raise ConnectedAdmissionError("gateway_policy_unavailable", 503)
-        await verify_connected_resource(decision)
 
     async def _resolve_allowed_mcp_servers_with_ip_filter(
         request: Request,
@@ -945,7 +932,7 @@ if MCP_AVAILABLE:
                 server_id = _name_resolved.server_id
 
         if server_id not in allowed_server_ids:
-            if user_api_key_dict.requires_fresh_policy and user_api_key_dict.mcp_explicit_grants_only:
+            if user_api_key_dict.mcp_explicit_grants_only:
                 raise ConnectedAdmissionError("gateway_permission_denied", 403)
             _server: Final = global_mcp_server_manager.get_mcp_server_by_id(server_id) or _name_resolved
             if (
@@ -1276,17 +1263,11 @@ if MCP_AVAILABLE:
         decision: Final = connected_resource_decision(request)
         if decision is not None and set(request.query_params) - {"server_id", "mcp_server_name"}:
             raise ConnectedAdmissionError("invalid_request", 400)
-        guard: Final = connected_mcp_dispatch_guard.set(partial(_verify_connected_mcp, request)) if decision else None
-        try:
-            result: Final = await _list_tool_rest_api(
-                request, server_id, mcp_server_name, toolset_name, include_disabled_tools, user_api_key_dict
-            )
-        finally:
-            if guard is not None:
-                connected_mcp_dispatch_guard.reset(guard)
+        result: Final = await _list_tool_rest_api(
+            request, server_id, mcp_server_name, toolset_name, include_disabled_tools, user_api_key_dict
+        )
         if decision is None:
             return result
-        await verify_connected_resource(decision)
         return _connected_mcp_tool_list(result)
 
     def _connected_mcp_tool_list(result: Mapping[str, object]) -> Mapping[str, object]:
@@ -1363,8 +1344,11 @@ if MCP_AVAILABLE:
                 bare_name, target_server.server_id, user_api_key_dict
             ):
                 raise ConnectedAdmissionError("gateway_permission_denied", 403)
-            await _verify_connected_mcp(request)
-        guard: Final = connected_mcp_dispatch_guard.set(partial(_verify_connected_mcp, request)) if decision else None
+        guard: Final = (
+            connected_mcp_dispatch_guard.set(partial(_verify_connected_mcp, request))
+            if getattr(request.state, "connected_mcp_admission_catalog", None) is not None
+            else None
+        )
         try:
             executed: Final = await execute_mcp_tool(
                 name=tool_name,

@@ -80,7 +80,7 @@ async def test_connected_mcp_call_refuses_caller_routing_fields():
         {"type": "http", "path": "/mcp-rest/tools/call", "method": "POST", "headers": [], "query_string": b""},
         receive,
     )
-    request.state.connected_app_decision = ConnectedDecision({}, "gateway", 1, "", "", None, 25.0)
+    request.state.connected_app_decision = ConnectedDecision({})
     with pytest.raises(ConnectedAdmissionError) as denied:
         await rest_endpoints.call_tool_rest_api(request, UserAPIKeyAuth(user_id="subject"))
     assert (denied.value.error, denied.value.status) == ("invalid_request", 400)

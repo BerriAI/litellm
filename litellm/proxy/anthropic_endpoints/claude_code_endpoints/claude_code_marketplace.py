@@ -62,7 +62,6 @@ from litellm.proxy.common_utils.claude_code_marketplace_auth import (
 )
 from litellm.proxy.common_utils.resource_ownership import is_proxy_admin
 from litellm.proxy.deps.repositories import PluginUploadRepositoryDep
-from litellm.repositories.chunked_in import find_many_in
 from litellm.repositories.plugin_publication import read_plugin_publisher, read_plugin_review
 from litellm.repositories.table_repositories import ClaudeCodePluginRepository
 from litellm.types.proxy.auth.special_headers import SpecialHeaders
@@ -389,7 +388,7 @@ async def get_marketplace(request: Request, key: str | None = None):
         caller: Final = await _marketplace_caller(request, key)
         visibility: Final[SkillVisibility] = await resolve_skill_visibility(caller)
         plugins: Final = await _visible_plugin_rows(
-            ClaudeCodePluginRepository(prisma_client, use_writer=visibility.explicit_grants_only), visibility
+            ClaudeCodePluginRepository(prisma_client), visibility
         )
 
         plugin_list: Final[list[_MarketplaceEntry]] = []
@@ -709,11 +708,6 @@ async def list_plugins(
 async def _visible_plugin_rows(
     repository: ClaudeCodePluginRepository, visibility: SkillVisibility, *, enabled_only: bool = False
 ) -> Sequence[_PluginRecord]:
-    if visibility.explicit_grants_only:
-        rows: Final = await find_many_in(
-            repository.table, "name", sorted(visibility.granted), where={"enabled": True} if enabled_only else None
-        )
-        return sorted(rows, key=lambda row: row.name)
     return await repository.table.find_many(where={"enabled": True} if enabled_only else visibility.where())
 
 
@@ -722,7 +716,7 @@ async def list_visible_plugins(enabled_only: bool, user_api_key_dict: UserAPIKey
         prisma_client: Final = await get_prisma_client()
 
         visibility: Final = await resolve_skill_visibility(user_api_key_dict)
-        repository: Final = ClaudeCodePluginRepository(prisma_client, use_writer=user_api_key_dict.is_delegated)
+        repository: Final = ClaudeCodePluginRepository(prisma_client)
         plugins: Final = await _visible_plugin_rows(repository, visibility, enabled_only=enabled_only)
 
         plugin_list: Final[list[PluginListItem]] = []

@@ -468,7 +468,7 @@ async def get_agents(
         if request.query_params:
             raise ConnectedAdmissionError("invalid_request", 400)
         return JSONResponse(
-            [connected_agent_entry(agent) for agent in await connected_agents(decision, user_api_key_dict)]
+            [connected_agent_entry(agent) for agent in await connected_agents(user_api_key_dict)]
         )
 
     from litellm.proxy.agent_endpoints.agent_registry import global_agent_registry

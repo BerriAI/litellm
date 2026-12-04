@@ -70,10 +70,9 @@ def granted_skills(
 class SkillVisibility:
     granted: frozenset[str]
     sees_private: bool
-    explicit_grants_only: bool = False
 
     def allows(self, skill: _SkillRecord) -> bool:
-        return skill.name in self.granted or (not self.explicit_grants_only and (skill.enabled or self.sees_private))
+        return skill.name in self.granted or skill.enabled or self.sees_private
 
     def where(self) -> "LiteLLM_ClaudeCodePluginTableWhereInput":
         if self.sees_private:
@@ -91,12 +90,6 @@ def skill_visibility(
 ) -> SkillVisibility:
     if user_api_key_dict is None:
         return PUBLIC_ONLY
-    if user_api_key_dict.is_delegated:
-        return SkillVisibility(
-            granted=frozenset() if inherited.unresolved else granted_skills(user_api_key_dict, inherited),
-            sees_private=False,
-            explicit_grants_only=True,
-        )
     if is_proxy_admin(user_api_key_dict):
         return SkillVisibility(granted=frozenset(), sees_private=True)
     if inherited.unresolved:
@@ -162,7 +155,7 @@ async def _ui_team_skills(caller: UserAPIKeyAuth, team_id: str) -> frozenset[str
 
 
 async def _user_permission(
-    user: "LiteLLM_UserTable", caller: UserAPIKeyAuth, *, strict: bool = False
+    user: "LiteLLM_UserTable", caller: UserAPIKeyAuth, *, check_db_only: bool = True
 ) -> LiteLLM_ObjectPermissionTable | None:
     from litellm.proxy.auth.auth_checks import get_object_permission
     from litellm.proxy.proxy_server import prisma_client, proxy_logging_obj, user_api_key_cache
@@ -176,11 +169,9 @@ async def _user_permission(
             user_api_key_cache=user_api_key_cache,
             parent_otel_span=caller.parent_otel_span,
             proxy_logging_obj=proxy_logging_obj,
-            check_db_only=True,
+            check_db_only=check_db_only,
         )
     except Exception:  # noqa: BLE001  # an unreadable direct grant must not fall back to cached permission
-        if strict:
-            raise
         verbose_proxy_logger.warning("Cannot resolve dashboard user's skill permission")
         return None
     return permission
@@ -230,13 +221,13 @@ async def _delegated_skill_visibility(caller: UserAPIKeyAuth) -> SkillVisibility
             user_id_upsert=False,
             parent_otel_span=caller.parent_otel_span,
             proxy_logging_obj=proxy_logging_obj,
-            check_db_only=True,
+            check_db_only=False,
         )
-        team: Final = await _team_object(caller, check_db_only=True)
+        team: Final = await _team_object(caller, check_db_only=False)
         if user is None or (caller.team_id is not None and team is None):
             raise ConnectedAdmissionError("gateway_policy_unavailable", 503)
-        permission: Final = await _user_permission(user, caller, strict=True)
-        inherited: Final = await _team_group_skills(team, check_db_only=True, include_assigned=True)
+        permission: Final = await _user_permission(user, caller, check_db_only=False)
+        inherited: Final = await _team_group_skills(team, check_db_only=False, include_assigned=True)
         context_grants: Final = (
             _skills_of(permission) | _skills_of(team.object_permission if team else None) | inherited
         )

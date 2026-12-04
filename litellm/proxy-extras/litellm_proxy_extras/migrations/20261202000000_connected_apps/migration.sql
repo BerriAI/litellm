@@ -7,7 +7,6 @@ CREATE TABLE IF NOT EXISTS "LiteLLM_ConnectedAppGateway" (
     "issuer" TEXT,
     "resource" TEXT,
     "approved_config_digest" TEXT,
-    "authorization_revision" BIGINT NOT NULL DEFAULT 0,
     "security_epoch" BIGINT NOT NULL DEFAULT 0,
 
     CONSTRAINT "LiteLLM_ConnectedAppGateway_pkey" PRIMARY KEY ("singleton")
@@ -317,15 +316,6 @@ LANGUAGE sql IMMUTABLE STRICT SET search_path FROM CURRENT AS $$
     WHERE jsonb_typeof(entry->'user_id') = 'string' AND entry->>'user_id' = member_id;
 $$;
 
-CREATE OR REPLACE FUNCTION connected_app_bump_revision() RETURNS boolean
-LANGUAGE plpgsql SET search_path FROM CURRENT AS $$
-BEGIN
-    -- data-migration-ok: Runtime trigger only; updates the singleton revision row.
-    UPDATE "LiteLLM_ConnectedAppGateway" SET authorization_revision = authorization_revision + 1 WHERE singleton;
-    RETURN FOUND;
-END;
-$$;
-
 CREATE OR REPLACE FUNCTION connected_app_revoke_membership(member_id text, selected_team text) RETURNS void
 LANGUAGE plpgsql SET search_path FROM CURRENT AS $$
 DECLARE
@@ -352,8 +342,7 @@ DECLARE
     removed_team text;
 BEGIN
     IF ARRAY(SELECT DISTINCT unnest(OLD.teams) ORDER BY 1)
-        IS DISTINCT FROM ARRAY(SELECT DISTINCT unnest(NEW.teams) ORDER BY 1)
-        AND connected_app_bump_revision() THEN
+        IS DISTINCT FROM ARRAY(SELECT DISTINCT unnest(NEW.teams) ORDER BY 1) THEN
         FOR removed_team IN SELECT unnest(OLD.teams) EXCEPT SELECT unnest(NEW.teams) ORDER BY 1 LOOP
             PERFORM connected_app_revoke_membership(OLD.user_id, removed_team);
         END LOOP;
@@ -378,9 +367,6 @@ BEGIN
             RETURN NEW;
         END IF;
     END IF;
-    IF NOT connected_app_bump_revision() THEN
-        RETURN NEW;
-    END IF;
     FOR removed_user IN
         SELECT DISTINCT entry->>'user_id'
         FROM jsonb_array_elements(CASE WHEN jsonb_typeof(OLD.members_with_roles) = 'array'
@@ -398,22 +384,12 @@ $$;
 CREATE OR REPLACE FUNCTION connected_app_member_limits_changed() RETURNS trigger
 LANGUAGE plpgsql SET search_path FROM CURRENT AS $$
 BEGIN
-    IF connected_app_bump_revision() THEN
-        IF TG_OP = 'DELETE' THEN
-            PERFORM connected_app_revoke_membership(OLD.user_id, OLD.team_id);
-        ELSIF TG_OP = 'UPDATE' AND (OLD.user_id, OLD.team_id) IS DISTINCT FROM (NEW.user_id, NEW.team_id) THEN
-            PERFORM connected_app_revoke_membership(OLD.user_id, OLD.team_id);
-        END IF;
+    IF TG_OP = 'DELETE' THEN
+        PERFORM connected_app_revoke_membership(OLD.user_id, OLD.team_id);
+    ELSIF (OLD.user_id, OLD.team_id) IS DISTINCT FROM (NEW.user_id, NEW.team_id) THEN
+        PERFORM connected_app_revoke_membership(OLD.user_id, OLD.team_id);
     END IF;
     RETURN NULL;
-END;
-$$;
-
-CREATE OR REPLACE FUNCTION connected_app_identity_deleted() RETURNS trigger
-LANGUAGE plpgsql SET search_path FROM CURRENT AS $$
-BEGIN
-    PERFORM connected_app_bump_revision();
-    RETURN OLD;
 END;
 $$;
 
@@ -441,7 +417,7 @@ LANGUAGE plpgsql SET search_path FROM CURRENT AS $$
 DECLARE
     member_subject uuid;
 BEGIN
-    IF connected_app_bump_revision() AND NEW.metadata->'scim_active' = 'false'::jsonb THEN
+    IF NEW.metadata->'scim_active' = 'false'::jsonb THEN
         SELECT subject_id INTO member_subject FROM "LiteLLM_ConnectedAppSubject" WHERE user_id = OLD.user_id;
         -- data-migration-ok: Runtime trigger only; indexed by subject.
         UPDATE "LiteLLM_ConnectedAppCode" SET invalidated_at = statement_timestamp()
@@ -462,15 +438,11 @@ CREATE OR REPLACE TRIGGER connected_app_scim_activity_changed AFTER UPDATE OF me
 CREATE OR REPLACE TRIGGER connected_app_team_roster_changed AFTER UPDATE OF members_with_roles ON "LiteLLM_TeamTable"
     FOR EACH ROW WHEN (OLD.members_with_roles IS DISTINCT FROM NEW.members_with_roles)
     EXECUTE FUNCTION connected_app_team_roster_changed();
-CREATE OR REPLACE TRIGGER connected_app_member_limits_insert_delete AFTER INSERT OR DELETE ON "LiteLLM_TeamMembership"
+CREATE OR REPLACE TRIGGER connected_app_member_limits_delete AFTER DELETE ON "LiteLLM_TeamMembership"
     FOR EACH ROW EXECUTE FUNCTION connected_app_member_limits_changed();
-CREATE OR REPLACE TRIGGER connected_app_member_limits_update AFTER UPDATE OF user_id, team_id, budget_id ON "LiteLLM_TeamMembership"
-    FOR EACH ROW WHEN ((OLD.user_id, OLD.team_id, OLD.budget_id) IS DISTINCT FROM (NEW.user_id, NEW.team_id, NEW.budget_id))
+CREATE OR REPLACE TRIGGER connected_app_member_limits_update AFTER UPDATE OF user_id, team_id ON "LiteLLM_TeamMembership"
+    FOR EACH ROW WHEN ((OLD.user_id, OLD.team_id) IS DISTINCT FROM (NEW.user_id, NEW.team_id))
     EXECUTE FUNCTION connected_app_member_limits_changed();
-CREATE OR REPLACE TRIGGER connected_app_user_identity_deleted BEFORE DELETE ON "LiteLLM_UserTable"
-    FOR EACH ROW EXECUTE FUNCTION connected_app_identity_deleted();
-CREATE OR REPLACE TRIGGER connected_app_team_identity_deleted BEFORE DELETE ON "LiteLLM_TeamTable"
-    FOR EACH ROW EXECUTE FUNCTION connected_app_identity_deleted();
 CREATE OR REPLACE TRIGGER connected_app_subject_tombstone BEFORE DELETE ON "LiteLLM_ConnectedAppSubject"
     FOR EACH ROW EXECUTE FUNCTION connected_app_identity_tombstone();
 CREATE OR REPLACE TRIGGER connected_app_team_tombstone BEFORE DELETE ON "LiteLLM_ConnectedAppTeam"
