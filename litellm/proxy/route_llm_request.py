@@ -15,6 +15,7 @@ from pydantic import BeforeValidator, TypeAdapter, ValidationError
 
 import litellm
 from litellm.constants import ROUTE_CALL_TYPE_METADATA_KEY
+from litellm.exceptions import ModelBlockedError
 from litellm.litellm_core_utils.core_helpers import (
     as_str_mapping,
     attribute_or_none,
@@ -169,10 +170,8 @@ def _raise_if_model_fully_blocked(llm_router: LitellmRouter, model_name: object,
         return
     deployments: Final = llm_router.registry().deployments(model_name=model_name, team_id=team_id) or []
     if llm_router.health().all_blocked(deployments):
-        raise litellm.PermissionDeniedError(
-            message="Model is blocked",
+        raise ModelBlockedError(
             model=model_name,
-            llm_provider="",
             response=httpx.Response(
                 status_code=403,
                 request=httpx.Request(method="POST", url="https://github.com/BerriAI/litellm"),

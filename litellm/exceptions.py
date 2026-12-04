@@ -563,6 +563,21 @@ class PermissionDeniedError(openai.PermissionDeniedError):
         return _message
 
 
+class ModelBlockedError(PermissionDeniedError):
+    error_code: Final = "model_blocked"
+    error_type: Final = "litellm_model_blocked_error"
+
+    def __init__(self, model: str, response: httpx.Response) -> None:
+        super().__init__(
+            message="Model is blocked",
+            model=model,
+            llm_provider="litellm_proxy",
+            response=response,
+        )
+        self.code = self.error_code
+        self.type = self.error_type
+
+
 class RateLimitError(openai.RateLimitError):
     """
     Unified rate-limit error.
