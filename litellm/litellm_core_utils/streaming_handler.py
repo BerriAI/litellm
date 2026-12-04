@@ -3198,18 +3198,26 @@ class CustomStreamWrapper:
         backfill_missing_cache_usage_fields(usage)
         return partial
 
-    def _record_zero_usage_for_failure(self) -> None:
-        zero_usage: Final = Usage(prompt_tokens=0, completion_tokens=0, total_tokens=0)
-        empty_partial: Final = ModelResponse(
+    def _zero_partial_response(self) -> ModelResponse | None:
+        from litellm.litellm_core_utils.streaming_chunk_builder_utils import stamp_streaming_usage_cost
+
+        partial: Final = ModelResponse(
             model=self._served_openrouter_model() or self.model,
             choices=[],
-            usage=zero_usage,
+            usage=Usage(
+                prompt_tokens=0,
+                completion_tokens=0,
+                total_tokens=0,
+                completion_tokens_details=CompletionTokensDetailsWrapper(reasoning_tokens=0, text_tokens=0),
+            ),
             hidden_params=dict(get_hidden_params(self.chunks[0]) or {}),
         )
-        self.logging_obj.model_call_details["combined_usage_object"] = zero_usage
-        self.logging_obj.model_call_details["response_cost"] = (
-            self.logging_obj.response_cost_calculator(result=empty_partial) or 0.0
-        )
+        usage: Final[object] = getattr(partial, "usage", None)
+        if not isinstance(usage, Usage):
+            return None
+        stamp_streaming_usage_cost(usage, partial, self.logging_obj)
+        backfill_missing_cache_usage_fields(usage)
+        return partial
 
     def _record_partial_usage_for_failure(self) -> None:
         """
@@ -3225,10 +3233,12 @@ class CustomStreamWrapper:
         try:
             from litellm.litellm_core_utils.streaming_chunk_builder_utils import should_skip_partial_stream_rebuild
 
-            if self._earlier_rounds_spend is None and should_skip_partial_stream_rebuild(self.chunks, self.logging_obj):
-                self._record_zero_usage_for_failure()
-                return
-            partial_response: Final = self.partial_response()
+            partial_response: Final = (
+                self._zero_partial_response()
+                if self._earlier_rounds_spend is None
+                and should_skip_partial_stream_rebuild(self.chunks, self.logging_obj)
+                else self.partial_response()
+            )
             if partial_response is None:
                 return
             usage: Final[object] = getattr(partial_response, "usage", None)

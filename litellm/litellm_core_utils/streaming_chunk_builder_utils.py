@@ -1663,7 +1663,7 @@ def _carry_upstream_usage_cost(response: ModelResponse, chunks: Sequence[object]
         return
 
 
-def _stamp_streaming_usage_cost(usage: Usage, response: ModelResponse, logging_obj: Optional["Logging"]) -> None:
+def stamp_streaming_usage_cost(usage: Usage, response: ModelResponse, logging_obj: Optional["Logging"]) -> None:
     if logging_obj is None:
         return
     if _logged_provider(logging_obj) in PROVIDERS_BILLED_FROM_THEIR_OWN_USAGE_FIELDS and (
@@ -2092,7 +2092,7 @@ def _assembled_stream_response(
                 logging_obj,
             )
             _carry_upstream_usage_cost(response, chunks)  # pyright: ignore[reportUnknownArgumentType]  # chunks is an untyped list param
-            _stamp_streaming_usage_cost(usage, response, logging_obj)
+            stamp_streaming_usage_cost(usage, response, logging_obj)
             _set_stream_builder_response_cost(
                 response,
                 logging_obj,
@@ -2135,7 +2135,7 @@ def _assembled_stream_response(
                 break
 
         _carry_upstream_usage_cost(response, chunks)  # pyright: ignore[reportUnknownArgumentType]  # chunks is an untyped list param
-        _stamp_streaming_usage_cost(usage, response, logging_obj)
+        stamp_streaming_usage_cost(usage, response, logging_obj)
         _set_stream_builder_response_cost(
             response,
             logging_obj,

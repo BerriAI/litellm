@@ -6926,6 +6926,38 @@ def _wrapper_with_partial_chunks(
     return wrapper, logging_obj
 
 
+def _recorded_token_counts(logging_obj: Logging) -> tuple[int, int, int] | None:
+    recorded: Final[object] = logging_obj.model_call_details.get("combined_usage_object")
+    if not isinstance(recorded, Usage):
+        return None
+    return (recorded.prompt_tokens, recorded.completion_tokens, recorded.total_tokens)
+
+
+@pytest.mark.parametrize("margin", ({}, {"global": {"fixed_amount": 0.001}}))
+@pytest.mark.parametrize("provider", ("openai", "anthropic"))
+def test_interrupted_stream_without_reported_usage_logs_the_usage_a_zero_usage_report_logs_when_counting_disabled(
+    monkeypatch: pytest.MonkeyPatch, margin: dict[str, dict[str, float]], provider: str
+) -> None:
+    monkeypatch.setattr(litellm, "disable_token_counter", True)
+    monkeypatch.setattr(litellm, "cost_margin_config", margin)
+    unreported, unreported_logging = _wrapper_with_partial_chunks(chunk_model="gpt-4o-mini", custom_llm_provider=provider)
+    reported, reported_logging = _wrapper_with_partial_chunks(
+        chunk_model="gpt-4o-mini",
+        usage=Usage(prompt_tokens=0, completion_tokens=0, total_tokens=0),
+        custom_llm_provider=provider,
+    )
+
+    unreported._record_partial_usage_for_failure()
+    reported._record_partial_usage_for_failure()
+
+    logged: Final = tuple(
+        (logging.model_call_details.get("combined_usage_object"), logging.model_call_details.get("response_cost"))
+        for logging in (unreported_logging, reported_logging)
+    )
+    assert all(isinstance(usage, Usage) for usage, _ in logged)
+    assert logged[0] == logged[1]
+
+
 @pytest.mark.parametrize(
     "expected_tokens",
     (
@@ -7007,9 +7039,7 @@ def test_interrupted_chat_skips_rebuild_for_reasoning_and_tool_streams_when_coun
     monkeypatch.setattr(litellm, "stream_chunk_builder", fail_builder)
     wrapper._record_partial_usage_for_failure()
 
-    assert logging_obj.model_call_details.get("combined_usage_object") == Usage(
-        prompt_tokens=0, completion_tokens=0, total_tokens=0
-    )
+    assert _recorded_token_counts(logging_obj) == (0, 0, 0)
 
 
 @pytest.mark.parametrize(
@@ -7030,9 +7060,7 @@ def test_interrupted_stream_bills_the_fixed_margin_without_rebuilding_when_count
     monkeypatch.setattr(litellm, "stream_chunk_builder", fail_builder)
     wrapper._record_partial_usage_for_failure()
 
-    assert logging_obj.model_call_details.get("combined_usage_object") == Usage(
-        prompt_tokens=0, completion_tokens=0, total_tokens=0
-    )
+    assert _recorded_token_counts(logging_obj) == (0, 0, 0)
     assert logging_obj.model_call_details.get("response_cost") == pytest.approx(expected_cost)
 
 
@@ -7144,9 +7172,7 @@ def test_interrupted_chat_uses_local_pricing_for_a_catalog_model(
 
     wrapper._record_partial_usage_for_failure()
 
-    assert logging_obj.model_call_details.get("combined_usage_object") == Usage(
-        prompt_tokens=0, completion_tokens=0, total_tokens=0
-    )
+    assert _recorded_token_counts(logging_obj) == (0, 0, 0)
     assert not remote_config.called
 
 
