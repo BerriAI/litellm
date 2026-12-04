@@ -13,8 +13,9 @@ use axum::response::Response;
 use axum::routing::{get, post};
 use http::StatusCode;
 use litellm_app::mcp::servers::{
-    CredentialEdit, IdempotencyRequest, McpServerRow, ServerAdminError, ServerCredentialEdits,
-    ServerCredentialRefs, ServerFlows, ServerSettingsPatch,
+    CredentialEdit, IdempotencyRequest, LinkedClientChange, LinkedClientWrite, McpServerRow,
+    ServerAdminError, ServerCredentialEdits, ServerCredentialRefs, ServerFlows,
+    ServerSettingsPatch,
 };
 use litellm_domain::ids::{
     CredentialId, McpOpenapiSpecId, McpServerId, McpStdioSpecId, ModelGroupId, OrgId,
@@ -198,9 +199,41 @@ pub(super) struct ServerBody {
     #[serde(default, deserialize_with = "present")]
     #[schema(value_type = Option<String>)]
     variables_credential_id: Option<Option<String>>,
+    /// The client of a `client_credentials` server that authenticates with `private_key_jwt` or
+    /// `none`: the server takes its client id from it, and a `private_key_jwt` client names the
+    /// `oauth_private_key` credential holding its key. An update that leaves it out keeps the
+    /// client there is; one that carries it replaces that client.
+    #[serde(default)]
+    oauth_client: Option<LinkedClientBody>,
     /// Written by an update only; a create, submission or import that carries it is refused.
     #[serde(default)]
     settings: Option<SettingsBody>,
+}
+
+/// The linked client a server body names.
+#[derive(Deserialize, utoipa::ToSchema)]
+#[serde(deny_unknown_fields)]
+#[schema(as = McpLinkedClientBody)]
+pub(super) struct LinkedClientBody {
+    client_id: String,
+    #[serde(default)]
+    credential_id: Option<String>,
+}
+
+fn linked_client(body: LinkedClientBody) -> Result<LinkedClientWrite, AdminError> {
+    if body.client_id.trim().is_empty() {
+        return Err(AdminError::bad_request(
+            "`oauth_client.client_id` must not be empty",
+        ));
+    }
+    Ok(LinkedClientWrite {
+        client_id: body.client_id,
+        credential: body
+            .credential_id
+            .as_deref()
+            .map(|raw| parsed::<CredentialId>(raw, "oauth_client.credential_id"))
+            .transpose()?,
+    })
 }
 
 /// Reads a field whose `null` means "remove" apart from an absent field, which means "keep".
@@ -262,9 +295,13 @@ pub(super) fn definition(body: ServerBody) -> Result<McpServerDef, AdminError> {
             "`settings` can only be written by an update",
         ));
     }
-    if body.credential_id.is_some() || body.variables_credential_id.is_some() {
+    if body.credential_id.is_some()
+        || body.variables_credential_id.is_some()
+        || body.oauth_client.is_some()
+    {
         return Err(AdminError::bad_request(
-            "credential references can only be written by a create, a submission or an update",
+            "credential references and the client can only be written by a create, a submission \
+             or an update",
         ));
     }
     let protocol = match body.protocol_version.as_deref() {
@@ -332,6 +369,10 @@ fn credential_refs(body: &mut ServerBody) -> Result<ServerCredentialRefs, AdminE
             body.variables_credential_id.take(),
             "variables_credential_id",
         )?,
+        client: match body.oauth_client.take() {
+            Some(client) => LinkedClientChange::Replace(linked_client(client)?),
+            None => LinkedClientChange::Keep,
+        },
     })
 }
 
@@ -404,6 +445,8 @@ pub struct McpServerView {
     pub variables_credential_id: Option<String>,
     /// The names of the global variables; their values are never shown.
     pub global_variable_names: Vec<String>,
+    /// The id of the upstream OAuth client linked to the server; never its secret or key.
+    pub linked_client_id: Option<String>,
     pub approval_status: String,
     pub version: u64,
     pub allow_sampling: bool,
@@ -455,6 +498,10 @@ pub(super) fn row_view(row: &McpServerRow) -> Result<McpServerView, AdminError> 
             .filter(|variable| variable.scope == VarScope::Global)
             .map(|variable| variable.name.clone())
             .collect(),
+        linked_client_id: row
+            .oauth_client
+            .as_ref()
+            .map(|client| client.client_id.clone()),
         approval_status: def.approval_status.name().to_owned(),
         version: row.version,
         allow_sampling: row.features.allow_sampling,
@@ -575,6 +622,7 @@ async fn update<Au: AdminAuthority, S: ServerFlows>(
             body.variables_credential_id.take(),
             "variables_credential_id",
         )?,
+        client: body.oauth_client.take().map(linked_client).transpose()?,
     };
     let row = st
         .service

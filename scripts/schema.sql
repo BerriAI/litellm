@@ -1508,7 +1508,10 @@ CREATE TABLE mcp_oauth_clients (
   id uuid PRIMARY KEY, server_id uuid NOT NULL REFERENCES mcp_servers (id) ON DELETE CASCADE, issuer text NOT NULL, client_id text NOT NULL,
   credential_id uuid REFERENCES credentials (id), redirect_uris text[] NOT NULL DEFAULT '{}', expires_at timestamptz,
   -- 注册时上游返回的 token_endpoint_auth_method；机密 client 才有 credential_id（secret 只在凭证存储里）
-  token_endpoint_auth_method text NOT NULL DEFAULT 'client_secret_basic' CHECK (token_endpoint_auth_method IN ('none','client_secret_basic','client_secret_post')),
+  -- 用户裁定 2026-12-04（32）：client_credentials 的 private_key_jwt 与 none 从 server 关联的这一行取 client_id；private_key_jwt 的私钥是本行的 oauth_private_key 凭证，none 没有凭证
+  token_endpoint_auth_method text NOT NULL DEFAULT 'client_secret_basic' CHECK (token_endpoint_auth_method IN ('none','client_secret_basic','client_secret_post','private_key_jwt')),
+  CHECK (token_endpoint_auth_method <> 'private_key_jwt' OR credential_id IS NOT NULL),
+  CHECK (token_endpoint_auth_method <> 'none' OR credential_id IS NULL),
   created_at timestamptz NOT NULL DEFAULT now(),
   UNIQUE (server_id, issuer)
 );

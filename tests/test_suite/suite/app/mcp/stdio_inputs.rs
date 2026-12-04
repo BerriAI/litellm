@@ -18,9 +18,9 @@ use litellm_domain::mcp::variable::{McpVariable, Resolved, VarScope};
 use litellm_domain::sandbox::wire::WireSpec;
 use litellm_ports::config::McpServerRow;
 use litellm_ports::mcp::{
-    CallContext, CallerScope, CredentialSource, NewStdioSpec, OutboundHeaders, ResolvedCredential,
-    StdioInputError, StdioInputs, StdioSpecRepo, StdioSpecRepoError, StoredStdioSpec,
-    StoredUserVariables, UserCredentialError, UserVariableStore,
+    CallContext, CallerScope, ClientKey, CredentialSource, NewStdioSpec, OutboundHeaders,
+    ResolvedCredential, StdioInputError, StdioInputs, StdioSpecRepo, StdioSpecRepoError,
+    StoredStdioSpec, StoredUserVariables, UserCredentialError, UserVariableStore,
 };
 use litellm_ports::tenancy::AuditEntry;
 use litellm_test_suite::runner_harness::fixture_spec;
@@ -115,6 +115,10 @@ impl ServerSecrets for Secrets {
             .map(|variable| (variable.name.clone(), SecretValue::new("global-token-1")))
             .collect())
     }
+
+    async fn client_key(&self, _: &McpServerRow) -> Result<ClientKey, SecretFailure> {
+        Err(SecretFailure::NotFound)
+    }
 }
 
 struct Rows(Vec<McpServerRow>);
@@ -192,6 +196,7 @@ fn setup(
         def: server.clone(),
         credential_id: Some(credential),
         variables_credential_id: None,
+        oauth_client: None,
         variables: vec![
             variable("GLOBAL", VarScope::Global),
             variable("MINE", VarScope::User),

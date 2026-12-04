@@ -374,6 +374,15 @@ pub struct ServerSettings {
     pub max_concurrent_requests: Option<u32>,
 }
 
+/// The upstream OAuth client a server is linked to: its id, how it authenticates at the token
+/// endpoint and the credential holding its secret or key.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LinkedOAuthClient {
+    pub client_id: String,
+    pub auth_method: litellm_domain::mcp::auth::ClientAuthMethod,
+    pub credential_id: Option<CredentialId>,
+}
+
 /// A live MCP server as the snapshot carries it. Secrets never live in this table, so the row
 /// holds no credential material.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -385,6 +394,8 @@ pub struct McpServerRow {
     /// The `integration_secret` credential whose encrypted key/value map holds the values of the
     /// global variables (separate from `credential_id`, bound to the same owner).
     pub variables_credential_id: Option<CredentialId>,
+    /// The upstream OAuth client linked to the server (`mcp_servers.oauth_client_id`).
+    pub oauth_client: Option<LinkedOAuthClient>,
     pub allow_caller_credential_override: bool,
     pub filter: ServerFilter,
     pub prompts_enabled: bool,

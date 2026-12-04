@@ -17,7 +17,7 @@ use litellm_domain::ids::{
     McpToolId, McpToolsetId, ModelGroupId, OAuthClientId, OAuthGrantId, OperationId, OrgId,
     RequestId, TeamId, UserId,
 };
-use litellm_domain::mcp::auth::UpstreamAuth;
+use litellm_domain::mcp::auth::{ClientAuthMethod, UpstreamAuth};
 use litellm_domain::mcp::permission::TriState;
 use litellm_domain::mcp::price::PriceKey;
 use litellm_domain::mcp::server::{
@@ -49,7 +49,7 @@ use litellm_infra_postgres::snapshot::PgSnapshotSource;
 use litellm_infra_postgres::tenancy::PgTenancyRepo;
 use litellm_infra_secrets::KeyRing;
 use litellm_ports::config::{
-    ConfigSnapshotData, Grantee, McpGrantTarget, McpServerRow, SnapshotSource,
+    ConfigSnapshotData, Grantee, LinkedOAuthClient, McpGrantTarget, McpServerRow, SnapshotSource,
 };
 use litellm_ports::jobs::{JobLock, JobName};
 use litellm_ports::mcp::{
@@ -1826,6 +1826,116 @@ async fn snapshot_carries_the_variables_credential_and_isolates_a_variable_that_
         );
         assert!(s.row(s.plain).is_some());
         s.env.close().await;
+    })
+    .await;
+}
+
+/// Gives a server `client_credentials` auth with the method, and links it a client of the method
+/// when `client` is set; a `private_key_jwt` client gets an `oauth_private_key` credential.
+async fn client_credentials_server(
+    e: &Env,
+    name: &str,
+    method: &str,
+    client: Option<&str>,
+) -> (McpServerId, Option<CredentialId>) {
+    let server = e.server(None, name).await;
+    sqlx::query!(
+        "UPDATE mcp_servers SET auth = $2::jsonb WHERE id = $1",
+        to_uuid(server.ulid()),
+        serde_json::json!({
+            "kind": "oauth2_client_credentials",
+            "token_url": "https://idp.example.com/token",
+            "scopes": [],
+            "audience": null,
+            "resource": null,
+            "token_endpoint_auth": method
+        })
+    )
+    .execute(&e.pool)
+    .await
+    .unwrap();
+    let Some(client_method) = client else {
+        return (server, None);
+    };
+    let key = (client_method == "private_key_jwt").then(|| CredentialId::new(Ulid::new()));
+    if let Some(key) = key {
+        sqlx::query!(
+            "INSERT INTO credentials (id, name, credential_kind, ciphertext, wrapped_dek, kek_id)
+             VALUES ($1, $2, 'oauth_private_key', '\\x00', '\\x00', 'kek-1')",
+            to_uuid(key.ulid()),
+            format!("{name} client key")
+        )
+        .execute(&e.pool)
+        .await
+        .unwrap();
+    }
+    let client_id = Ulid::new();
+    sqlx::query!(
+        "INSERT INTO mcp_oauth_clients
+           (id, server_id, issuer, client_id, credential_id, token_endpoint_auth_method)
+         VALUES ($1, $2, $3, $4, $5, $6)",
+        to_uuid(client_id),
+        to_uuid(server.ulid()),
+        "https://idp.example.com/token",
+        format!("{name}-client"),
+        key.map(|k| to_uuid(k.ulid())),
+        client_method
+    )
+    .execute(&e.pool)
+    .await
+    .unwrap();
+    sqlx::query!(
+        "UPDATE mcp_servers SET oauth_client_id = $2 WHERE id = $1",
+        to_uuid(server.ulid()),
+        to_uuid(client_id)
+    )
+    .execute(&e.pool)
+    .await
+    .unwrap();
+    (server, key)
+}
+
+#[tokio::test]
+async fn snapshot_carries_the_linked_client_and_isolates_a_server_without_one_of_its_method() {
+    bounded(async {
+        let e = env("mcp_server_linked_client").await;
+        let (signed, key) =
+            client_credentials_server(&e, "signed", "private_key_jwt", Some("private_key_jwt"))
+                .await;
+        let (public, _) = client_credentials_server(&e, "public", "none", Some("none")).await;
+        let (unlinked, _) =
+            client_credentials_server(&e, "unlinked", "private_key_jwt", None).await;
+        let (mismatched, _) =
+            client_credentials_server(&e, "mismatched", "private_key_jwt", Some("none")).await;
+        let (secret, _) =
+            client_credentials_server(&e, "secret", "client_secret_basic", None).await;
+        let snapshot = e.source.load_full().await.unwrap();
+        let row = |id: McpServerId| snapshot.global.mcp.servers.iter().find(|s| s.id == id);
+
+        assert_eq!(
+            row(signed).unwrap().oauth_client,
+            Some(LinkedOAuthClient {
+                client_id: "signed-client".to_owned(),
+                auth_method: ClientAuthMethod::PrivateKeyJwt,
+                credential_id: key,
+            })
+        );
+        assert_eq!(
+            row(public).unwrap().oauth_client,
+            Some(LinkedOAuthClient {
+                client_id: "public-client".to_owned(),
+                auth_method: ClientAuthMethod::None,
+                credential_id: None,
+            })
+        );
+        assert_eq!(row(secret).unwrap().oauth_client, None);
+        for id in [unlinked, mismatched] {
+            assert!(
+                row(id).is_none(),
+                "a server whose auth needs a linked client of its method stays unavailable"
+            );
+        }
+        e.close().await;
     })
     .await;
 }
