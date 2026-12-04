@@ -3413,8 +3413,12 @@ async def test_azure_file_download_retries_as_asked_after_a_retrieve_with_the_sa
     assert download.call_count == download_attempts
 
 
+@pytest.mark.parametrize(
+    ("retrieve_timeout", "download_timeout"),
+    [pytest.param(2.0, 7.0, id="numbers"), pytest.param("2.0", "7.0", id="strings")],
+)
 async def test_azure_file_calls_with_the_same_key_each_run_with_their_own_timeout(
-    no_azure_api_key, respx_mock, monkeypatch
+    retrieve_timeout: float | str, download_timeout: float | str, no_azure_api_key, respx_mock, monkeypatch
 ):
     monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
     api_base: Final = "https://shared-key-timeout.openai.azure.com"
@@ -3426,8 +3430,8 @@ async def test_azure_file_calls_with_the_same_key_each_run_with_their_own_timeou
         200, content=b"{}\n"
     )
 
-    await litellm.afile_retrieve(**_shared_key_file_call(api_base), timeout=2.0)
-    await litellm.afile_content(**_shared_key_file_call(api_base), timeout=7.0)
+    await litellm.afile_retrieve(**_shared_key_file_call(api_base), timeout=retrieve_timeout)
+    await litellm.afile_content(**_shared_key_file_call(api_base), timeout=download_timeout)
 
     assert [route.calls.last.request.extensions["timeout"]["read"] for route in (retrieve, download)] == [2.0, 7.0]
 
@@ -3458,3 +3462,18 @@ async def test_azure_file_calls_with_many_timeouts_keep_another_resources_cached
 
     assert tuple(call.request.extensions["timeout"]["read"] for call in retrieve.calls) == timeouts
     assert BaseAzureLLM().get_azure_openai_client(**other_resource) is other_client
+
+
+@pytest.mark.parametrize("is_async", [True, False], ids=["async", "sync"])
+def test_azure_calls_with_the_same_timeout_and_retries_reuse_one_client(is_async: bool, no_azure_api_key):
+    resource: Final = MappingProxyType(
+        {
+            "api_key": "reuse-key",
+            "api_base": "https://reuse-resource.openai.azure.com",
+            "api_version": _SHARED_KEY_FILES_API_VERSION,
+            "_is_async": is_async,
+            "litellm_params": {"timeout": 45.0, "max_retries": 1},
+        }
+    )
+
+    assert BaseAzureLLM().get_azure_openai_client(**resource) is BaseAzureLLM().get_azure_openai_client(**resource)

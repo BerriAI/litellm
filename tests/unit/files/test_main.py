@@ -15,7 +15,7 @@ from pydantic import ValidationError
 
 import litellm
 from litellm.constants import JITTER
-from litellm.llms.custom_httpx.http_handler import HTTPHandler
+from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler, HTTPHandler
 from litellm.types.llms.openai import OpenAIFileObject
 
 NATIVE_VERTEX_ROWS: Final = (
@@ -677,3 +677,38 @@ async def test_azure_file_reads_use_the_callers_client_for_that_call_only(
         "caller-client-key",
         "litellm-built-client-key",
     ]
+
+
+@pytest.mark.parametrize("operation, path, answer", _AZURE_FILE_READS)
+@pytest.mark.parametrize("sync_mode", [True, False], ids=["sync", "async"])
+async def test_azure_file_reads_ignore_an_http_handler_passed_as_the_client(
+    sync_mode: bool,
+    operation: str,
+    path: str,
+    answer: Mapping[str, object],
+    request: pytest.FixtureRequest,
+    respx_mock: respx.MockRouter,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    for env_var in _AZURE_CREDENTIAL_ENV_VARS:
+        monkeypatch.delenv(env_var, raising=False)
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    api_base: Final = f"https://http-handler-{request.node.callspec.id.lower()}.openai.azure.test"
+    azure_route: Final = respx_mock.get(f"{api_base}{path}", params={"api-version": _AZURE_FILES_API_VERSION}).respond(
+        200, json=answer
+    )
+
+    file_ids: Final = await _read_azure_files(
+        operation,
+        sync_mode,
+        {
+            "custom_llm_provider": "azure",
+            "api_base": api_base,
+            "api_version": _AZURE_FILES_API_VERSION,
+            "api_key": "litellm-built-client-key",
+            "client": HTTPHandler() if sync_mode else AsyncHTTPHandler(),
+        },
+    )
+
+    assert file_ids == ("file-abc123",)
+    assert [call.request.headers["api-key"] for call in azure_route.calls] == ["litellm-built-client-key"]

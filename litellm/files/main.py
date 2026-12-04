@@ -92,6 +92,10 @@ def _openai_client_of(value: object) -> OpenAI | AsyncOpenAI | None:
     return require_attributes(value, OpenAI, "files")
 
 
+def _openai_client_or_none(value: object) -> OpenAI | AsyncOpenAI | None:
+    return _openai_client_of(value) if hasattr(value, "files") else None
+
+
 def _sdk_client_of(value: object) -> OpenAI | AsyncOpenAI | HTTPHandler | AsyncHTTPHandler | None:
     return value if isinstance(value, (HTTPHandler, AsyncHTTPHandler)) else _openai_client_of(value)
 
@@ -424,7 +428,7 @@ def file_retrieve(
                 timeout=timeout,
                 max_retries=optional_params.max_retries,
                 file_id=file_id,
-                client=_openai_client_of(kwargs.get("client")),
+                client=_openai_client_or_none(kwargs.get("client")),
                 litellm_params=litellm_params_dict,
             )
         else:
@@ -805,7 +809,7 @@ def file_list(
                 timeout=timeout,
                 max_retries=optional_params.max_retries,
                 purpose=purpose,
-                client=_openai_client_of(kwargs.get("client")),
+                client=_openai_client_or_none(kwargs.get("client")),
                 litellm_params=litellm_params_dict,
             )
         else:

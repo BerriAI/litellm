@@ -10,7 +10,7 @@ from types import MappingProxyType
 from typing import Final, Literal, NamedTuple, NoReturn, TypeVar, cast, overload
 
 import httpx
-from openai import NOT_GIVEN, APIError, AsyncAzureOpenAI, AsyncOpenAI, AzureOpenAI, NotGiven, OpenAI
+from openai import DEFAULT_TIMEOUT, APIError, AsyncAzureOpenAI, AsyncOpenAI, AzureOpenAI, OpenAI
 from pydantic import ConfigDict, TypeAdapter, with_config
 from typing_extensions import ReadOnly, TypedDict
 
@@ -750,19 +750,32 @@ def redact_azure_auth_headers(headers: Mapping[str, str]) -> Mapping[str, str]:
     }
 
 
-_PER_CALL_CLIENT_OPTIONS: Final = frozenset(("timeout", "max_retries"))
+def _call_timeout(timeout: object) -> float | httpx.Timeout:
+    match timeout:
+        case httpx.Timeout() | float() | int():
+            return timeout
+        case str():
+            return float(timeout)
+        case _:
+            return DEFAULT_TIMEOUT
 
 
-def _with_per_call_options(
-    client: AzureOpenAI | AsyncAzureOpenAI | OpenAI | AsyncOpenAI, litellm_params: Mapping[str, object]
+def _call_max_retries(max_retries: object) -> int:
+    match max_retries:
+        case int():
+            return max_retries
+        case str():
+            return int(max_retries)
+        case _:
+            return DEFAULT_MAX_RETRIES
+
+
+def _with_call_options(
+    client: AzureOpenAI | AsyncAzureOpenAI | OpenAI | AsyncOpenAI, timeout: float | httpx.Timeout, max_retries: int
 ) -> AzureOpenAI | AsyncAzureOpenAI | OpenAI | AsyncOpenAI:
-    timeout: Final = litellm_params.get("timeout")
-    max_retries: Final = litellm_params.get("max_retries")
-    call_timeout: Final = timeout if isinstance(timeout, (int, float, httpx.Timeout)) else NOT_GIVEN
-    call_max_retries: Final = max_retries if isinstance(max_retries, int) else NOT_GIVEN
-    if isinstance(call_timeout, NotGiven) and isinstance(call_max_retries, NotGiven):
+    if client.timeout == timeout and client.max_retries == max_retries:
         return client
-    return client.with_options(timeout=call_timeout, max_retries=call_max_retries)
+    return client.with_options(timeout=timeout, max_retries=max_retries)
 
 
 class BaseAzureLLM(BaseOpenAILLM):
@@ -810,6 +823,8 @@ class BaseAzureLLM(BaseOpenAILLM):
         client_initialization_params: Final[dict[str, object]] = locals()
         client_initialization_params["is_async"] = _is_async
         _lp: Final = litellm_params or {}
+        call_timeout: Final = _call_timeout(_lp.get("timeout"))
+        call_max_retries: Final = _call_max_retries(_lp.get("max_retries"))
         _ad_provider: Final = _lp.get("azure_ad_token_provider")
         _ad_token: Final = _lp.get("azure_ad_token")
         _client_secret: Final = _lp.get("client_secret")
@@ -844,10 +859,10 @@ class BaseAzureLLM(BaseOpenAILLM):
         )
         if cached_client:
             if isinstance(cached_client, (AzureOpenAI, AsyncAzureOpenAI, OpenAI, AsyncOpenAI)):
-                return _with_per_call_options(cached_client, _lp)
+                return _with_call_options(cached_client, call_timeout, call_max_retries)
 
         azure_client_params: Final = self.initialize_azure_sdk_client(
-            litellm_params={name: value for name, value in _lp.items() if name not in _PER_CALL_CLIENT_OPTIONS},
+            litellm_params={**_lp, "timeout": call_timeout, "max_retries": call_max_retries},
             api_key=api_key,
             api_base=api_base,
             model_name=model,
@@ -928,7 +943,7 @@ class BaseAzureLLM(BaseOpenAILLM):
             client_type="azure",
             litellm_owned_client=self.owns_wrapped_http_client(azure_client_params.get("http_client")),
         )
-        return _with_per_call_options(openai_client, _lp)
+        return openai_client
 
     def initialize_azure_sdk_client(
         self,
