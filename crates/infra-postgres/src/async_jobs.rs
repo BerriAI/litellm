@@ -286,6 +286,7 @@ impl PgAsyncJobRepo {
         sqlx::query!(
             "UPDATE async_jobs
                 SET state = $2, provider_status = COALESCE($3, provider_status),
+                    state_changed_at = CASE WHEN state = $2 THEN state_changed_at ELSE now() END,
                     next_poll_at = clock_timestamp() + $4::bigint * interval '1 microsecond',
                     last_error = CASE WHEN $5 THEN $6 ELSE last_error END,
                     poll_owner = NULL, poll_lease_until = NULL
@@ -317,6 +318,7 @@ impl PgAsyncJobRepo {
         sqlx::query!(
             "UPDATE async_jobs
                 SET state = $2, provider_status = $3,
+                    state_changed_at = CASE WHEN state = $2 THEN state_changed_at ELSE now() END,
                     deadline_at = timestamptz 'epoch' + $4::bigint * interval '1 microsecond',
                     next_poll_at = timestamptz 'epoch' + $4::bigint * interval '1 microsecond',
                     poll_owner = NULL, poll_lease_until = NULL, last_error = NULL
@@ -357,6 +359,7 @@ impl PgAsyncJobRepo {
         let reverted = sqlx::query!(
             "UPDATE async_jobs
                 SET state = $2,
+                    state_changed_at = CASE WHEN state = $2 THEN state_changed_at ELSE now() END,
                     deadline_at = timestamptz 'epoch' + $3::bigint * interval '1 microsecond',
                     next_poll_at = timestamptz 'epoch' + $3::bigint * interval '1 microsecond',
                     poll_owner = NULL, poll_lease_until = NULL
@@ -407,6 +410,7 @@ impl PgAsyncJobRepo {
         sqlx::query!(
             "UPDATE async_jobs
                 SET state = $2, provider_status = $3, finalized_at = now(), next_poll_at = NULL,
+                    state_changed_at = CASE WHEN state = $2 THEN state_changed_at ELSE now() END,
                     poll_owner = NULL, poll_lease_until = NULL, last_error = NULL
               WHERE job_id = $1",
             claim.row.job.as_str(),

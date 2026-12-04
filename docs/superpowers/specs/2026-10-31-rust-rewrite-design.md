@@ -3965,7 +3965,7 @@ Session 形态。连接建立前完成认证（沿用 ep:2715-2745 的"先认证
 
 ##### 8.18.6.1 数据
 
-`async_jobs`：`job_id`（网关 id，同时是托管资源 id）、`kind`、`operation_id`（唯一）、`team_id`、`owner`、`deployment_id`、`provider_job_ref`（team DEK 加密）、`state`、`provider_status`、`next_poll_at`、`poll_owner`、`poll_generation`、`poll_lease_until`、`deadline_at`、`cancel_requested_at`、`last_error`、`created_at`、`finalized_at`。
+`async_jobs`：`job_id`（网关 id，同时是托管资源 id）、`kind`、`operation_id`（唯一）、`team_id`、`owner`、`deployment_id`、`provider_job_ref`（team DEK 加密）、`state`、`provider_status`、`next_poll_at`、`poll_owner`、`poll_generation`、`poll_lease_until`、`deadline_at`、`cancel_requested_at`、`last_error`、`created_at`、`finalized_at`、`state_changed_at`（**[用户裁定 2026-12-04：`state_changed_at timestamptz NOT NULL`，插入时设置（默认 `now()`，与 `created_at` 同值），每次 `state` 实际变化的 UPDATE 同语句更新为 `now()`，状态不变的写（领取、改期、唤醒、取消请求）不动它；P12 G5 `async-minute-buckets` 按它分桶]**）。
 
 ##### 8.18.6.2 状态机（operation 与作业两层）
 
@@ -7251,7 +7251,7 @@ infra-postgres RequestLogWriter（每实例 1 个任务）
 
 | 表 | 说明 |
 |---|---|
-| `async_jobs` | 网关作业 id（同时是托管资源 id）、kind、operation_id（唯一）、team、owner、deployment、加密的 `provider_job_ref`、state、`next_poll_at`、`poll_owner`、`poll_generation`、`poll_lease_until`、`deadline_at`、`cancel_requested_at`、`last_error`（§8.18.6.1） |
+| `async_jobs` | 网关作业 id（同时是托管资源 id）、kind、operation_id（唯一）、team、owner、deployment、加密的 `provider_job_ref`、state、`next_poll_at`、`poll_owner`、`poll_generation`、`poll_lease_until`、`deadline_at`、`cancel_requested_at`、`last_error`、`state_changed_at`（§8.18.6.1） |
 | `batch_input_bounds` | batch 输入文件按模型组聚合的数量上界（行数、输入/输出 token、图片单元），与文件托管资源同事务写入（§8.18.6.4） |
 | `enqueued_token_reservations` | batch 已排队 token 额度的预留：operation_id、scope、amount、状态，作业终态在结算事务中释放（附录 A.3.3） |
 | `response_events` | background Responses 的已下发事件：`(response_id, seq)`、event_type、加密 payload、created_at（§8.18.4.1） |

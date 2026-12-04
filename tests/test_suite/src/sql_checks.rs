@@ -1,5 +1,6 @@
-//! SQL checks of the adr_007 gates that read database state (G9 `backlog`, G6c `outbox-lag`). A check only
-//! reads, and the target must pass `xtask::bench_outbox::check_target` for the chosen policy.
+//! SQL checks of the adr_007 gates that read database state (G9 `backlog`, G6c `outbox-lag`, G5
+//! `async-minute-buckets`). A check only reads, and the target must pass
+//! `xtask::bench_outbox::check_target` for the chosen policy.
 
 use jiff::Timestamp;
 use sqlx::PgPool;
@@ -210,6 +211,113 @@ pub async fn run_outbox_lag(args: &OutboxLagArgs) -> Result<OutboxLag, SupportEr
         .connect(args.db_url.as_str())
         .await?;
     let result = outbox_lag(&pool, args.from, args.to).await;
+    pool.close().await;
+    result
+}
+
+pub const MINUTE_BUCKETS_USAGE: &str = "usage: bench_sql_checks async-minute-buckets --db-url <url> --from <rfc3339> --to <rfc3339> [--policy bench|owned-test-case] (both ends on a whole minute)";
+
+const MINUTE_US: i64 = 60_000_000;
+
+/// Parsed command line of `bench_sql_checks async-minute-buckets`: the whole minutes in
+/// `[from, to)`.
+#[derive(Clone)]
+pub struct MinuteBucketsArgs {
+    pub db_url: Url,
+    pub policy: TargetPolicy,
+    pub from: Timestamp,
+    pub to: Timestamp,
+}
+
+impl MinuteBucketsArgs {
+    pub fn parse(flags: &[String]) -> Result<MinuteBucketsArgs, SupportError> {
+        let usage = || SupportError::Fixture(MINUTE_BUCKETS_USAGE.to_owned());
+        let (command, rest) = flags.split_first().ok_or_else(usage)?;
+        if command != "async-minute-buckets" {
+            return Err(usage());
+        }
+        let (mut db_url, mut from, mut to) = (None, None, None);
+        let mut policy = TargetPolicy::BenchDatabase;
+        let mut iter = rest.iter();
+        while let Some(flag) = iter.next() {
+            let value = iter.next().ok_or_else(usage)?;
+            match flag.as_str() {
+                "--db-url" => db_url = Some(Url::parse(value)?),
+                "--policy" => policy = parse_policy(value).ok_or_else(usage)?,
+                "--from" => from = Some(value.parse::<Timestamp>().map_err(|_| usage())?),
+                "--to" => to = Some(value.parse::<Timestamp>().map_err(|_| usage())?),
+                _ => return Err(usage()),
+            }
+        }
+        let (from, to) = (from.ok_or_else(usage)?, to.ok_or_else(usage)?);
+        let whole = |t: Timestamp| t.as_microsecond().rem_euclid(MINUTE_US) == 0;
+        if from >= to || !whole(from) || !whole(to) {
+            return Err(usage());
+        }
+        Ok(MinuteBucketsArgs {
+            db_url: db_url.ok_or_else(usage)?,
+            policy,
+            from,
+            to,
+        })
+    }
+}
+
+/// The adr_007 G5 throughput read from `async_jobs.state_changed_at` (user ruling 2026-12-04):
+/// per whole minute of the window, the jobs whose last state change fell in it. A minute without
+/// any change counts as zero, so the smallest bucket is never taken over the busy minutes only.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MinuteBuckets {
+    pub minutes: i64,
+    pub min_per_minute: i64,
+    pub total: i64,
+}
+
+impl MinuteBuckets {
+    pub fn to_toml(self) -> String {
+        format!(
+            "minutes = {}\nmin_per_minute = {}\ntotal = {}\n",
+            self.minutes, self.min_per_minute, self.total
+        )
+    }
+}
+
+pub async fn minute_buckets(
+    pool: &PgPool,
+    from: Timestamp,
+    to: Timestamp,
+) -> Result<MinuteBuckets, SupportError> {
+    let rows = sqlx::query!(
+        r#"SELECT m.minute_us AS "minute_us!", count(j.job_id) AS "jobs!"
+             FROM generate_series($1::bigint, $2::bigint - 60000000, 60000000) AS m(minute_us)
+             LEFT JOIN async_jobs j
+               ON j.state_changed_at >= timestamptz 'epoch' + m.minute_us * interval '1 microsecond'
+              AND j.state_changed_at < timestamptz 'epoch' + (m.minute_us + 60000000) * interval '1 microsecond'
+            GROUP BY m.minute_us
+            ORDER BY m.minute_us"#,
+        from.as_microsecond(),
+        to.as_microsecond()
+    )
+    .fetch_all(pool)
+    .await?;
+    let min_per_minute = rows.iter().map(|r| r.jobs).min().ok_or_else(|| {
+        SupportError::Fixture("the window holds no whole minute".to_owned())
+    })?;
+    Ok(MinuteBuckets {
+        minutes: i64::try_from(rows.len())
+            .map_err(|_| SupportError::Fixture("too many minutes".to_owned()))?,
+        min_per_minute,
+        total: rows.iter().map(|r| r.jobs).sum(),
+    })
+}
+
+pub async fn run_minute_buckets(args: &MinuteBucketsArgs) -> Result<MinuteBuckets, SupportError> {
+    check_target(&args.db_url, args.policy)?;
+    let pool = PgPoolOptions::new()
+        .max_connections(2)
+        .connect(args.db_url.as_str())
+        .await?;
+    let result = minute_buckets(&pool, args.from, args.to).await;
     pool.close().await;
     result
 }
