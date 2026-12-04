@@ -4770,10 +4770,8 @@ class TestResponsesWSFirstFrameModelAuth:
         assert tuple(probes_while_turn_logged) == admitted_while_its_turn_logged
         assert (await opens_another_session(), await opens_another_session()) == sessions_after_close
 
-    @pytest.mark.parametrize(("relay_ends", "keeps_its_ptu_estimate"), [("crashed", False), ("failed", True)])
-    async def test_a_socket_refunds_its_team_ptu_estimate_only_when_its_relay_crashed(
-        self, relay_ends: str, keeps_its_ptu_estimate: bool
-    ):
+    @pytest.mark.parametrize("relay_ends", ["crashed", "failed"])
+    async def test_a_socket_gives_back_its_team_ptu_estimate_whether_its_relay_crashed_or_failed(self, relay_ends: str):
         from litellm.litellm_core_utils.ptu_shares import PTUTeamCeiling
         from litellm.proxy._types import hash_token
         from litellm.proxy.response_api_endpoints.endpoints import responses_websocket_endpoint
@@ -4805,7 +4803,21 @@ class TestResponsesWSFirstFrameModelAuth:
             )
             return {**request, "litellm_metadata": {}}, MagicMock()
 
+        def token_counters() -> tuple[int, ...]:
+            return tuple(
+                int(value or 0)
+                for value in limiter.rate_limits.local(
+                    (
+                        RateLimitScope("api_key", key.api_key or "").counter("tokens"),
+                        RateLimitScope("model_per_team_ptu", "t:test-model").counter("tokens"),
+                    )
+                )
+            )
+
+        held_while_relaying: Final[list[tuple[int, ...]]] = []
+
         async def relay() -> object:
+            held_while_relaying.append(token_counters())
             if relay_ends == "crashed":
                 raise ConnectionError("upstream refused the connection")
             return litellm.BadRequestError(
@@ -4861,17 +4873,9 @@ class TestResponsesWSFirstFrameModelAuth:
             )
             await asyncio.wait_for(asyncio.gather(*(asyncio.all_tasks() - before_the_socket)), timeout=5)
 
-        key_tokens, ptu_tokens = (
-            int(value or 0)
-            for value in limiter.rate_limits.local(
-                (
-                    RateLimitScope("api_key", key.api_key or "").counter("tokens"),
-                    RateLimitScope("model_per_team_ptu", "t:test-model").counter("tokens"),
-                )
-            )
-        )
         proxy_logging_obj.post_call_failure_hook.assert_awaited_once()
-        assert (key_tokens, ptu_tokens > 0) == (0, keeps_its_ptu_estimate)
+        assert [all(held) for held in held_while_relaying] == [True]
+        assert token_counters() == (0, 0)
 
     async def test_a_socket_whose_relay_failed_frees_its_legacy_parallel_slot(self):
         from litellm.exceptions import EndpointNotSupportedByModelError

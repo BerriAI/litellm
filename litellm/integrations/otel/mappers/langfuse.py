@@ -11,11 +11,12 @@ the JSON-serialized payloads. ``trace_attributes`` maps the caller's trace contr
 """
 
 import json
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from datetime import datetime, timezone
 from types import MappingProxyType
 from typing import Final
 
+from litellm.constants import REDACTED_BY_LITELLM
 from litellm.integrations.langfuse.langfuse_otel_attributes import serialize_langfuse_datetime
 from litellm.integrations.otel.mappers.base import AttributeMap, AttrValue, SpanData
 from litellm.integrations.otel.mappers.utils import (
@@ -100,9 +101,10 @@ class LangfuseMapper:
         "langfuse.observation.model.parameters": lambda d: json_if(
             collect(LangfuseMapper._MODEL_PARAMS, d.request_params)
         ),
-        LANGFUSE_OBSERVATION_INPUT: lambda d: serialize_messages(d.messages_in),
-        LANGFUSE_OBSERVATION_OUTPUT: lambda d: (
-            d.embedding_output.as_json() if d.embedding_output is not None else serialize_messages(output_messages(d))
+        LANGFUSE_OBSERVATION_INPUT: lambda d: _masked(serialize_messages(d.messages_in), d.trace.mask_input),
+        LANGFUSE_OBSERVATION_OUTPUT: lambda d: _masked(
+            d.embedding_output.as_json() if d.embedding_output is not None else serialize_messages(output_messages(d)),
+            d.trace.mask_output,
         ),
         "langfuse.observation.usage_details": lambda d: json_if(collect(LangfuseMapper._USAGE_FIELDS, d.usage)),
         "langfuse.observation.cost_details": lambda d: (
@@ -153,3 +155,15 @@ class LangfuseMapper:
             **trace,
             **collect(cls._BLOB_ATTRS, data),
         }
+
+
+def _masked(value: str | None, mask: bool) -> str | None:
+    return REDACTED_BY_LITELLM if mask and value is not None else value
+
+
+def masked_observations(attributes: Mapping[str, object]) -> frozenset[str]:
+    return frozenset(
+        key
+        for key in (LANGFUSE_OBSERVATION_INPUT, LANGFUSE_OBSERVATION_OUTPUT)
+        if attributes.get(key) == REDACTED_BY_LITELLM
+    )

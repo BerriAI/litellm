@@ -13111,6 +13111,47 @@ def test_a_default_native_schema_rejection_retries_with_the_json_tool(
     assert "toolConfig" in retry_request and "outputConfig" not in retry_request
 
 
+@pytest.mark.parametrize("asynchronous", [False, True], ids=["sync", "async"])
+async def test_native_schema_fallback_does_not_restore_a_rejected_service_tier(
+    local_model_cost_map: None, asynchronous: bool
+) -> None:
+    sent: Final[list[dict[str, object]]] = []  # mutable-ok: capture requests at the transport boundary
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        body: Final = json.loads(request.content)
+        sent.append(body)
+        if "serviceTier" in body:
+            return httpx.Response(400, json={"message": "The provided service tier is not supported for this model."})
+        if "outputConfig" in body:
+            return httpx.Response(400, json={"message": _BEDROCK_SCHEMA_REFUSAL})
+        return _converse_capital_answer(request)
+
+    transport: Final = httpx.MockTransport(respond)
+    kwargs: Final = {
+        "model": "bedrock/converse/us.anthropic.claude-sonnet-5",
+        "messages": [{"role": "user", "content": "What is the capital of France?"}],
+        "response_format": CAPITAL_RESPONSE_FORMAT,
+        "thinking": {"type": "disabled"},
+        "service_tier": "priority",
+        "drop_params": True,
+        "num_retries": 0,
+        "aws_access_key_id": "<ACCESS_KEY_ID>",
+        "aws_secret_access_key": "<SECRET_ACCESS_KEY>",
+        "aws_region_name": "us-east-1",
+    }
+    response: Final = (
+        await litellm.acompletion(client=AsyncHTTPHandler(transport=transport), **kwargs)
+        if asynchronous
+        else completion(client=HTTPHandler(client=httpx.Client(transport=transport)), **kwargs)
+    )
+
+    first, second, third = sent
+    assert [body.get("serviceTier") for body in (first, second, third)] == [{"type": "priority"}, None, None]
+    assert "outputConfig" in first and "outputConfig" in second
+    assert "outputConfig" not in third and "toolConfig" in third
+    assert json.loads(response.choices[0].message.content) == {"city": "Paris", "country": "France"}
+
+
 @pytest.mark.respx(assert_all_called=True)
 def test_a_native_schema_rejection_retry_still_drops_additional_drop_params_from_extra_body(
     respx_mock: respx.Router, local_model_cost_map: None
@@ -13214,6 +13255,33 @@ def test_a_deployment_with_a_batch_control_plane_endpoint_keeps_it_out_of_chat_r
 
     assert response.choices[0].message.content == "ok"
     assert "aws_bedrock_control_plane_endpoint" not in route.calls[0].request.content.decode()
+
+
+@pytest.mark.parametrize(
+    ("service_tier", "sent_tier"),
+    [
+        ("default", "default"),
+        ("StAnDaRd", "default"),
+        ("standard_only", "default"),
+        ("reserved", "reserved"),
+        ("AUTO", None),
+        (None, None),
+    ],
+)
+def test_converse_keeps_standard_and_reserved_tiers_and_omits_auto(
+    monkeypatch: pytest.MonkeyPatch, service_tier: str | None, sent_tier: str | None
+) -> None:
+    monkeypatch.setattr(litellm, "drop_params", False)
+    config: Final = AmazonConverseConfig()
+
+    result: Final = config.map_openai_params(
+        non_default_params={"service_tier": service_tier},
+        optional_params={},
+        model="us.anthropic.claude-sonnet-4-5-20250929-v1:0",
+        drop_params=False,
+    )
+
+    assert result.get("serviceTier") == ({"type": sent_tier} if sent_tier is not None else None)
 
 
 _HOSTED_MCP_TOOL: Final = {

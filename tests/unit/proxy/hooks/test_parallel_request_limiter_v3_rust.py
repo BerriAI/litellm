@@ -3301,6 +3301,51 @@ async def test_a_later_socket_turn_is_refused_once_the_sockets_agent_tpm_window_
 
 
 @pytest.mark.asyncio
+async def test_a_later_socket_turn_is_refused_once_its_turns_spent_the_teams_ptu_share_v3() -> None:
+    local_cache: Final = DualCache()
+    resolve, _ = _ptu_ceiling_for("t", "test-model", tpm_limit=2000, ratio=4.0)
+    handler: Final = _PROXY_MaxParallelRequestsHandler(
+        internal_usage_cache=InternalUsageCache(local_cache), ptu_team_ceiling_resolver=resolve
+    )
+    api_key: Final = hash_token("sk-socket-turn-ptu")
+    auth: Final = UserAPIKeyAuth(api_key=api_key, team_id="t")
+    await handler.async_pre_call_hook(
+        user_api_key_dict=auth,
+        cache=local_cache,
+        data={"model": "test-model", "litellm_call_id": "socket-open"},
+        call_type=CallTypes.aresponses_websocket.value,
+    )
+
+    async def log_turn(call_id: str) -> None:
+        await handler.async_log_success_event(
+            kwargs={
+                **_socket_turn_kwargs(call_id, {"user_api_key_hash": api_key, "user_api_key_team_id": "t"}),
+                "litellm_params": {"metadata": {"model_group": "test-model"}},
+            },
+            response_obj=_responses_websocket_turn_events(total_tokens=970),
+            start_time=None,
+            end_time=None,
+        )
+
+    async def check() -> None:
+        await handler.enforce_token_limits_for_frame(user_api_key_dict=auth, requested_model="test-model")
+
+    ptu_tokens_at_open: Final = _tokens_counted(handler, "model_per_team_ptu", "t:test-model")
+    await log_turn("turn-1")
+    await check()
+    await log_turn("turn-2")
+    ptu_tokens_before_check: Final = _tokens_counted(handler, "model_per_team_ptu", "t:test-model")
+
+    with pytest.raises(ProxyRateLimitError) as exc_info:
+        await check()
+
+    assert ptu_tokens_before_check - ptu_tokens_at_open == 2 * (960 + 4 * 10)
+    assert exc_info.value.status_code == 429
+    assert exc_info.value.headers["rate_limited_by"] == "model_per_team_ptu"
+    assert _tokens_counted(handler, "model_per_team_ptu", "t:test-model") == ptu_tokens_before_check
+
+
+@pytest.mark.asyncio
 async def test_the_socket_turn_check_ignores_request_limits_and_charges_nothing_v3(monkeypatch) -> None:
     monkeypatch.setenv("LITELLM_RATE_LIMIT_WINDOW_SIZE", "60")
     api_key: Final = hash_token("sk-socket-turn-rpm")
@@ -8728,9 +8773,9 @@ async def test_closing_a_responses_websocket_the_limiter_never_admitted_reports_
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize(("close", "keeps_the_ptu_estimate"), [("turns_finished", True), ("refused_at_open", False)])
-async def test_a_closed_responses_websocket_keeps_the_team_ptu_estimate_only_once_it_served_turns(
-    close: ResponsesWebSocketClose, keeps_the_ptu_estimate: bool
+@pytest.mark.parametrize("close", ["turns_finished", "refused_at_open"])
+async def test_a_closed_responses_websocket_gives_back_its_team_ptu_estimate_whether_or_not_it_served_turns(
+    close: ResponsesWebSocketClose,
 ) -> None:
     cache: Final = DualCache()
     resolve, _ = _ptu_ceiling_for("t", "test-model", tpm_limit=2000, ratio=4.0)
@@ -8757,7 +8802,7 @@ async def test_a_closed_responses_websocket_keeps_the_team_ptu_estimate_only_onc
         await proxy_logging_obj.arelease_responses_websocket_slot(auth, close)
 
     assert ptu_reserved > 0 and key_reserved > 0
-    assert int(_local(handler, ptu_key) or 0) == (ptu_reserved if keeps_the_ptu_estimate else 0)
+    assert int(_local(handler, ptu_key) or 0) == 0
     assert int(_local(handler, tokens_key) or 0) == 0
 
 

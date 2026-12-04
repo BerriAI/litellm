@@ -200,13 +200,16 @@ def clean_agent_registry():
 
     original_agents: Final = list(global_agent_registry.agent_list)
     original_config_agents: Final = getattr(global_agent_registry, "config_agents", ())
+    original_db_agent_names: Final = global_agent_registry.db_agent_names
     global_agent_registry.agent_list = []
     global_agent_registry.config_agents = ()
+    global_agent_registry.db_agent_names = frozenset()
     try:
         yield global_agent_registry
     finally:
         global_agent_registry.agent_list = original_agents
         global_agent_registry.config_agents = original_config_agents
+        global_agent_registry.db_agent_names = original_db_agent_names
 
 
 @pytest.mark.asyncio
@@ -257,6 +260,39 @@ async def test_get_agent_with_read_through_recovers_agent_by_name(clean_agent_re
     prisma_client.db.litellm_agentstable.find_unique.assert_awaited_with(
         where={"agent_name": agent_name},
         include={"object_permission": True, "identity": True},
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("fresh_agent_read_through")
+@pytest.mark.parametrize("readable", (False, True))
+async def test_agent_read_through_keeps_database_name_precedence_after_a_config_reload(
+    readable: bool, clean_agent_registry: "AgentRegistry", monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from litellm.proxy import proxy_server
+    from litellm.proxy.common_utils.registry_read_through import get_agent_with_read_through
+    from litellm.types.agents import AgentConfig
+
+    config: Final[tuple[AgentConfig, ...]] = (
+        {"agent_name": "shared-agent", "agent_card_params": {"name": "shared-agent", "url": "http://config-agent"}},
+    )
+    clean_agent_registry.load_agents_from_config(config)
+    row: Final = MagicMock()
+    row.model_dump.return_value = {
+        **FakeAgentRow("db-id", "shared-agent").model_dump(),
+        "agent_card_params": {"name": "shared-agent", "url": "http://db-agent"} if readable else "future-card-format",
+    }
+    prisma_client: Final = MagicMock()
+    prisma_client.db.litellm_agentstable.find_unique = AsyncMock(return_value=row)
+    monkeypatch.setattr(proxy_server, "prisma_client", prisma_client)
+    monkeypatch.setattr(proxy_server, "store_model_in_db", True)
+
+    agent: Final = await get_agent_with_read_through("db-id")
+    assert (agent.agent_id if agent is not None else None) == ("db-id" if readable else None)
+    clean_agent_registry.load_agents_from_config(config)
+
+    assert tuple((agent.agent_id, agent.agent_name) for agent in clean_agent_registry.get_agent_list()) == (
+        (("db-id", "shared-agent"),) if readable else ()
     )
 
 

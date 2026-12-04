@@ -173,6 +173,8 @@ from litellm.proxy.common_utils.http_parsing_utils import (  # noqa: F401  # leg
     _safe_get_request_headers,  # pyright: ignore[reportPrivateUsage,reportUnusedImport]  # backwards-compatible package export
     _safe_get_request_query_params,  # pyright: ignore[reportPrivateUsage,reportUnusedImport]  # backwards-compatible package export
     _safe_set_request_parsed_body,  # pyright: ignore[reportPrivateUsage,reportUnusedImport]  # backwards-compatible package export
+    can_rewrite_request_model,
+    is_form_served_from_parsed_body,
     is_opaque_pass_through_request,
     populate_request_with_path_params,
     read_raw_json_body,
@@ -436,7 +438,7 @@ async def _resolve_router_settings_model_group_alias(
         and not _is_codex_native_litellm_turn(route, requested, llm_router, valid_token.team_id)
     ):
         return
-    if not isinstance(requested, str) or await read_raw_json_body(request=request) is None:
+    if not isinstance(requested, str) or not await can_rewrite_request_model(request):
         return
     settings: Final = await proxy_config.get_hierarchical_router_settings(
         user_api_key_dict=valid_token, prisma_client=prisma_client, proxy_logging_obj=proxy_logging_obj
@@ -547,7 +549,7 @@ async def _latest_alias_candidates(
     ):
         return None
     candidates: Final = latest_alias_versioned_models(requested, llm_router, team_id)
-    if not candidates or await read_raw_json_body(request=request) is None:
+    if not candidates or not await can_rewrite_request_model(request):
         return None
     return requested, candidates, path_model
 
@@ -1182,8 +1184,9 @@ async def _try_team_member_model_budget_fallback(
     user_api_key_cache: UserApiKeyCache | None = None,
     proxy_logging_obj: ProxyLogging | None = None,
 ) -> bool:
-    if request.headers.get("content-type", "").lower().startswith(
-        "multipart/form-data"
+    if (
+        request.headers.get("content-type", "").lower().startswith("multipart/form-data")
+        and not is_form_served_from_parsed_body(request)
     ) or references_provider_scoped_resource(request_data):
         return False
 
@@ -1956,13 +1959,14 @@ async def _preflight_failure_request_data(
     request: Request, route: str, cached_key: UserAPIKeyAuth
 ) -> Mapping[str, object]:
     from litellm.proxy.common_request_processing import resolve_litellm_call_id
-    from litellm.proxy.litellm_pre_call_utils import key_and_team_logging_fields
+    from litellm.proxy.litellm_pre_call_utils import get_chain_id_from_headers, key_and_team_logging_fields
     from litellm.proxy.proxy_server import proxy_config
     from litellm.proxy.utils import (
         _call_type_for_route,  # pyright: ignore[reportPrivateUsage]  # share proxy failure route classification
     )
 
     body: Final = await _small_preflight_failure_json(request)
+    chain_id: Final = get_chain_id_from_headers(dict(request.headers))
     model: Final = _preflight_failure_model(body, route, request, cached_key.team_id)
     call_type: Final = _call_type_for_route(route, method=request.method)
     _seed_request_destinations(cached_key, request)
@@ -1970,6 +1974,17 @@ async def _preflight_failure_request_data(
     return {
         **{key: value for key, value in body.items() if key != "model"},
         **({"model": model} if model is not None else {}),
+        **(
+            {
+                "metadata": {
+                    **(metadata if isinstance(metadata := body.get("metadata"), Mapping) else {}),
+                    "trace_id": chain_id,
+                    "session_id": chain_id,
+                }
+            }
+            if chain_id
+            else {}
+        ),
         "litellm_call_id": resolve_litellm_call_id(request.headers.get("x-litellm-call-id")),
         "call_type": call_type,
         **key_and_team_logging_fields(user_api_key_dict=cached_key, proxy_config=proxy_config),
@@ -2153,6 +2168,18 @@ async def _reject_from_headers_before_reading_body(
         if isinstance(failure, ProxyException):
             raise failure
         raise proxy_exception_from_http_exception(failure, dict(failure.headers or {}))
+
+
+async def run_pre_body_auth_checks(
+    request: Request, api_key: str | None, custom_litellm_key_header: str | None
+) -> None:
+    _ensure_parent_otel_span_on_request_state(request)
+    await _reject_from_headers_before_reading_body(
+        request=request,
+        api_key=api_key,
+        custom_litellm_key_header=custom_litellm_key_header,
+        route=get_request_route(request=request),
+    )
 
 
 async def _record_unparsable_body_failure(
@@ -3749,12 +3776,11 @@ async def user_api_key_auth(
     # body. _read_request_body can raise ProxyException for malformed JSON;
     # without this, that path leaves no span for the exception handler to
     # close, and the trace never reaches the backend.
-    _ensure_parent_otel_span_on_request_state(request)
+    await run_pre_body_auth_checks(
+        request=request, api_key=api_key, custom_litellm_key_header=custom_litellm_key_header
+    )
 
     route: Final[str] = get_request_route(request=request)
-    await _reject_from_headers_before_reading_body(
-        request=request, api_key=api_key, custom_litellm_key_header=custom_litellm_key_header, route=route
-    )
     request_data, body_parse_exception = await _read_request_body_deferring_parse_failure(request=request)
     phase_event("litellm.request.body_parsed")
     ## CHECK IF ROUTE IS ALLOWED
