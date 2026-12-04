@@ -12404,7 +12404,10 @@ def get_litellm_model_info(model: Mapping[str, object] = MappingProxyType({})) -
     )
     if model_to_lookup is None:
         return {}
+    custom_llm_provider: Final = litellm_params.get("custom_llm_provider")
     try:
+        if model_to_lookup == own_model and isinstance(custom_llm_provider, str) and custom_llm_provider:
+            return litellm.get_model_info(model_to_lookup, custom_llm_provider=custom_llm_provider)
         return deployment_model_info(model_to_lookup, litellm_params)
     except Exception:
         # this should not block returning on /model/info
