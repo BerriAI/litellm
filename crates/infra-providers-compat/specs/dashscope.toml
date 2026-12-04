@@ -1,5 +1,5 @@
 # DashScope (plan P5 Task 33a, batch D4). Evidence: https://www.alibabacloud.com/help/en/model-studio/compatibility-of-openai-with-dashscope (checked 2026-11-15, doc, not recorded) for POST {base}/chat/completions, Bearer auth, the parameters and the enable_thinking, thinking_budget and preserve_thinking switches, completion_tokens_details.reasoning_tokens and the final usage chunk of stream_options.include_usage.
-# The page names the hosts dashscope.aliyuncs.com (Beijing), dashscope-intl.aliyuncs.com (Singapore), cn-hongkong.dashscope.aliyuncs.com and the per-workspace form https://{WorkspaceId}.{region}.maas.aliyuncs.com/compatible-mode/v1. A key is bound to the region it was created in, so the deployment writes the host of its key's region. The default is the reference's (litellm/llms/dashscope/common_utils.py). NOT implemented: the async task header X-DashScope-Async (the page does not show it for chat), the Anthropic-shaped /apps/anthropic endpoint and embeddings (no page read), the page's older tools-without-stream rule (not confirmed as current). The page does not say whether the output cap is enforced or counts thinking tokens.
+# The page names the hosts dashscope.aliyuncs.com (Beijing), dashscope-intl.aliyuncs.com (Singapore), cn-hongkong.dashscope.aliyuncs.com and the per-workspace form https://{WorkspaceId}.{region}.maas.aliyuncs.com/compatible-mode/v1. A key is bound to the region it was created in, so the deployment writes the host of its key's region. The default is the reference's (litellm/llms/dashscope/common_utils.py). NOT implemented: the Anthropic-shaped /apps/anthropic endpoint and embeddings (no page read), the page's older tools-without-stream rule (not confirmed as current). The page does not say whether the output cap is enforced or counts thinking tokens.
 schema_version = 1
 id = "dashscope"
 display_name = "DashScope"
@@ -12,6 +12,7 @@ base_url_override = "deployment"
 
 [endpoint.paths]
 chat = "/chat/completions"
+videos = "/api/v1/services/aigc/video-generation/video-synthesis"
 
 [auth]
 kind = "header"
@@ -65,3 +66,14 @@ file_input = "unbounded"
 
 [capabilities]
 tools = true
+
+# Video (write-back 2026-12-04 from litellm/llms/dashscope/videos/transformation.py): a task is created at
+# /api/v1/services/aigc/video-generation/video-synthesis with the X-DashScope-Async header and polled at
+# /api/v1/tasks/{task_id}, both on the root of the deployment's host (not below the compatible-mode base).
+# PENDING, RUNNING and SUSPENDED are running, UNKNOWN is a task the vendor does not know. Only a SUCCEEDED
+# task carries the billed seconds (usage.duration) and the tier (usage.SR, usage.ratio); a failed or cancelled
+# one is not billed. A reference video, which the vendor bills on top of the output, is refused.
+[services.video_create]
+units = "seconds"
+native = "dashscope_video"
+status_map = { SUCCEEDED = "completed", FAILED = "failed", CANCELED = "cancelled" }

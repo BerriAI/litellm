@@ -4,6 +4,7 @@
 mod azure_speech;
 mod black_forest_labs_images;
 mod cloudflare_run;
+mod dashscope_video;
 mod databricks_decisions;
 mod dataforseo_search;
 mod deepgram_transcription;
@@ -14,6 +15,7 @@ mod fal_ai_images;
 mod fireworks_rerank;
 mod json_search;
 mod list_rerank;
+mod minimax_video;
 mod mistral_batches;
 mod mistral_moderations;
 mod mistral_tts;
@@ -21,6 +23,7 @@ mod runwayml_images;
 mod stability_images;
 mod topaz_variations;
 mod typesafe_decisions;
+mod video_wire;
 mod xai_batches;
 mod xai_video;
 
@@ -66,6 +69,8 @@ static INFINITY_RERANK: list_rerank::ListRerank = list_rerank::ListRerank {
     results: "/results",
 };
 static XAI_VIDEO: xai_video::XaiVideo = xai_video::XaiVideo;
+static MINIMAX_VIDEO: minimax_video::MinimaxVideo = minimax_video::MinimaxVideo;
+static DASHSCOPE_VIDEO: dashscope_video::DashscopeVideo = dashscope_video::DashscopeVideo;
 
 /// `search_depth` is fixed to the basic tier, the vendor prices the advanced one higher; the answer
 /// and raw content options are not passed either.
@@ -291,6 +296,8 @@ pub static SERVICE_IMPLS: ServiceRegistry = phf::phf_map! {
     "voyage_rerank" => &VOYAGE_RERANK,
     "infinity_rerank" => &INFINITY_RERANK,
     "xai_video" => &XAI_VIDEO,
+    "dashscope_video" => &DASHSCOPE_VIDEO,
+    "minimax_video" => &MINIMAX_VIDEO,
     "tavily_search" => &TAVILY_SEARCH,
     "exa_ai_search" => &EXA_AI_SEARCH,
     "firecrawl_search" => &FIRECRAWL_SEARCH,

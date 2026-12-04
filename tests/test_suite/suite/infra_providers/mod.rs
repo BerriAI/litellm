@@ -40,4 +40,5 @@ mod p5_services_text;
 mod p5_spec_loader;
 mod reducto;
 mod spec;
+mod video_tasks;
 pub(crate) mod wire;
