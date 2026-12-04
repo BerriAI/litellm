@@ -44,7 +44,7 @@ use ulid::Ulid;
 use url::Url;
 
 const KEY: &str = "test-key";
-const PART_D_QUIRKS: [&str; 14] = [
+const PART_D_QUIRKS: [&str; 15] = [
     "bigmodel",
     "deepinfra",
     "docker_model_runner",
@@ -56,6 +56,7 @@ const PART_D_QUIRKS: [&str; 14] = [
     "ovhcloud",
     "perplexity",
     "sambanova",
+    "snowflake",
     "tencent",
     "text-completion-codestral",
     "zai",

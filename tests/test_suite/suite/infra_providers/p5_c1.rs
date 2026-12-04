@@ -3460,11 +3460,11 @@ async fn snowflake_messages_post_the_anthropic_form_with_the_bearer_key_and_the_
 }
 
 #[test]
-fn snowflake_serves_chat_and_messages_and_needs_the_deployment_to_name_its_account() {
+fn snowflake_serves_chat_messages_and_embeddings_and_needs_the_deployment_to_name_its_account() {
     let spec = ProviderSpec::from_toml(spec_text("snowflake")).unwrap();
     assert_eq!(spec.endpoint.paths.messages.as_deref(), Some("/messages"));
-    assert!(spec.endpoint.paths.embeddings.is_none());
-    assert!(spec.protocols.messages.is_some() && spec.protocols.embeddings.is_none());
+    assert_eq!(spec.quirks.as_deref(), Some("snowflake"));
+    assert!(spec.protocols.messages.is_some() && spec.protocols.embeddings.is_some());
     assert!(spec.endpoint.base_url.is_none());
     assert!(validated("snowflake").deployment_base_url(None).is_err());
 }
@@ -3488,6 +3488,120 @@ async fn snowflake_asks_for_streamed_usage_and_only_takes_the_response_format_it
     )
     .await;
     refused_before_sending("snowflake", json!({"seed": 1})).await;
+}
+
+async fn snowflake_embed(
+    input: Value,
+    extra: Value,
+    reply: Value,
+) -> (
+    Result<(embeddings::Response, Usage), UpstreamError>,
+    RecordingServer,
+) {
+    let server = RecordingServer::start().await.unwrap();
+    server.queue(Reply::json(200, &reply));
+    let base = format!("{}/api/v2/cortex/v1", server.base_url());
+    let target = Target::new("snowflake", &base, "snowflake-arctic-embed-m-v2.0");
+    let view = target.view();
+    let adapter = adapter(spec_text("snowflake"));
+    let creds = adapter
+        .credentials_for(Some(SpecProtocol::Embeddings), &SecretValue::new(SECRET))
+        .unwrap();
+    let span = tracing::Span::none();
+    let mut body = json!({"model": "client-name", "input": input});
+    if let (Some(target), Value::Object(extra)) = (body.as_object_mut(), extra) {
+        target.extend(extra);
+    }
+    let request: embeddings::Request = serde_json::from_value(body).unwrap();
+    let result = adapter.embed(call(request, &view, &creds, &span)).await;
+    (result, server)
+}
+
+fn snowflake_embed_reply(embedding: Value, usage: Value) -> Value {
+    json!({
+        "object": "list", "model": "snowflake-arctic-embed-m-v2.0",
+        "data": [{"object": "embedding", "index": 0, "embedding": embedding}],
+        "usage": usage
+    })
+}
+
+#[tokio::test]
+async fn snowflake_embeddings_post_text_to_the_embed_route_beside_the_cortex_v1_base_and_unwrap_each_vector()
+ {
+    let (result, server) = snowflake_embed(
+        json!(["document"]),
+        json!({}),
+        snowflake_embed_reply(json!([[0.1, 0.2, 0.3]]), json!({"total_tokens": 4})),
+    )
+    .await;
+    let (response, usage) = result.unwrap();
+    let sent = &server.requests()[0];
+    assert_eq!(
+        (sent.method.as_str(), sent.path.as_str()),
+        ("POST", "/api/v2/cortex/inference:embed")
+    );
+    assert_eq!(
+        sent.header("authorization"),
+        Some(format!("Bearer {SECRET}").as_str())
+    );
+    assert_eq!(
+        sent.json(),
+        json!({"model": "snowflake-arctic-embed-m-v2.0", "text": ["document"]}),
+        "the input goes out as text and nothing else is sent"
+    );
+    assert!(matches!(
+        &response.data[0].embedding,
+        embeddings::Vector::Floats(vector) if vector == &[0.1, 0.2, 0.3]
+    ));
+    assert_eq!(
+        (usage.input_uncached, usage.usage_source),
+        (4, UsageSource::Upstream),
+        "total_tokens is the input count"
+    );
+}
+
+#[tokio::test]
+async fn snowflake_embeddings_refuse_token_arrays_and_undeclared_parameters_before_sending() {
+    for (input, extra) in [
+        (json!([1, 2, 3]), json!({})),
+        (json!([[1, 2], [3]]), json!({})),
+        (json!("document"), json!({"dimensions": 256})),
+        (json!("document"), json!({"encoding_format": "base64"})),
+    ] {
+        let (result, server) = snowflake_embed(
+            input.clone(),
+            extra.clone(),
+            snowflake_embed_reply(json!([[0.1]]), json!({"total_tokens": 1})),
+        )
+        .await;
+        let error = result.unwrap_err();
+        assert_eq!(
+            (error.class, error.sent),
+            (UpstreamErrorClass::BadRequest, false),
+            "{input} {extra}"
+        );
+        assert!(server.requests().is_empty(), "{input} {extra}");
+    }
+}
+
+#[tokio::test]
+async fn snowflake_embeddings_answer_that_is_not_one_wrapped_vector_or_has_no_total_fails_as_sent()
+{
+    for reply in [
+        snowflake_embed_reply(json!([0.1, 0.2]), json!({"total_tokens": 2})),
+        snowflake_embed_reply(json!([[0.1], [0.2]]), json!({"total_tokens": 2})),
+        snowflake_embed_reply(json!([]), json!({"total_tokens": 2})),
+        snowflake_embed_reply(json!([[0.1]]), json!({"prompt_tokens": 2})),
+        json!({"object": "list", "model": "m", "usage": {"total_tokens": 2}}),
+    ] {
+        let (result, _server) = snowflake_embed(json!("document"), json!({}), reply.clone()).await;
+        let error = result.unwrap_err();
+        assert_eq!(
+            (error.class, error.sent),
+            (UpstreamErrorClass::Server, true),
+            "{reply}"
+        );
+    }
 }
 
 #[test]

@@ -58,9 +58,9 @@ use crate::quirks::{
     UpstreamRequest, UpstreamResponse,
 };
 use crate::spec::{
-    AuthKind, ContentMode, KEY_PLACEHOLDER, ModelListingKind, ProtocolsSpec, SpecProtocol,
-    SpecService, StreamFormat, StreamUsage, UnreadableUsageSpec, UsageSourceSpec, ValidatedSpec,
-    model_of,
+    AuthKind, ContentMode, EmbeddingsInputSpec, KEY_PLACEHOLDER, ModelListingKind, ProtocolsSpec,
+    SpecProtocol, SpecService, StreamFormat, StreamUsage, UnreadableUsageSpec, UsageSourceSpec,
+    ValidatedSpec, model_of,
 };
 
 /// Largest successful non-streaming response body read.
@@ -342,6 +342,8 @@ impl CompatAdapter {
             &d.row.endpoint,
         );
         let streaming = req.streaming();
+        let mut report = report;
+        report.renamed.extend(self.upstream.wire_renames(&cx));
         let body = params::to_upstream_json(&req, &report)
             .map_err(|_| refused(UpstreamErrorClass::Server))?;
         let mut headers = hook_headers;
@@ -898,6 +900,16 @@ impl Upstream {
         self.join(path, base)
     }
 
+    /// The hook's wire renames as the rename pairs the serializer applies.
+    fn wire_renames(&self, cx: &QuirkCx<'_>) -> Vec<(String, String)> {
+        self.hook
+            .map(|hook| hook.wire_renames(cx))
+            .unwrap_or_default()
+            .iter()
+            .map(|(from, to)| ((*from).to_owned(), (*to).to_owned()))
+            .collect()
+    }
+
     /// `base` + `path`, with the spec's fixed query.
     fn join(&self, path: &str, base: &Url) -> Url {
         let mut url = base.clone();
@@ -1063,7 +1075,9 @@ impl Upstream {
             SpecProtocol::Messages => UsageMapping::Anthropic,
             SpecProtocol::Responses if named == UsageMapping::Xai => UsageMapping::Xai,
             SpecProtocol::Responses => UsageMapping::OpenAiResponses,
-            SpecProtocol::Embeddings => return embeddings_usage(value),
+            SpecProtocol::Embeddings => {
+                return embeddings_usage(value, self.spec.spec().usage.embeddings_input);
+            }
             SpecProtocol::Chat | SpecProtocol::TextCompletion => named,
         };
         let run = |tier: Option<&str>| -> Result<Result<Usage, UsageError>, Unread> {
@@ -1367,10 +1381,14 @@ fn from_value<T: DeserializeOwned>(value: Value) -> Result<T, Unread> {
     serde_json::from_value(value).map_err(|_| Unread::Unreadable)
 }
 
-/// Embeddings bill input only.
-fn embeddings_usage(value: Value) -> Result<Usage, Unread> {
+/// Embeddings bill input only, counted in the field the spec names.
+fn embeddings_usage(value: Value, input: EmbeddingsInputSpec) -> Result<Usage, Unread> {
     let usage: embeddings::Usage = from_value(value)?;
-    let input = usage.prompt_tokens.ok_or(Unread::Unreadable)?;
+    let input = match input {
+        EmbeddingsInputSpec::PromptTokens => usage.prompt_tokens,
+        EmbeddingsInputSpec::TotalTokens => usage.total_tokens,
+    }
+    .ok_or(Unread::Unreadable)?;
     Ok(Usage {
         input_uncached: input,
         requests: 1,
