@@ -1048,7 +1048,7 @@ async def _ttft_answer_text(router: Router, endpoint: str, **request: object) ->
         )
         frames: Final = b"".join([frame async for frame in messages_stream]).decode().split("\n")
         events: Final = tuple(json.loads(line.removeprefix("data: ")) for line in frames if line.startswith("data: "))
-        return "".join(event["delta"]["text"] for event in events if event["type"] == "content_block_delta")
+        return "".join(event["delta"].get("text", "") for event in events if event["type"] == "content_block_delta")
     if endpoint == "responses":
         responses_stream: Final = await router.aresponses(model="primary", input="hi", stream=True, **request)
         return "".join([event.delta async for event in responses_stream if event.type == "response.output_text.delta"])
@@ -1282,6 +1282,54 @@ async def test_stream_ttft_counts_a_server_web_search_as_first_output(
     assert await _ttft_answer_text(router, endpoint) == "primary"
     assert route.call_count == 1
     assert router.health().failures_this_minute("ttft-primary") == 0
+
+
+def _ttft_thinking_block(kind: str) -> bytes:
+    if kind == "redacted":
+        return _ttft_anthropic_frame(
+            "content_block_start", index=0, content_block={"type": "redacted_thinking", "data": "EqQBCgIYAh"}
+        )
+    return _ttft_anthropic_frame(
+        "content_block_start", index=0, content_block={"type": "thinking", "thinking": ""}
+    ) + _ttft_anthropic_frame("content_block_delta", index=0, delta={"type": "signature_delta", "signature": "EqQBCgIYAh"})
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("endpoint", ("chat/completions", "messages", "responses"))
+@pytest.mark.parametrize("thinking, served", (("redacted", "fallback"), ("signed", "primary")))
+async def test_stream_ttft_counts_signed_thinking_but_not_redacted_thinking_as_first_output(
+    endpoint: str,
+    thinking: str,
+    served: str,
+    stream_clock: _ManualClock,
+    respx_mock: respx.MockRouter,
+    ttft_httpx_transport: None,
+) -> None:
+    opening, _ = _ttft_messages_answer("primary", 9)
+    fallback_opening, fallback_rest = _ttft_messages_answer("fallback", 50)
+    late_answer: Final = (
+        _ttft_anthropic_frame("content_block_stop", index=0)
+        + _ttft_anthropic_frame("content_block_start", index=1, content_block={"type": "text", "text": ""})
+        + _ttft_anthropic_frame("content_block_delta", index=1, delta={"type": "text_delta", "text": "primary"})
+        + _ttft_anthropic_frame("content_block_stop", index=1)
+        + _ttft_anthropic_frame("message_delta", delta={"stop_reason": "end_turn"}, usage={"output_tokens": 7})
+        + _ttft_anthropic_frame("message_stop")
+    )
+
+    async def thinks_then_answers_late(_request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            stream=_TTFTByteStream(
+                stream_clock, ((0.0, opening + _ttft_thinking_block(thinking)), (0.3, late_answer))
+            ),
+        )
+
+    route: Final = respx_mock.post(host="ttft.invalid").mock(
+        side_effect=[thinks_then_answers_late, httpx.Response(200, content=fallback_opening + fallback_rest)]
+    )
+    router: Final = _ttft_router(messages=True) if endpoint == "messages" else _ttft_router("anthropic")
+    assert await _ttft_answer_text(router, endpoint) == served
+    assert route.call_count == (2 if served == "fallback" else 1)
 
 
 @pytest.mark.asyncio

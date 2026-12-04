@@ -18,7 +18,11 @@ from litellm.litellm_core_utils.hidden_params import (
 )
 from litellm.litellm_core_utils.litellm_logging import BilledRoundsSpend
 from litellm.litellm_core_utils.prompt_templates.mid_conversation_system import parts_of
-from litellm.llms.anthropic.common_utils import anthropic_server_call_fields, anthropic_server_tool_calls
+from litellm.llms.anthropic.common_utils import (
+    anthropic_server_call_fields,
+    anthropic_server_tool_calls,
+    is_redacted_thinking_block,
+)
 from litellm.llms.anthropic.messages.native.utils import openai_chat_refusal_text
 from litellm.llms.custom_httpx.stream_close import first_output_arrived
 from litellm.main import stream_chunk_builder
@@ -164,7 +168,7 @@ def _first_delta(chunk: ModelResponseStream) -> ChatCompletionDelta | None:
     return chunk.choices[0].delta if chunk.choices else None
 
 
-def _delta_carries_output(delta: ChatCompletionDelta) -> bool:
+def _delta_fields_carry_output(delta: ChatCompletionDelta) -> bool:
     fields: Final = (
         delta.content,
         getattr(delta, "reasoning_content", None),
@@ -175,12 +179,23 @@ def _delta_carries_output(delta: ChatCompletionDelta) -> bool:
         openai_chat_refusal_text(delta),
         anthropic_server_call_fields(delta),
     )
-    return any(fields) or _delta_has_signed_thinking_block(delta)
+    return any(fields)
+
+
+def _delta_carries_output(delta: ChatCompletionDelta) -> bool:
+    return _delta_fields_carry_output(delta) or _delta_has_signed_thinking_block(delta)
+
+
+def _is_unredacted_signed_thinking_block(block: object) -> bool:
+    return _is_signed_thinking_block(block) and not is_redacted_thinking_block(block)
 
 
 def _chunk_carries_output(chunk: ModelResponseStream) -> bool:
     delta: Final = _first_delta(chunk)
-    return delta is not None and _delta_carries_output(delta)
+    return delta is not None and (
+        _delta_fields_carry_output(delta)
+        or any(_is_unredacted_signed_thinking_block(block) for block in attribute_items(delta, "thinking_blocks"))
+    )
 
 
 def _delta_carries_reasoning_and_answer(delta: ChatCompletionDelta) -> bool:
