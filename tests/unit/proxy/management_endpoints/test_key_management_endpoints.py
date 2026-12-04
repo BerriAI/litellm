@@ -14383,6 +14383,7 @@ async def test_regenerating_a_key_moves_the_chatgpt_logins_it_owns_to_the_new_ke
     from litellm.proxy.credential_endpoints.chatgpt_subscription_logins import owned_chatgpt_subscription_logins
     from litellm.proxy.management_endpoints.key_management_endpoints import _execute_virtual_key_regeneration
 
+    new_key: Final = "<NEW_KEY>"
     owned_by_old_key: Final = _chatgpt_login_owned_by_key("login-old-key", "abc123")
     owned_by_other_key: Final = _chatgpt_login_owned_by_key("login-other-key", "other-key-hash")
     monkeypatch.setattr(litellm, "credential_list", [owned_by_old_key, owned_by_other_key])
@@ -14394,7 +14395,7 @@ async def test_regenerating_a_key_moves_the_chatgpt_logins_it_owns_to_the_new_ke
         patch(  # test-quality-ok: deterministic new key so the new hash is known
             "litellm.proxy.management_endpoints.key_management_endpoints.get_new_token",
             new_callable=AsyncMock,
-            return_value="sk-newtoken1234ab12",
+            return_value=new_key,
         ),
         patch(  # test-quality-ok: grace-period path is outside the login repoint
             "litellm.proxy.management_endpoints.key_management_endpoints._insert_deprecated_key",
@@ -14421,7 +14422,7 @@ async def test_regenerating_a_key_moves_the_chatgpt_logins_it_owns_to_the_new_ke
             proxy_logging_obj=MagicMock(),
         )
 
-    new_key_hash: Final = hash_token("sk-newtoken1234ab12")
+    new_key_hash: Final = hash_token(new_key)
     assert rows.info == {
         "login-old-key": {"custom_llm_provider": "chatgpt", "chatgpt_owner_key_hash": new_key_hash},
         "login-other-key": dict(owned_by_other_key.credential_info),
