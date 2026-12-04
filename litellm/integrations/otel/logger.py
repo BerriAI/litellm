@@ -68,6 +68,7 @@ from litellm.integrations.otel.plumbing.context import (
     request_destinations,
     request_root_http_route,
     request_root_span,
+    request_trace_scope,
     request_traces_excluded,
     resolve_internal_call_span_context,
     resolve_mcp_span_context,
@@ -860,11 +861,14 @@ class OpenTelemetryV2(CustomLogger):
 
         Parents like a service span: ambient first, and from the post-response phase
         it becomes a linked root that then adopts the calls made inside it, so the
-        response-cache write is one small trace rather than a scatter of roots.
+        response-cache write is one small trace rather than a scatter of roots. With
+        background service spans off, that linked root and every span started inside it
+        are dropped instead.
         """
         parent_context, links = resolve_service_span_context()
         if links and not self.emits_background_service_spans:
-            yield INVALID_SPAN
+            with request_trace_scope(True):
+                yield INVALID_SPAN
             return
         span: Final = self._emitter.start_span(SpanRole.SERVICE, name, parent_context=parent_context, links=links)
         with (
