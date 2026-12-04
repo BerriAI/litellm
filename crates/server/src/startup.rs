@@ -3536,8 +3536,11 @@ async fn serve(
                             request
                         },
                     ));
-                    let connection =
-                        watcher.watch(builder.serve_connection(TokioIo::new(stream), service));
+                    // With upgrades: a WebSocket route answers 101 and takes the connection over; a
+                    // connection served without them sends the 101 and then drops the socket.
+                    let connection = watcher.watch(
+                        builder.serve_connection_with_upgrades(TokioIo::new(stream), service),
+                    );
                     // Dropping the connection future closes the socket and leaves the drain set.
                     tokio::select! {
                         result = connection => {
