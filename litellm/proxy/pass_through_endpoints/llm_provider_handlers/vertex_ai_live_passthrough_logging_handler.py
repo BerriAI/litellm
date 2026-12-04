@@ -32,8 +32,6 @@ from litellm.types.utils import (
     ModelInfo,
     ModelResponse,
     PromptTokensDetailsWrapper,
-    TranscriptionResponse,
-    TranscriptionUsageDurationObject,
     Usage,
 )
 from litellm.utils import ModelInfoLookupMiss, lookup_model_info_for_registration
@@ -224,7 +222,7 @@ def _with_spend_logs_metadata(litellm_params: object, fields: Mapping[str, objec
 def _bucket_with_spend_logs_metadata(bucket: object, fields: Mapping[str, object]) -> Mapping[str, object]:
     metadata: Final = as_str_mapping(bucket) or {}
     spend_logs_metadata: Final = as_str_mapping(metadata.get("spend_logs_metadata")) or {}
-    return {**metadata, "spend_logs_metadata": {**spend_logs_metadata, **fields}}
+    return {**metadata, "spend_logs_metadata": {**fields, **spend_logs_metadata}}
 
 
 def _record_transcription_usage(logging_obj: LiteLLMLoggingObj, fields: Mapping[str, object]) -> None:
@@ -507,15 +505,16 @@ class VertexAILivePassthroughLoggingHandler(BasePassthroughLoggingHandler):
         )
         return total_cost
 
-    def _transcription_without_usage(
+    def _record_transcription_without_usage(
         self,
         forwarded_audio: object,
         model_info: ModelInfo,
         model: str,
         logging_obj: LiteLLMLoggingObj,
-    ) -> TranscriptionResponse | None:
-        """Price a transcription session the provider reported no usage for by the PCM audio forwarded to it, and
-        record either that duration or why the usage is unavailable"""
+    ) -> None:
+        """Charge a transcription session the provider reported no usage for by the PCM audio forwarded to it, and
+        record either that duration or why the usage is unavailable. The cost rides on the logging object, as for
+        every pass-through whose body stays the generic response, so the logged result is unchanged"""
         seconds: Final = _forwarded_audio_seconds(forwarded_audio)
         cost_per_second: Final = model_info.get("input_cost_per_second")
         if isinstance(seconds, str) or cost_per_second is None:
@@ -528,18 +527,13 @@ class VertexAILivePassthroughLoggingHandler(BasePassthroughLoggingHandler):
                     else "no_per_second_price",
                 },
             )
-            return None
-        response: Final = TranscriptionResponse(
-            usage=TranscriptionUsageDurationObject(type="duration", seconds=seconds)
+            return
+        logging_obj.model_call_details["response_cost"] = billed_flat_cost(  # rebind-ok: success logging reads it
+            base_cost=seconds * cost_per_second,
+            custom_llm_provider=self.llm_provider_name.value,
+            model=model,
+            litellm_logging_obj=logging_obj,
         )
-        response.hidden_params = {
-            "response_cost": billed_flat_cost(
-                base_cost=seconds * cost_per_second,
-                custom_llm_provider=self.llm_provider_name.value,
-                model=model,
-                litellm_logging_obj=logging_obj,
-            )
-        }
         _record_transcription_usage(
             logging_obj,
             {
@@ -547,15 +541,14 @@ class VertexAILivePassthroughLoggingHandler(BasePassthroughLoggingHandler):
                 LIVE_TRANSCRIPTION_AUDIO_SECONDS_KEY: seconds,
             },
         )
-        return response
 
-    def _session_without_usage(
+    def _record_session_without_usage(
         self, forwarded_audio: object, model: str, logging_obj: LiteLLMLoggingObj
-    ) -> TranscriptionResponse | None:
+    ) -> None:
         model_info: Final = lookup_model_info_for_registration(model, self.llm_provider_name.value)
         if isinstance(model_info, ModelInfoLookupMiss) or model_info.get("mode") != "audio_transcription":
-            return None
-        return self._transcription_without_usage(forwarded_audio, model_info, model, logging_obj)
+            return
+        self._record_transcription_without_usage(forwarded_audio, model_info, model, logging_obj)
 
     def vertex_ai_live_passthrough_handler(
         self,
@@ -598,14 +591,11 @@ class VertexAILivePassthroughLoggingHandler(BasePassthroughLoggingHandler):
             usage: Final = self._session_usage(websocket_messages, model)
 
             if usage is None:
-                transcription: Final = self._session_without_usage(forwarded_audio, model, logging_obj)
-                if transcription is None:
-                    verbose_proxy_logger.warning("No usage metadata found in Vertex AI Live API WebSocket messages")
+                verbose_proxy_logger.warning("No usage metadata found in Vertex AI Live API WebSocket messages")
+                self._record_session_without_usage(forwarded_audio, model, logging_obj)
                 return {
-                    "result": transcription,
-                    "kwargs": logged_kwargs
-                    if transcription is None
-                    else {**logged_kwargs, "model": model, "custom_llm_provider": custom_llm_provider},
+                    "result": None,
+                    "kwargs": logged_kwargs,
                 }
 
             response_cost: Final = self._session_cost(websocket_messages, model, logging_obj)

@@ -37,8 +37,6 @@ from litellm.types.utils import (
     LlmProviders,
     ModelResponse,
     StandardLoggingPayload,
-    TranscriptionResponse,
-    TranscriptionUsageDurationObject,
     Usage,
 )
 
@@ -1165,21 +1163,33 @@ _PER_SECOND_TRANSCRIPTION_ROW: Final[Mapping[str, object]] = {
 }
 
 
+_HANDSHAKE_BODY: Final = "switching to the live session"
+
+
 async def _dispatched_session(
-    model: str, frames: list[dict[str, object]], forwarded_audio: ForwardedLiveAudio | None
+    model: str,
+    frames: list[dict[str, object]],
+    forwarded_audio: ForwardedLiveAudio | None,
+    litellm_params: Mapping[str, object] | None = None,
 ) -> tuple[Mapping[str, object], ...]:
     dispatched: Final[list[Mapping[str, object]]] = []  # mutable-ok: collects what the dispatch receives
 
     async def capture(**kwargs: object) -> None:
         dispatched.append(kwargs)
 
-    handshake: Final = httpx.Response(101, request=httpx.Request("GET", "https://example.invalid/vertex_ai/live"))
+    handshake: Final = httpx.Response(
+        101,
+        content=_HANDSHAKE_BODY.encode(),
+        request=httpx.Request("GET", "https://example.invalid/vertex_ai/live"),
+    )
     start: Final = datetime(2026, 1, 1)
     await PassThroughEndpointLogging(log_dispatch=capture).pass_through_async_success_handler(
         httpx_response=handshake,
         response_body=frames,
         logging_obj=MagicMock(
-            spec=LiteLLMLoggingObj, model_call_details={}, response_cost_calculator=MagicMock(return_value=None)
+            spec=LiteLLMLoggingObj,
+            model_call_details={} if litellm_params is None else {"litellm_params": litellm_params},
+            response_cost_calculator=MagicMock(return_value=None),
         ),
         url_route="/vertex_ai/live",
         result="",
@@ -1195,9 +1205,18 @@ async def _dispatched_session(
     return tuple(dispatched)
 
 
+def _model_call_details(dispatched: Mapping[str, object]) -> Mapping[str, object]:
+    return cast(LiteLLMLoggingObj, dispatched["logging_obj"]).model_call_details
+
+
 def _spend_logs_metadata(dispatched: Mapping[str, object]) -> Mapping[str, object]:
-    logging_obj: Final = cast(LiteLLMLoggingObj, dispatched["logging_obj"])
-    return logging_obj.model_call_details["litellm_params"]["metadata"]["spend_logs_metadata"]
+    return _model_call_details(dispatched)["litellm_params"]["metadata"]["spend_logs_metadata"]
+
+
+def _assert_baseline_generic_response(dispatched: Mapping[str, object]) -> None:
+    record: Final = dispatched["standard_logging_response_object"]
+    assert type(record) is dict
+    assert record == {"response": _HANDSHAKE_BODY}
 
 
 @pytest.mark.asyncio
@@ -1209,15 +1228,36 @@ async def test_live_transcription_without_provider_usage_bills_the_forwarded_aud
     dispatched: Final = await _dispatched_session(model, [_TRANSCRIPT_FRAME], MeasuredLiveAudio(seconds=1.5))
 
     assert len(dispatched) == 1
-    record: Final = dispatched[0]["standard_logging_response_object"]
-    assert isinstance(record, TranscriptionResponse)
-    assert isinstance(record.usage, TranscriptionUsageDurationObject)
-    assert record.usage.seconds == 1.5
-    assert record.hidden_params["response_cost"] == 1.5 * 0.25
+    _assert_baseline_generic_response(dispatched[0])
+    assert _model_call_details(dispatched[0])["response_cost"] == 1.5 * 0.25
     assert dispatched[0]["model"] == model
     assert FORWARDED_LIVE_AUDIO_KWARG not in dispatched[0]
     assert _spend_logs_metadata(dispatched[0]) == {
         LIVE_TRANSCRIPTION_USAGE_STATUS_KEY: "forwarded_audio_duration",
+        LIVE_TRANSCRIPTION_AUDIO_SECONDS_KEY: 1.5,
+    }
+
+
+@pytest.mark.asyncio
+async def test_live_transcription_keeps_caller_spend_logs_metadata_over_its_own_fields(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    model: Final = _register_live_model(monkeypatch, _PER_SECOND_TRANSCRIPTION_ROW)
+    caller_metadata: Final = {
+        "user_api_key_alias": "caller-key",
+        "spend_logs_metadata": {"cost_center": "research", LIVE_TRANSCRIPTION_USAGE_STATUS_KEY: "caller-value"},
+    }
+
+    dispatched: Final = await _dispatched_session(
+        model, [_TRANSCRIPT_FRAME], MeasuredLiveAudio(seconds=1.5), {"metadata": caller_metadata}
+    )
+
+    assert len(dispatched) == 1
+    metadata: Final = _model_call_details(dispatched[0])["litellm_params"]["metadata"]
+    assert metadata["user_api_key_alias"] == "caller-key"
+    assert metadata["spend_logs_metadata"] == {
+        "cost_center": "research",
+        LIVE_TRANSCRIPTION_USAGE_STATUS_KEY: "caller-value",
         LIVE_TRANSCRIPTION_AUDIO_SECONDS_KEY: 1.5,
     }
 
@@ -1236,7 +1276,8 @@ async def test_live_transcription_provider_usage_wins_over_forwarded_audio_even_
     record: Final = dispatched[0]["standard_logging_response_object"]
     assert isinstance(record, ModelResponse)
     assert record.usage.total_tokens == 0
-    assert "litellm_params" not in cast(LiteLLMLoggingObj, dispatched[0]["logging_obj"]).model_call_details
+    assert "litellm_params" not in _model_call_details(dispatched[0])
+    assert "response_cost" not in _model_call_details(dispatched[0])
 
 
 @pytest.mark.asyncio
@@ -1265,8 +1306,9 @@ async def test_live_transcription_without_provider_usage_records_why_usage_is_un
     dispatched: Final = await _dispatched_session(model, [_TRANSCRIPT_FRAME], forwarded_audio)
 
     assert len(dispatched) == 1
-    assert dispatched[0]["standard_logging_response_object"] == {"response": ""}
+    _assert_baseline_generic_response(dispatched[0])
     assert FORWARDED_LIVE_AUDIO_KWARG not in dispatched[0]
+    assert "response_cost" not in _model_call_details(dispatched[0])
     assert _spend_logs_metadata(dispatched[0]) == {
         LIVE_TRANSCRIPTION_USAGE_STATUS_KEY: "unavailable",
         LIVE_TRANSCRIPTION_UNAVAILABLE_REASON_KEY: reason,
@@ -1282,5 +1324,6 @@ async def test_live_chat_session_without_provider_usage_is_logged_as_before(monk
     dispatched: Final = await _dispatched_session(model, [_TRANSCRIPT_FRAME], MeasuredLiveAudio(seconds=1.5))
 
     assert len(dispatched) == 1
-    assert dispatched[0]["standard_logging_response_object"] == {"response": ""}
-    assert "litellm_params" not in cast(LiteLLMLoggingObj, dispatched[0]["logging_obj"]).model_call_details
+    _assert_baseline_generic_response(dispatched[0])
+    assert "litellm_params" not in _model_call_details(dispatched[0])
+    assert "response_cost" not in _model_call_details(dispatched[0])

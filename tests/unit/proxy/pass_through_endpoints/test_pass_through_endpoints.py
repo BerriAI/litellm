@@ -96,7 +96,7 @@ from litellm.redis.stores.rate_limits import RateLimitScope
 from litellm.router_strategy.least_busy import LeastBusyLoggingHandler
 from litellm.types import utils as types_utils
 from litellm.types.guardrails import GuardrailEventHooks
-from litellm.types.utils import CallTypes
+from litellm.types.utils import CallTypes, StandardLoggingPayload
 from litellm.types.passthrough_endpoints.pass_through_endpoints import (
     LITELLM_PASS_THROUGH_DEPLOYMENT_MODEL_INFO_STATE_KEY,
     LITELLM_PASS_THROUGH_RAW_BODY_STATE_KEY,
@@ -10493,9 +10493,42 @@ def _vertex_live_audio_frame(mime_type: str, byte_count: int) -> str:
     )
 
 
+@dataclass(frozen=True, slots=True)
+class _LegacyCallbackRead:
+    response_type: type
+    response: object
+    kwargs: Mapping[str, object]
+    start_time: datetime
+    end_time: datetime
+
+
+class _LegacyResponseCallback(CustomLogger):
+    """A custom callback written against the generic pass-through body, which reads ``response_obj["response"]``"""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.logged: Final = asyncio.Event()
+        self.reads: tuple[_LegacyCallbackRead, ...] = ()
+
+    async def async_log_success_event(
+        self, kwargs: Mapping[str, object], response_obj: object, start_time: datetime, end_time: datetime
+    ) -> None:
+        try:
+            read: Final = _LegacyCallbackRead(
+                response_type=type(response_obj),
+                response=cast(Mapping[str, object], response_obj)["response"],
+                kwargs=dict(kwargs),
+                start_time=start_time,
+                end_time=end_time,
+            )
+            self.reads = (*self.reads, read)
+        finally:
+            self.logged.set()
+
+
 async def _vertex_live_transcription_session(
     monkeypatch: pytest.MonkeyPatch, binary_audio_mime_type: str
-) -> Mapping[str, object]:
+) -> _LegacyCallbackRead:
     model: Final = f"transcribe-live-test-{uuid.uuid4().hex}"
     monkeypatch.setitem(
         litellm.model_cost,
@@ -10507,6 +10540,9 @@ async def _vertex_live_transcription_session(
             "output_cost_per_token": 1e-05,
         },
     )
+    callback: Final = _LegacyResponseCallback()
+    monkeypatch.setattr(litellm, "_async_success_callback", [callback])
+    monkeypatch.setattr(litellm, "success_callback", [])
     client_frames: Final = (
         json.dumps({"setup": {"model": f"projects/p/locations/us-central1/publishers/google/models/{model}"}}),
         _vertex_live_audio_frame("audio/pcm;rate=16000", 32000),
@@ -10524,18 +10560,10 @@ async def _vertex_live_transcription_session(
     )
     upstream_ws: Final = RecordingUpstreamWebSocket()
     queued: Final[list[Coroutine[object, object, None]]] = []  # mutable-ok: collects the enqueued logging work
-    dispatched: Final[list[Mapping[str, object]]] = []  # mutable-ok: collects what the dispatch receives
-
-    async def capture(**kwargs: object) -> None:
-        dispatched.append(kwargs)
 
     with (
         _patched_websocket_passthrough_environment(upstream_ws),
         patch("litellm.proxy.pass_through_endpoints.pass_through_endpoints.GLOBAL_LOGGING_WORKER") as logging_worker,
-        patch(  # test-quality-ok: a module global read inside websocket_passthrough_request with no injection seam
-            "litellm.proxy.pass_through_endpoints.pass_through_endpoints.pass_through_endpoint_logging",
-            PassThroughEndpointLogging(log_dispatch=capture),
-        ),
     ):
         logging_worker.ensure_initialized_and_enqueue = MagicMock(
             side_effect=lambda async_coroutine: queued.append(async_coroutine)
@@ -10549,55 +10577,44 @@ async def _vertex_live_transcription_session(
             endpoint="/vertex_ai/live",
             accept_websocket=False,
         )
-        for work in queued:
-            await work
+        assert len(queued) == 1
+        await queued[0]
+        await asyncio.wait_for(callback.logged.wait(), 30)
 
     assert [call.args[0] for call in upstream_ws.send.await_args_list] == list(client_frames)
-    assert len(dispatched) == 1
-    return dispatched[0]
+    assert len(callback.reads) == 1
+    return callback.reads[0]
 
 
-def _persisted_spend_logs_metadata(dispatched: Mapping[str, object]) -> Mapping[str, object]:
-    from litellm.litellm_core_utils.litellm_logging import get_standard_logging_object_payload
+def _spend_log_row(read: _LegacyCallbackRead) -> Mapping[str, object]:
     from litellm.proxy.spend_tracking.spend_tracking_utils import get_logging_payload
 
-    logging_obj: Final = cast(LiteLLMLoggingObj, dispatched["logging_obj"])
-    record: Final = dispatched["standard_logging_response_object"]
-    start_time: Final = cast(datetime, dispatched["start_time"])
-    end_time: Final = cast(datetime, dispatched["end_time"])
-    standard: Final = get_standard_logging_object_payload(
-        kwargs=logging_obj.model_call_details,
-        init_response_obj=record,
-        start_time=start_time,
-        end_time=end_time,
-        logging_obj=logging_obj,
-        status="success",
-    )
-    assert standard is not None
     row: Final = get_logging_payload(
-        kwargs={**logging_obj.model_call_details, "standard_logging_object": standard},
-        response_obj=record,
-        start_time=start_time,
-        end_time=end_time,
+        kwargs=dict(read.kwargs),
+        response_obj={"response": read.response},
+        start_time=read.start_time,
+        end_time=read.end_time,
     )
-    assert standard["metadata"]["spend_logs_metadata"] == json.loads(row["metadata"])["spend_logs_metadata"]
-    return json.loads(row["metadata"])["spend_logs_metadata"]
+    return {**row, "metadata": json.loads(row["metadata"])}
 
 
 @pytest.mark.asyncio
 async def test_websocket_passthrough_vertex_live_transcription_without_usage_bills_forwarded_pcm(
     monkeypatch: pytest.MonkeyPatch,
 ):
-    from litellm.types.utils import TranscriptionResponse, TranscriptionUsageDurationObject
+    read: Final = await _vertex_live_transcription_session(monkeypatch, "audio/pcm;rate=24000")
 
-    dispatched: Final = await _vertex_live_transcription_session(monkeypatch, "audio/pcm;rate=24000")
-
-    record: Final = dispatched["standard_logging_response_object"]
-    assert isinstance(record, TranscriptionResponse)
-    assert isinstance(record.usage, TranscriptionUsageDurationObject)
-    assert record.usage.seconds == 1.125
-    assert record.hidden_params["response_cost"] == 1.125 * 0.25
-    assert _persisted_spend_logs_metadata(dispatched) == {
+    assert read.response_type is dict
+    assert read.response == "WebSocket connection successful"
+    logged: Final = cast(StandardLoggingPayload, read.kwargs["standard_logging_object"])
+    assert logged["response_cost"] == 1.125 * 0.25
+    assert logged["prompt_tokens"] == 0
+    assert logged["completion_tokens"] == 0
+    row: Final = _spend_log_row(read)
+    assert row["spend"] == 1.125 * 0.25
+    assert row["prompt_tokens"] == 0
+    assert row["completion_tokens"] == 0
+    assert row["metadata"]["spend_logs_metadata"] == {
         "vertex_ai_live_transcription_usage_status": "forwarded_audio_duration",
         "vertex_ai_live_transcription_forwarded_audio_seconds": 1.125,
     }
@@ -10607,10 +10624,14 @@ async def test_websocket_passthrough_vertex_live_transcription_without_usage_bil
 async def test_websocket_passthrough_vertex_live_transcription_with_unmeasurable_audio_is_marked_unavailable(
     monkeypatch: pytest.MonkeyPatch,
 ):
-    dispatched: Final = await _vertex_live_transcription_session(monkeypatch, "audio/pcm")
+    read: Final = await _vertex_live_transcription_session(monkeypatch, "audio/pcm")
 
-    assert dispatched["standard_logging_response_object"] == {"response": "WebSocket connection successful"}
-    assert _persisted_spend_logs_metadata(dispatched) == {
+    assert read.response_type is dict
+    assert read.response == "WebSocket connection successful"
+    assert not cast(StandardLoggingPayload, read.kwargs["standard_logging_object"])["response_cost"]
+    row: Final = _spend_log_row(read)
+    assert not row["spend"]
+    assert row["metadata"]["spend_logs_metadata"] == {
         "vertex_ai_live_transcription_usage_status": "unavailable",
         "vertex_ai_live_transcription_usage_unavailable_reason": "unmeasurable_audio",
     }
