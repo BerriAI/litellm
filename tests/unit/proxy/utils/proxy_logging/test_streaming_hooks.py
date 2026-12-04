@@ -33,6 +33,7 @@ from litellm.llms.anthropic.pass_through.messages.streaming_iterator import (
     BaseAnthropicMessagesStreamingIterator,
 )
 from litellm.proxy._types import StreamingCallbackError, UserAPIKeyAuth
+from litellm.proxy.common_request_processing import ProxyBaseLLMRequestProcessing
 from litellm.proxy.db.db_spend_update_writer import DBSpendUpdateWriter
 from litellm.proxy.hooks.proxy_track_cost_callback import ProxyDBLogger
 from litellm.proxy.utils import ProxyLogging, _failure_fields_to_lift
@@ -1179,6 +1180,207 @@ async def test_provider_stream_failure_a_guardrail_rewraps_is_billed_once(
 
     assert (len(unwrapped_rows), unwrapped_rows[0][0] > 0) == (1, True)
     assert (wrapped_error, wrapped_rows) == (StreamingCallbackError, unwrapped_rows)
+
+
+_COMPLETIONS_API_BASE: Final = "https://completions.test/v1"
+_COMPLETIONS_REPLY: Final = ("The lighthouse", " keeper lights", " the lamp at dusk")
+_TEXT_COMPLETION_MODEL: Final = "gpt-3.5-turbo-instruct"
+_COMPLETIONS_DEPLOYMENTS: Final = (
+    pytest.param(f"openai/{_CUT_MODEL}", _CUT_MODEL, id="chat_model"),
+    pytest.param(f"text-completion-openai/{_TEXT_COMPLETION_MODEL}", _TEXT_COMPLETION_MODEL, id="text_completion_model"),
+)
+_COMPLETIONS_REFUSALS: Final = (
+    pytest.param(StreamingCallbackError("Blocked by streaming guardrail: pomegranate"), id="streaming_callback"),
+    pytest.param(HTTPException(status_code=400, detail="blocked"), id="content_filter"),
+)
+_SpendRow = tuple[float, int, int]
+
+
+def _text_completion_sse(model: str, *texts: str) -> str:
+    chunks: Final = tuple(
+        json.dumps(
+            {
+                "id": f"cmpl-{model}",
+                "object": "text_completion",
+                "created": 1677652288,
+                "model": model,
+                "choices": [{"index": 0, "text": text, "logprobs": None, "finish_reason": None}],
+            }
+        )
+        for text in texts
+    )
+    return "".join(f"data: {chunk}\n\n" for chunk in chunks) + "data: [DONE]\n\n"
+
+
+def _sse_response(body: str) -> Response:
+    return Response(200, text=body, headers={"content-type": "text/event-stream"})
+
+
+def _completions_router() -> litellm.Router:
+    return litellm.Router(
+        model_list=[
+            {
+                "model_name": deployment.values[0],
+                "litellm_params": {"model": deployment.values[0], "api_key": "sk-test", "api_base": _COMPLETIONS_API_BASE},
+            }
+            for deployment in _COMPLETIONS_DEPLOYMENTS
+        ],
+        num_retries=0,
+    )
+
+
+class _RecordsSuccessSpend(CustomLogger):
+    def __init__(self) -> None:
+        super().__init__()
+        self.rows: Final[list[_SpendRow]] = []
+
+    async def async_log_success_event(
+        self, kwargs: dict[str, Any], response_obj: object, start_time: datetime, end_time: datetime
+    ) -> None:
+        logged: Final = kwargs["standard_logging_object"]
+        self.rows.append((logged["response_cost"], logged["prompt_tokens"], logged["completion_tokens"]))
+
+
+def _failure_row(update_database_kwargs: Mapping[str, Any]) -> _SpendRow:
+    usage: Final = update_database_kwargs["kwargs"].get("combined_usage_object")
+    return (
+        update_database_kwargs["response_cost"],
+        getattr(usage, "prompt_tokens", 0),
+        getattr(usage, "completion_tokens", 0),
+    )
+
+
+async def _completions_stream_spend(
+    proxy_logging: ProxyLogging,
+    user_api_key_dict: UserAPIKeyAuth,
+    monkeypatch: pytest.MonkeyPatch,
+    deployment: str,
+    guardrail: CustomLogger,
+) -> tuple[list[_SpendRow], list[_SpendRow]]:
+    """Stream /v1/completions the way the proxy does with a post_call guardrail active, returning the success and
+    failure spend rows it writes."""
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    success: Final = _RecordsSuccessSpend()
+    spend_writer: Final = create_autospec(DBSpendUpdateWriter, instance=True)
+    monkeypatch.setattr(litellm, "callbacks", [guardrail, ProxyDBLogger(spend_writer=lambda: spend_writer)])
+    monkeypatch.setattr(litellm, "_async_success_callback", [success])
+    logging_obj: Final = LiteLLMLoggingObj(
+        model=deployment,
+        messages=[{"role": "user", "content": _CUT_PROMPT}],
+        stream=True,
+        call_type="atext_completion",
+        start_time=datetime(2026, 1, 1),
+        litellm_call_id="completions-stream",
+        function_id="completions-stream",
+    )
+    request_data: Final[dict[str, object]] = {
+        "model": deployment,
+        "prompt": _CUT_PROMPT,
+        "stream": True,
+        "metadata": {},
+        "litellm_logging_obj": logging_obj,
+    }
+    tasks_before: Final = asyncio.all_tasks()
+    with respx.mock:
+        respx.post(f"{_COMPLETIONS_API_BASE}/chat/completions").mock(
+            return_value=_sse_response(_chat_sse(_CUT_MODEL, *({"content": text} for text in _COMPLETIONS_REPLY)))
+        )
+        respx.post(f"{_COMPLETIONS_API_BASE}/completions").mock(
+            return_value=_sse_response(_text_completion_sse(_TEXT_COMPLETION_MODEL, *_COMPLETIONS_REPLY))
+        )
+        stream: Final = await _completions_router().atext_completion(
+            model=deployment, prompt=_CUT_PROMPT, stream=True, litellm_logging_obj=logging_obj
+        )
+        ProxyBaseLLMRequestProcessing(data=request_data)._arm_deferred_stream_dispatch(
+            response=stream, route_type="atext_completion", user_api_key_dict=user_api_key_dict, logging_obj=logging_obj
+        )
+        try:
+            async for _ in proxy_logging.async_post_call_streaming_iterator_hook(
+                response=stream, user_api_key_dict=user_api_key_dict, request_data=request_data
+            ):
+                pass
+        except (StreamingCallbackError, HTTPException) as refusal:
+            await proxy_logging.post_call_failure_hook(
+                request_data=request_data, original_exception=refusal, user_api_key_dict=user_api_key_dict
+            )
+    await asyncio.gather(*(asyncio.all_tasks() - tasks_before - {asyncio.current_task()}))
+
+    return success.rows, [_failure_row(call.kwargs) for call in spend_writer.update_database.await_args_list]
+
+
+def _full_reply_tokens(model: str) -> int:
+    return litellm.token_counter(model=model, text="".join(_COMPLETIONS_REPLY))
+
+
+def _priced(row: _SpendRow, model: str) -> float:
+    rates: Final = litellm.model_cost[model]
+    _, prompt_tokens, completion_tokens = row
+    return prompt_tokens * rates["input_cost_per_token"] + completion_tokens * rates["output_cost_per_token"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("deployment", "model"), _COMPLETIONS_DEPLOYMENTS)
+@pytest.mark.parametrize("refusal", _COMPLETIONS_REFUSALS)
+async def test_completions_stream_a_guardrail_refuses_mid_stream_bills_the_streamed_tokens_on_its_failure_row(
+    proxy_logging: ProxyLogging,
+    make_user_api_key_auth,
+    monkeypatch: pytest.MonkeyPatch,
+    deployment: str,
+    model: str,
+    refusal: Exception,
+) -> None:
+    success_rows, failure_rows = await _completions_stream_spend(
+        proxy_logging,
+        make_user_api_key_auth(request_route="/v1/completions"),
+        monkeypatch,
+        deployment,
+        _BlocksOnSecondChunk(refusal),
+    )
+
+    assert (success_rows, len(failure_rows)) == ([], 1)
+    cost, prompt_tokens, completion_tokens = failure_rows[0]
+    assert prompt_tokens > 0
+    assert 0 < completion_tokens < _full_reply_tokens(model)
+    assert cost == pytest.approx(_priced(failure_rows[0], model))
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("deployment", "model"), _COMPLETIONS_DEPLOYMENTS)
+async def test_clean_completions_stream_under_a_post_call_guardrail_logs_one_success_row_with_its_full_usage(
+    proxy_logging: ProxyLogging, make_user_api_key_auth, monkeypatch: pytest.MonkeyPatch, deployment: str, model: str
+) -> None:
+    success_rows, failure_rows = await _completions_stream_spend(
+        proxy_logging, make_user_api_key_auth(request_route="/v1/completions"), monkeypatch, deployment, _StreamPasser()
+    )
+
+    assert (len(success_rows), failure_rows) == (1, [])
+    cost, prompt_tokens, completion_tokens = success_rows[0]
+    assert (prompt_tokens > 0, completion_tokens) == (True, _full_reply_tokens(model))
+    assert cost == pytest.approx(_priced(success_rows[0], model))
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("deployment", "model"), _COMPLETIONS_DEPLOYMENTS)
+@pytest.mark.parametrize("refusal", _COMPLETIONS_REFUSALS)
+async def test_completions_stream_refused_after_the_provider_finished_is_charged_once(
+    proxy_logging: ProxyLogging,
+    make_user_api_key_auth,
+    monkeypatch: pytest.MonkeyPatch,
+    deployment: str,
+    model: str,
+    refusal: Exception,
+) -> None:
+    success_rows, failure_rows = await _completions_stream_spend(
+        proxy_logging,
+        make_user_api_key_auth(request_route="/v1/completions"),
+        monkeypatch,
+        deployment,
+        _raising_at_end_of_stream(refusal),
+    )
+
+    charged: Final = [row for row in (*success_rows, *failure_rows) if row[0] > 0]
+    assert [completion_tokens for _, _, completion_tokens in charged] == [_full_reply_tokens(model)]
+    assert charged[0][0] == pytest.approx(_priced(charged[0], model))
 
 
 # ---------------------------------------------------------------------------
