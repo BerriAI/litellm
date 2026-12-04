@@ -189,11 +189,12 @@ def with_owner(token: UserAPIKeyAuth, owner: LiteLLM_UserTable | None) -> UserAP
 
 
 def with_end_user(token: UserAPIKeyAuth, params: EndUserParams) -> UserAPIKeyAuth:
-    """The key with an end user's limits, except its max budget. A limit that is unset keeps the key's own."""
+    """The key with an end user's limits. A limit that is unset keeps the key's own, except the max budget."""
     return token.model_copy(
         update={
-            **{name: value for name, value in params.items() if value is not None and name != "end_user_max_budget"},
+            **{name: value for name, value in params.items() if value is not None},
             "end_user_id": params.get("end_user_id"),
+            "end_user_max_budget": params.get("end_user_max_budget"),
         }
     )
 
