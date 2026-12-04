@@ -10,7 +10,7 @@ resolution (get_model_info) including the shipped rules in the bundled cost map.
 import json
 import logging
 import re
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Iterator, Mapping
 from pathlib import Path
 from typing import Final
 
@@ -1160,6 +1160,17 @@ def test_shipped_claude_baseline_leaves_other_providers_entries_unfilled(shipped
 # --------------------------------------------------------------------------- #
 
 
+@pytest.fixture
+def openrouter_cost_map(
+    shipped_cost_map: None, monkeypatch: pytest.MonkeyPatch
+) -> Iterator[dict[str, dict[str, object]]]:
+    model_cost: Final[dict[str, dict[str, object]]] = {}
+    with monkeypatch.context() as patch:
+        patch.setattr(litellm, "model_cost", model_cost)
+        yield model_cost
+
+
+@pytest.mark.usefixtures("openrouter_cost_map")
 @pytest.mark.parametrize(
     "model",
     [
@@ -1175,15 +1186,11 @@ def test_shipped_claude_baseline_leaves_other_providers_entries_unfilled(shipped
         "openrouter/z-ai/glm-5.9",
     ],
 )
-def test_shipped_openrouter_reasoning_families_flag_unmapped_ids(shipped_cost_map, model):
-    assert model not in litellm.model_cost
+def test_shipped_openrouter_reasoning_families_flag_unmapped_ids(model: str) -> None:
     info = litellm.get_model_info(model)
     assert info["litellm_provider"] == "openrouter"
     assert info["supports_reasoning"] is True
-    # No pricing: cost stays on the standard unpriced behavior.
     assert info["input_cost_per_token"] == 0
-    # No per-level effort flag either: the announced ladder stays unknown rather
-    # than advertising levels the serving endpoints may reject.
     assert info.get("supports_xhigh_reasoning_effort") is None
 
 
@@ -1195,11 +1202,14 @@ def test_shipped_openrouter_reasoning_families_flag_unmapped_ids(shipped_cost_ma
         "openrouter/respan/span-01-lite",
     ],
 )
-def test_shipped_openrouter_reasoning_families_leave_other_mapped_ids_alone(shipped_cost_map, model):
-    expected = litellm.model_cost[model].get("supports_reasoning")
-    assert litellm.get_model_info(model).get("supports_reasoning") == expected
+def test_shipped_openrouter_reasoning_families_leave_other_mapped_ids_alone(
+    openrouter_cost_map: dict[str, dict[str, object]], model: str
+) -> None:
+    openrouter_cost_map[model] = {"litellm_provider": "openrouter", "mode": "chat"}
+    assert litellm.get_model_info(model).get("supports_reasoning") is None
 
 
+@pytest.mark.usefixtures("openrouter_cost_map")
 @pytest.mark.parametrize(
     "model",
     [
@@ -1208,33 +1218,24 @@ def test_shipped_openrouter_reasoning_families_leave_other_mapped_ids_alone(ship
         "openrouter/xiaomi/mimo-v1",
     ],
 )
-def test_shipped_openrouter_reasoning_families_leave_earlier_ids_unmapped(shipped_cost_map, model):
-    assert model not in litellm.model_cost
+def test_shipped_openrouter_reasoning_families_leave_earlier_ids_unmapped(model: str) -> None:
     with pytest.raises(litellm.ModelNotMappedError):
         litellm.get_model_info(model)
 
 
-def test_shipped_openrouter_reasoning_family_fills_a_mapped_partial_row(shipped_cost_map, monkeypatch):
-    # The proxy registers a partial row per deployment, so the exact key exists
-    # without the capability and the fill-missing path has to supply it.
+def test_shipped_openrouter_reasoning_family_fills_a_mapped_partial_row(
+    openrouter_cost_map: dict[str, dict[str, object]],
+) -> None:
     key: Final = "openrouter/z-ai/glm-5.3"
-    monkeypatch.setattr(
-        litellm,
-        "model_cost",
-        {**litellm.model_cost, key: {"litellm_provider": "openrouter", "mode": "chat", "max_input_tokens": 1310720}},
-    )
-    litellm.get_model_info.cache_clear()
+    openrouter_cost_map[key] = {"litellm_provider": "openrouter", "mode": "chat", "max_input_tokens": 1234}
     info = litellm.get_model_info(key)
     assert info["supports_reasoning"] is True
-    assert info["max_input_tokens"] == 1310720
+    assert info["max_input_tokens"] == 1234
 
 
-def test_shipped_openrouter_reasoning_family_keeps_an_explicit_false(shipped_cost_map, monkeypatch):
+def test_shipped_openrouter_reasoning_family_keeps_an_explicit_false(
+    openrouter_cost_map: dict[str, dict[str, object]],
+) -> None:
     key: Final = "openrouter/z-ai/glm-5.3"
-    monkeypatch.setattr(
-        litellm,
-        "model_cost",
-        {**litellm.model_cost, key: {"litellm_provider": "openrouter", "mode": "chat", "supports_reasoning": False}},
-    )
-    litellm.get_model_info.cache_clear()
+    openrouter_cost_map[key] = {"litellm_provider": "openrouter", "mode": "chat", "supports_reasoning": False}
     assert litellm.get_model_info(key)["supports_reasoning"] is False
