@@ -810,11 +810,16 @@ class LiteLLM_Proxy_MCP_Handler:
         return next((choice for choice in choices if choice.message.tool_calls), next(iter(choices), None))
 
     @staticmethod
-    def _arguments_stop_partway(tool_call: ChatCompletionMessageToolCall | ChatCompletionMessageCustomToolCall) -> bool:
+    def _arguments_stop_partway(
+        tool_call: ChatCompletionMessageToolCall | ChatCompletionMessageCustomToolCall, finish_reason: str | None
+    ) -> bool:
         if not isinstance(tool_call, ChatCompletionMessageToolCall):
             return False
+        arguments: Final = tool_call.function.arguments
+        if arguments == "" and finish_reason not in ("length", "content_filter"):
+            return False
         try:
-            json.loads(tool_call.function.arguments)
+            json.loads(arguments)
         except json.JSONDecodeError:
             return True
         return False
@@ -822,13 +827,14 @@ class LiteLLM_Proxy_MCP_Handler:
     @staticmethod
     def extract_tool_calls_from_chat_response(response: ModelResponse) -> list[object]:
         """Extract the tool calls of the first choice that made any, since the follow-up turn continues it alone,
-        and none from a choice max_tokens or a content filter cut off inside a call's arguments."""
+        and none from a choice where a call's arguments stop partway, whatever finish reason it reports."""
         continued_choice: Final = LiteLLM_Proxy_MCP_Handler._continued_choice(response)
         if continued_choice is None:
             return []
         tool_calls: Final = continued_choice.message.tool_calls or ()
-        cut_off: Final = continued_choice.finish_reason in ("length", "content_filter") and any(
-            LiteLLM_Proxy_MCP_Handler._arguments_stop_partway(tool_call) for tool_call in tool_calls
+        cut_off: Final = any(
+            LiteLLM_Proxy_MCP_Handler._arguments_stop_partway(tool_call, continued_choice.finish_reason)
+            for tool_call in tool_calls
         )
         return [] if cut_off else [tool_call.model_dump() for tool_call in tool_calls]
 
