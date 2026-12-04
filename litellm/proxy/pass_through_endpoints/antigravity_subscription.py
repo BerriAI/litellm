@@ -338,8 +338,7 @@ def _upstream_error(reply: httpx.Response, content: bytes, authorization: str) -
 async def _bounded_response_chunks(reply: httpx.Response) -> AsyncIterator[bytes]:
     chunks: Final = reply.aiter_bytes(chunk_size=_RESPONSE_CHUNK_SIZE)
     for offset in range(0, _MAX_BODY + 1, _RESPONSE_CHUNK_SIZE):
-        chunk: Final = await anext(chunks, None)
-        if chunk is None:
+        if (chunk := await anext(chunks, None)) is None:
             return
         if offset + len(chunk) > _MAX_BODY:
             raise HTTPException(502, "Code Assist response is too large.")
