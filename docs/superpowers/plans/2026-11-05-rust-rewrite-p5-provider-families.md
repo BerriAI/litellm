@@ -1026,6 +1026,8 @@ E-P5E-1：spec 声明额外参数（名字、类型、范围），校验器只�
 
 **状态（2026-11-21，已回写设计"Task 36 至 43"段）**：未实现。没有 Bearer JSON 形的行：soniox（REST 加 websocket）、deepgram、elevenlabs 的 stt（multipart）、fal_ai（队列 URL，`Authorization: Key`）、assemblyai、runwayml、nvidia_riva（无可用官方文档）引擎不能表达，aws_polly 需要 SigV4 且返回二进制音频，elevenlabs 的 tts 需要原生映射。
 
+**[实现期回写 2026-12-04，按 Python 参考，待用户复核]**：soniox 的 stt 已按参考实现交付（`soniox.toml` 与原生服务 `soniox_transcription`，五步调用、有界上传、轮询、取结果与清理，见设计"P5 T33b 补齐"段）；soniox 的 realtime 与 nvidia_riva 仍未实现，原因与补实现所需依赖见设计同段。
+
 **Files:**
 - Create: `crates/infra-providers-media/src/{soniox.rs, deepgram.rs, nvidia_riva.rs, elevenlabs.rs, runwayml.rs, fal_ai.rs, assemblyai.rs}`、`crates/infra-providers-aws/src/polly.rs`、`crates/infra-providers-compat/specs/assemblyai.toml`
 - Modify: 各 crate `lib.rs`

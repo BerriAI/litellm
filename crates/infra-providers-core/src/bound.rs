@@ -196,6 +196,11 @@ impl SpecCostBound {
             .model_for(price, d.row, &self.id(), &model_of(d), req.priced_at)
             .ok_or(fail("cost", "price_missing"))?;
         let prices = &entry.lowered.prices;
+        let output_seconds = declared.native.as_deref().is_some_and(|id| {
+            SERVICE_IMPLS
+                .get(id)
+                .is_some_and(|native| native.bills_output_seconds())
+        });
         let usage = match service {
             SpecService::Rerank
             | SpecService::Moderations
@@ -204,7 +209,7 @@ impl SpecCostBound {
             | SpecService::Extraction => {
                 self.text_service_usage(service, declared, body, req, &entry)?
             }
-            _ => media_service_usage(service, declared.units, body, prices)?,
+            _ => media_service_usage(service, declared.units, body, prices, output_seconds)?,
         };
         let ctx = PricingContext {
             at: self.clock.now(),
@@ -336,6 +341,7 @@ fn media_service_usage(
     units: ServiceUnits,
     body: &MediaBody,
     prices: &Prices,
+    output_seconds: bool,
 ) -> Result<Usage, Unboundable> {
     let (fixed, bound_unit) = match (service, units) {
         (
@@ -365,6 +371,14 @@ fn media_service_usage(
         ..Usage::estimated()
     };
     add_bound(&mut usage, &inputs, unit, bound_unit)?;
+    if output_seconds && service == SpecService::AudioTranscription {
+        add_bound(
+            &mut usage,
+            &inputs,
+            ServiceUnit::AudioOutSeconds,
+            BoundUnit::AudioOutSeconds,
+        )?;
+    }
     if matches!(body, MediaBody::ImageEdit(_) | MediaBody::ImageVariation(_)) {
         add_bound(
             &mut usage,
