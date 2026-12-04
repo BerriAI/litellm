@@ -1250,7 +1250,7 @@ def test_batch_upload_keeps_the_callers_drop_params_over_the_deployment(batch_up
     assert provider_upload.call_args.kwargs["drop_params"] is True
 
 
-_ANTHROPIC_FILES_SETTINGS: Final = [{"custom_llm_provider": "anthropic", "api_key": "anthropic-test-key"}]
+_ANTHROPIC_FILES_SETTINGS: Final = [{"custom_llm_provider": "anthropic", "api_key": "<API_KEY>"}]
 
 
 @pytest.mark.parametrize(
