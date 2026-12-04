@@ -57,7 +57,7 @@ def is_unbilled_anthropic_refusal(
     )
     if provider != "anthropic":
         return False
-    from litellm.cost.chat.providers.anthropic import is_unbilled_refusal as is_unbilled_anthropic_refusal
+    from litellm.cost.chat.providers.anthropic import is_unbilled_refusal
     from litellm.litellm_core_utils.core_helpers import UPSTREAM_BILLS_REFUSALS_HIDDEN_PARAM
 
     if hidden_params.get(UPSTREAM_BILLS_REFUSALS_HIDDEN_PARAM) is True:
@@ -68,4 +68,4 @@ def is_unbilled_anthropic_refusal(
         return False
     if attempts is not None and len(attempts) > 1:
         return False
-    return is_unbilled_anthropic_refusal(_stop_fields_of(completion_response), usage.completion_tokens or 0)
+    return is_unbilled_refusal(_stop_fields_of(completion_response), usage.completion_tokens or 0)

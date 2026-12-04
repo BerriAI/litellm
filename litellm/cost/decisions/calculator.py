@@ -1,9 +1,10 @@
-from typing import Final, cast
+from typing import Final
 
 import litellm
 from litellm.cost.shared.decisions_pricing import decisions_pricing_fields, decisions_request_price
+from litellm.cost.shared.model_resolution import model_info_with_rates
 from litellm.cost.shared.utils import generic_cost_per_token
-from litellm.types.utils import ModelInfo, Usage
+from litellm.types.utils import Usage
 from litellm.utils import cached_model_info_for_call
 
 
@@ -30,8 +31,6 @@ def decisions_cost(
             custom_llm_provider=custom_llm_provider,
             service_tier=service_tier,
             data_residency=data_residency,
-            model_info=cast(  # cast-ok: _decisions fields override same-named ModelInfo rates
-                ModelInfo, {**decisions_model_info, **decisions_overrides}
-            ),
+            model_info=model_info_with_rates(decisions_model_info, decisions_overrides),
         )
     return None

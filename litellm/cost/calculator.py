@@ -1,4 +1,4 @@
-from typing import Final, cast
+from typing import Final, cast  # noqa: TID251  # the call type determines the vector store response shape
 
 import litellm
 from litellm import verbose_logger

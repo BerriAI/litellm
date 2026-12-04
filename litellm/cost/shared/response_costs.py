@@ -1,18 +1,15 @@
 from __future__ import annotations
 
-from collections.abc import Mapping, Sequence
 from types import MappingProxyType
-from typing import TYPE_CHECKING, Final, cast
+from typing import TYPE_CHECKING, Final
 
 from litellm import verbose_logger
-from litellm.cost.realtime.calculator import ResponsesWebSocketTokenUsageProcessor
 from litellm.cost.shared.pricing_bridge import adjusted_cost
 from litellm.cost.shared.receipt import store_cost_breakdown_in_logging_obj as _store_cost_breakdown_in_logging_obj
 from litellm.cost.shared.utils import get_token_type_cost_breakdown
 from litellm.litellm_core_utils.llm_response_utils.response_metadata import response_ms_since_logging_start
 from litellm.litellm_core_utils.redact_messages import should_redact_message_logging
-from litellm.types.llms.openai import OpenAIRealtimeStreamList
-from litellm.types.utils import CallTypesLiteral, LiteLLMRealtimeStreamLoggingObject, ModelInfo, Usage
+from litellm.types.utils import CallTypesLiteral, ModelInfo, Usage
 from litellm.utils import CostPerToken
 
 if TYPE_CHECKING:
@@ -23,24 +20,6 @@ def without_provider_stated_cost(usage: Usage | None) -> Usage | None:
     if usage is None or getattr(usage, "cost", None) is None:
         return usage
     return usage.model_copy(update=MappingProxyType({"cost": None}))
-
-
-def split_responses_ws_logging_object_by_service_tier(
-    completion_response: LiteLLMRealtimeStreamLoggingObject,
-) -> tuple[LiteLLMRealtimeStreamLoggingObject, ...] | None:
-    partition: Final = ResponsesWebSocketTokenUsageProcessor.partition_results_by_service_tier(
-        cast(Sequence[Mapping[str, object]], completion_response.results)
-    )
-    if len(partition) <= 1:
-        return None
-    return tuple(
-        LiteLLMRealtimeStreamLoggingObject(
-            results=cast(OpenAIRealtimeStreamList, list(group)),
-            usage=ResponsesWebSocketTokenUsageProcessor.collect_and_combine_usage_from_responses_ws_results(group),
-            service_tier=tier,
-        )
-        for tier, group in partition.items()
-    )
 
 
 def response_time_ms_for_cost(

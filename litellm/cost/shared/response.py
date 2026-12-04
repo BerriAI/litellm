@@ -17,6 +17,9 @@ from litellm.cost.chat.providers.replicate import get_replicate_completion_prici
 from litellm.cost.image.response import image_response_cost as _image_response_cost
 from litellm.cost.ocr.calculator import ocr_model_info as _ocr_model_info
 from litellm.cost.realtime.calculator import handle_realtime_stream_cost_calculation
+from litellm.cost.realtime.calculator import (
+    split_responses_ws_logging_object_by_service_tier as _split_responses_ws_logging_object_by_service_tier,
+)
 from litellm.cost.shared.constants import A2A_CALL_TYPES as _A2A_CALL_TYPES
 from litellm.cost.shared.constants import AREALTIME_CALL_TYPE as _AREALTIME_CALL_TYPE
 from litellm.cost.shared.constants import ATTRIBUTE_VALUE as _ATTRIBUTE_VALUE
@@ -59,9 +62,6 @@ from litellm.cost.shared.response_costs import breakdown_total as _breakdown_tot
 from litellm.cost.shared.response_costs import model_is_none_error as _model_is_none_error
 from litellm.cost.shared.response_costs import response_time_ms_for_cost as _response_time_ms_for_cost
 from litellm.cost.shared.response_costs import split_reported_cost_by_cost_map_ratio
-from litellm.cost.shared.response_costs import (
-    split_responses_ws_logging_object_by_service_tier as _split_responses_ws_logging_object_by_service_tier,
-)
 from litellm.cost.shared.response_costs import without_provider_stated_cost as _without_provider_stated_cost
 from litellm.cost.shared.response_usage import decisions_usage as _decisions_usage
 from litellm.cost.shared.response_usage import extraction_usage as _extraction_usage

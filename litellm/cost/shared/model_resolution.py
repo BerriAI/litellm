@@ -428,6 +428,10 @@ def request_api_key(litellm_logging_obj: LitellmLoggingObject | None) -> str | N
     return api_key if isinstance(api_key, str) and _logged_api_base(litellm_logging_obj) else None
 
 
+def model_info_with_rates(model_info: Mapping[str, object], rates: Mapping[str, object]) -> ModelInfo:
+    return cast(ModelInfo, {**model_info, **rates})  # cast-ok: the rates override same-named ModelInfo fields
+
+
 def deployment_model_info(
     litellm_logging_obj: LitellmLoggingObject | None,
     custom_pricing: bool | None,

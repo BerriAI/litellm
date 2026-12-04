@@ -273,6 +273,24 @@ _TRANSCRIPTION_COMPLETED_EVENT_TYPE: Final = "conversation.item.input_audio_tran
 _TRANSLATION_CLOSED_EVENT_TYPE: Final = "session.closed"
 
 
+def split_responses_ws_logging_object_by_service_tier(
+    completion_response: LiteLLMRealtimeStreamLoggingObject,
+) -> tuple[LiteLLMRealtimeStreamLoggingObject, ...] | None:
+    partition: Final = ResponsesWebSocketTokenUsageProcessor.partition_results_by_service_tier(
+        cast(Sequence[Mapping[str, object]], completion_response.results)
+    )
+    if len(partition) <= 1:
+        return None
+    return tuple(
+        LiteLLMRealtimeStreamLoggingObject(
+            results=cast(OpenAIRealtimeStreamList, list(group)),
+            usage=ResponsesWebSocketTokenUsageProcessor.collect_and_combine_usage_from_responses_ws_results(group),
+            service_tier=tier,
+        )
+        for tier, group in partition.items()
+    )
+
+
 class _LiveResponsePayload(BaseModel):
     model_config = ConfigDict(frozen=True)
 
