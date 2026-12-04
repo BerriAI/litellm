@@ -341,7 +341,7 @@ async def test_connected_registry_generation_tracks_primary_rows(
                CREATE TABLE "LiteLLM_CredentialsTable" (
                    credential_name text, display_name text, credential_values jsonb, credential_info jsonb);
                CREATE TABLE "LiteLLM_Config" (
-                   param_name text PRIMARY KEY, param_value jsonb, reload_revision bigint DEFAULT 0);
+                   param_name text PRIMARY KEY, param_value jsonb, last_run_at timestamp, reload_revision bigint DEFAULT 0);
                CREATE TABLE "LiteLLM_ConfigOverrides" (config_type text, config_value jsonb);
                INSERT INTO "LiteLLM_AccessGroupTable" VALUES ('group', ARRAY['group-model'], ARRAY['t']);
                INSERT INTO "LiteLLM_ModelTable" VALUES (1, '{"alias": "allowed-model"}');
@@ -445,6 +445,12 @@ async def test_connected_registry_generation_tracks_primary_rows(
             router.apply(ChangeSet(delete=("deployment",)))
             assert proxy_config.loaded_connected_generation(router) is None
             assert await reload_registry() == configured
+
+            with psycopg.connect(database) as conn:
+                conn.execute("""DELETE FROM "LiteLLM_Config" WHERE param_name = 'environment_variables'""")
+            deleted = await reload_registry()
+            assert deleted is not None and deleted != configured
+            assert os.environ["CONNECTED_REGISTRY_TEST_ENV"] == "startup"
 
             with psycopg.connect(database) as conn:
                 conn.execute("""UPDATE "LiteLLM_ProxyModelTable" SET litellm_params = '[]'""")
