@@ -16,8 +16,8 @@ use litellm_domain::ids::{ResponseId, TeamId};
 use litellm_domain::responses::{ItemHash, Owner, Viewer};
 use litellm_domain::state::response::ResponseEvent;
 use litellm_ports::responses::{
-    ConversationRow, DeleteOutcome, EventRow, EventWake, GenerationEnd, ResponseRepo, ResponseRow,
-    ResponseStoreError, SealedBytes,
+    ConversationRow, DeleteOutcome, EventRow, EventWake, GenerationEnd, PersistOutcome,
+    ResponseRecord, ResponseRepo, ResponseRow, ResponseStoreError, SealedBytes,
 };
 use litellm_ports::secrets::{Envelope, TeamDekRepo};
 use litellm_protocol::responses::Item;
@@ -132,6 +132,13 @@ pub trait ResponseStore: Send + Sync {
         id: &'a ResponseId,
         envelope: &'a Value,
     ) -> BoxFuture<'a, Result<SealedBytes, ResponseStoreError>>;
+
+    /// Writes the terminal state of a response the gateway answered outside a settlement (the
+    /// final answer of a tool loop); its items are stored already.
+    fn persist_terminal<'a>(
+        &'a self,
+        record: &'a ResponseRecord,
+    ) -> BoxFuture<'a, Result<PersistOutcome, ResponseStoreError>>;
 
     fn open_envelope<'a>(
         &'a self,
@@ -300,6 +307,13 @@ impl<R: ResponseRepo, E: Envelope, D: TeamDekRepo> ResponseStore for StoredRespo
                 .map(SealedBytes::new)
                 .map_err(|error| ResponseStoreError::Db(format!("cannot seal: {error}")))
         })
+    }
+
+    fn persist_terminal<'a>(
+        &'a self,
+        record: &'a ResponseRecord,
+    ) -> BoxFuture<'a, Result<PersistOutcome, ResponseStoreError>> {
+        Box::pin(self.repo.persist_terminal(record))
     }
 
     fn open_envelope<'a>(

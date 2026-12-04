@@ -12,7 +12,7 @@ use litellm_domain::admission::models::Resolution;
 use litellm_domain::billing::UsageOrigin;
 use litellm_domain::controls::parse_controls;
 use litellm_domain::guardrails::mounts::RequestGuardrails;
-use litellm_domain::ids::RequestId;
+use litellm_domain::ids::{ModelGroupId, RequestId};
 use litellm_domain::mcp::session::RouteScope;
 use litellm_domain::passthrough::headers::client_floor;
 use litellm_ports::mcp::McpPermissionRepo;
@@ -38,7 +38,7 @@ use crate::guardrails::binder::EarlyBindCtx;
 use crate::identity::api_auth::ApiAuthentication;
 use crate::inference::{
     CallEndpoint, CallPipeline, CallResponse, ChatEndpoint, ClientStream, Inbound, InternalCall,
-    PipelineServices, ResponseBody, ResponsesEndpoint, post_commit_error_frames,
+    LoopAnswer, PipelineServices, ResponseBody, ResponsesEndpoint, post_commit_error_frames,
 };
 use crate::subcall::internal_inbound;
 
@@ -65,6 +65,17 @@ pub trait LoopWire: CallEndpoint {
     fn closing(finished: &Finished, ident: &Ident, include_usage: bool) -> Vec<Bytes>;
     /// A tool call or result between rounds, as a frame.
     fn event_frame(ident: &Ident, event: &LoopEvent) -> Option<Bytes>;
+
+    /// What the endpoint keeps of the loop's answer, prepared before the first round so that a
+    /// request the endpoint refuses is refused before anything is called; nothing by default.
+    fn open<'a, A: ApiAuthentication + 'static>(
+        _services: &'a PipelineServices<A>,
+        _principal: &'a Principal,
+        _group: ModelGroupId,
+        _body: &'a Map<String, Value>,
+    ) -> BoxFuture<'a, Result<Option<LoopAnswer>, AppError>> {
+        Box::pin(std::future::ready(Ok(None)))
+    }
 }
 
 pub struct PipelineRoundModel<A: ApiAuthentication + 'static, E: LoopWire = ChatEndpoint> {
@@ -506,10 +517,23 @@ impl LoopWire for ResponsesEndpoint {
         })
     }
 
+    fn open<'a, A: ApiAuthentication + 'static>(
+        services: &'a PipelineServices<A>,
+        principal: &'a Principal,
+        group: ModelGroupId,
+        body: &'a Map<String, Value>,
+    ) -> BoxFuture<'a, Result<Option<LoopAnswer>, AppError>> {
+        Box::pin(async move {
+            LoopAnswer::open(services, principal, group, body.clone())
+                .await
+                .map(Some)
+        })
+    }
+
     fn complete(finished: &Finished, ident: &Ident) -> Value {
         let incomplete = finished.stop == "max_rounds";
         let usage = &finished.usage;
-        serde_json::json!({
+        let mut response = serde_json::json!({
             "id": ident.id,
             "object": "response",
             "created_at": ident.created,
@@ -524,7 +548,16 @@ impl LoopWire for ResponsesEndpoint {
                 "litellm_rounds": usage["litellm_rounds"],
             },
             "litellm_tool_loop": { "stop": finished.stop },
-        })
+        });
+        if let Some(object) = response.as_object_mut() {
+            object.extend(
+                ident
+                    .echo
+                    .iter()
+                    .map(|(name, value)| ((*name).to_owned(), value.clone())),
+            );
+        }
+        response
     }
 
     fn closing(finished: &Finished, ident: &Ident, _include_usage: bool) -> Vec<Bytes> {
@@ -784,6 +817,8 @@ pub struct Ident {
     pub id: String,
     pub created: u64,
     pub model: String,
+    /// The request fields a Responses answer repeats back; none on the chat wire.
+    pub echo: Vec<(&'static str, Value)>,
 }
 
 /// What the loop ended with, before it is shaped as a response or as frames.
@@ -991,6 +1026,15 @@ impl<A: ApiAuthentication + 'static> ToolLoopService<A> {
         })
     }
 
+    /// The model group `model` names for the caller, if it names one.
+    fn group_of(&self, principal: &Principal, model: &str) -> Option<ModelGroupId> {
+        match resolve_requested_model(&self.services.snapshot.load(), principal, model) {
+            Resolution::Resolved(resolved) => Some(resolved.group),
+            Resolution::Unavailable(group) => Some(group),
+            Resolution::NotFound => None,
+        }
+    }
+
     /// Whether the resolution of the request's guardrails completed with nothing to run; unknown
     /// (a control that does not parse, a resolution that failed) is not none.
     async fn unguarded(
@@ -1005,17 +1049,11 @@ impl<A: ApiAuthentication + 'static> ToolLoopService<A> {
             return false;
         };
         controls.guardrails = guardrails;
-        let group = match resolve_requested_model(&self.services.snapshot.load(), principal, model)
-        {
-            Resolution::Resolved(resolved) => Some(resolved.group),
-            Resolution::Unavailable(group) => Some(group),
-            Resolution::NotFound => None,
-        };
         self.services
             .guardrails
             .none_apply(&EarlyBindCtx {
                 principal,
-                group,
+                group: self.group_of(principal, model),
                 controls: &controls,
                 model: Some(model),
             })
@@ -1038,21 +1076,40 @@ impl<A: ApiAuthentication + 'static> ToolLoopService<A> {
             .and_then(|options| options.get("include_usage"))
             .and_then(Value::as_bool)
             == Some(true);
+        let model = body
+            .get("model")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_owned();
+        let answer = match self.group_of(&principal, &model) {
+            Some(group) => E::open(self.services.as_ref(), &principal, group, &body).await?,
+            None => None,
+        };
         let ident = Ident {
-            id: format!("{}{}", E::ID_PREFIX, inbound.request_id),
-            created: u64::try_from(self.services.clock.now().as_second()).unwrap_or(0),
-            model: body
-                .get("model")
-                .and_then(Value::as_str)
-                .unwrap_or_default()
-                .to_owned(),
+            id: answer.as_ref().map_or_else(
+                || format!("{}{}", E::ID_PREFIX, inbound.request_id),
+                |answer| answer.id().to_string(),
+            ),
+            created: u64::try_from(
+                answer
+                    .as_ref()
+                    .map_or_else(|| self.services.clock.now(), LoopAnswer::created_at)
+                    .as_second(),
+            )
+            .unwrap_or(0),
+            model,
+            echo: answer.as_ref().map(LoopAnswer::echo).unwrap_or_default(),
         };
         let cancel = inbound.cancel.child_token();
         if !streaming {
             let finished = self
                 .run::<E>(principal, &inbound, body, &cancel, &mut |_| {})
                 .await?;
-            return Ok(ToolLoopReply::Complete(E::complete(&finished, &ident)));
+            let response = E::complete(&finished, &ident);
+            if let Some(answer) = &answer {
+                answer.keep(self.services.as_ref(), &response).await?;
+            }
+            return Ok(ToolLoopReply::Complete(response));
         }
         let (tx, mut rx) = mpsc::unbounded_channel::<Message>();
         let log = crate::request_log::RequestLogContext::current();
@@ -1078,11 +1135,29 @@ impl<A: ApiAuthentication + 'static> ToolLoopService<A> {
                         .run::<E>(principal, &inbound, body, &cancel, &mut observe)
                         .await
                     {
-                        Ok(finished) => E::closing(&finished, &ident, include_usage)
-                            .into_iter()
-                            .for_each(|frame| {
-                                tx.send(Message::Frame(frame)).ok();
-                            }),
+                        Ok(finished) => {
+                            let kept = match &answer {
+                                Some(answer) => {
+                                    answer
+                                        .keep(
+                                            worker.services.as_ref(),
+                                            &E::complete(&finished, &ident),
+                                        )
+                                        .await
+                                }
+                                None => Ok(()),
+                            };
+                            match kept {
+                                Ok(()) => E::closing(&finished, &ident, include_usage)
+                                    .into_iter()
+                                    .for_each(|frame| {
+                                        tx.send(Message::Frame(frame)).ok();
+                                    }),
+                                Err(error) => {
+                                    tx.send(Message::Failed(error)).ok();
+                                }
+                            }
+                        }
                         Err(error) => {
                             tx.send(Message::Failed(error)).ok();
                         }
