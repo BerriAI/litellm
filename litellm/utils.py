@@ -3162,7 +3162,7 @@ def client(original_function):
                         args[0] = subscript(context_window_fallback_dict, model)
                     else:
                         kwargs["model"] = subscript(context_window_fallback_dict, model)
-                    result = await retried_function(*args, **kwargs)
+                    result = await retried_function(*args, **kwargs)  # pyright: ignore[reportUnknownArgumentType]  # args is the untyped request tuple
                     return result
             elif retry_call_type == CallTypes.aresponses.value:
                 is_aresponses_litellm_router_call: Final = _is_litellm_router_call(kwargs)
