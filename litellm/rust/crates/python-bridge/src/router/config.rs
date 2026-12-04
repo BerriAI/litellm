@@ -34,6 +34,7 @@ const STATIC_KEYS: &[&str] = &[
     "request_timeout",
     "drop_params",
     "enable_pre_call_checks",
+    "pre_call_checks",
     "routing_plugins",
     "callback_filters",
     "enable_health_check_routing",

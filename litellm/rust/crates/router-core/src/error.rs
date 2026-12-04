@@ -475,6 +475,10 @@ pub struct AttemptError {
     pub uncounted_request: bool,
     /// An answer the provider billed although the attempt failed on it.
     pub billed_response: Option<Box<BilledResponse>>,
+    /// The attempt failed before its request reached the provider (a host's own pre-call check
+    /// refused it, or it failed while being prepared), so it used none of the deployment's
+    /// request windows.
+    pub unsent: bool,
 }
 
 /// An answer the provider billed although the attempt failed on it, such as an image request
@@ -511,6 +515,7 @@ impl AttemptError {
             status_absent: false,
             uncounted_request: false,
             billed_response: None,
+            unsent: false,
         }
     }
 

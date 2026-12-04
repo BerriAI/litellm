@@ -9,6 +9,7 @@ import time
 import traceback
 import uuid
 from collections.abc import AsyncIterable, Awaitable, Callable, Coroutine, Iterable, Mapping, Sequence
+from contextlib import nullcontext
 from dataclasses import dataclass, field
 from datetime import datetime
 from functools import lru_cache
@@ -32,6 +33,7 @@ from pydantic import BaseModel, TypeAdapter, ValidationError
 from typing_extensions import TypeIs
 
 import litellm
+from litellm._internal_context import ManagedTurnAccounting, SettleManagedTurn
 from litellm.constants import (
     EMPTY_MAPPING,
     LITELLM_MAX_STREAMING_DURATION_SECONDS,
@@ -3510,8 +3512,10 @@ class ManagedResponsesWebSocketHandler:
         frame_guard: ResponsesWsFrameGuard | None = None,
         guardrail_callbacks: Sequence[PresidioGuardrailCallback] | None = None,
         on_unfinished_turn: Callable[[], None] | None = None,
+        managed_turn_accounting: ManagedTurnAccounting | None = None,
         **kwargs: object,
     ) -> None:
+        self.managed_turn_accounting: Final = managed_turn_accounting
         self.websocket = websocket
         self.model = model
         self.frame_guard = frame_guard
@@ -3875,7 +3879,9 @@ class ManagedResponsesWebSocketHandler:
         set_item(call_kwargs["litellm_metadata"], "proxy_server_request", forwarded_request)
         call_kwargs["proxy_server_request"] = forwarded_request
 
-    async def _stream_and_forward(self, model: str, call_kwargs: dict[str, object]) -> object:
+    async def _stream_and_forward(
+        self, model: str, call_kwargs: dict[str, object], settle: SettleManagedTurn | None = None
+    ) -> object:
         """
         Stream ``litellm.aresponses`` and forward every chunk over the WebSocket.
 
@@ -3899,6 +3905,8 @@ class ManagedResponsesWebSocketHandler:
                         terminal_event = _load_json_value(serialized)
                     except Exception:
                         pass
+                    if settle is not None and terminal_event is not None:
+                        await self._settle_finished_turn(terminal_event, settle)
                 try:
                     await self.websocket.send_text(self._unmask_for_client(serialized))
                 except Exception as send_exc:
@@ -3909,6 +3917,19 @@ class ManagedResponsesWebSocketHandler:
             self._report_unfinished_turn(terminal_event)
             raise
         return terminal_event
+
+    @staticmethod
+    async def _settle_finished_turn(terminal_event: object, settle: SettleManagedTurn) -> None:
+        from litellm.cost_calculator import reply_usage
+
+        if not _is_json_object(terminal_event):
+            return
+        try:
+            usage: Final = reply_usage(terminal_event.get("response"))
+            if usage is not None:
+                await _finish_even_if_cancelled(settle(usage.total_tokens))
+        except Exception as exc:  # noqa: BLE001  # a counter write must not prevent delivery of a finished response
+            verbose_logger.debug("ManagedResponsesWS: could not count deployment tokens: %s", exc)
 
     def _report_unfinished_turn(self, terminal_event: object) -> None:
         if terminal_event is None and self.on_unfinished_turn is not None:
@@ -4045,7 +4066,8 @@ class ManagedResponsesWebSocketHandler:
         }
 
         try:
-            terminal_event: Final = await self._stream_and_forward(model, call_kwargs)
+            with self.managed_turn_accounting() if self.managed_turn_accounting else nullcontext() as settle:
+                terminal_event: Final = await self._stream_and_forward(model, call_kwargs, settle)
         except Exception as exc:
             verbose_logger.exception("ManagedResponsesWS: error processing response.create: %s", exc)
             await self._send_frame(_turn_failure_frame(exc))

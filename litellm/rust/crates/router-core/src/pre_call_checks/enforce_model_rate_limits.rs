@@ -1,5 +1,5 @@
-//! `enforce_model_rate_limits` (`ModelRateLimitingCheck`): an attempt on a deployment past its
-//! declared `tpm`, `rpm`, `tpd` or `rpd` is refused, on the counters in the router's cache.
+//! `enforce_model_rate_limits`: an attempt on a deployment past its declared `tpm`, `rpm`, `tpd`
+//! or `rpd` is refused, on the counters in the router's cache.
 
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -17,19 +17,32 @@ use crate::{
 
 use super::Settled;
 
+use litellm_core_utils::first_seen::FirstSeen;
+
 #[derive(Debug, Default)]
-pub(super) struct EnforceModelRateLimits;
+pub(super) struct EnforceModelRateLimits {
+    warned_both_limits: FirstSeen<String>,
+}
 
 impl EnforceModelRateLimits {
-    /// `ModelRateLimitingCheck.async_pre_call_check`: the deployment's token windows must have room,
-    /// then its request windows count this request in one round trip, refunded when that goes past a
-    /// limit. A cache that fails lets the request through.
+    fn warns_both_limits(&self, deployment: &Deployment) -> bool {
+        limits_tokens_both_ways(deployment) && self.warned_both_limits.is_first(&deployment.id)
+    }
+    /// The `admit` stage: the deployment's token windows must have room, then its request windows count
+    /// this request in one round trip, refunded when that goes past a limit. A cache that fails lets
+    /// the request through.
     pub(super) async fn admit(
         &self,
         cache: &impl RouterCache,
         deployment: &Deployment,
         now: SystemTime,
-    ) -> Result<(), Error> {
+    ) -> Result<Charged, Error> {
+        if self.warns_both_limits(deployment) {
+            tracing::warn!(
+                "Deployment '{}' configures itpm/otpm alongside tpm/rpm; both limit types are enforced on this deployment",
+                deployment.id
+            );
+        }
         let Windows { tokens, requests } = Limits::of(deployment).windows(now);
         for window in &tokens {
             let Some(limit) = window.limit else {
@@ -47,22 +60,20 @@ impl EnforceModelRateLimits {
             .filter_map(|window| Some((window, window.limit?)))
             .collect();
         if limited.is_empty() {
-            return Ok(());
+            return Ok(Charged::new());
         }
-        let charge = |amount: i64| -> Vec<(LimitCounter, i64, Duration)> {
-            limited
-                .iter()
-                .map(|(window, _)| (window.counter(deployment), amount, window.ttl))
-                .collect()
-        };
+        let charged: Charged = limited
+            .iter()
+            .map(|(window, _)| (window.counter(deployment), window.ttl))
+            .collect();
         let Some(counts) = cache
-            .add_limit_usages(&charge(1))
+            .add_limit_usages(&by(&charged, 1))
             .await
             .ok()
             .flatten()
             .filter(|counts| counts.len() == limited.len())
         else {
-            return Ok(());
+            return Ok(charged);
         };
         let Some(over) = limited
             .iter()
@@ -72,15 +83,14 @@ impl EnforceModelRateLimits {
                 (usage > *limit).then(|| window.rate_limit_error(deployment, *limit, usage))
             })
         else {
-            return Ok(());
+            return Ok(charged);
         };
-        if let Err(error) = cache.add_limit_usages(&charge(-1)).await {
-            tracing::debug!(%error, "the model rate limit refund was not recorded");
-        }
+        refund(cache, &charged).await;
         Err(over)
     }
 
-    /// The `settle` stage: logged tokens count against the deployment's token windows.
+    /// The `settle` stage: logged tokens count against the deployment's token windows, and an attempt
+    /// that never reached the provider hands back the requests it was counted in.
     pub(super) async fn settle(
         &self,
         cache: &impl RouterCache,
@@ -91,6 +101,7 @@ impl EnforceModelRateLimits {
             Settled::LoggedUsage { deployment, used } => {
                 count_tokens(cache, deployment, used.total, now).await
             }
+            Settled::Unsent(admitted) => refund(cache, &admitted.rate_limited).await,
         }
     }
 }
@@ -259,8 +270,34 @@ impl Window {
     }
 }
 
-/// `ModelRateLimitingCheck.async_log_success_event`: a success's tokens count against the
-/// deployment's minute and day, whether or not it declares a limit.
+/// Whether `deployment` limits its tokens both as `itpm`/`otpm` and as `tpm`/`rpm`, each of which is
+/// enforced (`_warn_io_token_and_tpm_rpm_coexist_once`).
+fn limits_tokens_both_ways(deployment: &Deployment) -> bool {
+    let limits = Limits::of(deployment);
+    deployment.has_io_token_limits() && (limits.tpm.is_some() || limits.rpm.is_some())
+}
+
+/// The request windows an admitted attempt was counted in.
+pub(crate) type Charged = Vec<(LimitCounter, Duration)>;
+
+fn by(charged: &Charged, amount: i64) -> Vec<(LimitCounter, i64, Duration)> {
+    charged
+        .iter()
+        .map(|(counter, ttl)| (counter.clone(), amount, *ttl))
+        .collect()
+}
+
+/// Hands back the request an attempt was counted in, when it never reached the provider.
+async fn refund(cache: &impl RouterCache, charged: &Charged) {
+    if charged.is_empty() {
+        return;
+    }
+    if let Err(error) = cache.add_limit_usages(&by(charged, -1)).await {
+        tracing::debug!(%error, "the model rate limit refund was not recorded");
+    }
+}
+
+/// Logged tokens count against the deployment's minute and day, whether or not it declares a limit.
 async fn count_tokens(
     cache: &impl RouterCache,
     deployment: &Deployment,
@@ -276,7 +313,7 @@ async fn count_tokens(
             .add_limit_usage(&window.counter(deployment), tokens, window.ttl)
             .await
         {
-            tracing::debug!(%error, "Error in ModelRateLimitingCheck.async_log_success_event");
+            tracing::debug!(%error, "the model rate limit tokens were not counted");
             return;
         }
     }
@@ -322,6 +359,23 @@ mod tests {
         assert_eq!(limits(entry), expected);
     }
 
+    #[rstest]
+    #[case::itpm_beside_tpm(serde_json::json!({"model_name": "m", "litellm_params": {"model": "a/b", "itpm": 1, "tpm": 2}}), true)]
+    #[case::otpm_in_model_info_beside_rpm_on_the_entry(serde_json::json!({"model_name": "m", "rpm": 2, "litellm_params": {"model": "a/b"}, "model_info": {"otpm": 1}}), true)]
+    #[case::itpm_alone(serde_json::json!({"model_name": "m", "litellm_params": {"model": "a/b", "itpm": 1}}), false)]
+    #[case::tpm_alone(serde_json::json!({"model_name": "m", "litellm_params": {"model": "a/b", "tpm": 2}}), false)]
+    #[case::itpm_beside_daily_limits(serde_json::json!({"model_name": "m", "litellm_params": {"model": "a/b", "itpm": 1, "tpd": 2, "rpd": 3}}), false)]
+    fn a_deployment_limits_tokens_both_ways_when_it_sets_io_and_minute_limits(
+        #[case] entry: serde_json::Value,
+        #[case] expected: bool,
+    ) {
+        let spec = serde_json::from_value(entry).unwrap();
+        assert_eq!(
+            limits_tokens_both_ways(&Deployment::from_spec(spec).unwrap()),
+            expected
+        );
+    }
+
     /// 2024-03-01 00:30:00 UTC.
     fn half_past_midnight() -> SystemTime {
         UNIX_EPOCH + Duration::from_secs(1_709_253_000)
@@ -350,5 +404,18 @@ mod tests {
             ),
             (day.to_owned(), Duration::from_secs(until_reset))
         );
+    }
+
+    #[rstest]
+    fn each_check_warns_once_per_deployment() {
+        let spec = serde_json::from_value(serde_json::json!({
+            "model_name": "m", "litellm_params": {"model": "a/b", "itpm": 10, "tpm": 100}
+        }))
+        .unwrap();
+        let deployment = Deployment::from_spec(spec).unwrap();
+        let check = EnforceModelRateLimits::default();
+        assert!(check.warns_both_limits(&deployment));
+        assert!(!check.warns_both_limits(&deployment));
+        assert!(EnforceModelRateLimits::default().warns_both_limits(&deployment));
     }
 }

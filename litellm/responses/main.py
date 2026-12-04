@@ -16,7 +16,7 @@ from typing_extensions import (
 )
 
 import litellm
-from litellm._internal_context import internal_sub_call
+from litellm._internal_context import ManagedTurnAccounting, internal_sub_call
 from litellm._logging import verbose_logger
 from litellm.completion_extras.litellm_responses_transformation.transformation import (
     LiteLLMResponsesTransformationHandler,
@@ -3167,6 +3167,7 @@ async def _aresponses_websocket(
     timeout: float | None = None,
     turn_admission: "ResponsesWsTurnAdmission | None" = None,
     turn_usage_recorder: "ResponsesWsTurnUsageRecorder | None" = None,
+    managed_turn_accounting: ManagedTurnAccounting | None = None,
     responses_ws_frame_guard: "ResponsesWsFrameGuard | None" = None,
     responses_ws_on_unfinished_turn: Callable[[], None] | None = None,
     **kwargs: object,
@@ -3263,6 +3264,7 @@ async def _aresponses_websocket(
         request_defaults=_build_responses_websocket_request_defaults(deployment_kwargs),
         turn_admission=turn_admission,
         turn_usage_recorder=turn_usage_recorder,
+        managed_turn_accounting=managed_turn_accounting,
         frame_guard=responses_ws_frame_guard,
         on_unfinished_turn=responses_ws_on_unfinished_turn,
         **remaining_kwargs,

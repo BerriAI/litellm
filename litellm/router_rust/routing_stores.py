@@ -12,12 +12,11 @@ from litellm.constants import HEALTH_CHECKS_TARGET
 from litellm.litellm_core_utils.core_helpers import as_str_mapping
 from litellm.redis.stores.deployment_health import DeploymentHealthStates
 from litellm.redis.stores.router_cooldowns import ROUTER_COOLDOWNS_TARGET
-from litellm.redis.stores.router_usage import ROUTER_USAGE_TARGET, RouterUsage, UsageCounter
+from litellm.redis.stores.router_usage import ROUTER_USAGE_TARGET, CounterIncrement, RouterUsage, UsageCounter
 from litellm.redis.stores.router_usage.types import CounterKind
 from litellm.router_utils import routing_prefetch
 from litellm.router_utils.cooldown_cache import CooldownCache, CooldownCacheValue
 from litellm.router_utils.health_state_cache import health_states_of
-from litellm.router_utils.pre_call_checks.model_rate_limit_check import RoutingArgs
 
 __all__ = (
     "CACHE_STEP",
@@ -33,6 +32,7 @@ __all__ = (
 )
 
 _COOLDOWN_VALUE: Final = TypeAdapter(CooldownCacheValue)
+_REQUEST_COUNTER_TTL_SECONDS: Final = 60
 
 
 def _cooldown_value(value: JsonValue) -> CooldownCacheValue:
@@ -113,6 +113,45 @@ class CountFailureStep(_Step):
     id: str
 
 
+class LimitCounter(_Step):
+    """A counter router-core's ``enforce_model_rate_limits`` reads (``UsageCounter.for_deployment``)."""
+
+    deployment_id: str
+    model: str
+    kind: Literal["tpm", "rpm", "tpd", "rpd"]
+    window: str
+
+    def counter(self) -> UsageCounter:
+        return UsageCounter.for_deployment(self.deployment_id, self.model, self.kind, self.window)
+
+
+class LimitIncrement(_Step):
+    counter: LimitCounter
+    amount: int
+    ttl: float
+
+    def increment(self) -> CounterIncrement:
+        return CounterIncrement(counter=self.counter.counter(), amount=self.amount, ttl=self.ttl)
+
+
+class LimitUsageStep(_Step):
+    op: Literal["limit_usage"]
+    counter: LimitCounter
+    limit: float
+
+
+class AddLimitUsageStep(_Step):
+    op: Literal["add_limit_usage"]
+    counter: LimitCounter
+    amount: int
+    ttl: float
+
+
+class AddLimitUsagesStep(_Step):
+    op: Literal["add_limit_usages"]
+    increments: tuple[LimitIncrement, ...]
+
+
 StoreStep: TypeAlias = (
     CooldownsStep
     | PutCooldownStep
@@ -121,6 +160,9 @@ StoreStep: TypeAlias = (
     | AddRequestStep
     | UsageStep
     | HealthStatesStep
+    | LimitUsageStep
+    | AddLimitUsageStep
+    | AddLimitUsagesStep
 )
 LocalStep: TypeAlias = OutcomesStep | CountSuccessStep | CountFailureStep
 CacheStep: TypeAlias = Annotated[StoreStep | LocalStep, Field(discriminator="op")]
@@ -134,7 +176,17 @@ def service_target_of(step: StoreStep | LocalStep) -> str:
             return ROUTER_COOLDOWNS_TARGET
         case HealthStatesStep():
             return HEALTH_CHECKS_TARGET
-        case AddUsageStep() | AddRequestStep() | UsageStep() | OutcomesStep() | CountSuccessStep() | CountFailureStep():
+        case (
+            AddUsageStep()
+            | AddRequestStep()
+            | UsageStep()
+            | OutcomesStep()
+            | CountSuccessStep()
+            | CountFailureStep()
+            | LimitUsageStep()
+            | AddLimitUsageStep()
+            | AddLimitUsagesStep()
+        ):
             return ROUTER_USAGE_TARGET
         case _:
             assert_never(step)
@@ -148,6 +200,12 @@ class HealthStates(Protocol):
 def _aligned(model_ids: Sequence[str], active: Sequence[tuple[str, CooldownCacheValue]]) -> tuple[object, ...]:
     found: Final = dict(active)
     return tuple(found.get(model_id) for model_id in model_ids)
+
+
+def _sync_counts(counts: tuple[float | None, ...]) -> tuple[float, ...] | None:
+    """Every count, or ``None`` when one was not recorded, as the pipelined increment answers."""
+    recorded: Final = tuple(count for count in counts if count is not None)
+    return recorded if len(recorded) == len(counts) else None
 
 
 def _usage_counters(window: UsageWindow) -> tuple[UsageCounter, UsageCounter]:
@@ -181,12 +239,19 @@ class RoutingStores:
                     verbose_router_logger.debug("_increment_deployment_usage: usage was not recorded. Got - %s", e)
                 return None
             case AddRequestStep(window=window):
-                await self.usage.increment(window.counter("rpm"), 1, RoutingArgs.ttl)
+                await self.usage.increment(window.counter("rpm"), 1, _REQUEST_COUNTER_TTL_SECONDS)
                 return None
             case UsageStep(window=window):
                 return tuple(await self.usage.get_many(_usage_counters(window)))
             case HealthStatesStep():
                 return health_states_of(await self.health.async_get_states())
+            case LimitUsageStep(counter=counter, limit=limit):
+                return await self.usage.current(counter.counter(), limit)
+            case AddLimitUsageStep(counter=counter, amount=amount, ttl=ttl):
+                return await self.usage.increment(counter.counter(), amount, int(ttl))
+            case AddLimitUsagesStep(increments=increments):
+                counts: Final = await self.usage.increment_pipeline(tuple(i.increment() for i in increments))
+                return None if counts is None else tuple(counts)
             case _:
                 assert_never(step)
 
@@ -206,11 +271,19 @@ class RoutingStores:
                 )
                 return None
             case AddRequestStep(window=window):
-                self.usage.increment_sync(window.counter("rpm"), 1, RoutingArgs.ttl)
+                self.usage.increment_sync(window.counter("rpm"), 1, _REQUEST_COUNTER_TTL_SECONDS)
                 return None
             case UsageStep(window=window):
                 return tuple(self.usage.get_many_sync(_usage_counters(window)))
             case HealthStatesStep():
                 return health_states_of(self.health.get_states())
+            case LimitUsageStep(counter=counter, limit=limit):
+                return self.usage.current_sync(counter.counter(), limit)
+            case AddLimitUsageStep(counter=counter, amount=amount, ttl=ttl):
+                return self.usage.increment_sync(counter.counter(), amount, int(ttl))
+            case AddLimitUsagesStep(increments=increments):
+                return _sync_counts(
+                    tuple(self.usage.increment_sync(i.counter.counter(), i.amount, int(i.ttl)) for i in increments)
+                )
             case _:
                 assert_never(step)

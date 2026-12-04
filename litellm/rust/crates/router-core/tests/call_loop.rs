@@ -5985,6 +5985,60 @@ async fn a_streams_end_adds_the_rest_of_its_reported_total_to_the_deployments_us
     assert_eq!((day, usage), (Some(300.0), (300, 1)));
 }
 
+#[rstest]
+#[case::minute(LimitKind::Tpm, "10-00")]
+#[case::day(LimitKind::Tpd, "2026-01-01")]
+#[tokio::test]
+async fn a_finished_turn_settles_tokens_on_the_deployment_window(
+    #[case] kind: LimitKind,
+    #[case] window: &str,
+) {
+    let host = Arc::new(ScriptedHost::default());
+    let router = rate_limiting(json!({"tpm": 100, "tpd": 100}), true, host.clone());
+
+    router.settle_turn_usage(host.cache(), "p1", 7).await;
+
+    assert_eq!(
+        host.cache()
+            .limit_usage(&limit_counter(kind, window), 100.0)
+            .await
+            .unwrap(),
+        Some(7.0)
+    );
+}
+
+/// An attempt the host failed before its request reached the provider (Python's itpm check
+/// refusing it, say) hands its request back, so the retry that follows fits in the same `rpm`.
+/// One that reached the provider keeps it, and the retry is refused. Either way each window ends
+/// holding one request.
+#[rstest]
+#[case::unsent(true, true)]
+#[case::sent(false, false)]
+#[tokio::test]
+async fn an_attempt_failing_before_the_provider_hands_its_request_back(
+    #[case] unsent: bool,
+    #[case] served: bool,
+) {
+    let mut refused = AttemptError::new(FailureKind::RateLimit, Some(429));
+    refused.unsent = unsent;
+    let host = Arc::new(ScriptedHost::failing("primary", vec![refused]));
+    let router = rate_limiting(json!({"rpm": 1, "rpd": 5}), true, host.clone());
+
+    let ended = router.call(Op::from("acompletion"), request()).await;
+    let day = host
+        .cache
+        .limit_usage(&limit_counter(LimitKind::Rpd, "2026-01-01"), 5.0)
+        .await
+        .unwrap();
+    let minute = host
+        .cache
+        .limit_usage(&limit_counter(LimitKind::Rpm, "10-00"), 1.0)
+        .await
+        .unwrap();
+
+    assert_eq!((ended.is_ok(), minute, day), (served, Some(1.0), Some(1.0)));
+}
+
 #[tokio::test]
 async fn a_refused_request_is_refunded_from_both_request_windows() {
     let host = Arc::new(ScriptedHost::default());

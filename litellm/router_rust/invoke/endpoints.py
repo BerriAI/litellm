@@ -17,6 +17,7 @@ import time
 import uuid
 from collections import defaultdict
 from collections.abc import Awaitable, Callable, Iterable, Mapping, Sequence
+from functools import partial
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Final, Literal, Protocol, TypeAlias
 
@@ -1222,6 +1223,7 @@ def _generic_attempt(
             {
                 "turn_admission": turn_admission(core, requested, deployment, kwargs),
                 "turn_usage_recorder": turn_usage_recorder(core, requested, kwargs),
+                "managed_turn_accounting": partial(core.router.managed_turn_accounting, deployment),
             }
             if socket
             else {}

@@ -58,6 +58,21 @@ class FakeUsageHandle:
     def increment(self, counter: UsageCounter, value: float, ttl_seconds: int) -> Awaitable[float]:
         return _done(self.increment_sync(counter, value, ttl_seconds))
 
+    def increment_deployment_sync(
+        self, deployment_id: str, model: str | None, minute: str, tokens: float, requests: int
+    ) -> None:
+        """The router's own tpm/rpm usage of a deployment (``global_router`` counters)."""
+        self.calls.append(("increment_deployment", (deployment_id, model, minute, tokens, requests)))
+        for kind, amount in (("tpm", tokens), ("rpm", requests)):
+            counter = UsageCounter("global_router", deployment_id, model, minute, kind)
+            _ = self._increment(CounterIncrement(counter, amount, 60))
+
+    def increment_deployment(
+        self, deployment_id: str, model: str | None, minute: str, tokens: float, requests: int
+    ) -> Awaitable[None]:
+        self.increment_deployment_sync(deployment_id, model, minute, tokens, requests)
+        return _done(None)
+
     def increment_pipeline(self, increments: Sequence[CounterIncrement]) -> asyncio.Future[list[float]]:
         self.calls.append(("pipeline", tuple(increments)))
         return _done([self._increment(increment) for increment in increments])
