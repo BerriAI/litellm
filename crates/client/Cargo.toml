@@ -6,6 +6,10 @@ rust-version.workspace = true
 license.workspace = true
 publish.workspace = true
 description = "Typed Rust client for the LiteLLM gateway admin and data plane APIs"
+readme = "README.md"
+repository = "https://github.com/BerriAI/litellm"
+keywords = ["litellm", "llm", "gateway", "client"]
+categories = ["api-bindings"]
 
 [lints]
 workspace = true
