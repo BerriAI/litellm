@@ -67,6 +67,7 @@ CHAT_COMPLETIONS_REFUSED_PARAMS_BY_FAMILY: Final = MappingProxyType(
     {
         "openai.gpt-oss": frozenset(("logit_bias",)),
         "xai.": frozenset(("frequency_penalty", "presence_penalty")),
+        "amazon.ergo": frozenset(("temperature", "top_p")),
     }
 )
 GPT_CHAT_COMPLETIONS_PARAMS_REFUSED_WHILE_REASONING: Final = frozenset(
@@ -77,7 +78,8 @@ GPT_CHAT_COMPLETIONS_PARAMS_REFUSED_WHILE_REASONING: Final = frozenset(
 def chat_completions_params_refused_for(model: str) -> frozenset[str]:
     """The OpenAI params AWS's Chat Completions endpoint rejects for this model whatever else the request says.
 
-    GPT-OSS answers ``logit_bias`` with a 400 and Grok answers the penalties with a 503, so the native config leaves
+    GPT-OSS answers ``logit_bias`` with a 400, Grok answers the penalties with a 503, and Amazon Ergo answers
+    ``temperature`` and ``top_p`` with a 400 unless they hold its fixed values, so the native config leaves
     them out of its supported params and litellm refuses them, or drops them under ``drop_params``, before sending.
     """
     model_id: Final = split_bedrock_region_path(model)[1]

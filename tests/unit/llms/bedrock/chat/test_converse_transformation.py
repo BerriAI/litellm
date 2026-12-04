@@ -1568,8 +1568,10 @@ def test_amazon_ergo_converse_never_forwards_sampling_params_or_stop(local_model
     supported: Final = config.get_supported_openai_params(model=model)
     assert "temperature" not in supported
     assert "top_p" not in supported
+    assert "stop" not in supported
     assert {"tools", "tool_choice"} <= set(supported)
-    assert bedrock_rejects_stop_sequences(model)
+    with pytest.raises(litellm.utils.UnsupportedParamsError, match="stop"):
+        litellm.utils.get_optional_params(model=model, custom_llm_provider="bedrock", stop=["END"], max_tokens=2048)
 
     optional_params: Final = config.map_openai_params(
         non_default_params={"temperature": 0.2, "top_p": 0.9, "stop": ["END"], "max_tokens": 2048},
