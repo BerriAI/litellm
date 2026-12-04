@@ -1,6 +1,6 @@
 import json
 import time
-from collections.abc import AsyncIterator, Awaitable, Callable, Mapping, Sequence
+from collections.abc import AsyncIterator, Awaitable, Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import timedelta
 from itertools import chain
@@ -135,18 +135,23 @@ _STORAGE: Final = """SELECT (SELECT COUNT(*) FROM "LiteLLM_SpendLogDelivery" WHE
 _UNDECODABLE: Final = """UPDATE "LiteLLM_SpendLogDelivery"
 SET state = 'parked', attempts = attempts + 1, last_error = 'UndecodablePayload'
 WHERE delivery_id = ANY($1::text[]) AND state = 'pending'"""
-_RECLAIM: Final = """SELECT delivery_id, attempts FROM "LiteLLM_SpendLogDelivery"
-WHERE delivery_id = ANY($1::text[]) AND state = 'pending' AND attempts = 0
-ORDER BY delivery_id FOR UPDATE SKIP LOCKED"""
+_RECLAIM: Final = """SELECT delivery.delivery_id, delivery.attempts
+FROM "LiteLLM_SpendLogDelivery" AS delivery
+JOIN jsonb_to_recordset($1::jsonb) AS claimed(delivery_id text, attempts integer)
+  ON claimed.delivery_id = delivery.delivery_id AND claimed.attempts = delivery.attempts
+WHERE delivery.state = 'pending'
+ORDER BY delivery.delivery_id FOR UPDATE OF delivery SKIP LOCKED"""
 _DEFERRED: Final = """WITH deferred AS (
-    SELECT delivery_id
-    FROM "LiteLLM_SpendLogDelivery"
-    WHERE delivery_id = ANY($1::text[]) AND state = 'pending' AND attempts = 0
-    ORDER BY delivery_id
-    FOR UPDATE SKIP LOCKED
+    SELECT delivery.delivery_id
+    FROM "LiteLLM_SpendLogDelivery" AS delivery
+    JOIN jsonb_to_recordset($1::jsonb) AS claimed(delivery_id text, attempts integer)
+      ON claimed.delivery_id = delivery.delivery_id AND claimed.attempts = delivery.attempts
+    WHERE delivery.state = 'pending'
+    ORDER BY delivery.delivery_id
+    FOR UPDATE OF delivery SKIP LOCKED
 )
 UPDATE "LiteLLM_SpendLogDelivery" AS delivery
-SET next_attempt_at = (NOW() AT TIME ZONE 'UTC') + make_interval(secs => 10 * (0.5 + random()))
+SET next_attempt_at = (NOW() AT TIME ZONE 'UTC') + make_interval(secs => 10 * (0.5 + random())), last_error = $2
 FROM deferred
 WHERE delivery.delivery_id = deferred.delivery_id"""
 _RETAKE: Final = """SELECT delivery_id, attempts FROM "LiteLLM_SpendLogDelivery"
@@ -157,6 +162,7 @@ _CONTENDED_GROUP_LIMIT: Final = 2
 _SPLIT_SECONDS: Final = 5.0
 _SPLIT_LIMIT_REACHED: Final = "SplitLimitReached"
 _CLAIM_LOST: Final = "ClaimLost"
+_LOCK_TIMEOUT: Final = "LockTimeout"
 
 _Claim = TypeAliasType("_Claim", tuple[_Delivery, DeliveryProjection])
 _Claimer = TypeAliasType(
@@ -203,6 +209,14 @@ def _is_contention(error: Exception) -> bool:
     from litellm.proxy.db.exception_handler import PrismaDBExceptionHandler
 
     return _is_lock_timeout(error) or PrismaDBExceptionHandler.is_transaction_expired_error(error)
+
+
+def _error_label(error: Exception) -> str:
+    return _LOCK_TIMEOUT if _is_lock_timeout(error) else type(error).__name__
+
+
+def _snapshot(deliveries: Iterable[_Delivery]) -> str:
+    return json.dumps([{"delivery_id": row.delivery_id, "attempts": row.attempts} for row in deliveries])
 
 
 def _one_lock_group(delivery: DeliveryProjection) -> tuple[str, ...]:
@@ -311,14 +325,14 @@ class AccountingDeliveryRepository:
         except Exception as error:  # noqa: BLE001  # roll back all destinations before recording a retry
             if not claimed:
                 raise
-            if len(claimed) > 1 and all(row.attempts for row, _ in claimed):
-                return await self._apply_retries_singly(claimed, apply, max_attempts, error)
-            fresh_contention: Final = _is_contention(error) and not any(row.attempts for row, _ in claimed)
-            groups: Final = _lock_groups(claimed, lock_group) if fresh_contention else ()
+            contention: Final = _is_contention(error)
+            groups: Final = _lock_groups(claimed, lock_group) if contention else ()
             if len(groups) > 1:
                 return _combined(tuple([result async for result in self._apply_groups(groups, apply, max_attempts)]))
-            if fresh_contention and _is_lock_timeout(error):
+            if contention and _is_lock_timeout(error):
                 return await self._defer(claimed, error)
+            if len(claimed) > 1 and all(row.attempts for row, _ in claimed):
+                return await self._apply_retries_singly(claimed, apply, max_attempts, error)
             return await self._record_failure(tuple(row for row, _ in claimed), error, max_attempts)
 
     async def _apply_groups(
@@ -340,13 +354,15 @@ class AccountingDeliveryRepository:
         projections: Final = MappingProxyType({row.delivery_id: projection for row, projection in group})
 
         async def reclaim(transaction: LedgerTransaction) -> tuple[tuple[_Claim, ...], tuple[str, ...]]:
-            rows: Final = _DELIVERIES.validate_python(await transaction.query_raw(_RECLAIM, tuple(projections)))
+            rows: Final = _DELIVERIES.validate_python(
+                await transaction.query_raw(_RECLAIM, _snapshot(row for row, _ in group))
+            )
             return tuple((row, projections[row.delivery_id]) for row in rows), ()
 
         try:
             return await self._apply_claimed(reclaim, apply, max_attempts, _one_lock_group)
         except Exception as error:  # noqa: BLE001  # earlier groups committed and still need their cache refresh
-            return DeliveryBatchResult(deferred=len(group), error=type(error).__name__)
+            return DeliveryBatchResult(deferred=len(group), error=_error_label(error))
 
     async def _apply_retries_singly(
         self, claimed: tuple[_Claim, ...], apply: _Apply[_Applied], max_attempts: int, error: Exception
@@ -360,7 +376,7 @@ class AccountingDeliveryRepository:
         lost: Final = bool(tried) and _claim_lost(tried[-1])
         untried: Final[DeliveryBatchResult[Never]] = DeliveryBatchResult(
             deferred=len(claimed) - len(tried),
-            error=_CLAIM_LOST if lost else _SPLIT_LIMIT_REACHED if len(tried) < len(alone) else type(error).__name__,
+            error=_CLAIM_LOST if lost else _SPLIT_LIMIT_REACHED if len(tried) < len(alone) else _error_label(error),
         )
         return _combined((*tried, untried))
 
@@ -390,12 +406,12 @@ class AccountingDeliveryRepository:
         try:
             return await self._apply_claimed(retake, apply, max_attempts, _one_lock_group)
         except Exception as error:  # noqa: BLE001  # deliveries already retried in this pass keep their outcome
-            return DeliveryBatchResult(deferred=1, error=type(error).__name__)
+            return DeliveryBatchResult(deferred=1, error=_error_label(error))
 
     async def _defer(self, claimed: tuple[_Claim, ...], error: Exception) -> DeliveryBatchResult[Never]:
         async with self._database.tx(timeout=_TIMEOUT) as transaction:
-            await transaction.execute_raw(_DEFERRED, tuple(row.delivery_id for row, _ in claimed))
-        return DeliveryBatchResult(deferred=len(claimed), error=type(error).__name__)
+            await transaction.execute_raw(_DEFERRED, _snapshot(row for row, _ in claimed), _error_label(error))
+        return DeliveryBatchResult(deferred=len(claimed), error=_error_label(error))
 
     async def _record_failure(
         self, claimed: tuple[_Delivery, ...], error: Exception, max_attempts: int
@@ -405,13 +421,13 @@ class AccountingDeliveryRepository:
             updated: Final = _DELIVERIES.validate_python(
                 await transaction.query_raw(
                     _FAILED,
-                    json.dumps([{"delivery_id": row.delivery_id, "attempts": row.attempts} for row in claimed]),
-                    type(error).__name__,
+                    _snapshot(claimed),
+                    _error_label(error),
                     "parked" if parked else "pending",
                 )
             )
         return DeliveryBatchResult(
             failed=len(claimed),
             parked=tuple(row.delivery_id for row in updated) if parked else (),
-            error=type(error).__name__,
+            error=_error_label(error),
         )

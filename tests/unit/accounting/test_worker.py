@@ -293,7 +293,7 @@ async def test_a_lock_timeout_leaves_the_delivery_for_the_next_flush_instead_of_
 
 
 @pytest.mark.asyncio
-async def test_a_retried_delivery_backs_off_instead_of_parking_when_its_lock_timeout_message_is_translated() -> None:
+async def test_a_retried_delivery_waits_without_an_attempt_when_its_lock_timeout_message_is_translated() -> None:
     ledger: Final = _Ledger(pending=True, unavailable=False, attempts=1, retry_due=True)
     repository: Final = AccountingDeliveryRepository(_database_over(ledger))
     message: Final = "storniere Anfrage wegen Zeitüberschreitung einer Sperre"
@@ -303,7 +303,8 @@ async def test_a_retried_delivery_backs_off_instead_of_parking_when_its_lock_tim
 
     result: Final = await repository.apply_pending(apply, max_attempts=2, retry_only=True)
 
-    assert (result.failed, result.parked, ledger.attempts) == (1, (), 2)
+    assert (result.deferred, result.failed, result.parked, result.error) == (1, 0, (), "LockTimeout")
+    assert (ledger.pending, ledger.attempts) == (True, 1)
 
 
 @pytest.mark.asyncio
@@ -325,15 +326,25 @@ def _team_of(delivery: DeliveryProjection) -> tuple[str, ...]:
 
 
 class _TeamLedger:
-    def __init__(self, held_team: str, failure: Exception, *delivery_ids: str, lost_team: str | None = None) -> None:
+    """Deliveries due at ``retried`` earlier attempts. ``attempts`` counts only the attempts each spent here."""
+
+    def __init__(
+        self, held_team: str, failure: Exception, *delivery_ids: str, lost_team: str | None = None, retried: int = 0
+    ) -> None:
         self.held_team = held_team
         self.failure = failure
         self.lost_team = lost_team
+        self.retried = retried
         self.order = delivery_ids
         self.pending = frozenset(delivery_ids)
         self.deferred: frozenset[str] = frozenset()
         self.attempts: Mapping[str, int] = MappingProxyType({})
+        self.errors: Mapping[str, object] = MappingProxyType({})
         self.spend: Mapping[str, float] = MappingProxyType({})
+
+    def _current(self, row: Mapping[str, object]) -> bool:
+        delivery_id: Final = str(row["delivery_id"])
+        return delivery_id in self.pending and row["attempts"] == self.retried + self.attempts.get(delivery_id, 0)
 
     def _due(self) -> tuple[str, ...]:
         return tuple(
@@ -349,22 +360,26 @@ class _TeamLedger:
 
     async def query(self, query: str, *args: object) -> tuple[Mapping[str, object], ...]:
         if query.startswith("SELECT delivery_id, attempts, accounting_payload"):
-            if args[1]:
+            if args[1] is not (self.retried > 0):
                 return ()
             return tuple(
-                {"delivery_id": delivery_id, "attempts": 0, "accounting_payload": self._payload(delivery_id)}
+                {"delivery_id": delivery_id, "attempts": self.retried, "accounting_payload": self._payload(delivery_id)}
                 for delivery_id in self._due()
             )
-        if query.startswith("SELECT delivery_id, attempts FROM"):
-            if self.lost_team and any(str(delivery_id).startswith(self.lost_team) for delivery_id in _ids(args[0])):
+        if query.startswith("SELECT delivery.delivery_id, delivery.attempts"):
+            if self.lost_team and any(delivery_id.startswith(self.lost_team) for delivery_id in _snapshot_ids(args[0])):
                 raise ConnectionError("database connection lost")
-            return tuple({"delivery_id": delivery_id, "attempts": 0} for delivery_id in _ids(args[0]))
+            return tuple(filter(self._current, _CLAIMED_ROWS.validate_json(str(args[0]))))
         if "SET attempts = attempts + 1" in query:
-            failed: Final = tuple(str(row["delivery_id"]) for row in _CLAIMED_ROWS.validate_json(str(args[0])))
+            failed: Final = _snapshot_ids(args[0])
             self.attempts = MappingProxyType(
                 {**self.attempts, **{delivery_id: self.attempts.get(delivery_id, 0) + 1 for delivery_id in failed}}
             )
-            return tuple({"delivery_id": delivery_id, "attempts": self.attempts[delivery_id]} for delivery_id in failed)
+            self.errors = MappingProxyType({**self.errors, **dict.fromkeys(failed, args[1])})
+            return tuple(
+                {"delivery_id": delivery_id, "attempts": self.retried + self.attempts[delivery_id]}
+                for delivery_id in failed
+            )
         if "pending_count" in query:
             return ({"pending_count": len(self.pending), "parked_count": 0, "oldest_pending_seconds": 0},)
         return ({"batch_count": 0, "table_bytes": 0},)
@@ -375,7 +390,10 @@ class _TeamLedger:
         if "SET state = 'applied'" in query:
             self.pending = self.pending - frozenset(_ids(args[0]))
         if query.lstrip().startswith("WITH deferred"):
-            self.deferred = self.deferred | frozenset(_ids(args[0]))
+            current: Final = filter(self._current, _CLAIMED_ROWS.validate_json(str(args[0])))
+            deferred: Final = tuple(str(row["delivery_id"]) for row in current)
+            self.deferred = self.deferred | frozenset(deferred)
+            self.errors = MappingProxyType({**self.errors, **dict.fromkeys(deferred, args[1])})
         return 0
 
     def update_key(self, *, where: object, data: object) -> None:
@@ -388,6 +406,10 @@ def _ids(value: object) -> tuple[str, ...]:
     return TypeAdapter(tuple[str, ...]).validate_python(value)
 
 
+def _snapshot_ids(value: object) -> tuple[str, ...]:
+    return tuple(str(row["delivery_id"]) for row in _CLAIMED_ROWS.validate_json(str(value)))
+
+
 async def _lock_teams(transaction: LedgerTransaction, deliveries: tuple[DeliveryProjection, ...]) -> tuple[str, ...]:
     for team in sorted(frozenset(chain.from_iterable(map(_team_of, deliveries)))):
         await transaction.execute_raw("SELECT pg_advisory_xact_lock(hashtext($1))", team)
@@ -395,18 +417,24 @@ async def _lock_teams(transaction: LedgerTransaction, deliveries: tuple[Delivery
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("retried", [0, 8], ids=["new", "retried"])
 @pytest.mark.parametrize(
-    ("failure", "held_attempts", "held_deferred"),
+    ("failure", "held_attempts", "held_deferred", "held_error"),
     [
-        (_lock_timeout(), 0, True),
-        (TransactionExpiredError("Transaction already closed: the timeout was 60000 ms"), 1, False),
+        (_lock_timeout(), 0, True, "LockTimeout"),
+        (
+            TransactionExpiredError("Transaction already closed: the timeout was 60000 ms"),
+            1,
+            False,
+            "TransactionExpiredError",
+        ),
     ],
     ids=["lock-timeout", "transaction-expired"],
 )
 async def test_a_team_whose_lock_is_held_does_not_hold_back_another_teams_spend_in_the_same_flush(
-    failure: Exception, held_attempts: int, held_deferred: bool
+    failure: Exception, held_attempts: int, held_deferred: bool, held_error: str, retried: int
 ) -> None:
-    ledger: Final = _TeamLedger("held", failure, "held-1", "free-1")
+    ledger: Final = _TeamLedger("held", failure, "held-1", "free-1", retried=retried)
     deferred_before: Final = _deferred_total()
 
     await flush_accounting_deliveries(
@@ -419,6 +447,7 @@ async def test_a_team_whose_lock_is_held_does_not_hold_back_another_teams_spend_
     assert ledger.spend == {"free-key": 0.25}
     assert ledger.attempts.get("held-1", 0) == held_attempts
     assert ("held-1" in ledger.deferred) is held_deferred
+    assert ledger.errors == {"held-1": held_error}
     assert _deferred_total() == deferred_before + int(held_deferred)
 
 
@@ -523,10 +552,9 @@ def _raising_for(
     [
         (RuntimeError("the apply callback failed for one delivery"), False),
         (TransactionExpiredError("Transaction already closed: the timeout was 60000 ms"), False),
-        (_lock_timeout(), False),
         (ValueError("Invalid projected destination"), True),
     ],
-    ids=["callback-runtime-error", "transaction-expired", "lock-timeout", "rejected-row"],
+    ids=["callback-runtime-error", "transaction-expired", "rejected-row"],
 )
 async def test_a_failed_batch_of_retries_applies_the_others_and_fails_only_the_delivery_that_raised(
     error: Exception, parks: bool
