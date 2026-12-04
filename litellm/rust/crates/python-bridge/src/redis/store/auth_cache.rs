@@ -223,8 +223,9 @@ impl PyAuthObject {
     }
 
     #[staticmethod]
-    fn agent_identity(tenant_id: String, client_id: String) -> Self {
+    fn agent_identity(provider: String, tenant_id: String, client_id: String) -> Self {
         Self(AuthObject::AgentIdentity {
+            provider,
             tenant_id,
             client_id,
         })
@@ -552,10 +553,8 @@ impl PyAuthCache {
         .map(|row| row.map(PyValue))
     }
 
-    fn add_local_team_spend(&self, key: PyRef<'_, PyAuthObject>, delta: f64) -> PyResult<bool> {
-        self.0
-            .add_local_team_spend(&key.0, delta)
-            .map_err(kind_error)
+    fn add_local_spend(&self, key: PyRef<'_, PyAuthObject>, delta: f64) -> PyResult<bool> {
+        self.0.add_local_spend(&key.0, delta).map_err(kind_error)
     }
 
     fn get_local_by_key(&self, key: &str) -> PyResult<Option<PyValue>> {

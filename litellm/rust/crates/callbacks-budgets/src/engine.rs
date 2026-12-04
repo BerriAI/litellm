@@ -63,8 +63,12 @@ pub struct Reservation {
     pub input_tokens: Option<i64>,
 }
 
+/// Public denial fields and the exact counter observation that caused admission to refuse.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Exceeded {
+    pub counter_key: String,
+    pub observed_spend: f64,
+    pub estimate_only: bool,
     pub current_cost: f64,
     pub max_budget: f64,
     pub message: String,
@@ -111,6 +115,7 @@ pub const UNAVAILABLE: &str = "Budget enforcement unavailable: the budget reserv
 
 fn budget_exceeded_error(
     counter: &Counter,
+    observed_spend: f64,
     current_cost: f64,
     estimated_cost: Option<f64>,
 ) -> EngineError {
@@ -119,6 +124,9 @@ fn budget_exceeded_error(
         .map(|cost| format!("Estimated request cost: {}, ", float_repr(cost)))
         .unwrap_or_default();
     EngineError::Exceeded(Exceeded {
+        counter_key: counter.key().to_owned(),
+        observed_spend,
+        estimate_only: estimated_cost.is_some(),
         current_cost,
         max_budget: planned.max_budget,
         message: format!(
@@ -352,14 +360,21 @@ impl Admission<'_> {
             }
             return Ok(());
         }
-        let remaining = counter.planned.max_budget - (current - self.cost);
+        let observed_spend = current - self.cost;
+        let remaining = counter.planned.max_budget - observed_spend;
         if remaining <= EPSILON {
-            return Err(budget_exceeded_error(counter, current, None));
+            return Err(budget_exceeded_error(
+                counter,
+                observed_spend,
+                current,
+                None,
+            ));
         }
         if self.plan.fail_closed && current - counter.planned.max_budget > EPSILON {
             return Err(budget_exceeded_error(
                 counter,
-                current - self.cost,
+                observed_spend,
+                observed_spend,
                 Some(self.cost),
             ));
         }
@@ -678,26 +693,39 @@ mod tests {
 
     #[rstest]
     #[case::spent(
+        1.0,
         10.0,
+        1.0,
         false,
         "Budget has been exceeded! Team=t1 Current cost: 11.0, Max budget: 10.0",
         11.0
     )]
     #[case::fail_closed(
+        1.0,
         9.5,
+        1.0,
         true,
         "Budget has been exceeded! Team=t1 Current cost: 9.5, Estimated request cost: 1.0, Max budget: 10.0",
         9.5
     )]
-    #[rstest]
+    #[case::after_shrinking_the_hold(
+        9.0,
+        10.0,
+        3.0,
+        false,
+        "Budget has been exceeded! Team=t1 Current cost: 11.0, Max budget: 10.0",
+        11.0
+    )]
     #[tokio::test]
     async fn an_over_budget_counter_refuses_and_releases_what_was_charged(
+        #[case] key_spend: f64,
         #[case] team_spend: f64,
+        #[case] cost: f64,
         #[case] fail_closed: bool,
         #[case] message: &str,
         #[case] current_cost: f64,
     ) {
-        let store = store(&[(KEY, 1.0), (TEAM, team_spend)]);
+        let store = store(&[(KEY, key_spend), (TEAM, team_spend)]);
         let plan = Plan {
             fail_closed,
             ..plan(
@@ -705,7 +733,7 @@ mod tests {
                     counter(KEY, 10.0, "Key", "hashed"),
                     counter(TEAM, 10.0, "Team", "t1"),
                 ],
-                1.0,
+                cost,
             )
         };
         let Err(EngineError::Exceeded(exceeded)) = reserve(&store, &plan, &[]).await else {
@@ -714,7 +742,10 @@ mod tests {
         assert_eq!(exceeded.message, message);
         assert_eq!(exceeded.current_cost, current_cost);
         assert_eq!(exceeded.entity_type, Some("team"));
-        assert_eq!(value(&store, KEY), Some(1.0));
+        assert_eq!(exceeded.counter_key, TEAM);
+        assert_eq!(exceeded.observed_spend, team_spend);
+        assert_eq!(exceeded.estimate_only, fail_closed);
+        assert_eq!(value(&store, KEY), Some(key_spend));
         assert_eq!(value(&store, TEAM), Some(team_spend));
     }
 

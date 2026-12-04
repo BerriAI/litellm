@@ -4676,21 +4676,28 @@ def registration_base(key: str, value: Mapping[str, object], custom_llm_provider
     return Landing(key=key, base=dict(fallback.entry), matched_builtin=fallback.matched_builtin)
 
 
-def _prices_tokens_without_cache_pricing(value: Mapping[str, object]) -> bool:
+_CACHE_PRICE_KEYS: Final = ("cache_read_input_token_cost", "cache_creation_input_token_cost")
+
+
+def _prices_tokens_without_cache_read_price(value: Mapping[str, object]) -> bool:
     return (
-        value.get("cache_creation_input_token_cost") is None
-        and value.get("cache_read_input_token_cost") is None
+        value.get("cache_read_input_token_cost") is None
         and value.get("tiered_pricing") is None
         and (value.get("input_cost_per_token") is not None or value.get("output_cost_per_token") is not None)
     )
 
 
+def _unset_cache_prices(value: Mapping[str, object]) -> str:
+    return " and ".join(key for key in _CACHE_PRICE_KEYS if value.get(key) is None)
+
+
 def _warn_unpriced_cache(unmatched: Mapping[str, Mapping[str, object]], warning_display_name: str | None) -> None:
     for key, registration in unmatched.items():
-        if _prices_tokens_without_cache_pricing(registration):
+        if _prices_tokens_without_cache_read_price(registration):
             verbose_logger.warning(
-                "register_model: model=%s has custom pricing but not in built-in cost map and no prefix/region variant matched; cache_creation_input_token_cost and cache_read_input_token_cost will default to 0 for this model (input/output cost tracking is unaffected). To track cache cost, add them to model_info",
+                "register_model: model=%s has custom pricing but not in built-in cost map and no prefix/region variant matched; cache tokens without a price of their own fall back to LiteLLM's default rate, usually this model's input price (0 when it has none). To price them separately, add %s to model_info",
                 warning_display_name or key,
+                _unset_cache_prices(registration),
             )
 
 
@@ -4959,6 +4966,33 @@ def register_model(
         )
         litellm.add_known_models(loaded_model_cost)
     return model_cost
+
+
+_MAX_DROPPED_PARAM_WARNINGS: Final = 1000
+_warned_dropped_params: Final[set[tuple[object, ...]]] = set()  # mutable-ok: capped dedup set
+_warned_dropped_params_lock: Final = threading.Lock()
+
+
+def _warn_dropped_params(param_names: Iterable[str], model: str | None, custom_llm_provider: str | None) -> None:
+    names: Final = tuple(sorted(param_names))
+    key: Final = (names, model, custom_llm_provider)
+    with _warned_dropped_params_lock:
+        if not names or key in _warned_dropped_params or len(_warned_dropped_params) >= _MAX_DROPPED_PARAM_WARNINGS:
+            return
+        _warned_dropped_params.add(key)
+        is_last_warning: Final = len(_warned_dropped_params) == _MAX_DROPPED_PARAM_WARNINGS
+    verbose_logger.warning(
+        "Dropping unsupported params %s for model=%s (drop_params=True) because %s does not support them. "
+        "This is logged once per model and set of params.",
+        list(names),
+        model,
+        custom_llm_provider,
+    )
+    if is_last_warning:
+        verbose_logger.warning(
+            "Logged %d distinct dropped-param warnings, further ones are suppressed for this process.",
+            _MAX_DROPPED_PARAM_WARNINGS,
+        )
 
 
 def _should_drop_param(k: object, additional_drop_params: object) -> bool:
@@ -5236,6 +5270,11 @@ def get_optional_params_image_gen(
         can_drop: Final = litellm.drop_params is True or drop_params is True
         if len(non_default_params.keys()) > 0:
             keys: Final = list(non_default_params.keys())
+            _warn_dropped_params(
+                (k for k in keys if can_drop and k not in supported_params and k not in satisfied_params),
+                model,
+                custom_llm_provider,
+            )
             for k in keys:
                 if k in satisfied_params or (can_drop and k not in supported_params):
                     non_default_params.pop(k, None)
@@ -5268,7 +5307,10 @@ def get_optional_params_image_gen(
     elif custom_llm_provider == "bedrock":
         config_class: Final = litellm.BedrockImageGeneration.get_config_class(model=model)
         supported_params = config_class.get_supported_openai_params(model=model)
-        _check_valid_arg(supported_params=supported_params)
+        _check_valid_arg(
+            supported_params=supported_params,
+            satisfied_params=("response_format",) if response_format == "b64_json" else (),
+        )
         optional_params = config_class.map_openai_params(non_default_params=non_default_params, optional_params={})
     elif custom_llm_provider == "vertex_ai":
         supported_params = ["n", "size"]
@@ -5348,7 +5390,7 @@ def get_optional_params_embeddings(
                 unsupported_params[k] = non_default_params[k]
         if unsupported_params:
             if litellm.drop_params is True or (drop_params is not None and drop_params is True):
-                pass
+                _warn_dropped_params(unsupported_params, model, custom_llm_provider)
             else:
                 raise UnsupportedParamsError(
                     status_code=500,
@@ -5405,6 +5447,7 @@ def get_optional_params_embeddings(
             # way `_check_valid_arg` does above. The raised error message itself
             # tells users to set `drop_params=True`, so respect it here.
             if litellm.drop_params is True or drop_params is True:
+                _warn_dropped_params(("dimensions",), model, custom_llm_provider)
                 non_default_params.pop("dimensions", None)
             else:
                 raise UnsupportedParamsError(
@@ -5632,6 +5675,7 @@ def get_optional_params_embeddings(
             optional_params["dimensions"] = non_default_params.pop("dimensions")
         if len(non_default_params.keys()) > 0:
             if litellm.drop_params is True or drop_params is True:  # drop the unsupported non-default values
+                _warn_dropped_params(non_default_params, model, custom_llm_provider)
                 non_default_params.clear()
             else:
                 raise UnsupportedParamsError(
@@ -5645,6 +5689,7 @@ def get_optional_params_embeddings(
     ):
         if len(non_default_params.keys()) > 0:
             if litellm.drop_params is True or drop_params is True:  # drop the unsupported non-default values
+                _warn_dropped_params(non_default_params, model, custom_llm_provider)
                 non_default_params.clear()
             else:
                 raise UnsupportedParamsError(
@@ -6279,6 +6324,9 @@ def get_optional_params(
             if litellm.drop_params is True or (drop_params is not None and drop_params is True):
                 for k in unsupported_params:
                     non_default_params.pop(k, None)
+                _warn_dropped_params(
+                    (k for k in unsupported_params if k not in _DROPPED_REASONING_PARAMS), model, custom_llm_provider
+                )
                 for reasoning_param in _DROPPED_REASONING_PARAMS:
                     if reasoning_param in unsupported_params and _warns_on_dropped_reasoning(
                         unsupported_params[reasoning_param], base_model or model, custom_llm_provider
@@ -7522,6 +7570,21 @@ class PotentialModelNamesAndCustomLLMProvider(TypedDict):
     combined_stripped_model_name: str
     provider_prefixed_model_name: ReadOnly[str]
     custom_llm_provider: str
+
+
+def cost_map_entry_foreign_provider(entry: Mapping[str, object], custom_llm_provider: str | None) -> str | None:
+    provider: Final = entry.get("litellm_provider")
+    if not isinstance(provider, str) or _check_provider_match(dict(entry), custom_llm_provider):
+        return None
+    return provider
+
+
+def declares_foreign_provider(model_info: Mapping[str, object], model: str, custom_llm_provider: str | None) -> bool:
+    from litellm.litellm_core_utils.get_llm_provider_logic import inferred_provider
+
+    return model_info.get("litellm_provider") is not None and (
+        cost_map_entry_foreign_provider(model_info, custom_llm_provider or inferred_provider(model)) is not None
+    )
 
 
 def _first_registered_match(
@@ -11310,6 +11373,12 @@ class ProviderConfigManager:
             )
 
             return SonioxAudioTranscriptionConfig()
+        elif litellm.LlmProviders.ZOOM_AI == provider:
+            from litellm.llms.zoom_ai.audio_transcription.transformation import (
+                ZoomAIAudioTranscriptionConfig,
+            )
+
+            return ZoomAIAudioTranscriptionConfig()
         elif litellm.LlmProviders.VERTEX_AI == provider:
             bare_vertex_model: Final = model.removeprefix("vertex_ai/")
             if bare_vertex_model.startswith("gemini") and "transcribe" in bare_vertex_model:
@@ -11463,6 +11532,8 @@ class ProviderConfigManager:
             # bedrock-runtime serves the OpenAI models on an OpenAI-compatible surface
             # (/openai/v1/responses) alongside Converse. The adapter decides whether a
             # given model is on it; None keeps the chat-completions bridge.
+            if model is None:
+                return litellm.BedrockOpenAIResponsesConfig()
             return litellm.BedrockOpenAIResponsesConfig.for_model(model)
         elif litellm.LlmProviders.BEDROCK_MANTLE == provider:
             # Capability and wire path are data-driven from the model's price-map
@@ -12281,6 +12352,7 @@ class ProviderConfigManager:
         from litellm.llms.firecrawl.search.transformation import FirecrawlSearchConfig
         from litellm.llms.google_pse.search.transformation import GooglePSESearchConfig
         from litellm.llms.linkup.search.transformation import LinkupSearchConfig
+        from litellm.llms.litellm_proxy.search.transformation import LiteLLMProxySearchConfig
         from litellm.llms.nimble.search.transformation import NimbleSearchConfig
         from litellm.llms.parallel_ai.search.transformation import (
             ParallelAISearchConfig,
@@ -12319,6 +12391,7 @@ class ProviderConfigManager:
             SearchProviders.WEBIQ: WebIQSearchConfig,
             SearchProviders.DEEPSEEK: DeepSeekSearchConfig,
             SearchProviders.XAI: XAISearchConfig,
+            SearchProviders.LITELLM_PROXY: LiteLLMProxySearchConfig,
         }
         config_class: Final = PROVIDER_TO_CONFIG_MAP.get(provider, None)
         if config_class is None:
