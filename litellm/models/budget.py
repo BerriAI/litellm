@@ -98,6 +98,10 @@ BudgetLimitList: TypeAlias = Annotated[
 
 
 class TeamBudgetLimit(BudgetLimit):
+    """The team request shape of a window, where budget_duration may be left out when a schedule is set.
+
+    Saved BudgetLimit rows are accepted as they are, so an update can pass back what it read."""
+
     model_config = ConfigDict(frozen=True, from_attributes=True, json_schema_extra={"required": ["max_budget"]})
 
 

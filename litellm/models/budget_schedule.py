@@ -115,7 +115,9 @@ class BudgetSchedule(LiteLLMPydanticObjectBase):
     def _period_from(self, day: date) -> tuple[datetime, datetime]:
         zone: Final = ZoneInfo(self.timezone)
         end_day: Final = day if self.end > self.start else day + timedelta(days=1)
-        return _instant(datetime.combine(day, self.start), zone), _instant(datetime.combine(end_day, self.end), zone)
+        start: Final = _local_to_utc(datetime.combine(day, self.start), zone)
+        end: Final = _local_to_utc(datetime.combine(end_day, self.end), zone)
+        return start, end
 
     def _starts_on(self, day: date) -> bool:
         return WEEKDAYS[day.weekday()] in self.days
@@ -138,18 +140,16 @@ class BudgetSchedule(LiteLLMPydanticObjectBase):
         return next(start for start in starts if start > at)
 
 
-def _instant(local: datetime, zone: ZoneInfo) -> datetime:
+def _local_to_utc(local: datetime, zone: ZoneInfo) -> datetime:
     """A wall time repeated when clocks fall back is its first occurrence, so periods that meet there never overlap.
     A wall time skipped when clocks spring forward maps to the moment the clocks jump."""
-    first: Final = local.replace(tzinfo=zone, fold=0).astimezone(timezone.utc)
-    if _wall_time(first, zone) == local:
-        return first
-    before_jump: Final = min(first, local.replace(tzinfo=zone, fold=1).astimezone(timezone.utc))
-    return next(
-        instant
-        for instant in (before_jump + timedelta(minutes=minute) for minute in range(1, _DAY_MINUTES))
-        if _wall_time(instant, zone) >= local
-    )
+    first_occurrence: Final = local.replace(tzinfo=zone, fold=0).astimezone(timezone.utc)
+    if _wall_time(first_occurrence, zone) == local:
+        return first_occurrence
+    second_reading: Final = local.replace(tzinfo=zone, fold=1).astimezone(timezone.utc)
+    before_jump: Final = min(first_occurrence, second_reading)
+    minutes_after: Final = (before_jump + timedelta(minutes=minute) for minute in range(1, _DAY_MINUTES))
+    return next(instant for instant in minutes_after if _wall_time(instant, zone) >= local)
 
 
 def _wall_time(instant: datetime, zone: ZoneInfo) -> datetime:
@@ -179,15 +179,16 @@ def window_counter_name(budget_duration: str, window_start: datetime | None) -> 
 def validate_schedules(schedules: Sequence[BudgetSchedule]) -> None:
     if len({schedule.timezone for schedule in schedules}) > 1:
         raise ValueError("All scheduled budget windows must use the same timezone")
-    intervals: Final = sorted(chain.from_iterable(map(_indexed_intervals, enumerate(schedules))))
-    clash: Final = next((pair for pair in pairwise(intervals) if pair[1][0] < pair[0][1]), None)
-    if clash is not None:
-        first, second = sorted((clash[0][2], clash[1][2]))
-        raise ValueError(
-            f"Scheduled budget windows overlap: {schedules[first].label()} and {schedules[second].label()}"
-        )
+    intervals: Final = sorted(
+        chain.from_iterable(_intervals_tagged(index, schedule) for index, schedule in enumerate(schedules))
+    )
+    for (_, earlier_end, earlier), (later_start, _, later) in pairwise(intervals):
+        if later_start < earlier_end:
+            first, second = sorted((earlier, later))
+            raise ValueError(
+                f"Scheduled budget windows overlap: {schedules[first].label()} and {schedules[second].label()}"
+            )
 
 
-def _indexed_intervals(indexed: tuple[int, BudgetSchedule]) -> tuple[tuple[int, int, int], ...]:
-    index, schedule = indexed
+def _intervals_tagged(index: int, schedule: BudgetSchedule) -> tuple[tuple[int, int, int], ...]:
     return tuple((start, end, index) for start, end in schedule.weekly_intervals())

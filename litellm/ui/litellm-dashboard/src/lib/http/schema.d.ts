@@ -52307,7 +52307,12 @@ export interface components {
             /** Updated Users */
             updated_users: components["schemas"]["LiteLLM_UserTable"][];
         };
-        /** TeamBudgetLimit */
+        /**
+         * TeamBudgetLimit
+         * @description The team request shape of a window, where budget_duration may be left out when a schedule is set.
+         *
+         *     Saved BudgetLimit rows are accepted as they are, so an update can pass back what it read.
+         */
         TeamBudgetLimit: {
             /**
              * Budget Duration

@@ -121,7 +121,10 @@ def get_budget_window_reset_fields(
 
 def _scheduled_window_reset_fields(schedule: BudgetSchedule, now: datetime) -> Mapping[str, str]:
     period: Final = schedule.period_at(now)
-    start, end = period if period is not None else (schedule.next_start(now),) * 2
+    if period is None:
+        opens_at: Final = schedule.next_start(now).isoformat()
+        return MappingProxyType({"reset_at": opens_at, "window_start": opens_at})
+    start, end = period
     return MappingProxyType({"reset_at": end.isoformat(), "window_start": start.isoformat()})
 
 
