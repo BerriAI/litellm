@@ -386,6 +386,12 @@
     "api_key_env": "HUAWEI_MAAS_API_KEY",
     "api_base_env": "HUAWEI_MAAS_API_BASE"
   },
+  "openrelay": {
+    "base_url": "https://inference.openrelay.inc/v1",
+    "api_key_env": "OPENRELAY_API_KEY",
+    "api_base_env": "OPENRELAY_API_BASE",
+    "supported_endpoints": ["/v1/chat/completions", "/v1/embeddings"]
+  },
   "wally": {
     "base_url": "https://inference.runanywhere.ai/v1",
     "api_key_env": "WALLY_API_KEY",
