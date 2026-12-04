@@ -34,6 +34,7 @@ __all__ = [
     "acode_interpreter_tool",
     "acreate_sandbox",
     "adelete_sandbox",
+    "adelete_sandbox_with_cost",
     "arun_code",
     "asandbox_cost",
 ]
@@ -44,6 +45,7 @@ _LITELLM_INTERNAL_KWARGS: Final = {
     "litellm_call_id",
     "litellm_trace_id",
     "litellm_metadata",
+    "metadata",
 }
 
 
@@ -66,7 +68,7 @@ def _update_logging(kwargs: dict, provider: str, operation: str) -> None:
         kwargs=kwargs,
         model=f"{provider}/{operation}",
         optional_params={},
-        litellm_params={"litellm_call_id": kwargs.get("litellm_call_id")},
+        litellm_params={"litellm_call_id": kwargs.get("litellm_call_id"), "metadata": kwargs.get("metadata")},
         custom_llm_provider=provider,
     )
 
@@ -177,6 +179,23 @@ async def adelete_sandbox(
 ) -> bool:
     _update_logging(kwargs, provider, "delete_sandbox")
     return await _delete_with_final_cost(_get_config(provider), container, api_key, api_base, client, kwargs)
+
+
+@client
+async def adelete_sandbox_with_cost(
+    provider: str,
+    container: ContainerHandle,
+    api_key: str | None = None,
+    api_base: str | None = None,
+    client: AsyncHTTPHandler | None = None,
+    **kwargs: object,
+) -> ContainerHandle:
+    """Delete the sandbox and return its handle carrying the final cost, so the delete is logged with that cost."""
+    _update_logging(kwargs, provider, "delete_sandbox")
+    await _delete_with_final_cost(_get_config(provider), container, api_key, api_base, client, kwargs)
+    if container.final_cost is not None and container.final_cost.cost_usd is not None:
+        container.hidden_params["response_cost"] = container.final_cost.cost_usd
+    return container
 
 
 @client

@@ -1054,6 +1054,7 @@ from litellm.proxy.rerank_endpoints.endpoints import router as rerank_router
 from litellm.proxy.response_api_endpoints.endpoints import router as response_router
 from litellm.proxy.route_llm_request import per_request_router_settings, route_request
 from litellm.proxy.route_priority import hot_routes_first
+from litellm.proxy.sandbox_endpoints.endpoints import router as sandbox_router
 from litellm.proxy.search_endpoints.endpoints import router as search_router
 from litellm.proxy.shutdown.graceful_shutdown_manager import GracefulShutdownManager
 from litellm.proxy.shutdown.scheduled_jobs import (
@@ -9037,6 +9038,9 @@ class ProxyConfig:
         if self._should_load_db_object(object_type="search_tools"):
             await self._init_search_tools_in_db(prisma_client=prisma_client)
 
+        if self._should_load_db_object(object_type="sandbox_tools"):
+            await self.reload_sandbox_tools_from_db()
+
         if self._should_load_db_object(object_type="tools"):
             await self._init_tool_policy_in_db(prisma_client=prisma_client)
 
@@ -9836,6 +9840,16 @@ class ProxyConfig:
             verbose_proxy_logger.exception(
                 "litellm.proxy.proxy_server.py::ProxyConfig:_init_search_tools_in_db - %s", e
             )
+
+    async def reload_sandbox_tools_from_db(self) -> None:
+        if prisma_client is None or not self._should_load_db_object(object_type="sandbox_tools"):
+            return
+        from litellm.proxy.sandbox_endpoints.sandbox_tool_management import reload_sandbox_tools_from_db
+
+        try:
+            await reload_sandbox_tools_from_db(prisma_client)
+        except Exception as e:
+            verbose_proxy_logger.exception("Failed to load sandbox tools from the DB: %s", e)
 
     async def reload_search_tools_from_db(self) -> None:
         """Refresh this worker's router from the search tools table.
@@ -11809,7 +11823,16 @@ class ProxyStartupEvent:
             # Without this branch's own refresh, a UI-created search tool never reaches the router:
             # the add_deployment job that carries it in store_model_in_db=True mode is not scheduled.
             await proxy_config.reload_search_tools_from_db()
+            await proxy_config.reload_sandbox_tools_from_db()
             if prisma_client is not None:
+                scheduler.add_job(
+                    traced_background_job("sandbox_tools_reload", proxy_config.reload_sandbox_tools_from_db),
+                    "interval",
+                    seconds=config_reload_interval_seconds,
+                    id="reload_sandbox_tools_job",
+                    replace_existing=True,
+                    misfire_grace_time=APSCHEDULER_MISFIRE_GRACE_TIME,
+                )
                 scheduler.add_job(
                     traced_background_job("search_tools_reload", proxy_config.reload_search_tools_from_db),
                     "interval",
@@ -23434,6 +23457,7 @@ app.include_router(rag_router)
 app.include_router(video_router)
 app.include_router(container_router)
 app.include_router(search_router)
+app.include_router(sandbox_router)
 app.include_router(tracing_endpoints.router)
 app.include_router(image_router)
 app.include_router(fine_tuning_router)

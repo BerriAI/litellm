@@ -187,6 +187,7 @@ class SupportedDBObjectType(str, enum.Enum):
     TOOLS = "tools"
     CONFIG_OVERRIDES = "config_overrides"
     WEBSEARCH_INTERCEPTION_SETTINGS = "websearch_interception_settings"
+    SANDBOX_TOOLS = "sandbox_tools"
 
     def __str__(self):
         return str(self.value)
@@ -399,6 +400,15 @@ class LiteLLMRoutes(enum.Enum):
         "/v1/search",
         "/search/{search_tool_name}",
         "/v1/search/{search_tool_name}",
+        # sandboxes
+        "/sandboxes",
+        "/v1/sandboxes",
+        "/sandboxes/{sandbox_id}",
+        "/v1/sandboxes/{sandbox_id}",
+        "/sandboxes/{sandbox_id}/run",
+        "/v1/sandboxes/{sandbox_id}/run",
+        "/sandboxes/{sandbox_id}/cost",
+        "/v1/sandboxes/{sandbox_id}/cost",
         "/decisions",
         "/v1/decisions",
         "/systemone",
@@ -892,6 +902,8 @@ class LiteLLMRoutes(enum.Enum):
             # Create/update/delete and test_connection stay admin-only.
             "/search_tools/list",
             "/search_tools/ui/available_providers",
+            "/sandbox_tools/list",
+            "/sandbox_tools/ui/available_providers",
         ]
         + spend_tracking_routes
         + key_management_routes

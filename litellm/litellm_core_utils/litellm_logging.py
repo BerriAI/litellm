@@ -216,6 +216,7 @@ from litellm.litellm_core_utils.tool_fields import (
     with_renamed_tool_calls,
 )
 from litellm.llms.base_llm.ocr.transformation import OCRResponse
+from litellm.llms.base_llm.sandbox.transformation import CodeExecutionResult, ContainerHandle
 from litellm.llms.base_llm.search.transformation import SearchResponse
 from litellm.responses.utils import ResponseAPILoggingUtils, ResponsesAPIRequestUtils
 from litellm.types.agents import LiteLLMSendMessageResponse
@@ -4490,6 +4491,7 @@ class Logging(LiteLLMLoggingBaseClass):
             or isinstance(logging_result, VideoObject)
             or isinstance(logging_result, ContainerObject)
             or isinstance(logging_result, LiteLLMSendMessageResponse)  # A2A
+            or isinstance(logging_result, (ContainerHandle, CodeExecutionResult))
             or (self.call_type == CallTypes.call_mcp_tool.value)
         ):
             return True
