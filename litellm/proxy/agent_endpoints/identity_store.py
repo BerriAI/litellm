@@ -24,7 +24,7 @@ from litellm.types.proxy.agent_identity import (
 _AGENT_IDENTITIES_TARGET: Final = "agent_identities"
 
 
-async def forget_bindings(cache: UserApiKeyCache, keys: Iterable[tuple[str, str, str]]) -> None:
+async def evict_cached_bindings(cache: UserApiKeyCache, keys: Iterable[tuple[str, str, str]]) -> None:
     wire_keys: Final = tuple(AuthObject.agent_identity(*identity).key for identity in keys)
     await evict_and_broadcast(wire_keys, cache)
 
