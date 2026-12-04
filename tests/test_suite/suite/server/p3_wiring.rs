@@ -42,7 +42,7 @@ const CHAT: &str = "/v1/chat/completions";
 const GROUP: &str = "chat-main";
 pub(crate) const DEFAULT_UPSTREAM_MODEL: &str = "mistral-small-latest";
 pub(crate) const UPSTREAM_KEY: &str = "sk-upstream-test-credential";
-const NATIVE_PROVIDERS: [&str; 34] = [
+const NATIVE_PROVIDERS: [&str; 35] = [
     "a2a",
     "langgraph",
     "langflow",
@@ -53,6 +53,7 @@ const NATIVE_PROVIDERS: [&str; 34] = [
     "azure",
     "gemini",
     "vertex_ai",
+    "vertex_ai_agent_engine",
     "bedrock",
     "aws_polly",
     "aws_textract",
