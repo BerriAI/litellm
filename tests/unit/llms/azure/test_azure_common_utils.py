@@ -3510,6 +3510,46 @@ async def test_azure_streamed_chat_with_an_empty_max_retries_streams_the_answer(
     assert route.call_count == 1
 
 
+@pytest.mark.parametrize("max_retries", ["", "  ", "3", -1], ids=["empty", "blank", "string", "negative"])
+def test_azure_assistants_list_with_any_max_retries_returns_the_assistants(
+    max_retries: str | int, no_azure_api_key, respx_mock
+):
+    api_base: Final = "https://assistants-retries.openai.azure.com"
+    route: Final = respx_mock.get(url__startswith=f"{api_base}/openai/assistants").respond(
+        200,
+        json={
+            "object": "list",
+            "data": [
+                {
+                    "id": "asst_retries",
+                    "object": "assistant",
+                    "created_at": 1,
+                    "model": "gpt-4o",
+                    "tools": [],
+                    "name": None,
+                    "description": None,
+                    "instructions": None,
+                    "metadata": {},
+                }
+            ],
+            "first_id": "asst_retries",
+            "last_id": "asst_retries",
+            "has_more": False,
+        },
+    )
+
+    assistants: Final = litellm.get_assistants(
+        custom_llm_provider="azure",
+        api_base=api_base,
+        api_key="assistants-key",
+        api_version=_SHARED_KEY_FILES_API_VERSION,
+        max_retries=max_retries,
+    )
+
+    assert [assistant.id for assistant in assistants.data] == ["asst_retries"]
+    assert route.call_count == 1
+
+
 @pytest.mark.parametrize("is_async", [True, False], ids=["async", "sync"])
 def test_azure_caller_client_is_used_whatever_timeout_and_retries_the_call_carries(is_async: bool, no_azure_api_key):
     caller_client: Final = (openai.AsyncAzureOpenAI if is_async else openai.AzureOpenAI)(

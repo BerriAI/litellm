@@ -1211,7 +1211,7 @@ class AzureChatCompletion(BaseAzureLLM, BaseLLM):
             raise e
         except Exception as e:
             error_code: Final[object] = getattr(e, "status_code", None)
-            if error_code is not None:
+            if isinstance(error_code, int):
                 raise AzureOpenAIError(status_code=error_code, message=str(e), response=upstream_error_response(e))
             else:
                 raise AzureOpenAIError(status_code=500, message=str(e))

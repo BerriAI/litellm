@@ -73,7 +73,7 @@ class _AzureGatewayClientParams(TypedDict, total=False, extra_items=object):
 class AzureOpenAIError(BaseLLMException):
     def __init__(
         self,
-        status_code,
+        status_code: int,
         message: str,
         request: httpx.Request | None = None,
         response: httpx.Response | None = None,
@@ -976,8 +976,7 @@ class BaseAzureLLM(BaseOpenAILLM):
         if scope is None:
             scope = "https://cognitiveservices.azure.com/.default"
 
-        configured_max_retries: Final = litellm_params.get("max_retries")
-        max_retries: Final = DEFAULT_MAX_RETRIES if configured_max_retries is None else configured_max_retries
+        max_retries: Final = _call_max_retries(litellm_params.get("max_retries"))
         timeout: Final = litellm_params.get("timeout")
         if not api_key and azure_ad_token_provider is None and tenant_id and client_id and client_secret:
             verbose_logger.debug("Using Azure AD Token Provider from Entra ID for Azure Auth")
