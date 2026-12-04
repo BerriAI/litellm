@@ -2752,11 +2752,9 @@ def test_disabled_background_service_spans_drop_the_post_response_cache_write_bu
 
 
 @pytest.mark.parametrize("opened_at_boundary", [True, False])
-def test_disabled_background_service_spans_drop_calls_made_inside_a_post_response_route_phase(
+def test_disabled_background_service_spans_keep_model_calls_from_a_dropped_post_response_phase_in_the_request(
     opened_at_boundary: bool,
 ) -> None:
-    """A shadow eval re-sends a served prompt through the auto-router after the response went
-    out. With the route phase dropped, its classifier call must not fall back onto the request."""
     logger, exporter = _logger_without_background_service_spans()
     root: Final = logger.tracer.start_span("POST /v1/chat/completions", kind=SpanKind.SERVER)
     set_request_root_span(root)
@@ -2774,23 +2772,31 @@ def test_disabled_background_service_spans_drop_calls_made_inside_a_post_respons
                 _emit_llm(logger, classifier_kwargs)
             else:
                 asyncio.run(logger.async_log_success_event(classifier_kwargs, None, None, None))
+            redis_call: Final = logger.async_service_success_hook(
+                payload=_ServicePayload("redis", "async_get_cache"), start_time=1.0, end_time=2.0
+            )
+            asyncio.run(redis_call)
 
-    assert [s.name for s in exporter.get_finished_spans()] == ["POST /v1/chat/completions"]
+    spans: Final = {s.name: s for s in exporter.get_finished_spans()}
+    assert set(spans) == {"POST /v1/chat/completions", "chat gpt-4o-mini"}
+    assert spans["chat gpt-4o-mini"].parent.span_id == root.get_span_context().span_id
 
 
-def test_disabled_background_service_spans_keep_phase_spans_outside_a_proxy_request() -> None:
+@pytest.mark.parametrize("after_response", [False, True])
+def test_disabled_background_service_spans_drop_phases_with_no_parent_and_their_service_calls(
+    after_response: bool,
+) -> None:
     logger, exporter = _logger_without_background_service_spans()
 
     async def _sdk_call() -> None:
-        with logger.start_phase_span("route chat-model"):
-            await logger.async_service_success_hook(
-                payload=_ServicePayload("redis", "async_get_cache"), start_time=1.0, end_time=2.0
-            )
+        with post_response_phase() if after_response else contextlib.nullcontext():
+            with logger.start_phase_span("cache.set llm_response" if after_response else "route chat-model"):
+                await logger.async_service_success_hook(
+                    payload=_ServicePayload("redis", "async_get_cache"), start_time=1.0, end_time=2.0
+                )
 
     asyncio.run(_sdk_call())
-    spans: Final = {s.name: s for s in exporter.get_finished_spans()}
-    assert spans["route chat-model"].parent is None
-    assert spans["redis.get"].parent.span_id == spans["route chat-model"].context.span_id
+    assert exporter.get_finished_spans() == ()
 
 
 @pytest.mark.parametrize("yaml_setting", [None, True])
