@@ -51,14 +51,7 @@ from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from datetime import datetime, timezone
 from functools import lru_cache, partial
 from types import MappingProxyType
-from typing import (  # noqa: TID251  # entries as a caller wrote them
-    TYPE_CHECKING,
-    Final,
-    Literal,
-    TypeAlias,
-    TypeVar,
-    cast,
-)
+from typing import TYPE_CHECKING, Final, Literal, TypeAlias, cast  # noqa: TID251  # entries as a caller wrote them
 
 from pydantic import BaseModel, TypeAdapter
 
@@ -183,7 +176,6 @@ _PTUMemo: TypeAlias = tuple[
     dict[tuple[str, str], "PTUTeamCeiling | None"],
 ]
 _MODEL_INFO_ADAPTER: Final = TypeAdapter(Mapping[str, object])
-_EntryT = TypeVar("_EntryT", bound=Mapping[str, object])
 _LITELLM_PARAMS_ADAPTER: Final = TypeAdapter(Mapping[str, object])
 _BACKEND_NEUTRAL_PARAMS: Final = frozenset(
     {"tpm", "rpm", "max_parallel_requests", "input_cost_per_token", "output_cost_per_token"}
@@ -2248,16 +2240,23 @@ class HostRegistry(HostModelInfo):
             return [cast(Mapping[str, object], row["pattern"]) for row in routed]  # cast-ok: its routed copy
 
     def _proxy_wide_serving_instead(
-        self, team_owned: Sequence[_EntryT], proxy_wide: Sequence[_EntryT], team_id: str | None
-    ) -> tuple[_EntryT, ...] | None:
-        """The proxy-wide wildcard deployments open to the team that serve it in place of its own wildcard route,
-        which they do only on a lower ``wildcard_order``."""
+        self,
+        team_owned: Sequence[Mapping[str, object]],
+        proxy_wide: Sequence[Mapping[str, object]],
+        team_id: str | None,
+    ) -> frozenset[int] | None:
+        """The identities of the proxy-wide wildcard deployments open to the team that serve it in place of its own
+        wildcard route, which they do only on a lower ``wildcard_order``."""
         if not team_owned or wildcard_rank(proxy_wide)[0]:
             return None
         shared: Final = self._open_to_team(proxy_wide, team_id)
-        return shared if wildcard_rank(shared) < wildcard_rank(self._open_to_team(team_owned, team_id)) else None
+        if wildcard_rank(shared) < wildcard_rank(self._open_to_team(team_owned, team_id)):
+            return frozenset(id(deployment) for deployment in shared)
+        return None
 
-    def _open_to_team(self, route: Iterable[_EntryT], team_id: str | None) -> tuple[_EntryT, ...]:
+    def _open_to_team(
+        self, route: Iterable[Mapping[str, object]], team_id: str | None
+    ) -> tuple[Mapping[str, object], ...]:
         usable: Final = tuple(d for d in route if self._core_deployment_usable_by_team(d, team_id))
         return filter_reserved_deployments(usable, team_id, datetime.now(timezone.utc)).deployments
 
@@ -2272,8 +2271,7 @@ class HostRegistry(HostModelInfo):
         )
         if shared is None:
             return frozenset(routed_model for _, routed_model in team_owned or proxy_wide)
-        open_ids: Final = frozenset(id(deployment) for deployment in shared)
-        return frozenset(routed_model for deployment, routed_model in proxy_wide if id(deployment) in open_ids)
+        return frozenset(routed_model for deployment, routed_model in proxy_wide if id(deployment) in shared)
 
     def _core_config_deployments(self) -> Iterator[Mapping[str, object]]:
         """A generator, as the Python core's: the rows are read when iteration starts."""
@@ -2397,8 +2395,11 @@ class HostRegistry(HostModelInfo):
             for model in (self._core_pattern_router.route(model_id) or ())
             if self._core_deployment_usable_by_team(model, team_id)
         )
+        shared: Final = self._proxy_wide_serving_instead(team_models or (), global_models, team_id)
         candidates: Final = (
-            self._proxy_wide_serving_instead(team_models or (), global_models, team_id) or team_models or global_models
+            tuple(model for model in global_models if id(model) in shared)
+            if shared is not None
+            else team_models or global_models
         )
         if not candidates:
             return None

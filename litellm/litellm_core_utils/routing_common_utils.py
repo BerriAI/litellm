@@ -185,7 +185,9 @@ def team_may_use_deployment(owner_team_id: object, team_id: str | None) -> bool:
 
 def wildcard_order_config_error(model_info: Mapping[str, object], *, model_name: str) -> str | None:
     order: Final = model_info.get("wildcard_order")
-    if order is None or (isinstance(order, int) and not isinstance(order, bool) and -(2**63) <= order < 2**63):
+    if order is None:
+        return None
+    if isinstance(order, int) and not isinstance(order, bool) and -(2**63) <= order < 2**63:
         return None
     return f"model '{model_name}': invalid model_info.wildcard_order: {order!r} is not a signed 64-bit integer"
 
