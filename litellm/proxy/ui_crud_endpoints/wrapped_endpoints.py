@@ -95,6 +95,7 @@ _CHUNK_ROWS: Final = 100_000
 _YEAR_GROUPS: Final = 250_000
 _REFRESH_SECONDS: Final = 240
 _REDIS_SECONDS: Final = 0.5
+_CACHE_RETRIES: Final = 3
 _PREPARING: Final = '{"status":"preparing"}'
 _PARTIAL: Final = '{"status":"partial"}'
 _WRAPPED_SUMMARY_TARGET: Final = "wrapped_summary"
@@ -397,6 +398,8 @@ def _refresh_failed(task: Task[None]) -> bool:
 
 class _WrappedRefresh:
     task: Task[None] | None = None
+    key: str | None = None
+    cache_failures = 0
 
     async def get_summary(self, database: PrismaClient, year: int, redis: RedisCache | None) -> str:
         scope: Final = f"litellm:wrapped:v2:{_cache_scope()}"
@@ -405,17 +408,20 @@ class _WrappedRefresh:
             cached: Final = await _cached_summary(database, key, redis)
         except (RedisCircuitBreakerOpenError, RedisError, OSError, _AsyncTimeoutError):
             verbose_proxy_logger.warning("LiteLLM Wrapped shared cache is unavailable")
-            return _PARTIAL
+            self.cache_failures += 1
+            return _PREPARING if self.cache_failures < _CACHE_RETRIES else _PARTIAL
+        self.cache_failures = 0
         if cached is not None:
             return cached
         previous: Final = self.task
-        if previous is not None and _refresh_failed(previous):
+        if previous is not None and self.key == key and _refresh_failed(previous):
             self.task = None
             return _PARTIAL
         if previous is None or previous.done():
             task: Final = create_task(_refresh_summary(database, year, key, scope, redis))
             task.add_done_callback(_log_failed_refresh)
             self.task = task
+            self.key = key
         return _PREPARING
 
 

@@ -250,3 +250,44 @@ async def test_wrapped_reports_a_crashed_refresh_as_unavailable_and_retries_on_t
 
     database.broken = False
     assert (await _prepared()).json()["total_requests"] == 8
+
+
+@pytest.mark.asyncio
+async def test_wrapped_starts_another_year_after_a_crashed_refresh(monkeypatch: pytest.MonkeyPatch) -> None:
+    database: Final = _BrokenOnceUsage((_row("day", "2027-01-05", 8),))
+    monkeypatch.setattr(proxy_server, "prisma_client", _Gateway(read_db=database))
+
+    assert (await _request(LitellmUserRoles.PROXY_ADMIN)).json() == {"status": "preparing"}
+    crashed: Final = _REFRESH.task
+    assert crashed is not None
+    await wait((crashed,))
+
+    database.broken = False
+    assert (await _prepared("2027")).json()["total_requests"] == 8
+
+
+class _UnreachableRedis:
+    reachable = False
+
+    async def async_get_cache(self, _key: str, *, raise_on_error: bool) -> object:
+        if not self.reachable:
+            raise OSError("redis is unreachable")
+        return "null"
+
+
+@pytest.mark.asyncio
+async def test_wrapped_keeps_polling_through_a_short_redis_outage_and_gives_up_on_a_long_one(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    redis: Final = _UnreachableRedis()
+    monkeypatch.setattr(proxy_server, "prisma_client", _Gateway(read_db=_UsageDatabase(())))
+    monkeypatch.setattr(proxy_server, "redis_usage_cache", redis)
+    monkeypatch.setattr(_REFRESH, "cache_failures", 0)
+
+    statuses: Final = tuple([(await _request(LitellmUserRoles.PROXY_ADMIN)).json() for _ in range(3)])
+    assert statuses == ({"status": "preparing"}, {"status": "preparing"}, {"status": "partial"})
+
+    redis.reachable = True
+    assert (await _request(LitellmUserRoles.PROXY_ADMIN)).json() is None
+    redis.reachable = False
+    assert (await _request(LitellmUserRoles.PROXY_ADMIN)).json() == {"status": "preparing"}
