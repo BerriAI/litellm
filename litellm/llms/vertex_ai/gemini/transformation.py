@@ -784,7 +784,12 @@ def _assistant_video_url_part(element: object, video_url_part: Callable[[object]
     fields: Final = as_str_mapping(element)
     if fields is None or fields.get("type") != "video_url":
         return None
-    return video_url_part(fields.get("video_url"))
+    return video_url_part(_video_url_with_part_slices(fields))
+
+
+def _video_url_with_part_slices(part: Mapping[str, object]) -> Mapping[str, object]:
+    video_url: Final = part.get("video_url")
+    return _media_fields_with_part_slices(part, as_str_mapping(video_url) or {"url": video_url}, GEMINI_URL_SLICE_KEYS)
 
 
 def snake_to_camel(snake_str: str) -> str:
@@ -1278,7 +1283,7 @@ def gemini_convert_messages_with_history(
                             )
                             _parts.append({**_part, **_encode_gemini_audio_metadata(image_fields)})
                         elif element["type"] == "video_url":
-                            if (video_part := video_url_part(element.get("video_url"))) is not None:
+                            if (video_part := video_url_part(_video_url_with_part_slices(element))) is not None:
                                 _parts.append(video_part)
                         elif element["type"] == "input_audio":
                             audio_element = cast(ChatCompletionAudioObject, element)

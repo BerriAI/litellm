@@ -527,6 +527,23 @@ _TOP_LEVEL_SLICES: Final = pytest.mark.parametrize(
             },
             id="video-beside-image_url-string",
         ),
+        pytest.param(
+            {
+                "type": "video_url",
+                "video_url": {"url": _CLIP_DATA_URL},
+                "video_metadata": {"start_offset": "5s", "end_offset": "30s", "content_layers": ["AUDIO"]},
+            },
+            "video_metadata.content_layers",
+            {
+                "inline_data": {"data": "AAAAGGZ0eXA=", "mime_type": "video/mp4"},
+                "video_metadata": {"startOffset": "5s", "endOffset": "30s", "contentLayers": ["AUDIO"]},
+            },
+            {
+                "inline_data": {"data": "AAAAGGZ0eXA=", "mime_type": "video/mp4"},
+                "video_metadata": {"startOffset": "5s", "endOffset": "30s"},
+            },
+            id="video-beside-video_url",
+        ),
     ],
 )
 
