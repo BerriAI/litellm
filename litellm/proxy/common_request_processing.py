@@ -103,6 +103,7 @@ from litellm.litellm_core_utils.served_output_texts import (
 )
 from litellm.litellm_core_utils.streaming_handler import (
     backfill_missing_cache_usage_fields,
+    request_tools_for_prompt_count,
 )
 from litellm.litellm_core_utils.tool_fields import DropPolicy, MalformedField, drop_policy, resolve_tool_fields
 from litellm.proxy._types import LiteLLMRoutes, LitellmUserRoles, ProxyErrorTypes, ProxyException, UserAPIKeyAuth
@@ -525,6 +526,7 @@ async def _bill_partial_streamed_spend_on_disconnect(request_data: dict, respons
             chunks=chunks,
             messages=messages if isinstance(messages, list) else None,
             logging_obj=logging_obj,
+            tools=request_tools_for_prompt_count(logging_obj),
         )
     except Exception as e:  # noqa: BLE001  # partial billing is best-effort; never break stream teardown
         verbose_proxy_logger.debug("Failed to assemble partial streamed response for disconnect billing: %s", e)

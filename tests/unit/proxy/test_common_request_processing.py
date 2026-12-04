@@ -9245,9 +9245,11 @@ class _RecordingSuccessLogger(CustomLogger):
     def __init__(self):
         super().__init__()
         self.success_events = []
+        self.logged = asyncio.Event()
 
     async def async_log_success_event(self, kwargs, response_obj, start_time, end_time):
         self.success_events.append({"kwargs": kwargs, "response_obj": response_obj})
+        self.logged.set()
 
 
 class TestStreamingClientDisconnectBilling:
@@ -9302,6 +9304,46 @@ class TestStreamingClientDisconnectBilling:
         standard_logging_object = recorder.success_events[0]["kwargs"]["standard_logging_object"]
         assert standard_logging_object["total_tokens"] > 0
         assert standard_logging_object["response_cost"] >= 0.002
+
+    @pytest.mark.asyncio
+    async def test_disconnect_counts_the_request_tools_in_the_billed_prompt(self, monkeypatch):
+        messages: Final = [{"role": "user", "content": "tell me a story"}]
+        tools: Final = [
+            {
+                "type": "function",
+                "function": {
+                    "name": "orchard_fact",
+                    "description": "Return one fact about where a fruit tree grows in the orchard.",
+                    "parameters": {"type": "object", "properties": {"fruit": {"type": "string"}}, "required": ["fruit"]},
+                },
+            }
+        ]
+        recorder: Final = _RecordingSuccessLogger()
+        monkeypatch.setattr(litellm, "callbacks", [recorder])
+        response: Final = await litellm.acompletion(
+            model="gpt-4o-mini",
+            messages=messages,
+            tools=tools,
+            mock_response="The codename is AZURE-FALCON-42 and the story is long.",
+            stream=True,
+            api_key="test-key",
+        )
+        stream_iter: Final = response.__aiter__()
+        await stream_iter.__anext__()
+        await stream_iter.__anext__()
+
+        await ProxyBaseLLMRequestProcessing._finalize_streaming_generator_cleanup(
+            request=None,
+            request_data={"litellm_logging_obj": response.logging_obj},
+            response=response,
+            stream_completed=False,
+            client_disconnected=True,
+        )
+        await asyncio.wait_for(recorder.logged.wait(), timeout=5)
+
+        billed_prompt: Final = recorder.success_events[0]["kwargs"]["standard_logging_object"]["prompt_tokens"]
+        assert billed_prompt == litellm.token_counter(model="gpt-4o-mini", messages=messages, tools=tools)
+        assert billed_prompt > litellm.token_counter(model="gpt-4o-mini", messages=messages)
 
     @pytest.mark.asyncio
     async def test_disconnect_bills_partial_spend_for_anthropic_adapter_stream(self):
