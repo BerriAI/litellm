@@ -11647,20 +11647,20 @@ class TestContextAwareClassifier:
         is configured, and the obvious way to write it -- folding merged spans into a growing tuple
         -- is quadratic in block count. Unlike the unclosed-tag case above, these blocks all close,
         so they actually produce spans. Any keyholder can send this many blocks pre-routing, and it
-        fails loudly if the collapse is ever rewritten as a fold.
+        fails loudly if the collapse is ever rewritten as a fold. A space keeps neighboring blocks from
+        touching, since a fold that merges touching spans stays linear on back-to-back blocks.
         """
         from litellm.router_strategy.complexity_router.complexity_router import _strip_reminder_blocks
 
         pairs: Final = (("<a>", "</a>"), ("<b>", "</b>"))
+        blocks: Final = "<a>x</a> <b>y</b> "
 
-        growth: Final = _strip_cpu_growth("<a>x</a><b>y</b>", 1_000, pairs)
+        growth: Final = _strip_cpu_growth(blocks, 1_000, pairs)
 
         assert growth < _SCAN_SIZE_FACTOR**1.5, (
             f"{_SCAN_SIZE_FACTOR}x the blocks cost {growth:.0f}x the CPU time; collapse is not linear"
         )
-        assert _strip_reminder_blocks("<a>x</a><b>y</b>" * 1_000 + " what is a splay tree?", pairs) == (
-            "what is a splay tree?"
-        )
+        assert _strip_reminder_blocks(blocks * 1_000 + "what is a splay tree?", pairs) == "what is a splay tree?"
 
     @pytest.mark.asyncio
     async def test_llm_classifier_includes_prior_turns_context(self, llm_complexity_router, mock_router_instance):
