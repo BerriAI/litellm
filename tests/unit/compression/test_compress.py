@@ -17,7 +17,6 @@ from litellm.compression.compress import compress, get_protected_indices
 from litellm.types.utils import CallTypes
 
 
-
 _TRUNCATION_MARKER: Final = "\n...[truncated for context window]...\n"
 
 
@@ -339,7 +338,9 @@ def test_relevant_message_is_truncated_to_fill_the_budget(history: str) -> None:
 
     head, tail = truncated.split(_TRUNCATION_MARKER)
     assert history.startswith(head) and history.endswith(tail), "truncation must keep a verbatim head and tail"
-    assert len(head) > len(tail) > len(head) // 4, f"expected a 70/30 head and tail, got {len(head)} and {len(tail)} chars"
+    assert len(head) > len(tail) > len(head) // 4, (
+        f"expected a 70/30 head and tail, got {len(head)} and {len(tail)} chars"
+    )
 
 
 def test_multi_line_message_is_cut_at_line_breaks() -> None:
@@ -413,3 +414,176 @@ def test_budget_left_after_truncation_still_keeps_a_smaller_message() -> None:
     assert result["messages"][1] == {"role": "user", "content": short_aside}
     assert result["cache"] == {}
     assert result["compressed_tokens"] <= _TRUNCATION_TARGET
+
+
+_WEATHER_TOOL_EXCHANGE: Final = (
+    {
+        "role": "assistant",
+        "content": [{"type": "tool_use", "id": "toolu_weather", "name": "get_weather", "input": {"city": "Lisbon"}}],
+    },
+    {
+        "role": "user",
+        "content": [
+            {
+                "type": "tool_result",
+                "tool_use_id": "toolu_weather",
+                "content": "Lisbon weather report: 31C and sunny. " * 30,
+            }
+        ],
+    },
+)
+
+
+def _compress_anthropic(messages: list[dict[str, object]]) -> dict[str, object]:
+    return dict(
+        compress(
+            messages,
+            model="gpt-4o",
+            call_type=CallTypes.anthropic_messages,
+            compression_trigger=_TRUNCATION_TRIGGER,
+            compression_target=_TRUNCATION_TARGET,
+        )
+    )
+
+
+def test_truncation_leaves_room_for_a_less_relevant_tool_exchange() -> None:
+    result: Final = _compress_anthropic(
+        [
+            {"role": "user", "content": _ONE_LINE_RECORDS},
+            *_WEATHER_TOOL_EXCHANGE,
+            {"role": "assistant", "content": "ok"},
+            {"role": "user", "content": "which record shipped"},
+        ]
+    )
+
+    messages: Final = cast(list[dict[str, object]], result["messages"])
+    assert _TRUNCATION_MARKER in cast(str, messages[0]["content"])
+    assert tuple(messages[1:3]) == _WEATHER_TOOL_EXCHANGE, "the tool call and its result must survive the truncation"
+    assert result["cache"] == {}
+    assert cast(int, result["compressed_tokens"]) <= _TRUNCATION_TARGET
+
+
+def test_message_ranked_between_truncation_and_tool_exchange_cannot_take_its_room() -> None:
+    note: Final = "".join(f"weather note {i} sunny; " for i in range(40))
+
+    result: Final = _compress_anthropic(
+        [
+            {"role": "user", "content": _ONE_LINE_RECORDS},
+            {"role": "user", "content": note},
+            *_WEATHER_TOOL_EXCHANGE,
+            {"role": "assistant", "content": "ok"},
+            {"role": "user", "content": "which record shipped"},
+        ]
+    )
+
+    messages: Final = cast(list[dict[str, object]], result["messages"])
+    assert tuple(messages[2:4]) == _WEATHER_TOOL_EXCHANGE
+    assert result["cache"] == {"message_1": note}
+    assert cast(int, result["compressed_tokens"]) <= _TRUNCATION_TARGET
+
+
+def test_truncation_keeps_each_caption_next_to_its_image() -> None:
+    def image(data: str) -> dict[str, object]:
+        return {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": data}}
+
+    caption_a: Final = {"type": "text", "text": "Screenshot A, the old dashboard:"}
+    caption_b: Final = {"type": "text", "text": "Screenshot B, the new dashboard:"}
+
+    result: Final = _compress_anthropic(
+        [
+            {
+                "role": "user",
+                "content": [
+                    caption_a,
+                    image("AAAA"),
+                    {"type": "text", "text": _ONE_LINE_RECORDS},
+                    caption_b,
+                    image("BBBB"),
+                ],
+            },
+            {"role": "assistant", "content": "ok"},
+            {"role": "user", "content": "which record shipped"},
+        ]
+    )
+
+    first, image_a, records, second, image_b = cast(list[dict[str, object]], result["messages"])[0]["content"]
+    assert (first, image_a, second, image_b) == (caption_a, image("AAAA"), caption_b, image("BBBB"))
+    head, tail = cast(str, records["text"]).split(_TRUNCATION_MARKER)
+    assert _ONE_LINE_RECORDS.startswith(head) and _ONE_LINE_RECORDS.endswith(tail)
+
+
+def test_text_block_in_the_cut_middle_is_dropped_but_an_image_there_is_kept() -> None:
+    image: Final = {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": "AAAA"}}
+
+    result: Final = _compress_anthropic(
+        [
+            {
+                "role": "user",
+                "content": [
+                    {"type": "text", "text": _ONE_LINE_RECORDS},
+                    {"type": "text", "text": "note between the two exports"},
+                    image,
+                    {"type": "text", "text": _ONE_LINE_RECORDS},
+                ],
+            },
+            {"role": "assistant", "content": "ok"},
+            {"role": "user", "content": "which record shipped"},
+        ]
+    )
+
+    head_block, kept_image, tail_block = cast(list[dict[str, object]], result["messages"])[0]["content"]
+    assert kept_image == image
+    head, nothing = cast(str, head_block["text"]).split(_TRUNCATION_MARKER)
+    assert _ONE_LINE_RECORDS.startswith(head) and nothing == ""
+    assert _ONE_LINE_RECORDS.endswith(cast(str, tail_block["text"]))
+
+
+def _tool_exchange(tool_use_id: str, result: str) -> tuple[dict[str, object], dict[str, object]]:
+    return (
+        {
+            "role": "assistant",
+            "content": [{"type": "tool_use", "id": tool_use_id, "name": "get_weather", "input": {"city": "Lisbon"}}],
+        },
+        {"role": "user", "content": [{"type": "tool_result", "tool_use_id": tool_use_id, "content": result}]},
+    )
+
+
+def test_tool_exchange_too_big_for_the_room_left_does_not_block_a_smaller_one() -> None:
+    too_big: Final = _tool_exchange("toolu_hourly", "".join(f"hour {h} humidity {h % 90} percent; " for h in range(600)))
+    small: Final = _tool_exchange("toolu_now", "Lisbon weather report: 31C and sunny. " * 30)
+
+    result: Final = _compress_anthropic(
+        [
+            {"role": "user", "content": _ONE_LINE_RECORDS},
+            *too_big,
+            *small,
+            {"role": "assistant", "content": "ok"},
+            {"role": "user", "content": "which record shipped"},
+        ]
+    )
+
+    messages: Final = cast(list[dict[str, object]], result["messages"])
+    assert _TRUNCATION_MARKER in cast(str, messages[0]["content"])
+    assert tuple(messages[1:3]) == small
+    assert len(messages) == 5
+    assert cast(int, result["compressed_tokens"]) <= _TRUNCATION_TARGET
+
+
+def test_short_message_ranked_below_a_kept_tool_exchange_still_fits() -> None:
+    short_aside: Final = "the weather was sunny today"
+    exchange: Final = _tool_exchange("toolu_now", "Lisbon weather report: 31C and sunny. " * 30 + "No record shipped.")
+
+    result: Final = _compress_anthropic(
+        [
+            {"role": "user", "content": _ONE_LINE_RECORDS},
+            {"role": "user", "content": short_aside},
+            *exchange,
+            {"role": "assistant", "content": "ok"},
+            {"role": "user", "content": "which record shipped"},
+        ]
+    )
+
+    messages: Final = cast(list[dict[str, object]], result["messages"])
+    assert messages[1] == {"role": "user", "content": short_aside}
+    assert tuple(messages[2:4]) == exchange
+    assert result["cache"] == {}

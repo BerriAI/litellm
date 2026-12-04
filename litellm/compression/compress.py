@@ -3,8 +3,9 @@ Main compress() function — normalizes input messages, orchestrates BM25/embedd
 scoring, message stubbing, and retrieval tool injection.
 """
 
-from collections.abc import Mapping, Sequence
-from dataclasses import dataclass
+import itertools
+from collections.abc import Mapping, Sequence, Set
+from dataclasses import dataclass, replace
 from typing import Final, cast
 
 from litellm.caching.dual_cache import DualCache
@@ -268,6 +269,15 @@ def _combine_scores(
 
 _TRUNCATION_ATTEMPTS: Final = 3
 _TRUNCATION_FILL_PERCENT: Final = 98
+_MIN_TRUNCATION_TOKENS: Final = 100
+
+
+@dataclass(frozen=True, slots=True)
+class _Unit:
+    score: float
+    indices: tuple[int, ...]
+    can_truncate: bool
+    tokens: int
 
 
 @dataclass(frozen=True, slots=True)
@@ -275,6 +285,7 @@ class _Truncation:
     index: int
     message: dict[str, object]
     tokens: int
+    reserved_spans: tuple[_Unit, ...] = ()
 
 
 def _chars_for_budget(budget: int, chars: int, tokens: int) -> int:
@@ -282,7 +293,7 @@ def _chars_for_budget(budget: int, chars: int, tokens: int) -> int:
 
 
 def _truncate_within_budget(
-    original_message: dict[str, object],
+    original_message: Mapping[str, object],
     index: int,
     max_chars: int,
     budget: int,
@@ -305,6 +316,46 @@ def _truncate_within_budget(
     )
 
 
+def _reserve_tool_spans(later_units: Sequence[_Unit], budget: int) -> tuple[_Unit, ...]:
+    def add_if_room(total: int, tokens: int) -> int:
+        return total + tokens if total + tokens <= budget else total
+
+    spans: Final = tuple(unit for unit in later_units if not unit.can_truncate)
+    reserved_before: Final = itertools.accumulate((span.tokens for span in spans), add_if_room, initial=0)
+    return tuple(span for span, total in zip(spans, reserved_before) if total + span.tokens <= budget)
+
+
+def _truncate_leaving_room_for_tool_spans(
+    original_message: Mapping[str, object],
+    normalized_message: Mapping[str, object],
+    unit: _Unit,
+    later_units: Sequence[_Unit],
+    remaining: int,
+    model: str,
+) -> _Truncation | None:
+    """
+    Tool exchanges that lose out to the truncated message are dropped with no
+    placeholder, so the cut leaves room for every later one that still fits.
+    """
+    reserved_spans: Final = _reserve_tool_spans(later_units, remaining - _MIN_TRUNCATION_TOKENS)
+    budget: Final = remaining - sum(span.tokens for span in reserved_spans)
+    text: Final = normalized_message.get("content")
+    truncation: Final = _truncate_within_budget(
+        original_message,
+        index=unit.indices[0],
+        max_chars=_chars_for_budget(budget, chars=len(text) if isinstance(text, str) else 0, tokens=unit.tokens),
+        budget=budget,
+        model=model,
+        attempts_left=_TRUNCATION_ATTEMPTS,
+    )
+    return None if truncation is None else replace(truncation, reserved_spans=reserved_spans)
+
+
+def _tokens_reserved_for_other_spans(truncations: Sequence[_Truncation], kept_indices: Set[int], unit: _Unit) -> int:
+    reserved_spans: Final = truncations[0].reserved_spans if truncations else ()
+    return sum(span.tokens for span in reserved_spans if span != unit and span.indices[0] not in kept_indices)
+
+
 def _select_kept_indices_for_budget(
     normalized_messages: Sequence[dict[str, object]],
     original_messages: Sequence[dict[str, object]],
@@ -315,12 +366,10 @@ def _select_kept_indices_for_budget(
     tool_exchange_spans: list[set[int]],
 ) -> tuple[set[int], _Truncation | None]:
     kept_indices: Final = set(initial_kept_indices)
-    current_tokens = 0
-    for i in kept_indices:
-        current_tokens += token_counter(
-            model=model,
-            text=cast(str, normalized_messages[i].get("content", "") or ""),
-        )
+    token_counts: Final = tuple(
+        token_counter(model=model, text=_content_to_text(message.get("content", ""))) for message in normalized_messages
+    )
+    current_tokens = sum(token_counts[i] for i in kept_indices)
 
     # Fill token budget from highest-scoring units.
     # A unit is either:
@@ -333,11 +382,11 @@ def _select_kept_indices_for_budget(
             span_id_by_index[idx] = span_id
 
     # Build single-message candidate units (non-span messages).
-    candidate_units: Final[list[tuple[float, tuple[int, ...], bool]]] = []
+    candidate_units: Final[list[_Unit]] = []
     for idx in range(len(normalized_messages)):
         if idx in span_id_by_index or idx in kept_indices:
             continue
-        candidate_units.append((combined_scores[idx], (idx,), True))
+        candidate_units.append(_Unit(combined_scores[idx], (idx,), True, token_counts[idx]))
 
     # Build span candidate units (atomic keep/drop for tool exchanges).
     for span in tool_exchange_spans:
@@ -345,46 +394,37 @@ def _select_kept_indices_for_budget(
         if any(idx in kept_indices for idx in span_indices):
             continue
         span_score = max(combined_scores[idx] for idx in span_indices)
-        candidate_units.append((span_score, span_indices, False))
+        candidate_units.append(_Unit(span_score, span_indices, False, sum(token_counts[idx] for idx in span_indices)))
 
     # Sort by descending relevance score.
-    candidate_units.sort(key=lambda item: item[0], reverse=True)
+    candidate_units.sort(key=lambda unit: unit.score, reverse=True)
 
-    for _score, indices, can_truncate in candidate_units:
-        if any(idx in kept_indices for idx in indices):
+    for position, unit in enumerate(candidate_units):
+        if any(idx in kept_indices for idx in unit.indices):
             continue
-        msg_tokens = 0
-        for idx in indices:
-            msg_tokens += token_counter(
-                model=model,
-                text=cast(str, normalized_messages[idx].get("content", "") or ""),
-            )
         remaining = compression_target - current_tokens
 
         if remaining <= 0:
             break  # budget exhausted
 
-        if current_tokens + msg_tokens <= compression_target:
+        reserved_tokens = _tokens_reserved_for_other_spans(truncations, kept_indices, unit)
+        if current_tokens + unit.tokens + reserved_tokens <= compression_target:
             # Fits entirely
-            kept_indices.update(indices)
-            current_tokens += msg_tokens
-        elif can_truncate and remaining >= 100 and not truncations:
+            kept_indices.update(unit.indices)
+            current_tokens += unit.tokens
+        elif unit.can_truncate and remaining >= _MIN_TRUNCATION_TOKENS and not truncations:
             # Too large to fit whole single message, but we have budget — truncate it.
-            idx = indices[0]
-            text = normalized_messages[idx].get("content")
-            truncation = _truncate_within_budget(
-                original_messages[idx],
-                index=idx,
-                max_chars=_chars_for_budget(
-                    remaining, chars=len(text) if isinstance(text, str) else 0, tokens=msg_tokens
-                ),
-                budget=remaining,
+            truncation = _truncate_leaving_room_for_tool_spans(
+                original_messages[unit.indices[0]],
+                normalized_messages[unit.indices[0]],
+                unit,
+                later_units=candidate_units[position + 1 :],
+                remaining=remaining,
                 model=model,
-                attempts_left=_TRUNCATION_ATTEMPTS,
             )
             if truncation is not None:
                 truncations.append(truncation)
-                kept_indices.add(idx)
+                kept_indices.add(truncation.index)
                 current_tokens += truncation.tokens
 
     return kept_indices, (truncations[0] if truncations else None)

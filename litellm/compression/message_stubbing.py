@@ -2,7 +2,9 @@
 Replace messages with compact stubs and extract human-readable keys.
 """
 
+import itertools
 import re
+from collections.abc import Mapping
 from typing import Final
 
 from litellm.compression.content_detection import detect_content_type
@@ -76,14 +78,15 @@ def stub_message(message: dict, key: str) -> dict[str, object]:
     return {**message, "content": stub_content}
 
 
-def truncate_message(message: dict[str, object], max_chars: int) -> dict[str, object]:
+def truncate_message(message: Mapping[str, object], max_chars: int) -> dict[str, object]:
     """
     Truncate a message's text to at most max_chars characters by keeping a 70%
     head and a 30% tail around a marker.
 
     It cuts by characters so the result fills the budget whatever the line
-    layout, moving each cut to a nearby line break when there is one. Non-text
-    content blocks such as images are kept as they are.
+    layout, moving each cut to a nearby line break when there is one. Content
+    blocks keep their order: text blocks that fall in the cut middle are
+    dropped, and non-text blocks such as images are kept as they are.
 
     Used when a message is too large to fit entirely in the budget but
     too relevant to fully stub out.
@@ -93,20 +96,27 @@ def truncate_message(message: dict[str, object], max_chars: int) -> dict[str, ob
         return {**message, "content": _truncate_text(content, max_chars)}
     blocks: Final = as_object_list(content)
     if blocks is None:
-        return message
+        return dict(message)
 
     texts: Final = tuple(_block_text(block) for block in blocks)
-    text_positions: Final = tuple(i for i, text in enumerate(texts) if text is not None)
-    if not text_positions:
-        return message
-    first_text: Final = text_positions[0]
-    truncated_text: Final = _truncate_text(" ".join(text for text in texts if text is not None), max_chars)
+    joined: Final = "".join(text for text in texts if text is not None)
+    if len(joined) <= max_chars:
+        return dict(message)
+    head_end, tail_start = _kept_text_range(joined, max_chars)
+    ends: Final = tuple(itertools.accumulate(len(text or "") for text in texts))
+    marker_block: Final = next(i for i, text in enumerate(texts) if text is not None and ends[i] >= head_end)
+    kept_texts: Final = tuple(
+        None
+        if text is None
+        else _kept_block_text(joined, ends[i] - len(text), ends[i], (head_end, tail_start), i == marker_block)
+        for i, text in enumerate(texts)
+    )
     return {
         **message,
         "content": [
-            {**(as_str_mapping(block) or {}), "text": truncated_text} if i == first_text else block
-            for i, block in enumerate(blocks)
-            if i == first_text or texts[i] is None
+            block if text is None else {**(as_str_mapping(block) or {}), "text": text}
+            for block, text in zip(blocks, kept_texts)
+            if text != ""
         ],
     }
 
@@ -119,15 +129,27 @@ def _block_text(block: object) -> str | None:
     return text if isinstance(text, str) else None
 
 
-def _truncate_text(text: str, max_chars: int) -> str:
-    if len(text) <= max_chars:
-        return text
+def _kept_text_range(text: str, max_chars: int) -> tuple[int, int]:
     kept_chars: Final = max(0, max_chars - len(_TRUNCATION_MARKER))
     head_chars: Final = kept_chars * 7 // 10
     tail_chars: Final = kept_chars - head_chars
-    head: Final = text[:head_chars]
-    tail: Final = text[len(text) - tail_chars :]
-    return _cut_head_at_line_break(head) + _TRUNCATION_MARKER + _cut_tail_at_line_break(tail)
+    head: Final = _cut_head_at_line_break(text[:head_chars])
+    tail: Final = _cut_tail_at_line_break(text[len(text) - tail_chars :])
+    return len(head), len(text) - len(tail)
+
+
+def _kept_block_text(joined: str, start: int, end: int, kept_range: tuple[int, int], has_marker: bool) -> str:
+    head_end, tail_start = kept_range
+    head: Final = joined[start : min(end, head_end)]
+    tail: Final = joined[max(start, tail_start) : end]
+    return head + _TRUNCATION_MARKER + tail if has_marker else head + tail
+
+
+def _truncate_text(text: str, max_chars: int) -> str:
+    if len(text) <= max_chars:
+        return text
+    head_end, tail_start = _kept_text_range(text, max_chars)
+    return text[:head_end] + _TRUNCATION_MARKER + text[tail_start:]
 
 
 def _cut_head_at_line_break(head: str) -> str:
