@@ -25,6 +25,7 @@ import requests
 from e2e_config import (
     CLI_DETERMINISM_OPT_IN_ENV,
     CONTROL_PLANE_BASE_URL,
+    ENCRYPTED_CONTENT_AFFINITY_OPT_IN_ENV,
     FIXTURE_DIR,
     FIXTURE_MODE_RAW,
     MANAGED_FILES_OPT_IN_ENV,
@@ -66,6 +67,7 @@ OPT_IN_MARKERS: Final = MappingProxyType(
         "weekly": WEEKLY_ANOMALY_OPT_IN_ENV,
         "managed_files": MANAGED_FILES_OPT_IN_ENV,
         "prompt_caching_stack": PROMPT_CACHING_OPT_IN_ENV,
+        "encrypted_content_affinity_stack": ENCRYPTED_CONTENT_AFFINITY_OPT_IN_ENV,
         "redis_chaos": PERF_TESTS_OPT_IN_ENV,
         "perf": PERF_TESTS_OPT_IN_ENV,
         "cli_determinism": CLI_DETERMINISM_OPT_IN_ENV,
@@ -151,6 +153,11 @@ def pytest_configure(config: pytest.Config) -> None:
         "markers",
         "prompt_caching_stack: needs a proxy running with router_settings.optional_pre_call_checks including "
         "prompt_caching; deselected unless E2E_PROMPT_CACHING_STACK is set",
+    )
+    config.addinivalue_line(
+        "markers",
+        "encrypted_content_affinity_stack: needs a proxy running with router_settings.optional_pre_call_checks "
+        "including encrypted_content_affinity; deselected unless E2E_ENCRYPTED_CONTENT_AFFINITY_STACK is set",
     )
     config.addinivalue_line(
         "markers",

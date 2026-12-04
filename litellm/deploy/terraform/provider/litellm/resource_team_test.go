@@ -86,6 +86,115 @@ func TestTeamCreateSendsSoftBudgetTagsAndAlertEmails(t *testing.T) {
 	}
 }
 
+func TestTeamBudgetLimitsLifecycle(t *testing.T) {
+	var captured map[string]interface{}
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case endpointTeamNew, endpointTeamUpdate:
+			var payload map[string]interface{}
+			if err := json.NewDecoder(r.Body).Decode(&payload); err != nil {
+				t.Errorf("decode team payload: %v", err)
+				w.WriteHeader(http.StatusBadRequest)
+				return
+			}
+			captured = payload
+			w.Write([]byte(`{}`))
+		case endpointTeamInfo:
+			windows, _ := captured["budget_limits"].([]interface{})
+			serverWindows := make([]map[string]interface{}, 0, len(windows))
+			for _, window := range windows {
+				fields := window.(map[string]interface{})
+				serverWindows = append(serverWindows, map[string]interface{}{
+					"budget_duration": fields["budget_duration"],
+					"max_budget":      fields["max_budget"],
+					"reset_at":        "2026-01-08T00:00:00Z",
+				})
+			}
+			if err := json.NewEncoder(w).Encode(map[string]interface{}{
+				"team_id": "team-1",
+				"team_info": map[string]interface{}{
+					"team_id": "team-1", "team_alias": "insights", "budget_limits": serverWindows,
+				},
+			}); err != nil {
+				t.Errorf("encode team info: %v", err)
+			}
+		case endpointTeamPermissionsList:
+			w.Write([]byte(`{"team_id":"team-1","team_member_permissions":[],"all_available_permissions":[]}`))
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	client := NewClient(srv.URL, "test-key", true)
+	res := ResourceLiteLLMTeam()
+	first := map[string]interface{}{"budget_duration": "1d", "max_budget": 0.0}
+	second := map[string]interface{}{"budget_duration": "7d", "max_budget": 25.5}
+	configured := []interface{}{first, second}
+	config := func(windows ...interface{}) map[string]interface{} {
+		raw := map[string]interface{}{"team_id": "team-1", "team_alias": "insights"}
+		if len(windows) > 0 {
+			raw["budget_limits"] = windows
+		}
+		return raw
+	}
+	plan := func(d *schema.ResourceData, raw map[string]interface{}) *terraform.InstanceDiff {
+		t.Helper()
+		diff, err := res.Diff(context.Background(), d.State(), terraform.NewResourceConfigRaw(raw), nil)
+		if err != nil {
+			t.Fatalf("diff failed: %v", err)
+		}
+		return diff
+	}
+	refresh := func(d *schema.ResourceData, raw map[string]interface{}, want []interface{}) {
+		t.Helper()
+		if err := resourceLiteLLMTeamRead(d, client); err != nil {
+			t.Fatalf("read failed: %v", err)
+		}
+		if got := d.Get("budget_limits"); !reflect.DeepEqual(got, want) {
+			t.Fatalf("refreshed budget_limits = %#v, want %#v", got, want)
+		}
+		if diff := plan(d, raw); diff != nil && !diff.Empty() {
+			t.Fatalf("expected no diff after refresh, got %v", diff)
+		}
+	}
+	update := func(d *schema.ResourceData, raw map[string]interface{}, want []interface{}) {
+		t.Helper()
+		diff := plan(d, raw)
+		if diff == nil || diff.Empty() {
+			t.Fatal("expected a budget window change")
+		}
+		next, err := schema.InternalMap(res.Schema).Data(d.State(), diff)
+		if err != nil {
+			t.Fatalf("data failed: %v", err)
+		}
+		if err := resourceLiteLLMTeamUpdate(next, client); err != nil {
+			t.Fatalf("update failed: %v", err)
+		}
+		if got := captured["budget_limits"]; !reflect.DeepEqual(got, want) {
+			t.Fatalf("update budget_limits = %#v, want %#v", got, want)
+		}
+		refresh(d, raw, want)
+	}
+
+	d := newTeamResourceData(t, config(configured...))
+	if err := resourceLiteLLMTeamCreate(d, client); err != nil {
+		t.Fatalf("create failed: %v", err)
+	}
+	if got := captured["budget_limits"]; !reflect.DeepEqual(got, configured) {
+		t.Fatalf("create budget_limits = %#v, want %#v", got, configured)
+	}
+
+	drifted := newTeamResourceData(t, config())
+	drifted.SetId("team-1")
+	refresh(drifted, config(configured...), configured)
+
+	changed := []interface{}{map[string]interface{}{"budget_duration": "1d", "max_budget": 10.0}, second}
+	update(drifted, config(changed...), changed)
+	update(drifted, config(), []interface{}{})
+}
+
 func TestTeamCreateSendsConfiguredTeamID(t *testing.T) {
 	var captured map[string]interface{}
 	srv := newTeamTestServer(t, &captured, `{"team_id":"platform-team","team_info":{"team_id":"platform-team","team_alias":"platform"},"keys":[],"team_memberships":[]}`)

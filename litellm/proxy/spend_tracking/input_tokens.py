@@ -95,7 +95,7 @@ def _approximate_input_size(request_body: Mapping[str, object]) -> int:
 
 
 async def count_input_tokens(
-    request_body: dict,
+    request_body: dict[str, object],
     raw_body: bytes | None,
     models: Sequence[str],
     served_models: Sequence[str] = (),
@@ -150,9 +150,9 @@ async def _count_group(
             python=python,
         )
     except (RuntimeError, ValueError) as error:
-        from litellm.rust_bridge.fork_guard import ForkedAfterNativeRuntimeStarted, ProcessReservedForForking
+        from litellm.rust_bridge.fork_guard import ForkedAfterRustRuntimeStarted, ProcessReservedForForking
 
-        if isinstance(error, (ForkedAfterNativeRuntimeStarted, ProcessReservedForForking)):
+        if isinstance(error, (ForkedAfterRustRuntimeStarted, ProcessReservedForForking)):
             raise
         verbose_proxy_logger.debug("Rust token counter (%s) failed, counting in Python: %s", tokenizer, error)
         return await python()

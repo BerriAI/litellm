@@ -20,18 +20,20 @@
 
 use std::time::Duration;
 
-use litellm_auth::AuthServices;
+use litellm_auth::{AuthServices, CredentialPlacement};
 use litellm_core_utils::{
-    dot_notation_indexing::delete_nested_value,
+    dot_notation_indexing::{OverlappingPaths, delete_nested_values},
     get_provider_specific_headers::get_provider_specific_headers,
 };
 use litellm_env::Lookup;
 use litellm_host::interceptors::{Interceptors, ProviderIdentity, RequestContext, WireRequest};
+use litellm_http::request::without_headers;
 use litellm_inference::context::CallContext;
 use litellm_llms::anthropic::messages::transformation::is_claude_model;
 use litellm_llms::base_llm::{
     auth::{
-        AzureAdTokenHosts, Headers, LoggedIn, ValidatedEnvironment, prepare_auth, resolve_auth,
+        AuthScheme, AzureAdTokenHosts, Headers, LoggedIn, ValidatedEnvironment, prepare_auth,
+        resolve_auth,
     },
     messages::{
         context::MessagesTransformContext,
@@ -76,12 +78,6 @@ pub(super) struct ProviderCall {
     pub(super) requested_pricing: RequestedPricing,
 }
 
-impl ProviderCall {
-    pub(super) fn cacheable(&self) -> bool {
-        self.signer.is_none()
-    }
-}
-
 /// What a provider call may authenticate with beyond its config: the shared token caches, a
 /// workload identity federation host and the Entra ID token sources of the caller and host.
 pub(super) struct CallerCredentials<'a> {
@@ -103,13 +99,13 @@ pub(super) struct NativeOutputFallback {
 
 impl NativeOutputFallback {
     pub(super) fn body(&self, config: &dyn BaseMessagesConfig) -> Result<Value, Error> {
-        let transformed = self
-            .transform
-            .transformed(config, self.input.clone(), &self.context)?;
+        let transformed =
+            self.transform
+                .transform_request(config, self.input.clone(), &self.context)?;
         let body = self
             .transform
             .sent_to(config, transformed, &self.headers, &self.url)?;
-        Ok(finalized(config, body, self.headers.clone(), &self.context)?.wire_body)
+        Ok(finalize_request(config, body, self.headers.clone(), &self.context)?.wire_body)
     }
 }
 
@@ -121,7 +117,7 @@ struct BodyTransform {
 }
 
 impl BodyTransform {
-    fn transformed(
+    fn transform_request(
         self,
         config: &dyn BaseMessagesConfig,
         request: MessagesRequest,
@@ -206,6 +202,7 @@ pub(super) async fn provider_call(
         config,
         credentials,
         CallAuthInput {
+            provider,
             request: &trimmed,
             forwarded: forwarded_headers(
                 provider,
@@ -245,7 +242,7 @@ pub(super) async fn provider_call(
     let fallback = config
         .native_output_fallback(&trimmed, &transform_context)
         .map(|fallback_context| (trimmed.clone(), fallback_context));
-    let transformed = transform.transformed(
+    let transformed = transform.transform_request(
         config,
         config.without_rejected_params(trimmed, &connection_params)?,
         &transform_context,
@@ -275,7 +272,7 @@ pub(super) async fn provider_call(
         transform,
     });
 
-    let finalized = finalized(config, body, headers, &transform_context)?;
+    let finalized = finalize_request(config, body, headers, &transform_context)?;
 
     let request_context = RequestContext {
         model: config.logged_model(&finalized.body.model),
@@ -361,6 +358,7 @@ fn effective_request(
 }
 
 struct CallAuthInput<'a> {
+    provider: MessagesProvider,
     request: &'a MessagesRequest,
     forwarded: Headers,
     configured_key: Option<&'a str>,
@@ -451,9 +449,12 @@ fn without_additional_drop_params(
         return Ok(request);
     }
     let params = serde_json::to_value(request.params).map_err(invalid_request)?;
-    let trimmed = paths
-        .iter()
-        .fold(params, |params, path| delete_nested_value(params, path));
+    let trimmed = delete_nested_values(params, paths.iter().map(String::as_str)).map_err(|_| {
+        Error::invalid_request(litellm_llms::ErrorDetail::Expected {
+            subject: "additional_drop_params",
+            expected: OverlappingPaths::EXPECTED,
+        })
+    })?;
     Ok(MessagesRequest {
         params: serde_json::from_value(trimmed).map_err(invalid_request)?,
         ..request
@@ -550,6 +551,52 @@ async fn resolve_environment(
     workload_identity: Option<&dyn WorkloadIdentity>,
     env_lookup: &(dyn Fn(&str) -> Option<String> + Sync),
 ) -> Result<ValidatedEnvironment, Error> {
+    if input.provider.as_str() == "anthropic"
+        && input
+            .connection_params
+            .extra
+            .get("oauth_client_credentials")
+            == Some(&Value::Bool(true))
+    {
+        let token = match workload_identity {
+            Some(identity) => {
+                identity
+                    .client_credentials_token(
+                        input.connection_params,
+                        input.api_base,
+                        &input.request.model,
+                    )
+                    .await?
+            }
+            None => None,
+        };
+        return token
+            .map(|secret| ValidatedEnvironment {
+                headers: without_headers(
+                    input.forwarded,
+                    &[
+                        "authorization",
+                        "x-api-key",
+                        "api-key",
+                        "x-goog-api-key",
+                        "ocp-apim-subscription-key",
+                        "x-litellm-api-key",
+                        "host",
+                    ],
+                ),
+                auth: AuthScheme::Credential {
+                    placement: CredentialPlacement::Bearer,
+                    secret,
+                },
+            })
+            .ok_or_else(|| {
+                litellm_auth::Error::MissingApiKey {
+                    provider: "Anthropic OAuth client credentials",
+                    environment_variable: "oauth_client_secret",
+                }
+                .into()
+            });
+    }
     let environment = config.validate_federated_environment(
         input.forwarded,
         input.configured_key,
@@ -623,7 +670,7 @@ fn with_requested_output_format(
     }
 }
 
-fn finalized(
+fn finalize_request(
     config: &dyn BaseMessagesConfig,
     body: MessagesRequest,
     headers: Headers,
@@ -1119,7 +1166,8 @@ mod tests {
             detail.to_string(),
             "claude-test does not support temperature=1. anthropic-version 2026-10-21 removed \
              temperature, top_p and top_k. To drop unsupported params, set \
-             `litellm.drop_params = True`."
+             `litellm.drop_params = True`, or `drop_params: true` under `litellm_settings` in the \
+             proxy config."
         );
     }
 
@@ -1150,19 +1198,19 @@ mod tests {
 
     struct ScriptedIdentity {
         minted: Result<Option<&'static str>, ()>,
-        asked: std::sync::Mutex<Vec<(Option<Value>, Option<String>)>>,
+        requests_seen: std::sync::Mutex<Vec<(Option<Value>, Option<String>)>>,
     }
 
     impl ScriptedIdentity {
         fn new(minted: Result<Option<&'static str>, ()>) -> Self {
             Self {
                 minted,
-                asked: std::sync::Mutex::new(Vec::new()),
+                requests_seen: std::sync::Mutex::new(Vec::new()),
             }
         }
 
-        fn asked(&self) -> Vec<(Option<Value>, Option<String>)> {
-            self.asked.lock().unwrap().clone()
+        fn requests_seen(&self) -> Vec<(Option<Value>, Option<String>)> {
+            self.requests_seen.lock().unwrap().clone()
         }
     }
 
@@ -1173,7 +1221,7 @@ mod tests {
             api_base: Option<&'a str>,
         ) -> futures_util::future::BoxFuture<'a, Result<Option<SecretValue>, litellm_auth::Error>>
         {
-            self.asked.lock().unwrap().push((
+            self.requests_seen.lock().unwrap().push((
                 litellm_params
                     .extra
                     .get("anthropic_federation_rule_id")
@@ -1255,7 +1303,7 @@ mod tests {
         );
         sent.sort_unstable();
         assert_eq!(
-            (sent.as_slice(), identity.asked()),
+            (sent.as_slice(), identity.requests_seen()),
             (
                 expected,
                 vec![(Some(json!("fdrl_1")), Some("https://anthropic.test".into()))]
@@ -1288,7 +1336,7 @@ mod tests {
         assert_eq!(
             (
                 sent_headers(&call, &["authorization", "x-api-key"]),
-                identity.asked()
+                identity.requests_seen()
             ),
             (expected.to_vec(), Vec::new())
         );
@@ -1552,6 +1600,52 @@ mod tests {
         .await
         .unwrap_err();
         assert!(error.is_request(), "{error:?}");
+    }
+
+    #[rstest]
+    #[tokio::test]
+    async fn drop_paths_overlapping_past_the_cap_are_a_request_error(shaping: MessagesShaping) {
+        let depth = 7;
+        let additional_drop_params = (0..1usize << depth)
+            .map(|combo| {
+                let steps: String = (0..depth)
+                    .map(|level| {
+                        if combo >> level & 1 == 1 {
+                            "[*]"
+                        } else {
+                            "[0]"
+                        }
+                    })
+                    .collect();
+                format!("tools[0].input_schema.x{steps}[*].drop")
+            })
+            .collect();
+        let shaping = MessagesShaping {
+            settings: MessagesSettings {
+                additional_drop_params,
+                ..shaping.settings
+            },
+            ..shaping
+        };
+        let nested = (0..depth).fold(json!([{"drop": 1}]), |inner, _| json!([inner]));
+        assert_eq!(
+            wire_body(
+                json!({
+                    "model": "claude-test",
+                    "messages": [{"role": "user", "content": "hi"}],
+                    "max_tokens": 16,
+                    "tools": [{"name": "t", "input_schema": {"type": "object", "x": nested}}]
+                }),
+                shaping,
+            )
+            .await,
+            Err(Error::invalid_request(
+                litellm_llms::ErrorDetail::Expected {
+                    subject: "additional_drop_params",
+                    expected: OverlappingPaths::EXPECTED,
+                }
+            ))
+        );
     }
 
     #[rstest]

@@ -8,7 +8,7 @@ from typing import Final
 
 from litellm.litellm_core_utils.core_helpers import finite_reported_cost
 from litellm.litellm_core_utils.llm_cost_calc.utils import call_context
-from litellm.rust_bridge._native import NativePrices
+from litellm.rust_bridge._rust import RustPrices
 from litellm.types.utils import Usage
 from litellm.utils import get_model_info
 
@@ -53,7 +53,7 @@ def cost_per_token(model: str, usage: Usage, current_time: datetime | None = Non
         except (ValueError, TypeError):
             return default
 
-    quote: Final = NativePrices(model_info, "perplexity").quote(0, call_context(None, None, None, current_time))
+    quote: Final = RustPrices(model_info, "perplexity").quote(0, call_context(None, None, None, current_time))
     input_cost_per_token: Final = quote.input
     output_cost_per_token: Final = quote.output
 

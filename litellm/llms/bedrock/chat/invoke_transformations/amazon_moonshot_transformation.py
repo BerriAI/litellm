@@ -52,6 +52,8 @@ class AmazonMoonshotConfig(AmazonInvokeConfig, MoonshotChatConfig):
     Note: The kimi-k2-thinking model DOES support tool calls, unlike kimi-thinking-preview.
     """
 
+    _named_tool_choice_conflicts_with_thinking: bool = False
+
     def __init__(self, **kwargs):
         AmazonInvokeConfig.__init__(self, **kwargs)
         MoonshotChatConfig.__init__(self, **kwargs)
@@ -244,6 +246,8 @@ class AmazonMoonshotConfig(AmazonInvokeConfig, MoonshotChatConfig):
 
         return model_response
 
-    def get_error_class(self, error_message: str, status_code: int, headers: dict | httpx.Headers) -> BedrockError:
+    def get_error_class(
+        self, error_message: str, status_code: int, headers: dict[str, object] | httpx.Headers
+    ) -> BedrockError:
         """Return the appropriate error class for Bedrock."""
         return BedrockError(status_code=status_code, message=error_message, headers=headers)

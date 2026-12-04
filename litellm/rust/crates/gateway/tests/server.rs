@@ -24,7 +24,7 @@ use wiremock::{
 struct LogSink(mpsc::Sender<Value>);
 
 impl Sink for LogSink {
-    fn enabled(&self, _: &Metadata<'_>) -> bool {
+    fn is_enabled(&self, _: &Metadata<'_>) -> bool {
         true
     }
 
@@ -45,6 +45,7 @@ async fn inference_for(config: &Config) -> Inference {
             litellm_gateway_inference::RouterTiers::default(),
         ),
         &RedisClients::default(),
+        None,
     )
     .await
     .unwrap()
@@ -71,11 +72,24 @@ fn without_stores(inference: Inference) -> AppState {
         inference: inference.gateway,
         redis: RedisClients::default(),
         database: None,
-        keys: None,
+        database_unread: false,
+        auth_store: None,
+        jwt_io: Arc::new(litellm_gateway::JwtIo::new(litellm_http::Client::for_test())),
+        spend_logs: None,
         entitlements: Arc::new(Entitlements::Community),
         environment: Arc::new(litellm_env::ProcessEnvironment),
+        counters: litellm_gateway::parallel_request_limiter::counters(None),
+        variables: Environment::default(),
         gateway_requests: None,
         gateway_requests_flush: None,
+        flushes: litellm_gateway::FlushSupervisor::default(),
+        metrics: litellm_gateway::Metrics::new(
+            &|_: &str| None::<String>,
+            &Environment::default(),
+            &Config::default(),
+        )
+        .unwrap(),
+        mcp_servers: litellm_gateway::McpServers::default(),
     }
 }
 
@@ -293,32 +307,149 @@ fn deployment(name: &str, id: &str, upstream: &MockServer) -> String {
     )
 }
 
-async fn routed(config: &str, model: &str) -> axum::response::Response {
-    let config = Config::from_yaml(config).unwrap();
-    let request = Request::post("/v1/messages")
+fn messages_request(body: &Value) -> Request<Body> {
+    Request::post("/v1/messages")
         .header("authorization", "Bearer gateway-key")
         .header("content-type", "application/json")
-        .body(Body::from(
-            json!({"model": model, "max_tokens": 8, "messages": [{"role": "user", "content": "hi"}]})
-                .to_string(),
-        ))
-        .unwrap();
+        .body(Body::from(body.to_string()))
+        .unwrap()
+}
+
+async fn app(config: &str) -> axum::Router {
+    let config = Config::from_yaml(config).unwrap();
     global(litellm_gateway::router(
         without_stores(inference_for(&config).await),
         &config,
     ))
-    .oneshot(request)
-    .await
-    .unwrap()
 }
+
+async fn routed(config: &str, model: &str) -> axum::response::Response {
+    let body =
+        json!({"model": model, "max_tokens": 8, "messages": [{"role": "user", "content": "hi"}]});
+    app(config)
+        .await
+        .oneshot(messages_request(&body))
+        .await
+        .unwrap()
+}
+
+/// The headers that tell what the router did for a call.
+const ROUTING_HEADERS: [&str; 5] = [
+    "x-litellm-model-id",
+    "x-litellm-model-group",
+    "x-litellm-attempted-retries",
+    "x-litellm-attempted-fallbacks",
+    "x-litellm-max-retries",
+];
 
 fn routing_headers(response: &axum::response::Response) -> Vec<(&str, &str)> {
     response
         .headers()
         .iter()
-        .filter(|(name, _)| name.as_str().starts_with("x-litellm-") && *name != "x-litellm-call-id")
+        .filter(|(name, _)| ROUTING_HEADERS.contains(&name.as_str()))
         .map(|(name, value)| (name.as_str(), value.to_str().unwrap()))
         .collect()
+}
+
+#[rstest]
+#[case::none_sent(vec![], None)]
+#[case::one_sent(vec!["client-call".into()], Some("client-call".into()))]
+#[case::one_too_long_to_keep(vec!["a".repeat(257)], Some("a".repeat(257)))]
+#[case::repeated(vec!["first".into(), "last".into()], Some("last".into()))]
+#[tokio::test]
+async fn a_forwarded_call_id_is_the_last_one_the_client_sent(
+    #[case] sent: Vec<String>,
+    #[case] forwarded: Option<String>,
+) {
+    let upstream = MockServer::start().await;
+    Mock::given(method("POST"))
+        .respond_with(served_message())
+        .expect(1)
+        .mount(&upstream)
+        .await;
+    let config = format!(
+        "model_list:\n{}general_settings:\n  master_key: gateway-key\n  forward_client_headers_to_llm_api: true\n",
+        deployment("primary", "primary-1", &upstream),
+    );
+    let mut request = messages_request(
+        &json!({"model": "primary", "max_tokens": 8, "messages": [{"role": "user", "content": "hi"}]}),
+    );
+    sent.iter().for_each(|call_id| {
+        request
+            .headers_mut()
+            .append("x-litellm-call-id", call_id.parse().unwrap());
+    });
+
+    let response = app(&config).await.oneshot(request).await.unwrap();
+
+    assert_eq!(response.status().as_u16(), 200);
+    let received = &upstream.received_requests().await.unwrap()[0];
+    assert_eq!(
+        received
+            .headers
+            .get_all("x-litellm-call-id")
+            .iter()
+            .map(|value| value.to_str().unwrap().to_owned())
+            .collect::<Vec<_>>(),
+        Vec::from_iter(forwarded)
+    );
+}
+
+#[rstest]
+#[tokio::test]
+async fn a_fallback_sends_the_client_headers_beside_its_own_deployments_key() {
+    let (failing, healthy) = (MockServer::start().await, MockServer::start().await);
+    Mock::given(method("POST"))
+        .respond_with(
+            ResponseTemplate::new(400).set_body_json(json!({"error": {"message": "refused"}})),
+        )
+        .expect(1)
+        .mount(&failing)
+        .await;
+    Mock::given(method("POST"))
+        .respond_with(served_message())
+        .expect(1)
+        .mount(&healthy)
+        .await;
+    let deployment = |name: &str, upstream: &MockServer| {
+        format!(
+            "  - model_name: {name}\n    litellm_params:\n      model: anthropic/claude-unlisted-9\n      api_base: {}\n      api_key: {name}-key\n",
+            upstream.uri()
+        )
+    };
+    let config = format!(
+        "model_list:\n{}{}router_settings:\n  fallbacks:\n    - primary: [backup]\ngeneral_settings:\n  master_key: gateway-key\n  forward_client_headers_to_llm_api: true\n",
+        deployment("primary", &failing),
+        deployment("backup", &healthy),
+    );
+    let mut request = messages_request(
+        &json!({"model": "primary", "max_tokens": 8, "messages": [{"role": "user", "content": "hi"}]}),
+    );
+    request
+        .headers_mut()
+        .insert("x-app", "cli".parse().unwrap());
+
+    let response = app(&config).await.oneshot(request).await.unwrap();
+
+    assert_eq!(response.status().as_u16(), 200);
+    let (failed, served) = (
+        &failing.received_requests().await.unwrap()[0],
+        &healthy.received_requests().await.unwrap()[0],
+    );
+    let keys_and_app = |sent: &wiremock::Request| {
+        ["x-api-key", "x-app"].map(|name| {
+            sent.headers
+                .get(name)
+                .map(|value| value.to_str().unwrap().to_owned())
+        })
+    };
+    assert_eq!(
+        [keys_and_app(failed), keys_and_app(served)],
+        [
+            [Some("primary-key".to_owned()), Some("cli".to_owned())],
+            [Some("backup-key".to_owned()), Some("cli".to_owned())],
+        ]
+    );
 }
 
 #[rstest]
@@ -479,7 +610,7 @@ async fn a_deployments_own_num_retries_retries_its_failed_call() {
 #[tokio::test]
 async fn a_retry_policy_retries_an_overloaded_provider_by_its_error_class(
     #[case] retried_class: &str,
-    #[case] answered: u16,
+    #[case] expected_status: u16,
 ) {
     let (failing, healthy) = (MockServer::start().await, MockServer::start().await);
     Mock::given(method("POST"))
@@ -503,7 +634,7 @@ async fn a_retry_policy_retries_an_overloaded_provider_by_its_error_class(
     )
     .await;
 
-    assert_eq!(response.status().as_u16(), answered);
+    assert_eq!(response.status().as_u16(), expected_status);
 }
 
 #[tokio::test]
@@ -528,6 +659,32 @@ async fn a_call_through_an_alias_reports_the_alias_as_its_model_group() {
             ("x-litellm-model-group", "alias"),
         ]
     );
+}
+
+#[rstest]
+#[tokio::test]
+async fn a_configured_discount_comes_off_a_served_calls_cost() {
+    let upstream = MockServer::start().await;
+    Mock::given(method("POST"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "id": "msg_test", "type": "message", "role": "assistant", "model": "claude-opus-5-5",
+            "content": [{"type": "text", "text": "hi"}], "stop_reason": "end_turn",
+            "usage": {"input_tokens": 1000, "output_tokens": 100}
+        })))
+        .mount(&upstream)
+        .await;
+    let config = format!(
+        "model_list:\n  - model_name: priced\n    litellm_params:\n      model: anthropic/claude-opus-5-5\n      api_base: {}\n      api_key: test-key\nlitellm_settings:\n  cost_discount_config:\n    anthropic: 0.25\ngeneral_settings:\n  master_key: gateway-key\n",
+        upstream.uri(),
+    );
+
+    let response = routed(&config, "priced").await;
+
+    let amount =
+        |name: &str| -> f64 { response.headers()[name].to_str().unwrap().parse().unwrap() };
+    let listed = amount("x-litellm-response-cost-original");
+    assert!(listed > 0.0);
+    assert!((amount("x-litellm-response-cost") - listed * 0.75).abs() < 1e-12);
 }
 
 /// The proxy reads a group's usage by the group an alias names, and still reports the alias as the
@@ -666,10 +823,10 @@ async fn a_deployment_the_gateway_cannot_reach_cools_down_and_its_group_keeps_se
     );
 }
 
-/// router-core checks no setting when it builds, so a strategy the native host does not pick by
+/// router-core checks no setting when it builds, so a strategy the Rust host does not pick by
 /// fails each call that reaches it, where the provider is never asked.
 #[tokio::test]
-async fn a_strategy_the_native_host_does_not_pick_by_fails_the_call() {
+async fn a_strategy_the_rust_host_does_not_pick_by_fails_the_call() {
     let provider = MockServer::start().await;
     let config = Config::from_yaml(&format!(
         "model_list:\n  - model_name: public-model\n    litellm_params:\n      model: anthropic/claude-unlisted-9\n      api_base: {}\n      api_key: test-key\nrouter_settings:\n  routing_strategy: usage-based-routing-v2\ngeneral_settings:\n  master_key: gateway-key\n",
@@ -693,6 +850,95 @@ async fn a_strategy_the_native_host_does_not_pick_by_fails_the_call() {
 
     assert_eq!(response.status().as_u16(), 500);
     assert!(provider.received_requests().await.unwrap().is_empty());
+}
+
+async fn upstream_server() -> MockServer {
+    let upstream = MockServer::start().await;
+    Mock::given(method("POST"))
+        .respond_with(served_message())
+        .mount(&upstream)
+        .await;
+    upstream
+}
+
+async fn reached(upstream: &MockServer) -> bool {
+    !upstream.received_requests().await.unwrap().is_empty()
+}
+
+/// A `claude` group of a deployment with a 100 token window and one of `large_model` with a 1000
+/// token window, with the pre-call checks on.
+fn two_windows(small: &MockServer, large: &MockServer, large_model: &str) -> String {
+    let sized = |id: &str, model: &str, upstream: &MockServer, window: u32| {
+        format!(
+            "  - model_name: claude\n    litellm_params:\n      model: anthropic/{model}\n      api_base: {}\n      api_key: test-key\n    model_info:\n      id: {id}\n      max_input_tokens: {window}\n",
+            upstream.uri()
+        )
+    };
+    format!(
+        "model_list:\n{}{}router_settings:\n  enable_pre_call_checks: true\ngeneral_settings:\n  master_key: gateway-key\n",
+        sized("small", UNLISTED, small, 100),
+        sized("large", large_model, large, 1000),
+    )
+}
+
+const UNLISTED: &str = "in-house-9";
+
+/// One user message of `words` words, a few tokens over `words` as the gateway estimates it.
+fn prompt(words: usize) -> Value {
+    json!({
+        "model": "claude", "max_tokens": 8,
+        "messages": [{"role": "user", "content": "word ".repeat(words)}],
+    })
+}
+
+#[rstest]
+#[case::every_deployment_it_fits(10, (true, true))]
+#[case::only_the_deployments_it_fits(150, (false, true))]
+#[case::a_deployment_its_estimate_overflows_by_less_than_twice_when_none_fits(1500, (false, true))]
+#[tokio::test]
+async fn a_prompt_reaches(#[case] words: usize, #[case] expected: (bool, bool)) {
+    let (small, large) = (upstream_server().await, upstream_server().await);
+    let app = app(&two_windows(&small, &large, UNLISTED)).await;
+
+    for _ in 0..30 {
+        let response = app
+            .clone()
+            .oneshot(messages_request(&prompt(words)))
+            .await
+            .unwrap();
+        assert_eq!(response.status().as_u16(), 200);
+    }
+
+    assert_eq!((reached(&small).await, reached(&large).await), expected);
+}
+
+#[rstest]
+#[case::past_twice_every_window(3000, UNLISTED)]
+#[case::over_a_window_its_own_model_info_caps_below_the_cost_maps(1500, "claude-haiku-5-5")]
+#[tokio::test]
+async fn a_prompt_no_deployment_fits_is_refused_before_any_provider_call(
+    #[case] words: usize,
+    #[case] large_model: &str,
+) {
+    let (small, large) = (upstream_server().await, upstream_server().await);
+    let app = app(&two_windows(&small, &large, large_model)).await;
+
+    let response = app.oneshot(messages_request(&prompt(words))).await.unwrap();
+
+    let status = response.status().as_u16();
+    let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    let error_body: Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(
+        (
+            status,
+            error_body["error"]["type"].as_str(),
+            reached(&small).await,
+            reached(&large).await
+        ),
+        (400, Some("invalid_request_error"), false, false)
+    );
 }
 
 fn streamed(events: &str) -> ResponseTemplate {
@@ -724,8 +970,8 @@ async fn stream_read_to_its_end(app: &axum::Router, model: &str) -> (u16, String
 #[tokio::test]
 async fn a_stream_that_goes_out_with_the_providers_error_counts_against_its_deployment_by_that_error(
     #[case] error: &str,
-    #[case] answered: [u16; 3],
-    #[case] asked: usize,
+    #[case] expected_statuses: [u16; 3],
+    #[case] expected_calls: usize,
 ) {
     let upstream = MockServer::start().await;
     Mock::given(method("POST"))
@@ -751,7 +997,7 @@ async fn a_stream_that_goes_out_with_the_providers_error_counts_against_its_depl
 
     assert_eq!(
         (statuses, upstream.received_requests().await.unwrap().len()),
-        (answered, asked)
+        (expected_statuses, expected_calls)
     );
 }
 
@@ -846,8 +1092,8 @@ async fn streamed_app(
     second_group: &str,
     settings: &str,
 ) -> (axum::Router, MockServer, MockServer) {
-    let answering = [MESSAGE_START, TEXT, MESSAGE_END].concat();
-    streamed_pair(failing, &answering, second_group, settings).await
+    let succeeding = [MESSAGE_START, TEXT, MESSAGE_END].concat();
+    streamed_pair(failing, &succeeding, second_group, settings).await
 }
 
 /// A router whose `primary` group is first served by a deployment that answers a stream with
@@ -1028,7 +1274,7 @@ async fn a_stream_whose_take_over_serves_nothing_answers_the_providers_error(
 
     let response = app.oneshot(stream_of("primary")).await.unwrap();
 
-    let answered = response.status().as_u16();
+    let status_code = response.status().as_u16();
     assert_eq!(
         routing_headers(&response),
         [
@@ -1042,7 +1288,7 @@ async fn a_stream_whose_take_over_serves_nothing_answers_the_providers_error(
         .await
         .unwrap();
     assert_eq!(
-        (answered, serde_json::from_slice::<Value>(&body).unwrap()),
+        (status_code, serde_json::from_slice::<Value>(&body).unwrap()),
         (
             status,
             json!({"type": "error", "error": {"type": error_type, "message": message}})
@@ -1196,7 +1442,7 @@ async fn forwarded_body(deployment_params: &str, client_params: Value) -> Value 
         upstream.uri()
     ))
     .unwrap();
-    let config = litellm_gateway::load_config(&path).await.unwrap();
+    let config = litellm_gateway::load_config(&path).await.unwrap().config;
     let mut body = json!({
         "model": "public-model",
         "max_tokens": 8,
@@ -1245,6 +1491,17 @@ async fn a_deployment_param_from_the_environment_reaches_the_provider_resolved(
     assert_eq!(forwarded.pointer(pointer), Some(&expected));
 }
 
+#[tokio::test]
+async fn a_param_the_model_does_not_support_is_dropped_under_the_global_drop_params() {
+    let forwarded = forwarded_body(
+        "litellm_settings:\n  drop_params: true\n",
+        json!({"speed": "fast"}),
+    )
+    .await;
+
+    assert_eq!(forwarded.get("speed"), None);
+}
+
 #[rstest]
 #[case::listed("      additional_drop_params: [temperature]\n", None)]
 #[case::unlisted("", Some(json!(0.5)))]
@@ -1259,6 +1516,49 @@ async fn a_deployment_additional_drop_param_never_reaches_the_provider(
 }
 
 #[rstest]
+#[tokio::test]
+async fn a_requests_messages_settings_lay_over_the_deployments_and_never_reach_the_provider() {
+    let forwarded = forwarded_body(
+        "      additional_drop_params: [top_k]\n",
+        json!({
+            "temperature": 0.5,
+            "top_k": 5,
+            "drop_params": true,
+            "additional_drop_params": ["temperature"],
+        }),
+    )
+    .await;
+
+    assert_eq!(
+        [
+            "temperature",
+            "top_k",
+            "drop_params",
+            "additional_drop_params"
+        ]
+        .map(|key| forwarded.get(key).cloned()),
+        [None, Some(json!(5)), None, None]
+    );
+}
+
+#[rstest]
+#[case::text_python_reads_as_on("  reasoning_auto_summary: \"false\"\n", Some(json!("summarized")))]
+#[case::off("  reasoning_auto_summary: false\n", None)]
+#[tokio::test]
+async fn litellm_settings_reasoning_auto_summary_asks_for_summarized_thinking(
+    #[case] settings: &str,
+    #[case] expected: Option<Value>,
+) {
+    let forwarded = forwarded_body(
+        &format!("    model_info:\n      supports_reasoning: true\nlitellm_settings:\n{settings}"),
+        json!({"max_tokens": 2048, "thinking": {"type": "enabled", "budget_tokens": 1024}}),
+    )
+    .await;
+
+    assert_eq!(forwarded["thinking"].get("display").cloned(), expected);
+}
+
+#[rstest]
 #[case::fast_mode("supports_speed", "speed", json!("fast"))]
 #[case::adaptive_thinking("supports_adaptive_thinking", "thinking", json!({"type": "adaptive"}))]
 #[tokio::test]
@@ -1269,7 +1569,7 @@ async fn forwards_a_param_the_catalog_says_the_model_supports(
 ) {
     let catalog = Catalog::parse(BUNDLED_REGISTRY).unwrap().value;
     let (model, _) = catalog
-        .served()
+        .served_entries()
         .find(|(name, fields)| {
             !name.contains('/')
                 && fields.get("litellm_provider").and_then(Value::as_str) == Some("anthropic")
@@ -1342,10 +1642,10 @@ async fn behind_the_auth_cache(
     litellm_settings: &str,
     upstream: &MockServer,
 ) -> axum::response::Response {
-    asking_behind_the_auth_cache(cached, litellm_settings, upstream, "claude").await
+    send_behind_the_auth_cache(cached, litellm_settings, upstream, "claude").await
 }
 
-async fn asking_behind_the_auth_cache(
+async fn send_behind_the_auth_cache(
     cached: Option<Value>,
     litellm_settings: &str,
     upstream: &MockServer,
@@ -1450,7 +1750,7 @@ async fn a_key_the_auth_cache_does_not_answer_is_read_from_the_database(
 #[case::a_model_off_its_list("claude-down", 403, 0)]
 #[tokio::test]
 async fn a_virtual_key_with_a_model_list_reaches_only_the_models_it_lists(
-    #[case] asked: &str,
+    #[case] requested_model: &str,
     #[case] status: u16,
     #[case] sent: u64,
 ) {
@@ -1463,18 +1763,18 @@ async fn a_virtual_key_with_a_model_list_reaches_only_the_models_it_lists(
     let mut cached = python_cached_key();
     cached["models"] = json!(["claude"]);
 
-    let response = asking_behind_the_auth_cache(
+    let response = send_behind_the_auth_cache(
         Some(cached),
         "  enable_redis_auth_cache: true\n",
         &upstream,
-        asked,
+        requested_model,
     )
     .await;
 
     assert_eq!(response.status().as_u16(), status);
 }
 
-/// A native answer for `group`, whose deployment `claude-a` carries `limits`, while Python has
+/// A Rust answer for `group`, whose deployment `claude-a` carries `limits`, while Python has
 /// already counted 100 tokens and 5 requests against it this minute and the next, in the
 /// coordination Redis under the router core's `global_router:` counters. Returns the response and
 /// each counter's two minutes as Redis then holds them.
@@ -1554,7 +1854,7 @@ const GROUP_LIMIT_HEADERS: [&str; 4] = [
 #[case::requests_only("      rpm: 10\n", vec![("x-ratelimit-remaining-requests", "4"), ("x-ratelimit-limit-requests", "10")])]
 #[case::unlimited("", vec![])]
 #[tokio::test]
-async fn a_native_answer_tells_its_model_groups_remaining_usage_counted_with_python(
+async fn a_rust_answer_tells_its_model_groups_remaining_usage_counted_with_python(
     #[case] limits: &str,
     #[case] headers: Vec<(&str, &str)>,
 ) {

@@ -1,3 +1,4 @@
+from types import MappingProxyType
 from typing import Final
 
 import pytest
@@ -6,7 +7,13 @@ import litellm
 from litellm.cost_calculator import default_video_cost_calculator
 from litellm.litellm_core_utils.core_helpers import set_provider_response_headers_in_hidden_params
 from litellm.litellm_core_utils.llm_cost_calc.utils import CostCalculatorUtils
-from litellm.llms.fal_ai.cost_calculator import FAL_BILLABLE_UNITS_HEADER, cost_calculator, fal_ai_passthrough_cost
+from litellm.llms.fal_ai.cost_calculator import (
+    FAL_BILLABLE_UNITS_HEADER,
+    cost_calculator,
+    fal_ai_passthrough_bills_from_result,
+    fal_ai_passthrough_cost,
+    fal_ai_passthrough_result_cost,
+)
 from litellm.llms.openai.cost_calculation import video_generation_cost
 from litellm.types.utils import ImageObject, ImageResponse
 
@@ -297,6 +304,20 @@ def test_passthrough_trellis_2_resolution_picks_keyed_tier(resolution):
     )
 
 
+@pytest.mark.parametrize(
+    "model",
+    ["blackforestlabs/flux-3.1/text-to-image", "blackforestlabs/flux-3.1/fast/edit-image"],
+)
+@pytest.mark.parametrize("resolution", ["1k", "2k", "4k"])
+def test_passthrough_lowercase_resolution_picks_uppercase_keyed_tier(model, resolution):
+    entry = litellm.model_cost[f"fal_ai/{model}"]
+    assert entry["output_cost_per_image_4K"] > entry["output_cost_per_image_2K"] > entry["output_cost_per_image_1K"]
+    assert (
+        fal_ai_passthrough_cost(model, {"resolution": resolution})
+        == entry[f"output_cost_per_image_{resolution.upper()}"]
+    )
+
+
 def test_passthrough_trellis_2_without_resolution_falls_back_to_default_rate():
     assert (
         fal_ai_passthrough_cost("fal-ai/trellis-2", {"image_url": "https://a"})
@@ -517,3 +538,59 @@ def test_deployment_unit_price_replaces_the_catalog_unit_price(
 def test_passthrough_does_not_price_a_submission_billed_by_reported_units(model: str, body: dict[str, object]) -> None:
     assert litellm.model_cost[f"fal_ai/{model}"]["output_cost_per_image"] > 0
     assert fal_ai_passthrough_cost(model, body) is None
+
+
+_UNIT_ROW: Final = MappingProxyType(
+    {"litellm_provider": "fal_ai", "mode": "image_generation", "output_cost_per_billable_unit": 0.03}
+)
+_FLAT_ROW: Final = MappingProxyType(
+    {"litellm_provider": "fal_ai", "mode": "image_generation", "output_cost_per_image": 0.4}
+)
+
+
+@pytest.mark.parametrize(
+    ("headers", "expected"),
+    [
+        ({FAL_BILLABLE_UNITS_HEADER: "20"}, 20 * 0.03),
+        ({FAL_BILLABLE_UNITS_HEADER: "1.5"}, 1.5 * 0.03),
+        ({FAL_BILLABLE_UNITS_HEADER: "0"}, 0.0),
+        ({}, None),
+        ({FAL_BILLABLE_UNITS_HEADER: "many"}, None),
+        ({FAL_BILLABLE_UNITS_HEADER: "-2"}, None),
+        ({FAL_BILLABLE_UNITS_HEADER: "nan"}, None),
+    ],
+)
+@pytest.mark.parametrize("result_path", ["synthetic/unit-app", "synthetic/unit-app/text-to-3d"])
+def test_passthrough_result_cost_is_reported_units_times_the_unit_rate(
+    monkeypatch: pytest.MonkeyPatch, result_path: str, headers: dict[str, str], expected: float | None
+) -> None:
+    monkeypatch.setitem(litellm.model_cost, "fal_ai/synthetic/unit-app/text-to-3d", dict(_UNIT_ROW))
+    monkeypatch.setitem(litellm.model_cost, "fal_ai/synthetic/unit-app/image-to-3d", dict(_UNIT_ROW))
+    assert fal_ai_passthrough_bills_from_result("synthetic/unit-app/text-to-3d") is True
+    assert fal_ai_passthrough_result_cost(result_path, headers) == (
+        None if expected is None else pytest.approx(expected)
+    )
+
+
+@pytest.mark.parametrize(
+    "sibling",
+    [dict(_FLAT_ROW), {**_UNIT_ROW, "output_cost_per_billable_unit": 0.05}],
+    ids=["sibling-priced-at-submit", "sibling-with-another-unit-rate"],
+)
+def test_passthrough_does_not_bill_from_the_result_when_the_app_has_no_single_unit_rate(
+    monkeypatch: pytest.MonkeyPatch, sibling: dict[str, object]
+) -> None:
+    monkeypatch.setitem(litellm.model_cost, "fal_ai/synthetic/mixed-app/text-to-3d", dict(_UNIT_ROW))
+    monkeypatch.setitem(litellm.model_cost, "fal_ai/synthetic/mixed-app/other", sibling)
+    assert fal_ai_passthrough_bills_from_result("synthetic/mixed-app/text-to-3d") is False
+    assert fal_ai_passthrough_result_cost("synthetic/mixed-app", {FAL_BILLABLE_UNITS_HEADER: "20"}) is None
+
+
+def test_passthrough_result_cost_ignores_units_for_a_model_without_a_unit_rate(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setitem(litellm.model_cost, "fal_ai/synthetic/flat-priced-3d", dict(_FLAT_ROW))
+    assert fal_ai_passthrough_bills_from_result("synthetic/flat-priced-3d") is False
+    assert fal_ai_passthrough_bills_from_result("synthetic/not-in-the-cost-map") is False
+    assert fal_ai_passthrough_result_cost("synthetic/flat-priced-3d", {FAL_BILLABLE_UNITS_HEADER: "20"}) is None
+    assert fal_ai_passthrough_result_cost("synthetic/not-in-the-cost-map", {FAL_BILLABLE_UNITS_HEADER: "20"}) is None

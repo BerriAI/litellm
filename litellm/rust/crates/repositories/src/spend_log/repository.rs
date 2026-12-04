@@ -57,7 +57,7 @@ impl SpendLogRepository {
     }
 
     /// The total spend `owner_id` logged at or after `since`, zero when it logged none.
-    pub async fn window_spend(
+    pub async fn find_window_spend(
         &self,
         owner: SpendLogOwner,
         owner_id: &str,
@@ -66,7 +66,7 @@ impl SpendLogRepository {
         let since = since.naive_utc();
         self.database
             .run(WINDOW_SPEND, || async {
-                let mut session = self.database.session(Side::Read).await?;
+                let mut session = self.database.open_session(Side::Read).await?;
                 queries::window_spend(session.executor(), owner, owner_id, since).await
             })
             .await
@@ -101,7 +101,7 @@ impl SpendLogRepository {
             .iter()
             .filter(|write| write.delivery.is_some())
             .collect();
-        let mut session = self.database.session(Side::Writer).await?;
+        let mut session = self.database.open_session(Side::Writer).await?;
         let logged = if logs.is_empty() {
             0
         } else {

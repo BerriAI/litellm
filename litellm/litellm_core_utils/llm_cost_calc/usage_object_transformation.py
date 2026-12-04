@@ -1,6 +1,6 @@
 from collections.abc import Mapping, Sequence
 from types import MappingProxyType
-from typing import Any, Final, Protocol
+from typing import Final, Protocol
 
 from litellm.litellm_core_utils.core_helpers import as_str_mapping, iter_items, require_attributes
 from litellm.types.utils import (
@@ -15,7 +15,7 @@ from litellm.types.utils import (
 class TranscriptionUsageObjectTransformation:
     @staticmethod
     def is_transcription_usage_object(
-        usage_object: Any,
+        usage_object: object,
     ) -> bool:
         return isinstance(usage_object, TranscriptionUsageDurationObject) or isinstance(
             usage_object, TranscriptionUsageTokensObject
