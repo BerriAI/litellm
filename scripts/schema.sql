@@ -572,6 +572,9 @@ CREATE TABLE search_tools (
   id uuid PRIMARY KEY, owner_org uuid REFERENCES organizations (id), name text NOT NULL CHECK (name <> ''),
   provider text NOT NULL CHECK (provider <> ''), credential_id uuid REFERENCES credentials (id),
   params jsonb NOT NULL DEFAULT '{}', info jsonb NOT NULL DEFAULT '{}',
+  -- Ordered names of tools of the same owner tried after a failure proven unbilled; never itself, no
+  -- cycle, at most [search] max_fallbacks (checked on write, user ruling 2026-12-04).
+  fallbacks text[] NOT NULL DEFAULT '{}' CHECK (NOT (name = ANY (fallbacks))),
   created_at timestamptz NOT NULL DEFAULT now(), updated_at timestamptz NOT NULL DEFAULT now(),
   version bigint NOT NULL DEFAULT 1 CHECK (version >= 1), deleted_at timestamptz
 );

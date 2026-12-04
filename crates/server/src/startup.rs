@@ -1265,6 +1265,7 @@ async fn start(
         snapshot: &snapshot,
         prompt_limits: cfg.prompts.engine_limits(),
         search_providers: search_providers.clone(),
+        search_max_fallbacks: cfg.search.max_fallbacks(),
         providers: probe_providers,
         provider_credentials: probe_credentials,
         team_sealer: Arc::clone(&agents_sealer),
@@ -1334,6 +1335,7 @@ async fn start(
             &inference.services,
             &inference.edge,
             search_providers,
+            cfg.search.max_fallbacks(),
         )
         .merge(plane.routes)
         .merge(p9_wiring::trace_routes(

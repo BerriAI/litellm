@@ -26,15 +26,18 @@ use litellm_domain::authz::{Caller, Role, RoleGrant, RoleScope, Subject};
 use litellm_domain::ids::RequestId;
 use litellm_domain::money::Quantity;
 use litellm_domain::platform::search::SearchToolAllowance;
+use litellm_domain::router::UpstreamErrorClass;
 use litellm_domain::usage::detail::UsageDetail;
 use litellm_domain::usage::{ServiceUnit, Usage};
 use litellm_infra_postgres::search_tools::PgSearchToolRepo;
 use litellm_ports::billing::SettleItem;
 use litellm_ports::config::DeploymentRow;
-use litellm_ports::provider::{FamilyPorts, ProviderPorts, ProviderRegistry, ResolvedCredentials};
+use litellm_ports::provider::{
+    FamilyPorts, ProviderPorts, ProviderRegistry, ResolvedCredentials, UpstreamError,
+};
 use litellm_ports::tenancy::Actor;
 use litellm_protocol::search;
-use litellm_test_suite::stubs::{StubBound, StubCountingSearch, StubSearch};
+use litellm_test_suite::stubs::{StubBound, StubCountingSearch, StubFailingSearch, StubSearch};
 use rust_decimal::Decimal;
 use serde_json::{Map, Value, json};
 use tokio_util::sync::CancellationToken;
@@ -108,19 +111,33 @@ struct World {
 }
 
 async fn world(case: &str, reported_queries: Option<u64>) -> World {
+    world_with(case, reported_queries, Vec::new()).await
+}
+
+/// The world with `extra` adapter entries besides the priced and the unpriced stand-ins.
+async fn world_with(
+    case: &str,
+    reported_queries: Option<u64>,
+    extra: Vec<(&'static str, ProviderPorts)>,
+) -> World {
     let mut rig = Rig::open(case, Setup::default()).await;
     rig.publish().await;
     let services = rig.services();
+    let mut ports = vec![
+        provider(PRICED, reported_queries),
+        provider(UNPRICED, reported_queries),
+    ];
+    let mut names = BTreeSet::from([PRICED.to_owned(), UNPRICED.to_owned()]);
+    for (id, port) in extra {
+        names.insert(id.to_owned());
+        ports.push(port);
+    }
     let tools = Arc::new(SearchToolService::new(
         PgSearchToolRepo::new(rig.pools()),
         UlidGen,
-        BTreeSet::from([PRICED.to_owned(), UNPRICED.to_owned()]),
+        names,
     ));
-    let registry = ProviderRegistry::new([
-        provider(PRICED, reported_queries),
-        provider(UNPRICED, reported_queries),
-    ])
-    .unwrap();
+    let registry = ProviderRegistry::new(ports).unwrap();
     let caller = SearchCaller::new(SearchCallParts {
         tools: Arc::clone(&tools),
         providers: Arc::new(registry),
@@ -161,6 +178,10 @@ async fn world(case: &str, reported_queries: Option<u64>) -> World {
 
 impl World {
     async fn tool(&self, name: &str, provider: &str) {
+        self.tool_with(name, provider, &[]).await;
+    }
+
+    async fn tool_with(&self, name: &str, provider: &str, fallbacks: &[&str]) {
         let created = self
             .tools
             .create(
@@ -175,6 +196,7 @@ impl World {
                         Value::String("https://search.example.com".to_owned()),
                     )]),
                     info: Map::new(),
+                    fallbacks: fallbacks.iter().map(|name| (*name).to_owned()).collect(),
                 },
             )
             .await;
@@ -588,6 +610,7 @@ async fn a_viewer_who_can_read_a_tool_cannot_check_it() {
                         Value::String("https://search.example.com".to_owned()),
                     )]),
                     info: Map::new(),
+                    fallbacks: Vec::new(),
                 },
             )
             .await
@@ -613,6 +636,7 @@ async fn an_org_private_tool_that_falls_back_to_an_internal_default_base_fails_t
                 credential: None,
                 params: Map::new(),
                 info: Map::new(),
+                fallbacks: Vec::new(),
             },
         )
         .await
@@ -663,5 +687,197 @@ async fn a_provider_margin_prices_the_search_bound_and_settlement() {
         "the bound carries the margin"
     );
     assert!(items[1].cost.total.amount() <= bounds[1]);
+    w.rig.close().await;
+}
+
+/// A catalog-priced provider (0.005 per query) whose every search fails with `error`.
+const FAILING: &str = "perplexity";
+
+fn failing(error: UpstreamError, proven_zero: &[u16]) -> (Arc<StubFailingSearch>, ProviderPorts) {
+    let port = Arc::new(StubFailingSearch {
+        id: FAILING,
+        error,
+        proven_zero: proven_zero.iter().copied().collect(),
+        calls: std::sync::atomic::AtomicUsize::new(0),
+    });
+    let ports = ProviderPorts {
+        chat: None,
+        messages: None,
+        responses: None,
+        completions: None,
+        embeddings: None,
+        count_tokens: None,
+        models: None,
+        families: FamilyPorts {
+            search: Some(Arc::clone(&port) as Arc<dyn litellm_ports::search::SearchProvider>),
+            ..FamilyPorts::default()
+        },
+        bound: Arc::new(StubBound { id: FAILING }),
+    };
+    (port, ports)
+}
+
+fn upstream(class: UpstreamErrorClass, status: Option<u16>, sent: bool) -> UpstreamError {
+    UpstreamError {
+        class,
+        status,
+        provider_code: None,
+        retry_after: None,
+        sent,
+    }
+}
+
+/// A world whose tool `flaky` always fails as `error` says and falls back to `fallbacks`.
+async fn falling_back(
+    case: &str,
+    error: UpstreamError,
+    proven_zero: &[u16],
+) -> (World, Arc<StubFailingSearch>) {
+    let (port, ports) = failing(error, proven_zero);
+    let w = world_with(case, Some(2), vec![(FAILING, ports)]).await;
+    (w, port)
+}
+
+fn tool_of(item: &SettleItem) -> litellm_domain::resource::TargetRef {
+    let UsageDetail::Service { target, .. } = &item.usage_detail else {
+        panic!("a search settles as a service usage");
+    };
+    *target
+}
+
+#[tokio::test]
+async fn an_unsent_failure_switches_to_the_fallback_and_each_tool_settles_on_its_own() {
+    let (w, port) = falling_back(
+        "search_fallback_unsent",
+        upstream(UpstreamErrorClass::Connection, None, false),
+        &[],
+    )
+    .await;
+    w.tool("web", PRICED).await;
+    w.tool_with("flaky", FAILING, &["web"]).await;
+    let reply = w
+        .search(Some("flaky"), json!({"query": ["a", "b"]}), &w.principal)
+        .await
+        .unwrap();
+    assert!(reply.ratelimit.is_some());
+    assert_eq!(port.calls.load(Ordering::SeqCst), 1);
+    let items = w.settled();
+    assert_eq!(items.len(), 2, "one settlement per tool");
+    assert_eq!(items[0].cost.total.amount(), Decimal::ZERO, "the unsent attempt is free");
+    assert_eq!(queries_of(&items[1]), Quantity::from_u64(2));
+    assert_eq!(items[1].cost.total.amount(), dec("0.016"), "the fallback bills at its own price");
+    assert_ne!(tool_of(&items[0]), tool_of(&items[1]));
+    let operations = sqlx::query_scalar!(r#"SELECT count(*) AS "n!" FROM billing_operations"#)
+        .fetch_one(w.rig.pg())
+        .await
+        .unwrap();
+    assert_eq!(operations, 2, "each tool is admitted separately");
+    w.rig.close().await;
+}
+
+#[tokio::test]
+async fn a_status_the_provider_declares_unbilled_switches_to_the_fallback() {
+    let (w, port) = falling_back(
+        "search_fallback_proven_zero",
+        upstream(UpstreamErrorClass::Overloaded, Some(529), true),
+        &[529],
+    )
+    .await;
+    w.tool("web", PRICED).await;
+    w.tool_with("flaky", FAILING, &["web"]).await;
+    w.search(Some("flaky"), json!({"query": ["a", "b"]}), &w.principal)
+        .await
+        .unwrap();
+    assert_eq!(port.calls.load(Ordering::SeqCst), 1);
+    assert_eq!(w.settled().len(), 2);
+    w.rig.close().await;
+}
+
+#[tokio::test]
+async fn a_failure_that_may_have_been_billed_ends_the_search_without_trying_a_fallback() {
+    let (w, port) = falling_back(
+        "search_fallback_billed",
+        upstream(UpstreamErrorClass::Server, Some(500), true),
+        &[529],
+    )
+    .await;
+    w.tool("web", PRICED).await;
+    w.tool_with("flaky", FAILING, &["web"]).await;
+    let refused = w
+        .search(Some("flaky"), json!({"query": ["a", "b"]}), &w.principal)
+        .await
+        .unwrap_err();
+    assert!(matches!(refused, AppError::Upstream(_)), "{refused:?}");
+    assert_eq!(port.calls.load(Ordering::SeqCst), 1);
+    assert_eq!(w.settled().len(), 1, "the fallback was never admitted");
+    w.rig.close().await;
+}
+
+#[tokio::test]
+async fn a_fallback_the_caller_may_not_use_or_that_is_gone_is_skipped_like_a_missing_tool() {
+    let (w, port) = falling_back(
+        "search_fallback_skipped",
+        upstream(UpstreamErrorClass::Connection, None, false),
+        &[],
+    )
+    .await;
+    w.tool("hidden", PRICED).await;
+    w.tool("gone", PRICED).await;
+    w.tool("web", PRICED).await;
+    w.tool_with("flaky", FAILING, &["hidden", "gone", "web"]).await;
+    let gone = tool_id(&w, "gone").await;
+    w.tools.delete(&w.org_admin, gone).await.unwrap();
+    let mut narrowed = (*w.principal).clone();
+    narrowed.search_tools = SearchToolAllowance::from_layers(
+        [vec!["flaky".to_owned(), "gone".to_owned(), "web".to_owned()]],
+        false,
+    );
+    w.search(Some("flaky"), json!({"query": ["a", "b"]}), &narrowed)
+        .await
+        .unwrap();
+    assert_eq!(port.calls.load(Ordering::SeqCst), 1);
+    let items = w.settled();
+    assert_eq!(items.len(), 2, "only the usable fallback was admitted");
+    assert_eq!(
+        tool_of(&items[1]),
+        litellm_domain::resource::TargetRef::SearchTool(tool_id(&w, "web").await)
+    );
+
+    let mut only_flaky = (*w.principal).clone();
+    only_flaky.search_tools = SearchToolAllowance::from_layers([vec!["flaky".to_owned()]], false);
+    let refused = w
+        .search(Some("flaky"), json!({"query": "a"}), &only_flaky)
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(refused, AppError::Upstream(_)),
+        "with no usable fallback the caller gets the tool's own failure: {refused:?}"
+    );
+    w.rig.close().await;
+}
+
+#[tokio::test]
+async fn an_unpriced_fallback_is_refused_at_admission_and_never_called() {
+    let (w, port) = falling_back(
+        "search_fallback_unpriced",
+        upstream(UpstreamErrorClass::Connection, None, false),
+        &[],
+    )
+    .await;
+    w.tool("cheap", UNPRICED).await;
+    w.tool_with("flaky", FAILING, &["cheap"]).await;
+    let refused = w
+        .search(Some("flaky"), json!({"query": "a"}), &w.principal)
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(
+            refused,
+            AppError::Admission(AdmissionFailure::Unboundable(ref why)) if why.reason == "price_missing"
+        ),
+        "{refused:?}"
+    );
+    assert_eq!(port.calls.load(Ordering::SeqCst), 1);
+    assert_eq!(w.settled().len(), 1, "only the failed primary settled");
     w.rig.close().await;
 }

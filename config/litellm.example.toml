@@ -766,6 +766,12 @@ retrieval_timeout = "10m"
 # seconds).
 # shadow_eval_call_timeout = "60s"
 
+[search]
+# The most fallbacks one search tool may list (0 to 10). A fallback is another tool of the same
+# owner, tried in order only after a failure the provider provably did not bill; each one is
+# admitted and billed on its own. A tool write that lists more is refused.
+max_fallbacks = 3
+
 # Facts about this deployment that the console shows (`GET /admin/v1/system/egress-ips`).
 [system]
 # The addresses outbound traffic leaves from, for customers who allow-list them.

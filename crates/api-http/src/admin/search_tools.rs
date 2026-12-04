@@ -70,6 +70,11 @@ impl From<SearchToolError> for AdminError {
                 "invalid_params",
                 &reason.to_string(),
             ),
+            SearchToolError::InvalidFallbacks(reason) => AdminError::new(
+                StatusCode::BAD_REQUEST,
+                "invalid_fallbacks",
+                &reason.to_string(),
+            ),
             SearchToolError::CredentialNotUsable => AdminError::new(
                 StatusCode::BAD_REQUEST,
                 "credential_not_usable",
@@ -95,6 +100,7 @@ fn tool_json(tool: &StoredSearchTool) -> Value {
         credential_id: tool.credential.map(|credential| credential.to_string()),
         params: Value::Object(tool.params.clone()),
         info: Value::Object(tool.info.clone()),
+        fallbacks: tool.fallbacks.clone(),
         created_at: tool.created_at.to_string(),
         updated_at: tool.updated_at.to_string(),
         version: tool.version,
@@ -119,6 +125,9 @@ pub(crate) struct CreateBody {
     #[serde(default)]
     #[schema(value_type = Object)]
     info: Map<String, Value>,
+    /// Names of tools of the same owner tried in order after a failure proven unbilled.
+    #[serde(default)]
+    fallbacks: Vec<String>,
 }
 
 #[derive(Deserialize, utoipa::ToSchema)]
@@ -135,6 +144,9 @@ pub(crate) struct PutBody {
     #[serde(default)]
     #[schema(value_type = Object)]
     info: Map<String, Value>,
+    /// The whole fallback list; left out, the tool has none.
+    #[serde(default)]
+    fallbacks: Vec<String>,
 }
 
 async fn list<Au: AdminAuthority, S: SearchToolFlows>(
@@ -173,6 +185,7 @@ async fn create_tool<Au: AdminAuthority, S: SearchToolFlows>(
                 credential: body.credential_id,
                 params: body.params,
                 info: body.info,
+                fallbacks: body.fallbacks,
             },
         )
         .await?;
@@ -210,6 +223,7 @@ async fn put<Au: AdminAuthority, S: SearchToolFlows>(
                 credential: body.credential_id,
                 params: body.params,
                 info: body.info,
+                fallbacks: body.fallbacks,
             },
         )
         .await?;
@@ -531,6 +545,7 @@ pub struct SearchToolView {
     pub params: Value,
     #[schema(value_type = Object)]
     pub info: Value,
+    pub fallbacks: Vec<String>,
     pub created_at: String,
     pub updated_at: String,
     pub version: u64,
