@@ -4192,7 +4192,7 @@ provider 创建出的派生资源（batch output file、video content、fine-tun
 - 私有 deployment 缺凭证绝不回退到宿主身份。客户端文档 URL（OCR）只经 public-only 的 `UrlPolicy`，不含配置的内部网络。入站路由先合并 health 再合并推理路由，否则 health 的默认 fallback 会取代 passthrough 拦截。
 
 **指标（§8.9）**
-- 只落地 `litellm_async_job_poll_total{kind,outcome}`，封闭集合，未知值折为 `other`。`endpoint_family`、`shape`、`state` 三个标签的序列在 P8 有生产者之前没有来源。
+- 只落地 `litellm_async_job_poll_total{kind,outcome}`，封闭集合，未知值折为 `other`。`endpoint_family`、`shape`、`state` 三个标签的序列在 P8 有生产者之前没有来源。 **[DESIGN-GAP 2026-12-04]** 核查结论：Python 参考（`a713ed6bab:litellm/integrations/prometheus.py`）没有任何指标带 `endpoint_family` 或 `shape` 标签，§8.9 目录也没有指明它们属于哪个指标，设计没有给出这两个标签的来源，因此**不实现**（不发明指标）；`state` 已有生产者：`litellm_billing_operations{state}`（`infra-telemetry/src/ledger_sources.rs`）与 `litellm_sandbox_instances{state}`（`app/src/mcp/sandbox_instances.rs`），都是封闭集合。需要用户给出这两个标签属于哪个指标与取值集合后才能落地。
 
 **附录 A.2 状态**
 - 本阶段有 test_suite 用例 id 且不依赖真实上游字节的行改为"已验收"：`/utils/model_info`、`/utils/supported_openai_params`、`/utils/token_counter`。`/utils/transform_request` 保持"实现中"（只预览 chat 请求，`transform_debug` 能力未实现；2026-12-02 已补：需 `transform_debug` 能力，缺则以 `control parameter transform_request requires capability transform_debug` 拒绝，预览含桥接后的请求体与有损、丢弃字段，仍不含 URL 与凭证，因为预览只由请求与目录构造，不读 deployment 的 URL 与头；设计 A.4.1 另写的"选中的 deployment"字段不输出，原因同上）。依赖录制或 live 的行（Responses、Realtime、Files、Batches、Fine-tuning、Videos、Vector stores、Assistants 族、Containers、Evals、Skills、Gemini 原生、Passthrough 各行）保持"实现中"，欠账见 `docs/superpowers/live-acceptance-register.md`。旧 `native_background_mode` 由 §8.18.4.1 取代。
