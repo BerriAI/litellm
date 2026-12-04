@@ -183,7 +183,8 @@ async def test_a_litellm_model_with_no_deployment_the_caller_may_use_is_denied()
 
 
 @pytest.mark.asyncio
-async def test_a_litellm_model_named_in_the_url_is_served_as_its_one_public_name() -> None:
+@pytest.mark.parametrize("also_in_body", (False, True))
+async def test_a_litellm_model_named_in_the_url_is_served_as_its_one_public_name(also_in_body: bool) -> None:
     token: Final = UserAPIKeyAuth(api_key="hashed", models=["group-a"])
     deployed: Final = "shared-deployment"
     router: Final = _router(
@@ -192,7 +193,9 @@ async def test_a_litellm_model_named_in_the_url_is_served_as_its_one_public_name
     )
     route: Final = f"/openai/deployments/{deployed}/chat/completions"
 
-    request, body = await _resolve(token, None, router, route=route, path_params={"model": deployed})
+    request, body = await _resolve(
+        token, deployed if also_in_body else None, router, route=route, path_params={"model": deployed}
+    )
 
     assert (body["model"], request.path_params["model"]) == ("name-a", "name-a")
     assert request_deployment_selector(request) == DeploymentSelector(litellm_model=deployed, public_names=("name-a",))

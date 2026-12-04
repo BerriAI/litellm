@@ -3506,9 +3506,7 @@ async def resolve_deployment_selector(
     if len(public_names) != 1:
         record_deployment_selector(request, DeploymentSelector(litellm_model=requested, public_names=public_names))
         return
-    path_param: Final = (
-        None if request_data.get("model") == requested else _path_param_naming(request, route, requested)
-    )
+    path_param: Final = _path_param_naming(request, route, requested)
     if request_data.get("model") != requested and path_param is None:
         raise public_model_name_required(requested)
     if request_dispatched_to_provider_pass_through(request) or not await can_rewrite_request_model(request):
