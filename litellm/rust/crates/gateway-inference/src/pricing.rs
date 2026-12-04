@@ -25,12 +25,15 @@
 //! The route's side is described in full in `inference-messages/AGENTS.md` (Pricing) and
 //! `host/AGENTS.md` (`ExecutionFacts` and `Cost`).
 
+use std::borrow::Cow;
 use std::collections::HashSet;
 use std::sync::{Arc, LazyLock};
 
 use arc_swap::{ArcSwap, ArcSwapOption};
 use litellm_auth::VertexParams;
+use litellm_core_utils::get_llm_provider_logic::get_custom_llm_provider;
 use litellm_cost::adjust::CostConfig;
+use litellm_cost::candidates::{CandidateTable, ModelInfoLookup};
 use litellm_cost::receipt::Receipt;
 use litellm_inference::Error as InferenceError;
 use litellm_inference_messages::{OutputCount, PricedCall, Pricing, PricingIdentity, price_call};
@@ -123,13 +126,76 @@ fn context(catalog: &Catalog, config: Arc<CostConfig>) -> PricingContext {
 impl Pricing for CostMapPricing {
     fn price(&self, call: &PricedCall) -> Option<Receipt> {
         let read = self.read();
-        let lookup = CostLookup::new(read.cost_map.catalog(), &read.context);
-        price_call(&lookup, call, jiff::Timestamp::now())
+        let catalog = read.cost_map.catalog();
+        let lookup = CostLookup::new(catalog, &read.context);
+        let call = under_its_base_model(call, catalog, &lookup);
+        price_call(&lookup, &call, jiff::Timestamp::now())
     }
 
     fn output_count(&self) -> Option<&dyn OutputCount> {
         Some(self)
     }
+}
+
+/// `call` as Python's `completion_cost` prices it under its deployment's `base_model`, decided here
+/// because litellm-cost's walk leaves every `base_model` the call's provider has no priced row for
+/// to Python, and the gateway has no Python to price it. One the call's provider prices is kept. One
+/// only its own provider prices is billed under that provider, as `_base_model_pricing_provider`
+/// picks it. One no row prices is ignored, so the call is priced as its deployment naming none is.
+fn under_its_base_model<'a>(
+    call: &'a PricedCall,
+    catalog: &Catalog,
+    table: &impl CandidateTable,
+) -> Cow<'a, PricedCall> {
+    let Some(base_model) = call.identity.base_model.as_deref() else {
+        return Cow::Borrowed(call);
+    };
+    if priced_key(table, base_model, &call.provider).is_some() {
+        return Cow::Borrowed(call);
+    }
+    Cow::Owned(match own_provider(catalog, table, base_model) {
+        Some(provider) => PricedCall {
+            provider,
+            ..call.clone()
+        },
+        None => PricedCall {
+            identity: PricingIdentity {
+                base_model: None,
+                ..call.identity.clone()
+            },
+            ..call.clone()
+        },
+    })
+}
+
+/// The key of the row that prices `model` under `provider`, as `_declares_rates` reads
+/// `_cost_map_model_info(model, provider)`.
+fn priced_key(table: &impl CandidateTable, model: &str, provider: &str) -> Option<String> {
+    match table.lookup(model, provider) {
+        ModelInfoLookup::Row(key) => table.prices_anything(&key).then_some(key),
+        ModelInfoLookup::Rule { .. } | ModelInfoLookup::Missing => None,
+    }
+}
+
+/// The `litellm_provider` of the row that prices `base_model` by itself, as
+/// `_cost_map_model_info(base_model, None)` finds it: under the provider its name starts with, or
+/// under its own name.
+fn own_provider(
+    catalog: &Catalog,
+    table: &impl CandidateTable,
+    base_model: &str,
+) -> Option<String> {
+    let key = match get_custom_llm_provider(base_model, None) {
+        Some(named) if table.is_provider(named.custom_llm_provider) => {
+            priced_key(table, named.model, named.custom_llm_provider)?
+        }
+        _ => Some(base_model.to_owned()).filter(|key| table.prices_anything(key))?,
+    };
+    catalog
+        .get(&key)?
+        .get("litellm_provider")?
+        .as_str()
+        .map(str::to_owned)
 }
 
 /// Python's bundled Hugging Face tokenizer for Anthropic models, `litellm_core_utils/tokenizers`.
@@ -381,6 +447,77 @@ mod tests {
         let receipt = pricing.price(&call("claude-opus-5-5")).unwrap();
 
         assert!((receipt.total - listed).abs() < 1e-12);
+    }
+
+    /// A deployment's `base_model` prices its call as Python's `completion_cost` prices it. The call
+    /// counts 1000 input and 100 output tokens.
+    #[rstest]
+    #[case::one_the_calls_provider_prices(
+        "anthropic",
+        "claude-served-9",
+        "claude-own-9",
+        Some(4.0)
+    )]
+    #[case::one_no_row_prices_is_ignored(
+        "anthropic",
+        "claude-served-9",
+        "claude-unlisted-9",
+        Some(2.0)
+    )]
+    #[case::one_only_its_own_provider_prices(
+        "bedrock",
+        "anthropic.claude-served-9",
+        "claude-own-9",
+        Some(4.0)
+    )]
+    #[case::one_named_under_its_own_provider(
+        "bedrock",
+        "anthropic.claude-served-9",
+        "anthropic/claude-own-9",
+        Some(4.0)
+    )]
+    #[case::one_only_a_provider_the_route_does_not_price_has(
+        "anthropic",
+        "claude-served-9",
+        "gpt-other-9",
+        None
+    )]
+    fn a_call_is_priced_under_its_deployments_base_model(
+        #[case] provider: &str,
+        #[case] model: &str,
+        #[case] base_model: &str,
+        #[case] total: Option<f64>,
+    ) {
+        let row = |provider: &str, input: f64| json!({"litellm_provider": provider, "mode": "chat", "input_cost_per_token": input, "output_cost_per_token": input * 10.0});
+        let cost_map = CostMap::read(
+            json!({
+                "claude-served-9": row("anthropic", 0.001),
+                "claude-own-9": row("anthropic", 0.002),
+                "anthropic.claude-served-9": row("bedrock", 0.003),
+                "gpt-other-9": row("openai", 0.004),
+            })
+            .to_string()
+            .as_bytes(),
+            None,
+            IntegrityLimits::UNCHECKED,
+        )
+        .unwrap();
+        let pricing = CostMapPricing::new(
+            Arc::new(ArcSwap::from_pointee(cost_map)),
+            CostConfig::default(),
+        );
+
+        let receipt = pricing.price(&PricedCall {
+            provider: provider.to_owned(),
+            identity: PricingIdentity {
+                base_model: Some(base_model.to_owned()),
+                ..call(model).identity
+            },
+            ..call(model)
+        });
+
+        let priced = receipt.map(|receipt| (receipt.total * 1e9).round() / 1e9);
+        assert_eq!(priced, total);
     }
 
     fn mantle_call(model: &str, region: &str, usage: TokenUsage) -> PricedCall {

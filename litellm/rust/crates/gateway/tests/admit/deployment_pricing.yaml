@@ -1,10 +1,10 @@
 # How a deployment says what its calls cost. One that names another model's prices with `base_model`,
-# in `litellm_params` or `model_info`, is priced natively from that model's cost map row. The native
-# route leaves a call unpriced when its provider has no priced row for the `base_model`, so a caller
-# with a budget goes to Python for it. Python bills one only another provider prices under that
-# provider, and one no row prices at the deployment's own model. A deployment with prices of its own
-# goes to Python, since the native app builds no cost map row under its id, and so does a group that
-# falls back to one.
+# in `litellm_params` or `model_info`, is priced natively as Python prices it: from that model's row
+# under the deployment's provider, else from the row only its own provider prices, and one no row
+# prices is ignored. A `base_model` only a provider the native route does not price has a row for
+# leaves the call unpriced, so a caller with a budget goes to Python for it. A deployment with prices
+# of its own goes to Python, since the native app builds no cost map row under its id, and so does a
+# group that falls back to one.
 config:
   model_list:
     - model_name: claude
@@ -87,16 +87,12 @@ requests:
   - name: a base_model the cost map does not price
     headers: {authorization: Bearer sk-budget}
     body: {model: claude-priced-as-an-unlisted-model, max_tokens: 16, messages: []}
-    expect: python
-    reason: model
-    over: unpriced model_list.litellm_params.model anthropic/claude-haiku-5-5
+    expect: rust
 
   - name: a base_model only Anthropic's own row prices, on Bedrock
     headers: {authorization: Bearer sk-budget}
     body: {model: bedrock-claude-priced-as-anthropics-model, max_tokens: 16, messages: []}
-    expect: python
-    reason: model
-    over: unpriced model_list.litellm_params.model bedrock/us.anthropic.claude-sonnet-5-5
+    expect: rust
 
   - name: a base_model only a provider the native route does not price has a row for
     headers: {authorization: Bearer sk-budget}
