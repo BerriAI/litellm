@@ -65,6 +65,11 @@ const ASYNC_HOST: &str = "api.soniox.com";
 const DEFAULT_SAMPLE_RATE: u64 = 24_000;
 const KEEPALIVE_INTERVAL: Duration = Duration::from_secs(5);
 const MAX_MESSAGE_BYTES: usize = 16 * 1024 * 1024;
+/// The most events the adapter itself emitted (session creation, refusals of client frames) that
+/// the session engine has not read yet. A client whose frames produce events faster than they are
+/// read past this cap has its session closed with an error, never buffered without bound and never
+/// dropped silently.
+pub const MAX_PENDING_CLIENT_EVENTS: usize = 64;
 const FINALIZE: &str = r#"{"type":"finalize"}"#;
 const KEEPALIVE: &str = r#"{"type":"keepalive"}"#;
 const ENDPOINT_TOKEN: &str = "<end>";
@@ -246,6 +251,20 @@ fn dial_credentials(
     }
 }
 
+/// Queues an event the adapter emitted for the engine to read. Past [`MAX_PENDING_CLIENT_EVENTS`]
+/// unread events the client frame is refused and the session ends: the engine cannot be made to
+/// wait here, since it reads the events only between client frames.
+fn pend(local: &mpsc::Sender<Value>, event: Value) -> Result<(), UpstreamError> {
+    local.try_send(event).map_err(|full| {
+        tracing::warn!(
+            event = "soniox_realtime_client_events_overflow",
+            cap = MAX_PENDING_CLIENT_EVENTS,
+            closed = matches!(full, mpsc::error::TrySendError::Closed(_)),
+        );
+        refused(UpstreamErrorClass::BadRequest)
+    })
+}
+
 fn locked<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
@@ -257,16 +276,14 @@ fn session(socket: UpstreamSocket, translator: Translator) -> UpstreamSession {
     let UpstreamSocket { sink, events } = socket;
     let translator = Arc::new(Mutex::new(translator));
     let sink = Arc::new(tokio::sync::Mutex::new(sink));
-    let (local, local_events) = mpsc::unbounded_channel::<Value>();
+    let (local, local_events) = mpsc::channel::<Value>(MAX_PENDING_CLIENT_EVENTS);
     let keepalive = tokio::spawn(keepalive(Arc::downgrade(&sink), Arc::clone(&translator)));
     let client = futures_util::sink::unfold(
         (Arc::clone(&translator), Arc::clone(&sink), local),
         |(translator, sink, local), frame: ClientFrameBytes| async move {
             let outbound = locked(&translator).client_frame(&frame.0);
             for event in outbound.client {
-                if local.send(event).is_err() {
-                    tracing::debug!(event = "soniox_realtime_client_event_dropped");
-                }
+                pend(&local, event)?;
             }
             if !outbound.upstream.is_empty() {
                 let mut socket = sink.lock().await;
