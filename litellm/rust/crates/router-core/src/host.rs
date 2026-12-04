@@ -60,6 +60,10 @@ pub struct RouterRequest {
     /// The deployment a call on an existing resource (a video id) names: picked whenever the
     /// filters keep it (`_narrow_to_video_deployment`).
     pub pinned_deployment_id: Option<String>,
+    /// The deployment the encrypted reasoning a request replays names as the one that produced
+    /// it, which `encrypted_content_affinity` pins the request to while it can serve the turn
+    /// ([`crate::pre_call_checks`]).
+    pub encrypted_reasoning_origin: Option<String>,
     /// A per-request `routing_strategy` override, as Python normalizes it.
     pub routing_strategy: Option<RoutingStrategy>,
     /// Whether tag routing may apply to this request (router, request or model setting), so the

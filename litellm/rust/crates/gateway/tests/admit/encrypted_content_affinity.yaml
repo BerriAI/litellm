@@ -1,0 +1,72 @@
+# `encrypted_content_affinity` sends a turn that replays encrypted reasoning back to the deployment
+# that produced it. The proxy's Responses adapter wraps that reasoning behind the deployment's id
+# (`litellm_encrypted_reasoning:litellm_enc:<base64 of model_id:<id>>;`), and router-core reads the
+# id and runs the check itself, so a config naming it stays in Rust whatever a turn replays. The
+# Rust route strips the wrapped block before the provider sees it, as Python's does.
+config:
+  model_list:
+    - model_name: claude
+      litellm_params:
+        model: anthropic/claude-haiku-5-5
+        api_key: provider-key
+      model_info:
+        id: first
+    - model_name: claude
+      litellm_params:
+        model: anthropic/claude-haiku-5-5
+        api_key: provider-key
+      model_info:
+        id: second
+  router_settings:
+    optional_pre_call_checks: [encrypted_content_affinity]
+  general_settings:
+    master_key: gateway-key
+
+requests:
+  - name: a first turn
+    headers: {authorization: Bearer gateway-key}
+    body: {model: claude, max_tokens: 16, messages: [{role: user, content: hi}]}
+    expect: rust
+
+  - name: a turn replaying the provider's own thinking
+    headers: {authorization: Bearer gateway-key}
+    body:
+      model: claude
+      max_tokens: 16
+      messages:
+        - {role: user, content: hi}
+        - role: assistant
+          content:
+            - {type: thinking, thinking: hmm, signature: EqQBCkYIBRgCKkB}
+            - {type: redacted_thinking, data: EmwKAhgBEgy3va}
+            - {type: text, text: hello}
+        - {role: user, content: again}
+    expect: rust
+
+  - name: a turn replaying encrypted reasoning one of the group's deployments produced
+    headers: {authorization: Bearer gateway-key}
+    body:
+      model: claude
+      max_tokens: 16
+      messages:
+        - {role: user, content: hi}
+        - role: assistant
+          content:
+            - {type: thinking, thinking: hmm, signature: 'litellm_encrypted_reasoning:litellm_enc:bW9kZWxfaWQ6c2Vjb25k;gAAAA'}
+            - {type: text, text: hello}
+        - {role: user, content: again}
+    expect: rust
+
+  - name: a turn replaying encrypted reasoning a deployment of another group produced
+    headers: {authorization: Bearer gateway-key}
+    body:
+      model: claude
+      max_tokens: 16
+      messages:
+        - {role: user, content: hi}
+        - role: assistant
+          content:
+            - {type: redacted_thinking, data: 'litellm_encrypted_reasoning:litellm_enc:bW9kZWxfaWQ6ZWxzZXdoZXJl;gAAAA'}
+            - {type: text, text: hello}
+        - {role: user, content: again}
+    expect: rust

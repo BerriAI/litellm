@@ -32,7 +32,9 @@
 //!   container id that already names a provider is left as it is.
 //! - On the way in, [`restore_input`] turns `encitem_` ids and `litellm_enc:` content in the
 //!   request input back into the provider's own bytes before the request is sent. The routing
-//!   decision itself stays in Python's `EncryptedContentAffinityCheck`.
+//!   decision is Python's `EncryptedContentAffinityCheck` on the proxy and router-core's
+//!   `encrypted_content_affinity` check on the gateway, which is handed the deployment
+//!   [`wrapped_content_model_id`] reads.
 //!
 //! Python's quirks are kept on purpose:
 //! - A missing provider or `model_id` is written as `None` in `resp_` ids (an f-string of
@@ -160,12 +162,25 @@ pub fn wrap_encrypted_content(content: &str, model_id: &str) -> String {
 
 /// The original content of a wrapped `encrypted_content`, or `None` when it is not wrapped
 pub fn unwrap_encrypted_content(content: &str) -> Option<String> {
+    unwrapped(content).map(|(_, original)| original.to_owned())
+}
+
+/// The deployment a wrapped `encrypted_content` names as the one that produced it, or `None`
+/// when it is not wrapped or names none
+pub fn wrapped_content_model_id(content: &str) -> Option<String> {
+    unwrapped(content)
+        .map(|(model_id, _)| model_id)
+        .filter(|model_id| !model_id.is_empty())
+}
+
+/// `unwrap_encrypted_content_with_model_id`: the deployment and the original content
+fn unwrapped(content: &str) -> Option<(String, &str)> {
     if !content.starts_with(WRAPPED_CONTENT_PREFIX) {
         return None;
     }
     let (metadata, original) = content.split_once(';')?;
-    decode_text(&pad_base64(&metadata.replace(WRAPPED_CONTENT_PREFIX, "")))?;
-    Some(original.to_owned())
+    let decoded = decode_text(&pad_base64(&metadata.replace(WRAPPED_CONTENT_PREFIX, "")))?;
+    Some((decoded.replace("model_id:", ""), original))
 }
 
 pub fn container_id(scope: &IdScope, id: &str) -> String {
@@ -373,6 +388,19 @@ mod tests {
         #[case] expected: Option<&str>,
     ) {
         assert_eq!(unwrap_encrypted_content(content).as_deref(), expected);
+    }
+
+    #[rstest]
+    #[case::padded_metadata("litellm_enc:bW9kZWxfaWQ6ZGVwbG95LTE=;gAAAA", Some("deploy-1"))]
+    #[case::unpadded_metadata("litellm_enc:bW9kZWxfaWQ6bQ;gAAAA", Some("m"))]
+    #[case::no_deployment("litellm_enc:bW9kZWxfaWQ6;gAAAA", None)]
+    #[case::no_separator("litellm_enc:bW9kZWxfaWQ6bQ", None)]
+    #[case::unwrapped("gAAAA", None)]
+    fn wrapped_content_names_its_deployment_like_python(
+        #[case] content: &str,
+        #[case] expected: Option<&str>,
+    ) {
+        assert_eq!(wrapped_content_model_id(content).as_deref(), expected);
     }
 
     #[rstest]

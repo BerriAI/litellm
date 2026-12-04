@@ -16,6 +16,7 @@ use crate::{
     error::Error,
     health_routing::WhenAllUnhealthy,
     host::{RouterHost, RouterRequest, RoutingContext, SelectStage},
+    pre_call_checks::FilterFacts,
     precall::PreCallFacts,
     registry::{Deployment, Registry, ResolveKind},
     resolve::{Caller, resolve_request},
@@ -534,11 +535,21 @@ impl<H: RouterHost> Call<'_, H> {
         let request_order = request.target_order.filter(|_| !inputs.fallback_hop);
         // `async_callback_filter_deployments` runs after the cooldown and blocked filters on every
         // async candidate list but a deployment named by id and a listed pass-through pick.
-        let preferred = if settings.callback_filters
-            && !inputs.count_only
+        let filters_callbacks = !inputs.count_only
             && !resolution.kind.is_single()
-            && request.pass_through != Some(PassThrough::Listed)
-        {
+            && request.pass_through != Some(PassThrough::Listed);
+        // Python runs each pre-call check's `async_filter_deployments` among those callbacks. The
+        // ones the core runs itself narrow the candidates here, and the host's callbacks after.
+        if filters_callbacks {
+            let facts = FilterFacts {
+                encrypted_reasoning_origin: request.encrypted_reasoning_origin.as_deref(),
+                target_order: inputs.target_order.or(request_order),
+                excluded_ids: &inputs.excluded_ids,
+                skipped_ids: &inputs.failed_ids,
+            };
+            healthy = self.core.config.pre_call_checks.filter(healthy, &facts);
+        }
+        let preferred = if settings.callback_filters && filters_callbacks {
             let mut ctx = self.context(
                 snapshot,
                 op,

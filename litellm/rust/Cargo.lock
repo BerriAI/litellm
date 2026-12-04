@@ -4437,6 +4437,7 @@ dependencies = [
  "litellm-inference",
  "litellm-inference-messages",
  "litellm-inference-ocr",
+ "litellm-inference-responses",
  "litellm-llms",
  "litellm-llms-types",
  "litellm-model-catalog",

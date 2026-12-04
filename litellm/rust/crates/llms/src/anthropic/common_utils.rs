@@ -1376,7 +1376,8 @@ fn drop_raw_advisor_blocks(message: Value) -> Option<Value> {
     })
 }
 
-fn is_raw_encrypted_reasoning_block(block: &Value) -> bool {
+/// The thinking field of a raw block when it carries the Responses bridge's encrypted reasoning.
+fn raw_encrypted_reasoning_field(block: &Value) -> Option<&str> {
     let field = match raw_block_type(block) {
         Some("thinking") => block.get("signature"),
         Some("redacted_thinking") => block.get("data"),
@@ -1384,7 +1385,24 @@ fn is_raw_encrypted_reasoning_block(block: &Value) -> bool {
     };
     field
         .and_then(Value::as_str)
-        .is_some_and(|value| value.starts_with(ENCRYPTED_REASONING_SIGNATURE_PREFIX))
+        .filter(|value| value.starts_with(ENCRYPTED_REASONING_SIGNATURE_PREFIX))
+}
+
+/// Whether [`strip_raw_encrypted_reasoning_blocks`] takes `block` out.
+pub fn is_raw_encrypted_reasoning_block(block: &Value) -> bool {
+    raw_encrypted_reasoning_field(block).is_some()
+}
+
+/// Python's `encrypted_content_of_block` over a raw history: the encrypted reasoning each block
+/// [`strip_raw_encrypted_reasoning_blocks`] strips carries behind the bridge's prefix, in order.
+pub fn raw_encrypted_reasoning(messages: &[Value]) -> impl Iterator<Item = &str> {
+    messages
+        .iter()
+        .filter_map(|message| message.get(CONTENT)?.as_array())
+        .flatten()
+        .filter_map(raw_encrypted_reasoning_field)
+        .filter_map(|field| field.strip_prefix(ENCRYPTED_REASONING_SIGNATURE_PREFIX))
+        .filter(|content| !content.is_empty())
 }
 
 fn with_native_raw_redacted_data(block: Value) -> Value {
@@ -2658,6 +2676,24 @@ mod tests {
         assert_eq!(
             strip_raw_encrypted_reasoning_blocks(turn(blocks)),
             expected.map(turn)
+        );
+    }
+
+    #[rstest]
+    fn raw_encrypted_reasoning_reads_each_tagged_block_in_order() {
+        let messages = [
+            json!({"role": "user", "content": "hi"}),
+            turn(json!([
+                {"type": "thinking", "thinking": "plan", "signature": "EqQBCkYIBRgC"},
+                {"type": "thinking", "thinking": "plan", "signature": tagged("gAAAA_1")},
+                {"type": "text", "text": tagged("gAAAA_2")},
+                {"type": "redacted_thinking", "data": tagged("")},
+                {"type": "redacted_thinking", "data": tagged("gAAAA_3")}
+            ])),
+        ];
+        assert_eq!(
+            raw_encrypted_reasoning(&messages).collect::<Vec<_>>(),
+            ["gAAAA_1", "gAAAA_3"]
         );
     }
 

@@ -248,6 +248,7 @@ pub(crate) fn parse_request(value: Value, model: Option<&str>) -> Result<RouterR
         disable_fallbacks: spec.disable_fallbacks.unwrap_or(false),
         router_weights: spec.router_weights,
         pinned_deployment_id: spec.pinned_deployment_id,
+        encrypted_reasoning_origin: None,
         routing_strategy: spec.routing_strategy,
         filter_tags: spec.filter_tags.unwrap_or(false),
         pass_through: match spec.pass_through.as_deref() {

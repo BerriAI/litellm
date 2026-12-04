@@ -19,6 +19,10 @@ use litellm_gateway_auth_core::{
     record::Record,
 };
 use litellm_inference::Error as InferenceError;
+use litellm_inference_responses::ids::wrapped_content_model_id;
+use litellm_llms::anthropic::common_utils::{
+    is_raw_encrypted_reasoning_block, raw_encrypted_reasoning,
+};
 use litellm_router_core::{
     Attempt, AttemptError, AttemptFailure, CallError, Deployment, FailureKind, Op, Router,
     RouterHost, RouterRequest, RouterResponse, Served, call::NoResponse, resolve,
@@ -133,6 +137,22 @@ pub trait RouteAttempt: Send + Sync {
 pub enum Prompt<'a> {
     /// A Messages body: its `system`, its `messages` and its `tools`.
     Messages(&'a Map<String, Value>),
+}
+
+impl Prompt<'_> {
+    /// The deployment the encrypted reasoning this prompt replays names as the one that produced
+    /// it, read off the first block that names one (`_extract_model_id_from_anthropic_messages`).
+    fn encrypted_reasoning_origin(&self) -> Option<String> {
+        let Self::Messages(body) = self;
+        let messages = body.get("messages")?.as_array()?;
+        raw_encrypted_reasoning(messages).find_map(wrapped_content_model_id)
+    }
+
+    /// Whether the route takes `block` out of the prompt before a provider sees it, as it does
+    /// the encrypted reasoning the proxy wrapped.
+    pub fn leaves_out(block: &Value) -> bool {
+        is_raw_encrypted_reasoning_block(block)
+    }
 }
 
 /// One attempt of `route` as router-core hears it. A complete outcome is served with the tokens
@@ -318,7 +338,12 @@ pub(crate) async fn call<H: Host, A: RouteAttempt>(
     model: &str,
     route: &A,
 ) -> Result<RouterResponse<Attempted<A::Output>>, Ended> {
-    let request = caller_request(identity, gateway.host.allowed_models(identity), model);
+    let request = RouterRequest {
+        encrypted_reasoning_origin: route
+            .prompt()
+            .and_then(|prompt| prompt.encrypted_reasoning_origin()),
+        ..caller_request(identity, gateway.host.allowed_models(identity), model)
+    };
     if !is_known_model(gateway, &request) {
         return Err(Error::UnknownModel {
             route: path,
