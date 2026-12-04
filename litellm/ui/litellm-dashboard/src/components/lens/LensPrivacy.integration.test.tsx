@@ -124,22 +124,14 @@ describe("Lens exclusions", () => {
   });
 
   it("adds a user, refreshes the table, and removes that user's exclusion", async () => {
-    let users = ["kept-user"];
-    const writes: string[] = [];
-    network.mockImplementation(async (input) => {
-      const request = new Request(input);
-      const { pathname } = new URL(request.url);
-      if (pathname === "/lens/admin/privacy/exclusions" && request.method === "GET") {
-        return Response.json({ user_ids: users, next_cursor: null });
-      }
-      if (pathname !== "/lens/admin/privacy/exclusions/qa%40example.test") {
-        return Response.json({ detail: "Not found" }, { status: 404 });
-      }
-      writes.push(request.method);
-      const excluded = request.method === "PUT";
-      users = excluded ? [...users, "qa@example.test"] : ["kept-user"];
-      return Response.json({ user_id: "qa@example.test", excluded });
-    });
+    const target = "qa@example.test";
+    const page = (...userIds: string[]) => Response.json({ user_ids: userIds, next_cursor: null });
+    network
+      .mockResolvedValueOnce(page("kept-user"))
+      .mockResolvedValueOnce(Response.json({ user_id: target, excluded: true }))
+      .mockResolvedValueOnce(page("kept-user", target))
+      .mockResolvedValueOnce(Response.json({ user_id: target, excluded: false }))
+      .mockResolvedValueOnce(page("kept-user"));
 
     renderWithProviders(<LensExclusions adminId="admin" />);
     expect(await screen.findByRole("cell", { name: "kept-user" })).toBeVisible();
@@ -151,7 +143,20 @@ describe("Lens exclusions", () => {
     fireEvent.click(screen.getByRole("button", { name: "Remove exclusion for qa@example.test" }));
     await waitFor(() => expect(screen.queryByRole("cell", { name: "qa@example.test" })).not.toBeInTheDocument());
     expect(screen.getByRole("cell", { name: "kept-user" })).toBeVisible();
-    expect(writes).toEqual(["PUT", "DELETE"]);
+    const path = "/lens/admin/privacy/exclusions";
+    const targetPath = path + "/qa%40example.test";
+    expect(
+      network.mock.calls.map(([input]) => {
+        const request = new Request(input);
+        return [request.method, new URL(request.url).pathname];
+      }),
+    ).toEqual([
+      ["GET", path],
+      ["PUT", targetPath],
+      ["GET", path],
+      ["DELETE", targetPath],
+      ["GET", path],
+    ]);
   });
 
   it("loads the next cursor without dropping exclusions from the first page", async () => {
