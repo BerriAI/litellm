@@ -3,7 +3,7 @@ import hashlib
 import json
 import os
 import time
-from collections.abc import AsyncIterator, Mapping
+from collections.abc import AsyncGenerator, Mapping
 from contextlib import asynccontextmanager
 from contextvars import ContextVar
 from typing import (
@@ -241,7 +241,7 @@ class Authenticator:
         return os.getenv("GITHUB_COPILOT_API_BASE") or endpoints.default_copilot_api_base
 
     @asynccontextmanager
-    async def apinned_api_base(self) -> AsyncIterator[None]:
+    async def apinned_api_base(self) -> AsyncGenerator[None, None]:
         """Look up the Copilot endpoint in a worker thread and pin the outcome to the enclosed call, so the sync provider resolution inside it never does the lookup on the event loop."""
         from .github_host import github_host_endpoints, shared_login_github_host
 

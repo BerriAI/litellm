@@ -7,7 +7,7 @@ import asyncio
 import hmac
 import threading
 import time
-from collections.abc import AsyncIterator, Callable, Mapping
+from collections.abc import AsyncGenerator, Callable, Mapping
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 from typing import (
@@ -897,7 +897,9 @@ def _uses_shared_login_endpoint_lookup(kwargs: Mapping[str, object], model: obje
 
 
 @asynccontextmanager
-async def github_copilot_shared_login_api_base(kwargs: Mapping[str, object], model: object) -> AsyncIterator[None]:
+async def github_copilot_shared_login_api_base(
+    kwargs: Mapping[str, object], model: object
+) -> AsyncGenerator[None, None]:
     """Resolve the shared login's Copilot endpoint off the event loop for the enclosed call."""
     if not _uses_shared_login_endpoint_lookup(kwargs, model if model is not None else kwargs.get("model")):
         yield
