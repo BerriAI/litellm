@@ -4121,6 +4121,7 @@ AGENT_INFERENCE_ROUTES = [
     "/a2a/abc-123/message/stream",
     "/v1/a2a/abc-123/message/stream",
     "/a2a/abc-123/.well-known/agent-card.json",
+    "/a2a/abc-123/.well-known/agent.json",
 ]
 
 
@@ -4150,6 +4151,17 @@ def test_agent_routes_union_still_covers_both_halves(route):
     """Keys configured with allowed_routes=["agent_routes"] must keep both halves."""
 
     assert RouteChecks.check_route_access(route=route, allowed_routes=LiteLLMRoutes.agent_routes.value) is True
+
+
+@pytest.mark.parametrize("card_name", ["agent-card.json", "agent.json"])
+def test_native_agent_route_grant_allows_card_aliases(card_name):
+    valid_token = UserAPIKeyAuth(user_id="test_user", allowed_routes=["agent_routes"])
+
+    assert RouteChecks.is_virtual_key_allowed_to_call_route(
+        route=f"/a2a/abc-123/.well-known/{card_name}",
+        valid_token=valid_token,
+        request=_mock_request("GET"),
+    )
 
 
 @pytest.mark.parametrize("route", AGENT_MANAGEMENT_ROUTES)

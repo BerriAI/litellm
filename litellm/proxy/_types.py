@@ -555,6 +555,7 @@ class LiteLLMRoutes(enum.Enum):
         "/a2a/{agent_id}/message/stream",
         "/v1/a2a/{agent_id}/message/stream",
         "/a2a/{agent_id}/.well-known/agent-card.json",
+        "/a2a/{agent_id}/.well-known/agent.json",
     )
 
     # Agent registry CRUD routes — control-plane. Gated by DISABLE_ADMIN_ENDPOINTS.

@@ -6538,8 +6538,9 @@ async def test_delegated_plugin_catalog_filters_and_orders_grants_across_chunks(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("card_name", ["agent-card.json", "agent.json"])
 async def test_connected_agent_list_card_and_send_use_fresh_grants_with_model_config(
-    connected_model_entry, monkeypatch: pytest.MonkeyPatch, rust_auth_stores: RustAuthStores
+    connected_model_entry, monkeypatch: pytest.MonkeyPatch, rust_auth_stores: RustAuthStores, card_name: str
 ):
     import litellm.a2a_protocol
     from starlette.responses import Response
@@ -6599,7 +6600,7 @@ async def test_connected_agent_list_card_and_send_use_fresh_grants_with_model_co
         IN_LIST_CHUNK_SIZE,
         1,
     ]
-    path = "/a2a/selected-agent/.well-known/agent-card.json"
+    path = f"/a2a/selected-agent/.well-known/{card_name}"
     card = entry.request(path=path)
     described = await get_agent_card("selected-agent", card, await user_api_key_auth(card))
     assert json.loads(described.body)["name"] == "Selected"
