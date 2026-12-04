@@ -18,6 +18,7 @@ import litellm
 from litellm._logging import verbose_logger
 from litellm import ModelResponse, Router, completion
 from litellm.constants import RESPONSE_FORMAT_UNFORCED_TOOL_DESCRIPTION
+from litellm.exceptions import BadRequestError
 from litellm.litellm_core_utils.prompt_templates.factory import (
     _bedrock_converse_messages_pt,
     _bedrock_tools_pt,
@@ -37,6 +38,48 @@ from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler, HTTPHandler
 from litellm.types.llms.bedrock import ContentBlock, ConverseTokenUsageBlock, RequestObject
 from litellm.types.llms.openai import AllMessageValues
 from tests.unit.conftest import NativeStructuredOutputKey
+
+
+@pytest.mark.parametrize(
+    ("model", "sent_thinking"),
+    [
+        pytest.param("us.anthropic.claude-sonnet-5-5", {"type": "between_tools"}, id="between_tools"),
+        pytest.param("us.anthropic.claude-haiku-5-5", {"type": "disabled"}, id="disabled"),
+    ],
+)
+@pytest.mark.parametrize("modify_params", [False, True])
+def test_none_thinking_mode_survives_tool_results_without_thinking_blocks(
+    monkeypatch: pytest.MonkeyPatch, modify_params: bool, model: str, sent_thinking: dict[str, str]
+) -> None:
+    monkeypatch.setattr(litellm, "modify_params", modify_params)
+    config: Final = AmazonConverseConfig()
+    optional_params: Final = config.map_openai_params(
+        {
+            "reasoning_effort": "none",
+            "tools": [{"type": "function", "function": {"name": "weather", "parameters": {"type": "object"}}}],
+        },
+        {},
+        model,
+        False,
+    )
+    result: Final = config._transform_request(
+        model=model,
+        messages=[
+            {"role": "user", "content": "Get the weather"},
+            {
+                "role": "assistant",
+                "tool_calls": [
+                    {"id": "call_weather", "type": "function", "function": {"name": "weather", "arguments": "{}"}}
+                ],
+            },
+            {"role": "tool", "tool_call_id": "call_weather", "content": "Sunny"},
+        ],
+        optional_params=optional_params,
+        litellm_params={},
+        headers={},
+    )
+    assert result["additionalModelRequestFields"]["thinking"] == sent_thinking
+    assert "output_config" not in result["additionalModelRequestFields"]
 
 
 def test_transform_usage():
@@ -2119,6 +2162,42 @@ def test_output_config_effort_normalized_for_bedrock_converse_opus(model, expect
 
 
 @pytest.mark.parametrize(
+    "model",
+    [
+        "bedrock/converse/us.anthropic.claude-newfamily-7-v1:0",
+        "bedrock/converse/global.anthropic.claude-newfamily-7-1",
+    ],
+)
+def test_unmapped_claude_5_and_later_forwards_reasoning_effort_xhigh_converse(
+    local_model_cost_map: None, model: str
+) -> None:
+    config: Final = AmazonConverseConfig()
+    optional_params: Final = config.map_openai_params(
+        non_default_params={"reasoning_effort": "xhigh"}, optional_params={}, model=model, drop_params=False
+    )
+
+    result: Final = config._transform_request(
+        model=model,
+        messages=[{"role": "user", "content": "hi"}],
+        optional_params=optional_params,
+        litellm_params={},
+        headers={},
+    )
+
+    assert result["additionalModelRequestFields"]["output_config"] == {"effort": "xhigh"}
+
+
+def test_unmapped_claude_4_6_still_rejects_reasoning_effort_xhigh_converse(local_model_cost_map: None) -> None:
+    with pytest.raises(litellm.exceptions.BadRequestError, match="effort='xhigh' is not supported"):
+        AmazonConverseConfig().map_openai_params(
+            non_default_params={"reasoning_effort": "xhigh"},
+            optional_params={},
+            model="bedrock/converse/us.anthropic.claude-newfamily-4-6-v1:0",
+            drop_params=False,
+        )
+
+
+@pytest.mark.parametrize(
     "effort",
     ["disabled", "invalid", ""],
 )
@@ -2396,6 +2475,12 @@ def test_get_supported_openai_params_bedrock_converse():
             "global.openai.gpt-6-astra",
             None,
             id="openai-family-implicit-caching-only",
+        ),
+        pytest.param(
+            [{"type": "function", "function": {"name": "f", "parameters": {"type": "object", "properties": {}}}}],
+            "us.amazon.nova-2-lite-v1:0",
+            None,
+            id="nova-rejects-cachepoints-in-tool-config",
         ),
     ],
 )
@@ -6085,7 +6170,7 @@ def test_json_tool_is_forced_only_when_the_model_will_not_think(
         non_default_params={"response_format": response_format, **thinking_params},
         optional_params={},
         model=model,
-        drop_params=False,
+        drop_params=True,
         model_info=model_info,
     )
     request: Final = config._transform_request(
@@ -6258,8 +6343,12 @@ def test_native_output_follows_model_cost_map_for_bedrock_profiles(
         ("us.anthropic.claude-opus-4-8", None, True),
         ("us.anthropic.claude-opus-4-8", {"thinking": {"type": "adaptive"}}, True),
         ("us.anthropic.claude-opus-4-8", {"thinking": {"type": "disabled"}}, True),
-        ("us-gov.anthropic.claude-opus-5", None, False),
-        ("us-gov.anthropic.claude-opus-4-8", None, False),
+        ("us-gov.anthropic.claude-opus-5", None, True),
+        ("us-gov.anthropic.claude-opus-5", {"thinking": {"type": "adaptive"}}, True),
+        ("us-gov.anthropic.claude-opus-5", {"thinking": {"type": "disabled"}}, True),
+        ("us-gov.anthropic.claude-opus-4-8", None, True),
+        ("us-gov.anthropic.claude-opus-4-8", {"thinking": {"type": "adaptive"}}, True),
+        ("us-gov.anthropic.claude-opus-4-8", {"thinking": {"type": "disabled"}}, True),
     ],
     ids=[
         "opus-5-5-disabled",
@@ -6279,8 +6368,12 @@ def test_native_output_follows_model_cost_map_for_bedrock_profiles(
         "opus-4-8-unset",
         "opus-4-8-adaptive",
         "opus-4-8-disabled",
-        "opus-5-us-gov",
-        "opus-4-8-us-gov",
+        "opus-5-us-gov-unset",
+        "opus-5-us-gov-adaptive",
+        "opus-5-us-gov-disabled",
+        "opus-4-8-us-gov-unset",
+        "opus-4-8-us-gov-adaptive",
+        "opus-4-8-us-gov-disabled",
     ],
 )
 def test_model_cost_native_output_defaults_hold_across_thinking_modes(
@@ -7862,6 +7955,84 @@ def test_cache_control_injection_tool_config():
     assert "toolSpec" in tools[0]
 
 
+@pytest.mark.parametrize(
+    "model", ["amazon.nova-lite-v1:0", "us.amazon.nova-2-lite-v1:0", "us-east-1/amazon.nova-pro-v1:0"]
+)
+def test_nova_caches_marked_system_and_messages_but_never_tools(model):
+    cache_control = {"type": "ephemeral"}
+    request = AmazonConverseConfig()._transform_request(
+        model=model,
+        messages=[
+            {"role": "system", "content": [{"type": "text", "text": "notes", "cache_control": cache_control}]},
+            {"role": "user", "content": [{"type": "text", "text": "hi", "cache_control": cache_control}]},
+        ],
+        optional_params={
+            "tools": [
+                {
+                    "type": "function",
+                    "function": {"name": "f", "parameters": {"type": "object", "properties": {}}},
+                    "cache_control": cache_control,
+                }
+            ]
+        },
+        litellm_params={},
+    )
+
+    cache_point = {"cachePoint": {"type": "default"}}
+    assert request["system"] == [{"text": "notes"}, cache_point]
+    assert request["messages"] == [{"role": "user", "content": [{"text": "hi"}, cache_point]}]
+    assert [tuple(tool) for tool in request["toolConfig"]["tools"]] == [("toolSpec",)]
+
+
+@pytest.mark.parametrize(
+    ("model", "model_info", "expected_tool_keys"),
+    [
+        pytest.param("xx.amazon.nova-9-test-v1:0", None, [("toolSpec",)], id="nova-missing-from-the-cost-map"),
+        pytest.param(
+            "nova/arn:aws:bedrock:us-east-1:123456789012:custom-model-deployment/abc",
+            None,
+            [("toolSpec",)],
+            id="custom-nova-route",
+        ),
+        pytest.param(
+            "nova-2/arn:aws:bedrock:us-east-1:123456789012:custom-model-deployment/abc",
+            None,
+            [("toolSpec",)],
+            id="custom-nova-2-route",
+        ),
+        pytest.param(
+            "arn:aws:bedrock:us-east-1:123456789012:application-inference-profile/abc",
+            {"supports_bedrock_tool_cache_point": False},
+            [("toolSpec",)],
+            id="deployment-declares-no-tool-cache-points",
+        ),
+        pytest.param(
+            "arn:aws:bedrock:us-east-1:123456789012:application-inference-profile/abc",
+            None,
+            [("toolSpec",), ("cachePoint",)],
+            id="undeclared-profile-keeps-tool-cache-points",
+        ),
+    ],
+)
+def test_tool_cache_point_follows_the_declared_flag_before_the_model_name(model, model_info, expected_tool_keys):
+    request = AmazonConverseConfig()._transform_request(
+        model=model,
+        messages=[{"role": "user", "content": "hi"}],
+        optional_params={
+            "tools": [
+                {
+                    "type": "function",
+                    "function": {"name": "f", "parameters": {"type": "object", "properties": {}}},
+                    "cache_control": {"type": "ephemeral"},
+                }
+            ]
+        },
+        litellm_params={} if model_info is None else {"model_info": model_info},
+    )
+
+    assert [tuple(tool) for tool in request["toolConfig"]["tools"]] == expected_tool_keys
+
+
 def test_cache_control_injection_tool_config_no_tools():
     """Test that tool_config injection is ignored when no tools are provided."""
     config = AmazonConverseConfig()
@@ -9157,7 +9328,9 @@ def test_neutralize_orphaned_tool_blocks_rewrites_when_no_tools():
     (#24158, #27138)."""
     messages = _orphaned_tool_history_messages()
 
-    result = AmazonConverseConfig._neutralize_orphaned_tool_blocks(messages, optional_params={}, guards_tool_results=False)
+    result = AmazonConverseConfig._neutralize_orphaned_tool_blocks(
+        messages, optional_params={}, guards_tool_results=False
+    )
 
     serialized = json.dumps(result)
     assert "tool_calls" not in serialized
@@ -9196,7 +9369,9 @@ def test_neutralize_orphaned_tool_blocks_rewrites_tool_result_only_history():
         {"role": "tool", "tool_call_id": "call_xyz", "content": "lookup result"},
     ]
 
-    result = AmazonConverseConfig._neutralize_orphaned_tool_blocks(messages, optional_params={}, guards_tool_results=False)
+    result = AmazonConverseConfig._neutralize_orphaned_tool_blocks(
+        messages, optional_params={}, guards_tool_results=False
+    )
 
     assert not any(m.get("role") in ("tool", "function") for m in result)
     serialized = json.dumps(result)
@@ -9233,7 +9408,9 @@ def test_neutralize_orphaned_tool_blocks_non_text_result_marked_not_empty():
         },
     ]
 
-    result = AmazonConverseConfig._neutralize_orphaned_tool_blocks(messages, optional_params={}, guards_tool_results=False)
+    result = AmazonConverseConfig._neutralize_orphaned_tool_blocks(
+        messages, optional_params={}, guards_tool_results=False
+    )
 
     rewritten = next(m for m in result if m.get("role") == "user" and m is not messages[0])
     text = rewritten["content"]
@@ -9259,7 +9436,9 @@ def test_neutralize_orphaned_tool_blocks_noop_when_no_tool_history():
     """Plain conversation with no tool blocks is returned unchanged."""
     messages = [{"role": "user", "content": "hi"}]
 
-    result = AmazonConverseConfig._neutralize_orphaned_tool_blocks(messages, optional_params={}, guards_tool_results=False)
+    result = AmazonConverseConfig._neutralize_orphaned_tool_blocks(
+        messages, optional_params={}, guards_tool_results=False
+    )
 
     assert result is messages
 
@@ -9876,19 +10055,20 @@ def test_update_optional_params_with_thinking_tokens_bool_thinking_does_not_cras
 
 
 @pytest.mark.parametrize(
-    "model, expected_dropped",
+    "model, expected",
     [
-        ("anthropic.claude-fable-5", True),
-        ("us.anthropic.claude-fable-5", True),
-        ("us.anthropic.claude-opus-4-8", False),
+        ("anthropic.claude-fable-5", None),
+        ("us.anthropic.claude-fable-5", None),
+        ("us.anthropic.claude-opus-5-5", None),
+        ("us.anthropic.claude-sonnet-5-5", {"type": "between_tools"}),
+        ("us.anthropic.claude-opus-4-8", {"type": "disabled"}),
     ],
 )
-def test_disabled_thinking_omitted_for_always_on_models_converse(local_model_cost_map, model, expected_dropped):
-    """Bedrock Converse: ``thinking={"type": "disabled"}`` is omitted for always-on-thinking
-    models and forwarded verbatim for models that accept it."""
-    config = AmazonConverseConfig()
-
-    result = config._transform_request(
+def test_disabled_thinking_becomes_between_tools_or_is_omitted_converse(
+    local_model_cost_map, model, expected, monkeypatch
+):
+    monkeypatch.setattr(litellm, "drop_params", False)
+    result = AmazonConverseConfig()._transform_request(
         model=model,
         messages=[{"role": "user", "content": "hi"}],
         optional_params={"maxTokens": 64, "thinking": {"type": "disabled"}},
@@ -9896,11 +10076,7 @@ def test_disabled_thinking_omitted_for_always_on_models_converse(local_model_cos
         headers={},
     )
 
-    additional = result.get("additionalModelRequestFields", {})
-    if expected_dropped:
-        assert "thinking" not in additional
-    else:
-        assert additional.get("thinking") == {"type": "disabled"}
+    assert result.get("additionalModelRequestFields", {}).get("thinking") == expected
 
 
 @pytest.mark.parametrize(
@@ -12943,6 +13119,47 @@ def test_a_default_native_schema_rejection_retries_with_the_json_tool(
     assert "toolConfig" in retry_request and "outputConfig" not in retry_request
 
 
+@pytest.mark.parametrize("asynchronous", [False, True], ids=["sync", "async"])
+async def test_native_schema_fallback_does_not_restore_a_rejected_service_tier(
+    local_model_cost_map: None, asynchronous: bool
+) -> None:
+    sent: Final[list[dict[str, object]]] = []  # mutable-ok: capture requests at the transport boundary
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        body: Final = json.loads(request.content)
+        sent.append(body)
+        if "serviceTier" in body:
+            return httpx.Response(400, json={"message": "The provided service tier is not supported for this model."})
+        if "outputConfig" in body:
+            return httpx.Response(400, json={"message": _BEDROCK_SCHEMA_REFUSAL})
+        return _converse_capital_answer(request)
+
+    transport: Final = httpx.MockTransport(respond)
+    kwargs: Final = {
+        "model": "bedrock/converse/us.anthropic.claude-sonnet-5",
+        "messages": [{"role": "user", "content": "What is the capital of France?"}],
+        "response_format": CAPITAL_RESPONSE_FORMAT,
+        "thinking": {"type": "disabled"},
+        "service_tier": "priority",
+        "drop_params": True,
+        "num_retries": 0,
+        "aws_access_key_id": "<ACCESS_KEY_ID>",
+        "aws_secret_access_key": "<SECRET_ACCESS_KEY>",
+        "aws_region_name": "us-east-1",
+    }
+    response: Final = (
+        await litellm.acompletion(client=AsyncHTTPHandler(transport=transport), **kwargs)
+        if asynchronous
+        else completion(client=HTTPHandler(client=httpx.Client(transport=transport)), **kwargs)
+    )
+
+    first, second, third = sent
+    assert [body.get("serviceTier") for body in (first, second, third)] == [{"type": "priority"}, None, None]
+    assert "outputConfig" in first and "outputConfig" in second
+    assert "outputConfig" not in third and "toolConfig" in third
+    assert json.loads(response.choices[0].message.content) == {"city": "Paris", "country": "France"}
+
+
 @pytest.mark.respx(assert_all_called=True)
 def test_a_native_schema_rejection_retry_still_drops_additional_drop_params_from_extra_body(
     respx_mock: respx.Router, local_model_cost_map: None
@@ -13046,6 +13263,33 @@ def test_a_deployment_with_a_batch_control_plane_endpoint_keeps_it_out_of_chat_r
 
     assert response.choices[0].message.content == "ok"
     assert "aws_bedrock_control_plane_endpoint" not in route.calls[0].request.content.decode()
+
+
+@pytest.mark.parametrize(
+    ("service_tier", "sent_tier"),
+    [
+        ("default", "default"),
+        ("StAnDaRd", "default"),
+        ("standard_only", "default"),
+        ("reserved", "reserved"),
+        ("AUTO", None),
+        (None, None),
+    ],
+)
+def test_converse_keeps_standard_and_reserved_tiers_and_omits_auto(
+    monkeypatch: pytest.MonkeyPatch, service_tier: str | None, sent_tier: str | None
+) -> None:
+    monkeypatch.setattr(litellm, "drop_params", False)
+    config: Final = AmazonConverseConfig()
+
+    result: Final = config.map_openai_params(
+        non_default_params={"service_tier": service_tier},
+        optional_params={},
+        model="us.anthropic.claude-sonnet-4-5-20250929-v1:0",
+        drop_params=False,
+    )
+
+    assert result.get("serviceTier") == ({"type": sent_tier} if sent_tier is not None else None)
 
 
 _HOSTED_MCP_TOOL: Final = {
@@ -13347,14 +13591,32 @@ def test_converse_claude_request_over_the_cache_control_cap_drops_the_oldest_hin
     [
         ("us.anthropic.claude-sonnet-5", {"type": "disabled"}),
         ("us.anthropic.claude-haiku-4-5", None),
-        ("us.anthropic.claude-sonnet-5-5", None),
+        ("us.anthropic.claude-sonnet-5-5", {"type": "between_tools"}),
     ],
 )
-def test_none_disables_only_optional_default_thinking(model: str, expected: dict[str, str] | None) -> None:
+@pytest.mark.parametrize("drop_params", [False, True])
+def test_none_disables_only_optional_default_thinking(
+    model: str, expected: dict[str, str] | None, drop_params: bool
+) -> None:
     params: Final[dict[str, object]] = {}
-    AmazonConverseConfig()._handle_reasoning_effort_parameter(model, "none", params)
+    AmazonConverseConfig()._handle_reasoning_effort_parameter(model, "none", params, drop_params)
     assert params.get("thinking") == expected
     assert "output_config" not in params
+
+
+@pytest.mark.parametrize("drop_params", [False, True])
+def test_always_on_none_requires_drop_params(drop_params: bool) -> None:
+    if not drop_params:
+        with pytest.raises(BadRequestError, match=r"cannot disable thinking.*drop_params") as error:
+            AmazonConverseConfig().map_openai_params(
+                {"reasoning_effort": "none"}, {}, "us.anthropic.claude-fable-5-1", drop_params
+            )
+        assert error.value.status_code == 400
+        return
+    params: Final = AmazonConverseConfig().map_openai_params(
+        {"reasoning_effort": "none"}, {}, "us.anthropic.claude-fable-5-1", drop_params
+    )
+    assert "thinking" not in params
 
 
 def test_converse_claude_tool_message_with_several_marked_blocks_counts_as_one_cache_point_against_the_cap(
@@ -13415,10 +13677,7 @@ def _replayed_tool_history() -> list[AllMessageValues]:
                 for n, tool_call_id in enumerate(_REPLAYED_TOOL_CALL_IDS)
             ],
         },
-        *(
-            {"role": "tool", "tool_call_id": tool_call_id, "content": "ok"}
-            for tool_call_id in _REPLAYED_TOOL_CALL_IDS
-        ),
+        *({"role": "tool", "tool_call_id": tool_call_id, "content": "ok"} for tool_call_id in _REPLAYED_TOOL_CALL_IDS),
         {"role": "user", "content": "Sum it up."},
     ]
 
@@ -13630,9 +13889,7 @@ def test_converse_drops_thinking_when_a_dropped_number_leaves_a_tool_turn_withou
         pytest.param("abc", None, id="string"),
         pytest.param({"a": 1}, None, id="object"),
         pytest.param(["abc"], None, id="string_block"),
-        pytest.param(
-            [_CONVERSE_REPLAYED_THINKING, "abc"], [_CONVERSE_REPLAYED_THINKING], id="string_after_a_block"
-        ),
+        pytest.param([_CONVERSE_REPLAYED_THINKING, "abc"], [_CONVERSE_REPLAYED_THINKING], id="string_after_a_block"),
     ],
 )
 def test_converse_keeps_building_thinking_blocks_shapes_that_worked(
@@ -13669,3 +13926,112 @@ def test_converse_never_blames_thinking_blocks_for_another_fields_type_error(
 ):
     with pytest.raises(TypeError):
         _thinking_blocks_request(messages, optional_params={"tools": [_CONVERSE_WEATHER_TOOL]})
+
+
+_SCHEMA_WITH_NULLS: Final = {
+    "type": "object",
+    "title": None,
+    "required": None,
+    "properties": {
+        "note": {"anyOf": [{"type": "string"}, {"type": "null"}], "default": None, "description": None},
+        "status": {"enum": ["open", "closed", None], "examples": [None]},
+        "priority": {"const": None, "enum": None, "examples": None},
+        "assignee": {"type": "string", "default": None},
+        "reviewer": {"type": ["string", "null"], "default": None},
+        "closed_at": {"type": "null", "const": None},
+        "severity": {"type": "string", "enum": ["low", None], "examples": [None]},
+        "filters": {"description": "search filters", "default": {"status": None, "limit": 10}},
+        "default": None,
+        "const": {"type": "string", "description": None},
+        "label": {"anyOf": [{"type": "string"}, None]},
+        "removed": None,
+    },
+}
+
+
+def _sent_tool_schema(request: RequestObject) -> Mapping[str, object]:
+    return request["toolConfig"]["tools"][0]["toolSpec"]["inputSchema"]["json"]
+
+
+def _sent_output_schema(request: RequestObject) -> Mapping[str, object]:
+    return json.loads(request["outputConfig"]["textFormat"]["structure"]["jsonSchema"]["schema"])
+
+
+@pytest.mark.parametrize(
+    ("optional_params", "sent_schema"),
+    [
+        pytest.param(
+            {"tools": [{"type": "function", "function": {"name": "file_ticket", "parameters": _SCHEMA_WITH_NULLS}}]},
+            _sent_tool_schema,
+            id="openai_function_tool",
+        ),
+        pytest.param(
+            {"tools": [{"toolSpec": {"name": "file_ticket", "inputSchema": {"json": _SCHEMA_WITH_NULLS}}}]},
+            _sent_tool_schema,
+            id="bedrock_tool_spec",
+        ),
+        pytest.param(
+            {"output_config": {"format": {"type": "json_schema", "schema": _SCHEMA_WITH_NULLS}}},
+            _sent_output_schema,
+            id="output_config_format",
+        ),
+    ],
+)
+def test_bedrock_converse_schema_keeps_null_values_and_drops_null_keywords(
+    local_model_cost_map,
+    optional_params: Mapping[str, object],
+    sent_schema: Callable[[RequestObject], Mapping[str, object]],
+) -> None:
+    request: Final = AmazonConverseConfig()._transform_request(
+        model="us.anthropic.claude-sonnet-4-5-20250929-v1:0",
+        messages=[{"role": "user", "content": "File the ticket"}],
+        optional_params=copy.deepcopy(dict(optional_params)),
+        litellm_params={},
+        headers={},
+    )
+
+    schema: Final = sent_schema(request)
+    assert schema["properties"] == {
+        "note": {"anyOf": [{"type": "string"}, {"type": "null"}], "default": None},
+        "status": {"enum": ["open", "closed", None], "examples": [None]},
+        "priority": {"const": None},
+        "assignee": {"type": "string"},
+        "reviewer": {"type": ["string", "null"], "default": None},
+        "closed_at": {"type": "null", "const": None},
+        "severity": {"type": "string", "enum": ["low"], "examples": []},
+        "filters": {"description": "search filters", "default": {"status": None, "limit": 10}},
+        "const": {"type": "string"},
+        "label": {"anyOf": [{"type": "string"}]},
+    }, (
+        "null values must reach Bedrock only where the schema's type allows null, while null keywords "
+        f"and null properties are dropped, got {schema!r}"
+    )
+    assert None not in schema.values(), f"a null schema keyword must not reach Bedrock, got {schema!r}"
+
+
+def test_bedrock_converse_still_drops_nulls_outside_tool_schemas() -> None:
+    request: Final = AmazonConverseConfig()._transform_request(
+        model="us.anthropic.claude-sonnet-4-5-20250929-v1:0",
+        messages=[{"role": "user", "content": "What time is it?"}],
+        optional_params={
+            "tools": [
+                {
+                    "type": "function",
+                    "function": {"name": "get_server_time", "description": None, "parameters": None, "strict": None},
+                }
+            ],
+            "metadata": None,
+            "foo": None,
+        },
+        litellm_params={},
+        headers={},
+    )
+
+    sent_tool: Final = request["toolConfig"]["tools"][0]["toolSpec"]
+    assert sent_tool["name"] == "get_server_time"
+    assert None not in sent_tool["inputSchema"]["json"].values(), (
+        f"a null tool field must fall back to the default schema, got {sent_tool!r}"
+    )
+    assert "foo" not in request.get("additionalModelRequestFields", {}), (
+        f"a null param outside tool schemas must not reach Bedrock, got {request!r}"
+    )

@@ -111,6 +111,11 @@ def search_provider_cost_per_query(
         )
         return (input_cost, 0.0)
 
+    if custom_llm_provider == "litellm_proxy":
+        from litellm.llms.litellm_proxy.search.cost_calculator import litellm_proxy_search_cost
+
+        return (litellm_proxy_search_cost(optional_params), 0.0)
+
     model_info: Final = get_model_info(
         model=_pricing_model(model, custom_llm_provider, optional_params, search_response),
         custom_llm_provider=custom_llm_provider,

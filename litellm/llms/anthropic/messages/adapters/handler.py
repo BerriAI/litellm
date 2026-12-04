@@ -25,6 +25,7 @@ from litellm.litellm_core_utils.prompt_templates.reasoning_utils import (
     is_encrypted_reasoning_block,
     thinking_blocks_with_encrypted_reasoning,
 )
+from litellm.litellm_core_utils.reasoning_effort_utils import reasoning_effort_level
 from litellm.litellm_core_utils.tool_fields import (
     ROUTES_WITHOUT_MCP_SERVERS,
     drops_mcp_servers,
@@ -38,6 +39,7 @@ from litellm.llms.anthropic.common_utils import (
 )
 from litellm.llms.anthropic.messages.adapters.transformation import (
     AnthropicAdapter,
+    LiteLLMAnthropicMessagesAdapter,
     openai_thinking_routes_to_responses,
 )
 from litellm.llms.anthropic.messages.context_management import (
@@ -914,6 +916,16 @@ class LiteLLMMessagesToCompletionTransformationHandler:
         if "output_config" in extra_kwargs:
             request_data["output_config"] = extra_kwargs["output_config"]
 
+        deployment_model_info: Final = model_info_with_request_base_model(provider_kwargs)
+        deployment_effort: Final = reasoning_effort_level(extra_kwargs.get("reasoning_effort"))
+        drops_deployment_effort: Final = LiteLLMAnthropicMessagesAdapter.drops_deployment_effort(
+            request_data,
+            model,
+            custom_llm_provider=target_provider,
+            deployment_model_info=deployment_model_info,
+            drop_params=drop_params,
+            default_effort=deployment_effort,
+        )
         (
             openai_request,
             tool_name_mapping,
@@ -921,10 +933,11 @@ class LiteLLMMessagesToCompletionTransformationHandler:
             request_data,
             custom_llm_provider=target_provider,
             api_base=api_base if isinstance(api_base, str) else None,
-            deployment_model_info=model_info_with_request_base_model(provider_kwargs),
+            deployment_model_info=deployment_model_info,
             reasoning_summary=peek_reasoning_summary_aliases(provider_kwargs),
             drop_params=drop_params,
             translate_bare_output_effort=extra_kwargs.get("reasoning_effort") is None,
+            default_effort=deployment_effort,
         )
 
         if openai_request is None:
@@ -972,7 +985,8 @@ class LiteLLMMessagesToCompletionTransformationHandler:
             | ({"anthropic_messages", "mcp_servers"} if strips_mcp_servers else {"anthropic_messages"})
             | (
                 {"reasoning_effort"}
-                if LiteLLMMessagesToCompletionTransformationHandler._drops_client_off_switch(
+                if drops_deployment_effort
+                or LiteLLMMessagesToCompletionTransformationHandler._drops_client_off_switch(
                     request_data, model, target_provider, provider_kwargs, drop_params=drop_params
                 )
                 else set()

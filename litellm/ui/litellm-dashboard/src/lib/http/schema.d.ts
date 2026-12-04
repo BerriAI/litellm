@@ -17429,7 +17429,7 @@ export interface paths {
          * @description Compare the spend LiteLLM captured for a provider against that provider's own bill, per UTC day.
          *
          *     Admin only. Reads the provider's billing API with the billing credential set on the proxy
-         *     (OpenAI: `OPENAI_ADMIN_KEY`) and sums `LiteLLM_DailyUserSpend` for the same days.
+         *     (OpenAI: `OPENAI_ADMIN_KEY`; Bedrock: the proxy's AWS credentials with `ce:GetCostAndUsage`) and sums `LiteLLM_DailyUserSpend` for the same days.
          *
          *     Example:
          *     ```
@@ -18057,7 +18057,9 @@ export interface paths {
          *     Question types are `noul` (probability the answer is yes), `choice` (one label out of `criteria`, with
          *     `confidence` and `probabilities`), `score` (an index into the `criteria` levels, with `confidence`,
          *     `legend` and `probabilities`) and `box` (the image region the `instructions` describe, with `confidence`).
-         *     TypeSafe models also take images in `assets`, each one referenced by its key in `state`. Requests that break
+         *     TypeSafe models also take images in `assets`, each one referenced by its key in `state`. A `multipart/form-data`
+         *     body works too, the way the TypeSafe SDK sends images: the JSON goes in a `request` part, and each asset names
+         *     the file part holding its image in `part`. Requests that break
          *     these rules are rejected with a 400 before any provider is called. `model` is any decision model in the proxy model list. OpenAI decision models accept this format
          *     too, LiteLLM translates it and keeps the answers keyed by question name. Streaming is not supported.
          *
@@ -24503,7 +24505,9 @@ export interface paths {
          *     Question types are `noul` (probability the answer is yes), `choice` (one label out of `criteria`, with
          *     `confidence` and `probabilities`), `score` (an index into the `criteria` levels, with `confidence`,
          *     `legend` and `probabilities`) and `box` (the image region the `instructions` describe, with `confidence`).
-         *     TypeSafe models also take images in `assets`, each one referenced by its key in `state`. Requests that break
+         *     TypeSafe models also take images in `assets`, each one referenced by its key in `state`. A `multipart/form-data`
+         *     body works too, the way the TypeSafe SDK sends images: the JSON goes in a `request` part, and each asset names
+         *     the file part holding its image in `part`. Requests that break
          *     these rules are rejected with a 400 before any provider is called. `model` is any decision model in the proxy model list. OpenAI decision models accept this format
          *     too, LiteLLM translates it and keeps the answers keyed by question name. Streaming is not supported.
          *
@@ -26967,6 +26971,26 @@ export interface paths {
         patch: operations["watsonx_proxy_route_watsonx__endpoint__patch"];
         trace?: never;
     };
+    "/wrapped/summary": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Get Wrapped Summary
+         * @description Summarize one calendar year of usage across this gateway for a proxy admin.
+         */
+        get: operations["get_wrapped_summary_wrapped_summary_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/{mcp_server_name}/authorize": {
         parameters: {
             query?: never;
@@ -27951,7 +27975,8 @@ export interface components {
             execution_mode?: "autonomous" | "delegated" | "both";
             /** Extra Headers */
             extra_headers?: string[] | null;
-            identity?: components["schemas"]["EntraIdentityConfig"] | null;
+            /** Identity */
+            identity?: components["schemas"]["EntraIdentityConfig"] | components["schemas"]["OktaIdentityConfig"] | null;
             kill_switch?: components["schemas"]["AgentKillSwitchConfig"] | null;
             /** Litellm Params */
             litellm_params?: {
@@ -28055,9 +28080,9 @@ export interface components {
             last_authenticated_at?: string | null;
             /**
              * Provider
-             * @constant
+             * @enum {string}
              */
-            provider: "microsoft_entra";
+            provider: "microsoft_entra" | "okta";
             /**
              * Required Roles
              * @default []
@@ -30392,7 +30417,7 @@ export interface components {
              */
             passthrough: boolean;
             /** Purpose */
-            purpose: string;
+            purpose?: string | null;
             /**
              * Target Model Names
              * @default
@@ -30421,7 +30446,7 @@ export interface components {
              */
             passthrough: boolean;
             /** Purpose */
-            purpose: string;
+            purpose?: string | null;
             /**
              * Target Model Names
              * @default
@@ -30450,7 +30475,7 @@ export interface components {
              */
             passthrough: boolean;
             /** Purpose */
-            purpose: string;
+            purpose?: string | null;
             /**
              * Target Model Names
              * @default
@@ -31955,6 +31980,8 @@ export interface components {
         };
         /** CaptureRateReport */
         CaptureRateReport: {
+            /** Above Threshold */
+            above_threshold: boolean;
             /** Below Threshold */
             below_threshold: boolean;
             /** Capture Rate */
@@ -31967,15 +31994,17 @@ export interface components {
             end_date: string;
             /**
              * Provider
-             * @constant
+             * @enum {string}
              */
-            provider: "openai";
+            provider: "openai" | "bedrock" | "azure" | "vertex_ai";
             /** Provider Spend */
             provider_spend: number;
             /** Start Date */
             start_date: string;
             /** Threshold */
             threshold: number;
+            /** Upper Threshold */
+            upper_threshold: number | null;
         };
         /** ChangePasswordRequest */
         ChangePasswordRequest: {
@@ -44149,6 +44178,23 @@ export interface components {
                 [key: string]: unknown;
             } | null;
         };
+        /** OktaIdentityConfig */
+        OktaIdentityConfig: {
+            /** Client Id */
+            client_id: string;
+            /** Issuer */
+            issuer: string;
+            /**
+             * Provider
+             * @constant
+             */
+            provider: "okta";
+            /**
+             * Required Scopes
+             * @default []
+             */
+            required_scopes: string[];
+        };
         /** OpenAIBoxAnswer */
         OpenAIBoxAnswer: {
             box: components["schemas"]["DecisionsBox"];
@@ -45170,7 +45216,8 @@ export interface components {
             execution_mode?: "autonomous" | "delegated" | "both";
             /** Extra Headers */
             extra_headers?: string[] | null;
-            identity?: components["schemas"]["EntraIdentityConfig"] | null;
+            /** Identity */
+            identity?: components["schemas"]["EntraIdentityConfig"] | components["schemas"]["OktaIdentityConfig"] | null;
             kill_switch?: components["schemas"]["AgentKillSwitchConfig"] | null;
             /** Litellm Params */
             litellm_params?: {
@@ -50087,6 +50134,8 @@ export interface components {
             max_retries?: number | null;
             /** Search Provider */
             search_provider: string;
+            /** Search Tool Name */
+            search_tool_name?: string | null;
             /** Timeout */
             timeout?: number | null;
         };
@@ -51328,6 +51377,51 @@ export interface components {
          */
         SpendCaptureRateCheckSettings: {
             /**
+             * Azure Cost Management Scopes
+             * @description Azure Cost Management scopes summed as the Azure bill, such as /subscriptions/<id> or /subscriptions/<id>/resourceGroups/<name>. Required for the azure provider
+             * @default []
+             */
+            azure_cost_management_scopes: string[];
+            /**
+             * Azure Cost Service Names
+             * @description Limit the Azure bill to these Cost Management ServiceName values; empty counts every charge in the scopes, which fits a subscription or resource group that holds only model deployments
+             * @default []
+             */
+            azure_cost_service_names: string[];
+            /**
+             * Bedrock Cost Explorer Services
+             * @description AWS Cost Explorer SERVICE names summed as the Bedrock bill. Models sold through AWS Marketplace are billed under their own service name, so list each one LiteLLM calls
+             * @default [
+             *       "Amazon Bedrock"
+             *     ]
+             */
+            bedrock_cost_explorer_services: string[];
+            /**
+             * Bedrock Linked Account Ids
+             * @description Scope the Bedrock bill to these AWS account ids; empty compares against every account the billing credential can see. Captured spend is never scoped, so list every account LiteLLM's Bedrock traffic uses
+             * @default []
+             */
+            bedrock_linked_account_ids: string[];
+            /**
+             * Gcp Billing Export Table
+             * @description The Cloud Billing standard usage cost export table in BigQuery, as <project>.<dataset>.<table>. Required for the vertex_ai provider
+             */
+            gcp_billing_export_table?: string | null;
+            /**
+             * Gcp Billing Project Ids
+             * @description Scope the Google Cloud bill to these project ids; empty compares against every project in the export. Captured spend is never scoped, so list every project LiteLLM's Vertex AI traffic uses
+             * @default []
+             */
+            gcp_billing_project_ids: string[];
+            /**
+             * Gcp Billing Service Names
+             * @description service.description values in the export summed as the Vertex AI bill. Partner models are billed under their own service name, so list each one LiteLLM calls
+             * @default [
+             *       "Vertex AI"
+             *     ]
+             */
+            gcp_billing_service_names: string[];
+            /**
              * Lookback Days
              * @default 7
              */
@@ -51344,12 +51438,24 @@ export interface components {
              *       "openai"
              *     ]
              */
-            providers: "openai"[];
+            providers: ("openai" | "bedrock" | "azure" | "vertex_ai")[];
+            /**
+             * Settle Days
+             * @description Most recent UTC days left out of the window, today included, so a bill that lags is not read early
+             * @default 3
+             */
+            settle_days: number;
             /**
              * Threshold
              * @default 0.9
              */
             threshold: number;
+            /**
+             * Upper Threshold
+             * @description Also alert when the rate is over this; null never alerts on a rate above 1.0
+             * @default 1.1
+             */
+            upper_threshold: number | null;
         };
         /** SpendLogsMetadataFields */
         SpendLogsMetadataFields: {
@@ -56248,7 +56354,7 @@ export interface components {
             enabled: boolean;
             /**
              * Enabled Providers
-             * @description LLM providers to intercept for (e.g. 'bedrock', 'vertex_ai'). Empty intercepts Bedrock only.
+             * @description LLM providers to intercept for (e.g. 'bedrock', 'vertex_ai'), or '*' for every provider. Empty intercepts Bedrock only.
              */
             enabled_providers?: string[];
             /**
@@ -56419,6 +56525,75 @@ export interface components {
             /** Status */
             status?: ("pending" | "running" | "paused" | "completed" | "failed") | null;
         };
+        /** WrappedDay */
+        WrappedDay: {
+            /**
+             * Date
+             * Format: date
+             */
+            date: string;
+            /** Requests */
+            requests: number;
+        };
+        /** WrappedProvider */
+        WrappedProvider: {
+            /** Name */
+            name: string | null;
+            /** Percent */
+            percent: number;
+        };
+        /** WrappedRank */
+        WrappedRank: {
+            /** Name */
+            name: string;
+            /** Requests */
+            requests: number;
+        };
+        /** WrappedStatus */
+        WrappedStatus: {
+            /**
+             * Status
+             * @enum {string}
+             */
+            status: "preparing" | "partial";
+        };
+        /** WrappedSummary */
+        WrappedSummary: {
+            /** Busiest Weekday */
+            busiest_weekday: string;
+            /** Cache Savings */
+            cache_savings: number;
+            /** Daily Requests */
+            daily_requests: components["schemas"]["WrappedDay"][];
+            /**
+             * Gateway Level
+             * @enum {string}
+             */
+            gateway_level: "active" | "single_model" | "multi_model" | "multi_provider";
+            /** Models Used */
+            models_used: number;
+            /** Monthly Requests */
+            monthly_requests: number[];
+            /** Partial */
+            partial: boolean;
+            peak_day: components["schemas"]["WrappedDay"];
+            /** Providers */
+            providers: components["schemas"]["WrappedProvider"][];
+            /** Top Agents */
+            top_agents: components["schemas"]["WrappedRank"][];
+            /** Top Clients */
+            top_clients: components["schemas"]["WrappedRank"][];
+            /** Top Model */
+            top_model: string | null;
+            /** Total Requests */
+            total_requests: number;
+            /** Total Spend */
+            total_spend: number;
+            /** Total Tokens */
+            total_tokens: number;
+            /** Year */
+            year: number;
+        };
         /** _A2AJsonRpcResponse */
         _A2AJsonRpcResponse: {
             /** Error */
@@ -56484,6 +56659,8 @@ export interface components {
             allow_fail_open?: boolean | null;
             /** Base Model */
             base_model?: string | null;
+            /** Batch Enqueued Token Limit */
+            batch_enqueued_token_limit?: number | null;
             /** Blocked */
             blocked?: boolean | null;
             /** Cache Creation Input Token Cost */
@@ -82512,11 +82689,13 @@ export interface operations {
                 start_date: string;
                 /** @description Last UTC day of the range, YYYY-MM-DD, inclusive */
                 end_date: string;
-                /** @description Provider whose bill to compare against; needs OPENAI_ADMIN_KEY set on the proxy */
-                provider?: "openai";
+                /** @description Provider whose bill to compare against. openai needs OPENAI_ADMIN_KEY set on the proxy; bedrock reads AWS Cost Explorer with the proxy's AWS credentials and azure reads Azure Cost Management with the proxy's Azure identity and vertex_ai reads the Cloud Billing BigQuery export with the proxy's Google credentials, all three scoped by general_settings.spend_capture_rate_check */
+                provider?: "openai" | "bedrock" | "azure" | "vertex_ai";
                 /** @description Ratio under which the report flags below_threshold */
                 threshold?: number;
-                /** @description Scope the OpenAI bill to these project ids; omit to compare against the whole organization. Captured spend is never scoped, so pass every project LiteLLM's OpenAI keys belong to */
+                /** @description Ratio over which the report flags above_threshold */
+                upper_threshold?: number;
+                /** @description Scope the OpenAI bill to these project ids; omit to use spend_capture_rate_check.openai_project_ids, or the whole organization when that is unset. Captured spend is never scoped, so pass every project LiteLLM's OpenAI keys belong to */
                 project_ids?: string[] | null;
             };
             header?: never;
@@ -83571,6 +83750,203 @@ export interface operations {
                     })[];
                 } & {
                     [key: string]: unknown;
+                };
+                "multipart/form-data": {
+                    /** DecisionsFormRequest */
+                    request: {
+                        /**
+                         * Assets
+                         * @description TypeSafe only. Images keyed by a reference string, each sent as the multipart part its `part` names or inline. Write the reference in state, instructions or criteria where the image belongs
+                         */
+                        assets?: {
+                            [key: string]: {
+                                /**
+                                 * Format
+                                 * @description The image's format, in lowercase. The proxy reads it from the bytes when they show it
+                                 */
+                                format?: ("png" | "jpg" | "jpeg") | null;
+                                /**
+                                 * Part
+                                 * @description The name of the multipart part holding the image's bytes
+                                 */
+                                part: string;
+                                /** Type */
+                                type?: "image" | null;
+                            } | {
+                                /**
+                                 * Data Base64
+                                 * @description Base64-encoded image bytes, no data: prefix
+                                 */
+                                data_base64: string;
+                                /**
+                                 * Format
+                                 * @description The image's format, in lowercase
+                                 * @enum {string}
+                                 */
+                                format: "png" | "jpg" | "jpeg";
+                                /** Type */
+                                type?: "image" | null;
+                            };
+                        } | null;
+                        /**
+                         * Audio
+                         * @description Clef-omni only. Up to 4 embedded audio clips, each a base64 data URL or {content_type, base64}
+                         * @default []
+                         */
+                        audio?: (string | {
+                            /**
+                             * Base64
+                             * @description Base64-encoded audio bytes
+                             */
+                            base64: string;
+                            /**
+                             * Content Type
+                             * @description An audio/* media type, such as audio/wav
+                             */
+                            content_type: string;
+                        })[];
+                        /**
+                         * Images
+                         * @description Images as data URLs or content_type plus base64, for providers that look at images
+                         */
+                        images?: (string | {
+                            /**
+                             * Base64
+                             * @description Base64-encoded image bytes
+                             */
+                            base64: string;
+                            /**
+                             * Content Type
+                             * @description An image/* media type, such as image/png
+                             */
+                            content_type: string;
+                        })[] | null;
+                        /**
+                         * Model
+                         * @description A decision model from the proxy model_list
+                         */
+                        model: string;
+                        /**
+                         * Questions
+                         * @description Named noul, choice and score questions. Each key becomes a key in the answers
+                         */
+                        questions: {
+                            [key: string]: ({
+                                /**
+                                 * Criteria
+                                 * @description Optional descriptions of what makes the answer true and what makes it false
+                                 */
+                                criteria?: {
+                                    [key: string]: string | {
+                                        [key: string]: unknown;
+                                    } | unknown[] | null;
+                                } | null;
+                                /**
+                                 * Instructions
+                                 * @description The yes/no question to ask about the state
+                                 */
+                                instructions?: string | {
+                                    [key: string]: unknown;
+                                } | unknown[] | null;
+                                /**
+                                 * Type
+                                 * @constant
+                                 */
+                                type: "noul";
+                            } & {
+                                [key: string]: unknown;
+                            }) | ({
+                                /**
+                                 * Criteria
+                                 * @description Candidate labels mapped to an optional description of each
+                                 */
+                                criteria: {
+                                    [key: string]: string | {
+                                        [key: string]: unknown;
+                                    } | unknown[] | null;
+                                };
+                                /**
+                                 * Instructions
+                                 * @description The question to ask about the state
+                                 */
+                                instructions?: string | {
+                                    [key: string]: unknown;
+                                } | unknown[] | null;
+                                /**
+                                 * Type
+                                 * @constant
+                                 */
+                                type: "choice";
+                            } & {
+                                [key: string]: unknown;
+                            }) | ({
+                                /**
+                                 * Criteria
+                                 * @description Scale levels from lowest to highest. The score is a level index
+                                 */
+                                criteria: (string | {
+                                    [key: string]: unknown;
+                                } | unknown[])[];
+                                /**
+                                 * Instructions
+                                 * @description The question to ask about the state
+                                 */
+                                instructions?: string | {
+                                    [key: string]: unknown;
+                                } | unknown[] | null;
+                                /**
+                                 * Type
+                                 * @constant
+                                 */
+                                type: "score";
+                            } & {
+                                [key: string]: unknown;
+                            }) | ({
+                                /**
+                                 * Instructions
+                                 * @description What to find, and in which image, such as 'the coffee mug in `photo`'
+                                 */
+                                instructions: string | {
+                                    [key: string]: unknown;
+                                } | unknown[];
+                                /**
+                                 * Type
+                                 * @constant
+                                 */
+                                type: "box";
+                            } & {
+                                [key: string]: unknown;
+                            });
+                        };
+                        /**
+                         * State
+                         * @description The thing being judged, such as a support ticket, a document or a chat transcript
+                         */
+                        state: string | {
+                            [key: string]: unknown;
+                        } | unknown[];
+                        /**
+                         * Videos
+                         * @description Clef-omni only. Up to 2 embedded videos, each a base64 data URL or {content_type, base64}
+                         * @default []
+                         */
+                        videos?: (string | {
+                            /**
+                             * Base64
+                             * @description Base64-encoded video bytes
+                             */
+                            base64: string;
+                            /**
+                             * Content Type
+                             * @description A video/* media type, such as video/mp4
+                             */
+                            content_type: string;
+                        })[];
+                    } & {
+                        [key: string]: unknown;
+                    };
+                } & {
+                    [key: string]: string;
                 };
             };
         };
@@ -92895,6 +93271,203 @@ export interface operations {
                 } & {
                     [key: string]: unknown;
                 };
+                "multipart/form-data": {
+                    /** DecisionsFormRequest */
+                    request: {
+                        /**
+                         * Assets
+                         * @description TypeSafe only. Images keyed by a reference string, each sent as the multipart part its `part` names or inline. Write the reference in state, instructions or criteria where the image belongs
+                         */
+                        assets?: {
+                            [key: string]: {
+                                /**
+                                 * Format
+                                 * @description The image's format, in lowercase. The proxy reads it from the bytes when they show it
+                                 */
+                                format?: ("png" | "jpg" | "jpeg") | null;
+                                /**
+                                 * Part
+                                 * @description The name of the multipart part holding the image's bytes
+                                 */
+                                part: string;
+                                /** Type */
+                                type?: "image" | null;
+                            } | {
+                                /**
+                                 * Data Base64
+                                 * @description Base64-encoded image bytes, no data: prefix
+                                 */
+                                data_base64: string;
+                                /**
+                                 * Format
+                                 * @description The image's format, in lowercase
+                                 * @enum {string}
+                                 */
+                                format: "png" | "jpg" | "jpeg";
+                                /** Type */
+                                type?: "image" | null;
+                            };
+                        } | null;
+                        /**
+                         * Audio
+                         * @description Clef-omni only. Up to 4 embedded audio clips, each a base64 data URL or {content_type, base64}
+                         * @default []
+                         */
+                        audio?: (string | {
+                            /**
+                             * Base64
+                             * @description Base64-encoded audio bytes
+                             */
+                            base64: string;
+                            /**
+                             * Content Type
+                             * @description An audio/* media type, such as audio/wav
+                             */
+                            content_type: string;
+                        })[];
+                        /**
+                         * Images
+                         * @description Images as data URLs or content_type plus base64, for providers that look at images
+                         */
+                        images?: (string | {
+                            /**
+                             * Base64
+                             * @description Base64-encoded image bytes
+                             */
+                            base64: string;
+                            /**
+                             * Content Type
+                             * @description An image/* media type, such as image/png
+                             */
+                            content_type: string;
+                        })[] | null;
+                        /**
+                         * Model
+                         * @description A decision model from the proxy model_list
+                         */
+                        model: string;
+                        /**
+                         * Questions
+                         * @description Named noul, choice and score questions. Each key becomes a key in the answers
+                         */
+                        questions: {
+                            [key: string]: ({
+                                /**
+                                 * Criteria
+                                 * @description Optional descriptions of what makes the answer true and what makes it false
+                                 */
+                                criteria?: {
+                                    [key: string]: string | {
+                                        [key: string]: unknown;
+                                    } | unknown[] | null;
+                                } | null;
+                                /**
+                                 * Instructions
+                                 * @description The yes/no question to ask about the state
+                                 */
+                                instructions?: string | {
+                                    [key: string]: unknown;
+                                } | unknown[] | null;
+                                /**
+                                 * Type
+                                 * @constant
+                                 */
+                                type: "noul";
+                            } & {
+                                [key: string]: unknown;
+                            }) | ({
+                                /**
+                                 * Criteria
+                                 * @description Candidate labels mapped to an optional description of each
+                                 */
+                                criteria: {
+                                    [key: string]: string | {
+                                        [key: string]: unknown;
+                                    } | unknown[] | null;
+                                };
+                                /**
+                                 * Instructions
+                                 * @description The question to ask about the state
+                                 */
+                                instructions?: string | {
+                                    [key: string]: unknown;
+                                } | unknown[] | null;
+                                /**
+                                 * Type
+                                 * @constant
+                                 */
+                                type: "choice";
+                            } & {
+                                [key: string]: unknown;
+                            }) | ({
+                                /**
+                                 * Criteria
+                                 * @description Scale levels from lowest to highest. The score is a level index
+                                 */
+                                criteria: (string | {
+                                    [key: string]: unknown;
+                                } | unknown[])[];
+                                /**
+                                 * Instructions
+                                 * @description The question to ask about the state
+                                 */
+                                instructions?: string | {
+                                    [key: string]: unknown;
+                                } | unknown[] | null;
+                                /**
+                                 * Type
+                                 * @constant
+                                 */
+                                type: "score";
+                            } & {
+                                [key: string]: unknown;
+                            }) | ({
+                                /**
+                                 * Instructions
+                                 * @description What to find, and in which image, such as 'the coffee mug in `photo`'
+                                 */
+                                instructions: string | {
+                                    [key: string]: unknown;
+                                } | unknown[];
+                                /**
+                                 * Type
+                                 * @constant
+                                 */
+                                type: "box";
+                            } & {
+                                [key: string]: unknown;
+                            });
+                        };
+                        /**
+                         * State
+                         * @description The thing being judged, such as a support ticket, a document or a chat transcript
+                         */
+                        state: string | {
+                            [key: string]: unknown;
+                        } | unknown[];
+                        /**
+                         * Videos
+                         * @description Clef-omni only. Up to 2 embedded videos, each a base64 data URL or {content_type, base64}
+                         * @default []
+                         */
+                        videos?: (string | {
+                            /**
+                             * Base64
+                             * @description Base64-encoded video bytes
+                             */
+                            base64: string;
+                            /**
+                             * Content Type
+                             * @description A video/* media type, such as video/mp4
+                             */
+                            content_type: string;
+                        })[];
+                    } & {
+                        [key: string]: unknown;
+                    };
+                } & {
+                    [key: string]: string;
+                };
             };
         };
         responses: {
@@ -96892,6 +97465,38 @@ export interface operations {
                 };
                 content: {
                     "application/json": unknown;
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    get_wrapped_summary_wrapped_summary_get: {
+        parameters: {
+            query?: {
+                /** @description Calendar year, defaults to the current UTC year */
+                year?: number | null;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["WrappedSummary"] | components["schemas"]["WrappedStatus"] | null;
                 };
             };
             /** @description Validation Error */

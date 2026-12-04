@@ -870,6 +870,16 @@ def test_input_events_reach_the_replacement_and_not_the_global_callback_it_repla
     assert events == ["replacement pre", "replacement post"]
 
 
+def test_a_request_param_named_call_type_does_not_change_the_call_type_callbacks_see(
+    logging_obj: LitellmLogging,
+) -> None:
+    logging_obj.update_environment_variables(
+        litellm_params={}, optional_params={"call_type": CallTypes.pass_through.value}
+    )
+
+    assert logging_obj.model_call_details["call_type"] == "completion"
+
+
 def test_get_masked_api_base(logging_obj):
     api_base = "https://api.openai.com/v1"
     masked_api_base = logging_obj._get_masked_api_base(api_base)
@@ -1617,6 +1627,140 @@ def test_logging_success_path_reads_custom_pydantic_hidden_params() -> None:
         "request_tag": "preserved",
         "hidden_params": {"response_cost": 0.25, "custom_field": "preserved"},
     }
+
+
+UNPRICED_PROFILE_ARN: Final = "arn:aws:bedrock:us-east-1:123456789012:application-inference-profile/a5md7k8bk571"
+
+
+def _unpriced_bedrock_arn_warnings(caplog: pytest.LogCaptureFixture) -> tuple[str, ...]:
+    return tuple(
+        record.getMessage()
+        for record in caplog.records
+        if record.name == "LiteLLM" and "priced at $0" in record.getMessage()
+    )
+
+
+@pytest.mark.parametrize(
+    ("litellm_params", "model_info", "warns"),
+    [
+        ({"model": f"bedrock/converse/{UNPRICED_PROFILE_ARN}"}, {}, True),
+        ({"model": f"bedrock/converse/{UNPRICED_PROFILE_ARN}"}, {"base_model": "anthropic.claude-haiku-5-5-typo"}, True),
+        ({"model": "bedrock/converse/my-claude", "model_id": UNPRICED_PROFILE_ARN}, {}, True),
+        ({"model": f"bedrock/converse/{UNPRICED_PROFILE_ARN}"}, {"base_model": "us.anthropic.claude-haiku-5-5"}, False),
+        (
+            {
+                "model": f"bedrock/converse/{UNPRICED_PROFILE_ARN}",
+                "input_cost_per_token": 0.0,
+                "output_cost_per_token": 0.0,
+            },
+            {},
+            False,
+        ),
+    ],
+    ids=[
+        "no-base_model",
+        "unpriced-base_model",
+        "profile-arn-as-model_id",
+        "priced-base_model",
+        "explicitly-free-custom-pricing",
+    ],
+)
+def test_every_call_logged_at_zero_through_an_unpriced_bedrock_arn_warns_with_its_own_reason(
+    litellm_params: dict[str, object],
+    model_info: dict[str, object],
+    warns: bool,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    router: Final = litellm.Router(
+        model_list=[
+            {
+                "model_name": "claude-arn",
+                "litellm_params": {"aws_region_name": "us-east-1", **litellm_params},
+                "model_info": model_info,
+            }
+        ]
+    )
+
+    with caplog.at_level(logging.WARNING, logger="LiteLLM"):
+        costs: Final = tuple(
+            router.completion(
+                model="claude-arn", messages=[{"role": "user", "content": "hi"}], mock_response="hello there"
+            )._hidden_params["response_cost"]
+            for _ in range(2)
+        )
+
+    warnings: Final = _unpriced_bedrock_arn_warnings(caplog)
+    assert len(warnings) == (len(costs) if warns else 0)
+    assert all(f"Bedrock ARN '{UNPRICED_PROFILE_ARN}'" in warning for warning in warnings)
+    assert all('reason="unpriced_bedrock_arn"' in warning for warning in warnings)
+    assert all(cost == 0.0 for cost in costs) or not warns
+
+
+def test_every_call_through_a_bedrock_arn_registered_with_only_a_multiplier_warns(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    model: Final = f"bedrock/converse/{UNPRICED_PROFILE_ARN}"
+    litellm.register_model(
+        {model: {"regional_processing_uplift_multiplier_us": 1.1, "litellm_provider": "bedrock", "mode": "chat"}}
+    )
+    router: Final = litellm.Router(
+        model_list=[{"model_name": "claude-arn", "litellm_params": {"model": model, "aws_region_name": "us-east-1"}}]
+    )
+
+    with caplog.at_level(logging.WARNING, logger="LiteLLM"):
+        costs: Final = tuple(
+            router.completion(
+                model="claude-arn", messages=[{"role": "user", "content": "hi"}], mock_response="hello there"
+            )._hidden_params["response_cost"]
+            for _ in range(2)
+        )
+
+    warnings: Final = _unpriced_bedrock_arn_warnings(caplog)
+    assert costs == (0.0, 0.0)
+    assert len(warnings) == len(costs)
+    assert all(f"Bedrock ARN '{UNPRICED_PROFILE_ARN}'" in warning for warning in warnings)
+
+
+def test_every_sdk_call_through_an_unpriced_bedrock_arn_warns_though_its_cost_cannot_be_calculated(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    with caplog.at_level(logging.WARNING, logger="LiteLLM"):
+        costs: Final = tuple(
+            litellm.completion(
+                model=f"bedrock/converse/{UNPRICED_PROFILE_ARN}",
+                messages=[{"role": "user", "content": "hi"}],
+                aws_region_name="us-east-1",
+                mock_response=ModelResponse(
+                    model=UNPRICED_PROFILE_ARN, usage=Usage(prompt_tokens=15, completion_tokens=14, total_tokens=29)
+                ),
+            )._hidden_params.get("response_cost")
+            for _ in range(2)
+        )
+
+    warnings: Final = _unpriced_bedrock_arn_warnings(caplog)
+    assert not any(costs)
+    assert len(warnings) == len(costs)
+    assert all(f"Bedrock ARN '{UNPRICED_PROFILE_ARN}'" in warning for warning in warnings)
+    assert all('reason="unpriced_bedrock_arn"' in warning for warning in warnings)
+
+
+def test_an_sdk_call_through_a_bedrock_arn_with_zero_per_call_rates_is_not_flagged(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    with caplog.at_level(logging.WARNING, logger="LiteLLM"):
+        response: Final = litellm.completion(
+            model=f"bedrock/converse/{UNPRICED_PROFILE_ARN}",
+            messages=[{"role": "user", "content": "hi"}],
+            aws_region_name="us-east-1",
+            input_cost_per_token=0,
+            output_cost_per_token=0,
+            mock_response=ModelResponse(
+                model=UNPRICED_PROFILE_ARN, usage=Usage(prompt_tokens=15, completion_tokens=14, total_tokens=29)
+            ),
+        )
+
+    assert response._hidden_params.get("response_cost") == 0.0
+    assert _unpriced_bedrock_arn_warnings(caplog) == ()
 
 
 class TestZeroCostDiagnostic:
@@ -14965,6 +15109,37 @@ def test_get_model_cost_information_keeps_a_priced_response_model_that_echoes_wi
 
 
 @pytest.mark.usefixtures("_vcr_outcome_gate", "drain_logging_worker", "isolate_litellm_state", "setup_and_teardown")
+def test_get_model_cost_information_reports_deployment_prices_declared_under_another_provider() -> None:
+    router: Final = litellm.Router(
+        model_list=[
+            {
+                "model_name": "cross-provider-priced",
+                "litellm_params": {
+                    "model": "anthropic/deepseek-v4-flash",
+                    "api_base": "https://example.invalid",
+                    "api_key": "<API_KEY>",
+                    "input_cost_per_token": 2.1e-6,
+                    "output_cost_per_token": 8.4e-6,
+                },
+                "model_info": {"litellm_provider": "deepseek"},
+            },
+        ]
+    )
+
+    result: Final = StandardLoggingPayloadSetup.get_model_cost_information(
+        base_model=None,
+        custom_pricing=True,
+        custom_llm_provider="anthropic",
+        init_response_obj=ModelResponse(model="deepseek-v4-flash", choices=[]),
+        router_model_id=router.registry().all()[0]["model_info"]["id"],
+    )
+
+    assert result["model_map_value"] is not None
+    assert result["model_map_value"]["input_cost_per_token"] == 2.1e-6
+    assert result["model_map_value"]["output_cost_per_token"] == 8.4e-6
+
+
+@pytest.mark.usefixtures("_vcr_outcome_gate", "drain_logging_worker", "isolate_litellm_state", "setup_and_teardown")
 def test_standard_logging_payload_uses_deployment_when_no_base_model():
     """metadata["deployment"] is used for cost-map lookup when base_model is not set."""
     from datetime import datetime as datetime_standard_logging
@@ -15035,7 +15210,11 @@ def test_get_hidden_params():
     assert result.get("upstream_provider") is None
 
     # assert all fields in StandardLoggingHiddenParams are present
-    assert all(field in result for field in StandardLoggingHiddenParams.__annotations__ if field != "upstream_provider")
+    assert all(
+        field in result
+        for field in StandardLoggingHiddenParams.__annotations__
+        if field not in {"upstream_provider", "provider_response_id"}
+    )
 
     # Test with valid params
     hidden_params = {
@@ -15058,7 +15237,11 @@ def test_get_hidden_params():
     assert result["additional_headers"]["x_ratelimit_limit_requests"] == 2000
     assert result.get("upstream_provider") == "serving-site-a"
     # assert all fields in StandardLoggingHiddenParams are present
-    assert all(field in result for field in StandardLoggingHiddenParams.__annotations__ if field != "upstream_provider")
+    assert all(
+        field in result
+        for field in StandardLoggingHiddenParams.__annotations__
+        if field not in {"upstream_provider", "provider_response_id"}
+    )
 
 
 @pytest.mark.usefixtures("_vcr_outcome_gate", "drain_logging_worker", "isolate_litellm_state", "setup_and_teardown")

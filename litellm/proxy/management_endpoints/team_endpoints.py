@@ -224,6 +224,7 @@ from litellm.proxy.management_helpers.access_group_team_sync import (
     sync_team_access_group_membership,
 )
 from litellm.proxy.management_helpers.audit_logs import with_audit_actor
+from litellm.proxy.management_helpers.batch_allocation_guard import reject_batch_allocations_over_proxy_pools
 from litellm.proxy.management_helpers.budget_limits_usage import build_budget_limits_usage
 from litellm.proxy.management_helpers.object_permission_utils import (  # noqa: F401  # legacy module exports
     _set_object_permission,  # pyright: ignore[reportPrivateUsage,reportUnusedImport]  # backwards-compatible package export
@@ -1966,6 +1967,13 @@ async def new_team(
             user_api_key_dict=user_api_key_dict,
             entity="team",
         )
+        await reject_batch_allocations_over_proxy_pools(
+            requested_metadata=_TEAM_METADATA_ADAPTER.validate_python(getattr(data, "metadata", None) or {}),
+            stored_metadata=None,
+            owner="team",
+            owner_id=data.team_id,
+            db=prisma_client.writer_db,
+        )
         enforce_vector_store_index_grants_are_admin_only(
             data=data,
             top_level_grants=data.allowed_vector_store_indexes,
@@ -2841,6 +2849,20 @@ async def update_team(
             existing_metadata=_existing_team_metadata if isinstance(_existing_team_metadata, dict) else None,
             user_api_key_dict=user_api_key_dict,
             entity="team",
+        )
+        stored_team_metadata: Final = (
+            _TEAM_METADATA_ADAPTER.validate_python(_existing_team_metadata)
+            if isinstance(_existing_team_metadata, dict)
+            else None
+        )
+        await reject_batch_allocations_over_proxy_pools(
+            requested_metadata=_TEAM_METADATA_ADAPTER.validate_python(requested_metadata or {})
+            if "metadata" in data.model_fields_set
+            else stored_team_metadata,
+            stored_metadata=stored_team_metadata,
+            owner="team",
+            owner_id=data.team_id,
+            db=prisma_client.writer_db,
         )
         enforce_vector_store_index_grants_are_admin_only(
             data=data,
@@ -4204,6 +4226,11 @@ def cleanup_members_with_roles(
 _cleanup_members_with_roles: Final = cleanup_members_with_roles
 
 
+class UserNotInTeamError(HTTPException):
+    def __init__(self) -> None:
+        super().__init__(status_code=400, detail={"error": "User not found in team"})
+
+
 @router.post(
     "/team/member_delete",
     tags=["team management"],
@@ -4345,7 +4372,7 @@ async def _team_member_delete(
         user_ids_to_delete: Final = addressed_user_ids.union(user.user_id for user in cleanup_user_rows if user.user_id)
 
         if not removed_team_members and not stale_user_rows:
-            raise HTTPException(status_code=400, detail={"error": "User not found in team"})
+            raise UserNotInTeamError()
 
         ## DELETE KEYS CREATED BY USER FOR THIS TEAM
         # Fetch keys before deletion so their audit records can be persisted alongside the delete.

@@ -138,8 +138,8 @@ class UserApiKeyCache:
         decoded: Final = _validated(cached, key, LiteLLM_TeamTableCachedObj, "get_team_snapshot")
         return (decoded, roster) if isinstance(decoded, LiteLLM_TeamTableCachedObj) else None
 
-    def add_local_team_spend(self, key: AuthObject, delta: float) -> None:
-        _ = self._store.add_local_team_spend(key, delta)
+    def add_local_spend(self, key: AuthObject, delta: float) -> None:
+        _ = self._store.add_local_spend(key, delta)
 
     def get_local_by_key(self, key: str) -> object:
         """This worker's memory copy under a wire key, for a hook that names no object."""

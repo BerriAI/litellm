@@ -89,7 +89,7 @@ from litellm.types.llms.openai import (
 )
 from litellm.types.responses.main import GenericResponseOutputItem, OutputText
 from litellm.types.utils import CallTypes, ModelResponse
-from litellm.utils import async_post_call_success_deployment_hook
+from litellm.utils import async_post_call_success_deployment_hook, responses_input_without_foreign_thought_signatures
 
 if TYPE_CHECKING:
     from litellm.caching.caching_handler import LLMCachingHandler
@@ -2795,17 +2795,27 @@ def _ws_event_error(event: Mapping[str, object]) -> object:
     return response.get("error") if _is_json_object(response) else None
 
 
-def _replayable_input_items(items: Sequence[object]) -> object:
+def _replayable_input_items(items: Sequence[object], model: str, custom_llm_provider: str | None) -> object:
     return replayable_responses_input(
-        ResponsesAPIRequestUtils.restore_encrypted_content_item_ids_in_input(copy.deepcopy(list(items)))
+        responses_input_without_foreign_thought_signatures(
+            ResponsesAPIRequestUtils.restore_encrypted_content_item_ids_in_input(copy.deepcopy(list(items))),
+            model,
+            custom_llm_provider,
+        )
     )
 
 
-def _restored_container_fields(container: Mapping[str, object]) -> Mapping[str, object]:
+def _restored_container_fields(
+    container: Mapping[str, object], model: str, custom_llm_provider: str | None
+) -> Mapping[str, object]:
     input_items: Final = container.get("input")
     previous_response_id: Final = container.get("previous_response_id")
     restored: Final = {
-        "input": _replayable_input_items(input_items) if _is_json_array(input_items) else input_items,
+        "input": (
+            _replayable_input_items(input_items, model, custom_llm_provider)
+            if _is_json_array(input_items)
+            else input_items
+        ),
         "previous_response_id": (
             ResponsesAPIRequestUtils.decode_previous_response_id_to_original_previous_response_id(previous_response_id)
             if isinstance(previous_response_id, str)
@@ -2815,10 +2825,14 @@ def _restored_container_fields(container: Mapping[str, object]) -> Mapping[str, 
     return MappingProxyType({key: value for key, value in restored.items() if value != container.get(key)})
 
 
-def _restore_wrapped_ids_in_response_create(msg_obj: Mapping[str, object]) -> dict[str, object] | None:
+def _restore_wrapped_ids_in_response_create(
+    msg_obj: Mapping[str, object], model: str, custom_llm_provider: str | None
+) -> dict[str, object] | None:
     nested: Final = msg_obj.get("response")
-    nested_fields: Final = _restored_container_fields(nested) if _is_json_object(nested) else EMPTY_MAPPING
-    top_fields: Final = _restored_container_fields(msg_obj)
+    nested_fields: Final = (
+        _restored_container_fields(nested, model, custom_llm_provider) if _is_json_object(nested) else EMPTY_MAPPING
+    )
+    top_fields: Final = _restored_container_fields(msg_obj, model, custom_llm_provider)
     if not nested_fields and not top_fields:
         return None
     restored_nested: Final = (
@@ -3162,7 +3176,9 @@ class ResponsesWebSocketStreaming:
 
         # Always enforce the authorized model, even when PII masking is off.
         model_modified: Final = self._enforce_authorized_model(authorized_obj)
-        restored_obj: Final = _restore_wrapped_ids_in_response_create(authorized_obj)
+        restored_obj: Final = _restore_wrapped_ids_in_response_create(
+            authorized_obj, self.authorized_model or "", self.custom_llm_provider
+        )
         msg_obj: Final = authorized_obj if restored_obj is None else restored_obj
         frame_modified: Final = model_modified or restored_obj is not None or defaults_applied
 

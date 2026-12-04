@@ -610,7 +610,7 @@ class WebSearchInterceptionSettings(LiteLLMBaseModel):
 
     enabled_providers: list[str] = Field(
         default_factory=list,
-        description="LLM providers to intercept for (e.g. 'bedrock', 'vertex_ai'). Empty intercepts Bedrock only.",
+        description="LLM providers to intercept for (e.g. 'bedrock', 'vertex_ai'), or '*' for every provider. Empty intercepts Bedrock only.",
     )
 
     search_tool_name: str | None = Field(

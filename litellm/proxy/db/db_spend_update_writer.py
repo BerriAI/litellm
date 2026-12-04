@@ -760,7 +760,7 @@ def _org_members_in_key_order(spend_by_member_key: Mapping[str, float]) -> tuple
     return tuple(sorted(decoded))
 
 
-def _charged_team_ids(updates: DBSpendUpdateTransactions) -> tuple[str, ...]:
+def charged_team_ids(updates: DBSpendUpdateTransactions) -> tuple[str, ...]:
     members: Final = updates.get("team_member_list_transactions") or {}
     return tuple(
         sorted(
@@ -2662,7 +2662,7 @@ class DBSpendUpdateWriter:
     ) -> None:
         """Every team advisory lock is taken before the first row lock, the order the team roster writers use, so
         applying a batch of charges cannot deadlock with a concurrent roster change."""
-        for team_id in _charged_team_ids(updates):
+        for team_id in charged_team_ids(updates):
             _ = await transaction.execute_raw(_TEAM_ADVISORY_LOCK_SQL, team_id)
         await self._commit_spend_updates_to_db(
             prisma_client, 0, proxy_logging_obj, updates, outer_transaction=transaction
