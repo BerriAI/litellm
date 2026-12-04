@@ -38767,6 +38767,11 @@ export interface components {
             events?: components["schemas"]["MCPServerEventsConfig"] | null;
             /** Extra Headers */
             extra_headers?: string[];
+            /**
+             * Forward Client Meta
+             * @default false
+             */
+            forward_client_meta: boolean;
             /** Has User Credential */
             has_user_credential?: boolean | null;
             /** Health Check Error */
@@ -43331,6 +43336,11 @@ export interface components {
             events?: components["schemas"]["MCPServerEventsConfig"] | null;
             /** Extra Headers */
             extra_headers?: string[] | null;
+            /**
+             * Forward Client Meta
+             * @default false
+             */
+            forward_client_meta: boolean;
             /** Instructions */
             instructions?: string | null;
             /**
@@ -54602,6 +54612,11 @@ export interface components {
             events?: components["schemas"]["MCPServerEventsConfig"] | null;
             /** Extra Headers */
             extra_headers?: string[] | null;
+            /**
+             * Forward Client Meta
+             * @default false
+             */
+            forward_client_meta: boolean;
             /** Instructions */
             instructions?: string | null;
             /**

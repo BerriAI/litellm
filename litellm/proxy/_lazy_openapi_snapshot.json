@@ -38897,6 +38897,11 @@
               ],
               "title": "Extra Headers"
             },
+            "forward_client_meta": {
+              "default": false,
+              "title": "Forward Client Meta",
+              "type": "boolean"
+            },
             "instructions": {
               "anyOf": [
                 {
@@ -40736,6 +40741,11 @@
               "title": "Extra Headers",
               "type": "array"
             },
+            "forward_client_meta": {
+              "default": false,
+              "title": "Forward Client Meta",
+              "type": "boolean"
+            },
             "has_user_credential": {
               "anyOf": [
                 {
@@ -41791,6 +41801,11 @@
                 }
               ],
               "title": "Extra Headers"
+            },
+            "forward_client_meta": {
+              "default": false,
+              "title": "Forward Client Meta",
+              "type": "boolean"
             },
             "instructions": {
               "anyOf": [
@@ -43994,6 +44009,11 @@
               "title": "Extra Headers",
               "type": "array"
             },
+            "forward_client_meta": {
+              "default": false,
+              "title": "Forward Client Meta",
+              "type": "boolean"
+            },
             "has_user_credential": {
               "anyOf": [
                 {
@@ -45894,6 +45914,11 @@
               ],
               "title": "Extra Headers"
             },
+            "forward_client_meta": {
+              "default": false,
+              "title": "Forward Client Meta",
+              "type": "boolean"
+            },
             "instructions": {
               "anyOf": [
                 {
@@ -46458,6 +46483,11 @@
                 }
               ],
               "title": "Extra Headers"
+            },
+            "forward_client_meta": {
+              "default": false,
+              "title": "Forward Client Meta",
+              "type": "boolean"
             },
             "instructions": {
               "anyOf": [
@@ -49422,6 +49452,11 @@
                 }
               ],
               "title": "Extra Headers"
+            },
+            "forward_client_meta": {
+              "default": false,
+              "title": "Forward Client Meta",
+              "type": "boolean"
             },
             "instructions": {
               "anyOf": [

@@ -20,6 +20,9 @@ import json
 from collections.abc import Mapping
 from typing import TYPE_CHECKING, Final
 
+from mcp.types import RequestParamsMeta
+from pydantic import TypeAdapter, ValidationError
+
 from litellm._logging import verbose_logger
 
 if TYPE_CHECKING:
@@ -28,17 +31,18 @@ if TYPE_CHECKING:
 RESERVED_KEYS: Final = frozenset({"progressToken", "traceparent", "tracestate", "baggage"})
 RESERVED_PREFIX: Final = "io.modelcontextprotocol/"
 MAX_FORWARDED_META_BYTES: Final = 16 * 1024
+_CLIENT_META: Final = TypeAdapter(Mapping[str, object])
+_UPSTREAM_META: Final = TypeAdapter(RequestParamsMeta)
 
 
 def _request_meta(request_ctx: object) -> Mapping[str, object] | None:
-    meta: Final = getattr(request_ctx, "meta", None)
-    if isinstance(meta, Mapping):
-        return meta
-    extra: Final = getattr(meta, "model_extra", None)
-    return extra if isinstance(extra, Mapping) else None
+    try:
+        return _CLIENT_META.validate_python(getattr(request_ctx, "meta", None))
+    except ValidationError:
+        return None
 
 
-def client_meta_for_upstream(server: MCPServer, request_ctx: object) -> dict[str, object] | None:
+def client_meta_for_upstream(server: MCPServer, request_ctx: object) -> RequestParamsMeta | None:
     """The client's forwardable ``_meta`` keys for ``server``, or ``None``.
 
     ``None`` when the server has not opted in, there is no active MCP request, or
@@ -53,10 +57,7 @@ def client_meta_for_upstream(server: MCPServer, request_ctx: object) -> dict[str
     forwarded: Final = {
         key: value
         for key, value in meta.items()
-        if isinstance(key, str)
-        and key not in RESERVED_KEYS
-        and not key.startswith(RESERVED_PREFIX)
-        and key != "progress_token"
+        if key not in RESERVED_KEYS and not key.startswith(RESERVED_PREFIX) and key != "progress_token"
     }
     if not forwarded:
         return None
@@ -73,4 +74,4 @@ def client_meta_for_upstream(server: MCPServer, request_ctx: object) -> dict[str
             MAX_FORWARDED_META_BYTES,
         )
         return None
-    return forwarded
+    return _UPSTREAM_META.validate_python(forwarded)
