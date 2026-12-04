@@ -76,13 +76,14 @@ export const Sandboxes: React.FC<SandboxesProps> = ({ accessToken, userRole }) =
   };
 
   const openEdit = (tool: SandboxTool) => {
-    setForm({
+    const values: SandboxToolFormValues = {
       sandbox_tool_name: tool.sandbox_tool_name,
       sandbox_provider: tool.litellm_params.sandbox_provider,
       api_base: tool.litellm_params.api_base,
       fallbacks: tool.litellm_params.fallbacks ?? [],
       description: tool.sandbox_tool_info?.description,
-    });
+    };
+    setForm(values);
     setEditingId(tool.sandbox_tool_id ?? null);
     setConnectionTest({ status: "idle" });
     setFormOpen(true);

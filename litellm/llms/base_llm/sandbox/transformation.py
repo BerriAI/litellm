@@ -155,7 +155,7 @@ class BaseSandboxConfig:
         received: Final = bytearray()
         try:
             async for chunk in response.aiter_bytes():
-                received.extend(chunk)  # mutable-ok: accumulates the streamed body up to the cap
+                received.extend(chunk)
                 if len(received) > SANDBOX_MAX_RESPONSE_BYTES:
                     raise ValueError(
                         f"Sandbox response exceeded {SANDBOX_MAX_RESPONSE_BYTES} bytes; aborting to avoid unbounded memory use."
@@ -179,7 +179,7 @@ class BaseSandboxConfig:
         timeout: int | None = None,
         allow_internet_access: bool | None = None,
         api_key: str | None = None,
-        **kwargs: builtins.object,  # kwargs-ok: provider options pass through the shared sandbox entrypoints
+        **kwargs,
     ) -> ContainerHandle:
         raise NotImplementedError("acreate_sandbox must be implemented by provider")
 
@@ -189,7 +189,7 @@ class BaseSandboxConfig:
         container: ContainerHandle | str,
         code: str,
         api_key: str | None = None,
-        **kwargs: builtins.object,  # kwargs-ok: provider options pass through the shared sandbox entrypoints
+        **kwargs,
     ) -> CodeExecutionResult:
         raise NotImplementedError("arun_code must be implemented by provider")
 
@@ -198,7 +198,7 @@ class BaseSandboxConfig:
         *,
         container: ContainerHandle | str,
         api_key: str | None = None,
-        **kwargs: builtins.object,  # kwargs-ok: provider options pass through the shared sandbox entrypoints
+        **kwargs,
     ) -> bool:
         raise NotImplementedError("adelete_sandbox must be implemented by provider")
 

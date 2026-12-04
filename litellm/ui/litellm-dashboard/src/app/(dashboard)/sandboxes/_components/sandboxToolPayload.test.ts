@@ -3,16 +3,15 @@ import { buildSandboxToolPayload, sandboxUsageSnippet } from "./sandboxToolPaylo
 
 describe("buildSandboxToolPayload", () => {
   it("sends the provider, key, base and ordered fallbacks under litellm_params", () => {
-    expect(
-      buildSandboxToolPayload({
-        sandbox_tool_name: " prod-sandbox ",
-        sandbox_provider: "e2b",
-        api_key: "key-value",
-        api_base: "https://sandbox.internal",
-        fallbacks: ["modal-backup", "boat-backup"],
-        description: "primary",
-      }),
-    ).toEqual({
+    const form = {
+      sandbox_tool_name: " prod-sandbox ",
+      sandbox_provider: "e2b",
+      api_key: "key-value",
+      api_base: "https://sandbox.internal",
+      fallbacks: ["modal-backup", "boat-backup"],
+      description: "primary",
+    };
+    expect(buildSandboxToolPayload(form)).toEqual({
       sandbox_tool_name: "prod-sandbox",
       litellm_params: {
         sandbox_provider: "e2b",
