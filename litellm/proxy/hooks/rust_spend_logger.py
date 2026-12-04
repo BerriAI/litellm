@@ -26,7 +26,12 @@ from litellm.litellm_core_utils.secret_redaction import (
     _token_redactor,  # pyright: ignore[reportPrivateUsage]  # the callback shares the process's compiled token redactor
 )
 from litellm.proxy._types import SpendLogsPayload, UserAPIKeyAuth
-from litellm.proxy.db.budget_period_charges import auth_period_fields, completed_periods, ledger_period_entities
+from litellm.proxy.db.budget_period_charges import (
+    auth_period_fields,
+    charge_completed_at,
+    completed_periods,
+    ledger_period_entities,
+)
 from litellm.proxy.db.db_spend_update_writer import (
     _turn_chains_through_the_db,  # pyright: ignore[reportPrivateUsage]  # the writer's own Responses chaining check
     debitable_model_access_groups,
@@ -238,7 +243,7 @@ class SpendLogHost:
                 ledger_period_entities(
                     completed_periods(
                         auth_period_fields(kwargs),
-                        _ended_at(kwargs),
+                        charge_completed_at(kwargs, _ended_at(kwargs)),
                         rollover_enabled=litellm.budget_rollover is True,
                     )
                 )

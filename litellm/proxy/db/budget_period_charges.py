@@ -203,6 +203,21 @@ def budget_period(end: object, duration: object) -> BudgetPeriod | None:
     return BudgetPeriod(period_end, duration)
 
 
+def charge_completed_at(kwargs: Mapping[str, object] | None, end_time: object) -> object:
+    """When the request completed: the logging payload's epoch endTime when it holds a finite one, else ``end_time``.
+
+    Logging stamps ``end_time`` as a naive local time, which no reading can place on a host east of UTC, while the
+    payload's endTime is the same instant as an epoch."""
+    payload: Final = as_str_mapping((kwargs or MappingProxyType({})).get("standard_logging_object"))
+    epoch: Final[object] = None if payload is None else payload.get("endTime")
+    if not isinstance(epoch, (int, float)) or isinstance(epoch, bool) or not isfinite(epoch):
+        return end_time
+    try:
+        return datetime.fromtimestamp(epoch, tz=timezone.utc)
+    except (OverflowError, ValueError, OSError):
+        return end_time
+
+
 def completed_periods(
     auth_metadata: Mapping[str, object], completed_at: object, *, rollover_enabled: bool
 ) -> Mapping[str, BudgetPeriod]:

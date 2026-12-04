@@ -6657,6 +6657,7 @@ async def _spend_queued_by_a_request(
     monkeypatch: pytest.MonkeyPatch,
     *,
     rollover: bool = False,
+    standard_logging_object: Mapping[str, object] | None = None,
 ) -> list[SpendUpdateQueueItem]:
     monkeypatch.setattr(litellm, "max_budget", 100.0)
     monkeypatch.setattr(litellm, "budget_rollover", rollover)
@@ -6683,6 +6684,7 @@ async def _spend_queued_by_a_request(
                 "litellm_params": {
                     "metadata": {"user_api_key": "hashed-key", "user_api_key_team_id": "test-team", **auth_metadata}
                 },
+                **({} if standard_logging_object is None else {"standard_logging_object": standard_logging_object}),
             },
             completion_response=litellm.ModelResponse(
                 model="gpt-5.6-luna", usage=litellm.Usage(prompt_tokens=10, completion_tokens=5, total_tokens=15)
@@ -6879,6 +6881,55 @@ def test_a_naive_completion_is_named_by_its_later_reading_and_never_when_it_cann
     periods: Final = completed_periods(_AUTH_PERIODS, completed, rollover_enabled=False)
 
     assert set(periods) == named
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "host_timezone, logged_end_time, named",
+    [
+        ("<+14>-14", _JUST_BEFORE.timestamp(), _ALL_PERIOD_ONE),
+        ("<-14>+14", _JUST_BEFORE.timestamp(), _ALL_PERIOD_ONE),
+        ("<-14>+14", (_PERIOD_ONE + timedelta(seconds=1)).timestamp(), {}),
+        ("<+14>-14", None, {}),
+        ("<+14>-14", "2026-10-31T23:59:59Z", {}),
+        ("<+14>-14", float("nan"), {}),
+        ("<+14>-14", float("inf"), {}),
+        ("<+14>-14", 1e300, {}),
+    ],
+    indirect=["host_timezone"],
+    ids=[
+        "east of UTC, logged before the boundary",
+        "west of UTC, logged before the boundary",
+        "the logged end time wins over an earlier naive reading",
+        "no logged end time keeps the naive reading",
+        "a logged end time that is not an epoch keeps the naive reading",
+        "a NaN logged end time keeps the naive reading",
+        "an infinite logged end time keeps the naive reading",
+        "a logged end time past any date keeps the naive reading",
+    ],
+)
+async def test_a_charge_logged_with_a_naive_local_end_time_is_named_from_its_logged_epoch(
+    monkeypatch: pytest.MonkeyPatch,
+    host_timezone: str,
+    logged_end_time: object,
+    named: Mapping[tuple[Litellm_EntityType, str], tuple[str, str]],
+) -> None:
+    stamped: Final = datetime.fromtimestamp(_JUST_BEFORE.timestamp())
+
+    queued: Final = await _spend_queued_by_a_request(
+        stamped,
+        stamped,
+        _AUTH_PERIODS,
+        monkeypatch,
+        standard_logging_object=None if logged_end_time is None else {"endTime": logged_end_time},
+    )
+
+    assert {
+        (item["entity_type"], item["entity_id"]): (item["budget_period_end"], item["budget_duration"])
+        for item in queued
+        if "budget_period_end" in item
+    } == named
+    assert all(item["response_cost"] == 2.0 for item in queued)
 
 
 def _period_charge(field: str, entity_id: str, period_end: str, spend: float) -> dict[str, object]:

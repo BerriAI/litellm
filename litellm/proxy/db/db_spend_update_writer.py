@@ -63,6 +63,7 @@ from litellm.proxy.common_utils.user_api_key_cache import AUTH_OBJECTS_TARGET
 from litellm.proxy.db.budget_period_charges import (
     BudgetPeriod,
     auth_period_fields,
+    charge_completed_at,
     charges_in,
     completed_periods,
     ledger_period_entities,
@@ -950,7 +951,9 @@ class DBSpendUpdateWriter:
         request_fields: Final = _SPEND_METADATA_ADAPTER.validate_python(kwargs or {})
         customer_hierarchy: Final = customer_hierarchy_ids_from_request(request_fields)
         budget_periods: Final = completed_periods(
-            auth_period_fields(kwargs), end_time, rollover_enabled=litellm.budget_rollover is True
+            auth_period_fields(kwargs),
+            charge_completed_at(kwargs, end_time),
+            rollover_enabled=litellm.budget_rollover is True,
         )
         if kwargs is not None:
             kwargs[ACCOUNTING_LEDGER_KWARG] = use_ledger  # rebind-ok: spend counters leave ledger windows to the worker

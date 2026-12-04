@@ -600,18 +600,36 @@ def test_each_attempt_carries_the_current_metadata_retention(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    "completed, named",
+    "completed, logged, named",
     [
         pytest.param(
             datetime(2026, 10, 31, 23, 59, tzinfo=timezone.utc),
+            None,
             [("api_key_budget_period_end", "2026-11-01T00:00:00.000000"), ("api_key_budget_duration", "30d")],
             id="completed before the key's boundary",
         ),
-        pytest.param(datetime(2026, 11, 1, 0, 1, tzinfo=timezone.utc), [], id="completed after the key's boundary"),
+        pytest.param(
+            datetime(2026, 11, 1, 0, 1, tzinfo=timezone.utc), None, [], id="completed after the key's boundary"
+        ),
+        pytest.param(
+            datetime(2026, 11, 1, 13, 59),
+            {"endTime": datetime(2026, 10, 31, 23, 59, tzinfo=timezone.utc).timestamp()},
+            [("api_key_budget_period_end", "2026-11-01T00:00:00.000000"), ("api_key_budget_duration", "30d")],
+            id="the logged end time places a naive local stamp from east of UTC before the boundary",
+        ),
+        pytest.param(
+            datetime(2026, 11, 1, 13, 59),
+            {"endTime": "2026-10-31T23:59:00Z"},
+            [],
+            id="a logged end time that is not an epoch keeps the naive reading",
+        ),
     ],
 )
 async def test_the_rust_ledger_row_names_the_budget_period_a_charge_completed_in(
-    monkeypatch: pytest.MonkeyPatch, completed: datetime, named: list[tuple[str, str]]
+    monkeypatch: pytest.MonkeyPatch,
+    completed: datetime,
+    logged: Mapping[str, object] | None,
+    named: list[tuple[str, str]],
 ) -> None:
     async def no_customer_counters(*args: object, **kwargs: object) -> Sequence[BudgetCounter]:
         return ()
@@ -626,6 +644,7 @@ async def test_the_rust_ledger_row_names_the_budget_period_a_charge_completed_in
                 "user_api_key_budget_duration": "30d",
             }
         },
+        **({} if logged is None else {"standard_logging_object": logged}),
     }
     token: Final = _SPEND_LOG_CALL.set(SpendLogCall(document={}, rows=(row,), response=None))
     try:
