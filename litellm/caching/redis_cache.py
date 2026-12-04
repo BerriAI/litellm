@@ -773,11 +773,12 @@ class RedisCache(BaseCache):
                 self.async_redis_conn_pool = get_redis_connection_pool(**self.redis_kwargs)
                 self._async_pool_loop_token = loop_token
             redis_async_client = get_redis_async_client(connection_pool=self.async_redis_conn_pool, **self.redis_kwargs)
+            is_cluster_client: Final = isinstance(redis_async_client, RedisCluster)
             in_memory_llm_clients_cache.set_cache(
                 key=cache_key,
                 value=redis_async_client,
-                litellm_owned_client=isinstance(redis_async_client, RedisCluster),
-                keep_until_closed=True,
+                litellm_owned_client=is_cluster_client,
+                keep_until_closed=is_cluster_client,
             )
 
         self.redis_async_client = redis_async_client

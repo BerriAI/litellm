@@ -38,7 +38,9 @@ alive anything the collector would have reclaimed first. The exception is a clie
 its owner marks ``keep_until_closed``: one that is freed as soon as its owner drops
 it, without closing itself, such as redis-py's async clients. Held weakly, such a
 client is gone before its grace window ends and is never closed, so the queue holds
-it until it is closed.
+it until it is closed. Such a client also holds its loop alive, so a loop dropped
+without being closed never reads as collected. Once a held close is a further grace
+window overdue on a loop that is not running, the queue holds it weakly again.
 """
 
 import asyncio
@@ -122,6 +124,19 @@ def running_loop_token() -> int | None:
 
 def _loop_is_gone(loop: asyncio.AbstractEventLoop | None) -> bool:
     return loop is None or loop.is_closed()
+
+
+def _loop_is_idle(loop: asyncio.AbstractEventLoop | None) -> bool:
+    return loop is not None and not loop.is_closed() and not loop.is_running()
+
+
+def _held_weakly(pending: _PendingClose) -> _PendingClose | None:
+    client: Final = pending.client_ref()
+    if client is None:
+        return None
+    if isinstance(pending.client_ref, _Kept):
+        return replace(pending, client_ref=weakref.ref(client))
+    return pending
 
 
 def _close_function(client: object) -> Callable[[], object] | None:
@@ -304,9 +319,27 @@ class EvictedClientCloser:
             self._discard_dead_loops_locked()
 
     def _discard_dead_loops_locked(self) -> None:
-        dead_tokens: Final = tuple(token for token, loop in self._watched_loops.items() if _loop_is_gone(loop()))
-        for loop_token in dead_tokens:
+        watched: Final = tuple((token, loop()) for token, loop in self._watched_loops.items())
+        for loop_token in (token for token, loop in watched if _loop_is_gone(loop)):
             self._discard_dead_loop_token_locked(loop_token)
+        now: Final = self._clock()
+        for loop_token in (token for token, loop in watched if _loop_is_idle(loop)):
+            self._release_overdue_holds_locked(loop_token, now)
+
+    def _release_overdue_holds_locked(self, loop_token: int, now: float) -> None:
+        bucket: Final = self._buckets.get(loop_token)
+        if bucket is None:
+            return
+        overdue: Final = tuple(
+            itertools.takewhile(lambda pending: pending.close_after + self._grace_seconds <= now, bucket)
+        )
+        if not overdue:
+            return
+        still_alive: Final = tuple(filter(None, map(_held_weakly, overdue)))
+        for _ in overdue:
+            bucket.popleft()
+        bucket.extendleft(reversed(still_alive))
+        self._pending_count -= len(overdue) - len(still_alive)
 
     def _discard_dead_loop_token_locked(self, loop_token: int) -> None:
         del self._watched_loops[loop_token]
