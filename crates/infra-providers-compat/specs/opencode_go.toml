@@ -1,0 +1,104 @@
+# OpenCode Go. Contract: the Python reference litellm/llms/opencode/common_utils.py (go_endpoint, go_api_base, go_headers) and litellm/llms/opencode/chat|messages|responses/transformation.py (git show a713ed6bab:<path>, read 2026-12-04, not a vendor page).
+# The reference picks the call shape of each model from the first `supported_endpoints` entry the catalog lists for it: /v1/chat/completions below https://opencode.ai/inference/go/openai/v1, /v1/messages below .../anthropic/v1, /v1/responses below .../openai/v1, /v1beta/models below .../google/v1beta. The shapes are the three protocol paths declared here under one root and `protocols.model_rules` selects the protocol of each model; a test keeps the rules equal to the catalog's `supported_endpoints`. A model the catalog lists with /v1beta/models (Gemini generateContent) has an empty rule: no compat protocol carries that wire, so it is refused before anything is sent instead of being sent as chat. A model the catalog does not list takes the reference's default, chat. Every call is Bearer-authenticated; the Messages endpoint adds anthropic-version 2023-06-01 (reference). A deployment that overrides the base writes the root under which /openai/v1 and /anthropic/v1 live.
+# The reference reads usage.opencode.list_cost and records it as the response cost; here the amount settled is always priced from the counts by the catalog (OD-15). The affinity header x-opencode-session is not sent. The output cap is not documented as enforced: a hard budget refuses the request until it is recorded.
+schema_version = 1
+id = "opencode_go"
+display_name = "OpenCode Go"
+family = "compat_config"
+trust = "builtin"
+
+[endpoint]
+base_url = "https://opencode.ai/inference/go"
+base_url_override = "deployment"
+
+[endpoint.paths]
+chat = "/openai/v1/chat/completions"
+responses = "/openai/v1/responses"
+messages = "/anthropic/v1/messages"
+models = "/v1/models"
+
+[auth]
+kind = "header"
+header = "Authorization"
+format = "Bearer {key}"
+
+[auth.messages]
+header = "Authorization"
+format = "Bearer {key}"
+static_headers = { "anthropic-version" = "2023-06-01" }
+
+[protocols.chat]
+stream = true
+stream_usage = "stream_options"
+
+[protocols.responses]
+stream = true
+
+[protocols.messages]
+stream = true
+stream_usage = "none"
+
+[[protocols.model_rules]]
+match = "*"
+endpoints = ["chat"]
+
+[[protocols.model_rules]]
+match = "gemini-4-argon"
+endpoints = []
+
+[[protocols.model_rules]]
+match = "{claude-haiku-5-5,minimax-m3,qwen3.7-plus,qwen3.8-flash,qwen3.8-max}"
+endpoints = ["messages"]
+
+[[protocols.model_rules]]
+match = "{gpt-5.6-luna,gpt-6-luna,grok-4.7,muse-spark-1.2-contributor,muse-spark-1.3-contributor}"
+endpoints = ["responses"]
+
+[params.chat]
+output_cap = "max_tokens"
+supported = [
+  "max_tokens", "temperature", "top_p", "n", "stop", "stream", "stream_options", "tools", "tool_choice",
+  "parallel_tool_calls", "response_format", "seed", "user", "presence_penalty", "frequency_penalty",
+  "reasoning_effort",
+]
+renames = { max_completion_tokens = "max_tokens" }
+
+[params.responses]
+output_cap = "max_output_tokens"
+supported = [
+  "max_output_tokens", "instructions", "previous_response_id", "tools", "tool_choice",
+  "parallel_tool_calls", "temperature", "top_p", "stream", "store", "reasoning", "text", "include",
+  "user",
+]
+
+[params.messages]
+supported = [
+  "stop_sequences", "stream", "temperature", "top_p", "thinking", "tools", "tool_choice", "metadata",
+]
+
+[usage]
+source = "upstream"
+mapping = "openai_chat"
+
+[errors]
+retry_after_headers = ["retry-after"]
+
+# No documented status proves the request did not run: nothing settles at zero on a status alone.
+[settlement]
+proven_zero = []
+
+[cost_bound]
+input = "context_window"
+output_cap_enforced = false
+default_output_cap = "catalog"
+image_input = "unbounded"
+tool_schema_overhead = "context_window"
+reasoning_in_cap = false
+server_tools = "unbounded"
+file_input = "unbounded"
+
+[capabilities]
+tools = true
+
+[model_listing]
+kind = "openai_models"

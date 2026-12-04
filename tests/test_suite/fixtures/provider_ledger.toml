@@ -1644,13 +1644,13 @@ live = "exception: live acceptance pending until credentials are provided (Task 
 id = "opencode_go"
 family = "OpenAI 兼容·有差异"
 crate = "infra-providers-compat"
-mode = "spec_quirks"
+mode = "spec"
 task = "Task 32（D3）"
 tier = "T1"
-status = "not_implemented"
+status = "implemented"
 deferred_to = ""
 note = ""
-reason = "per-model protocol selection needs engine support, awaiting a ruling"
+live = "exception: live acceptance pending until credentials are provided (Task 45)"
 
 [[row]]
 id = "openinfer"
