@@ -2197,11 +2197,11 @@ def test_get_model_from_request_watsonx_routes_resolve_the_deployment_the_handle
     )
 
 
-def _flagged_watsonx(model_name: str, model: str, **model_info: str) -> dict:
+def _flagged_watsonx(model_name: str, model: str, model_info: dict | None = None, **params: str) -> dict:
     return {
         "model_name": model_name,
-        "litellm_params": {"model": model, "api_key": "k", "use_in_pass_through": True},
-        "model_info": model_info,
+        "litellm_params": {"model": model, "api_key": "k", "use_in_pass_through": True, **params},
+        "model_info": model_info or {},
     }
 
 
@@ -2210,7 +2210,7 @@ def _flagged_watsonx(model_name: str, model: str, **model_info: str) -> dict:
     [
         pytest.param([], {"model_id": "ibm/granite-4-h-small"}, None, "watsonx/ibm/granite-4-h-small", id="no-flagged"),
         pytest.param(
-            [_flagged_watsonx("wx-team", "watsonx/ibm/granite-4-h-small", team_id="team-t")],
+            [_flagged_watsonx("wx-team", "watsonx/ibm/granite-4-h-small", {"team_id": "team-t"})],
             {"model_id": "ibm/granite-4-h-small", "project_id": "project-a"},
             "team-other",
             "watsonx/ibm/granite-4-h-small",
@@ -2246,6 +2246,12 @@ def test_get_model_from_request_watsonx_env_fallback_names_the_requested_model(
             "wx-granite",
             id="model-id-first",
         ),
+        pytest.param(
+            {"model_id": "ibm/granite-4-h-small"},
+            "/watsonx/ml/v1/deployments/dep-b/text/generation",
+            "wx-dep-b",
+            id="path-over-model-id",
+        ),
     ],
 )
 def test_get_model_from_request_watsonx_reads_the_model_field_and_the_deployment_path(request_data, route, expected):
@@ -2260,6 +2266,32 @@ def test_get_model_from_request_watsonx_reads_the_model_field_and_the_deployment
     )
 
     assert get_model_from_request(request_data=request_data, route=route, llm_router=llm_router) == expected
+
+
+def test_get_model_from_request_watsonx_scopes_a_deployment_by_the_project_in_its_saved_credential(monkeypatch):
+    from litellm.router import Router
+    from litellm.types.utils import CredentialItem
+
+    monkeypatch.setattr(
+        litellm,
+        "credential_list",
+        [CredentialItem(credential_name="wx-b", credential_values={"project_id": "project-b"}, credential_info={})],
+    )
+    llm_router = Router(
+        model_list=[
+            _flagged_watsonx("wx-any-project", "watsonx/ibm/granite-4-h-small"),
+            _flagged_watsonx("wx-project-b", "watsonx/ibm/granite-4-h-small", litellm_credential_name="wx-b"),
+        ]
+    )
+
+    assert (
+        get_model_from_request(
+            request_data={"model_id": "ibm/granite-4-h-small", "project_id": "project-b"},
+            route="/watsonx/ml/v1/text/generation",
+            llm_router=llm_router,
+        )
+        == "wx-project-b"
+    )
 
 
 @pytest.mark.parametrize(

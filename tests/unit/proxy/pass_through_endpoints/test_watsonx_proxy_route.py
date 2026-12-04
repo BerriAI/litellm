@@ -926,7 +926,8 @@ async def test_watsonx_route_selects_by_the_model_form_field_of_a_multipart_requ
 
 
 @pytest.mark.asyncio
-async def test_watsonx_route_selects_the_deployment_the_endpoint_path_names(monkeypatch):
+@pytest.mark.parametrize("body", [{"input": "hi"}, _generation()], ids=["no-model-id", "path-over-model-id"])
+async def test_watsonx_route_selects_the_deployment_the_endpoint_path_names(monkeypatch, body):
     llm_router = litellm.Router(
         model_list=[
             _flagged("wx-granite", _EU_DE, "key-granite"),
@@ -938,7 +939,7 @@ async def test_watsonx_route_selects_the_deployment_the_endpoint_path_names(monk
         monkeypatch,
         llm_router,
         env={},
-        body={"input": "hi"},
+        body=body,
         endpoint="ml/v1/deployments/dep-b/text/generation",
     )
 

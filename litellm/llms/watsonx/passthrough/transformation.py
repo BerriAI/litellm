@@ -116,10 +116,10 @@ def _match_rank(
     deployment: DeploymentTypedDict, upstream_model: str, selector: WatsonxSelector, effective_params: EffectiveParams
 ) -> tuple[int, int] | None:
     model_rank: Final = _model_rank(upstream_model, selector.model_id)
-    scope_rank: Final = _scope_rank(deployment["litellm_params"], selector, effective_params)
-    if model_rank is None or scope_rank is None:
+    if model_rank is None:
         return None
-    return scope_rank, model_rank
+    scope_rank: Final = _scope_rank(deployment["litellm_params"], selector, effective_params)
+    return None if scope_rank is None else (scope_rank, model_rank)
 
 
 def _has_malformed_value(selector: WatsonxSelector) -> bool:
@@ -130,12 +130,10 @@ def _has_malformed_value(selector: WatsonxSelector) -> bool:
 
 def _requested_model(request_fields: Mapping[str, object], endpoint: str) -> object:
     deployment_call: Final = _DEPLOYMENT_CALL.match(endpoint.lstrip("/"))
-    named: Final = (
-        request_fields.get("model_id"),
-        request_fields.get("model"),
-        None if deployment_call is None else f"deployment/{deployment_call.group(1)}",
-    )
-    return next((value for value in named if value is not None), None)
+    if deployment_call is not None:
+        return f"deployment/{deployment_call.group(1)}"
+    model_id: Final = request_fields.get("model_id")
+    return request_fields.get("model") if model_id is None else model_id
 
 
 def _selector(request_body: Mapping[str, object], query_params: Mapping[str, object], endpoint: str) -> WatsonxSelector:

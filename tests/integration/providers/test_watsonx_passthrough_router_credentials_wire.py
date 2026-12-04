@@ -249,6 +249,7 @@ def test_watsonx_passthrough_checks_the_keys_models_against_the_requested_model_
                 )
                 assert refused.status_code == 403, refused.text
                 assert refused.json()["error"]["type"] == "key_model_access_denied", refused.text
+                assert "watsonx/ibm/granite-4-h-small" in refused.json()["error"]["message"], refused.text
                 assert wire.drain() == (), "a key without the requested model reached the upstream"
 
                 served: Final = candidate.request(
