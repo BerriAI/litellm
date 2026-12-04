@@ -1,18 +1,20 @@
 "use client";
 
 import { useQuery } from "@tanstack/react-query";
+import Image from "next/image";
 import { createContext, useContext, useState, type ReactNode } from "react";
 import { useTranslation } from "react-i18next";
 import { useCurrentUser } from "@/app/(dashboard)/hooks/currentUser/useCurrentUser";
 import { useHealthReadinessDetails } from "@/app/(dashboard)/hooks/healthReadiness/useHealthReadinessDetails";
 import { useLatestReleaseInfo } from "@/app/(dashboard)/hooks/latestRelease/useLatestReleaseInfo";
-import { markAnnouncementRead } from "@/app/(dashboard)/hooks/useAnnouncementRead";
+import { markAnnouncementRead, useAnnouncementRead } from "@/app/(dashboard)/hooks/useAnnouncementRead";
 import { getProxyBaseUrl } from "@/components/networking";
 import { Button } from "@/components/ui/button";
 import { useWorker } from "@/hooks/useWorker";
 import { backgroundFetchClient } from "@/lib/http/api";
 import type { components } from "@/lib/http/schema";
 import { isProxyAdminRole } from "@/utils/roles";
+import monogram from "../../../public/assets/logos/litellm_monogram.svg";
 import { WrappedDialog, type WrappedSummary } from "./WrappedDialog";
 
 export type WrappedAnnouncement = { status: "ready"; year: number; readKey: string; open: () => void };
@@ -39,6 +41,41 @@ export function WrappedButton() {
     <Button variant="outline" onClick={state.open}>
       {t("usage.wrapped.open")}
     </Button>
+  );
+}
+
+export function WrappedBanner() {
+  const announcement = useWrappedAnnouncement();
+  return announcement?.status === "ready" ? <ReadyWrappedBanner announcement={announcement} /> : null;
+}
+
+function ReadyWrappedBanner({ announcement }: { announcement: WrappedAnnouncement }) {
+  const { t } = useTranslation();
+  const read = useAnnouncementRead(announcement.readKey);
+  if (read) return null;
+
+  const title = t("usage.wrapped.announcement", { year: announcement.year });
+  return (
+    <section
+      aria-label={title}
+      className="flex flex-col gap-4 rounded-lg border border-l-2 border-l-blue-500 bg-card p-5 text-card-foreground sm:flex-row sm:items-center sm:justify-between"
+    >
+      <div className="flex items-center gap-4">
+        <span className="grid size-12 shrink-0 place-items-center rounded-lg bg-blue-50 dark:bg-blue-100">
+          <Image src={monogram} alt="" width={32} height={32} unoptimized />
+        </span>
+        <div>
+          <h2 className="text-base font-semibold">{title}</h2>
+          <p className="text-sm text-muted-foreground">{t("usage.wrapped.banner.description")}</p>
+        </div>
+      </div>
+      <div className="flex shrink-0 flex-wrap items-center gap-2">
+        <Button onClick={announcement.open}>{t("usage.wrapped.banner.open")}</Button>
+        <Button variant="ghost" onClick={() => markAnnouncementRead(announcement.readKey)}>
+          {t("usage.wrapped.banner.dismiss")}
+        </Button>
+      </div>
+    </section>
   );
 }
 

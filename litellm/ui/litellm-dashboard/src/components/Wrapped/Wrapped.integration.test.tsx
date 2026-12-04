@@ -2,7 +2,7 @@ import userEvent from "@testing-library/user-event";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { NotificationsBellView } from "@/components/Navbar/NotificationsBell/NotificationsBell";
 import { renderWithProviders, screen, testQueryClient, waitFor, within } from "../../../tests/test-utils";
-import { WrappedButton, WrappedProvider, type WrappedStatus } from "./Wrapped";
+import { WrappedBanner, WrappedButton, WrappedProvider, type WrappedStatus } from "./Wrapped";
 import type { WrappedSummary } from "./WrappedDialog";
 
 const summary: WrappedSummary = {
@@ -49,6 +49,7 @@ function dashboard() {
     <WrappedProvider accessToken="<API_KEY>">
       <NotificationsBellView currentVersion={undefined} latestRelease={undefined} />
       <WrappedButton />
+      <WrappedBanner />
     </WrappedProvider>
   );
 }
@@ -92,6 +93,7 @@ describe("LiteLLM Wrapped", () => {
     expect(within(dialog).getByText("$120")).toBeInTheDocument();
     expect(within(dialog).getByText("$32")).toBeInTheDocument();
     await user.click(within(dialog).getByRole("button", { name: "Close" }));
+    expect(screen.queryByRole("region", { name: announcementName })).not.toBeInTheDocument();
     expect(screen.getByRole("button", { name: "Notifications, 1 unread" })).toBeInTheDocument();
     first.unmount();
 
@@ -120,12 +122,52 @@ describe("LiteLLM Wrapped", () => {
     expect(await screen.findByText("Installed v1.104.0")).toBeInTheDocument();
   });
 
+  it("opens the recap from the Usage banner and clears the bell's Wrapped unread state", async () => {
+    proxy();
+    const user = userEvent.setup();
+    renderWithProviders(dashboard());
+
+    const banner = await screen.findByRole("region", { name: announcementName });
+    expect(within(banner).getByRole("heading", { name: announcementName })).toBeInTheDocument();
+    await user.click(within(banner).getByRole("button", { name: "Open Wrapped" }));
+    const dialog = await screen.findByRole("dialog", { name: dialogName });
+    await user.click(within(dialog).getByRole("button", { name: "Close" }));
+    expect(screen.queryByRole("region", { name: announcementName })).not.toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Notifications, 1 unread" })).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "LiteLLM Wrapped" })).toBeEnabled();
+  });
+
+  it("dismisses the Usage banner without opening the recap and remembers it for that version", async () => {
+    proxy();
+    const user = userEvent.setup();
+    const first = renderWithProviders(dashboard());
+
+    const banner = await screen.findByRole("region", { name: announcementName });
+    await user.click(within(banner).getByRole("button", { name: "Dismiss" }));
+    expect(screen.queryByRole("region", { name: announcementName })).not.toBeInTheDocument();
+    expect(screen.queryByRole("dialog", { name: dialogName })).not.toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Notifications, 1 unread" })).toBeInTheDocument();
+    first.unmount();
+
+    testQueryClient.clear();
+    const second = renderWithProviders(dashboard());
+    expect(await screen.findByRole("button", { name: "LiteLLM Wrapped" })).toBeEnabled();
+    expect(screen.queryByRole("region", { name: announcementName })).not.toBeInTheDocument();
+    second.unmount();
+
+    testQueryClient.clear();
+    proxy({ version: "1.104.0" });
+    renderWithProviders(dashboard());
+    expect(await screen.findByRole("region", { name: announcementName })).toBeInTheDocument();
+  });
+
   it("does not request gateway-wide usage for an admin viewer", async () => {
     const { currentUser, wrapped } = proxy({ role: "proxy_admin_viewer" });
     renderWithProviders(dashboard());
 
     await waitFor(() => expect(currentUser).toHaveBeenCalledOnce());
     expect(screen.queryByRole("button", { name: "LiteLLM Wrapped" })).not.toBeInTheDocument();
+    expect(screen.queryByRole("region", { name: announcementName })).not.toBeInTheDocument();
     expect(wrapped).not.toHaveBeenCalled();
   });
 
@@ -135,6 +177,7 @@ describe("LiteLLM Wrapped", () => {
 
     await waitFor(() => expect(wrapped).toHaveBeenCalledOnce());
     expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+    expect(screen.queryByRole("region", { name: announcementName })).not.toBeInTheDocument();
     expect(screen.queryByRole("button", { name: "LiteLLM Wrapped" })).not.toBeInTheDocument();
   });
 
@@ -144,6 +187,7 @@ describe("LiteLLM Wrapped", () => {
     const first = renderWithProviders(dashboard());
 
     expect(await screen.findByRole("button", { name: "Preparing your recap" })).toBeDisabled();
+    expect(screen.queryByRole("region", { name: announcementName })).not.toBeInTheDocument();
     expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
     await user.click(screen.getByRole("button", { name: "Notifications, 1 unread" }));
     expect(

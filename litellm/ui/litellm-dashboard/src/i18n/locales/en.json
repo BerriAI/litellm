@@ -15895,6 +15895,11 @@
     "wrapped": {
       "open": "LiteLLM Wrapped",
       "announcement": "See your {{year}} Wrapped",
+      "banner": {
+        "description": "Revisit your gateway’s year in requests, models, and more.",
+        "open": "Open Wrapped",
+        "dismiss": "Dismiss"
+      },
       "release": "Installed v{{version}}",
       "version": "v{{version}}",
       "cardTitle": "My {{year}}",

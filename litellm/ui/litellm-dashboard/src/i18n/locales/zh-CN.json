@@ -15895,6 +15895,11 @@
     "wrapped": {
       "open": "LiteLLM 年度回顾",
       "announcement": "查看你的 {{year}} 年度回顾",
+      "banner": {
+        "description": "回顾你的网关这一年的请求、模型和更多使用数据。",
+        "open": "打开年度回顾",
+        "dismiss": "关闭提示"
+      },
       "release": "已安装 v{{version}}",
       "version": "v{{version}}",
       "cardTitle": "我的 {{year}}",
