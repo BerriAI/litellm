@@ -131,6 +131,7 @@ from litellm.litellm_core_utils.classifier_logging import (
 from litellm.litellm_core_utils.core_helpers import (
     as_str_mapping,
     attribute_or_none,
+    claude_subscription_covers_cost,
     claude_subscription_usage,
     decoded_json_object,
     finite_cost,
@@ -2774,7 +2775,7 @@ class Logging(LiteLLMLoggingBaseClass):
             return 0.0
 
         subscription_usage: Final = claude_subscription_usage(self.model_call_details, result)
-        if subscription_usage is not None and not subscription_usage["is_overage"]:
+        if claude_subscription_covers_cost(subscription_usage):
             self.cost_breakdown = None
             subscription_additional_cost: Final[object] = self.model_call_details.get("additional_response_cost")
             return (

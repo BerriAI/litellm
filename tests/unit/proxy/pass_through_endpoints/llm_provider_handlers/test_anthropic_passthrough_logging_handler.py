@@ -26,6 +26,7 @@ from litellm.types.passthrough_endpoints.pass_through_endpoints import Passthrou
 from tests.unit.llms.anthropic.anthropic_docs_refusal import ANTHROPIC_DOCS_REFUSAL_MESSAGE
 
 
+@pytest.mark.parametrize("api_rates", (False, True))
 @pytest.mark.parametrize("overage", (False, True, None))
 @pytest.mark.parametrize("metadata_key", ("metadata", "litellm_metadata"))
 @pytest.mark.parametrize("stream", (False, True))
@@ -39,7 +40,9 @@ def test_oauth_passthrough_prices_only_subscription_overage(
     credential_header: str,
     client_oauth: bool,
     operator_oauth: bool,
+    api_rates: bool,
 ):
+    monkeypatch.setattr(litellm, "price_subscriptions_at_api_rates", api_rates)
     model: Final = "claude-subscription-passthrough-test"
     monkeypatch.setitem(
         litellm.model_cost,
@@ -128,7 +131,7 @@ def test_oauth_passthrough_prices_only_subscription_overage(
         end_time=datetime(2025, 1, 1),
         cache_hit=False,
     )
-    covered: Final = overage is False and client_oauth and not operator_oauth
+    covered: Final = overage is False and client_oauth and not operator_oauth and not api_rates
     assert result["kwargs"]["response_cost"] == pytest.approx(0.0 if covered else 100 * 0.01 + 10 * 0.02)
     assert logger.model_call_details["response_cost"] == result["kwargs"]["response_cost"]
 

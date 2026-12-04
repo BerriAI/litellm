@@ -24,6 +24,7 @@ from litellm.constants import (
     OPENAI_LIVE_TERMINAL_RESPONSE_EVENT_TYPES,
     REALTIME_METERED_USAGE_KEY,
     REALTIME_TRANSCRIPTION_ADDON_MODELS_KEY,
+    SUBSCRIPTION_BACKED_PROVIDERS,
     TRANSCRIPTION_ADDON_PRICING_MODELS_KEY,
 )
 from litellm.litellm_core_utils.audio_utils.utils import normalized_audio_duration_seconds
@@ -1137,6 +1138,20 @@ def _base_model_pricing_provider(base_model: str, custom_llm_provider: str | Non
     if own_model_info is None or not _declares_rates(own_model_info):
         return None
     return own_model_info["litellm_provider"]
+
+
+def _subscription_api_rate_model(model: str | None, custom_llm_provider: object) -> str | None:
+    """The API-priced model a subscription-backed deployment is billed as when
+    ``litellm.price_subscriptions_at_api_rates`` is on, e.g. ``chatgpt/gpt-5.5`` as ``gpt-5.5``"""
+    if not litellm.price_subscriptions_at_api_rates or model is None:
+        return None
+    provider: Final = _get_provider_for_cost_calc(
+        model=model, custom_llm_provider=custom_llm_provider if isinstance(custom_llm_provider, str) else None
+    )
+    if provider not in SUBSCRIPTION_BACKED_PROVIDERS:
+        return None
+    api_model: Final = model.removeprefix(f"{provider}/")
+    return api_model if _base_model_pricing_provider(api_model, provider) is not None else None
 
 
 def base_model_declares_rates(base_model: str, custom_llm_provider: str | None) -> bool:
@@ -2354,7 +2369,9 @@ def completion_cost(
                 served=_served_service_tier(completion_response, cost_per_token_usage_object),
             )
 
-        priced_base_model: Final = base_model_for_pricing(base_model)
+        priced_base_model: Final = base_model_for_pricing(base_model) or (
+            _subscription_api_rate_model(model, custom_llm_provider) if custom_pricing is not True else None
+        )
         explicit_pricing: Final = custom_pricing is True or priced_base_model is not None
         caller_set_prices: Final = (
             explicit_pricing or custom_cost_per_token is not None or custom_cost_per_second is not None
