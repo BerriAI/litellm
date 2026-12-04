@@ -1478,9 +1478,7 @@ Model Info:
             for channel, url, headers, payload in endpoints
             if channel in alerting
         ) + (
-            self._budget_slack_destinations(chat_message, message, level, digest_identity=identity)
-            if "slack" in alerting
-            else ()
+            await self._budget_slack_destinations(chat_message, message, level, identity) if "slack" in alerting else ()
         )
         await asyncio.gather(
             *(
@@ -1495,27 +1493,27 @@ Model Info:
             *((self._deliver_budget_emails(event, identity, lease),) if include_email and "email" in alerting else ()),
         )
 
-    def _budget_slack_destinations(
-        self,
-        chat_message: str,
-        message: str,
-        level: Literal["Low", "Medium", "High"],
-        *,
-        digest_identity: str | None = None,
+    async def _budget_slack_destinations(
+        self, chat_message: str, message: str, level: Literal["Low", "Medium", "High"], identity: str
     ) -> tuple[tuple[BudgetDelivery, str, DestinationSender], ...]:
+        """Digest alerts wait in their bucket and are receipted when the flush is accepted, so this returns none."""
         urls: Final = self._slack_webhook_url(AlertType.budget_alerts)
         config: Final = self.alert_type_config.get(AlertType.budget_alerts.value)
         if config is not None and config.digest:
-            return tuple(
-                (
-                    self._budget_chat_delivery["slack"],
-                    "slack_digest:" + _destination_digest(url or ""),
-                    partial(
-                        self._queue_budget_digest, chat_message, message, level, url, digest_identity=digest_identity
-                    ),
-                )
-                for url in (tuple(urls) if isinstance(urls, list) else (urls,))
-            )
+            for url in tuple(urls) if isinstance(urls, list) else (urls,):
+                if url is None:
+                    verbose_proxy_logger.warning("Budget Slack digest destination has no configured webhook URL")
+                elif f"{identity}:slack_digest:{_destination_digest(url)}" not in self.digest_buckets:
+                    await self._enqueue_slack_alert(
+                        chat_message,
+                        message,
+                        level,
+                        AlertType.budget_alerts,
+                        None,
+                        None,
+                        digest_receipt=(identity, url),
+                    )
+            return ()
         return tuple(
             (
                 self._budget_chat_delivery["slack"],
@@ -1548,7 +1546,7 @@ Model Info:
                         *(
                             self._budget_email_delivery.deliver(
                                 key=f"{identity}:email:{_destination_digest(address)}",
-                                send=partial(self._send_budget_email, event, address),
+                                send=partial(self._send_budget_email, event, address, identity),
                                 ttl=self.alerting_args.budget_alert_ttl,
                                 lease=lease,
                             )
@@ -1573,7 +1571,7 @@ Model Info:
             self._budget_team_recipient_cache[team_id] = addresses
         return addresses
 
-    async def _send_budget_email(self, event: WebhookEvent, address: str) -> DeliveryOutcome:
+    async def _send_budget_email(self, event: WebhookEvent, address: str, identity: str) -> DeliveryOutcome:
         from litellm.proxy.proxy_server import premium_user
         from litellm.proxy.utils import send_email
 
@@ -1583,7 +1581,13 @@ Model Info:
             os.getenv("EMAIL_SUPPORT_CONTACT"),
         )
         subject, html = render_budget_email(event)
-        accepted: Final = await send_email(receiver_email=address, subject=subject, html=html)
+        window: Final = int(time.time() // max(self.alerting_args.budget_alert_ttl, 1))
+        accepted: Final = await send_email(
+            receiver_email=address,
+            subject=subject,
+            html=html,
+            message_id=f"<{_destination_digest(f'{identity}:{address}:{window}')}@alerts.litellm.ai>",
+        )
         return "sent" if accepted else "failed"
 
     async def _post_budget_alert(
@@ -1598,30 +1602,6 @@ Model Info:
         finally:
             if chat_text is not None and self.alerting_args.log_to_console:
                 verbose_proxy_logger.warning({"text": chat_text})
-
-    async def _queue_budget_digest(
-        self,
-        formatted: str,
-        message: str,
-        level: Literal["Low", "Medium", "High"],
-        url: str | None,
-        *,
-        digest_identity: str | None = None,
-    ) -> DeliveryOutcome:
-        if url is None:
-            verbose_proxy_logger.warning("Budget Slack digest destination has no configured webhook URL")
-            return "failed"
-        await self._enqueue_slack_alert(
-            formatted,
-            message,
-            level,
-            AlertType.budget_alerts,
-            None,
-            None,
-            digest_destination=url,
-            digest_identity=digest_identity,
-        )
-        return "queued"
 
     async def send_alert(
         self,
@@ -1703,8 +1683,7 @@ Model Info:
         request_model: str | None,
         api_base: str | None,
         *,
-        digest_destination: str | None = None,
-        digest_identity: str | None = None,
+        digest_receipt: tuple[str, str] | None = None,
     ) -> None:
         from datetime import datetime
 
@@ -1712,17 +1691,14 @@ Model Info:
         alert_type_name_str: Final = getattr(alert_type, "value", str(alert_type))
         _atc: Final = self.alert_type_config.get(alert_type_name_str)
         if _atc is not None and _atc.digest:
-            _digest_webhook: Final = digest_destination or self._slack_webhook_url(alert_type)
+            _digest_webhook: Final = digest_receipt[1] if digest_receipt else self._slack_webhook_url(alert_type)
             if _digest_webhook is None:
                 raise ValueError("Missing SLACK_WEBHOOK_URL / ALERTING_WEBHOOK_URL from environment")
 
-            digest_group: Final = (
-                digest_identity
-                if digest_identity is not None
-                else f"{alert_type_name_str}:{request_model or ''}:{api_base or ''}"
-            )
             digest_key: Final = (
-                f"{digest_group}:{_destination_digest(digest_destination)}" if digest_destination else digest_group
+                f"{digest_receipt[0]}:slack_digest:{_destination_digest(digest_receipt[1])}"
+                if digest_receipt
+                else f"{alert_type_name_str}:{request_model or ''}:{api_base or ''}"
             )
 
             async with self.digest_lock:
@@ -1741,6 +1717,7 @@ Model Info:
                         start_time=now,
                         last_time=now,
                         webhook_url=_digest_webhook,
+                        receipt=digest_key if digest_receipt else None,
                     )
             return  # Suppress immediate alert; will be emitted by _flush_digest_buckets
 
@@ -1799,9 +1776,23 @@ Model Info:
         if not self.log_queue:
             return
 
+        redis: Final = self.internal_usage_cache.redis_cache
         await asyncio.gather(
             *(
-                send_to_webhook(slackAlertingInstance=self, item=squashed.item, count=squashed.count)
+                self._budget_chat_delivery["slack"].deliver(
+                    key=receipt,
+                    send=partial(
+                        self._post_budget_alert,
+                        squashed.item["url"],
+                        squashed.item["headers"],
+                        json.dumps(squashed.item["payload"]),
+                        squashed.item["payload"]["text"],
+                    ),
+                    ttl=self.alerting_args.budget_alert_ttl,
+                    lease=RedisDeliveryLease(redis) if redis is not None else None,
+                )
+                if (receipt := squashed.item.get("receipt"))
+                else send_to_webhook(slackAlertingInstance=self, item=squashed.item, count=squashed.count)
                 for squashed in squash_payloads(self.log_queue)
             )
         )
@@ -1866,6 +1857,7 @@ Model Info:
                             "headers": headers,
                             "payload": payload,
                             "alert_type": alert_type_name,
+                            "receipt": entry.get("receipt"),
                         }
                     )
                 flushed_keys.append(key)

@@ -7,7 +7,7 @@ import os
 import time
 import unittest
 from typing import Final, Literal
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Mapping
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import httpx
@@ -46,6 +46,7 @@ class _BudgetIO:
         self.lookups: Final[asyncio.Queue[str | None]] = asyncio.Queue()
         self.release: Final = asyncio.Event()
         self.blocked: str | None = None
+        self.status: int = 200
         self.recipients: Final = AsyncMock(return_value=())
         self.handler: Final = AsyncHTTPHandler(client=httpx.AsyncClient(transport=httpx.MockTransport(self.receive)))
 
@@ -55,7 +56,7 @@ class _BudgetIO:
             await self.release.wait()
         self.requests.append(request)
         self.posts.put_nowait(request)
-        return httpx.Response(200)
+        return httpx.Response(self.status)
 
     async def resolve(self, event: WebhookEvent) -> tuple[str, ...]:
         self.lookups.put_nowait(event.team_id)
@@ -191,6 +192,23 @@ async def test_budget_delivery_preserves_endpoint_entity_and_event_identity(budg
             assert sum(f"*{field}:* `{name}`" in text and message in text for text in texts) == 1
 
 
+@pytest.mark.parametrize("flush,posts", [("accepted", 1), ("rejected", 2), ("lost", 1)])
+async def test_digest_alerts_are_receipted_only_when_slack_accepts_the_flush(
+    budget_io: _BudgetIO, flush: str, posts: int
+) -> None:
+    budget_io.status = 500 if flush == "rejected" else 200
+    alerts: Final = budget_io.alerts(["slack"])
+    alerts.alert_type_config[AlertType.budget_alerts.value] = AlertTypeConfig(digest=True, digest_interval=0)
+    for attempt in range(2):
+        await alerts.budget_alerts("team_budget", _TEAM)
+        await alerts.budget_alerts("team_budget", _TEAM.model_copy(update={"spend": 3}))
+        if flush == "lost" and attempt == 0:
+            alerts.digest_buckets.clear()
+        await alerts._flush_digest_buckets()
+        await alerts.async_send_batch()
+    assert [json.loads(post.content)["text"].count("Count: `1`") for post in budget_io.requests] == [1] * posts
+
+
 @pytest.mark.parametrize(
     "group,failure",
     [
@@ -212,10 +230,12 @@ async def test_email_retries_and_membership_snapshots_follow_recipient_scope(
     import smtplib
 
     accepted: Final[list[str]] = []  # mutable-ok: SMTP transport receipts
+    ids: Final[set[tuple[str, str]]] = set()  # mutable-ok: Message-ID of every SMTP attempt
     rejecting: Final = asyncio.Event()
     rejecting.set()
 
-    def accept(msg: object, from_addr: str, to_addrs: str) -> None:
+    def accept(msg: Mapping[str, str], from_addr: str, to_addrs: str) -> None:
+        ids.add((to_addrs, msg["Message-ID"]))
         if failure == "recipient_rejection" and rejecting.is_set() and to_addrs == "second@example.test":
             raise smtplib.SMTPRecipientsRefused({to_addrs: (451, b"retry")})
         accepted.append(to_addrs)
@@ -251,6 +271,7 @@ async def test_email_retries_and_membership_snapshots_follow_recipient_scope(
             recovered,
             ["first@example.test", "second@example.test"],
         )
+        assert len({message_id for _, message_id in ids}) == len(ids) == 2
         budget_io.recipients.return_value = ("first@example.test", "new@example.test")
         for shift, expected_lookups, expected_emails in (
             (
@@ -276,6 +297,10 @@ async def test_email_retries_and_membership_snapshots_follow_recipient_scope(
         assert budget_io.lookups.qsize() == before + (1 if team else 2)
         await budget_io.alerts(["email"]).budget_alerts("team_budget", info)
         assert budget_io.lookups.qsize() == before + (2 if team else 3)
+        budget_io.recipients.return_value = ("first@example.test",)
+        clock.shift(alerts.alerting_args.budget_alert_ttl)
+        await alerts.budget_alerts("team_budget", info)
+        assert len({message_id for address, message_id in ids if address == "first@example.test"}) == 2
 
 
 @pytest.mark.asyncio

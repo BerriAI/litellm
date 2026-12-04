@@ -14,7 +14,7 @@ from litellm._internal_context import service_target
 from litellm._logging import verbose_proxy_logger
 from litellm.caching.redis_cache import RedisCache
 
-DeliveryOutcome: TypeAlias = Literal["sent", "queued", "skipped", "failed"]
+DeliveryOutcome: TypeAlias = Literal["sent", "skipped", "failed"]
 DestinationSender: TypeAlias = Callable[[], Awaitable[DeliveryOutcome]]
 LeaseOutcome: TypeAlias = Literal["acquired", "contended", "unavailable"]
 RenewalOutcome: TypeAlias = Literal["renewed", "lost", "unavailable"]
@@ -149,7 +149,7 @@ class BudgetDelivery:
                         if await self._already_sent(key):
                             return "skipped"
                         outcome: Final = await send()
-                        if outcome in ("sent", "queued"):
+                        if outcome == "sent":
                             await self._mark(key, ttl)
                         return outcome
                     finally:
