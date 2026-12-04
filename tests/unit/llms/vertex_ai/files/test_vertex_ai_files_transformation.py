@@ -18,6 +18,7 @@ from urllib.parse import parse_qs, urlparse
 
 import httpx
 import pytest
+import respx
 from pydantic import TypeAdapter
 from unittest.mock import MagicMock
 
@@ -3528,6 +3529,44 @@ def test_a_line_that_cannot_be_converted_ends_the_check_after_the_lines_refused_
     ]
     assert "keys ['@type']" in problems[0]
     assert "`body` on batch requests must be a JSON object" in problems[1]
+
+
+@pytest.mark.respx(assert_all_called=False)
+def test_lines_after_a_refused_line_are_checked_until_one_would_fetch_its_media(
+    config: VertexAIFilesConfig, respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from litellm.llms.vertex_ai.common_utils import VertexAIError
+
+    monkeypatch.setattr(litellm, "user_url_validation", False)
+    gif: Final = httpx.Response(200, content=b"GIF89a", headers={"content-type": "image/gif"})
+    respx_mock.get("http://images.example/before-the-refused-line").mock(return_value=gif)
+    after_the_refused_line: Final = respx_mock.get("http://images.example/after-the-refused-line").mock(
+        return_value=gif
+    )
+
+    def image_entry(url: str) -> dict[str, object]:
+        content: Final = [{"type": "image_url", "image_url": {"url": url}}]
+        return dict(_chat_entry("gemini-2.5-flash", {"messages": [{"role": "user", "content": content}]}))
+
+    entries: Final = [
+        image_entry("http://images.example/before-the-refused-line"),
+        _schema_entry(_string_properties_schema("@type")),
+        _schema_entry(_string_properties_schema("a.b")),
+        image_entry("http://images.example/after-the-refused-line"),
+        _schema_entry(_string_properties_schema("c.d")),
+    ]
+
+    with pytest.raises(VertexAIError) as exc_info:
+        _uploaded_rows(config, _GEMINI_DEPLOYMENT, entries)
+    problems: Final = exc_info.value.message.splitlines()
+    assert not after_the_refused_line.called
+    assert [problem.split(":")[0] for problem in problems] == [
+        "Batch input file line 2 could not be converted to a Vertex AI request",
+        "Batch input file line 3 could not be converted to a Vertex AI request",
+        "Batch input file line 4 and the lines after it were not checked, "
+        "because checking line 4 would fetch its media",
+    ]
+    assert "keys ['a.b']" in problems[1]
 
 
 def test_a_400_lists_at_most_10_refused_keys_of_a_line_and_counts_the_rest(config: VertexAIFilesConfig) -> None:

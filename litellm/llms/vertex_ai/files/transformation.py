@@ -73,7 +73,10 @@ from litellm.llms.vertex_ai.common_utils import (
     convert_vertex_datetime_to_openai_datetime,
     get_vertex_ai_fine_tuned_endpoint_id,
 )
-from litellm.llms.vertex_ai.gemini.transformation import transform_request_body
+from litellm.llms.vertex_ai.gemini.transformation import (
+    openai_messages_may_need_sync_media_fetch,
+    transform_request_body,
+)
 from litellm.llms.vertex_ai.gemini.vertex_and_google_ai_studio_gemini import (
     VERTEX_SHARED_REQUEST_TIERS,
     VertexGeminiConfig,
@@ -1187,6 +1190,11 @@ class _UnloadableVertexBatchLine:
     columns: tuple[_Columns, ...]
 
 
+@dataclass(frozen=True, slots=True)
+class _UnconvertedMediaBatchLine:
+    pass
+
+
 _NO_JSON_SCHEMA: Final = _LoadableJsonSchema(
     schema=_EMPTY_JSON_SCHEMA,
     columns=MappingProxyType({}),
@@ -1371,13 +1379,16 @@ def _openai_batch_jsonl_entry_to_vertex_line(
     batch_model: str | None = None,
     deployment_params: Mapping[str, object] = MappingProxyType({}),
     loadable_json_schema: Callable[[str, bool, _ColumnPath], _LoadableJsonSchema] = _loadable_json_schema,
-) -> _VertexBatchLine | _UnloadableVertexBatchLine:
+    fetch_media: bool = True,
+) -> _VertexBatchLine | _UnloadableVertexBatchLine | _UnconvertedMediaBatchLine:
     """
     Transforms a single OpenAI JSONL batch entry into the Vertex rows it maps to, with the BigQuery columns of a
     Gemini row.
 
     `batch_model` is the deployment model the batch runs against and wins over the entry's own `body.model`,
     which picks the row shape: Anthropic Messages for Claude, `GenerateContentRequest` otherwise.
+
+    With `fetch_media` off, a line whose conversion would download media or read GCS metadata is not converted.
 
     jsonl body for vertex is {"request": <request_body>}
     Example Vertex jsonl
@@ -1409,6 +1420,8 @@ def _openai_batch_jsonl_entry_to_vertex_line(
         else entry_body
     )
     chat_messages: Final = map_developer_role_to_system_role(chat_request_body.get("messages", []))
+    if not fetch_media and openai_messages_may_need_sync_media_fetch(chat_messages, "vertex_ai", model):
+        return _UnconvertedMediaBatchLine()
     if is_anthropic_model:
         return _VertexBatchLine(
             rows=(
@@ -1606,10 +1619,10 @@ def _with_refusal(refused: _RefusedBatchLines, refusal: _RefusedBatchLine | _Sto
 
 
 def _refusals_until_the_check_stops(
-    lines: Iterator[_VertexBatchLine | _RefusedBatchLine],
+    lines: Iterator[_VertexBatchLine | _RefusedBatchLine | _StoppedBatchCheck],
 ) -> Iterator[_RefusedBatchLine | _StoppedBatchCheck]:
     try:
-        yield from (line for line in lines if isinstance(line, _RefusedBatchLine))
+        yield from (line for line in lines if not isinstance(line, _VertexBatchLine))
     except VertexAIError as e:
         yield _StoppedBatchCheck(e.message)
 
@@ -1618,11 +1631,14 @@ def _numbered_lines(linenos: tuple[int, ...]) -> str:
     return f"line {linenos[0]}" if len(linenos) == 1 else f"lines {', '.join(map(str, linenos))}"
 
 
-def _refused_batch_lines_message(first: _RefusedBatchLine, rest: Iterator[_VertexBatchLine | _RefusedBatchLine]) -> str:
+def _refused_batch_lines_message(
+    first: _RefusedBatchLine | _StoppedBatchCheck,
+    rest: Iterator[_VertexBatchLine | _RefusedBatchLine | _StoppedBatchCheck],
+) -> str:
     refused: Final = reduce(
         _with_refusal,
-        _refusals_until_the_check_stops(rest),
-        _RefusedBatchLines(linenos_by_problem=MappingProxyType({first.problem: (first.lineno,)})),
+        itertools.chain((first,), _refusals_until_the_check_stops(rest)),
+        _RefusedBatchLines(linenos_by_problem=MappingProxyType({})),
     )
     problems: Final = (
         f"Batch input file {_numbered_lines(linenos)} could not be converted to a Vertex AI request: {problem}"
@@ -1729,7 +1745,9 @@ class _OpenAIToVertexBatchUploadStream(BaseFileUploadStream):
         self._deployment_params = deployment_params
         self._loadable_json_schema = lru_cache(maxsize=16)(_loadable_json_schema)
 
-    def _vertex_batch_line(self, lineno: int, entry: Mapping[str, object]) -> _VertexBatchLine | _RefusedBatchLine:
+    def _vertex_batch_line(
+        self, lineno: int, entry: Mapping[str, object], fetch_media: bool
+    ) -> _VertexBatchLine | _RefusedBatchLine | _StoppedBatchCheck:
         try:
             line: Final = _openai_batch_jsonl_entry_to_vertex_line(
                 entry,
@@ -1737,6 +1755,7 @@ class _OpenAIToVertexBatchUploadStream(BaseFileUploadStream):
                 batch_model=self._batch_model,
                 deployment_params=self._deployment_params,
                 loadable_json_schema=self._loadable_json_schema,
+                fetch_media=fetch_media,
             )
         except Exception as e:
             raise VertexAIError(
@@ -1749,20 +1768,46 @@ class _OpenAIToVertexBatchUploadStream(BaseFileUploadStream):
                 return line
             case _UnloadableVertexBatchLine(problem=problem, columns=columns):
                 return _RefusedBatchLine(lineno, problem, columns)
+            case _UnconvertedMediaBatchLine():
+                return _StoppedBatchCheck(
+                    f"Batch input file line {lineno} and the lines after it were not checked, "
+                    f"because checking line {lineno} would fetch its media"
+                )
             case _:
                 assert_never(line)
 
-    def _iter_vertex_batch_lines(self) -> Iterator[_VertexBatchLine | _RefusedBatchLine]:
+    def _checked_vertex_batch_line(
+        self, spellings: _BatchColumnSpellings, lineno: int, entry: Mapping[str, object], fetch_media: bool
+    ) -> _VertexBatchLine | _RefusedBatchLine | _StoppedBatchCheck:
+        line: Final = self._vertex_batch_line(lineno, entry, fetch_media)
+        if isinstance(line, _StoppedBatchCheck):
+            return line
+        clashes: Final = spellings.clashes(line.columns, lineno)
+        return _with_cross_line_case_clashes(line, lineno, clashes) if clashes else line
+
+    def _iter_lines_after_a_refused_line(
+        self, spellings: _BatchColumnSpellings, entries: Iterator[tuple[int, Mapping[str, object]]]
+    ) -> Iterator[_VertexBatchLine | _RefusedBatchLine | _StoppedBatchCheck]:
+        for lineno, entry in entries:
+            line = self._checked_vertex_batch_line(spellings, lineno, entry, fetch_media=False)
+            yield line
+            if isinstance(line, _StoppedBatchCheck):
+                return
+
+    def _iter_vertex_batch_lines(self) -> Iterator[_VertexBatchLine | _RefusedBatchLine | _StoppedBatchCheck]:
         spellings: Final = _BatchColumnSpellings()
-        for lineno, entry in _iter_openai_jsonl_entries(self._openai_file_content):
-            line = self._vertex_batch_line(lineno, entry)
-            clashes = spellings.clashes(line.columns, lineno)
-            yield _with_cross_line_case_clashes(line, lineno, clashes) if clashes else line
+        entries: Final = _iter_openai_jsonl_entries(self._openai_file_content)
+        for lineno, entry in entries:
+            line = self._checked_vertex_batch_line(spellings, lineno, entry, fetch_media=True)
+            yield line
+            if isinstance(line, _RefusedBatchLine):
+                yield from self._iter_lines_after_a_refused_line(spellings, entries)
+                return
 
     def _iter_vertex_rows(self) -> Iterator[Mapping[str, object]]:
         lines: Final = self._iter_vertex_batch_lines()
         for line in lines:
-            if isinstance(line, _RefusedBatchLine):
+            if not isinstance(line, _VertexBatchLine):
                 raise VertexAIError(status_code=400, message=_refused_batch_lines_message(line, lines))
             yield from line.rows
 
