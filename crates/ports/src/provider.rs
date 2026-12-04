@@ -14,7 +14,7 @@ use bytes::Bytes;
 use futures_util::future::BoxFuture;
 use futures_util::stream::BoxStream;
 use http::HeaderName;
-use litellm_domain::catalog::beta_headers::Placement;
+use litellm_domain::catalog::beta_headers::{Placed, Placement};
 use litellm_domain::cost::bound::{Unboundable, UpperBound};
 use litellm_domain::cost::catalog::CatalogEntry;
 use litellm_domain::cost::version::PriceVersion;
@@ -603,6 +603,25 @@ pub trait CostBoundProvider: Provider {
 /// A gateway without a catalog loaded answers [`Placement::Strip`] for everything.
 pub trait BetaPlacements: Send + Sync + fmt::Debug {
     fn placement(&self, provider: &str, beta: &str) -> Placement;
+
+    /// Where `beta` may travel for `provider` and under which name: the `anthropic-beta` header
+    /// and the `anthropic_beta` body field of a hosted Claude, which differ for a header-only beta.
+    /// A beta the catalog does not name for the provider travels nowhere.
+    fn placed(&self, provider: &str, beta: &str) -> Placed;
+}
+
+/// The placements of a gateway whose adapter has no catalog attached: nothing travels.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct NoBetaPlacements;
+
+impl BetaPlacements for NoBetaPlacements {
+    fn placement(&self, _provider: &str, _beta: &str) -> Placement {
+        Placement::Strip
+    }
+
+    fn placed(&self, _provider: &str, _beta: &str) -> Placed {
+        Placed::default()
+    }
 }
 
 /// The catalog entry a cost bound prices a model with: the version's catalog row with that

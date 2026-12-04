@@ -1809,6 +1809,10 @@ impl litellm_ports::provider::BetaPlacements for EmbeddedPlacements {
     ) -> litellm_domain::catalog::beta_headers::Placement {
         litellm_domain::catalog::beta_headers::resolve(&self.0, provider, beta)
     }
+
+    fn placed(&self, provider: &str, beta: &str) -> litellm_domain::catalog::beta_headers::Placed {
+        litellm_domain::catalog::beta_headers::place(&self.0, provider, beta)
+    }
 }
 
 #[tokio::test]
@@ -1855,6 +1859,10 @@ async fn beta_catalog_rename_is_what_the_provider_is_sent() {
                 _ => Placement::Strip,
             }
         }
+
+        fn placed(&self, _: &str, _: &str) -> litellm_domain::catalog::beta_headers::Placed {
+            litellm_domain::catalog::beta_headers::Placed::default()
+        }
     }
     let policy = BetaPolicy::new(["old-1".to_owned(), "body-1".to_owned(), "other".to_owned()])
         .with_catalog(Arc::new(Renaming));
@@ -1862,4 +1870,13 @@ async fn beta_catalog_rename_is_what_the_provider_is_sent() {
         policy.header("old-1, body-1, other").unwrap(),
         "body-1,new-1"
     );
+}
+
+/// The embedded beta header catalog as the placements the hosted-Claude adapters take.
+pub(super) fn embedded_placements() -> Arc<dyn litellm_ports::provider::BetaPlacements> {
+    let catalog = litellm_domain::catalog::beta_headers::parse(
+        litellm_infra_catalog::embedded::EMBEDDED_BETA_HEADERS,
+    )
+    .unwrap();
+    Arc::new(EmbeddedPlacements(catalog))
 }

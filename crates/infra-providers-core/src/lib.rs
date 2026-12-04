@@ -4,6 +4,7 @@
 
 pub mod adapter;
 pub mod azure_hosts;
+pub mod betas;
 pub mod bound;
 pub mod deadline;
 pub mod decisions;

@@ -46,7 +46,8 @@ use litellm_infra_secrets::{KeyRing, Resolver};
 use litellm_ports::config::{CredentialRow, DeploymentRow};
 use litellm_ports::passthrough::{CredentialRefusal, PassthroughCredentials};
 use litellm_ports::provider::{
-    ProviderId, ProviderRegistry, RegistryError, ResolvedCredentials, TokenSource, TokenSourceError,
+    BetaPlacements, ProviderId, ProviderRegistry, RegistryError, ResolvedCredentials, TokenSource,
+    TokenSourceError,
 };
 use litellm_ports::secrets::SecretResolver;
 use litellm_ports::spec_attestation::SpecAttestationRepo;
@@ -193,6 +194,7 @@ pub(crate) fn build(
     deps: &CompatDeps,
     native: NativeDeps,
     anthropic_betas: BetaPolicy,
+    hosted_betas: Arc<dyn BetaPlacements>,
 ) -> Result<Providers, ProvidersError> {
     let NativeDeps {
         ollama,
@@ -209,9 +211,13 @@ pub(crate) fn build(
         litellm_infra_providers_agents::all(agents),
         litellm_infra_providers_anthropic::all(anthropic_deps(deps, anthropic_betas), skills),
         litellm_infra_providers_openai::all(deps, openai)?,
-        litellm_infra_providers_google::all(google.clone(), google_native),
-        litellm_infra_providers_aws::all(bedrock)?,
-        litellm_infra_providers_azure_ai::all(deps)?,
+        litellm_infra_providers_google::all(
+            google.clone(),
+            google_native,
+            Arc::clone(&hosted_betas),
+        ),
+        litellm_infra_providers_aws::all(bedrock, Arc::clone(&hosted_betas))?,
+        litellm_infra_providers_azure_ai::all(deps, hosted_betas)?,
         litellm_infra_providers_compat::all(deps, specs)?,
         litellm_infra_providers_compat::appended(deps, &appended.loaded())?,
     ]

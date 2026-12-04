@@ -4,7 +4,7 @@ mod refresh;
 
 use std::sync::Arc;
 
-use litellm_domain::catalog::beta_headers::{self, Placement};
+use litellm_domain::catalog::beta_headers::{self, Placed, Placement};
 use litellm_domain::cost::catalog::{CatalogDocument, CatalogEntry};
 use litellm_domain::cost::version::PriceVersion;
 use litellm_ports::config::DeploymentRow;
@@ -119,6 +119,13 @@ impl BetaPlacements for SnapshotBetaPlacements {
         match &self.snapshot.load().beta_headers {
             Some(catalog) => beta_headers::resolve(catalog, provider, beta),
             None => Placement::Strip,
+        }
+    }
+
+    fn placed(&self, provider: &str, beta: &str) -> Placed {
+        match &self.snapshot.load().beta_headers {
+            Some(catalog) => beta_headers::place(catalog, provider, beta),
+            None => Placed::default(),
         }
     }
 }
