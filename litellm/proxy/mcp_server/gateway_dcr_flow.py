@@ -58,6 +58,7 @@ from typing_extensions import NotRequired, ReadOnly, TypedDict, assert_never
 from litellm._internal_context import with_service_target
 from litellm._logging import verbose_logger
 from litellm.caching.caching import DualCache
+from litellm.proxy.auth.dpop import DPOP_ALGORITHM, DPOP_PROOF_WINDOW_SECONDS, DpopProof, open_dpop_proof
 from litellm.proxy.common_utils.encrypt_decrypt_utils import (
     decrypt_value_helper,
     encrypt_value_helper,
@@ -178,8 +179,15 @@ _DB_FAULTED_DESCRIPTION: Final = (
 
 PROXY_API_AUDIENCE: Final[SessionAudience] = "proxy_api"
 HOSTED_CLIENT_ROUTES: Final = ("llm_api_routes",)
-"""What a proxy-API credential delivered to a hosted callback may call: it lives on a server rather
-than the user's machine, so it gets the inference routes and never the management ones."""
+HOSTED_CREDENTIAL_TTL_SECONDS: Final = 600
+"""What a proxy-API credential delivered to a hosted callback may call, and for how long: it lives on
+a server rather than the user's machine, so it gets the inference routes, never the management ones,
+and expires in minutes. The rotating refresh token, which a revocation ends, renews it. Both are bound
+to the key the client proved at the token endpoint (RFC 9449), so neither is usable without it."""
+_DPOP_REPLAY_CACHE_PREFIX: Final = "mcp_gateway_dcr_dpop_used:"
+_DPOP_REQUIRED_DESCRIPTION: Final = (
+    f"a grant for a hosted callback needs a DPoP proof ({DPOP_ALGORITHM}) for POST on the token endpoint"
+)
 """The audience a native client (``lite login --pkce``, a Go CLI) asks for by sending the
 proxy base URL itself as the RFC 8707 ``resource``: the grant then mints the proxy-API CLI
 credential that LLM routes accept, instead of the MCP-only session pair."""
@@ -201,7 +209,14 @@ class MintProxyCredential(Protocol):
     and mints the same credential ``lite login`` mints."""
 
     def __call__(
-        self, user_id: str, team_id: str | None, /, *, allowed_routes: Sequence[str] | None = None
+        self,
+        user_id: str,
+        team_id: str | None,
+        /,
+        *,
+        allowed_routes: Sequence[str] | None = None,
+        expires_in: int | None = None,
+        dpop_jkt: str | None = None,
     ) -> Awaitable[MintedProxyCredential | ProxyCredentialMintFailure]: ...
 
 
@@ -300,7 +315,12 @@ class LookupConsentTeams(Protocol):
 
 
 async def _refuse_proxy_credential(
-    user_id: str, team_id: str | None, *, allowed_routes: Sequence[str] | None = None
+    user_id: str,
+    team_id: str | None,
+    *,
+    allowed_routes: Sequence[str] | None = None,
+    expires_in: int | None = None,
+    dpop_jkt: str | None = None,
 ) -> ProxyCredentialMintFailure:
     return "unresolvable"
 
@@ -866,6 +886,7 @@ class NativeClientAuthContract(TypedDict):
     code_challenge_methods_supported: ReadOnly[tuple[str, ...]]
     token_endpoint_auth_methods_supported: ReadOnly[tuple[str, ...]]
     revocation_endpoint_auth_methods_supported: ReadOnly[tuple[str, ...]]
+    dpop_signing_alg_values_supported: ReadOnly[tuple[str, ...]]
 
 
 def native_client_auth_contract(
@@ -889,6 +910,7 @@ def native_client_auth_contract(
         "code_challenge_methods_supported": ("S256",),
         "token_endpoint_auth_methods_supported": ("none",),
         "revocation_endpoint_auth_methods_supported": ("none",),
+        "dpop_signing_alg_values_supported": (DPOP_ALGORITHM,),
     }
     return contract
 
@@ -1544,7 +1566,7 @@ def _session_token_pair(
 
 class _ProxyCredentialTokenResponse(TypedDict):
     access_token: ReadOnly[str]
-    token_type: ReadOnly[Literal["Bearer"]]
+    token_type: ReadOnly[Literal["Bearer", "DPoP"]]
     expires_in: ReadOnly[int]
     refresh_token: NotRequired[ReadOnly[str]]
     user_id: ReadOnly[str]
@@ -1573,7 +1595,7 @@ def proxy_credential_response(
         return _oauth_error(500, "server_error", "failed to mint the session credential")
     renewable: Final[_ProxyCredentialTokenResponse] = {
         "access_token": minted.key,
-        "token_type": "Bearer",
+        "token_type": "Bearer" if principal.dpop_jkt is None else "DPoP",
         "expires_in": minted.expires_in,
         "refresh_token": refresh.token.get_secret_value(),
         "user_id": minted.user_id,
@@ -1768,8 +1790,16 @@ class _ProxyCredentialIssuer:
         ended: Final = await _family_refusal(self._guard, family)
         if ended is not None:
             return ended
-        minted: Final = await self._mint_proxy_credential(
-            principal.user_id, principal.team_id, allowed_routes=HOSTED_CLIENT_ROUTES if principal.hosted else None
+        minted: Final = await (
+            self._mint_proxy_credential(
+                principal.user_id,
+                principal.team_id,
+                allowed_routes=HOSTED_CLIENT_ROUTES,
+                expires_in=HOSTED_CREDENTIAL_TTL_SECONDS,
+                dpop_jkt=principal.dpop_jkt,
+            )
+            if principal.dpop_jkt is not None
+            else self._mint_proxy_credential(principal.user_id, principal.team_id)
         )
         if not isinstance(minted, MintedProxyCredential):
             return _mint_failure_response(minted)
@@ -1939,6 +1969,10 @@ async def _authorization_code_grant(
         return _oauth_error(400, "invalid_target", "resource does not match the scope this code was issued for")
     if not _pkce_verifier_matches(code_verifier, parsed.code_challenge):
         return _oauth_error(400, "invalid_grant", "PKCE verification failed")
+    hosted: Final = parsed.audience is not None and not is_loopback_redirect_host(urlparse(parsed.redirect_uri))
+    proof: Final = _token_endpoint_proof(request) if hosted else None
+    if hosted and proof is None:
+        return _oauth_error(400, "invalid_dpop_proof", _DPOP_REQUIRED_DESCRIPTION)
     # The marker's TTL derives from the code's own remaining lifetime so it outlives
     # whichever lifetime the code was minted with.
     return await issue(
@@ -1948,14 +1982,41 @@ async def _authorization_code_grant(
             resource_server_ids=parsed.resource_server_ids,
             audience=parsed.audience,
             team_id=parsed.team_id,
-            hosted=None
-            if parsed.audience is None or is_loopback_redirect_host(urlparse(parsed.redirect_uri))
-            else True,
+            dpop_jkt=None if proof is None else proof.jkt,
         ),
         claim_key=f"{_USED_CODE_CACHE_PREFIX}{parsed.jti}",
         claim_ttl_seconds=parsed.exp - int(now.timestamp()) + _CLAIM_TTL_BUFFER_SECONDS,
         replayed="the authorization code was already used",
     )
+
+
+def _token_endpoint_proof(request: Request) -> DpopProof | None:
+    return open_dpop_proof(
+        request.headers.get("dpop"),
+        method="POST",
+        url=f"{get_request_base_url(request)}/token",
+        now=datetime.now(timezone.utc).timestamp(),
+    )
+
+
+async def admits_dpop_bound_request(
+    request: Request, route: str, access_token: str, dpop_jkt: str, cache: DualCache
+) -> bool:
+    """Whether a request carrying a key-bound proxy credential also carries a fresh, unreplayed proof
+    for this exact method, URL and credential, signed by the key the credential is bound to."""
+    proof: Final = open_dpop_proof(
+        request.headers.get("dpop"),
+        method=request.method,
+        url=f"{get_request_base_url(request)}{route}",
+        now=datetime.now(timezone.utc).timestamp(),
+        access_token=access_token,
+    )
+    if proof is None or not hmac.compare_digest(proof.jkt, dpop_jkt):
+        return False
+    claimed: Final = await _SingleUseGuard(cache).claim(
+        f"{_DPOP_REPLAY_CACHE_PREFIX}{dpop_jkt}:{proof.jti}", 2 * DPOP_PROOF_WINDOW_SECONDS
+    )
+    return claimed == "first"
 
 
 def _open_presented_refresh_token(
@@ -1982,6 +2043,9 @@ async def _refresh_token_grant(
         return opened
     if _resource_conflicts_with_scope(request, resource, opened.principal.resource_server_ids):
         return _oauth_error(400, "invalid_target", "resource does not match the scope this token was issued for")
+    bound_key: Final = opened.principal.dpop_jkt
+    if bound_key is not None and getattr(_token_endpoint_proof(request), "jkt", None) != bound_key:
+        return _oauth_error(400, "invalid_dpop_proof", _DPOP_REQUIRED_DESCRIPTION)
     # Refresh-token rotation (OAuth 2.0 Security BCP section 4.13): the presented refresh token is
     # single-use, so a captured or replayed refresh token cannot mint a second pair after the
     # legitimate holder rotated. A replay refuses only itself, never the chain (section 4.13.2's

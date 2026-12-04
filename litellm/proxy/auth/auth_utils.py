@@ -140,7 +140,7 @@ def mark_invalid_virtual_key_error(exception: ProxyException, is_invalid_virtual
 def bearer_credential(authorization: str) -> str | None:
     scheme, _, credential = authorization.partition(" ")
     token: Final = credential.strip()
-    return token if scheme.lower() == "bearer" and token else None
+    return token if scheme.lower() in ("bearer", "dpop") and token else None
 
 
 def get_request_ip_address(request: Request, use_x_forwarded_for: bool | None = False) -> str | None:

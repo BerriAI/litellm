@@ -147,6 +147,7 @@ from litellm.proxy.auth.customer_hierarchy_auth import (
     resolve_customer_hierarchy,
 )
 from litellm.proxy.auth.customer_provisioning import registration_refusal, resolve_registered_customer
+from litellm.proxy.auth.dpop import DPOP_ALGORITHM
 from litellm.proxy.auth.host import identity as auth_identity
 from litellm.proxy.auth.impersonation import (
     IMPERSONATE_USER_HEADER,
@@ -3402,6 +3403,18 @@ async def _authorize_authenticated_request(
     """
     ## ENSURE DISABLE ROUTE WORKS ACROSS ALL USER AUTH FLOWS ##
     RouteChecks.should_call_route(route=route, valid_token=user_api_key_auth_obj, request=request)
+    if user_api_key_auth_obj.dpop_jkt is not None:
+        from litellm.proxy.mcp_server.gateway_dcr_flow import admits_dpop_bound_request
+        from litellm.proxy.proxy_server import mcp_state_cache
+
+        if not await admits_dpop_bound_request(
+            request, route, get_bearer_token(api_key), user_api_key_auth_obj.dpop_jkt, mcp_state_cache
+        ):
+            raise HTTPException(
+                status_code=status.HTTP_401_UNAUTHORIZED,
+                detail="This credential is bound to a client key: send a fresh DPoP proof for this request",
+                headers={"WWW-Authenticate": f'DPoP error="invalid_dpop_proof", algs="{DPOP_ALGORITHM}"'},
+            )
     await normalize_model_for_auth(request_data, user_api_key_auth_obj, request, route)
 
     from litellm.proxy.auth.auth_checks import dashboard_model_billing_auth

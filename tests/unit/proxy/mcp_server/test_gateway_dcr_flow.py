@@ -4,6 +4,8 @@ import hashlib
 import json
 import logging
 import re
+import secrets
+import time
 from base64 import urlsafe_b64encode
 from collections.abc import Mapping, Sequence
 from datetime import datetime, timedelta, timezone
@@ -11,11 +13,14 @@ from http.cookies import SimpleCookie
 from typing import Final
 from urllib.parse import parse_qs, urlparse
 
+import jwt
 import pytest
+from cryptography.hazmat.primitives.asymmetric import ec
 from starlette.requests import Request
 from starlette.responses import Response
 
 from litellm.caching.caching import DualCache
+from litellm.llms.base_llm.auth.jwt_signing import rfc7638_thumbprint
 from litellm.proxy.common_utils.encrypt_decrypt_utils import encrypt_value_helper
 from litellm.proxy.mcp_server.gateway_dcr_flow import (
     _AUTH_CODE_DEBUG_KEY,
@@ -24,6 +29,7 @@ from litellm.proxy.mcp_server.gateway_dcr_flow import (
     GATEWAY_AUTH_CODE_PREFIX,
     GATEWAY_AUTH_CODE_TTL_SECONDS,
     HOSTED_CLIENT_ROUTES,
+    HOSTED_CREDENTIAL_TTL_SECONDS,
     JWT_BEARER_GRANT_TYPE,
     MANUAL_DELIVERY_AUTH_CODE_TTL_SECONDS,
     MAX_CLIENT_ID_LENGTH,
@@ -90,7 +96,7 @@ def _salt_key(monkeypatch):
     monkeypatch.setenv("LITELLM_SALT_KEY", MASTER_KEY)
 
 
-def _request(path="/authorize", query="", cookies=None, method="GET"):
+def _request(path="/authorize", query="", cookies=None, method="GET", headers=()):
     cookie_header = []
     if cookies:
         cookie = SimpleCookie()
@@ -104,7 +110,7 @@ def _request(path="/authorize", query="", cookies=None, method="GET"):
             "scheme": "https",
             "path": path,
             "query_string": query.encode(),
-            "headers": [(b"host", b"llm.example.com"), *cookie_header],
+            "headers": [(b"host", b"llm.example.com"), *cookie_header, *headers],
         }
     )
 
@@ -1783,11 +1789,13 @@ class _Minter:
     def __init__(self, result=None):
         self.calls = []
         self.allowed_routes = []
+        self.server_held = []
         self.result = result
 
-    async def __call__(self, user_id, team_id, allowed_routes=None):
+    async def __call__(self, user_id, team_id, allowed_routes=None, expires_in=None, dpop_jkt=None):
         self.calls.append((user_id, team_id))
         self.allowed_routes.append(allowed_routes)
+        self.server_held.append((expires_in, dpop_jkt))
         if self.result is not None:
             return self.result
         return MintedProxyCredential(key=f"sk-cli-{user_id}", expires_in=3600, user_id=user_id, team_id=team_id)
@@ -1973,11 +1981,34 @@ async def test_native_authorize_refuses_a_hosted_redirect_for_the_proxy_api(conn
     assert lookup.calls == []
 
 
+MOYAI_KEY = ec.generate_private_key(ec.SECP256R1())
+MOYAI_JKT = rfc7638_thumbprint(MOYAI_KEY.public_key())
+
+
+def _token_request(key=MOYAI_KEY):
+    """A token request carrying an RFC 9449 proof signed by ``key``, or none at all."""
+    if key is None:
+        return _request("/token", method="POST")
+    proof = jwt.encode(
+        {
+            "jti": secrets.token_urlsafe(8),
+            "htm": "POST",
+            "htu": "https://llm.example.com/token",
+            "iat": int(time.time()),
+        },
+        key,
+        algorithm="ES256",
+        headers={"typ": "dpop+jwt", "jwk": json.loads(jwt.algorithms.ECAlgorithm.to_jwk(key.public_key()))},
+    )
+    return _request("/token", method="POST", headers=[(b"dpop", proof.encode())])
+
+
 @pytest.mark.asyncio
-async def test_connected_moyai_login_mints_a_team_credential_limited_to_inference_routes():
+async def test_connected_moyai_login_mints_a_short_lived_key_bound_team_credential_for_inference_routes():
     """The Moyai deployment an admin connected signs a user in through the same consent flow as
-    ``lite login``. Its credential lives on Moyai's server, so it is minted for the inference
-    routes only, and a refresh keeps both that limit and the team the user picked."""
+    ``lite login``. Its credential lives on Moyai's server, so it is minted for the inference routes
+    only, for ten minutes, and bound to the key Moyai proves at the token endpoint. A refresh keeps the
+    team, the limits and the key, and neither grant is answered without a proof from that key."""
     callback = "https://moyai.example/auth/litellm/callback"
     client_id = (await _register([callback]))["client_id"]
     cache, minter = DualCache(), _Minter()
@@ -1989,30 +2020,25 @@ async def test_connected_moyai_login_mints_a_team_credential_limited_to_inferenc
     approved = await _complete_consent(consent, cache=cache, decision="approve", team_id="team-b")
     assert approved.status_code == 303
     assert approved.headers["location"].startswith(f"{callback}?code=")
-    redeemed = await _redeem(
-        _code_from(approved),
-        client_id,
-        cache=cache,
-        redirect_uri=callback,
-        resource=PROXY_API_RESOURCE,
-        mint_proxy_credential=minter,
-    )
+    grant = {"cache": cache, "redirect_uri": callback, "resource": PROXY_API_RESOURCE, "mint_proxy_credential": minter}
+
+    unproven = await _redeem(_code_from(approved), client_id, request=_token_request(None), **grant)
+    assert (unproven.status_code, json.loads(unproven.body)["error"]) == (400, "invalid_dpop_proof")
+    redeemed = await _redeem(_code_from(approved), client_id, request=_token_request(), **grant)
     assert redeemed.status_code == 200
     payload = json.loads(redeemed.body)
-    assert (payload["user_id"], payload["team_id"]) == ("u1", "team-b")
-    refreshed = await _redeem(
-        None,
-        client_id,
-        cache=cache,
-        redirect_uri=callback,
-        resource=PROXY_API_RESOURCE,
-        mint_proxy_credential=minter,
-        grant_type="refresh_token",
-        refresh_token=payload["refresh_token"],
-    )
+    assert (payload["token_type"], payload["user_id"], payload["team_id"]) == ("DPoP", "u1", "team-b")
+
+    renewal = {**grant, "grant_type": "refresh_token", "refresh_token": payload["refresh_token"]}
+    for stranger in (None, ec.generate_private_key(ec.SECP256R1())):
+        refused = await _redeem(None, client_id, request=_token_request(stranger), **renewal)
+        assert (refused.status_code, json.loads(refused.body)["error"]) == (400, "invalid_dpop_proof")
+    refreshed = await _redeem(None, client_id, request=_token_request(), **renewal)
     assert refreshed.status_code == 200
+    assert json.loads(refreshed.body)["token_type"] == "DPoP"
     assert minter.calls == [("u1", "team-b"), ("u1", "team-b")]
     assert minter.allowed_routes == [HOSTED_CLIENT_ROUTES, HOSTED_CLIENT_ROUTES]
+    assert minter.server_held == [(HOSTED_CREDENTIAL_TTL_SECONDS, MOYAI_JKT)] * 2
 
 
 @pytest.mark.asyncio
@@ -2022,7 +2048,9 @@ async def test_loopback_login_still_mints_the_unrestricted_credential():
     redeemed = await _redeem_native(await _native_code(client_id, cache=cache), client_id, minter, cache=cache)
     refreshed = await _refresh_native(json.loads(redeemed.body)["refresh_token"], client_id, minter, cache)
     assert (redeemed.status_code, refreshed.status_code) == (200, 200)
+    assert json.loads(redeemed.body)["token_type"] == "Bearer"
     assert minter.allowed_routes == [None, None]
+    assert minter.server_held == [(None, None), (None, None)]
 
 
 @pytest.mark.asyncio
@@ -2570,6 +2598,7 @@ def test_native_client_auth_contract_points_every_endpoint_at_this_proxy():
         "code_challenge_methods_supported": ["S256"],
         "token_endpoint_auth_methods_supported": ["none"],
         "revocation_endpoint_auth_methods_supported": ["none"],
+        "dpop_signing_alg_values_supported": ["ES256"],
     }
 
 
