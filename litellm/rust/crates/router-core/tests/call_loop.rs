@@ -6152,17 +6152,20 @@ async fn a_caller_that_may_not_use_the_matching_wildcard_is_served_by_the_litell
 }
 
 #[rstest]
-#[case::authorized_exact(&["g1", "o1"], false)]
-#[case::authorized_reserved_wildcard(&["w1", "g1"], true)]
+#[case::authorized_exact(&["g1", "o1"], false, false)]
+#[case::authorized_reserved_wildcard(&["w1", "g1"], false, true)]
+#[case::authorized_reserved_exact(&["g1"], true, true)]
 #[tokio::test]
 async fn a_reserved_wildcard_only_claims_requests_its_caller_can_route(
     #[case] accessible_ids: &'static [&'static str],
+    #[case] reserve_exact: bool,
     #[case] reserved: bool,
 ) {
+    let shares = reserve_exact.then(|| json!({"another-team": 1}));
     let config = serde_json::from_value(json!({
         "model_list": [
-            {"model_name":"one","litellm_params":{"model":"openai/shared"},"model_info":{"id":"g1"}},
-            {"model_name":"two","litellm_params":{"model":"openai/shared"},"model_info":{"id":"o1"}},
+            {"model_name":"one","litellm_params":{"model":"openai/shared"},"model_info":{"id":"g1", "ptu_shares":shares}},
+            {"model_name":"two","litellm_params":{"model":"openai/shared"},"model_info":{"id":"o1", "ptu_shares":shares}},
             {"model_name":"openai/*","litellm_params":{"model":"openai/*"},
              "model_info":{"id":"w1","ptu_shares":{"another-team":1}}}
         ]

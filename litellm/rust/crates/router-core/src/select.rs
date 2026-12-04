@@ -485,9 +485,17 @@ impl<H: RouterHost> Call<'_, H> {
                     model: name.to_owned(),
                 })?;
                 let usable = filter_team_based(by_litellm_model.deployments.clone(), request)?;
-                let (shared, _) = crate::ptu::filter_shared(usable, team_id);
+                let (shared, withheld) = crate::ptu::filter_shared(usable, team_id);
                 let scope = StrategyScope::Default;
                 let ctx = self.context(snapshot, op, request, &by_litellm_model.group, name, scope);
+                if withheld && shared.is_empty() {
+                    let reserved =
+                        filter_team_based(by_litellm_model.deployments.clone(), request)?;
+                    self.authorized(&ctx, reserved).await?;
+                    return Err(Error::PtuReserved {
+                        model: name.to_owned(),
+                    });
+                }
                 let kept = self.authorized(&ctx, shared).await?;
                 (by_litellm_model, kept)
             }
