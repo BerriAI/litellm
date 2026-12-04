@@ -3590,6 +3590,19 @@ impl litellm_app::responses::ResponseStore for CountingStore {
         self.inner.seal_envelope(team, id, envelope)
     }
 
+    fn persist_terminal<'a>(
+        &'a self,
+        record: &'a litellm_ports::responses::ResponseRecord,
+    ) -> BoxFuture<
+        'a,
+        Result<
+            litellm_ports::responses::PersistOutcome,
+            litellm_ports::responses::ResponseStoreError,
+        >,
+    > {
+        self.inner.persist_terminal(record)
+    }
+
     fn open_envelope<'a>(
         &'a self,
         team: litellm_domain::ids::TeamId,

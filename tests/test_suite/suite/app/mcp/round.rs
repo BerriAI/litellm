@@ -835,3 +835,201 @@ async fn streamed_responses_tool_events_are_withheld_when_a_guardrail_is_bound()
     })
     .await;
 }
+
+/// A Responses loop request that calls one tool and then answers; `extra` sets `store`,
+/// `previous_response_id` and the like.
+fn stored_loop_body(input: &str, extra: Value) -> Value {
+    let mut body = json!({
+        "model": "chat",
+        "input": input,
+        "tools": [{ "type": "mcp", "server_url": "litellm_proxy", "require_approval": "never" }],
+    });
+    if let (Some(body), Some(extra)) = (body.as_object_mut(), extra.as_object()) {
+        body.extend(extra.clone());
+    }
+    body
+}
+
+async fn serve_responses_loop(
+    rig: &Rig,
+    principal: Arc<Principal>,
+    inbound: litellm_app::inference::Inbound,
+) -> Result<ToolLoopReply, litellm_app::error::AppError> {
+    rig.stub
+        .answers
+        .lock()
+        .unwrap()
+        .push_back(calling_message(&["c1"]));
+    service(rig, &ScriptedMcp::new("found"))
+        .serve(ToolWire::Responses, principal, inbound)
+        .await
+}
+
+async fn stored_answer(rig: &Rig, body: Value) -> Value {
+    let reply = serve_responses_loop(rig, principal_of(rig).await, rig.inbound(body, &[]))
+        .await
+        .unwrap();
+    let ToolLoopReply::Complete(response) = reply else {
+        panic!("the loop was not streamed");
+    };
+    response
+}
+
+fn response_id(response: &Value) -> litellm_domain::ids::ResponseId {
+    response["id"]
+        .as_str()
+        .and_then(|id| id.parse().ok())
+        .expect("the answer carries a gateway response id")
+}
+
+#[tokio::test]
+async fn a_responses_loop_with_store_true_saves_its_final_answer_for_the_caller_and_no_round() {
+    bounded(async {
+        let rig = stocked("mcp_loop_store_true", Setup::default()).await;
+        let response =
+            stored_answer(&rig, stored_loop_body("hello", json!({ "store": true }))).await;
+        assert_eq!(response["store"], true);
+        let id = response_id(&response);
+        let saved = crate::app::responses::row(&rig, &id)
+            .await
+            .expect("the final answer is stored");
+        assert_eq!(
+            saved.status,
+            litellm_domain::state::response::ResponseState::Completed
+        );
+        assert_eq!(saved.owner.team, rig.stack.fx.team);
+        assert_eq!(saved.owner.user, Some(rig.stack.fx.owner));
+        assert_eq!(saved.key, rig.stack.key.key);
+        assert_eq!(saved.previous_response, None);
+        assert_eq!(saved.depth, 0);
+        assert_eq!(saved.input_snapshot.len(), 1, "the client's input item");
+        assert!(!saved.output_items.is_empty());
+        assert_eq!(
+            crate::app::responses::count_rows(&rig).await,
+            1,
+            "the two rounds are steps, not stored responses"
+        );
+        assert_eq!(rig.stub.calls.load(Ordering::SeqCst), 2);
+        drained(&rig).await;
+        rig.close().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_responses_loop_with_store_false_saves_nothing() {
+    bounded(async {
+        let rig = stocked("mcp_loop_store_false", Setup::default()).await;
+        let response =
+            stored_answer(&rig, stored_loop_body("hello", json!({ "store": false }))).await;
+        assert_eq!(response["store"], false);
+        assert!(response["id"].as_str().unwrap().starts_with("resp_"));
+        assert_eq!(crate::app::responses::count_rows(&rig).await, 0);
+        drained(&rig).await;
+        rig.close().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_responses_loop_continues_from_previous_response_id_and_saves_the_chain() {
+    bounded(async {
+        let rig = stocked("mcp_loop_continue", Setup::default()).await;
+        let first = stored_answer(&rig, stored_loop_body("hello", json!({}))).await;
+        let first_id = response_id(&first);
+        let parent = crate::app::responses::row(&rig, &first_id).await.unwrap();
+        let second = stored_answer(
+            &rig,
+            stored_loop_body(
+                "and then?",
+                json!({ "previous_response_id": first_id.to_string() }),
+            ),
+        )
+        .await;
+        assert_eq!(second["previous_response_id"], first_id.to_string());
+        let child = crate::app::responses::row(&rig, &response_id(&second))
+            .await
+            .expect("the continuation is stored");
+        assert_eq!(child.previous_response, Some(first_id));
+        assert_eq!(child.depth, 1);
+        assert_eq!(
+            child.input_snapshot.len(),
+            parent.input_snapshot.len() + parent.output_items.len() + 1,
+            "the parent's history and the new input item"
+        );
+        assert_eq!(crate::app::responses::count_rows(&rig).await, 2);
+        drained(&rig).await;
+        rig.close().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_responses_loop_that_continues_an_unknown_response_is_refused_before_any_round() {
+    bounded(async {
+        let rig = stocked("mcp_loop_unknown_parent", Setup::default()).await;
+        let unknown = litellm_domain::ids::ResponseId::from_ulid(Ulid::new());
+        let body = stored_loop_body(
+            "hello",
+            json!({ "previous_response_id": unknown.to_string() }),
+        );
+        let refused =
+            serve_responses_loop(&rig, principal_of(&rig).await, rig.inbound(body, &[])).await;
+        assert!(matches!(
+            refused.err(),
+            Some(litellm_app::error::AppError::Admission(
+                litellm_app::admission::AdmissionFailure::PreviousResponseNotFound
+            ))
+        ));
+        assert_eq!(rig.stub.calls.load(Ordering::SeqCst), 0);
+        rig.close().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_responses_loop_cannot_continue_an_answer_another_member_owns() {
+    bounded(async {
+        let rig = stocked("mcp_loop_foreign_parent", Setup::default()).await;
+        let first = stored_answer(&rig, stored_loop_body("hello", json!({}))).await;
+        let colleague = crate::app::responses::member_key(&rig, "colleague@example.test").await;
+        let body = stored_loop_body("and then?", json!({ "previous_response_id": first["id"] }));
+        let mut inbound = rig.inbound(body, &[]);
+        inbound.creds = Some(litellm_app::auth::Credentials::Bearer(colleague));
+        let principal = rig
+            .services()
+            .auth
+            .authenticate_inference(inbound.creds.as_ref(), &inbound.ctx)
+            .await
+            .unwrap();
+        let calls = rig.stub.calls.load(Ordering::SeqCst);
+        let refused = serve_responses_loop(&rig, principal, inbound).await;
+        assert!(matches!(
+            refused.err(),
+            Some(litellm_app::error::AppError::Admission(
+                litellm_app::admission::AdmissionFailure::PreviousResponseNotFound
+            ))
+        ));
+        assert_eq!(rig.stub.calls.load(Ordering::SeqCst), calls);
+        assert_eq!(crate::app::responses::count_rows(&rig).await, 1);
+        drained(&rig).await;
+        rig.close().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_streamed_responses_loop_saves_its_answer_before_the_completion_frame() {
+    bounded(async {
+        let rig = stocked("mcp_loop_store_stream", Setup::default()).await;
+        let events = responses_stream(&rig).await;
+        let (name, completed) = events.last().unwrap();
+        assert_eq!(name, "response.completed");
+        let id = response_id(&completed["response"]);
+        assert!(crate::app::responses::row(&rig, &id).await.is_some());
+        assert_eq!(crate::app::responses::count_rows(&rig).await, 1);
+        drained(&rig).await;
+        rig.close().await;
+    })
+    .await;
+}
