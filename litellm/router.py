@@ -3433,8 +3433,7 @@ class Router:
             fallback_item,
             {
                 **item_hidden_params,
-                **fallback_hidden_params,
-                "response_cost": item_hidden_params.get("response_cost"),
+                **{key: value for key, value in fallback_hidden_params.items() if key != "response_cost"},
                 "additional_headers": {**item_headers, **fallback_headers},
             },
         )
