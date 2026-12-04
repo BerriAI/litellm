@@ -3057,12 +3057,14 @@ def test_json_schema_keys_differing_only_in_case_across_rows_answer_400(config: 
     from litellm.llms.vertex_ai.common_utils import VertexAIError
 
     entries: Final = [
-        _schema_entry(_string_properties_schema("name")),
         _schema_entry(_string_properties_schema("city")),
+        _schema_entry(_string_properties_schema("name")),
         _schema_entry(_string_properties_schema("Name")),
     ]
 
-    with pytest.raises(VertexAIError, match=r"^Batch input file line 3 .*keys \['Name'\].*\['name'\]") as exc_info:
+    with pytest.raises(
+        VertexAIError, match=r"^Batch input file line 3 .*keys \['Name'\].*line 2 spelled the same columns \['name'\]"
+    ) as exc_info:
         _uploaded_rows(config, _GEMINI_DEPLOYMENT, entries)
     assert exc_info.value.status_code == 400
 
@@ -3121,7 +3123,7 @@ def test_a_case_clash_with_a_line_refused_for_another_key_is_in_the_same_400(
         "Batch input file line 2",
     ]
     assert "keys ['Name'] cannot go in a Vertex AI batch" in problems[1]
-    assert "earlier lines spell the same columns ['name']" in problems[1]
+    assert "line 1 spelled the same columns ['name']" in problems[1]
     assert all(refused in problems[1] for refused in refused_keys)
 
 
@@ -3132,7 +3134,29 @@ def test_keys_bigquery_refuses_are_no_case_clash_on_later_lines(config: VertexAI
 
     with pytest.raises(VertexAIError) as exc_info:
         _uploaded_rows(config, _GEMINI_DEPLOYMENT, entries)
-    assert "earlier lines spell" not in exc_info.value.message
+    assert "spelled the same columns" not in exc_info.value.message
+
+
+def test_a_line_that_cannot_be_converted_ends_the_check_after_the_lines_refused_before_it(
+    config: VertexAIFilesConfig,
+) -> None:
+    from litellm.llms.vertex_ai.common_utils import VertexAIError
+
+    entries: Final = [
+        _schema_entry(_string_properties_schema("@type")),
+        {"custom_id": "no-body", "method": "POST", "url": "/v1/chat/completions"},
+        _schema_entry(_string_properties_schema("a.b")),
+    ]
+
+    with pytest.raises(VertexAIError) as exc_info:
+        _uploaded_rows(config, _GEMINI_DEPLOYMENT, entries)
+    problems: Final = exc_info.value.message.splitlines()
+    assert [problem.split(" could not be converted")[0] for problem in problems] == [
+        "Batch input file line 1",
+        "Batch input file line 2",
+    ]
+    assert "keys ['@type']" in problems[0]
+    assert "`body` on batch requests must be a JSON object" in problems[1]
 
 
 def test_a_400_lists_at_most_10_refused_keys_of_a_line_and_counts_the_rest(config: VertexAIFilesConfig) -> None:
@@ -3330,6 +3354,39 @@ def test_json_schema_defs_named_like_json_schema_keywords_are_inlined(config: Ve
         "type": "object",
         "properties": {"a": {"type": "object", "properties": {"b": {"type": "string"}}}},
     }
+
+
+_GOOGLE_MAPS_TOOLS: Final = ({"googleMaps": {"enableWidget": False}},)
+
+
+def test_a_json_schema_sent_with_the_google_maps_tool_reaches_vertex_inlined(config: VertexAIFilesConfig) -> None:
+    schema: Final = {
+        "type": "object",
+        "properties": {"home": {"$ref": "#/$defs/Address"}},
+        "$defs": {"Address": {"type": "object", "properties": {"city": {"type": "string"}}}},
+    }
+
+    (row,) = _uploaded_rows(config, _GEMINI_DEPLOYMENT, [_schema_entry(schema, tools=list(_GOOGLE_MAPS_TOOLS))])
+
+    assert _request_of(row)["generationConfig"]["responseFormat"]["text"]["schema"] == {
+        "type": "object",
+        "properties": {"home": {"type": "object", "properties": {"city": {"type": "string"}}}},
+    }
+
+
+def test_a_case_variant_in_a_google_maps_row_schema_is_no_clash_with_a_plain_row_schema(
+    config: VertexAIFilesConfig,
+) -> None:
+    entries: Final = [
+        _schema_entry(_string_properties_schema("name")),
+        _schema_entry(_string_properties_schema("Name"), tools=list(_GOOGLE_MAPS_TOOLS)),
+    ]
+
+    rows: Final = _uploaded_rows(config, _GEMINI_DEPLOYMENT, entries)
+
+    assert _request_of(rows[1])["generationConfig"]["responseFormat"]["text"]["schema"] == (
+        _string_properties_schema("Name")
+    )
 
 
 def test_drop_params_keeps_json_schema_literals_whole_while_dropping_annotations(config: VertexAIFilesConfig) -> None:
