@@ -3134,6 +3134,34 @@ async def test_an_interleaved_turn_asked_again_with_caching_on_keeps_its_runs_sp
     assert route.call_count == (2 if stream else 1)
 
 
+@pytest.mark.parametrize(
+    "content",
+    [
+        (_FIRST_TEXT, _STORY_SEARCH, _STORY_SEARCH_RESULT, _SEARCH_CITED_TWIST_TEXT),
+        (_FIRST_TEXT, _STORY_WEATHER_CALL, _TWIST_TEXT),
+    ],
+    ids=["web_search", "text_after_tool_call"],
+)
+@pytest.mark.parametrize("asynchronous", [False, True], ids=["sync", "async"])
+@pytest.mark.asyncio
+async def test_a_streamed_turn_without_thinking_asked_again_with_caching_on_is_served_from_the_cache(
+    respx_mock: respx.MockRouter,
+    monkeypatch: pytest.MonkeyPatch,
+    asynchronous: bool,
+    content: Sequence[Mapping[str, object]],
+) -> None:
+    route: Final = respx_mock.post(_ANTHROPIC_MESSAGES_URL).mock(
+        side_effect=[_streamed_story_turn(content, refused=False) for _ in range(2)]
+    )
+    monkeypatch.setattr(litellm, "cache", Cache(type="local"))
+
+    await _story_output_asked_again(stream=True, asynchronous=asynchronous)
+    await asyncio.sleep(0.1)
+    await _story_output_asked_again(stream=True, asynchronous=asynchronous)
+
+    assert route.call_count == 1
+
+
 def _item_events(
     events: Sequence[BaseModel], event_type: ResponsesAPIStreamEvents
 ) -> tuple[tuple[int, BaseModel], ...]:

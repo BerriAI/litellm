@@ -39,7 +39,12 @@ from litellm.litellm_core_utils.llm_response_utils.response_metadata import (
 from litellm.litellm_core_utils.logging_utils import (
     assemble_complete_response_from_streaming_chunks,
 )
-from litellm.litellm_core_utils.thinking_text_layout import THINKING_TEXT_LAYOUT_KEY, read_thinking_text_layout
+from litellm.litellm_core_utils.thinking_text_layout import (
+    THINKING_TEXT_LAYOUT_KEY,
+    ThinkingRun,
+    ThinkingTextLayout,
+    read_thinking_text_layout,
+)
 from litellm.llms.base_llm.embedding.transformation import extra_body_for_inputs
 from litellm.llms.custom_httpx.sse_lines import split_sse_lines
 from litellm.types.caching import CACHED_STREAM_EVENTS_KEY, EMBEDDING_CACHE_FORMAT_VERSION, CachedEmbedding
@@ -370,12 +375,16 @@ def _request_cache_key(request_kwargs: Mapping[str, object]) -> object:
     return request_kwargs.get("cache_key", None)
 
 
+def _has_thinking(layout: ThinkingTextLayout | None) -> bool:
+    return layout is not None and any(isinstance(run, ThinkingRun) for run in layout)
+
+
 def _stream_replay_loses_thinking_order(cached_result: object, kwargs: Mapping[str, object]) -> bool:
     bridged: Final = kwargs.get("_skip_responses_api_bridge") is True
     return (
         bridged
         and _stream_replay_requested(kwargs)
-        and read_thinking_text_layout(as_str_mapping(cached_result)) is not None
+        and _has_thinking(read_thinking_text_layout(as_str_mapping(cached_result)))
     )
 
 
