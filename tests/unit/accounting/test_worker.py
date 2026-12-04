@@ -27,6 +27,12 @@ from litellm.constants import SPEND_ROLLUP_LOCK_TIMEOUT_MS
 from litellm.proxy.common_utils.customer_usage import CUSTOMER_USAGE_METADATA_KEY, CustomerUsageAttribution
 from litellm.proxy.common_utils.user_api_key_cache import UserApiKeyCache
 from litellm.proxy.db.db_spend_update_writer import DBSpendUpdateWriter, lock_teams
+from litellm.proxy.db.entity_spend_bulk_update import (
+    CUSTOMER_MEMBER_SPEND_UPDATE_SQL,
+    CUSTOMER_ORG_SPEND_UPDATE_SQL,
+    CUSTOMER_TEAM_SPEND_UPDATE_SQL,
+    KEY_SPEND_UPDATE_SQL,
+)
 from litellm.proxy.utils import PrismaClient, ProxyLogging
 from litellm.repositories.accounting_delivery_repository import (
     AccountingDeliveryRepository,
@@ -85,6 +91,16 @@ class _Ledger:
         return ({"batch_count": 0, "table_bytes": 0},)
 
     async def execute(self, query: str, *args: object) -> int:
+        if query is KEY_SPEND_UPDATE_SQL:
+            if self.unavailable:
+                raise OSError("database connection lost before the update")
+            if self.lock_timeouts:
+                self.lock_timeouts -= 1
+                raise _lock_timeout()
+            rows: Final = json.loads(str(args[0]))
+            assert [row["id"] for row in rows] == ["creator"]
+            self.spend += sum(float(row["cost"]) for row in rows)
+            return len(rows)
         if "SET state = 'applied'" in query:
             self.pending = False
         return 0
@@ -190,6 +206,17 @@ class _CustomerLedger:
         return ()
 
     async def execute(self, query: str, *args: object) -> int:
+        entity_map: Final = {
+            CUSTOMER_ORG_SPEND_UPDATE_SQL: "organization",
+            CUSTOMER_TEAM_SPEND_UPDATE_SQL: "team",
+            CUSTOMER_MEMBER_SPEND_UPDATE_SQL: "member",
+        }
+        if query in entity_map:
+            entity: Final = entity_map[query]
+            rows: Final = json.loads(str(args[0]))
+            spend: Final = sum(float(row["cost"]) for row in rows)
+            self.entities = {**self.entities, entity: self.entities.get(entity, 0.0) + spend}
+            return len(rows)
         if query.startswith('INSERT INTO "LiteLLM_DailyCustomerMemberSpend"'):
             columns: Final = re.findall(r'"([a-z_]+)"', query.split("VALUES", 1)[0])[:-1]
             values: Final = dict(zip(columns, args, strict=True))
@@ -409,6 +436,16 @@ class _TeamLedger:
         return ({"batch_count": 0, "table_bytes": 0},)
 
     async def execute(self, query: str, *args: object) -> int:
+        if query is KEY_SPEND_UPDATE_SQL:
+            rows: Final = json.loads(str(args[0]))
+            updated: Final = dict(self.spend)
+            for row in rows:
+                token: Final = str(row["id"])
+                if token == self.locked_key:
+                    raise _lock_timeout()
+                updated[token] = updated.get(token, 0.0) + float(row["cost"])
+            self.spend = MappingProxyType(updated)
+            return len(rows)
         if "pg_advisory_xact_lock" in query:
             self.team_lock_waits += 1
         if "pg_advisory_xact_lock" in query and args[0] in self.held_teams:
@@ -781,9 +818,7 @@ async def test_retries_left_when_the_one_at_a_time_pass_runs_out_of_time_stay_un
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize(
-    ("taken", "committed"), [("r1", ()), ("r2", (("r1",),))], ids=["first-taken", "middle-taken"]
-)
+@pytest.mark.parametrize(("taken", "committed"), [("r1", ()), ("r2", (("r1",),))], ids=["first-taken", "middle-taken"])
 async def test_a_retry_pass_stops_at_a_delivery_another_worker_took_and_a_later_flush_batches_the_rest(
     taken: str, committed: tuple[tuple[str, ...], ...]
 ) -> None:
@@ -847,6 +882,11 @@ class _RetryBacklog:
         raise AssertionError(f"Unexpected ledger query: {query}")
 
     async def execute(self, query: str, *args: object) -> int:
+        if query is KEY_SPEND_UPDATE_SQL:
+            rows: Final = json.loads(str(args[0]))
+            assert [row["id"] for row in rows] == ["creator"]
+            self.spend += sum(float(row["cost"]) for row in rows)
+            return len(rows)
         if "SET state = 'applied'" not in query:
             return 0
         applied: Final = _ids(args[0])

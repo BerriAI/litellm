@@ -17,6 +17,7 @@ from unittest.mock import AsyncMock, MagicMock
 import pytest
 
 import litellm.proxy.utils as utils_mod
+from litellm.proxy.db.entity_spend_bulk_update import END_USER_SPEND_UPSERT_SQL
 from litellm.proxy.db.spend_log_batching import spend_log_row_bytes
 from litellm.proxy.utils import PrismaClient, ProxyUpdateSpend, enqueue_spend_logs
 
@@ -43,10 +44,8 @@ class _AsyncCM:
 async def test_update_end_user_spend_upserts_each_end_user(
     mock_prisma_client: Any,
 ) -> None:
-    batcher = MagicMock()
-    batcher.litellm_endusertable.upsert = MagicMock()
     transaction = MagicMock()
-    transaction.batch_ = lambda: _AsyncCM(batcher)
+    transaction.execute_raw = AsyncMock(return_value=2)
     mock_prisma_client.db.tx = lambda timeout: _AsyncCM(transaction)
 
     proxy_logging = MagicMock()
@@ -59,23 +58,13 @@ async def test_update_end_user_spend_upserts_each_end_user(
         proxy_logging_obj=proxy_logging,
         end_user_list_transactions=end_user_costs,
     )
-    calls = batcher.litellm_endusertable.upsert.call_args_list
-    ordered_ids = [c.kwargs["where"]["user_id"] for c in calls]
-    creates = [c.kwargs["data"]["create"] for c in calls]
-    pinned = {
-        "upsert_count": len(calls),
-        "ordered_ids": ordered_ids,
-        "first_create_keys": sorted(creates[0].keys()),
-        "first_create_user_id": creates[0]["user_id"],
-        "first_create_spend": creates[0]["spend"],
-    }
-    assert pinned == {
-        "upsert_count": 2,
-        "ordered_ids": ["u_a", "u_b"],
-        "first_create_keys": sorted(["user_id", "spend", "blocked"]),
-        "first_create_user_id": "u_a",
-        "first_create_spend": 0.5,
-    }
+    transaction.execute_raw.assert_awaited_once()
+    statement, payload = transaction.execute_raw.await_args.args
+    assert statement is END_USER_SPEND_UPSERT_SQL
+    assert json.loads(payload) == [
+        {"user_id": "u_a", "cost": 0.5},
+        {"user_id": "u_b", "cost": 1.0},
+    ]
 
 
 @pytest.mark.asyncio
@@ -177,10 +166,8 @@ async def test_update_end_user_spend_retries_on_deadlock_then_commits(
 
     monkeypatch.setattr(asyncio, "sleep", _fake_sleep)
 
-    batcher = MagicMock()
-    batcher.litellm_endusertable.upsert = MagicMock()
     transaction = MagicMock()
-    transaction.batch_ = lambda: _AsyncCM(batcher)
+    transaction.execute_raw = AsyncMock(return_value=1)
     mock_prisma_client.db.tx = MagicMock(side_effect=[_failing_tx(_end_user_deadlock_error()), _AsyncCM(transaction)])
 
     proxy_logging = MagicMock()
@@ -194,8 +181,10 @@ async def test_update_end_user_spend_retries_on_deadlock_then_commits(
     )
 
     assert mock_prisma_client.db.tx.call_count == 2
-    batcher.litellm_endusertable.upsert.assert_called_once()
-    assert batcher.litellm_endusertable.upsert.call_args.kwargs["where"] == {"user_id": "end-user-1"}
+    transaction.execute_raw.assert_awaited_once()
+    statement, payload = transaction.execute_raw.await_args.args
+    assert statement is END_USER_SPEND_UPSERT_SQL
+    assert json.loads(payload) == [{"user_id": "end-user-1", "cost": 0.25}]
     assert len(sleeps) == 1
     assert 1.0 <= sleeps[0] <= 2.0
     proxy_logging.failure_handler.assert_not_called()
@@ -475,7 +464,7 @@ async def test_update_spend_logs_retries_and_requeues_batch_on_db_outage(
 
 def _deadlock_error() -> Exception:
     return _data_error(
-        'Error occurred during query execution: ConnectorError(ConnectorError { user_facing_error: None, '
+        "Error occurred during query execution: ConnectorError(ConnectorError { user_facing_error: None, "
         'kind: QueryError(PostgresError { code: "40P01", message: "deadlock detected", severity: "ERROR" }) })'
     )
 
@@ -508,9 +497,7 @@ async def test_update_spend_logs_retries_deadlock_and_keeps_every_row(
         logs_to_process=[make_spend_log_row(request_id="a"), make_spend_log_row(request_id="b")],
     )
 
-    attempts = tuple(
-        tuple(row["request_id"] for row in call.kwargs["data"]) for call in create_many.await_args_list
-    )
+    attempts = tuple(tuple(row["request_id"] for row in call.kwargs["data"]) for call in create_many.await_args_list)
     assert attempts == (("a", "b"), ("a", "b"), ("a", "b"))
     assert mock_prisma_client.spend_log_transactions == []
 
