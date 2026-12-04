@@ -2495,6 +2495,25 @@ class TestBatchCostAttribution:
         assert metadata["tags"] == ["env:prod"]
 
     @pytest.mark.asyncio
+    async def test_metadata_carries_the_creating_keys_project(self):
+        """A batch created by a project key bills to that project, so the cost event names
+        the project and its alias like the creating request did."""
+        from types import SimpleNamespace
+
+        instance = self._instance(
+            key_row=SimpleNamespace(
+                key_alias="prod-key",
+                project_id="project-1",
+                litellm_project_table=SimpleNamespace(project_alias="Project One"),
+            ),
+        )
+
+        metadata = await instance.batch_metadata(self._job(), "batch-1")
+
+        assert metadata["user_api_key_project_id"] == "project-1"
+        assert metadata["user_api_key_project_alias"] == "Project One"
+
+    @pytest.mark.asyncio
     async def test_metadata_tolerates_legacy_row_without_columns(self):
         """Rows created before the columns existed carry only created_by/team_id and must
         still produce an attributed row rather than raising."""

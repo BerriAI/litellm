@@ -5300,7 +5300,10 @@ def get_optional_params_image_gen(
     elif custom_llm_provider == "bedrock":
         config_class: Final = litellm.BedrockImageGeneration.get_config_class(model=model)
         supported_params = config_class.get_supported_openai_params(model=model)
-        _check_valid_arg(supported_params=supported_params)
+        _check_valid_arg(
+            supported_params=supported_params,
+            satisfied_params=("response_format",) if response_format == "b64_json" else (),
+        )
         optional_params = config_class.map_openai_params(non_default_params=non_default_params, optional_params={})
     elif custom_llm_provider == "vertex_ai":
         supported_params = ["n", "size"]

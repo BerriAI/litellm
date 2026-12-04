@@ -135,6 +135,17 @@ def is_explicitly_free_usage(usage: Usage, pricing_entry: Mapping[str, object]) 
     return bool(used_keys) and all(_is_explicit_zero(selected_pricing.get(key)) for key in used_keys)
 
 
+def is_priced_zero_token_usage(usage: Usage, pricing_entry: Mapping[str, object]) -> bool:
+    selected_pricing: Final = _pricing_for_usage(usage, pricing_entry)
+    return not used_pricing_keys(usage) and all(
+        _is_rate_number(selected_pricing.get(key)) for key in (_TEXT_INPUT_RATE, _TEXT_OUTPUT_RATE)
+    )
+
+
+def _is_rate_number(value: object) -> bool:
+    return not isinstance(value, bool) and isinstance(value, (int, float)) and value >= 0
+
+
 def diagnose_zero_cost(
     usage: Usage,
     pricing_model: str,
