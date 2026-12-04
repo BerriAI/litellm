@@ -54,6 +54,7 @@ from litellm.cost.shared.model_resolution import request_api_base as _request_ap
 from litellm.cost.shared.model_resolution import request_api_key as _request_api_key
 from litellm.cost.shared.model_resolution import response_api_base as _response_api_base
 from litellm.cost.shared.model_resolution import routed_model_pricing_provider as _routed_model_pricing_provider
+from litellm.cost.shared.model_resolution import subscription_api_rate_model as _subscription_api_rate_model
 from litellm.cost.shared.provider_costs import get_additional_costs as _get_additional_costs
 from litellm.cost.shared.receipt import store_cost_breakdown_in_logging_obj as _store_cost_breakdown_in_logging_obj
 from litellm.cost.shared.response_costs import adjusted_provider_billed_cost as _adjusted_provider_billed_cost
@@ -239,7 +240,9 @@ def completion_cost(
                 served=_served_service_tier(completion_response, cost_per_token_usage_object),
             )
 
-        priced_base_model: Final = base_model_for_pricing(base_model)
+        priced_base_model: Final = base_model_for_pricing(base_model) or (
+            _subscription_api_rate_model(model, custom_llm_provider) if custom_pricing is not True else None
+        )
         explicit_pricing: Final = custom_pricing is True or priced_base_model is not None
         caller_set_prices: Final = (
             explicit_pricing or custom_cost_per_token is not None or custom_cost_per_second is not None

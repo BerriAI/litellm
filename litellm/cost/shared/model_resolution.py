@@ -8,6 +8,7 @@ from pydantic import TypeAdapter
 
 import litellm
 from litellm import verbose_logger
+from litellm.constants import SUBSCRIPTION_BACKED_PROVIDERS
 from litellm.cost.shared.model_info import model_info_for_cost as cost_map_model_info
 from litellm.cost.shared.response_usage import get_response_model as _get_response_model
 from litellm.litellm_core_utils.aws_partition import contains_bedrock_arn
@@ -180,6 +181,16 @@ def base_model_pricing_provider(base_model: str, custom_llm_provider: str | None
     if own_model_info is None or not _declares_rates(own_model_info):
         return None
     return own_model_info["litellm_provider"]
+
+
+def subscription_api_rate_model(model: str | None, custom_llm_provider: object) -> str | None:
+    if not litellm.price_subscriptions_at_api_rates or model is None:
+        return None
+    provider: Final = custom_llm_provider if isinstance(custom_llm_provider, str) else model.partition("/")[0]
+    if provider not in SUBSCRIPTION_BACKED_PROVIDERS:
+        return None
+    api_model: Final = model.removeprefix(f"{provider}/")
+    return api_model if base_model_pricing_provider(api_model, provider) is not None else None
 
 
 def base_model_declares_rates(base_model: str, custom_llm_provider: str | None) -> bool:
