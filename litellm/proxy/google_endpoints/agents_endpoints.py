@@ -217,7 +217,7 @@ async def create_gemini_agent(
     ```
     """
     srv: Final = _proxy_server_imports()
-    data: Final = await read_request_body(request=request)
+    data: Final[dict[str, object]] = await read_request_body(request=request)
     # Merge litellm_params_template (e.g. custom_llm_provider, api_key) into the request
     litellm_params_template: Final = data.pop("litellm_params_template", None) or {}
     if isinstance(litellm_params_template, dict):
