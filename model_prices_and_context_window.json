@@ -187,7 +187,6 @@
             }
         },
         "code_interpreter_cost_per_session": 0.0,
-        "cost_per_credit": 0.0,
         "computer_use_input_cost_per_1k_tokens": 0.0,
         "computer_use_output_cost_per_1k_tokens": 0.0,
         "deprecation_date": "date when the model becomes deprecated in the format YYYY-MM-DD",
@@ -3962,9 +3961,9 @@
         "source": "https://www.assemblyai.com/pricing"
     },
     "tripo/task": {
-        "cost_per_credit": 0.01,
         "litellm_provider": "tripo",
         "mode": "3d_generation",
+        "output_cost_per_billable_unit": 0.01,
         "source": "https://developers.tripo3d.ai/en/docs/billing"
     },
     "assemblyai/best": {

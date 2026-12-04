@@ -35,11 +35,5 @@ def tripo_region_from_route(route: str) -> str | None:
     return None
 
 
-def tripo_region_from_url(url: str) -> str | None:
-    match urlsplit(url).hostname:
-        case "openapi.tripo3d.com":
-            return "cn"
-        case "openapi.tripo3d.ai":
-            return "global"
-        case _:
-            return None
+def tripo_region_from_url(url: str) -> str:
+    return "cn" if urlsplit(url).hostname == "openapi.tripo3d.com" else "global"

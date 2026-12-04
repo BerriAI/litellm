@@ -39458,8 +39458,6 @@ export interface components {
             complexity_router_default_model?: string | null;
             /** Configurable Clientside Auth Params */
             configurable_clientside_auth_params?: (string | components["schemas"]["ConfigurableClientsideParamsCustomAuth-Input"])[] | null;
-            /** Cost Per Credit */
-            cost_per_credit?: number | null;
             /** Cost Per Second */
             cost_per_second?: number | null;
             /** Custom Llm Provider */
@@ -57061,8 +57059,6 @@ export interface components {
             complexity_router_default_model?: string | null;
             /** Configurable Clientside Auth Params */
             configurable_clientside_auth_params?: (string | components["schemas"]["ConfigurableClientsideParamsCustomAuth-Input"])[] | null;
-            /** Cost Per Credit */
-            cost_per_credit?: number | null;
             /** Cost Per Second */
             cost_per_second?: number | null;
             /** Custom Llm Provider */

@@ -88,7 +88,7 @@ def test_tripo_model_info_uses_3d_generation_mode() -> None:
 def test_tripo_region_follows_the_submission_domain() -> None:
     assert tripo_region_from_url("https://openapi.tripo3d.ai/v3") == "global"
     assert tripo_region_from_url("https://openapi.tripo3d.com/v3") == "cn"
-    assert tripo_region_from_url("https://example.com/v3") is None
+    assert tripo_region_from_url("https://tripo-gateway.example.internal/v3") == "global"
 
 
 def test_tripo_task_cost_multiplies_consumed_credits_by_the_price() -> None:
@@ -104,7 +104,7 @@ def test_submitted_tripo_task_requires_a_task_id() -> None:
 
 
 def test_price_falls_back_to_the_cost_map_entry_without_a_deployment_override() -> None:
-    cost_map_price: Final = litellm.get_model_info(TRIPO_COST_MAP_KEY)["cost_per_credit"]
+    cost_map_price: Final = litellm.get_model_info(TRIPO_COST_MAP_KEY)["output_cost_per_billable_unit"]
     router: Final = _router_with(_tripo_deployment("plain-global", "https://openapi.tripo3d.ai/v3"))
 
     assert cost_map_price is not None
@@ -114,8 +114,8 @@ def test_price_falls_back_to_the_cost_map_entry_without_a_deployment_override() 
 
 def test_price_uses_the_override_on_the_deployment_serving_that_region() -> None:
     router: Final = _router_with(
-        _tripo_deployment("priced-cn", "https://openapi.tripo3d.com/v3", cost_per_credit=0.07),
-        _tripo_deployment("priced-global", "https://openapi.tripo3d.ai/v3", cost_per_credit=0.05),
+        _tripo_deployment("priced-cn", "https://openapi.tripo3d.com/v3", output_cost_per_billable_unit=0.07),
+        _tripo_deployment("priced-global", "https://openapi.tripo3d.ai/v3", output_cost_per_billable_unit=0.05),
     )
 
     assert tripo_cost_per_credit(httpx.URL(CN_SUBMISSION_URL), router) == 0.07
@@ -262,8 +262,8 @@ async def test_completed_task_bills_the_deployment_price_through_success_callbac
         client_getter=_client(upstream),
         sleep=_no_wait,
         credentials_router=_router_with(
-            _tripo_deployment("priced-cn", "https://openapi.tripo3d.com/v3", cost_per_credit=0.07),
-            _tripo_deployment("priced-global", "https://openapi.tripo3d.ai/v3", cost_per_credit=0.05),
+            _tripo_deployment("priced-cn", "https://openapi.tripo3d.com/v3", output_cost_per_billable_unit=0.07),
+            _tripo_deployment("priced-global", "https://openapi.tripo3d.ai/v3", output_cost_per_billable_unit=0.05),
         ),
     )
 
@@ -342,7 +342,7 @@ async def test_in_flight_polls_wait_together_then_both_bill() -> None:
         client_getter=_client(upstream),
         sleep=wait_for_peer,
         credentials_router=_router_with(
-            _tripo_deployment("priced-global", "https://openapi.tripo3d.ai/v3", cost_per_credit=0.05)
+            _tripo_deployment("priced-global", "https://openapi.tripo3d.ai/v3", output_cost_per_billable_unit=0.05)
         ),
     )
     for task_id in ("task-a", "task-b"):

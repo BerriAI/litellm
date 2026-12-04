@@ -60,7 +60,7 @@ def tripo_task_cost(task: TripoTaskData | None, cost_per_credit: float | None) -
 
 def _registered_cost_per_credit(model: str) -> float | None:
     try:
-        return litellm.get_model_info(model=model).get("cost_per_credit")
+        return litellm.get_model_info(model=model).get("output_cost_per_billable_unit")
     except Exception:  # noqa: BLE001  # get_model_info raises a bare Exception for models it cannot resolve
         return None
 

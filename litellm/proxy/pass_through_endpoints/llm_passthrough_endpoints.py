@@ -898,15 +898,11 @@ def get_passthrough_endpoint_router() -> PassthroughEndpointRouter:
     return passthrough_endpoint_router
 
 
+_TRIPO_PATH: Final = re.compile(r"v3(?:/[A-Za-z0-9._~-]+)+")
+
+
 def _valid_tripo_path(endpoint: str) -> bool:
-    segments: Final = endpoint.split("/")
-    return (
-        len(segments) >= 2
-        and segments[0] == "v3"
-        and all(part not in ("", ".", "..") for part in segments)
-        and "%" not in endpoint
-        and "\\" not in endpoint
-    )
+    return _TRIPO_PATH.fullmatch(endpoint) is not None and frozenset(endpoint.split("/")).isdisjoint((".", ".."))
 
 
 def _tripo_account_path(endpoint: str) -> bool:

@@ -5,6 +5,7 @@ import pytest
 from starlette.requests import Request
 
 from litellm.proxy._types import ProxyErrorTypes, ProxyException
+from litellm.proxy.auth.auth_utils import mark_invalid_virtual_key_error
 from litellm.proxy.proxy_server import openai_exception_handler
 from litellm.types.passthrough_endpoints.pass_through_endpoints import LITELLM_PASS_THROUGH_ENDPOINT_MARKER
 
@@ -83,6 +84,22 @@ async def test_unknown_key_on_tripo_route_uses_tripo_auth_failed_body(message: s
     assert body["code"] == 1002
     assert body["message"] == "Authentication failed"
     assert body["suggestion"] == "Check if your credentials is valid, and ensure you set it correctly"
+
+
+@pytest.mark.asyncio
+async def test_key_in_the_wrong_format_on_tripo_route_uses_tripo_auth_failed_body() -> None:
+    response: Final = await openai_exception_handler(
+        _request("/tripo/v3/tasks/abc"),
+        mark_invalid_virtual_key_error(
+            _proxy_error("LiteLLM Virtual Key expected, got another key format", ProxyErrorTypes.auth_error, 401),
+            is_invalid_virtual_key=True,
+        ),
+    )
+    body: Final = json.loads(response.body)
+
+    assert response.status_code == 401
+    assert body["code"] == 1002
+    assert body["message"] == "Authentication failed"
 
 
 @pytest.mark.asyncio

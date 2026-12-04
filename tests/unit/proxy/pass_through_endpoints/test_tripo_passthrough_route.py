@@ -444,8 +444,15 @@ async def test_other_passthrough_still_wraps_proxy_rate_limit(monkeypatch: pytes
     assert caught.value.code == "429"
 
 
-async def _get_tripo(
-    monkeypatch: pytest.MonkeyPatch, path: str, endpoint: str, token: UserAPIKeyAuth
+async def _call_tripo(
+    monkeypatch: pytest.MonkeyPatch,
+    path: str,
+    endpoint: str,
+    token: UserAPIKeyAuth,
+    *,
+    api_base: str = "https://openapi.tripo3d.ai/v3",
+    method: str = "GET",
+    body: bytes = b"",
 ) -> tuple[int, dict[str, object], tuple[str, ...]]:
     import httpx
     from starlette.requests import Request
@@ -461,13 +468,13 @@ async def _get_tripo(
         "model_name": "tripo-test",
         "litellm_params": {
             "model": "tripo/task", "custom_llm_provider": "tripo", "api_key": "test-key",
-            "api_base": "https://openapi.tripo3d.ai/v3", "use_in_pass_through": True,
+            "api_base": api_base, "use_in_pass_through": True,
         },
     }])
     forwarded: Final[list[str]] = []  # mutable-ok: records upstream calls
 
     async def receive() -> Message:
-        return {"type": "http.request", "body": b"", "more_body": False}
+        return {"type": "http.request", "body": body, "more_body": False}
 
     def upstream(request: httpx.Request) -> httpx.Response:
         forwarded.append(str(request.url))
@@ -484,7 +491,8 @@ async def _get_tripo(
         response: Final = await endpoints.tripo_proxy_route(
             endpoint=endpoint,
             request=Request({
-                "type": "http", "method": "GET", "path": path, "headers": [],
+                "type": "http", "method": method, "path": path,
+                "headers": [(b"content-type", b"application/json")] if body else [],
                 "query_string": b"", "scheme": "http", "server": ("test", 80),
             }, receive=receive),
             user_api_key_dict=token,
@@ -498,10 +506,10 @@ async def _get_tripo(
 async def test_tripo_account_endpoints_need_a_proxy_admin_key(monkeypatch: pytest.MonkeyPatch, endpoint: str) -> None:
     from litellm.proxy._types import LitellmUserRoles
 
-    member: Final = await _get_tripo(
+    member: Final = await _call_tripo(
         monkeypatch, f"/tripo/{endpoint}", endpoint, UserAPIKeyAuth(models=["tripo-test"])
     )
-    admin: Final = await _get_tripo(
+    admin: Final = await _call_tripo(
         monkeypatch,
         f"/tripo/{endpoint}",
         endpoint,
@@ -517,7 +525,7 @@ async def test_tripo_account_endpoints_need_a_proxy_admin_key(monkeypatch: pytes
 
 @pytest.mark.asyncio
 async def test_tripo_task_reads_stay_open_to_keys_with_model_access(monkeypatch: pytest.MonkeyPatch) -> None:
-    status_code, _, forwarded = await _get_tripo(
+    status_code, _, forwarded = await _call_tripo(
         monkeypatch, "/tripo/v3/tasks/abc", "v3/tasks/abc", UserAPIKeyAuth(models=["tripo-test"])
     )
 
@@ -528,12 +536,23 @@ async def test_tripo_task_reads_stay_open_to_keys_with_model_access(monkeypatch:
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     "endpoint",
-    ["v3", "v4/tasks/abc", "v3/../v3/account/balance", "v3/./account/balance", "v3/tasks//abc", "v3/tasks/%2e%2e"],
+    [
+        "v3",
+        "v4/tasks/abc",
+        "v3/../v3/account/balance",
+        "v3/./account/balance",
+        "v3/tasks//abc",
+        "v3/tasks/%2e%2e",
+        "v3/tasks/abc;v=1",
+        "v3/tasks/a:b",
+        "v3/tasks/a b",
+        "v3/tasks/a\\b",
+    ],
 )
 async def test_tripo_rejects_paths_outside_the_v3_api(monkeypatch: pytest.MonkeyPatch, endpoint: str) -> None:
     from litellm.proxy._types import LitellmUserRoles
 
-    status_code, body, forwarded = await _get_tripo(
+    status_code, body, forwarded = await _call_tripo(
         monkeypatch,
         f"/tripo/{endpoint}",
         endpoint,
@@ -546,8 +565,38 @@ async def test_tripo_rejects_paths_outside_the_v3_api(monkeypatch: pytest.Monkey
 
 
 @pytest.mark.asyncio
+async def test_tripo_deployment_behind_a_custom_host_serves_the_global_route(monkeypatch: pytest.MonkeyPatch) -> None:
+    status_code, _, forwarded = await _call_tripo(
+        monkeypatch,
+        "/tripo/v3/tasks/abc",
+        "v3/tasks/abc",
+        UserAPIKeyAuth(models=["tripo-test"]),
+        api_base="https://tripo-gateway.example.internal/v3",
+    )
+
+    assert status_code == 200
+    assert forwarded == ("https://tripo-gateway.example.internal/v3/tasks/abc",)
+
+
+@pytest.mark.asyncio
+async def test_tripo_task_create_asking_to_stream_still_gets_one_json_reply(monkeypatch: pytest.MonkeyPatch) -> None:
+    status_code, body, forwarded = await _call_tripo(
+        monkeypatch,
+        "/tripo/v3/task",
+        "v3/task",
+        UserAPIKeyAuth(models=["tripo-test"]),
+        method="POST",
+        body=b'{"type": "text_to_model", "prompt": "a red chair", "stream": true}',
+    )
+
+    assert status_code == 200
+    assert body == {"code": 0, "data": {"balance": 1}}
+    assert forwarded == ("https://openapi.tripo3d.ai/v3/task",)
+
+
+@pytest.mark.asyncio
 async def test_tripo_region_without_a_deployment_answers_in_tripo_shape(monkeypatch: pytest.MonkeyPatch) -> None:
-    status_code, body, forwarded = await _get_tripo(
+    status_code, body, forwarded = await _call_tripo(
         monkeypatch, "/cn.tripo/v3/tasks/abc", "v3/tasks/abc", UserAPIKeyAuth(models=["tripo-test"])
     )
 

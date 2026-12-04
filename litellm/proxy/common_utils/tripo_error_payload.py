@@ -18,7 +18,11 @@ from starlette.exceptions import HTTPException as StarletteHTTPException
 from typing_extensions import ReadOnly, TypedDict
 
 from litellm.proxy._types import ProxyErrorTypes, ProxyException
-from litellm.proxy.auth.auth_utils import get_request_route, request_dispatched_to_pass_through_endpoint
+from litellm.proxy.auth.auth_utils import (
+    get_request_route,
+    is_invalid_virtual_key_error,
+    request_dispatched_to_pass_through_endpoint,
+)
 from litellm.proxy.common_utils.proxy_rate_limit_error import ProxyRateLimitError
 
 _AUTH_REQUIRED_MESSAGES: Final = (
@@ -95,7 +99,8 @@ TRIPO_ACCOUNT_NEEDS_ADMIN: Final = _TripoClientFault(
 TRIPO_INVALID_PATH: Final = _TripoClientFault(
     http_status=status.HTTP_400_BAD_REQUEST,
     code=9107,
-    message="Tripo paths must start with v3/ and contain no empty, relative, or encoded segments",
+    message="Tripo paths must start with v3/ and use only letters, digits, '-', '_', '.' and '~', with no empty "
+    "or relative segments",
     suggestion="Call a path from the Tripo v3 API reference",
 )
 
@@ -166,6 +171,8 @@ def tripo_error_json_response(exc: ProxyException, request: Request) -> JSONResp
 
 def _fault_for_proxy_exception(exc: ProxyException) -> _TripoClientFault | None:
     status_code: Final = int(exc.code) if exc.code.isdigit() else 0
+    if is_invalid_virtual_key_error(exc):
+        return _AUTH_FAILED
     if exc.type == ProxyErrorTypes.budget_exceeded:
         return _gate_fault(exc, _BUDGET_CODE, _BUDGET_SUGGESTION)
     if exc.type == ProxyErrorTypes.expired_key:

@@ -1127,7 +1127,6 @@ _COST_MAP_ROW_SCHEMA: Final = {
             "input_cost_per_pixel": {"type": "number"},
             "input_cost_per_query": {"type": "number"},
             "input_cost_per_request": {"type": "number"},
-            "cost_per_credit": {"type": "number"},
             "cost_per_second": {"type": "number"},
             "input_cost_per_second": {"type": "number"},
             "input_cost_per_text_message": {"type": "number"},
