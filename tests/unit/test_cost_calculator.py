@@ -7504,6 +7504,26 @@ def test_transcription_cost_without_provider_seconds_bills_the_measured_length(
     assert cost == pytest.approx(0.01 * expected_seconds)
 
 
+def test_vertex_gemini_transcribe_bills_text_input_tokens_like_the_gemini_route(_local_model_cost_map: None) -> None:
+    def cost_of(provider: str, text_tokens: int) -> float:
+        transcript: Final = TranscriptionResponse(text="Four score and seven years ago")
+        transcript.usage = Usage(
+            prompt_tokens=440 + text_tokens,
+            completion_tokens=59,
+            total_tokens=499 + text_tokens,
+            prompt_tokens_details=PromptTokensDetailsWrapper(audio_tokens=440, text_tokens=text_tokens),
+        )
+        return completion_cost(
+            completion_response=transcript,
+            model=f"{provider}/gemini-3.5-transcribe",
+            custom_llm_provider=provider,
+            call_type="atranscription",
+        )
+
+    assert cost_of("vertex_ai", 26) > cost_of("vertex_ai", 0)
+    assert cost_of("vertex_ai", 26) == pytest.approx(cost_of("gemini", 26))
+
+
 def test_gpt_image_2_azure_cost_tracking():
     azure_image_generation_response: Final = {
         "created": 1758585600,
