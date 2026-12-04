@@ -1,3 +1,4 @@
+import uuid
 from collections.abc import Iterator
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
@@ -509,3 +510,55 @@ def test_budget_info_preserves_the_utc_timestamp_format(rollover_proxy: Gateway)
         assert response.status_code == 200, response.text
         budgets: Final = _MEMBERS.validate_json(response.content)
         assert [row["budget_reset_at"] for row in budgets] == [reset_at], budgets
+
+
+def _customer_spend(proxy: Gateway, end_user: str) -> list[dict[str, JsonValue]]:
+    return proxy.rows('SELECT spend FROM "LiteLLM_EndUserTable" WHERE user_id = %s', (end_user,))
+
+
+def test_key_default_tier_close_resets_a_customer_that_spent_before_the_key_was_regenerated(
+    rollover_proxy: Gateway,
+) -> None:
+    proxy: Final = rollover_proxy
+    with proxy.scenario() as scenario:
+        tier: Final = scenario.budget(max_budget=0.05, budget_duration="1d")
+        model: Final = scenario.model(input_cost_per_token=0.001, output_cost_per_token=0.002)
+        old_key: Final = string_value(
+            proxy.post("/key/generate", {"models": [model], "metadata": {"end_user_budget_id": tier}})["key"]
+        )
+        end_user: Final = f"integration-end-user-{uuid.uuid4().hex}"
+        scenario.cleanups.callback(proxy.request, "POST", "/customer/delete", {"user_ids": [end_user]})
+        body: Final[dict[str, JsonValue]] = {
+            "model": model,
+            "messages": [{"role": "user", "content": "key default tier"}],
+            "user": end_user,
+        }
+
+        served: Final = proxy.request("POST", "/v1/chat/completions", body, key=old_key)
+        assert served.status_code == 200, served.text
+        eventually(
+            lambda: proxy.rows(
+                'SELECT api_key FROM "LiteLLM_DailyEndUserSpend" WHERE end_user_id = %s AND spend > 0', (end_user,)
+            ),
+            lambda rows: len(rows) == 1,
+            seconds=70,
+        )
+        eventually(
+            lambda: _customer_spend(proxy, end_user), lambda rows: len(rows) == 1 and rows[0]["spend"] != 0, seconds=70
+        )
+
+        new_key: Final = string_value(proxy.post("/key/regenerate", {"key": old_key})["key"])
+        scenario.cleanups.callback(scenario.delete_key, new_key)
+        refused: Final = proxy.request("POST", "/v1/chat/completions", body, key=new_key)
+        assert refused.status_code == 422 and end_user in refused.text, refused.text
+
+        _member_close_period(proxy, tier)
+
+        assert eventually(
+            lambda: _customer_spend(proxy, end_user), lambda rows: rows == [{"spend": 0.0}], seconds=30
+        ) == [{"spend": 0.0}]
+        eventually(
+            lambda: proxy.request("POST", "/v1/chat/completions", body, key=new_key),
+            lambda response: response.status_code == 200,
+            seconds=30,
+        )
