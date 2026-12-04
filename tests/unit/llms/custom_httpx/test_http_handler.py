@@ -1572,8 +1572,8 @@ class _RetryBody(httpx.AsyncByteStream):
 
 
 class _RetryTransport(httpx.MockTransport):
-    def __init__(self, body: _RetryBody) -> None:
-        super().__init__(lambda request: httpx.Response(200, stream=body))
+    def __init__(self, body: _RetryBody, status_code: int = 200) -> None:
+        super().__init__(lambda request: httpx.Response(status_code, stream=body))
         self.closed: Final = asyncio.Event()
         self.close_count = 0
 
@@ -1588,8 +1588,10 @@ async def _reject_retry_connection(request: httpx.Request) -> httpx.Response:
 
 
 @asynccontextmanager
-async def _retry_handler(body: _RetryBody) -> AsyncIterator[tuple[_RetryClientHandler, _RetryTransport]]:
-    transport: Final = _RetryTransport(body)
+async def _retry_handler(
+    body: _RetryBody, status_code: int = 200
+) -> AsyncIterator[tuple[_RetryClientHandler, _RetryTransport]]:
+    transport: Final = _RetryTransport(body, status_code)
     async with (
         httpx.AsyncClient(transport=httpx.MockTransport(_reject_retry_connection)) as first,
         httpx.AsyncClient(transport=transport) as retry,
@@ -1621,6 +1623,22 @@ async def test_retry_response_releases_its_transport_at_the_end(method: str, exi
         assert body.close_count == 1
         assert transport.closed.is_set()
         assert transport.close_count == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("method", ["post", "patch", "delete"])
+@pytest.mark.parametrize("fail_read, error_text", [(False, "first\nlast\n"), (True, "")])
+async def test_streaming_retry_status_error_preserves_status_and_closes_transport(
+    method: str, fail_read: bool, error_text: str
+) -> None:
+    body: Final = _RetryBody(fail_read=fail_read)
+    async with _retry_handler(body, status_code=400) as (handler, transport):
+        send: Final = {"post": handler.post, "patch": handler.patch, "delete": handler.delete}[method]
+        with pytest.raises(MaskedHTTPStatusError) as rejected:
+            await send("https://upstream.test", stream=True)
+        assert (rejected.value.response.status_code, rejected.value.response.text) == (400, error_text)
+        assert body.close_count == transport.close_count == 1
+        assert body.closed.is_set() and transport.closed.is_set()
 
 
 @pytest.mark.asyncio

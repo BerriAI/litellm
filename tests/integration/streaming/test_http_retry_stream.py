@@ -26,7 +26,8 @@ _MODEL: Final = "retry-stream"
 _PIECES: Final = ("first part", " and final part")
 _ANSWER: Final = "".join(_PIECES)
 _MESSAGES: Final = [{"role": "user", "content": "Test the stream after a connection reset."}]
-_Outcome: TypeAlias = Literal["complete", "buffered", "retry-reset", "truncated"]
+_REJECTION: Final = "The upstream rejected the retried request."
+_Outcome: TypeAlias = Literal["complete", "buffered", "retry-reset", "retry-rejected", "truncated"]
 
 
 def _chat_frame(body: Mapping[str, JsonValue], content: str, finish_reason: str | None = None) -> bytes:
@@ -95,10 +96,18 @@ def _upstream(
                 )
                 body: Final = JSON_OBJECT.validate_json(read_body(headers, incoming))
                 requests.put((method, path, body))
-                if outcome == "buffered":
-                    payload: Final = _buffered_reply(body)
+                if outcome in ("buffered", "retry-rejected"):
+                    rejected: Final = outcome == "retry-rejected"
+                    status: Final = b"400 Bad Request" if rejected else b"200 OK"
+                    payload: Final = (
+                        json.dumps({"error": {"message": _REJECTION, "type": "invalid_request_error"}}).encode()
+                        if rejected
+                        else _buffered_reply(body)
+                    )
                     peer.sendall(
-                        b"HTTP/1.1 200 OK\r\nContent-Type: application/json"
+                        b"HTTP/1.1 "
+                        + status
+                        + b"\r\nContent-Type: application/json"
                         + f"\r\nContent-Length: {len(payload)}\r\nConnection: close\r\n\r\n".encode()
                         + payload
                     )
@@ -175,9 +184,10 @@ def _stream_result(endpoint: str, text: str) -> tuple[str, bool]:
         ),
         ("/v1/chat/completions", "hosted_vllm/gpt-5.6", "/chat/completions", {"messages": _MESSAGES}, "buffered"),
         ("/v1/chat/completions", "hosted_vllm/gpt-5.6", "/chat/completions", {"messages": _MESSAGES}, "retry-reset"),
+        ("/v1/chat/completions", "hosted_vllm/gpt-5.6", "/chat/completions", {"messages": _MESSAGES}, "retry-rejected"),
         ("/v1/responses", "openai/gpt-6", "/responses", {"input": "Send one delta, then close."}, "truncated"),
     ),
-    ids=("chat-completions", "messages", "responses", "buffered", "retry-reset", "truncated"),
+    ids=("chat-completions", "messages", "responses", "buffered", "retry-reset", "retry-rejected", "truncated"),
 )
 def test_response_after_a_connection_reset(
     gateway: Gateway,
@@ -229,6 +239,9 @@ def test_response_after_a_connection_reset(
             assert response.status_code == 200, response.text
             choice: Final = response.json()["choices"][0]
             assert (choice["message"]["content"], choice["finish_reason"]) == (_ANSWER, "stop"), response.text
+            return
+        if outcome == "retry-rejected":
+            assert response.status_code == 400 and _REJECTION in response.json()["error"]["message"], response.text
             return
         if outcome == "truncated":
             assert response.status_code == 200 and _stream_result(endpoint, response.text) == (_PIECES[0], False), (

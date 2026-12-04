@@ -1393,7 +1393,12 @@ class AsyncHTTPHandler:
             content=request_content,
         )
         response: Final = await client.send(req, stream=stream)
-        response.raise_for_status()
+        try:
+            response.raise_for_status()
+        except httpx.HTTPStatusError as e:
+            if not stream:
+                raise
+            await _raise_masked_async_error(e, stream)
         return response
 
     # Strong references to finalizer-scheduled client-close tasks. A bare
