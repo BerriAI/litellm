@@ -3209,6 +3209,8 @@ class CustomStreamWrapper:
             usage: Final[object] = getattr(partial_response, "usage", None)
             if not isinstance(usage, Usage):
                 return
+            if self.custom_llm_provider == "cached_response":
+                self.logging_obj.model_call_details["cache_hit"] = True
             partial_cost: Final = self.logging_obj.response_cost_calculator(result=partial_response) or 0.0
             if self._earlier_rounds_spend is None:
                 self.logging_obj.model_call_details["combined_usage_object"] = usage

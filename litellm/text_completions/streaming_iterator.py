@@ -1,13 +1,10 @@
 from collections.abc import Mapping
-from typing import TYPE_CHECKING, Final, Protocol
+from typing import Final, Protocol
 
 from litellm.constants import VLLM_CHOICE_FIELDS
 from litellm.litellm_core_utils.core_helpers import decoded_json_object, json_contains, require_attributes, subscript
-from litellm.litellm_core_utils.stream_usage_chunks import is_injected_stream_usage_artifact
+from litellm.litellm_core_utils.stream_usage_chunks import RecordsPartialStreamUsage, is_injected_stream_usage_artifact
 from litellm.types.utils import Choices, ModelResponse, ModelResponseStream, TextChoices, TextCompletionResponse
-
-if TYPE_CHECKING:
-    from litellm.litellm_core_utils.streaming_handler import CustomStreamWrapper
 
 
 class _SupportsGet(Protocol):
@@ -38,7 +35,7 @@ class TextCompletionStreamWrapper:
         stream_options: Mapping[str, object] | None = None,
         custom_llm_provider: str | None = None,
         usage_injected_by_proxy: bool = False,
-        source_stream: "CustomStreamWrapper | TextCompletionStreamWrapper | None" = None,
+        source_stream: RecordsPartialStreamUsage | None = None,
     ):
         self.completion_stream = completion_stream
         self.source_stream: Final = source_stream

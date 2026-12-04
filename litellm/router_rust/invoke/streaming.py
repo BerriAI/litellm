@@ -76,6 +76,7 @@ from litellm.litellm_core_utils.core_helpers import (
 )
 from litellm.litellm_core_utils.hidden_params import HIDDEN_PARAMS_ATTR, get_hidden_params, set_hidden_params
 from litellm.litellm_core_utils.on_end_byte_stream import StreamClosedEarly, StreamCompleted, StreamEnd, StreamFailed
+from litellm.litellm_core_utils.stream_usage_chunks import RecordsPartialStreamUsage
 from litellm.litellm_core_utils.streaming_handler import CustomStreamWrapper
 from litellm.llms.custom_httpx.stream_close import aclose_if_supported
 from litellm.responses.streaming_iterator import BaseResponsesAPIStreamingIterator
@@ -950,10 +951,18 @@ class FallbackAwareStreamWrapper(CustomStreamWrapper):
 
     fallback_headers_adopted: bool = False
     _source_stream: CustomStreamWrapper
+    _serving_stream: object = None
 
     @property
     def finish_evidence(self) -> FinishEvidence:
         return self._source_stream.finish_evidence
+
+    def record_partial_usage_for_failure(self) -> None:
+        serving: Final = self._serving_stream
+        if serving is None:
+            super().record_partial_usage_for_failure()
+        elif isinstance(serving, RecordsPartialStreamUsage):
+            serving.record_partial_usage_for_failure()
 
     def adopt_fallback_response_headers(
         self,
@@ -968,6 +977,7 @@ class FallbackAwareStreamWrapper(CustomStreamWrapper):
             self._hidden_params = {**fallback_hidden_params, "additional_headers": dict(fallback_headers)}
             self._base_hidden_params = {**self._hidden_params, "response_cost": None}
         self.fallback_headers_adopted = True
+        self._serving_stream = fallback_response
 
 
 def _adopt_fallback_response_headers(
