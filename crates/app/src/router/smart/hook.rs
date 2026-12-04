@@ -123,6 +123,7 @@ pub trait SmartRouting: Send + Sync {
         _snapshot: &Snapshot,
         _principal: &Principal,
         _router: &ModelGroupRow,
+        _caller: Option<u64>,
     ) -> Option<u64> {
         None
     }
@@ -322,15 +323,16 @@ pub trait SmartStrategy: Send + Sync {
         TierParams::default()
     }
 
-    /// The largest output cap a tier of this router may set on a request, which can be above the
-    /// one the caller asked for. The router's admission reserves for it, so a call the router
-    /// serves with a raised cap never settles past what was reserved. `None` when the router never
-    /// raises the cap.
+    /// The largest output cap a tier of this router may set on a request of a caller who asked for
+    /// `caller` (`None`: no cap), which can be above it. The router's admission reserves for it, so
+    /// a call the router serves with a raised cap never settles past what was reserved. `None` when
+    /// the router never raises the cap.
     fn output_allowance(
         &self,
         _snapshot: &Snapshot,
         _principal: &Principal,
         _profile: &RouterProfileRow,
+        _caller: Option<u64>,
     ) -> Option<u64> {
         None
     }
@@ -458,9 +460,10 @@ impl SmartRouting for SmartRuntime {
         snapshot: &Snapshot,
         principal: &Principal,
         router: &ModelGroupRow,
+        caller: Option<u64>,
     ) -> Option<u64> {
         let (strategy, profile, _) = self.strategy_of(snapshot, router)?;
-        strategy.output_allowance(snapshot, principal, profile)
+        strategy.output_allowance(snapshot, principal, profile, caller)
     }
 
     fn route<'a>(
