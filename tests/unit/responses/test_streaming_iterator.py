@@ -9,13 +9,16 @@ import gc
 import io
 import itertools
 import json
+import queue
 import socket
+import ssl
 import threading
 import time
 import warnings
 import weakref
 from collections.abc import AsyncIterator, Callable, Iterator, Mapping
-from datetime import datetime
+from dataclasses import dataclass
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Final, Literal, Optional
 from unittest.mock import AsyncMock, MagicMock, Mock, patch
@@ -24,6 +27,10 @@ import httpcore
 import httpx
 import pytest
 import websockets.exceptions
+from cryptography import x509
+from cryptography.hazmat.primitives import hashes, serialization
+from cryptography.hazmat.primitives.asymmetric import ec
+from cryptography.x509.oid import NameOID
 from pydantic import BaseModel, TypeAdapter
 from pydantic_core import PydanticSerializationError
 
@@ -527,8 +534,11 @@ _UPSTREAM_URL: Final = "http://upstream/v1/responses"
 
 
 class _LocalSseUpstream:
-    def __init__(self, path: Path, events: tuple[bytes, ...], ends_body: bool) -> None:
+    def __init__(
+        self, path: Path, events: tuple[bytes, ...], ends_body: bool, tls: ssl.SSLContext | None = None
+    ) -> None:
         self._path: Final = path
+        self._tls: Final = tls
         self._listener: Final = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
         self._listener.bind(str(path))
         self._listener.listen()
@@ -565,10 +575,11 @@ class _LocalSseUpstream:
 
     def _serve_until_stopped(self) -> None:
         while True:
-            connection, _ = self._listener.accept()
+            accepted, _ = self._listener.accept()
             if self._stopping.is_set():
-                connection.close()
+                accepted.close()
                 return
+            connection: Final = accepted if self._tls is None else self._tls.wrap_socket(accepted, server_side=True)
             self.connections_accepted += 1
             self._serving = connection
             with connection, connection.makefile("rb") as reader:
@@ -593,8 +604,8 @@ def _read_request(reader: io.BufferedReader) -> bool:
     return True
 
 
-def _upstream_response(client: httpx.Client) -> httpx.Response:
-    return client.send(client.build_request("POST", _UPSTREAM_URL, content=b"{}"), stream=True)
+def _upstream_response(client: httpx.Client, url: str = _UPSTREAM_URL) -> httpx.Response:
+    return client.send(client.build_request("POST", url, content=b"{}"), stream=True)
 
 
 def _sync_stream_from(client: httpx.Client) -> SyncResponsesAPIStreamingIterator:
@@ -669,6 +680,72 @@ def test_sync_stream_that_cannot_start_its_deadline_thread_closes_the_held_open_
             _release_upstream_after_terminal_event_sync(response.iter_bytes(), response, start_deadline=refuse)
             upstream_closed: Final = upstream.closed_by_client.wait(timeout=5)
 
+    assert upstream_closed
+
+
+@dataclass(frozen=True, slots=True)
+class _TlsContexts:
+    server: ssl.SSLContext
+    client: ssl.SSLContext
+
+
+@pytest.fixture
+def upstream_tls(tmp_path: Path) -> _TlsContexts:
+    key: Final = ec.generate_private_key(ec.SECP256R1())
+    name: Final = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, "upstream")])
+    now: Final = datetime.now(timezone.utc)
+    certificate: Final = (
+        x509.CertificateBuilder()
+        .subject_name(name)
+        .issuer_name(name)
+        .public_key(key.public_key())
+        .serial_number(x509.random_serial_number())
+        .not_valid_before(now - timedelta(minutes=5))
+        .not_valid_after(now + timedelta(hours=1))
+        .add_extension(x509.SubjectAlternativeName([x509.DNSName("upstream")]), critical=False)
+        .add_extension(x509.BasicConstraints(ca=True, path_length=None), critical=True)
+        .sign(key, hashes.SHA256())
+    )
+    certificate_pem: Final = certificate.public_bytes(serialization.Encoding.PEM)
+    certificate_path: Final = tmp_path / "upstream.pem"
+    key_path: Final = tmp_path / "upstream.key"
+    certificate_path.write_bytes(certificate_pem)
+    key_path.write_bytes(
+        key.private_bytes(
+            serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8, serialization.NoEncryption()
+        )
+    )
+    server: Final = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    server.load_cert_chain(certificate_path, key_path)
+    return _TlsContexts(server=server, client=ssl.create_default_context(cadata=certificate_pem.decode()))
+
+
+def _tls_socket_that_fires_the_deadline_as_a_read_starts(
+    deadlines: "queue.SimpleQueue[threading.Timer]",
+) -> type[ssl.SSLSocket]:
+    class FiresTheDeadlineAsAReadStarts(ssl.SSLSocket):
+        def read(self, len: int = 1024, buffer: bytearray | None = None) -> bytes:
+            with suppress(queue.Empty):
+                deadline: Final = deadlines.get_nowait()
+                deadline.function(*deadline.args, **deadline.kwargs)
+            return super().read(len, buffer)
+
+    return FiresTheDeadlineAsAReadStarts
+
+
+def test_sync_deadline_that_fires_while_a_tls_read_is_starting_ends_the_release_without_raising(
+    socket_dir: Path, upstream_tls: _TlsContexts
+):
+    deadlines: Final = queue.SimpleQueue[threading.Timer]()
+    upstream_tls.client.sslsocket_class = _tls_socket_that_fires_the_deadline_as_a_read_starts(deadlines)
+    with _LocalSseUpstream(socket_dir / "upstream.sock", (), ends_body=False, tls=upstream_tls.server) as upstream:
+        transport: Final = httpx.HTTPTransport(uds=str(socket_dir / "upstream.sock"), verify=upstream_tls.client)
+        with httpx.Client(transport=transport, timeout=5) as client:
+            response: Final = _upstream_response(client, "https://upstream/v1/responses")
+            _release_upstream_after_terminal_event_sync(response.iter_bytes(), response, start_deadline=deadlines.put)
+            upstream_closed: Final = upstream.closed_by_client.wait(timeout=5)
+
+    assert deadlines.empty(), "the release never read the upstream after starting its deadline"
     assert upstream_closed
 
 

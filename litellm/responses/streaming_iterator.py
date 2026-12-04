@@ -360,7 +360,7 @@ def _shut_down_unless_closed(upstream_socket: socket.socket, response: httpx.Res
     if response.is_closed:
         return
     with contextlib.suppress(OSError):
-        upstream_socket.shutdown(socket.SHUT_RDWR)
+        socket.socket.shutdown(upstream_socket, socket.SHUT_RDWR)
 
 
 def _release_upstream_after_terminal_event_sync(
