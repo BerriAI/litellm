@@ -2474,6 +2474,54 @@ async def test_sdk_fallback_to_a_provider_without_interception_is_never_offered_
 
 
 @pytest.mark.asyncio
+async def test_context_window_fallback_to_a_provider_without_interception_is_never_offered_the_internal_search_tool(
+    monkeypatch: pytest.MonkeyPatch,
+    respx_mock: respx.MockRouter,
+    fresh_http_clients: None,
+):
+    monkeypatch.setattr(litellm, "callbacks", [WebSearchInterceptionLogger(enabled_providers=["openai"])])
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "sk-ant-test")
+    respx_mock.post("https://api.openai.com/v1/responses").mock(
+        return_value=httpx.Response(
+            400,
+            json={
+                "error": {
+                    "message": "This model's maximum context length is 400000 tokens.",
+                    "type": "invalid_request_error",
+                    "code": "context_length_exceeded",
+                }
+            },
+        )
+    )
+    fallback_route: Final = respx_mock.post(ANTHROPIC_MESSAGES_URL).mock(
+        return_value=httpx.Response(
+            200,
+            json={
+                "id": "msg_fallback",
+                "type": "message",
+                "role": "assistant",
+                "model": "claude-sonnet-5-5",
+                "content": [{"type": "text", "text": WORLD_CUP_ANSWER}],
+                "stop_reason": "end_turn",
+                "stop_sequence": None,
+                "usage": {"input_tokens": 10, "output_tokens": 5},
+            },
+        )
+    )
+
+    await litellm.acompletion(
+        model="openai/responses/gpt-5.6",
+        messages=[{"role": "user", "content": "Who won the last World Cup?"}],
+        web_search_options={},
+        allowed_openai_params=["web_search_options"],
+        api_key="sk-test",
+        context_window_fallback_dict={"openai/responses/gpt-5.6": "anthropic/claude-sonnet-5-5"},
+    )
+
+    assert INTERNAL_TOOL_NAME not in offered_tool_names(json.loads(fallback_route.calls[0].request.content))
+
+
+@pytest.mark.asyncio
 async def test_responses_pinned_chat_completion_with_web_search_options_and_a_web_search_tool_sends_one_search_tool(
     monkeypatch: pytest.MonkeyPatch,
     respx_mock: respx.MockRouter,

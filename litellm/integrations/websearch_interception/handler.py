@@ -428,10 +428,15 @@ def _web_search_options_pass_the_param_check(
     return "web_search_options" in supported
 
 
+def _hands_the_request_to_another_model(kwargs: Mapping[str, object]) -> bool:
+    context_window_fallbacks: Final = str_keyed_mapping(kwargs.get("context_window_fallback_dict")) or {}
+    return uses_fallbacks(kwargs) or kwargs.get("model") in context_window_fallbacks
+
+
 def _searches_through_web_search_options_on_the_responses_api(
     kwargs: Mapping[str, object], tools: Sequence[Mapping[str, object]], custom_llm_provider: str
 ) -> bool:
-    if uses_fallbacks(kwargs):
+    if _hands_the_request_to_another_model(kwargs):
         return False
     model: Final = _optional_str(kwargs.get("model"))
     if (
