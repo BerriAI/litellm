@@ -18057,7 +18057,9 @@ export interface paths {
          *     Question types are `noul` (probability the answer is yes), `choice` (one label out of `criteria`, with
          *     `confidence` and `probabilities`), `score` (an index into the `criteria` levels, with `confidence`,
          *     `legend` and `probabilities`) and `box` (the image region the `instructions` describe, with `confidence`).
-         *     TypeSafe models also take images in `assets`, each one referenced by its key in `state`. Requests that break
+         *     TypeSafe models also take images in `assets`, each one referenced by its key in `state`. A `multipart/form-data`
+         *     body works too, the way the TypeSafe SDK sends images: the JSON goes in a `request` part, and each asset names
+         *     the file part holding its image in `part`. Requests that break
          *     these rules are rejected with a 400 before any provider is called. `model` is any decision model in the proxy model list. OpenAI decision models accept this format
          *     too, LiteLLM translates it and keeps the answers keyed by question name. Streaming is not supported.
          *
@@ -19468,30 +19470,6 @@ export interface paths {
         patch: operations["patch_team_team__team_id__patch"];
         trace?: never;
     };
-    "/team/{team_id}/ai_tool_budgets": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        /**
-         * List Team Ai Tool Budgets
-         * @description List a team's shared AI tool limits and tracked spend.
-         */
-        get: operations["list_team_ai_tool_budgets_team__team_id__ai_tool_budgets_get"];
-        /**
-         * Update Team Ai Tool Budget
-         * @description Set a team's shared limit for one AI tool, or remove it with null.
-         */
-        put: operations["update_team_ai_tool_budget_team__team_id__ai_tool_budgets_put"];
-        post?: never;
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
     "/team/{team_id}/callback": {
         parameters: {
             query?: never;
@@ -19652,30 +19630,6 @@ export interface paths {
          *     ```
          */
         post: operations["disable_team_logging_team__team_id__disable_logging_post"];
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
-    "/team/{team_id}/member/{user_id}/ai_tool_budgets": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        /**
-         * List Team Member Ai Tool Budgets
-         * @description List a team member's AI tool limits and tracked spend.
-         */
-        get: operations["list_team_member_ai_tool_budgets_team__team_id__member__user_id__ai_tool_budgets_get"];
-        /**
-         * Update Team Member Ai Tool Budget
-         * @description Set a member's limit for one AI tool, or remove that limit with null.
-         */
-        put: operations["update_team_member_ai_tool_budget_team__team_id__member__user_id__ai_tool_budgets_put"];
-        post?: never;
         delete?: never;
         options?: never;
         head?: never;
@@ -24551,7 +24505,9 @@ export interface paths {
          *     Question types are `noul` (probability the answer is yes), `choice` (one label out of `criteria`, with
          *     `confidence` and `probabilities`), `score` (an index into the `criteria` levels, with `confidence`,
          *     `legend` and `probabilities`) and `box` (the image region the `instructions` describe, with `confidence`).
-         *     TypeSafe models also take images in `assets`, each one referenced by its key in `state`. Requests that break
+         *     TypeSafe models also take images in `assets`, each one referenced by its key in `state`. A `multipart/form-data`
+         *     body works too, the way the TypeSafe SDK sends images: the JSON goes in a `request` part, and each asset names
+         *     the file part holding its image in `part`. Requests that break
          *     these rules are rejected with a 400 before any provider is called. `model` is any decision model in the proxy model list. OpenAI decision models accept this format
          *     too, LiteLLM translates it and keeps the answers keyed by question name. Streaming is not supported.
          *
@@ -27376,34 +27332,6 @@ export interface paths {
 export type webhooks = Record<string, never>;
 export interface components {
     schemas: {
-        /** AIToolBudget */
-        AIToolBudget: {
-            /** Budget Duration */
-            budget_duration?: ("1d" | "7d" | "30d") | null;
-            /** Budget Reset At */
-            budget_reset_at?: string | null;
-            /** Default Member Max Budget */
-            default_member_max_budget?: number | null;
-            /** Limit Source */
-            limit_source?: ("team_default" | "override") | null;
-            /** Max Budget */
-            max_budget: number | null;
-            /** Spend */
-            spend: number;
-            /** Tool Id */
-            tool_id: string;
-        };
-        /** AIToolBudgetUpdate */
-        AIToolBudgetUpdate: {
-            /** Budget Duration */
-            budget_duration?: ("1d" | "7d" | "30d") | null;
-            /** Default Member Max Budget */
-            default_member_max_budget?: number | null;
-            /** Max Budget */
-            max_budget: number | null;
-            /** Tool Id */
-            tool_id: string;
-        };
         /**
          * APIKeySecurityScheme
          * @description Defines a security scheme using an API key.
@@ -56621,6 +56549,8 @@ export interface components {
             allow_fail_open?: boolean | null;
             /** Base Model */
             base_model?: string | null;
+            /** Batch Enqueued Token Limit */
+            batch_enqueued_token_limit?: number | null;
             /** Blocked */
             blocked?: boolean | null;
             /** Cache Creation Input Token Cost */
@@ -83711,6 +83641,203 @@ export interface operations {
                 } & {
                     [key: string]: unknown;
                 };
+                "multipart/form-data": {
+                    /** DecisionsFormRequest */
+                    request: {
+                        /**
+                         * Assets
+                         * @description TypeSafe only. Images keyed by a reference string, each sent as the multipart part its `part` names or inline. Write the reference in state, instructions or criteria where the image belongs
+                         */
+                        assets?: {
+                            [key: string]: {
+                                /**
+                                 * Format
+                                 * @description The image's format, in lowercase. The proxy reads it from the bytes when they show it
+                                 */
+                                format?: ("png" | "jpg" | "jpeg") | null;
+                                /**
+                                 * Part
+                                 * @description The name of the multipart part holding the image's bytes
+                                 */
+                                part: string;
+                                /** Type */
+                                type?: "image" | null;
+                            } | {
+                                /**
+                                 * Data Base64
+                                 * @description Base64-encoded image bytes, no data: prefix
+                                 */
+                                data_base64: string;
+                                /**
+                                 * Format
+                                 * @description The image's format, in lowercase
+                                 * @enum {string}
+                                 */
+                                format: "png" | "jpg" | "jpeg";
+                                /** Type */
+                                type?: "image" | null;
+                            };
+                        } | null;
+                        /**
+                         * Audio
+                         * @description Clef-omni only. Up to 4 embedded audio clips, each a base64 data URL or {content_type, base64}
+                         * @default []
+                         */
+                        audio?: (string | {
+                            /**
+                             * Base64
+                             * @description Base64-encoded audio bytes
+                             */
+                            base64: string;
+                            /**
+                             * Content Type
+                             * @description An audio/* media type, such as audio/wav
+                             */
+                            content_type: string;
+                        })[];
+                        /**
+                         * Images
+                         * @description Images as data URLs or content_type plus base64, for providers that look at images
+                         */
+                        images?: (string | {
+                            /**
+                             * Base64
+                             * @description Base64-encoded image bytes
+                             */
+                            base64: string;
+                            /**
+                             * Content Type
+                             * @description An image/* media type, such as image/png
+                             */
+                            content_type: string;
+                        })[] | null;
+                        /**
+                         * Model
+                         * @description A decision model from the proxy model_list
+                         */
+                        model: string;
+                        /**
+                         * Questions
+                         * @description Named noul, choice and score questions. Each key becomes a key in the answers
+                         */
+                        questions: {
+                            [key: string]: ({
+                                /**
+                                 * Criteria
+                                 * @description Optional descriptions of what makes the answer true and what makes it false
+                                 */
+                                criteria?: {
+                                    [key: string]: string | {
+                                        [key: string]: unknown;
+                                    } | unknown[] | null;
+                                } | null;
+                                /**
+                                 * Instructions
+                                 * @description The yes/no question to ask about the state
+                                 */
+                                instructions?: string | {
+                                    [key: string]: unknown;
+                                } | unknown[] | null;
+                                /**
+                                 * Type
+                                 * @constant
+                                 */
+                                type: "noul";
+                            } & {
+                                [key: string]: unknown;
+                            }) | ({
+                                /**
+                                 * Criteria
+                                 * @description Candidate labels mapped to an optional description of each
+                                 */
+                                criteria: {
+                                    [key: string]: string | {
+                                        [key: string]: unknown;
+                                    } | unknown[] | null;
+                                };
+                                /**
+                                 * Instructions
+                                 * @description The question to ask about the state
+                                 */
+                                instructions?: string | {
+                                    [key: string]: unknown;
+                                } | unknown[] | null;
+                                /**
+                                 * Type
+                                 * @constant
+                                 */
+                                type: "choice";
+                            } & {
+                                [key: string]: unknown;
+                            }) | ({
+                                /**
+                                 * Criteria
+                                 * @description Scale levels from lowest to highest. The score is a level index
+                                 */
+                                criteria: (string | {
+                                    [key: string]: unknown;
+                                } | unknown[])[];
+                                /**
+                                 * Instructions
+                                 * @description The question to ask about the state
+                                 */
+                                instructions?: string | {
+                                    [key: string]: unknown;
+                                } | unknown[] | null;
+                                /**
+                                 * Type
+                                 * @constant
+                                 */
+                                type: "score";
+                            } & {
+                                [key: string]: unknown;
+                            }) | ({
+                                /**
+                                 * Instructions
+                                 * @description What to find, and in which image, such as 'the coffee mug in `photo`'
+                                 */
+                                instructions: string | {
+                                    [key: string]: unknown;
+                                } | unknown[];
+                                /**
+                                 * Type
+                                 * @constant
+                                 */
+                                type: "box";
+                            } & {
+                                [key: string]: unknown;
+                            });
+                        };
+                        /**
+                         * State
+                         * @description The thing being judged, such as a support ticket, a document or a chat transcript
+                         */
+                        state: string | {
+                            [key: string]: unknown;
+                        } | unknown[];
+                        /**
+                         * Videos
+                         * @description Clef-omni only. Up to 2 embedded videos, each a base64 data URL or {content_type, base64}
+                         * @default []
+                         */
+                        videos?: (string | {
+                            /**
+                             * Base64
+                             * @description Base64-encoded video bytes
+                             */
+                            base64: string;
+                            /**
+                             * Content Type
+                             * @description A video/* media type, such as video/mp4
+                             */
+                            content_type: string;
+                        })[];
+                    } & {
+                        [key: string]: unknown;
+                    };
+                } & {
+                    [key: string]: string;
+                };
             };
         };
         responses: {
@@ -85368,72 +85495,6 @@ export interface operations {
             };
         };
     };
-    list_team_ai_tool_budgets_team__team_id__ai_tool_budgets_get: {
-        parameters: {
-            query?: never;
-            header?: never;
-            path: {
-                team_id: string;
-            };
-            cookie?: never;
-        };
-        requestBody?: never;
-        responses: {
-            /** @description Successful Response */
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["AIToolBudget"][];
-                };
-            };
-            /** @description Validation Error */
-            422: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["HTTPValidationError"];
-                };
-            };
-        };
-    };
-    update_team_ai_tool_budget_team__team_id__ai_tool_budgets_put: {
-        parameters: {
-            query?: never;
-            header?: never;
-            path: {
-                team_id: string;
-            };
-            cookie?: never;
-        };
-        requestBody: {
-            content: {
-                "application/json": components["schemas"]["AIToolBudgetUpdate"];
-            };
-        };
-        responses: {
-            /** @description Successful Response */
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["AIToolBudget"][];
-                };
-            };
-            /** @description Validation Error */
-            422: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["HTTPValidationError"];
-                };
-            };
-        };
-    };
     get_team_callbacks_team__team_id__callback_get: {
         parameters: {
             query?: never;
@@ -85559,74 +85620,6 @@ export interface operations {
                 };
                 content: {
                     "application/json": unknown;
-                };
-            };
-            /** @description Validation Error */
-            422: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["HTTPValidationError"];
-                };
-            };
-        };
-    };
-    list_team_member_ai_tool_budgets_team__team_id__member__user_id__ai_tool_budgets_get: {
-        parameters: {
-            query?: never;
-            header?: never;
-            path: {
-                team_id: string;
-                user_id: string;
-            };
-            cookie?: never;
-        };
-        requestBody?: never;
-        responses: {
-            /** @description Successful Response */
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["AIToolBudget"][];
-                };
-            };
-            /** @description Validation Error */
-            422: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["HTTPValidationError"];
-                };
-            };
-        };
-    };
-    update_team_member_ai_tool_budget_team__team_id__member__user_id__ai_tool_budgets_put: {
-        parameters: {
-            query?: never;
-            header?: never;
-            path: {
-                team_id: string;
-                user_id: string;
-            };
-            cookie?: never;
-        };
-        requestBody: {
-            content: {
-                "application/json": components["schemas"]["AIToolBudgetUpdate"];
-            };
-        };
-        responses: {
-            /** @description Successful Response */
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["AIToolBudget"][];
                 };
             };
             /** @description Validation Error */
@@ -93167,6 +93160,203 @@ export interface operations {
                     })[];
                 } & {
                     [key: string]: unknown;
+                };
+                "multipart/form-data": {
+                    /** DecisionsFormRequest */
+                    request: {
+                        /**
+                         * Assets
+                         * @description TypeSafe only. Images keyed by a reference string, each sent as the multipart part its `part` names or inline. Write the reference in state, instructions or criteria where the image belongs
+                         */
+                        assets?: {
+                            [key: string]: {
+                                /**
+                                 * Format
+                                 * @description The image's format, in lowercase. The proxy reads it from the bytes when they show it
+                                 */
+                                format?: ("png" | "jpg" | "jpeg") | null;
+                                /**
+                                 * Part
+                                 * @description The name of the multipart part holding the image's bytes
+                                 */
+                                part: string;
+                                /** Type */
+                                type?: "image" | null;
+                            } | {
+                                /**
+                                 * Data Base64
+                                 * @description Base64-encoded image bytes, no data: prefix
+                                 */
+                                data_base64: string;
+                                /**
+                                 * Format
+                                 * @description The image's format, in lowercase
+                                 * @enum {string}
+                                 */
+                                format: "png" | "jpg" | "jpeg";
+                                /** Type */
+                                type?: "image" | null;
+                            };
+                        } | null;
+                        /**
+                         * Audio
+                         * @description Clef-omni only. Up to 4 embedded audio clips, each a base64 data URL or {content_type, base64}
+                         * @default []
+                         */
+                        audio?: (string | {
+                            /**
+                             * Base64
+                             * @description Base64-encoded audio bytes
+                             */
+                            base64: string;
+                            /**
+                             * Content Type
+                             * @description An audio/* media type, such as audio/wav
+                             */
+                            content_type: string;
+                        })[];
+                        /**
+                         * Images
+                         * @description Images as data URLs or content_type plus base64, for providers that look at images
+                         */
+                        images?: (string | {
+                            /**
+                             * Base64
+                             * @description Base64-encoded image bytes
+                             */
+                            base64: string;
+                            /**
+                             * Content Type
+                             * @description An image/* media type, such as image/png
+                             */
+                            content_type: string;
+                        })[] | null;
+                        /**
+                         * Model
+                         * @description A decision model from the proxy model_list
+                         */
+                        model: string;
+                        /**
+                         * Questions
+                         * @description Named noul, choice and score questions. Each key becomes a key in the answers
+                         */
+                        questions: {
+                            [key: string]: ({
+                                /**
+                                 * Criteria
+                                 * @description Optional descriptions of what makes the answer true and what makes it false
+                                 */
+                                criteria?: {
+                                    [key: string]: string | {
+                                        [key: string]: unknown;
+                                    } | unknown[] | null;
+                                } | null;
+                                /**
+                                 * Instructions
+                                 * @description The yes/no question to ask about the state
+                                 */
+                                instructions?: string | {
+                                    [key: string]: unknown;
+                                } | unknown[] | null;
+                                /**
+                                 * Type
+                                 * @constant
+                                 */
+                                type: "noul";
+                            } & {
+                                [key: string]: unknown;
+                            }) | ({
+                                /**
+                                 * Criteria
+                                 * @description Candidate labels mapped to an optional description of each
+                                 */
+                                criteria: {
+                                    [key: string]: string | {
+                                        [key: string]: unknown;
+                                    } | unknown[] | null;
+                                };
+                                /**
+                                 * Instructions
+                                 * @description The question to ask about the state
+                                 */
+                                instructions?: string | {
+                                    [key: string]: unknown;
+                                } | unknown[] | null;
+                                /**
+                                 * Type
+                                 * @constant
+                                 */
+                                type: "choice";
+                            } & {
+                                [key: string]: unknown;
+                            }) | ({
+                                /**
+                                 * Criteria
+                                 * @description Scale levels from lowest to highest. The score is a level index
+                                 */
+                                criteria: (string | {
+                                    [key: string]: unknown;
+                                } | unknown[])[];
+                                /**
+                                 * Instructions
+                                 * @description The question to ask about the state
+                                 */
+                                instructions?: string | {
+                                    [key: string]: unknown;
+                                } | unknown[] | null;
+                                /**
+                                 * Type
+                                 * @constant
+                                 */
+                                type: "score";
+                            } & {
+                                [key: string]: unknown;
+                            }) | ({
+                                /**
+                                 * Instructions
+                                 * @description What to find, and in which image, such as 'the coffee mug in `photo`'
+                                 */
+                                instructions: string | {
+                                    [key: string]: unknown;
+                                } | unknown[];
+                                /**
+                                 * Type
+                                 * @constant
+                                 */
+                                type: "box";
+                            } & {
+                                [key: string]: unknown;
+                            });
+                        };
+                        /**
+                         * State
+                         * @description The thing being judged, such as a support ticket, a document or a chat transcript
+                         */
+                        state: string | {
+                            [key: string]: unknown;
+                        } | unknown[];
+                        /**
+                         * Videos
+                         * @description Clef-omni only. Up to 2 embedded videos, each a base64 data URL or {content_type, base64}
+                         * @default []
+                         */
+                        videos?: (string | {
+                            /**
+                             * Base64
+                             * @description Base64-encoded video bytes
+                             */
+                            base64: string;
+                            /**
+                             * Content Type
+                             * @description A video/* media type, such as video/mp4
+                             */
+                            content_type: string;
+                        })[];
+                    } & {
+                        [key: string]: unknown;
+                    };
+                } & {
+                    [key: string]: string;
                 };
             };
         };

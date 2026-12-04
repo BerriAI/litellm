@@ -1,6 +1,6 @@
 from collections.abc import Mapping
 from types import MappingProxyType
-from typing import Final
+from typing import Final, Literal
 
 from litellm.exceptions import BadRequestError, UnsupportedParamsError
 from litellm.litellm_core_utils.url_utils import join_api_base
@@ -74,6 +74,9 @@ class AzureFoundryFluxImageGenerationConfig(GPTImageGenerationConfig):
     def get_flux2_provider_model_path(model: str) -> str:
         normalized_model: Final = model.lower().replace(".", "-").replace("_", "-")
         return "flux-2-flex" if "flux-2-flex" in normalized_model else "flux-2-pro"
+
+    def get_native_response_format(self, model: str) -> Literal["b64_json"] | None:
+        return None if self.is_flux2_model(model) else "b64_json"
 
     def get_supported_openai_params(self, model: str) -> list[OpenAIImageGenerationOptionalParams]:
         if not self.is_flux2_model(model):

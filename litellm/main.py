@@ -262,6 +262,7 @@ from .litellm_core_utils.core_helpers import (
     normalize_drop_params,
     require_attributes,
     safe_deep_copy,
+    str_param,
     subscript,
     without,
 )
@@ -294,7 +295,11 @@ from .llms.anthropic.common_utils import is_claude_tool_target
 from .llms.azure.audio_transcriptions import AzureAudioTranscription
 from .llms.azure.azure import AzureChatCompletion, check_dynamic_azure_params
 from .llms.azure.chat.o_series_handler import AzureOpenAIO1ChatCompletion
-from .llms.azure.common_utils import default_azure_api_version, uses_azure_entra_id_auth
+from .llms.azure.common_utils import (
+    default_azure_api_version,
+    has_explicit_azure_entra_credentials,
+    uses_azure_entra_id_auth,
+)
 from .llms.azure.completion.handler import AzureTextCompletion
 from .llms.azure_ai.anthropic.handler import AzureAnthropicChatCompletion
 from .llms.azure_ai.anthropic.transformation import azure_anthropic_messages_url
@@ -1662,14 +1667,30 @@ def _complete_azure(ctx: CompletionDispatchContext) -> _CompletionDispatchResult
     custom_llm_provider: Final = ctx.custom_llm_provider
     extra_headers: Final = ctx.extra_headers
     headers = ctx.headers
-    litellm_params: Final = ctx.litellm_params
+    caller_azure_ad_token: Final = str_param(
+        as_str_mapping((as_str_mapping(ctx.litellm_params.get("proxy_server_request")) or {}).get("body")) or {},
+        "azure_ad_token",
+    )
+    caller_sent_azure_ad_token: Final = (
+        caller_azure_ad_token is not None and caller_azure_ad_token == ctx.litellm_params.get("azure_ad_token")
+    )
+    litellm_params: Final = (
+        {**ctx.litellm_params, "azure_ad_token": None, "azure_ad_token_provider": None}
+        if api_key and not caller_sent_azure_ad_token and has_explicit_azure_entra_credentials(ctx.litellm_params)
+        else ctx.litellm_params
+    )
     logger_fn: Final = ctx.logger_fn
     logging: Final = ctx.logging
     max_retries: Final = ctx.max_retries
     messages: Final = ctx.messages
     model: Final = ctx.model
     model_response: Final = ctx.model_response
-    optional_params: Final = ctx.unnarrowed_optional_params
+    extra_body: Final = as_str_mapping(ctx.optional_params.get("extra_body"))
+    optional_params: Final = (
+        {**ctx.optional_params, "extra_body": without(extra_body, "azure_ad_token")}
+        if extra_body is not None and "azure_ad_token" in extra_body
+        else {**ctx.optional_params}
+    )
     timeout: Final = ctx.timeout
 
     dynamic_params = False
@@ -1691,17 +1712,16 @@ def _complete_azure(ctx: CompletionDispatchContext) -> _CompletionDispatchResult
         )
     )
 
-    api_key = (
-        api_key
-        or litellm.api_key
-        or litellm.azure_key
-        or get_secret_str("AZURE_OPENAI_API_KEY")
-        or get_secret_str("AZURE_API_KEY")
-    )
+    if not api_key and not has_explicit_azure_entra_credentials(litellm_params):
+        api_key = (
+            litellm.api_key
+            or litellm.azure_key
+            or get_secret_str("AZURE_OPENAI_API_KEY")
+            or get_secret_str("AZURE_API_KEY")
+        )
 
-    azure_ad_token: Final = optional_params.get("extra_body", {}).pop("azure_ad_token", None) or get_secret_str(
-        "AZURE_AD_TOKEN"
-    )
+    request_azure_ad_token: Final = str_param(extra_body, "azure_ad_token") if extra_body is not None else None
+    azure_ad_token: Final = None if ctx.api_key else request_azure_ad_token or get_secret_str("AZURE_AD_TOKEN")
 
     azure_ad_token_provider_value: Final = litellm_params.get("azure_ad_token_provider", None)
     azure_ad_token_provider: Final = azure_ad_token_provider_value if callable(azure_ad_token_provider_value) else None
@@ -1935,7 +1955,9 @@ def _complete_deepseek(ctx: CompletionDispatchContext) -> _CompletionDispatchRes
     return response
 
 
-def _complete_azure_ai(ctx: CompletionDispatchContext) -> _CompletionDispatchResult:
+def _complete_azure_ai(
+    ctx: CompletionDispatchContext,
+) -> _CompletionDispatchResult | AsyncIterator[ModelResponseStream]:
     acompletion: Final = ctx.acompletion
     api_base = ctx.api_base
     api_key = ctx.api_key
@@ -1957,6 +1979,8 @@ def _complete_azure_ai(ctx: CompletionDispatchContext) -> _CompletionDispatchRes
     from litellm.llms.azure_ai.common_utils import AzureFoundryModelInfo
 
     azure_ai_route: Final = AzureFoundryModelInfo.get_azure_ai_route(model)
+    if azure_ai_route == "agents" or not has_explicit_azure_entra_credentials(litellm_params):
+        api_key = AzureFoundryModelInfo.get_api_key(api_key)
 
     # Check if this is an agents route - model format: azure_ai/agents/<agent_id>
     if azure_ai_route == "agents":
@@ -1967,8 +1991,6 @@ def _complete_azure_ai(ctx: CompletionDispatchContext) -> _CompletionDispatchRes
             raise ValueError(
                 "Azure AI Agents requests require an api_base. Set `api_base` or the AZURE_AI_API_BASE env var."
             )
-        api_key = AzureFoundryModelInfo.get_api_key(api_key)
-
         response = AzureAIAgentsConfig.completion(
             model=model,
             messages=messages,
@@ -1992,8 +2014,6 @@ def _complete_azure_ai(ctx: CompletionDispatchContext) -> _CompletionDispatchRes
             raise ValueError(
                 "Azure Anthropic requests require an api_base. Set `api_base` or the AZURE_AI_API_BASE env var."
             )
-        api_key = AzureFoundryModelInfo.get_api_key(api_key)
-
         if api_base:
             api_base = azure_anthropic_messages_url(api_base)
 
@@ -2027,9 +2047,6 @@ def _complete_azure_ai(ctx: CompletionDispatchContext) -> _CompletionDispatchRes
     else:
         # Non-Claude models use standard Azure AI flow
         api_base = AzureFoundryModelInfo.get_api_base(api_base)
-        # set API KEY
-        api_key = AzureFoundryModelInfo.get_api_key(api_key)
-
         headers = headers or litellm.headers
 
         if extra_headers is not None:
@@ -6256,6 +6273,7 @@ def completion(
             api_base=api_base,
             api_key=api_key,
             litellm_params=supplemental_params.params,
+            azure_chat_has_explicit_entra=has_explicit_azure_entra_credentials(supplemental_params.params),
         )
         _record_agentic_loop_params(
             logging_obj=logging,
@@ -6644,6 +6662,7 @@ def completion(
                     *litellm.types.utils.provider_oauth_litellm_params,
                     *AGENTIC_LOOP_CONTROL_KWARGS_KEYS,
                     "github_copilot_auth_type",
+                    "litellm_credential_name",
                     "github_copilot_host",
                     "github_copilot_app_id",
                     "github_copilot_app_installation_id",

@@ -366,10 +366,12 @@ mod tests {
     #[pyfunction]
     fn sentinel(py: Python<'_>) -> PyResult<Bound<'_, PyAny>> {
         crate::execution::run_async_value(py, async {
+            tokio::task::yield_now().await;
             tracing::error!(
                 target: "litellm_callbacks_parallel_request_limiter::sentinel",
                 "log sentinel"
             );
+            super::wait_until_delivered().await;
             Ok(())
         })
     }
