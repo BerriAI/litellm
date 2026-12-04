@@ -63,7 +63,7 @@ from litellm.types.llms.openai import (
 from litellm.types.responses.main import (
     HOSTED_WEB_TOOL_NAMES,
     OutputCodeInterpreterCall,
-    build_code_interpreter_call,
+    build_code_interpreter_log_outputs,
     build_web_search_call,
 )
 from litellm.types.utils import (
@@ -1071,16 +1071,24 @@ class ModelResponseIterator:
         emission must contain every result.
         """
         results: Final[list[OutputCodeInterpreterCall]] = []
-        container_id: Final = self._container_id if isinstance(self._container_id, str) else None
         for tr in self.tool_results:
-            call_id = tr.get("tool_use_id", "")
-            if tr.get("type") != "bash_code_execution_tool_result" or not isinstance(call_id, str):
+            if tr.get("type") != "bash_code_execution_tool_result":
                 continue
+            call_id = tr.get("tool_use_id", "")
+            content = tr.get("content", {})
+            log_outputs = build_code_interpreter_log_outputs(content)
             tool_input = self._server_tool_inputs.get(call_id, {})
             code = tool_input.get("command", "") if is_str_keyed_dict(tool_input) else ""
             results.append(
-                build_code_interpreter_call(
-                    call_id, code if isinstance(code, str) else "", container_id, tr.get("content")
+                OutputCodeInterpreterCall.model_validate(
+                    {
+                        "type": "code_interpreter_call",
+                        "id": call_id,
+                        "code": code,
+                        "container_id": self._container_id,
+                        "status": "completed",
+                        "outputs": log_outputs,
+                    }
                 )
             )
         return results

@@ -6,25 +6,98 @@ from typing import Final, Literal, TypeVar
 
 from openai.types.responses.response_function_tool_call_param import ResponseFunctionToolCallParam
 from openai.types.responses.response_input_param import ResponseInputItemParam
-from pydantic import ConfigDict, ValidationError
+from pydantic import ConfigDict, TypeAdapter, ValidationError
 
 from litellm.litellm_core_utils.prompt_templates.mid_conversation_system import message_field, parts_of
 from litellm.types.llms.anthropic import ANTHROPIC_SERVER_TOOL_USE_ID_PREFIX
 from litellm.types.llms.base import LiteLLMBaseModel
 from litellm.types.llms.openai import ResponseInputParam
-from litellm.types.responses.main import (
-    CODE_RUN_ERROR_PREFIX,
-    CODE_RUN_EXIT_CODE_PREFIX,
-    CODE_RUN_FILES_PREFIX,
-    CODE_RUN_STDERR_PREFIX,
-)
+from litellm.types.responses.main import OutputCodeInterpreterCall, OutputCodeInterpreterCallLog
 
 from .tool_search_results import with_server_tool_results
 
 _MessageT = TypeVar("_MessageT")
 
 _BASH_CODE_EXECUTION_TOOL_NAME: Final = "bash_code_execution"
+CODE_RUN_STDERR_PREFIX: Final = "STDERR: "
+CODE_RUN_EXIT_CODE_PREFIX: Final = "Exit code: "
+CODE_RUN_FILES_PREFIX: Final = "Files: "
+CODE_RUN_ERROR_PREFIX: Final = "Error: "
 _EXIT_CODE: Final = re.compile(rf"{re.escape(CODE_RUN_EXIT_CODE_PREFIX)}(-?\d+)")
+
+
+class _ClaudeCodeRunFile(LiteLLMBaseModel):
+    model_config = ConfigDict(frozen=True)
+
+    file_id: str
+
+
+class _ClaudeCodeRunResult(LiteLLMBaseModel):
+    model_config = ConfigDict(frozen=True)
+
+    type: Literal["bash_code_execution_result"] = "bash_code_execution_result"
+    stdout: str = ""
+    stderr: str = ""
+    return_code: int = 0
+    content: tuple[_ClaudeCodeRunFile, ...] = ()
+
+
+class _ClaudeCodeRunError(LiteLLMBaseModel):
+    model_config = ConfigDict(frozen=True)
+
+    type: Literal["bash_code_execution_tool_result_error"]
+    error_code: str
+
+
+_CLAUDE_CODE_RUN_CONTENT: Final[TypeAdapter[_ClaudeCodeRunError | _ClaudeCodeRunResult]] = TypeAdapter(
+    _ClaudeCodeRunError | _ClaudeCodeRunResult
+)
+
+
+def _claude_code_run_content(content: object) -> _ClaudeCodeRunResult | _ClaudeCodeRunError | None:
+    try:
+        return _CLAUDE_CODE_RUN_CONTENT.validate_python(content)
+    except ValidationError:
+        return None
+
+
+def _code_run_logs(content: _ClaudeCodeRunResult | _ClaudeCodeRunError | None) -> tuple[str, ...]:
+    match content:
+        case None:
+            return ()
+        case _ClaudeCodeRunError(error_code=error_code):
+            return (f"{CODE_RUN_ERROR_PREFIX}{error_code}",)
+        case _ClaudeCodeRunResult(stdout=stdout, stderr="", return_code=0, content=()):
+            return (stdout,) if stdout else ()
+        case _ClaudeCodeRunResult(stdout=stdout, stderr=stderr, return_code=return_code, content=files):
+            listed: Final = (f"{CODE_RUN_FILES_PREFIX}{' '.join(file.file_id for file in files)}",) if files else ()
+            return (stdout, f"{CODE_RUN_STDERR_PREFIX}{stderr}", f"{CODE_RUN_EXIT_CODE_PREFIX}{return_code}", *listed)
+
+
+def _raw_code_run_content(tool_results: object, call_id: str) -> object | None:
+    return next(
+        (
+            message_field(result, "content")
+            for result in parts_of(tool_results)
+            if message_field(result, "type") == f"{_BASH_CODE_EXECUTION_TOOL_NAME}_tool_result"
+            and message_field(result, "tool_use_id") == call_id
+        ),
+        None,
+    )
+
+
+def with_claude_code_run_detail(call: OutputCodeInterpreterCall, tool_results: object) -> OutputCodeInterpreterCall:
+    raw: Final = _raw_code_run_content(tool_results, call.id)
+    if raw is None:
+        return call
+    content: Final = _claude_code_run_content(raw)
+    outputs: Final = [OutputCodeInterpreterCallLog(type="logs", logs=entry) for entry in _code_run_logs(content)]
+    return call.model_copy(
+        update={
+            "status": "failed" if isinstance(content, _ClaudeCodeRunError) else "completed",
+            "outputs": outputs or None,
+        }
+    )
 
 
 class _ClaudeCodeRun(LiteLLMBaseModel):

@@ -140,7 +140,7 @@ from litellm.types.llms.openai import (
 from litellm.types.responses.main import (
     HOSTED_WEB_TOOL_NAMES,
     OutputCodeInterpreterCall,
-    build_code_interpreter_call,
+    build_code_interpreter_log_outputs,
     build_web_search_call,
 )
 from litellm.types.utils import (
@@ -3504,8 +3504,17 @@ class AnthropicConfig(AnthropicModelInfo, BaseConfig):
             if tr.get("type") != "bash_code_execution_tool_result":
                 continue
             call_id = tr.get("tool_use_id", "")
+            content = tr.get("content", {})
+            log_outputs = build_code_interpreter_log_outputs(content)
             code_interpreter_results.append(
-                build_code_interpreter_call(call_id, code_by_id.get(call_id, ""), container_id, tr.get("content"))
+                OutputCodeInterpreterCall(
+                    type="code_interpreter_call",
+                    id=call_id,
+                    code=code_by_id.get(call_id, ""),
+                    container_id=container_id,
+                    status="completed",
+                    outputs=log_outputs,
+                )
             )
         return code_interpreter_results
 

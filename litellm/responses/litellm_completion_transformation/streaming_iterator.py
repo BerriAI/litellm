@@ -41,6 +41,7 @@ from litellm.litellm_core_utils.thinking_text_layout import (
 from litellm.llms.anthropic.common_utils import anthropic_server_call_fields, anthropic_server_tool_calls
 from litellm.llms.anthropic.messages.native.utils import openai_chat_refusal_text
 from litellm.main import stream_chunk_builder
+from litellm.responses.litellm_completion_transformation.code_execution_results import with_claude_code_run_detail
 from litellm.responses.litellm_completion_transformation.compaction_items import compaction_output_item
 from litellm.responses.litellm_completion_transformation.compaction_trigger import CompactionSummaryStream
 from litellm.responses.litellm_completion_transformation.custom_tools import (
@@ -396,8 +397,9 @@ class LiteLLMCompletionStreamingIterator(ResponsesAPIStreamingIterator):
 
     def _queue_arrived_code_interpreter_calls(self) -> None:
         results: Final = parts_of(self._accumulated_provider_specific_fields.get("code_interpreter_results"))
+        tool_results: Final = self._accumulated_provider_specific_fields.get("tool_results")
         arrived: Final = tuple(
-            call
+            with_claude_code_run_detail(call, tool_results)
             for call in map(OutputCodeInterpreterCall.model_validate, results)
             if call.id not in self._tool_output_index_by_call_id
         )
