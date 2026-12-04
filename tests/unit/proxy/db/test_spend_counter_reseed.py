@@ -525,8 +525,15 @@ class _FakeMembershipTable:
     def __init__(self, rows: tuple[SimpleNamespace, ...]) -> None:
         self._rows = rows
 
-    async def find_many(self, where: dict[str, list[dict[str, str]]]) -> list[SimpleNamespace]:
-        return [row for row in self._rows if {"user_id": row.user_id, "team_id": row.team_id} in where["OR"]]
+    async def find_unique(self, where: dict[str, dict[str, dict[str, str]]]) -> SimpleNamespace | None:
+        wanted: Final = where["user_id_team_id"]
+        return next(
+            (row for row in self._rows if {"user_id": row.user_id, "team_id": row.team_id} == wanted),
+            None,
+        )
+
+    async def find_many(self, where: dict[str, list[dict[str, str]]], take: int) -> list[SimpleNamespace]:
+        return [row for row in self._rows if {"user_id": row.user_id, "team_id": row.team_id} in where["OR"]][:take]
 
 
 def _membership(user_id: str, team_id: str, spend: float) -> SimpleNamespace:
