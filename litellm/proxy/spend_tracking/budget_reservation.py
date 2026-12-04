@@ -289,9 +289,14 @@ async def reserve_budget_for_request(
     if RouteChecks.is_unbilled_route(route):
         return None
     model: Final = get_model_from_request(request_body, route, llm_router=llm_router, path_params=path_params)
-    if model is None:
-        return None
     requires_hold: Final = valid_token.is_delegated
+    if model is None:
+        if not requires_hold or RouteChecks.get_request_method(request) == "GET":
+            return None
+        from litellm.proxy.auth.auth_checks import is_mcp_discovery_request, is_zero_cost_mcp_tool_call
+
+        if is_mcp_discovery_request(route, request_body) or is_zero_cost_mcp_tool_call(route, request_body):
+            return None
     if (
         not requires_hold
         and isinstance(model, str)
@@ -319,6 +324,8 @@ async def reserve_budget_for_request(
     if not counters:
         # No active cap needs a reservation. Unavailable policy and failed holds raise instead.
         return None
+    if model is None:
+        _raise_reservation_unavailable(counter_key=counters[0].counter_key)
 
     sent_bodies: Final = _sent_generate_content_bodies(_WINDOW_OBJECT.validate_python(request_body), route)
     estimates: Final = await asyncio.gather(

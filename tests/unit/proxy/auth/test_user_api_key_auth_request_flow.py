@@ -6656,6 +6656,34 @@ async def test_connected_mcp_call_enforces_fresh_team_budget_without_consuming_b
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "path",
+    [
+        "/mcp-rest/tools/call",
+        "/a2a/selected-agent",
+        "/a2a/selected-agent/message/send",
+        "/v1/a2a/selected-agent/message/send",
+    ],
+)
+async def test_connected_billable_resource_call_requires_a_priced_hold(
+    connected_model_entry, monkeypatch: pytest.MonkeyPatch, path: str
+) -> None:
+    from litellm.proxy.auth.connected_app_admission import ConnectedAdmissionError
+
+    entry = connected_model_entry
+    _register_a_charging_mcp_server(monkeypatch)
+    body = {"server_id": "paid-id", "name": "lookup"} if path.startswith("/mcp-rest/") else {}
+    assert (await user_api_key_auth(entry.request(path=path, body=body))).budget_reservation is None
+
+    entry.team["max_budget"] = 10
+    entry.publish()
+    with pytest.raises(ConnectedAdmissionError, match="gateway_policy_unavailable") as denied:
+        await user_api_key_auth(entry.request(path=path, body=body))
+    assert denied.value.status == 503
+    assert len(entry.claims) == 2
+
+
+@pytest.mark.asyncio
 async def test_centralized_common_checks_tolerates_db_errors_when_fetching_context():
     """DB-outage scenario: the fallback UserAPIKeyAuth is issued when the
     DB is down, then the gate tries to fetch team/user/etc. Those fetches
