@@ -24,7 +24,7 @@ import itertools
 import json
 import os
 from collections.abc import Awaitable, Callable, Coroutine, Generator, Iterable, Mapping, Sequence
-from contextvars import ContextVar
+from contextvars import ContextVar, copy_context
 from datetime import date, datetime, time
 from functools import partial
 from time import perf_counter
@@ -3835,7 +3835,12 @@ class RustCore(
         if step.get("stage") == "authorize_candidates":
             from litellm.litellm_core_utils import asyncify
 
-            return asyncify.run_async_function(self._accessible_candidates, step, request)  # pyright: ignore[reportUnknownMemberType]  # the untyped sync bridge
+            caller_context: Final = copy_context()
+
+            async def authorize() -> Mapping[str, object]:
+                return await caller_context.run(asyncio.create_task, self._accessible_candidates(step, request))
+
+            return asyncify.run_async_function(authorize)  # pyright: ignore[reportUnknownMemberType]  # the untyped sync bridge
         return self._answer_stage_sync(step, request, messages, input)
 
     def _answer_stage_sync(

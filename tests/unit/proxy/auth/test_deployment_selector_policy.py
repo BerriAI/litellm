@@ -29,6 +29,7 @@ from litellm.proxy.hooks.model_max_budget_limiter import (
 from litellm.proxy.policy_engine.attachment_registry import get_attachment_registry
 from litellm.proxy.policy_engine.policy_registry import get_policy_registry
 from litellm.proxy.request_auth_context import REQUEST_AUTH
+from litellm.router_api import RoutingContext
 from litellm.types.proxy.auth.customer_hierarchy import CustomerHierarchyAuth, CustomerScopeAuth
 from litellm.types.proxy.auth.user_api_key_auth import DeploymentSelector
 from litellm.types.proxy.policy_engine import PolicyMatchContext
@@ -485,6 +486,36 @@ async def test_a_call_without_auth_metadata_stays_on_the_named_model_of_the_requ
     assert own_name == {"a-shared"}
     assert other_name == {"b-shared"}, "the request's selector must not touch a call for another model"
     assert without_request == {"a-shared", "a-other"}, "a call outside the request keeps the whole group"
+
+
+@pytest.mark.asyncio
+async def test_sync_router_callback_in_an_event_loop_sees_the_request_caller() -> None:
+    key: Final = UserAPIKeyAuth(models=["group-a"])
+    request, body = await _resolve(key, SHARED, _two_names())
+    caller: Final = with_request_deployment_selector(key, request)
+
+    observed: Final[list[bool]] = []  # mutable-ok: records the caller seen by each authorization callback
+
+    class CallerCheck:
+        async def __call__(
+            self, *, model: str, candidate_ids: Sequence[str], request_kwargs: Mapping[str, object], ctx: RoutingContext
+        ) -> Sequence[str]:
+            observed.append(REQUEST_AUTH.get() is caller)
+            return candidate_ids
+
+        def denied(self, model: str) -> Exception:
+            return ValueError(model)
+
+    router: Final = Router(
+        model_list=[_deployment("name-a", SHARED, "a-shared", "group-a")], candidate_access_check=CallerCheck()
+    )
+    token: Final = REQUEST_AUTH.set(caller)
+    try:
+        response: Final = router.completion(model=str(body["model"]), messages=[{"role": "user", "content": "hi"}])
+    finally:
+        REQUEST_AUTH.reset(token)
+    assert _served_by(response) == "a-shared"
+    assert observed and all(observed)
 
 
 class _ChargedNames(CustomLogger):
