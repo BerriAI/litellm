@@ -1792,6 +1792,87 @@ fn diagnostic_redaction_removes_known_secrets_and_url_userinfo() {
     assert!(redacted.contains("https://h.test/a"));
 }
 
+fn asked_for_diagnostics() -> ToolCallRequest {
+    let mut request = Rig::request("echo", json!({"text": "a"}));
+    request.meta = Some(litellm_app::mcp::call::RequestMeta {
+        trace: None,
+        debug: true,
+        ..Default::default()
+    });
+    request
+}
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn debug_diagnostics_redact_the_credential_and_url_userinfo_of_a_connect_failure() {
+    bounded(async {
+        let rig = Rig::open("mcp_call_debug_connect", e2e::Setup::default(), priced()).await;
+        *rig.up.connect_error.lock().unwrap() = Some(ConnectError::Protocol(format!(
+            "handshake {SECRET_NEEDLE} https://user:hunter2@host.test/x"
+        )));
+        let outcome = rig
+            .pipeline
+            .call(
+                &rig.principal,
+                &RouteScope::Aggregate,
+                asked_for_diagnostics(),
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+        let diagnostics = outcome.diagnostics.expect("diagnostics were asked for");
+        let text = diagnostics.to_string();
+        assert!(text.contains("connect_failed"), "{text}");
+        assert!(!text.contains(SECRET_NEEDLE), "{text}");
+        assert!(!text.contains("hunter2"), "{text}");
+        assert!(
+            !format!("{:?}", outcome.content).contains(SECRET_NEEDLE),
+            "the tool result carries no secret either"
+        );
+        rig.close().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn debug_diagnostics_ride_in_the_result_meta_without_any_secret() {
+    bounded(async {
+        let rig = Rig::open("mcp_call_debug_meta", e2e::Setup::default(), priced()).await;
+        rig.up.reply(Reply::Fail(UpstreamError::Rpc {
+            code: -32000,
+            message: format!("boom {SECRET_NEEDLE} https://user:hunter2@host.test/x"),
+            data: None,
+        }));
+        let outcome = rig
+            .pipeline
+            .call(
+                &rig.principal,
+                &RouteScope::Aggregate,
+                asked_for_diagnostics(),
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+        let wire = litellm_app::mcp::session::outcome_value(&outcome);
+        let text = wire.to_string();
+        assert_eq!(
+            wire["_meta"][litellm_app::mcp::session::DEBUG_META_KEY]["credential_source"],
+            "none"
+        );
+        assert!(!text.contains(SECRET_NEEDLE), "{text}");
+        assert!(!text.contains("hunter2"), "{text}");
+        let plain = rig.call(json!({"text": "a"})).await.unwrap();
+        let wire = litellm_app::mcp::session::outcome_value(&plain);
+        assert!(
+            wire.pointer("/_meta/litellm~1mcp_debug").is_none(),
+            "no diagnostics unless asked for: {wire}"
+        );
+        rig.close().await;
+    })
+    .await;
+}
+
 struct SamplerModels;
 
 impl litellm_app::mcp::features::SamplingModels for SamplerModels {

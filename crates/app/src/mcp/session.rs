@@ -487,7 +487,7 @@ where
 /// The `_meta` key of the redacted diagnostics a caller with `admin:read` asked for.
 pub const DEBUG_META_KEY: &str = "litellm/mcp_debug";
 
-fn outcome_value(outcome: &ToolCallOutcome) -> Value {
+pub fn outcome_value(outcome: &ToolCallOutcome) -> Value {
     let mut map: Map<String, Value> = match &outcome.content {
         Value::Object(map) => map.clone(),
         other => {
