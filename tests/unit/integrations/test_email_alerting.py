@@ -28,6 +28,6 @@ async def test_team_member_emails_are_the_set_emails_of_the_members_with_a_user_
 
     emails: Final = await get_all_team_member_emails("team-1")
 
-    assert emails == ["a@example.com", "b@example.com"]
+    assert emails == ("a@example.com", "b@example.com")
     assert query_raw.await_args is not None
     assert query_raw.await_args.args[1] == ["u-1", "u-2"]

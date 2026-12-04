@@ -107,3 +107,35 @@ class TestTokenBudgetAlert:
 
         assert alert.get_id(user_info) == "hashed_key"
         assert alert.get_event_message() == "Key Budget: "
+
+
+@pytest.mark.parametrize(
+    "group,expected",
+    [
+        (Litellm_EntityType.PROXY, "default_id"),
+        (Litellm_EntityType.USER, "user-one"),
+        (Litellm_EntityType.TEAM, "team-one"),
+        (Litellm_EntityType.ORGANIZATION, "org-one"),
+        (Litellm_EntityType.PROJECT, "project:project-one"),
+        (Litellm_EntityType.TAG, "tag:tag-one"),
+        (Litellm_EntityType.MODEL_ACCESS_GROUP, "model_access_group:group-one"),
+        (Litellm_EntityType.KEY, "key-one"),
+        (Litellm_EntityType.TEAM_MEMBER, "team_member:user-one:team-one"),
+    ],
+)
+def test_budget_delivery_identity_uses_the_entity_policy(group: Litellm_EntityType, expected: str) -> None:
+    from litellm.integrations.SlackAlerting.budget_alert_types import get_budget_entity_id
+
+    info: Final = CallInfo(
+        spend=2,
+        max_budget=1,
+        token="key-one",
+        user_id="user-one",
+        team_id="team-one",
+        organization_id="org-one",
+        project_id="project-one",
+        tag="tag-one",
+        model_access_group="group-one",
+        event_group=group,
+    )
+    assert get_budget_entity_id(info) == expected
