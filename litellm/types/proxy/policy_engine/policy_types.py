@@ -38,7 +38,8 @@ from litellm.types.proxy.policy_engine.pipeline_types import GuardrailPipeline
 
 DEFAULT_ATTACHMENT_DESCRIPTION: Final = (
     "Apply this attachment only when no matching non-default attachment runs on the same hook. "
-    "A policy with a pipeline runs on its pipeline mode, any other policy on every hook."
+    "A policy whose guardrails are all steps of its pipeline runs on that pipeline's mode, "
+    "any other policy on every hook."
 )
 
 # ─────────────────────────────────────────────────────────────────────────────

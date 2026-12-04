@@ -45695,7 +45695,7 @@ export interface components {
         PolicyAttachmentCreateRequest: {
             /**
              * Default
-             * @description Apply this attachment only when no matching non-default attachment runs on the same hook. A policy with a pipeline runs on its pipeline mode, any other policy on every hook.
+             * @description Apply this attachment only when no matching non-default attachment runs on the same hook. A policy whose guardrails are all steps of its pipeline runs on that pipeline's mode, any other policy on every hook.
              * @default false
              */
             default: boolean;
@@ -45757,7 +45757,7 @@ export interface components {
             created_by?: string | null;
             /**
              * Default
-             * @description Apply this attachment only when no matching non-default attachment runs on the same hook. A policy with a pipeline runs on its pipeline mode, any other policy on every hook.
+             * @description Apply this attachment only when no matching non-default attachment runs on the same hook. A policy whose guardrails are all steps of its pipeline runs on that pipeline's mode, any other policy on every hook.
              * @default false
              */
             default: boolean;
