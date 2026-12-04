@@ -808,9 +808,10 @@ class LiteLLM_Proxy_MCP_Handler:
 
     @staticmethod
     def extract_tool_calls_from_chat_response(response: ModelResponse) -> list[object]:
-        """Extract the tool calls of the first choice that made any, since the follow-up turn continues it alone."""
+        """Extract the tool calls of the first choice that made any, since the follow-up turn continues it alone,
+        and none from a choice max_tokens or a content filter cut off, since its last call's arguments stop partway."""
         continued_choice: Final = LiteLLM_Proxy_MCP_Handler._continued_choice(response)
-        if continued_choice is None:
+        if continued_choice is None or continued_choice.finish_reason in ("length", "content_filter"):
             return []
         return [tool_call.model_dump() for tool_call in continued_choice.message.tool_calls or ()]
 
