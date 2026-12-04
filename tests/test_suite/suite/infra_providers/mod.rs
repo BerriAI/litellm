@@ -4,6 +4,7 @@ mod appended_specs;
 mod azure_ai;
 mod azure_ai_doc_intelligence;
 mod bedrock;
+mod bigmodel;
 mod codestral_fim;
 mod cohere;
 mod compat;

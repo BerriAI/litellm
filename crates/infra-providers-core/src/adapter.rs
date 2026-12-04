@@ -803,7 +803,7 @@ impl Upstream {
         let before: BTreeSet<String> = req.present().into_iter().collect();
         let cap = req.output_cap(&self.spec);
         let body = req.into_body();
-        let exposed = Exposure::of(&body);
+        let exposed = Exposure::of(&body, cx.flags.thinking_always_on);
         let mut upstream = UpstreamRequest {
             body,
             headers: HeaderMap::new(),
@@ -816,7 +816,8 @@ impl Upstream {
             tracing::debug!(quirk = hook.id(), rewritten = ?report.rewritten, lossy = ?report.lossy, "compat_quirk_rewrote_request");
         }
         let cost_bound = &self.spec.spec().cost_bound;
-        if let Some(input) = exposed.widened(&Exposure::of(&upstream.body), cost_bound) {
+        let after = Exposure::of(&upstream.body, cx.flags.thinking_always_on);
+        if let Some(input) = exposed.widened(&after, cost_bound) {
             tracing::error!(
                 quirk = hook.id(),
                 input,

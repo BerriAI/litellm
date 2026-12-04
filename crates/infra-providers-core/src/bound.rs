@@ -47,6 +47,8 @@ const STORED: Unboundable = fail("input_uncached", "server_stored_content");
 
 /// The catalog capability (`supports_reasoning`) of a reasoning model.
 const REASONING_CAPABILITY: &str = "reasoning";
+/// The catalog flag of a model whose thinking cannot be switched off: it reasons on every call.
+const THINKING_ALWAYS_ON_CAPABILITY: &str = "thinking_always_on";
 /// Content part types that carry a file or PDF in any of the OpenAI and Anthropic shapes.
 const FILE_PARTS: [&str; 3] = ["file", "document", "input_file"];
 const REASONING_OFF: &str = "none";
@@ -142,7 +144,9 @@ impl SpecCostBound {
         if !cb.output_cap_enforced || unenforced {
             return Err(fail("output_text", "output_cap_not_enforced"));
         }
-        let reasoning = caps.supports.contains(REASONING_CAPABILITY) || reasoning_on(&req.body);
+        let reasoning = caps.supports.contains(REASONING_CAPABILITY)
+            || caps.supports.contains(THINKING_ALWAYS_ON_CAPABILITY)
+            || reasoning_on(&req.body);
         if reasoning && !cb.reasoning_in_cap {
             return Err(REASONING);
         }
@@ -399,8 +403,10 @@ pub(crate) struct Exposure {
 }
 
 impl Exposure {
-    /// Unreadable content counts as files (fail closed).
-    pub(crate) fn of(body: &FrozenBody) -> Exposure {
+    /// Unreadable content counts as files (fail closed). A model whose thinking cannot be switched
+    /// off (`thinking_always_on`) reasons whatever the request says, so a hook that writes the
+    /// switch on adds nothing the bound has not counted.
+    pub(crate) fn of(body: &FrozenBody, thinking_always_on: bool) -> Exposure {
         let choices = match body {
             FrozenBody::Chat(r) => r.n.unwrap_or(1),
             FrozenBody::Completions(r) => r.n.unwrap_or(1).max(r.best_of.unwrap_or(1)),
@@ -414,7 +420,7 @@ impl Exposure {
         };
         Exposure {
             choices,
-            reasoning: reasoning_on(body),
+            reasoning: thinking_always_on || reasoning_on(body),
             server_tool: server_tool(body),
             stored: stored_content(body),
             files: has_files(body).unwrap_or(true),
