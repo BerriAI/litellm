@@ -29741,6 +29741,15 @@
             "comment": "image-to-3D, returns a GLB mesh; priced by the request's resolution field (default 1024); served through the /fal_ai pass-through route"
         }
     },
+    "fal_ai/fal-ai/rife/exr": {
+        "litellm_provider": "fal_ai",
+        "metadata": {
+            "comment": "frame interpolation between OpenEXR frames; fal bills $0.00025 per megapixel of generated frames (source frames are not billed) and reports the megapixel count in the x-fal-billable-units header of the completed queue result; served through the /fal_ai pass-through route"
+        },
+        "mode": "image_generation",
+        "output_cost_per_billable_unit": 0.00025,
+        "source": "https://fal.ai/models/fal-ai/rife/exr"
+    },
     "fal_ai/fal-ai/hunyuan3d-v3/text-to-3d": {
         "litellm_provider": "fal_ai",
         "metadata": {
