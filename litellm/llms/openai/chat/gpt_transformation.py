@@ -247,6 +247,10 @@ def _deployment_headers(litellm_params: Mapping[str, object] | None) -> Mapping[
     return MappingProxyType({**kept, **extra_headers})
 
 
+def _without_authorization(headers: Mapping[str, object] | None) -> Mapping[str, object]:
+    return MappingProxyType({name: value for name, value in (headers or {}).items() if name.lower() != "authorization"})
+
+
 def _discovery_headers(
     bearer_token: str | None, extra_headers: Mapping[str, object] | None = None
 ) -> MappingProxyType[str, str]:
@@ -1074,7 +1078,7 @@ class OpenAIGPTConfig(BaseLLMModelInfo, BaseConfig):
             return self._fetch_model_ids(
                 api_base=resolved_api_base,
                 bearer_token=get_workload_identity_bearer_token(workload_identity_config),
-                extra_headers=extra_headers,
+                extra_headers=_without_authorization(extra_headers),
                 ssl_verify=ssl_verify,
             )
         oauth_token: Final = provider_oauth_token(
