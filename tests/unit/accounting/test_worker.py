@@ -26,6 +26,7 @@ from litellm.caching.redis_cache import RedisCache
 from litellm.proxy.common_utils.customer_usage import CUSTOMER_USAGE_METADATA_KEY, CustomerUsageAttribution
 from litellm.proxy.common_utils.user_api_key_cache import UserApiKeyCache
 from litellm.proxy.db.db_spend_update_writer import DBSpendUpdateWriter
+from litellm.proxy.db.db_transaction_queue.pod_lock_manager import PodLockManager
 from litellm.proxy.utils import PrismaClient, ProxyLogging
 from litellm.repositories.accounting_delivery_repository import (
     AccountingDeliveryRepository,
@@ -738,10 +739,32 @@ class _HeldClaims:
         raise AssertionError("nothing is claimed, so nothing is charged")
 
 
-def _worker(cache: RedisCache | None) -> DBSpendUpdateWriter:
+def _worker(locks: PodLockManager) -> DBSpendUpdateWriter:
     writer: Final = DBSpendUpdateWriter(accounting_clock=lambda: 0.0)
-    writer.pod_lock_manager.redis_cache = cache
+    writer.pod_lock_manager = locks
     return writer
+
+
+class _LosesEverySlot(PodLockManager):
+    async def acquire_lock(self, cronjob_id: str, ttl: int | None = None, allow_reentrant: bool = True) -> bool | None:
+        return False
+
+
+@asynccontextmanager
+async def _fake_redis(*, connected: bool) -> AsyncIterator[RedisCache]:
+    server: Final = FakeServer()
+    server.connected = connected
+    redis: Final = FakeRedis(server=server)
+    sync_redis: Final = FakeSyncRedis(server=server)
+    cache: Final = RedisCache(host="accounting-cap.example", connection_pool=sync_redis.connection_pool)
+    cache_key: Final = cache._get_async_client_cache_key()
+    in_memory_llm_clients_cache.set_cache(key=cache_key, value=redis)
+    try:
+        yield cache
+    finally:
+        in_memory_llm_clients_cache.delete_cache(key=cache_key)
+        await redis.aclose()
+        sync_redis.close()
 
 
 async def _until(ready: Callable[[], bool]) -> None:
@@ -749,11 +772,11 @@ async def _until(ready: Callable[[], bool]) -> None:
         await asyncio.sleep(0.01)
 
 
-@pytest.mark.asyncio
 def _settled(ledger: _HeldClaims, flushes: tuple[asyncio.Task[None], ...], deliverers: int) -> Callable[[], bool]:
     return lambda: ledger.claims == deliverers and sum(f.done() for f in flushes) == 3 - deliverers
 
 
+@pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("limit", "redis_state", "deliverers"),
     [(None, "up", 3), ("2", "up", 2), ("2", "none", 3), ("2", "down", 3)],
@@ -764,20 +787,17 @@ async def test_only_the_configured_number_of_workers_deliver_at_once_and_the_nex
 ) -> None:
     if limit is not None:
         monkeypatch.setenv("LITELLM_ACCOUNTING_DELIVERY_MAX_WORKERS", limit)
-    server: Final = FakeServer()
-    server.connected = redis_state != "down"
-    redis: Final = FakeRedis(server=server)
-    sync_redis: Final = FakeSyncRedis(server=server)
-    cache: Final = RedisCache(host="accounting-cap.example", connection_pool=sync_redis.connection_pool)
-    cache_key: Final = cache._get_async_client_cache_key()
-    in_memory_llm_clients_cache.set_cache(key=cache_key, value=redis)
     logger: Final = ProxyLogging(user_api_key_cache=UserApiKeyCache())
-    try:
+    async with _fake_redis(connected=redis_state != "down") as cache:
         for _ in range(2):
             ledger = _HeldClaims()
             database = _database_over(ledger)
             flushes = tuple(
-                asyncio.create_task(flush_accounting_deliveries(_worker(None if redis_state == "none" else cache), database, logger))
+                asyncio.create_task(
+                    flush_accounting_deliveries(
+                        _worker(PodLockManager(redis_cache=None if redis_state == "none" else cache)), database, logger
+                    )
+                )
                 for _ in range(3)
             )
             await asyncio.wait_for(_until(_settled(ledger, flushes, deliverers)), 5)
@@ -785,7 +805,20 @@ async def test_only_the_configured_number_of_workers_deliver_at_once_and_the_nex
             assert ledger.claims == deliverers, "only workers holding a slot claim deliveries"
             ledger.release.set()
             await asyncio.gather(*flushes)
-    finally:
-        in_memory_llm_clients_cache.delete_cache(key=cache_key)
-        await redis.aclose()
-        sync_redis.close()
+
+
+@pytest.mark.asyncio
+async def test_a_capped_worker_that_loses_every_slot_skips_delivery_even_when_a_slot_frees_before_it_gives_up(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("LITELLM_ACCOUNTING_DELIVERY_MAX_WORKERS", "1")
+    ledger: Final = _HeldClaims()
+    ledger.release.set()
+    async with _fake_redis(connected=True) as cache:
+        await flush_accounting_deliveries(
+            _worker(_LosesEverySlot(redis_cache=cache)),
+            _database_over(ledger),
+            ProxyLogging(user_api_key_cache=UserApiKeyCache()),
+        )
+
+    assert ledger.claims == 0, "a worker without a slot leaves delivery to the slot holders while Redis answers"

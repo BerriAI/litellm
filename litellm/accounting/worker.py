@@ -10,6 +10,8 @@ from typing import (
     cast,  # noqa: TID251  # generated Prisma transaction signatures cannot express the borrowed transaction protocol
 )
 
+from redis.exceptions import RedisError
+
 from litellm._logging import verbose_proxy_logger
 from litellm.accounting.application import AppliedDeliveries, apply_deliveries
 from litellm.accounting.delivery_projection import entity_transactions, project_deliveries
@@ -68,12 +70,12 @@ async def _first_free_slot(locks: "PodLockManager", limit: int) -> str | None:
     return None
 
 
-async def _slots_taken(locks: "PodLockManager", cache: RedisCache) -> bool:
+async def _redis_answers(locks: "PodLockManager", cache: RedisCache) -> bool:
     try:
-        holder: Final = await cache.async_get_cache(locks.get_redis_lock_key(_slot(0)))
-    except RedisCircuitBreakerOpenError:
+        await cache.async_get_cache(locks.get_redis_lock_key(_slot(0)), raise_on_error=True)
+    except (RedisError, RedisCircuitBreakerOpenError):
         return False
-    return holder is not None
+    return True
 
 
 @asynccontextmanager
@@ -85,7 +87,7 @@ async def _delivery_slot(locks: "PodLockManager") -> AsyncGenerator[bool]:
         return
     slot: Final = await _first_free_slot(locks, limit)
     try:
-        yield slot is not None or not await _slots_taken(locks, cache)
+        yield slot is not None or not await _redis_answers(locks, cache)
     finally:
         if slot is not None:
             await locks.release_lock(cronjob_id=slot)
