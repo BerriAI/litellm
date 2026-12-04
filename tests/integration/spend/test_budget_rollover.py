@@ -720,6 +720,12 @@ async def test_users_and_teams_keep_late_charges_unless_a_plain_reset_signed_the
         plain_user: Final = scenario.user()
         credit_user: Final = scenario.user()
         teams: Final = {name: scenario.team() for name in ("plain", "rollover", "list_metadata", "null_metadata")}
+        scenario.cleanups.callback(
+            write_rows,
+            'UPDATE "LiteLLM_TeamTable" SET metadata = %s::jsonb WHERE team_id IN (%s, %s)',
+            (_UNRELATED_METADATA, teams["list_metadata"], teams["null_metadata"]),
+            database_url=proxy.database_url,
+        )
         for user in (plain_user, credit_user):
             write_rows(
                 "UPDATE \"LiteLLM_UserTable\" SET spend = 9, budget_duration = '30d', budget_reset_at = %s, "
