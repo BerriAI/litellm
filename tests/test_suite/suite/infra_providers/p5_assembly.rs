@@ -202,6 +202,7 @@ fn the_family_crates_register_every_native_provider_and_every_compat_spec() {
         litellm_infra_providers_aws::SAGEMAKER_CHAT_ID,
         litellm_infra_providers_aws::SAGEMAKER_NOVA_ID,
         litellm_infra_providers_azure_ai::PROVIDER_ID,
+        litellm_infra_providers_azure_ai::agents::PROVIDER_ID,
     ];
     let compat = specs.iter().map(|spec| spec.spec().id.as_str());
     let expected: BTreeSet<String> = native
@@ -372,6 +373,10 @@ fn every_declared_alias_resolves_to_the_adapter_it_stands_for() {
         ("vllm", "hosted_vllm"),
         ("ai21_chat", "ai21"),
         ("custom_openai", "openai_like"),
+        (
+            litellm_infra_providers_azure_ai::agents::ALIAS,
+            litellm_infra_providers_azure_ai::agents::PROVIDER_ID,
+        ),
     ];
     for (alias, id) in expected {
         let ports = registry.resolve(alias).unwrap();

@@ -32,7 +32,7 @@ use super::p5_services::frozen;
 use super::wire::{FixedClock, Ulids, http, loopback, price};
 
 /// Prices from an inline catalog document.
-struct InlinePrices(CatalogDocument);
+pub(super) struct InlinePrices(CatalogDocument);
 
 impl PriceLookup for InlinePrices {
     fn model(
@@ -47,7 +47,7 @@ impl PriceLookup for InlinePrices {
     }
 }
 
-fn prices(doc: Value) -> InlinePrices {
+pub(super) fn prices(doc: Value) -> InlinePrices {
     InlinePrices(parse_document(doc.to_string().as_bytes()).unwrap())
 }
 

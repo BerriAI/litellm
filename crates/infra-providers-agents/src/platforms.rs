@@ -25,7 +25,7 @@ use litellm_domain::router::UpstreamErrorClass;
 use litellm_domain::usage::UsageSource;
 use litellm_infra_providers_core::agent_chat::{
     Meta, ReportedTokens, TextMessage, TokenReports, bound, chat_response, check_params, one_chunk,
-    text_messages, unexpressible, usage_of,
+    text_messages, unexpressible, usage_of, with_segments,
 };
 use litellm_infra_providers_core::error::ErrorRule;
 use litellm_infra_providers_core::exchange::{malformed, refused};
@@ -129,7 +129,7 @@ impl PlatformAdapter {
                 deps.http,
                 deps.global_policy,
                 Arc::clone(&deps.clock),
-                Vec::<ErrorRule>::new(),
+                Vec::<ErrorRule>::new,
                 code_of,
             ),
             clock: deps.clock,
@@ -213,18 +213,6 @@ impl PlatformAdapter {
         }
         Ok(Outcome::Complete(chat_response(text, &meta), usage))
     }
-}
-
-/// `base` with `segments` appended, each one percent-encoded as one path segment.
-fn with_segments(base: &Url, segments: &[&str]) -> Result<Url, UpstreamError> {
-    let mut url = base.clone();
-    url.set_query(None);
-    url.set_fragment(None);
-    url.path_segments_mut()
-        .map_err(|()| refused(UpstreamErrorClass::BadRequest))?
-        .pop_if_empty()
-        .extend(segments);
-    Ok(url)
 }
 
 /// The upstream model as the platform's id of the assistant, flow or endpoint; an empty one is a
