@@ -5,7 +5,9 @@
 use litellm_domain::router::UpstreamErrorClass;
 use litellm_infra_providers_compat::BUILTIN_SPECS;
 use litellm_infra_providers_compat::spec::SpecProtocol;
-use litellm_ports::provider::{MessagesProvider, ModelFlags, Outcome, ResponsesProvider};
+use litellm_ports::provider::{
+    MessagesProvider, ModelFlags, Outcome, ResponsesProvider, UpstreamError,
+};
 use litellm_protocol::{messages, responses};
 use litellm_test_suite::recording_server::{RecordingServer, Reply};
 use litellm_util::secret::SecretValue;
@@ -109,7 +111,10 @@ async fn messages_disabled_thinking_becomes_adaptive_at_the_lowest_effort_for_an
     assert!(body.get("output_config").is_none());
 }
 
-async fn send_responses(reply: Value) -> Result<(RecordingServer, Value), UpstreamErrorClass> {
+async fn send_responses_as(
+    reply: Value,
+    stream: bool,
+) -> Result<(RecordingServer, Value), UpstreamError> {
     let server = RecordingServer::start().await.unwrap();
     server.queue(Reply::json(200, &reply));
     let target = Target::new(ID, &server.base_url(), "glm-5.3");
@@ -120,14 +125,21 @@ async fn send_responses(reply: Value) -> Result<(RecordingServer, Value), Upstre
         .unwrap();
     let span = tracing::Span::none();
     let request: responses::Request =
-        serde_json::from_value(json!({"model": "client-name", "input": "hi"})).unwrap();
+        serde_json::from_value(json!({"model": "client-name", "input": "hi", "stream": stream}))
+            .unwrap();
     match adapter.responses(call(request, &view, &creds, &span)).await {
         Ok(Outcome::Complete(response, _)) => {
             Ok((server, serde_json::to_value(&response).unwrap()))
         }
         Ok(_) => panic!("expected a complete outcome"),
-        Err(error) => Err(error.class),
+        Err(error) => Err(error),
     }
+}
+
+async fn send_responses(reply: Value) -> Result<(RecordingServer, Value), UpstreamErrorClass> {
+    send_responses_as(reply, false)
+        .await
+        .map_err(|error| error.class)
 }
 
 #[tokio::test]
@@ -162,10 +174,61 @@ async fn a_responses_answer_with_object_content_is_read_with_list_content_and_a_
     assert_eq!(response["usage"]["total_tokens"], 7);
 }
 
+
 #[tokio::test]
-async fn a_responses_answer_that_is_a_business_error_envelope_is_refused_as_unreadable() {
-    let class = send_responses(json!({"success": false, "code": 1261, "msg": "too long"}))
+async fn a_responses_business_error_envelope_in_a_200_is_the_failure_its_code_names_and_never_a_success()
+ {
+    for (code, class, status, provider_code) in [
+        (
+            json!(1261),
+            UpstreamErrorClass::ContextWindow,
+            400,
+            "1261",
+        ),
+        (
+            json!("1301"),
+            UpstreamErrorClass::ContentPolicy,
+            400,
+            "1301",
+        ),
+        (json!(1001), UpstreamErrorClass::Auth, 401, "1001"),
+        (json!(1305), UpstreamErrorClass::RateLimited, 429, "1305"),
+        (json!(503), UpstreamErrorClass::Server, 503, "503"),
+        (json!(9999), UpstreamErrorClass::Server, 500, "9999"),
+    ] {
+        let error = send_responses_as(
+            json!({"success": false, "code": code, "msg": "no"}),
+            false,
+        )
         .await
         .unwrap_err();
-    assert_eq!(class, UpstreamErrorClass::Server);
+        assert_eq!(
+            (error.class, error.status, error.provider_code.as_deref(), error.sent),
+            (class, Some(status), Some(provider_code), true),
+            "{code}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_streamed_responses_request_answered_with_a_business_error_json_is_that_failure() {
+    let error = send_responses_as(
+        json!({"success": false, "code": 1305, "msg": "slow down"}),
+        true,
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(error.class, UpstreamErrorClass::RateLimited);
+}
+
+#[tokio::test]
+async fn a_streamed_responses_request_answered_with_any_other_json_is_refused_not_read_as_events() {
+    let error = send_responses_as(
+        json!({"id": "resp_1", "model": "glm-5.3", "status": "completed", "output": []}),
+        true,
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(error.class, UpstreamErrorClass::Server);
+    assert!(error.sent);
 }
