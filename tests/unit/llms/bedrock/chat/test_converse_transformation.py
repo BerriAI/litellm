@@ -1581,30 +1581,49 @@ def test_amazon_ergo_converse_never_forwards_sampling_params_or_stop(local_model
     assert inference_params == {"maxTokens": 2048}
 
 
-def test_reasoning_effort_block_follows_the_price_map_flag(local_model_cost_map: None) -> None:
+def test_amazon_ergo_inference_profile_arn_reads_the_profile_row(local_model_cost_map: None) -> None:
+    """A system inference profile ARN names its profile id after the last ``/``, so Ergo called by ARN gets its
+    row's effort block and loses ``stop`` and ``temperature`` like the bare id does."""
+    config: Final = AmazonConverseConfig()
+    model: Final = "bedrock/converse/arn:aws:bedrock:us-east-1:123456789012:inference-profile/us.amazon.ergo-1.0"
+
+    optional_params: Final = config.map_openai_params(
+        non_default_params={"reasoning_effort": "high", "temperature": 0.2, "stop": ["END"], "max_tokens": 2048},
+        optional_params={},
+        model=model,
+        drop_params=True,
+    )
+    inference_params, additional_request_params, _, _ = config._prepare_request_params(optional_params, model)
+    assert inference_params == {"maxTokens": 2048}
+    assert additional_request_params == {"reasoning": {"effort": "high"}}
+
+
+@pytest.mark.parametrize(("flagged", "request_field"), [(True, "reasoning"), (False, "thinking")])
+def test_reasoning_effort_block_follows_the_price_map_flag(
+    flagged: bool, request_field: str, local_model_cost_map: None
+) -> None:
     """The flag alone decides the shape: a model the code never names takes the block once its row declares it,
     and loses it again when the row does not."""
     model: Final = "global.example.reasoner-v1"
     config: Final = AmazonConverseConfig()
-    for flagged, expected in ((True, {"reasoning": {"effort": "high"}}), (False, {})):
-        litellm.register_model(
-            {
-                model: {
-                    "litellm_provider": "bedrock_converse",
-                    "mode": "chat",
-                    "supports_reasoning": True,
-                    "supports_bedrock_converse_reasoning_effort_block": flagged,
-                }
+    litellm.register_model(
+        {
+            model: {
+                "litellm_provider": "bedrock_converse",
+                "mode": "chat",
+                "supports_reasoning": True,
+                "supports_bedrock_converse_reasoning_effort_block": flagged,
             }
-        )
-        optional_params = config.map_openai_params(
-            non_default_params={"reasoning_effort": "high"},
-            optional_params={},
-            model=model,
-            drop_params=False,
-        )
-        _, additional_request_params, _, _ = config._prepare_request_params(optional_params, model)
-        assert {k: v for k, v in additional_request_params.items() if k == "reasoning"} == expected
+        }
+    )
+    optional_params: Final = config.map_openai_params(
+        non_default_params={"reasoning_effort": "high"},
+        optional_params={},
+        model=model,
+        drop_params=False,
+    )
+    _, additional_request_params, _, _ = config._prepare_request_params(optional_params, model)
+    assert set(additional_request_params) == {request_field}
 
 
 @pytest.mark.parametrize(
