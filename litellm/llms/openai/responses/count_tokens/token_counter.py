@@ -33,6 +33,7 @@ from litellm.llms.openai.workload_identity import (
     resolve_openai_workload_identity_config,
 )
 from litellm.types.utils import CountContextManagement, LlmProviders, TokenCountMessagesFormat, TokenCountResponse
+from litellm.utils import responses_input_without_foreign_thought_signatures
 
 # Global handler instance - reuse across all token counting requests
 openai_count_tokens_handler: Final = OpenAICountTokensHandler()
@@ -93,7 +94,11 @@ class OpenAITokenCounter(BaseTokenCounter):
                 )
                 fallback_instructions: Final = OpenAITokenCounter._system_instructions(system)
                 return OpenAICountTokensConfig.count_request_parts(
-                    input_items, instructions if instructions is not None else fallback_instructions, tools
+                    responses_input_without_foreign_thought_signatures(
+                        input_items, model_to_use, LlmProviders.OPENAI.value
+                    ),
+                    instructions if instructions is not None else fallback_instructions,
+                    tools,
                 )
             case _:
                 assert_never(messages_format)

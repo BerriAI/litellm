@@ -21,6 +21,7 @@ from pydantic import TypeAdapter
 from typing_extensions import ReadOnly, Required, assert_never
 
 import litellm
+from litellm._logging import verbose_logger
 from litellm._uuid import uuid
 from litellm.constants import DEFAULT_CHAT_COMPLETION_PARAM_VALUES, RESPONSE_FORMAT_TOOL_NAME
 from litellm.exceptions import UnsupportedParamsError
@@ -69,6 +70,10 @@ from litellm.llms.vertex_ai.batches.transformation import (
 from litellm.llms.vertex_ai.common_utils import (
     convert_vertex_datetime_to_openai_datetime,
     get_vertex_ai_fine_tuned_endpoint_id,
+)
+from litellm.llms.vertex_ai.files.batch_json_schema_branches import (
+    UnloadableJsonSchema,
+    json_schema_with_branch_keys_aligned,
 )
 from litellm.llms.vertex_ai.gemini.transformation import (
     openai_messages_may_need_sync_media_fetch,
@@ -1153,6 +1158,15 @@ def _bigquery_loadable_schema_tree(schema_json: str, drop_params: bool, inlines_
     return _walked_schema(inlined_json, partial(_bigquery_loadable_schema_object, drop_params=drop_params))
 
 
+def _with_branch_keys_aligned(loadable: Mapping[str, object]) -> Mapping[str, object]:
+    match json_schema_with_branch_keys_aligned(loadable):
+        case UnloadableJsonSchema(reason=reason):
+            verbose_logger.debug("Vertex AI batch: sending json_schema as is, so its row fails: %s", reason)
+            return loadable
+        case aligned:
+            return aligned
+
+
 def _loadable_json_schema(schema_json: str, drop_params: bool, column_path: _ColumnPath) -> _LoadableJsonSchema:
     schema_objects: Final = _schema_objects(_DECODED_JSON.validate_python(json.loads(schema_json)))
     literals: Final = itertools.chain.from_iterable(map(_literal_values, schema_objects))
@@ -1160,7 +1174,7 @@ def _loadable_json_schema(schema_json: str, drop_params: bool, column_path: _Col
         itertools.chain.from_iterable(_bigquery_refused_keys(literal).unnamable for literal in literals)
     )
     inlines_refs: Final = any(not _JSON_SCHEMA_INLINING_KEYS.isdisjoint(node) for node in schema_objects)
-    loadable: Final = _bigquery_loadable_schema_tree(schema_json, drop_params, inlines_refs)
+    loadable: Final = _with_branch_keys_aligned(_bigquery_loadable_schema_tree(schema_json, drop_params, inlines_refs))
     columns: Final = _column_keys(loadable, column_path)
     refused: Final = _refused_keys(columns)
     unnamable: Final = refused.unnamable | literal_keys
@@ -1293,7 +1307,10 @@ def _bigquery_loadable_gemini_line(
     row's `generationConfig` also gains a null for every key another row sets, and `response_json_schema` is a
     `google.protobuf.Value` whose null counts as set and fails the row, so a row with a schema uses the field's
     other proto JSON spelling. The schema's `$defs` are inlined first and its `$` annotations, and keys next to a
-    `$ref` that do not carry over to its target, are dropped under drop_params.
+    `$ref` that do not carry over to its target, are dropped under drop_params. BigQuery also merges the keys of every
+    schema in one `anyOf` (or `oneOf`, `allOf`, `prefixItems`), so a schema missing a key a sibling sets gets an empty
+    title, description, readOnly, or nullable, or a copy of a key that does not apply to its type, and otherwise the
+    schema goes as is, so only its row fails.
     """
     json_schema: Final = _response_json_schema(vertex_request_body)
     loadable: Final = (

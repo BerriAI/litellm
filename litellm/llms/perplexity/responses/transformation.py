@@ -23,7 +23,7 @@ from litellm.types.utils import LlmProviders
 
 
 class PerplexityResponsesConfig(OpenAIResponsesAPIConfig):
-    def get_supported_openai_params(self, model: str) -> list:
+    def get_supported_openai_params(self, model: str) -> list[str]:
         """Ref: https://docs.perplexity.ai/api-reference/responses-post"""
         return [
             "max_output_tokens",
@@ -31,6 +31,8 @@ class PerplexityResponsesConfig(OpenAIResponsesAPIConfig):
             "temperature",
             "top_p",
             "tools",
+            "tool_choice",
+            "parallel_tool_calls",
             "reasoning",
             "instructions",
             "models",
@@ -39,6 +41,9 @@ class PerplexityResponsesConfig(OpenAIResponsesAPIConfig):
     @property
     def custom_llm_provider(self) -> LlmProviders:
         return LlmProviders.PERPLEXITY
+
+    def starts_background_runs(self, model: str, api_base: str | None) -> bool:
+        return True
 
     def validate_environment(self, headers: dict, model: str, litellm_params: GenericLiteLLMParams | None) -> dict:
         litellm_params = litellm_params or GenericLiteLLMParams()
