@@ -35,6 +35,7 @@ use litellm_infra_providers_azure_ai::{PROVIDER_ID as AZURE_AI_ID, ad_scope};
 use litellm_infra_providers_compat::adapter::{CompatDeps, UnregisteredQuirk};
 use litellm_infra_providers_compat::appended::AppendedSpecs;
 use litellm_infra_providers_compat::validate::SpecSet;
+use litellm_infra_providers_google::agent_engine;
 use litellm_infra_providers_google::vertex::{self, VertexAdapter};
 use litellm_infra_providers_google::{GoogleDeps, GoogleNativeDeps};
 use litellm_infra_providers_media::riva::RivaDeps;
@@ -786,8 +787,9 @@ impl TokenSource for DatabricksSource {
     }
 }
 
-/// Vertex AI: a stored service account is exchanged for an access token. An account without a
-/// key file means the host's application default credentials, for a gateway-wide deployment only.
+/// Vertex AI and its Agent Engine: a stored service account is exchanged for an access token. An
+/// account without a key file means the host's application default credentials, for a gateway-wide
+/// deployment only.
 struct GcpSource {
     store: Arc<StoredCredentials>,
     registry: Arc<ProviderRegistry>,
@@ -801,7 +803,7 @@ impl TokenSource for GcpSource {
         d: &'a DeploymentRow,
     ) -> BoxFuture<'a, Result<ResolvedCredentials, TokenSourceError>> {
         Box::pin(async move {
-            if d.provider != vertex::PROVIDER_ID {
+            if ![vertex::PROVIDER_ID, agent_engine::PROVIDER_ID].contains(&d.provider.as_str()) {
                 return Err(refused(row));
             }
             let CredentialPayload::GcpServiceAccount(account) =
@@ -830,7 +832,7 @@ impl GcpSource {
         let host = (d.owner_org.is_none())
             .then(|| {
                 self.registry
-                    .get(&ProviderId(vertex::PROVIDER_ID.to_owned()))
+                    .get(&ProviderId(d.provider.clone()))
                     .and_then(|ports| ports.provider().host_credentials(d))
             })
             .flatten();

@@ -194,6 +194,7 @@ fn the_family_crates_register_every_native_provider_and_every_compat_spec() {
         litellm_infra_providers_openai::PG_VECTOR_ID,
         litellm_infra_providers_google::gemini::PROVIDER_ID,
         litellm_infra_providers_google::vertex::PROVIDER_ID,
+        litellm_infra_providers_google::agent_engine::PROVIDER_ID,
         litellm_infra_providers_aws::PROVIDER_ID,
         litellm_infra_providers_aws::POLLY_ID,
         litellm_infra_providers_aws::DECIDER_ID,
@@ -376,6 +377,10 @@ fn every_declared_alias_resolves_to_the_adapter_it_stands_for() {
         (
             litellm_infra_providers_azure_ai::agents::ALIAS,
             litellm_infra_providers_azure_ai::agents::PROVIDER_ID,
+        ),
+        (
+            litellm_infra_providers_google::agent_engine::ALIAS,
+            litellm_infra_providers_google::agent_engine::PROVIDER_ID,
         ),
     ];
     for (alias, id) in expected {
