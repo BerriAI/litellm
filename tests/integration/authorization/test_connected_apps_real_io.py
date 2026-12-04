@@ -201,7 +201,9 @@ async def test_connected_agent_scopes_survive_nullable_grant_arrays(
                    INSERT INTO "LiteLLM_UserTable" (user_id, teams, object_permission_id)
                    VALUES ('u', ARRAY['t'], 'user');
                    INSERT INTO "LiteLLM_TeamTable" (team_id, members_with_roles, object_permission_id, updated_at)
-                   VALUES ('t', '[{"user_id":"u","role":"user"}]', 'team', now());"""
+                   VALUES ('t', '[{"user_id":"u","role":"user"}]', 'team', now()),
+                          ('unrestricted', '[{"user_id":"u","role":"user"}]', NULL, now());
+                   UPDATE "LiteLLM_AgentsTable" SET identity_managed = true WHERE agent_id = 'user-only';"""
             )
         with monkeypatch.context() as db_env:
             db_env.setenv("DATABASE_URL", dsn)
@@ -217,6 +219,13 @@ async def test_connected_agent_scopes_survive_nullable_grant_arrays(
             with psycopg.connect(dsn) as conn:
                 conn.execute("""UPDATE "LiteLLM_AgentsTable" SET enabled = false WHERE agent_id = 'shared'""")
             assert await connected_agents(auth) == ()
+            unrestricted = UserAPIKeyAuth(user_id="u", team_id="unrestricted", is_delegated=True)
+            monkeypatch.setattr(proxy_server, "general_settings", {})
+            assert tuple(agent.agent_id for agent in await connected_agents(unrestricted)) == ("team-only",)
+            assert tuple(agent.agent_id for agent in await connected_agents(unrestricted, "team-only")) == ("team-only",)
+            assert await connected_agents(unrestricted, "user-only") == ()
+            monkeypatch.setattr(proxy_server, "general_settings", {"agent_access_default_deny": True})
+            assert await connected_agents(unrestricted) == ()
         finally:
             await db.aclose()
 

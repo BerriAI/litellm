@@ -3126,12 +3126,10 @@ async def run_centralized_common_checks(
 
     user_object: LiteLLM_UserTable | None = user_result if isinstance(user_result, LiteLLM_UserTable) else None
     delegated_model_path: Final = (
-        delegated
-        and (route if route.startswith("/v1/") else f"/v1{route}") in _DELEGATED_MODEL_PATHS
+        delegated and (route if route.startswith("/v1/") else f"/v1{route}") in _DELEGATED_MODEL_PATHS
     )
     delegated_membership_loaded: Final = (
-        delegated and team_object is not None
-        and user_api_key_auth_obj.user_id is not None
+        delegated and team_object is not None and user_api_key_auth_obj.user_id is not None
     )
     delegated_membership: Final = (
         await get_team_membership(
@@ -3152,9 +3150,7 @@ async def run_centralized_common_checks(
         )
     if delegated and team_object is not None:
         try:
-            grants: Final = team_grants(
-                team_object, delegated_membership, user_api_key_auth_obj.user_id, strict=strict
-            )
+            grants: Final = team_grants(team_object, delegated_membership, user_api_key_auth_obj.user_id, strict=strict)
         except ValueError as exc:
             raise HTTPException(status_code=503, detail="Invalid delegated team policy") from exc
         metadata: Final = grants.get("team_metadata")
@@ -3484,7 +3480,9 @@ async def _load_principal_permissions(
         raise
     if user is None or user.object_permission_id is None:
         return user, access_groups
-    permission: Final = await get_object_permission(user.object_permission_id, prisma_client, cache, check_db_only=strict)
+    permission: Final = await get_object_permission(
+        user.object_permission_id, prisma_client, cache, check_db_only=strict
+    )
     return user.model_copy(update={"object_permission": permission}), access_groups
 
 

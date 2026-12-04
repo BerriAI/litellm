@@ -2231,11 +2231,7 @@ class MCPRequestHandler:
                 allowed_mcp_servers,
                 user_api_key_auth,
                 has_lower_level_mcp_restrictions,
-                keyless_source=keyless_source
-                or bool(
-                    user_api_key_auth
-                    and user_api_key_auth.mcp_explicit_grants_only
-                ),
+                keyless_source=keyless_source or bool(user_api_key_auth and user_api_key_auth.mcp_explicit_grants_only),
             )
 
             declares_key_mcp_scope: Final = getattr(key_object_permission, "mcp_servers", None) is not None

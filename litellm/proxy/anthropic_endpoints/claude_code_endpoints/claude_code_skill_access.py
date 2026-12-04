@@ -128,7 +128,7 @@ async def _team_group_skills(
     if team is None:
         return frozenset()
     assigned: Final = (
-        await AccessGroupRepository(prisma_client, use_writer=check_db_only).find_ids_assigned_to_team(team.team_id)
+        await AccessGroupRepository(prisma_client).find_ids_assigned_to_team(team.team_id)
         if include_assigned and prisma_client is not None
         else ()
     )

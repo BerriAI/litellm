@@ -186,7 +186,7 @@ class AgentRequestHandler:
             key_access: Final = await key_lookup(user_api_key_auth, strict=strict)
             team_access: Final = await team_lookup(user_api_key_auth, strict=strict)
         except Exception as e:
-            if strict:
+            if strict or (user_api_key_auth is not None and user_api_key_auth.is_delegated):
                 raise HTTPException(503, "Agent invocation policy is unavailable") from e
             verbose_logger.warning("Failed to get allowed agents: %s", e)
             return UnrestrictedAgentAccess()
@@ -389,7 +389,7 @@ class AgentRequestHandler:
 
             return RestrictedAgentAccess(frozenset(direct_agents + access_group_agents + unified_agents))
         except Exception as e:
-            if strict:
+            if strict or user_api_key_auth.is_delegated:
                 raise HTTPException(503, "Agent invocation policy is unavailable") from e
             verbose_logger.warning("Failed to get allowed agents for key: %s", e)
             return UnrestrictedAgentAccess()
@@ -625,8 +625,9 @@ class AgentRequestHandler:
                 user_api_key_cache,
             )
 
+            delegated: Final = user_api_key_auth.is_delegated
             if not prisma_client:
-                return RestrictedAgentAccess(frozenset()) if strict else UnrestrictedAgentAccess()
+                return RestrictedAgentAccess(frozenset()) if strict or delegated else UnrestrictedAgentAccess()
 
             # Fetch the team object once for both permission sources
             team_obj: Final = await get_team_object(
@@ -639,13 +640,12 @@ class AgentRequestHandler:
             )
 
             if team_obj is None:
-                return RestrictedAgentAccess(frozenset()) if strict else UnrestrictedAgentAccess()
+                return RestrictedAgentAccess(frozenset()) if strict or delegated else UnrestrictedAgentAccess()
 
-            delegated: Final = user_api_key_auth.is_delegated
+            if delegated and team_obj.object_permission_id is not None and team_obj.object_permission is None:
+                raise HTTPException(503, "Agent invocation policy is unavailable")
             assigned_group_ids: Final = (
-                await AccessGroupRepository(prisma_client, use_writer=strict).find_ids_assigned_to_team(
-                    team_obj.team_id
-                )
+                await AccessGroupRepository(prisma_client).find_ids_assigned_to_team(team_obj.team_id)
                 if delegated
                 else ()
             )
@@ -653,7 +653,7 @@ class AgentRequestHandler:
                 team_obj, strict=strict, assigned_group_ids=assigned_group_ids, delegated=delegated
             )
         except Exception as e:
-            if strict:
+            if strict or user_api_key_auth.is_delegated:
                 raise HTTPException(503, "Agent invocation policy is unavailable") from e
             # litellm-dashboard is the default UI team and will never have agents;
             # skip noisy warnings for it.

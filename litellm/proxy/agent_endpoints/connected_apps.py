@@ -54,33 +54,34 @@ async def validate_connected_send(request: Request) -> ConnectedSend:
         raise ConnectedAdmissionError("invalid_request", 400) from exc
 
 
-async def connected_agents(
-    auth: UserAPIKeyAuth, agent_id: str | None = None
-) -> tuple[AgentResponse, ...]:
+async def connected_agents(auth: UserAPIKeyAuth, agent_id: str | None = None) -> tuple[AgentResponse, ...]:
     from litellm.proxy.proxy_server import prisma_client
 
     try:
-        auth.apply_object_permission(await MCPRequestHandler.key_object_permission_hydrated(auth))
-        access: Final = (
-            await AgentRequestHandler.resolve_key_team_agent_access(auth)
-            if agent_id is None
-            else await AgentRequestHandler.resolve_agent_access(auth)
-        )
-        ids: Final[frozenset[str]] = access.agent_ids if isinstance(access, RestrictedAgentAccess) else frozenset()
-        selected: Final = sorted(ids if agent_id is None else ids.intersection((agent_id,)))
-        rows: Final = (
-            await find_many_in(
-                AgentsRepository(prisma_client).table,
-                "agent_id",
-                selected,
-                where={"enabled": True, "identity_managed": False},
+        permission: Final = await MCPRequestHandler.key_object_permission_hydrated(auth)
+        if auth.object_permission_id is not None and permission is None:
+            raise ConnectedAdmissionError("gateway_policy_unavailable", 503)
+        auth.apply_object_permission(permission)
+        access: Final = await AgentRequestHandler.resolve_agent_access(auth)
+        table: Final = AgentsRepository(prisma_client).table
+        if isinstance(access, RestrictedAgentAccess):
+            selected: Final = sorted(
+                access.agent_ids if agent_id is None else access.agent_ids.intersection((agent_id,))
             )
-            if selected
-            else ()
-        )
+            rows = (
+                await find_many_in(table, "agent_id", selected, where={"enabled": True, "identity_managed": False})
+                if selected
+                else ()
+            )
+        elif agent_id is None:
+            rows = await table.find_many(where={"enabled": True, "identity_managed": False})
+        else:
+            rows = await table.find_many(where={"enabled": True, "identity_managed": False, "agent_id": agent_id})
         agents: Final = tuple(
             AgentResponse.model_validate(row.model_dump()) for row in sorted(rows, key=lambda row: row.agent_id)
         )
+    except ConnectedAdmissionError:
+        raise
     except Exception as exc:
         raise ConnectedAdmissionError("gateway_policy_unavailable", 503) from exc
     return agents

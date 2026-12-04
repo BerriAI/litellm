@@ -128,7 +128,9 @@ The grant can read its own identity. No other credential management routes accep
 * Model listing uses the existing `/v1/models` list envelope without team selection or management expansion.
   Chat, Responses, and foreground Responses compact use the existing request and response schemas, including
   model and input/messages, normal user-controlled model options, model tool schemas, and supported foreground
-  streaming. Authorize the actual model or fallback and apply the pinned limits. Reject provider routing/auth
+  streaming. Authorize the selected model and apply the pinned limits. Retries and cross-model fallbacks
+  are disabled because ordinary routing does not carry the selected user/team authorization and budget
+  attribution for each candidate. Reject provider routing/auth
   and identity overrides, `store=true`, background mode, stored response operations, and caller-selected
   previous-response/conversation IDs. Code interpreter tools require an auto container; existing container IDs
   are not supported. Use explicit input and request `store=false` where supported.
@@ -148,6 +150,9 @@ The grant can read its own identity. No other credential management routes accep
   omits all other native fields, including identity, execution mode, enabled state, JWT configuration,
   backend URLs, raw card parameters, routing and header settings, permissions, quotas, spend, keys, health,
   search scores and audit fields. It accepts no query options and runs no health probes or ranking.
+  List, card and send use the normal agent access decision for the selected user/team, including configured
+  default-deny. Only enabled, database-backed unmanaged agents are supported. Managed-agent access needs
+  an explicit managed identity authorization context; configuration-only agents have no persisted target.
 * Both card aliases return the same `A2AAgentCard` projection. It retains the name, description, version,
   input/output modes and skills, pins A2A 0.3 JSON-RPC, and rewrites `url` to the Gateway send endpoint. It
   omits provider identity, icon/documentation URLs, additional interfaces, security and signatures, extended

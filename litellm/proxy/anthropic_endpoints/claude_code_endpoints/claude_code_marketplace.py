@@ -387,9 +387,7 @@ async def get_marketplace(request: Request, key: str | None = None):
         prisma_client: Final = await get_prisma_client()
         caller: Final = await _marketplace_caller(request, key)
         visibility: Final[SkillVisibility] = await resolve_skill_visibility(caller)
-        plugins: Final = await _visible_plugin_rows(
-            ClaudeCodePluginRepository(prisma_client), visibility
-        )
+        plugins: Final = await _visible_plugin_rows(ClaudeCodePluginRepository(prisma_client), visibility)
 
         plugin_list: Final[list[_MarketplaceEntry]] = []
         for plugin in plugins:

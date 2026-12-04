@@ -1323,7 +1323,9 @@ if MCP_AVAILABLE:
             **({"mcp_server_auth_headers": mcp_server_auth_headers} if mcp_server_auth_headers else {}),
             "raw_headers": raw_headers_from_request,
         }
-        execution_data: Final = MappingProxyType({**typed_data, **request_auth, **request_headers})
+        execution_data: Final[Mapping[str, object]] = MappingProxyType(
+            {**typed_data, **request_auth, **request_headers}
+        )
         _stamp_mcp_tool_metadata(logging_obj, canonical_server_id, tool_name)
         user_oauth_extra_headers: Final = (
             await _get_user_oauth_extra_headers(target_server, user_api_key_dict) if target_server is not None else None
@@ -1357,7 +1359,9 @@ if MCP_AVAILABLE:
                 start_time=tool_start_time,
                 user_api_key_auth=user_api_key_dict
                 if decision is not None
-                else TypeAdapter(UserAPIKeyAuth | None).validate_python(execution_data.get("user_api_key_auth")),
+                else TypeAdapter[UserAPIKeyAuth | None](UserAPIKeyAuth | None).validate_python(
+                    execution_data.get("user_api_key_auth")
+                ),
                 mcp_auth_header=TypeAdapter(str | None).validate_python(execution_data.get("mcp_auth_header")),
                 mcp_server_auth_headers=TypeAdapter(dict[str, dict[str, str]] | None).validate_python(
                     execution_data.get("mcp_server_auth_headers")

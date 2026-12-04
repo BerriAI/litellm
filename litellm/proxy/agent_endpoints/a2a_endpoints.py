@@ -908,9 +908,7 @@ async def invoke_agent_a2a(
 
         # Find the agent
         agent: Final = (
-            await connected_agent(user_api_key_dict, agent_id)
-            if decision is not None
-            else await _get_agent(agent_id)
+            await connected_agent(user_api_key_dict, agent_id) if decision is not None else await _get_agent(agent_id)
         )
         if agent is None:
             await _log_agent_rejection(
