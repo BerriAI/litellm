@@ -70,7 +70,10 @@ fn every_catalog_model_gets_the_protocol_its_supported_endpoint_names() {
 
 #[test]
 fn a_model_the_catalog_does_not_list_takes_the_chat_protocol() {
-    assert_eq!(spec().endpoints_for("an-unlisted-model"), only(Protocol::Chat));
+    assert_eq!(
+        spec().endpoints_for("an-unlisted-model"),
+        only(Protocol::Chat)
+    );
 }
 
 #[tokio::test]
@@ -92,7 +95,10 @@ async fn a_generate_content_model_is_refused_before_anything_is_sent() {
         .chat(call(request, &view, &creds, &span))
         .await
         .unwrap_err();
-    assert_eq!((error.class, error.sent), (UpstreamErrorClass::BadRequest, false));
+    assert_eq!(
+        (error.class, error.sent),
+        (UpstreamErrorClass::BadRequest, false)
+    );
     assert!(server.requests().is_empty());
 }
 
@@ -205,6 +211,9 @@ async fn a_chat_model_asked_for_messages_is_refused_before_anything_is_sent() {
         .messages(call(request, &view, &creds, &span))
         .await
         .unwrap_err();
-    assert_eq!((error.class, error.sent), (UpstreamErrorClass::BadRequest, false));
+    assert_eq!(
+        (error.class, error.sent),
+        (UpstreamErrorClass::BadRequest, false)
+    );
     assert!(server.requests().is_empty());
 }
