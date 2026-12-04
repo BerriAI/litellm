@@ -1480,3 +1480,16 @@ google_pse、duckduckgo、gdc、pg_vector 与 snowflake 的 `/messages` 来自�
 |---|---|---|
 | 未实现：mongodb、opensearch、valkey | 各自凭证 | DESIGN-GAP：参考实现是对既有集合或索引的检索，网关先做查询嵌入；`VectorStoresProvider` 无查询嵌入接缝，也无登记既有索引的办法 |
 | 未实现：anthropic_text | Anthropic 密钥 | 参考基线价格表无 claude-2 与 claude-instant-1 文本模型价格，无价则准入拒绝 |
+
+## 107. agent 平台 chat provider（2026-12-04，用户裁定 28，Python 参考，未录制）
+
+langgraph、langflow、databricks_agent 与 agentcore 的线格式来自参考基线 `a713ed6bab`，用例只用 `RecordingServer` 与 bedrock `Fake` 桩，没有厂商页或实机核对。需要实机核对的点：langgraph `runs/wait` 的应答是否总带 `messages` 或 `values.messages`，以及 `user` 改写为 `human` 是否被所有图接受；langflow 的 `outputs[0].outputs[0].results.message.text` 是否覆盖非 chat 输出的 flow（现按 malformed 拒绝）；databricks ResponsesAgent 的 `usage` 是否稳定出现（未出现按一次请求计费），`/serving-endpoints/responses` 统一入口与 Apps 主机的 OAuth token（现在 Apps 主机不在凭证的工作区内时拒绝）；agentcore 运行时 JSON 与 SSE 应答的真实形状、`metadata.usage` 的字段名，以及 Bearer JWT 是否被所有运行时接受。四个 provider 的价格目录都没有条目，部署必须由运营方写入 `input_cost_per_request`（databricks_agent 与 agentcore 另需 token 价格），否则准入拒绝（`price_required`）。
+
+| 用例 | 变量 | 说明 |
+|---|---|---|
+| langgraph chat | LangGraph Platform 部署 URL 与密钥、assistant id | `runs/wait` 应答、角色改写、按次计费 |
+| langflow chat | Langflow 实例 URL 与 `x-api-key`、flow id | flow 运行应答、最后一条 user 消息作输入 |
+| databricks_agent chat | 工作区 URL、PAT 或 `databricks_oauth`、端点名 | 三种选址、`usage` 有无两种计费 |
+| agentcore chat | AgentCore 运行时 ARN、AWS 凭证或 Bearer JWT | SigV4 服务 `bedrock-agentcore`、会话头、JSON 与 SSE 应答 |
+| 未实现：azure_ai/agents | Azure AI Foundry 项目与服务主体 | 裁定 28 要求实现，本批未完成；令牌 scope 为 `https://ai.azure.com/.default` |
+| 未实现：vertex_ai/agent_engine | GCP 服务账号与 reasoning engine id | 裁定 28 要求实现，本批未完成 |
