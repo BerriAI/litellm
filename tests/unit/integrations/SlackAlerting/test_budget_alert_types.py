@@ -1,3 +1,5 @@
+from typing import Final
+
 import pytest
 
 from litellm.integrations.SlackAlerting.budget_alert_types import (
@@ -69,8 +71,8 @@ class TestSoftBudgetAlert:
         ],
     )
     def test_get_id_keeps_team_apart_from_same_named_entity(self, team_id: str, colliding: CallInfo) -> None:
-        alert = SoftBudgetAlert()
-        team = CallInfo(spend=1.0, team_id=team_id, event_group=Litellm_EntityType.TEAM)
+        alert: Final = SoftBudgetAlert()
+        team: Final = CallInfo(spend=1.0, team_id=team_id, event_group=Litellm_EntityType.TEAM)
 
         assert alert.get_id(team) != alert.get_id(colliding)
 
