@@ -1,0 +1,22 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT extract(epoch FROM now() - state_changed_at)::float8 AS \"age!\"\n             FROM async_jobs WHERE job_id = $1",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "age!",
+        "type_info": "Float8"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Text"
+      ]
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "6d80c4ce3a4041df92beeeff26f6bcb2940953e641d5909227d377bd51abdc14"
+}

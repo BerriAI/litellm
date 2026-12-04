@@ -1,0 +1,14 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE async_jobs j\n                SET state_changed_at = timestamptz 'epoch'\n                    + ($1::bigint + o.slot * 60000000 + 30000000) * interval '1 microsecond'\n               FROM (SELECT job_id,\n                            CASE WHEN row_number() OVER (ORDER BY job_id) <= 3 THEN 0::bigint\n                                 WHEN row_number() OVER (ORDER BY job_id) <= 5 THEN 1::bigint\n                                 ELSE 2::bigint END AS slot\n                       FROM async_jobs) o\n              WHERE o.job_id = j.job_id",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Int8"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "17ea29e9e70e3a1bed6a276f67baa4511d15355fb4f133e3991acac54ac8aeed"
+}

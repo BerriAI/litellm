@@ -1,0 +1,14 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE managed_resources SET deleted_at = now() - interval '16 minutes' WHERE id = $1",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Text"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "59fa6a2791306b5e6843364a4f33597f6fd5355d9a0d13f4c1d246d2e099a949"
+}

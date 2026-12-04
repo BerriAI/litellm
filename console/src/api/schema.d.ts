@@ -10399,6 +10399,8 @@ export interface components {
         };
         SearchToolCreateBody: {
             credential_id?: string | null;
+            /** @description Names of tools of the same owner tried in order after a failure proven unbilled. */
+            fallbacks?: string[];
             info?: Record<string, never>;
             name: string;
             owner_org_id?: string | null;
@@ -10414,6 +10416,8 @@ export interface components {
         };
         SearchToolPutBody: {
             credential_id?: string | null;
+            /** @description The whole fallback list; left out, the tool has none. */
+            fallbacks?: string[];
             info?: Record<string, never>;
             params?: Record<string, never>;
             provider: string;
@@ -10422,6 +10426,7 @@ export interface components {
         SearchToolView: {
             created_at: string;
             credential_id?: string | null;
+            fallbacks: string[];
             id: string;
             info: Record<string, never>;
             name: string;
