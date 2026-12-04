@@ -9,11 +9,12 @@ use std::sync::Arc;
 
 use litellm_domain::credential::CredentialPayload;
 use litellm_domain::ids::{AgentId, CredentialId, McpServerId, ServiceAccountId, UserId};
+use litellm_domain::integrations::binding::origin_matches;
 use litellm_domain::mcp::auth::{ClientAuthMethod, UpstreamAuth};
 use litellm_domain::mcp::server::{ApprovalStatus, McpServerDef, UpstreamTransport};
 use litellm_domain::mcp::variable::{Resolved, VarScope, merge};
-use litellm_domain::secret_ref::{SecretField, SecretRef};
-use litellm_ports::config::McpServerRow;
+use litellm_domain::secret_ref::SecretField;
+use litellm_ports::config::{CredentialRow, McpServerRow};
 use litellm_ports::credentials::CredentialRepo;
 use litellm_ports::mcp::{
     AwsIdentity, AwsKeys, ClientKey, CredentialSource, CredentialUser, CredentialUsers,
@@ -82,11 +83,20 @@ pub trait ServerSecrets: Send + Sync {
         credential: CredentialId,
     ) -> impl Future<Output = Result<ServerSecret, SecretFailure>> + Send;
 
-    /// The value a global variable of a platform server references.
-    fn reference(
+    /// The values of a server's global variables: the key/value map of the `integration_secret`
+    /// credential the server references for them, bound to the server's owner and, for a server
+    /// with a url, to an allowed origin of the credential. A server without one has no values.
+    fn global_values(
         &self,
-        reference: &SecretRef,
-    ) -> impl Future<Output = Result<SecretValue, SecretFailure>> + Send;
+        server: &McpServerRow,
+    ) -> impl Future<Output = Result<Resolved, SecretFailure>> + Send;
+
+    /// The key of the server's linked `private_key_jwt` client: its `oauth_private_key` credential,
+    /// bound to the server's owner.
+    fn client_key(
+        &self,
+        server: &McpServerRow,
+    ) -> impl Future<Output = Result<ClientKey, SecretFailure>> + Send;
 }
 
 pub struct CredentialServerSecrets<
@@ -131,6 +141,27 @@ impl<R: CredentialRepo, E: Envelope, S: SecretResolver, C: CredentialRows>
         }
     }
 
+    /// Credential `id` when it belongs to the server's owner and to no user; any other is as absent
+    /// as one that does not exist.
+    fn bound_row(
+        &self,
+        id: CredentialId,
+        server: &McpServerRow,
+    ) -> Result<CredentialRow, SecretFailure> {
+        let row = self.rows.row(id).ok_or(SecretFailure::NotFound)?;
+        if row.owner_org != server.def.owner_org || row.owner_user_id.is_some() {
+            return Err(SecretFailure::NotFound);
+        }
+        Ok(row)
+    }
+
+    async fn payload(&self, row: &CredentialRow) -> Result<CredentialPayload, SecretFailure> {
+        self.service.open(row).await.map_err(|error| {
+            tracing::error!(credential = %row.id, %error, "mcp_server_credential_unreadable");
+            SecretFailure::Invalid
+        })
+    }
+
     async fn aws(
         &self,
         payload: litellm_domain::credential::AwsPayload,
@@ -159,9 +190,28 @@ impl<R: CredentialRepo, E: Envelope, S: SecretResolver, C: CredentialRows>
 impl<R: CredentialRepo, E: Envelope, S: SecretResolver, C: CredentialRows> ServerSecrets
     for CredentialServerSecrets<R, E, S, C>
 {
-    async fn reference(&self, reference: &SecretRef) -> Result<SecretValue, SecretFailure> {
-        self.plain(SecretField::Reference(reference.clone()), true)
-            .await
+    async fn global_values(&self, server: &McpServerRow) -> Result<Resolved, SecretFailure> {
+        let Some(id) = server.variables_credential_id else {
+            return Ok(Resolved::new());
+        };
+        let row = self.bound_row(id, server)?;
+        if let Some(url) = &server.def.url
+            && !row
+                .allowed_origins
+                .iter()
+                .any(|entry| origin_matches(entry, url))
+        {
+            return Err(SecretFailure::NotFound);
+        }
+        let platform = server.def.owner_org.is_none();
+        let CredentialPayload::IntegrationSecret(secret) = self.payload(&row).await? else {
+            return Err(SecretFailure::Invalid);
+        };
+        let mut values = Resolved::new();
+        for (name, field) in secret.values {
+            values.insert(name, self.plain(field, platform).await?);
+        }
+        Ok(values)
     }
 
     async fn open(&self, server: &McpServerRow) -> Result<ServerSecret, SecretFailure> {
@@ -176,16 +226,9 @@ impl<R: CredentialRepo, E: Envelope, S: SecretResolver, C: CredentialRows> Serve
         server: &McpServerRow,
         id: CredentialId,
     ) -> Result<ServerSecret, SecretFailure> {
-        let row = self.rows.row(id).ok_or(SecretFailure::NotFound)?;
-        if row.owner_org != server.def.owner_org || row.owner_user_id.is_some() {
-            return Err(SecretFailure::NotFound);
-        }
+        let row = self.bound_row(id, server)?;
         let platform = server.def.owner_org.is_none();
-        let payload = self.service.open(&row).await.map_err(|error| {
-            tracing::error!(credential = %row.id, %error, "mcp_server_credential_unreadable");
-            SecretFailure::Invalid
-        })?;
-        match payload {
+        match self.payload(&row).await? {
             CredentialPayload::ApiKey(key) => Ok(ServerSecret::Value(
                 self.plain(key.api_key, platform).await?,
             )),
@@ -198,6 +241,23 @@ impl<R: CredentialRepo, E: Envelope, S: SecretResolver, C: CredentialRows> Serve
                 pem: self.plain(key.private_key_pem, platform).await?,
                 kid: key.key_id,
             })),
+            _ => Err(SecretFailure::Invalid),
+        }
+    }
+
+    async fn client_key(&self, server: &McpServerRow) -> Result<ClientKey, SecretFailure> {
+        let id = server
+            .oauth_client
+            .as_ref()
+            .and_then(|client| client.credential_id)
+            .ok_or(SecretFailure::NotFound)?;
+        let row = self.bound_row(id, server)?;
+        let platform = server.def.owner_org.is_none();
+        match self.payload(&row).await? {
+            CredentialPayload::OauthPrivateKey(key) => Ok(ClientKey {
+                pem: self.plain(key.private_key_pem, platform).await?,
+                kid: key.key_id,
+            }),
             _ => Err(SecretFailure::Invalid),
         }
     }
@@ -316,13 +376,13 @@ fn idp_of(method: &AuthMethod) -> Option<litellm_domain::ids::IdentityProviderId
     }
 }
 
-fn configured_client_id(
-    row: &McpServerRow,
-    configured: Option<&str>,
-) -> Result<String, AccessIssue> {
-    configured
-        .map(str::to_owned)
-        .ok_or_else(|| internal(row, "the server declares no client_id for its auth method"))
+/// The id of the server's linked client. The snapshot holds back a server that needs one and has
+/// none, so a miss here is a configuration fault that slipped past it.
+fn linked_client_id(row: &McpServerRow) -> Result<String, AccessIssue> {
+    row.oauth_client
+        .as_ref()
+        .map(|client| client.client_id.clone())
+        .ok_or_else(|| internal(row, "the server has no linked client for its auth method"))
 }
 
 fn token_issue(row: &McpServerRow, error: UpstreamTokenError) -> AccessIssue {
@@ -342,7 +402,8 @@ fn subject_issue(row: &McpServerRow, error: SubjectError) -> AccessIssue {
         SubjectError::NoLoginProvider => {
             tracing::warn!(
                 server = %row.id,
-                reason = "the caller has no login identity provider, as a virtual key has none, so no stored assertion can be used",
+                reason = "an IdP login is needed: the caller has no login identity provider, as a \
+                          virtual key has none, so no stored assertion can be used",
                 "mcp_auth_required"
             );
             AccessIssue::AuthRequired
@@ -433,66 +494,59 @@ where
             .map_err(|error| subject_issue(row, error))
     }
 
-    /// The values of the global variables a platform server declares with a `secret://`
-    /// reference. A variable without a reference stays unset, and so does a server that is not
-    /// the platform's: it cannot name a secret at all.
+    /// The values of the global variables a server declares, from the `integration_secret`
+    /// credential it references for them. Only names declared `global` take a value, so the map
+    /// never stands in for a user variable; a declared global variable without a value stays unset.
     async fn global_values(&self, row: &McpServerRow) -> Result<Resolved, AccessIssue> {
-        let mut values = Resolved::new();
-        for variable in &row.variables {
-            let Some(reference) = variable
-                .reference
-                .as_ref()
-                .filter(|_| variable.scope == VarScope::Global)
-            else {
-                continue;
-            };
-            if row.def.owner_org.is_some() {
-                return Err(internal(
-                    row,
-                    "an organization server cannot reference a secret",
-                ));
-            }
-            let value = self.secrets.reference(reference).await.map_err(|error| {
-                tracing::error!(server = %row.id, variable = %variable.name, %error, "mcp_global_variable_unavailable");
-                AccessIssue::Internal
-            })?;
-            values.insert(variable.name.clone(), value);
-        }
-        Ok(values)
+        let global = |name: &str| {
+            row.variables
+                .iter()
+                .any(|variable| variable.scope == VarScope::Global && variable.name == name)
+        };
+        let stored = self.secrets.global_values(row).await.map_err(|error| {
+            tracing::error!(server = %row.id, %error, "mcp_global_variable_unavailable");
+            AccessIssue::Internal
+        })?;
+        Ok(stored
+            .into_iter()
+            .filter(|(name, _)| global(name))
+            .collect())
     }
 
     async fn client_credentials(
         &self,
         row: &McpServerRow,
         method: ClientAuthMethod,
-        configured_id: Option<&str>,
     ) -> Result<UpstreamSecret, AccessIssue> {
-        let secret = self.server_secret(row).await?;
-        let client = match (method, secret) {
-            (
-                ClientAuthMethod::ClientSecretBasic | ClientAuthMethod::ClientSecretPost,
-                ServerSecret::Client { client_id, secret },
-            ) => OAuthClientSecret {
-                client_id,
-                secret: Some(secret),
-                key: None,
-            },
-            (ClientAuthMethod::PrivateKeyJwt, ServerSecret::Key(key)) => OAuthClientSecret {
-                client_id: configured_client_id(row, configured_id)?,
-                secret: None,
-                key: Some(key),
-            },
-            (ClientAuthMethod::None, ServerSecret::None) => OAuthClientSecret {
-                client_id: configured_client_id(row, configured_id)?,
-                secret: None,
-                key: None,
-            },
-            _ => {
-                return Err(internal(
-                    row,
-                    "the client credentials server has no credential of the kind its auth method needs",
-                ));
+        let client = match method {
+            ClientAuthMethod::ClientSecretBasic | ClientAuthMethod::ClientSecretPost => {
+                match self.server_secret(row).await? {
+                    ServerSecret::Client { client_id, secret } => OAuthClientSecret {
+                        client_id,
+                        secret: Some(secret),
+                        key: None,
+                    },
+                    _ => {
+                        return Err(internal(
+                            row,
+                            "the client credentials server has no client secret credential",
+                        ));
+                    }
+                }
             }
+            ClientAuthMethod::PrivateKeyJwt => OAuthClientSecret {
+                client_id: linked_client_id(row)?,
+                secret: None,
+                key: Some(self.secrets.client_key(row).await.map_err(|error| {
+                    tracing::error!(server = %row.id, %error, "mcp_client_key_unavailable");
+                    AccessIssue::Internal
+                })?),
+            },
+            ClientAuthMethod::None => OAuthClientSecret {
+                client_id: linked_client_id(row)?,
+                secret: None,
+                key: None,
+            },
         };
         let token = self
             .tokens
@@ -641,12 +695,9 @@ where
             },
             UpstreamAuth::Oauth2ClientCredentials {
                 token_endpoint_auth,
-                client_id,
                 ..
             } => Ok(Prepared {
-                secret: self
-                    .client_credentials(row, *token_endpoint_auth, client_id.as_deref())
-                    .await?,
+                secret: self.client_credentials(row, *token_endpoint_auth).await?,
                 source: owned,
             }),
             UpstreamAuth::Oauth2AuthorizationCode { .. } | UpstreamAuth::Byok { .. } => {

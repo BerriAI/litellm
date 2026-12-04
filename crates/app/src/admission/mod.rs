@@ -2275,7 +2275,7 @@ fn spec(op: &PlannedOp, plan: &CallPlan) -> OperationSpec {
         deployment: plan.deployment.filter(|_| served),
         provider: plan.provider.clone().filter(|_| served),
         captured_model: plan.captured_model.clone().filter(|_| served),
-        server: None,
+        parent_resource: None,
         contract: op.contract,
         charge: op.charge,
         bound: op.bound.clone(),
@@ -2283,7 +2283,8 @@ fn spec(op: &PlannedOp, plan: &CallPlan) -> OperationSpec {
     }
 }
 
-/// The ports operation of a tool call's `op`: a tool has no deployment, provider or model.
+/// The ports operation of a tool call's `op`: a tool has no deployment, provider or model, and its
+/// parent resource is the server it runs on, so a budget on that server counts it.
 fn spec_for_tool(op: &PlannedOp, server: McpServerId) -> OperationSpec {
     OperationSpec {
         key: op.key,
@@ -2294,7 +2295,7 @@ fn spec_for_tool(op: &PlannedOp, server: McpServerId) -> OperationSpec {
         deployment: None,
         provider: None,
         captured_model: None,
-        server: Some(server),
+        parent_resource: Some(ResourceRef::McpServer(server)),
         contract: op.contract,
         charge: op.charge,
         bound: op.bound.clone(),

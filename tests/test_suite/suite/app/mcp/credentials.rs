@@ -358,7 +358,6 @@ fn var(name: &str, scope: VarScope) -> McpVariable {
         scope,
         secret: true,
         description: None,
-        reference: None,
     }
 }
 

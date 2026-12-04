@@ -8,7 +8,8 @@ use http::{HeaderMap, HeaderName, HeaderValue};
 use litellm_app::admission::AdmissionFailure;
 use litellm_app::admission::backlog::BacklogBlocked;
 use litellm_app::mcp::call::{
-    CallSource, McpCallError, ToolCallOutcome, ToolCallPipeline, ToolCallRequest,
+    CallSource, MAX_ARGUMENT_SCHEMA_DEPTH, McpCallError, ToolCallOutcome, ToolCallPipeline,
+    ToolCallRequest, arguments_conform,
 };
 use litellm_app::mcp::catalog::{
     AccessIssue, CatalogConfig, CatalogCredentials, CatalogService, CredentialScope, ServerAccess,
@@ -2990,4 +2991,103 @@ mod tool_policy {
         })
         .await;
     }
+}
+
+fn arguments(value: Value) -> serde_json::Map<String, Value> {
+    value.as_object().cloned().unwrap()
+}
+
+/// An object nested `levels` deep: `{}` is one level, `{"a": {}}` two.
+fn nested_object(levels: usize) -> Value {
+    (1..levels).fold(json!({}), |inner, _| json!({ "a": inner }))
+}
+
+#[test]
+fn rewritten_arguments_are_checked_against_every_keyword_of_the_fixed_schema() {
+    let schema = json!({
+        "type": "object",
+        "properties": {
+            "count": {"type": "integer", "minimum": 1, "maximum": 10},
+            "mode": {"enum": ["fast", "safe"]},
+            "tags": {
+                "type": "array",
+                "items": {"type": "string", "pattern": "^[a-z]+$"},
+                "maxItems": 2
+            }
+        },
+        "required": ["count"],
+        "additionalProperties": false
+    });
+    assert!(arguments_conform(
+        &schema,
+        &arguments(json!({"count": 3, "mode": "safe", "tags": ["a", "b"]}))
+    ));
+    for refused in [
+        json!({"count": 0}),
+        json!({"count": 11}),
+        json!({"count": 2.5}),
+        json!({"count": 3, "mode": "slow"}),
+        json!({"count": 3, "tags": ["A"]}),
+        json!({"count": 3, "tags": ["a", "b", "c"]}),
+        json!({"count": 3, "other": true}),
+        json!({}),
+    ] {
+        assert!(
+            !arguments_conform(&schema, &arguments(refused.clone())),
+            "{refused} is refused"
+        );
+    }
+}
+
+#[test]
+fn a_schema_with_a_remote_or_file_ref_never_validates_and_nothing_is_fetched() {
+    for reference in [
+        "http://127.0.0.1:9/never.json",
+        "https://schemas.example.test/tool.json",
+        "file:///etc/passwd",
+    ] {
+        let schema = json!({"type": "object", "properties": {"text": {"$ref": reference}}});
+        assert!(
+            !arguments_conform(&schema, &arguments(json!({"text": "a"}))),
+            "{reference} is never retrieved, so the schema does not compile and the call is refused"
+        );
+    }
+    let local = json!({
+        "type": "object",
+        "$defs": {"text": {"type": "string"}},
+        "properties": {"text": {"$ref": "#/$defs/text"}}
+    });
+    assert!(arguments_conform(&local, &arguments(json!({"text": "a"}))));
+    assert!(!arguments_conform(&local, &arguments(json!({"text": 1}))));
+}
+
+#[test]
+fn arguments_deeper_than_the_limit_are_refused() {
+    let schema = json!({"type": "object"});
+    assert!(arguments_conform(
+        &schema,
+        &arguments(nested_object(MAX_ARGUMENT_SCHEMA_DEPTH))
+    ));
+    assert!(!arguments_conform(
+        &schema,
+        &arguments(nested_object(MAX_ARGUMENT_SCHEMA_DEPTH + 1))
+    ));
+    assert!(!arguments_conform(&schema, &arguments(nested_object(1000))));
+}
+
+#[test]
+fn a_schema_deeper_than_the_limit_is_refused() {
+    // `{"type": "object"}` is two levels deep (the string is the second) and each `allOf` wrapper
+    // adds two, so 15 wrappers make 32 levels; `{}` is one level, so 16 wrappers make 33.
+    let wrap = |inner: Value, times: usize| {
+        (0..times).fold(inner, |schema, _| json!({ "allOf": [schema] }))
+    };
+    let at_limit = wrap(
+        json!({"type": "object"}),
+        (MAX_ARGUMENT_SCHEMA_DEPTH - 2) / 2,
+    );
+    let over_limit = wrap(json!({}), (MAX_ARGUMENT_SCHEMA_DEPTH) / 2);
+    let args = arguments(json!({"text": "a"}));
+    assert!(arguments_conform(&at_limit, &args));
+    assert!(!arguments_conform(&over_limit, &args));
 }

@@ -36,7 +36,7 @@ use litellm_domain::mcp::variable::{McpVariable, Resolved, VarScope};
 use litellm_domain::secret_ref::SecretRef;
 use litellm_infra_mcp::McpUpstreamHeaders;
 use litellm_infra_secrets::KeyRing;
-use litellm_ports::config::{CredentialRow, McpServerRow};
+use litellm_ports::config::{CredentialRow, LinkedOAuthClient, McpServerRow};
 use litellm_ports::credentials::{
     CredentialOwner, CredentialRepo, CredentialRepoError, NewCredential,
 };
@@ -65,8 +65,9 @@ pub(super) struct Secrets {
     servers: Arc<Mutex<HashMap<McpServerId, Result<ServerSecret, SecretFailure>>>>,
     credentials: Arc<Mutex<HashMap<CredentialId, Result<ServerSecret, SecretFailure>>>>,
     credentials_asked: Arc<Mutex<Vec<CredentialId>>>,
-    references: Arc<Mutex<HashMap<String, Result<SecretValue, SecretFailure>>>>,
-    asked: Arc<Mutex<Vec<String>>>,
+    globals: Arc<Mutex<HashMap<McpServerId, Result<Resolved, SecretFailure>>>>,
+    keys: Arc<Mutex<HashMap<McpServerId, Result<ClientKey, SecretFailure>>>>,
+    asked: Arc<Mutex<Vec<McpServerId>>>,
 }
 
 impl Secrets {
@@ -87,28 +88,28 @@ impl Secrets {
         self.credentials_asked.lock().unwrap().clone()
     }
 
-    fn give_reference(&self, reference: &str, value: Result<SecretValue, SecretFailure>) {
-        self.references
-            .lock()
-            .unwrap()
-            .insert(reference.to_owned(), value);
+    fn give_globals(&self, server: &McpServerRow, values: Result<Resolved, SecretFailure>) {
+        self.globals.lock().unwrap().insert(server.id, values);
     }
 
-    fn references_asked(&self) -> Vec<String> {
+    fn give_client_key(&self, server: &McpServerRow, key: Result<ClientKey, SecretFailure>) {
+        self.keys.lock().unwrap().insert(server.id, key);
+    }
+
+    fn globals_asked(&self) -> Vec<McpServerId> {
         self.asked.lock().unwrap().clone()
     }
 }
 
 impl ServerSecrets for Secrets {
-    async fn reference(&self, reference: &SecretRef) -> Result<SecretValue, SecretFailure> {
-        let text = reference.to_string();
-        self.asked.lock().unwrap().push(text.clone());
-        self.references
+    async fn global_values(&self, server: &McpServerRow) -> Result<Resolved, SecretFailure> {
+        self.asked.lock().unwrap().push(server.id);
+        self.globals
             .lock()
             .unwrap()
-            .get(&text)
+            .get(&server.id)
             .cloned()
-            .unwrap_or(Err(SecretFailure::NotFound))
+            .unwrap_or(Ok(Resolved::new()))
     }
 
     async fn open(&self, server: &McpServerRow) -> Result<ServerSecret, SecretFailure> {
@@ -130,6 +131,15 @@ impl ServerSecrets for Secrets {
             .lock()
             .unwrap()
             .get(&credential)
+            .cloned()
+            .unwrap_or(Err(SecretFailure::NotFound))
+    }
+
+    async fn client_key(&self, server: &McpServerRow) -> Result<ClientKey, SecretFailure> {
+        self.keys
+            .lock()
+            .unwrap()
+            .get(&server.id)
             .cloned()
             .unwrap_or(Err(SecretFailure::NotFound))
     }
@@ -405,6 +415,8 @@ fn server(owner: Option<OrgId>, auth: UpstreamAuth) -> McpServerRow {
             approval_status: ApprovalStatus::Active,
         },
         credential_id: None,
+        variables_credential_id: None,
+        oauth_client: None,
         variables: Vec::new(),
         allow_caller_credential_override: false,
         filter: ServerFilter::default(),
@@ -487,7 +499,6 @@ fn client_credentials(method: ClientAuthMethod) -> UpstreamAuth {
         audience: None,
         resource: None,
         token_endpoint_auth: method,
-        client_id: None,
     }
 }
 
@@ -555,7 +566,6 @@ fn user_variable(name: &str) -> McpVariable {
         scope: VarScope::User,
         secret: true,
         description: None,
-        reference: None,
     }
 }
 
@@ -703,7 +713,7 @@ async fn client_credentials_use_the_server_client_and_send_the_token_as_bearer()
 }
 
 #[tokio::test]
-async fn client_credentials_without_a_client_secret_never_reach_the_token_endpoint() {
+async fn client_credentials_without_a_secret_or_linked_client_never_reach_the_token_endpoint() {
     let rig = rig();
     for method in [ClientAuthMethod::None, ClientAuthMethod::PrivateKeyJwt] {
         let row = server(None, client_credentials(method));
@@ -714,6 +724,7 @@ async fn client_credentials_without_a_client_secret_never_reach_the_token_endpoi
                 kid: None,
             })),
         );
+        rig.secrets.give_client_key(&row, Ok(client_key()));
         assert_eq!(
             rig.resolver.resolve(&member(), &row).await.unwrap_err(),
             AccessIssue::Internal
@@ -864,7 +875,6 @@ async fn an_unresolved_global_variable_is_a_server_fault_not_a_user_action() {
         scope: VarScope::Global,
         secret: false,
         description: None,
-        reference: None,
     }];
     assert_eq!(
         rig.resolver.resolve(&member(), &row).await.unwrap_err(),
@@ -1138,6 +1148,11 @@ impl Store {
         id
     }
 
+    fn allow_origins(&mut self, id: CredentialId, origins: &[&str]) {
+        let row = self.rows.iter_mut().find(|row| row.id == id).unwrap();
+        row.allowed_origins = origins.iter().map(|origin| (*origin).to_owned()).collect();
+    }
+
     fn open(&mut self) {
         let service = Arc::new(CredentialService::new(
             UnusedRepo,
@@ -1172,6 +1187,8 @@ const AWS_KEYS: &str = r#"{"access_key_id":"AKIDEXAMPLE","secret_access_key":"aw
 const AWS_AMBIENT: &str = r#"{"role_arn":"arn:aws:iam::1:role/r"}"#;
 const CLIENT: &str = r#"{"token_endpoint":"https://idp.example.test/token","client_id":"client-1","client_secret":"client-secret"}"#;
 const REFERENCE_KEY: &str = r#"{"api_key":"secret://env/MCP_SERVER_SECRET_REF"}"#;
+const VARIABLES: &str = r#"{"values":{"REGION":"eu-west"}}"#;
+const REFERENCE_VARIABLES: &str = r#"{"values":{"REGION":"secret://env/MCP_SERVER_SECRET_REF"}}"#;
 
 #[tokio::test]
 async fn a_server_opens_only_a_credential_of_its_own_owner() {
@@ -1381,43 +1398,50 @@ async fn a_saml_login_without_a_refresh_token_asks_the_user_to_authenticate_and_
     );
 }
 
-fn client_credentials_with_id(method: ClientAuthMethod, id: Option<&str>) -> UpstreamAuth {
-    UpstreamAuth::Oauth2ClientCredentials {
-        token_url: Url::parse("https://idp.example.test/token").unwrap(),
-        scopes: Vec::new(),
-        audience: None,
-        resource: None,
-        token_endpoint_auth: method,
-        client_id: id.map(str::to_owned),
+fn linked(mut row: McpServerRow, client_id: &str, key: bool) -> McpServerRow {
+    row.oauth_client = Some(LinkedOAuthClient {
+        client_id: client_id.to_owned(),
+        auth_method: if key {
+            ClientAuthMethod::PrivateKeyJwt
+        } else {
+            ClientAuthMethod::None
+        },
+        credential_id: key.then(|| CredentialId::new(Ulid::new())),
+    });
+    row
+}
+
+fn client_key() -> ClientKey {
+    ClientKey {
+        pem: SecretValue::new("pem"),
+        kid: None,
     }
 }
 
-fn client_key() -> ServerSecret {
-    ServerSecret::Key(ClientKey {
-        pem: SecretValue::new("pem"),
-        kid: None,
-    })
-}
-
 #[tokio::test]
-async fn private_key_jwt_and_none_take_the_client_id_from_the_server_parameters() {
+async fn private_key_jwt_and_none_take_the_client_id_from_the_linked_client() {
     let rig = rig();
-    let signed = server(
-        Some(OrgId::new(Ulid::new())),
-        client_credentials_with_id(ClientAuthMethod::PrivateKeyJwt, Some("configured-id")),
+    let signed = linked(
+        server(
+            Some(OrgId::new(Ulid::new())),
+            client_credentials(ClientAuthMethod::PrivateKeyJwt),
+        ),
+        "linked-id",
+        true,
     );
-    rig.secrets.give(&signed, Ok(client_key()));
+    rig.secrets.give_client_key(&signed, Ok(client_key()));
     rig.resolver.resolve(&member(), &signed).await.unwrap();
-    let public = server(
-        None,
-        client_credentials_with_id(ClientAuthMethod::None, Some("public-id")),
+    let public = linked(
+        server(None, client_credentials(ClientAuthMethod::None)),
+        "public-id",
+        false,
     );
     rig.resolver.resolve(&member(), &public).await.unwrap();
     assert_eq!(
         rig.tokens.calls(),
         [
             TokenCall::ClientCredentials {
-                client_id: "configured-id".to_owned(),
+                client_id: "linked-id".to_owned(),
                 secret: None,
                 has_key: true,
             },
@@ -1431,33 +1455,41 @@ async fn private_key_jwt_and_none_take_the_client_id_from_the_server_parameters(
 }
 
 #[tokio::test]
-async fn a_missing_client_id_is_a_configuration_error_and_no_token_is_asked_for() {
+async fn a_missing_linked_client_or_key_is_a_configuration_error_and_no_token_is_asked_for() {
     let rig = rig();
-    let signed = server(
+    let unlinked = server(
         Some(OrgId::new(Ulid::new())),
-        client_credentials_with_id(ClientAuthMethod::PrivateKeyJwt, None),
+        client_credentials(ClientAuthMethod::PrivateKeyJwt),
     );
-    rig.secrets.give(&signed, Ok(client_key()));
-    let public = server(
-        None,
-        client_credentials_with_id(ClientAuthMethod::None, None),
+    rig.secrets.give_client_key(&unlinked, Ok(client_key()));
+    let unreadable = linked(
+        server(
+            Some(OrgId::new(Ulid::new())),
+            client_credentials(ClientAuthMethod::PrivateKeyJwt),
+        ),
+        "linked-id",
+        true,
     );
-    for row in [&signed, &public] {
+    rig.secrets
+        .give_client_key(&unreadable, Err(SecretFailure::Invalid));
+    let public = server(None, client_credentials(ClientAuthMethod::None));
+    let (logs, _guard) = capture_logs();
+    for row in [&unlinked, &unreadable, &public] {
         assert_eq!(
             rig.resolver.resolve(&member(), row).await.unwrap_err(),
             AccessIssue::Internal
         );
     }
     assert!(rig.tokens.calls().is_empty());
+    assert!(logs.text().contains("mcp_client_key_unavailable"));
 }
 
-fn global_variable(name: &str, reference: Option<&str>) -> McpVariable {
+fn global_variable(name: &str) -> McpVariable {
     McpVariable {
         name: name.to_owned(),
         scope: VarScope::Global,
         secret: true,
         description: None,
-        reference: reference.map(|text| text.parse().unwrap()),
     }
 }
 
@@ -1468,33 +1500,50 @@ fn with_header(mut row: McpServerRow, name: &str, template: &str) -> McpServerRo
     row
 }
 
+fn values(pairs: &[(&str, &str)]) -> Resolved {
+    pairs
+        .iter()
+        .map(|(name, value)| ((*name).to_owned(), SecretValue::new(*value)))
+        .collect()
+}
+
 #[tokio::test]
-async fn a_global_variable_of_a_platform_server_takes_its_value_from_its_secret_reference() {
+async fn a_global_variable_takes_its_value_from_the_servers_variables_credential() {
     let rig = rig();
-    let mut row = with_header(server(None, UpstreamAuth::None), "x-region", "${REGION}");
-    row.variables = vec![global_variable("REGION", Some("secret://env/MCP_REGION"))];
-    rig.secrets
-        .give_reference("secret://env/MCP_REGION", Ok(SecretValue::new("eu-west")));
+    let mut row = with_header(
+        server(Some(OrgId::new(Ulid::new())), UpstreamAuth::None),
+        "x-region",
+        "${REGION}",
+    );
+    row.variables = vec![global_variable("REGION")];
+    row.variables_credential_id = Some(CredentialId::new(Ulid::new()));
+    rig.secrets.give_globals(
+        &row,
+        Ok(values(&[("REGION", "eu-west"), ("UNDECLARED", "x")])),
+    );
     let access = rig.resolver.resolve(&member(), &row).await.unwrap();
     assert_eq!(header(&access, "x-region").as_deref(), Some("eu-west"));
-    assert_eq!(rig.secrets.references_asked(), ["secret://env/MCP_REGION"]);
+    assert_eq!(rig.secrets.globals_asked(), [row.id]);
 }
 
 #[tokio::test]
 async fn an_unset_or_unreadable_global_variable_keeps_the_server_unavailable() {
     let rig = rig();
-    let mut without = with_header(server(None, UpstreamAuth::None), "x-region", "${REGION}");
-    without.variables = vec![global_variable("REGION", None)];
+    let mut unset = with_header(server(None, UpstreamAuth::None), "x-region", "${REGION}");
+    unset.variables = vec![global_variable("REGION")];
     assert_eq!(
-        rig.resolver.resolve(&member(), &without).await.unwrap_err(),
+        rig.resolver.resolve(&member(), &unset).await.unwrap_err(),
         AccessIssue::Internal
     );
-    assert!(rig.secrets.references_asked().is_empty());
-    let mut unreadable = with_header(server(None, UpstreamAuth::None), "x-region", "${REGION}");
-    unreadable.variables = vec![global_variable("REGION", Some("secret://env/MCP_REGION"))];
-    for failure in [SecretFailure::NotFound, SecretFailure::Unavailable] {
-        rig.secrets
-            .give_reference("secret://env/MCP_REGION", Err(failure));
+    let mut unreadable = unset.clone();
+    unreadable.id = McpServerId::new(Ulid::new());
+    unreadable.variables_credential_id = Some(CredentialId::new(Ulid::new()));
+    for failure in [
+        SecretFailure::NotFound,
+        SecretFailure::Invalid,
+        SecretFailure::Unavailable,
+    ] {
+        rig.secrets.give_globals(&unreadable, Err(failure));
         assert_eq!(
             rig.resolver
                 .resolve(&member(), &unreadable)
@@ -1506,36 +1555,13 @@ async fn an_unset_or_unreadable_global_variable_keeps_the_server_unavailable() {
 }
 
 #[tokio::test]
-async fn an_organization_server_can_never_name_a_secret_for_a_global_variable() {
-    let rig = rig();
-    let mut row = with_header(
-        server(Some(OrgId::new(Ulid::new())), UpstreamAuth::None),
-        "x-region",
-        "${REGION}",
-    );
-    row.variables = vec![global_variable("REGION", Some("secret://env/MCP_REGION"))];
-    rig.secrets
-        .give_reference("secret://env/MCP_REGION", Ok(SecretValue::new("eu-west")));
-    assert_eq!(
-        rig.resolver.resolve(&member(), &row).await.unwrap_err(),
-        AccessIssue::Internal
-    );
-    assert!(
-        rig.secrets.references_asked().is_empty(),
-        "the secret backend is not asked for an organization server"
-    );
-}
-
-#[tokio::test]
-async fn a_reference_on_a_user_variable_never_replaces_what_the_user_set() {
+async fn a_global_value_never_replaces_what_the_user_set() {
     let rig = rig();
     let mut row = with_header(server(None, UpstreamAuth::None), "x-tenant", "${TENANT}");
-    row.variables = vec![McpVariable {
-        reference: Some("secret://env/MCP_TENANT".parse().unwrap()),
-        ..user_variable("TENANT")
-    }];
+    row.variables = vec![user_variable("TENANT")];
+    row.variables_credential_id = Some(CredentialId::new(Ulid::new()));
     rig.secrets
-        .give_reference("secret://env/MCP_TENANT", Ok(SecretValue::new("platform")));
+        .give_globals(&row, Ok(values(&[("TENANT", "platform")])));
     rig.users
         .variables
         .lock()
@@ -1544,7 +1570,6 @@ async fn a_reference_on_a_user_variable_never_replaces_what_the_user_set() {
     rig.users.token_is(|| Ok(TokenOutcome::NoUserCredential));
     let access = rig.resolver.resolve(&member(), &row).await.unwrap();
     assert_eq!(header(&access, "x-tenant").as_deref(), Some("acme"));
-    assert!(rig.secrets.references_asked().is_empty());
 }
 
 #[tokio::test]
@@ -1559,22 +1584,140 @@ async fn a_virtual_key_caller_gets_auth_required_for_a_stored_assertion_and_the_
     );
     let text = logs.text();
     assert!(
-        text.contains("mcp_auth_required") && text.contains("virtual key"),
+        text.contains("mcp_auth_required")
+            && text.contains("virtual key")
+            && text.contains("an IdP login is needed"),
         "the reason is stated: {text}"
+    );
+    assert!(
+        SubjectError::NoLoginProvider
+            .to_string()
+            .starts_with("an IdP login is needed"),
+        "the error itself says what the caller must do"
+    );
+    assert!(rig.tokens.calls().is_empty(), "nothing is asked of the IdP");
+}
+
+#[tokio::test]
+async fn a_variables_credential_opens_only_for_its_owner_its_kind_and_an_allowed_origin() {
+    let mut store = store();
+    let org = OrgId::new(Ulid::new());
+    let platform = store.credential(None, None, CredentialKind::IntegrationSecret, VARIABLES);
+    let own = store.credential(
+        Some(org),
+        None,
+        CredentialKind::IntegrationSecret,
+        VARIABLES,
+    );
+    let personal = store.credential(
+        Some(org),
+        Some(UserId::new(Ulid::new())),
+        CredentialKind::IntegrationSecret,
+        VARIABLES,
+    );
+    let elsewhere = store.credential(None, None, CredentialKind::IntegrationSecret, VARIABLES);
+    let wrong_kind = store.credential(None, None, CredentialKind::ApiKey, API_KEY);
+    let referenced = store.credential(
+        Some(org),
+        None,
+        CredentialKind::IntegrationSecret,
+        REFERENCE_VARIABLES,
+    );
+    for id in [platform, own, personal, wrong_kind, referenced] {
+        store.allow_origins(id, &["https://mcp.example.test"]);
+    }
+    store.allow_origins(elsewhere, &["https://hooks.example.org"]);
+    store.open();
+    let open = |owner: Option<OrgId>, id: Option<CredentialId>| {
+        let mut row = server(owner, UpstreamAuth::None);
+        row.variables_credential_id = id;
+        let opener = &store.opener;
+        async move { opener.global_values(&row).await }
+    };
+
+    for (owner, id) in [(None, platform), (Some(org), own)] {
+        let opened = open(owner, Some(id)).await.unwrap();
+        assert_eq!(opened.len(), 1);
+        assert_eq!(opened["REGION"].expose(), "eu-west");
+    }
+    assert!(open(Some(org), None).await.unwrap().is_empty());
+    for (owner, id) in [
+        (Some(org), platform),
+        (None, own),
+        (Some(org), personal),
+        (None, elsewhere),
+        (None, CredentialId::new(Ulid::new())),
+    ] {
+        assert!(matches!(
+            open(owner, Some(id)).await,
+            Err(SecretFailure::NotFound)
+        ));
+    }
+    assert!(matches!(
+        open(None, Some(wrong_kind)).await,
+        Err(SecretFailure::Invalid)
+    ));
+    assert!(
+        matches!(
+            open(Some(org), Some(referenced)).await,
+            Err(SecretFailure::Invalid)
+        ),
+        "an organization's variables cannot name an external secret"
     );
 }
 
 #[tokio::test]
-async fn a_variable_reference_resolves_through_the_secret_backend_and_a_missing_one_is_refused() {
-    let store = store();
-    let known: SecretRef = "secret://env/MCP_SERVER_SECRET_REF".parse().unwrap();
-    let unknown: SecretRef = "secret://env/NOT_THERE".parse().unwrap();
+async fn a_linked_client_key_opens_only_for_the_server_owner_and_the_private_key_kind() {
+    const KEY: &str = r#"{"private_key_pem":"-----BEGIN PRIVATE KEY-----","key_id":"k1"}"#;
+    let mut store = store();
+    let org = OrgId::new(Ulid::new());
+    let own = store.credential(Some(org), None, CredentialKind::OauthPrivateKey, KEY);
+    let platform = store.credential(None, None, CredentialKind::OauthPrivateKey, KEY);
+    let personal = store.credential(
+        Some(org),
+        Some(UserId::new(Ulid::new())),
+        CredentialKind::OauthPrivateKey,
+        KEY,
+    );
+    let client = store.credential(
+        Some(org),
+        None,
+        CredentialKind::OauthClientCredentials,
+        CLIENT,
+    );
+    store.open();
+    let open = |owner: Option<OrgId>, id: Option<CredentialId>| {
+        let mut row = linked(
+            server(owner, client_credentials(ClientAuthMethod::PrivateKeyJwt)),
+            "linked-id",
+            true,
+        );
+        if let Some(client) = row.oauth_client.as_mut() {
+            client.credential_id = id;
+        }
+        let opener = &store.opener;
+        async move { opener.client_key(&row).await }
+    };
+
+    for (owner, id) in [(Some(org), own), (None, platform)] {
+        let key = open(owner, Some(id)).await.unwrap();
+        assert_eq!(key.kid.as_deref(), Some("k1"));
+        assert_eq!(key.pem.expose(), "-----BEGIN PRIVATE KEY-----");
+    }
+    for (owner, id) in [
+        (None, Some(own)),
+        (Some(org), Some(platform)),
+        (Some(org), Some(personal)),
+        (Some(org), Some(CredentialId::new(Ulid::new()))),
+        (Some(org), None),
+    ] {
+        assert!(matches!(
+            open(owner, id).await,
+            Err(SecretFailure::NotFound)
+        ));
+    }
     assert!(matches!(
-        store.opener.reference(&known).await,
-        Ok(value) if value.expose() == "resolved-value"
-    ));
-    assert!(matches!(
-        store.opener.reference(&unknown).await,
+        open(Some(org), Some(client)).await,
         Err(SecretFailure::Invalid)
     ));
 }

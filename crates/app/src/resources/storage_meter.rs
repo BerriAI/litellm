@@ -224,7 +224,7 @@ impl<B: BillingRepo, C: Clock> StorageMeter<B, C> {
             budgets: budgets(&snapshot, row.owner.org, row.owner.team, resource),
             spec: OperationSpec {
                 captured_model: None,
-                server: None,
+                parent_resource: None,
                 key: OperationKey {
                     request_id: request_id(row.id.as_str(), day)?,
                     attempt_index: 0,
