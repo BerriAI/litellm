@@ -1941,6 +1941,9 @@ if TYPE_CHECKING:
     from .llms.azure_ai.decisions.transformation import (
         AzureAIDecisionsConfig as AzureAIDecisionsConfig,
     )
+    from .llms.cortecs.decisions.transformation import (
+        CortecsDecisionsConfig as CortecsDecisionsConfig,
+    )
     from .llms.vercel_ai_gateway.decisions.transformation import (
         VercelAIGatewayDecisionsConfig as VercelAIGatewayDecisionsConfig,
     )
