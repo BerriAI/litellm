@@ -1056,3 +1056,34 @@ impl SearchProvider for StubCountingSearch {
         refuse!()
     }
 }
+
+/// Fails every search with the error the test gives and counts the calls. `proven_zero` are the
+/// statuses its contract declares unbilled, as a real adapter's `proven_zero_statuses`.
+pub struct StubFailingSearch {
+    pub id: &'static str,
+    pub error: UpstreamError,
+    pub proven_zero: std::collections::BTreeSet<u16>,
+    pub calls: std::sync::atomic::AtomicUsize,
+}
+
+impl Provider for StubFailingSearch {
+    fn id(&self) -> ProviderId {
+        ProviderId(self.id.to_owned())
+    }
+
+    fn capabilities(&self, _: &DeploymentView<'_>) -> Capabilities {
+        no_capabilities()
+    }
+
+    fn proven_zero_statuses(&self, _: &DeploymentView<'_>) -> std::collections::BTreeSet<u16> {
+        self.proven_zero.clone()
+    }
+}
+
+impl SearchProvider for StubFailingSearch {
+    fn search<'a>(&'a self, _: Call<'a, search::Request>) -> UnaryResult<'a, search::Response> {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        let error = self.error.clone();
+        Box::pin(async move { Err(error) })
+    }
+}

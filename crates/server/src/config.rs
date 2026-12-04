@@ -53,6 +53,7 @@ use litellm_domain::ids::OrgId;
 use litellm_domain::integrations::IntegrationKind;
 use litellm_domain::keys::RotationPolicy;
 use litellm_domain::platform::limits::{DEFAULT_PDF_BUFFER_BYTES, DEFAULT_PDF_EXTRACTIONS};
+use litellm_domain::platform::search::{DEFAULT_MAX_FALLBACKS, MAX_FALLBACKS_LIMIT};
 use litellm_domain::secret_ref::{SecretField, SecretRef};
 use litellm_domain::session::limits::SessionLimits;
 use litellm_infra_a2a::A2aLimits;
@@ -288,6 +289,8 @@ pub(crate) struct BootstrapConfig {
     #[serde(default)]
     pub(crate) a2a: A2aSection,
     #[serde(default)]
+    pub(crate) search: SearchSection,
+    #[serde(default)]
     pub(crate) policy: PolicySection,
     #[serde(default)]
     pub(crate) harness: HarnessSection,
@@ -500,6 +503,7 @@ impl BootstrapConfig {
         self.prompts.check()?;
         self.smart_routing.check()?;
         self.a2a.check()?;
+        self.search.check()?;
         self.policy.check()?;
         self.harness.check(self.server.public_base_url())?;
         self.ui_plugins.check()?;
@@ -3759,6 +3763,32 @@ impl SmartRoutingSection {
             1,
             600,
         )
+    }
+}
+
+/// `[search]` (design §8.23.9): the most fallbacks one search tool may list (user ruling
+/// 2026-12-04). A tool write that lists more is refused, never shortened.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub(crate) struct SearchSection {
+    max_fallbacks: usize,
+}
+
+impl Default for SearchSection {
+    fn default() -> Self {
+        SearchSection {
+            max_fallbacks: DEFAULT_MAX_FALLBACKS,
+        }
+    }
+}
+
+impl SearchSection {
+    fn check(&self) -> Result<(), ConfigError> {
+        within("search.max_fallbacks", self.max_fallbacks, 0, MAX_FALLBACKS_LIMIT)
+    }
+
+    pub(crate) fn max_fallbacks(&self) -> usize {
+        self.max_fallbacks
     }
 }
 
