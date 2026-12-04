@@ -33,6 +33,7 @@ from litellm.proxy.db.db_lookup_gate import DBLookupDeadlineExceeded
 from litellm.redis.stores.auth_cache import AuthObject
 from litellm.interactions.background_cost_polling import PollSchedule
 from litellm.proxy.pass_through_endpoints.background_response_creator import (
+    BackgroundResponseCreator,
     BackgroundResponseCreateContext,
     PrismaBackgroundResponseCreatorStore,
 )
@@ -5374,3 +5375,149 @@ class TestInteractionsPassthroughBackgroundCreatorBilling:
         _assert_interaction_billed_once_to_its_creator(rows, provider)
         assert [str(request.url) for request in fetch.requests] == [delete_url]
         assert fetch.requests[0].headers == (("authorization", "Bearer deleter-upstream-token"),)
+
+
+FAL_JOB_ID: Final = "01a23d30-725d-7d81-aa50-cb28d61d11e3"
+FAL_MODEL: Final = "tripo3d/h3.1/text-to-3d"
+FAL_REQUESTS_URL: Final = "https://queue.fal.run/tripo3d/h3.1/requests"
+FAL_UNITS: Final = 20
+
+
+def _fal_settling_passthrough_logging(
+    rows: _DispatchedSpendRows, settlements: _SettlementTable, creators: _CreatorTable, fetch: _ScriptedFetch
+) -> PassThroughEndpointLogging:
+    return PassThroughEndpointLogging(
+        log_dispatch=rows,
+        background_response_settlement=PrismaBackgroundResponseSettlementStore(
+            table=lambda: settlements, timeout_seconds=5
+        ),
+        background_response_creators=PrismaBackgroundResponseCreatorStore(table=lambda: creators, timeout_seconds=5),
+        fal_ai_job_poller_=BackgroundResponsePoller(
+            fetch=fetch,
+            schedule=FAST_POLLS,
+            database_configured=lambda: True,
+            now=lambda: CREATOR_RECORDED_AT + timedelta(seconds=1),
+        ),
+    )
+
+
+def _fal_unit_rate() -> float:
+    return float(litellm.model_cost[f"fal_ai/{FAL_MODEL}"]["output_cost_per_billable_unit"])
+
+
+async def _fal_submit(passthrough_logging: PassThroughEndpointLogging) -> None:
+    url: Final = f"https://queue.fal.run/{FAL_MODEL}"
+    request_body: Final = {"prompt": "a small wooden chair"}
+    await _passed_through(
+        passthrough_logging,
+        _identified_logging_obj(CREATE_CALL_ID, CREATOR_METADATA),
+        httpx.Request("POST", url, headers={"authorization": "Key upstream-fal-key"}, json=request_body),
+        url,
+        request_body,
+        {"request_id": FAL_JOB_ID, "status": "IN_QUEUE"},
+        custom_llm_provider="fal_ai",
+    )
+
+
+async def _fal_result_read(passthrough_logging: PassThroughEndpointLogging) -> None:
+    url: Final = f"{FAL_REQUESTS_URL}/{FAL_JOB_ID}"
+    upstream_request: Final = httpx.Request("GET", url, headers={"authorization": "Key upstream-fal-key"})
+    await passthrough_logging.pass_through_async_success_handler(
+        httpx_response=httpx.Response(
+            200, json={}, headers={"x-fal-billable-units": str(FAL_UNITS)}, request=upstream_request
+        ),
+        response_body={},
+        logging_obj=_identified_logging_obj(READ_CALL_ID, READER_METADATA),
+        url_route=url,
+        result="",
+        start_time=DISPATCH_TIME,
+        end_time=DISPATCH_TIME,
+        cache_hit=False,
+        request_body={},
+        passthrough_logging_payload=PassthroughStandardLoggingPayload(url=url, request_body={}, request_method="GET"),
+        custom_llm_provider="fal_ai",
+        finalize_before_dispatch=True,
+    )
+
+
+class TestFalAIJobSettlement:
+    @pytest.mark.asyncio
+    async def test_a_fal_job_nobody_fetches_is_billed_once_to_the_key_that_submitted_it(self, local_model_cost_map):
+        rows: Final = _DispatchedSpendRows()
+        creators: Final = _CreatorTable()
+        fetch: Final = _ScriptedFetch()
+        passthrough_logging: Final = _fal_settling_passthrough_logging(rows, _SettlementTable(), creators, fetch)
+
+        await _fal_submit(passthrough_logging)
+        fetch.outcomes.put_nowait(Fetched(body={"status": "in_progress"}))
+        fetch.outcomes.put_nowait(Fetched(body={"status": "COMPLETED", "x-fal-billable-units": str(FAL_UNITS)}))
+        await _poll_settled(creators)
+
+        submit_row: Final = rows.spend_rows()[0]
+        (billed,) = rows.billed()
+        assert not submit_row["spend"]
+        assert billed.spend_row["api_key"] == submit_row["api_key"]
+        assert billed.spend_row["team_id"] == CREATOR_METADATA["user_api_key_team_id"]
+        assert billed.spend_row["request_id"] == f"{CREATE_CALL_ID}_background_cost"
+        assert billed.spend_row["model"] == FAL_MODEL
+        assert billed.spend_row["spend"] == pytest.approx(FAL_UNITS * _fal_unit_rate())
+        assert [str(request.url) for request in fetch.requests] == [f"{FAL_REQUESTS_URL}/{FAL_JOB_ID}"] * 2
+        assert ("authorization", "Key upstream-fal-key") in fetch.requests[0].headers
+
+    @pytest.mark.asyncio
+    async def test_fetching_a_settled_fal_result_with_another_key_any_number_of_times_bills_nobody(
+        self, local_model_cost_map
+    ):
+        rows: Final = _DispatchedSpendRows()
+        creators: Final = _CreatorTable()
+        fetch: Final = _ScriptedFetch()
+        passthrough_logging: Final = _fal_settling_passthrough_logging(rows, _SettlementTable(), creators, fetch)
+        await _fal_submit(passthrough_logging)
+        fetch.outcomes.put_nowait(Fetched(body={"status": "COMPLETED", "x-fal-billable-units": str(FAL_UNITS)}))
+        await _poll_settled(creators)
+
+        await _fal_result_read(passthrough_logging)
+        await _fal_result_read(passthrough_logging)
+
+        reads: Final = rows.logged_for(READER_METADATA["user_api_key_team_id"])
+        assert len(reads) == 2 and not any(row["spend"] for row in reads)
+        assert [row.spend_row["team_id"] for row in rows.billed()] == [CREATOR_METADATA["user_api_key_team_id"]]
+
+    @pytest.mark.asyncio
+    async def test_a_second_worker_settling_the_same_fal_job_does_not_bill_it_again(self, local_model_cost_map):
+        rows: Final = _DispatchedSpendRows()
+        settlements: Final = _SettlementTable()
+        creators: Final = _CreatorTable()
+        first_fetch: Final = _ScriptedFetch()
+        first_worker: Final = _fal_settling_passthrough_logging(rows, settlements, creators, first_fetch)
+        second_worker: Final = _fal_settling_passthrough_logging(rows, settlements, creators, _ScriptedFetch())
+        polled: Final = {"status": "COMPLETED", "x-fal-billable-units": str(FAL_UNITS)}
+        await _fal_submit(first_worker)
+        creator: Final = await second_worker.background_response_creators.creator(FAL_JOB_ID)
+        assert isinstance(creator, BackgroundResponseCreator)
+        first_fetch.outcomes.put_nowait(Fetched(body=polled))
+        await _poll_settled(creators)
+
+        assert await second_worker.settle_polled_fal_ai_job(creator, polled) is True
+
+        assert [row.spend_row["spend"] for row in rows.billed()] == [pytest.approx(FAL_UNITS * _fal_unit_rate())]
+
+    @pytest.mark.asyncio
+    async def test_reading_a_fal_result_the_polls_never_settled_bills_the_key_that_submitted_it_once(
+        self, local_model_cost_map
+    ):
+        rows: Final = _DispatchedSpendRows()
+        creators: Final = _CreatorTable()
+        passthrough_logging: Final = _fal_settling_passthrough_logging(
+            rows, _SettlementTable(), creators, _ScriptedFetch()
+        )
+        await _fal_submit(passthrough_logging)
+
+        await _fal_result_read(passthrough_logging)
+        await _fal_result_read(passthrough_logging)
+
+        reads: Final = rows.logged_for(READER_METADATA["user_api_key_team_id"])
+        assert len(reads) == 2 and not any(row["spend"] for row in reads)
+        (billed,) = rows.billed()
+        assert billed.spend_row["team_id"] == CREATOR_METADATA["user_api_key_team_id"]
+        assert billed.spend_row["spend"] == pytest.approx(FAL_UNITS * _fal_unit_rate())

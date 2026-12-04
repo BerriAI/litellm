@@ -1175,26 +1175,25 @@ impl ParallelRequestLimiter {
     }
 
     /// Frees a closed WebSocket's slot and settles its admission reservation by how it closed.
-    /// A socket refused at open, or whose relay failed, relayed nothing and gives back everything.
-    /// One whose turns all finished gives back its token windows but keeps the team PTU estimate,
-    /// since its turns never charge the PTU share. A turn cut before its terminal event charged
-    /// nothing, so its socket keeps every reservation until the windows end. A socket that logs
-    /// as one row under its own call id is settled by that row.
+    /// A socket refused at open, or whose relay failed, relayed nothing, and one whose turns all
+    /// finished already charged each turn's own usage, so each gives back its whole reservation,
+    /// team PTU estimate included. A turn cut before its terminal event charged nothing, so its
+    /// socket keeps every reservation until the windows end. A socket that logs as one row under
+    /// its own call id is settled by that row.
     pub async fn close_socket(&self, state: &LimiterState, close: SocketClose) {
         if close == SocketClose::TurnUnfinished {
             state.stash().mark_reservation_released();
         }
         self.release_on_disconnect(state).await;
         match close {
-            SocketClose::RefusedAtOpen | SocketClose::RelayFailed => {
-                self.refund_socket_reservation(state, true).await;
+            SocketClose::RefusedAtOpen | SocketClose::RelayFailed | SocketClose::TurnsFinished => {
+                self.refund_socket_reservation(state).await;
             }
-            SocketClose::TurnsFinished => self.refund_socket_reservation(state, false).await,
             SocketClose::TurnUnfinished | SocketClose::SettledByItsLog => {}
         }
     }
 
-    async fn refund_socket_reservation(&self, state: &LimiterState, refunds_ptu: bool) {
+    async fn refund_socket_reservation(&self, state: &LimiterState) {
         if !state.stash().owned {
             return;
         }
@@ -1231,7 +1230,7 @@ impl ParallelRequestLimiter {
             } else {
                 Vec::new()
             };
-            let ptu = if refunds_ptu && reserved > 0 {
+            let ptu = if reserved > 0 {
                 self.ptu_failure_ops(&stash, 0, None, stash.ptu_reserved_tokens)
             } else {
                 Vec::new()
