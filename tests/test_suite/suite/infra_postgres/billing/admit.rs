@@ -626,7 +626,7 @@ async fn a_server_budget_counts_the_calls_of_its_server_and_no_other_operation()
             op.key.slot = Slot(slot);
             op.role = OperationRole::Attached(AttachedRole::GuardrailPre);
             op.resource = ResourceRef::McpTool(litellm_domain::ids::McpToolId::new(Ulid::new()));
-            op.server = Some(on);
+            op.parent_resource = Some(ResourceRef::McpServer(on));
             op
         };
         let mine = tool_call(&l, &batch, 1, server, "0.10");
@@ -640,6 +640,30 @@ async fn a_server_budget_counts_the_calls_of_its_server_and_no_other_operation()
             "the model call and the other server's call are not on this server's budget"
         );
         assert_eq!(l.count(Table::Reservations).await, 1);
+        let parents = sqlx::query!(
+            "SELECT parent_resource_kind, parent_resource_id FROM billing_operations
+              WHERE id = ANY($1) ORDER BY slot",
+            &admitted
+                .ops
+                .iter()
+                .map(|op| to_uuid(op.id.ulid()))
+                .collect::<Vec<_>>()
+        )
+        .fetch_all(&l.pool)
+        .await
+        .unwrap();
+        assert_eq!(
+            parents
+                .iter()
+                .map(|row| (row.parent_resource_kind.clone(), row.parent_resource_id))
+                .collect::<Vec<_>>(),
+            vec![
+                (None, None),
+                (Some("mcp_server".to_owned()), Some(to_uuid(server.ulid()))),
+                (Some("mcp_server".to_owned()), Some(to_uuid(other.ulid()))),
+            ],
+            "each tool call records the server it runs on; the model call has no parent resource"
+        );
         let ids = [admitted.ops[1].id];
         let lease = l
             .repo
