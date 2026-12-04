@@ -19,7 +19,7 @@ import pytest
 import litellm
 from litellm.proxy._types import UserAPIKeyAuth
 from litellm.types.router import AllowedFailsPolicy, RouterRateLimitError
-from tests.unit.test_router.core.scripted_host import ScriptedHost, auth_error, deployment, rate_limit
+from tests.unit.test_router.core.scripted_host import ScriptedHost, auth_error, deployment, rate_limit, server_error
 from tests.unit.test_router.core.selection_helpers import MESSAGES, MakeCore, ids_of, picked_ids
 from tests.unit.test_router.core.test_selection_characterization_prerouting import (
     HARD_MESSAGES,
@@ -493,6 +493,42 @@ async def test_a_tier_pinning_effort_none_logs_the_clear_thinking_removal_once(
     )
     assert host.calls[0].kwargs["context_management"] == {"edits": [CLEAR_TOOL_USES_EDIT]}
     assert len(removals) == 1, removals
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("fallback_effort", ["low", "high"])
+async def test_a_fallback_into_a_tier_pinning_a_thinking_effort_keeps_the_clear_thinking_edit(
+    make_core: MakeCore, host: ScriptedHost, fallback_effort: str
+) -> None:
+    core: Final = make_core(
+        model_list=[
+            deployment("small", "s0", model="anthropic/claude-fable-5"),
+            deployment("big", "b"),
+            deployment("sonnet", "son", model=SONNET_4_6),
+            _complexity_router(tiers=_pinned(reasoning_effort="none")),
+            _complexity_router(
+                name="smart-thinking",
+                deployment_id="marker-thinking",
+                tiers={
+                    **TIERS,
+                    "SIMPLE": {"model_name": "sonnet", "litellm_params": {"reasoning_effort": fallback_effort}},
+                },
+            ),
+        ],
+        num_retries=0,
+        fallbacks=[{"smart": ["smart-thinking"]}],
+    )
+    host.answer("anthropic/claude-fable-5", server_error())
+    await core.acompletion(  # pyright: ignore[reportUnknownMemberType]  # the core's untyped endpoint surface
+        model="smart",
+        messages=MESSAGES,
+        **ADAPTIVE,
+        context_management={"edits": [CLEAR_THINKING_EDIT, CLEAR_TOOL_USES_EDIT]},
+    )
+    fallback: Final = host.calls[-1]
+    assert fallback.model == SONNET_4_6
+    assert fallback.kwargs["reasoning_effort"] == fallback_effort
+    assert fallback.kwargs["context_management"] == {"edits": [CLEAR_THINKING_EDIT, CLEAR_TOOL_USES_EDIT]}
 
 
 @pytest.mark.asyncio
