@@ -862,3 +862,257 @@ async fn dataforseo_fails_closed_on_every_body_status_but_the_success_code() {
         );
     }
 }
+
+#[tokio::test]
+async fn google_pse_sends_the_key_the_engine_and_the_filters_as_a_get_query_string_and_maps_items()
+{
+    let rig = rig_for("google_pse").await;
+    rig.server.queue(Reply::json(
+        200,
+        &json!({"kind": "customsearch#search", "items": [
+            {"title": "A", "link": "https://a.test", "snippet": "first", "cacheId": "x"},
+            {"title": "B", "link": "https://b.test"}
+        ]}),
+    ));
+    let (response, usage) = rig
+        .search(json!({
+            "query": "rust a&b=c", "max_results": 4, "country": "de",
+            "search_domain_filter": ["docs.rs"], "cx": "engine-1", "dateRestrict": "d3"
+        }))
+        .await
+        .unwrap();
+    assert_eq!(queries(&usage), Some(Decimal::ONE));
+    let sent = &rig.server.requests()[0];
+    assert_eq!(sent.method, "GET");
+    assert_eq!(sent.path, "/customsearch/v1");
+    assert!(sent.body.is_empty());
+    assert!(sent.header("authorization").is_none());
+    let expected: std::collections::BTreeMap<String, String> = [
+        ("q", "rust a&b=c"),
+        ("num", "4"),
+        ("gl", "DE"),
+        ("siteSearch", "docs.rs"),
+        ("siteSearchFilter", "i"),
+        ("cx", "engine-1"),
+        ("dateRestrict", "d3"),
+        ("key", SECRET),
+    ]
+    .into_iter()
+    .map(|(name, value)| (name.to_owned(), value.to_owned()))
+    .collect();
+    assert_eq!(pairs(sent.query.as_deref()), expected);
+    let results: Vec<Value> = serde_json::from_str(response.results.get()).unwrap();
+    assert_eq!(
+        results,
+        vec![
+            json!({"title": "A", "url": "https://a.test", "snippet": "first", "date": null, "last_updated": null}),
+            json!({"title": "B", "url": "https://b.test", "snippet": "", "date": null, "last_updated": null}),
+        ]
+    );
+}
+
+#[tokio::test]
+async fn google_pse_answer_without_items_is_an_empty_result_list_that_still_bills_one_query() {
+    let rig = rig_for("google_pse").await;
+    rig.server.queue(Reply::json(
+        200,
+        &json!({"kind": "customsearch#search", "searchInformation": {"totalResults": "0"}}),
+    ));
+    let (response, usage) = rig
+        .search(json!({"query": "q", "cx": "engine-1"}))
+        .await
+        .unwrap();
+    assert_eq!(response.results.get(), "[]");
+    assert_eq!(queries(&usage), Some(Decimal::ONE));
+}
+
+#[tokio::test]
+async fn google_pse_refuses_what_its_wire_cannot_carry_before_sending() {
+    for extra in [
+        json!({"cx": null}),
+        json!({"cx": ""}),
+        json!({"cx": "e", "max_results": 11}),
+        json!({"cx": "e", "max_results": 0}),
+        json!({"cx": "e", "search_domain_filter": ["a.test", "b.test"]}),
+        json!({"cx": "e", "search_recency_filter": "day"}),
+        json!({"cx": "e", "max_tokens": 5}),
+        json!({"cx": "e", "max_tokens_per_page": 5}),
+        json!({"cx": "e", "country": "us", "gl": "us"}),
+        json!({"cx": "e", "search_domain_filter": ["a.test"], "siteSearch": "b.test"}),
+        json!({"cx": "e", "search_domain_filter": ["a.test"], "siteSearchFilter": "e"}),
+        json!({"cx": "e", "key": "another-key"}),
+        json!({"cx": "e", "q": "other"}),
+        json!({"cx": "e", "num": 3}),
+        json!({"cx": "e", "not_a_field": 1}),
+        json!({"cx": "e", "nested": {"a": 1}}),
+    ] {
+        let mut request = json!({"query": "q"});
+        request
+            .as_object_mut()
+            .unwrap()
+            .extend(extra.as_object().unwrap().clone());
+        let rig = rig_for("google_pse").await;
+        let error = rig.search(request.clone()).await.unwrap_err();
+        assert_eq!(
+            (error.class, error.sent),
+            (UpstreamErrorClass::BadRequest, false),
+            "{request}"
+        );
+        assert!(rig.server.requests().is_empty(), "{request}");
+    }
+    for request in [
+        json!({"query": "q"}),
+        json!({"query": ["a", "b"], "cx": "e"}),
+    ] {
+        let rig = rig_for("google_pse").await;
+        let error = rig.search(request.clone()).await.unwrap_err();
+        assert_eq!(
+            (error.class, error.sent),
+            (UpstreamErrorClass::BadRequest, false),
+            "{request}"
+        );
+        assert!(rig.server.requests().is_empty(), "{request}");
+    }
+}
+
+#[tokio::test]
+async fn google_pse_call_without_a_key_is_refused_before_sending() {
+    let rig = rig_for("google_pse").await;
+    let span = tracing::Span::none();
+    let view = rig.target.view();
+    let request: search::Request =
+        serde_json::from_value(json!({"query": "q", "cx": "e"})).unwrap();
+    let error = rig
+        .adapter
+        .search(call(request, &view, &ResolvedCredentials::None, &span))
+        .await
+        .unwrap_err();
+    assert_eq!((error.class, error.sent), (UpstreamErrorClass::Auth, false));
+    assert!(rig.server.requests().is_empty());
+}
+
+#[tokio::test]
+async fn google_pse_answer_that_is_not_a_result_list_fails_after_the_send() {
+    for answer in [
+        json!({"items": "none"}),
+        json!({"items": ["not an object"]}),
+        json!(["not an object"]),
+    ] {
+        let rig = rig_for("google_pse").await;
+        rig.server.queue(Reply::json(200, &answer));
+        let error = rig
+            .search(json!({"query": "q", "cx": "e"}))
+            .await
+            .unwrap_err();
+        assert_eq!(
+            (error.class, error.sent),
+            (UpstreamErrorClass::Server, true),
+            "{answer}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn duckduckgo_sends_a_get_without_a_key_and_maps_the_abstract_and_every_topic() {
+    let rig = rig_for("duckduckgo").await;
+    let long = "x".repeat(60);
+    rig.server.queue(Reply::json(
+        200,
+        &json!({
+            "Heading": "Rust", "AbstractURL": "https://r.test", "AbstractText": "A language",
+            "RelatedTopics": [
+                {"FirstURL": "https://a.test", "Text": "Title - the snippet - more"},
+                {"FirstURL": "https://b.test", "Text": long},
+                {"FirstURL": "https://c.test", "Text": "short"},
+                {"Name": "group", "Topics": [
+                    {"FirstURL": "https://d.test", "Text": "D - nested"},
+                    {"Text": "no link"}
+                ]},
+                {"Text": "no link either"}
+            ]
+        }),
+    ));
+    let (response, usage) = rig
+        .search(json!({"query": "rust a&b=c", "no_html": 1, "skip_disambig": 0}))
+        .await
+        .unwrap();
+    assert_eq!(queries(&usage), Some(Decimal::ONE));
+    let sent = &rig.server.requests()[0];
+    assert_eq!((sent.method.as_str(), sent.path.as_str()), ("GET", "/"));
+    assert!(sent.body.is_empty());
+    assert!(sent.header("authorization").is_none());
+    assert!(!sent.query.as_deref().unwrap_or_default().contains(SECRET));
+    let expected: std::collections::BTreeMap<String, String> = [
+        ("q", "rust a&b=c"),
+        ("format", "json"),
+        ("no_html", "1"),
+        ("skip_disambig", "0"),
+    ]
+    .into_iter()
+    .map(|(name, value)| (name.to_owned(), value.to_owned()))
+    .collect();
+    assert_eq!(pairs(sent.query.as_deref()), expected);
+    let row = |title: &str, url: &str, snippet: &str| json!({"title": title, "url": url, "snippet": snippet, "date": null, "last_updated": null});
+    let results: Vec<Value> = serde_json::from_str(response.results.get()).unwrap();
+    assert_eq!(
+        results,
+        vec![
+            row("Rust", "https://r.test", "A language"),
+            row("Title", "https://a.test", "the snippet - more"),
+            row(&format!("{}...", "x".repeat(50)), "https://b.test", &long),
+            row("short", "https://c.test", "short"),
+            row("D", "https://d.test", "nested"),
+        ]
+    );
+}
+
+#[tokio::test]
+async fn duckduckgo_refuses_what_its_wire_cannot_carry_before_sending() {
+    for request in [
+        json!({"query": "q", "max_results": 3}),
+        json!({"query": "q", "country": "us"}),
+        json!({"query": "q", "search_domain_filter": ["a.test"]}),
+        json!({"query": "q", "search_recency_filter": "day"}),
+        json!({"query": "q", "max_tokens": 5}),
+        json!({"query": "q", "max_tokens_per_page": 5}),
+        json!({"query": "q", "format": "xml"}),
+        json!({"query": "q", "no_html": 2}),
+        json!({"query": "q", "pretty": true}),
+        json!({"query": "q", "not_a_field": 1}),
+        json!({"query": ["a", "b"]}),
+    ] {
+        let rig = rig_for("duckduckgo").await;
+        let error = rig.search(request.clone()).await.unwrap_err();
+        assert_eq!(
+            (error.class, error.sent),
+            (UpstreamErrorClass::BadRequest, false),
+            "{request}"
+        );
+        assert!(rig.server.requests().is_empty(), "{request}");
+    }
+}
+
+#[tokio::test]
+async fn duckduckgo_answer_that_is_not_an_object_with_a_topic_list_fails_after_the_send() {
+    for answer in [json!(["x"]), json!({"RelatedTopics": "none"})] {
+        let rig = rig_for("duckduckgo").await;
+        rig.server.queue(Reply::json(200, &answer));
+        let error = rig.search(json!({"query": "q"})).await.unwrap_err();
+        assert_eq!(
+            (error.class, error.sent),
+            (UpstreamErrorClass::Server, true),
+            "{answer}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn duckduckgo_answer_without_topics_is_an_empty_result_list() {
+    let rig = rig_for("duckduckgo").await;
+    rig.server.queue(Reply::json(
+        200,
+        &json!({"Heading": "", "AbstractURL": "", "AbstractText": "", "RelatedTopics": []}),
+    ));
+    let (response, _) = rig.search(json!({"query": "q"})).await.unwrap();
+    assert_eq!(response.results.get(), "[]");
+}
