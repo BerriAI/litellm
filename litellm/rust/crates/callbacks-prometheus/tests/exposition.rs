@@ -23,6 +23,7 @@ fn store() -> litellm_callbacks_prometheus::Store {
         SeriesLimits::default(),
         Box::new(ManualClock::default()),
         None,
+        false,
     )
     .unwrap_or_else(|error| panic!("{error}"));
     let ops: Vec<Recorded> = serde_json::from_str(include_str!("exposition/ops.json"))

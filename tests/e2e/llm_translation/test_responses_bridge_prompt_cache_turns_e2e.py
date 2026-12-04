@@ -74,7 +74,6 @@ BACKENDS: Final = (
         "bedrock_mantle",
         Provider.BEDROCK_MANTLE,
         LiteLLMParamsBody(model="bedrock_mantle/openai.gpt-6.2-sol", aws_region_name="us-east-1"),
-        skip_reason="Stage IAM lacks aws-marketplace:Subscribe for Mantle openai.gpt-6.2-sol",
     ),
 )
 

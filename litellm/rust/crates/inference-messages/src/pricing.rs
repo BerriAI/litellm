@@ -8,7 +8,10 @@ use std::sync::Arc;
 
 use bytes::{Bytes, BytesMut};
 use futures_util::{StreamExt, stream::BoxStream};
-use litellm_cost::candidates::{AdjustFacts, CallIdentity, Named, PricingTable, TokenCall, priced};
+use litellm_cost::adjust::Margin;
+use litellm_cost::candidates::{
+    AdjustFacts, CallIdentity, Named, PricingTable, TokenCall, price_token_call,
+};
 use litellm_cost::query::TokenUsage;
 use litellm_cost::receipt::Receipt;
 use litellm_framer::sse::{SseCodec, SseEvent};
@@ -20,7 +23,7 @@ use tokio_util::codec::Decoder;
 
 use crate::Error;
 use crate::interrupted::{Output, OutputCount, Recount};
-use crate::usage::{Metered, UsageContext, metered};
+use crate::usage::{Metered, UsageContext, meter_usage};
 
 /// The deployment facts Python's `Logging.response_cost_calculator` prices a call with, sent by the host with the call.
 /// A host sends none for a call Python prices another way (custom pricing, a pricing provider override), and the route
@@ -105,7 +108,42 @@ pub fn price_call<T: PricingTable + ?Sized>(
     call: &PricedCall,
     at: jiff::Timestamp,
 ) -> Option<Receipt> {
-    priced(table, call.token_call(at), None::<fn(&str) -> T::Row>)
+    price_token_call(table, call.token_call(at), None::<fn(&str) -> T::Row>)
+}
+
+/// The quantities a call is priced on. A `free` call costs nothing at all, the operator's fixed margin included
+struct Billed {
+    metered: Metered,
+    free: bool,
+}
+
+/// The refusal categories Anthropic bills before any output
+/// (<https://platform.claude.com/docs/en/build-with-claude/refusals-and-fallback#how-refusals-are-billed>)
+const REFUSALS_BILLED_BEFORE_OUTPUT: [&str; 3] = ["bio", "frontier_llm", "reasoning_extraction"];
+
+/// How an answer stopped, as Anthropic's refusal billing reads it
+#[derive(Clone, Debug, Default, PartialEq, Deserialize)]
+struct Stop {
+    #[serde(default)]
+    stop_reason: Option<String>,
+    #[serde(default)]
+    stop_details: Option<Value>,
+}
+
+impl Stop {
+    /// Anthropic bills nothing for a refusal before any output outside the categories it names, whatever tokens the
+    /// usage counts. A refusal after partial output is billed, so any output token keeps the charge. A call with
+    /// more than one attempt is never free, since each attempt is billed by its own refusal category
+    fn is_unbilled_refusal(&self, output_tokens: u64) -> bool {
+        let category = self
+            .stop_details
+            .as_ref()
+            .and_then(|details| details.get("category"))
+            .and_then(Value::as_str);
+        self.stop_reason.as_deref() == Some("refusal")
+            && output_tokens == 0
+            && !category.is_some_and(|category| REFUSALS_BILLED_BEFORE_OUTPUT.contains(&category))
+    }
 }
 
 /// The facts one call's price reads beside its usage
@@ -138,7 +176,8 @@ impl CallPricing {
         }
     }
 
-    fn priced(&self, metered: Metered, response_model: Option<String>) -> Option<PricedCost> {
+    fn price_metered(&self, billed: Billed, response_model: Option<String>) -> Option<PricedCost> {
+        let Billed { metered, free } = billed;
         let service_tier = billable_tier(
             self.requested_tier.as_deref(),
             metered.served_tier.as_deref(),
@@ -151,6 +190,15 @@ impl CallPricing {
             usage: metered.usage,
             service_tier: service_tier.clone(),
         })?;
+        let receipt = if free {
+            Receipt {
+                margin: Margin::default(),
+                total: 0.0,
+                ..receipt
+            }
+        } else {
+            receipt
+        };
         Some(PricedCost {
             receipt,
             service_tier,
@@ -159,14 +207,39 @@ impl CallPricing {
         })
     }
 
+    /// The billed quantities of `usage` on an answer that stopped as `stop` says
+    fn billed(&self, usage: &MessagesUsage, stop: &Stop, context: UsageContext) -> Option<Billed> {
+        let metered = meter_usage(usage, context).ok()?;
+        let output_tokens = metered.usage.output.text + metered.usage.reasoning;
+        let attempts = usage.iterations.as_deref().map_or(0, <[_]>::len);
+        if self.provider == "anthropic" && attempts <= 1 && stop.is_unbilled_refusal(output_tokens)
+        {
+            return Some(Billed {
+                metered: Metered {
+                    usage: TokenUsage::default(),
+                    ..metered
+                },
+                free: true,
+            });
+        }
+        Some(Billed {
+            metered,
+            free: false,
+        })
+    }
+
     /// The cost of a message body
     pub(crate) fn message(&self, message: &MessagesResponse) -> Cost {
+        let stop = Stop {
+            stop_reason: message.stop_reason.clone(),
+            stop_details: message.extra.get("stop_details").cloned(),
+        };
         message
             .usage
             .clone()
             .and_then(|usage| serde_json::from_value::<MessagesUsage>(usage).ok())
-            .and_then(|usage| metered(&usage, self.context()).ok())
-            .and_then(|metered| self.priced(metered, Some(message.model.clone())))
+            .and_then(|usage| self.billed(&usage, &stop, self.context()))
+            .and_then(|metered| self.price_metered(metered, Some(message.model.clone())))
             .map_or(Cost::Deferred, |priced| Cost::Priced(Box::new(priced)))
     }
 
@@ -203,6 +276,7 @@ impl CallPricing {
             codec: SseCodec::default(),
             usage: Map::new(),
             response_model: None,
+            stop: Stop::default(),
             delta_last: false,
             read: false,
             failed: false,
@@ -276,6 +350,8 @@ enum StreamEvent<'a> {
     #[serde(rename = "message_delta")]
     MessageDelta {
         #[serde(default)]
+        delta: Stop,
+        #[serde(default)]
         usage: Option<Map<String, Value>>,
     },
     #[serde(rename = "message_stop")]
@@ -336,6 +412,7 @@ struct StreamWatch {
     codec: SseCodec,
     usage: Map<String, Value>,
     response_model: Option<String>,
+    stop: Stop,
     /// The last event of the stream's terminal region was a `message_delta`. Python re-tokenizes a stream that ended
     /// anywhere else (`_stream_was_interrupted`), which is priced here only when the pricing counts its output
     delta_last: bool,
@@ -409,7 +486,8 @@ impl StreamWatch {
                 self.delta_last = false;
                 self.keep(|output, _| output.stop_block(index));
             }
-            StreamEvent::MessageDelta { usage } => {
+            StreamEvent::MessageDelta { delta, usage } => {
+                self.stop = delta;
                 self.merge(usage);
                 self.delta_last = true;
                 if matches!(self.recounting, Recounting::Kept(_)) {
@@ -437,10 +515,10 @@ impl StreamWatch {
     /// stream ends. Python's assembled stream response drops the usage's `service_tier`, so the served tier never reaches
     /// its price and the request alone decides it
     fn settle(&mut self) {
-        if !self.delta_last || self.meter.settled().is_some() {
+        if !self.delta_last || self.meter.settled_cost().is_some() {
             return;
         }
-        if let Some(priced) = self.priced(self.usage.clone()) {
+        if let Some(priced) = self.price_stream_usage(self.usage.clone()) {
             self.meter.settle(priced);
         }
     }
@@ -449,13 +527,13 @@ impl StreamWatch {
     /// it: `message_start`'s input and cache tokens, with the output it generated counted the way `Output::tokens` says.
     /// One whose `message_delta` already came, and was followed by more content, keeps that reported output
     fn settle_interrupted(&mut self) {
-        if self.delta_last || self.failed || !self.read || self.meter.settled().is_some() {
+        if self.delta_last || self.failed || !self.read || self.meter.settled_cost().is_some() {
             return;
         }
         let output = match &self.recounting {
             Recounting::Off => return,
             Recounting::Reported => {
-                if let Some(priced) = self.priced(self.usage.clone()) {
+                if let Some(priced) = self.price_stream_usage(self.usage.clone()) {
                     self.meter.settle(priced);
                 }
                 return;
@@ -475,22 +553,28 @@ impl StreamWatch {
             .map(|(key, value)| (key.clone(), value.clone()))
             .chain([("output_tokens".to_owned(), Value::from(output_tokens))])
             .collect();
-        if let Some(priced) = self.priced(usage) {
+        if let Some(priced) = self.price_stream_usage(usage) {
             self.meter.settle(priced);
         }
     }
 
     /// The price of the stream's `usage`, with the output tokens it was priced at
-    fn priced(&self, usage: Map<String, Value>) -> Option<PricedCost> {
+    fn price_stream_usage(&self, usage: Map<String, Value>) -> Option<PricedCost> {
         let output_tokens = usage.get("output_tokens").and_then(Value::as_u64);
         let priced = serde_json::from_value::<MessagesUsage>(Value::Object(usage))
             .ok()
-            .and_then(|usage| metered(&usage, self.pricing.context()).ok())
-            .and_then(|metered| {
-                self.pricing.priced(
-                    Metered {
-                        served_tier: None,
-                        ..metered
+            .and_then(|usage| {
+                self.pricing
+                    .billed(&usage, &self.stop, self.pricing.context())
+            })
+            .and_then(|billed| {
+                self.pricing.price_metered(
+                    Billed {
+                        metered: Metered {
+                            served_tier: None,
+                            ..billed.metered
+                        },
+                        ..billed
                     },
                     self.response_model.clone(),
                 )
@@ -547,11 +631,16 @@ impl StreamWatch {
             return None;
         };
         let read = MessagesUsage::deserialize(usage_value).ok()?;
-        let priced = metered(&read, UsageContext::default())
-            .ok()
+        let stop = fields
+            .get("delta")
+            .and_then(|delta| Stop::deserialize(delta).ok())
+            .unwrap_or_default();
+        let priced = self
+            .pricing
+            .billed(&read, &stop, UsageContext::default())
             .and_then(|metered| {
                 self.pricing
-                    .priced(metered, Some(self.pricing.request_model.clone()))
+                    .price_metered(metered, Some(self.pricing.request_model.clone()))
             })?;
         let cost = serde_json::Number::from_f64(priced.receipt.total)?;
         let usage: Map<String, Value> = usage
@@ -769,7 +858,7 @@ mod tests {
 
         assert_eq!(delivered.concat(), sse.as_bytes());
         let Some(expected) = case.expected else {
-            assert_eq!(meter.settled(), None);
+            assert_eq!(meter.settled_cost(), None);
             return;
         };
         let [call]: [PricedCall; 1] = recording.calls().try_into().unwrap();
@@ -780,9 +869,213 @@ mod tests {
         );
         assert_eq!(call.service_tier, None);
         assert_eq!(
-            meter.settled().unwrap().receipt.total,
+            meter.settled_cost().unwrap().receipt.total,
             total(&expected.usage)
         );
+    }
+
+    fn refusal_case(provider: &str) -> Case {
+        Case {
+            name: "refusal".into(),
+            provider: provider.into(),
+            requested_speed: None,
+            body: None,
+            sse: None,
+            expected: None,
+        }
+    }
+
+    fn refusal_body(stop_details: &Value, output_tokens: u64) -> MessagesResponse {
+        serde_json::from_value(serde_json::json!({
+            "id": "msg_01",
+            "type": "message",
+            "role": "assistant",
+            "model": "claude-fable-5-1",
+            "content": [],
+            "stop_reason": "refusal",
+            "stop_sequence": null,
+            "stop_details": stop_details,
+            "usage": {
+                "input_tokens": 13,
+                "cache_creation_input_tokens": 6179,
+                "cache_creation": {"ephemeral_5m_input_tokens": 0, "ephemeral_1h_input_tokens": 6179},
+                "output_tokens": output_tokens,
+            },
+        }))
+        .unwrap()
+    }
+
+    fn refusal_details(category: Option<&str>) -> Value {
+        serde_json::json!({"type": "refusal", "category": category, "explanation": null})
+    }
+
+    #[rstest]
+    #[case::cyber("anthropic", refusal_details(Some("cyber")), 0, false)]
+    #[case::general_harms("anthropic", refusal_details(Some("general_harms")), 0, false)]
+    #[case::no_named_category("anthropic", refusal_details(None), 0, false)]
+    #[case::no_stop_details("anthropic", Value::Null, 0, false)]
+    #[case::bio("anthropic", refusal_details(Some("bio")), 0, true)]
+    #[case::frontier_llm("anthropic", refusal_details(Some("frontier_llm")), 0, true)]
+    #[case::reasoning_extraction(
+        "anthropic",
+        refusal_details(Some("reasoning_extraction")),
+        0,
+        true
+    )]
+    #[case::after_partial_output("anthropic", refusal_details(Some("cyber")), 7, true)]
+    #[case::another_platform("bedrock", refusal_details(Some("cyber")), 0, true)]
+    fn a_refusal_is_charged_only_where_anthropic_bills_it(
+        recording: Arc<Recording>,
+        #[case] provider: &str,
+        #[case] stop_details: Value,
+        #[case] output_tokens: u64,
+        #[case] billed: bool,
+    ) {
+        let pricing = call_pricing(
+            &recording,
+            &refusal_case(provider),
+            RequestedPricing::default(),
+        );
+
+        let cost = pricing.message(&refusal_body(&stop_details, output_tokens));
+
+        let Cost::Priced(priced) = cost else {
+            panic!("a refusal with usage is priced, got {cost:?}");
+        };
+        assert_eq!(priced.receipt.total > 0.0, billed);
+    }
+
+    #[rstest]
+    #[case::an_earlier_attempt_with_output(7)]
+    #[case::an_earlier_attempt_without_output(0)]
+    fn a_refusal_that_followed_another_attempt_is_charged(
+        recording: Arc<Recording>,
+        #[case] earlier_output: u64,
+    ) {
+        let pricing = call_pricing(
+            &recording,
+            &refusal_case("anthropic"),
+            RequestedPricing::default(),
+        );
+        let body: MessagesResponse = serde_json::from_value(serde_json::json!({
+            "id": "msg_01",
+            "type": "message",
+            "role": "assistant",
+            "model": "claude-fable-5-1",
+            "content": [],
+            "stop_reason": "refusal",
+            "stop_sequence": null,
+            "stop_details": refusal_details(Some("cyber")),
+            "usage": {
+                "input_tokens": 13,
+                "output_tokens": 0,
+                "iterations": [
+                    {"type": "message", "input_tokens": 13, "output_tokens": earlier_output},
+                    {"type": "fallback_message", "input_tokens": 13, "output_tokens": 0},
+                ],
+            },
+        }))
+        .unwrap();
+
+        let Cost::Priced(priced) = pricing.message(&body) else {
+            panic!("a refusal with usage is priced");
+        };
+
+        assert!(priced.receipt.total > 0.0);
+    }
+
+    /// Prices as [`Recording`] does, plus the fixed fee an operator's `fixed_amount` margin adds to every call
+    struct FixedFee;
+
+    impl Pricing for FixedFee {
+        fn price(&self, call: &PricedCall) -> Option<Receipt> {
+            let priced = Receipt::of_total(total(&call.usage));
+            Some(Receipt {
+                margin: Margin {
+                    percent: 0.0,
+                    fixed: 0.5,
+                    total: 0.5,
+                },
+                total: priced.total + 0.5,
+                ..priced
+            })
+        }
+    }
+
+    #[rstest]
+    #[case::unbilled(refusal_details(Some("cyber")), 0.0)]
+    #[case::billed(refusal_details(Some("bio")), 0.5)]
+    fn an_unbilled_refusal_carries_no_fixed_margin(
+        #[case] stop_details: Value,
+        #[case] margin: f64,
+    ) {
+        let pricing = CallPricing::new(
+            Arc::new(FixedFee),
+            PricingIdentity::default(),
+            "anthropic".into(),
+            "requested-model".into(),
+            RequestedPricing::default(),
+        );
+
+        let cost = pricing.message(&refusal_body(&stop_details, 0));
+
+        let Cost::Priced(priced) = cost else {
+            panic!("a refusal with usage is priced, got {cost:?}");
+        };
+        assert_eq!(priced.receipt.margin.total, margin);
+        assert_eq!(priced.receipt.total > 0.0, margin > 0.0);
+    }
+
+    fn refusal_stream(category: &str) -> String {
+        format!(
+            "event: message_start\ndata: {{\"type\": \"message_start\", \"message\": {{\"model\": \
+             \"claude-fable-5-1\", \"usage\": {{\"input_tokens\": 13, \"cache_creation_input_tokens\": 6179, \
+             \"output_tokens\": 0}}}}}}\n\nevent: message_delta\ndata: {{\"type\": \"message_delta\", \"delta\": \
+             {{\"stop_reason\": \"refusal\", \"stop_sequence\": null, \"stop_details\": {{\"type\": \"refusal\", \
+             \"category\": \"{category}\", \"explanation\": null}}}}, \"usage\": {{\"input_tokens\": 13, \
+             \"cache_creation_input_tokens\": 6179, \"output_tokens\": 0}}}}\n\nevent: message_stop\ndata: \
+             {{\"type\": \"message_stop\"}}\n\n"
+        )
+    }
+
+    #[rstest]
+    #[case::cyber("cyber", false)]
+    #[case::bio("bio", true)]
+    #[tokio::test]
+    async fn a_refused_stream_is_charged_only_where_anthropic_bills_it(
+        recording: Arc<Recording>,
+        #[case] category: &str,
+        #[case] billed: bool,
+    ) {
+        let pricing = call_pricing(
+            &recording,
+            &refusal_case("anthropic"),
+            RequestedPricing {
+                inject_stream_cost: true,
+                ..RequestedPricing::default()
+            },
+        );
+        let meter = StreamMeter::default();
+        let frames: Vec<Result<Bytes, Error>> = refusal_stream(category)
+            .split_inclusive("\n\n")
+            .map(|frame| Ok(Bytes::from(frame.to_owned())))
+            .collect();
+
+        let delivered: Vec<Bytes> = pricing
+            .metered_stream(meter.clone(), futures_util::stream::iter(frames).boxed())
+            .try_collect()
+            .await
+            .unwrap();
+
+        assert_eq!(meter.settled_cost().unwrap().receipt.total > 0.0, billed);
+        let injected: Value = delivered
+            .iter()
+            .map(|frame| std::str::from_utf8(frame).unwrap())
+            .find(|frame| frame.contains("\"cost\""))
+            .and_then(|frame| frame.lines().find_map(|line| line.strip_prefix("data: ")))
+            .map(|data| serde_json::from_str(data).unwrap())
+            .unwrap();
+        assert_eq!(injected["usage"]["cost"].as_f64().unwrap() > 0.0, billed);
     }
 
     /// Prices over the bundled cost map, as the gateway's `CostMapPricing` does
@@ -800,7 +1093,7 @@ mod tests {
 
     fn opus(inject_stream_cost: bool) -> Arc<CallPricing> {
         Arc::new(CallPricing::new(
-            Arc::new(Bundled(litellm_model_catalog::CostMap::bundled())),
+            Arc::new(Bundled(litellm_model_catalog::CostMap::from_bundled())),
             PricingIdentity::default(),
             "anthropic".into(),
             MODEL.into(),
@@ -921,7 +1214,7 @@ mod tests {
         )
         .await;
 
-        let total = meter.settled().map(|priced| priced.receipt.total);
+        let total = meter.settled_cost().map(|priced| priced.receipt.total);
         assert!(
             total.is_some_and(|total| (total - python).abs() < 1e-12),
             "{total:?} != {python}"
@@ -1098,7 +1391,7 @@ mod tests {
 
         assert!(read.last().unwrap().starts_with(b"event: message_stop"));
         assert_eq!(
-            meter.settled().map(|priced| priced.receipt.total),
+            meter.settled_cost().map(|priced| priced.receipt.total),
             Some(total(&case.expected.unwrap().usage))
         );
         assert_eq!(recording.calls().len(), 1);
@@ -1123,7 +1416,7 @@ mod tests {
                 .await;
 
         assert!(delivered.last().unwrap().is_err());
-        assert_eq!(meter.settled(), None);
+        assert_eq!(meter.settled_cost(), None);
         assert!(recording.calls().is_empty());
     }
 
@@ -1189,7 +1482,7 @@ mod tests {
             .await;
         drop(delivered);
         meter
-            .settled()
+            .settled_cost()
             .map(|priced| (priced.receipt.total, priced.output_tokens))
     }
 

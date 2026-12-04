@@ -32,7 +32,7 @@ impl ConfigRepository {
         }
         self.database
             .run(FIND_CONFIG_PARAMS, || async {
-                let mut session = self.database.session(Side::Read).await?;
+                let mut session = self.database.open_session(Side::Read).await?;
                 queries::find_config_params(session.executor(), param_names).await
             })
             .await

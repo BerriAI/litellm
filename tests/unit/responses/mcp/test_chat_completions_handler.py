@@ -1879,6 +1879,24 @@ async def test_stream_auto_execute_read_to_the_end_logs_one_row_whose_usage_cost
 
 
 @pytest.mark.asyncio
+async def test_stream_auto_execute_read_to_the_end_reports_the_logged_cost_of_both_rounds_on_the_stream(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
+):
+    monkeypatch.setattr(litellm, "cost_margin_config", {"openai": {"fixed_amount": _FIXED_MARGIN}})
+    _serve_chat_rounds(respx_mock, monkeypatch, (_streamed(_CHAT_ROUND_ONE), _streamed(_CHAT_ROUND_TWO)))
+    recorder: Final = _ChatRoundRecorder()
+    logging_obj: Final = _chat_rounds_logging_obj(recorder, "mcp-chat-stream-reports-the-billed-cost", stream=True)
+
+    with _echo_tool_served():
+        stream: Final = await _open_chat_echo_stream(logging_obj)
+        await _read_all(stream)
+    await recorder.settled(logged=1)
+
+    assert len(recorder.logged) == 1
+    assert stream._hidden_params["response_cost"] == pytest.approx(recorder.logged[0]["response_cost"])
+
+
+@pytest.mark.asyncio
 async def test_stream_auto_execute_deferred_for_a_post_call_guardrail_logs_both_rounds_once_when_the_proxy_releases(
     respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
 ):

@@ -478,7 +478,5 @@ def test_a_studio_flash_image_model_group_advertises_minimal_and_high_but_not_lo
 
 
 @pytest.mark.parametrize("model", (_guard("vertex-pro-group", _VERTEX_PRO),))
-def test_a_non_flash_gemini_model_group_keeps_advertising_no_reasoning_effort_list(
-    gateway: Gateway, model: str
-) -> None:
-    assert _advertised_reasoning_efforts(gateway, model) is None
+def test_a_pro_gemini_model_group_advertises_every_reasoning_effort_but_minimal(gateway: Gateway, model: str) -> None:
+    assert _advertised_reasoning_efforts(gateway, model) == ["none", "low", "medium", "high"]

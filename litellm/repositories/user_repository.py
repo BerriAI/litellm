@@ -20,7 +20,7 @@ from litellm.repositories.base_repository import BaseRepository, DbRecord, recor
 from litellm.repositories.chunked_in import IN_LIST_CHUNK_SIZE
 from litellm.repositories.prisma_protocols import TableActions
 from litellm.repositories.table_repositories import PrismaTableRepository
-from litellm.rust_bridge._native import RustUserRepository
+from litellm.rust_bridge._rust import RustUserRepository
 
 if TYPE_CHECKING:
     from prisma import Prisma

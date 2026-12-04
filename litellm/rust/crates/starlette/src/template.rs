@@ -47,7 +47,12 @@ impl RouteTemplate {
         let is_host = !template.starts_with('/');
         let mut parts = Vec::new();
         let mut rest = template;
-        while let Some((before, convertor, after)) = next_param(rest) {
+        while let Some(ParamSplit {
+            before,
+            convertor,
+            after,
+        }) = next_param(rest)
+        {
             parts.push(TemplatePart::Literal(before.into()));
             parts.push(TemplatePart::Param(Param {
                 convertor: convertor
@@ -103,9 +108,15 @@ fn is_identifier(text: &str) -> bool {
         && chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
 }
 
-/// The next `{name}` or `{name:convertor}`, as starlette's `PARAM_REGEX` finds it: the text before
-/// it, its convertor and the text after it.
-fn next_param(text: &str) -> Option<(&str, Option<&str>, &str)> {
+/// A template split at one `{name}` or `{name:convertor}`.
+struct ParamSplit<'a> {
+    before: &'a str,
+    convertor: Option<&'a str>,
+    after: &'a str,
+}
+
+/// The next `{name}` or `{name:convertor}`, as starlette's `PARAM_REGEX` finds it.
+fn next_param(text: &str) -> Option<ParamSplit<'_>> {
     text.match_indices('{').find_map(|(start, _)| {
         let end = start + text[start..].find('}')?;
         let inner = &text[start + 1..end];
@@ -113,8 +124,11 @@ fn next_param(text: &str) -> Option<(&str, Option<&str>, &str)> {
             Some((name, convertor)) => (name, Some(convertor)),
             None => (inner, None),
         };
-        (is_identifier(name) && convertor.is_none_or(is_identifier))
-            .then(|| (&text[..start], convertor, &text[end + 1..]))
+        (is_identifier(name) && convertor.is_none_or(is_identifier)).then(|| ParamSplit {
+            before: &text[..start],
+            convertor,
+            after: &text[end + 1..],
+        })
     })
 }
 
