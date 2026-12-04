@@ -18,7 +18,7 @@ use litellm_domain::router::policy::DeploymentParams;
 use litellm_domain::usage::ServiceUnit;
 use litellm_infra_http::SystemResolver;
 use litellm_infra_http::ws::HttpSocketDialer;
-use litellm_infra_providers_media::soniox_realtime::{PROVIDER_ID, joined};
+use litellm_infra_providers_media::soniox_realtime::{MAX_PENDING_CLIENT_EVENTS, PROVIDER_ID, joined};
 use litellm_ports::passthrough::{SocketMessage, UpstreamScope};
 use litellm_ports::provider::{ProviderId, ProviderPorts, ProviderRegistry};
 use litellm_ports::session::{
@@ -590,4 +590,27 @@ async fn a_websocket_session_round_trips_through_the_real_dialer() {
     assert_eq!(seen[4]["usage"]["seconds"], 1.2);
     session.close().await;
     assert!(server.wait_closed().await);
+}
+
+#[tokio::test]
+async fn client_frames_faster_than_their_events_drain_close_the_session_instead_of_buffering() {
+    let (mut session, record) = scripted(&[], Vec::new()).await;
+    for n in 0..MAX_PENDING_CLIENT_EVENTS {
+        let sent = session
+            .sink
+            .send(ClientFrameBytes(Bytes::from_static(b"not json")))
+            .await;
+        assert!(sent.is_ok(), "refusal {n} is within the cap");
+    }
+    let overflow = session
+        .sink
+        .send(ClientFrameBytes(Bytes::from_static(b"not json")))
+        .await;
+    let Err(error) = overflow else {
+        panic!("the frame past the cap was buffered");
+    };
+    assert_eq!(error.class, UpstreamErrorClass::BadRequest);
+    assert!(sent(&record).is_empty(), "nothing went upstream");
+    let events = drain(&mut session).await;
+    assert_eq!(events.len(), MAX_PENDING_CLIENT_EVENTS, "no event past the cap was kept");
 }
