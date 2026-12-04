@@ -1919,6 +1919,23 @@ def test_a_deployment_declaring_another_provider_leaves_the_other_prices_of_its_
     assert _gpt_cost(usage, service_tier, router_model_id=None) == pytest.approx(catalog_cost)
 
 
+@pytest.mark.parametrize("plain_sibling_first", (True, False))
+def test_a_deployment_declaring_another_provider_leaves_the_catalog_row_of_its_model_alone(
+    plain_sibling_first: bool,
+) -> None:
+    catalog_info: Final = dict(litellm.get_model_info("gpt-6.1-sol", custom_llm_provider="openai"))
+    plain: Final = {"model_name": "plain-deployment", "litellm_params": {"model": "openai/gpt-6.1-sol"}}
+    foreign: Final = {
+        "model_name": "foreign-deployment",
+        "litellm_params": {"model": "openai/gpt-6.1-sol"},
+        "model_info": {"litellm_provider": "azure", "max_input_tokens": 7, "supports_vision": False},
+    }
+
+    litellm.Router(model_list=[plain, foreign] if plain_sibling_first else [foreign, plain])
+
+    assert litellm.get_model_info("gpt-6.1-sol", custom_llm_provider="openai") == catalog_info
+
+
 def test_a_deployment_declaring_a_provider_it_signs_in_to_leaves_the_catalog_row_of_its_model_alone() -> None:
     catalog_window: Final = litellm.get_model_info("gpt-6.1-sol", custom_llm_provider="openai")["max_input_tokens"]
 

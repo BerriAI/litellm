@@ -3703,12 +3703,6 @@ def _registration_write(
     return _RegistrationWrite(key=base.key, entry=update_dictionary(existing_model, value))
 
 
-def model_cost_registration_key(key: str, litellm_provider: str | None) -> str:
-    return _registration_base(
-        key, {"litellm_provider": litellm_provider}, custom_llm_provider=None, warning_display_name=None
-    ).key
-
-
 def _registration_attempt(
     key: str,
     value: Mapping[str, object],
@@ -6422,6 +6416,14 @@ def cost_map_entry_foreign_provider(entry: Mapping[str, object], custom_llm_prov
     if not isinstance(provider, str) or _check_provider_match(dict(entry), custom_llm_provider):
         return None
     return provider
+
+
+def declares_foreign_provider(model_info: Mapping[str, object], model: str, custom_llm_provider: str | None) -> bool:
+    from litellm.litellm_core_utils.get_llm_provider_logic import inferred_provider
+
+    return model_info.get("litellm_provider") is not None and (
+        cost_map_entry_foreign_provider(model_info, custom_llm_provider or inferred_provider(model)) is not None
+    )
 
 
 from typing_extensions import ReadOnly, TypedDict

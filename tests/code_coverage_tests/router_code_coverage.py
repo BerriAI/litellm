@@ -95,7 +95,6 @@ ignored_function_names = [
     "_deployment_usage_keys",  # Tested through image_generation and aimage_generation in test_router_helper_utils.py
     "_count_sync_image_answer_usage",  # Tested through image_generation in test_router_helper_utils.py
     "_configured_model_info",  # Tested through get_configured_service_tiers in test_router.py
-    "_keeping_row_provider",  # Tested through Router(model_list=...) in test_cost_calculator.py's shared-row pricing tests
     "_routable_deployments",  # Tested through get_configured_service_tiers and get_routable_upstream_model in test_router.py
     "_async_get_available_deployment",  # Body of the `route {model}` phase wrapper, exercised through async_get_available_deployment in test_router.py
     "_async_get_available_deployment_for_pass_through",  # Same, through async_get_available_deployment_for_pass_through in test_router.py
