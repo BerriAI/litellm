@@ -6004,7 +6004,11 @@ def connected_model_entry(monkeypatch: pytest.MonkeyPatch, rust_auth_stores: Rus
             {
                 "model_name": name,
                 "litellm_params": {"model": "openai/gpt-4o"},
-                "model_info": {"id": name, "blocked": name == "blocked"},
+                "model_info": {
+                    "id": name,
+                    "blocked": name == "blocked",
+                    "access_groups": ["user-group"] if name == "first" else [],
+                },
             }
             for name in (*team["models"], "blocked")
         ]
@@ -6155,6 +6159,32 @@ async def test_connected_listing_and_call_apply_member_and_deployment_ceilings(
     for denied in ("second", "blocked"):
         with pytest.raises(ConnectedAdmissionError, match="gateway_permission_denied"):
             await user_api_key_auth(entry.request(denied))
+
+
+@pytest.mark.asyncio
+async def test_connected_user_model_group_is_attributed_and_reserved_once(
+    connected_model_entry, rust_auth_stores: RustAuthStores, monkeypatch: pytest.MonkeyPatch
+):
+    from litellm.proxy.spend_tracking import budget_reservation
+
+    entry = connected_model_entry
+    entry.user["models"] = ["user-group"]
+    entry.publish()
+    rust_auth_stores.model_access_group.groups["user-group"] = GroupBudget(max_budget=10.0)
+    reservation = {"reserved_cost": 1.0}
+    hold = AsyncMock(return_value=reservation)
+    monkeypatch.setattr(budget_reservation, "_native_budget_plan", hold)
+
+    listing = await user_api_key_auth(entry.request())
+    assert listing.budget_reservation is None
+    hold.assert_not_called()
+    auth = await user_api_key_auth(entry.request("first"))
+    assert auth.matched_model_access_groups == ["user-group"]
+    assert auth.budget_reservation is reservation
+    hold.assert_awaited_once()
+    assert [(counter.entity_type, counter.entity_id) for counter in hold.await_args.kwargs["counters"]] == [
+        ("Model access group", "user-group")
+    ]
 
 
 @pytest.mark.asyncio
