@@ -13,16 +13,17 @@ use litellm_domain::smart_routing::complexity::classify::{
 use litellm_domain::smart_routing::complexity::fuse;
 use litellm_domain::smart_routing::complexity::heuristic_v1::{self, HeuristicCfg};
 use litellm_domain::smart_routing::complexity::post::{Ladder, contains_image, reminder_markers};
-use litellm_domain::smart_routing::complexity::{rubric, tier_predictor};
+use litellm_domain::smart_routing::complexity::{oss, rubric, tier_predictor};
 use litellm_domain::smart_routing::decision::{Cause, ClassifierFailureReason};
 use litellm_domain::smart_routing::profile::{
     ClassifierFallback, ClassifierLlmCfg, ClassifierType, ComplexityCfg, LocalHeuristic,
+    OssClassifierCfg,
 };
 use serde_json::{Value, json};
 
 use super::classifier::{
-    ClassifierFailure, ClassifierReply, ClassifierRequest, Classifiers, breaker_of,
-    classifier_parent, context_payload,
+    ClassifierFailure, ClassifierReply, ClassifierRequest, Classifiers, DecisionRequest,
+    breaker_of, classifier_parent, context_payload,
 };
 use crate::router::smart::hook::{SmartCtx, SmartError};
 use std::time::Duration;
@@ -180,7 +181,10 @@ pub async fn classify(
         }
         ClassifierType::Capability => capability_tier(cx, cfg, model()?, conversation).await,
         ClassifierType::LlmV2 => fuse_tier(cx, cfg, model()?, conversation).await,
-        ClassifierType::OssClassifier | ClassifierType::Custom => Err(SmartError::Config),
+        ClassifierType::OssClassifier => {
+            oss_classified(cx, cfg, model()?, scorer, conversation, &ladder).await
+        }
+        ClassifierType::Custom => Err(SmartError::Config),
     }
 }
 
@@ -199,35 +203,152 @@ async fn fallback_after(
     let llm = llm_cfg(cfg)?;
     match llm_tier(cx, cfg, llm, classifiers, conversation).await {
         Ok(classified) => Ok(classified),
-        Err(failure) => {
-            tracing::warn!(
-                event = "classifier_failed",
-                classifier = "llm",
-                reason = ?failure.reason(),
-                fallback = ?cfg.classifier_fallback,
-            );
-            match cfg.classifier_fallback {
-                ClassifierFallback::DefaultModel => Ok(Classified {
-                    tier: None,
-                    cause: Cause::DefaultModelFallback,
-                    classifier_model: Some(llm.model.clone()),
-                    classifier_cost: None,
-                    failure: Some(failure.reason()),
-                }),
-                ClassifierFallback::Heuristic => {
-                    let version2 = local_v2_fallback.unwrap_or(false);
-                    let (tier, _, _) = local_verdict(cfg, ladder, scorer, conversation, version2)?;
-                    Ok(Classified {
-                        tier: Some(tier),
-                        cause: Cause::ClassifierFallback,
-                        classifier_model: Some(llm.model.clone()),
-                        classifier_cost: None,
-                        failure: Some(failure.reason()),
-                    })
-                }
-            }
+        Err(failure) => stand_in(
+            cfg,
+            scorer,
+            conversation,
+            ladder,
+            Failed {
+                classifier: "llm",
+                model: &llm.model,
+                failure,
+                local_v2: local_v2_fallback,
+            },
+        ),
+    }
+}
+
+/// A model classifier that did not answer: its name, the model it asked, how it failed, and
+/// whether the local heuristic to fall back to is the v2 one.
+struct Failed<'a> {
+    classifier: &'static str,
+    model: &'a str,
+    failure: ClassifierFailure,
+    local_v2: Option<bool>,
+}
+
+/// What the profile does when its model classifier cannot answer: `classifier_fallback` names
+/// the local heuristic or the default target.
+fn stand_in(
+    cfg: &ComplexityCfg,
+    scorer: &HeuristicCfg,
+    conversation: &Conversation<'_>,
+    ladder: &Ladder,
+    failed: Failed<'_>,
+) -> Result<Classified, SmartError> {
+    let Failed {
+        classifier,
+        model,
+        failure,
+        local_v2,
+    } = failed;
+    tracing::warn!(
+        event = "classifier_failed",
+        classifier,
+        reason = ?failure.reason(),
+        fallback = ?cfg.classifier_fallback,
+    );
+    match cfg.classifier_fallback {
+        ClassifierFallback::DefaultModel => Ok(Classified {
+            tier: None,
+            cause: Cause::DefaultModelFallback,
+            classifier_model: Some(model.to_owned()),
+            classifier_cost: None,
+            failure: Some(failure.reason()),
+        }),
+        ClassifierFallback::Heuristic => {
+            let version2 = local_v2.unwrap_or(false);
+            let (tier, _, _) = local_verdict(cfg, ladder, scorer, conversation, version2)?;
+            Ok(Classified {
+                tier: Some(tier),
+                cause: Cause::ClassifierFallback,
+                classifier_model: Some(model.to_owned()),
+                classifier_cost: None,
+                failure: Some(failure.reason()),
+            })
         }
     }
+}
+
+fn oss_cfg(cfg: &ComplexityCfg) -> Result<&OssClassifierCfg, SmartError> {
+    cfg.opensource_classifier_config
+        .as_ref()
+        .ok_or(SmartError::Config)
+}
+
+/// The `oss_classifier`: one SystemOne question to the group of `deployment_name`, and the
+/// profile's `classifier_fallback` when it cannot answer. A profile without `deployment_name` is
+/// unavailable: a direct call to a vendor needs credentials a profile does not carry, and a
+/// platform credential is never used in its place.
+async fn oss_classified(
+    cx: &SmartCtx<'_>,
+    cfg: &ComplexityCfg,
+    classifiers: &Classifiers,
+    scorer: &HeuristicCfg,
+    conversation: &Conversation<'_>,
+    ladder: &Ladder,
+) -> Result<Classified, SmartError> {
+    let oss = oss_cfg(cfg)?;
+    let group = oss.deployment_name.as_deref().ok_or(SmartError::Config)?;
+    match oss_tier(cx, cfg, oss, group, classifiers, conversation).await {
+        Ok(classified) => Ok(classified),
+        Err(failure) => stand_in(
+            cfg,
+            scorer,
+            conversation,
+            ladder,
+            Failed {
+                classifier: "oss",
+                model: group,
+                failure,
+                local_v2: None,
+            },
+        ),
+    }
+}
+
+/// The tier an `oss_classifier` chose. An answer that is not one of the profile's tier labels is
+/// a failure, never a guess.
+async fn oss_tier(
+    cx: &SmartCtx<'_>,
+    cfg: &ComplexityCfg,
+    oss: &OssClassifierCfg,
+    group: &str,
+    classifiers: &Classifiers,
+    conversation: &Conversation<'_>,
+) -> Result<Classified, ClassifierFailure> {
+    let markers = reminder_markers(cfg);
+    let state = context_payload(cfg, conversation.messages, &markers);
+    let request = DecisionRequest {
+        group: group.to_owned(),
+        body: oss::request_body(
+            &state,
+            oss.instructions
+                .as_deref()
+                .unwrap_or(oss::DEFAULT_INSTRUCTIONS),
+            &oss::criteria(cfg),
+        )
+        .into_iter()
+        .collect(),
+        timeout: Duration::from_millis(u64::from(oss.timeout_ms)),
+    };
+    let breaker = breaker_of(
+        cx,
+        group,
+        oss.circuit_breaker_enabled,
+        oss.circuit_breaker_cooldown_seconds,
+    );
+    let reply = classifiers
+        .decide(breaker.as_ref(), &classifier_parent(cx), &request)
+        .await?;
+    let tier = oss::tier_of(&reply.response, cfg).ok_or(ClassifierFailure::Error)?;
+    Ok(Classified {
+        tier: Some(tier),
+        cause: Cause::JevClassifier,
+        classifier_model: Some(group.to_owned()),
+        classifier_cost: reply.cost,
+        failure: None,
+    })
 }
 
 fn request_of(

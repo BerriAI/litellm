@@ -11,6 +11,7 @@ pub mod custom_dims;
 pub mod fuse;
 pub mod heuristic_v1;
 pub mod keywords;
+pub mod oss;
 pub mod post;
 pub mod rubric;
 pub mod soft_floor;

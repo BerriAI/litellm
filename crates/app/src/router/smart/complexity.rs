@@ -7,9 +7,10 @@
 //! replace the picked group by a model of a nearby tier. A classifier that cannot answer never
 //! leaves the request unrouted; see [`classification`].
 //!
-//! The model classifiers (llm, capability, llm_v2, heuristic_first, hybrid) run only when the
-//! strategy was given [`Classifiers`]; without them, and for `oss_classifier` (no contract in the
-//! design), a profile is unavailable and is never routed by a classifier it was not configured with.
+//! The model classifiers (llm, capability, llm_v2, heuristic_first, hybrid, oss_classifier) run
+//! only when the strategy was given [`Classifiers`]; without them, and for an `oss_classifier`
+//! profile that names no `deployment_name`, a profile is unavailable and is never routed by a
+//! classifier it was not configured with.
 
 use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, Mutex, PoisonError};
