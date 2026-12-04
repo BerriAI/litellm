@@ -144,6 +144,7 @@ _BIGQUERY_COLUMN_NAME_SYMBOLS: Final = frozenset("&%=+:'<>#|")
 _BIGQUERY_COLUMN_NAME_CATEGORIES: Final = frozenset({"Pc", "Pd"})
 _BIGQUERY_COLUMN_NAME_CATEGORY_GROUPS: Final = frozenset({"L", "M", "N"})
 _BIGQUERY_COLUMN_NAME_MAX_LENGTH: Final = 300
+_BIGQUERY_MAX_NESTED_LEVELS: Final = 15
 _BIGQUERY_RESERVED_COLUMN_NAME_PREFIXES: Final = (
     "_PARTITION",
     "_TABLE_",
@@ -1115,6 +1116,7 @@ class _LoadableJsonSchema:
     refused: _RefusedKeys
     droppable: frozenset[str]
     problems: tuple[str, ...]
+    inlined_refs: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -1191,6 +1193,7 @@ def _loadable_json_schema(schema_json: str, drop_params: bool, column_path: _Col
         refused=_RefusedKeys(unnamable=unnamable, case_duplicates=refused.case_duplicates),
         droppable=droppable,
         problems=_json_schema_ref_problems(schema_objects, drop_params),
+        inlined_refs=inlines_refs,
     )
 
 
@@ -1241,6 +1244,27 @@ def _bigquery_refused_keys_message(row: _RefusedKeys, json_schema: _LoadableJson
         ),
     )
     return ". ".join(reason for reason in reasons if reason)
+
+
+def _deepest_key_path(columns: Iterable[_Columns]) -> _ColumnPath:
+    key_paths: Final = itertools.chain.from_iterable(
+        ((*path, min(keys)) for path, keys in row_columns.items() if keys) for row_columns in columns
+    )
+    return max(key_paths, key=len, default=())
+
+
+def _bigquery_nesting_message(columns: Iterable[_Columns], json_schema: _LoadableJsonSchema) -> str:
+    deepest: Final = _deepest_key_path(columns)
+    if len(deepest) <= _BIGQUERY_MAX_NESTED_LEVELS:
+        return ""
+    refs_hint: Final = (
+        ", and a json_schema $ref counts as the $defs entry it points to" if json_schema.inlined_refs else ""
+    )
+    return (
+        f"keys nest {len(deepest)} levels deep under {'.'.join(deepest[:_BIGQUERY_MAX_NESTED_LEVELS])}, which cannot "
+        f"go in a Vertex AI batch, because BigQuery takes at most {_BIGQUERY_MAX_NESTED_LEVELS} levels of nested "
+        f"columns{refs_hint} (https://cloud.google.com/bigquery/docs/nested-repeated)"
+    )
 
 
 def _response_format_text(generation_config: Mapping[str, object]) -> Mapping[str, object] | None:
@@ -1310,7 +1334,8 @@ def _bigquery_loadable_gemini_line(
     `$ref` that do not carry over to its target, are dropped under drop_params. BigQuery also merges the keys of every
     schema in one `anyOf` (or `oneOf`, `allOf`, `prefixItems`), so a schema missing a key a sibling sets gets an empty
     title, description, readOnly, or nullable, or a copy of a key that does not apply to its type, and otherwise the
-    schema goes as is, so only its row fails.
+    schema goes as is, so only its row fails. A row whose keys nest past BigQuery's 15 levels fails the whole batch
+    too, counting `request` as the first level and a json_schema with its `$defs` inlined, so it answers 400 as well.
     """
     json_schema: Final = _response_json_schema(vertex_request_body)
     loadable: Final = (
@@ -1323,7 +1348,11 @@ def _bigquery_loadable_gemini_line(
     )
     request_columns: Final = _column_keys(without_json_schema, _VERTEX_REQUEST_COLUMN_PATH)
     columns: Final = (request_columns, loadable.columns)
-    message: Final = _bigquery_refused_keys_message(_refused_keys(request_columns), loadable)
+    messages: Final = (
+        _bigquery_refused_keys_message(_refused_keys(request_columns), loadable),
+        _bigquery_nesting_message(columns, loadable),
+    )
+    message: Final = ". ".join(part for part in messages if part)
     if message:
         return _UnloadableVertexBatchLine(problem=message, columns=columns)
     request: Final = _with_json_schema(vertex_request_body, None if json_schema is None else loadable.schema)

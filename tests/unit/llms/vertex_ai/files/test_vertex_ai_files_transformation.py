@@ -26,6 +26,7 @@ from pydantic import TypeAdapter
 import litellm
 from litellm.llms.base_llm.files.transformation import BaseFileUploadStream
 from litellm.llms.vertex_ai.files.transformation import (
+    _BIGQUERY_MAX_NESTED_LEVELS,
     VertexAIFilesConfig,
     _get_litellm_batch_custom_id_from_labels,
     _openai_batch_jsonl_entry_to_vertex_line,
@@ -1310,7 +1311,10 @@ def _embeddings_entry(**overrides):
 
 
 def _clip_entry(custom_id: str, video_metadata: Mapping[str, object], **body: object) -> dict[str, object]:
-    clip: Final = {"type": "file", "file": {"file_id": "gs://my-bucket/clip.mp4", "video_metadata": dict(video_metadata)}}
+    clip: Final = {
+        "type": "file",
+        "file": {"file_id": "gs://my-bucket/clip.mp4", "video_metadata": dict(video_metadata)},
+    }
     return _embeddings_entry(custom_id=custom_id, body={"model": "gemini-embedding-2", "input": [clip], **body})
 
 
@@ -2968,7 +2972,11 @@ def _nested_object_schema(depth: int, leaf: Mapping[str, object]) -> Mapping[str
 
 
 @pytest.mark.skipif(sys.version_info < (3, 12), reason="json's C encoder shares the recursion limit before 3.12")
-def test_refs_chained_deeper_than_the_python_recursion_limit_reach_vertex_inlined(config: VertexAIFilesConfig) -> None:
+def test_refs_chained_deeper_than_the_python_recursion_limit_answer_400_for_their_inlined_nesting(
+    config: VertexAIFilesConfig,
+) -> None:
+    from litellm.llms.vertex_ai.common_utils import VertexAIError
+
     depth: Final = sys.getrecursionlimit() // 6
     schema: Final = {
         **_nested_object_schema(depth, {"$ref": "#/$defs/first"}),
@@ -2979,9 +2987,54 @@ def test_refs_chained_deeper_than_the_python_recursion_limit_reach_vertex_inline
         },
     }
 
-    assert _uploaded_json_schema(config, _GEMINI_DEPLOYMENT, schema) == _nested_object_schema(
-        4 * depth, {"type": "string"}
+    with pytest.raises(VertexAIError, match=rf"line 1 .*keys nest {4 + 8 * depth} levels deep") as exc_info:
+        _uploaded_rows(config, _GEMINI_DEPLOYMENT, [_schema_entry(schema)])
+    assert "a json_schema $ref counts as the $defs entry it points to" in str(exc_info.value)
+    assert exc_info.value.status_code == 400
+
+
+def _schema_whose_row_nests(levels: int) -> Mapping[str, object]:
+    grid: Final = functools.reduce(
+        lambda inner, _: {"type": "array", "items": inner}, range(levels - 6), {"type": "string"}
     )
+    return {"type": "object", "properties": {"grid": grid}}
+
+
+def test_a_json_schema_row_as_deep_as_bigquery_takes_reaches_vertex_unchanged(config: VertexAIFilesConfig) -> None:
+    schema: Final = _schema_whose_row_nests(_BIGQUERY_MAX_NESTED_LEVELS)
+
+    assert _uploaded_json_schema(config, _GEMINI_DEPLOYMENT, schema) == schema
+
+
+def test_a_json_schema_row_one_level_deeper_than_bigquery_takes_answers_400_naming_its_line(
+    config: VertexAIFilesConfig,
+) -> None:
+    from litellm.llms.vertex_ai.common_utils import VertexAIError
+
+    entries: Final = (
+        _schema_entry(_schema_whose_row_nests(_BIGQUERY_MAX_NESTED_LEVELS)),
+        {**_schema_entry(_schema_whose_row_nests(_BIGQUERY_MAX_NESTED_LEVELS + 1)), "custom_id": "request-2"},
+    )
+
+    with pytest.raises(VertexAIError) as exc_info:
+        _uploaded_rows(config, _GEMINI_DEPLOYMENT, entries)
+    assert re.search(
+        rf"line 2 .*keys nest {_BIGQUERY_MAX_NESTED_LEVELS + 1} levels deep under "
+        r"request\.generation_config\.response_json_schema\.properties\.grid\.items\.items",
+        str(exc_info.value),
+    )
+    assert "line 1" not in str(exc_info.value)
+    assert exc_info.value.status_code == 400
+
+
+def test_tool_parameters_nested_past_bigquery_levels_answer_400(config: VertexAIFilesConfig) -> None:
+    from litellm.llms.vertex_ai.common_utils import VertexAIError
+
+    entry: Final = _chat_entry_with_tool("request-1", "lookup", _schema_whose_row_nests(_BIGQUERY_MAX_NESTED_LEVELS))
+
+    with pytest.raises(VertexAIError, match=r"line 1 .*keys nest \d+ levels deep under request\.tools") as exc_info:
+        _uploaded_rows(config, _GEMINI_DEPLOYMENT, [entry])
+    assert exc_info.value.status_code == 400
 
 
 def test_the_drop_params_advice_names_only_the_keys_drop_params_would_drop(
@@ -3474,7 +3527,12 @@ _OPTIONAL_TAGS_ALIGNED: Final = MappingProxyType(
         (_OPTIONAL_TAGS, _OPTIONAL_TAGS_ALIGNED),
         (
             {"anyOf": [{"type": "string"}, {"type": "array", "items": {"type": "string"}}]},
-            {"anyOf": [{"type": "string", "items": {"type": "string"}}, {"type": "array", "items": {"type": "string"}}]},
+            {
+                "anyOf": [
+                    {"type": "string", "items": {"type": "string"}},
+                    {"type": "array", "items": {"type": "string"}},
+                ]
+            },
         ),
         (
             {"anyOf": [{"type": "string", "format": "date-time"}, {"type": "null"}]},
@@ -3504,7 +3562,9 @@ _OPTIONAL_TAGS_ALIGNED: Final = MappingProxyType(
                 "anyOf": [
                     {
                         "type": "array",
-                        "items": {"anyOf": [{"type": "array", "items": {"type": "integer", "minimum": 1}}, {"type": "null"}]},
+                        "items": {
+                            "anyOf": [{"type": "array", "items": {"type": "integer", "minimum": 1}}, {"type": "null"}]
+                        },
                     },
                     {"type": "null"},
                 ]
@@ -3537,7 +3597,12 @@ _OPTIONAL_TAGS_ALIGNED: Final = MappingProxyType(
             {"anyOf": [{"type": "array", "prefixItems": None}, {"type": "array", "prefixItems": [{"type": "string"}]}]},
         ),
         (
-            {"anyOf": [{"type": "string", "format": "date", "title": "Due", "description": "A date"}, {"type": "integer"}]},
+            {
+                "anyOf": [
+                    {"type": "string", "format": "date", "title": "Due", "description": "A date"},
+                    {"type": "integer"},
+                ]
+            },
             {
                 "anyOf": [
                     {"type": "string", "format": "date", "title": "Due", "description": "A date"},
@@ -3555,7 +3620,12 @@ _OPTIONAL_TAGS_ALIGNED: Final = MappingProxyType(
             },
         ),
         (
-            {"anyOf": [{"type": "array", "contains": {"type": "string"}, "minContains": 1, "maxContains": 3}, {"type": "null"}]},
+            {
+                "anyOf": [
+                    {"type": "array", "contains": {"type": "string"}, "minContains": 1, "maxContains": 3},
+                    {"type": "null"},
+                ]
+            },
             {
                 "anyOf": [
                     {"type": "array", "contains": {"type": "string"}, "minContains": 1, "maxContains": 3},
@@ -3616,7 +3686,11 @@ def test_a_json_schema_union_gives_each_branch_the_keys_its_siblings_set_that_do
         ),
         (
             [{"type": "string", "format": "date-time"}, {"type": "string"}, {"type": "null"}],
-            [{"type": "string", "format": "date-time"}, {"type": "string", "format": ""}, {"type": "null", "format": ""}],
+            [
+                {"type": "string", "format": "date-time"},
+                {"type": "string", "format": ""},
+                {"type": "null", "format": ""},
+            ],
         ),
     ],
     ids=["datetime_or_string", "url_or_string", "pattern_or_string", "set_or_list", "optional_datetime_or_string"],
@@ -3752,9 +3826,9 @@ def test_a_file_with_a_json_schema_union_bigquery_cannot_merge_still_uploads_eve
     )
 
     assert [
-        TypeAdapter(dict[str, object]).validate_python(_request_of(row).get("generation_config", {})).get(
-            "response_json_schema"
-        )
+        TypeAdapter(dict[str, object])
+        .validate_python(_request_of(row).get("generation_config", {}))
+        .get("response_json_schema")
         for row in rows
     ] == [None, unmergeable, {"type": "object", "properties": {"tags": _OPTIONAL_TAGS_ALIGNED}}]
 
@@ -3802,24 +3876,29 @@ def test_a_small_json_schema_union_that_would_grow_past_the_budget_goes_as_is_wi
     assert peak_bytes < 32 * 1024 * 1024
 
 
-def test_a_json_schema_nested_past_the_recursion_cap_goes_as_is(config: VertexAIFilesConfig) -> None:
+def test_a_json_schema_nested_past_the_recursion_cap_answers_400_for_its_nesting(config: VertexAIFilesConfig) -> None:
     from functools import reduce
 
     from litellm.constants import DEFAULT_MAX_RECURSE_DEPTH
+    from litellm.llms.vertex_ai.common_utils import VertexAIError
 
     nested: Final = reduce(
         lambda inner, _: {"type": "array", "items": inner}, range(DEFAULT_MAX_RECURSE_DEPTH), dict(_OPTIONAL_TAGS)
     )
     schema: Final = {"type": "object", "properties": {"grid": nested}}
 
-    assert _uploaded_json_schema(config, _GEMINI_DEPLOYMENT, schema) == schema
+    with pytest.raises(VertexAIError, match=r"line 1 .*keys nest \d+ levels deep") as exc_info:
+        _uploaded_rows(config, _GEMINI_DEPLOYMENT, [_schema_entry(schema)])
+    assert exc_info.value.status_code == 400
 
 
 def _many_fields_union(seed: int, field_count: int, null_branches: int) -> dict[str, object]:
     fields: Final = {f"field_{seed}_{index}": {"type": "string"} for index in range(field_count)}
     return {
         "type": "object",
-        "properties": {"value": {"anyOf": [{"type": "object", "properties": fields}, *[{"type": "null"}] * null_branches]}},
+        "properties": {
+            "value": {"anyOf": [{"type": "object", "properties": fields}, *[{"type": "null"}] * null_branches]}
+        },
     }
 
 
