@@ -1667,21 +1667,10 @@ struct CallerParts<'a> {
 fn caller_tokens(
     parts: CallerParts<'_>,
 ) -> Result<Arc<dyn litellm_app::providers::CallerTokens>, StartupError> {
-    let copilot_url = match &parts.cfg.oauth.copilot_token_url {
-        Some(url) => url.clone(),
-        None => COPILOT_TOKEN_URL
-            .parse()
-            .map_err(fail(SCHEDULER, Exit::Config, "config_invalid"))?,
-    };
     let exchange = ops_wiring::ConnectionFlows {
         snapshot: parts.snapshot.clone(),
         credentials: Arc::clone(parts.credential_service),
-        egress: TokenEgress::new(
-            parts.boot.http.clone(),
-            parts.cfg.http.global_url_policy(),
-            Egress::Direct,
-        ),
-        copilot_url,
+        connector: ops_wiring::personal_connector(parts.cfg, parts.boot.http.clone(), SCHEDULER)?,
     };
     let personal = litellm_app::admin::provider_connections::PersonalTokens::new(
         PgPersonalConnections::new(parts.pools),

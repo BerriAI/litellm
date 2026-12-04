@@ -197,18 +197,30 @@ impl PersonalFlows for Flows {
 }
 
 /// The call-time exchange of the GitHub Copilot connection: the real `CopilotTokenExchange` over
-/// the fake server, as the server's `ConnectionFlows` drives it for `github_copilot`.
+/// the fake server, as the server's `ConnectionFlows` drives it for `github_copilot`. Like the
+/// production connector it answers `Rebound`, sending nothing, when the credential's endpoint no
+/// longer names the host the connection was made with (`moved`).
 struct CopilotExchange {
     addr: SocketAddr,
+    moved: Arc<AtomicBool>,
 }
 
 impl PersonalTokenExchange for CopilotExchange {
     fn exchange<'a>(
         &'a self,
         _credential: &'a PersonalCredential,
+        bound_host: &'a str,
         token: &'a SecretValue,
     ) -> BoxFuture<'a, Result<AccessGrant, ExchangeError>> {
         Box::pin(async move {
+            let current = if self.moved.load(Ordering::SeqCst) {
+                "moved.example".to_owned()
+            } else {
+                self.addr.ip().to_string()
+            };
+            if bound_host != current {
+                return Err(ExchangeError::Rebound);
+            }
             let loopback: IpNet = "127.0.0.0/8".parse().unwrap();
             let egress = TokenEgress::new(
                 HttpClients::new(HttpConfig::default()).unwrap(),
@@ -330,6 +342,8 @@ struct Rig {
     service: Service,
     tokens: Tokens,
     credential: CredentialId,
+    /// Moves the credential's endpoint off the host connections were made with.
+    moved: Arc<AtomicBool>,
 }
 
 fn material() -> SecretValue {
@@ -394,6 +408,7 @@ async fn rig(case: &str) -> Rig {
     );
     let cache = Arc::new(Cache::default());
     let credential = credential(&fx, NAME, true, "oauth_device", "github_copilot").await;
+    let moved = Arc::new(AtomicBool::new(false));
     let sealer = || {
         TeamSealer::new(
             Arc::clone(&ring),
@@ -415,7 +430,10 @@ async fn rig(case: &str) -> Rig {
         PgPersonalConnections::new(&fx.h.pools),
         sealer(),
         SharedCache(Arc::clone(&cache)),
-        CopilotExchange { addr: server.addr },
+        CopilotExchange {
+            addr: server.addr,
+            moved: Arc::clone(&moved),
+        },
         fx.clock.clone(),
     );
     Rig {
@@ -425,6 +443,7 @@ async fn rig(case: &str) -> Rig {
         service,
         tokens,
         credential,
+        moved,
     }
 }
 
@@ -999,6 +1018,53 @@ async fn a_cached_token_does_not_open_after_the_user_connects_again() {
             after_connect + 1,
             "the token cached under the previous row version is not used"
         );
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_connection_whose_credential_moved_host_is_refused_and_its_token_is_not_sent() {
+    bounded(async {
+        let rig = rig("pc_call_moved").await;
+        connect(&rig, &rig.fx.member).await;
+        let checks = rig.server.up.seat_checks.load(Ordering::SeqCst);
+        rig.moved.store(true, Ordering::SeqCst);
+        assert_eq!(
+            rig.tokens.token(rig.fx.owner, rig.credential).await,
+            Err(PersonalTokenError::ReauthRequired)
+        );
+        assert_eq!(
+            rig.server.up.seat_checks.load(Ordering::SeqCst),
+            checks,
+            "the stored token never leaves for the moved endpoint"
+        );
+        assert_eq!(state(&rig).await, ["reauth_required"]);
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_connection_whose_credential_changed_provider_is_refused_even_with_a_cached_token() {
+    bounded(async {
+        let rig = rig("pc_call_rebound").await;
+        connect(&rig, &rig.fx.member).await;
+        rig.tokens.token(rig.fx.owner, rig.credential).await.unwrap();
+        let checks = rig.server.up.seat_checks.load(Ordering::SeqCst);
+        sqlx::query!(
+            "UPDATE credentials SET allowed_provider = 'chatgpt' WHERE id = $1",
+            to_uuid(rig.credential.ulid())
+        )
+        .execute(&rig.fx.h.pool)
+        .await
+        .unwrap();
+        assert_eq!(
+            rig.tokens.token(rig.fx.owner, rig.credential).await,
+            Err(PersonalTokenError::ReauthRequired),
+            "a connection made for github_copilot never serves a chatgpt call"
+        );
+        assert_eq!(rig.server.up.seat_checks.load(Ordering::SeqCst), checks);
+        assert_eq!(state(&rig).await, ["reauth_required"]);
+        assert!(rig.cache.stored.lock().unwrap().is_empty(), "the cached token is evicted");
     })
     .await;
 }

@@ -87,10 +87,29 @@ struct HandlePayload {
     expires_in_s: u64,
 }
 
+/// A connection's sealed content: the long-lived token, the account login, and the provider and
+/// provider host the connection was made with ([用户裁定 2026-12-04：ruling 28]). A connection
+/// sealed without them, or whose credential has since changed provider or host, is never
+/// exchanged: the user connects again.
 #[derive(Serialize, Deserialize)]
 struct TokenPayload {
     token: String,
     login: Option<String>,
+    #[serde(default)]
+    provider: Option<String>,
+    #[serde(default)]
+    host: Option<String>,
+}
+
+impl TokenPayload {
+    fn bound(token: &SecretValue, login: Option<String>, provider: &str, host: &str) -> Self {
+        TokenPayload {
+            token: token.expose().to_owned(),
+            login,
+            provider: Some(provider.to_owned()),
+            host: Some(host.to_owned()),
+        }
+    }
 }
 
 pub trait ProviderConnectionFlows: Send + Sync + 'static {
@@ -412,29 +431,25 @@ where
             FlowPoll::Denied => Ok(PollState::Denied),
             FlowPoll::NoCopilotSeat => Ok(PollState::NoCopilotSeat),
             FlowPoll::Granted { token, login } => {
-                self.store(actor, user, &credential, team, token, login, now)
+                let payload =
+                    TokenPayload::bound(&token, login, &credential.provider, flow.host());
+                self.store(actor, user, &credential, team, &payload, now)
                     .await?;
                 Ok(PollState::Connected)
             }
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
     async fn store(
         &self,
         actor: &Actor,
         user: UserId,
         credential: &PersonalCredential,
         team: TeamId,
-        token: SecretValue,
-        login: Option<String>,
+        payload: &TokenPayload,
         at: Timestamp,
     ) -> Result<(), AdminFailure> {
-        let plain = serde_json::to_vec(&TokenPayload {
-            token: token.expose().to_owned(),
-            login,
-        })
-        .map_err(|error| {
+        let plain = serde_json::to_vec(payload).map_err(|error| {
             tracing::error!(%error, "a connection could not be encoded");
             AdminFailure::Persistence
         })?;
@@ -585,9 +600,6 @@ where
             .await
             .map_err(token_store_failure)?
             .ok_or(PersonalTokenError::NotConnected)?;
-        if let Some(token) = self.cached(user, &connection).await {
-            return Ok(token);
-        }
         let plain = self
             .sealer
             .open(
@@ -604,10 +616,33 @@ where
             tracing::error!(%credential, "a personal connection is not readable");
             PersonalTokenError::Unavailable
         })?;
+        // Bound to the provider it was made for; the host is checked against the credential's
+        // current endpoint by the exchange. A cached access token only ever goes to the provider's
+        // pinned API host.
+        let provider = connection.credential.provider.as_str();
+        let Some(host) = payload
+            .host
+            .clone()
+            .filter(|_| payload.provider.as_deref() == Some(provider))
+        else {
+            tracing::warn!(%credential, "a personal connection is not bound to its credential's provider");
+            return Err(self.revoked(user, &connection).await);
+        };
+        if let Some(token) = self.cached(user, &connection).await {
+            return Ok(token);
+        }
         let held = SecretValue::new(payload.token);
-        let grant = match self.exchange.exchange(&connection.credential, &held).await {
+        let grant = match self
+            .exchange
+            .exchange(&connection.credential, &host, &held)
+            .await
+        {
             Ok(grant) => grant,
             Err(ExchangeError::Revoked) => return Err(self.revoked(user, &connection).await),
+            Err(ExchangeError::Rebound) => {
+                tracing::warn!(%credential, "a personal credential moved off the host its connection was made with");
+                return Err(self.revoked(user, &connection).await);
+            }
             Err(ExchangeError::NotConfigured) => {
                 tracing::error!(%credential, "a personal credential's token exchange is not configured");
                 return Err(PersonalTokenError::Unavailable);
@@ -619,8 +654,13 @@ where
         };
         let version = match grant.rotated {
             Some(rotated) => {
-                self.rotate(user, &connection, rotated, payload.login)
-                    .await?
+                let bound = TokenPayload::bound(
+                    &rotated,
+                    payload.login,
+                    &connection.credential.provider,
+                    &host,
+                );
+                self.rotate(user, &connection, &bound).await?
             }
             None => Some(connection.version),
         };
@@ -696,15 +736,10 @@ where
         &self,
         user: UserId,
         connection: &CallConnection,
-        rotated: SecretValue,
-        login: Option<String>,
+        rotated: &TokenPayload,
     ) -> Result<Option<u64>, PersonalTokenError> {
         let credential = connection.credential.id;
-        let plain = serde_json::to_vec(&TokenPayload {
-            token: rotated.expose().to_owned(),
-            login,
-        })
-        .map_err(|_| PersonalTokenError::Unavailable)?;
+        let plain = serde_json::to_vec(rotated).map_err(|_| PersonalTokenError::Unavailable)?;
         let sealed = self
             .sealer
             .seal(connection.team, &token_aad(user, credential), &plain)

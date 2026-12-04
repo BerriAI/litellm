@@ -181,14 +181,21 @@ pub enum ExchangeError {
     /// The provider could not be reached or answered unreadably.
     #[error("the token exchange failed: {0}")]
     Unavailable(String),
+    /// The credential no longer points at the provider host the connection was made with: the
+    /// stored token is not sent, and the user must connect again.
+    #[error("the credential moved off the host the connection was made with")]
+    Rebound,
 }
 
 /// Turns the long-lived token of a user's connection into the access token of one call, per the
-/// credential's provider (GitHub Copilot token exchange, ChatGPT refresh grant).
+/// credential's provider (GitHub Copilot token exchange, ChatGPT refresh grant). `bound_host` is
+/// the provider host the connection was made with; an exchange whose credential now points
+/// elsewhere sends nothing and answers [`ExchangeError::Rebound`].
 pub trait PersonalTokenExchange: Send + Sync {
     fn exchange<'a>(
         &'a self,
         credential: &'a PersonalCredential,
+        bound_host: &'a str,
         token: &'a SecretValue,
     ) -> BoxFuture<'a, Result<AccessGrant, ExchangeError>>;
 }
