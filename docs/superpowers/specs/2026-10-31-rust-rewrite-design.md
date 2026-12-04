@@ -2746,6 +2746,7 @@ adr_008 的 10 项 P7 后续测试（真实 Redis 单点与集群重跑 S1–S8�
 - 网关凭证不上游：循环为 MCP 调用方构造 `McpPrincipal` 时，请求头按 `client_floor` 拆分，凭证与 cookie 头进入 `consumed`，只有可转发的余量进入 `headers`。
 - 流式事件失败关闭：工具调用参数与工具结果内容只有在 `none_apply` 确认请求没有任何护栏时才随事件下发；有护栏或无法判定时事件带 `withheld: true` 且无内容。网关没有对"非模型输出文本"运行输出护栏的引擎，所以不做逐事件脱敏。
 - Responses 循环：循环内部用 chat 形态的消息，每一轮写成 Responses 请求（`store: false`，输入项为 `message`、`function_call`、`function_call_output`，其他输入项类型拒绝），应答读回 `message` 与 `function_call` 输出项；最终响应在 `usage.litellm_rounds` 给出每轮明细。
+- Responses 循环的 `store` 与 `previous_response_id`：**[实现期回写 2026-12-04，按设计推导（§8.15：网关自己保存每个 Response，上游一律 `store=false`），待用户复核]** 循环的最终答复是调用方唯一可取回、可续接的资源，各轮是步骤、不入库。循环在第一轮之前走与单次调用相同的第 2 步（`LoopAnswer::open`，即 `prepare_call`）：`store` 经团队保留策略与默认值（缺省为 `true`）确定，`previous_response_id` 的父资源可见性、已完成、深度与历史大小限制与单次调用一致，不通过的请求在任何一轮之前被拒绝（`PreviousResponseNotFound` 等）。答复的 id 是网关 `resp_<ULID>`（不再用请求 id），并回显本请求的 `store`、`metadata`、`previous_response_id`。循环结束后、客户端看到答复之前（流式在 `response.completed` 帧之前）经 `ResponseStore::persist_terminal` 写入终态行（所有者、key、模型组、`input_snapshot` = 父历史 + 本请求输入项、`output_items` = 答复输出项；`max_rounds` 终止存为 `incomplete`）；写入失败时客户端得到该错误而不是一个不存在的 id。各轮仍带 `previous_response_id` 展开父历史、每轮在准入事务里锁定父资源；最终写入在循环之后，不持有父锁（窄窗口：父资源在最后一轮与写入之间被删除时，子行仍写入；`previous_response_id` 没有外键，子行靠自身 `input_snapshot` 续接）。`conversation` 与 `background` 对循环仍不支持（`background` 被循环忽略）。
 - 轮数上限取 `[mcp] bridge_max_rounds`（1 至 100，默认 10）。一个循环在请求指标里只计一次请求（第一轮：请求数、失败数与时延样本），后续轮次的 tokens 与 spend 经 `Metrics::loop_round` 计入 `litellm_tokens_total` 与 `litellm_spend_total`，使各轮之和与账本一致（用户裁定（按推荐方案，2026-12-03））。
 
 #### 8.10.18 可观测性与诊断
@@ -5045,7 +5046,7 @@ MCP 入站认证复用本节的解析链：virtual key、JWT、OAuth2，均受�
 |---|---|---|---|---|---|---|
 | 平台级 identity provider 及其 mappings 的读写 | 写 | 读 | — | — | — | — |
 | 组织级 identity provider 及其 mappings | 写（任意组织） | 读 | 写（本组织，需 `org_idp`） | — | — | — |
-| `org_email_domains` 的认领与查看 | 批准、撤销 | 读 | 发起认领（本组织） | — | — | — |
+| `org_email_domains` 的认领与查看 | 批准、撤销（含已验证的） | 读 | 发起认领、撤销本组织尚未验证（pending）的认领 | — | — | — |
 | SCIM token 的创建、轮换、吊销 | 平台级 provider | 读元数据 | 本组织 provider | — | — | — |
 | SCIM 熔断的批准与重置 | ✓ | — | 本组织 provider | — | — | — |
 | `/scim/v2/*` | — | — | — | — | — | 仅限本 provider |
@@ -5055,6 +5056,8 @@ MCP 入站认证复用本节的解析链：virtual key、JWT、OAuth2，均受�
 | `platform_settings`（认证相关部分） | 写 | 读 | — | — | — | — |
 | `organizations.auth_policy` | 写 | 读 | 写（本组织） | — | — | — |
 | 会话查看与吊销 | 全部 | — | 本组织成员 | — | 自己的 | — |
+
+**[实现期回写 2026-12-04，按设计推导（原表只写“发起认领”，org_admin 无法撤回自己发起的 pending 认领；撤回与发起是同一份 `Write(EmailDomains)` 能力，且 pending 认领无证明价值），待用户复核]** `POST /admin/v1/org-email-domains/{id}/revoke`：pending 认领用 `Write(EmailDomains)` 判定（本组织的 org_admin 或平台管理员；别的组织的 org_admin 得到 403），已验证（verified）与已撤销认领仍用 `ApproveEmailDomain`（仅平台管理员，已验证的域名是平台担保的证明）。无新增 Action 变体，矩阵行不变，测试：`app::identity::domains::an_org_admin_withdraws_its_own_pending_claim_and_nothing_else`、`domain::authz_identity::email_domain_revoke_of_a_verified_claim_is_platform_admin_only`。
 
 #### 8.21.13 测试要点（`test_suite`）
 
@@ -5116,7 +5119,7 @@ MCP 入站认证复用本节的解析链：virtual key、JWT、OAuth2，均受�
 - **`/health/license`（D36）**：旧路径由 `GET /admin/v1/license` 承接，不保留别名（§2.1）。
 - **SCIM token 轮换（E-T30-2）**：轮换是"签发后继者"。`POST .../scim-tokens/{token_id}/rotate`（需 `Idempotency-Key`）签发一个新 token，沿用旧 token 的有效期长度与 CIDR 白名单，旧 token 保持有效直到被吊销，便于 IdP 侧切换（每个 provider 最多 2 个有效 token，已有两个有效 token 时 409 `too_many_tokens`）；已吊销或已过期的 token 不能轮换（404）。明文只在 201 响应里出现一次，同一幂等键重放得 409 `secret_already_issued`，创建与轮换的幂等摘要相互区分。
 - **SCIM 组链接（E-T30-3）**：`scim-group-links` 的增删改查按 `AdminResource::RoleMappings` 授权。写入时校验团队存在、未删除、非系统团队，组织级 provider 只能链接本组织团队（400，运行时 `resolve_team` 对越界链接本就忽略）；`external_group` 与 SCIM `displayName` 精确匹配，1 至 255 字节且无控制字符；链接只对之后创建的组生效，已有组与团队的关系不变；每次写入同事务写审计 `scim.group_link.{create,update,delete}`。
-- **诊断端点（E-T31-1(8)）**：`POST identity-providers/{id}/test`（对应旧 `/sso/readiness`）、`POST .../jwks/refresh`、`GET .../debug-login` 与公开回调 `GET /auth/v1/oidc/debug/callback`（对应旧 `/sso/debug/*`）已落地。`debug-login` 只支持 OIDC、只给 platform_admin，回调返回脱敏 claims，不建用户与会话，IdP 须登记该回调为重定向 URI。**与原设计的偏差**：`jwks/refresh` 只刷新受理请求的实例，不递增全局 revision，其余实例按 TTL 与未知 `kid` 触发的刷新收敛（§8.21.4 的 JWKS 缓存语义），D23 的"清除其他实例缓存"未实现。
+- **诊断端点（E-T31-1(8)）**：`POST identity-providers/{id}/test`（对应旧 `/sso/readiness`）、`POST .../jwks/refresh`、`GET .../debug-login` 与公开回调 `GET /auth/v1/oidc/debug/callback`（对应旧 `/sso/debug/*`）已落地。`debug-login` 只支持 OIDC、只给 platform_admin，回调返回脱敏 claims，不建用户与会话，IdP 须登记该回调为重定向 URI。~~**与原设计的偏差**：`jwks/refresh` 只刷新受理请求的实例……D23 的"清除其他实例缓存"未实现。~~ **[实现期回写 2026-12-04，按设计推导（D23 原文"强制刷新本实例并 bump 全局 revision 使其他实例清缓存"），待用户复核；取代上一句的偏差]** 刷新成功后，受理实例在 `identity_providers.jwks_refreshed_at`（新列，取刷新开始时刻，只前进）写入时刻、递增该 provider 所属作用域（平台为全局，组织为该组织）的配置 revision 并写审计 `identity_provider.jwks_refresh`，三者同一事务；失败的刷新什么都不写。各实例经既有配置失效通道（`IdentityDirectory` 在每次失效后重载）读到新的 `ProviderRow.jwks_refreshed_at`；`JwksCache` 对每个 provider 槽位：副本取回时刻早于该时刻、且本槽位尚未应答过该时刻，则该副本不再服务（即使取回失败也不回落到旧副本，失败关闭），并绕过冷却做一次取回，应答后记下该时刻，所以每个实例每次刷新只取回一次，时钟偏差也不会变成每个令牌一次取回。受理实例自己的副本取回时刻不早于该时刻，不会重复取回。
 - **错误映射收敛（E-T30-6）**：`admin::error::AdminError` 的 `From<AuthError>` 不再自带状态表，状态与 `code` 取自 P3 Task 24 的统一函数 `error::auth_status_and_code`（与 `status_and_code` 同一份映射），本层只保留信封消息。随之变化的三项：持久化失败为 503 `persistence_unavailable`，限流为 `auth_throttled`，外部依赖失败为 `auth_unavailable`。
 - **装配（Task 31）**：推理管线与管理面共用同一个 `Arc<Api>` 认证链（`ApiAuthentication for Arc<A>`，`with_external` 加 `with_bearer`）。`Edge` 的 `identity_header_names`、`webhook_header_names` 改为 `AuthHeaderNames`，由 `IdentityDirectory` 的现行配置给出；修复前这两个名字在生产里恒为空，可信头与 webhook 认证因此不会生效。`Onboarding`、`KeyRingSubkeys`（随全局失效读取 KEK 状态）、`OidcCredentials`、`RedisFlowStore`、`OpenIdClient` 已接入 server，`ConfiguredThrottle` 以 `RedisLoginThrottle` 加目录构造，onboarding 与 SCIM 共用同一实例（E-T28-1）。
 - **邀请创建路由**：生产装配 `InvitationCreation::Withheld`，`POST /admin/v1/invitations` 没有处理器（405），列表、更新、撤销照常；生产 `InvitationDelivery` 是 fail closed 的 `WithheldDelivery`。P8 邮件通道落地时改为 `Mounted` 并换投递实现（§8.23.23）。验收用例 `server::p6_wiring::invitation_creation_is_not_exposed_before_the_mail_channel` 与 `http_identity::admin_invitations::withheld_creation_mounts_no_invite_route_and_sends_nothing`。

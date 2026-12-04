@@ -67,6 +67,7 @@ impl From<DomainError> for DomainsError {
             DomainError::Invalid => DomainsError::InvalidDomain,
             DomainError::TooManyPending => DomainsError::TooManyPending,
             DomainError::NotFound => DomainsError::NotFound,
+            DomainError::StatusChanged => DomainsError::Forbidden,
             DomainError::Fenced(fenced) => DomainsError::Persistence(fenced.to_string()),
             DomainError::Persistence(reason) => DomainsError::Persistence(reason),
         }
@@ -245,11 +246,22 @@ where
             .await?)
     }
 
-    /// Frees the domain; platform administrators only.
+    /// Frees the domain. A pending claim is withdrawn by whoever may open claims for its
+    /// organization (the organization's own admin, or a platform administrator); a verified claim
+    /// is a proof the platform stands behind, so only platform administrators revoke it. The
+    /// revoke binds the status the right was judged on, so a claim verified in between is refused.
     pub async fn revoke(&self, actor: &Actor, id: EmailDomainClaimId) -> Result<(), DomainsError> {
-        let row = self.row(actor, Action::ApproveEmailDomain, id).await?;
-        permit(actor, Action::ApproveEmailDomain, &org_target(row.org))?;
-        Ok(self.repo.revoke(&self.audit(actor), id).await?)
+        let write = Action::Write(AdminResource::EmailDomains);
+        let row = self.row(actor, write, id).await?;
+        let action = match row.status {
+            ClaimStatus::Pending => write,
+            ClaimStatus::Verified | ClaimStatus::Revoked => Action::ApproveEmailDomain,
+        };
+        permit(actor, action, &org_target(row.org))?;
+        if row.status == ClaimStatus::Revoked {
+            return Err(DomainsError::NotFound);
+        }
+        Ok(self.repo.revoke(&self.audit(actor), id, row.status).await?)
     }
 
     /// The claims of `org`, or all claims for `None` (platform roles only).

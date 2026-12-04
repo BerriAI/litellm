@@ -111,8 +111,8 @@ pub use prompt::{ExpandedPrompt, NoPrompts, PromptExpander};
 pub use prompt_cache::PromptCacheObservations;
 pub use rerank::RerankEndpoint;
 pub use responses::{
-    ConversationUse, Echo, ParentLink, Prepared, PreparedMeta, ResponsesEndpoint, StoreTarget,
-    Terminal,
+    ConversationUse, Echo, LoopAnswer, ParentLink, Prepared, PreparedMeta, ResponsesEndpoint,
+    StoreTarget, Terminal,
 };
 pub use services::{
     BoundedCache, CallAdmission, CallCache, CapabilitySource, CredentialResolver, PipelineServices,

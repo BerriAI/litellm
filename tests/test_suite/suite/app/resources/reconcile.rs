@@ -643,7 +643,21 @@ async fn a_resource_of_a_kind_without_a_deleter_is_orphaned_with_an_alert_after_
         );
 
         sqlx::query!(
-            "UPDATE managed_resources SET deleted_at = now() - interval '2 hours' WHERE id = $1",
+            "UPDATE managed_resources SET deleted_at = now() - interval '59 minutes' WHERE id = $1",
+            id.as_str()
+        )
+        .execute(&w.rig.stack.fx.h.pool)
+        .await
+        .unwrap();
+        let report = bare.reconcile_pass().await.unwrap();
+        assert_eq!(
+            (report.orphaned, report.pending),
+            (0, 1),
+            "the default timeout is 60 minutes: {report:?}"
+        );
+
+        sqlx::query!(
+            "UPDATE managed_resources SET deleted_at = now() - interval '61 minutes' WHERE id = $1",
             id.as_str()
         )
         .execute(&w.rig.stack.fx.h.pool)

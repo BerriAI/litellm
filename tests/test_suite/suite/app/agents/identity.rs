@@ -134,6 +134,7 @@ fn provider(idp: &FakeIdp, owner: Option<OrgId>) -> Arc<LoadedProvider> {
             jit_enabled: false,
             created_by_role: None,
             version: 1,
+            jwks_refreshed_at: None,
         },
         config: ProviderConfig::Jwt(cfg),
         mappings: Vec::new(),

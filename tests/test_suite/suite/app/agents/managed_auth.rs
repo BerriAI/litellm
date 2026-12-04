@@ -213,6 +213,7 @@ fn provider(owner: Option<OrgId>) -> Arc<LoadedProvider> {
             jit_enabled: false,
             created_by_role: None,
             version: 1,
+            jwks_refreshed_at: None,
         },
         config: ProviderConfig::Jwt(JwtConfig {
             issuer: ISSUER.to_owned(),

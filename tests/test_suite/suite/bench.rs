@@ -224,7 +224,9 @@ async fn incomplete_attestation_is_rejected() {
 mod sql_checks {
     use ::xtask::bench_outbox::TargetPolicy;
     use litellm_test_suite::pg::TestDb;
-    use litellm_test_suite::sql_checks::{BacklogArgs, backlog, run_backlog};
+    use litellm_test_suite::sql_checks::{
+        BacklogArgs, OutboxLagArgs, backlog, outbox_lag, run_backlog, run_outbox_lag,
+    };
 
     fn flags(args: &[&str]) -> Vec<String> {
         args.iter().map(|a| (*a).to_owned()).collect()
@@ -303,6 +305,154 @@ mod sql_checks {
         let counts = backlog(&pool).await.unwrap();
         pool.close().await;
         assert_eq!((counts.uncertain, counts.old_non_terminal), (0, 0));
+    }
+
+    fn at(micros: i64) -> jiff::Timestamp {
+        jiff::Timestamp::from_microsecond(micros).unwrap()
+    }
+
+    /// `count` rows sequenced at `sequenced_us`, the i-th of them enqueued `i` milliseconds earlier.
+    async fn log_lags(pool: &sqlx::PgPool, sequenced_us: i64, count: i32, first_seq: i64) {
+        sqlx::query!(
+            r#"INSERT INTO event_log (seq, event_day, event_id, kind, metadata, sequenced_at, enqueued_at)
+               SELECT $3::bigint + i, (timestamptz 'epoch' + $1::bigint * interval '1 microsecond')::date,
+                      gen_random_uuid(), 'ops', '{}'::jsonb,
+                      timestamptz 'epoch' + $1::bigint * interval '1 microsecond',
+                      timestamptz 'epoch' + $1::bigint * interval '1 microsecond' - i * interval '1 millisecond'
+                 FROM generate_series(1, $2::int) AS i"#,
+            sequenced_us,
+            count,
+            first_seq
+        )
+        .execute(pool)
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn outbox_lag_reports_nearest_rank_percentiles_over_real_rows() {
+        let db = TestDb::fresh("bench_sql_checks_lag").unwrap();
+        let pool = db.pool().await.unwrap();
+        let base = 1_773_100_800_000_000_i64;
+        log_lags(&pool, base, 100, 0).await;
+        // Sequenced outside the window, with a lag that would move both quantiles.
+        log_lags(&pool, base + 3_600_000_000, 100, 1000).await;
+        sqlx::query!(
+            "UPDATE event_log SET enqueued_at = enqueued_at - interval '1 hour' WHERE seq > 1000"
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        let lag = outbox_lag(&pool, at(base), at(base + 1_000_000))
+            .await
+            .unwrap();
+        pool.close().await;
+        assert_eq!(lag.events, 100);
+        assert_eq!((lag.p50_ms, lag.p99_ms), (50.0, 99.0));
+        assert_eq!(
+            lag.to_toml(),
+            "events = 100\np50_ms = 50.000\np99_ms = 99.000\n"
+        );
+    }
+
+    #[tokio::test]
+    async fn outbox_lag_fails_on_an_empty_window_and_on_negative_lag() {
+        let db = TestDb::fresh("bench_sql_checks_lag_refused").unwrap();
+        let pool = db.pool().await.unwrap();
+        let base = 1_773_100_800_000_000_i64;
+        let window = |from: i64| (at(from), at(from + 1_000_000));
+        let (from, to) = window(base);
+        assert!(
+            outbox_lag(&pool, from, to).await.is_err(),
+            "no event, no lag"
+        );
+
+        log_lags(&pool, base, 3, 0).await;
+        sqlx::query!(
+            "UPDATE event_log SET enqueued_at = sequenced_at + interval '1 millisecond' WHERE seq = 1"
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        let refused = outbox_lag(&pool, from, to).await.unwrap_err().to_string();
+        pool.close().await;
+        assert!(
+            refused.contains("1 events were sequenced before"),
+            "{refused}"
+        );
+    }
+
+    #[test]
+    fn outbox_lag_arguments_need_an_ordered_window_and_refuse_unknown_input() {
+        let ok = OutboxLagArgs::parse(&flags(&[
+            "outbox-lag",
+            "--db-url",
+            "postgres://h/litellm_bench_x",
+            "--from",
+            "2026-03-10T00:00:00Z",
+            "--to",
+            "2026-03-10T00:05:00Z",
+        ]))
+        .unwrap();
+        assert_eq!(ok.policy, TargetPolicy::BenchDatabase);
+        assert!(ok.from < ok.to);
+        let url = "postgres://h/x";
+        for bad in [
+            &["outbox-lag", "--db-url", url][..],
+            &[
+                "outbox-lag",
+                "--db-url",
+                url,
+                "--from",
+                "2026-03-10T00:00:00Z",
+            ],
+            &[
+                "outbox-lag",
+                "--db-url",
+                url,
+                "--from",
+                "2026-03-10T00:05:00Z",
+                "--to",
+                "2026-03-10T00:00:00Z",
+            ],
+            &[
+                "outbox-lag",
+                "--db-url",
+                url,
+                "--from",
+                "yesterday",
+                "--to",
+                "2026-03-10T00:00:00Z",
+            ],
+            &[
+                "backlog",
+                "--db-url",
+                url,
+                "--from",
+                "2026-03-10T00:00:00Z",
+                "--to",
+                "2026-03-10T00:05:00Z",
+            ],
+        ] {
+            assert!(OutboxLagArgs::parse(&flags(bad)).is_err(), "{bad:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn outbox_lag_refuses_a_case_database_under_the_bench_policy() {
+        let db = TestDb::fresh("bench_sql_checks_lag_policy").unwrap();
+        let args = OutboxLagArgs::parse(&flags(&[
+            "outbox-lag",
+            "--db-url",
+            &db.url(),
+            "--from",
+            "2026-03-10T00:00:00Z",
+            "--to",
+            "2026-03-10T00:05:00Z",
+        ]))
+        .unwrap();
+        assert!(run_outbox_lag(&args).await.is_err());
     }
 }
 

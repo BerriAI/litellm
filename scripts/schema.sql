@@ -909,6 +909,7 @@ CREATE TABLE event_log (
   seq bigint NOT NULL, event_day date NOT NULL, event_id uuid NOT NULL, kind text NOT NULL,
   org_id uuid, team_id uuid, key_id uuid, metadata jsonb NOT NULL, payload_ref uuid,
   sequenced_at timestamptz NOT NULL DEFAULT clock_timestamp(),
+  enqueued_at timestamptz NOT NULL DEFAULT clock_timestamp(),   -- 取自 event_outbox.created_at，排序后 outbox 行被删除，滞后 sequenced_at - enqueued_at（adr_007 G6c）仅靠此列可读
   PRIMARY KEY (event_day, seq)
 ) PARTITION BY RANGE (event_day);
 CREATE TABLE event_log_default PARTITION OF event_log DEFAULT;
@@ -1231,6 +1232,7 @@ CREATE TABLE identity_providers (
   jwt_issuer text, jwt_audience text, created_by_user_id uuid REFERENCES users (id), created_by_role text,
   created_at timestamptz NOT NULL DEFAULT now(), updated_at timestamptz NOT NULL DEFAULT now(),
   version bigint NOT NULL DEFAULT 1 CHECK (version >= 1), deleted_at timestamptz,
+  jwks_refreshed_at timestamptz,   -- 管理员强制刷新 JWKS 的时刻（跨实例）：早于它取回的副本不再使用
   CHECK (owner_org IS NULL OR kind IN ('oidc','saml','scim','jwt')),
   CHECK (owner_org IS NULL OR max_role IN ('org_admin','team_admin','project_admin','member','viewer')),
   CHECK ((kind = 'jwt') = (jwt_issuer IS NOT NULL AND jwt_audience IS NOT NULL))
