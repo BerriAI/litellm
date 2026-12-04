@@ -4,6 +4,7 @@ use clap::{Args, ValueEnum};
 
 use super::Ctx;
 use super::agents::{Agent, ensure_integration_key};
+use super::statusline::CODEX_HOOK_COMMAND;
 use crate::exit::CliError;
 use crate::oauth::now_seconds;
 use crate::settings::claude::{ClaudePatch, merge, unmerge};
@@ -12,6 +13,7 @@ use crate::settings::undo::{self, UndoRecord};
 use crate::store::write_private;
 
 const HOME_VAR: &str = "HOME";
+const CODEX_HOME_VAR: &str = "CODEX_HOME";
 const CODEX_ENV_KEY: &str = "LITELLM_API_KEY";
 const STATUSLINE_COMMAND: &str = "litellm statusline --claude";
 
@@ -24,7 +26,7 @@ pub enum Tool {
 #[derive(Debug, Args)]
 pub struct ConfigureArgs {
     pub tool: Tool,
-    /// Also install the status line (Claude Code).
+    /// Also install the status line (Claude Code) or the Stop hook (Codex).
     #[arg(long)]
     pub statusline: bool,
 }
@@ -43,8 +45,12 @@ pub fn claude_settings_path(ctx: &Ctx) -> Result<PathBuf, CliError> {
     home_file(ctx, &[".claude", "settings.json"])
 }
 
-fn codex_config_path(ctx: &Ctx) -> Result<PathBuf, CliError> {
-    home_file(ctx, &[".codex", "config.toml"])
+/// `$CODEX_HOME/config.toml` as Codex reads it, else `~/.codex/config.toml`.
+pub fn codex_config_path(ctx: &Ctx) -> Result<PathBuf, CliError> {
+    match ctx.env.var(CODEX_HOME_VAR) {
+        Some(dir) => Ok(PathBuf::from(dir).join("config.toml")),
+        None => home_file(ctx, &[".codex", "config.toml"]),
+    }
 }
 
 fn read_or_empty(path: &Path) -> Result<String, CliError> {
@@ -59,7 +65,7 @@ fn read_or_empty(path: &Path) -> Result<String, CliError> {
     }
 }
 
-fn settings_error(error: crate::settings::SettingsError) -> CliError {
+pub fn settings_error(error: crate::settings::SettingsError) -> CliError {
     CliError::other(error.to_string())
 }
 
@@ -168,9 +174,14 @@ pub async fn configure(ctx: &Ctx, args: &ConfigureArgs) -> Result<(), CliError> 
             let patch = CodexPatch {
                 base_url: format!("{}/v1", ctx.base()?.as_str().trim_end_matches('/')),
                 env_key: CODEX_ENV_KEY.to_owned(),
+                stop_hook_command: args.statusline.then(|| CODEX_HOOK_COMMAND.to_owned()),
             };
             let (text, touched) =
                 edit(&existing, earlier.as_ref(), &patch).map_err(settings_error)?;
+            let hook_kept_back = args.statusline
+                && !touched
+                    .iter()
+                    .any(|t| t.path.first().is_some_and(|p| p == "hooks"));
             undo::ensure_writable(&file).map_err(settings_error)?;
             let now = now_seconds();
             undo::backup(&file, now).map_err(settings_error)?;
@@ -190,6 +201,9 @@ pub async fn configure(ctx: &Ctx, args: &ConfigureArgs) -> Result<(), CliError> 
             eprintln!(
                 "Codex now uses the gateway. Provide the key in {CODEX_ENV_KEY} (see `litellm keys create`). Undo with `litellm unconfigure codex`."
             );
+            if hook_kept_back {
+                eprintln!("Your Codex config already declares hooks; the Stop hook was not added.");
+            }
             Ok(())
         }
     }
