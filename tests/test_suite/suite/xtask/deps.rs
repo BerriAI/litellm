@@ -237,3 +237,68 @@ fn cli_depends_only_on_util_and_client() {
         }
     }
 }
+
+fn package(name: &str, deps: &[(&str, Option<&str>)]) -> serde_json::Value {
+    serde_json::json!({
+        "name": name,
+        "manifest_path": format!("/ws/crates/{name}/Cargo.toml"),
+        "dependencies": deps
+            .iter()
+            .map(|(dep, kind)| serde_json::json!({"name": dep, "kind": kind}))
+            .collect::<Vec<_>>(),
+    })
+}
+
+#[test]
+fn linked_source_dirs_follow_normal_and_build_dependencies_but_not_dev_dependencies() {
+    let metadata = serde_json::json!({"packages": [
+        package("server", &[("app", None), ("gen", Some("build")), ("support", Some("dev"))]),
+        package("app", &[("util", None), ("fixtures", Some("dev"))]),
+        package("gen", &[]),
+        package("util", &[]),
+        package("support", &[("util", None)]),
+        package("fixtures", &[]),
+        package("client", &[("util", None)]),
+    ]});
+    let dirs = ::xtask::deps::linked_source_dirs(&metadata, "server").unwrap();
+    let names: Vec<_> = dirs
+        .iter()
+        .filter_map(|dir| dir.file_name()?.to_str())
+        .collect();
+    assert_eq!(names, ["app", "gen", "server", "util"]);
+    assert_eq!(
+        CrateGraph::from_metadata(&metadata)
+            .unwrap()
+            .closure("server")
+            .len(),
+        5,
+        "the whitelist graph still sees every kind of edge"
+    );
+}
+
+#[test]
+fn linked_source_dirs_refuse_a_package_that_is_not_a_workspace_member() {
+    let metadata = serde_json::json!({"packages": [package("server", &[])]});
+    let error = ::xtask::deps::linked_source_dirs(&metadata, "absent").unwrap_err();
+    assert!(error.to_string().contains("`absent`"), "{error}");
+}
+
+#[test]
+fn the_server_binary_is_stale_only_for_sources_of_the_crates_it_links() {
+    let root = litellm_test_suite::workspace_root().canonicalize().unwrap();
+    let dirs = litellm_test_suite::server::server_source_dirs().unwrap();
+    for linked in [
+        "crates/server",
+        "crates/app",
+        "crates/api-http",
+        "crates/infra-providers-compat",
+    ] {
+        assert!(dirs.contains(&root.join(linked)), "{linked} in {dirs:?}");
+    }
+    for unlinked in ["crates/client", "crates/cli", "tests/test_suite", "xtask"] {
+        assert!(
+            !dirs.contains(&root.join(unlinked)),
+            "{unlinked} in {dirs:?}"
+        );
+    }
+}
