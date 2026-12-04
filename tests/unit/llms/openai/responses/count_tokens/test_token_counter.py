@@ -74,7 +74,7 @@ async def test_count_explicit_null_overrides_match_routed_generation(
         generated: Final = json.loads(generation.calls.last.request.content)
         options: Final = _count_tokens_body_options(requested, False)
         deployment: Final = _deployment_with_request_drop_settings(
-            {"litellm_params": params}, options["request_litellm_params"]
+            {"litellm_params": params}, {}, options["request_litellm_params"]
         )
         route: Final = respx.post(COUNT_URL).mock(return_value=httpx.Response(200, json={"input_tokens": 10}))
         result: Final = await OpenAITokenCounter().count_tokens(

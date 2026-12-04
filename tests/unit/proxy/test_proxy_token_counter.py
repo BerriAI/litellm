@@ -45,6 +45,7 @@ from starlette.types import Message
 import litellm
 from litellm import Router
 from litellm._logging import JsonFormatter, verbose_logger, verbose_proxy_logger
+from litellm.constants import AGENT_DEFAULT_DROP_PARAMS_METADATA_KEY
 from litellm.litellm_core_utils.get_model_cost_map import (
     GetModelCostMap,
     ModelCostMapReloaded,
@@ -88,6 +89,7 @@ from litellm.proxy.common_utils.token_count_settings import (
 )
 from litellm.proxy.google_endpoints.endpoints import _google_count_tokens_request
 from litellm.proxy.proxy_server import (
+    _deployment_with_request_drop_settings,
     _estimate_or_provider_error,
     _provider_token_count,
     _try_provider_token_count,
@@ -2407,6 +2409,24 @@ async def test_anthropic_count_tokens_answers_claude_code_the_inference_400_when
         "message": _non_string_text_error("messages.0.content.1.text"),
     }
     assert upstream.call_count == 0
+
+
+@pytest.mark.parametrize(
+    "request_params",
+    [{"drop_params": True, "metadata": {AGENT_DEFAULT_DROP_PARAMS_METADATA_KEY: True}}, {}],
+    ids=["claude-code-default", "plain-request"],
+)
+def test_the_counted_deployment_takes_the_router_default_drop_params_over_a_strict_deployment(
+    request_params: dict[str, object],
+) -> None:
+    counted: Final = _deployment_with_request_drop_settings(
+        {"litellm_params": {"model": "anthropic/claude-sonnet-5-5", "drop_params": False}},
+        {"drop_params": True},
+        request_params,
+    )
+
+    assert counted is not None
+    assert counted["litellm_params"]["drop_params"] is True
 
 
 def _weather_tool(description: str) -> dict[str, object]:

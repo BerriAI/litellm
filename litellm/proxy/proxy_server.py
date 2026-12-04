@@ -15558,11 +15558,12 @@ def _count_options_with_defaults(
 
 def _deployment_with_request_drop_settings(
     deployment: dict[str, object] | None,  # mutable-ok: BaseTokenCounter.count_tokens takes a dict deployment
-    sent_params: Mapping[str, object],
+    router_defaults: Mapping[str, object],
+    request_params: Mapping[str, object],
 ) -> dict[str, object] | None:  # mutable-ok: BaseTokenCounter.count_tokens takes a dict deployment
     resolved_deployment: Final = deployment or {}
     litellm_params: Final = _DEPLOYMENT_LITELLM_PARAMS.validate_python(resolved_deployment.get("litellm_params") or {})
-    sent: Final = request_settings_for_deployment(sent_params, litellm_params)
+    sent: Final = {**router_defaults, **request_settings_for_deployment(request_params, litellm_params)}
     overrides: Final = {
         name: sent[name]
         for name in (
@@ -16698,8 +16699,10 @@ async def _count_request_tokens(
         if _model is not None:
             model_to_use = _model
 
-    sent_params: Final[Mapping[str, object]] = {**_router_default_litellm_params(llm_router), **request_litellm_params}
-    count_deployment: Final = _deployment_with_request_drop_settings(deployment, sent_params)
+    router_defaults: Final = _router_default_litellm_params(llm_router)
+    count_deployment: Final = _deployment_with_request_drop_settings(
+        deployment, router_defaults, request_litellm_params
+    )
     count_litellm_params: Final = _DEPLOYMENT_LITELLM_PARAMS.validate_python(
         (count_deployment or {}).get("litellm_params") or {}
     )

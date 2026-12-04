@@ -31,8 +31,8 @@ from litellm.litellm_core_utils.cloud_storage_security import REQUEST_S3_BUCKET_
 from litellm.litellm_core_utils.core_helpers import (
     as_str_mapping,
     attribute_or_none,
-    drop_params_defers_to_deployment,
     iter_items,
+    request_settings_for_deployment,
     require_attributes,
     subscript,
 )
@@ -841,13 +841,14 @@ def router_default_drop_params(
 def configured_drop_params(
     llm_router: Optional["Router"], model_id: str, request: Mapping[str, object]
 ) -> Mapping[str, bool | str]:
-    router_default: Final = router_default_drop_params(llm_router, request)
-    if llm_router is None or router_default:
-        return router_default
+    if llm_router is None:
+        return MappingProxyType({})
     deployment: Final = _as_drop_params(_deployment_drop_params(llm_router, model_id))
-    if request.get("drop_params") is None or drop_params_defers_to_deployment(request, deployment):
-        return deployment
-    return MappingProxyType({})
+    settings: Final = request_settings_for_deployment(request, deployment)
+    router_default: Final = router_default_drop_params(llm_router, settings)
+    if router_default:
+        return router_default
+    return deployment if settings.get("drop_params") is None else MappingProxyType({})
 
 
 def _key_model_allowlist(llm_router: "Router", user_api_key_dict: "UserAPIKeyAuth") -> tuple[str, ...]:

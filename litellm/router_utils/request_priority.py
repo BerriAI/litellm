@@ -80,8 +80,12 @@ def _drops_priority_by_name(scope: Mapping[str, object]) -> bool:
     return isinstance(names, list) and "priority" in names
 
 
-def _deployment_drops_params(kwargs: Mapping[str, object], request_flag: bool, params: Mapping[str, object]) -> bool:
-    return _explicit_drop_params(params) is True if drop_params_defers_to_deployment(kwargs, params) else request_flag
+def _deployment_drops_params(
+    kwargs: Mapping[str, object], request_flag: bool, router_flag: bool | None, params: Mapping[str, object]
+) -> bool:
+    if not drop_params_defers_to_deployment(kwargs, params):
+        return request_flag
+    return router_flag if router_flag is not None else _explicit_drop_params(params) is True
 
 
 def request_drops_params(
@@ -93,13 +97,13 @@ def request_drops_params(
     if litellm.drop_params is True or any(_drops_priority_by_name(s) for s in (kwargs, router_defaults, *deployments)):
         return True
     request_flag: Final = _explicit_drop_params(kwargs)
+    router_flag: Final = _explicit_drop_params(router_defaults)
     if request_flag is not None:
         return (
-            any(_deployment_drops_params(kwargs, request_flag, params) for params in deployments)
+            any(_deployment_drops_params(kwargs, request_flag, router_flag, params) for params in deployments)
             if deployments
             else request_flag
         )
-    router_flag: Final = _explicit_drop_params(router_defaults)
     if router_flag is not None:
         return router_flag
     return any(_explicit_drop_params(params) is True for params in deployments)

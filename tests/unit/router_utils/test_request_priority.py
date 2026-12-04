@@ -95,6 +95,20 @@ def test_the_agentic_cli_default_yields_to_a_deployments_own_drop_params(
     assert request_drops_params({"drop_params": True}, {}, ({"drop_params": False},)) is True
 
 
+@pytest.mark.parametrize("router_flag", [True, False])
+@pytest.mark.parametrize("deployment_flag", [True, False])
+def test_a_router_default_settles_the_agentic_cli_default_as_it_settles_a_plain_request(
+    monkeypatch: pytest.MonkeyPatch, router_flag: bool, deployment_flag: bool
+) -> None:
+    monkeypatch.setattr(litellm, "drop_params", False)
+    agent_default: Final = {"drop_params": True, "metadata": {AGENT_DEFAULT_DROP_PARAMS_METADATA_KEY: True}}
+    router_defaults: Final = {"drop_params": router_flag}
+    deployments: Final = ({"drop_params": deployment_flag},)
+
+    assert request_drops_params(agent_default, router_defaults, deployments) is router_flag
+    assert request_drops_params({}, router_defaults, deployments) is router_flag
+
+
 def test_a_priority_named_in_additional_drop_params_at_any_level_is_dropped(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(litellm, "drop_params", False)
     by_name: Final = {"additional_drop_params": ["priority"]}

@@ -1195,15 +1195,15 @@ def _router_defaults(llm_router: Router | None) -> Mapping[str, object]:
 def counted_drop_policies(
     data: Mapping[str, object], llm_router: Router | None, team_id: str | None
 ) -> tuple[DropPolicy, ...]:
-    requested: Final = {**_router_defaults(llm_router), **data}
+    router_defaults: Final = _router_defaults(llm_router)
     model: Final = data.get("model")
     deployments: Final = (
         _named_deployments(llm_router, model, team_id) if llm_router is not None and isinstance(model, str) else ()
     )
     if not deployments:
-        return (drop_policy(requested), _UNSEEN_DEPLOYMENT)
+        return (drop_policy({**router_defaults, **data}), _UNSEEN_DEPLOYMENT)
     return tuple(
-        drop_policy({**deployment, **request_settings_for_deployment(requested, deployment)})
+        drop_policy({**deployment, **router_defaults, **request_settings_for_deployment(data, deployment)})
         for deployment in deployments
     )
 

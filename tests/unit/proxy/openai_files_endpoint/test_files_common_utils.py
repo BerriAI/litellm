@@ -1201,6 +1201,22 @@ def test_an_agentic_cli_upload_takes_its_deployments_drop_params_over_the_defaul
     assert configured_drop_params(llm_router, "vertex-batch-keep", {"drop_params": True}) == {}
 
 
+def test_an_agentic_cli_upload_takes_the_router_default_over_its_deployment_as_a_plain_upload_does() -> None:
+    llm_router: Final = Router(
+        model_list=[
+            {
+                "model_name": "vertex-batch-keep",
+                "litellm_params": {"model": "vertex_ai/gemini-2.5-flash", "drop_params": False},
+            }
+        ],
+        default_litellm_params={"drop_params": True},
+    )
+    agent_default: Final = {"drop_params": True, "metadata": {AGENT_DEFAULT_DROP_PARAMS_METADATA_KEY: True}}
+
+    assert configured_drop_params(llm_router, "vertex-batch-keep", agent_default) == {"drop_params": True}
+    assert configured_drop_params(llm_router, "vertex-batch-keep", {}) == {"drop_params": True}
+
+
 def test_an_upload_with_a_null_drop_params_takes_the_router_default_over_its_deployment() -> None:
     llm_router: Final = Router(
         model_list=[
