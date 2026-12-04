@@ -312,6 +312,7 @@ from litellm.proxy.db.token_auth import (
 )
 from litellm.proxy.guardrails.exception_utils import enrich_http_exception_with_guardrail_context
 from litellm.proxy.guardrails.guardrail_hooks.unified_guardrail.unified_guardrail import (
+    A2A_CALL_TYPES,
     UnifiedLLMGuardrails,
     resolve_endpoint_translation,
 )
@@ -503,7 +504,9 @@ def _end_user_spend_transaction(
 
 unified_guardrail: Final = UnifiedLLMGuardrails()
 
-NON_OPENAI_STREAM_GUARDRAIL_TRANSLATION_CALL_TYPES: "frozenset[CallTypes]" = frozenset({CallTypes.anthropic_messages})
+NON_OPENAI_STREAM_GUARDRAIL_TRANSLATION_CALL_TYPES: "frozenset[CallTypes]" = frozenset(
+    {CallTypes.anthropic_messages, CallTypes.asend_message, CallTypes.send_message}
+)
 
 
 def print_verbose(print_statement: object):
@@ -4421,14 +4424,14 @@ class ProxyLogging:
     _callback_capabilities = callback_capabilities
 
     @staticmethod
-    def _stream_requires_guardrail_translation(user_api_key_dict: UserAPIKeyAuth) -> bool:
+    def _stream_call_type(user_api_key_dict: UserAPIKeyAuth) -> CallTypes | None:
         route: Final = user_api_key_dict.request_route
-        if not route:
-            return False
-        call_types: Final = get_call_types_for_route(route)
-        if not call_types:
-            return False
-        return call_types[0] in NON_OPENAI_STREAM_GUARDRAIL_TRANSLATION_CALL_TYPES
+        call_types: Final = get_call_types_for_route(route) if route else None
+        return call_types[0] if call_types else None
+
+    @staticmethod
+    def _stream_requires_guardrail_translation(user_api_key_dict: UserAPIKeyAuth) -> bool:
+        return ProxyLogging._stream_call_type(user_api_key_dict) in NON_OPENAI_STREAM_GUARDRAIL_TRANSLATION_CALL_TYPES
 
     @staticmethod
     def has_post_call_response_headers_callbacks() -> bool:
@@ -5700,7 +5703,8 @@ class ProxyLogging:
         # Merge model-level guardrails before checking which guardrails to run
         request_data = check_and_merge_model_level_guardrails(data=request_data, llm_router=llm_router)
 
-        stream_needs_translation: Final = ProxyLogging._stream_requires_guardrail_translation(user_api_key_dict)
+        stream_call_type: Final = ProxyLogging._stream_call_type(user_api_key_dict)
+        stream_needs_translation: Final = stream_call_type in NON_OPENAI_STREAM_GUARDRAIL_TRANSLATION_CALL_TYPES
 
         pipeline_gated_names: Final = _pipeline_step_guardrail_names(post_call_pipelines)
         running_overrides: Final = tuple(
@@ -5748,6 +5752,7 @@ class ProxyLogging:
                     request_data=request_data,
                     guardrail_to_apply=resolved_callback,
                     buffer_until_moderated_default=(kind == "override"),
+                    moderate_each_chunk_default=stream_call_type in A2A_CALL_TYPES,
                 )
             )
             current_response = self._wrap_streaming_iterator_with_enrichment(
