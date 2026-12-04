@@ -16,6 +16,7 @@ import pytest
 from integration._support.client import Gateway, eventually
 from integration._support.database import scratch_database
 from integration._support.process import LEGACY_MIGRATE_DEPLOY, MIGRATE_DEPLOY, owned_proxy_process
+from litellm_proxy_extras.migration_lock import MIGRATION_LOCK_KEY
 from litellm_proxy_extras.request_log_indexes import REQUEST_LOG_INDEXES
 from psycopg import sql
 from psycopg.rows import class_row
@@ -23,7 +24,7 @@ from psycopg.rows import class_row
 from litellm.constants import SPEND_LOG_PARTITION_PRECREATE_AHEAD
 from litellm.proxy.db.db_transaction_queue.spend_logs_partition_manager import upcoming_partitions
 
-pytestmark: Final = pytest.mark.timeout(240)
+pytestmark: Final = pytest.mark.timeout(360)
 
 REPO_ROOT: Final = Path(__file__).resolve().parents[3]
 PRISMA_DIR: Final = REPO_ROOT / "litellm" / "proxy-extras" / "litellm_proxy_extras"
@@ -457,7 +458,7 @@ def test_the_cli_run_as_a_migration_job_builds_all_indexes_before_it_exits(gatew
         assert_all_indexes_cover_every_partition(database_url)
 
 
-@pytest.mark.parametrize(
+DB_PUSH_DEPLOYMENTS: Final = pytest.mark.parametrize(
     "deploy",
     (
         lambda database_url, gateway: migration_cli(database_url, gateway, DB_PUSH),
@@ -466,11 +467,14 @@ def test_the_cli_run_as_a_migration_job_builds_all_indexes_before_it_exits(gatew
     ),
     ids=("proxy-cli", "migration-job-v2", "migration-job-legacy"),
 )
-def test_a_db_push_deployment_builds_the_spend_logs_indexes_concurrently_before_prisma_can(
+
+
+@DB_PUSH_DEPLOYMENTS
+def test_a_db_push_deployment_leaves_the_spend_logs_indexes_to_the_concurrent_build(
     gateway: Gateway, tmp_path: Path, deploy: Callable[[str, Gateway], subprocess.CompletedProcess[str]]
 ) -> None:
     """prisma db push creates a missing index with a plain CREATE INDEX, which blocks spend log
-    writes for the whole build, so every db push path builds them concurrently before it runs db push."""
+    writes for the whole build, so every db push path leaves them to the concurrent build."""
     with scratch_database() as database_url:
         earlier: Final = db_push(database_url, schema_without_the_spend_logs_request_log_indexes(tmp_path / "earlier"))
         assert earlier.returncode == 0, earlier.stdout + earlier.stderr
@@ -480,3 +484,45 @@ def test_a_db_push_deployment_builds_the_spend_logs_indexes_concurrently_before_
         built: Final = re.findall(r"Building index (\S+) on ", job.stderr + job.stdout)
         assert set(SPEND_LOGS_INDEXES) <= set(built), job.stdout + job.stderr
         assert parent_index_validity(database_url) == {index: True for index in SPEND_LOGS_INDEXES}
+
+
+def test_a_db_push_proxy_builds_the_spend_logs_indexes_on_a_table_too_big_to_check_within_the_job_limit(
+    gateway: Gateway, tmp_path: Path
+) -> None:
+    """The migration job gives up on a size check that outlasts LITELLM_MIGRATION_DATA_CHECK_TIMEOUT, but nothing
+    waits on a serving proxy's background build, so it checks the whole table and builds every index."""
+    with scratch_database() as database_url:
+        earlier: Final = db_push(database_url, schema_without_the_spend_logs_request_log_indexes(tmp_path / "earlier"))
+        assert earlier.returncode == 0, earlier.stdout + earlier.stderr
+        with psycopg.connect(database_url, autocommit=True) as connection:
+            connection.execute(
+                'INSERT INTO "LiteLLM_SpendLogs" ("request_id", "call_type", "startTime", "endTime", "litellm_call_id") '
+                "SELECT 'r' || i, 'acompletion', now(), now(), md5(i::text) || repeat('a', 1500) "
+                "FROM generate_series(1, 200000) AS i"
+            )
+        with owned_proxy_process(
+            gateway, tmp_path, {"DATABASE_URL": database_url, "LITELLM_MIGRATION_DATA_CHECK_TIMEOUT": "0.01"}
+        ) as booted:
+            assert_ready(booted.gateway)
+            eventually(
+                lambda: booted.log.read_text(errors="replace"),
+                lambda text: INDEXES_IN_PLACE in text,
+                seconds=BUILD_SECONDS * 3,
+            )
+        assert parent_index_validity(database_url) == {index: True for index in SPEND_LOGS_INDEXES}
+
+
+@DB_PUSH_DEPLOYMENTS
+def test_a_db_push_deployment_that_cannot_build_the_spend_logs_indexes_yet_leaves_them_unbuilt(
+    gateway: Gateway, tmp_path: Path, deploy: Callable[[str, Gateway], subprocess.CompletedProcess[str]]
+) -> None:
+    """While another replica holds the migration lock the concurrent build skips them, and prisma db push
+    must not build them with a plain CREATE INDEX in its place."""
+    with scratch_database() as database_url:
+        earlier: Final = db_push(database_url, schema_without_the_spend_logs_request_log_indexes(tmp_path / "earlier"))
+        assert earlier.returncode == 0, earlier.stdout + earlier.stderr
+        with psycopg.connect(database_url, autocommit=True) as other_replica:
+            other_replica.execute("SELECT pg_advisory_lock(%s)", (MIGRATION_LOCK_KEY,))
+            job: Final = deploy(database_url, gateway)
+        assert job.returncode != 0, job.stdout + job.stderr
+        assert not set(SPEND_LOGS_INDEXES) & set(index_oids(database_url)), job.stdout + job.stderr

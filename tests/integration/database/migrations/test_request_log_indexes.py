@@ -1336,7 +1336,9 @@ def test_an_attach_that_never_gets_its_lock_is_left_for_the_next_index_build(
 
 def _build_in_its_own_session(database_url: str, index: RequestLogIndex) -> bool:
     with psycopg.connect(database_url, autocommit=True) as builder:
-        return build_index_on_partitioned_table(builder, "public", index)
+        return build_index_on_partitioned_table(
+            builder, "public", index, check_timeout_seconds=migration_data_checks.migration_data_check_timeout_seconds()
+        )
 
 
 def _wait_until_the_build_is_waiting(database_url: str) -> None:
@@ -1805,6 +1807,27 @@ def test_a_scan_that_cannot_finish_in_time_is_reported_as_unverified_rather_than
     assert findings == (migration_data_checks.CouldNotVerify(check, 0.01),)
     assert timeout_afterwards == ("0",), "the check must hand the session back with the timeout it found"
     assert "could not be checked within 0.01 s" in migration_data_checks.report(findings)
+
+
+@requires_db
+def test_a_serving_proxy_builds_the_index_whose_size_check_the_migration_job_could_not_finish_in_time(
+    scratch_database: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The migration job caps the size check and refuses a table it cannot check in time, while a serving
+    proxy's background build, which nothing waits on, checks the whole table and builds the index."""
+    with psycopg.connect(scratch_database, autocommit=True) as conn:
+        conn.execute(
+            'INSERT INTO "LiteLLM_SpendLogs" ("request_id", "call_type", "startTime", "endTime", "litellm_call_id") '
+            "SELECT 'r' || i, 'acompletion', now(), now(), md5(i::text) || repeat('a', 1500) "
+            "FROM generate_series(1, 200000) AS i"
+        )
+    monkeypatch.setenv(migration_data_checks.MIGRATION_DATA_CHECK_TIMEOUT_ENV_VAR, "0.01")
+
+    assert ProxyExtrasDBManager.build_request_log_indexes() is False
+    assert _index_validity(scratch_database, "litellm_call_id_idx") == {}
+
+    assert ProxyExtrasDBManager.build_request_log_indexes_in_background() is True
+    assert _index_validity(scratch_database, "litellm_call_id_idx") == {CALL_ID_INDEX: True}
 
 
 CURRENT_RELEASE: Final = "99999999999999"
