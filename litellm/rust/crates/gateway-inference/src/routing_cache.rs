@@ -99,10 +99,14 @@ pub(crate) fn counter(window: &UsageWindow, kind: Kind) -> Counter {
     }
 }
 
-/// The counter Python keeps the same count in (`UsageCounter.for_deployment`).
+/// The counter Python keeps the same count in: `UsageCounter.for_deployment` for tpm, rpm, tpd
+/// and rpd, and the router's own `global_router` one for itpm and otpm.
 fn limit_counter(counter: &LimitCounter) -> Counter {
     Counter {
-        scope: Scope::Deployment,
+        scope: match counter.kind.router_scoped() {
+            true => Scope::GlobalRouter,
+            false => Scope::Deployment,
+        },
         deployment_id: counter.deployment_id.clone(),
         model: Some(counter.model.clone()),
         window: counter.window.clone(),
@@ -111,6 +115,8 @@ fn limit_counter(counter: &LimitCounter) -> Counter {
             LimitKind::Rpm => Kind::Rpm,
             LimitKind::Tpd => Kind::Tpd,
             LimitKind::Rpd => Kind::Rpd,
+            LimitKind::Itpm => Kind::Itpm,
+            LimitKind::Otpm => Kind::Otpm,
         },
     }
 }

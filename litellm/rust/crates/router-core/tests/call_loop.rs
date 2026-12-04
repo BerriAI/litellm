@@ -5686,7 +5686,7 @@ fn split(total: u64, prompt_tokens: u64, completion_tokens: u64) -> TokensUsed {
                 text: completion_tokens,
                 ..Modalities::default()
             },
-            reasoning: 0,
+            ..TokenUsage::default()
         }),
     }
 }

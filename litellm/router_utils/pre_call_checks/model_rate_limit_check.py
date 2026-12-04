@@ -15,12 +15,10 @@ from litellm.integrations.custom_logger import CustomLogger
 from litellm.llms.gemini.empty_image_response import billed_deployment_tokens, is_answer_without_an_image
 from litellm.redis.stores.router_usage import ROUTER_USAGE_TARGET, RouterUsage
 from litellm.router_utils.pre_call_checks.io_token_rate_limit_check import (
-    async_io_token_pre_call_check,
+    async_admit_socket_opening,
     async_io_token_reconcile_success,
     async_io_token_refund_failure,
     async_socket_turn_misses_itpm_room,
-    deployment_has_io_token_limits,
-    io_token_pre_call_check,
     io_token_reconcile_success,
     io_token_refund_failure,
 )
@@ -37,9 +35,9 @@ else:
 
 
 class ModelRateLimitingCheck(CustomLogger):
-    """Reserves a deployment's itpm/otpm before each attempt and settles the reservation once the
-    attempt succeeds or fails. `enforce_model_rate_limits` registers it, and router-core enforces
-    the tpm/rpm/tpd/rpd half of that check."""
+    """Admits the Responses websocket turns of a deployment's itpm/otpm and settles them.
+    `enforce_model_rate_limits` registers it, and router-core enforces every other attempt's
+    io tokens and the tpm/rpm/tpd/rpd half of that check."""
 
     def __init__(self, usage: RouterUsage, clock: Callable[[], datetime] = get_utc_datetime) -> None:
         self.usage = usage
@@ -75,30 +73,13 @@ class ModelRateLimitingCheck(CustomLogger):
         return with_room or healthy_deployments
 
     @with_service_target(ROUTER_USAGE_TARGET)
-    def pre_call_check(
-        self,
-        deployment: dict[str, object],  # mutable-ok: CustomLogger pre-call contract
-    ) -> dict[str, object] | None:  # mutable-ok: CustomLogger pre-call contract
-        if not deployment_has_io_token_limits(deployment):
-            return deployment
-        try:
-            io_token_pre_call_check(self.usage, deployment)
-        except litellm.RateLimitError:
-            raise
-        except Exception as e:  # noqa: BLE001  # a cache failure never refuses the attempt
-            verbose_router_logger.debug("Error in ModelRateLimitingCheck.pre_call_check: %s", e)
-        return deployment
-
-    @with_service_target(ROUTER_USAGE_TARGET)
     async def async_pre_call_check(
         self,
         deployment: dict[str, object],  # mutable-ok: CustomLogger pre-call contract
         parent_otel_span: Span | None = None,
     ) -> dict[str, object] | None:  # mutable-ok: CustomLogger pre-call contract
-        if not deployment_has_io_token_limits(deployment):
-            return deployment
         try:
-            await async_io_token_pre_call_check(self.usage, deployment)
+            await async_admit_socket_opening(self.usage, deployment)
         except litellm.RateLimitError:
             raise
         except Exception as e:  # noqa: BLE001  # a cache failure never refuses the attempt

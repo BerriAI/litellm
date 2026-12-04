@@ -1204,6 +1204,18 @@ fn host_call_response(
                 .map_err(|error| PyValueError::new_err(format!("bad pre-call facts: {error}")))
         }
         HostCall::Select {
+            stage: Stage::IoTokens { .. },
+            ..
+        } => {
+            let facts: Value = match outcome {
+                Some(outcome) if !outcome.is_none() => from_py_argument(&outcome)?,
+                _ => Value::Null,
+            };
+            serde_json::from_value(facts)
+                .map(HostCallResponse::IoTokens)
+                .map_err(|error| PyValueError::new_err(format!("bad io token facts: {error}")))
+        }
+        HostCall::Select {
             stage: Stage::RoutingPlugins { .. } | Stage::ProviderRequest,
             ..
         } => {
@@ -1876,7 +1888,12 @@ fn host_call_items(py: Python<'_>, dict: &Bound<'_, PyDict>, call: HostCall) -> 
             shape,
             refused_ids,
             provider_refused_window,
+            io_reservation,
         } => {
+            dict.set_item(
+                "io_reservation",
+                io_reservation.map(|r| to_py(py, &r)).transpose()?,
+            )?;
             dict.set_item("shape", AttemptShape::from(shape))?;
             dict.set_item("refused_ids", PyList::new(py, refused_ids)?)?;
             dict.set_item("provider_refused_window", provider_refused_window)?;
@@ -1923,6 +1940,13 @@ fn host_call_items(py: Python<'_>, dict: &Bound<'_, PyDict>, call: HostCall) -> 
                 }
                 Stage::Tags => ("tags", None),
                 Stage::PreCall => ("pre_call", None),
+                Stage::IoTokens { deployment, params } => {
+                    dict.set_item("deployment", to_py(py, &deployment)?)?;
+                    if let Some(params) = params {
+                        dict.set_item("params", to_py(py, &params)?)?;
+                    }
+                    ("io_tokens", None)
+                }
                 Stage::TextOnly => ("text_only", None),
                 Stage::RouteIncapable { handler } => {
                     dict.set_item("handler", handler)?;

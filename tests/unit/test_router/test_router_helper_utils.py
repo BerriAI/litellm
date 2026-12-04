@@ -45,7 +45,6 @@ from litellm.types.utils import (
 )
 
 if TYPE_CHECKING:
-
     pass
 
 
@@ -682,6 +681,21 @@ def _deployment_tpm_total(router: Router, deployment_id: str, model: str) -> flo
     return sum(count or 0 for count in usage.get_local_many(counters))
 
 
+def _minutes_count_across_windows(router: Router, kind: str, model: str = "openai/ws-io-unpriced") -> int:
+    return sum(
+        int(
+            _minutes_count(
+                router,
+                kind,
+                datetime(2026, 1, 1, minute // 60, minute % 60, tzinfo=timezone.utc),
+                model,
+            )
+            or 0
+        )
+        for minute in range(24 * 60)
+    )
+
+
 _PROVIDER_RESPONSE: Final = {
     "id": "resp_io",
     "object": "response",
@@ -710,7 +724,6 @@ _PROVIDER_RESPONSE: Final = {
 )
 async def test_responses_call_sends_the_provider_only_the_client_metadata_and_settles_deployment_io_tokens(
     client_metadata: Mapping[str, str] | None,
-    router_minute_pinned: datetime,
     monkeypatch: pytest.MonkeyPatch,
     respx_mock: respx.MockRouter,
 ):
@@ -734,10 +747,7 @@ async def test_responses_call_sends_the_provider_only_the_client_metadata_and_se
     await asyncio.wait_for(GLOBAL_LOGGING_WORKER.flush(), timeout=10.0)
 
     assert [json.loads(call.request.read()).get("metadata") for call in provider.calls] == [client_metadata]
-    assert [
-        _minutes_count(router, kind, router_minute_pinned)
-        for kind in ("itpm", "otpm")
-    ] == [10, 5]
+    assert [_minutes_count_across_windows(router, kind) for kind in ("itpm", "otpm")] == [10, 5]
 
 
 @pytest.mark.parametrize(
@@ -806,7 +816,6 @@ async def test_retried_call_settles_deployment_io_tokens_to_the_successful_attem
     provider_url: str,
     provider_response: Mapping[str, object],
     call: Callable[[Router], Awaitable[object]],
-    router_minute_pinned: datetime,
     monkeypatch: pytest.MonkeyPatch,
     respx_mock: respx.MockRouter,
 ):
@@ -841,10 +850,7 @@ async def test_retried_call_settles_deployment_io_tokens_to_the_successful_attem
     await asyncio.wait_for(GLOBAL_LOGGING_WORKER.flush(), timeout=10.0)
 
     assert provider.call_count == 2
-    assert [
-        _minutes_count(router, kind, router_minute_pinned, model)
-        for kind in ("itpm", "otpm")
-    ] == [10, 5]
+    assert [_minutes_count_across_windows(router, kind, model) for kind in ("itpm", "otpm")] == [10, 5]
 
 
 @pytest.mark.asyncio
@@ -1209,7 +1215,11 @@ async def _backup_usage_after_serving(request: dict[str, object]) -> tuple[int |
                     200,
                     json={
                         "candidates": [refusal],
-                        "usageMetadata": {"promptTokenCount": 777, "candidatesTokenCount": 333, "totalTokenCount": 1110},
+                        "usageMetadata": {
+                            "promptTokenCount": 777,
+                            "candidatesTokenCount": 333,
+                            "totalTokenCount": 1110,
+                        },
                     },
                 )
             )
@@ -1245,9 +1255,9 @@ async def test_a_fallback_serving_a_refused_image_counts_the_same_model_group_us
         litellm_call_id="image-refused-then-served-by-a-fallback",
     )
 
-    assert await _backup_usage_after_serving({**request, "litellm_logging_obj": logging_obj}) == await (
-        _backup_usage_after_serving({"model": "backup", "prompt": "a single small red dot"})
-    )
+    assert await _backup_usage_after_serving(
+        {**request, "litellm_logging_obj": logging_obj}
+    ) == await _backup_usage_after_serving({"model": "backup", "prompt": "a single small red dot"})
 
 
 async def _refusing_fallback_usage(request: dict[str, object]) -> tuple[int | None, int | None]:
@@ -1278,7 +1288,11 @@ async def _refusing_fallback_usage(request: dict[str, object]) -> tuple[int | No
                     200,
                     json={
                         "candidates": [refusal],
-                        "usageMetadata": {"promptTokenCount": 777, "candidatesTokenCount": 333, "totalTokenCount": 1110},
+                        "usageMetadata": {
+                            "promptTokenCount": 777,
+                            "candidatesTokenCount": 333,
+                            "totalTokenCount": 1110,
+                        },
                     },
                 )
             )
@@ -1306,9 +1320,9 @@ async def test_a_refusing_fallback_counts_the_same_model_group_usage_on_a_shared
         litellm_call_id="image-refused-by-a-fallback-on-a-shared-logging-object",
     )
 
-    assert await _refusing_fallback_usage({**request, "litellm_logging_obj": logging_obj}) == await (
-        _refusing_fallback_usage({"model": "outage", "prompt": "a single small red dot"})
-    )
+    assert await _refusing_fallback_usage(
+        {**request, "litellm_logging_obj": logging_obj}
+    ) == await _refusing_fallback_usage({"model": "outage", "prompt": "a single small red dot"})
 
 
 async def _multi_image_refusing_fallback_usage(
@@ -1577,14 +1591,14 @@ async def test_a_reply_that_reports_no_total_counts_its_prompt_and_completion_to
 
 
 @pytest.mark.asyncio
-async def test_get_model_group_io_token_usage_sums_across_deployments():
+async def test_get_model_group_io_token_usage_sums_across_deployments(
+    router_minute_pinned: datetime, monkeypatch: pytest.MonkeyPatch
+):
     """
     get_model_group_io_token_usage must sum ITPM/OTPM across every deployment
     in the model group (not just the first), reading the same per-deployment
     cache keys the pre-call reservation writes to.
     """
-    from litellm.utils import get_utc_datetime
-
     router = Router(
         model_list=[
             {
@@ -1608,7 +1622,8 @@ async def test_get_model_group_io_token_usage_sums_across_deployments():
         ]
     )
 
-    minute = get_utc_datetime().strftime("%H-%M")
+    monkeypatch.setattr("litellm.router_rust.surface.model_info.get_utc_datetime", lambda: router_minute_pinned)
+    minute = router_minute_pinned.strftime("%H-%M")
     usage = router._core._usage  # pyright: ignore[reportPrivateUsage, reportAttributeAccessIssue]  # the store the router counts io tokens in
     for deployment_id, model, kind, value in (
         ("io-usage-dep-1", "openai/gpt-4o-mini", "itpm", 30),

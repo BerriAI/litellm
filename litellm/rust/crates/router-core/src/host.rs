@@ -289,6 +289,9 @@ pub enum ModelInfoLookup {
 /// One attempt against one deployment.
 #[derive(Clone, Debug)]
 pub struct Attempt {
+    /// What the attempt reserved from its deployment's `itpm`/`otpm` windows, which a host whose
+    /// attempt is cancelled hands back itself: the core never sees the attempt end.
+    pub io_reservation: Option<crate::pre_call_checks::IoReservation>,
     pub op: Op,
     pub request: Arc<RouterRequest>,
     pub deployment: Arc<Deployment>,
@@ -340,9 +343,18 @@ pub struct TokensUsed {
 pub struct TokenUsage {
     /// Prompt size as reported, cache reads and writes included.
     pub prompt_tokens: u64,
+    pub cache_read: CacheReads,
     /// Completion tokens, reasoning excluded.
     pub output: Modalities,
     pub reasoning: u64,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize)]
+#[serde(default)]
+pub struct CacheReads {
+    pub text: u64,
+    pub audio: u64,
+    pub image: u64,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize)]
@@ -385,6 +397,24 @@ impl<R> Served<R> {
             tracks_usage: None,
         }
     }
+}
+
+/// What an attempt's `itpm`/`otpm` reservation is sized by.
+#[derive(Clone, Debug, PartialEq, serde::Deserialize)]
+pub struct IoTokenFacts {
+    /// The request's estimated input tokens, 0 when the host could not count them.
+    pub input_tokens: u64,
+    /// The output cap the request itself sets (`max_tokens`, `max_completion_tokens`,
+    /// `max_output_tokens`).
+    pub requested_output: Option<u64>,
+    /// A Responses request (an `input` and no `messages`): the deployment's own cap is read from
+    /// `max_output_tokens` instead of the chat keys.
+    pub responses: bool,
+    /// The served model's `max_output_tokens` in the model catalog.
+    pub catalog_max_output: Option<u64>,
+    /// The share of the output window an uncapped request reserves at most
+    /// (`NO_MAX_TOKENS_TPM_RESERVATION_FRACTION`).
+    pub output_share: f64,
 }
 
 /// A failed attempt, carrying the host's own error, which the core hands back unread when the call
@@ -793,6 +823,16 @@ pub trait RouterHost: Send + Sync {
         async { Ok(None) }
     }
 
+    /// The facts `itpm`/`otpm` reserve by for `attempt`. `None` from a host that reserves nothing
+    /// for it, which then runs with no reservation.
+    fn io_token_facts(
+        &self,
+        attempt: &Attempt,
+    ) -> impl Future<Output = Result<Option<IoTokenFacts>, Error>> + Send {
+        let _ = attempt;
+        async { Ok(None) }
+    }
+
     /// The facts the `enable_pre_call_checks` filter decides by (token count, context windows,
     /// param support), for `candidates` and the deployments in `ctx.pool`. A host without them
     /// reports no input, so nothing is checked.
@@ -1036,6 +1076,13 @@ mod tests {
         }
     }
 
+    fn cache_read(text: u64) -> CacheReads {
+        CacheReads {
+            text,
+            ..CacheReads::default()
+        }
+    }
+
     /// Each document is what `billed_usage` returned for a reply, sent beside the `total_tokens`
     /// its usage reported.
     #[rstest]
@@ -1048,7 +1095,7 @@ mod tests {
             json!({"text": 44, "audio": 0, "image": 0, "video": 0}),
             256,
         ),
-        TokenUsage { prompt_tokens: 1200, output: output(44, 0), reasoning: 256 }
+        TokenUsage { prompt_tokens: 1200, cache_read: cache_read(1024), output: output(44, 0), reasoning: 256 }
     )]
     #[case::chat_with_audio_output(
         billed(
@@ -1059,7 +1106,7 @@ mod tests {
             json!({"text": 20, "audio": 100, "image": 0, "video": 0}),
             0,
         ),
-        TokenUsage { prompt_tokens: 50, output: output(20, 100), reasoning: 0 }
+        TokenUsage { prompt_tokens: 50, cache_read: cache_read(0), output: output(20, 100), reasoning: 0 }
     )]
     #[case::anthropic_with_cache_reads_and_writes(
         billed(
@@ -1070,7 +1117,7 @@ mod tests {
             json!({"text": 40, "audio": 0, "image": 0, "video": 0}),
             0,
         ),
-        TokenUsage { prompt_tokens: 2572, output: output(40, 0), reasoning: 0 }
+        TokenUsage { prompt_tokens: 2572, cache_read: cache_read(2048), output: output(40, 0), reasoning: 0 }
     )]
     fn a_reported_total_arrives_beside_the_fields_of_its_billed_usage_document(
         #[case] document: Value,

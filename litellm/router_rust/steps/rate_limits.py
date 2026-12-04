@@ -1,12 +1,18 @@
 """The error router-core's ``enforce_model_rate_limits`` refusal raises on the Python host."""
 
-from collections.abc import Mapping, MutableMapping
+import asyncio
+import contextlib
+from collections.abc import Awaitable, Callable, Mapping, MutableMapping
 from typing import Final
 
 import httpx
 
 import litellm
+from litellm._internal_context import with_service_target
+from litellm.litellm_core_utils.attempt_settlement import release_in_background
 from litellm.litellm_core_utils.core_helpers import as_str_mapping
+from litellm.redis.stores.router_usage import ROUTER_USAGE_TARGET, RouterUsage, UsageCounter
+from litellm.router_rust.routing_stores import CACHE_STEP, AddLimitUsagesStep, AddLimitUsageStep, CacheStep
 from litellm.types.router import RouterErrors
 
 
@@ -43,3 +49,80 @@ def name_refused_deployment(request: Mapping[str, object], deployment: Mapping[s
         bucket = request.get(field)
         if isinstance(bucket, MutableMapping):
             bucket["model_info"] = model_info
+
+
+_IO_KINDS: Final = frozenset({"itpm", "otpm"})
+_IO_TOKEN_TTL_SECONDS: Final = 60
+
+
+class IoTakes:
+    """The io tokens router-core took for an attempt it has not handed to the host yet. Router-core
+    reserves them in cache steps before the attempt step, so a call cancelled in between would
+    leave them held: the driver hands them back. Every io token write runs to completion whatever
+    cancels the call, as the reservation it settles or refunds is already counted."""
+
+    def __init__(self, usage: RouterUsage) -> None:
+        self._usage: Final = usage
+        self._held: tuple[tuple[UsageCounter, int], ...] = ()
+        self._tracking = True
+
+    def begin_attempt(self) -> None:
+        self._held = ()
+        self._tracking = True
+
+    async def answer(
+        self, raw: Mapping[str, object], answer: Callable[[Mapping[str, object]], Awaitable[object]]
+    ) -> object:
+        step: Final = CACHE_STEP.validate_python(raw)
+        writes: Final = _io_writes(step)
+        if not writes:
+            return await answer(raw)
+        writing: Final = asyncio.ensure_future(answer(raw))
+        takes: Final = writes
+        try:
+            outcome: Final = await asyncio.shield(writing)
+        except asyncio.CancelledError:
+            held: Final = (*self._held, *takes) if self._tracking else ()
+            _ = release_in_background(self._refund_once_written(writing, held))
+            if self._tracking:
+                self._held = ()
+            raise
+        if self._tracking:
+            self._held = (*self._held, *takes)
+        return outcome
+
+    def handed_over(self) -> None:
+        """The attempt step carries what router-core reserved: router-core or the host settles it now."""
+        self._held = ()
+        self._tracking = False
+
+    def release(self) -> "asyncio.Task[None] | None":
+        """The call was cancelled before router-core handed its reservation over."""
+        held: Final = self._held
+        self._held = ()
+        self._tracking = False
+        return release_in_background(_refund(self._usage, held)) if held else None
+
+    async def _refund_once_written(
+        self, writing: "asyncio.Future[object]", held: tuple[tuple[UsageCounter, int], ...]
+    ) -> None:
+        with contextlib.suppress(Exception):
+            _ = await writing
+        await _refund(self._usage, held)
+
+
+def _io_writes(step: CacheStep) -> tuple[tuple[UsageCounter, int], ...]:
+    match step:
+        case AddLimitUsageStep(counter=counter, amount=amount) if counter.kind in _IO_KINDS:
+            return ((counter.counter(), amount),)
+        case AddLimitUsagesStep(increments=increments):
+            return tuple((i.counter.counter(), i.amount) for i in increments if i.counter.kind in _IO_KINDS)
+        case _:
+            return ()
+
+
+@with_service_target(ROUTER_USAGE_TARGET)
+async def _refund(usage: RouterUsage, held: tuple[tuple[UsageCounter, int], ...]) -> None:
+    for counter, amount in held:
+        if amount:
+            _ = await usage.increment(counter, -amount, _IO_TOKEN_TTL_SECONDS)

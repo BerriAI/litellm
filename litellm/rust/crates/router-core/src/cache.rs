@@ -73,6 +73,20 @@ pub enum LimitKind {
     Tpd,
     #[strum(serialize = "rpd")]
     Rpd,
+    /// Input tokens per minute, counted under the router's own `global_router` scope.
+    #[strum(serialize = "itpm")]
+    Itpm,
+    /// Output tokens per minute, counted under the router's own `global_router` scope.
+    #[strum(serialize = "otpm")]
+    Otpm,
+}
+
+impl LimitKind {
+    /// Whether the counter is one of the router's own (`global_router`) rather than one
+    /// usage-based-routing-v2 shares.
+    pub fn router_scoped(self) -> bool {
+        matches!(self, Self::Itpm | Self::Otpm)
+    }
 }
 
 /// A deployment's counter the model rate limit check reads (`UsageCounter.for_deployment`):
