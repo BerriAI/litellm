@@ -15820,18 +15820,33 @@ class _TokenizerLoadOutcome:
 @dataclass(frozen=True, slots=True)
 class _SharedTokenizerLoad:
     outcome: asyncio.Task[_TokenizerLoadOutcome]
-    started_at: float
+    queued_at: float
+    began_at: asyncio.Future[float]
 
     def reusable(self, now: float) -> bool:
         return not self.outcome.done() or self.outcome.result().reusable(now)
 
 
+def _selected_tokenizer_once_begun(
+    model: str, custom_tokenizer: CustomHuggingfaceTokenizer | None, began: Callable[[], object]
+) -> SelectTokenizerResponse:
+    began()
+    return litellm.utils.select_tokenizer(model=model, custom_tokenizer=custom_tokenizer)
+
+
+def _mark_begun(began_at: asyncio.Future[float], loop: asyncio.AbstractEventLoop) -> asyncio.Handle:
+    return loop.call_soon_threadsafe(began_at.set_result, loop.time())
+
+
 async def _loaded_tokenizer(
-    model: str, custom_tokenizer: CustomHuggingfaceTokenizer | None, threads: anyio.CapacityLimiter
+    model: str,
+    custom_tokenizer: CustomHuggingfaceTokenizer | None,
+    threads: anyio.CapacityLimiter,
+    began_at: asyncio.Future[float],
 ) -> SelectTokenizerResponse | BaseException:
     try:
-        return await asyncify(litellm.utils.select_tokenizer, limiter=threads)(
-            model=model, custom_tokenizer=custom_tokenizer
+        return await asyncify(_selected_tokenizer_once_begun, limiter=threads)(
+            model, custom_tokenizer, partial(_mark_begun, began_at, asyncio.get_running_loop())
         )
     except asyncio.CancelledError:
         raise
@@ -15840,34 +15855,46 @@ async def _loaded_tokenizer(
 
 
 async def _tokenizer_load_outcome(
-    model: str, custom_tokenizer: CustomHuggingfaceTokenizer | None, threads: anyio.CapacityLimiter
+    model: str,
+    custom_tokenizer: CustomHuggingfaceTokenizer | None,
+    threads: anyio.CapacityLimiter,
+    began_at: asyncio.Future[float],
 ) -> _TokenizerLoadOutcome:
-    tokenizer: Final = await _loaded_tokenizer(model, custom_tokenizer, threads)
+    tokenizer: Final = await _loaded_tokenizer(model, custom_tokenizer, threads, began_at)
     return _TokenizerLoadOutcome(tokenizer=tokenizer, finished_at=asyncio.get_running_loop().time())
+
+
+_TokenizerLoadKey: TypeAlias = str | _CustomTokenizerKey
 
 
 @dataclass(slots=True)
 class _TokenizerLoads:
     threads: anyio.CapacityLimiter
-    running: int = 0
+    unfinished: Mapping[_TokenizerLoadKey, _SharedTokenizerLoad]
 
     def start(
         self,
+        key: _TokenizerLoadKey,
         model: str,
         custom_tokenizer: CustomHuggingfaceTokenizer | None,
         loop: asyncio.AbstractEventLoop,
         when_busy: _WhenTokenizerLoadsBusy,
     ) -> _SharedTokenizerLoad | None:
+        unfinished: Final = self.unfinished.get(key)
+        if unfinished is not None:
+            return unfinished
         waiting_room: Final = 0 if when_busy == "fall_back" else TOKENIZER_LOAD_MAX_WAITING
-        if self.running >= self.threads.total_tokens + waiting_room:
+        if len(self.unfinished) >= self.threads.total_tokens + waiting_room:
             return None
-        self.running += 1
-        outcome: Final = loop.create_task(_tokenizer_load_outcome(model, custom_tokenizer, self.threads))
-        outcome.add_done_callback(self._finished)
-        return _SharedTokenizerLoad(outcome=outcome, started_at=loop.time())
+        began_at: Final[asyncio.Future[float]] = loop.create_future()
+        outcome: Final = loop.create_task(_tokenizer_load_outcome(model, custom_tokenizer, self.threads, began_at))
+        started: Final = _SharedTokenizerLoad(outcome=outcome, queued_at=loop.time(), began_at=began_at)
+        self.unfinished = MappingProxyType({**self.unfinished, key: started})
+        outcome.add_done_callback(partial(self._finished, key))
+        return started
 
-    def _finished(self, _outcome: asyncio.Task[_TokenizerLoadOutcome]) -> None:
-        self.running -= 1
+    def _finished(self, key: _TokenizerLoadKey, _outcome: asyncio.Task[_TokenizerLoadOutcome]) -> None:
+        self.unfinished = MappingProxyType({k: load for k, load in self.unfinished.items() if k != key})
 
 
 _TOKENIZER_LOADS: Final = anyio.lowlevel.RunVar[_TokenizerLoads]("litellm_proxy_tokenizer_loads")
@@ -15879,13 +15906,16 @@ def _tokenizer_loads_for_this_loop(loads: anyio.lowlevel.RunVar[_TokenizerLoads]
     existing: Final = loads.get(None)
     if existing is not None:
         return existing
-    created: Final = _TokenizerLoads(threads=anyio.CapacityLimiter(TOKENIZER_LOAD_MAX_RUNNING))
+    created: Final = _TokenizerLoads(
+        threads=anyio.CapacityLimiter(TOKENIZER_LOAD_MAX_RUNNING), unfinished=MappingProxyType({})
+    )
     loads.set(created)
     return created
 
 
 @dataclass(slots=True)
 class _TokenizerLoadSlot:
+    key: _TokenizerLoadKey
     current: _SharedTokenizerLoad | None = None
 
     def load(
@@ -15899,27 +15929,27 @@ class _TokenizerLoadSlot:
         current: Final = self.current
         if current is not None and current.reusable(loop.time()):
             return current
-        self.current = loads.start(model, custom_tokenizer, loop, when_busy)
+        self.current = loads.start(self.key, model, custom_tokenizer, loop, when_busy)
         return self.current
 
 
 @lru_cache(maxsize=DEFAULT_MAX_LRU_CACHE_SIZE)
 def _tokenizer_load_slot(model: str, loop: asyncio.AbstractEventLoop) -> _TokenizerLoadSlot:
-    return _TokenizerLoadSlot()
+    return _TokenizerLoadSlot(model)
 
 
 @lru_cache(maxsize=DEFAULT_MAX_LRU_CACHE_SIZE)
 def _custom_tokenizer_load_slot(
     custom_tokenizer: _CustomTokenizerKey, loop: asyncio.AbstractEventLoop
 ) -> _TokenizerLoadSlot:
-    return _TokenizerLoadSlot()
+    return _TokenizerLoadSlot(custom_tokenizer)
 
 
 @lru_cache(maxsize=DEFAULT_MAX_LRU_CACHE_SIZE)
 def _base_model_tokenizer_load_slot(
     kind: HuggingFaceTokenizerKind, loop: asyncio.AbstractEventLoop
 ) -> _TokenizerLoadSlot:
-    return _TokenizerLoadSlot()
+    return _TokenizerLoadSlot(kind)
 
 
 def _model_tokenizer_load_slot(
@@ -15945,6 +15975,23 @@ def _tokenizer_load_wait_seconds(when_busy: _WhenTokenizerLoadsBusy) -> float:
             return CUSTOM_TOKENIZER_LOAD_WAIT_SECONDS
 
 
+def _model_tokenizer_loads(when_busy: _WhenTokenizerLoadsBusy) -> _TokenizerLoads:
+    match when_busy:
+        case "fall_back":
+            return _tokenizer_loads_for_this_loop(_TOKENIZER_LOADS)
+        case "wait_for_a_slot":
+            return _tokenizer_loads_for_this_loop(_CUSTOM_TOKENIZER_LOADS)
+
+
+async def _load_outcome_within_wait(
+    load: _SharedTokenizerLoad, wait_seconds: float, loop: asyncio.AbstractEventLoop
+) -> _TokenizerLoadOutcome:
+    began_at: Final = await asyncio.wait_for(
+        asyncio.shield(load.began_at), timeout=max(load.queued_at + wait_seconds - loop.time(), 0)
+    )
+    return await asyncio.wait_for(asyncio.shield(load.outcome), timeout=max(began_at + wait_seconds - loop.time(), 0))
+
+
 async def _tokenizer_within_load_wait(
     model: str,
     custom_tokenizer: CustomHuggingfaceTokenizer | None,
@@ -15957,10 +16004,7 @@ async def _tokenizer_within_load_wait(
         load: Final = slot(loop).load(model, custom_tokenizer, loads, loop, when_busy)
         if load is None:
             return _TokenizerLoadsBusy()
-        outcome: Final = await asyncio.wait_for(
-            asyncio.shield(load.outcome),
-            timeout=max(load.started_at + _tokenizer_load_wait_seconds(when_busy) - loop.time(), 0),
-        )
+        outcome: Final = await _load_outcome_within_wait(load, _tokenizer_load_wait_seconds(when_busy), loop)
     except Exception as e:  # noqa: BLE001  # each caller decides what a tokenizer that cannot be read, loaded in time, or loaded at all answers
         return e
     return outcome.tokenizer
@@ -15972,7 +16016,7 @@ async def _model_tokenizer_within_load_wait(
     tokenizer: Final = await _tokenizer_within_load_wait(
         model,
         custom_tokenizer,
-        _tokenizer_loads_for_this_loop(_TOKENIZER_LOADS if custom_tokenizer is None else _CUSTOM_TOKENIZER_LOADS),
+        _model_tokenizer_loads(when_busy),
         partial(_model_tokenizer_load_slot, model, custom_tokenizer),
         when_busy,
     )
