@@ -79,4 +79,27 @@ describe('integrations', () => {
     expect(refused.getAttribute('data-field-path') ?? '').toMatch(new RegExp(`${required[0] ?? ''}$`));
     expect(within(section).getByLabelText(required[0] ?? '')).toBeInvalid();
   });
+
+  it('pages_integrations::store_ingest_search_and_guardrail_dry_runs_are_forms_of_their_management_routes', async () => {
+    const gateway = wire({});
+    await signIn(gateway.admin);
+    renderApp('/vector-stores');
+    const ingest = await sectionOf('vector-stores', 'rag_ingest');
+    expect(within(ingest).getByRole('button', { name: say('actions.ingest') })).toBeInTheDocument();
+    expect(within(ingest).getByLabelText(say('fields.file_url'))).toBeInTheDocument();
+    const search = await sectionOf('vector-stores', 'retrieval_test');
+    expect(within(search).getByRole('button', { name: say('actions.search') })).toBeInTheDocument();
+    expect(within(search).getByLabelText(say('fields.query'))).toBeInTheDocument();
+    const credentials = await sectionOf('vector-stores', 'credentials_selector');
+    await settled(credentials);
+    for (const section of [ingest, search, credentials]) expect(section.querySelector('[data-unavailable]')).toBeNull();
+    cleanup();
+    renderApp('/guardrails');
+    for (const fn of ['cel_rule_test', 'realtime_test']) {
+      const section = await sectionOf('guardrails', fn);
+      expect(within(section).getByRole('button', { name: say('actions.test') })).toBeInTheDocument();
+      expect(within(section).getByLabelText(say('fields.draft'))).toBeInTheDocument();
+      expect(section.querySelector('[data-unavailable]')).toBeNull();
+    }
+  });
 });

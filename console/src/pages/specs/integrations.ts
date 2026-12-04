@@ -1,6 +1,6 @@
 import type { PageSpec } from '../kit/types';
 import type { Field } from '../kit/types';
-import { body, form, id, integrationForm, json, list, names, remove, report, row, secretJson, setting, text, unavailable } from './helpers';
+import { body, form, id, integrationForm, json, list, names, num, remove, report, row, secretJson, setting, text } from './helpers';
 
 const INTEGRATIONS = '/admin/v1/integrations';
 const GUARDRAILS = '/admin/v1/guardrails';
@@ -99,7 +99,12 @@ export const integrationSpecs: Readonly<Record<string, PageSpec>> = {
     }),
     provider_param_schema: list('/admin/v1/guardrail-drivers'),
     test_apply: form('test', { method: 'POST', path: `${GUARDRAILS}/test`, needs: 'guardrails:test', fields: [body] }),
-    cel_rule_test: unavailable('CEL rule test endpoint'),
+    cel_rule_test: form('test', {
+      method: 'POST',
+      path: `${GUARDRAILS}/test`,
+      needs: 'guardrails:test',
+      fields: [json('draft', true), text('mode', true), names('texts')],
+    }),
     blocked_words_validate: [
       list('/admin/v1/content-filter-lists'),
       form('validate', {
@@ -115,7 +120,13 @@ export const integrationSpecs: Readonly<Record<string, PageSpec>> = {
         row('reject', 'POST', `${GUARDRAILS}/{id}/reject`, { confirm: true, needs: 'guardrails:review' }),
       ],
     }),
-    realtime_test: unavailable('realtime guardrail test endpoint'),
+    realtime_test: form('test', {
+      method: 'POST',
+      path: `${GUARDRAILS}/test`,
+      needs: 'guardrails:test',
+      body: { mode: 'realtime_input_transcription' },
+      fields: [json('draft', true), names('texts')],
+    }),
   },
   policies: {
     policy_versions_draft_publish_archive: [
@@ -281,8 +292,18 @@ export const integrationSpecs: Readonly<Record<string, PageSpec>> = {
       columns: ['id', 'name', 'state', 'org_id', 'team_id', 'owner_user_id', 'owner_service_account_id', 'bytes', 'created_at', 'expires_at'],
       rowActions: [remove('/admin/v1/vector-stores/{id}', 'vector_stores:write')],
     }),
-    rag_ingest: unavailable('/admin/v1/vector-stores/{id}/ingest'),
-    retrieval_test: unavailable('/admin/v1/vector-stores/{id}/search'),
-    credentials_selector: unavailable('/admin/v1/credentials?kind=vector_store'),
+    rag_ingest: form('ingest', {
+      method: 'POST',
+      path: '/admin/v1/vector-stores/{id}/ingest',
+      needs: 'vector_stores:write',
+      fields: [id, json('file'), text('file_url'), text('file_id'), text('ocr_model'), json('chunking_strategy')],
+    }),
+    retrieval_test: form('search', {
+      method: 'POST',
+      path: '/admin/v1/vector-stores/{id}/search',
+      needs: 'vector_stores:write',
+      fields: [id, text('query', true), num('max_num_results')],
+    }),
+    credentials_selector: list('/admin/v1/credentials', { columns: ['id', 'name', 'kind', 'owner_org_id', 'allowed_provider'] }),
   },
 };
