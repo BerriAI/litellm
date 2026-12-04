@@ -502,7 +502,6 @@ def test_stream_cut_off_inside_a_streamed_call_reports_length():
     assert "".join(delta.function.arguments for delta in deltas) == '{"location": "Paris'
 
 
-
 @pytest.mark.parametrize("finish_reason", ["MALFORMED_FUNCTION_CALL", "UNEXPECTED_TOOL_CALL", "STOP"])
 @pytest.mark.parametrize("finish_has_content", [True, False])
 def test_stream_that_ends_inside_a_streamed_call_does_not_report_tool_calls(
@@ -521,6 +520,28 @@ def test_stream_that_ends_inside_a_streamed_call_does_not_report_tool_calls(
     assert final.choices[0].finish_reason == "stop"
 
 
+@pytest.mark.parametrize(("finish_reason", "expected"), [("MAX_TOKENS", "length"), ("STOP", "stop")])
+@pytest.mark.parametrize("optional_params", [{}, {"functions": [{"name": "get_weather"}]}])
+def test_stream_that_ends_in_the_chunk_carrying_an_open_calls_fragment_keeps_the_provider_ending(
+    finish_reason: str, expected: str, optional_params: dict[str, object]
+):
+    iterator: Final = ModelResponseIterator(
+        streaming_response=iter([]),
+        sync_stream=True,
+        logging_obj=_make_logging_obj(optional_params=optional_params),
+    )
+    chunks: Final = [
+        *_STREAMED_WEATHER_CALL[:2],
+        _parts_chunk(_partial("$.location", "is", True), finish_reason=finish_reason),
+    ]
+
+    final: Final = [iterator.chunk_parser(chunk) for chunk in chunks][-1].choices[0]
+
+    calls: Final = final.delta.tool_calls or []
+    assert ([call.function.arguments for call in calls] or [final.delta.function_call.arguments]) == ["is"]
+    assert final.finish_reason == expected
+
+
 def test_streamed_call_closed_in_the_finishing_chunk_reports_tool_calls():
     iterator: Final = _iterator()
     _tool_deltas(iterator, _STREAMED_WEATHER_CALL[:4])
@@ -528,6 +549,7 @@ def test_streamed_call_closed_in_the_finishing_chunk_reports_tool_calls():
     final: Final = iterator.chunk_parser(_parts_chunk({"functionCall": {}}, finish_reason="STOP"))
 
     assert final.choices[0].finish_reason == "tool_calls"
+
 
 # Observed from Vertex with and without streamFunctionCallArguments on gemini-4-hydrogen, 2026-12-02
 _EMPTY_CONTAINERS_STREAMED: Final = [
