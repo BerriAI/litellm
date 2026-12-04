@@ -507,6 +507,10 @@ impl CallMetadata {
         Ok(CallMetadata { entries })
     }
 
+    fn carries_credential(&self) -> bool {
+        self.entries.iter().any(|(name, _)| *name == AUTHORIZATION)
+    }
+
     fn request<T>(&self, message: T, timeout: std::time::Duration) -> Request<T> {
         let mut request = Request::new(message);
         for (name, value) in &self.entries {
@@ -522,6 +526,21 @@ fn secret_metadata(secret: &SecretValue) -> Result<MetadataValue<Ascii>, Upstrea
         .map_err(|_| refused(UpstreamErrorClass::Auth))?;
     value.set_sensitive(true);
     Ok(value)
+}
+
+/// Plaintext gRPC is only for an operator-run Riva: a global deployment that carries no credential.
+/// A credential, or an organization's deployment, needs `https`; otherwise the call is refused
+/// before any connection as a configuration error. This is the one place the rule is checked.
+fn require_tls(
+    d: &DeploymentView<'_>,
+    metadata: &CallMetadata,
+) -> Result<(), UpstreamError> {
+    let plaintext = d.base_url.scheme() == "http";
+    if plaintext && (d.row.owner_org.is_some() || metadata.carries_credential()) {
+        tracing::warn!(deployment = %d.row.id, event = "riva_plaintext_refused");
+        return Err(bad_request());
+    }
+    Ok(())
 }
 
 /// The origin of the deployment's gRPC endpoint: scheme, host and port of its URL.
@@ -697,6 +716,7 @@ impl RivaAdapter {
     ) -> Result<(audio::TranscriptionResponse, Usage), UpstreamError> {
         let plan = Plan::of(&call.request.fields)?;
         let metadata = CallMetadata::of(call.deployment, call.credentials)?;
+        require_tls(call.deployment, &metadata)?;
         let Pcm { bytes, seconds } = Self::pcm_of(&mut call).await?;
         let deadline = attempt_deadline(
             Instant::now(),
