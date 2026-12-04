@@ -53,6 +53,7 @@ use litellm_domain::ids::OrgId;
 use litellm_domain::integrations::IntegrationKind;
 use litellm_domain::keys::RotationPolicy;
 use litellm_domain::platform::limits::{DEFAULT_PDF_BUFFER_BYTES, DEFAULT_PDF_EXTRACTIONS};
+use litellm_domain::router::retry::RetryPolicy as RouterRetryPolicy;
 use litellm_domain::secret_ref::{SecretField, SecretRef};
 use litellm_domain::session::limits::SessionLimits;
 use litellm_infra_a2a::A2aLimits;
@@ -288,6 +289,8 @@ pub(crate) struct BootstrapConfig {
     #[serde(default)]
     pub(crate) a2a: A2aSection,
     #[serde(default)]
+    pub(crate) search: SearchSection,
+    #[serde(default)]
     pub(crate) policy: PolicySection,
     #[serde(default)]
     pub(crate) harness: HarnessSection,
@@ -500,6 +503,7 @@ impl BootstrapConfig {
         self.prompts.check()?;
         self.smart_routing.check()?;
         self.a2a.check()?;
+        self.search.check()?;
         self.policy.check()?;
         self.harness.check(self.server.public_base_url())?;
         self.ui_plugins.check()?;
@@ -3725,6 +3729,49 @@ impl SmartRoutingSection {
         )
     }
 }
+
+/// `[search]` (design §8.23.9): how a search call is repeated after a failure that cost nothing.
+/// Counts are per error class (`rate_limited`, `timeout`, `server`, `overloaded`, `connection`; a
+/// class left out is not retried, `auth` is never retried by a search), the backoff doubles from
+/// `base_ms` up to `max_ms`. The defaults are the router's own.
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub(crate) struct SearchSection {
+    retry: RouterRetryPolicy,
+}
+
+impl SearchSection {
+    fn check(&self) -> Result<(), ConfigError> {
+        within(
+            "search.retry.base_ms",
+            self.retry.base_ms,
+            MIN_SEARCH_RETRY_MS,
+            MAX_SEARCH_RETRY_MS,
+        )?;
+        within(
+            "search.retry.max_ms",
+            self.retry.max_ms,
+            self.retry.base_ms.max(MIN_SEARCH_RETRY_MS),
+            MAX_SEARCH_RETRY_MS,
+        )?;
+        self.retry.per_class.iter().try_for_each(|(class, count)| {
+            within(
+                &format!("search.retry.per_class.{}", class.name()),
+                *count,
+                0,
+                MAX_SEARCH_RETRIES,
+            )
+        })
+    }
+
+    pub(crate) fn retry(&self) -> RouterRetryPolicy {
+        self.retry.clone()
+    }
+}
+
+const MIN_SEARCH_RETRY_MS: u64 = 1;
+const MAX_SEARCH_RETRY_MS: u64 = 60_000;
+const MAX_SEARCH_RETRIES: u32 = 10;
 
 /// `[a2a]` (plan P9 Task 54, design §8.23.7): the bounds of the agent-to-agent routes. The routes
 /// need `server.public_base_url`, which the agent cards name; without it they are not mounted.

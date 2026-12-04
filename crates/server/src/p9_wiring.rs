@@ -221,6 +221,7 @@ pub(crate) fn search_routes<A>(
     services: &PipelineServices<A>,
     edge: &Edge,
     providers: BTreeSet<String>,
+    retry: litellm_domain::router::retry::RetryPolicy,
 ) -> Router
 where
     A: ApiAuthentication + Clone + 'static,
@@ -239,7 +240,7 @@ where
         clock: Arc::clone(&services.clock),
         tasks: services.tasks.clone(),
         cfg: SearchCallConfig::default(),
-        retry: litellm_domain::router::retry::RetryPolicy::default(),
+        retry,
     });
     search::router(SearchApi {
         auth: Arc::new(services.auth.clone()),

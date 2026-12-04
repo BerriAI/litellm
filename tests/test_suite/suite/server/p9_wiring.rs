@@ -341,7 +341,7 @@ async fn search_allowance_routes_need_the_admin_and_hide_unknown_entities() {
 #[serial(pg_heavy)]
 async fn a2a_keys_outside_their_range_or_unknown_exit_2_with_the_key_path_only() {
     let fx = Fixture::new("server_p9_a2a_check");
-    let cases: [(&str, toml::Value); 6] = [
+    let cases: [(&str, toml::Value); 8] = [
         ("a2a.forward_timeout", "0s".into()),
         ("a2a.forward_timeout", "2h".into()),
         ("a2a.sse_keepalive", "0s".into()),
@@ -1282,5 +1282,53 @@ async fn policy_keys_outside_their_range_or_unknown_exit_2_with_the_key_path_onl
         "30d".into(),
     );
     let (code, stderr) = check_config("server_policy_high", &toml::to_string(&config).unwrap());
+    assert_eq!(code, Some(0), "{stderr}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[serial(pg_heavy)]
+async fn search_retry_keys_outside_their_range_or_unknown_exit_2_with_the_key_path_only() {
+    let fx = Fixture::new("server_p9_search_check");
+    let cases: [(&str, toml::Value); 6] = [
+        ("search.retry.base_ms", 0.into()),
+        ("search.retry.base_ms", 60_001.into()),
+        ("search.retry.max_ms", 60_001.into()),
+        ("search.retry.per_class.server", 11.into()),
+        ("search.retry.per_class.not_a_class", 1.into()),
+        ("search.retry.attempts", 2.into()),
+    ];
+    for (n, (key, value)) in cases.into_iter().enumerate() {
+        let (code, stderr) = check_config(
+            &format!("server_p9_search_range_{n}"),
+            &rag_config(&fx, key, value),
+        );
+        assert_eq!(code, Some(2), "{key}: {stderr}");
+        let leaf = key.rsplit('.').next().unwrap();
+        assert!(stderr.contains(leaf), "{key}: {stderr}");
+    }
+    let mut config = fx.config();
+    set(&mut config, "search.retry.base_ms", 100.into());
+    set(&mut config, "search.retry.max_ms", 50.into());
+    let (code, stderr) = check_config(
+        "server_p9_search_max_below_base",
+        &toml::to_string(&config).unwrap(),
+    );
+    assert_eq!(code, Some(2), "{stderr}");
+    assert!(stderr.contains("search.retry.max_ms"), "{stderr}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[serial(pg_heavy)]
+async fn search_retry_boundary_values_are_accepted() {
+    let fx = Fixture::new("server_p9_search_ok");
+    let mut config = fx.config();
+    set(&mut config, "search.retry.base_ms", 1.into());
+    set(&mut config, "search.retry.max_ms", 60_000.into());
+    set(&mut config, "search.retry.per_class.server", 10.into());
+    set(&mut config, "search.retry.per_class.rate_limited", 0.into());
+    let (code, stderr) = check_config(
+        "server_p9_search_bounds",
+        &toml::to_string(&config).unwrap(),
+    );
     assert_eq!(code, Some(0), "{stderr}");
 }
