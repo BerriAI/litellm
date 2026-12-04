@@ -2,7 +2,7 @@ import { useTranslation } from "react-i18next";
 
 import TeamDropdown from "@/components/common_components/team_dropdown";
 import { requiredRule } from "@/components/common_components/formRules";
-import { MountedFormField } from "@/components/common_components/MountedFormField";
+import { DeploymentMountedField as MountedFormField } from "@/components/add_model/deployment-form/DeploymentMountedField";
 import { labelWithHint } from "@/components/shared/form/LabelWithHint";
 import { Input } from "@/components/ui/input";
 import { RadioGroup, RadioGroupItem } from "@/components/ui/radio-group";

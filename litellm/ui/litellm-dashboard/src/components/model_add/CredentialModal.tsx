@@ -207,7 +207,7 @@ function CredentialModalForm({
     if (!isValid) {
       return;
     }
-    setChatGPTSignIn(chatGPTSignInFrom(chatGPTOwnerKind, projectMountedValues(registry, form.getValues)));
+    setChatGPTSignIn(chatGPTSignInFrom(chatGPTOwnerKind, readDeploymentDraft(registry, form.getValues)));
   };
 
   const finishChatGPTSignIn = () => {
