@@ -416,9 +416,9 @@ def _messages_without_gemini_slices(
 ) -> tuple[AllMessageValues, ...] | None:
     if not drop_params or not any(map(message_has_gemini_slices, messages)):
         return None
-    from litellm.responses.bridge_check import target_uses_gemini_converter
+    from litellm.responses.bridge_check import target_reads_gemini_slices
 
-    if target_uses_gemini_converter(model, custom_llm_provider, route_params):
+    if target_reads_gemini_slices(model, custom_llm_provider, route_params):
         return None
     return tuple(map(message_without_gemini_slices, messages))
 

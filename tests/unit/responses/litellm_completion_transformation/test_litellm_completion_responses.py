@@ -7700,6 +7700,7 @@ _VERTEX_GEMINI_ENDPOINTS: Final = (
         ("gemini-4-argon", "gemini", {}, True),
         ("gemini-4-argon", "vertex_ai", {}, True),
         *_VERTEX_GEMINI_ENDPOINTS,
+        ("my-gemini", "litellm_proxy", {}, True),
         ("mistral-large-latest", "mistral", {}, False),
         ("llama-3.3-70b-versatile", "groq", {}, False),
         ("claude-sonnet-5-5", "vertex_ai", {}, False),
@@ -7782,6 +7783,7 @@ def test_responses_to_gemini_answers_400_on_a_slice_that_is_not_an_object(
     [
         ("gemini-4-argon", "gemini", {}, True),
         *_VERTEX_GEMINI_ENDPOINTS,
+        ("my-gemini", "litellm_proxy", {}, True),
         ("mistral-small-latest", "mistral", {}, False),
         ("gpt-6-luna", "openai", {}, False),
     ],

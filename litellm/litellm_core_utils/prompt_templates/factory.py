@@ -1597,7 +1597,12 @@ def _gemini_tool_file_options(
     )
     if not allow_gemini_file_references:
         refuse_vertex_ignored_media_fields(
-            fields, in_tool_result=True, model=model, custom_llm_provider=custom_llm_provider, drop_params=drop_params
+            fields,
+            slice_keys,
+            in_tool_result=True,
+            model=model,
+            custom_llm_provider=custom_llm_provider,
+            drop_params=drop_params,
         )
         return {}, {}
     metadata: Final = encode_gemini_file_inspection_metadata(fields, model=model, custom_llm_provider="gemini")

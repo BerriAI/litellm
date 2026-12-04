@@ -463,6 +463,25 @@ _TOP_LEVEL_SLICES: Final = pytest.mark.parametrize(
             },
             id="file-video-content-layers",
         ),
+        pytest.param(
+            {
+                "type": "image_url",
+                "image_url": {
+                    "url": _CLIP_DATA_URL,
+                    "video_metadata": {"start_offset": "5s", "end_offset": "30s", "content_layers": ["AUDIO"]},
+                },
+            },
+            "video_metadata.content_layers",
+            {
+                "inline_data": {"data": "AAAAGGZ0eXA=", "mime_type": "video/mp4"},
+                "video_metadata": {"startOffset": "5s", "endOffset": "30s", "contentLayers": ["AUDIO"]},
+            },
+            {
+                "inline_data": {"data": "AAAAGGZ0eXA=", "mime_type": "video/mp4"},
+                "video_metadata": {"startOffset": "5s", "endOffset": "30s"},
+            },
+            id="image_url-video-content-layers",
+        ),
     ],
 )
 
@@ -654,6 +673,25 @@ def test_a_slice_that_is_not_an_object_answers_400_unless_drop_params_drops_it(
     with pytest.raises(litellm.BadRequestError, match=f"{field} on media must be an object"):
         convert(sliced_media, drop_params=False)
     assert convert(sliced_media, drop_params=True) == convert(media, drop_params=True)
+
+
+@pytest.mark.parametrize("role", ["user", "tool"])
+@pytest.mark.parametrize(
+    ("field", "value"), [("document_metadata", {"start_page": 2}), ("spreadsheet_metadata", {"sheet_index": 1})]
+)
+def test_vertex_ignores_page_and_sheet_slices_on_an_image_url_as_before(
+    role: str, field: str, value: dict[str, int]
+) -> None:
+    def convert(image_url: Mapping[str, object]) -> list[ContentType]:
+        return gemini_convert_messages_with_history(
+            _media_message_history(role, {"type": "image_url", "image_url": image_url}),
+            model="gemini-4-argon",
+            litellm_params={"drop_params": False},
+            custom_llm_provider="vertex_ai",
+        )
+
+    image: Final = "data:image/png;base64,iVBORw0KGgo="
+    assert convert({"url": image, field: value}) == convert({"url": image})
 
 
 @pytest.mark.parametrize(

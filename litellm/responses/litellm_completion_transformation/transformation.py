@@ -74,7 +74,7 @@ from litellm.llms.snowflake.chat.transformation import is_snowflake_claude_model
 from litellm.responses.bridge_check import (
     chat_target_accepts_reasoning_summary,
     empty_user_turn_for_model_turn_end,
-    target_uses_gemini_converter,
+    target_reads_gemini_slices,
 )
 from litellm.responses.litellm_completion_transformation.session_handler import (
     ResponsesSessionHandler,
@@ -1104,7 +1104,7 @@ class LiteLLMCompletionResponsesConfig:
             replay_tool_search=holds_tool_search_items(input)
             and request_runs_tool_search(request_tools or (), model, custom_llm_provider),
         )
-        reads_gemini_slices: Final = target_uses_gemini_converter(model, custom_llm_provider, request_kwargs)
+        reads_gemini_slices: Final = target_reads_gemini_slices(model, custom_llm_provider, request_kwargs)
         converted_messages: Final = (
             input_messages
             if responses_api_request.get("previous_response_id")
@@ -1291,7 +1291,7 @@ class LiteLLMCompletionResponsesConfig:
         _messages: Final = litellm_completion_request.get("messages") or []
         session_history: Final = _history_for_slices(
             chat_completion_session.get("messages") or [],
-            target_uses_gemini_converter(model, provider, request_kwargs),
+            target_reads_gemini_slices(model, provider, request_kwargs),
         )
         if previous_response_id and not session_history and not holds_an_earlier_reply(request_input):
             raise previous_response_not_found(previous_response_client_ids or (previous_response_id,), model, provider)

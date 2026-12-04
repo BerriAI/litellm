@@ -285,6 +285,18 @@ def target_uses_gemini_converter(
         return False
 
 
+def target_reads_gemini_slices(
+    model: str, custom_llm_provider: str | None, litellm_params: Mapping[str, object]
+) -> bool:
+    try:
+        bare_model, provider = resolve_model_and_provider_for_metadata(model, custom_llm_provider)
+        return provider == LlmProviders.LITELLM_PROXY.value or _uses_gemini_converter(
+            bare_model, LlmProviders(provider), litellm_params
+        )
+    except (litellm.BadRequestError, ValueError):
+        return False
+
+
 def target_rejects_model_turn_end(
     model: str, custom_llm_provider: str | None, litellm_params: Mapping[str, object]
 ) -> bool:

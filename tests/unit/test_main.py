@@ -738,6 +738,32 @@ def test_drop_params_drops_gemini_slices_sent_to_another_provider(
     )
 
 
+def test_drop_params_keeps_gemini_slices_sent_to_another_litellm_proxy(
+    respx_mock: respx.MockRouter, openai_api_response: dict[str, object]
+) -> None:
+    route: Final = respx_mock.post(url__regex=r"http://localhost:12362/.*chat/completions.*").mock(
+        return_value=httpx.Response(status_code=200, json=openai_api_response)
+    )
+    sliced_file: Final = {
+        **_AUDIO_FILE,
+        "audio_metadata": _AUDIO_SLICE,
+        "document_metadata": {"start_page": 2, "end_page": 3},
+        "video_metadata": {"start_offset": "0s", "end_offset": "10s", "content_layers": ["VISUAL"]},
+    }
+
+    litellm.completion(
+        model="litellm_proxy/my-gemini",
+        messages=[
+            {"role": "user", "content": [{"type": "text", "text": "Summarize this."}, {"type": "file", "file": sliced_file}]}
+        ],
+        api_base="http://localhost:12362",
+        api_key="fake_litellm_proxy_key",
+        drop_params=True,
+    )
+
+    assert json.loads(route.calls.last.request.read())["messages"][0]["content"][1]["file"] == sliced_file
+
+
 def test_drop_params_keeps_gemini_slices_sent_to_gemini(respx_mock: respx.MockRouter) -> None:
     route: Final = respx_mock.post(
         url__regex=r"https://generativelanguage\.googleapis\.com/[^/]+/models/gemini-4-argon:generateContent.*"

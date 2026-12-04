@@ -167,6 +167,7 @@ _VERTEX_IGNORED_FILE_INSPECTION_FIELDS: Final = tuple(sorted(GEMINI_FILE_INSPECT
 
 def refuse_vertex_ignored_media_fields(
     fields: Mapping[str, object],
+    slice_keys: tuple[str, ...],
     *,
     in_tool_result: bool,
     model: str | None,
@@ -175,9 +176,10 @@ def refuse_vertex_ignored_media_fields(
 ) -> None:
     if custom_llm_provider not in _VERTEX_AI_PROVIDERS or drop_params:
         return
-    video_metadata: Final = as_str_mapping(fields.get("video_metadata")) or {}
+    slices: Final = {key: fields[key] for key in slice_keys if key in fields}
+    video_metadata: Final = as_str_mapping(slices.get("video_metadata")) or {}
     video_fields: Final = ("video_metadata.content_layers",) if video_metadata.get("content_layers") else ()
-    ignored: Final = (*video_fields, *(name for name in _VERTEX_IGNORED_FILE_INSPECTION_FIELDS if fields.get(name)))
+    ignored: Final = (*video_fields, *(name for name in _VERTEX_IGNORED_FILE_INSPECTION_FIELDS if slices.get(name)))
     if not ignored:
         return
     location: Final = " inside a tool result" if in_tool_result else ""
@@ -205,7 +207,12 @@ def _supported_media_fields(
     if custom_llm_provider not in _VERTEX_AI_PROVIDERS:
         return fields
     refuse_vertex_ignored_media_fields(
-        fields, in_tool_result=False, model=model, custom_llm_provider=custom_llm_provider, drop_params=drop_params
+        fields,
+        slice_keys,
+        in_tool_result=False,
+        model=model,
+        custom_llm_provider=custom_llm_provider,
+        drop_params=drop_params,
     )
     kept: Final = {key: value for key, value in fields.items() if key not in _VERTEX_IGNORED_FILE_INSPECTION_FIELDS}
     video_metadata: Final = as_str_mapping(fields.get("video_metadata"))
@@ -1255,6 +1262,7 @@ def gemini_convert_messages_with_history(
                                 image_url=image_url,
                                 format=format,
                                 media_resolution_enum=media_resolution_enum,
+                                video_metadata=as_str_mapping(image_fields.get("video_metadata")),
                                 model=model,
                                 vertex_project=vertex_project,
                                 vertex_credentials=vertex_credentials,
