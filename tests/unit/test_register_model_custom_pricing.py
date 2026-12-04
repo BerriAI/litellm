@@ -27,7 +27,7 @@ from litellm.litellm_core_utils.get_model_cost_map import (
     install_model_cost_map,
     model_cost_inputs,
 )
-from litellm.rust_bridge._native import NativeTableSwapped
+from litellm.rust_bridge._rust import RustTableSwapped
 from litellm.litellm_core_utils.model_cost_table import publish
 from litellm.types.utils import (
     Choices,
@@ -1859,7 +1859,7 @@ def test_registering_into_a_table_that_is_not_published_reports_it_and_writes_no
 
     result: Final = model_cost_inputs.register(other, {"lit-swap-model": {"input_cost_per_token": 1e-06}}, False)
 
-    assert isinstance(result, NativeTableSwapped)
+    assert isinstance(result, RustTableSwapped)
     assert other == {"lit-other-model": {"litellm_provider": "openai"}}
 
 

@@ -12,6 +12,7 @@ capture the forwarded kwargs; if the flag-setting line is removed the captured
 kwargs lack the flag and these tests fail.
 """
 
+import asyncio
 import inspect
 import json
 import sys
@@ -27,9 +28,12 @@ import pytest
 import respx
 
 import litellm
+from litellm.caching.caching import Cache
+from litellm.caching.caching_handler import _PENDING_CACHE_WRITES
 from litellm.constants import PREVIOUS_RESPONSE_IDS_METADATA_KEY, RESPONSES_SESSION_LOOKUP_MAX_ATTEMPTS
 from litellm.integrations.custom_logger import CustomLogger
 from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
+from litellm.litellm_core_utils.logging_worker import GLOBAL_LOGGING_WORKER
 from litellm.litellm_core_utils.tool_fields import (
     BRIDGED_TOOL_NAMES_KWARG,
     BridgedToolNames,
@@ -45,6 +49,7 @@ from litellm.responses.litellm_completion_transformation.handler import (
 from litellm.responses.utils import ResponsesAPIRequestUtils
 from litellm.router_api import RoutingContext
 from litellm.router_utils.cooldown_handlers import _should_cooldown_deployment
+from litellm.types.caching import CachingSupportedCallTypes, LiteLLMCacheType
 from litellm.types.llms.openai import ResponsesAPIOptionalRequestParams, ResponsesAPIResponse
 from litellm.types.router import RetryPolicy
 from litellm.types.utils import ADDRESSED_RESPONSE_ID_FIELD, ChatCompletionDeltaToolCall, ModelResponseStream
@@ -98,7 +103,7 @@ def test_sync_bridged_turn_names_an_upstream_param_as_the_responses_field_the_ca
             input="hi",
             responses_api_request=_request_sending_every_renamed_field(),
             custom_llm_provider="openai",
-            api_key="sk-bridge-test",
+            request_kwargs={"api_key": "sk-bridge-test"},
         )
 
     assert upstream.call_count == 1
@@ -117,7 +122,7 @@ async def test_async_bridged_turn_names_an_upstream_param_as_the_responses_field
         responses_api_request=_request_sending_every_renamed_field(),
         custom_llm_provider="openai",
         _is_async=True,
-        api_key="sk-bridge-test",
+        request_kwargs={"api_key": "sk-bridge-test"},
     )
 
     with pytest.raises(litellm.BadRequestError) as raised:
@@ -142,8 +147,7 @@ def test_bridged_turn_names_no_responses_field_the_caller_did_not_send(
             input="hi",
             responses_api_request={"user": "user-1"},
             custom_llm_provider="openai",
-            api_key="sk-bridge-test",
-            max_tokens=100000,
+            request_kwargs={"api_key": "sk-bridge-test", "max_tokens": 100000},
         )
 
     assert upstream.call_count == 1
@@ -172,7 +176,7 @@ def test_bridged_turn_names_a_message_path_by_the_request_field_the_message_came
             input="hi",
             responses_api_request=responses_api_request,
             custom_llm_provider="openai",
-            api_key="sk-bridge-test",
+            request_kwargs={"api_key": "sk-bridge-test"},
         )
 
     assert upstream.call_count == 1
@@ -190,7 +194,7 @@ async def test_bridged_follow_up_names_no_request_field_for_a_message_path_insid
         responses_api_request={"previous_response_id": "resp_stored"},
         custom_llm_provider="openai",
         _is_async=True,
-        api_key="sk-bridge-test",
+        request_kwargs={"api_key": "sk-bridge-test"},
     )
 
     stored_turns: Final = _StoredTurns((_stored_mcp_turn("resp_stored"),))
@@ -247,7 +251,7 @@ async def test_a_first_turn_stores_an_empty_path_to_the_root_so_a_fork_off_it_re
             responses_api_request={},
             custom_llm_provider="openai",
             _is_async=True,
-            litellm_metadata=litellm_metadata,
+            request_kwargs={"litellm_metadata": litellm_metadata},
         )
 
     assert captured["litellm_metadata"] == {"user_api_key": "hashed", PREVIOUS_RESPONSE_IDS_METADATA_KEY: []}
@@ -448,24 +452,89 @@ async def test_bridged_turn_with_a_client_field_named_previous_response_client_i
     assert isinstance(response, ResponsesAPIResponse)
 
 
-@pytest.mark.asyncio
-@pytest.mark.parametrize("client_field", ["caller_input", "names_non_string_fields"])
-async def test_bridged_turn_with_a_client_field_named_like_a_bridge_keyword_reaches_the_provider(client_field: str):
-    provider: Final = _RecordingAnthropicHandler(_ANTHROPIC_MESSAGE_PAYLOAD)
-    client: Final = AsyncHTTPHandler()
-    client.client = httpx.AsyncClient(transport=httpx.MockTransport(provider))
+_CLIENT_FIELDS_NAMED_LIKE_BRIDGE_KEYWORDS: Final = (
+    "caller_input",
+    "names_non_string_fields",
+    "responses_api_request",
+    "request_input",
+    "litellm_completion_request",
+    "summarizes_into_compaction",
+    "_is_async",
+    "request_kwargs",
+)
 
-    response = await litellm.aresponses(
-        model="azure_ai/claude-sonnet-4-6",
-        api_base="https://fake-foundry-resource.services.ai.azure.com",
-        api_key="fake-api-key",
-        input="Double it",
-        client=client,
-        **{client_field: "from the client body"},
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("asynchronous", [False, True], ids=["sync", "async"])
+@pytest.mark.parametrize("client_field", _CLIENT_FIELDS_NAMED_LIKE_BRIDGE_KEYWORDS)
+async def test_bridged_turn_forwards_a_client_field_named_like_a_bridge_keyword_to_the_provider(
+    asynchronous: bool, client_field: str
+):
+    provider: Final = _RecordingAnthropicHandler(_ANTHROPIC_MESSAGE_PAYLOAD)
+    request: Final = {
+        "model": "azure_ai/claude-sonnet-4-6",
+        "api_base": "https://fake-foundry-resource.services.ai.azure.com",
+        "api_key": "fake-api-key",
+        "input": "Double it",
+        client_field: "from the client body",
+    }
+    async_client: Final = AsyncHTTPHandler()
+    async_client.client = httpx.AsyncClient(transport=httpx.MockTransport(provider))
+
+    response: Final = (
+        await litellm.aresponses(**request, client=async_client)
+        if asynchronous
+        else litellm.responses(**request, client=HTTPHandler(client=httpx.Client(transport=httpx.MockTransport(provider))))
     )
 
     assert provider.request_body is not None, "the bridged turn never reached the provider"
+    assert provider.request_body[client_field] == "from the client body"
     assert isinstance(response, ResponsesAPIResponse)
+
+
+def _anthropic_streams_a_text_reply(request: httpx.Request) -> httpx.Response:
+    events: Final = (
+        {
+            "type": "message_start",
+            "message": {
+                "id": "msg_stream",
+                "type": "message",
+                "role": "assistant",
+                "model": "claude-sonnet-4-6",
+                "content": [],
+                "usage": {"input_tokens": 1, "output_tokens": 1},
+            },
+        },
+        {"type": "content_block_start", "index": 0, "content_block": {"type": "text", "text": ""}},
+        {"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": "ok"}},
+        {"type": "content_block_stop", "index": 0},
+        {"type": "message_delta", "delta": {"stop_reason": "end_turn"}, "usage": {"output_tokens": 1}},
+        {"type": "message_stop"},
+    )
+    body: Final = b"".join(f"event: {event['type']}\ndata: {json.dumps(event)}\n\n".encode() for event in events)
+    return httpx.Response(200, headers={"content-type": "text/event-stream"}, content=body, request=request)
+
+
+@pytest.mark.asyncio
+async def test_streamed_bridged_reply_pins_the_deployment_named_in_read_only_litellm_metadata() -> None:
+    client: Final = AsyncHTTPHandler()
+    client.client = httpx.AsyncClient(transport=httpx.MockTransport(_anthropic_streams_a_text_reply))
+
+    stream: Final = await litellm.aresponses(
+        model="azure_ai/claude-sonnet-4-6",
+        api_base="https://fake-foundry-resource.services.ai.azure.com",
+        api_key="fake-api-key",
+        input="Say ok",
+        stream=True,
+        client=client,
+        litellm_metadata=MappingProxyType(
+            {"encrypted_content_affinity_enabled": True, "model_info": {"id": "deployment-abc"}}
+        ),
+    )
+    completed_ids: Final = [event.response.id async for event in stream if event.type == "response.completed"]
+
+    assert len(completed_ids) == 1
+    assert ResponsesAPIRequestUtils.decode_responses_api_response_id(completed_ids[0])["model_id"] == "deployment-abc"
 
 
 class _StoredTurns:
@@ -943,7 +1012,7 @@ async def test_bridged_follow_up_after_a_client_tool_search_reports_auto_for_an_
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("client_field", ["caller_input", "names_non_string_fields"])
+@pytest.mark.parametrize("client_field", _CLIENT_FIELDS_NAMED_LIKE_BRIDGE_KEYWORDS)
 async def test_bridged_follow_up_after_a_client_tool_search_with_a_client_field_named_like_a_bridge_keyword_reaches_the_provider(
     client_field: str,
 ):
@@ -968,6 +1037,7 @@ async def test_bridged_follow_up_after_a_client_tool_search_with_a_client_field_
         )
 
     assert provider.request_body is not None, "the bridged turn never reached the provider"
+    assert provider.request_body[client_field] == "from the client body"
     assert isinstance(response, ResponsesAPIResponse)
 
 
@@ -1017,7 +1087,7 @@ async def test_bridged_turn_logs_the_full_name_of_a_namespace_member_sent_under_
             responses_api_request={"tools": [namespace]},
             custom_llm_provider="gemini",
             _is_async=is_async,
-            litellm_logging_obj=logging_obj,
+            request_kwargs={"litellm_logging_obj": logging_obj},
         )
         if inspect.iscoroutine(outcome):
             await outcome
@@ -1077,7 +1147,7 @@ async def test_bridged_turn_logs_a_shortened_name_known_only_from_an_earlier_cal
             responses_api_request={"tools": []},
             custom_llm_provider="gemini",
             _is_async=False,
-            litellm_logging_obj=logging_obj,
+            request_kwargs={"litellm_logging_obj": logging_obj},
         )
 
     logged: Final = logging_obj.model_call_details.get(BRIDGED_TOOL_NAMES_KWARG)
@@ -1122,7 +1192,7 @@ def test_spend_logs_name_a_bridged_call_by_the_tool_the_caller_gets_back(returne
             responses_api_request={"tools": tools},
             custom_llm_provider="anthropic",
             _is_async=False,
-            litellm_logging_obj=logging_obj,
+            request_kwargs={"litellm_logging_obj": logging_obj},
         )
 
     response: Final = litellm.ModelResponse(
@@ -1384,3 +1454,161 @@ async def test_a_compaction_trigger_after_a_stored_turn_asks_for_the_summary_aft
     assert [(item.type, item.encrypted_content) for item in response.output] == [
         ("compaction", '{"type":"compaction","content":"The number is 7."}')
     ]
+
+
+_USER_ASKS_FOR_TWO_CALLS: Final = MappingProxyType({"role": "user", "content": "weather in a and b"})
+
+
+def _function_call(call_id: str) -> Mapping[str, str]:
+    return MappingProxyType({"type": "function_call", "call_id": call_id, "name": "get_weather", "arguments": "{}"})
+
+
+def _function_call_output(call_id: str) -> Mapping[str, str]:
+    return MappingProxyType({"type": "function_call_output", "call_id": call_id, "output": "sunny"})
+
+
+_GROUPED_TOOL_ITEMS: Final = (
+    _USER_ASKS_FOR_TWO_CALLS,
+    _function_call("call_1"),
+    _function_call("call_2"),
+    _function_call_output("call_1"),
+    _function_call_output("call_2"),
+)
+_INTERLEAVED_TOOL_ITEMS: Final = (
+    _USER_ASKS_FOR_TWO_CALLS,
+    _function_call("call_1"),
+    _function_call_output("call_1"),
+    _function_call("call_2"),
+    _function_call_output("call_2"),
+)
+_FIVE_ITEM_INPUTS: Final = (
+    pytest.param(_GROUPED_TOOL_ITEMS, id="grouped-calls-merge-into-one-chat-message"),
+    pytest.param(_INTERLEAVED_TOOL_ITEMS, id="interleaved-calls-stay-separate-chat-messages"),
+)
+
+
+@pytest.fixture
+def anthropic_messages_route(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch, fake_provider_credentials: None
+) -> respx.Route:
+    monkeypatch.setenv("DISABLE_AIOHTTP_TRANSPORT", "True")
+    litellm.in_memory_llm_clients_cache.flush_cache()
+    return respx_mock.post("https://api.anthropic.com/v1/messages").mock(
+        return_value=httpx.Response(200, json=_ANTHROPIC_MESSAGE_PAYLOAD)
+    )
+
+
+def _five_items(items: Sequence[Mapping[str, str]]) -> list[dict[str, str]]:
+    return [dict(item) for item in items]
+
+
+@pytest.mark.parametrize("items", _FIVE_ITEM_INPUTS)
+def test_sync_bridged_responses_past_max_messages_neither_read_nor_write_the_cache(
+    monkeypatch: pytest.MonkeyPatch, anthropic_messages_route: respx.Route, items: Sequence[Mapping[str, str]]
+) -> None:
+    cache: Final = Cache(type=LiteLLMCacheType.LOCAL)
+    monkeypatch.setattr(litellm, "cache", cache)
+
+    litellm.responses(model="anthropic/claude-sonnet-5-5", input=_five_items(items))
+    repeat: Final = litellm.responses(model="anthropic/claude-sonnet-5-5", input=_five_items(items))
+    cache.max_messages = None
+    litellm.responses(model="anthropic/claude-sonnet-5-5", input=_five_items(items))
+
+    assert repeat._hidden_params.get("cache_hit") is not True
+    assert anthropic_messages_route.call_count == 3, "a request past max_messages used the cache"
+
+
+_SETTLE_TIMEOUT_SECONDS: Final = 10
+_COMPLETION_ONLY_CALL_TYPES: Final[tuple[CachingSupportedCallTypes, ...]] = ("completion", "acompletion")
+
+
+async def _await_cache_writes() -> None:
+    await asyncio.wait_for(asyncio.gather(*tuple(_PENDING_CACHE_WRITES)), timeout=_SETTLE_TIMEOUT_SECONDS)
+
+
+async def _settle_post_response_work() -> None:
+    await _await_cache_writes()
+    await asyncio.wait_for(GLOBAL_LOGGING_WORKER.flush(), timeout=_SETTLE_TIMEOUT_SECONDS)
+    await _await_cache_writes()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("items", _FIVE_ITEM_INPUTS)
+async def test_async_bridged_responses_past_max_messages_neither_read_nor_write_the_cache(
+    monkeypatch: pytest.MonkeyPatch, anthropic_messages_route: respx.Route, items: Sequence[Mapping[str, str]]
+) -> None:
+    cache: Final = Cache(type=LiteLLMCacheType.LOCAL)
+    monkeypatch.setattr(litellm, "cache", cache)
+
+    try:
+        await litellm.aresponses(model="anthropic/claude-sonnet-5-5", input=_five_items(items))
+        await _settle_post_response_work()
+        repeat: Final = await litellm.aresponses(model="anthropic/claude-sonnet-5-5", input=_five_items(items))
+        await _settle_post_response_work()
+        cache.max_messages = None
+        await litellm.aresponses(model="anthropic/claude-sonnet-5-5", input=_five_items(items))
+
+        assert repeat._hidden_params.get("cache_hit") is not True
+        assert anthropic_messages_route.call_count == 3, "a request past max_messages used the cache"
+    finally:
+        await _settle_post_response_work()
+
+
+_STRING_INPUT_CASES: Final = (
+    pytest.param(0, None, 2, id="a-zero-limit-skips-the-one-chat-message"),
+    pytest.param(0, "Answer in one word", 2, id="a-zero-limit-skips-the-chat-messages-with-instructions"),
+    pytest.param(1, None, 1, id="a-limit-of-one-caches-the-one-chat-message"),
+)
+
+
+@pytest.mark.parametrize(("max_messages", "instructions", "provider_calls"), _STRING_INPUT_CASES)
+def test_sync_bridged_string_input_keeps_the_chat_message_count_on_the_inner_cache(
+    monkeypatch: pytest.MonkeyPatch,
+    anthropic_messages_route: respx.Route,
+    max_messages: int,
+    instructions: str | None,
+    provider_calls: int,
+) -> None:
+    monkeypatch.setattr(
+        litellm,
+        "cache",
+        Cache(
+            type=LiteLLMCacheType.LOCAL,
+            max_messages=max_messages,
+            supported_call_types=list(_COMPLETION_ONLY_CALL_TYPES),
+        ),
+    )
+
+    for _ in range(2):
+        litellm.responses(model="anthropic/claude-sonnet-5-5", input="hi", instructions=instructions)
+
+    assert anthropic_messages_route.call_count == provider_calls
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("max_messages", "instructions", "provider_calls"), _STRING_INPUT_CASES)
+async def test_async_bridged_string_input_keeps_the_chat_message_count_on_the_inner_cache(
+    monkeypatch: pytest.MonkeyPatch,
+    anthropic_messages_route: respx.Route,
+    max_messages: int,
+    instructions: str | None,
+    provider_calls: int,
+) -> None:
+    monkeypatch.setattr(
+        litellm,
+        "cache",
+        Cache(
+            type=LiteLLMCacheType.LOCAL,
+            max_messages=max_messages,
+            supported_call_types=list(_COMPLETION_ONLY_CALL_TYPES),
+        ),
+    )
+
+    try:
+        for _ in range(2):
+            await litellm.aresponses(model="anthropic/claude-sonnet-5-5", input="hi", instructions=instructions)
+            await _settle_post_response_work()
+
+        assert anthropic_messages_route.call_count == provider_calls
+    finally:
+        await _settle_post_response_work()

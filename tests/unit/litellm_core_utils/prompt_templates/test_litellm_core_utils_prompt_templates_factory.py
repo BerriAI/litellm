@@ -10541,23 +10541,23 @@ def test_anthropic_messages_pt_keeps_a_replayed_tool_search_call_the_caller_answ
     ]
 
 
-def _merged_assistant_run_cost(run_length: int) -> float:
+def _merged_assistant_run_seconds(run_length: int) -> float:
     messages: Final = [
         {"role": "user", "content": "Plan the trip"},
         *({"role": "assistant", "content": "Working on it", "tool_calls": []} for _ in range(run_length)),
         {"role": "user", "content": "Go on"},
     ]
-
-    def once() -> float:
-        started: Final = time.perf_counter()
-        anthropic_messages_pt(messages=messages, model="claude-sonnet-5-5", llm_provider="anthropic")
-        return time.perf_counter() - started
-
-    return min(once() for _ in range(3))
+    started: Final = time.perf_counter()
+    anthropic_messages_pt(messages=messages, model="claude-sonnet-5-5", llm_provider="anthropic")
+    return time.perf_counter() - started
 
 
 def test_anthropic_messages_pt_merges_a_long_assistant_run_in_linear_time():
-    growth: Final = _merged_assistant_run_cost(4000) / _merged_assistant_run_cost(1000)
+    _merged_assistant_run_seconds(1000)
+    _merged_assistant_run_seconds(4000)
+    growth: Final = min(
+        _merged_assistant_run_seconds(4000) / _merged_assistant_run_seconds(1000) for _ in range(5)
+    )
 
     assert growth < 8.0, f"cost grew {growth:.1f}x for 4x the assistant run"
 
@@ -11068,3 +11068,28 @@ def test_anthropic_messages_pt_copies_results_only_into_the_turn_that_split():
     assert {block["tool_use_id"] for block in split_results["content"]} == {
         block["id"] for block in split_assistant["content"] if block["type"] == "tool_use"
     }
+
+
+@pytest.mark.parametrize("tool_call_id", [5, ["srvtoolu_"]], ids=["int", "list"])
+@pytest.mark.parametrize("rewrites_tool_use_ids", [True, False], ids=["renamed", "callers"])
+def test_a_tool_message_whose_tool_call_id_is_not_a_string_is_refused_whether_or_not_ids_are_renamed(
+    tool_call_id: object, rewrites_tool_use_ids: bool
+) -> None:
+    messages: Final = [
+        {"role": "user", "content": "weather?"},
+        {
+            "role": "assistant",
+            "content": None,
+            "tool_calls": [
+                {"id": "toolu_1", "type": "function", "function": {"name": "get_weather", "arguments": "{}"}}
+            ],
+        },
+        {"role": "tool", "tool_call_id": tool_call_id, "content": "sunny"},
+    ]
+    with pytest.raises(TypeError):
+        anthropic_messages_pt(
+            messages=messages,  # pyright: ignore[reportArgumentType]  # the malformed id a caller can send
+            model="claude-sonnet-4-5",
+            llm_provider="anthropic",
+            rewrites_tool_use_ids=rewrites_tool_use_ids,
+        )

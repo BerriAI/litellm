@@ -1,5 +1,5 @@
 //! Grants for pass-through endpoints registered with `auth: true`. `RouteChecks` calls these through
-//! `_native`, so the core and the Python key path share one implementation.
+//! `_rust`, so the core and the Python key path share one implementation.
 
 use litellm_config::RouteList;
 

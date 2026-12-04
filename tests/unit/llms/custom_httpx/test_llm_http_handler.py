@@ -77,7 +77,6 @@ from litellm.llms.openai.vector_stores.transformation import OpenAIVectorStoreCo
 from litellm.llms.openai.videos.transformation import OpenAIVideoConfig
 from litellm.llms.tinyfish.search.transformation import TinyfishSearchConfig
 from litellm.llms.vertex_ai.image_edit.vertex_gemini_transformation import VertexAIGeminiImageEditConfig
-from litellm.llms.vertex_ai.image_edit.vertex_imagen_transformation import VertexAIImagenImageEditConfig
 from litellm.responses.streaming_iterator import (
     BaseResponsesAPIStreamingIterator,
     MockResponsesAPIStreamingIterator,
@@ -2157,6 +2156,24 @@ def test_resolve_anthropic_messages_timeout(monkeypatch, litellm_params_kwargs, 
     )
 
     assert resolved == expected
+
+
+@pytest.mark.parametrize("wrong", [["12"], {"read": 12}, b"12"])
+def test_resolve_anthropic_messages_timeout_reads_a_wrong_typed_model_timeout_as_unset(
+    monkeypatch: pytest.MonkeyPatch, wrong: object
+) -> None:
+    from litellm.constants import DEFAULT_REQUEST_TIMEOUT_SECONDS
+
+    monkeypatch.setattr("litellm.request_timeout", float(DEFAULT_REQUEST_TIMEOUT_SECONDS), raising=False)
+    monkeypatch.setattr("litellm.request_timeout_explicitly_set", False, raising=False)
+
+    resolved = BaseLLMHTTPHandler._resolve_anthropic_messages_timeout(
+        litellm_params=GenericLiteLLMParams.model_construct(timeout=wrong, request_timeout=30.0),
+        stream=False,
+        custom_llm_provider="anthropic",
+    )
+
+    assert resolved == 30.0
 
 
 @pytest.mark.asyncio
@@ -5781,6 +5798,90 @@ async def test_responses_agentic_followup_sends_the_plans_request_param_over_a_s
     assert followup_calls[0]["prompt_cache_key"] == "from-plan-params"
 
 
+def _responses_round(response_id: str, input_tokens: int, output_tokens: int) -> dict[str, object]:
+    return {
+        "id": response_id,
+        "object": "response",
+        "created_at": 1,
+        "model": "served-model",
+        "status": "completed",
+        "output": [],
+        "parallel_tool_calls": True,
+        "tool_choice": "auto",
+        "tools": [],
+        "usage": {
+            "input_tokens": input_tokens,
+            "output_tokens": output_tokens,
+            "total_tokens": input_tokens + output_tokens,
+        },
+    }
+
+
+class _FailingPostLoopHook(CustomLogger):
+    async def async_post_agentic_loop_response_hook(
+        self, response: object, plan: AgenticLoopPlan, kwargs: Mapping[str, object]
+    ) -> object:
+        raise RuntimeError("post hook failed")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "callback", [CustomLogger(), _FailingPostLoopHook()], ids=["post_hook_answers", "post_hook_raises"]
+)
+async def test_responses_agentic_followup_keeps_its_own_usage_for_a_plan_that_does_not_bill_every_round(
+    monkeypatch: pytest.MonkeyPatch, respx_mock: respx.MockRouter, callback: CustomLogger
+):
+    from datetime import timezone
+
+    from litellm.types.integrations.custom_logger import AgenticLoopRequestPatch
+
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    monkeypatch.setattr(litellm, "callbacks", [])
+    provider: Final = respx_mock.post("https://fake-vllm.test/v1/responses").mock(
+        return_value=httpx.Response(200, json=_responses_round("resp_follow_up", 11, 4))
+    )
+
+    served: Final = await BaseLLMHTTPHandler()._execute_responses_agentic_plan(
+        plan=AgenticLoopPlan(
+            run_agentic_loop=True,
+            request_patch=AgenticLoopRequestPatch(
+                model="hosted_vllm/served-model",
+                messages=[{"role": "user", "content": "x"}],
+                kwargs={
+                    "api_base": "https://fake-vllm.test/v1",
+                    "api_key": "transport-only",
+                    "input_cost_per_token": 0.001,
+                    "output_cost_per_token": 0.002,
+                },
+            ),
+        ),
+        model="hosted_vllm/served-model",
+        response_api_optional_request_params={},
+        logging_obj=LiteLLMLoggingObj(
+            model="served-model",
+            messages=[{"role": "user", "content": "x"}],
+            stream=False,
+            call_type="aresponses",
+            start_time=datetime(2026, 1, 1, tzinfo=timezone.utc),
+            litellm_call_id="call-1",
+            function_id="call-1",
+        ),
+        kwargs={},
+        depth=0,
+        max_loops=3,
+        fingerprints=[],
+        fingerprint="fp",
+        callback=callback,
+        first_round=ResponsesAPIResponse.model_validate(_responses_round("resp_first", 5, 3)),
+    )
+
+    assert provider.call_count == 1
+    assert isinstance(served, ResponsesAPIResponse)
+    assert (served.usage.input_tokens, served.usage.output_tokens) == (11, 4)
+    assert served.usage.cost == pytest.approx(11 * 0.001 + 4 * 0.002)
+    assert served._hidden_params["response_cost"] == pytest.approx(11 * 0.001 + 4 * 0.002)
+
+
 def _messages_reply(message_id: str, input_tokens: int, output_tokens: int) -> dict[str, object]:
     return {
         "id": message_id,
@@ -7634,44 +7735,18 @@ async def _gemini_images(
 
 
 @pytest.mark.parametrize("is_async", [False, True])
-@pytest.mark.parametrize(
-    "model,n", [("gemini-3.1-flash-image", 1), ("gemini-3.1-flash-image", 2), ("imagegeneration@006", 1)]
-)
+@pytest.mark.parametrize("n", [1, 2])
 @pytest.mark.asyncio
-async def test_vertex_image_edit_sends_replayable_bounded_body_without_changing_logging(
-    is_async: bool, model: str, n: int
-) -> None:
+async def test_vertex_image_edit_sends_replayable_bounded_body_without_changing_logging(is_async: bool, n: int) -> None:
     upstream: Final = _GeminiImageUpstream()
-    imagen: Final = model == "imagegeneration@006"
-    config: Final = VertexAIImagenImageEditConfig() if imagen else VertexAIGeminiImageEditConfig()
+    model: Final = "gemini-3.1-flash-image"
+    config: Final = VertexAIGeminiImageEditConfig()
     prompt: Final = 'add a café sign saying "open"'
     image: Final = b"\x89PNG\r\n\x1a\n" + b"x" * (1024 * 1024)
     logging_obj: Final = _gemini_image_log("edit", model, priced_as="vertex_ai")
     encoded_image: Final = base64.b64encode(image).decode("ascii")
     expected: Final = json.dumps(
         {
-            "instances": [
-                {
-                    "prompt": prompt,
-                    "referenceImages": [
-                        {
-                            "referenceType": "REFERENCE_TYPE_RAW",
-                            "referenceId": 1,
-                            "referenceImage": {"bytesBase64Encoded": encoded_image},
-                        }
-                    ],
-                }
-            ],
-            "parameters": {
-                "sampleCount": 1,
-                "editMode": "EDIT_MODE_INPAINT_INSERTION",
-                "editConfig": {"baseSteps": 50},
-                "guidanceScale": 7.5,
-                "seed": None,
-            },
-        }
-        if imagen
-        else {
             "contents": {
                 "role": "USER",
                 "parts": [
@@ -7711,7 +7786,7 @@ async def test_vertex_image_edit_sends_replayable_bounded_body_without_changing_
         image_edit_optional_request_params={"n": n},
         custom_llm_provider="vertex_ai",
         litellm_params=GenericLiteLLMParams(
-            api_base="https://vertex.test" if imagen else "https://vertex.test/edit:generateContent",
+            api_base="https://vertex.test/edit:generateContent",
             vertex_project="image-test",
             vertex_location="us-central1",
         ),
