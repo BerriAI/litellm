@@ -57,7 +57,7 @@ def _subscription(name: str, access_token: str, **owner: str) -> CredentialItem:
 
 
 ORDINARY: Final = CredentialItem(
-    credential_name="plain-openai", credential_values={"api_key": "sk-plain-example"}, credential_info={}
+    credential_name="plain-openai", credential_values={"api_key": "<API_KEY>"}, credential_info={}
 )
 
 

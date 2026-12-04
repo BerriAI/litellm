@@ -1799,7 +1799,7 @@ async def test_check_custom_key_allowed_when_unset(monkeypatch):
 async def test_a_deleted_keys_value_that_still_owns_a_chatgpt_login_cannot_be_reused(monkeypatch):
     from litellm.proxy.management_endpoints.key_management_endpoints import _check_custom_key_allowed
 
-    deleted_key: Final = "sk-deleted-key-123456"
+    deleted_key: Final = "<DELETED_KEY>"
     monkeypatch.setattr("litellm.proxy.proxy_server.general_settings", {})
     monkeypatch.setattr(
         litellm,
@@ -1817,7 +1817,7 @@ async def test_a_deleted_keys_value_that_still_owns_a_chatgpt_login_cannot_be_re
         await _check_custom_key_allowed(deleted_key, None)
 
     assert refused.value.status_code == 409
-    await _check_custom_key_allowed("sk-another-key-123456", None)
+    await _check_custom_key_allowed("<ANOTHER_KEY>", None)
 
 
 class _StoredLoginOwners:
@@ -1834,7 +1834,7 @@ class _StoredLoginOwners:
 async def test_a_deleted_keys_value_is_refused_when_only_the_database_has_its_chatgpt_login(monkeypatch):
     from litellm.proxy.management_endpoints.key_management_endpoints import _check_custom_key_allowed
 
-    deleted_key: Final = "sk-deleted-key-123456"
+    deleted_key: Final = "<DELETED_KEY>"
     monkeypatch.setattr("litellm.proxy.proxy_server.general_settings", {})
     monkeypatch.setattr(litellm, "credential_list", [])
     stored: Final = _StoredLoginOwners(frozenset({hash_token(deleted_key)}))
@@ -1843,7 +1843,7 @@ async def test_a_deleted_keys_value_is_refused_when_only_the_database_has_its_ch
         await _check_custom_key_allowed(deleted_key, stored)
 
     assert refused.value.status_code == 409
-    await _check_custom_key_allowed("sk-another-key-123456", stored)
+    await _check_custom_key_allowed("<ANOTHER_KEY>", stored)
 
 
 @pytest.mark.asyncio

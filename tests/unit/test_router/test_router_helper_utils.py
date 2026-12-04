@@ -2698,7 +2698,7 @@ def chatgpt_logins(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
                 )
                 for team_id in ("team-a", "team-b")
             ),
-            CredentialItem(credential_name="plain-key", credential_values={"api_key": "sk-plain"}, credential_info={}),
+            CredentialItem(credential_name="plain-key", credential_values={"api_key": "<API_KEY>"}, credential_info={}),
         ],
     )
 

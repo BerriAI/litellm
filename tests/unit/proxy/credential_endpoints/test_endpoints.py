@@ -3779,7 +3779,7 @@ def test_a_flow_handle_minted_for_another_name_is_rejected(chatgpt_sign_in):
 def _another_providers_row(name: str) -> dict:
     return {
         "credential_name": name,
-        "credential_values": {"api_key": encrypt_value_helper("sk-openai-prod")},
+        "credential_values": {"api_key": encrypt_value_helper("<OPENAI_PROD_API_KEY>")},
         "credential_info": {"custom_llm_provider": "openai"},
     }
 
@@ -3801,7 +3801,7 @@ def test_chatgpt_sign_in_poll_refuses_a_name_another_provider_took_meanwhile(cha
     chatgpt_sign_in.credentials.rows["login-a"] = existing
     served = CredentialItem(
         credential_name="login-a",
-        credential_values={"api_key": "sk-openai-prod"},
+        credential_values={"api_key": "<OPENAI_PROD_API_KEY>"},
         credential_info={"custom_llm_provider": "openai"},
     )
     monkeypatch.setattr(litellm, "credential_list", [served])

@@ -74,10 +74,20 @@ class CredentialRows(Protocol):
     ) -> bool: ...
 
 
+@dataclass(frozen=True, slots=True)
+class LoginFlight:
+    credential_name: str
+    owner: tuple[str | None, str | None]
+
+    @property
+    def key(self) -> str:
+        return json.dumps([self.credential_name, *self.owner])
+
+
 class SharedRefresh(Protocol):
     async def run(
         self,
-        flight: str,
+        flight: LoginFlight,
         refresh: Callable[[CredentialRows], Awaitable[OAuthToken | None]],
         reread: Callable[[], Awaitable[OAuthToken | None]],
     ) -> OAuthToken | None: ...
@@ -90,12 +100,12 @@ class CoordinatedRefresh:
 
     async def run(
         self,
-        flight: str,
+        flight: LoginFlight,
         refresh: Callable[[CredentialRows], Awaitable[OAuthToken | None]],
         reread: Callable[[], Awaitable[OAuthToken | None]],
     ) -> OAuthToken | None:
         return await self.coordinator.run(
-            _COORDINATOR_NAMESPACE, flight, partial(self.locked.run, flight, refresh, reread), reread
+            _COORDINATOR_NAMESPACE, flight.key, partial(self.locked.run, flight, refresh, reread), reread
         )
 
 
@@ -138,11 +148,11 @@ class LockedRefresh:
 
     async def run(
         self,
-        flight: str,
+        flight: LoginFlight,
         refresh: Callable[[CredentialRows], Awaitable[OAuthToken | None]],
         reread: Callable[[], Awaitable[OAuthToken | None]],
     ) -> OAuthToken | None:
-        key: Final = json.dumps([_COORDINATOR_NAMESPACE, flight])
+        key: Final = json.dumps([_COORDINATOR_NAMESPACE, flight.credential_name])
         match await self.lock.while_held(
             key, lambda transaction: refresh(_SavepointRows(self.rows_in(transaction), transaction))
         ):
@@ -221,11 +231,11 @@ class ChatGPTLoginRefresher:
         owner: Final = chatgpt_login_owner(owned)
         refresh: Final = partial(self._refresh, owned.credential_name, owner)
         reread: Final = partial(self._reread, owned.credential_name, owner, self.rows)
-        flight: Final = json.dumps([owned.credential_name, *owner])
+        flight: Final = LoginFlight(owned.credential_name, owner)
         shared: Final = self.shared_refresh
         token: Final = await self.coordinator.run(
             _COORDINATOR_NAMESPACE,
-            flight,
+            flight.key,
             partial(refresh, self.rows) if shared is None else partial(shared.run, flight, refresh, reread),
             reread,
         )

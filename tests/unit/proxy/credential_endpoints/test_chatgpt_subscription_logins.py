@@ -202,10 +202,12 @@ class _TokenEndpoint:
         status: int = 200,
         body: Mapping[str, object] | None = None,
         during_post: Callable[[], None] | None = None,
+        answers_after: asyncio.Event | None = None,
     ) -> None:
         self.status = status
         self.body = body
         self.during_post = during_post
+        self.answers_after = answers_after
         self.posts: list[tuple[str, Mapping[str, str] | None]] = []
 
     async def post(
@@ -221,6 +223,8 @@ class _TokenEndpoint:
         await asyncio.sleep(0)
         if self.during_post is not None:
             self.during_post()
+        if self.answers_after is not None:
+            await self.answers_after.wait()
         request: Final = httpx.Request("POST", url)
         response: Final = httpx.Response(self.status, json=self.body, request=request)
         if response.is_error:
@@ -699,6 +703,43 @@ async def test_two_replicas_whose_shared_lock_lets_both_refresh_redeem_a_stale_l
     assert len(oauth.posts) == 1
 
 
+async def test_replicas_on_either_side_of_an_owner_move_redeem_the_login_once_through_the_database_lock(
+    monkeypatch,
+):
+    values: Final = _login_values(_access_token("team-a-seat"), "rt-team-a", STALE_EXPIRES_AT)
+    held_by_team_a: Final = _login("login-a", values, team_id="team-a")
+    held_by_team_b: Final = _login("login-a", values, team_id="team-b")
+    _serve(monkeypatch, held_by_team_a)
+    rows: Final = _CredentialRows(_stored(held_by_team_a))
+    token_endpoint_answers: Final = asyncio.Event()
+    oauth: Final = _TokenEndpoint(
+        body={"access_token": _access_token("redeemed"), "id_token": _id_token(), "refresh_token": "rt-redeemed"},
+        answers_after=token_endpoint_answers,
+    )
+    database_lock: Final = _DatabaseLock()
+    locked: Final = LockedRefresh(database_lock, rows_in=_rows_in_lock_transaction(database_lock, rows))
+    old_owner_replica, new_owner_replica = (
+        _refresher(rows, oauth, shared_refresh=CoordinatedRefresh(_SharedCoordinatorWithoutLock(), locked))
+        for _ in range(2)
+    )
+
+    old_owner_request: Final = asyncio.create_task(old_owner_replica.access_token(held_by_team_a))
+    while not oauth.posts:
+        await asyncio.sleep(0)
+    rows.put(rows.rows["login-a"].model_copy(update={"credential_info": held_by_team_b.credential_info}))
+    new_owner_request: Final = asyncio.create_task(new_owner_replica.access_token(held_by_team_b))
+    for _ in range(50):
+        await asyncio.sleep(0)
+    token_endpoint_answers.set()
+
+    tokens: Final = await asyncio.gather(old_owner_request, new_owner_request)
+
+    assert tokens == [None, _access_token("redeemed")]
+    assert len(oauth.posts) == 1
+    assert rows.rows["login-a"].credential_info == held_by_team_b.credential_info
+    assert _decrypted(rows.rows["login-a"].credential_values)["chatgpt_refresh_token"] == "rt-redeemed"
+
+
 async def test_a_refresh_that_loses_its_write_to_a_new_sign_in_serves_the_new_sign_in(monkeypatch):
     old_values: Final = _login_values(_access_token("old"), "rt-old", STALE_EXPIRES_AT)
     signed_in_values: Final = _login_values(_access_token("signed-in-again"), "rt-signed-in-again", FRESH_EXPIRES_AT)
@@ -831,7 +872,7 @@ def _ownership_fixture() -> tuple[CredentialItem, ...]:
         _login("login-no-owner", fresh("none")),
         CredentialItem(
             credential_name="openai-team-a",
-            credential_values={"api_key": "sk-not-a-subscription"},
+            credential_values={"api_key": "<API_KEY>"},
             credential_info={"custom_llm_provider": "openai", "chatgpt_owner_team_id": "team-a"},
         ),
     )
@@ -895,13 +936,13 @@ async def test_a_login_with_an_unknown_expiry_is_refreshed(monkeypatch, expires_
         (
             CredentialItem(
                 credential_name="taken",
-                credential_values={"api_key": "sk-openai"},
+                credential_values={"api_key": "<OPENAI_API_KEY>"},
                 credential_info={"custom_llm_provider": "openai"},
             ),
             True,
         ),
         (
-            CredentialItem(credential_name="taken", credential_values={"api_key": "sk-unknown"}, credential_info={}),
+            CredentialItem(credential_name="taken", credential_values={"api_key": "<UNKNOWN_API_KEY>"}, credential_info={}),
             True,
         ),
         (
@@ -968,10 +1009,10 @@ async def test_saving_a_new_login_creates_an_encrypted_credential_its_owner_can_
 async def test_saving_a_login_over_another_providers_credential_writes_nothing(monkeypatch):
     existing: Final = CredentialItem(
         credential_name="openai-prod",
-        credential_values={"api_key": encrypt_value_helper("sk-openai-prod")},
+        credential_values={"api_key": encrypt_value_helper("<OPENAI_PROD_API_KEY>")},
         credential_info={"custom_llm_provider": "openai"},
     )
-    served: Final = existing.model_copy(update={"credential_values": {"api_key": "sk-openai-prod"}})
+    served: Final = existing.model_copy(update={"credential_values": {"api_key": "<OPENAI_PROD_API_KEY>"}})
     _serve(monkeypatch, served)
     rows: Final = _CredentialRows(existing)
     values: Final = _login_values(_access_token("signed-in"), "rt-signed-in", FRESH_EXPIRES_AT)
@@ -1016,7 +1057,7 @@ async def test_a_sign_in_never_replaces_another_providers_credential_written_aft
     )
     other_provider: Final = CredentialItem(
         credential_name="login-a",
-        credential_values={"api_key": encrypt_value_helper("sk-written-meanwhile")},
+        credential_values={"api_key": encrypt_value_helper("<WRITTEN_MEANWHILE_API_KEY>")},
         credential_info={"custom_llm_provider": "openai"},
     )
     _serve(monkeypatch)

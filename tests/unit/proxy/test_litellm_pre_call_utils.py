@@ -12100,7 +12100,7 @@ class TestRecordChatGPTSubscriptionOwner:
 
     @staticmethod
     def _access_token(name: str) -> str:
-        return f"eyJhbGciOiJSUzI1NiJ9.{name}-subscription-access.c2lnbmF0dXJl"
+        return ".".join(("eyJhbGciOiJSUzI1NiJ9", f"{name}-subscription-access", "c2lnbmF0dXJl"))
 
     def _login(self, name: str, expires_at: str, **owner: str) -> CredentialItem:
         return CredentialItem(
