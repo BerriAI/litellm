@@ -334,6 +334,26 @@ describe('usage', () => {
     expect(panel?.kind === 'report' ? panel.filters : []).toEqual(['start_date', 'end_date', 'api_key_id', 'user_id']);
   });
 
+  it('pages_usage::shadow_eval_starts_lists_and_stops_jobs_on_the_live_routes_and_settings_stay_unavailable', () => {
+    const panels = panelsOf(specs['cost-optimization']?.['shadow_eval']);
+    expect(panels).toHaveLength(1);
+    const panel = panels[0];
+    expect(panel?.kind).toBe('list');
+    if (panel?.kind !== 'list') return;
+    expect(panel.path).toBe('/admin/v1/shadow-evals');
+    expect(panel.create?.method).toBe('POST');
+    expect(panel.create?.path).toBe('/admin/v1/shadow-evals');
+    expect(panel.create?.fields?.filter((field) => field.required === true).map((field) => field.name)).toEqual(['shadow_percentage']);
+    expect(panel.rowActions?.map((action) => [action.key, action.method, action.path, action.confirm])).toEqual([
+      ['stop', 'POST', '/admin/v1/shadow-evals/{id}/stop', true],
+    ]);
+    // No client-side permission: the gateway decides who may start or stop and the console shows its refusal.
+    expect(panel.create?.needs).toBeUndefined();
+    expect(panel.rowActions?.[0]?.needs).toBeUndefined();
+    const settings = panelsOf(specs['guardrails-monitor']?.['evaluation_settings']);
+    expect(settings.map((entry) => entry.kind)).toEqual(['unavailable']);
+  });
+
   it('pages_usage::subscription_accounts_show_their_fixed_cost_and_an_org_admin_cannot_write_a_global_account', async () => {
     const gateway = wire();
     await signIn(gateway.admin);
