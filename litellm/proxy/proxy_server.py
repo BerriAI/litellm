@@ -8795,10 +8795,14 @@ class ProxyConfig:
         *,
         strict: bool = False,
     ) -> None:
-        current: Final = await self._environment_row_not_behind_the_applied_one(prisma_client, row)
+        outcome, current = await self._environment_row_not_behind_the_applied_one(prisma_client, row, strict=strict)
         if strict:
+            if outcome == "unavailable":
+                raise ConnectedAppPolicyUnavailable("Could not verify Connected environment snapshot")
             if (
-                read < self._latest_applied_environment_read
+                outcome == "superseded"
+                or read < self._latest_applied_environment_read
+                or (current is None) != (row is None)
                 or _config_row_revision(current) != _config_row_revision(row)
                 or getattr(current, "param_value", None) != getattr(row, "param_value", None)
             ):
@@ -8819,11 +8823,12 @@ class ProxyConfig:
         self._apply_db_environment_variables(param_value, _config_row_revision(current), environment_before_db, read)
 
     async def _environment_row_not_behind_the_applied_one(
-        self, prisma_client: PrismaClient, row: object
-    ) -> object | None:
+        self, prisma_client: PrismaClient, row: object, *, strict: bool
+    ) -> tuple[Literal["current", "unavailable", "superseded"], object]:
         if not self._is_behind_applied_environment_revision(row):
-            return row
+            return "current", row
         applied_revision: Final = self._db_environment_revision
+        applied_read: Final = self._latest_applied_environment_read
         try:
             writer_row: Final = await call_with_db_reconnect_retry(
                 prisma_client,
@@ -8843,12 +8848,18 @@ class ProxyConfig:
                 "variables until the next config sync: %s",
                 e,
             )
-            return None
-        return writer_row if self._db_environment_revision == applied_revision else None
+            return "unavailable", None
+        if self._db_environment_revision != applied_revision or (
+            strict and self._latest_applied_environment_read != applied_read
+        ):
+            return "superseded", None
+        return "current", writer_row
 
     def _is_behind_applied_environment_revision(self, row: object) -> bool:
+        if row is None:
+            return self._latest_applied_environment_read != 0
         applied_revision: Final = self._db_environment_revision
-        if applied_revision is None or row is None:
+        if applied_revision is None:
             return False
         revision: Final = _config_row_revision(row)
         return revision is None or revision < applied_revision
@@ -8911,7 +8922,7 @@ class ProxyConfig:
         applied: Final = {**decrypted, **{key.upper(): decrypted_value for key, decrypted_value in decrypted.items()}}
         os.environ.update(applied)
         previous_keys: Final = self._db_environment_keys
-        if revision is None or revision == applied_revision:
+        if revision is None or (revision == applied_revision and value is not None):
             self._db_environment_keys = self._db_environment_keys | frozenset(applied)
         else:
             stored: Final = frozenset(key for key, stored_value in row.items() if stored_value is not None)
