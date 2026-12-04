@@ -52,6 +52,7 @@ const THINKING_ALWAYS_ON_CAPABILITY: &str = "thinking_always_on";
 /// Content part types that carry a file or PDF in any of the OpenAI and Anthropic shapes.
 const FILE_PARTS: [&str; 3] = ["file", "document", "input_file"];
 const REASONING_OFF: &str = "none";
+#[derive(Clone)]
 pub struct SpecCostBound {
     spec: Arc<ValidatedSpec>,
     prices: Arc<dyn PriceLookup>,

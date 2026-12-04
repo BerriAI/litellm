@@ -676,3 +676,26 @@ async fn a_call_cancelled_while_the_job_runs_deletes_the_job_and_the_stored_file
         );
     }
 }
+
+/// How long the fake vendor holds the upload's answer: the call is dropped meanwhile.
+const UPLOAD_HELD: Duration = Duration::from_millis(300);
+/// How long nothing more may reach the vendor after the stored audio's delete.
+const SETTLED: Duration = Duration::from_millis(300);
+
+#[tokio::test]
+async fn a_call_cancelled_during_the_upload_lets_it_finish_then_deletes_only_the_stored_file() {
+    let rig = Rig::new(MODEL).await;
+    rig.server
+        .queue(Reply::json(200, &json!({"id": "file-1"})).with_delay(UPLOAD_HELD));
+    rig.server.queue(Reply::json(200, &json!({})));
+    rig.cancel_after(1, 2).await;
+    tokio::time::sleep(SETTLED).await;
+    assert_eq!(
+        rig.calls(),
+        calls_of(&[("POST", "/v1/files"), ("DELETE", "/v1/files/file-1")])
+    );
+    assert_eq!(
+        rig.server.requests()[1].header("authorization"),
+        Some(format!("Bearer {SECRET}").as_str())
+    );
+}

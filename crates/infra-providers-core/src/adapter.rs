@@ -113,6 +113,7 @@ pub struct UnregisteredQuirk {
     pub quirk: String,
 }
 
+#[derive(Clone)]
 pub struct CompatAdapter {
     pub(crate) http: HttpClients,
     pub(crate) global_policy: UrlPolicy,
@@ -125,6 +126,7 @@ pub struct CompatAdapter {
 
 /// The beta header catalog a Messages call to a hosted Claude is placed by, and the provider
 /// whose column it reads (design §8.23.19).
+#[derive(Clone)]
 struct BetaGate {
     provider: &'static str,
     catalog: Arc<dyn BetaPlacements>,
