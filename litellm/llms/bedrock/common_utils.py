@@ -1084,21 +1084,28 @@ def bedrock_runtime_chat_completions_is_default(model: str) -> bool:
     )
 
 
-def bedrock_rejects_stop_sequences(model: str) -> bool:
-    """Whether AWS refuses stop sequences for this model on every Bedrock route.
+def bedrock_row_rejects_stop_sequences(model: str) -> bool:
+    """Whether the model's price-map row sets ``supports_stop_sequences: false``.
 
-    A price-map row declares it with ``supports_stop_sequences: false`` (Amazon Ergo answers ``stopSequences``
-    with ``This model doesn't support the stopSequences field``, checked live on 2026-12-02). Grok and GPT 5.6
-    and newer answer ``stopSequences`` on Converse and ``stop`` on native Chat Completions alike with the same
-    error (Grok 4.6 and 4.7, GPT 5.6 and GPT 6.1 checked live on 2026-10-09) and stay a family check for rows
-    that do not declare it. litellm drops ``stop`` for these models instead of forwarding it to a 400.
+    Amazon Ergo answers Converse's ``stopSequences`` with ``This model doesn't support the stopSequences field``
+    (checked live on 2026-12-02), so Converse leaves ``stop`` out of its supported params and litellm refuses it,
+    or drops it under ``drop_params``, like any other unsupported param.
     """
-    if any(
+    return any(
         entry is not None and entry.get("supports_stop_sequences") is False
         for entry in _bedrock_inference_profile_entries(model)
-    ):
-        return True
-    return _bedrock_runtime_chat_completions_default_family(model)
+    )
+
+
+def bedrock_rejects_stop_sequences(model: str) -> bool:
+    """Whether litellm keeps stop sequences away from AWS for this model on every Bedrock route.
+
+    A price-map row declares it with ``supports_stop_sequences: false`` (``bedrock_row_rejects_stop_sequences``).
+    Grok and GPT 5.6 and newer answer ``stopSequences`` on Converse and ``stop`` on native Chat Completions alike
+    with the same error (Grok 4.6 and 4.7, GPT 5.6 and GPT 6.1 checked live on 2026-10-09) and stay a family check
+    for rows that do not declare it. litellm drops ``stop`` for these models instead of forwarding it to a 400.
+    """
+    return bedrock_row_rejects_stop_sequences(model) or _bedrock_runtime_chat_completions_default_family(model)
 
 
 def bedrock_converse_takes_reasoning_effort_block(model: str) -> bool:
