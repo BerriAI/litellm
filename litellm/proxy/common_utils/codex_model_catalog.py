@@ -407,7 +407,7 @@ def _tier_fields(stock_model: CodexStockModel, tiers: tuple[CodexServiceTier, ..
     """The tier fields of an entry offering `tiers`. Codex turns `/fast` on off a speed tier as much as off a
     service tier, so a speed tier stays only while a service tier billed the same way is still offered, and the
     default tier only while it is still offered."""
-    from litellm.litellm_core_utils.llm_cost_calc.utils import get_service_tier_cost_key
+    from litellm.cost.shared.utils import get_service_tier_cost_key
 
     offered: Final = frozenset(tier.id for tier in tiers)
     offered_prices: Final = frozenset(get_service_tier_cost_key(TOKEN_PRICE_KEY, tier) for tier in offered)

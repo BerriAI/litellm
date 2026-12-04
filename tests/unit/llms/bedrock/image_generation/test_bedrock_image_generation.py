@@ -2,6 +2,7 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 
+from litellm.cost.image.providers.bedrock import cost_calculator
 from litellm.llms.bedrock.common_utils import BedrockError
 from litellm.llms.bedrock.image_generation.amazon_nova_canvas_transformation import (
     AmazonNovaCanvasConfig,
@@ -12,7 +13,6 @@ from litellm.llms.bedrock.image_generation.amazon_stability1_transformation impo
 from litellm.llms.bedrock.image_generation.amazon_stability3_transformation import (
     AmazonStability3Config,
 )
-from litellm.llms.bedrock.image_generation.cost_calculator import cost_calculator
 from litellm.llms.bedrock.image_generation.image_handler import BedrockImageGeneration
 from litellm.types.utils import ImageObject, ImageResponse
 
@@ -360,8 +360,8 @@ def test_cost_calculator_basic():
 
 
 def test_bedrock_image_gen_with_aws_region_name(aws_test_credentials):
-    from litellm.llms.custom_httpx.http_handler import HTTPHandler
     from litellm import image_generation
+    from litellm.llms.custom_httpx.http_handler import HTTPHandler
 
     client = HTTPHandler()
 

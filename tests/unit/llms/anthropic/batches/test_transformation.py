@@ -20,7 +20,6 @@ from unittest.mock import MagicMock, patch
 import httpx
 import pytest
 
-
 from litellm.llms.anthropic.batches.transformation import AnthropicBatchesConfig
 from litellm.types.utils import LiteLLMBatch, LlmProviders
 
@@ -585,7 +584,7 @@ def test_transform_response_reraises_unexpected_error(config):
             side_effect=fake_transform_parsed,
         ),
         patch(
-            "litellm.cost_calculator.BaseTokenUsageProcessor.combine_usage_objects",
+            "litellm.cost.realtime.calculator.BaseTokenUsageProcessor.combine_usage_objects",
             side_effect=RuntimeError("boom"),
         ),
     ):

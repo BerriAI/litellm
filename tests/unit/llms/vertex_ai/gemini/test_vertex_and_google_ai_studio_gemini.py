@@ -1,11 +1,16 @@
-import asyncio, base64, importlib, os, uuid
+import asyncio
+import base64
+import importlib
 import io
 import json
-import struct
-import wave
 import logging
+import os
 import re
+import struct
+import tempfile
 import threading
+import uuid
+import wave
 from collections.abc import AsyncIterator, Awaitable, Callable, Iterator, Mapping, Sequence
 from copy import deepcopy
 from dataclasses import dataclass
@@ -19,22 +24,31 @@ import httpx
 import pytest
 import respx
 from google.oauth2.credentials import Credentials
-from pydantic import BaseModel, TypeAdapter
 from openai.types.responses.response_function_web_search import ResponseFunctionWebSearch
+from pydantic import BaseModel, TypeAdapter
 
 import litellm
 from litellm import ModelResponse, completion, embedding, image_generation
 from litellm._logging import verbose_logger
-from litellm.cost_calculator import batch_cost_calculator
+from litellm.cost.batch.calculator import batch_cost_calculator
+from litellm.cost.shared.utils import generic_cost_per_token, parse_prompt_tokens_details
+from litellm.integrations.custom_logger import CustomLogger
 from litellm.litellm_core_utils.exception_mapping_utils import exception_type
 from litellm.litellm_core_utils.get_model_cost_map import GetModelCostMap
-from litellm.litellm_core_utils.llm_cost_calc.utils import generic_cost_per_token, parse_prompt_tokens_details
+from litellm.litellm_core_utils.logging_worker import GLOBAL_LOGGING_WORKER
+from litellm.litellm_core_utils.model_cost_table import publish
 from litellm.llms.anthropic.messages.native import handler as anthropic_messages_handler
 from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler, HTTPHandler
 from litellm.llms.gemini.chat.transformation import GoogleAIStudioGeminiConfig
 from litellm.llms.vertex_ai.common_utils import GEMINI_MAX_ENUM_BYTES, VertexAIError
-from litellm.llms.vertex_ai.vertex_llm_base import VertexBase
-from litellm.main import vertex_chat_completion
+from litellm.llms.vertex_ai.context_caching.transformation import (
+    cached_block_ttl,
+    separate_cached_messages,
+    transform_openai_messages_to_gemini_context_caching,
+)
+from litellm.llms.vertex_ai.gemini.transformation import (
+    gemini_convert_messages_with_history,
+)
 from litellm.llms.vertex_ai.gemini.vertex_and_google_ai_studio_gemini import (
     OPENAI_TO_GEMINI_TTS_VOICES,
     VertexGeminiConfig,
@@ -42,25 +56,13 @@ from litellm.llms.vertex_ai.gemini.vertex_and_google_ai_studio_gemini import (
     normalize_gemini_speech_config,
     reject_unknown_gemini_tts_voice_keys,
 )
+from litellm.llms.vertex_ai.vertex_llm_base import VertexBase
+from litellm.main import vertex_chat_completion
 from litellm.types.llms.base import CachedTokensDetails
 from litellm.types.llms.vertex_ai import GeminiFinishReason, RequestBody, UsageMetadata
 from litellm.types.utils import ChoiceLogprobs, ModelInfo, ModelResponseStream, StreamingChoices, Usage
 from litellm.utils import CustomStreamWrapper
-from litellm.litellm_core_utils.model_cost_table import publish
-from litellm.litellm_core_utils.logging_worker import GLOBAL_LOGGING_WORKER
-from litellm.integrations.custom_logger import CustomLogger
-from litellm.llms.vertex_ai.gemini.transformation import (
-    gemini_convert_messages_with_history,
-)
 from tests._vcr_conftest_common import install_live_call_probe, record_vcr_outcome
-
-
-from litellm.llms.vertex_ai.context_caching.transformation import (
-    cached_block_ttl,
-    separate_cached_messages,
-    transform_openai_messages_to_gemini_context_caching,
-)
-import tempfile
 
 GEMINI_3_IMAGE_SIZE_MAPPINGS: Final[tuple[tuple[str, str, str], ...]] = (
     ("512x512", "1:1", "512"),
@@ -11774,8 +11776,9 @@ def test_gemini_flash_image_preview_models(model_name: str):
     Validate Gemini Flash image preview models route through image_generation()
     and invoke the generateContent endpoint returning inline image data.
     """
-    from unittest.mock import patch, MagicMock
-    from litellm.types.utils import ImageResponse, ImageObject
+    from unittest.mock import MagicMock, patch
+
+    from litellm.types.utils import ImageObject, ImageResponse
 
     mock_response = ImageResponse()
     mock_response.data = [ImageObject(b64_json="test_base64_data", url=None)]
@@ -11834,7 +11837,7 @@ def test_gemini_flash_image_preview_models(model_name: str):
     ],
 )
 def test_gemini_image_generation_forwards_image_config(model: str, kwargs: dict, expected_image_config: dict):
-    from unittest.mock import patch, MagicMock
+    from unittest.mock import MagicMock, patch
 
     with patch("litellm.llms.custom_httpx.llm_http_handler.HTTPHandler.post") as mock_post:
         mock_http_response = MagicMock()
@@ -11942,9 +11945,10 @@ def test_gemini_image_generation_openai_size_auto_uses_google_defaults(size: str
 
 def test_gemini_thinking_budget_0():
     litellm.turn_on_debug()
-    from litellm.types.utils import Message, CallTypes
-    from litellm.utils import return_raw_request
     import json
+
+    from litellm.types.utils import CallTypes, Message
+    from litellm.utils import return_raw_request
 
     raw_request = return_raw_request(
         endpoint=CallTypes.completion,
@@ -11973,13 +11977,14 @@ async def test_claude_tool_use_with_gemini():
     can return MALFORMED_FUNCTION_CALL non-deterministically with low max_tokens, so this
     test focuses on verifying the streaming transformation logic rather than live model behavior.
     """
-    from unittest.mock import patch, AsyncMock
+    from unittest.mock import AsyncMock, patch
+
     from litellm.types.utils import (
+        ChatCompletionDeltaToolCall,
+        Delta,
+        Function,
         ModelResponseStream,
         StreamingChoices,
-        Delta,
-        ChatCompletionDeltaToolCall,
-        Function,
     )
 
     def make_chunk(content=None, finish_reason=None, tool_calls=None, usage=None):
@@ -12133,9 +12138,10 @@ def test_gemini_reasoning_effort_minimal():
     """
     Test that reasoning_effort='minimal' correctly maps to model-specific minimum thinking budgets
     """
-    from litellm.utils import return_raw_request
-    from litellm.types.utils import CallTypes
     import json
+
+    from litellm.types.utils import CallTypes
+    from litellm.utils import return_raw_request
 
     test_cases = [
         ("gemini/gemini-2.5-flash", 1),
@@ -12197,10 +12203,12 @@ def test_gemini_exception_message_format():
     This addresses issue #14586 where Gemini API errors were incorrectly showing as
     VertexAIException instead of GeminiException due to incorrect exception mapping.
     """
-    import httpx
     from unittest.mock import Mock
-    from litellm.litellm_core_utils.exception_mapping_utils import exception_type
+
+    import httpx
+
     from litellm import BadRequestError
+    from litellm.litellm_core_utils.exception_mapping_utils import exception_type
 
     mock_response = Mock(spec=httpx.Response)
     mock_response.status_code = 400
@@ -12530,8 +12538,8 @@ def test_gemini_31_flash_lite_reasoning_effort_minimal():
     )
     assert result["includeThoughts"] is True
 
-    from litellm.utils import return_raw_request
     from litellm.types.utils import CallTypes
+    from litellm.utils import return_raw_request
 
     raw_request = return_raw_request(
         endpoint=CallTypes.completion,

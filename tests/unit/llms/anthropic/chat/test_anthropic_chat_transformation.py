@@ -18,7 +18,6 @@ from httpx import Headers
 from pydantic import BaseModel, ConfigDict, TypeAdapter
 
 import litellm
-from litellm.llms.anthropic.messages.native import handler as python_messages
 from litellm.constants import (
     ANTHROPIC_MIN_THINKING_BUDGET_TOKENS,
     DEFAULT_ANTHROPIC_CHAT_MAX_TOKENS,
@@ -36,13 +35,14 @@ from litellm.litellm_core_utils.prompt_templates.reasoning_utils import (
     encrypted_reasoning_signature,
 )
 from litellm.llms.anthropic.chat import ModelResponseIterator
+from litellm.llms.anthropic.chat.transformation import AnthropicConfig
 from litellm.llms.anthropic.common_utils import (
     AnthropicError,
     anthropic_server_tool_call_params,
     process_anthropic_headers,
     validated_object_mapping,
 )
-from litellm.llms.anthropic.chat.transformation import AnthropicConfig
+from litellm.llms.anthropic.messages.native import handler as python_messages
 from litellm.llms.anthropic.messages.native.transformation import (
     AnthropicMessagesConfig,
 )
@@ -209,7 +209,7 @@ def test_calculate_usage_aggregates_cache_creation_split_across_iterations():
 
     Regression for LIT-4868.
     """
-    from litellm.llms.anthropic.cost_calculation import cost_per_token
+    from litellm.cost.chat.providers.anthropic import cost_per_token
 
     config = AnthropicConfig()
     usage_object = {
@@ -261,7 +261,7 @@ def test_calculate_usage_bills_undetailed_iteration_cache_writes_at_5m_rate():
 
     Regression for the Cursor Bugbot finding on the LIT-4868 fix.
     """
-    from litellm.llms.anthropic.cost_calculation import cost_per_token
+    from litellm.cost.chat.providers.anthropic import cost_per_token
 
     config = AnthropicConfig()
     usage_object = {
@@ -5261,7 +5261,7 @@ _FAST_MODE_ROW: Final = {
 def test_fast_mode_and_inference_geo_multiply_the_row_rates(served: Mapping[str, str], multiplier: float):
     """``speed: fast`` and ``inference_geo`` multiply both directions by the factors the row's
     ``provider_specific_entry`` lists for them."""
-    from litellm.llms.anthropic.cost_calculation import cost_per_token
+    from litellm.cost.chat.providers.anthropic import cost_per_token
     from litellm.types.utils import ModelInfo, Usage
 
     row: Final = cast(ModelInfo, _FAST_MODE_ROW)
@@ -5281,7 +5281,7 @@ def test_fast_mode_and_inference_geo_multiply_the_row_rates(served: Mapping[str,
 def test_an_unreadable_provider_specific_entry_drops_both_uplifts():
     """Main's ``except Exception: pass`` around the uplifts: a geo factor ``float()`` rejects drops the speed
     uplift too, so the call bills at the plain row rates."""
-    from litellm.llms.anthropic.cost_calculation import cost_per_token
+    from litellm.cost.chat.providers.anthropic import cost_per_token
     from litellm.types.utils import ModelInfo, Usage
 
     row: Final = cast(ModelInfo, {**_FAST_MODE_ROW, "provider_specific_entry": {"fast": 1.1, "us": "high"}})
@@ -5296,7 +5296,7 @@ def test_an_unreadable_provider_specific_entry_drops_both_uplifts():
 def test_a_reported_web_search_keeps_the_speed_uplift_of_an_overriding_row(monkeypatch: pytest.MonkeyPatch):
     """``cost_per_token`` never bills the search fee, so a web search the usage reports must not change the price,
     even when the catalog row the model names lists no search price."""
-    from litellm.llms.anthropic.cost_calculation import cost_per_token
+    from litellm.cost.chat.providers.anthropic import cost_per_token
     from litellm.types.utils import ModelInfo, Usage
 
     monkeypatch.setattr(litellm, "model_cost", {**litellm.model_cost, "claude-probe-unsearched": _FAST_MODE_ROW})
@@ -5318,11 +5318,11 @@ def test_a_reported_web_search_keeps_the_speed_uplift_of_an_overriding_row(monke
 
 def test_a_model_rust_leaves_to_python_still_bills_its_speed_uplift():
     """A model only a ``fallback_generalizations`` rule prices is left to Python, which applies the rule's uplift."""
+    from litellm.cost.chat.providers.anthropic import cost_per_token
     from litellm.litellm_core_utils.fallback_generalizations import (
         get_fallback_generalization_rules,
         set_fallback_generalizations,
     )
-    from litellm.llms.anthropic.cost_calculation import cost_per_token
     from litellm.types.utils import Usage
 
     previous: Final = list(get_fallback_generalization_rules())

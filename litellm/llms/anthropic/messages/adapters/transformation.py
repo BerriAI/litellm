@@ -1892,7 +1892,7 @@ class LiteLLMAnthropicMessagesAdapter:
 
     @classmethod
     def _get_web_search_request_count(cls, usage: Usage) -> int:
-        from litellm.litellm_core_utils.llm_cost_calc.utils import (
+        from litellm.cost.shared.utils import (
             get_web_search_requests_from_usage,
         )
 

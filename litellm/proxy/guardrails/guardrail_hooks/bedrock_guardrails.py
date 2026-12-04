@@ -32,6 +32,10 @@ import litellm
 from litellm._logging import verbose_proxy_logger
 from litellm.caching import DualCache
 from litellm.constants import BEDROCK_APPLY_GUARDRAIL_CHUNK_BUDGET_CHARS
+from litellm.cost.shared.guardrail_cost import (
+    bedrock_guardrail_cost_by_unit,
+    guardrail_cost_total,
+)
 from litellm.exceptions import ModifyResponseException
 from litellm.integrations.custom_guardrail import CustomGuardrail
 from litellm.litellm_core_utils.api_route_to_call_types import get_call_types_for_route
@@ -43,10 +47,6 @@ from litellm.litellm_core_utils.core_helpers import (
 )
 from litellm.litellm_core_utils.litellm_logging import (
     get_masked_values,
-)
-from litellm.litellm_core_utils.llm_cost_calc.guardrail_cost import (
-    bedrock_guardrail_cost_by_unit,
-    guardrail_cost_total,
 )
 from litellm.llms.anthropic.chat.guardrail_translation.handler import AnthropicMessagesHandler
 from litellm.llms.base_llm.guardrail_translation.utils import (

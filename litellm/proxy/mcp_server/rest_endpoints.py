@@ -19,13 +19,13 @@ from typing_extensions import Never, ReadOnly
 
 from litellm._logging import verbose_logger
 from litellm.constants import MCP_CLIENT_TIMEOUT, MCP_TOOL_LISTING_TIMEOUT
+from litellm.cost.shared.guardrail_cost import is_str_keyed_dict
 from litellm.exceptions import (
     BlockedPiiEntityError,
     GuardrailRaisedException,
     ModifyResponseException,
 )
 from litellm.litellm_core_utils.core_helpers import unpackable_mapping
-from litellm.litellm_core_utils.llm_cost_calc.guardrail_cost import is_str_keyed_dict
 from litellm.proxy._types import (
     LitellmUserRoles,
     UserAPIKeyAuth,
