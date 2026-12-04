@@ -298,9 +298,9 @@ def test_unbilled_and_mcp_routes_skip_baggage_mappings(route):
     assert not is_baggage_mapped_route(route)
 
 
-@pytest.mark.parametrize("prefix", ["/litellm_proxy", "/hosted_vllm", "/xai", "/manus", "/deepseek", "/mcp"])
+@pytest.mark.parametrize("prefix", ["/litellm_proxy", "/hosted_vllm", "/xai", "/manus", "/deepseek"])
 @pytest.mark.parametrize("path", ["/v1/batches", "/v1/batches/batch_qa/cancel", "/v1/batches/a/b/cancel", "/v1/files"])
-def test_batch_and_file_routes_under_any_provider_prefix_take_baggage_mappings(prefix, path):
+def test_batch_and_file_routes_under_a_known_provider_prefix_take_baggage_mappings(prefix, path):
     assert is_baggage_mapped_route(f"{prefix}{path}")
 
 
