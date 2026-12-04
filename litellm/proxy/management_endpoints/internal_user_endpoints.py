@@ -2341,22 +2341,24 @@ async def bulk_user_update(
             async with prisma_client.tx() as transaction:
                 lock_tx: Final = cast("BudgetLimitsTransaction", transaction)  # cast-ok: Prisma implements raw queries
                 lock_rows: Final = await lock_tx.query_raw(_LOCK_ALL_USERS_SQL)
-                user_filter: Final[Mapping[str, object]]
-                if "metadata" in non_default_values:
-                    locked_user_ids: Final = tuple(
-                        row["user_id"] for row in _LOCKED_USER_IDS.validate_python(lock_rows)
+                locked_user_ids: Final = (
+                    tuple(row["user_id"] for row in _LOCKED_USER_IDS.validate_python(lock_rows))
+                    if "metadata" in non_default_values
+                    else None
+                )
+                if locked_user_ids is not None and len(locked_user_ids) > MAX_BATCH_SIZE:
+                    raise HTTPException(
+                        status_code=400,
+                        detail={
+                            "error": f"Maximum {MAX_BATCH_SIZE} users can be updated at once. "
+                            f"Found {len(locked_user_ids)} users."
+                        },
                     )
-                    if len(locked_user_ids) > MAX_BATCH_SIZE:
-                        raise HTTPException(
-                            status_code=400,
-                            detail={
-                                "error": f"Maximum {MAX_BATCH_SIZE} users can be updated at once. "
-                                f"Found {len(locked_user_ids)} users."
-                            },
-                        )
-                    user_filter = {"user_id": {"in": list(locked_user_ids)}}  # bounded-ok: MAX_BATCH_SIZE is 500
-                else:
-                    user_filter = {}
+                user_filter: Final[Mapping[str, object]] = (
+                    {"user_id": {"in": list(locked_user_ids)}}  # bounded-ok: MAX_BATCH_SIZE is 500
+                    if locked_user_ids is not None
+                    else {}
+                )
                 locked_users: Final = await user_tx_db(transaction).find_many(
                     where=user_filter, order={"created_at": "desc"}
                 )
