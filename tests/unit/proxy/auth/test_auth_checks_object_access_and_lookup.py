@@ -2167,6 +2167,37 @@ async def test_get_team_db_check_calls_new_team_on_upsert(mock_new_team, monkeyp
 
 @pytest.mark.asyncio
 @patch("litellm.proxy.management_endpoints.team_endpoints.new_team", new_callable=AsyncMock)
+@pytest.mark.parametrize("already_exists", ["unique_violation", "http_400"], ids=["unique_violation", "http_400"])
+async def test_get_team_db_check_reads_the_winner_after_a_concurrent_team_insert(
+    mock_new_team, monkeypatch, already_exists: str
+):
+    """A parallel request that inserts the same team must not fail the losing request."""
+    from fastapi import HTTPException
+    from prisma.errors import UniqueViolationError
+
+    winner = AsyncMock(return_value=_team_json(team_id="raced-team"))
+    _install_store(monkeypatch, RustTeamRepository, AsyncMock(return_value=None), winner)
+    if already_exists == "unique_violation":
+        mock_new_team.side_effect = UniqueViolationError({})
+    else:
+        mock_new_team.side_effect = HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail={"error": "Team id = raced-team already exists. Please use a different team id."},
+        )
+
+    team = await _get_team_db_check(
+        team_id="raced-team",
+        prisma_client=MagicMock(),
+        team_id_upsert=True,
+    )
+
+    assert team is not None
+    assert team.team_id == "raced-team"
+    winner.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+@patch("litellm.proxy.management_endpoints.team_endpoints.new_team", new_callable=AsyncMock)
 async def test_get_team_db_check_does_not_call_new_team_if_exists(mock_new_team, monkeypatch):
     """
     Test that _get_team_db_check does NOT call the `new_team` function
