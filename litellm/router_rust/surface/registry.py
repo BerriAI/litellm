@@ -2354,10 +2354,9 @@ class HostRegistry(HostModelInfo):
             for model in (self._core_pattern_router.route(model_id) or ())
             if self._core_deployment_usable_by_team(model, team_id)
         )
-        team_wins: Final = self._team_wildcard_wins(
-            team_models or (), self._proxy_wide_open_to_team(global_models, team_id)
-        )
-        candidates: Final = team_models if team_wins else global_models
+        open_models: Final = filter_reserved_deployments(global_models, team_id, datetime.now(timezone.utc)).deployments
+        team_wins: Final = self._team_wildcard_wins(team_models or (), open_models)
+        candidates: Final = team_models if team_wins else open_models if team_models else global_models
         if not candidates:
             return None
         deployment: Final = Deployment(**candidates[0])  # a pattern router holds stored entry dicts

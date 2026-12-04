@@ -5906,6 +5906,37 @@ def test_a_more_specific_proxy_wide_wildcard_serves_a_team_only_when_its_access_
     ) == ((expected_id,), frozenset({f"openai/{expected_id}"}), expected_id)
 
 
+def test_a_team_losing_to_a_more_specific_proxy_wide_wildcard_gets_the_credential_of_a_deployment_that_admits_it():
+    reserved_for_another_team: Final = [
+        {"start": "00:00", "end": "12:00", "timezone": "UTC", "team_ids": ["team-b"]},
+        {"start": "12:00", "end": "00:00", "timezone": "UTC", "team_ids": ["team-b"]},
+    ]
+    router: Final = litellm.Router(
+        model_list=[
+            {
+                "model_name": "model_name_team-a_internal",
+                "litellm_params": {"model": "openai/team-*"},
+                "model_info": {"id": "team", "team_id": "team-a", "team_public_model_name": "or/*"},
+            },
+            {
+                "model_name": "or/google/*",
+                "litellm_params": {"model": "openai/reserved-*"},
+                "model_info": {"id": "reserved", "access_windows": reserved_for_another_team},
+            },
+            {
+                "model_name": "or/google/*",
+                "litellm_params": {"model": "openai/open-*"},
+                "model_info": {"id": "open"},
+            },
+        ]
+    )
+
+    credential: Final = router.get_credential_deployment(model_id="or/google/gemini", team_id="team-a")
+
+    assert credential is not None
+    assert credential.model_info.id == "open"
+
+
 def test_get_deployment_credentials_with_provider_aws_bedrock_runtime_endpoint():
     """
     Test that get_deployment_credentials_with_provider correctly copies
