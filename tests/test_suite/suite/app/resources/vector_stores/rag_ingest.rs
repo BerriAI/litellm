@@ -77,6 +77,10 @@ struct Ingesting {
     pdf: Arc<StubPdf>,
     owner: Arc<Principal>,
     store: VectorStore,
+    /// The managed resource service the store lives in.
+    service: Arc<litellm_app::resources::ManagedResourceService>,
+    /// The vector store use cases the search of an administrator runs on.
+    stores: Arc<VectorStoreResources<crate::app::inference::rig::Api>>,
 }
 
 /// A world with a chat group of two deployments of one provider that serves both files and
@@ -136,6 +140,16 @@ async fn ingesting(case: &str, limits: impl FnOnce(&mut IngestLimits)) -> Ingest
         FilesConfig::default(),
     ));
     let copier = Arc::clone(&files_endpoint) as Arc<dyn FileCopier>;
+    let search_stores = Arc::new(VectorStoreResources::with_stores(
+        Arc::clone(&v.w.rig.svc),
+        VectorStores::new(
+            Arc::clone(&resources),
+            Arc::clone(&stores_endpoint),
+            Arc::clone(&store_files_endpoint),
+            Arc::clone(&upstream),
+            Some(Arc::clone(&copier)),
+        ),
+    ));
     let stores = VectorStores::new(
         Arc::clone(&resources),
         stores_endpoint,
@@ -182,6 +196,8 @@ async fn ingesting(case: &str, limits: impl FnOnce(&mut IngestLimits)) -> Ingest
         pdf,
         owner,
         store,
+        service: resources,
+        stores: search_stores,
     }
 }
 
@@ -586,6 +602,202 @@ async fn document_content_is_never_logged() {
         assert!(
             !logged.contains("TOP-SECRET-CONTENT"),
             "the content of a document is not in the logs: {logged}"
+        );
+        w.v.close().await;
+    })
+    .await;
+}
+
+/// The seat of the one owner the world has: the real principal the rig made for it. The seat of a
+/// real owner (membership, activity, scope) is tested against the authenticator.
+struct OwnerSeat(Arc<Principal>);
+
+impl litellm_app::auth::OwnerSeats for OwnerSeat {
+    fn owner_seat<'a>(
+        &'a self,
+        _: litellm_app::auth::SeatOwner,
+    ) -> BoxFuture<'a, Result<Arc<Principal>, litellm_app::auth::AuthError>> {
+        Box::pin(std::future::ready(Ok(Arc::clone(&self.0))))
+    }
+}
+
+fn owner_calls(
+    w: &Ingesting,
+    audit: &Arc<super::RecordedAudit>,
+) -> litellm_app::resources::vector_store_admin::VectorStoreOwnerCalls<
+    litellm_app::resources::vector_store_admin::PipelineOwnerCalls<crate::app::inference::rig::Api>,
+> {
+    litellm_app::resources::vector_store_admin::VectorStoreOwnerCalls::new(
+        Arc::clone(&w.service),
+        Arc::new(litellm_app::resources::vector_store_admin::PipelineOwnerCalls::new(
+            Arc::clone(&w.stores),
+            Arc::clone(&w.ingest),
+        )),
+        Arc::new(OwnerSeat(Arc::clone(&w.owner))),
+        (
+            Arc::clone(audit) as Arc<dyn litellm_ports::audit::AuditSink>,
+            Arc::clone(&w.v.w.rig.svc.clock),
+            Arc::new(litellm_app::UlidGen),
+        ),
+        tokio_util::task::TaskTracker::new(),
+    )
+}
+
+fn notes_document() -> litellm_app::resources::vector_store_admin::IngestDocument {
+    litellm_app::resources::vector_store_admin::IngestDocument {
+        file: Some(json!({
+            "filename": "notes.txt",
+            "content": "aGVsbG8gc3RvcmU=",
+            "content_type": "text/plain",
+        })),
+        ..Default::default()
+    }
+}
+
+#[tokio::test]
+async fn an_org_admin_ingests_into_a_store_as_its_owner_and_the_audit_row_names_the_document() {
+    use litellm_domain::authz::{Role, RoleScope};
+    bounded(async {
+        let w = ingesting("ingest_as_owner", |_| {}).await;
+        let audit = Arc::new(super::RecordedAudit::default());
+        let calls = owner_calls(&w, &audit);
+        let actor = super::actor_with(Role::OrgAdmin, RoleScope::Org(w.owner.org));
+        let reply = calls
+            .ingest(&actor, &w.store.id, notes_document())
+            .await
+            .unwrap();
+        assert_eq!(reply.vector_store_id, w.store.id);
+        assert_eq!(w.provider_files.received().len(), 2, "on both deployments");
+        assert_eq!(locked(&w.v.stub.attached).len(), 1, "attached once");
+        let files =
+            w.v.vs
+                .list_files(&w.owner, &w.store.id, None, 100)
+                .await
+                .unwrap();
+        assert_eq!(files.data.len(), 1, "the owner sees the ingested file");
+        assert_eq!(files.data[0].id, reply.file_id);
+        let rows = locked(&audit.0).clone();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].action, "vector_store.ingested");
+        assert_eq!(rows[0].target_id, w.store.id);
+        assert_eq!(rows[0].org, Some(w.owner.org));
+        assert_eq!(rows[0].details["file_id"], json!(reply.file_id));
+        assert!(
+            !rows[0].details.to_string().contains("aGVsbG8"),
+            "the document is not in the audit row"
+        );
+        w.v.close().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn an_administrator_outside_the_owners_scope_ingests_and_searches_nothing() {
+    use litellm_app::admin::failure::AdminFailure;
+    use litellm_app::resources::vector_store_admin::OwnerCallFailure;
+    use litellm_domain::authz::{Role, RoleScope};
+    bounded(async {
+        let mut w = ingesting("ingest_foreign_admin", |_| {}).await;
+        let other = w.v.w.other_team().await;
+        let audit = Arc::new(super::RecordedAudit::default());
+        let calls = owner_calls(&w, &audit);
+        let actors = [
+            (
+                "an org admin of another organization",
+                super::actor_with(
+                    Role::OrgAdmin,
+                    RoleScope::Org(litellm_domain::ids::OrgId::new(ulid::Ulid::new())),
+                ),
+            ),
+            (
+                "a team admin of another team",
+                super::actor_with(Role::TeamAdmin, RoleScope::Team(other.team)),
+            ),
+            (
+                "a member of the owner's team",
+                super::actor_with(Role::Member, RoleScope::Team(w.owner.team)),
+            ),
+            (
+                "a viewer of the owner's team",
+                super::actor_with(Role::Viewer, RoleScope::Team(w.owner.team)),
+            ),
+            (
+                "a platform viewer",
+                super::actor_with(Role::PlatformViewer, RoleScope::Platform),
+            ),
+        ];
+        for (who, actor) in &actors {
+            let ingested = calls.ingest(actor, &w.store.id, notes_document()).await;
+            assert!(
+                matches!(ingested, Err(OwnerCallFailure::Admin(AdminFailure::Forbidden))),
+                "{who} ingests nothing: {ingested:?}"
+            );
+            let searched = calls
+                .search(actor, &w.store.id, super::search_req(json!("q")))
+                .await;
+            assert!(
+                matches!(searched, Err(OwnerCallFailure::Admin(AdminFailure::Forbidden))),
+                "{who} searches nothing: {searched:?}"
+            );
+        }
+        let admin = super::actor_with(Role::OrgAdmin, RoleScope::Org(w.owner.org));
+        let missing = calls
+            .search(&admin, "not-an-id", super::search_req(json!("q")))
+            .await;
+        assert!(
+            matches!(missing, Err(OwnerCallFailure::Admin(AdminFailure::Forbidden))),
+            "a store that does not exist is refused like one that is not the caller's: {missing:?}"
+        );
+        assert!(w.provider_files.received().is_empty(), "no file was stored");
+        assert!(locked(&w.v.stub.attached).is_empty());
+        assert!(locked(&w.v.stub.searches).is_empty());
+        assert_eq!(super::search_operations(&w.v, w.owner.team).await, 0);
+        assert!(locked(&audit.0).is_empty(), "a refused call leaves no audit row");
+        w.v.close().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_team_admin_search_is_billed_to_the_owner_and_shows_files_and_scores_only() {
+    use litellm_domain::authz::{Role, RoleScope};
+    use litellm_protocol::vector_stores::SearchResponse;
+    use litellm_protocol::{Extra, Nullable};
+    bounded(async {
+        let w = ingesting("search_as_owner", |_| {}).await;
+        *locked(&w.v.stub.answer) = Some(SearchResponse {
+            object: Some("vector_store.search_results.page".to_owned()),
+            search_query: None,
+            data: vec![super::hit(Nullable::Null), super::hit(Nullable::Null)],
+            has_more: Some(true),
+            next_page: Nullable::Null,
+            extra: Extra::new(),
+        });
+        let audit = Arc::new(super::RecordedAudit::default());
+        let calls = owner_calls(&w, &audit);
+        let actor = super::actor_with(Role::TeamAdmin, RoleScope::Team(w.owner.team));
+        assert_eq!(super::search_operations(&w.v, w.owner.team).await, 0);
+        let found = calls
+            .search(&actor, &w.store.id, super::search_req(json!(["secret q1", "q2"])))
+            .await
+            .unwrap();
+        assert_eq!(found.hits.len(), 2);
+        assert_eq!(found.hits[0].filename.as_deref(), Some("doc.pdf"));
+        assert_eq!(found.hits[0].score, Some(0.9));
+        assert!(found.has_more);
+        assert_eq!(locked(&w.v.stub.searches).len(), 1, "the store was searched once");
+        assert_eq!(
+            super::search_operations(&w.v, w.owner.team).await,
+            1,
+            "the search is an operation of the owner's team"
+        );
+        let rows = locked(&audit.0).clone();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].action, "vector_store.searched");
+        assert_eq!(rows[0].details["queries"], json!(2));
+        assert!(
+            !rows[0].details.to_string().contains("secret q1"),
+            "the text of a query is not in the audit row"
         );
         w.v.close().await;
     })

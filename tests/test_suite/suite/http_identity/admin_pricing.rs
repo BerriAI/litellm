@@ -13,7 +13,6 @@ use litellm_app::admin::pricing::PricingAdmin;
 use litellm_app::{SystemClock, UlidGen};
 use litellm_domain::cost::catalog::{IntegrityLimits, parse_document};
 use litellm_infra_catalog::embedded::EMBEDDED_PRICE_CATALOG;
-use litellm_infra_catalog::remote::RemoteCatalogSource;
 use litellm_infra_postgres::admin_pricing::{PgCatalogAdminRepo, PgPricingAdminRepo};
 use litellm_infra_postgres::catalog::PgCatalogStore;
 use litellm_ports::catalog::{CatalogStore, DocKind};
@@ -22,12 +21,19 @@ use litellm_test_suite::workspace_root;
 use rust_decimal::Decimal;
 use serde_json::{Value, json};
 
+use super::admin_collab_remote::Remote;
 use super::admin_identity::{AdminRig, Browser, code};
 use super::{Base, Req, body_json, header};
 
-/// The pricing and catalog routes over the stores of `base`; no remote catalog source is
-/// configured, so a refresh on demand answers that it is off.
-pub(super) fn routes<Au: AdminAuthority>(base: &Base, auth: Au, edge: PublicEdge) -> Router {
+/// The pricing and catalog routes over the stores of `base`. Without a `remote` no catalog source
+/// is configured, so a refresh on demand answers that it is off; with one, the source is the
+/// price catalog the `remote` serves.
+pub(super) fn routes<Au: AdminAuthority>(
+    base: &Base,
+    auth: Au,
+    edge: PublicEdge,
+    remote: Option<&Remote>,
+) -> Router {
     let pricing = Arc::new(PricingAdmin::new(
         PgPricingAdminRepo::new(&base.pools),
         PgPricingAdminRepo::new(&base.pools),
@@ -38,7 +44,7 @@ pub(super) fn routes<Au: AdminAuthority>(base: &Base, auth: Au, edge: PublicEdge
     let catalog = Arc::new(CatalogAdmin::new(
         PgCatalogAdminRepo::new(&base.pools, Arc::new(UlidGen)),
         PgCatalogStore::new(&base.pools, Arc::new(UlidGen)),
-        None::<RemoteCatalogSource>,
+        remote.map(Remote::catalog_source),
         IntegrityLimits::default(),
         UlidGen,
     ));

@@ -1672,6 +1672,11 @@ pub(crate) fn routes<Au: litellm_api_http::admin::extract::AdminAuthority>(
         Arc::new(ToolPriceService::new(repo(), UlidGen)),
         edge.clone(),
     ))
+    .merge(tools::router(
+        auth.clone(),
+        Arc::new(ToolRegistryService::new(repo(), repo(), UlidGen)),
+        edge.clone(),
+    ))
     .merge(litellm_api_http::admin::mcp_settings::router(
         auth.clone(),
         Arc::clone(&settings),

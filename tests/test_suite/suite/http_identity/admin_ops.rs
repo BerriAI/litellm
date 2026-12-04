@@ -132,7 +132,10 @@ pub(super) fn routes<Au: AdminAuthority>(
             PgPersonalConnections::new(&base.pools),
             FakeFlows,
             TeamSealer::new(
-                KeyRing::from_material(KekId(KEK.to_owned()), SecretValue::new(MATERIAL)).unwrap(),
+                KeyRing::from_material(KekId(KEK.to_owned()), SecretValue::new(MATERIAL))
+                    .unwrap()
+                    .merge(super::admin_collab::ring())
+                    .unwrap(),
                 PgTeamDekRepo::new(&base.pools),
                 snapshot,
                 Duration::from_secs(60),

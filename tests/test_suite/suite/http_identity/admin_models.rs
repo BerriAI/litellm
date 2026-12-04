@@ -43,7 +43,7 @@ use super::{Base, body_bytes};
 
 pub(super) mod legacy_routes;
 
-const KEK: &str = "kek-http-models";
+pub(super) const KEK: &str = "kek-http-models";
 const CANARY: &str = "sk-test-canary-0123456789";
 
 struct Directory;

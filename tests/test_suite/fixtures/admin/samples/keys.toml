@@ -67,3 +67,25 @@ path = "/admin/v1/keys/${keys_sa_key}/unblock"
 body = {}
 status = 204
 audit_rows = 1
+
+# A successor that waits for its claim (a rotation that the leader job started: the runner puts the
+# pending row beside the predecessor, as that job would). Its owner claims it with a new secret,
+# which puts the predecessor into its grace period. One audit row names the claimed key.
+[[step]]
+method = "POST"
+path = "/admin/v1/keys"
+headers = { idempotency-key = "keys-create-claim-predecessor" }
+body = { team_id = "${team}", name = "keys-claim-predecessor", scopes = ["inference"] }
+status = 201
+audit_rows = 1
+capture = { keys_claim_pred = "key_id" }
+
+[[step]]
+method = "POST"
+path = "/admin/v1/keys/${keys_pending}/claim"
+headers = { idempotency-key = "keys-claim" }
+seed = "pending_claim"
+body = {}
+status = 201
+audit_rows = 1
+audit = { action = "key.claim", target_kind = "key", target_id = "${keys_pending}", actor_kind = "user" }
