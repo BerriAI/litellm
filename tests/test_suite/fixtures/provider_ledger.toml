@@ -1563,10 +1563,10 @@ crate = "infra-providers-media"
 mode = "media"
 task = "Task 39（G2）"
 tier = "T1"
-status = "not_implemented"
+status = "implemented"
 deferred_to = ""
-note = ""
-reason = "gRPC streaming ASR on 16 kHz PCM resampled in process (reference litellm/llms/nvidia_riva/audio_transcription/handler.py), no HTTP surface and no gRPC client in the gateway; it needs a gRPC stack (tonic and prost 0.14 lines, prost 0.14.4 is already locked, tonic is not), the Riva ASR protos generated at build time, a connector that applies the outbound URL policy, and audio decoding and resampling, each a new dependency the user has not decided"
+note = "gRPC streaming ASR (tonic, vendored Riva protos), audio decoded with symphonia and resampled with rubato to 16 kHz mono PCM16, connector under the outbound URL policy, user ruling 2026-12-04; the catalog has no Riva price, so a model is refused at admission until one is added"
+live = "exception: live acceptance pending until credentials are provided (Task 45)"
 
 [[row]]
 id = "oci"
