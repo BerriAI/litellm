@@ -6,10 +6,10 @@
 use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, Mutex, PoisonError};
 
-use futures_util::future::BoxFuture;
+use futures_util::future::{BoxFuture, try_join_all};
 use litellm_domain::guardrails::Mode;
 use litellm_domain::guardrails::failure::DriverFailure;
-use litellm_domain::guardrails::input::McpPayload;
+use litellm_domain::guardrails::input::{InlineImage, McpPayload};
 use litellm_domain::guardrails::verdict::{
     BlockPresentation, BlockStatus, Blocked, Detection, DetectionLabel, EntityCount,
     GuardrailEdits, TextEdit, Verdict,
@@ -17,11 +17,14 @@ use litellm_domain::guardrails::verdict::{
 use litellm_domain::ids::GuardrailId;
 use litellm_infra_guardrails_core::config::{LOCAL_MAX_INPUT_CHARS, invalid, parse};
 use litellm_ports::guardrail::{
-    Capabilities, GuardrailCx, GuardrailDriver, ModeSet, ResolvedGuardrail,
+    Capabilities, GuardrailCx, GuardrailDriver, ImageCallRequest, Metering, ModeSet,
+    ResolvedGuardrail,
 };
 use litellm_ports::integration::ConfigError;
 use serde::Deserialize;
 use serde_json::Value;
+
+use crate::llm_judge::{failure_of, model_call_metering};
 
 use super::competitor::{ActionHint, Checker, Intent};
 use super::data::Action;
@@ -39,11 +42,17 @@ const MAX_ARGUMENT_DEPTH: usize = 100;
 const NON_REWRITABLE: &str =
     "Content blocked: an argument matched a masking rule on a field that cannot be rewritten";
 const TOO_DEEP: &str = "Content blocked: arguments exceed the maximum nesting depth";
-const IMAGE_MODEL_REASON: &str = "image description is not supported yet, remove image_model";
+const IMAGE_PROMPT: &str = "Describe the image in detail.";
+const IMAGE_DESCRIPTION_LABEL: &str = "image_description";
+const IMAGE_NON_REWRITABLE: &str =
+    "Content blocked: an image description matched a masking rule and an image cannot be rewritten";
+const DEFAULT_MAX_IMAGES: usize = 20;
+const MAX_IMAGES_RANGE: std::ops::RangeInclusive<usize> = 1..=100;
 
 struct Engine {
     filter: Filter,
     competitor: Option<Checker>,
+    describer: Option<ImageDescriber>,
 }
 
 fn rejected(path: &str, error: &FilterError) -> ConfigError {
@@ -55,12 +64,6 @@ fn rejected(path: &str, error: &FilterError) -> ConfigError {
 
 impl Engine {
     fn build(spec: &FilterSpec) -> Result<Engine, ConfigError> {
-        if spec.image_model.is_some() {
-            return Err(ConfigError::Rejected {
-                path: "image_model".to_owned(),
-                reason: IMAGE_MODEL_REASON.to_owned(),
-            });
-        }
         let filter = Filter::build(spec).map_err(|e| rejected("filter", &e))?;
         let competitor = spec
             .competitor_intent
@@ -68,7 +71,120 @@ impl Engine {
             .map(Checker::build)
             .transpose()
             .map_err(|e| rejected("competitor_intent", &e))?;
-        Ok(Engine { filter, competitor })
+        Ok(Engine {
+            filter,
+            competitor,
+            describer: ImageDescriber::build(spec)?,
+        })
+    }
+}
+
+/// Describes the images of a request with a gateway model (the instance's `image_model`) so that
+/// the description is filtered like any other text. The calls go through the request's
+/// `ModelCaller`: admitted, billed and limited under the caller's scopes.
+struct ImageDescriber {
+    model: String,
+    max_images: usize,
+}
+
+impl ImageDescriber {
+    fn build(spec: &FilterSpec) -> Result<Option<ImageDescriber>, ConfigError> {
+        let Some(model) = &spec.image_model else {
+            return match spec.max_images {
+                Some(_) => Err(invalid("max_images")),
+                None => Ok(None),
+            };
+        };
+        if model.trim().is_empty() {
+            return Err(invalid("image_model"));
+        }
+        let max_images = spec.max_images.unwrap_or(DEFAULT_MAX_IMAGES);
+        if !MAX_IMAGES_RANGE.contains(&max_images) {
+            return Err(invalid("max_images"));
+        }
+        Ok(Some(ImageDescriber {
+            model: model.clone(),
+            max_images,
+        }))
+    }
+
+    /// The verdict that stops the request when the description of an image is blocked by the
+    /// filter, or matches a masking rule (nothing in an image can be rewritten). An image the
+    /// view could not read, more images than `max_images`, a failed description call and an empty
+    /// description are failures: an image that was not looked at is never clean.
+    async fn rejection(
+        &self,
+        filter: &Filter,
+        cx: &GuardrailCx<'_>,
+    ) -> Result<Option<Verdict>, DriverFailure> {
+        let images = &cx.input.images;
+        if images.is_empty() {
+            return Ok(None);
+        }
+        if images.len() > self.max_images {
+            tracing::warn!(
+                guardrail = %cx.cfg.id,
+                images = images.len(),
+                max = self.max_images,
+                "content filter refuses a request with more images than it may describe"
+            );
+            return Err(DriverFailure::Error);
+        }
+        let contents: Vec<InlineImage> = images
+            .iter()
+            .map(|image| {
+                image.content.clone().ok_or_else(|| {
+                    tracing::warn!(
+                        guardrail = %cx.cfg.id,
+                        path = image.path.as_str(),
+                        "content filter cannot read the bytes of an image"
+                    );
+                    DriverFailure::Error
+                })
+            })
+            .collect::<Result<_, _>>()?;
+        let replies = try_join_all(contents.into_iter().map(|image| async move {
+            cx.models
+                .call_with_images(
+                    &self.model,
+                    ImageCallRequest {
+                        system: Some(IMAGE_PROMPT.to_owned()),
+                        images: vec![image],
+                        max_output_tokens: None,
+                    },
+                )
+                .await
+                .map_err(failure_of)
+        }))
+        .await?;
+        for reply in replies {
+            if reply.text.trim().is_empty() {
+                tracing::warn!(guardrail = %cx.cfg.id, "an image description came back empty");
+                return Err(DriverFailure::Error);
+            }
+            let outcome = filter.apply(&reply.text).map_err(|error| {
+                tracing::warn!(guardrail = %cx.cfg.id, %error, "content filter could not judge an image description");
+                DriverFailure::Error
+            })?;
+            match outcome {
+                Outcome::Blocked { reason, findings } => {
+                    let label = findings
+                        .last()
+                        .map_or(IMAGE_DESCRIPTION_LABEL, finding_label);
+                    return Ok(Some(block(NAME, reason, &[label], BAD_REQUEST)));
+                }
+                Outcome::Passed { text, .. } if text != reply.text => {
+                    return Ok(Some(block(
+                        NAME,
+                        IMAGE_NON_REWRITABLE.to_owned(),
+                        &[IMAGE_DESCRIPTION_LABEL],
+                        BAD_REQUEST,
+                    )));
+                }
+                Outcome::Passed { .. } => {}
+            }
+        }
+        Ok(None)
     }
 }
 
@@ -370,6 +486,13 @@ impl GuardrailDriver for ContentFilterDriver {
         Some(LOCAL_MAX_INPUT_CHARS)
     }
 
+    fn metering(&self, cfg: &ResolvedGuardrail) -> Option<Metering> {
+        cfg.config
+            .get("image_model")
+            .is_some_and(Value::is_string)
+            .then(model_call_metering)
+    }
+
     fn check<'a>(
         &'a self,
         cx: &'a GuardrailCx<'a>,
@@ -379,6 +502,11 @@ impl GuardrailDriver for ContentFilterDriver {
                 tracing::warn!(guardrail = %cx.cfg.id, %error, "content filter configuration is unusable");
                 DriverFailure::Error
             })?;
+            if let Some(describer) = &engine.describer
+                && let Some(verdict) = describer.rejection(&engine.filter, cx).await?
+            {
+                return Ok(verdict);
+            }
             judge(&engine, cx).map_err(|error| {
                 tracing::warn!(guardrail = %cx.cfg.id, %error, "content filter could not judge the text");
                 DriverFailure::Error

@@ -11,8 +11,8 @@ use litellm_domain::billing::{Slot, UsageOrigin};
 use litellm_domain::ids::RequestId;
 use litellm_ports::billing::OperationKey;
 use litellm_ports::guardrail::{
-    DecideReply, EmbedReply, ModelCallError, ModelCallReply, ModelCallRequest, ModelCaller,
-    PredicateQuestion,
+    DecideReply, EmbedReply, ImageCallRequest, ModelCallError, ModelCallReply, ModelCallRequest,
+    ModelCaller, PredicateQuestion,
 };
 use serde_json::{Value, json};
 use tokio_util::sync::CancellationToken;
@@ -92,6 +92,26 @@ fn chat_request(group: &str, req: &ModelCallRequest) -> Value {
         }
         (_, body) => body,
     }
+}
+
+fn image_chat_request(group: &str, req: &ImageCallRequest) -> Value {
+    let system = req
+        .system
+        .iter()
+        .map(|text| json!({ "role": "system", "content": text }));
+    let parts: Vec<Value> = req
+        .images
+        .iter()
+        .map(|image| json!({ "type": "image_url", "image_url": { "url": image.data_url() } }))
+        .collect();
+    let messages: Vec<Value> = system
+        .chain(std::iter::once(json!({ "role": "user", "content": parts })))
+        .collect();
+    let mut body = json!({ "model": group, "messages": messages, "stream": false });
+    if let (Some(max), Some(object)) = (req.max_output_tokens, body.as_object_mut()) {
+        object.insert("max_tokens".to_owned(), json!(max));
+    }
+    body
 }
 
 fn failure(error: &AppError) -> ModelCallError {
@@ -180,41 +200,54 @@ fn probabilities_of(response: &Value, questions: &[PredicateQuestion]) -> Option
     )
 }
 
+impl<A: ApiAuthentication + 'static> RequestCaller<A> {
+    /// One non-streamed chat call through the pipeline as a child of the request: admitted,
+    /// limited, routed and billed under the caller's scopes, a model with no price refused.
+    async fn chat(&self, body: Value) -> Result<ModelCallReply, ModelCallError> {
+        let services = self.services.upgrade().ok_or(ModelCallError::Unavailable)?;
+        let request = serde_json::from_value(body).map_err(|_| ModelCallError::Rejected)?;
+        let pipeline = CallPipeline::<ChatEndpoint, A>::new(services);
+        let run = pipeline.run_internal(
+            Arc::clone(&self.principal),
+            internal_inbound("/internal/guardrail-model-call", CancellationToken::new()),
+            request,
+            InternalCall {
+                parent: Some(self.parent),
+                origin: UsageOrigin::System,
+                single_attempt: false,
+                part_index: 0,
+                guarded: false,
+                run_gateway_plugins: false,
+                job_budget: None,
+            },
+        );
+        let CallResponse { body, .. } = tokio::time::timeout(CALL_TIMEOUT, run)
+            .await
+            .map_err(|_| ModelCallError::Timeout)?
+            .map_err(|error| failure(&error))?;
+        let ResponseBody::Complete(response) = body else {
+            return Err(ModelCallError::Unavailable);
+        };
+        let value = serde_json::to_value(response).map_err(|_| ModelCallError::Unavailable)?;
+        reply_of(&value).ok_or(ModelCallError::Unavailable)
+    }
+}
+
 impl<A: ApiAuthentication + 'static> ModelCaller for RequestCaller<A> {
     fn call<'a>(
         &'a self,
         group: &'a str,
         req: ModelCallRequest,
     ) -> BoxFuture<'a, Result<ModelCallReply, ModelCallError>> {
-        Box::pin(async move {
-            let services = self.services.upgrade().ok_or(ModelCallError::Unavailable)?;
-            let request = serde_json::from_value(chat_request(group, &req))
-                .map_err(|_| ModelCallError::Rejected)?;
-            let pipeline = CallPipeline::<ChatEndpoint, A>::new(services);
-            let run = pipeline.run_internal(
-                Arc::clone(&self.principal),
-                internal_inbound("/internal/guardrail-model-call", CancellationToken::new()),
-                request,
-                InternalCall {
-                    parent: Some(self.parent),
-                    origin: UsageOrigin::System,
-                    single_attempt: false,
-                    part_index: 0,
-                    guarded: false,
-                    run_gateway_plugins: false,
-                    job_budget: None,
-                },
-            );
-            let CallResponse { body, .. } = tokio::time::timeout(CALL_TIMEOUT, run)
-                .await
-                .map_err(|_| ModelCallError::Timeout)?
-                .map_err(|error| failure(&error))?;
-            let ResponseBody::Complete(response) = body else {
-                return Err(ModelCallError::Unavailable);
-            };
-            let value = serde_json::to_value(response).map_err(|_| ModelCallError::Unavailable)?;
-            reply_of(&value).ok_or(ModelCallError::Unavailable)
-        })
+        Box::pin(async move { self.chat(chat_request(group, &req)).await })
+    }
+
+    fn call_with_images<'a>(
+        &'a self,
+        group: &'a str,
+        req: ImageCallRequest,
+    ) -> BoxFuture<'a, Result<ModelCallReply, ModelCallError>> {
+        Box::pin(async move { self.chat(image_chat_request(group, &req)).await })
     }
 
     fn embed<'a>(

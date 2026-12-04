@@ -10,7 +10,7 @@ use std::time::Duration;
 use futures_util::future::BoxFuture;
 use litellm_domain::guardrails::Mode;
 use litellm_domain::guardrails::failure::{DriverFailure, GuardrailStatus};
-use litellm_domain::guardrails::input::{GuardrailInput, RequestFacts};
+use litellm_domain::guardrails::input::{GuardrailInput, InlineImage, RequestFacts};
 use litellm_domain::guardrails::mounts::{MountCandidate, MountSource};
 use litellm_domain::guardrails::verdict::Verdict;
 use litellm_domain::ids::{
@@ -91,6 +91,15 @@ pub struct ModelCallRequest {
     pub max_output_tokens: Option<u32>,
 }
 
+/// A model call whose user turn is images only: the model answers about what it sees under
+/// `system`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ImageCallRequest {
+    pub system: Option<String>,
+    pub images: Vec<InlineImage>,
+    pub max_output_tokens: Option<u32>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ModelCallReply {
     pub text: String,
@@ -138,6 +147,16 @@ pub trait ModelCaller: Send + Sync {
         group: &'a str,
         req: ModelCallRequest,
     ) -> BoxFuture<'a, Result<ModelCallReply, ModelCallError>>;
+
+    /// A chat call whose user turn is the images of `req`, answered in text. A caller that has
+    /// no multimodal route refuses.
+    fn call_with_images<'a>(
+        &'a self,
+        _group: &'a str,
+        _req: ImageCallRequest,
+    ) -> BoxFuture<'a, Result<ModelCallReply, ModelCallError>> {
+        Box::pin(async { Err(ModelCallError::Unavailable) })
+    }
 
     /// One embedding per input, in order. A caller that has no embedding route refuses.
     fn embed<'a>(

@@ -81,6 +81,8 @@ pub struct FilterSpec {
     pub keyword_redaction_tag: Option<String>,
     pub competitor_intent: Option<CompetitorSpec>,
     pub image_model: Option<String>,
+    /// The most images one check describes; more is a failure, never a partial look.
+    pub max_images: Option<usize>,
 }
 
 impl Default for FilterSpec {
@@ -94,6 +96,7 @@ impl Default for FilterSpec {
             keyword_redaction_tag: None,
             competitor_intent: None,
             image_model: None,
+            max_images: None,
         }
     }
 }

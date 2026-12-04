@@ -8,8 +8,8 @@
 
 use bytes::Bytes;
 use litellm_domain::guardrails::input::{
-    Direction, GuardrailInput, ImageRef, Message, Role, ScanScope, TextPath, TextRef, ToolCall,
-    ToolDef, UnscannableRef,
+    Direction, GuardrailInput, ImageRef, InlineImage, Message, Role, ScanScope, TextPath, TextRef,
+    ToolCall, ToolDef, UnscannableRef,
 };
 use litellm_domain::guardrails::verdict::{AppliedEdits, EditError, MAX_EDITED_TEXT_BYTES};
 use litellm_domain::ids::ModelGroupId;
@@ -398,13 +398,20 @@ impl Segment {
         }
     }
 
-    fn image(&mut self, path: &str, media_type: Option<&str>, size_bytes: Option<u64>) {
+    fn image(
+        &mut self,
+        path: &str,
+        media_type: Option<&str>,
+        size_bytes: Option<u64>,
+        content: Option<InlineImage>,
+    ) {
         self.images.push(ImageRef {
             path: TextPath::new(path),
             media_type: media_type
                 .filter(|media| !media.is_empty())
                 .map(str::to_owned),
             size_bytes,
+            content,
         });
     }
 
@@ -417,8 +424,11 @@ impl Segment {
 
     fn url_image(&mut self, path: &str, url: Option<&str>) {
         match url.and_then(data_url_meta) {
-            Some((media_type, size)) => self.image(path, Some(media_type), Some(size)),
-            None => self.image(path, None, None),
+            Some((media_type, size, payload)) => {
+                let content = payload.and_then(|base64| InlineImage::new(media_type, base64));
+                self.image(path, Some(media_type), Some(size), content)
+            }
+            None => self.image(path, None, None, None),
         }
     }
 
@@ -480,17 +490,18 @@ fn base64_len(payload: &str) -> u64 {
     u64::try_from(decoded.saturating_sub(padding)).unwrap_or(u64::MAX)
 }
 
-fn data_url_meta(url: &str) -> Option<(&str, u64)> {
+/// The media type, the size and, for a base64 payload, the payload of a `data:` URL.
+fn data_url_meta(url: &str) -> Option<(&str, u64, Option<&str>)> {
     let rest = url.strip_prefix("data:")?;
     let (head, payload) = rest.split_once(',')?;
     let mut params = head.split(';');
     let media_type = params.next().unwrap_or_default();
-    let size = if params.any(|p| p == "base64") {
-        base64_len(payload)
+    if params.any(|p| p == "base64") {
+        Some((media_type, base64_len(payload), Some(payload)))
     } else {
-        u64::try_from(payload.len()).unwrap_or(u64::MAX)
-    };
-    Some((media_type, size))
+        let size = u64::try_from(payload.len()).unwrap_or(u64::MAX);
+        Some((media_type, size, None))
+    }
 }
 
 fn role_of(name: Option<&str>) -> Role {
@@ -791,16 +802,18 @@ fn anthropic_block(
 
 fn anthropic_image(seg: &mut Segment, source: Option<&Value>, path: &str) {
     let Some(source) = source.and_then(Value::as_object) else {
-        seg.image(path, None, None);
+        seg.image(path, None, None, None);
         return;
     };
+    let media_type = source.get("media_type").and_then(Value::as_str);
     match source.get("data").and_then(Value::as_str) {
         Some(data) => seg.image(
             path,
-            source.get("media_type").and_then(Value::as_str),
+            media_type,
             Some(base64_len(data)),
+            media_type.and_then(|media| InlineImage::new(media, data)),
         ),
-        None => seg.image(path, source.get("media_type").and_then(Value::as_str), None),
+        None => seg.image(path, media_type, None, None),
     }
 }
 
@@ -944,13 +957,18 @@ fn gemini_part(
         let media_type = ["mimeType", "mime_type"]
             .into_iter()
             .find_map(|k| blob.get(k).and_then(Value::as_str));
-        main.image(&join(path, key), media_type, size);
+        let content = blob
+            .get("data")
+            .and_then(Value::as_str)
+            .zip(media_type)
+            .and_then(|(data, media)| InlineImage::new(media, data));
+        main.image(&join(path, key), media_type, size, content);
     }
     for (key, file) in aliased(o, ["fileData", "file_data"]) {
         let media_type = ["mimeType", "mime_type"]
             .into_iter()
             .find_map(|k| file.get(k).and_then(Value::as_str));
-        main.image(&join(path, key), media_type, None);
+        main.image(&join(path, key), media_type, None, None);
     }
     for (key, call) in aliased(o, ["functionCall", "function_call"]) {
         let name = call.get("name").and_then(Value::as_str).unwrap_or_default();
