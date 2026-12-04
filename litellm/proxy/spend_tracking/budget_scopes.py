@@ -246,10 +246,6 @@ async def load_budget_scopes(client: ScopeClient, budget_id: str) -> tuple[Scope
     return _SCOPES.validate_python(rows)
 
 
-# A deleted team's scopes can never match again; a scope names exactly one team.
-DELETE_TEAM_SCOPES_SQL: Final = """DELETE FROM "LiteLLM_BudgetScope" WHERE match->'team_id'->>0 = ANY($1::text[])"""
-
-
 async def tool_spend(
     db: ScopeDatabase,
     *,

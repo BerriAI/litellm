@@ -49,6 +49,7 @@ from litellm.proxy.management_endpoints.team_admin_field_permissions import (
     SUPPORTED_TEAM_ADMIN_PERMISSIONS,
 )
 from litellm.proxy.management_endpoints.team_endpoints import (
+    _DELETE_TEAM_SCOPES_SQL,
     _LOCK_DELETED_TEAM_MEMBERS_SQL,
     _STRIP_DELETED_TEAMS_FROM_USERS_SQL,
     DeletedTeams,
@@ -86,7 +87,6 @@ from litellm.proxy.management_helpers.team_member_permission_checks import (
     TeamMemberPermissionChecks,
 )
 from litellm.proxy.proxy_server import app
-from litellm.proxy.spend_tracking.budget_scopes import DELETE_TEAM_SCOPES_SQL
 from litellm.redis.stores.auth_cache import AuthObject
 from litellm.redis.stores.connection import connect
 from litellm.redis.stores.spend_counters import SpendCounterStore
@@ -9742,7 +9742,7 @@ async def test_delete_team_sweeps_references_outside_members_with_roles(
     )
     assert mock_lock_tx.execute_raw.await_args_list == [
         call(_STRIP_DELETED_TEAMS_FROM_USERS_SQL, ["team-doomed"]),
-        call(DELETE_TEAM_SCOPES_SQL, ["team-doomed"]),
+        call(_DELETE_TEAM_SCOPES_SQL, ["team-doomed"]),
     ]
 
     assert fresh_cache.get_cache(key=AuthObject.team("team-doomed")) is None

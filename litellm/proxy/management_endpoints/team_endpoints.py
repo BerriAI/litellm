@@ -555,6 +555,9 @@ def _team_delete_tx(tx: "Prisma") -> _TeamDeleteTx:
     return tx  # pyright: ignore[reportReturnType]  # TableActions widens the generated inputs to Mapping, as the repositories do
 
 
+# A deleted team's budget scopes can never match again; a scope names exactly one team.
+_DELETE_TEAM_SCOPES_SQL: Final = """DELETE FROM "LiteLLM_BudgetScope" WHERE match->'team_id'->>0 = ANY($1::text[])"""
+
 _LOCK_DELETED_TEAM_MEMBERS_SQL: Final = """
 SELECT user_id, teams FROM "LiteLLM_UserTable" WHERE teams && $1::text[] ORDER BY user_id COLLATE "C" FOR UPDATE
 """
@@ -5164,10 +5167,8 @@ async def delete_validated_teams(
         llm_router=llm_router,
     )
 
-    from litellm.proxy.spend_tracking.budget_scopes import DELETE_TEAM_SCOPES_SQL
-
     async def delete_scopes(tx: "Prisma", _members: tuple[str, ...]) -> None:
-        await tx.execute_raw(DELETE_TEAM_SCOPES_SQL, list(team_ids))
+        await tx.execute_raw(_DELETE_TEAM_SCOPES_SQL, list(team_ids))
 
     return await delete_validated_team_rows(
         teams=teams,
