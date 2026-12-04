@@ -3572,6 +3572,30 @@ def test_azure_assistants_list_with_any_max_retries_returns_the_assistants(
     assert route.call_count == 1
 
 
+@pytest.mark.parametrize("max_retries", ["abc", "2.5", "3.0"], ids=["word", "fraction", "decimal"])
+async def test_azure_streamed_chat_with_an_unreadable_max_retries_is_rejected_before_sending(
+    max_retries: str, no_azure_api_key, respx_mock, monkeypatch
+):
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    api_base: Final = "https://unreadable-retries-stream.openai.azure.com"
+    route: Final = respx_mock.post(url__startswith=api_base).respond(
+        200, headers={"content-type": "text/event-stream"}, content=_CHAT_STREAM_BODY
+    )
+
+    with pytest.raises(litellm.APIError):
+        await litellm.acompletion(
+            model="azure/gpt-entra",
+            api_base=api_base,
+            api_key="stream-key",
+            api_version=_SHARED_KEY_FILES_API_VERSION,
+            messages=[{"role": "user", "content": "hi"}],
+            stream=True,
+            max_retries=max_retries,
+        )
+
+    assert route.call_count == 0
+
+
 @pytest.mark.parametrize("is_async", [True, False], ids=["async", "sync"])
 def test_azure_caller_client_is_used_whatever_timeout_and_retries_the_call_carries(is_async: bool, no_azure_api_key):
     caller_client: Final = (openai.AsyncAzureOpenAI if is_async else openai.AzureOpenAI)(

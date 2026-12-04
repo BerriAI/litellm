@@ -766,7 +766,7 @@ def _requested_max_retries(max_retries: object) -> int | None:
             return max_retries
         case float() if max_retries.is_integer():
             return int(max_retries)
-        case str() if max_retries.strip().removeprefix("-").isdecimal():
+        case str() if max_retries.strip():
             return int(max_retries)
         case _:
             return None
