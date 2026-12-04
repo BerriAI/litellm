@@ -251,9 +251,12 @@ def _core_falling_back(host: ScriptedHost) -> object:
     )
 
 
-@pytest.mark.parametrize(("reported_tokens", "buffered"), ((None, False), (0, False), (7, True)))
-async def test_bridge_fallback_only_carries_reported_usage_with_counting_disabled(
-    monkeypatch: pytest.MonkeyPatch, reported_tokens: int | None, buffered: bool
+@pytest.mark.parametrize(
+    ("reported_tokens", "buffered", "carried_tokens"),
+    ((None, False, None), (0, False, 0), (7, False, 7), (7, True, None)),
+)
+async def test_bridge_fallback_only_carries_relayed_reported_usage_with_counting_disabled(
+    monkeypatch: pytest.MonkeyPatch, reported_tokens: int | None, buffered: bool, carried_tokens: int | None
 ) -> None:
     from litellm.responses.litellm_completion_transformation.streaming_iterator import (
         LiteLLMCompletionStreamingIterator,
@@ -291,10 +294,7 @@ async def test_bridge_fallback_only_carries_reported_usage_with_counting_disable
 
     recovered: Final = _extract_partial_responses_usage(bridge)
 
-    assert (recovered is None, None if recovered is None else recovered.output_tokens) == (
-        reported_tokens is None,
-        reported_tokens,
-    )
+    assert (None if recovered is None else recovered.output_tokens) == carried_tokens
 
 
 @pytest.mark.parametrize("fallback_input_tokens", [30, None])

@@ -1869,11 +1869,10 @@ def _extract_partial_responses_usage(source_iterator: BaseResponsesAPIStreamingI
 
     if isinstance(source_iterator, LiteLLMCompletionStreamingIterator):
         collected: Final = source_iterator.collected_chat_completion_chunks
-        candidates: Final = (source_iterator.litellm_custom_stream_wrapper.chunks, collected)
         chunks: Final = (
-            next((candidate for candidate in candidates if any(map(chunk_has_reported_usage, candidate))), None)
-            if litellm.disable_token_counter is True
-            else collected
+            collected
+            if litellm.disable_token_counter is not True or any(map(chunk_has_reported_usage, collected))
+            else None
         )
         if chunks:
             try:
