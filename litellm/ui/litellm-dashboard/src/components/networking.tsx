@@ -4862,19 +4862,16 @@ export const fetchSandboxTools = async (accessToken: string) => apiClient.get(`/
 export const fetchAvailableSandboxProviders = async (accessToken: string) =>
   apiClient.get(`/sandbox_tools/ui/available_providers`, { accessToken });
 
-export const createSandboxTool = async (accessToken: string, sandboxTool: Record<string, unknown>) =>
+export const createSandboxTool = async (accessToken: string, sandboxTool: object) =>
   apiClient.post(`/sandbox_tools`, { accessToken, body: { sandbox_tool: sandboxTool } });
 
-export const updateSandboxTool = async (
-  accessToken: string,
-  sandboxToolId: string,
-  sandboxTool: Record<string, unknown>,
-) => apiClient.put(`/sandbox_tools/${sandboxToolId}`, { accessToken, body: { sandbox_tool: sandboxTool } });
+export const updateSandboxTool = async (accessToken: string, sandboxToolId: string, sandboxTool: object) =>
+  apiClient.put(`/sandbox_tools/${sandboxToolId}`, { accessToken, body: { sandbox_tool: sandboxTool } });
 
 export const deleteSandboxTool = async (accessToken: string, sandboxToolId: string) =>
   apiClient.delete(`/sandbox_tools/${sandboxToolId}`, { accessToken });
 
-export const testSandboxToolConnection = async (accessToken: string, litellmParams: Record<string, unknown>) =>
+export const testSandboxToolConnection = async (accessToken: string, litellmParams: object) =>
   apiClient.post(`/sandbox_tools/test_connection`, { accessToken, body: { litellm_params: litellmParams } });
 
 export const listMCPTools = async (
