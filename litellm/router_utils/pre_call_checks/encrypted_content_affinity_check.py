@@ -710,6 +710,14 @@ class EncryptedContentAffinityCheck(CustomLogger):
             model_id[:64],
             model,
         )
-        ResponsesAPIRequestUtils.strip_encrypted_reasoning_from_input(request_input)
-        strip_encrypted_reasoning_from_messages(anthropic_messages)
-        return untried_candidates if excluded_ids or retry_skipped_ids else candidates
+        dispatch: Final = untried_candidates if excluded_ids or retry_skipped_ids else candidates
+        routable_dispatch: Final = await self._tag_routable(model, dispatch, typed_request_kwargs)
+        self.strip_reasoning_the_targets_cannot_decrypt(
+            self.ctx,
+            request_input,
+            anthropic_messages,
+            routable_dispatch,
+            unmarked_origin=model_id,
+            clock=self._clock,
+        )
+        return dispatch
