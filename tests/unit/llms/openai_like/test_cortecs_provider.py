@@ -251,7 +251,8 @@ def test_cortecs_image_generation_request():
     assert response.data[0]["url"] == "https://cdn.cortecs.ai/image.png"
 
 
-def test_cortecs_transcription_request():
+@pytest.mark.parametrize("provider", ("cortecs", "openai"))
+def test_cortecs_transcription_request(provider: str):
     audio_file: Final = Path(__file__).parents[3] / "gettysburg.wav"
     with audio_file.open("rb") as audio:
         with respx.mock() as upstream:
@@ -260,7 +261,9 @@ def test_cortecs_transcription_request():
                 json={"text": "Four score and seven years ago"},
             )
             response: Final = litellm.transcription(
-                model="cortecs/whisper-1",
+                model=f"{provider}/whisper-1",
+                api_base="https://api.cortecs.ai/v1",
+                extra_headers={"X-Cortecs-Cost-Unit": "USD"},
                 file=audio,
                 api_key="cortecs-test-key",
             )
@@ -269,6 +272,7 @@ def test_cortecs_transcription_request():
     assert route.call_count == 1
     assert str(request.url) == "https://api.cortecs.ai/v1/audio/transcriptions"
     assert request.headers["authorization"] == "Bearer cortecs-test-key"
+    assert request.headers["X-Cortecs-Cost-Unit"] == "USD"
     assert response.text == "Four score and seven years ago"
 
 
@@ -294,3 +298,37 @@ def test_cortecs_speech_request():
     assert body["input"] == "Say hello"
     assert body["voice"] == "alloy"
     assert response.response.content == b"fake-audio-bytes"
+
+
+@pytest.mark.parametrize("api_base", [None, "https://cortecs.example/custom/v1"])
+def test_cortecs_rerank_preserves_usage_and_prices_reported_cost(api_base: str | None) -> None:
+    base: Final = api_base or "https://api.cortecs.ai/v1"
+    usage: Final = {
+        "prompt_tokens": 9,
+        "total_tokens": 9,
+        "cost": 0.0007,
+        "cost_details": {"prompt_cost": 0.0007, "routing_fee_cost": 0.0001},
+    }
+    with respx.mock() as upstream:
+        route: Final = upstream.post(base + "/rerank").respond(
+            200,
+            json={"id": "rerank-test", "results": [{"index": 0, "relevance_score": 0.9}], "usage": usage},
+        )
+        response: Final = litellm.rerank(
+            model="cortecs/test-reranker",
+            query="coffee",
+            documents=["Coffee", "Bicycle"],
+            top_n=1,
+            api_key="cortecs-test-key",
+            api_base=api_base,
+            extra_headers={"X-Cortecs-Cost-Unit": "USD"},
+        )
+
+    assert route.calls.last.request.headers["authorization"] == "Bearer cortecs-test-key"
+    assert route.calls.last.request.headers["X-Cortecs-Cost-Unit"] == "USD"
+    assert json.loads(route.calls.last.request.content)["model"] == "test-reranker"
+    assert response.model_dump(by_alias=True)["usage"] == usage
+    assert response.results == [{"index": 0, "relevance_score": 0.9}]
+    assert litellm.completion_cost(
+        response, model="test-reranker", custom_llm_provider="cortecs", call_type="rerank"
+    ) == pytest.approx(usage["cost"])

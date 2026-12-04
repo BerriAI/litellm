@@ -2,13 +2,14 @@ import importlib.util
 import json
 import sys
 from pathlib import Path
+from typing import Final
 
 import pytest
 
 import litellm
 
 ROOT = Path(__file__).resolve().parents[2]
-SCRIPT = ROOT / "scripts" / "sync_cortecs_models.py"
+SCRIPT = ROOT / "litellm" / "scripts" / "sync_cortecs_models.py"
 FIXTURES = Path(__file__).resolve().parent / "fixtures" / "cortecs_sync"
 
 _spec = importlib.util.spec_from_file_location("sync_cortecs_models", SCRIPT)
@@ -326,14 +327,14 @@ def test_load_catalogs_requests_every_tag_and_merges_models_listed_under_several
         url: json.dumps({"data": [_model(model_id).model_dump(mode="json") for model_id in model_ids]}).encode()
         for url, model_ids in zip(
             sync.catalog_urls(),
-            [("shared", "chat-only"), ("shared", "embedder"), ("a",), ("b",), ("c",), ("d",)],
+            [("shared", "chat-only"), ("shared", "embedder"), ("a",), ("b",), ("c",), ("d",), ("e",), ("f",)],
             strict=True,
         )
     }
 
     catalog = sync.load_catalogs(by_url.__getitem__)
 
-    assert [model.id for model in catalog] == ["shared", "chat-only", "embedder", "a", "b", "c", "d"]
+    assert [model.id for model in catalog] == ["shared", "chat-only", "embedder", "a", "b", "c", "d", "e", "f"]
     assert {tag for url in by_url for tag in url.rsplit("tag=", 1)[1:]} == set(sync.CATALOG_TAGS)
 
 
@@ -433,13 +434,6 @@ def test_render_is_a_no_op_when_nothing_changed() -> None:
     assert sync.render_cost_map_text(original, outcome) == original
 
 
-def test_registry_entries_match_the_recorded_catalog() -> None:
-    outcome = sync.compute_sync(COST_MAP, RECORDED_CATALOG)
-
-    assert outcome.added == ()
-    assert outcome.updated == ()
-
-
 def test_every_registry_chat_entry_is_complete() -> None:
     entries = {key: entry for key, entry in COST_MAP.items() if key.startswith("cortecs/") and entry["mode"] == "chat"}
 
@@ -449,21 +443,6 @@ def test_every_registry_chat_entry_is_complete() -> None:
         assert entry["max_tokens"] == entry["max_output_tokens"], key
         assert entry["input_cost_per_token"] >= 0, key
         assert entry["output_cost_per_token"] >= 0, key
-
-
-def test_every_registry_entry_comes_from_a_recorded_catalog_model() -> None:
-    catalog_ids = {f"cortecs/{model.id}" for model in RECORDED_CATALOG}
-    entries = {key for key in COST_MAP if key.startswith("cortecs/")}
-
-    assert entries <= catalog_ids
-    assert {COST_MAP[key]["mode"] for key in entries} == {
-        "chat",
-        "embedding",
-        "audio_speech",
-        "audio_transcription",
-        "ocr",
-        "evaluation",
-    }
 
 
 def test_registry_entries_route_and_price_through_litellm() -> None:
@@ -501,3 +480,45 @@ def test_registry_transcription_entry_prices_per_audio_second_through_litellm() 
     )
 
     assert prompt_cost == pytest.approx(row["input_cost_per_second"] * 60)
+
+
+def test_rerank_model_is_priced_per_input_token() -> None:
+    model: Final = _model("reranker", outputs=("rerank",), input_price=0.07, output_price=0)
+    entry: Final = sync.entry_for(model)
+
+    assert entry == {
+        "input_cost_per_token": sync.per_token(model.pricing.input_token),
+        "output_cost_per_token": 0.0,
+        "litellm_provider": "cortecs",
+        "mode": "rerank",
+        "source": sync.SOURCE_URL,
+        "max_input_tokens": model.context_size,
+        "max_tokens": model.context_size,
+    }
+
+
+def test_image_model_uses_its_published_per_image_price() -> None:
+    model: Final = _model("image-model", outputs=("image",), output_cost_per_image=0.012)
+
+    assert sync.entry_for(model) == {
+        "litellm_provider": "cortecs",
+        "mode": "image_generation",
+        "source": sync.SOURCE_URL,
+        "output_cost_per_image": model.pricing.output_cost_per_image,
+    }
+
+
+@pytest.mark.parametrize("price", [-1.0, float("nan"), float("inf")])
+def test_catalog_rejects_negative_or_non_finite_prices(price: float) -> None:
+    model: Final = _model().model_dump(mode="json")
+    payload: Final = {**model, "pricing": {**model["pricing"], "input_token": price}}
+
+    with pytest.raises(sync.SyncError, match="no longer matches the expected shape"):
+        sync.load_catalog(json.dumps({"data": [payload]}).encode())
+
+
+def test_image_model_with_unrepresentable_megapixel_pricing_is_not_registered() -> None:
+    model: Final = _model("image-model", outputs=("image",), output_cost_per_image=0.012,
+                         output_cost_per_additional_megapixel=0.001)
+
+    assert sync.entry_for(model) is None

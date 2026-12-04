@@ -1067,24 +1067,24 @@
       "endpoints": {
         "chat_completions": true,
         "responses": true,
-        "text_completion": false,
+        "text_completion": true,
         "embeddings": true,
         "image_generations": true,
         "image_edits": false,
         "audio_transcriptions": true,
         "audio_speech": true,
-        "rerank": false,
-        "ocr": false,
+        "rerank": true,
+        "ocr": true,
         "search": false,
         "moderations": false,
         "realtime": false,
         "video_generations": false,
         "batches": false,
         "messages": true,
-        "interactions": false,
+        "interactions": true,
         "systemone": true,
-        "a2a": false,
-        "generateContent": false
+        "a2a": true,
+        "generateContent": true
       }
     },
     "hostinger_router": {

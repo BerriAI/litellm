@@ -38,7 +38,8 @@ jobs:
       - name: Run the sync
         if: steps.existing.outputs.open_pr == ''
         run: |
-          uv run --frozen python scripts/sync_cortecs_models.py --write --pr-body-file "$RUNNER_TEMP/pr_body.md"
+          uv run --frozen python litellm/scripts/sync_cortecs_models.py --write --pr-body-file "$RUNNER_TEMP/pr_body.md"
+          uv run --no-sync python litellm/scripts/generate_provider_endpoints_support.py
       - name: Create a pull request when the registry changed
         if: steps.existing.outputs.open_pr == ''
         run: |
@@ -51,7 +52,8 @@ jobs:
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git checkout -b "$branch"
           git add model_prices_and_context_window.json \
-            litellm/model_prices_and_context_window_backup.json
+            litellm/model_prices_and_context_window_backup.json \
+            provider_endpoints_support.json litellm/provider_endpoints_support_backup.json
           git commit -m "feat(models): sync cortecs model registry $(date +'%Y-%m-%d')"
           gh auth setup-git
           git push origin "$branch"

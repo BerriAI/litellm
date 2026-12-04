@@ -11054,12 +11054,15 @@ class ProviderConfigManager:
             return litellm.AzureAIRerankConfig()
         elif litellm.LlmProviders.INFINITY == provider:
             return litellm.InfinityRerankConfig()
-        elif provider in (litellm.LlmProviders.JINA_AI, litellm.LlmProviders.SCALEWAY):
-            return (
-                litellm.ScalewayRerankConfig()
-                if provider == litellm.LlmProviders.SCALEWAY
-                else litellm.JinaAIRerankConfig()
-            )
+        elif provider in (litellm.LlmProviders.JINA_AI, litellm.LlmProviders.SCALEWAY, litellm.LlmProviders.CORTECS):
+            from litellm.llms.cortecs.rerank.transformation import CortecsRerankConfig
+
+            configs: Final = {
+                litellm.LlmProviders.JINA_AI: litellm.JinaAIRerankConfig,
+                litellm.LlmProviders.SCALEWAY: litellm.ScalewayRerankConfig,
+                litellm.LlmProviders.CORTECS: CortecsRerankConfig,
+            }
+            return configs[provider]()
         elif litellm.LlmProviders.HOSTED_VLLM == provider:
             return litellm.HostedVLLMRerankConfig()
         elif litellm.LlmProviders.HUGGINGFACE == provider:

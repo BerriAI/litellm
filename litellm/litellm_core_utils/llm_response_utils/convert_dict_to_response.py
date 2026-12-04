@@ -1101,11 +1101,7 @@ def convert_to_model_response_object(
             model_response_object.data = response_object["data"]
 
             if "usage" in response_object and response_object["usage"] is not None:
-                embedding_usage: Final = model_response_object.usage or Usage()
-                embedding_usage.completion_tokens = response_object["usage"].get("completion_tokens", 0)
-                embedding_usage.prompt_tokens = response_object["usage"].get("prompt_tokens", 0)
-                embedding_usage.total_tokens = response_object["usage"].get("total_tokens", 0)
-                model_response_object.usage = embedding_usage
+                model_response_object.usage = Usage.model_validate(response_object["usage"])
 
             if start_time is not None and end_time is not None:
                 model_response_object._response_ms = (

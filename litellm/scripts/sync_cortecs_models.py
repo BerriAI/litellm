@@ -14,7 +14,8 @@ Policy highlights:
   being guessed at.
 - The catalog hides every non-default tag, so the sync requests each of ``CATALOG_TAGS`` and merges the results.
 - The entry type follows the model's output: text is chat, embeddings is embedding, speech is audio_speech,
-  transcription is audio_transcription, an OCR price makes it ocr and decision is evaluation (the mode the
+  transcription is audio_transcription, rerank is rerank, fixed-price images are image_generation, an OCR
+  price makes it ocr and decision is evaluation (the mode the
   Decisions routes price from). A model with any other output, or without the price its type bills by, is
   reported and skipped instead of being registered with a wrong or zero price.
 - A cortecs entry the catalog no longer lists is reported, never deleted: delisting is a human call.
@@ -35,14 +36,14 @@ from types import MappingProxyType
 from typing import Final, Literal
 
 import httpx
-from pydantic import BaseModel, ConfigDict, TypeAdapter, ValidationError
+from pydantic import BaseModel, ConfigDict, NonNegativeFloat, TypeAdapter, ValidationError
 from typing_extensions import assert_never
 
 MODELS_URL: Final = "https://api.cortecs.ai/v1/models?currency=USD"
 SOURCE_URL: Final = "https://api.cortecs.ai/v1/models"
 PROVIDER: Final = "cortecs"
 PREFIX: Final = "cortecs/"
-CATALOG_TAGS: Final = ("Instruct", "Embedding", "Speech", "Transcription", "OCR", "Decision")
+CATALOG_TAGS: Final = ("Instruct", "Embedding", "Speech", "Transcription", "OCR", "Decision", "Rerank", "Image-Gen")
 COST_MAP_RELPATHS: Final = (
     "model_prices_and_context_window.json",
     "litellm/model_prices_and_context_window_backup.json",
@@ -82,6 +83,8 @@ _OWNED_FIELDS: Final[frozenset[str]] = frozenset(
         "mode",
         "ocr_cost_per_page",
         "output_cost_per_token",
+        "output_cost_per_image",
+        "supported_endpoints",
         "source",
         "supports_prompt_caching",
         *chain.from_iterable(_ALL_FLAGS.values()),
@@ -94,19 +97,19 @@ class SyncError(RuntimeError):
 
 
 class CatalogPricing(BaseModel):
-    model_config = ConfigDict(frozen=True)
+    model_config = ConfigDict(frozen=True, allow_inf_nan=False)
 
     currency: str
-    input_token: float
-    output_token: float
-    cache_read_cost: float | None = None
-    cache_write_cost: float | None = None
-    audio_cost: float | None = None
-    speech_cost: float | None = None
-    ocr_cost: float | None = None
-    ocr_annotated_cost: float | None = None
-    output_cost_per_image: float | None = None
-    output_cost_per_additional_megapixel: float | None = None
+    input_token: NonNegativeFloat
+    output_token: NonNegativeFloat
+    cache_read_cost: NonNegativeFloat | None = None
+    cache_write_cost: NonNegativeFloat | None = None
+    audio_cost: NonNegativeFloat | None = None
+    speech_cost: NonNegativeFloat | None = None
+    ocr_cost: NonNegativeFloat | None = None
+    ocr_annotated_cost: NonNegativeFloat | None = None
+    output_cost_per_image: NonNegativeFloat | None = None
+    output_cost_per_additional_megapixel: NonNegativeFloat | None = None
 
 
 class CatalogModel(BaseModel):
@@ -144,12 +147,14 @@ class _Splice:
     text: str
 
 
-Kind = Literal["chat", "embedding", "speech", "transcription", "ocr", "decision"]
+Kind = Literal["chat", "embedding", "speech", "transcription", "ocr", "decision", "rerank", "image"]
 
 _CONSUMED_PRICING: Final[Mapping[Kind, frozenset[str]]] = MappingProxyType(
     {
         "chat": frozenset({"input_token", "output_token", "cache_read_cost", "cache_write_cost", "audio_cost"}),
         "embedding": frozenset({"input_token", "output_token"}),
+        "rerank": frozenset({"input_token", "output_token"}),
+        "image": frozenset({"output_cost_per_image"}),
         "speech": frozenset({"speech_cost"}),
         "transcription": frozenset({"audio_cost"}),
         "ocr": frozenset({"ocr_cost", "ocr_annotated_cost"}),
@@ -174,6 +179,10 @@ def kind_of(model: CatalogModel) -> Kind | None:
             return "chat"
         case ("embeddings",):
             return "embedding"
+        case ("rerank",):
+            return "rerank"
+        case ("image",):
+            return "image"
         case ("audio", "speech"):
             return "speech"
         case ("text", "transcription"):
@@ -262,10 +271,15 @@ def _fields_for(model: CatalogModel, kind: Kind) -> Mapping[str, object] | None:
     match kind:
         case "chat":
             return _chat_fields(model)
-        case "embedding":
-            return {**_base_fields("embedding"), **_token_fields(model)}
+        case "embedding" | "rerank":
+            return {**_base_fields(kind), **_token_fields(model)}
         case "decision":
-            return {**_base_fields("evaluation"), **_token_fields(model)}
+            return {**_base_fields("evaluation"), **_token_fields(model), "supported_endpoints": ["/v1/systemone"]}
+        case "image":
+            price: Final = model.pricing.output_cost_per_image
+            if price is None or model.pricing.output_cost_per_additional_megapixel is not None:
+                return None
+            return {**_base_fields("image_generation"), "output_cost_per_image": price}
         case "speech":
             return _speech_fields(model)
         case "transcription":
@@ -351,8 +365,8 @@ def _warnings(catalog: Sequence[CatalogModel], stale: tuple[str, ...]) -> tuple[
         ),
         *(
             (
-                f"no registry entry is written for {list(skipped)}; each has an output type this sync does not "
-                "register or lacks the price its type is billed by",
+                f"no registry entry is written for {list(skipped)}; each has an output type or pricing structure this "
+                "sync cannot represent, or lacks the price its type is billed by",
             )
             if skipped
             else ()
@@ -448,7 +462,7 @@ def _section(title: str, lines: Sequence[str]) -> str:
 def render_pr_body(outcome: SyncOutcome) -> str:
     return (
         "Automated daily sync of the cortecs entries in model_prices_and_context_window.json against "
-        f"`GET {MODELS_URL}` for the tags {', '.join(CATALOG_TAGS)} by scripts/sync_cortecs_models.py.\n"
+        f"`GET {MODELS_URL}` for the tags {', '.join(CATALOG_TAGS)} by litellm/scripts/sync_cortecs_models.py.\n"
         "\n"
         f"{_section('Added', outcome.added)}"
         "\n"
@@ -502,7 +516,7 @@ def main(argv: Sequence[str]) -> int:
     parser.add_argument("--write", action="store_true", help="apply the sync to the cost map files (default: dry run)")
     parser.add_argument("--models-json", type=Path, help="recorded catalog response to use instead of the live API")
     parser.add_argument("--pr-body-file", type=Path, help="write the generated PR body to this path")
-    parser.add_argument("--repo-root", type=Path, default=Path(__file__).resolve().parent.parent)
+    parser.add_argument("--repo-root", type=Path, default=Path(__file__).resolve().parents[2])
     args: Final = parser.parse_args(argv)
 
     catalog: Final = (
