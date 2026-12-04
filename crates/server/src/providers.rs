@@ -26,11 +26,12 @@ use litellm_infra_cloud_auth::token_http::TokenEgress;
 use litellm_infra_http::{Egress, TrustRoots};
 use litellm_infra_postgres::credentials::PgCredentialRepo;
 use litellm_infra_postgres::spec_attestations::PgSpecAttestationRepo;
-use litellm_infra_providers_agents::a2a::A2aDeps;
+use litellm_infra_providers_agents::AgentDeps;
+use litellm_infra_providers_agents::platforms::DATABRICKS_AGENT_ID;
 use litellm_infra_providers_anthropic::{AnthropicDeps, BetaPolicy, SkillsDeps};
 use litellm_infra_providers_aws::{
-    BedrockAdapter, BedrockDeps, POLLY_ID, PROVIDER_ID as BEDROCK_ID, SAGEMAKER_CHAT_ID,
-    SAGEMAKER_NOVA_ID, TEXTRACT_ID,
+    AGENTCORE_ID, BedrockAdapter, BedrockDeps, POLLY_ID, PROVIDER_ID as BEDROCK_ID,
+    SAGEMAKER_CHAT_ID, SAGEMAKER_NOVA_ID, TEXTRACT_ID,
 };
 use litellm_infra_providers_azure_ai::PROVIDER_ID as AZURE_AI_ID;
 use litellm_infra_providers_compat::adapter::{CompatDeps, UnregisteredQuirk};
@@ -144,12 +145,13 @@ fn rest_deps(deps: &CompatDeps, ollama: &OllamaDeps) -> RestDeps {
     }
 }
 
-fn agents_deps(deps: &CompatDeps, ollama: &OllamaDeps) -> A2aDeps {
-    A2aDeps {
+fn agents_deps(deps: &CompatDeps, ollama: &OllamaDeps) -> AgentDeps {
+    AgentDeps {
         http: deps.http.clone(),
         global_policy: deps.global_policy.clone(),
         clock: Arc::clone(&deps.clock),
         ids: Arc::clone(&ollama.ids),
+        prices: Arc::clone(&deps.prices),
     }
 }
 
@@ -408,6 +410,7 @@ impl TokenSource for AwsSource {
         Box::pin(async move {
             let aws_providers = [
                 BEDROCK_ID,
+                AGENTCORE_ID,
                 SAGEMAKER_ID,
                 SAGEMAKER_CHAT_ID,
                 SAGEMAKER_NOVA_ID,
@@ -721,7 +724,7 @@ impl TokenSource for IbmIamSource {
     }
 }
 
-/// Databricks: the access token of the credential's service principal. The token is minted for the
+/// Databricks and Databricks agents: the access token of the credential's service principal. The token is minted for the
 /// credential's workspace, so it is only sent to a deployment whose base URL is that workspace.
 struct DatabricksSource {
     store: Arc<StoredCredentials>,
@@ -773,7 +776,7 @@ impl TokenSource for DatabricksSource {
         d: &'a DeploymentRow,
     ) -> BoxFuture<'a, Result<ResolvedCredentials, TokenSourceError>> {
         Box::pin(async move {
-            if d.provider != DATABRICKS_ID {
+            if d.provider != DATABRICKS_ID && d.provider != DATABRICKS_AGENT_ID {
                 return Err(refused(row));
             }
             let CredentialPayload::DatabricksOauth(principal) =

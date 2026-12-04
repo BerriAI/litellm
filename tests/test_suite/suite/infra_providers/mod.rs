@@ -1,4 +1,5 @@
 mod a2a;
+mod agent_platforms;
 mod anthropic;
 mod appended_specs;
 mod assemblyai;

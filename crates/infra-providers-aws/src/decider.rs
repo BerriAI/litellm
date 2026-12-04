@@ -53,9 +53,9 @@ pub const PROVIDER_ID: &str = "strands_decider";
 pub const PARAM_RUNTIME_ARN: &str = "runtime_arn";
 /// Deployment parameter: the runtime session id; without it the id is derived from the ARN.
 pub const PARAM_SESSION_ID: &str = "agentcore_runtime_session_id";
-const SERVICE: &str = "bedrock-agentcore";
+pub(crate) const SERVICE: &str = "bedrock-agentcore";
 const JSON: &str = "application/json";
-const SESSION_HEADER: &str = "x-amzn-bedrock-agentcore-runtime-session-id";
+pub(crate) const SESSION_HEADER: &str = "x-amzn-bedrock-agentcore-runtime-session-id";
 const SESSION_PREFIX: &str = "litellm-decider-";
 /// AgentCore requires a runtime session id of at least 33 characters.
 const MIN_SESSION_ID_BYTES: usize = 33;
@@ -116,8 +116,16 @@ pub(crate) fn runtime_arn_region(model: &str) -> Option<&str> {
     RuntimeArn::parse(model).map(|arn| arn.region)
 }
 
-fn misconfigured(deployment: &DeploymentView<'_>, reason: &'static str) -> UpstreamError {
-    tracing::error!(deployment = %deployment.row.id, reason, "strands_decider_deployment_invalid");
+pub(crate) fn misconfigured(
+    deployment: &DeploymentView<'_>,
+    reason: &'static str,
+) -> UpstreamError {
+    tracing::error!(
+        deployment = %deployment.row.id,
+        provider = %deployment.row.provider,
+        reason,
+        "agentcore_runtime_deployment_invalid"
+    );
     refused(UpstreamErrorClass::Server)
 }
 
@@ -129,6 +137,14 @@ fn runtime_of<'a>(d: &DeploymentView<'a>) -> Result<RuntimeArn<'a>, UpstreamErro
         .provider_params
         .get(PARAM_RUNTIME_ARN)
         .ok_or_else(|| misconfigured(d, "runtime_arn_missing"))?;
+    runtime_checked(d, raw)
+}
+
+/// The runtime `raw` names, checked against the deployment as [`runtime_of`] says.
+pub(crate) fn runtime_checked<'a>(
+    d: &DeploymentView<'_>,
+    raw: &'a str,
+) -> Result<RuntimeArn<'a>, UpstreamError> {
     let arn = RuntimeArn::parse(raw).ok_or_else(|| misconfigured(d, "runtime_arn_invalid"))?;
     if d.provider_params
         .get(PARAM_REGION)
@@ -156,9 +172,13 @@ fn runtime_of<'a>(d: &DeploymentView<'a>) -> Result<RuntimeArn<'a>, UpstreamErro
 /// callers of one deployment never share runtime session state; a fixed session exists only when
 /// the operator pins one with `agentcore_runtime_session_id` (opt-in, restricted to header safe
 /// characters and AgentCore's length rule).
-fn session_id(d: &DeploymentView<'_>, fresh: Ulid) -> Result<String, UpstreamError> {
+pub(crate) fn session_id(
+    d: &DeploymentView<'_>,
+    prefix: &str,
+    fresh: Ulid,
+) -> Result<String, UpstreamError> {
     let Some(configured) = d.provider_params.get(PARAM_SESSION_ID) else {
-        return Ok(format!("{SESSION_PREFIX}{fresh}"));
+        return Ok(format!("{prefix}{fresh}"));
     };
     let valid = (MIN_SESSION_ID_BYTES..=MAX_SESSION_ID_BYTES).contains(&configured.len())
         && configured
@@ -245,7 +265,7 @@ impl DeciderAdapter {
         let attempt = Attempt::of(&call).on(Host::AgentCore);
         let d: &DeploymentView<'_> = call.deployment;
         let arn = runtime_of(d)?;
-        let session = session_id(d, self.aws.deps.ids.ulid())?;
+        let session = session_id(d, SESSION_PREFIX, self.aws.deps.ids.ulid())?;
         let model = upstream_model_of(d.row, d.captured_model);
         let request = call.request.request;
         let body = request_body(DecisionsWire::SystemOne, &model, &request)?;
