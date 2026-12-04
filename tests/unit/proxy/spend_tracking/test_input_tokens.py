@@ -332,6 +332,28 @@ async def test_a_responses_image_is_counted_and_bounded_at_the_same_count_whatev
     assert small_bound == large_bound
 
 
+@pytest.mark.parametrize("part_type", [["input_image"], {"name": "input_image"}])
+@pytest.mark.parametrize("model", [CL100K_MODEL, "claude-sonnet-5-5"])
+@pytest.mark.asyncio
+async def test_a_responses_part_whose_type_is_not_a_string_still_gets_a_count_and_a_bound(
+    part_type: object, model: str
+) -> None:
+    part: Final = {"type": part_type, "text": "Describe it."}
+    body: Final = {
+        "input": [
+            {"role": "user", "content": [part]},
+            {"type": "function_call_output", "call_id": "call_1", "output": [part]},
+            {"type": "computer_call_output", "call_id": "call_2", "output": part},
+        ]
+    }
+
+    counted: Final = await count_input_tokens(request_body=body, raw_body=None, models=(model,))
+    bound: Final = await count_input_token_bounds(body, (model,))
+
+    assert isinstance(counted[model], int)
+    assert isinstance(bound[model], int)
+
+
 def _pdf_upload_bodies(with_pdf: bool) -> tuple[dict[str, object], dict[str, object]]:
     pdf: Final = f"data:application/pdf;base64,{_one_page_pdf_base64()}"
     responses_file: Final = ({"type": "input_file", "filename": "report.pdf", "file_data": pdf},) if with_pdf else ()

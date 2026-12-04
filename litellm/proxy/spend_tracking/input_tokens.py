@@ -560,7 +560,8 @@ def _is_media(part: Mapping[str, object]) -> bool:
 
 
 def _is_input_image(part: Mapping[str, object]) -> bool:
-    return part.get("type") in _RESPONSES_IMAGE_TYPES
+    part_type: Final = part.get("type")
+    return isinstance(part_type, str) and part_type in _RESPONSES_IMAGE_TYPES
 
 
 def _is_inline_pdf_input_file(part: Mapping[str, object]) -> bool:
