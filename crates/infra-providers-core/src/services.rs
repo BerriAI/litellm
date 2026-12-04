@@ -2,6 +2,7 @@
 //! registry of compiled-in implementations and the ports a spec's declared services fill. The
 //! images and audio services of a spec without `native` speak the OpenAI wire.
 
+use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -15,6 +16,7 @@ use litellm_domain::money::Quantity;
 use litellm_domain::router::{Timeouts, UpstreamErrorClass};
 use litellm_domain::usage::{ServiceUnit, Usage, UsageSource};
 use litellm_infra_http::HttpDocumentFetcher;
+use litellm_ports::config::DeploymentRow;
 use litellm_ports::decisions::{
     DecisionsCall, DecisionsCaps, DecisionsProvider, ExtractionCall, ExtractionProvider,
     ImageLimits,
@@ -22,10 +24,10 @@ use litellm_ports::decisions::{
 use litellm_ports::media::{DocumentFetcher, FetchScope, image_unit, pixels_of};
 use litellm_ports::provider::{
     AudioProvider, BatchesProvider, Call, CallResult, CancelAck, Created, DeleteOutcome,
-    DeploymentView, FilesProvider, ImageStreamEvent, ImagesProvider, JobPoll, ModerationsProvider,
-    OcrProvider, Outcome, ProviderFuture, ProviderJobRef, ProviderResourceRef, RerankProvider,
-    ResolvedCredentials, StreamItem, UnaryResult, Upload, UploadPart, UpstreamError, VideoProvider,
-    VideoRequest,
+    DeploymentView, FilesProvider, ImageStreamEvent, ImagesProvider, JobPoll, ModelFlags,
+    ModerationsProvider, OcrProvider, Outcome, ProviderFuture, ProviderJobRef, ProviderResourceRef,
+    RerankProvider, ResolvedCredentials, StreamItem, UnaryResult, Upload, UploadPart,
+    UpstreamError, VideoProvider, VideoRequest,
 };
 use litellm_ports::search::SearchProvider;
 use litellm_protocol::decisions::ExtractionResponse;
@@ -1191,10 +1193,15 @@ impl CompatAdapter {
     /// created from the stored audio's id and polled, and the stored audio and the job are deleted
     /// afterwards whatever the outcome, a cancelled call included. Once the upload went, every
     /// failure is a sent one.
+    ///
+    /// The upload, once sent, is not interrupted (user ruling 2026-12-04): it runs in a task of
+    /// its own to its answer within the attempt's limit, whatever the caller does. When the call
+    /// was cancelled or went away by then, that task deletes the stored audio and the call ends as
+    /// cancelled, so no stored audio is left at the upstream.
     async fn staged_transcription(
         &self,
         env: &Env<'_>,
-        native: &dyn ServiceImpl,
+        native: &'static dyn ServiceImpl,
         fields: &audio::TranscriptionRequest,
         files: Vec<UploadPart>,
     ) -> Result<Outcome<audio::TranscriptionResponse, audio::TranscriptEvent>, UpstreamError> {
@@ -1206,17 +1213,33 @@ impl CompatAdapter {
             serde_json::to_value(fields).map_err(|_| refusal(UpstreamErrorClass::Server))?;
         let wire_fields = native.form_fields(canonical.clone())?;
         let stored_at = job_url(env.d.base_url, &location)?;
-        let body = self.upload(env, &serde_json::Map::new(), files, &AUDIO_FIELDS)?;
-        let stored = self
-            .resource_bytes(
-                env,
-                service,
-                Method::POST,
-                ResourcePath::Vendor(&stored_at),
-                body,
-            )
-            .await?;
-        let file = native.uploaded(stored)?;
+        let uninterrupted = Env {
+            cancel: CancellationToken::new(),
+            ..*env
+        };
+        let body = self.upload(
+            &uninterrupted,
+            &serde_json::Map::new(),
+            files,
+            &AUDIO_FIELDS,
+        )?;
+        let target = ResourceRequest {
+            method: Method::POST,
+            path: ResourcePath::Vendor(&stored_at),
+            query: &[],
+            accept: JSON,
+            streaming: false,
+        };
+        let out =
+            self.resource_outbound(env.d, env.credentials, env.route, service, &target, body)?;
+        let owner = StagedOwner::of(self, env, service, native);
+        let (handoff, delivered) = tokio::sync::oneshot::channel();
+        tokio::spawn(staged_upload(owner, out, env.cancel.clone(), handoff));
+        let file = match delivered.await {
+            Ok(Ok(uploaded)) => uploaded.adopt(),
+            Ok(Err(error)) => return Err(error),
+            Err(_) => return Err(sent_failure(UpstreamErrorClass::Server)),
+        };
         let mut staged = StagedCleanup {
             adapter: self,
             env,
@@ -1268,48 +1291,217 @@ struct StagedCleanup<'a, 'e> {
     armed: bool,
 }
 
-impl StagedCleanup<'_, '_> {
-    /// The deletes the native names, in its order. A delete that cannot be built is logged and
-    /// skipped.
-    fn deletes(&self) -> Vec<StagedDelete> {
-        let mut deletes = Vec::new();
-        for location in self
-            .native
-            .staged_cleanup(self.file, self.submitted.as_ref())
-        {
-            let built = job_url(self.env.d.base_url, &location).and_then(|url| {
-                let target = ResourceRequest {
-                    method: Method::DELETE,
-                    path: ResourcePath::Vendor(&url),
-                    query: &[],
-                    accept: JSON,
-                    streaming: false,
-                };
-                self.adapter
-                    .resource_outbound(
-                        self.env.d,
-                        self.env.credentials,
-                        self.env.route,
-                        self.service,
-                        &target,
-                        ServiceBody::Empty,
-                    )
-                    .map(|out| StagedDelete {
-                        path: url.path().to_owned(),
-                        out,
-                    })
-            });
-            match built {
-                Ok(delete) => deletes.push(delete),
-                Err(error) => tracing::warn!(
-                    spec = %self.adapter.spec().spec().id,
-                    file = %self.file,
-                    class = ?error.class,
-                    "compat_staged_cleanup_failed"
-                ),
-            }
+/// The deletes `native` names for `file` (and the job `submitted`, if any), in its order. A
+/// delete that cannot be built is logged and skipped.
+fn staged_deletes(
+    adapter: &CompatAdapter,
+    env: &Env<'_>,
+    service: SpecService,
+    native: &dyn ServiceImpl,
+    file: &str,
+    submitted: Option<&Bytes>,
+) -> Vec<StagedDelete> {
+    let mut deletes = Vec::new();
+    for location in native.staged_cleanup(file, submitted) {
+        let built = job_url(env.d.base_url, &location).and_then(|url| {
+            let target = ResourceRequest {
+                method: Method::DELETE,
+                path: ResourcePath::Vendor(&url),
+                query: &[],
+                accept: JSON,
+                streaming: false,
+            };
+            adapter
+                .resource_outbound(
+                    env.d,
+                    env.credentials,
+                    env.route,
+                    service,
+                    &target,
+                    ServiceBody::Empty,
+                )
+                .map(|out| StagedDelete {
+                    path: url.path().to_owned(),
+                    out,
+                })
+        });
+        match built {
+            Ok(delete) => deletes.push(delete),
+            Err(error) => tracing::warn!(
+                spec = %adapter.spec().spec().id,
+                file = %file,
+                class = ?error.class,
+                "compat_staged_cleanup_failed"
+            ),
         }
-        deletes
+    }
+    deletes
+}
+
+/// The parts of a staged transcription's call its upload task owns: the upload outlives a caller
+/// that went away, so what deletes the stored audio cannot borrow from the call.
+struct StagedOwner {
+    adapter: CompatAdapter,
+    row: DeploymentRow,
+    captured_model: Option<String>,
+    base_url: Url,
+    provider_params: BTreeMap<String, String>,
+    flags: Option<ModelFlags>,
+    credentials: ResolvedCredentials,
+    session: Option<String>,
+    attempt_index: u16,
+    timeouts: Timeouts,
+    budget: Instant,
+    service: SpecService,
+    native: &'static dyn ServiceImpl,
+}
+
+impl StagedOwner {
+    fn of(
+        adapter: &CompatAdapter,
+        env: &Env<'_>,
+        service: SpecService,
+        native: &'static dyn ServiceImpl,
+    ) -> StagedOwner {
+        StagedOwner {
+            adapter: adapter.clone(),
+            row: env.d.row.clone(),
+            captured_model: env.d.captured_model.map(str::to_owned),
+            base_url: env.d.base_url.clone(),
+            provider_params: env.d.provider_params.clone(),
+            flags: env.d.flags,
+            credentials: env.credentials.clone(),
+            session: env.route.session.map(str::to_owned),
+            attempt_index: env.route.attempt_index,
+            timeouts: env.timeouts,
+            budget: env.budget,
+            service,
+            native,
+        }
+    }
+
+    /// Deletes the stored audio `file` within `CLEANUP_WINDOW`; nothing else was created.
+    async fn delete(self, file: String) {
+        let d = DeploymentView {
+            row: &self.row,
+            captured_model: self.captured_model.as_deref(),
+            base_url: &self.base_url,
+            provider_params: &self.provider_params,
+            flags: self.flags,
+        };
+        let env = Env {
+            d: &d,
+            credentials: &self.credentials,
+            timeouts: self.timeouts,
+            budget: self.budget,
+            route: PodRoute {
+                session: self.session.as_deref(),
+                attempt_index: self.attempt_index,
+            },
+            cancel: CancellationToken::new(),
+        };
+        let deletes = staged_deletes(&self.adapter, &env, self.service, self.native, &file, None);
+        let spec = self.adapter.spec().spec().id.clone();
+        send_staged_deletes(spec, file, deletes, self.timeouts).await;
+    }
+}
+
+/// The stored audio's id handed from the upload task to the call. Dropped undelivered (the call
+/// went away between the send and the receive), it deletes the stored audio from a detached task.
+struct UploadedFile {
+    file: String,
+    owner: Option<StagedOwner>,
+}
+
+impl UploadedFile {
+    /// The id, now the call's own to clean up.
+    fn adopt(mut self) -> String {
+        self.owner = None;
+        std::mem::take(&mut self.file)
+    }
+}
+
+impl Drop for UploadedFile {
+    fn drop(&mut self) {
+        let Some(owner) = self.owner.take() else {
+            return;
+        };
+        let file = std::mem::take(&mut self.file);
+        match tokio::runtime::Handle::try_current() {
+            Ok(runtime) => {
+                runtime.spawn(owner.delete(file));
+            }
+            Err(_) => tracing::error!(
+                spec = %owner.adapter.spec().spec().id,
+                file = %file,
+                "compat_staged_cleanup_not_spawned"
+            ),
+        }
+    }
+}
+
+/// Sends the upload and reads the stored audio's id within the attempt's limit, never cut short
+/// by the caller. A call cancelled or gone by then gets its stored audio deleted here and ends as
+/// cancelled; otherwise the id is handed over.
+async fn staged_upload(
+    owner: StagedOwner,
+    out: Outbound,
+    cancel: CancellationToken,
+    handoff: tokio::sync::oneshot::Sender<Result<UploadedFile, UpstreamError>>,
+) {
+    let stored = owner
+        .adapter
+        .exchange(out, None, &owner.timeouts, owner.budget)
+        .await
+        .and_then(|stored| owner.native.uploaded(stored));
+    let file = match stored {
+        Ok(file) => file,
+        Err(error) => {
+            if handoff.send(Err(error)).is_err() {
+                tracing::debug!(
+                    spec = %owner.adapter.spec().spec().id,
+                    "compat_staged_upload_failed_after_the_call_went_away"
+                );
+            }
+            return;
+        }
+    };
+    if cancel.is_cancelled() || handoff.is_closed() {
+        tracing::info!(
+            spec = %owner.adapter.spec().spec().id,
+            file = %file,
+            "compat_staged_upload_cancelled"
+        );
+        owner.delete(file).await;
+        if handoff
+            .send(Err(sent_failure(UpstreamErrorClass::Connection)))
+            .is_err()
+        {
+            tracing::debug!("compat_staged_upload_cancelled_after_the_call_went_away");
+        }
+        return;
+    }
+    let uploaded = UploadedFile {
+        file,
+        owner: Some(owner),
+    };
+    if let Err(Ok(mut undelivered)) = handoff.send(Ok(uploaded))
+        && let Some(owner) = undelivered.owner.take()
+    {
+        owner.delete(std::mem::take(&mut undelivered.file)).await;
+    }
+}
+
+impl StagedCleanup<'_, '_> {
+    fn deletes(&self) -> Vec<StagedDelete> {
+        staged_deletes(
+            self.adapter,
+            self.env,
+            self.service,
+            self.native,
+            self.file,
+            self.submitted.as_ref(),
+        )
     }
 
     fn sender(&self, deletes: Vec<StagedDelete>) -> impl Future<Output = ()> + Send + use<> {
