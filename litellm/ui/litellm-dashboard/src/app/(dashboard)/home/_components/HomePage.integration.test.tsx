@@ -177,6 +177,41 @@ describe("HomePage", () => {
     expect(await recap.findByText("No usage recorded for this year yet.")).toBeVisible();
   });
 
+  it("opens Wrapped from Home and shows an unavailable message if the summary request fails", async () => {
+    const user = userEvent.setup();
+    const wrapped = vi.fn(() => Response.json({ detail: "Unavailable" }, { status: 503 }));
+    vi.stubGlobal("fetch", (input: RequestInfo | URL) => {
+      switch (new URL(requestUrl(input), window.location.origin).pathname) {
+        case "/management/v1/users/me":
+          return Promise.resolve(Response.json({ user_id: "wrapped-admin", user_role: "proxy_admin" }));
+        case "/health/readiness/details":
+          return Promise.resolve(Response.json({ db: "connected", litellm_version: "1.104.0" }));
+        case "/get/latest_release_info":
+          return Promise.resolve(Response.json(null));
+        case "/wrapped/summary":
+          return Promise.resolve(wrapped());
+        default:
+          return fakeFetch(input);
+      }
+    });
+    render(
+      <QueryClientProvider client={new QueryClient({ defaultOptions: { queries: { retry: false } } })}>
+        <WrappedProvider accessToken={auth.accessToken}>
+          <HomePage />
+        </WrappedProvider>
+      </QueryClientProvider>,
+    );
+
+    const announcement = await screen.findByRole("region", { name: "LiteLLM Wrapped" });
+    expect(wrapped).not.toHaveBeenCalled();
+    await user.click(within(announcement).getByRole("button", { name: "Open Wrapped" }));
+    const dialog = await screen.findByRole("dialog", { name: /your gateway’s \d+, wrapped/i });
+    expect(await within(dialog).findByText("Recap unavailable")).toBeInTheDocument();
+    expect(wrapped).toHaveBeenCalledOnce();
+    await user.click(within(dialog).getByRole("button", { name: "Close" }));
+    expect(screen.getByRole("button", { name: "LiteLLM Wrapped" })).toBeEnabled();
+  });
+
   it("keeps Home focused on usage without an embedded Aria composer", async () => {
     render(
       <QueryClientProvider client={new QueryClient({ defaultOptions: { queries: { retry: false } } })}>
