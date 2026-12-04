@@ -764,21 +764,25 @@ impl SmartStrategy for ComplexityStrategy {
         snapshot: &Snapshot,
         principal: &Principal,
         profile: &RouterProfileRow,
+        caller: Option<u64>,
     ) -> Option<u64> {
         let Some(RouterProfileConfig::Complexity(cfg)) = &profile.config else {
             return None;
         };
         let written = cfg.tiers.values().flat_map(explicit_output_caps);
-        let from_tier = (cfg.max_tokens_from_tier_model != MaxTokensFromTier::Off)
-            .then(|| {
-                self.candidate_groups(profile)
-                    .iter()
-                    .filter_map(|name| resolve_target(snapshot, principal, name))
-                    .filter_map(|resolved| output_ceiling(snapshot, principal, &resolved))
-                    .collect::<Vec<u64>>()
-            })
-            .into_iter()
-            .flatten();
+        // The tier model's cap only lowers a caller's cap, so it can exceed the request only when the
+        // caller sent none.
+        let from_tier = (cfg.max_tokens_from_tier_model != MaxTokensFromTier::Off
+            && caller.is_none())
+        .then(|| {
+            self.candidate_groups(profile)
+                .iter()
+                .filter_map(|name| resolve_target(snapshot, principal, name))
+                .filter_map(|resolved| output_ceiling(snapshot, principal, &resolved))
+                .collect::<Vec<u64>>()
+        })
+        .into_iter()
+        .flatten();
         written.chain(from_tier).max()
     }
 

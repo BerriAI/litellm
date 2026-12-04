@@ -317,7 +317,11 @@ fn output_cap(raw: &[u8]) -> Option<u64> {
         .find_map(|key| body.get(*key).and_then(Value::as_u64))
 }
 
-async fn capped_call(case: &str, profile: Value, asked: u64) -> (u64, Option<u64>, Vec<u8>, u64) {
+async fn capped_call(
+    case: &str,
+    profile: Value,
+    asked: impl Fn(u64) -> Option<u64>,
+) -> (u64, Option<u64>, Vec<u8>, Option<u64>) {
     let rig = open(case, profile, &[("cheap", true)]).await;
     let ceiling = rig
         .stack
@@ -329,41 +333,74 @@ async fn capped_call(case: &str, profile: Value, asked: u64) -> (u64, Option<u64
         .and_then(|catalog| catalog.entry(PRICED_MODEL))
         .and_then(|entry| entry.capabilities.max_output_tokens)
         .unwrap();
-    rig.call(
-        json!({ "model": "auto", "max_tokens": asked,
-                "messages": [{ "role": "user", "content": "hello" }] }),
-        &[],
-    )
-    .await
-    .unwrap();
+    let asked = asked(ceiling);
+    let mut body = json!({ "model": "auto",
+                           "messages": [{ "role": "user", "content": "hello" }] });
+    if let Some(asked) = asked {
+        body["max_tokens"] = json!(asked);
+    }
+    rig.call(body, &[]).await.unwrap();
     let sent = rig.stub.seen.lock().unwrap()[0].max_tokens;
     let reserved = rig.stub.raws.lock().unwrap()[0].to_vec();
     rig.close().await;
     (ceiling, sent, reserved, asked)
 }
 
+fn from_tier_model(policy: bool) -> Value {
+    json!({"tiers": {
+        "SIMPLE": "cheap", "MEDIUM": "cheap", "COMPLEX": "cheap", "REASONING": "cheap"
+    }, "max_tokens_from_tier_model": policy})
+}
+
 #[tokio::test]
-async fn a_tier_cap_above_the_callers_is_reserved_before_the_call_is_routed() {
+async fn a_caller_cap_above_the_tier_cap_is_lowered_to_it() {
     bounded(async {
         let (ceiling, sent, reserved, asked) = capped_call(
-            "inf_complexity_cap_raised",
-            json!({"tiers": {
-                "SIMPLE": "cheap", "MEDIUM": "cheap", "COMPLEX": "cheap", "REASONING": "cheap"
-            }, "max_tokens_from_tier_model": true}),
-            100,
+            "inf_complexity_cap_lowered",
+            from_tier_model(true),
+            |ceiling| Some(ceiling.saturating_add(1000)),
         )
         .await;
 
-        assert!(ceiling > asked);
+        assert!(asked.unwrap() > ceiling);
+        assert_eq!(sent, Some(ceiling));
         assert_eq!(
-            sent,
-            Some(ceiling),
-            "the tier's ceiling replaces the caller's cap"
+            output_cap(&reserved),
+            asked,
+            "the reservation stays at the caller's cap, which the tier cap only lowers"
         );
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_caller_cap_below_the_tier_cap_is_kept_and_reserved_as_it_is() {
+    bounded(async {
+        let (ceiling, sent, reserved, asked) =
+            capped_call("inf_complexity_cap_kept_low", from_tier_model(true), |_| {
+                Some(100)
+            })
+            .await;
+
+        assert!(ceiling > 100);
+        assert_eq!(sent, asked);
+        assert_eq!(output_cap(&reserved), asked);
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn without_a_caller_cap_the_tier_cap_is_used_and_reserved() {
+    bounded(async {
+        let (ceiling, sent, reserved, asked) =
+            capped_call("inf_complexity_cap_filled", from_tier_model(true), |_| None).await;
+
+        assert_eq!(asked, None);
+        assert_eq!(sent, Some(ceiling));
         assert_eq!(
             output_cap(&reserved),
             Some(ceiling),
-            "the bound the reservation is taken from already carries the largest cap a tier may set"
+            "the bound the reservation is taken from covers the cap the tier sets"
         );
     })
     .await;
@@ -372,17 +409,14 @@ async fn a_tier_cap_above_the_callers_is_reserved_before_the_call_is_routed() {
 #[tokio::test]
 async fn without_tier_caps_the_reservation_stays_at_the_callers_cap() {
     bounded(async {
-        let (_, sent, reserved, asked) = capped_call(
-            "inf_complexity_cap_kept",
-            json!({"tiers": {
-                "SIMPLE": "cheap", "MEDIUM": "cheap", "COMPLEX": "cheap", "REASONING": "cheap"
-            }, "max_tokens_from_tier_model": false}),
-            100,
-        )
-        .await;
+        let (_, sent, reserved, asked) =
+            capped_call("inf_complexity_cap_off", from_tier_model(false), |_| {
+                Some(100)
+            })
+            .await;
 
-        assert_eq!(sent, Some(asked));
-        assert_eq!(output_cap(&reserved), Some(asked));
+        assert_eq!(sent, asked);
+        assert_eq!(output_cap(&reserved), asked);
     })
     .await;
 }

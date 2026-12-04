@@ -1710,13 +1710,13 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
         };
         let mut largest: Option<u64> = None;
         let mut refusal = None;
-        // A tier may set an output cap above the caller's (`max_tokens_from_tier_model`, a tier's
-        // own `max_tokens`): the router's bound is taken at the largest one, so the call it
+        // A tier may set an output cap above the caller's (a tier's own `max_tokens`, or the tier model's
+        // cap when the caller sent none): the router's bound is taken at the largest one, so the call it
         // serves never settles past what was reserved.
-        let allowance = self
-            .svc
-            .smart
-            .output_allowance(snapshot, principal, &state.router);
+        let allowance =
+            self.svc
+                .smart
+                .output_allowance(snapshot, principal, &state.router, max_tokens);
         for candidate in &state.candidates {
             let own = group_deployments(snapshot, principal, *candidate);
             let capacity = context_capacity(snapshot, &own, None);
