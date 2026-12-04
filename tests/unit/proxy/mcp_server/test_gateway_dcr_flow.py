@@ -23,6 +23,7 @@ from litellm.proxy.mcp_server.gateway_dcr_flow import (
     CONNECT_FLOW_COOKIE_PREFIX,
     GATEWAY_AUTH_CODE_PREFIX,
     GATEWAY_AUTH_CODE_TTL_SECONDS,
+    HOSTED_CLIENT_ROUTES,
     JWT_BEARER_GRANT_TYPE,
     MANUAL_DELIVERY_AUTH_CODE_TTL_SECONDS,
     MAX_CLIENT_ID_LENGTH,
@@ -1942,21 +1943,86 @@ async def test_native_authorize_validation_failures_never_reach_consent():
     assert lookup.calls == []
 
 
+def _connected(moyai_url):
+    async def lookup():
+        return moyai_url
+
+    return lookup
+
+
 @pytest.mark.asyncio
-async def test_native_authorize_refuses_a_hosted_redirect_for_the_proxy_api():
+@pytest.mark.parametrize("connected_moyai_url", [None, "https://moyai.example", "https://evil.example.attacker.test"])
+async def test_native_authorize_refuses_a_hosted_redirect_for_the_proxy_api(connected_moyai_url):
     """Registration accepts any https redirect because MCP clients can be hosted, but a
-    proxy-API grant hands out the user's personal key, so it only ever goes back to loopback."""
+    proxy-API grant hands out the user's personal key, so it only goes back to loopback or to
+    the one Moyai deployment an admin connected."""
     hosted = "https://evil.example/cb"
     client_id = (await _register([hosted]))["client_id"]
     lookup = _ConsentTeams()
-    response = await _native_authorize(client_id, redirect_uri=hosted, lookup=lookup)
+    response = await _native_authorize(
+        client_id, redirect_uri=hosted, lookup=lookup, lookup_hosted_redirect_origin=_connected(connected_moyai_url)
+    )
     assert response.status_code == 400
     assert json.loads(response.body) == {
         "error": "invalid_request",
-        "error_description": "a proxy-API grant may only redirect to a loopback address",
+        "error_description": (
+            "a proxy-API grant may only redirect to a loopback address or the Moyai deployment an admin connected"
+        ),
     }
     assert "set-cookie" not in response.headers
     assert lookup.calls == []
+
+
+@pytest.mark.asyncio
+async def test_connected_moyai_login_mints_a_team_credential_limited_to_inference_routes():
+    """The Moyai deployment an admin connected signs a user in through the same consent flow as
+    ``lite login``. Its credential lives on Moyai's server, so it is minted for the inference
+    routes only, and a refresh keeps both that limit and the team the user picked."""
+    callback = "https://moyai.example/auth/litellm/callback"
+    client_id = (await _register([callback]))["client_id"]
+    cache, minter = DualCache(), _Minter()
+    consent = await _native_authorize(
+        client_id, redirect_uri=callback, lookup_hosted_redirect_origin=_connected("https://moyai.example/")
+    )
+    assert consent.status_code == 200
+    assert "https://moyai.example" in consent.body.decode()
+    approved = await _complete_consent(consent, cache=cache, decision="approve", team_id="team-b")
+    assert approved.status_code == 303
+    assert approved.headers["location"].startswith(f"{callback}?code=")
+    redeemed = await _redeem(
+        _code_from(approved),
+        client_id,
+        cache=cache,
+        redirect_uri=callback,
+        resource=PROXY_API_RESOURCE,
+        mint_proxy_credential=minter,
+    )
+    assert redeemed.status_code == 200
+    payload = json.loads(redeemed.body)
+    assert (payload["user_id"], payload["team_id"]) == ("u1", "team-b")
+    refreshed = await _redeem(
+        None,
+        client_id,
+        cache=cache,
+        redirect_uri=callback,
+        resource=PROXY_API_RESOURCE,
+        mint_proxy_credential=minter,
+        grant_type="refresh_token",
+        refresh_token=payload["refresh_token"],
+    )
+    assert refreshed.status_code == 200
+    assert minter.calls == [("u1", "team-b"), ("u1", "team-b")]
+    assert minter.allowed_routes == [HOSTED_CLIENT_ROUTES, HOSTED_CLIENT_ROUTES]
+
+
+@pytest.mark.asyncio
+async def test_loopback_login_still_mints_the_unrestricted_credential():
+    client_id = (await _register([LOOPBACK_REDIRECT_URI]))["client_id"]
+    cache, minter = DualCache(), _Minter()
+    redeemed = await _redeem_native(await _native_code(client_id, cache=cache), client_id, minter, cache=cache)
+    refreshed = await _refresh_native(json.loads(redeemed.body)["refresh_token"], client_id, minter, cache)
+    assert (redeemed.status_code, refreshed.status_code) == (200, 200)
+    assert minter.allowed_routes == [None, None]
 
 
 @pytest.mark.asyncio

@@ -115,7 +115,8 @@ class SessionPrincipal(LiteLLMBaseModel):
     client requested an RFC 8707 resource or gateway scope at authorize time, or ``None``
     for the aggregate scope. They are a RESTRICTION carried for admission to intersect
     against the live grant resolution, never a grant by itself; the refresh grant re-mints
-    from this principal so the restriction survives rotation.
+    from this principal so the restriction survives rotation. ``hosted`` marks a proxy-API
+    grant delivered to a hosted callback, which the refresh grant keeps limited the same way.
     """
 
     model_config = ConfigDict(frozen=True)
@@ -124,6 +125,7 @@ class SessionPrincipal(LiteLLMBaseModel):
     resource_server_ids: tuple[str, ...] | None = Field(default=None, min_length=1)
     audience: SessionAudience | None = None
     team_id: str | None = None
+    hosted: Literal[True] | None = None
 
     @field_validator("resource_server_ids")
     @classmethod
@@ -318,6 +320,7 @@ class _SessionClaims(LiteLLMBaseModel):
     resource_server_ids: Sequence[str] | None = Field(default=None, min_length=2)
     audience: SessionAudience | None = None
     team_id: str | None = None
+    hosted: Literal[True] | None = None
     family: str | None = Field(default=None, min_length=1)
 
 
@@ -435,6 +438,7 @@ def _mint(
         ),
         audience=principal.audience,
         team_id=principal.team_id,
+        hosted=principal.hosted,
         family=family,
     )
     token: Final = prefix + _sign_claims(claims, keys)
@@ -500,6 +504,7 @@ def _open(
             ),
             audience=claims.audience,
             team_id=claims.team_id,
+            hosted=claims.hosted,
         ),
         jti=claims.jti,
         family=claims.family or claims.jti,

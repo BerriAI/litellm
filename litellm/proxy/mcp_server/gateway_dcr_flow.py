@@ -177,6 +177,9 @@ _DB_FAULTED_DESCRIPTION: Final = (
 )
 
 PROXY_API_AUDIENCE: Final[SessionAudience] = "proxy_api"
+HOSTED_CLIENT_ROUTES: Final = ("llm_api_routes",)
+"""What a proxy-API credential delivered to a hosted callback may call: it lives on a server rather
+than the user's machine, so it gets the inference routes and never the management ones."""
 """The audience a native client (``lite login --pkce``, a Go CLI) asks for by sending the
 proxy base URL itself as the RFC 8707 ``resource``: the grant then mints the proxy-API CLI
 credential that LLM routes accept, instead of the MCP-only session pair."""
@@ -772,6 +775,10 @@ def aggregate_authorize(
     return response
 
 
+async def _no_hosted_redirect_origin() -> str | None:
+    return None
+
+
 async def native_client_authorize(
     request: Request,
     client_id: str,
@@ -782,21 +789,29 @@ async def native_client_authorize(
     response_type: str | None,
     session_user_id: str | None,
     lookup_consent_teams: LookupConsentTeams,
+    lookup_hosted_redirect_origin: Callable[[], Awaitable[str | None]] = _no_hosted_redirect_origin,
 ) -> Response:
     """The authorize verb for a native client that named the proxy API itself as its
     RFC 8707 ``resource``: the same client, redirect, PKCE, and sign-in checks as the
-    aggregate verb plus a loopback-only redirect (the credential this grant mints is the
-    user's personal proxy key, which belongs on their own machine and never behind a hosted
-    callback), then the consent page rendered right here (no connect-page interlude, since
-    there is no per-server vaulting to do) with the flow sealed into the per-flow cookie
-    and its handle carried only in the form, never in a URL."""
+    aggregate verb plus a redirect confined to loopback (the credential this grant mints is the
+    user's personal proxy key, which belongs on their own machine) or to the origin
+    ``lookup_hosted_redirect_origin`` answers, the one hosted app an admin connected, whose
+    credential is limited to :data:`HOSTED_CLIENT_ROUTES`. Then the consent page rendered right here (no
+    connect-page interlude, since there is no per-server vaulting to do) with the flow sealed
+    into the per-flow cookie and its handle carried only in the form, never in a URL."""
     rejected: Final = _rejected_authorize_request(
         client_id, redirect_uri, state, code_challenge, code_challenge_method, response_type
     )
     if rejected is not None:
         return rejected
-    if not is_loopback_redirect_host(urlparse(redirect_uri)):
-        return _oauth_error(400, "invalid_request", "a proxy-API grant may only redirect to a loopback address")
+    if not is_loopback_redirect_host(urlparse(redirect_uri)) and _origin_only(redirect_uri) != _origin_only(
+        await lookup_hosted_redirect_origin() or ""
+    ):
+        return _oauth_error(
+            400,
+            "invalid_request",
+            "a proxy-API grant may only redirect to a loopback address or the Moyai deployment an admin connected",
+        )
     base_url: Final = get_request_base_url(request)
     if session_user_id is None:
         return _login_redirect(base_url, request)
@@ -1753,7 +1768,9 @@ class _ProxyCredentialIssuer:
         ended: Final = await _family_refusal(self._guard, family)
         if ended is not None:
             return ended
-        minted: Final = await self._mint_proxy_credential(principal.user_id, principal.team_id)
+        minted: Final = await self._mint_proxy_credential(
+            principal.user_id, principal.team_id, allowed_routes=HOSTED_CLIENT_ROUTES if principal.hosted else None
+        )
         if not isinstance(minted, MintedProxyCredential):
             return _mint_failure_response(minted)
         refusal: Final = _claim_refusal(
@@ -1931,6 +1948,9 @@ async def _authorization_code_grant(
             resource_server_ids=parsed.resource_server_ids,
             audience=parsed.audience,
             team_id=parsed.team_id,
+            hosted=None
+            if parsed.audience is None or is_loopback_redirect_host(urlparse(parsed.redirect_uri))
+            else True,
         ),
         claim_key=f"{_USED_CODE_CACHE_PREFIX}{parsed.jti}",
         claim_ttl_seconds=parsed.exp - int(now.timestamp()) + _CLAIM_TTL_BUFFER_SECONDS,
