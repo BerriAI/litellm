@@ -8,11 +8,10 @@ import weakref
 from collections import OrderedDict
 from collections.abc import Callable, Hashable, Mapping
 from dataclasses import dataclass
-from datetime import date, datetime, timezone
+from datetime import date, datetime, timedelta, timezone
 from functools import lru_cache
 from itertools import chain
 from typing import Final, Generic, ParamSpec, TypeVar
-from zoneinfo import ZoneInfo
 
 from pydantic import TypeAdapter
 
@@ -68,7 +67,6 @@ SCHEDULED_PRICING: Final = "scheduled_pricing"
 _SCHEDULE_CHECK_SECONDS: Final = 3600
 _NOT_A_PRICE: Final = frozenset({"effective_at", "source"})
 _SCHEDULE: Final = TypeAdapter(tuple[Mapping[str, object], ...])
-_PACIFIC: Final = ZoneInfo("America/Los_Angeles")
 _PACIFIC_PROVIDERS: Final = frozenset({"openai", "text-completion-openai", "gemini", "anthropic", "xai", "databricks"})
 
 
@@ -92,21 +90,32 @@ def when_scheduled_prices_move(drop_cached_prices: Callable[[], None]) -> None:
         _SCHEDULE_CHECK.listeners = (*_SCHEDULE_CHECK.listeners, weakref.WeakMethod(drop_cached_prices))
 
 
-def _announced_in(provider: object) -> ZoneInfo | timezone:
-    """The time zone a provider's announced date is read in, Pacific for the providers that publish from there."""
-    if isinstance(provider, str) and (provider in _PACIFIC_PROVIDERS or provider.startswith("vertex_ai")):
-        return _PACIFIC
-    return timezone.utc
+def _first_sunday_from(day: date) -> date:
+    return day + timedelta(days=(6 - day.weekday()) % 7)
+
+
+def _pacific_midnight(day: date) -> datetime:
+    """The UTC moment ``day`` starts in US Pacific time, which is on daylight time from the day after the second Sunday of March through the first Sunday of November."""
+    on_daylight_time: Final = (
+        _first_sunday_from(date(day.year, 3, 8)) < day <= _first_sunday_from(date(day.year, 11, 1))
+    )
+    return datetime(day.year, day.month, day.day, 7 if on_daylight_time else 8, tzinfo=timezone.utc)
+
+
+def _announces_in_pacific(provider: object) -> bool:
+    return isinstance(provider, str) and (provider in _PACIFIC_PROVIDERS or provider.startswith("vertex_ai"))
 
 
 def _effective_at(written: object, provider: object) -> datetime | None:
-    """The UTC moment ``written`` names. A date with no time is midnight where ``provider`` announces its prices."""
+    """The UTC moment ``written`` names. A date with no time is midnight Pacific for the providers that announce prices there, and midnight UTC for the rest."""
     if not isinstance(written, str):
         return None
     try:
         if "T" not in written:
             day: Final = date.fromisoformat(written)
-            return datetime(day.year, day.month, day.day, tzinfo=_announced_in(provider))
+            if _announces_in_pacific(provider):
+                return _pacific_midnight(day)
+            return datetime(day.year, day.month, day.day, tzinfo=timezone.utc)
         moment: Final = datetime.fromisoformat(written.replace("Z", "+00:00"))
     except ValueError:
         return None

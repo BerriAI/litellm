@@ -88,6 +88,62 @@ def _shown() -> object:
         pytest.param(
             "vertex_ai-language-models", "2026-12-01", _SWITCH + timedelta(hours=7), _PROMO, id="a_vertex_family_date"
         ),
+        pytest.param(
+            "openai",
+            "2027-03-14",
+            datetime(2027, 3, 14, 7, tzinfo=timezone.utc),
+            _PROMO,
+            id="before_the_day_daylight_time_starts",
+        ),
+        pytest.param(
+            "openai",
+            "2027-03-14",
+            datetime(2027, 3, 14, 8, tzinfo=timezone.utc),
+            _REGULAR,
+            id="at_the_day_daylight_time_starts",
+        ),
+        pytest.param(
+            "openai",
+            "2027-03-15",
+            datetime(2027, 3, 15, 6, tzinfo=timezone.utc),
+            _PROMO,
+            id="before_the_day_after_daylight_time_starts",
+        ),
+        pytest.param(
+            "openai",
+            "2027-03-15",
+            datetime(2027, 3, 15, 7, tzinfo=timezone.utc),
+            _REGULAR,
+            id="at_the_day_after_daylight_time_starts",
+        ),
+        pytest.param(
+            "openai",
+            "2027-11-07",
+            datetime(2027, 11, 7, 6, tzinfo=timezone.utc),
+            _PROMO,
+            id="before_the_day_daylight_time_ends",
+        ),
+        pytest.param(
+            "openai",
+            "2027-11-07",
+            datetime(2027, 11, 7, 7, tzinfo=timezone.utc),
+            _REGULAR,
+            id="at_the_day_daylight_time_ends",
+        ),
+        pytest.param(
+            "openai",
+            "2027-11-08",
+            datetime(2027, 11, 8, 7, tzinfo=timezone.utc),
+            _PROMO,
+            id="before_the_day_after_daylight_time_ends",
+        ),
+        pytest.param(
+            "openai",
+            "2027-11-08",
+            datetime(2027, 11, 8, 8, tzinfo=timezone.utc),
+            _REGULAR,
+            id="at_the_day_after_daylight_time_ends",
+        ),
         pytest.param("openai", "2026-12-01T00:00:00Z", _SWITCH, _REGULAR, id="a_utc_time_on_a_pacific_provider"),
         pytest.param(
             "openai", "2026-11-30T16:00:00-08:00", _SWITCH - timedelta(hours=1), _PROMO, id="before_an_offset_time"
