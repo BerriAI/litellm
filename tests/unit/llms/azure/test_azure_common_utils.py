@@ -3389,6 +3389,7 @@ def _shared_key_file_call(api_base: str) -> Mapping[str, object]:
         pytest.param(0, None, 1 + litellm.constants.DEFAULT_MAX_RETRIES, id="retries-off-then-default"),
         pytest.param(None, 0, 1, id="default-then-retries-off"),
         pytest.param(0, 3.0, 4, id="retries-off-then-whole-number-float"),
+        pytest.param(0, -1, 1 + litellm.constants.DEFAULT_MAX_RETRIES, id="retries-off-then-negative"),
     ],
 )
 async def test_azure_file_download_retries_as_asked_after_a_retrieve_with_the_same_key(
@@ -3484,6 +3485,29 @@ async def test_azure_file_list_with_an_empty_timeout_uses_the_default_timeout(
 
     assert [file.id for file in listed.data] == ["file-abc123"]
     assert listing.calls.last.request.extensions["timeout"]["read"] == openai.DEFAULT_TIMEOUT.read
+
+
+async def test_azure_streamed_chat_with_an_empty_max_retries_streams_the_answer(
+    no_azure_api_key, respx_mock, monkeypatch
+):
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    api_base: Final = "https://empty-retries-stream.openai.azure.com"
+    route: Final = respx_mock.post(url__startswith=f"{api_base}/openai/deployments/gpt-entra/chat/completions").respond(
+        200, headers={"content-type": "text/event-stream"}, content=_CHAT_STREAM_BODY
+    )
+
+    chunks: Final = await litellm.acompletion(
+        model="azure/gpt-entra",
+        api_base=api_base,
+        api_key="stream-key",
+        api_version=_SHARED_KEY_FILES_API_VERSION,
+        messages=[{"role": "user", "content": "hi"}],
+        stream=True,
+        max_retries="",
+    )
+
+    assert "".join([chunk.choices[0].delta.content or "" async for chunk in chunks]) == "ok"
+    assert route.call_count == 1
 
 
 @pytest.mark.parametrize("is_async", [True, False], ids=["async", "sync"])

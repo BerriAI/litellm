@@ -760,7 +760,7 @@ def _call_timeout(timeout: object) -> float | httpx.Timeout:
             return DEFAULT_TIMEOUT
 
 
-def _call_max_retries(max_retries: object) -> int:
+def _requested_max_retries(max_retries: object) -> int | None:
     match max_retries:
         case int():
             return max_retries
@@ -769,7 +769,12 @@ def _call_max_retries(max_retries: object) -> int:
         case str() if max_retries.strip():
             return int(max_retries)
         case _:
-            return DEFAULT_MAX_RETRIES
+            return None
+
+
+def _call_max_retries(max_retries: object) -> int:
+    requested: Final = _requested_max_retries(max_retries)
+    return requested if requested is not None and requested >= 0 else DEFAULT_MAX_RETRIES
 
 
 def _with_call_options(
