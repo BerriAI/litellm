@@ -1,7 +1,6 @@
 import asyncio
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable
 from datetime import datetime
-from decimal import Decimal
 from typing import Final
 
 import httpx
@@ -21,6 +20,7 @@ from litellm.proxy.pass_through_endpoints.llm_provider_handlers.tripo_passthroug
 )
 from litellm.proxy.pass_through_endpoints.passthrough_endpoint_router import PassthroughEndpointRouter
 from litellm.proxy.pass_through_endpoints.success_handler import PassThroughEndpointLogging
+from litellm.types.passthrough_endpoints.pass_through_endpoints import PassthroughStandardLoggingPayload
 from litellm.types.passthrough_endpoints.tripo import TRIPO_COST_MAP_KEY, TripoTaskData, tripo_region_from_url
 from litellm.types.utils import StandardLoggingPayload
 
@@ -92,7 +92,7 @@ def test_tripo_region_follows_the_submission_domain() -> None:
 
 
 def test_tripo_task_cost_multiplies_consumed_credits_by_the_price() -> None:
-    task: Final = TripoTaskData(task_id="task-1", credits_consumed=Decimal("100"))
+    task: Final = TripoTaskData(task_id="task-1", credits_consumed=100)
     assert tripo_task_cost(task, 0.03) == pytest.approx(3.0)
     assert tripo_task_cost(task, None) is None
     assert tripo_task_cost(TripoTaskData(task_id="task-1"), 0.03) is None
@@ -139,7 +139,7 @@ async def test_poll_uses_the_submission_domain_and_stops_on_terminal_status() ->
     )
 
     assert task is not None
-    assert task.credits_consumed == Decimal("100")
+    assert task.credits_consumed == 100
     assert [str(request.url) for request in requests] == ["https://openapi.tripo3d.com/v3/tasks/task%2F1"]
     assert requests[0].headers["authorization"] == "Bearer cn-key"
 
@@ -168,7 +168,7 @@ async def test_poll_survives_transient_failures_before_the_terminal_status() -> 
 
     assert task is not None
     assert task.status == "success"
-    assert task.credits_consumed == Decimal("30")
+    assert task.credits_consumed == 30
 
 
 @pytest.mark.asyncio
@@ -279,6 +279,8 @@ async def test_completed_task_bills_the_deployment_price_through_success_callbac
 
     payload: Final = observed.result()
     assert payload["response_cost"] == pytest.approx(expected_cost)
+    assert payload["status"] == "success"
+    assert payload["response"] == {"response": {"task_id": "completed-task", "status": "success", "credits_consumed": 20}}
     assert payload["custom_llm_provider"] == "tripo"
     assert payload["model"] == TRIPO_COST_MAP_KEY
     assert logging.model_call_details["response_cost"] == pytest.approx(expected_cost)
@@ -361,3 +363,68 @@ async def test_in_flight_polls_wait_together_then_both_bill() -> None:
 
     assert [task.exception() for task in pending] == [None, None]
     assert costs == [pytest.approx(1.0), pytest.approx(1.0)]
+
+
+def _logged_rows(rows: list[StandardLoggingPayload]) -> Callable[..., Awaitable[None]]:
+    async def record(**kwargs: object) -> None:
+        rows.append(TypeAdapter(StandardLoggingPayload).validate_python(kwargs["standard_logging_object"]))
+
+    return record
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("final_status", ["failed", "banned", "expired", "cancelled"])
+async def test_task_that_does_not_succeed_is_logged_as_a_failure_with_its_consumed_credits(final_status: str) -> None:
+    rows: Final[list[StandardLoggingPayload]] = []  # mutable-ok: records logged rows
+    handler: Final = TripoPassthroughLoggingHandler(
+        client_getter=_client(lambda request: _task_response(request, final_status, 4)),
+        sleep=_no_wait,
+        credentials_router=_router_with(
+            _tripo_deployment("priced-global", "https://openapi.tripo3d.ai/v3", output_cost_per_billable_unit=0.05)
+        ),
+    )
+
+    assert handler.schedule(
+        _submission(GLOBAL_SUBMISSION_URL),
+        {"code": 0, "data": {"task_id": "unfinished-task"}},
+        _call_log("unfinished-task"),
+        datetime(2026, 1, 1),
+        _logged_rows(rows),
+        {},
+    )
+    await asyncio.gather(*tuple(handler.pending))
+
+    assert [(row["status"], row["response_cost"]) for row in rows] == [("failure", pytest.approx(0.2))]
+    assert final_status in str(rows[0]["error_str"])
+
+
+@pytest.mark.asyncio
+async def test_tripo_posts_that_start_no_task_log_a_free_row_and_status_reads_log_none() -> None:
+    rows: Final[list[StandardLoggingPayload]] = []  # mutable-ok: records logged rows
+    logging_handler: Final = PassThroughEndpointLogging(log_dispatch=_logged_rows(rows))
+    calls: Final = (
+        ("POST", "https://openapi.tripo3d.ai/v3/files", {"code": 0, "data": {"file_token": "file-1"}}),
+        ("POST", "https://openapi.tripo3d.com/v3/tasks/list", {"code": 0, "data": {"tasks": []}}),
+        ("GET", "https://openapi.tripo3d.ai/v3/tasks/t1", {"code": 0, "data": {"task_id": "t1", "status": "running"}}),
+    )
+
+    for method, url, body in calls:
+        await logging_handler.pass_through_async_success_handler(
+            httpx_response=httpx.Response(200, json=body, request=httpx.Request(method, url)),
+            response_body=body,
+            logging_obj=_call_log(f"{method}-{url}"),
+            url_route=url,
+            result="",
+            start_time=datetime(2026, 1, 1),
+            end_time=datetime(2026, 1, 1),
+            cache_hit=False,
+            request_body={},
+            passthrough_logging_payload=PassthroughStandardLoggingPayload(url=url, request_method=method),
+            custom_llm_provider="tripo",
+        )
+
+    assert [(row["model"], row["response_cost"], row["status"]) for row in rows] == [
+        (TRIPO_COST_MAP_KEY, 0.0, "success"),
+        (TRIPO_COST_MAP_KEY, 0.0, "success"),
+    ]
+    assert not logging_handler.tripo_handler.pending

@@ -1097,14 +1097,22 @@ class PassThroughEndpointLogging:
     ) -> None:
         logging_obj.model_call_details["passthrough_logging_payload"] = passthrough_logging_payload
         if self.is_tripo_route(custom_llm_provider):
-            _ = self.tripo_handler.schedule(
+            if not self.tripo_handler.schedule(
                 response=httpx_response,
                 response_body=response_body,
                 logging_obj=logging_obj,
                 start_time=start_time,
                 dispatch=self._log_dispatch,
                 kwargs=kwargs,
-            )
+            ):
+                await self.tripo_handler.log_call_without_task(
+                    response=httpx_response,
+                    response_body=response_body,
+                    logging_obj=logging_obj,
+                    start_time=start_time,
+                    dispatch=self._log_dispatch,
+                    kwargs=kwargs,
+                )
             return
         if self.is_tinyfish_route(url_route, custom_llm_provider):
             # polls and cancels never write spend rows; run-async bills once from the background poller

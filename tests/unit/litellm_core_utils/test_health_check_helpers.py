@@ -2256,3 +2256,16 @@ async def test_ahealth_check_probes_a_tripo_deployment_with_its_key(status: int,
         assert ("error" not in result) is healthy, result
         assert [(sent.method, sent.path) for sent in server.requests] == [("GET", "/v3/account/balance")]
         assert server.requests[0].headers["authorization"] == "Bearer tripo-key"
+
+
+@pytest.mark.asyncio
+async def test_ahealth_check_keeps_the_tripo_balance_probe_off_other_providers_3d_models() -> None:
+    with recording_service() as server:
+        server.expected_requests = 0
+        result: Final = await ahealth_check(
+            {"model": "openai/mesh-model", "api_key": "other-key", "api_base": f"{server.base_url}/v3"},
+            mode="3d_generation",
+        )
+
+        assert "error" in result
+        assert server.requests == []

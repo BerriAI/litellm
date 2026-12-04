@@ -308,6 +308,10 @@ class HealthCheckHelpers:
         return {}
 
     @staticmethod
+    async def _unsupported_3d_generation_health_check(custom_llm_provider: str) -> Mapping[str, object]:
+        raise ValueError(f"No health check exists for 3d_generation models from {custom_llm_provider}")
+
+    @staticmethod
     def get_mode_handlers(
         model: str,
         custom_llm_provider: str,
@@ -399,8 +403,10 @@ class HealthCheckHelpers:
                     prompt=IMAGE_EDIT_HEALTH_CHECK_PROMPT,
                 ),
             ),
-            "3d_generation": lambda: HealthCheckHelpers._tripo_health_check(
-                _TripoProbeParams.model_validate(model_params)
+            "3d_generation": lambda: (
+                HealthCheckHelpers._tripo_health_check(_TripoProbeParams.model_validate(model_params))
+                if custom_llm_provider == "tripo"
+                else HealthCheckHelpers._unsupported_3d_generation_health_check(custom_llm_provider)
             ),
             "video_generation": lambda: litellm.avideo_generation(
                 **_filter_model_params(model_params=model_params),

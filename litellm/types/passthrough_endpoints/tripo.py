@@ -1,4 +1,3 @@
-from decimal import Decimal
 from typing import Final
 from urllib.parse import urlsplit
 
@@ -17,7 +16,7 @@ class TripoTaskData(BaseModel):
 
     task_id: str | None = None
     status: str | None = None
-    credits_consumed: Decimal | None = Field(default=None, ge=0, allow_inf_nan=False)
+    credits_consumed: float | None = Field(default=None, ge=0, allow_inf_nan=False)
 
 
 class TripoResponse(BaseModel):

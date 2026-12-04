@@ -55,7 +55,7 @@ def submitted_tripo_task(response_body: object) -> TripoTaskData | None:
 def tripo_task_cost(task: TripoTaskData | None, cost_per_credit: float | None) -> float | None:
     if task is None or task.credits_consumed is None or cost_per_credit is None:
         return None
-    return float(task.credits_consumed) * cost_per_credit
+    return task.credits_consumed * cost_per_credit
 
 
 def _registered_cost_per_credit(model: str) -> float | None:
@@ -148,7 +148,6 @@ class TripoPassthroughLoggingHandler:
                 response.request.url,
                 next(iter(response.request.headers.get_list("authorization")), ""),
                 task.task_id,
-                TRIPO_COST_MAP_KEY,
                 logging_obj,
                 start_time,
                 dispatch,
@@ -159,12 +158,35 @@ class TripoPassthroughLoggingHandler:
         pending.add_done_callback(self.pending.discard)
         return True
 
+    async def log_call_without_task(
+        self,
+        response: httpx.Response,
+        response_body: object,
+        logging_obj: LiteLLMLoggingObj,
+        start_time: datetime,
+        dispatch: PassThroughLogDispatch,
+        kwargs: Mapping[str, object],
+    ) -> None:
+        if response.request.method != "POST":
+            return
+        try:
+            await self._log(
+                StandardPassThroughResponseObject(response=response_body if isinstance(response_body, dict) else {}),
+                0.0,
+                None,
+                logging_obj,
+                start_time,
+                dispatch,
+                kwargs,
+            )
+        except Exception:  # noqa: BLE001  # logging must never break the relayed request
+            verbose_proxy_logger.warning("Logging a Tripo call that started no task failed")
+
     async def _poll_and_log(
         self,
         url: httpx.URL,
         authorization: str,
         task_id: str,
-        model: str,
         logging_obj: LiteLLMLoggingObj,
         start_time: datetime,
         dispatch: PassThroughLogDispatch,
@@ -175,40 +197,60 @@ class TripoPassthroughLoggingHandler:
             cost: Final = tripo_task_cost(task, tripo_cost_per_credit(url, self.credentials_router))
             if cost is None:
                 verbose_proxy_logger.warning("Tripo task finished without known cost")
-            end_time: Final = datetime.now()  # noqa: DTZ005  # naive to match the start_time stamped by pass_through_request
-            logged: Final = StandardPassThroughResponseObject(
-                response=task.model_dump(mode="json") if task is not None else {"task_id": task_id}
-            )
-            logging_obj.model_call_details.update(model=model, custom_llm_provider="tripo", response_cost=cost)
-            payload: Final[dict[str, object]] = {  # mutable-ok: the shared logging dispatch takes a plain dict
-                **kwargs,
-                "model": model,
-                "custom_llm_provider": "tripo",
-                "response_cost": cost,
-                "litellm_call_id": logging_obj.litellm_call_id,
-                "litellm_params": kwargs.get("litellm_params")
-                or logging_obj.model_call_details.get("litellm_params")
-                or {},
-            }
-            standard_logging_object: Final = get_standard_logging_object_payload(
-                kwargs=payload,
-                init_response_obj=logged,
-                start_time=start_time,
-                end_time=end_time,
-                logging_obj=logging_obj,
-                status="success",
-            )
-            await dispatch(
-                logging_obj=logging_obj,
-                standard_logging_response_object=logged,
-                result="",
-                start_time=start_time,
-                end_time=end_time,
-                cache_hit=False,
-                **{**payload, "standard_logging_object": standard_logging_object},
+            await self._log(
+                StandardPassThroughResponseObject(
+                    response=task.model_dump(mode="json") if task is not None else {"task_id": task_id}
+                ),
+                cost,
+                None if task is None or task.status == "success" else f"Tripo task ended with status {task.status}",
+                logging_obj,
+                start_time,
+                dispatch,
+                kwargs,
             )
         except asyncio.CancelledError:
             verbose_proxy_logger.warning("Tripo billing task cancelled; its cost may be unrecorded")
             raise
         except Exception:  # noqa: BLE001  # billing must never break the relayed request
             verbose_proxy_logger.warning("Tripo background billing failed; its cost may be unrecorded")
+
+    async def _log(
+        self,
+        logged: StandardPassThroughResponseObject,
+        cost: float | None,
+        error: str | None,
+        logging_obj: LiteLLMLoggingObj,
+        start_time: datetime,
+        dispatch: PassThroughLogDispatch,
+        kwargs: Mapping[str, object],
+    ) -> None:
+        end_time: Final = datetime.now()  # noqa: DTZ005  # naive to match the start_time stamped by pass_through_request
+        logging_obj.model_call_details.update(model=TRIPO_COST_MAP_KEY, custom_llm_provider="tripo", response_cost=cost)
+        payload: Final[dict[str, object]] = {  # mutable-ok: the shared logging dispatch takes a plain dict
+            **kwargs,
+            "model": TRIPO_COST_MAP_KEY,
+            "custom_llm_provider": "tripo",
+            "response_cost": cost,
+            "litellm_call_id": logging_obj.litellm_call_id,
+            "litellm_params": kwargs.get("litellm_params")
+            or logging_obj.model_call_details.get("litellm_params")
+            or {},
+        }
+        standard_logging_object: Final = get_standard_logging_object_payload(
+            kwargs=payload,
+            init_response_obj=logged,
+            start_time=start_time,
+            end_time=end_time,
+            logging_obj=logging_obj,
+            status="success" if error is None else "failure",
+            error_str=error,
+        )
+        await dispatch(
+            logging_obj=logging_obj,
+            standard_logging_response_object=logged,
+            result="",
+            start_time=start_time,
+            end_time=end_time,
+            cache_hit=False,
+            **{**payload, "standard_logging_object": standard_logging_object},
+        )
