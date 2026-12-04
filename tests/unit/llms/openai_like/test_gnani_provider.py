@@ -216,6 +216,71 @@ def test_evon_anthropic_web_search_tool_reaches_gnani_web_search(
     assert json.loads(route.calls.last.request.content)["tools"] == [{"type": "web_search"}]
 
 
+_FORECAST_URL: Final = "https://weather.example/mumbai"
+_RADAR_URL: Final = "https://radar.example/mumbai"
+_SEARCH_ANSWER: Final = f"Mumbai is 33°C [1]({_FORECAST_URL}). Rain is unlikely [2], and [1]({_FORECAST_URL}) agrees [4]."
+_SEARCH_REPLY: Final = {
+    **_MANGO_REPLY,
+    "choices": [
+        {
+            "index": 0,
+            "finish_reason": "stop",
+            "message": {
+                "role": "assistant",
+                "content": _SEARCH_ANSWER,
+                "web_search": {
+                    "queries": ["Mumbai weather"],
+                    "sources": [
+                        {"id": 1, "title": "Forecast", "url": _FORECAST_URL, "snippet": "33°C"},
+                        {"id": 2, "title": "Radar", "url": _RADAR_URL, "snippet": "dry"},
+                        {"id": 3, "title": "Uncited", "url": "https://uncited.example", "snippet": "n/a"},
+                        {"id": 4, "title": "No link", "snippet": "n/a"},
+                    ],
+                    "remaining_today": 9,
+                },
+            },
+        }
+    ],
+}
+_CITED: Final = [
+    (_FORECAST_URL, "Forecast", f"[1]({_FORECAST_URL})"),
+    (_RADAR_URL, "Radar", "[2]"),
+    (_FORECAST_URL, "Forecast", f"[1]({_FORECAST_URL})"),
+]
+
+
+def test_evon_chat_returns_each_cited_web_search_source_as_a_url_citation(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("GNANI_API_KEY", "gnani-test-value")
+    monkeypatch.delenv("GNANI_API_BASE", raising=False)
+    respx_mock.post("https://api.vachana.ai/v1/chat/completions").respond(json=_SEARCH_REPLY)
+    message: Final = litellm.completion(
+        model="gnani/evon-v3.5", messages=[{"role": "user", "content": "Weather in Mumbai?"}], web_search_options={}
+    ).choices[0].message
+    citations: Final = [annotation["url_citation"] for annotation in message.annotations]
+    assert [
+        (citation["url"], citation["title"], message.content[citation["start_index"] : citation["end_index"]])
+        for citation in citations
+    ] == _CITED
+
+
+def test_evon_responses_returns_each_cited_web_search_source_as_a_url_citation(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("GNANI_API_KEY", "gnani-test-value")
+    monkeypatch.delenv("GNANI_API_BASE", raising=False)
+    respx_mock.post("https://api.vachana.ai/v1/chat/completions").respond(json=_SEARCH_REPLY)
+    response: Final = litellm.responses(
+        model="gnani/evon-v3.5", input="Weather in Mumbai?", tools=[{"type": "web_search"}]
+    )
+    text: Final = next(item for item in response.output if item.type == "message").content[0]
+    assert [
+        (annotation.url, annotation.title, text.text[annotation.start_index : annotation.end_index])
+        for annotation in text.annotations
+    ] == _CITED
+
+
 _GET_TIME: Final = {"type": "function", "function": {"name": "get_time"}}
 
 

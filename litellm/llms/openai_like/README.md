@@ -75,6 +75,10 @@ That's it! The provider will be automatically loaded and available.
     // starts_background_runs marks a /v1/responses provider that answers a
     // background: true request with a queued run instead of the reply, so chat
     // completions bridged to it refuse background unless the call streams
+    // web_search_options_as_tool sends web_search_options as a
+    // {"type": "web_search"} tool next to the request's function tools
+    // web_search_sources_as_annotations turns each message.web_search source
+    // the answer cites as [n] or [n](url) into a url_citation annotation
     "special_handling": {
       "convert_content_list_to_string": true
     },

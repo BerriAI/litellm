@@ -100,7 +100,8 @@
       "modalities": ["text"]
     },
     "special_handling": {
-      "web_search_options_as_tool": true
+      "web_search_options_as_tool": true,
+      "web_search_sources_as_annotations": true
     }
   },
   "sarvam": {

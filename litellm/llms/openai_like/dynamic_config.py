@@ -3,8 +3,10 @@ Dynamic configuration class generator for JSON-based providers.
 """
 
 import json
+import re
 from abc import ABC, abstractmethod
-from collections.abc import Collection, Coroutine, Mapping, Sequence
+from collections.abc import Collection, Coroutine, Iterator, Mapping, Sequence
+from itertools import chain
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Final, Literal, overload
 
@@ -131,6 +133,38 @@ def _with_web_search_options_as_tool(
         )
     kept: Final = {param: value for param, value in rest.items() if not (forces_search and param == "tool_choice")}
     return MappingProxyType({**kept, "tools": [*tools, dict(_WEB_SEARCH_TOOL)]})
+
+
+def _source_citations(content: str, source: object) -> Iterator[tuple[int, int, str, str]]:
+    fields: Final = _as_mapping(source) or {}
+    source_id: Final = fields.get("id")
+    url: Final = fields.get("url")
+    title: Final = fields.get("title")
+    if not isinstance(source_id, (int, str)) or not isinstance(url, str):
+        return
+    marker: Final = re.compile(rf"\[{re.escape(str(source_id))}\](?:\({re.escape(url)}\))?")
+    for match in marker.finditer(content):
+        yield match.start(), match.end(), url, title if isinstance(title, str) else ""
+
+
+def _with_source_annotations(choice: object) -> object:
+    fields: Final = _as_mapping(choice)
+    message: Final = _as_mapping(fields.get("message")) if fields is not None else None
+    if fields is None or message is None:
+        return choice
+    search: Final = _as_mapping(message.get("web_search"))
+    sources: Final = _as_items(search.get("sources")) if search is not None else None
+    content: Final = message.get("content")
+    if sources is None or not isinstance(content, str):
+        return choice
+    citations: Final = sorted(chain.from_iterable(_source_citations(content, source) for source in sources))
+    if not citations:
+        return choice
+    annotations: Final = [
+        {"type": "url_citation", "url_citation": {"start_index": start, "end_index": end, "url": url, "title": title}}
+        for start, end, url, title in citations
+    ]
+    return {**fields, "message": {**message, "annotations": annotations}}
 
 
 def _values_outside_accepted(
@@ -505,18 +539,25 @@ def create_config_class(provider: SimpleProviderConfig):
         ) -> dict[str, object]:  # mutable-ok: BaseConfig signature
             """
             Carry the provider's usage.tool_usage search count as usage.server_tool_use.web_search_requests,
-            the field the built-in tool cost path bills per call.
+            the field the built-in tool cost path bills per call, and turn each web search source cited in the
+            answer into a url_citation annotation.
             """
             repaired: Final = _PAYLOAD_ADAPTER.validate_python(
                 super().transform_parsed_response_dict(parsed_response)  # pyright: ignore[reportUnknownMemberType]  # base_class is picked at runtime
             )
+            choices: Final = _as_items(repaired.get("choices"))
+            annotated: Final = (
+                {**repaired, "choices": [_with_source_annotations(choice) for choice in choices]}
+                if choices is not None and provider.special_handling.get("web_search_sources_as_annotations")
+                else repaired
+            )
             if not provider.special_handling.get("web_search_requests_from_tool_usage"):
-                return {**repaired}
-            web_search_requests: Final = web_search_requests_from_tool_usage(repaired)
+                return {**annotated}
+            web_search_requests: Final = web_search_requests_from_tool_usage(annotated)
             if web_search_requests is None:
-                return {**repaired}
-            usage: Final = _PAYLOAD_ADAPTER.validate_python(repaired["usage"])
-            return {**repaired, "usage": {**usage, "server_tool_use": {"web_search_requests": web_search_requests}}}
+                return {**annotated}
+            usage: Final = _PAYLOAD_ADAPTER.validate_python(annotated["usage"])
+            return {**annotated, "usage": {**usage, "server_tool_use": {"web_search_requests": web_search_requests}}}
 
         @property
         def custom_llm_provider(self) -> str | None:

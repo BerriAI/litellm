@@ -26805,7 +26805,9 @@
         ],
         "source": "https://docs.gnani.ai/api/LLM/chat-completions",
         "supported_endpoints": [
-            "/v1/chat/completions"
+            "/v1/chat/completions",
+            "/v1/responses",
+            "/v1/messages"
         ],
         "supports_function_calling": true,
         "supports_parallel_function_calling": true,
