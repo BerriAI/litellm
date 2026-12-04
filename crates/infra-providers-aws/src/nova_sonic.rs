@@ -76,7 +76,6 @@ fn nova(name: &str, body: Value) -> Value {
 /// The settings Nova fixes when the prompt starts.
 #[derive(Clone, PartialEq)]
 struct Locked {
-    tools: Vec<Value>,
     instructions: String,
     voice: String,
     output_rate: u64,
@@ -162,7 +161,6 @@ pub(crate) struct NovaSession {
     transcript_stage: Option<String>,
     transcript: String,
     user_item_id: Option<String>,
-    tool_pending: bool,
     cumulative: Totals,
     reported: Totals,
 }
@@ -188,6 +186,27 @@ fn rate_of(format: &str, output: bool) -> u64 {
     }
 }
 
+/// The text of a `conversation.item.create` the session engine counts as one user text message
+/// (a `message` item of role `user` with an `input_text` part, the engine's `is_user_text`): its
+/// `input_text` parts joined as one Nova text input, so what goes upstream is what the turn bound
+/// counted. Any other item (another role, a tool result, audio only) is refused, never forwarded.
+fn user_text(event: &Value) -> Option<String> {
+    let item = event.get("item")?;
+    if item.get("type").and_then(Value::as_str) != Some("message")
+        || item.get("role").and_then(Value::as_str) != Some("user")
+    {
+        return None;
+    }
+    let texts: Vec<&str> = item
+        .get("content")?
+        .as_array()?
+        .iter()
+        .filter(|part| part.get("type").and_then(Value::as_str) == Some("input_text"))
+        .map(|part| part.get("text").and_then(Value::as_str).unwrap_or_default())
+        .collect();
+    (!texts.is_empty()).then(|| texts.join("\n"))
+}
+
 impl NovaSession {
     pub(crate) fn new(
         ids: Arc<dyn IdGen>,
@@ -202,7 +221,6 @@ impl NovaSession {
             drop_params,
             settings: Settings {
                 locked: Locked {
-                    tools: Vec::new(),
                     instructions: String::new(),
                     voice: DEFAULT_VOICE.to_owned(),
                     output_rate: OUTPUT_RATE,
@@ -230,7 +248,6 @@ impl NovaSession {
             transcript_stage: None,
             transcript: String::new(),
             user_item_id: None,
-            tool_pending: false,
             cumulative: Totals::default(),
             reported: Totals::default(),
         }
@@ -251,7 +268,7 @@ impl NovaSession {
             "voice": locked.voice,
             "temperature": locked.temperature,
             "max_response_output_tokens": locked.max_tokens,
-            "tools": locked.tools,
+            "tools": [],
             "input_audio_format": "pcm16",
             "output_audio_format": "pcm16",
         })
@@ -302,13 +319,17 @@ impl NovaSession {
                         ));
                     }
                 }
+                // Tool results would reach Nova as input the session engine does not account
+                // (it counts user text messages only), so no tool is configured.
                 "tools" => {
                     let tools = value.as_array().ok_or_else(|| invalid(key, "a list"))?;
-                    locked.tools = tools
-                        .iter()
-                        .filter(|tool| tool.get("type").and_then(Value::as_str) == Some("function"))
-                        .cloned()
-                        .collect();
+                    if !tools.is_empty() {
+                        return Err((
+                            "invalid_value".to_owned(),
+                            "tools are not available on Nova Sonic sessions".to_owned(),
+                            "session.tools".to_owned(),
+                        ));
+                    }
                 }
                 "temperature" => {
                     locked.temperature = finite(value).ok_or_else(|| invalid(key, "a number"))?;
@@ -343,29 +364,13 @@ impl NovaSession {
         if self.prompt_started && next.locked != self.settings.locked {
             return Err((
                 "session_update_not_applied".to_owned(),
-                "Nova Sonic fixes tools, instructions, voice, output rate, temperature and \
+                "Nova Sonic fixes instructions, voice, output rate, temperature and \
                  max tokens when the prompt starts"
                     .to_owned(),
                 "session".to_owned(),
             ));
         }
         Ok(next)
-    }
-
-    fn tool_specs(&self) -> Vec<Value> {
-        self.settings
-            .locked
-            .tools
-            .iter()
-            .map(|tool| {
-                let parameters = tool.get("parameters").cloned().unwrap_or_else(|| json!({}));
-                json!({"toolSpec": {
-                    "name": tool.get("name").and_then(Value::as_str).unwrap_or_default(),
-                    "description": tool.get("description").and_then(Value::as_str).unwrap_or_default(),
-                    "inputSchema": {"json": parameters.to_string()},
-                }})
-            })
-            .collect()
     }
 
     fn text_triple(&self, role: &str, interactive: bool, text: &str) -> [Value; 3] {
@@ -390,7 +395,7 @@ impl NovaSession {
         out.push(nova("sessionStart", json!({"inferenceConfiguration": {
             "maxTokens": locked.max_tokens, "topP": TOP_P, "temperature": locked.temperature,
         }})));
-        let mut prompt = json!({
+        let prompt = json!({
             "promptName": self.prompt,
             "textOutputConfiguration": {"mediaType": TEXT_MEDIA},
             "audioOutputConfiguration": {
@@ -399,12 +404,6 @@ impl NovaSession {
                 "encoding": "base64", "audioType": "SPEECH",
             },
         });
-        if !locked.tools.is_empty()
-            && let Some(prompt) = prompt.as_object_mut()
-        {
-            prompt.insert("toolUseOutputConfiguration".to_owned(), json!({"mediaType": "application/json"}));
-            prompt.insert("toolConfiguration".to_owned(), json!({"tools": self.tool_specs()}));
-        }
         out.push(nova("promptStart", prompt));
         if !locked.instructions.is_empty() {
             out.extend(self.text_triple("SYSTEM", false, &locked.instructions));
@@ -485,35 +484,14 @@ impl NovaSession {
                 }
             }
             "conversation.item.create" => {
+                let Some(text) = user_text(event) else {
+                    let message = "Nova Sonic sessions take user messages with input_text only"
+                        .to_owned();
+                    step.local.push(self.error(event_id, "invalid_value", message, "item"));
+                    return step;
+                };
                 self.start_prompt(&mut step.upstream);
-                let item = event.get("item").unwrap_or(&Value::Null);
-                match item.get("type").and_then(Value::as_str) {
-                    Some("message") => {
-                        let parts = item.get("content").and_then(Value::as_array).into_iter().flatten();
-                        for part in parts.filter(|part| part.get("type").and_then(Value::as_str) == Some("input_text")) {
-                            let text = part.get("text").and_then(Value::as_str).unwrap_or_default();
-                            step.upstream.extend(self.text_triple("USER", true, text));
-                        }
-                    }
-                    Some("function_call_output") => {
-                        let content = self.id("tool");
-                        let call_id = item.get("call_id").and_then(Value::as_str).unwrap_or_default();
-                        let output = item.get("output").and_then(Value::as_str).unwrap_or_default();
-                        step.upstream.extend([
-                            nova("contentStart", json!({
-                                "promptName": self.prompt, "contentName": content, "type": "TOOL",
-                                "interactive": false, "role": "TOOL",
-                                "toolResultInputConfiguration": {
-                                    "toolUseId": call_id, "type": "TEXT",
-                                    "textInputConfiguration": {"mediaType": TEXT_MEDIA},
-                                },
-                            })),
-                            nova("toolResult", json!({"promptName": self.prompt, "contentName": content, "content": output})),
-                            nova("contentEnd", json!({"promptName": self.prompt, "contentName": content})),
-                        ]);
-                    }
-                    _ => {}
-                }
+                step.upstream.extend(self.text_triple("USER", true, &text));
             }
             "response.create" => {
                 if self.response_requested || self.response_id.is_some() {
@@ -606,7 +584,6 @@ impl NovaSession {
         self.item_id = None;
         self.delta = None;
         self.item_count = 0;
-        self.tool_pending = false;
     }
 
     fn content_start(&mut self, start: &Value, out: &mut Vec<Value>) {
@@ -764,47 +741,14 @@ impl NovaSession {
             }
             return;
         }
-        if kind == "TOOL" {
-            if !self.block_open {
-                self.done(out);
-            }
-            return;
-        }
         if self.final_text_active {
             self.final_text_active = false;
             return;
         }
         self.block_done(out);
-        if end.get("stopReason").and_then(Value::as_str) == Some("END_TURN") || self.tool_pending {
+        if end.get("stopReason").and_then(Value::as_str) == Some("END_TURN") {
             self.done(out);
         }
-    }
-
-    fn tool_use(&mut self, tool: &Value, out: &mut Vec<Value>) {
-        let response = self.response_ids(out);
-        let call_id = tool.get("toolUseId").and_then(Value::as_str).unwrap_or_default();
-        let name = tool.get("toolName").and_then(Value::as_str).unwrap_or_default();
-        let arguments = tool.get("content").and_then(Value::as_str).unwrap_or_default();
-        let item = self.id("item");
-        let index = self.item_count;
-        self.item_count += 1;
-        let added = json!({"id": item, "object": "realtime.item", "type": "function_call",
-                           "status": "in_progress", "call_id": call_id, "name": name, "arguments": ""});
-        out.push(json!({"type": "response.output_item.added", "event_id": self.id("event"),
-                        "response_id": response, "output_index": index, "item": added}));
-        out.push(json!({"type": "response.function_call_arguments.delta", "event_id": self.id("event"),
-                        "response_id": response, "item_id": item, "output_index": index,
-                        "call_id": call_id, "delta": arguments}));
-        out.push(json!({"type": "response.function_call_arguments.done", "event_id": self.id("event"),
-                        "response_id": response, "item_id": item, "output_index": index,
-                        "call_id": call_id, "name": name, "arguments": arguments}));
-        let completed = json!({"id": item, "object": "realtime.item", "type": "function_call",
-                               "status": "completed", "call_id": call_id, "name": name,
-                               "arguments": arguments});
-        out.push(json!({"type": "response.output_item.done", "event_id": self.id("event"),
-                        "response_id": response, "output_index": index, "item": completed}));
-        self.items.push(completed);
-        self.tool_pending = true;
     }
 
     /// One Nova event payload.
@@ -822,7 +766,6 @@ impl NovaSession {
             "textOutput" => self.text_output(body, &mut out),
             "audioOutput" => self.audio_output(body, &mut out),
             "contentEnd" => self.content_end(body, &mut out),
-            "toolUse" => self.tool_use(body, &mut out),
             "usageEvent" => self.cumulative = Totals::of(body),
             "promptEnd" | "completionEnd" => self.done(&mut out),
             "userSpeechStart" | "userSpeechEnd" => {
