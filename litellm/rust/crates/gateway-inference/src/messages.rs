@@ -272,6 +272,7 @@ fn shaping(
         settings: MessagesSettings {
             drop_params,
             drops_unsupported_params: drop_params,
+            drops_rejected_safeguards: drop_params,
             additional_drop_params: params
                 .extra
                 .get("additional_drop_params")
@@ -359,6 +360,7 @@ fn with_request_settings(shaping: MessagesShaping, body: &Map<String, Value>) ->
         settings: MessagesSettings {
             drop_params: drops.unwrap_or(settings.drop_params),
             drops_unsupported_params: drops.unwrap_or(settings.drops_unsupported_params),
+            drops_rejected_safeguards: drops.unwrap_or(settings.drops_rejected_safeguards),
             additional_drop_params: additional_drop_params
                 .unwrap_or(settings.additional_drop_params),
             ..settings

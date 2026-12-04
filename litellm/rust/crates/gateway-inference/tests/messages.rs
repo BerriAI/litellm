@@ -663,6 +663,61 @@ async fn a_requests_drop_params_decides_whether_its_unsupported_params_are_dropp
 }
 
 #[rstest]
+#[case::without_drop_params(json!({}), json!({}), json!({}), true)]
+#[case::the_deployments(json!({"drop_params": true}), json!({}), json!({}), false)]
+#[case::the_requests(json!({}), json!({}), json!({"drop_params": true}), false)]
+#[case::the_configs(json!({}), json!({"global_drop_params": true}), json!({}), false)]
+#[case::a_request_turning_the_deployments_off(
+    json!({"drop_params": true}),
+    json!({}),
+    json!({"drop_params": false}),
+    true
+)]
+#[tokio::test]
+async fn drop_params_drops_the_safeguards_a_bedrock_model_rejects(
+    #[case] litellm_params: Value,
+    #[case] settings: Value,
+    #[case] requested: Value,
+    #[case] kept: bool,
+) {
+    let upstream = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/model/anthropic.claude-test-model/invoke"))
+        .respond_with(message_response())
+        .mount(&upstream)
+        .await;
+    let mut deployment = litellm_params;
+    deployment["model"] = json!("bedrock/anthropic.claude-test-model");
+    deployment["aws_region_name"] = json!("us-west-2");
+    let (app, gateway) = support::app_with_settings(
+        "bedrock/anthropic.claude-test-model",
+        &upstream.uri(),
+        deployment,
+        settings,
+    );
+    gateway.install(support::cost_map(json!({"anthropic.claude-test-model": {
+        "litellm_provider": "bedrock",
+    }})));
+    let safeguards = json!([{"type": "dangerous_tool_use"}]);
+    let mut client = requested;
+    client["max_tokens"] = json!(16);
+    client["safeguards"] = safeguards.clone();
+
+    let response = support::post(
+        app,
+        "/v1/messages",
+        messages_request("public/model", client),
+    )
+    .await;
+
+    assert_eq!(response.status(), 200, "{}", support::json(response).await);
+    let sent: Value = upstream.received_requests().await.unwrap()[0]
+        .body_json()
+        .unwrap();
+    assert_eq!(sent.get("safeguards"), kept.then_some(&safeguards));
+}
+
+#[rstest]
 #[case::the_deployments_when_the_request_names_none(
     json!({}),
     json!({"max_tokens": 16, "top_k": 5})

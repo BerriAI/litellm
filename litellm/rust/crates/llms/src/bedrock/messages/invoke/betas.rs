@@ -383,6 +383,7 @@ pub(super) fn get_bedrock_invoke_anthropic_beta_headers(
         betas.insert(DANGEROUS_TOOL_USE.into());
     } else if settings.drops_dangerous_tool_use_beta_without_safeguards {
         betas.remove(DANGEROUS_TOOL_USE);
+        drop_body_beta(body, DANGEROUS_TOOL_USE);
     }
     filter_context_management_for_bedrock_invoke(
         body,
@@ -427,6 +428,16 @@ pub(super) fn get_bedrock_invoke_anthropic_beta_headers(
             .collect(),
         headers,
     ))
+}
+
+fn drop_body_beta(body: &mut Body, beta: &str) {
+    let Some(Value::Array(body_betas)) = body.get_mut("anthropic_beta") else {
+        return;
+    };
+    body_betas.retain(|value| value.as_str() != Some(beta));
+    if body_betas.is_empty() {
+        body.shift_remove("anthropic_beta");
+    }
 }
 
 fn without_unsupported_server_side_fallback(
