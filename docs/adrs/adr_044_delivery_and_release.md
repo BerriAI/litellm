@@ -23,7 +23,7 @@ Status: Accepted in part **[设计方决定，控制方签字，用户可否决]
 ## 未裁定或与计划不一致（不是决定）
 
 - OD-1（CI 托管位置）：2026-11-12 用户裁定"CI later, not now"（E-OD1-1），CI 相关任务推迟。树里只有 `.github/workflows/saml-xmlsec1-crosscheck.yml`。
-- OD-8（cosign keyless 与 SBOM）、OD-10（`git-cliff`）：**需用户确认**，未确认，`cliff.toml` 与发布工作流步骤未写。
+- OD-8（cosign keyless 与 SBOM）：**需用户确认**，未确认。OD-10（`git-cliff`）：用户的 2026-12-04 裁定"计划内的都要做"之下，`cliff.toml` 已入库，`xtask release-check changelog --version <v> --file <notes>` 校验该配置与生成的更新日志含该版本的非空小节；git-cliff 本身未安装也未运行，发布工作流步骤（CI 推迟，OD-1）未写，引入该工具仍待用户确认。
 - OD-14（AWS 与 GCP 计算目标）：计划要求先核对官方文档再定，核对结果见 Task 39、40 的账本，不在本记录里下结论。
 - OD-17（交付物 profile）：计划写 `release-fast`；用户 2026-11-24 的裁定改为只用 Cargo 内置 `release`，`deploy/docker/Dockerfile:8` 用 `--release`，以后者为准，计划条目作废。
 - OD-6 的 `drain` 实际从 `server.drain_token` 读取，不是计划写的环境变量 `LITELLM_DRAIN_TOKEN`。

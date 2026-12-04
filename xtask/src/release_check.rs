@@ -450,3 +450,94 @@ pub fn collect_versions(root: &std::path::Path) -> Result<ArtifactVersions, Xtas
         workspace,
     })
 }
+
+/// The conventional-commit types the repository uses; `cliff.toml` must group each of them.
+pub const COMMIT_TYPES: [&str; 10] = [
+    "feat", "fix", "perf", "refactor", "docs", "test", "build", "ci", "style", "chore",
+];
+
+const CLIFF_PATH: &str = "cliff.toml";
+
+/// Checks the git-cliff configuration: conventional commits are on, every commit type of
+/// [`COMMIT_TYPES`] has a parser, and the body writes the `## [<version>]` headings that
+/// [`verify_changelog`] looks for.
+pub fn verify_cliff_config(text: &str) -> Result<(), XtaskError> {
+    let config: toml::Value =
+        toml::from_str(text).map_err(|err| release_error(format!("{CLIFF_PATH}: {err}")))?;
+    let git = config
+        .get("git")
+        .ok_or_else(|| release_error(format!("{CLIFF_PATH} has no [git] table")))?;
+    if git
+        .get("conventional_commits")
+        .and_then(toml::Value::as_bool)
+        != Some(true)
+    {
+        return Err(release_error(format!(
+            "{CLIFF_PATH} must set git.conventional_commits = true"
+        )));
+    }
+    let parsers = git
+        .get("commit_parsers")
+        .and_then(toml::Value::as_array)
+        .ok_or_else(|| release_error(format!("{CLIFF_PATH} has no git.commit_parsers")))?;
+    let patterns: Vec<&str> = parsers
+        .iter()
+        .filter_map(|parser| parser.get("message").and_then(toml::Value::as_str))
+        .collect();
+    if let Some(missing) = COMMIT_TYPES.iter().find(|commit_type| {
+        !patterns
+            .iter()
+            .any(|pattern| pattern.trim_start_matches('^').starts_with(**commit_type))
+    }) {
+        return Err(release_error(format!(
+            "{CLIFF_PATH} has no commit parser for `{missing}`"
+        )));
+    }
+    let body = config
+        .get("changelog")
+        .and_then(|changelog| changelog.get("body"))
+        .and_then(toml::Value::as_str)
+        .ok_or_else(|| release_error(format!("{CLIFF_PATH} has no changelog.body")))?;
+    if !body.contains("## [") {
+        return Err(release_error(format!(
+            "{CLIFF_PATH} body does not write `## [<version>]` headings"
+        )));
+    }
+    Ok(())
+}
+
+/// Fails unless the generated changelog has a `## [<version>]` section with at least one entry.
+pub fn verify_changelog(text: &str, version: &str) -> Result<(), XtaskError> {
+    validate_version(version)?;
+    let heading = format!("## [{version}]");
+    let mut lines = text.lines();
+    if !lines.any(|line| {
+        line.strip_prefix(&heading)
+            .is_some_and(|rest| rest.is_empty() || rest.starts_with(' '))
+    }) {
+        return Err(release_error(format!(
+            "the changelog has no `{heading}` section"
+        )));
+    }
+    let has_entry = lines
+        .take_while(|line| !line.starts_with("## ["))
+        .any(|line| !line.trim().is_empty() && !line.starts_with('#'));
+    if has_entry {
+        Ok(())
+    } else {
+        Err(release_error(format!(
+            "the `{heading}` section of the changelog has no entries"
+        )))
+    }
+}
+
+/// `release-check changelog`: the git-cliff configuration of the checkout at `root` is sound and
+/// the generated changelog `text` has the section of `version`.
+pub fn check_changelog(
+    root: &std::path::Path,
+    text: &str,
+    version: &str,
+) -> Result<(), XtaskError> {
+    verify_cliff_config(&std::fs::read_to_string(root.join(CLIFF_PATH))?)?;
+    verify_changelog(text, version)
+}

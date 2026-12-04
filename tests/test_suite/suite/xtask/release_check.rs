@@ -214,6 +214,35 @@ mod client {
     }
 
     #[test]
+    fn client_manifest_declares_the_package_metadata_and_stays_unpublished() {
+        let real = ::xtask::deps::cargo_metadata(&workspace_root()).unwrap();
+        let client = real["packages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|p| p["name"] == "litellm-client")
+            .unwrap();
+        for field in ["repository", "license", "description", "readme"] {
+            assert!(
+                client[field].as_str().is_some_and(|v| !v.is_empty()),
+                "litellm-client has no `{field}`"
+            );
+        }
+        assert!(
+            workspace_root()
+                .join("crates/client")
+                .join(client["readme"].as_str().unwrap())
+                .is_file(),
+            "the readme the manifest names exists"
+        );
+        assert_eq!(
+            client["publish"],
+            json!([]),
+            "publication stays deferred (adr_045)"
+        );
+    }
+
+    #[test]
     fn package_list_succeeds_for_the_client() {
         let out = std::process::Command::new("cargo")
             .args([
@@ -240,6 +269,7 @@ mod client {
                     "Cargo.toml",
                     "Cargo.toml.orig",
                     "Cargo.lock",
+                    "README.md",
                     "clippy.toml",
                     ".cargo_vcs_info.json",
                 ]
@@ -348,5 +378,76 @@ mod versions {
     fn the_checkout_declares_one_version_everywhere() {
         let versions = collect_versions(&workspace_root()).unwrap();
         check_versions(&versions).unwrap();
+    }
+}
+
+mod changelog {
+    use ::xtask::release_check::{
+        COMMIT_TYPES, check_changelog, verify_changelog, verify_cliff_config,
+    };
+    use litellm_test_suite::workspace_root;
+
+    fn cliff_text() -> String {
+        std::fs::read_to_string(workspace_root().join("cliff.toml")).unwrap()
+    }
+
+    const NOTES: &str = "# Changelog\n\n## [1.2.3] - 2026-12-04\n\n### Features\n\n- **cli**: Launch pi\n\n## [1.2.2] - 2026-11-01\n\n### Bug Fixes\n\n- Fix a thing\n";
+
+    #[test]
+    fn cliff_config_of_the_tree_is_accepted() {
+        verify_cliff_config(&cliff_text()).unwrap();
+    }
+
+    #[test]
+    fn cliff_config_without_a_parser_for_a_commit_type_is_rejected() {
+        for commit_type in COMMIT_TYPES {
+            let without: String = cliff_text()
+                .lines()
+                .filter(|line| !line.contains(&format!("message = \"^{commit_type}\"")))
+                .map(|line| format!("{line}\n"))
+                .collect();
+            let error = verify_cliff_config(&without).unwrap_err().to_string();
+            assert!(error.contains(commit_type), "{commit_type}: {error}");
+        }
+    }
+
+    #[test]
+    fn cliff_config_without_conventional_commits_is_rejected() {
+        let text = cliff_text().replace(
+            "conventional_commits = true",
+            "conventional_commits = false",
+        );
+        assert!(verify_cliff_config(&text).is_err());
+    }
+
+    #[test]
+    fn cliff_config_that_does_not_write_version_headings_is_rejected() {
+        let text = cliff_text().replace("## [", "## ");
+        assert!(verify_cliff_config(&text).is_err());
+    }
+
+    #[test]
+    fn changelog_needs_a_section_with_entries_for_the_release_version() {
+        verify_changelog(NOTES, "1.2.3").unwrap();
+        verify_changelog(NOTES, "1.2.2").unwrap();
+        assert!(verify_changelog(NOTES, "1.2.4").is_err(), "no such section");
+        assert!(
+            verify_changelog(NOTES, "1.2").is_err(),
+            "a version of another shape is refused"
+        );
+        let empty = "## [1.2.3] - 2026-12-04\n\n## [1.2.2] - 2026-11-01\n\n- Fix a thing\n";
+        let error = verify_changelog(empty, "1.2.3").unwrap_err().to_string();
+        assert!(error.contains("no entries"), "{error}");
+        let prefix_only = "## [1.2.30] - 2026-12-04\n\n- Fix a thing\n";
+        assert!(
+            verify_changelog(prefix_only, "1.2.3").is_err(),
+            "1.2.30 is not 1.2.3"
+        );
+    }
+
+    #[test]
+    fn release_check_changelog_reads_the_config_of_the_checkout_and_the_notes() {
+        check_changelog(&workspace_root(), NOTES, "1.2.3").unwrap();
+        assert!(check_changelog(&workspace_root(), NOTES, "9.9.9").is_err());
     }
 }

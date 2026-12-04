@@ -36,8 +36,8 @@ use xtask::parity::cli::{
 use xtask::parity::gate::Profile;
 use xtask::release::{Context as ReleaseContext, load_live_debts, run_gate};
 use xtask::release_check::{
-    ClientMajor, api_path_major, check_client_major, check_versions, collect_versions,
-    fill_formula, parse_checksums, verify_formula,
+    ClientMajor, api_path_major, check_changelog, check_client_major, check_versions,
+    collect_versions, fill_formula, parse_checksums, verify_formula,
 };
 use xtask::replay::{
     DEFAULT_FIXTURES, ImportArgs, exit_code as scan_exit_code, import as replay_import,
@@ -571,6 +571,8 @@ fn license_verify(args: &[String]) -> Result<(), LicenseKeysError> {
 }
 
 const FORMULA_TEMPLATE: &str = "deploy/homebrew/litellm.rb";
+const RELEASE_CHANGELOG_USAGE: &str =
+    "usage: xtask release-check changelog --version <v> --file <generated changelog>";
 const RELEASE_FORMULA_USAGE: &str = "usage: xtask release-check formula --version <v> --checksums <file> (--out <file> [--template <file>] | --verify <file>)";
 
 fn versions_command() -> ExitCode {
@@ -608,6 +610,9 @@ fn release_check_command(args: &[String]) -> ExitCode {
     }
     if args.first().map(String::as_str) == Some("versions") {
         return versions_command();
+    }
+    if let Some((_, flags)) = args.split_first().filter(|(sub, _)| *sub == "changelog") {
+        return changelog_command(flags);
     }
     let Some((_, flags)) = args.split_first().filter(|(sub, _)| *sub == "formula") else {
         eprintln!("{RELEASE_FORMULA_USAGE}");
@@ -659,6 +664,24 @@ fn run_formula_fill(
     let filled = fill_formula(&std::fs::read_to_string(template)?, version, &checksums)?;
     std::fs::write(out, filled)?;
     Ok(())
+}
+
+/// `release-check changelog`: `cliff.toml` is sound and the changelog git-cliff generated has a
+/// section with entries for the release version. git-cliff is not run here.
+fn changelog_command(flags: &[String]) -> ExitCode {
+    let Ok(mut parsed) = parse_flags(flags, &["version", "file"]) else {
+        eprintln!("{RELEASE_CHANGELOG_USAGE}");
+        return ExitCode::from(2);
+    };
+    let (Some(version), Some(file)) = (parsed.remove("version"), parsed.remove("file")) else {
+        eprintln!("{RELEASE_CHANGELOG_USAGE}");
+        return ExitCode::from(2);
+    };
+    let result = workspace_root().and_then(|root| {
+        let text = std::fs::read_to_string(file)?;
+        check_changelog(&root, &text, &version)
+    });
+    finish("release-check", result)
 }
 
 fn run_formula_verify(version: &str, checksums: &str, formula: &str) -> Result<(), XtaskError> {
