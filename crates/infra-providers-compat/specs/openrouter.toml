@@ -14,6 +14,7 @@ base_url_override = "deployment"
 chat = "/chat/completions"
 decisions = "/alpha/decisions"
 image_generations = "/chat/completions"
+image_edits = "/chat/completions"
 
 [auth]
 kind = "header"
@@ -66,7 +67,11 @@ units = "tokens"
 # choices[].message.images[]; size becomes image_config.aspect_ratio and quality image_config.image_size. The
 # usage is the prompt tokens in and the image tokens out (the vendor's own cost quote is never read; an answer
 # without image tokens is billed per image). The catalog has no OpenRouter image model price yet, so admission
-# refuses the call until one is recorded. Image edit is NOT declared (uploaded images would have to be buffered whole).
+# refuses the call until one is recorded. Image edit (write-back 2026-12-04 from litellm/llms/openrouter/image_edit) is the same chat call with the uploaded images read whole (at most 32 MiB in all, a byte more is refused, never cut) as image_url data URLs and modalities [image, text]; it has the same units and price rule.
 [services.images_generate]
 units = "count"
 native = "openrouter_images"
+
+[services.images_edit]
+units = "count"
+native = "openrouter_image_edit"

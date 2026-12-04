@@ -2,7 +2,8 @@
 //! 2026-12-04): `POST {base}/wand/si-image/generation`, an OpenAI-shaped body for one image and an
 //! answer whose usage is `tokenhub_usage.total_tokens`, billed as image output tokens. The vendor
 //! returns one image per request, so `n` above 1 is refused; `background = auto` is the vendor's
-//! default and is not sent.
+//! default and is not sent. An edit sends the same body plus `images`, its uploaded images read
+//! whole within the edit cap as `data:` URLs (reference `litellm/llms/tencent/image_edit`).
 
 use bytes::Bytes;
 use litellm_domain::router::UpstreamErrorClass;
@@ -11,8 +12,9 @@ use litellm_protocol::{Extra, images};
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
 
+use super::edit_wire::{data_url, edit_fields};
 use crate::exchange::{malformed, refused};
-use crate::services::ServiceImpl;
+use crate::services::{BufferedFile, ServiceImpl};
 use crate::spec::SpecService;
 
 const AUTO: &str = "auto";
@@ -127,5 +129,73 @@ impl ServiceImpl for TencentImages {
         serde_json::to_vec(&canonical)
             .map(Bytes::from)
             .map_err(|_| malformed())
+    }
+}
+
+pub(super) struct TencentImageEdit;
+
+impl ServiceImpl for TencentImageEdit {
+    fn service(&self) -> SpecService {
+        SpecService::ImagesEdit
+    }
+
+    fn bounded_by_request(&self) -> bool {
+        true
+    }
+
+    fn request(&self, _request: Value) -> Result<Value, UpstreamError> {
+        Err(unsupported())
+    }
+
+    fn buffers_upload(&self) -> bool {
+        true
+    }
+
+    /// The generation body plus `images`, the uploaded images as data URLs. Vendor fields the
+    /// canonical edit does not name (the reference nests them) are refused.
+    fn edit_request(
+        &self,
+        fields: Value,
+        images: Vec<BufferedFile>,
+    ) -> Result<Value, UpstreamError> {
+        let request = edit_fields(fields)?;
+        let unsupported_field = images.is_empty()
+            || request.n.is_some_and(|n| n != 1)
+            || request.quality.is_some()
+            || request.output_compression.is_some()
+            || request.input_fidelity.is_some()
+            || request.stream.is_some()
+            || request.partial_images.is_some()
+            || request.safety_identifier.is_some()
+            || !request.extra.is_empty();
+        if unsupported_field {
+            return Err(unsupported());
+        }
+        let urls = images
+            .iter()
+            .map(|image| data_url(image).map(Value::String))
+            .collect::<Result<Vec<_>, _>>()?;
+        let mut wire = Map::from_iter([
+            ("model".to_owned(), Value::String(request.model)),
+            ("prompt".to_owned(), Value::String(request.prompt)),
+            ("images".to_owned(), Value::Array(urls)),
+        ]);
+        let optional = [
+            ("size", request.size),
+            ("response_format", request.response_format),
+            ("output_format", request.output_format),
+            ("user", request.user),
+            ("background", request.background.filter(|b| b != AUTO)),
+        ];
+        for (name, value) in optional {
+            if let Some(value) = value {
+                wire.insert(name.to_owned(), Value::String(value));
+            }
+        }
+        Ok(Value::Object(wire))
+    }
+
+    fn response(&self, wire: Bytes) -> Result<Bytes, UpstreamError> {
+        TencentImages.response(wire)
     }
 }

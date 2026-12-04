@@ -3,10 +3,13 @@
 //! `litellm/llms/tencent/image_generation` and `litellm/llms/openrouter/image_generation`, read
 //! 2026-12-04). The vendor answers are shaped from the references' parsing code, not recorded.
 
+use bytes::Bytes;
+use futures_util::StreamExt;
 use litellm_domain::router::UpstreamErrorClass;
 use litellm_domain::usage::{ServiceUnit, Usage};
+use litellm_infra_providers_core::services::MAX_BUFFERED_EDIT_BYTES;
 use litellm_ports::provider::{
-    AudioProvider, ImagesProvider, Outcome, RerankProvider, UpstreamError,
+    AudioProvider, ImagesProvider, Outcome, RerankProvider, Upload, UploadPart, UpstreamError,
 };
 use litellm_protocol::{audio, images, rerank};
 use litellm_test_suite::recording_server::Reply;
@@ -404,4 +407,194 @@ async fn openrouter_image_without_image_tokens_is_billed_per_image_and_refuses_w
     ));
     let error = rig.generate(json!({})).await.unwrap_err();
     assert_eq!(refused(&error), (UpstreamErrorClass::Server, true));
+}
+
+const PNG_BYTES: &[u8] = b"\x89PNG\r\n\x1a\nfake-but-sniffable";
+
+fn part(field: &str, bytes: Vec<u8>) -> UploadPart {
+    UploadPart {
+        field: field.to_owned(),
+        filename: Some("a.png".to_owned()),
+        content_type: Some("application/octet-stream".to_owned()),
+        body: futures_util::stream::once(std::future::ready(Ok(Bytes::from(bytes)))).boxed(),
+    }
+}
+
+impl ServiceRig {
+    async fn edit(
+        &self,
+        files: Vec<UploadPart>,
+        extra: Value,
+    ) -> Result<(images::Response, Usage), UpstreamError> {
+        let span = tracing::Span::none();
+        let view = self.target.view();
+        let mut body = json!({"model": "client", "prompt": "make it blue"});
+        body.as_object_mut()
+            .unwrap()
+            .extend(extra.as_object().unwrap().clone());
+        let fields: images::EditRequest = serde_json::from_value(body).unwrap();
+        match self
+            .adapter
+            .edit(call(Upload { fields, files }, &view, &self.creds, &span))
+            .await?
+        {
+            Outcome::Complete(response, usage) => Ok((response, usage)),
+            Outcome::Stream(_) => panic!("a response, not a stream"),
+        }
+    }
+}
+
+fn data_url_of(bytes: &[u8]) -> String {
+    use base64::Engine;
+    format!(
+        "data:image/png;base64,{}",
+        base64::engine::general_purpose::STANDARD.encode(bytes)
+    )
+}
+
+#[tokio::test]
+async fn dashscope_edit_sends_the_images_as_data_urls_before_the_prompt_at_the_host_root() {
+    let rig = ServiceRig::new("dashscope", "/compatible-mode/v1", "qwen-image-edit").await;
+    rig.server.queue(Reply::json(
+        200,
+        &json!({
+            "output": {"choices": [{"message": {"content": [{"image": "https://oss.example/e.png"}]}}]},
+            "usage": {"output_width": 512, "output_height": 512}
+        }),
+    ));
+    let (response, usage) = rig
+        .edit(
+            vec![
+                part("image", PNG_BYTES.to_vec()),
+                part("image[]", PNG_BYTES.to_vec()),
+            ],
+            json!({"size": "512x512", "seed": "7", "prompt_extend": "false"}),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        response.data[0].url.as_deref(),
+        Some("https://oss.example/e.png")
+    );
+    assert_eq!(counted(&usage), Decimal::from(1));
+    let sent = &rig.server.requests()[0];
+    assert_eq!(
+        sent.path,
+        "/api/v1/services/aigc/multimodal-generation/generation"
+    );
+    assert_eq!(
+        sent.json(),
+        json!({
+            "model": "qwen-image-edit",
+            "input": {"messages": [{"role": "user", "content": [
+                {"image": data_url_of(PNG_BYTES)},
+                {"image": data_url_of(PNG_BYTES)},
+                {"text": "make it blue"}
+            ]}]},
+            "parameters": {"size": "512*512", "seed": 7, "prompt_extend": false}
+        })
+    );
+}
+
+#[tokio::test]
+async fn dashscope_edit_refuses_what_its_wire_cannot_carry_before_sending() {
+    let rig = ServiceRig::new("dashscope", "/compatible-mode/v1", "qwen-image-edit").await;
+    let png = || part("image", PNG_BYTES.to_vec());
+    let attempts: Vec<(Vec<UploadPart>, Value)> = vec![
+        (vec![png(), png(), png(), png()], json!({})),
+        (vec![png(), part("mask", PNG_BYTES.to_vec())], json!({})),
+        (vec![part("image", b"not an image".to_vec())], json!({})),
+        (vec![png()], json!({"quality": "high"})),
+        (vec![png()], json!({"seed": "x"})),
+        (vec![png()], json!({"style": "oil"})),
+    ];
+    for (files, extra) in attempts {
+        let error = rig.edit(files, extra.clone()).await.unwrap_err();
+        assert_eq!(
+            refused(&error),
+            (UpstreamErrorClass::BadRequest, false),
+            "{extra}"
+        );
+    }
+    assert!(rig.server.requests().is_empty());
+}
+
+#[tokio::test]
+async fn an_edit_over_the_buffer_cap_is_refused_and_nothing_is_sent() {
+    let rig = ServiceRig::new("dashscope", "/compatible-mode/v1", "qwen-image-edit").await;
+    let mut huge = PNG_BYTES.to_vec();
+    huge.resize(MAX_BUFFERED_EDIT_BYTES + 1, 0);
+    let error = rig
+        .edit(vec![part("image", huge)], json!({}))
+        .await
+        .unwrap_err();
+    assert_eq!(refused(&error), (UpstreamErrorClass::BadRequest, false));
+    assert!(rig.server.requests().is_empty());
+}
+
+#[tokio::test]
+async fn tencent_edit_posts_the_images_beside_the_generation_body() {
+    let rig = ServiceRig::new("tencent", "/v1", "seedream-image-v5.0-lite").await;
+    rig.server.queue(Reply::json(
+        200,
+        &json!({"created": 5, "data": [{"url": "https://cdn.example/e.png"}],
+            "tokenhub_usage": {"total_tokens": 30}}),
+    ));
+    let (response, usage) = rig
+        .edit(
+            vec![part("image", PNG_BYTES.to_vec())],
+            json!({"size": "1024x1024", "background": "auto"}),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.data.len(), 1);
+    assert_eq!(usage.image_out, 30);
+    let sent = &rig.server.requests()[0];
+    assert_eq!(sent.path, "/v1/wand/si-image/generation");
+    assert_eq!(
+        sent.json(),
+        json!({
+            "model": "seedream-image-v5.0-lite", "prompt": "make it blue",
+            "images": [data_url_of(PNG_BYTES)], "size": "1024x1024"
+        })
+    );
+    let error = rig
+        .edit(vec![part("image", PNG_BYTES.to_vec())], json!({"n": 2}))
+        .await
+        .unwrap_err();
+    assert_eq!(refused(&error), (UpstreamErrorClass::BadRequest, false));
+}
+
+#[tokio::test]
+async fn openrouter_edit_is_a_chat_call_with_image_url_parts_and_image_modalities() {
+    let rig = ServiceRig::new("openrouter", "/api/v1", "google/gemini-2.5-flash-image").await;
+    rig.server.queue(Reply::json(
+        200,
+        &json!({"choices": [{"message": {"images": [{"image_url": {"url": "data:image/png;base64,QUJD"}}]}}],
+            "usage": {"prompt_tokens": 10, "total_tokens": 1310,
+                "completion_tokens_details": {"image_tokens": 1300}}}),
+    ));
+    let (response, usage) = rig
+        .edit(
+            vec![part("image", PNG_BYTES.to_vec())],
+            json!({"size": "1792x1024", "quality": "high"}),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.data[0].b64_json.as_deref(), Some("QUJD"));
+    assert_eq!(usage.image_out, 1300);
+    let sent = &rig.server.requests()[0];
+    assert_eq!(sent.path, "/api/v1/chat/completions");
+    assert_eq!(
+        sent.json(),
+        json!({
+            "model": "google/gemini-2.5-flash-image",
+            "messages": [{"role": "user", "content": [
+                {"type": "image_url", "image_url": {"url": data_url_of(PNG_BYTES)}},
+                {"type": "text", "text": "make it blue"}
+            ]}],
+            "modalities": ["image", "text"],
+            "image_config": {"aspect_ratio": "16:9", "image_size": "4K"}
+        })
+    );
 }

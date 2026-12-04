@@ -48,6 +48,7 @@ use crate::spec::{ServiceUnits, SpecService, model_of};
 use crate::stream::MAX_NDJSON_LINE_BYTES;
 use crate::transport::PodRoute;
 
+const IMAGE_FIELDS: [&str; 2] = ["image", "image[]"];
 const IMAGE_EDIT_FIELDS: [&str; 3] = ["image", "image[]", MASK];
 const IMAGE_VARIATION_FIELDS: [&str; 1] = ["image"];
 const AUDIO_FIELDS: [&str; 1] = ["file"];
@@ -193,6 +194,31 @@ pub trait ServiceImpl: Send + Sync {
     fn form_fields(&self, fields: Value) -> Result<Value, UpstreamError> {
         Ok(fields)
     }
+
+    /// Whether an edit's files are read whole, within `MAX_BUFFERED_EDIT_BYTES`, and written into
+    /// the JSON body `edit_request` builds instead of streamed as multipart parts.
+    fn buffers_upload(&self) -> bool {
+        false
+    }
+
+    /// The JSON body of an edit from its canonical fields and its buffered `image` parts.
+    fn edit_request(
+        &self,
+        _fields: Value,
+        _images: Vec<BufferedFile>,
+    ) -> Result<Value, UpstreamError> {
+        Err(refusal(UpstreamErrorClass::BadRequest))
+    }
+}
+
+/// The largest total of file bytes an edit that is read whole may carry; one byte more and the
+/// call is refused, no file is cut short.
+pub const MAX_BUFFERED_EDIT_BYTES: usize = 32 * 1024 * 1024;
+
+/// One uploaded file, read whole.
+pub struct BufferedFile {
+    pub content_type: Option<String>,
+    pub bytes: Bytes,
 }
 
 pub struct RawBody {
@@ -917,6 +943,44 @@ impl CompatAdapter {
     }
 }
 
+/// The `image` parts of an edit read whole. Any other part (a mask) is refused before a byte is
+/// read, and a total over `MAX_BUFFERED_EDIT_BYTES` is refused, never truncated.
+async fn buffer_images(
+    files: Vec<UploadPart>,
+    cancel: &CancellationToken,
+) -> Result<Vec<BufferedFile>, UpstreamError> {
+    if files
+        .iter()
+        .any(|part| !IMAGE_FIELDS.contains(&part.field.as_str()))
+    {
+        return Err(refusal(UpstreamErrorClass::BadRequest));
+    }
+    let mut total = 0usize;
+    let mut images = Vec::with_capacity(files.len());
+    for part in files {
+        let mut body = part.body;
+        let mut bytes = Vec::new();
+        loop {
+            let next = cancel
+                .run_until_cancelled(body.next())
+                .await
+                .ok_or_else(|| refusal(UpstreamErrorClass::Connection))?;
+            let Some(chunk) = next else { break };
+            let chunk = chunk.map_err(|_| refusal(UpstreamErrorClass::BadRequest))?;
+            total = total.saturating_add(chunk.len());
+            if total > MAX_BUFFERED_EDIT_BYTES {
+                return Err(refusal(UpstreamErrorClass::BadRequest));
+            }
+            bytes.extend_from_slice(&chunk);
+        }
+        images.push(BufferedFile {
+            content_type: part.content_type,
+            bytes: Bytes::from(bytes),
+        });
+    }
+    Ok(images)
+}
+
 struct ImageTier {
     size: Option<String>,
     quality: Option<String>,
@@ -1051,7 +1115,19 @@ impl ImagesProvider for CompatAdapter {
                 quality: fields.quality.clone(),
                 input_images: u64::try_from(inputs).ok(),
             };
-            let body = self.upload(&env, &fields, files, &IMAGE_EDIT_FIELDS)?;
+            let body = match self
+                .native(SpecService::ImagesEdit)?
+                .filter(|native| native.buffers_upload())
+            {
+                Some(native) => {
+                    let canonical = serde_json::to_value(&fields)
+                        .map_err(|_| refusal(UpstreamErrorClass::Server))?;
+                    let images = buffer_images(files, &env.cancel).await?;
+                    let wire = native.edit_request(canonical, images)?;
+                    json_body(&wire)?
+                }
+                None => self.upload(&env, &fields, files, &IMAGE_EDIT_FIELDS)?,
+            };
             self.image_call(
                 &env,
                 SpecService::ImagesEdit,
