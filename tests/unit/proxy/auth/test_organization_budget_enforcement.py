@@ -439,3 +439,56 @@ async def test_a_spent_model_max_budget_on_an_organization_project_or_tag_blocks
             admitted.project_model_max_budgets,
             admitted.tag_model_max_budgets,
         ) == carried
+
+
+@pytest.mark.parametrize("source", ["metadata", "team_metadata", "project_metadata"])
+@pytest.mark.asyncio
+async def test_a_tag_inherited_from_the_key_team_or_project_is_held_to_its_model_max_budget(
+    source: str, monkeypatch: pytest.MonkeyPatch
+):
+    model_max_budget = {"gpt-4": {"budget_limit": 0.5, "time_period": "1d"}}
+    limiter = PROXY_VirtualKeyModelMaxBudgetLimiter(dual_cache=DualCache())
+    await limiter.dual_cache.async_set_cache(
+        key=model_budget_spend_cache_key(
+            entity_type=Litellm_EntityType.TAG, entity_id="tag-1", budget_model="gpt-4", budget_duration="1d"
+        ),
+        value=0.75,
+    )
+    monkeypatch.setattr(proxy_server, "model_max_budget_limiter", limiter)
+    monkeypatch.setattr(proxy_server, "prisma_client", MagicMock())
+
+    async def tag_objects(tag_names: list[str], **_: object) -> dict[str, LiteLLM_TagTable]:
+        return {
+            name: LiteLLM_TagTable(
+                tag_name=name, litellm_budget_table=LiteLLM_BudgetTable(model_max_budget=model_max_budget)
+            )
+            for name in tag_names
+            if name == "tag-1"
+        }
+
+    monkeypatch.setattr(auth_checks, "get_tag_objects_batch", tag_objects)
+    proxy_logging = MagicMock(spec=ProxyLogging)
+    proxy_logging.budget_alerts = AsyncMock()
+    request = MagicMock()
+    request.url.path = "/v1/chat/completions"
+
+    async def call(inherited_tags: list[str]) -> UserAPIKeyAuth:
+        valid_token = UserAPIKeyAuth(token="hashed-token", team_id="team-1", **{source: {"tags": inherited_tags}})
+        await common_checks(
+            request_body={"model": "gpt-4"},
+            team_object=LiteLLM_TeamTable(team_id="team-1"),
+            user_object=None,
+            end_user_object=None,
+            global_proxy_spend=None,
+            general_settings={},
+            route="/v1/chat/completions",
+            llm_router=None,
+            proxy_logging_obj=proxy_logging,
+            valid_token=valid_token,
+            request=request,
+        )
+        return valid_token
+
+    with pytest.raises(litellm.BudgetExceededError, match="LiteLLM Tag: tag-1"):
+        await call(["tag-1"])
+    assert (await call(["another-tag"])).tag_model_max_budgets is None

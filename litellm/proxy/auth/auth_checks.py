@@ -8284,6 +8284,7 @@ async def _organization_project_tag_model_budget_check(
     if valid_token is None or prisma_client is None or not (enforce or model):
         return
     from litellm.proxy.common_utils.http_parsing_utils import get_tags_from_request_body
+    from litellm.proxy.litellm_pre_call_utils import LiteLLMProxyRequestSetup
     from litellm.proxy.proxy_server import model_max_budget_limiter
 
     organization_budgets: Final = await _organization_model_max_budgets(
@@ -8301,15 +8302,11 @@ async def _organization_project_tag_model_budget_check(
         if project_object is not None and project_model_max_budget
         else {}
     )
-    key_metadata: Final = as_str_mapping(
-        valid_token.metadata  # pyright: ignore[reportUnknownMemberType, reportUnknownArgumentType]  # key metadata is an untyped dict
-    )
-    key_tags: Final = _opaque_control_items((key_metadata or {}).get("tags"))
     tags: Final = list(
         dict.fromkeys(
             (
                 *get_tags_from_request_body(request_body=request_body),
-                *(tag for tag in key_tags if isinstance(tag, str)),
+                *LiteLLMProxyRequestSetup.get_inherited_tags(valid_token),
             )
         )
     )
