@@ -595,12 +595,32 @@ def _check_banned_params(
         reject_federated_credential_reference(body)
         if rejects_secret_references:
             _reject_secret_references(body)
+    proxy_wide_opt_in: Final = general_settings.get("allow_client_side_credentials") is True
+    _reject_params_without_clientside_opt_in(
+        body, proxy_wide_opt_in, llm_router, model, banned_params, route_owned_params
+    )
+    if not checks_claude_on_google_cloud_project:
+        return
+    for group in _claude_on_google_cloud_groups(body, model, llm_router):
+        _reject_params_without_clientside_opt_in(
+            body, proxy_wide_opt_in, llm_router, group, _CLAUDE_ON_GOOGLE_CLOUD_PROJECT_PARAMS, frozenset()
+        )
+
+
+def _reject_params_without_clientside_opt_in(
+    body: Mapping[str, object],
+    proxy_wide_opt_in: bool,
+    llm_router: Router | None,
+    model: str,
+    banned_params: tuple[str, ...],
+    route_owned_params: frozenset[str],
+) -> None:
     for param in banned_params:
         if param not in body:
             continue
         if param in route_owned_params:
             continue
-        if general_settings.get("allow_client_side_credentials") is True:
+        if proxy_wide_opt_in:
             # Proxy-wide opt-in: every banned param is permitted, exit
             # entirely so the rest of the loop doesn't waste work.
             return
@@ -626,17 +646,6 @@ def _check_banned_params(
             "(proxy-wide) or `configurable_clientside_auth_params` on the "
             "deployment in your proxy config.yaml. "
             "Relevant Issue: https://huntr.com/bounties/4001e1a2-7b7a-4776-a3ae-e6692ec3d997",
-        )
-    if not checks_claude_on_google_cloud_project:
-        return
-    for group in _claude_on_google_cloud_groups(body, model, llm_router):
-        _check_banned_params(
-            body,
-            general_settings,
-            llm_router,
-            group,
-            manages_deployments=True,
-            banned_params=_CLAUDE_ON_GOOGLE_CLOUD_PROJECT_PARAMS,
         )
 
 

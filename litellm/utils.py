@@ -315,6 +315,7 @@ from litellm import utils as litellm_utils
 # These are lazy loaded via __getattr__
 from litellm.llms.base_llm.base_utils import (
     BaseLLMModelInfo,
+    BaseTokenCounter,
     type_to_response_format_param,
 )
 
@@ -10131,6 +10132,15 @@ class ProviderConfigManager:
         elif LlmProviders.TEXT_COMPLETION_INCEPTION == provider:
             return litellm.InceptionTextCompletionConfig()
         return litellm.OpenAITextCompletionConfig()
+
+    @staticmethod
+    def get_provider_token_counter(model: str, provider: LlmProviders) -> BaseTokenCounter | None:
+        if provider == LlmProviders.ANTHROPIC_GOOGLE_CLOUD:
+            from litellm.llms.anthropic_google_cloud.count_tokens import anthropic_google_cloud_token_counter
+
+            return anthropic_google_cloud_token_counter()
+        model_info: Final = ProviderConfigManager.get_provider_model_info(model=model, provider=provider)
+        return None if model_info is None else model_info.get_token_counter()
 
     @staticmethod
     def get_provider_model_info(  # noqa: C901  # provider dispatch table, one branch per provider
