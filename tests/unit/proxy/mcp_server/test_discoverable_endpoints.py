@@ -16603,3 +16603,133 @@ def test_root_metadata_owned_by_a_resolved_oauth2_server_never_lists_the_gateway
     assert JWT_BEARER_GRANT_TYPE not in document["grant_types_supported"]
     assert document["grant_types_supported"] == ["authorization_code", "refresh_token"]
     assert document["token_endpoint_auth_methods_supported"] == ["client_secret_post"]
+
+
+class _InMemoryAsyncRedis:
+    def __init__(self, *, fail_set: bool = False, return_none: bool = False) -> None:
+        self.store: dict[str, tuple[object, int | None]] = {}  # mutable-ok: in-memory stand-in for a Redis store
+        self.fail_set = fail_set
+        self.return_none = return_none
+
+    async def async_set_cache(self, key: str, value: object, ttl: int | None = None) -> bool | None:
+        if self.fail_set:
+            raise RuntimeError("redis unavailable")
+        if self.return_none:
+            return None
+        self.store[key] = (value, ttl)
+        return True
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "redis, access_token, held_in_redis, expected",
+    [
+        (_InMemoryAsyncRedis(), "old-access", True, " ".join((*_OVERSIZED_GRANT, "tools.read"))),
+        (_InMemoryAsyncRedis(), "", True, " ".join((*_OVERSIZED_GRANT, "tools.read"))),
+        (_InMemoryAsyncRedis(fail_set=True), "", False, "tools.read"),
+        (_InMemoryAsyncRedis(return_none=True), "", False, "tools.read"),
+    ],
+    ids=[
+        "working-grant-redis-write-succeeds",
+        "dead-grant-redis-write-succeeds",
+        "redis-write-raises",
+        "redis-write-unconfirmed",
+    ],
+)
+async def test_managed_authorize_keeps_an_oversized_prior_grant_only_when_redis_holds_the_state(
+    jwt_oauth_identity: tuple[_JwtOAuthConfig, "RSAPrivateKey"],
+    monkeypatch: pytest.MonkeyPatch,
+    redis: _InMemoryAsyncRedis,
+    access_token: str,
+    held_in_redis: bool,
+    expected: str,
+) -> None:
+    from http.cookies import SimpleCookie
+    from types import SimpleNamespace
+    from urllib.parse import parse_qs, urlsplit
+
+    from litellm.proxy import proxy_server
+    from litellm.proxy.mcp_server import db
+    from litellm.proxy.mcp_server import discoverable_endpoints as endpoints
+    from litellm.proxy.mcp_server.mcp_server_manager import global_mcp_server_manager
+
+    _, signing_key = jwt_oauth_identity
+    monkeypatch.setenv("LITELLM_SALT_KEY", "scope-grant-test-salt")
+    monkeypatch.setattr(proxy_server, "redis_usage_cache", redis)
+    server: Final = _cimd_oauth_server().model_copy(update={"client_id": "scope-client"})
+    global_mcp_server_manager.registry[server.server_id] = server
+    credential: Final = db.encrypt_value_helper(
+        json.dumps({"type": "oauth2", "access_token": access_token, "scopes": _OVERSIZED_GRANT})
+    )
+    proxy_server.prisma_client.db.litellm_mcpusercredentials.find_unique = AsyncMock(
+        return_value=SimpleNamespace(credential_b64=credential)
+    )
+    response: Final = await endpoints.authorize_with_server(
+        _token_request({"Authorization": f"Bearer {_oauth_identity_jwt(signing_key, scope='litellm_proxy_admin')}"}),
+        server,
+        "scope-client",
+        "http://127.0.0.1:9/cb",
+        scope="tools.read",
+        code_challenge="challenge",
+        code_challenge_method="S256",
+    )
+
+    cookie: Final = next(iter(SimpleCookie(response.headers["set-cookie"]).values()))
+    raw_stored: Final = str(next(iter(redis.store.values()))[0]) if held_in_redis else cookie.value
+    assert cookie.value.startswith("redis:") is held_in_redis
+    assert len(cookie.key) + len(cookie.coded_value) <= 4096
+    assert parse_qs(urlsplit(response.headers["location"]).query)["scope"] == [expected]
+    if held_in_redis:
+        assert raw_stored.startswith("redis_v1:")
+        unsealed: Final = endpoints._unseal_oauth_state_from_redis(raw_stored)
+        assert unsealed is not None
+        assert endpoints.decode_state_hash(unsealed)["managed_scope"] == expected
+    else:
+        assert endpoints.decode_state_hash(raw_stored)["managed_scope"] == expected
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "redis",
+    [_InMemoryAsyncRedis(fail_set=True), _InMemoryAsyncRedis(return_none=True)],
+    ids=["redis-write-raises", "redis-write-unconfirmed"],
+)
+async def test_managed_authorize_refuses_a_usable_oversized_grant_when_redis_cannot_hold_its_state(
+    jwt_oauth_identity: tuple[_JwtOAuthConfig, "RSAPrivateKey"],
+    monkeypatch: pytest.MonkeyPatch,
+    redis: _InMemoryAsyncRedis,
+) -> None:
+    from types import SimpleNamespace
+
+    from litellm.proxy import proxy_server
+    from litellm.proxy.mcp_server import db
+    from litellm.proxy.mcp_server import discoverable_endpoints as endpoints
+    from litellm.proxy.mcp_server.mcp_server_manager import global_mcp_server_manager
+
+    _, signing_key = jwt_oauth_identity
+    monkeypatch.setenv("LITELLM_SALT_KEY", "scope-grant-test-salt")
+    monkeypatch.setattr(proxy_server, "redis_usage_cache", redis)
+    server: Final = _cimd_oauth_server().model_copy(update={"client_id": "scope-client"})
+    global_mcp_server_manager.registry[server.server_id] = server
+    credential: Final = db.encrypt_value_helper(
+        json.dumps({"type": "oauth2", **_WORKING_GRANT, "scopes": _OVERSIZED_GRANT})
+    )
+    proxy_server.prisma_client.db.litellm_mcpusercredentials.find_unique = AsyncMock(
+        return_value=SimpleNamespace(credential_b64=credential)
+    )
+
+    with pytest.raises(HTTPException) as refused:
+        await endpoints.authorize_with_server(
+            _token_request(
+                {"Authorization": f"Bearer {_oauth_identity_jwt(signing_key, scope='litellm_proxy_admin')}"}
+            ),
+            server,
+            "scope-client",
+            "http://127.0.0.1:9/cb",
+            scope="tools.read",
+            code_challenge="challenge",
+            code_challenge_method="S256",
+        )
+
+    assert refused.value.status_code == 400
+    assert redis.store == {}
