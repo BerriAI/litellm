@@ -586,12 +586,12 @@ def image_generation(
                 prompt=prompt,
                 model_response=model_response,
                 optional_params=optional_params,
-                litellm_params=litellm_params_dict,
+                litellm_params=litellm_params_dict,  # pyright: ignore[reportUnknownArgumentType]  # get_litellm_params returns a bare `dict`
                 logging_obj=litellm_logging_obj,
                 timeout=timeout,
-                extra_headers=extra_headers,
-                client=client,
-                aimg_generation=aimg_generation,
+                extra_headers=require_attributes(extra_headers, dict[str, str], "keys") if extra_headers else None,
+                client=http_client_of(client),
+                aimg_generation=bool(aimg_generation),
             )
         elif custom_llm_provider == "black_forest_labs":
             # Route to BFL-specific handler (polling required)

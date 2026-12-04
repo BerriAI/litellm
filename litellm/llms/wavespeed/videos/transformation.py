@@ -19,14 +19,12 @@ from typing import (
     TYPE_CHECKING,
     Any,  # noqa: TID251  # runtime stand-in for the TYPE_CHECKING-only logging type
     Final,
-    Literal,
     Never,
     TypeAlias,
 )
 
 import httpx
 from httpx._types import FileContent, RequestFiles
-from typing_extensions import ReadOnly, TypedDict
 
 import litellm
 from litellm.litellm_core_utils.url_utils import async_safe_get, safe_get
@@ -59,17 +57,11 @@ from ..common_utils import (
 
 if TYPE_CHECKING:
     from litellm.litellm_core_utils.litellm_logging import Logging as _LiteLLMLoggingObj
+    from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler, HTTPHandler
 
     LiteLLMLoggingObj: TypeAlias = _LiteLLMLoggingObj
 else:
     LiteLLMLoggingObj: TypeAlias = Any
-
-
-class _VideoObjectData(TypedDict, extra_items=object):
-    id: ReadOnly[str]
-    object: ReadOnly[Literal["video"]]
-    status: ReadOnly[str]
-    created_at: ReadOnly[int]
 
 
 def _parse_created_at(created_at: str | None) -> int:
@@ -99,7 +91,7 @@ def _polled_model_id(logging_obj: object) -> str | None:
 
 def _to_video_object(prediction: WaveSpeedPrediction, model: str | None) -> VideoObject:
     error: Final = prediction.get("error")
-    video_data: Final[_VideoObjectData] = {
+    video_data: Final[Mapping[str, object]] = {
         "id": prediction.get("id", ""),
         "object": "video",
         "status": map_status_to_openai(prediction.get("status", "")),
@@ -107,7 +99,7 @@ def _to_video_object(prediction: WaveSpeedPrediction, model: str | None) -> Vide
         **optional_entry("model", model),
         **optional_entry("error", _to_error(prediction, error)),
     }
-    return VideoObject(**video_data)
+    return VideoObject.model_validate(video_data)
 
 
 def _to_int_seconds(seconds: object) -> int | None:
@@ -135,15 +127,15 @@ class WaveSpeedVideoConfig(BaseVideoConfig):
     def classify_create_failure(self, error: Exception) -> Exception:
         return classify_submit_failure(error) or error
 
-    def get_supported_openai_params(self, model: str) -> list:  # mutable-ok: base contract returns bare `list`
-        return ["model", "prompt", "input_reference", "seconds", "size", "user", "extra_headers"]  # mutable-ok: ditto
+    def get_supported_openai_params(self, model: str) -> list[str]:  # mutable-ok: base contract returns a `list`
+        return ["model", "prompt", "input_reference", "seconds", "size", "user", "extra_headers"]
 
     def map_openai_params(
         self,
         video_create_optional_params: VideoCreateOptionalRequestParams,
         model: str,
         drop_params: bool,
-    ) -> dict:  # mutable-ok: base config contract returns bare `dict`
+    ) -> dict[str, object]:  # mutable-ok: base config contract returns a `dict`
         supported: Final = frozenset(self.get_supported_openai_params(model))
         size: Final = video_create_optional_params.get("size")
         seconds: Final = _to_int_seconds(video_create_optional_params.get("seconds"))
@@ -166,7 +158,7 @@ class WaveSpeedVideoConfig(BaseVideoConfig):
         model: str,
         api_key: str | None = None,
         litellm_params: GenericLiteLLMParams | None = None,
-    ) -> dict:  # mutable-ok: base config contract returns bare `dict`
+    ) -> dict[str, str]:  # mutable-ok: base config contract returns a `dict`
         resolved_key: Final = api_key or (litellm_params.api_key if litellm_params else None) or litellm.api_key
         return to_request_payload(MappingProxyType({**build_headers(resolved_key), **headers}))
 
@@ -186,9 +178,9 @@ class WaveSpeedVideoConfig(BaseVideoConfig):
         video_create_optional_request_params: Mapping[str, object],
         litellm_params: GenericLiteLLMParams,
         headers: Mapping[str, str],
-    ) -> tuple[dict, RequestFiles, str]:  # mutable-ok: base config contract returns bare `dict`
+    ) -> tuple[dict[str, object], RequestFiles, str]:  # mutable-ok: base config contract returns a `dict`
         body: Final = to_request_payload(MappingProxyType({"prompt": prompt, **video_create_optional_request_params}))
-        return body, [], build_submit_url(api_base, model)  # mutable-ok: httpx RequestFiles is a list
+        return body, [], build_submit_url(api_base, model)
 
     def transform_video_create_response(
         self,
@@ -209,7 +201,7 @@ class WaveSpeedVideoConfig(BaseVideoConfig):
         api_base: str,
         litellm_params: GenericLiteLLMParams,
         headers: Mapping[str, str],
-    ) -> tuple[str, dict]:  # mutable-ok: base config contract returns bare `dict`
+    ) -> tuple[str, dict[str, object]]:  # mutable-ok: base config contract returns a `dict`
         return build_result_url(api_base, extract_original_video_id(video_id)), to_request_payload(MappingProxyType({}))
 
     def transform_video_status_retrieve_response(
@@ -217,6 +209,7 @@ class WaveSpeedVideoConfig(BaseVideoConfig):
         raw_response: httpx.Response,
         logging_obj: LiteLLMLoggingObj,
         custom_llm_provider: str | None = None,
+        client: "HTTPHandler | None" = None,
     ) -> VideoObject:
         model: Final = _polled_model_id(logging_obj)
         video_obj: Final = _to_video_object(unwrap_envelope(raw_response), model)
@@ -231,7 +224,7 @@ class WaveSpeedVideoConfig(BaseVideoConfig):
         litellm_params: GenericLiteLLMParams,
         headers: Mapping[str, str],
         variant: str | None = None,
-    ) -> tuple[str, dict]:  # mutable-ok: base config contract returns bare `dict`
+    ) -> tuple[str, dict[str, object]]:  # mutable-ok: base config contract returns a `dict`
         return build_result_url(api_base, extract_original_video_id(video_id)), to_request_payload(MappingProxyType({}))
 
     def _extract_output_url(self, raw_response: httpx.Response) -> str:
@@ -258,6 +251,7 @@ class WaveSpeedVideoConfig(BaseVideoConfig):
         self,
         raw_response: httpx.Response,
         logging_obj: LiteLLMLoggingObj,
+        client: "HTTPHandler | None" = None,
     ) -> bytes:
         output_url: Final = self._extract_output_url(raw_response)
         video_response: Final = safe_get(litellm.module_level_client, output_url)
@@ -268,6 +262,7 @@ class WaveSpeedVideoConfig(BaseVideoConfig):
         self,
         raw_response: httpx.Response,
         logging_obj: LiteLLMLoggingObj,
+        client: "AsyncHTTPHandler | None" = None,
     ) -> bytes:
         output_url: Final = self._extract_output_url(raw_response)
         video_response: Final = await async_safe_get(litellm.module_level_aclient, output_url)
@@ -364,7 +359,7 @@ class WaveSpeedVideoConfig(BaseVideoConfig):
         video_id: str,
         api_base: str,
         litellm_params: GenericLiteLLMParams,
-        headers: dict,  # mutable-ok: matches BaseVideoConfig.transform_video_edit_request signature
+        headers: dict[str, str],  # mutable-ok: matches BaseVideoConfig.transform_video_edit_request signature
         video_file: FileContent | None = None,
         extra_body: dict[str, Any] | None = None,  # mutable-ok: matches base signature
         prefetched_source_data: dict[str, Any] | None = None,  # mutable-ok: matches base signature
@@ -404,6 +399,6 @@ class WaveSpeedVideoConfig(BaseVideoConfig):
         self,
         error_message: str,
         status_code: int,
-        headers: dict | httpx.Headers,  # mutable-ok: matches BaseLLMException/base get_error_class contract
+        headers: dict[str, str] | httpx.Headers,  # mutable-ok: matches BaseLLMException/base get_error_class contract
     ) -> WaveSpeedError:
         return WaveSpeedError(status_code=status_code, message=error_message, headers=headers)

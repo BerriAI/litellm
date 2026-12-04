@@ -26,8 +26,8 @@ from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLogging
 from litellm.llms.custom_httpx.http_handler import (
     AsyncHTTPHandler,
     HTTPHandler,
-    _get_httpx_client,  # pyright: ignore[reportPrivateUsage]  # the shared sync client factory litellm providers use
-    get_async_httpx_client,
+    _get_httpx_client,  # pyright: ignore[reportPrivateUsage, reportUnknownVariableType]  # the shared sync client factory litellm providers use
+    get_async_httpx_client,  # pyright: ignore[reportUnknownVariableType]  # shared factory with a bare `dict` params argument
 )
 from litellm.types.router import GenericLiteLLMParams
 from litellm.types.utils import ImageResponse
@@ -95,13 +95,13 @@ class WaveSpeedImageGeneration:
         prepared: Final = self._prepare(model, prompt, resolved, optional_params, extra_headers, logging_obj)
 
         try:
-            submit_response = sync_client.post(
+            submit_response: Final = sync_client.post(  # pyright: ignore[reportUnknownMemberType]  # shared handler's untyped post signature
                 url=prepared.submit_url,
                 headers=to_request_payload(prepared.headers),
                 json=to_request_payload(prepared.body),
                 timeout=timeout,
             )
-            prediction_id = get_prediction_id(unwrap_envelope(submit_response))
+            prediction_id: Final = get_prediction_id(unwrap_envelope(submit_response))
         except Exception as e:  # noqa: BLE001  # re-raised unchanged unless the submit outcome is unknown
             raise classify_submit_failure(e) or e
         result_url: Final = build_result_url(resolved.api_base, prediction_id)
@@ -150,13 +150,13 @@ class WaveSpeedImageGeneration:
         prepared: Final = self._prepare(model, prompt, resolved, optional_params, extra_headers, logging_obj)
 
         try:
-            submit_response = await async_client.post(
+            submit_response: Final = await async_client.post(
                 url=prepared.submit_url,
                 headers=to_request_payload(prepared.headers),
                 json=to_request_payload(prepared.body),
                 timeout=timeout,
             )
-            prediction_id = get_prediction_id(unwrap_envelope(submit_response))
+            prediction_id: Final = get_prediction_id(unwrap_envelope(submit_response))
         except Exception as e:  # noqa: BLE001  # re-raised unchanged unless the submit outcome is unknown
             raise classify_submit_failure(e) or e
         result_url: Final = build_result_url(resolved.api_base, prediction_id)
@@ -221,7 +221,7 @@ class WaveSpeedImageGeneration:
             headers=headers,
         )
 
-        logging_obj.pre_call(
+        logging_obj.pre_call(  # pyright: ignore[reportUnknownMemberType]  # shared logging hook is untyped
             input=prompt,
             api_key="",
             additional_args=to_request_payload(
@@ -277,7 +277,7 @@ def _poll_outcome(prediction_id: str, poll_response: httpx.Response) -> Literal[
         raise WaveSpeedError(
             status_code=e.status_code if not litellm._should_retry(e.status_code) else POST_SUBMIT_ERROR_STATUS_CODE,  # pyright: ignore[reportPrivateUsage]  # litellm's own retry predicate
             message=f"WaveSpeed result polling for prediction {prediction_id} failed (HTTP {e.status_code}): {e.message}",
-            headers=e.headers,
+            headers=e.headers,  # pyright: ignore[reportUnknownMemberType]  # BaseLLMException.headers is a bare `dict`
         ) from e
     return poll_outcome(prediction)
 

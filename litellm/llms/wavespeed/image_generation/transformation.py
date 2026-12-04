@@ -57,7 +57,7 @@ class WaveSpeedImageGenerationConfig(BaseImageGenerationConfig):
     def get_supported_openai_params(
         self, model: str
     ) -> list[OpenAIImageGenerationOptionalParams]:  # mutable-ok: base config contract returns `list`
-        return ["n", "size", "response_format"]  # mutable-ok: base config contract returns `list`
+        return ["n", "size", "response_format"]
 
     def map_openai_params(
         self,
@@ -65,7 +65,7 @@ class WaveSpeedImageGenerationConfig(BaseImageGenerationConfig):
         optional_params: Mapping[str, object],
         model: str,
         drop_params: bool,
-    ) -> dict:  # mutable-ok: base config contract returns bare `dict`
+    ) -> dict[str, object]:  # mutable-ok: base config contract returns a `dict`
         return to_request_payload(
             MappingProxyType(
                 {**optional_params, **self._mapped_params(non_default_params, optional_params, drop_params)}
@@ -120,7 +120,7 @@ class WaveSpeedImageGenerationConfig(BaseImageGenerationConfig):
         litellm_params: Mapping[str, object],
         api_key: str | None = None,
         api_base: str | None = None,
-    ) -> dict:  # mutable-ok: base config contract returns bare `dict`
+    ) -> dict[str, str]:  # mutable-ok: base config contract returns a `dict`
         return to_request_payload(MappingProxyType({**build_headers(api_key), **headers}))
 
     def get_complete_url(
@@ -141,7 +141,7 @@ class WaveSpeedImageGenerationConfig(BaseImageGenerationConfig):
         optional_params: Mapping[str, object],
         litellm_params: Mapping[str, object],
         headers: Mapping[str, str],
-    ) -> dict:  # mutable-ok: base config contract returns bare `dict`
+    ) -> dict[str, object]:  # mutable-ok: base config contract returns a `dict`
         return to_request_payload(MappingProxyType({"prompt": prompt, **optional_params}))
 
     def transform_image_generation_response(
@@ -168,14 +168,15 @@ class WaveSpeedImageGenerationConfig(BaseImageGenerationConfig):
                 message=f"WaveSpeed prediction {prediction.get('id', '')} completed without any outputs",
             )
 
-        images: Final = [ImageObject(url=url, b64_json=None) for url in outputs]  # mutable-ok: pydantic field is `list`
-        model_response.data = images  # rebind-ok: the base contract fills in and returns the caller's ImageResponse
+        model_response.data = [  # rebind-ok: the base contract fills in and returns the caller's ImageResponse
+            ImageObject(url=url, b64_json=None) for url in outputs
+        ]
         return model_response
 
     def get_error_class(
         self,
         error_message: str,
         status_code: int,
-        headers: dict | httpx.Headers,  # mutable-ok: matches BaseLLMException/base get_error_class contract
+        headers: dict[str, str] | httpx.Headers,  # mutable-ok: matches BaseLLMException/base get_error_class contract
     ) -> WaveSpeedError:
         return WaveSpeedError(status_code=status_code, message=error_message, headers=headers)

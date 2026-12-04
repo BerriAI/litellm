@@ -15,10 +15,12 @@ import base64
 import mimetypes
 import os
 from collections.abc import Iterable, Mapping, Sequence
+from pathlib import Path
 from types import MappingProxyType
-from typing import Final, Literal, TypedDict
+from typing import Final, Literal, TypedDict, TypeVar, cast
 
 import httpx
+from pydantic import TypeAdapter, ValidationError
 from typing_extensions import ReadOnly
 
 import litellm
@@ -72,6 +74,18 @@ class WaveSpeedPrediction(TypedDict, total=False):
     has_nsfw_contents: ReadOnly[Sequence[bool]]
 
 
+def _submit_outcome_is_unknown(error: BaseException) -> bool:
+    if isinstance(error, litellm.Timeout):
+        cause: Final = error.__cause__ or error.__context__
+        return not isinstance(cause, (httpx.ConnectTimeout, httpx.PoolTimeout))
+    if isinstance(error, (httpx.RemoteProtocolError, httpx.ReadError, httpx.WriteError)):
+        return True
+    if isinstance(error, httpx.HTTPStatusError):
+        return error.response.status_code >= 500
+    status_code: Final = getattr(error, "status_code", None)
+    return isinstance(status_code, int) and status_code >= 500
+
+
 def classify_submit_failure(error: BaseException) -> "WaveSpeedError | None":
     """Return a non-retryable error when a failed submit may nonetheless have created a paid task.
 
@@ -79,17 +93,7 @@ def classify_submit_failure(error: BaseException) -> "WaveSpeedError | None":
     server answered 5xx. Definite rejections (4xx, including 429) and failures to connect return
     ``None`` so they keep their status and retry semantics.
     """
-    if isinstance(error, litellm.Timeout):
-        cause: Final = error.__cause__ or error.__context__
-        ambiguous = not isinstance(cause, (httpx.ConnectTimeout, httpx.PoolTimeout))
-    elif isinstance(error, (httpx.RemoteProtocolError, httpx.ReadError, httpx.WriteError)):
-        ambiguous = True
-    elif isinstance(error, httpx.HTTPStatusError):
-        ambiguous = error.response.status_code >= 500
-    else:
-        status_code: Final = getattr(error, "status_code", None)
-        ambiguous = isinstance(status_code, int) and status_code >= 500
-    if not ambiguous:
+    if not _submit_outcome_is_unknown(error):
         return None
     message: Final = (
         "WaveSpeed task submit failed with an unknown outcome, so the task may already exist and was not "
@@ -105,11 +109,18 @@ def classify_submit_failure(error: BaseException) -> "WaveSpeedError | None":
     )
 
 
+_PayloadValue = TypeVar("_PayloadValue")
+_OBJECT_MAPPING: Final = TypeAdapter(Mapping[str, object])
+_JSON_VALUE: Final = TypeAdapter(object)
+_PATH: Final = TypeAdapter(Path)
+_TUPLE: Final = TypeAdapter(tuple[object, ...])
+
+
 def to_request_payload(
-    payload: Mapping[str, object] | Iterable[tuple[str, object]],
-) -> dict:  # mutable-ok: base config contracts return bare `dict`
+    payload: Mapping[str, _PayloadValue] | Iterable[tuple[str, _PayloadValue]],
+) -> dict[str, _PayloadValue]:  # mutable-ok: base config contracts return a mutable `dict`
     """Materialize a read-only payload into the mutable ``dict`` the base config contracts declare."""
-    return dict(payload)  # mutable-ok: base config contracts return bare `dict`
+    return dict(payload)
 
 
 def optional_pair(key: str, value: object) -> tuple[tuple[str, object], ...]:
@@ -154,7 +165,7 @@ def _reference_to_uri(reference: object, filename: str | None) -> str:
     if isinstance(reference, (bytes, bytearray)):
         return _to_data_uri(bytes(reference), filename)
     if isinstance(reference, os.PathLike):
-        path: Final = os.fspath(reference)
+        path: Final = _PATH.validate_python(reference)
         with open(path, "rb") as handle:
             return _to_data_uri(handle.read(), filename or str(path))
     read: Final = getattr(reference, "read", None)
@@ -175,10 +186,11 @@ def to_reference_uri(reference: object) -> str:
     """
     if not isinstance(reference, tuple):
         return _reference_to_uri(reference, None)
-    if len(reference) < 2 or reference[1] is None:
+    parts: Final = _TUPLE.validate_python(reference)
+    if len(parts) < 2 or parts[1] is None:
         raise WaveSpeedError(status_code=400, message="Reference tuple is missing its content")
-    supplied_name: Final = reference[0]
-    return _reference_to_uri(reference[1], str(supplied_name) if supplied_name else None)
+    supplied_name: Final = parts[0]
+    return _reference_to_uri(parts[1], str(supplied_name) if supplied_name else None)
 
 
 def get_api_key(api_key: str | None) -> str:
@@ -249,15 +261,17 @@ def unwrap_envelope(raw_response: httpx.Response) -> WaveSpeedPrediction:
         )
 
     try:
-        envelope: Final[object] = raw_response.json()
-    except ValueError as e:
+        decoded: Final = _JSON_VALUE.validate_json(raw_response.content)
+    except ValidationError as e:
         raise WaveSpeedError(
             status_code=_BAD_GATEWAY_STATUS_CODE,
             message=f"Could not parse WaveSpeed response: {e}",
             headers=raw_response.headers,
         )
 
-    if not isinstance(envelope, Mapping):
+    try:
+        envelope: Final = _OBJECT_MAPPING.validate_python(decoded)
+    except ValidationError:
         raise WaveSpeedError(
             status_code=_BAD_GATEWAY_STATUS_CODE,
             message=f"Unexpected WaveSpeed response body: {raw_response.text}",
@@ -272,14 +286,15 @@ def unwrap_envelope(raw_response: httpx.Response) -> WaveSpeedPrediction:
             headers=raw_response.headers,
         )
 
-    data: Final = envelope.get("data")
-    if not isinstance(data, Mapping):
+    try:
+        data: Final = _OBJECT_MAPPING.validate_python(envelope.get("data"))
+    except ValidationError:
         raise WaveSpeedError(
             status_code=_BAD_GATEWAY_STATUS_CODE,
             message=f"WaveSpeed response is missing `data`: {raw_response.text}",
             headers=raw_response.headers,
         )
-    return WaveSpeedPrediction(**data)
+    return cast(WaveSpeedPrediction, dict(data))  # cast-ok: the platform's data object is passed through unvalidated
 
 
 def get_prediction_id(prediction: WaveSpeedPrediction) -> str:

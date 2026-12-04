@@ -98,7 +98,9 @@ class TestUnwrapEnvelope:
         with pytest.raises(WaveSpeedError, match="invalid api key"):
             unwrap_envelope(raw)
 
-    @pytest.mark.parametrize("code, expected_status", [(401, 401), (404, 404), (500, 500), (0, 502), ("401", 502), (True, 502)])
+    @pytest.mark.parametrize(
+        "code, expected_status", [(401, 401), (404, 404), (500, 500), (0, 502), ("401", 502), (True, 502)]
+    )
     def test_platform_error_code_sets_the_http_status(self, code, expected_status):
         raw = httpx.Response(200, json={"code": code, "message": "nope", "data": None})
         with pytest.raises(WaveSpeedError) as exc_info:

@@ -203,6 +203,24 @@ class TestWaveSpeedVideoMisc:
         )
         assert video.model == MODEL
 
+    def test_shared_handler_passes_its_client_to_the_response_transforms(self):
+        client = Mock()
+
+        status = self.config.transform_video_status_retrieve_response(
+            raw_response=httpx.Response(200, json=prediction("processing")),
+            logging_obj=Mock(),
+            custom_llm_provider="wavespeed",
+            client=client,
+        )
+        with pytest.raises(WaveSpeedError, match="still processing"):
+            self.config.transform_video_content_response(
+                raw_response=httpx.Response(200, json=prediction("processing")),
+                logging_obj=Mock(),
+                client=client,
+            )
+
+        assert status.status == "in_progress"
+
     def test_unknown_status_falls_back_to_queued(self):
         video = self.config.transform_video_status_retrieve_response(
             raw_response=httpx.Response(200, json=prediction("something-new")),
