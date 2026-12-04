@@ -96,6 +96,13 @@ def _classify_oauth_error_code(
         )
         return GatewayRejected(code=code)
     if credential_source == "gateway_stored" and grant_type == "refresh_token" and code == "unauthorized_client":
+        verbose_logger.info(
+            "MCP server %s: upstream rejected a refresh with unauthorized_client (%s); returning "
+            "invalid_grant so the client re-authorizes. If authorization_code exchanges also fail, "
+            "check that the server's client_id is allowed the refresh_token grant",
+            log_context,
+            description or "<no description>",
+        )
         return CallerRejected(code="invalid_grant", description=description, error_uri=error_uri)
     if credential_source == "gateway_stored" and code in GATEWAY_CREDENTIAL_CODES:
         verbose_logger.warning(

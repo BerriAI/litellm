@@ -9566,7 +9566,7 @@ def _upstream_token_response(status_code: int, *, json_body: object = None, text
 async def _exchange_with_upstream_response(
     upstream_response, *, server_client_id="web-client.apps.googleusercontent.com", grant_type="authorization_code"
 ):
-    """Run the raw (non-bridge) authorization_code exchange against a canned upstream token-endpoint
+    """Run the raw (non-bridge) token exchange for ``grant_type`` against a canned upstream token-endpoint
     response and return what the gateway would hand the client. ``server_client_id=None`` models the
     caller-supplied-credentials flow (no stored client on the server)."""
     from fastapi import Request
