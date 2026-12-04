@@ -90,6 +90,7 @@ def _unique_violation(field: str) -> UniqueViolationError:
 def _invitation_database(
     starting_users: Mapping[str, Mapping[str, object]],
     users_a_concurrent_request_inserts: frozenset[str] = frozenset(),
+    users_the_read_replica_has_not_seen: frozenset[str] = frozenset(),
 ) -> tuple[MagicMock, Mapping[str, Mapping[str, object]]]:
     from litellm.proxy._types import LiteLLM_UserTable
 
@@ -133,14 +134,34 @@ def _invitation_database(
         committed.clear()
         committed.update(staged)
 
+    def read_replica() -> SimpleNamespace:
+        return tables(
+            {user_id: row for user_id, row in committed.items() if user_id not in users_the_read_replica_has_not_seen}
+        )
+
+    async def replica_find_unique(where: Mapping[str, str]) -> LiteLLM_UserTable | None:
+        return await read_replica().litellm_usertable.find_unique(where)
+
+    async def replica_count(where: Mapping[str, object] | None = None) -> int:
+        return await read_replica().litellm_usertable.count(where)
+
     outside_transaction: Final = tables(committed)
-    database: Final = SimpleNamespace(
+    audit_log: Final = SimpleNamespace(create=AsyncMock())
+    writer: Final = SimpleNamespace(
         tx=transaction,
         litellm_usertable=outside_transaction.litellm_usertable,
         litellm_invitationlink=outside_transaction.litellm_invitationlink,
-        litellm_auditlog=SimpleNamespace(create=AsyncMock()),
+        litellm_auditlog=audit_log,
     )
-    return MagicMock(db=database), committed
+    routed_reads: Final = SimpleNamespace(
+        tx=transaction,
+        litellm_usertable=SimpleNamespace(
+            find_unique=replica_find_unique, create=outside_transaction.litellm_usertable.create, count=replica_count
+        ),
+        litellm_invitationlink=outside_transaction.litellm_invitationlink,
+        litellm_auditlog=audit_log,
+    )
+    return MagicMock(db=routed_reads, writer_db=writer), committed
 
 
 # ---------------------------------------------------------------------------
@@ -221,19 +242,33 @@ def test_invitation_new_with_master_key_survives_a_concurrent_first_invite(
 
 
 @pytest.mark.parametrize(
-    ("max_users", "other_rows", "status_code", "users_after"),
+    ("max_users", "other_rows", "unseen_by_replica", "status_code", "users_after"),
     [
-        (2, {}, 200, {"user-target", "default_user_id"}),
-        (1, {}, 403, {"user-target"}),
-        (1, {"default_user_id": {"user_id": "default_user_id"}}, 200, {"user-target", "default_user_id"}),
+        (2, {}, frozenset(), 200, {"user-target", "default_user_id"}),
+        (1, {}, frozenset(), 403, {"user-target"}),
+        (
+            1,
+            {"default_user_id": {"user_id": "default_user_id"}},
+            frozenset(),
+            200,
+            {"user-target", "default_user_id"},
+        ),
         (
             2,
             {"user-gone": {"user_id": "user-gone", "metadata": {"scim_active": False}}},
+            frozenset(),
             200,
             {"user-target", "user-gone", "default_user_id"},
         ),
+        (2, {"user-new": {"user_id": "user-new"}}, frozenset({"user-new"}), 403, {"user-target", "user-new"}),
     ],
-    ids=["seat-free", "seats-full", "seats-full-but-row-exists", "deactivated-user-frees-a-seat"],
+    ids=[
+        "seat-free",
+        "seats-full",
+        "seats-full-but-row-exists",
+        "deactivated-user-frees-a-seat",
+        "seats-full-before-the-read-replica-catches-up",
+    ],
 )
 def test_invitation_new_with_master_key_adds_its_user_only_within_the_license_seat_limit(
     client: TestClient,
@@ -241,6 +276,7 @@ def test_invitation_new_with_master_key_adds_its_user_only_within_the_license_se
     monkeypatch: pytest.MonkeyPatch,
     max_users: int,
     other_rows: dict[str, dict[str, object]],
+    unseen_by_replica: frozenset[str],
     status_code: int,
     users_after: set[str],
 ) -> None:
@@ -250,7 +286,9 @@ def test_invitation_new_with_master_key_adds_its_user_only_within_the_license_se
 
     license_check: Final = LicenseCheck()
     license_check.airgapped_license_data = {"max_users": max_users}  # pyright: ignore[reportAttributeAccessIssue]  # a test license needs only the seat cap
-    prisma, users = _invitation_database({"user-target": {"user_id": "user-target"}, **other_rows})
+    prisma, users = _invitation_database(
+        {"user-target": {"user_id": "user-target"}, **other_rows}, users_the_read_replica_has_not_seen=unseen_by_replica
+    )
     monkeypatch.setattr(ps, "prisma_client", prisma)
     monkeypatch.setattr(ps, "_license_check", license_check)
 

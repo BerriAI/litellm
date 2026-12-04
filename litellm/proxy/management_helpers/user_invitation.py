@@ -62,7 +62,7 @@ async def _missing_inviter_fits_seat_limit(prisma_client: "PrismaClient", invite
 
     if _license_check.user_seat_limit() is None:
         return True
-    users: Final = UserRepository(prisma_client)
+    users: Final = UserRepository(prisma_client, use_writer=True)
     if await users.find_by_id(inviter) is not None:
         return True
     return not _license_check.is_over_limit(total_users=await users.count_billable_users() + 1)
