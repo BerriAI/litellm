@@ -54,21 +54,11 @@ class LLMClientCache(InMemoryCache):
         return self.update_cache_key_with_event_loop(key) if loop_bound else key
 
     def set_cache(
-        self,
-        key: str,
-        value: object,
-        litellm_owned_client: bool = False,
-        loop_bound: bool = True,
-        keep_until_closed: bool = False,
-        **kwargs: object,
+        self, key: str, value: object, litellm_owned_client: bool = False, loop_bound: bool = True, **kwargs: object
     ):
-        """``litellm_owned_client`` marks a client litellm built, so it may be closed once evicted.
-
-        ``keep_until_closed`` marks one that is freed on its last reference without closing itself, so the
-        closer holds it until it is closed.
-        """
+        """``litellm_owned_client`` marks a client litellm built, so it may be closed once evicted."""
         if litellm_owned_client:
-            self.evicted_client_closer.mark_owned(value, keep_until_closed=keep_until_closed)
+            self.evicted_client_closer.mark_owned(value)
         return super().set_cache(self._scoped_key(key, loop_bound), value, **kwargs)
 
     async def async_set_cache(self, key: str, value: object, litellm_owned_client: bool = False, **kwargs: object):

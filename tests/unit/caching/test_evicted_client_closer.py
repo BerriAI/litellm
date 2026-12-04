@@ -9,11 +9,11 @@ never closed, because litellm does not own its lifecycle.
 
 import asyncio
 import gc
-import warnings
 import weakref
 from typing import Final
 from unittest.mock import AsyncMock
 
+import httpx
 import pytest
 from redis.asyncio import ConnectionPool, Redis
 
@@ -242,65 +242,6 @@ async def test_a_queued_client_is_not_kept_alive_by_the_queue():
 
     clock.advance(61.0)
     closer.reap()
-    assert closer.pending_count == 0
-
-
-def test_a_loop_that_closed_releases_the_clients_queued_on_it():
-    """A kept client can hold its own loop alive, so a closed loop must count as gone."""
-    clock: Final = FakeClock()
-    closer: Final = make_closer(clock)
-    loop: Final = asyncio.new_event_loop()
-
-    async def evict() -> "weakref.ref[RecordingAsyncClient]":
-        client: Final = RecordingAsyncClient()
-        closer.mark_owned(client, keep_until_closed=True)
-        closer.schedule(client)
-        return weakref.ref(client)
-
-    try:
-        released: Final = loop.run_until_complete(evict())
-    finally:
-        loop.close()
-    clock.advance(61.0)
-    closer.reap()
-    gc.collect()
-
-    assert closer.pending_count == 0
-    assert released() is None, "the queue still holds a client whose loop can never close it"
-
-
-class LoopBoundAsyncClient(RecordingAsyncClient):
-    """Holds its loop the way redis-py's open connections do."""
-
-    def __init__(self, loop: asyncio.AbstractEventLoop) -> None:
-        super().__init__()
-        self.loop = loop
-
-
-def test_a_loop_dropped_without_closing_stops_pinning_the_clients_kept_on_it():
-    """A kept client holds its loop alive, so a loop nobody closed must not pin it forever."""
-    clock: Final = FakeClock()
-    closer: Final = make_closer(clock)
-
-    async def evict() -> "weakref.ref[LoopBoundAsyncClient]":
-        client: Final = LoopBoundAsyncClient(asyncio.get_running_loop())
-        closer.mark_owned(client, keep_until_closed=True)
-        closer.schedule(client)
-        return weakref.ref(client)
-
-    released: Final = asyncio.new_event_loop().run_until_complete(evict())
-    clock.advance(61.0)
-    closer.reap()
-    held_inside_the_extra_window: Final = released() is not None
-    clock.advance(60.0)
-    closer.reap()
-    with warnings.catch_warnings():
-        warnings.simplefilter("ignore", ResourceWarning)
-        gc.collect()
-    closer.reap()
-
-    assert held_inside_the_extra_window, "a kept client was let go before its loop had a grace window to close it"
-    assert released() is None, "the queue still pins a client whose loop was dropped without being closed"
     assert closer.pending_count == 0
 
 

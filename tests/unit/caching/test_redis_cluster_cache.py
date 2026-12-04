@@ -324,30 +324,6 @@ def test_disconnect_closes_derived_pubsub_connections_even_when_pool_close_fails
     asyncio.run(exercise())
 
 
-def test_expired_pubsub_client_closes_connections_after_eviction() -> None:
-    cache = _isolated_redis_cache("cluster-pubsub-expired")
-    cache.init_async_client = MagicMock(return_value=_cluster_for_pubsub())
-    clients = LLMClientCache(evicted_client_closer=EvictedClientCloser(grace_seconds=0))
-
-    async def exercise() -> None:
-        client = cache.init_pubsub_client()
-        closed = asyncio.Event()
-        connection = AsyncMock()
-        connection.disconnect.side_effect = closed.set
-        client.connection_pool._available_connections.append(connection)
-        cache_key = clients.update_cache_key_with_event_loop(f"{cache._get_async_client_cache_key()}-pubsub")
-        clients.ttl_dict[cache_key] = 0
-
-        replacement = cache.init_pubsub_client()
-        await asyncio.wait_for(closed.wait(), timeout=1)
-
-        assert replacement is not client
-        connection.disconnect.assert_awaited_once()
-
-    with patch("litellm.in_memory_llm_clients_cache", clients):
-        asyncio.run(exercise())
-
-
 def test_init_async_client_returns_one_cluster_client_per_event_loop() -> None:
     clients = LLMClientCache()
     with (
@@ -382,65 +358,15 @@ def test_init_async_client_returns_one_cluster_client_per_event_loop() -> None:
             loop_b.close()
 
 
-@pytest.mark.parametrize("cluster", [True, False])
-def test_evicted_async_client_is_closed_only_for_cluster(cluster: bool) -> None:
-    clients = LLMClientCache(evicted_client_closer=EvictedClientCloser(grace_seconds=0))
-    with (
-        patch("litellm.in_memory_llm_clients_cache", clients),
-        patch("redis.RedisCluster", return_value=MagicMock()),
-        patch("redis.Redis", return_value=MagicMock()),
-    ):
-        cache = (
-            RedisClusterCache(startup_nodes=[{"host": "127.0.0.1", "port": 7000}])
-            if cluster
-            else RedisCache(host="standalone-evicted-client", port=6379)
-        )
-
-        async def exercise() -> None:
-            client = cache.init_async_client()
-            closed = asyncio.Event()
-            client.aclose = AsyncMock(side_effect=closed.set)
-            cache_key = clients.update_cache_key_with_event_loop(cache._get_async_client_cache_key())
-            clients.ttl_dict[cache_key] = 0
-
-            replacement = cache.init_async_client()
-
-            assert replacement is not client
-            if cluster:
-                await asyncio.wait_for(closed.wait(), timeout=1)
-                client.aclose.assert_awaited_once()
-            else:
-                await asyncio.sleep(0)
-                await asyncio.sleep(0)
-                await asyncio.sleep(0)
-                client.aclose.assert_not_awaited()
-
-        asyncio.run(exercise())
-
-
-class _ManualClock:
-    """Hand-advanced monotonic clock, so the closer's grace window needs no real waiting."""
-
-    def __init__(self) -> None:
-        self.now = 0.0
-
-    def __call__(self) -> float:
-        return self.now
-
-    def advance(self, seconds: float) -> None:
-        self.now += seconds
-
-
 @pytest.mark.parametrize("pubsub", [False, True], ids=["cluster-client", "node-pubsub-client"])
-def test_evicted_cluster_client_is_closed_after_the_grace_window_once_nothing_else_holds_it(pubsub: bool) -> None:
-    """The next Redis call swaps in a new client, after which nothing else holds the evicted one.
+@pytest.mark.parametrize("cache_churn", ["every-entry-expired", "provider-clients-fill-the-cache"])
+def test_cluster_clients_outlive_the_llm_client_cache(pubsub: bool, cache_churn: str) -> None:
+    """Every Redis call on a loop reuses its one cluster client however the LLM client cache churns.
 
-    redis-py frees such a client on its last reference without closing it, which logs
-    "Unclosed RedisCluster client" and drops its node connections unclosed.
+    Swapping it out rebuilt the cluster's connections and freed the old client without
+    closing it, which redis-py logs as "Unclosed RedisCluster client".
     """
-    grace_seconds: Final = 900.0
-    clock: Final = _ManualClock()
-    clients: Final = LLMClientCache(evicted_client_closer=EvictedClientCloser(grace_seconds=grace_seconds, clock=clock))
+    clients: Final = LLMClientCache(evicted_client_closer=EvictedClientCloser(grace_seconds=0))
     with (
         patch("litellm.in_memory_llm_clients_cache", clients),
         patch("redis.RedisCluster", return_value=MagicMock()),
@@ -448,30 +374,45 @@ def test_evicted_cluster_client_is_closed_after_the_grace_window_once_nothing_el
     ):
         cache: Final = RedisClusterCache(startup_nodes=[{"host": "127.0.0.1", "port": 7000}])
         get_client: Final = cache.init_pubsub_client if pubsub else cache.init_async_client
-        cache_key: Final = f"{cache._get_async_client_cache_key()}{'-pubsub' if pubsub else ''}"
 
         async def exercise() -> None:
-            closed: Final = asyncio.Event()
+            client: Final = get_client()
+            client.aclose = AsyncMock()
+            if cache_churn == "every-entry-expired":
+                clients.ttl_dict.update(dict.fromkeys(clients.ttl_dict, 0))
+            else:
+                for index in range(clients.max_size_in_memory + 1):
+                    clients.set_cache(key=f"provider-client-{index}", value=object(), ttl=3600)
 
-            def take_a_client_that_signals_its_close() -> None:
-                client: Final = get_client()
+            assert get_client() is client
+            for _ in range(3):
+                await asyncio.sleep(0)
+            client.aclose.assert_not_awaited()
 
-                async def aclose() -> None:
-                    closed.set()
+        asyncio.run(exercise())
 
-                client.aclose = aclose
 
-            take_a_client_that_signals_its_close()
-            clients.ttl_dict[clients.update_cache_key_with_event_loop(cache_key)] = 0
-            get_client()
-            gc.collect()
-            await asyncio.sleep(0)
-            assert not closed.is_set(), "the evicted client was closed inside its grace window"
+def test_evicted_standalone_async_client_is_replaced_without_closing() -> None:
+    clients = LLMClientCache(evicted_client_closer=EvictedClientCloser(grace_seconds=0))
+    with (
+        patch("litellm.in_memory_llm_clients_cache", clients),
+        patch("redis.RedisCluster", return_value=MagicMock()),
+        patch("redis.Redis", return_value=MagicMock()),
+    ):
+        cache = RedisCache(host="standalone-evicted-client", port=6379)
 
-            clock.advance(grace_seconds + 1)
-            get_client()
+        async def exercise() -> None:
+            client = cache.init_async_client()
+            client.aclose = AsyncMock()
+            cache_key = clients.update_cache_key_with_event_loop(cache._get_async_client_cache_key())
+            clients.ttl_dict[cache_key] = 0
 
-            await asyncio.wait_for(closed.wait(), timeout=1)
+            replacement = cache.init_async_client()
+
+            assert replacement is not client
+            for _ in range(3):
+                await asyncio.sleep(0)
+            client.aclose.assert_not_awaited()
 
         asyncio.run(exercise())
 
