@@ -529,7 +529,7 @@ async fn a_router_of_another_organization_than_the_teams_answers_not_found_befor
         let flow = RouterRoutingTest::new(
             SeatOfTeam {
                 inner: world.rig.stack.running.authenticator(),
-                team: team,
+                team,
             },
             PgTenancyRepo::new(world.rig.pools()),
             Arc::clone(&world.rig.smart) as Arc<dyn SmartRouting>,

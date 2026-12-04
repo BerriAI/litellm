@@ -274,9 +274,9 @@ async fn a_request_that_is_not_a_single_prefix_keeps_the_placement() {
         if let ResponseBody::Stream(stream) = response.body {
             all_frames(stream).await;
         }
-        let seen = rig.stub_messages_anthropic.seen.lock().unwrap();
-        assert_eq!(serde_json::to_value(&seen[0]).unwrap()["model"], DEAR);
-        drop(seen);
+        let first =
+            serde_json::to_value(&rig.stub_messages_anthropic.seen.lock().unwrap()[0]).unwrap();
+        assert_eq!(first["model"], DEAR);
         rig.close().await;
     })
     .await;
