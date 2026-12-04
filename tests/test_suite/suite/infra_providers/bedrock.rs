@@ -52,10 +52,12 @@ use ulid::Ulid;
 use url::Url;
 
 mod decider;
+mod nova_sonic;
 mod p5_aws_services;
 mod p5_s4a;
 mod p5_s4b;
 mod sagemaker_chat;
+mod transcription;
 mod vector_stores;
 
 const CLAUDE: &str = "anthropic.claude-3-5-sonnet-20241022-v2:0";

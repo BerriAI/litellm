@@ -250,6 +250,28 @@ pub trait AwsCredentials: Send + Sync {
         region: &'a str,
         at: SystemTime,
     ) -> BoxFuture<'a, Result<(), SigningError>>;
+
+    /// The key material of the same identity, for a transport that signs every message of an
+    /// event stream itself (Bedrock's bidirectional stream). It is the identity `sign` uses:
+    /// static keys or the role assumed on top of them, never a fallback to another identity.
+    fn session_keys(&self) -> BoxFuture<'_, Result<AwsSessionKeys, SigningError>>;
+}
+
+/// The keys of an AWS identity at one moment, with the instant a temporary key expires.
+pub struct AwsSessionKeys {
+    pub access_key_id: String,
+    pub secret_access_key: SecretValue,
+    pub session_token: Option<SecretValue>,
+    pub expires_at: Option<SystemTime>,
+}
+
+// Manual: the keys must not reach a log.
+impl fmt::Debug for AwsSessionKeys {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("AwsSessionKeys")
+            .field("expires_at", &self.expires_at)
+            .finish_non_exhaustive()
+    }
 }
 
 /// Signs a request with an OCI API key (HTTP Signature, `rsa-sha256`).

@@ -662,7 +662,7 @@ azure 的模型级端点（images generations 与 edits、audio transcriptions�
 | azure_ai chat 的输出上限参数名（E-P5T20-7，UD-38） | `LITELLM_TEST_AZURE_AI_ENDPOINT`、`LITELLM_TEST_AZURE_AI_API_KEY` | `gpt-5*` 与 o 系列部署在 Foundry `/models/chat/completions` 上是否接受 `max_completion_tokens` 并拒绝 `max_tokens`，其余模型是否接受 `max_tokens` 而拒绝 `max_completion_tokens` |
 | azure_ai Cohere embed 批上限（E-P5T20-7，UD-40） | 同上 | `Cohere-embed-*` 在 Foundry `/models/embeddings` 上超过 96 条是否被拒，96 来自 Cohere 官方 Embed 参考页（2026-11-14），微软页未读到逐字句子 |
 
-## 39. P5 Task 21a 登记（bedrock 的 rerank、img、imgedit、resp 已实现，stt 与 rt 未实现，E-P5T21-1 至 E-P5T21-4）
+## 39. P5 Task 21a 登记（bedrock 的 rerank、img、imgedit、resp、stt、rt 已实现，E-P5T21-1 至 E-P5T21-4）
 
 线格式取自 AWS 文档（2026-11-12，Rerank API 页、Nova Canvas 请求结构页、bedrock-mantle 的 Responses 页、Bedrock 定价页，文档示例，未用真实凭证录制）。缺凭证时 skip，验收行保持"实现中"
 
@@ -672,8 +672,8 @@ azure 的模型级端点（images generations 与 edits、audio transcriptions�
 | bedrock img | 同上 | Titan Image Generator 与 Nova Canvas 的 `TEXT_IMAGE` 请求体取自 Nova 页（Titan 页未单独核对，实现假定同形），`numberOfImages` 上限、被 RAI 拦截的图是否计费（实现只按返回的图计费），`images` 与 `error` 同时出现时的状态码，Stability 与其他图像模型的线格式未核对，一律拒绝 |
 | bedrock imgedit | 同上 | 只实现 `INPAINTING`，遮罩由非标准字段 `mask_prompt`（`maskPrompt`）给出。OpenAI 的 alpha 遮罩与 Nova 的黑白遮罩不能不解码图片就互转，`mask` 文件一律拒绝。OUTPAINTING、BACKGROUND_REMOVAL、IMAGE_VARIATION、虚拟试穿未实现，variations 端点一律拒绝，待用户裁定遮罩语义 |
 | bedrock resp | 同上（Bedrock API key） | `POST {bedrock-runtime}/openai/v1/responses`，OpenAI 形，Bearer Bedrock API key。SigV4 在文档中支持 HTTP 请求，但共享引擎只承载头部凭证，SigV4 部署现被拒绝（Auth），待裁定是否另写原生 SigV4 路径。`max_output_tokens` 是否被强制执行页面未写，按未强制处理（硬预算下不可界定）。GPT OSS 在 runtime 端点不支持 Responses（页面明示），一律拒绝 |
-| bedrock stt（未实现） | 同上 | 模型参数页（Nova、Titan、Claude、AI21、Cohere、DeepSeek、Luma、Llama、Mistral、OpenAI、Stability、TwelveLabs、Writer）没有语音转写模型，Nova Sonic 是语音到语音的双向流，不是转写端点，没有可依据的线格式，不发明 |
-| bedrock rt（未实现） | 同上 | Nova Sonic 经 `POST /model/{modelId}/invoke-with-bidirectional-stream`（HTTP/2 双向事件流，仅 `amazon.nova-sonic-v1:0`），需要事件流载荷的分块签名与全双工 HTTP/2 客户端，网关现有的 SigV4 只签请求头，Nova 事件与 OpenAI realtime 事件的翻译与 usage 事件字段未核对，待用户裁定 |
+| bedrock stt（live 欠账） | 同上（SigV4） | [用户裁定 2026-12-04：按 Python 参考以 Converse 转写实现，按音频秒计费，无价拒绝]。线格式取自参考 `a713ed6bab:litellm-rust/crates/llms/src/bedrock/audio_transcription/mod.rs` 及其测试（`POST /model/{id}/converse`，audio 块加固定指令，回复只取 text 块），未用真实凭证录制；待核对：voxtral 是否接受 Converse audio 块与四种格式、单次音频大小上限（网关只设 25 MiB 读取上限）、`mistral.voxtral-*` 以外有无音频输入模型。计费欠账：目录的 voxtral 行只有 token 价（mode chat），没有 `input_cost_per_second`，准入按 `price_missing` 拒绝，上线前须补每秒价 |
+| bedrock rt（live 欠账） | 同上（SigV4，Nova Sonic 已开通的区域） | [用户裁定 2026-12-04：按 Python 参考实现 Nova Sonic，官方 SDK 双向流]。传输 `aws-sdk-bedrockruntime =1.153.0` 的 `invoke_model_with_bidirectional_stream`，事件形状取自参考 `litellm/llms/bedrock/realtime/transformation.py` 及其测试，测试用脚本化的事件流，未录制；待核对：`usageEvent` 字段（`totalInputTokens`、`details.total.{input,output}.{speechTokens,textTokens}`）为会话累计值、`additionalModelFields` 的 `generationStage`、`userSpeechStart/End` 事件是否存在、`amazon.nova-2-sonic-v1:0` 与 v1 是否同一事件协议、无客户端音频时 ready 触发音频是否仍需要。计费欠账：目录无 `amazon.nova-sonic-v1:0` 行（只有 `amazon.nova-2-sonic-v1:0`），v1 会话准入时无价拒绝 |
 
 ## 40. P5 Task 21b 登记（bedrock 的 batch、files、vs，设计步骤已做，未实现，E-P5T21-5）
 
