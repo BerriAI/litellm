@@ -4774,18 +4774,25 @@ async def test_a_tracked_unmanaged_vertex_batch_in_a_bucket_the_config_does_not_
 
 
 @pytest.mark.asyncio
-async def test_a_tracked_unmanaged_vertex_batch_outside_the_litellm_upload_prefix_is_retired() -> None:
+async def test_a_tracked_vertex_batch_outside_the_upload_prefix_is_billed_once_its_deployment_can_read_it() -> None:
     row: Final = _unmanaged_vertex_row(
         "gs://bucket/batches/publishers/google/models/gemini-2.5-flash/batch.jsonl", "in_progress"
     )
+    journal: Final = []
+    prisma: Final = TestMultiPodBatchCostClaim._prisma(row, journal)
     router: Final = _vertex_batch_router("bucket")
+    readable_credentials: Final = {
+        **router.get_deployment_credentials_with_provider.return_value,
+        "allow_legacy_cloud_file_ids": True,
+    }
 
-    await _unmanaged_tracking_poller(
-        TestMultiPodBatchCostClaim._prisma(row, []), router, track_unmanaged_batch_cost=True
-    ).check_batch_cost()
+    with TestMultiPodBatchCostClaim._billing_patches(journal):
+        await _unmanaged_tracking_poller(prisma, router, track_unmanaged_batch_cost=True).check_batch_cost()
+        router.get_deployment_credentials_with_provider.return_value = readable_credentials
+        await _unmanaged_tracking_poller(prisma, router, track_unmanaged_batch_cost=True).check_batch_cost()
 
-    router.aretrieve_batch.assert_not_awaited()
-    assert (row.status, row.batch_processed) == ("in_progress", True)
+    assert journal == ["fetch", "claim", "bill"]
+    assert row.batch_processed is True
 
 
 @pytest.mark.asyncio

@@ -12,7 +12,6 @@ from dataclasses import replace as dataclasses_replace
 from datetime import datetime, timedelta, timezone
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Final, List, Literal, Optional, Protocol, Tuple, cast
-from urllib.parse import unquote
 from pydantic import TypeAdapter, ValidationError
 
 from litellm_enterprise.proxy.common_utils.managed_object_attribution import (
@@ -28,7 +27,6 @@ from litellm.constants import (
     MANAGED_OBJECT_STALENESS_CUTOFF_DAYS,
     MAX_OBJECTS_PER_POLL_CYCLE,
 )
-from litellm.litellm_core_utils.cloud_storage_security import VERTEX_AI_MANAGED_GCS_PREFIX
 from litellm.repositories.table_repositories import ManagedObjectRepository
 from litellm.repositories.team_repository import TeamRepository
 from litellm.repositories.verification_token_repository import VerificationTokenRepository
@@ -285,12 +283,8 @@ class CheckBatchCost:
             return
         if not self._has_batch_processed_column or not self.tracks_unmanaged_batch_cost:
             return
-        unmanaged_model: Final = self._unmanaged_batch_model(job)
-        if unmanaged_model is None:
+        if self._unmanaged_batch_model(job) is None:
             await self._retire_job(job, "it is an unmanaged batch whose input file names no model")
-            return
-        if self._is_outside_the_vertex_upload_prefix(unmanaged_model):
-            await self._retire_job(job, "its input file is outside LiteLLM's upload prefix, so its output is unreadable")
 
     async def _retire_job(self, job: "ManagedObjectRow", reason: str) -> None:
         """
@@ -587,15 +581,6 @@ class CheckBatchCost:
         )
         input_bucket: Final = unmanaged_model.input_file_id.removeprefix("s3://").partition("/")[0]
         return resolve_managed_s3_object(bedrock_batch_output_s3_prefix(input_bucket, create_params), file_access)
-
-    @staticmethod
-    def _is_outside_the_vertex_upload_prefix(unmanaged_model: _UnmanagedBatchModel) -> bool:
-        if unmanaged_model.llm_provider != "vertex_ai":
-            return False
-        object_path: Final = unquote(unmanaged_model.input_file_id).removeprefix("gs://").partition("/")[2]
-        return not (
-            object_path.startswith(VERTEX_AI_MANAGED_GCS_PREFIX) or f"/{VERTEX_AI_MANAGED_GCS_PREFIX}" in object_path
-        )
 
     @classmethod
     def _unmanaged_batch_model(cls, job: "ManagedObjectRow") -> _UnmanagedBatchModel | None:
