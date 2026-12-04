@@ -2464,18 +2464,13 @@ class LiteLLMProxyRequestSetup:
         user_api_key_dict: UserAPIKeyAuth,
     ) -> tuple[str, ...]:
         header: Final = request.headers.get("x-litellm-tags") or ""
-        body_string_tags: Final = _metadata_string_tags(({"tags": body_tags},))
-        caller_tags: Final = (
-            body_string_tags
-            if isinstance(body_tags, list)
-            else tuple(tag.strip() for tag in header.split(",") if tag.strip())
-        )
         return tuple(
             dict.fromkeys(
                 (
                     *_metadata_string_tags(metadata_buckets),
                     *LiteLLMProxyRequestSetup.get_inherited_tags(user_api_key_dict),
-                    *caller_tags,
+                    *(tag.strip() for tag in header.split(",") if tag.strip()),
+                    *_metadata_string_tags(({"tags": body_tags},)),
                 )
             )
         )
@@ -2763,7 +2758,7 @@ class LiteLLMProxyRequestSetup:
         llm_router: Router | None,
         headers: Mapping[str, str],
         data: dict[str, object],
-    ) -> list[str] | None:
+    ) -> Sequence[object] | None:
         tags = None
 
         # Check request headers for tags
@@ -2773,9 +2768,11 @@ class LiteLLMProxyRequestSetup:
                 tags = [tag.strip() for tag in _tags]
             elif isinstance(headers["x-litellm-tags"], list):
                 tags = headers["x-litellm-tags"]
-        # Check request body for tags
-        if "tags" in data and isinstance(data["tags"], list):
-            tags = data["tags"]
+        body_tags: Final = data.get("tags")
+        if isinstance(body_tags, list):
+            return LiteLLMProxyRequestSetup.merge_tags(
+                request_tags=tags, tags_to_add=_OBJECT_LIST_ADAPTER.validate_python(body_tags)
+            )
 
         return tags
 
