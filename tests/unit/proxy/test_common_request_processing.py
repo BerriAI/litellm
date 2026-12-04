@@ -61,14 +61,15 @@ from litellm.proxy._types import Litellm_EntityType, LitellmUserRoles, ProxyErro
 from litellm.proxy._types import UserAPIKeyAuth as ProxyUserAPIKeyAuth
 from litellm.proxy.auth.fallback_budget import RouterFallbackBudgetCheck
 from litellm.proxy.common_request_processing import (
-    OPENAI_FIRST_CHUNK_FRAMING,
     ANTHROPIC_LATE_SSE_FRAMING,
+    OPENAI_FIRST_CHUNK_FRAMING,
     RESPONSES_FIRST_CHUNK_FRAMING,
     RESPONSES_LATE_SSE_FRAMING,
     CostBreakdownHeaderValues,
     FirstChunkSseFraming,
     ProxyBaseLLMRequestProcessing,
     ProxyConfig,
+    _anthropic_messages_cache_key_header,
     _bill_partial_streamed_spend_on_disconnect,
     _buffer_first_chunk_honoring_disconnect,
     _cancel_llm_call_on_client_disconnect,
@@ -79,7 +80,6 @@ from litellm.proxy.common_request_processing import (
     _override_openai_response_model,
     _parse_event_data_for_error,
     _sse_error_frames,
-    _anthropic_messages_cache_key_header,
     _UpstreamClosingStreamingResponse,
     attach_guardrail_information,
     await_llm_call_cancelling_on_disconnect,
@@ -2678,8 +2678,8 @@ class TestProxyBaseLLMRequestProcessing:
         }.isdisjoint(response.headers.keys())
 
     def test_get_cost_breakdown_from_logging_obj_prefers_finalized_cost_on_cache_hit(self):
+        from litellm.cost.shared.finalization import finalize_cost
         from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
-        from litellm.litellm_core_utils.llm_cost_calc.finalization import finalize_cost
         from litellm.types.utils import CostBreakdown
 
         logging_obj = LiteLLMLoggingObj(
@@ -4611,6 +4611,34 @@ class TestOverrideOpenAIResponseModel:
         assert stamped.model == "invoice-reader"
         assert stamped.answers == response_obj.answers
         assert stamped.hidden_params["response_cost"] == 0.0000052
+
+    def test_frozen_decisions_response_comes_back_with_the_requested_model(self):
+        from litellm.types.decisions import DecisionsResponse
+
+        response_obj: Final = DecisionsResponse(model="Cloudflare/clef-backend-name", answers={})
+        response_obj.set_hidden_params({"response_cost": 0.0000031})
+
+        stamped: Final = _override_openai_response_model(
+            response_obj=response_obj,
+            requested_model="clef",
+            log_context="test_context",
+        )
+
+        assert isinstance(stamped, DecisionsResponse)
+        assert stamped.model == "clef"
+        assert stamped.hidden_params["response_cost"] == 0.0000031
+
+    def test_mutable_model_response_is_restamped_in_place(self):
+        response_obj: Final = litellm.ModelResponse(model="hosted_vllm/backend-name")
+
+        stamped: Final = _override_openai_response_model(
+            response_obj=response_obj,
+            requested_model="my-model",
+            log_context="test_context",
+        )
+
+        assert stamped is response_obj
+        assert response_obj.model == "my-model"
 
 
 class TestIsAzureModelRouterRequest:

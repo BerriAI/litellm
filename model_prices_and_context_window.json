@@ -12865,10 +12865,13 @@
         "supports_vision": true
     },
     "azure/standard/1024-x-1024/dall-e-2": {
+        "deprecation_date": "2025-01-27",
+        "deprecation_source": "https://learn.microsoft.com/en-us/azure/foundry/openai/concepts/retired-models",
         "input_cost_per_pixel": 0.0,
         "litellm_provider": "azure",
         "mode": "image_generation",
-        "output_cost_per_token": 0.0
+        "output_cost_per_token": 0.0,
+        "successor_model": "azure/gpt-image-1"
     },
     "azure/standard/1024-x-1024/dall-e-3": {
         "input_cost_per_pixel": 4.19617e-08,
@@ -24492,6 +24495,15 @@
         "mode": "chat",
         "output_cost_per_token": 6.00001e-06,
         "output_dbu_cost_per_token": 0.000107143,
+        "scheduled_pricing": [
+            {
+                "cache_creation_input_token_cost": 2.49998e-06,
+                "cache_read_input_token_cost": 6.2503e-07,
+                "effective_at": "2027-02-01T08:00:00Z",
+                "input_cost_per_token": 2.49998e-06,
+                "output_cost_per_token": 7.50001e-06
+            }
+        ],
         "source": "https://www.databricks.com/product/pricing/proprietary-foundation-model-serving",
         "supported_modalities": [
             "text"
@@ -26274,11 +26286,15 @@
         "deprecation_date": "2027-03-30",
         "deprecation_source": "https://docs.aws.amazon.com/bedrock/latest/userguide/model-card-deepseek-deepseek-v3-1.html",
         "input_cost_per_token": 5.8e-07,
+        "input_cost_per_token_flex": 2.9e-07,
+        "input_cost_per_token_priority": 1.015e-06,
         "litellm_provider": "bedrock_converse",
         "max_input_tokens": 128000,
         "max_output_tokens": 8000,
         "mode": "chat",
         "output_cost_per_token": 1.68e-06,
+        "output_cost_per_token_flex": 8.4e-07,
+        "output_cost_per_token_priority": 2.94e-06,
         "source": "https://docs.aws.amazon.com/bedrock/latest/userguide/model-card-deepseek-deepseek-v3-1.html",
         "supports_function_calling": true,
         "supports_reasoning": true,
@@ -34838,7 +34854,7 @@
         "mode": "chat",
         "output_cost_per_reasoning_token": 9e-06,
         "output_cost_per_token": 9e-06,
-        "output_cost_per_video_token": 1.75e-05,
+        "output_cost_per_video_token": 1.2e-05,
         "rpm": 2000,
         "source": "https://ai.google.dev/gemini-api/docs/deprecations",
         "supported_endpoints": [
@@ -42626,18 +42642,19 @@
         "supports_web_search": true
     },
     "groq/openai/gpt-oss-20b": {
-        "cache_read_input_token_cost": 3.75e-08,
-        "input_cost_per_token": 7.5e-08,
+        "cache_read_input_token_cost": 9e-08,
+        "input_cost_per_token": 1.7e-07,
         "litellm_provider": "groq",
         "max_input_tokens": 131072,
         "max_output_tokens": 65536,
         "mode": "chat",
-        "output_cost_per_token": 3e-07,
+        "output_cost_per_token": 3.6e-07,
         "search_context_cost_per_query": {
             "search_context_size_high": 0.005,
             "search_context_size_low": 0.005,
             "search_context_size_medium": 0.005
         },
+        "source": "https://console.groq.com/docs/model/openai/gpt-oss-20b",
         "supports_function_calling": true,
         "supports_parallel_function_calling": true,
         "supports_prompt_caching": true,
@@ -42647,18 +42664,19 @@
         "supports_web_search": true
     },
     "groq/openai/gpt-oss-safeguard-20b": {
-        "cache_read_input_token_cost": 3.75e-08,
-        "input_cost_per_token": 7.5e-08,
+        "cache_read_input_token_cost": 9e-08,
+        "input_cost_per_token": 1.7e-07,
         "litellm_provider": "groq",
         "max_input_tokens": 131072,
         "max_output_tokens": 65536,
         "mode": "chat",
-        "output_cost_per_token": 3e-07,
+        "output_cost_per_token": 3.6e-07,
         "search_context_cost_per_query": {
             "search_context_size_high": 0.005,
             "search_context_size_low": 0.005,
             "search_context_size_medium": 0.005
         },
+        "source": "https://console.groq.com/docs/model/openai/gpt-oss-safeguard-20b",
         "supports_function_calling": true,
         "supports_prompt_caching": true,
         "supports_reasoning": true,
@@ -46002,6 +46020,9 @@
         "source": "https://docs.mistral.ai/models/mistral-embed-23-12"
     },
     "mistral/mistral-medium-3": {
+        "successor_model": "mistral/mistral-large-4",
+        "deprecation_source": "https://docs.mistral.ai/getting-started/models/models_overview",
+        "deprecation_date": "2027-04-30",
         "cache_read_input_token_cost": 1.5e-07,
         "input_cost_per_token": 1.5e-06,
         "litellm_provider": "mistral",
@@ -46659,6 +46680,9 @@
         "supports_vision": true
     },
     "mistral/mistral-medium": {
+        "successor_model": "mistral/mistral-large-4",
+        "deprecation_source": "https://docs.mistral.ai/getting-started/models/models_overview",
+        "deprecation_date": "2027-04-30",
         "cache_read_input_token_cost": 1.5e-07,
         "input_cost_per_token": 1.5e-06,
         "litellm_provider": "mistral",
@@ -50687,11 +50711,15 @@
         "deprecation_date": "2027-03-30",
         "deprecation_source": "https://docs.aws.amazon.com/bedrock/latest/userguide/model-card-qwen-qwen3-coder-480b-a35b-instruct.html",
         "input_cost_per_token": 4.5e-07,
+        "input_cost_per_token_flex": 2.25e-07,
+        "input_cost_per_token_priority": 7.875e-07,
         "litellm_provider": "bedrock_converse",
         "max_input_tokens": 262144,
         "max_output_tokens": 16384,
         "mode": "chat",
         "output_cost_per_token": 1.8e-06,
+        "output_cost_per_token_flex": 9e-07,
+        "output_cost_per_token_priority": 3.15e-06,
         "supports_function_calling": true,
         "supports_reasoning": true,
         "supports_tool_choice": true,
@@ -50701,12 +50729,14 @@
     "qwen.qwen3-235b-a22b-2507-v1:0": {
         "input_cost_per_token": 2.2e-07,
         "input_cost_per_token_flex": 1.1e-07,
+        "input_cost_per_token_priority": 3.85e-07,
         "litellm_provider": "bedrock_converse",
         "max_input_tokens": 262144,
         "max_output_tokens": 8192,
         "mode": "chat",
         "output_cost_per_token": 8.8e-07,
         "output_cost_per_token_flex": 4.4e-07,
+        "output_cost_per_token_priority": 1.54e-06,
         "supports_function_calling": true,
         "supports_reasoning": true,
         "supports_tool_choice": true,
@@ -70573,6 +70603,51 @@
                     "supports_prompt_caching": true,
                     "supports_web_search": true
                 }
+            },
+            {
+                "name": "openrouter-zai-glm-reasoning",
+                "pattern": "(?:^|/)z-ai/glm-[5-9]",
+                "fill_missing_for_providers": ["openrouter"],
+                "description": "Any Z.ai GLM id at version 5 or later in the z-ai/ namespace, under any provider prefix: OpenRouter's model list declares `reasoning` in supported_parameters for glm-5.3, glm-5.3-flash and glm-5.4. GLM-5 is hybrid-thinking, so an id the map has not described yet is treated as reasoning-capable and keeps the caller's reasoning_effort instead of dropping it or raising UnsupportedParamsError. Rules lose to exact entries. Carries no mode, limits or pricing, so cost stays on the standard unpriced behavior and the deployment does not read as catalog-mapped to the router's reasoning-effort resolver.",
+                "model_info": {
+                    "supports_reasoning": true
+                }
+            },
+            {
+                "name": "openrouter-deepseek-v4-reasoning",
+                "pattern": "(?:^|/)deepseek/deepseek-v[4-9]",
+                "fill_missing_for_providers": ["openrouter"],
+                "description": "Any DeepSeek V4 or later id in the deepseek/ namespace, under any provider prefix: OpenRouter lists `reasoning` in supported_parameters for deepseek-v4.1-flash, its dated snapshot and the v4-pro line. Anchored at major 4+ on the v-prefixed line so deepseek/deepseek-chat and older non-reasoning ids are unaffected. Rules lose to exact entries. Carries no mode, limits or pricing, so cost stays on the standard unpriced behavior.",
+                "model_info": {
+                    "supports_reasoning": true
+                }
+            },
+            {
+                "name": "openrouter-moonshot-kimi-k-reasoning",
+                "pattern": "(?:^|/)moonshotai/kimi-k[3-9]",
+                "fill_missing_for_providers": ["openrouter"],
+                "description": "Any Moonshot Kimi K-series id in the moonshotai/ namespace, under any provider prefix: OpenRouter lists `reasoning` in supported_parameters for kimi-k3 and kimi-k3.1-pro. Anchored to the kimi-k line so other Moonshot ids are unaffected. Rules lose to exact entries. Carries no mode, limits or pricing, so cost stays on the standard unpriced behavior.",
+                "model_info": {
+                    "supports_reasoning": true
+                }
+            },
+            {
+                "name": "openrouter-xiaomi-mimo-reasoning",
+                "pattern": "(?:^|/)xiaomi/mimo-v[2-9]",
+                "fill_missing_for_providers": ["openrouter"],
+                "description": "Any Xiaomi MiMo V-series id in the xiaomi/ namespace, under any provider prefix: OpenRouter lists `reasoning` in supported_parameters for mimo-v2.6-pro, but not `reasoning_effort`, so the capability is declared without an effort ladder. Rules lose to exact entries. Carries no mode, limits or pricing, so cost stays on the standard unpriced behavior.",
+                "model_info": {
+                    "supports_reasoning": true
+                }
+            },
+            {
+                "name": "openrouter-meta-muse-spark-reasoning",
+                "pattern": "(?:^|/)meta/muse-spark",
+                "fill_missing_for_providers": ["openrouter"],
+                "description": "Any Meta Muse Spark id in the meta/ namespace, under any provider prefix: OpenRouter lists `reasoning` in supported_parameters for meta/muse-spark-open. Rules lose to exact entries. Carries no mode, limits or pricing, so cost stays on the standard unpriced behavior.",
+                "model_info": {
+                    "supports_reasoning": true
+                }
             }
         ]
     },
@@ -73567,7 +73642,7 @@
         "mode": "chat",
         "output_cost_per_reasoning_token": 9e-06,
         "output_cost_per_token": 9e-06,
-        "output_cost_per_video_token": 1.75e-05,
+        "output_cost_per_video_token": 1.2e-05,
         "rpm": 2000,
         "source": "https://ai.google.dev/gemini-api/docs/models/gemini-omni-flash",
         "successor_model": "gemini/gemini-omni-1.2-flash",
@@ -74125,6 +74200,9 @@
         "supports_vision": true
     },
     "mistral/mistral-vibe-cli-latest": {
+        "successor_model": "mistral/mistral-large-4",
+        "deprecation_source": "https://docs.mistral.ai/getting-started/models/models_overview",
+        "deprecation_date": "2027-04-30",
         "cache_read_input_token_cost": 1.5e-07,
         "input_cost_per_token": 1.5e-06,
         "litellm_provider": "mistral",
@@ -74145,6 +74223,9 @@
         "supports_vision": true
     },
     "mistral/mistral-vibe-cli-with-tools": {
+        "successor_model": "mistral/mistral-large-4",
+        "deprecation_source": "https://docs.mistral.ai/getting-started/models/models_overview",
+        "deprecation_date": "2027-04-30",
         "cache_read_input_token_cost": 1.5e-07,
         "input_cost_per_token": 1.5e-06,
         "litellm_provider": "mistral",
@@ -74185,6 +74266,8 @@
         "supports_vision": true
     },
     "mistral/mistral-code-latest": {
+        "deprecation_date": "2026-12-31",
+        "deprecation_source": "https://docs.mistral.ai/getting-started/models/",
         "cache_read_input_token_cost": 3e-08,
         "input_cost_per_token": 3e-07,
         "litellm_provider": "mistral",
@@ -74199,6 +74282,8 @@
         "supports_tool_choice": true
     },
     "mistral/mistral-code-fim-latest": {
+        "deprecation_date": "2026-12-31",
+        "deprecation_source": "https://docs.mistral.ai/getting-started/models/",
         "cache_read_input_token_cost": 3e-08,
         "input_cost_per_token": 3e-07,
         "litellm_provider": "mistral",
@@ -78319,6 +78404,7 @@
     "vertex_ai/gemini-3.5-transcribe": {
         "input_cost_per_audio_token": 2e-06,
         "input_cost_per_second": 5e-05,
+        "input_cost_per_token": 2e-06,
         "litellm_provider": "vertex_ai",
         "mode": "audio_transcription",
         "output_cost_per_token": 1.2e-05,
@@ -81203,6 +81289,8 @@
         "supports_vision": true
     },
     "aiand/motif-technologies/motif-3": {
+        "deprecation_date": "2026-12-17",
+        "deprecation_source": "https://api.aiand.com/v1/models",
         "cache_read_input_token_cost": 2e-07,
         "input_cost_per_token": 5e-07,
         "litellm_provider": "aiand",
@@ -91790,6 +91878,7 @@
     },
     "databricks/databricks-grok-4-7": {
         "cache_creation_input_token_cost": 1.99998e-06,
+        "cache_creation_input_token_cost_above_200k_tokens": 4.00002e-06,
         "cache_read_input_token_cost": 5.0002e-07,
         "cache_read_input_token_cost_above_200k_tokens": 9.9999e-07,
         "input_cost_per_token": 1.99998e-06,
@@ -91804,7 +91893,20 @@
         "mode": "chat",
         "output_cost_per_token": 6.00001e-06,
         "output_cost_per_token_above_200k_tokens": 1.200002e-05,
-        "output_dbu_cost_per_token": 0.00010714,
+        "output_dbu_cost_per_token": 0.000107143,
+        "scheduled_pricing": [
+            {
+                "cache_creation_input_token_cost": 2.49998e-06,
+                "cache_creation_input_token_cost_above_200k_tokens": 5.00003e-06,
+                "cache_read_input_token_cost": 6.2503e-07,
+                "cache_read_input_token_cost_above_200k_tokens": 1.24999e-06,
+                "effective_at": "2027-02-01T08:00:00Z",
+                "input_cost_per_token": 2.49998e-06,
+                "input_cost_per_token_above_200k_tokens": 5.00003e-06,
+                "output_cost_per_token": 7.50001e-06,
+                "output_cost_per_token_above_200k_tokens": 1.500002e-05
+            }
+        ],
         "source": "https://www.databricks.com/product/pricing/proprietary-foundation-model-serving",
         "supported_modalities": [
             "text",
@@ -109710,10 +109812,11 @@
     },
     "runwayml/kling_4": {
         "litellm_provider": "runwayml",
-        "metadata": {"comment":"15.7 credits per second (720p) and 23.5 (1080p) without input video @ $0.01 per credit = $0.157 and $0.235 per second. The with-input-video rate (9.4/14.1 credits per output second plus the same per second of the greater of input and output duration) and rounding up to the next credit are not modeled"},
+        "metadata": {"comment":"15.7 credits per second (720p), 23.5 (1080p) and 54.9 (4K) without input video @ $0.01 per credit = $0.157, $0.235 and $0.549 per second. The with-input-video rate (9.4/14.1/32.9 credits per output second, plus the same per second of the greater of input and output duration at 720p and 1080p), the HDR surcharge (4.7 credits per output second at 1080p, 7.8 at 4K) and rounding up to the next credit are not modeled"},
         "mode": "video_generation",
         "output_cost_per_second": 0.157,
         "output_cost_per_second_1080p": 0.235,
+        "output_cost_per_second_4k": 0.549,
         "source": "https://docs.dev.runwayml.com/guides/pricing/",
         "supported_modalities": [
             "text",
