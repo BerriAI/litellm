@@ -19,6 +19,8 @@ class LiteLLM_ObjectPermissionBase(LiteLLMPydanticObjectBase):
     models: list[str] | None = None
     search_tools: list[str] | None = None
     mcp_tool_search_enabled: bool | None = None
+    mcp_tool_search_ranking: str | None = None
+    mcp_tool_search_embedding_model: str | None = None
     skills: list[str] | None = None
     apps: Sequence[str] | None = None
 
