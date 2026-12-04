@@ -34,6 +34,7 @@ from litellm.constants import (
     BODY_READ_AHEAD_NS,
     CLIENT_REQUESTED_MODEL_SCOPE_KEY,
     LITELLM_PROXY_BUDGET_NAME,
+    LITELLM_PROXY_MASTER_KEY_ALIAS,
     MODEL_GROUP_ALIAS_RESOLVED_SCOPE_KEY,
 )
 from litellm.integrations.otel.model.config import is_otel_v2_enabled
@@ -2984,9 +2985,6 @@ async def run_centralized_common_checks(
         )
 
     user_object: LiteLLM_UserTable | None = user_result if isinstance(user_result, LiteLLM_UserTable) else None
-    user_api_key_auth_obj.set_lens_user_collection_allowed(
-        await lens_owner_allows_collection(user_object, prisma_client)
-    )
     if user_object is not None:
         user_api_key_auth_obj.apply_user_semantic_cache_params(
             semantic_cache_params(attribute_or_none(user_object, "metadata"))
@@ -3787,6 +3785,7 @@ async def user_api_key_auth(
             raise
         from litellm.proxy.proxy_server import (
             general_settings,  # pyright: ignore[reportUnknownVariableType]  # proxy global is validated below
+            prisma_client,
         )
 
         settings: Final = _GENERAL_SETTINGS_ADAPTER.validate_python(general_settings)
@@ -3821,7 +3820,18 @@ async def user_api_key_auth(
             else None
         )
 
-    user_api_key_auth_obj: Final = authorized_auth or request_auth
+        admitted: Final = authorized_auth or request_auth
+        user_api_key_auth_obj: Final = (
+            admitted.model_copy() if admitted is not request_auth and admitted.user_id else admitted
+        )
+        if (
+            body_parse_exception is None
+            and user_api_key_auth_obj.user_id
+            and user_api_key_auth_obj.api_key != LITELLM_PROXY_MASTER_KEY_ALIAS
+        ):
+            user_api_key_auth_obj.set_lens_user_collection_allowed(
+                await lens_owner_allows_collection(user_api_key_auth_obj.user_id, prisma_client)
+            )
 
     # Identity is now resolved. Seed it AFTER the auth span closes so the Baggage
     # persists on the request task (detaching the span's context token inside the

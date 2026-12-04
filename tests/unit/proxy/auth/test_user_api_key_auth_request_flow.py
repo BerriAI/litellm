@@ -598,6 +598,37 @@ def _proxy_server_attrs_for_custom_auth(*, user_custom_auth):
 
 
 @pytest.mark.asyncio
+async def test_custom_auth_uses_current_owner_privacy_even_when_common_checks_are_disabled(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    owner: Final = UserAPIKeyAuth(
+        user_id="custom-owner", user_role=LitellmUserRoles.INTERNAL_USER, metadata={"lens_enabled": True}
+    )
+    database: Final = prisma_with_empty_config()
+    database.writer_db.query_raw = AsyncMock(
+        side_effect=(
+            [{"allowed": True}],
+            [{"allowed": False}],
+            OSError("writer unavailable"),
+            [],
+            [{"allowed": True}],
+        )
+    )
+    server: Final = litellm.proxy.proxy_server
+    monkeypatch.setattr(server, "general_settings", {})
+    monkeypatch.setattr(server, "user_custom_auth", AsyncMock(return_value=owner))
+    monkeypatch.setattr(server, "prisma_client", database)
+    monkeypatch.setenv("LITELLM_LENS_URL", "https://lens.example.test")
+    for allowed in (True, False, False, False, True):
+        request: Final = Request(
+            {"type": "http", "method": "POST", "path": "/v1/traces", "headers": []},
+            receive=AsyncMock(return_value={"type": "http.request", "body": b"{}", "more_body": False}),
+        )
+        admitted: Final = await user_api_key_auth(request, api_key=" ".join(("Bearer", "example")))
+        assert lens_logging_enabled(admitted) is allowed
+
+
+@pytest.mark.asyncio
 async def test_user_custom_auth_skips_post_custom_auth_checks_by_default():
     """
     Regression test: after v1.82.6, _run_post_custom_auth_checks was unconditionally
@@ -3680,15 +3711,12 @@ async def test_centralized_common_checks_runs_for_standard_auth():
                 route="/chat/completions",
             )
             mock_checks.assert_awaited_once()
-            assert lens_logging_enabled(token) is False
     finally:
         for k, v in originals.items():
             setattr(_proxy_server_mod, k, v)
 
 
-async def _run_checks_for_cached_user(
-    db_user: LiteLLM_UserTable, token: UserAPIKeyAuth, *, prisma: object | None = None
-) -> None:
+async def _run_checks_for_cached_user(db_user: LiteLLM_UserTable, token: UserAPIKeyAuth) -> None:
     """Run the centralized gate for `token` on /chat/completions with `db_user` as
     the cached row its user_id resolves to."""
     import litellm.proxy.proxy_server as _proxy_server_mod
@@ -3704,7 +3732,7 @@ async def _run_checks_for_cached_user(
     key_cache.set_cache(key=AuthObject.user(db_user.user_id), value=db_user)
     attrs = {
         **_proxy_attrs_for_centralized_checks(),
-        "prisma_client": prisma if prisma is not None else prisma_with_empty_config(),
+        "prisma_client": prisma_with_empty_config(),
         "user_api_key_cache": key_cache,
         "spend_counter_cache": DualCache(),
         "proxy_logging_obj": ProxyLogging(user_api_key_cache=key_cache),
@@ -3722,39 +3750,6 @@ async def _run_checks_for_cached_user(
     finally:
         for k, v in originals.items():
             setattr(_proxy_server_mod, k, v)
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize(("metadata", "collect"), (({}, True), ({"lens_self_opted_out": True}, False)))
-async def test_centralized_checks_resolve_lens_policy_for_jwt_identity(
-    metadata: dict[str, bool], collect: bool
-) -> None:
-    user: Final = LiteLLM_UserTable(user_id="lens-jwt-owner", metadata=metadata)
-    auth: Final = UserAPIKeyAuth(user_id=user.user_id, jwt_claims={"sub": user.user_id}, metadata={"lens_enabled": True})
-    await _run_checks_for_cached_user(user, auth)
-    assert lens_logging_enabled(auth) is collect
-
-
-@pytest.mark.asyncio
-async def test_warm_owner_cache_honors_current_lens_policy_and_skips_collection_if_unavailable(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    monkeypatch.setenv("LITELLM_LENS_URL", "https://lens.example.test")
-    owner: Final = LiteLLM_UserTable(user_id="warm-owner", metadata={})
-    auth: Final = UserAPIKeyAuth(user_id=owner.user_id)
-    prisma: Final = prisma_with_empty_config()
-    prisma.writer_db.query_raw = AsyncMock(
-        side_effect=(
-            [{"allowed": True}],
-            [{"allowed": False}],
-            OSError("unavailable"),
-            [],
-            [{"allowed": True}],
-        )
-    )
-    for allowed in (True, False, False, False, True):
-        await _run_checks_for_cached_user(owner, auth, prisma=prisma)
-        assert lens_logging_enabled(auth) is allowed
 
 
 @pytest.mark.asyncio

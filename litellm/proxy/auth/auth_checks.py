@@ -41,12 +41,12 @@ from litellm.constants import (
     INVALID_API_KEY_ERROR_MESSAGE,
     LITELLM_PROXY_MASTER_KEY_ALIAS,
     MODEL_ACCESS_GROUP_REGISTRY_MAX_SIZE,
+    PROXY_DB_LOOKUP_DEADLINE_SECONDS,
     REGISTRY_ERROR_NEGATIVE_CACHE_TTL,
     TAG_REGISTRY_MAX_SIZE,
 )
 from litellm.integrations.lens.config import LensController
-from litellm.integrations.lens.policy import LENS_USER_EXCLUDED, LENS_USER_OPTED_OUT, lens_user_opted_out
-from litellm.litellm_core_utils.core_helpers import as_str_mapping, attribute_or_none
+from litellm.litellm_core_utils.core_helpers import as_str_mapping
 from litellm.litellm_core_utils.dd_tracing import tracer
 from litellm.litellm_core_utils.decisions_pricing import decisions_pricing_fields, decisions_request_price
 from litellm.litellm_core_utils.get_llm_provider_logic import get_llm_provider
@@ -3169,24 +3169,19 @@ def _lens_collection_configured() -> bool:
     )
 
 
-async def lens_owner_allows_collection(owner: LiteLLM_UserTable | None, prisma_client: PrismaClient | None) -> bool:
-    if owner is None:
-        return False
+async def lens_owner_allows_collection(user_id: str, prisma_client: PrismaClient | None) -> bool:
     if not _lens_collection_configured():
-        return not lens_user_opted_out(attribute_or_none(owner, "metadata"))
+        return True
     if prisma_client is None:
         return False
     try:
-        rows: Final = await bounded_db_lookup(
+        rows: Final = await asyncio.wait_for(
             prisma_client.writer_db.query_raw(
-                "SELECT NOT COALESCE(metadata @> jsonb_build_object($2::text, true) "
-                "OR metadata @> jsonb_build_object($3::text, true), false) AS allowed "
-                'FROM "LiteLLM_UserTable" WHERE user_id = $1',
-                owner.user_id,
-                LENS_USER_EXCLUDED,
-                LENS_USER_OPTED_OUT,
+                'SELECT NOT EXISTS (SELECT 1 FROM "LiteLLM_LensUserPrivacy" '
+                "WHERE user_id = $1 AND (opted_out OR excluded)) AS allowed",
+                user_id,
             ),
-            name="user",
+            timeout=PROXY_DB_LOOKUP_DEADLINE_SECONDS,
         )
     except Exception:  # noqa: BLE001  # an unavailable privacy read disables collection for this request
         return False
@@ -3248,7 +3243,7 @@ async def get_user_object(
                     user_email=user_email,
                     email_verified=email_verified,
                     links_any_user=_email_fallback_links_any_user(),
-                    use_writer=bool(check_db_only) or _lens_collection_configured(),
+                    use_writer=bool(check_db_only),
                 ),
                 name="user",
             )

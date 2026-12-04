@@ -21,12 +21,6 @@ from litellm.types.proxy.management_endpoints.scim_v2 import (
 )
 
 
-def _scim_profile_transaction(prisma: MagicMock, db: MagicMock, metadata: object) -> None:
-    tx: Final = prisma.tx.return_value.__aenter__.return_value
-    tx.query_raw = AsyncMock(return_value=[{"metadata": metadata}])
-    tx.litellm_usertable = db.litellm_usertable
-
-
 @pytest.mark.asyncio
 async def test_patch_user_updates_fields():
     mock_user = LiteLLM_UserTable(
@@ -55,7 +49,6 @@ async def test_patch_user_updates_fields():
     mock_client.db = mock_db
     mock_db.litellm_usertable.find_unique = AsyncMock(return_value=mock_user)
     mock_db.litellm_usertable.update = AsyncMock(side_effect=mock_update)
-    _scim_profile_transaction(mock_client, mock_db, {"lens_admin_excluded": True, "lens_self_opted_out": True})
     mock_db.litellm_teamtable.find_unique = AsyncMock(return_value=None)
     # active=False triggers cascading key-block. No keys here, so return [].
     mock_db.litellm_verificationtoken.find_many = AsyncMock(return_value=[])
@@ -76,8 +69,6 @@ async def test_patch_user_updates_fields():
         Operations=[
             SCIMPatchOperation(op="replace", path="displayName", value="New Name"),
             SCIMPatchOperation(op="replace", path="active", value="False"),
-            SCIMPatchOperation(op="replace", path="lens_admin_excluded", value=False),
-            SCIMPatchOperation(op="remove", path="lens_self_opted_out"),
         ]
     )
 
@@ -91,15 +82,6 @@ async def test_patch_user_updates_fields():
         result = await patch_user(user_id="user-1", patch_ops=patch_ops)
 
     mock_db.litellm_usertable.update.assert_called_once()
-    metadata: Final = TypeAdapter(dict[str, object]).validate_json(
-        mock_db.litellm_usertable.update.call_args.kwargs["data"]["metadata"]
-    )
-    assert metadata == {
-        "scim_active": False,
-        "scim_metadata": {},
-        "lens_admin_excluded": True,
-        "lens_self_opted_out": True,
-    }
     assert result.displayName == "New Name"
     assert result.active is False
 
@@ -133,7 +115,6 @@ async def test_patch_user_manages_group_memberships():
     mock_client.writer_db = mock_client.db
     mock_db.litellm_usertable.find_unique = AsyncMock(return_value=mock_user)
     mock_db.litellm_usertable.update = AsyncMock(side_effect=mock_update)
-    _scim_profile_transaction(mock_client, mock_db, mock_user.metadata)
     mock_db.litellm_teamtable.find_unique = AsyncMock(return_value=None)
     mock_db.litellm_teamtable.find_many = AsyncMock(return_value=_team_rows(("new-team", "old-team")))
 
@@ -225,7 +206,6 @@ async def test_patch_user_deprovision_without_path():
     mock_client.db = mock_db
     mock_db.litellm_usertable.find_unique = AsyncMock(return_value=mock_user)
     mock_db.litellm_usertable.update = AsyncMock(side_effect=mock_update)
-    _scim_profile_transaction(mock_client, mock_db, mock_user.metadata)
     mock_db.litellm_verificationtoken.find_many = AsyncMock(return_value=[])
     mock_db.litellm_verificationtoken.update_many = AsyncMock(return_value=None)
 
@@ -305,7 +285,6 @@ async def test_patch_user_multiple_fields_without_path():
     mock_client.db = mock_db
     mock_db.litellm_usertable.find_unique = AsyncMock(return_value=mock_user)
     mock_db.litellm_usertable.update = AsyncMock(side_effect=mock_update)
-    _scim_profile_transaction(mock_client, mock_db, mock_user.metadata)
     mock_db.litellm_verificationtoken.find_many = AsyncMock(return_value=[])
     mock_db.litellm_verificationtoken.update_many = AsyncMock(return_value=None)
 
@@ -880,7 +859,6 @@ async def test_patch_user_ignores_a_group_with_no_team_named_like_the_scim_admin
     mock_client.writer_db = mock_client.db
     mock_client.db.litellm_usertable.find_unique = AsyncMock(return_value=mock_user)
     mock_client.db.litellm_usertable.update = AsyncMock(return_value=mock_user)
-    _scim_profile_transaction(mock_client, mock_client.db, mock_user.metadata)
     mock_client.db.litellm_teamtable.find_many = AsyncMock(return_value=[])
     mock_client.db.litellm_teamtable.find_unique = AsyncMock(return_value=None)
     patch_ops: Final = SCIMPatchOp(
@@ -921,7 +899,6 @@ async def test_patch_user_deactivates_and_blocks_keys_when_a_group_has_no_team()
         return mock_user
 
     mock_db.litellm_usertable.update = AsyncMock(side_effect=mock_update)
-    _scim_profile_transaction(mock_client, mock_db, mock_user.metadata)
     mock_db.litellm_teamtable.find_many = AsyncMock(return_value=[])
     mock_block_keys: Final = AsyncMock(return_value=1)
     mock_patch_team_membership: Final = AsyncMock()
@@ -965,7 +942,6 @@ async def test_patch_user_pathless_enterprise_extension_merges_existing_metadata
         return _user_with_metadata(metadata)
 
     mock_db.litellm_usertable.update = AsyncMock(side_effect=mock_update)
-    _scim_profile_transaction(mock_client, mock_db, mock_user.metadata)
     mock_db.litellm_teamtable.find_unique = AsyncMock(return_value=None)
     patch_ops: Final = SCIMPatchOp(
         Operations=[

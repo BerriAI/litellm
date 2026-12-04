@@ -3,11 +3,8 @@ from typing import Annotated, Final
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from pydantic import BaseModel, ConfigDict, StrictBool
 
-from litellm.integrations.lens.policy import LENS_USER_EXCLUDED, LENS_USER_OPTED_OUT
 from litellm.integrations.lens.proxy.pages import dashboard_session, same_origin
-from litellm.litellm_core_utils.core_helpers import as_str_mapping, attribute_or_none
 from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
-from litellm.proxy.common_utils.cache_invalidation_pubsub import evict_and_broadcast
 from litellm.proxy.ui_crud_endpoints.proxy_setting_endpoints import lens_self_opt_out_allowed
 from litellm.repositories.user_repository import UserRepository
 from litellm.types.proxy.auth.user_api_key_auth import UserAPIKeyAuth
@@ -59,7 +56,7 @@ def _proxy_admin(auth: Annotated[UserAPIKeyAuth, Depends(user_api_key_auth)]) ->
 
 
 async def _preference(user_id: str, opted_out: bool | None = None) -> LensPrivacyStatus:
-    from litellm.proxy.proxy_server import prisma_client, user_api_key_cache
+    from litellm.proxy.proxy_server import prisma_client
 
     if prisma_client is None:
         raise HTTPException(503, "Database not connected.")
@@ -67,25 +64,14 @@ async def _preference(user_id: str, opted_out: bool | None = None) -> LensPrivac
     if opted_out is not None and not can_edit:
         raise HTTPException(403, "Lens self-service opt-out is disabled.")
     users: Final = UserRepository(prisma_client, use_writer=True)
-    if opted_out is None:
-        user: Final = await users.find_by_id(user_id)
-        if user is None:
-            raise HTTPException(404, "User not found.")
-        metadata: Final = as_str_mapping(attribute_or_none(user, "metadata"))
-        return LensPrivacyStatus(
-            opted_out=metadata is not None and metadata.get(LENS_USER_OPTED_OUT) is True,
-            excluded=metadata is not None and metadata.get(LENS_USER_EXCLUDED) is True,
-            allow_lens_self_opt_out=can_edit,
-        )
-    saved: Final = await users.set_lens_privacy_flag(LENS_USER_OPTED_OUT, user_id, opted_out)
+    saved: Final = (
+        await users.lens_privacy(user_id)
+        if opted_out is None
+        else await users.set_lens_privacy(user_id, opted_out=opted_out)
+    )
     if saved is None:
         raise HTTPException(404, "User not found.")
-    await evict_and_broadcast(cache_keys=(user_id,), user_api_key_cache=user_api_key_cache)
-    return LensPrivacyStatus(
-        opted_out=opted_out,
-        excluded=saved.get(LENS_USER_EXCLUDED) is True,
-        allow_lens_self_opt_out=can_edit,
-    )
+    return LensPrivacyStatus(opted_out=saved.opted_out, excluded=saved.excluded, allow_lens_self_opt_out=can_edit)
 
 
 @router.get("/lens/privacy/me")
@@ -117,16 +103,13 @@ async def list_lens_exclusions(
 
 
 async def _set_exclusion(user_id: str, excluded: bool) -> LensExclusion:
-    from litellm.proxy.proxy_server import prisma_client, user_api_key_cache
+    from litellm.proxy.proxy_server import prisma_client
 
     if prisma_client is None:
         raise HTTPException(503, "Database not connected.")
-    saved: Final = await UserRepository(prisma_client, use_writer=True).set_lens_privacy_flag(
-        LENS_USER_EXCLUDED, user_id, excluded
-    )
+    saved: Final = await UserRepository(prisma_client, use_writer=True).set_lens_privacy(user_id, excluded=excluded)
     if saved is None:
         raise HTTPException(404, "User not found.")
-    await evict_and_broadcast(cache_keys=(user_id,), user_api_key_cache=user_api_key_cache)
     return LensExclusion(user_id=user_id, excluded=excluded)
 
 
