@@ -4190,6 +4190,12 @@ class ModelResponseIterator:
                 )
                 model_response.choices.append(choice)
 
+        native_finish_reasons: Final = MappingProxyType(
+            {
+                candidate.get("index", position): candidate.get("finishReason")
+                for position, candidate in enumerate(_candidates)
+            }
+        )
         # Also handle the case where the final chunk has empty
         # content (e.g. text:"") WITH finishReason. In this case
         # _process_candidates DOES create a choice, but maps
@@ -4198,6 +4204,12 @@ class ModelResponseIterator:
         for choice in model_response.choices:
             if choice.finish_reason == "stop" and self._ends_with_tool_calls(choice.index):
                 choice.finish_reason = "tool_calls"
+            elif (
+                choice.finish_reason in ("tool_calls", "function_call")
+                and choice.index in self._open_function_calls
+                and (native_finish_reason := native_finish_reasons.get(choice.index)) is not None
+            ):
+                choice.finish_reason = VertexGeminiConfig.check_finish_reason(None, native_finish_reason)
 
         VertexGeminiConfig.set_stream_metadata_on_response(
             model_response,
