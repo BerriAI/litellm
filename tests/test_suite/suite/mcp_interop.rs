@@ -1154,10 +1154,8 @@ async fn security_regression_resource_limits() {
     assert_eq!(listed["result"]["tools"][0]["name"], "echo", "{listed}");
 }
 
-/// A client's cancel ends the running call and frees its slot; a client that disconnects does too.
-///
-/// DEPENDS ON feature/mcp-features: the stub use case's tool `hold` and the counters
-/// `StubFlows::held` and `StubFlows::cancelled` are added there.
+/// A client's cancel ends the running call and frees its slot. A client that disconnects ends
+/// only a streaming request; a non-streaming call runs to its answer (user ruling 2026-12-04).
 #[tokio::test(flavor = "multi_thread")]
 async fn security_regression_cancel_and_disconnect() {
     let served = serve(rig()).await;
@@ -1227,36 +1225,91 @@ async fn security_regression_cancel_and_disconnect() {
     assert_eq!(served.flows.held.load(Ordering::SeqCst), 0);
     holder.abort();
 
-    // Disconnect: the client goes away while the call runs.
-    let dropped = {
-        let (client, sid) = (served.client("good-a"), sid.clone());
-        tokio::spawn(async move {
-            client
-                .send(
-                    "POST",
-                    "/mcp",
-                    &[
-                        (SESSION_HEADER, sid.as_str()),
-                        (PROTOCOL_VERSION_HEADER, "2025-06-18"),
-                    ],
-                    Some(&rpc_body(10, "tools/call", json!({"name": "hold"}))),
-                )
-                .await
-        })
-    };
+    // A tool call answered as one JSON body is not a streaming request (design §8.4 client
+    // disconnect, user ruling 2026-12-04): a client that goes away does not cancel it, the call
+    // runs to its answer and settles as it would have. The stateful streamable POST and the REST
+    // route both answer that way.
+    for (path, body, with_session) in [
+        (
+            "/mcp",
+            rpc_body(10, "tools/call", json!({"name": "slow"})),
+            true,
+        ),
+        (
+            "/mcp-rest/tools/call",
+            json!({"name": "slow", "arguments": {}}),
+            false,
+        ),
+    ] {
+        let calls = served.flows.seen.calls.load(Ordering::SeqCst);
+        let finished = served.flows.finished.load(Ordering::SeqCst);
+        let cancelled = served.flows.cancelled.load(Ordering::SeqCst);
+        let dropped = {
+            let (client, sid) = (served.client("good-a"), sid.clone());
+            tokio::spawn(async move {
+                let session = [
+                    (SESSION_HEADER, sid.as_str()),
+                    (PROTOCOL_VERSION_HEADER, "2025-06-18"),
+                ];
+                let headers: &[(&str, &str)] = if with_session { &session } else { &[] };
+                client.send("POST", path, headers, Some(&body)).await
+            })
+        };
+        let flows = Arc::clone(&served.flows);
+        wait_for(
+            "the non-streaming call never started",
+            Box::new(move || flows.seen.calls.load(Ordering::SeqCst) == calls + 1),
+        )
+        .await;
+        dropped.abort();
+        // The window in which a disconnect would have cancelled the call.
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        assert_eq!(
+            served.flows.cancelled.load(Ordering::SeqCst),
+            cancelled,
+            "{path}: a client that left cancelled a non-streaming call"
+        );
+        served.flows.release.notify_one();
+        let flows = Arc::clone(&served.flows);
+        wait_for(
+            "a non-streaming call did not run to its answer after its client left",
+            Box::new(move || flows.finished.load(Ordering::SeqCst) == finished + 1),
+        )
+        .await;
+        assert_eq!(
+            served.flows.cancelled.load(Ordering::SeqCst),
+            cancelled,
+            "{path}"
+        );
+    }
+
+    // A streaming request is cancelled when its client goes away: over the legacy SSE transport
+    // the answer of a call travels on the client's event stream, and a client that drops that
+    // stream ends the running call.
+    let cancelled = served.flows.cancelled.load(Ordering::SeqCst);
+    let mut streaming = open_ready(
+        served.client("good-a"),
+        Transport::LegacySse,
+        "2024-11-05",
+        json!({}),
+    )
+    .await;
+    let dropped =
+        tokio::spawn(async move { streaming.rpc("tools/call", json!({"name": "hold"})).await });
     let flows = Arc::clone(&served.flows);
     wait_for(
-        "the second held call never started",
+        "the streaming held call never started",
         Box::new(move || flows.held.load(Ordering::SeqCst) == 1),
     )
     .await;
     dropped.abort();
     let flows = Arc::clone(&served.flows);
     wait_for(
-        "a disconnected client left its call running",
+        "a client that dropped its stream left the streaming call running",
         Box::new(move || flows.held.load(Ordering::SeqCst) == 0),
     )
     .await;
+    assert_eq!(served.flows.cancelled.load(Ordering::SeqCst), cancelled + 1);
 }
 
 /// Errors carry the code of their reason and nothing of the inside: no internal id, no token, no

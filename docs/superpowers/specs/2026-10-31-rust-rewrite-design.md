@@ -1792,7 +1792,7 @@ Redis 故障时只有限流可显式配置 `fail_open`，此时降级为进程�
 
 `CallPipeline<E: CallEndpoint>` 泛型实现 §4.2 的步骤，是"单次调用或流"这一管道形态（Call 形态）；Session、Resource、AsyncJob 三种形态见 §8.18.1，四种形态共享 `PipelineServices`（认证、准入、路由、计费、插件、托管资源、异步作业）。Call 形态内，各端点族共享同一管道，差异只在 `CallEndpoint` 的实现（如何从请求里取 model / max_tokens / stream 标志、如何从响应里取 usage、如何生成错误事件）。
 
-- **客户端断开**：流式请求取消上游连接，按 §8.7.1 的 `PartialEvidence` 结算并保存证据，不进入 uncertain。**非流式请求不因客户端断开而取消上游**：继续等待上游完成并按 `Authoritative` 结算（上游会对完整生成计费），结果丢弃。
+- **客户端断开**：流式请求取消上游连接，按 §8.7.1 的 `PartialEvidence` 结算并保存证据，不进入 uncertain。**非流式请求不因客户端断开而取消上游**：继续等待上游完成并按 `Authoritative` 结算（上游会对完整生成计费），结果丢弃。MCP 同样适用：以单个 JSON 应答的 `tools/call`（streamable HTTP 的 JSON 应答、`/mcp-rest/tools/call`）是非流式请求，客户端断开不取消、跑完并正常结算；应答经 SSE 事件流送达的调用（legacy SSE 传输）是流式请求，客户端断开事件流即取消（用例 `mcp_interop::security_regression_cancel_and_disconnect`）。**[用户裁定 2026-12-04：客户端断开只取消流式请求，非流式请求跑完并正常结算]**
 - **流式 usage [设计方决定，新行为]**：OpenAI chat 及 openai_compat 上游默认不在流中返回 usage，网关对上游**一律**注入 `stream_options.include_usage = true`；客户端自己没有请求 usage 时，网关在转发前剥离末尾的 usage chunk。上游不支持 `stream_options` 时（适配器声明），按 `ContractEstimated` 结算。说明：旧系统 `litellm/router_utils/stream_usage_injection.py` 只在路由配置显式设置 `include_usage` 时才注入，这里是有意改为默认注入，以取得权威用量。
 - **多模态取图**：deployment 要求图片字节（Bedrock Converse、Gemini，或桥接需要）时，在 §4.2 第 2 步之后、第 5 步之前由网关抓取：经 `UrlPolicy`（§8.14），单图上限 20 MiB、单请求合计 50 MiB（不计入入站 32 MiB 请求体上限，单独限制），超时 10s，content-type 白名单；结果在本次请求内缓存，重试与 fallback 复用；图片计费单元计入 §8.2 的费用上界。
 - **Codex 加密 reasoning**：对 OpenAI/Azure 的 Responses 调用，网关一律带 `include: ["reasoning.encrypted_content"]`（网关以 `store=false` 调上游，不带它则存下的 reasoning 无法回放），客户端未请求时在响应中剥离。

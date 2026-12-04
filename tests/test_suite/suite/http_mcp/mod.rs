@@ -66,6 +66,9 @@ pub(super) struct StubFlows {
     pub seen: Seen,
     /// Releases the calls of the tool `slow`.
     pub release: tokio::sync::Notify,
+    /// Calls of the tool `slow` that were released and answered (a cancelled one counts in
+    /// `cancelled` instead).
+    pub finished: AtomicUsize,
     /// Calls of the tool `hold` that are running, and how many of them ended by cancellation.
     pub held: AtomicUsize,
     pub cancelled: AtomicUsize,
@@ -80,6 +83,7 @@ impl StubFlows {
         Arc::new(StubFlows {
             seen: Seen::default(),
             release: tokio::sync::Notify::new(),
+            finished: AtomicUsize::new(0),
             held: AtomicUsize::new(0),
             cancelled: AtomicUsize::new(0),
             generation: std::sync::atomic::AtomicU64::new(1),
@@ -264,10 +268,18 @@ impl McpFlows for StubFlows {
                 "fail-setup" => ToolReply::Failed(McpCallError::SetupRequired { server }),
                 "fail-auth" => ToolReply::Failed(McpCallError::Unauthorized { server }),
                 "slow" => {
-                    self.release.notified().await;
-                    ToolReply::Result(
-                        json!({"content": [{"type": "text", "text": "released"}], "isError": false}),
-                    )
+                    tokio::select! {
+                        () = self.release.notified() => {
+                            self.finished.fetch_add(1, Ordering::SeqCst);
+                            ToolReply::Result(
+                                json!({"content": [{"type": "text", "text": "released"}], "isError": false}),
+                            )
+                        }
+                        () = cancel.cancelled() => {
+                            self.cancelled.fetch_add(1, Ordering::SeqCst);
+                            ToolReply::Failed(McpCallError::Cancelled)
+                        }
+                    }
                 }
                 "ask" => {
                     // A tool that asks its client for input, through the client the handler registered for
