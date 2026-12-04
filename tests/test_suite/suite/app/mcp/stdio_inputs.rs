@@ -16,12 +16,11 @@ use litellm_domain::mcp::server::{
 };
 use litellm_domain::mcp::variable::{McpVariable, Resolved, VarScope};
 use litellm_domain::sandbox::wire::WireSpec;
-use litellm_domain::secret_ref::SecretRef;
 use litellm_ports::config::McpServerRow;
 use litellm_ports::mcp::{
-    CallContext, CallerScope, CredentialSource, NewStdioSpec, OutboundHeaders, ResolvedCredential,
-    StdioInputError, StdioInputs, StdioSpecRepo, StdioSpecRepoError, StoredStdioSpec,
-    StoredUserVariables, UserCredentialError, UserVariableStore,
+    CallContext, CallerScope, ClientKey, CredentialSource, NewStdioSpec, OutboundHeaders,
+    ResolvedCredential, StdioInputError, StdioInputs, StdioSpecRepo, StdioSpecRepoError,
+    StoredStdioSpec, StoredUserVariables, UserCredentialError, UserVariableStore,
 };
 use litellm_ports::tenancy::AuditEntry;
 use litellm_test_suite::runner_harness::fixture_spec;
@@ -95,7 +94,7 @@ impl UserVariableStore for Vars {
     }
 }
 
-/// The server's own credential is an api key; a global variable's reference is its value.
+/// The server's own credential is an api key; every declared global variable has a value.
 struct Secrets {
     credential: ServerSecret,
 }
@@ -116,8 +115,17 @@ impl ServerSecrets for Secrets {
         Err(SecretFailure::NotFound)
     }
 
-    async fn reference(&self, _: &SecretRef) -> Result<SecretValue, SecretFailure> {
-        Ok(SecretValue::new("global-token-1"))
+    async fn global_values(&self, server: &McpServerRow) -> Result<Resolved, SecretFailure> {
+        Ok(server
+            .variables
+            .iter()
+            .filter(|variable| variable.scope == VarScope::Global)
+            .map(|variable| (variable.name.clone(), SecretValue::new("global-token-1")))
+            .collect())
+    }
+
+    async fn client_key(&self, _: &McpServerRow) -> Result<ClientKey, SecretFailure> {
+        Err(SecretFailure::NotFound)
     }
 }
 
@@ -145,8 +153,6 @@ fn variable(name: &str, scope: VarScope) -> McpVariable {
         scope,
         secret: true,
         description: None,
-        reference: (scope == VarScope::Global)
-            .then(|| "secret://env/GLOBAL_TOKEN".parse().unwrap()),
     }
 }
 
@@ -197,6 +203,8 @@ fn setup(
         id,
         def: server.clone(),
         credential_id: Some(credential),
+        variables_credential_id: None,
+        oauth_client: None,
         variables: vec![
             variable("GLOBAL", VarScope::Global),
             variable("MINE", VarScope::User),

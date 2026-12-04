@@ -17,8 +17,8 @@ use litellm_domain::cost::free_quota::FreeQuotaClaim;
 use litellm_domain::cost::meter::Meter;
 use litellm_domain::cost::version::PriceVersion;
 use litellm_domain::ids::{
-    ApiKeyId, DeploymentId, EndUserId, EventId, InstanceId, McpServerId, MembershipId,
-    ModelGroupId, OperationId, OrgId, ProjectId, RequestId, ResponseId, TagId, TeamId, UserId,
+    ApiKeyId, DeploymentId, EndUserId, EventId, InstanceId, MembershipId, ModelGroupId,
+    OperationId, OrgId, ProjectId, RequestId, ResponseId, TagId, TeamId, UserId,
 };
 use litellm_domain::limits::account::AccountKey;
 use litellm_domain::limits::{Budget, LimitPolicy, LimitScope};
@@ -88,9 +88,11 @@ pub struct OperationSpec {
     pub provider: Option<String>,
     /// The model a wildcard deployment captured for the call, kept for recovery and price backfill.
     pub captured_model: Option<String>,
-    /// The MCP server a tool call runs on: a budget on `(mcp_server, id)` counts the operations that
-    /// carry it, next to the ones on that resource itself.
-    pub server: Option<McpServerId>,
+    /// The resource the operation's own resource belongs to, persisted as
+    /// `billing_operations.parent_resource_kind/_id`: a tool call carries `McpServer(id)` of the
+    /// server it runs on. A resource budget counts the operations on its own resource and the
+    /// operations whose parent is that resource (design §8.2 covers rule, user ruling 35).
+    pub parent_resource: Option<ResourceRef>,
     pub contract: SettlementContract,
     pub charge: ChargePolicy,
     pub bound: UpperBound,

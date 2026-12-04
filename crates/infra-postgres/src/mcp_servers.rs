@@ -11,7 +11,8 @@ use litellm_ports::config::{ConfigScope, McpServerRow, ServerSettings};
 use litellm_ports::credentials::CredentialRepoError;
 use litellm_ports::idempotency::IdempotencyKey;
 use litellm_ports::mcp::{
-    McpServerRepo, ServerRepoError, SigningKeyRepo, SigningKeyRow, SigningKeyState,
+    McpServerRepo, ReferencedCredential, ServerCredentialRefs, ServerRepoError, SigningKeyRepo,
+    SigningKeyRow, SigningKeyState,
 };
 use litellm_ports::mcp_server_ops::{
     HealthErrorClass, HealthStatus, ImportEntry, ImportFailure, PromotedCredential,
@@ -139,6 +140,31 @@ impl McpServerRepo for PgMcpServerRepo {
         fetch_server(&mut conn, id).await.map_err(db)
     }
 
+    async fn credential(
+        &self,
+        id: CredentialId,
+    ) -> Result<Option<ReferencedCredential>, ServerRepoError> {
+        let row = sqlx::query!(
+            "SELECT credential_kind, owner_org, owner_user_id FROM credentials WHERE id = $1",
+            to_uuid(id.ulid())
+        )
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(db)?;
+        row.map(|row| {
+            Ok(ReferencedCredential {
+                kind: row.credential_kind.parse().map_err(db)?,
+                owner_org: row
+                    .owner_org
+                    .map(|org| OrgId::new(crate::ids::from_uuid(org))),
+                owner_user: row
+                    .owner_user_id
+                    .map(|user| UserId::new(crate::ids::from_uuid(user))),
+            })
+        })
+        .transpose()
+    }
+
     async fn team_org(
         &self,
         team: litellm_domain::ids::TeamId,
@@ -163,6 +189,7 @@ impl McpServerRepo for PgMcpServerRepo {
         entry: &AuditEntry,
         id: McpServerId,
         def: &McpServerDef,
+        credentials: &ServerCredentialRefs,
         created_by: UserId,
         client: Option<&PromotedOAuthClient>,
         idempotency: Option<&IdempotencyKey>,
@@ -174,6 +201,18 @@ impl McpServerRepo for PgMcpServerRepo {
         }
         let mut tx = self.pool.begin().await.map_err(db)?;
         insert_row(&mut tx, id, def, Some(created_by)).await?;
+        if credentials.credential.is_some() || credentials.variables.is_some() {
+            sqlx::query!(
+                "UPDATE mcp_servers SET credential_id = $2, variables_credential_id = $3
+                  WHERE id = $1",
+                to_uuid(id.ulid()),
+                credentials.credential.map(|id| to_uuid(id.ulid())),
+                credentials.variables.map(|id| to_uuid(id.ulid()))
+            )
+            .execute(&mut *tx)
+            .await
+            .map_err(db)?;
+        }
         if def.approval_status == ApprovalStatus::PendingReview {
             sqlx::query!(
                 "UPDATE mcp_servers SET submitted_by_user_id = $2, submitted_at = now() WHERE id = $1",
@@ -187,6 +226,7 @@ impl McpServerRepo for PgMcpServerRepo {
         if let Some(client) = client {
             link_oauth_client(&mut tx, id, client).await?;
         }
+        change_linked_client(&mut tx, id, def, &credentials.client).await?;
         revision::bump(&mut tx, &scope_of(def.owner_org))
             .await
             .map_err(db)?;
@@ -201,7 +241,14 @@ impl McpServerRepo for PgMcpServerRepo {
             action,
             id,
             def.owner_org,
-            json!({"name": def.name, "transport": def.transport.name(), "oauth_client_migrated": client.is_some()}),
+            json!({
+                "name": def.name,
+                "transport": def.transport.name(),
+                "oauth_client_migrated": client.is_some(),
+                "credential_id": credentials.credential.map(|id| id.to_string()),
+                "variables_credential_id": credentials.variables.map(|id| id.to_string()),
+                "linked_client": linked_client_audit(&credentials.client),
+            }),
         )
         .await?;
         if let Some(key) = idempotency {
@@ -236,6 +283,7 @@ impl McpServerRepo for PgMcpServerRepo {
         entry: &AuditEntry,
         id: McpServerId,
         def: &McpServerDef,
+        credentials: &ServerCredentialRefs,
         settings: &ServerSettings,
         expected_version: u64,
         updated_by: UserId,
@@ -296,7 +344,8 @@ impl McpServerRepo for PgMcpServerRepo {
                     network_exposure = $11, timeout_ms = $13, rpm = $14,
                     max_concurrent_requests = $15, allow_sampling = $16,
                     allow_elicitation = $17, sampling_default_model_group_id = $18,
-                    retry_read_only = $19, version = version + 1,
+                    retry_read_only = $19, credential_id = $20, variables_credential_id = $21,
+                    version = version + 1,
                     config_version = config_version + 1, updated_by_user_id = $12,
                     updated_at = now()
               WHERE id = $1 AND deleted_at IS NULL AND version = $2",
@@ -318,7 +367,9 @@ impl McpServerRepo for PgMcpServerRepo {
             settings.features.allow_sampling,
             settings.features.allow_elicitation,
             default_group,
-            settings.features.retry_read_only
+            settings.features.retry_read_only,
+            credentials.credential.map(|id| to_uuid(id.ulid())),
+            credentials.variables.map(|id| to_uuid(id.ulid()))
         )
         .execute(&mut *tx)
         .await
@@ -329,6 +380,7 @@ impl McpServerRepo for PgMcpServerRepo {
                 None => ServerRepoError::NotFound,
             });
         }
+        change_linked_client(&mut tx, id, def, &credentials.client).await?;
         revision::bump(&mut tx, &scope_of(def.owner_org))
             .await
             .map_err(db)?;
@@ -338,7 +390,12 @@ impl McpServerRepo for PgMcpServerRepo {
             "mcp_server.update",
             id,
             def.owner_org,
-            json!({"name": def.name}),
+            json!({
+                "name": def.name,
+                "credential_id": credentials.credential.map(|id| id.to_string()),
+                "variables_credential_id": credentials.variables.map(|id| id.to_string()),
+                "linked_client": linked_client_audit(&credentials.client),
+            }),
         )
         .await?;
         let row = fetch_server(&mut tx, id)
@@ -459,6 +516,85 @@ async fn store_client_credential(
 /// Records the OAuth client a draft obtained and makes it the server's client, inside the
 /// caller's transaction. A confidential client's secret is stored as a credential row first and
 /// the client row points at it, so the secret is readable only through the credential store.
+/// Applies a change of a server's linked client in the write's transaction. A replaced or removed
+/// row is deleted; the credential it pointed at is kept, since it belongs to the credential store.
+/// A new row takes its method and its issuer (the token endpoint) from the server's auth.
+async fn change_linked_client(
+    tx: &mut PgConnection,
+    server: McpServerId,
+    def: &McpServerDef,
+    change: &LinkedClientChange,
+) -> Result<(), ServerRepoError> {
+    let write = match change {
+        LinkedClientChange::Keep => return Ok(()),
+        LinkedClientChange::Remove => None,
+        LinkedClientChange::Replace(write) => Some(write),
+    };
+    let old = sqlx::query_scalar!(
+        "SELECT oauth_client_id FROM mcp_servers WHERE id = $1",
+        to_uuid(server.ulid())
+    )
+    .fetch_one(&mut *tx)
+    .await
+    .map_err(db)?;
+    if let Some(old) = old {
+        sqlx::query!(
+            "UPDATE mcp_servers SET oauth_client_id = NULL WHERE id = $1",
+            to_uuid(server.ulid())
+        )
+        .execute(&mut *tx)
+        .await
+        .map_err(db)?;
+        sqlx::query!("DELETE FROM mcp_oauth_clients WHERE id = $1", old)
+            .execute(&mut *tx)
+            .await
+            .map_err(db)?;
+    }
+    let Some(write) = write else {
+        return Ok(());
+    };
+    let (method, token_url) = def
+        .auth
+        .linked_client()
+        .ok_or_else(|| db("the auth takes no linked client"))?;
+    let row = to_uuid(ulid::Ulid::new());
+    sqlx::query!(
+        "INSERT INTO mcp_oauth_clients
+           (id, server_id, issuer, client_id, credential_id, token_endpoint_auth_method)
+         VALUES ($1, $2, $3, $4, $5, $6)",
+        row,
+        to_uuid(server.ulid()),
+        token_url.as_str(),
+        write.client_id,
+        write.credential.map(|id| to_uuid(id.ulid())),
+        method.name()
+    )
+    .execute(&mut *tx)
+    .await
+    .map_err(db)?;
+    sqlx::query!(
+        "UPDATE mcp_servers SET oauth_client_id = $2 WHERE id = $1",
+        to_uuid(server.ulid()),
+        row
+    )
+    .execute(&mut *tx)
+    .await
+    .map_err(db)?;
+    Ok(())
+}
+
+/// How an audit entry records a change of the linked client: the new client id, never a key.
+fn linked_client_audit(change: &LinkedClientChange) -> serde_json::Value {
+    match change {
+        LinkedClientChange::Keep => json!("kept"),
+        LinkedClientChange::Remove => json!("removed"),
+        LinkedClientChange::Replace(write) => json!({
+            "client_id": write.client_id,
+            "credential_id": write.credential.map(|id| id.to_string()),
+        }),
+    }
+}
+
 async fn link_oauth_client(
     tx: &mut PgConnection,
     server: McpServerId,

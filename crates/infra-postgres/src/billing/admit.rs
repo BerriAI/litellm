@@ -54,6 +54,8 @@ struct OpColumns {
     contract: Vec<String>,
     resource_kind: Vec<String>,
     resource_id: Vec<Uuid>,
+    parent_resource_kind: Vec<Option<String>>,
+    parent_resource_id: Vec<Option<Uuid>>,
     deployment: Vec<Option<Uuid>>,
     provider: Vec<Option<String>>,
     captured: Vec<Option<String>>,
@@ -88,6 +90,12 @@ impl OpColumns {
             c.contract.push(op.contract.name().to_owned());
             c.resource_kind.push(op.resource.kind().as_str().to_owned());
             c.resource_id.push(to_uuid(op.resource.id()));
+            c.parent_resource_kind.push(
+                op.parent_resource
+                    .map(|parent| parent.kind().as_str().to_owned()),
+            );
+            c.parent_resource_id
+                .push(op.parent_resource.map(|parent| to_uuid(parent.id())));
             c.deployment.push(op.deployment.map(|d| to_uuid(d.ulid())));
             c.provider.push(op.provider.clone());
             c.captured.push(op.captured_model.clone());
@@ -107,15 +115,14 @@ impl OpColumns {
 }
 
 /// Whether an account of `scope` counts `op`: an owner budget counts every operation, a
-/// resource budget only the operations on that resource, and a budget on an MCP server also the
-/// operations of the server's tools (§8.2 model scopes, §8.10.8).
+/// resource budget the operations on its own resource and the operations whose parent resource
+/// it is, so a budget on an MCP server counts the calls of the server's tools (§8.2 covers rule,
+/// §8.10.8, user ruling 35).
 pub(super) fn covers(scope: &BudgetScope, op: &OperationSpec) -> bool {
-    scope.scope.resource.is_none_or(|resource| {
-        resource == op.resource
-            || op
-                .server
-                .is_some_and(|server| resource == ResourceRef::McpServer(server))
-    })
+    scope
+        .scope
+        .resource
+        .is_none_or(|resource| resource == op.resource || op.parent_resource == Some(resource))
 }
 
 /// A budget scope and the billable operations of the batch it covers: their positions in the
@@ -373,18 +380,19 @@ async fn s1(
                     u.attached_role, u.p_request, u.p_attempt, u.p_part, u.p_slot, u.charge_policy,
                     u.origin, u.settlement_contract, u.resource_kind, u.resource_id, u.deployment_id,
                     u.provider, u.catalog_version_id, u.overrides_revision, u.upper_bound,
-                    u.bound_units, u.captured_model, u.priced_us
+                    u.bound_units, u.captured_model, u.priced_us, u.parent_resource_kind,
+                    u.parent_resource_id
                FROM unnest($2::uuid[], $3::uuid[], $4::int4[], $5::int8[], $6::int4[], $7::text[],
                            $8::text[], $9::uuid[], $10::int4[], $11::int8[], $12::int4[],
                            $13::text[], $14::text[], $15::text[], $16::text[], $17::uuid[],
                            $18::uuid[], $19::text[], $20::uuid[], $21::int8[], $22::numeric[],
-                           $23::jsonb[], $36::text[], $37::int8[])
+                           $23::jsonb[], $36::text[], $37::int8[], $38::text[], $39::uuid[])
                     WITH ORDINALITY AS u(id, event_id, attempt_index, part_index, slot, role,
                                          attached_role, p_request, p_attempt, p_part, p_slot,
                                          charge_policy, origin, settlement_contract, resource_kind,
                                          resource_id, deployment_id, provider, catalog_version_id,
                                          overrides_revision, upper_bound, bound_units, captured_model,
-                                         priced_us, ord)),
+                                         priced_us, parent_resource_kind, parent_resource_id, ord)),
            root AS (
              SELECT period_anchor FROM billing_operations
               WHERE request_id = $1 ORDER BY created_at, id LIMIT 1),
@@ -422,7 +430,7 @@ async fn s1(
                 org_id, team_id, project_id, key_id, user_id, end_user_id, membership_id, tags,
                 tag_ids, resource_kind, resource_id, deployment_id, provider, catalog_version_id,
                 overrides_revision, upper_bound, bound_units, period_anchor, event_id, event_at,
-                lease_until, captured_model, priced_at)
+                lease_until, captured_model, priced_at, parent_resource_kind, parent_resource_id)
              SELECT w.id, $1, w.attempt_index, w.part_index, w.slot, w.role, w.attached_role,
                     p.parent_id, w.charge_policy, w.origin, w.settlement_contract, 'reserved',
                     $26, $27, $28, $29, $30, $31, $32, $33, $34, w.resource_kind, w.resource_id,
@@ -430,7 +438,8 @@ async fn s1(
                     w.upper_bound, w.bound_units, anchor.at, w.event_id, transaction_timestamp(),
                     clock_timestamp() + $35::bigint * interval '1 microsecond',
                     w.captured_model,
-                    timestamptz 'epoch' + w.priced_us * interval '1 microsecond'
+                    timestamptz 'epoch' + w.priced_us * interval '1 microsecond',
+                    w.parent_resource_kind, w.parent_resource_id
                FROM want w JOIN parents p ON p.ord = w.ord CROSS JOIN anchor
               WHERE anchor.at IS NOT NULL
                 AND EXISTS (SELECT 1 FROM team_live)
@@ -492,7 +501,9 @@ async fn s1(
         &tag_ids,
         ttl_us,
         &c.captured as &[Option<String>],
-        &c.priced_us
+        &c.priced_us,
+        &c.parent_resource_kind as &[Option<String>],
+        &c.parent_resource_id as &[Option<Uuid>]
     )
     .fetch_all(&mut **tx)
     .await

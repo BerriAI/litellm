@@ -11,7 +11,7 @@ use litellm_domain::ids::{
     AgentId, ApiKeyId, CredentialId, EndUserId, GrantId, McpOpenapiSpecId, McpServerId,
     McpStdioSpecId, McpToolId, McpToolsetId, ModelGroupId, OrgId, ProjectId, TeamId, UserId,
 };
-use litellm_domain::mcp::auth::UpstreamAuth;
+use litellm_domain::mcp::auth::{ClientAuthMethod, UpstreamAuth};
 use litellm_domain::mcp::filter::ServerFilter;
 use litellm_domain::mcp::permission::{McpPermissionSet, ToolsetDef, TriState};
 use litellm_domain::mcp::pin::{PinnedCatalog, ToolDef};
@@ -23,11 +23,10 @@ use litellm_domain::mcp::server::{
 use litellm_domain::mcp::variable::{McpVariable, VarScope};
 use litellm_domain::money::Money;
 use litellm_domain::resource::ResourceRef;
-use litellm_domain::secret_ref::SecretRef;
 use litellm_domain::usage::event::UsageEvent;
 use litellm_ports::config::{
-    ConfigScope, Grantee, McpConfig, McpGrantRow, McpGrantTarget, McpPermissionRow, McpServerRow,
-    McpToolOverrides, McpToolsetRow, ServerFeatures, SnapshotError,
+    ConfigScope, Grantee, LinkedOAuthClient, McpConfig, McpGrantRow, McpGrantTarget,
+    McpPermissionRow, McpServerRow, McpToolOverrides, McpToolsetRow, ServerFeatures, SnapshotError,
 };
 use litellm_ports::mcp::{
     CatalogAlert, CatalogRepoError, McpCatalogRepo, McpPermissionRepo, PermissionRepoError,
@@ -86,6 +85,10 @@ struct ServerRecord {
     auth: serde_json::Value,
     credential_id: Option<Uuid>,
     variables: serde_json::Value,
+    variables_credential_id: Option<Uuid>,
+    linked_client_id: Option<String>,
+    linked_client_method: Option<String>,
+    linked_client_credential_id: Option<Uuid>,
     allow_caller_credential_override: bool,
     static_headers: serde_json::Value,
     forward_headers: Vec<String>,
@@ -126,8 +129,6 @@ struct VariableRecord {
     secret: bool,
     #[serde(default)]
     description: Option<String>,
-    #[serde(default)]
-    reference: Option<String>,
 }
 
 fn variables_of(id: Uuid, raw: serde_json::Value) -> Result<Vec<McpVariable>, SnapshotError> {
@@ -136,24 +137,11 @@ fn variables_of(id: Uuid, raw: serde_json::Value) -> Result<Vec<McpVariable>, Sn
     records
         .into_iter()
         .map(|record| {
-            let scope = parse_name::<VarScope>(id, "variables.scope", &record.scope)?;
-            let reference = record
-                .reference
-                .as_deref()
-                .map(|raw| {
-                    raw.parse::<SecretRef>()
-                        .map_err(|_| decode("mcp_servers", id, "variables.reference"))
-                })
-                .transpose()?;
-            if reference.is_some() && scope != VarScope::Global {
-                return Err(decode("mcp_servers", id, "variables.reference"));
-            }
             Ok(McpVariable {
-                scope,
+                scope: parse_name::<VarScope>(id, "variables.scope", &record.scope)?,
                 name: record.name,
                 secret: record.secret,
                 description: record.description,
-                reference,
             })
         })
         .collect()
@@ -197,6 +185,17 @@ fn server_row(r: ServerRecord) -> Result<McpServerRow, SnapshotError> {
         .transpose()
         .map_err(|_| decode("mcp_servers", r.id, "max_concurrent_requests"))?;
     let variables = variables_of(r.id, r.variables)?;
+    let oauth_client = match (r.linked_client_id, r.linked_client_method) {
+        (Some(client_id), Some(method)) => Some(LinkedOAuthClient {
+            client_id,
+            auth_method: ClientAuthMethod::named(&method)
+                .ok_or_else(|| decode("mcp_servers", r.id, "linked client method"))?,
+            credential_id: r
+                .linked_client_credential_id
+                .map(|id| CredentialId::new(from_uuid(id))),
+        }),
+        _ => None,
+    };
     Ok(McpServerRow {
         id: McpServerId::new(from_uuid(r.id)),
         def: McpServerDef {
@@ -227,6 +226,10 @@ fn server_row(r: ServerRecord) -> Result<McpServerRow, SnapshotError> {
             )?,
         },
         credential_id: r.credential_id.map(|id| CredentialId::new(from_uuid(id))),
+        variables_credential_id: r
+            .variables_credential_id
+            .map(|id| CredentialId::new(from_uuid(id))),
+        oauth_client,
         variables,
         allow_caller_credential_override: r.allow_caller_credential_override,
         filter: ServerFilter {
@@ -253,6 +256,31 @@ fn server_row(r: ServerRecord) -> Result<McpServerRow, SnapshotError> {
     })
 }
 
+/// A `client_credentials` server that authenticates with `private_key_jwt` or `none` serves only
+/// with a linked client of that method: a key credential for `private_key_jwt`, none for `none`.
+/// The snapshot drops a server without one, so the configuration fault shows when the
+/// configuration loads rather than as an internal error on a call. Only the snapshot applies it:
+/// a management read shows such a server so that it can be repaired.
+fn linked_client_ready(row: McpServerRow) -> Result<McpServerRow, SnapshotError> {
+    let Some((method, _)) = row.def.auth.linked_client() else {
+        return Ok(row);
+    };
+    let ready = row.oauth_client.as_ref().is_some_and(|client| {
+        client.auth_method == method
+            && client.credential_id.is_some() == (method == ClientAuthMethod::PrivateKeyJwt)
+    });
+    if ready {
+        Ok(row)
+    } else {
+        Err(SnapshotError::Decode {
+            table: "mcp_servers",
+            id: row.id.to_string(),
+            reason: "the client_credentials server has no linked client of its auth method"
+                .to_owned(),
+        })
+    }
+}
+
 /// Drops an entry that does not decode, so that one bad row leaves its server unavailable
 /// instead of stopping the whole snapshot.
 fn isolate<T>(kind: &'static str, entry: Result<T, SnapshotError>) -> Option<T> {
@@ -270,6 +298,13 @@ async fn fetch_servers(
         ServerRecord,
         "SELECT id, owner_org, name, alias, short_prefix, transport, url, protocol_version,
                 stdio_spec_id, openapi_spec_id, auth, credential_id, variables,
+                variables_credential_id,
+                (SELECT c.client_id FROM mcp_oauth_clients c WHERE c.id = oauth_client_id)
+                    AS linked_client_id,
+                (SELECT c.token_endpoint_auth_method FROM mcp_oauth_clients c
+                  WHERE c.id = oauth_client_id) AS linked_client_method,
+                (SELECT c.credential_id FROM mcp_oauth_clients c WHERE c.id = oauth_client_id)
+                    AS linked_client_credential_id,
                 allow_caller_credential_override, static_headers, forward_headers,
                 visibility, network_exposure, approval_status, allowed_tools,
                 disallowed_tools, allowed_params, tool_display_names, tool_descriptions,
@@ -286,7 +321,7 @@ async fn fetch_servers(
     .map_err(snapshot_db)?;
     Ok(rows
         .into_iter()
-        .filter_map(|r| isolate("mcp_server", server_row(r)))
+        .filter_map(|r| isolate("mcp_server", server_row(r).and_then(linked_client_ready)))
         .collect())
 }
 
@@ -1037,6 +1072,13 @@ pub(crate) async fn fetch_server(
         ServerRecord,
         "SELECT id, owner_org, name, alias, short_prefix, transport, url, protocol_version,
                 stdio_spec_id, openapi_spec_id, auth, credential_id, variables,
+                variables_credential_id,
+                (SELECT c.client_id FROM mcp_oauth_clients c WHERE c.id = oauth_client_id)
+                    AS linked_client_id,
+                (SELECT c.token_endpoint_auth_method FROM mcp_oauth_clients c
+                  WHERE c.id = oauth_client_id) AS linked_client_method,
+                (SELECT c.credential_id FROM mcp_oauth_clients c WHERE c.id = oauth_client_id)
+                    AS linked_client_credential_id,
                 allow_caller_credential_override, static_headers, forward_headers,
                 visibility, network_exposure, approval_status, allowed_tools,
                 disallowed_tools, allowed_params, tool_display_names, tool_descriptions,
@@ -1062,6 +1104,13 @@ pub(crate) async fn fetch_scope_servers(
         ServerRecord,
         "SELECT id, owner_org, name, alias, short_prefix, transport, url, protocol_version,
                 stdio_spec_id, openapi_spec_id, auth, credential_id, variables,
+                variables_credential_id,
+                (SELECT c.client_id FROM mcp_oauth_clients c WHERE c.id = oauth_client_id)
+                    AS linked_client_id,
+                (SELECT c.token_endpoint_auth_method FROM mcp_oauth_clients c
+                  WHERE c.id = oauth_client_id) AS linked_client_method,
+                (SELECT c.credential_id FROM mcp_oauth_clients c WHERE c.id = oauth_client_id)
+                    AS linked_client_credential_id,
                 allow_caller_credential_override, static_headers, forward_headers,
                 visibility, network_exposure, approval_status, allowed_tools,
                 disallowed_tools, allowed_params, tool_display_names, tool_descriptions,

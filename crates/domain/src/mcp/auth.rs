@@ -40,6 +40,24 @@ impl ClientAuthMethod {
         }
     }
 
+    /// The wire name of any method, as `mcp_oauth_clients.token_endpoint_auth_method` stores it.
+    pub fn name(self) -> &'static str {
+        match self {
+            ClientAuthMethod::None => "none",
+            ClientAuthMethod::ClientSecretBasic => "client_secret_basic",
+            ClientAuthMethod::ClientSecretPost => "client_secret_post",
+            ClientAuthMethod::PrivateKeyJwt => "private_key_jwt",
+        }
+    }
+
+    /// Any method by its wire name.
+    pub fn named(name: &str) -> Option<ClientAuthMethod> {
+        match name {
+            "private_key_jwt" => Some(ClientAuthMethod::PrivateKeyJwt),
+            other => ClientAuthMethod::registered(other),
+        }
+    }
+
     /// The wire name of a method a client can be registered with.
     pub fn registered_name(self) -> Option<&'static str> {
         match self {
@@ -182,8 +200,6 @@ pub enum UpstreamAuth {
         audience: Option<String>,
         resource: Option<String>,
         token_endpoint_auth: ClientAuthMethod,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        client_id: Option<String>,
     },
     Oauth2AuthorizationCode {
         discovery: DiscoveryMode,
@@ -257,6 +273,21 @@ impl UpstreamAuth {
         )
     }
 
+    /// The method and token endpoint of a `client_credentials` auth whose client is the server's
+    /// linked `mcp_oauth_clients` row: `private_key_jwt` (the row's credential holds the key) and
+    /// `none` (no credential). Every other auth has no such client.
+    pub fn linked_client(&self) -> Option<(ClientAuthMethod, &Url)> {
+        match self {
+            UpstreamAuth::Oauth2ClientCredentials {
+                token_url,
+                token_endpoint_auth:
+                    method @ (ClientAuthMethod::PrivateKeyJwt | ClientAuthMethod::None),
+                ..
+            } => Some((*method, token_url)),
+            _ => None,
+        }
+    }
+
     fn credential_rule(&self) -> CredentialRule {
         const SECRETS: &[CredentialKind] = &[CredentialKind::OauthClientCredentials];
         match self {
@@ -266,9 +297,10 @@ impl UpstreamAuth {
                 token_endpoint_auth,
                 ..
             } => match token_endpoint_auth {
-                ClientAuthMethod::None => CredentialRule::Forbidden,
-                ClientAuthMethod::PrivateKeyJwt => {
-                    CredentialRule::Required(&[CredentialKind::OauthPrivateKey])
+                // The client of these two is the server's linked `mcp_oauth_clients` row, and the
+                // key of `private_key_jwt` is that row's credential (user ruling 2026-12-04).
+                ClientAuthMethod::None | ClientAuthMethod::PrivateKeyJwt => {
+                    CredentialRule::Forbidden
                 }
                 ClientAuthMethod::ClientSecretBasic | ClientAuthMethod::ClientSecretPost => {
                     CredentialRule::Required(SECRETS)
@@ -370,10 +402,6 @@ pub enum AuthInvalid {
     Empty(&'static str),
     #[error("auth parameters are malformed")]
     Malformed,
-    #[error(
-        "a client id belongs in the auth parameters only for private_key_jwt and none, the credential carries it otherwise"
-    )]
-    ClientIdNotAllowed,
     #[error(
         "the JWT signer lifetime must be between 1 and {} seconds",
         JWT_SIGNER_MAX_TTL_SECS
@@ -509,21 +537,6 @@ fn check_fields(auth: &UpstreamAuth) -> Result<(), AuthInvalid> {
                 return Err(AuthInvalid::TtlOutOfRange);
             }
             Ok(())
-        }
-        UpstreamAuth::Oauth2ClientCredentials {
-            client_id: Some(id),
-            token_endpoint_auth,
-            ..
-        } => {
-            if id.is_empty() {
-                return Err(AuthInvalid::Empty("client_id"));
-            }
-            match token_endpoint_auth {
-                ClientAuthMethod::PrivateKeyJwt | ClientAuthMethod::None => Ok(()),
-                ClientAuthMethod::ClientSecretBasic | ClientAuthMethod::ClientSecretPost => {
-                    Err(AuthInvalid::ClientIdNotAllowed)
-                }
-            }
         }
         _ => Ok(()),
     }

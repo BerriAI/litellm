@@ -123,6 +123,7 @@ impl Env {
                 },
                 McpServerId::new(Ulid::new()),
                 &def,
+                &litellm_ports::mcp::ServerCredentialRefs::default(),
                 by,
                 None,
                 None,

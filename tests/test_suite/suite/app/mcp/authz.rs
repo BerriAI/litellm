@@ -75,6 +75,8 @@ fn row(name: &str, tweak: impl FnOnce(&mut McpServerDef)) -> McpServerRow {
         id: McpServerId::new(Ulid::new()),
         def,
         credential_id: None,
+        variables_credential_id: None,
+        oauth_client: None,
         variables: Vec::new(),
         allow_caller_credential_override: false,
         filter: ServerFilter::default(),

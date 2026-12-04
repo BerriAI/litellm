@@ -674,7 +674,10 @@ pub enum SubjectError {
     NotExchange,
     #[error("the caller logged in through SAML, which issues no refresh token")]
     SamlLogin,
-    #[error("the caller has no login identity provider, so no stored assertion can be used")]
+    #[error(
+        "an IdP login is needed: the caller has no login identity provider, so no stored \
+         assertion can be used"
+    )]
     NoLoginProvider,
 }
 

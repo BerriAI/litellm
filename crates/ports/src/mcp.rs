@@ -19,8 +19,8 @@ use futures_util::future::BoxFuture;
 use http::{HeaderMap, HeaderName};
 use jiff::Timestamp;
 use litellm_domain::ids::{
-    AgentId, ApiKeyId, EndUserId, IdentityProviderId, InstanceId, McpServerId, McpStdioSpecId,
-    McpToolId, OrgId, TeamId, UserId,
+    AgentId, ApiKeyId, CredentialId, EndUserId, IdentityProviderId, InstanceId, McpServerId,
+    McpStdioSpecId, McpToolId, OrgId, TeamId, UserId,
 };
 use litellm_domain::mcp::ServerEvent;
 use litellm_domain::mcp::event_id::EventId;
@@ -1521,6 +1521,43 @@ pub trait McpSettingsRepo: Send + Sync {
     ) -> impl Future<Output = Result<StoredMcpSettings, McpSettingsRepoError>> + Send;
 }
 
+/// The credentials a server references: the one its auth uses and the `integration_secret` one
+/// that holds the values of its global variables.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ServerCredentialRefs {
+    pub credential: Option<CredentialId>,
+    pub variables: Option<CredentialId>,
+    pub client: LinkedClientChange,
+}
+
+/// The linked client a write gives a `client_credentials` server that authenticates with
+/// `private_key_jwt` or `none`: its id and, for `private_key_jwt`, the `oauth_private_key`
+/// credential holding its key. The method and the issuer (the token endpoint) come from the
+/// server's auth.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LinkedClientWrite {
+    pub client_id: String,
+    pub credential: Option<CredentialId>,
+}
+
+/// What a write does with the linked client: keep the one there is, replace it (the old row is
+/// deleted, its credential kept), or remove it.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub enum LinkedClientChange {
+    #[default]
+    Keep,
+    Replace(LinkedClientWrite),
+    Remove,
+}
+
+/// What the write path reads about a credential an MCP server references: its kind and owners.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ReferencedCredential {
+    pub kind: litellm_domain::credential::CredentialKind,
+    pub owner_org: Option<OrgId>,
+    pub owner_user: Option<UserId>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum ServerRepoError {
     #[error("the server does not exist")]
@@ -1642,6 +1679,12 @@ pub trait McpServerRepo: Send + Sync {
         id: McpServerId,
     ) -> impl Future<Output = Result<Option<crate::config::McpServerRow>, ServerRepoError>> + Send;
 
+    /// The kind and owners of a credential; `None` when it does not exist.
+    fn credential(
+        &self,
+        id: CredentialId,
+    ) -> impl Future<Output = Result<Option<ReferencedCredential>, ServerRepoError>> + Send;
+
     /// The organization a live team belongs to.
     fn team_org(
         &self,
@@ -1655,6 +1698,7 @@ pub trait McpServerRepo: Send + Sync {
     ) -> impl Future<Output = Result<Vec<crate::config::McpServerRow>, ServerRepoError>> + Send;
 
     /// Inserts a server. A definition that is `pending_review` records `created_by` as submitter.
+    /// `credentials` are the references the write path checked.
     /// `client` is linked to the new server and `idempotency` recorded in the same transaction;
     /// when the key made a server before, that server's id is returned and nothing is written.
     fn create(
@@ -1662,21 +1706,23 @@ pub trait McpServerRepo: Send + Sync {
         audit: &AuditEntry,
         id: McpServerId,
         def: &McpServerDef,
+        credentials: &ServerCredentialRefs,
         created_by: UserId,
         client: Option<&crate::mcp_server_ops::PromotedOAuthClient>,
         idempotency: Option<&crate::idempotency::IdempotencyKey>,
     ) -> impl Future<Output = Result<McpServerId, ServerRepoError>> + Send;
 
     /// Writes the mutable part of the definition (alias, short prefix, url, protocol, auth, static
-    /// and forwarded headers, visibility, network exposure) and the settings (features, timeout, rpm,
-    /// concurrency) when the stored version is `expected`, and raises the version and the config
-    /// version. A default sampling model group the server's owner cannot use is
-    /// `InvalidSettings`.
+    /// and forwarded headers, visibility, network exposure), the credential references and the
+    /// settings (features, timeout, rpm, concurrency) when the stored version is `expected`, and
+    /// raises the version and the config version. A default sampling model group the server's owner
+    /// cannot use is `InvalidSettings`.
     fn update(
         &self,
         audit: &AuditEntry,
         id: McpServerId,
         def: &McpServerDef,
+        credentials: &ServerCredentialRefs,
         settings: &crate::config::ServerSettings,
         expected_version: u64,
         updated_by: UserId,
