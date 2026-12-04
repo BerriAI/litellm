@@ -4612,6 +4612,34 @@ class TestOverrideOpenAIResponseModel:
         assert stamped.answers == response_obj.answers
         assert stamped.hidden_params["response_cost"] == 0.0000052
 
+    def test_frozen_decisions_response_comes_back_with_the_requested_model(self):
+        from litellm.types.decisions import DecisionsResponse
+
+        response_obj: Final = DecisionsResponse(model="Cloudflare/clef-backend-name", answers={})
+        response_obj.set_hidden_params({"response_cost": 0.0000031})
+
+        stamped: Final = _override_openai_response_model(
+            response_obj=response_obj,
+            requested_model="clef",
+            log_context="test_context",
+        )
+
+        assert isinstance(stamped, DecisionsResponse)
+        assert stamped.model == "clef"
+        assert stamped.hidden_params["response_cost"] == 0.0000031
+
+    def test_mutable_model_response_is_restamped_in_place(self):
+        response_obj: Final = litellm.ModelResponse(model="hosted_vllm/backend-name")
+
+        stamped: Final = _override_openai_response_model(
+            response_obj=response_obj,
+            requested_model="my-model",
+            log_context="test_context",
+        )
+
+        assert stamped is response_obj
+        assert response_obj.model == "my-model"
+
 
 class TestIsAzureModelRouterRequest:
     """Tests for _is_azure_model_router_request helper"""
