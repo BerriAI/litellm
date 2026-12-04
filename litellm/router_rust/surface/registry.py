@@ -143,6 +143,7 @@ from litellm.utils import (
     ModelInfoLookupMiss,
     base_fields_replaced_by,
     catalog_with_runtime_registrations,
+    declares_foreign_provider,
     get_potential_model_names,
     get_secret,
     lookup_model_info_for_registration,
@@ -597,8 +598,13 @@ def register_deployment_in_model_cost(
             add_to_provider_model_sets=False,
         )
     backend_keys: Final = _backend_cost_map_keys(model=model, custom_llm_provider=custom_llm_provider)
+    catalog: Final = catalog_with_runtime_registrations()
+    if declares_foreign_provider(registered, model, custom_llm_provider) and any(
+        model_cost_registration_key(key) in catalog for key in backend_keys
+    ):
+        return
     shared_model_info: Final = _shared_backend_model_info_for_keys(
-        catalog=catalog_with_runtime_registrations(),
+        catalog=catalog,
         backend_keys=_catalog_backend_keys(model, custom_llm_provider, backend_keys),
         shared_model_info=shared_backend_model_info(registered),
     )
