@@ -1655,6 +1655,16 @@ def _team_pattern_router() -> "litellm.Router":
                 "litellm_params": {"model": "runwayml/*"},
                 "model_info": {"team_id": "another-team"},
             },
+            {
+                "model_name": "voice-hd-*",
+                "litellm_params": {"model": "runwayml/*"},
+                "model_info": {
+                    "access_windows": [
+                        {"start": "00:00", "end": "12:00", "timezone": "UTC", "team_ids": ["another-team"]},
+                        {"start": "12:00", "end": "00:00", "timezone": "UTC", "team_ids": ["another-team"]},
+                    ]
+                },
+            },
         ],
         model_group_alias={"media": "media-latest"},
     )
@@ -1678,6 +1688,7 @@ def _team_pattern_router() -> "litellm.Router":
         pytest.param("audio-*", "audio-hd-1", False, id="a-more-specific-proxy-wide-pattern-takes-it"),
         pytest.param("sound-*", "sound-1", True, id="a-tied-proxy-wide-pattern-leaves-it"),
         pytest.param("audio-*", "audio-4k-1", True, id="a-more-specific-pattern-of-another-team-leaves-it"),
+        pytest.param("voice-*", "voice-hd-1", True, id="a-more-specific-pattern-reserved-for-another-team-leaves-it"),
     ],
 )
 def test_team_write_serves_the_project_names_a_team_request_routes_through_it(

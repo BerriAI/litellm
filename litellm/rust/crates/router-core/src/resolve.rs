@@ -413,9 +413,9 @@ pub fn resolve_request(
         let team_owned = team_owned.filter(|(request, deployments)| {
             let public = deployments[0].model_info.team_public_model_name.as_deref();
             proxy_wide.as_ref().is_none_or(|(pattern, shared)| {
+                let usable = shared.iter().filter(|d| d.usable_by_team(team_id));
                 crate::registry::team_wildcard_wins(public.unwrap_or(request), pattern)
-                    || !shared.iter().any(|d| d.usable_by_team(team_id))
-                    || !filter_reserved_deployments(model, shared.clone(), caller, now)
+                    || !filter_reserved_deployments(model, usable.cloned().collect(), caller, now)
                         .is_ok_and(|kept| !kept.is_empty())
             })
         });
@@ -800,6 +800,41 @@ mod tests {
             "2026-01-01T09:00:00Z".parse().unwrap(),
         );
         assert_eq!(ids(resolution.unwrap()), [served_by]);
+    }
+
+    #[rstest]
+    #[case::reserved_for_another_team(json!({"id": "open", "access_windows": [
+        {"start": "00:00", "end": "12:00", "timezone": "UTC", "team_ids": ["U"]},
+        {"start": "12:00", "end": "00:00", "timezone": "UTC", "team_ids": ["U"]},
+    ]}))]
+    #[case::refusing_the_endpoint(
+        json!({"id": "open", "enforce_supported_endpoints": true, "supported_endpoints": ["/v1/embeddings"]})
+    )]
+    fn a_proxy_wide_wildcard_shared_with_another_team_leaves_a_team_on_its_own_when_it_may_call_none(
+        #[case] open_info: Value,
+    ) {
+        let registry = registry(json!([
+            {"model_name": "model_name_T_1", "litellm_params": {"model": "openai/*"},
+             "model_info": {"id": "team", "team_id": "T", "team_public_model_name": "or/*"}},
+            {"model_name": "or/google/*", "litellm_params": {"model": "openai/*"},
+             "model_info": {"id": "owned_by_u", "team_id": "U"}},
+            {"model_name": "or/google/*", "litellm_params": {"model": "openai/*"}, "model_info": open_info},
+        ]));
+        let caller = Caller {
+            team_id: Some("T"),
+            endpoint: Some("/v1/chat/completions"),
+            ..Caller::default()
+        };
+        let resolution = resolve_request(
+            &registry,
+            "or/google/gemini",
+            false,
+            caller,
+            None,
+            None,
+            "2026-01-01T09:00:00Z".parse().unwrap(),
+        );
+        assert_eq!(ids(resolution.unwrap()), ["team"]);
     }
 
     #[test]

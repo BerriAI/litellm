@@ -1,6 +1,7 @@
 import re
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
+from datetime import datetime, timezone
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Final, Literal, TypeAlias
 
@@ -8,6 +9,7 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 import litellm
 from litellm.exceptions import BadRequestError
+from litellm.litellm_core_utils.access_windows import filter_reserved_deployments
 from litellm.litellm_core_utils.get_llm_provider_logic import get_llm_provider, is_openai_compatible_endpoint
 from litellm.litellm_core_utils.pattern_match_deployments import PatternMatchRouter, PatternUtils
 from litellm.litellm_core_utils.routing_common_utils import provider_for_generic_call, team_may_use_deployment
@@ -248,11 +250,12 @@ def _patterns_tried_before(patterns: Sequence[str], regex: str) -> Sequence[str]
 
 
 def _proxy_wide_pattern_serves_instead(llm_router: "Router", team_id: str, pattern: str, model: str) -> bool:
-    shared: Final = tuple(
+    usable: Final = tuple(
         deployment
         for deployment, _ in llm_router.registry().patterns().get_routed_deployments(model)
         if team_may_use_deployment(_deployment_owner(deployment), team_id)
     )
+    shared: Final = filter_reserved_deployments(usable, team_id, datetime.now(timezone.utc)).deployments
     return bool(shared) and _router_specificity(str(shared[0]["model_name"])) > _router_specificity(pattern)
 
 
