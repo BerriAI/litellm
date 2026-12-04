@@ -673,6 +673,8 @@ P3 把 15 个样板 provider 验收范围限定为"原生端点 与 Call 端点 
 
 **状态（batch 与 files 已实现，用户裁定 2026-11-12，E-P5T21-6，已回写设计 §7.4.2，live 登记 §44；vs 未实现，E-P5T21-5 ⑤）**：与计划偏差：S3 客户端在 `s3.rs`（不是 `files.rs` 内部），`vector_stores.rs` 未创建，`bedrock_vector_store_names_are_validated_before_use` 未写；`AwsAuth::sign_with` 在服务名为 `s3` 时改用单次编码、不规范化路径、签名 `x-amz-content-sha256`；S3 与批量控制面只接受 `AwsSigV4` 凭证（bearer key 与无凭证以 Auth 失败关闭）；输入行带 1 小时缓存点的批次被拒绝（译后行的缓存写入 TTL 无法逐行保留，结算只按 5 分钟读取，不猜）；测试在 `bedrock/p5_s4b.rs`，含与独立 SigV4 实现的签名对照（单次编码、含 `:` 与 `+` 的 key、带查询的列表请求）。
 
+**状态补充（用户裁定 2026-12-04，裁定 25，E-P5T21-7）**：部署参数改名 `s3_bucket_name`（`role_arn` 不变，只从部署参数读取，不读环境变量），读不到行用量的批量整批按准入上界结算（`JobCharge::Reserved`）。计划测试 `bedrock_batch_and_files_use_the_declared_s3_locations_through_url_policy` 已写在 `infra_providers::bedrock::p5_s4b`，另加 `finalize_with_every_answered_row_readable_reports_upstream_usage` 与 app 侧 `a_batch_with_unreadable_row_usage_settles_at_its_admitted_bound`。vs 由向量库线按同一裁定落地，不在本线。
+
 **Files:** Create `crates/infra-providers-aws/src/{batches.rs, files.rs, vector_stores.rs}`；Modify `lib.rs`；Test `p5_s4b.rs`。
 - [ ] **Step 1: 核对并写失败测试**：BT-N 通用用例（`s4b`），另加 `bedrock_batch_and_files_use_the_declared_s3_locations_through_url_policy`、`bedrock_vector_store_names_are_validated_before_use`。live：`e2e::p5_s4b_live::*`（T2）。
 - [ ] **Step 2: CP 红灯。** - [ ] **Step 3: 实现与注册。** - [ ] **Step 4: 过滤测试** `cargo test --profile release-fast --test test_suite p5_s4b`，期望 PASS。
