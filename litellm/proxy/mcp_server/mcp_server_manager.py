@@ -2767,8 +2767,12 @@ class MCPServerManager:
             for server in servers.values()
         ):
             return servers
-        candidate: Final = lens.model_copy()
+        prefix_taken: Final = lens.short_prefix and any(
+            server.short_prefix == lens.short_prefix for server in servers.values()
+        )
+        candidate: Final = lens.model_copy(update={"short_prefix": None}) if prefix_taken else lens
         self.assign_unique_short_prefix(candidate, registry=servers)
+        self._lens_fallback = candidate
         return {**servers, candidate.server_id: candidate}
 
     @property

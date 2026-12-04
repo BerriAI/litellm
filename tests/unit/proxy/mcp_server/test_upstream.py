@@ -117,8 +117,35 @@ async def test_saved_mcp_server_takes_precedence_over_builtin_lens_after_catalog
             assert restored is not None and restored.url == "https://lens.example.test/lens/mcp"
 
 
+def test_listed_lens_tool_prefix_stays_valid_after_a_short_prefix_collision_disappears(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from litellm.proxy.mcp_server.lens import LENS_MCP_ID
+    from litellm.proxy.mcp_server.utils import compute_short_server_prefix, get_server_prefix
+
+    monkeypatch.setenv("LITELLM_USE_SHORT_MCP_TOOL_PREFIX", "true")
+    monkeypatch.setenv("LITELLM_LENS_URL", "https://lens.example.test")
+    monkeypatch.setenv("LITELLM_LENS_SERVICE_TOKEN", "separate lens service material for this test")
+    monkeypatch.setenv("LENS_GATEWAY_SECRET", "lens gateway signing material for this test")
+    manager: Final = MCPServerManager()
+    manual: Final = MCPServer(
+        server_id="manual", name="manual", short_prefix=compute_short_server_prefix(LENS_MCP_ID), transport="http"
+    )
+    manager.config_mcp_servers[manual.server_id] = manual
+    with manager.lens_server():
+        lens: Final = manager.get_mcp_server_by_name("lens")
+        assert lens is not None
+        prefix: Final = get_server_prefix(lens)
+        assert prefix != manual.short_prefix
+        del manager.config_mcp_servers[manual.server_id]
+        owner: Final = manager.server_owning_tool_name_prefix(f"{prefix}-list_traces")
+        assert owner is not None and owner.server_id == LENS_MCP_ID
+
+
 @pytest.mark.asyncio
-async def test_lens_health_reports_reachability_without_a_caller(monkeypatch: pytest.MonkeyPatch, respx_mock: respx.MockRouter) -> None:
+async def test_lens_health_reports_reachability_without_a_caller(
+    monkeypatch: pytest.MonkeyPatch, respx_mock: respx.MockRouter
+) -> None:
     from litellm.proxy.mcp_server.lens import LENS_MCP_ID
 
     monkeypatch.setenv("LITELLM_LENS_URL", "https://lens.example.test")
