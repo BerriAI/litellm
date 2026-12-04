@@ -678,7 +678,7 @@ async def _auto_execute(
                 max_tokens=1000,
                 messages=[dict(_ASK)],
                 tools=[dict(tool) for tool in tools],
-                api_key="sk-mcp-messages-rounds",
+                api_key="<API_KEY>",
                 api_base=f"https://{_ROUNDS_HOST}{_API_PATH.get(model, '')}",
                 stream=stream,
                 client=AsyncHTTPHandler(),
@@ -710,7 +710,7 @@ async def _plain_rows(
             model=model,
             max_tokens=1000,
             messages=[dict(_ASK)],
-            api_key="sk-plain-messages-rounds",
+            api_key="<API_KEY>",
             api_base=f"https://{_PLAIN_HOST}{_API_PATH.get(model, '')}",
             client=AsyncHTTPHandler(),
             litellm_logging_obj=_rounds_logging_obj(recorder, f"plain-round-{index}", stream=False),
@@ -1054,7 +1054,7 @@ async def test_auto_execute_bills_every_round_when_the_proxy_classifies_the_fina
         model_list=[
             {
                 "model_name": "classifier",
-                "litellm_params": {"model": "openai/gpt-5.4-mini", "api_key": "sk-fake", "mock_response": "{}"},
+                "litellm_params": {"model": "openai/gpt-5.4-mini", "api_key": "<API_KEY>", "mock_response": "{}"},
             }
         ]
     )
@@ -1137,7 +1137,7 @@ async def _proxy_cost_headers(rounds: Sequence[Mapping[str, object]], stream: bo
                 }
             ),
             fastapi_response=fastapi_response,
-            user_api_key_dict=UserAPIKeyAuth(api_key="sk-test", user_id="user-a"),
+            user_api_key_dict=UserAPIKeyAuth(api_key="<API_KEY>", user_id="user-a"),
             route_type="anthropic_messages",
             proxy_logging_obj=ProxyLogging(user_api_key_cache=UserApiKeyCache()),
             general_settings={},
@@ -1146,7 +1146,7 @@ async def _proxy_cost_headers(rounds: Sequence[Mapping[str, object]], stream: bo
                 model_list=[
                     {
                         "model_name": "claude-haiku-5-5",
-                        "litellm_params": {"model": _ROUNDS_MODEL, "api_key": "sk-mcp-rounds", "api_base": api_base},
+                        "litellm_params": {"model": _ROUNDS_MODEL, "api_key": "<API_KEY>", "api_base": api_base},
                     }
                 ]
             ),
@@ -1276,7 +1276,7 @@ def test_auto_execute_bills_every_round_of_a_stream_held_outside_an_event_loop(
                 max_tokens=1000,
                 messages=[dict(_ASK)],
                 tools=[dict(_ADD_REFERENCE)],
-                api_key="sk-mcp-messages-rounds",
+                api_key="<API_KEY>",
                 api_base=f"https://{_ROUNDS_HOST}",
                 stream=True,
                 client=AsyncHTTPHandler(),
@@ -1309,7 +1309,7 @@ async def test_auto_execute_bills_every_round_when_the_proxy_releases_the_log_of
             max_tokens=1000,
             messages=[dict(_ASK)],
             tools=[dict(_ADD_REFERENCE)],
-            api_key="sk-mcp-messages-rounds",
+            api_key="<API_KEY>",
             api_base=f"https://{_ROUNDS_HOST}",
             stream=True,
             client=AsyncHTTPHandler(),
@@ -1349,13 +1349,13 @@ async def test_auto_execute_bills_every_round_on_the_failure_row_when_a_post_cal
             max_tokens=1000,
             messages=[dict(_ASK)],
             tools=[dict(_ADD_REFERENCE)],
-            api_key="sk-mcp-messages-rounds",
+            api_key="<API_KEY>",
             api_base=f"https://{_ROUNDS_HOST}",
             stream=True,
             client=AsyncHTTPHandler(),
             litellm_logging_obj=logging_obj,
         )
-        user_api_key_dict: Final = UserAPIKeyAuth(api_key="sk-mcp-messages-rounds", request_route="/v1/messages")
+        user_api_key_dict: Final = UserAPIKeyAuth(api_key="<API_KEY>", request_route="/v1/messages")
         ProxyBaseLLMRequestProcessing(data={})._arm_deferred_stream_dispatch(
             response=stream, route_type="anthropic_messages", user_api_key_dict=user_api_key_dict, logging_obj=logging_obj
         )
@@ -1573,7 +1573,7 @@ async def test_auto_execute_bills_a_web_search_inside_its_rounds_once(
             max_tokens=1000,
             messages=[dict(_ASK)],
             tools=[dict(_ADD_REFERENCE), dict(_WEB_SEARCH_TOOL)],
-            api_key="sk-mcp-messages-rounds",
+            api_key="<API_KEY>",
             api_base=f"{api_base}{_API_PATH.get(model, '')}",
             stream=stream,
             **pricing,
@@ -1638,7 +1638,7 @@ async def _chat_model_turn_that_searched(
             max_tokens=1000,
             messages=[dict(_ASK)],
             tools=[dict(_ADD_REFERENCE), dict(_WEB_SEARCH_TOOL)],
-            api_key="sk-mcp-messages-rounds",
+            api_key="<API_KEY>",
             api_base=f"{api_base}/v1",
             stream=stream,
             **_BRIDGED_PRICING,
@@ -1721,7 +1721,7 @@ async def test_auto_execute_bills_a_round_the_router_retried_on_the_one_row(
                     "model_name": "mcp-rounds",
                     "litellm_params": {
                         "model": _ROUNDS_MODEL,
-                        "api_key": "sk-mcp-messages-rounds",
+                        "api_key": "<API_KEY>",
                         "api_base": api_base,
                     },
                 }
@@ -1789,7 +1789,7 @@ async def test_auto_execute_bills_the_claude_rounds_a_router_fell_back_to_after_
                     "model_name": "mcp-bridged",
                     "litellm_params": {
                         "model": _BRIDGED_MODEL,
-                        "api_key": "sk-mcp-messages-rounds",
+                        "api_key": "<API_KEY>",
                         "api_base": f"{api_base}/v1",
                         **_BRIDGED_PRICING,
                     },
@@ -1798,7 +1798,7 @@ async def test_auto_execute_bills_the_claude_rounds_a_router_fell_back_to_after_
                     "model_name": "mcp-claude",
                     "litellm_params": {
                         "model": _ROUNDS_MODEL,
-                        "api_key": "sk-mcp-messages-rounds",
+                        "api_key": "<API_KEY>",
                         "api_base": api_base,
                     },
                 },

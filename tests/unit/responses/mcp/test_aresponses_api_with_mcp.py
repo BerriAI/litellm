@@ -2175,7 +2175,7 @@ async def test_auto_execute_bills_a_web_search_follow_up_inside_its_rounds_on_th
             model="openai/gpt-5.6",
             input="Call echo with PING",
             tools=[dict(_ECHO_MCP_TOOL), {"type": "web_search"}],
-            api_key="sk-mcp-rounds",
+            api_key="<API_KEY>",
             api_base="https://mcp-rounds.example.com/v1",
         )
     assert isinstance(response, ResponsesAPIResponse)
