@@ -36,7 +36,7 @@ use tokio_util::sync::CancellationToken;
 use url::Url;
 
 use crate::adapter::{
-    ANY_CONTENT, CompatAdapter, JSON, ResourcePath, ResourceRequest, ServiceBody,
+    ANY_CONTENT, CompatAdapter, JSON, ResourcePath, ResourceRequest, ServiceBody, is_plain_segment,
 };
 use crate::deadline::{attempt_deadline, complete_by, stream_by};
 use crate::decisions::{Wire, answer, extraction_answer, request_body};
@@ -115,6 +115,14 @@ pub trait ServiceImpl: Send + Sync {
     /// The model the request body names for the deployment's `model`.
     fn request_model(&self, model: &str) -> String {
         model.to_owned()
+    }
+
+    /// Where the job `job` of a video service is polled when that is not below the service's
+    /// declared path: path segments from the root of the deployment's host and a query (a task
+    /// path such as `/api/v1/tasks/{id}`, or a query parameter that names the job). The URL is
+    /// built on the deployment's own origin, so the key goes to no other host.
+    fn job_location(&self, _job: &str) -> Option<JobLocation> {
+        None
     }
 
     fn cancel_segments(&self, id: &str) -> Vec<String> {
@@ -198,6 +206,40 @@ pub struct RawBody {
 pub struct ServiceTarget {
     pub segments: Vec<String>,
     pub query: Vec<(String, String)>,
+}
+
+/// The poll address of a video job on the deployment's host (`ServiceImpl::job_location`).
+pub struct JobLocation {
+    pub segments: Vec<String>,
+    pub query: Vec<(String, String)>,
+}
+
+/// `location` on the origin of `base`: the id and every other segment is one escaped path segment
+/// that cannot change the path.
+fn job_url(base: &Url, location: &JobLocation) -> Result<Url, UpstreamError> {
+    if !location.segments.iter().all(|segment| is_plain_segment(segment)) {
+        return Err(refusal(UpstreamErrorClass::BadRequest));
+    }
+    let mut url = base.clone();
+    url.set_query(None);
+    url.path_segments_mut()
+        .map_err(|()| refusal(UpstreamErrorClass::Server))?
+        .clear()
+        .extend(&location.segments);
+    if !location.query.is_empty() {
+        url.query_pairs_mut().extend_pairs(&location.query);
+    }
+    Ok(url)
+}
+
+/// The whole path on the deployment's host a native service names for `d`'s model, as a URL on the
+/// deployment's origin.
+fn host_path_url(native: Option<&dyn ServiceImpl>, d: &DeploymentView<'_>) -> Option<Url> {
+    let path = native?.absolute_path(d.base_url.path(), &model_of(d))?;
+    let mut url = d.base_url.clone();
+    url.set_path(&path);
+    url.set_query(None);
+    Some(url)
 }
 
 /// Where the first poll reads: a URL the upstream named, or segments below the service path of the
@@ -737,15 +779,7 @@ impl CompatAdapter {
                 } else {
                     JSON
                 };
-                let absolute = native.and_then(|native| {
-                    native.absolute_path(env.d.base_url.path(), &model_of(env.d))
-                });
-                let on_host = absolute.map(|path| {
-                    let mut url = env.d.base_url.clone();
-                    url.set_path(&path);
-                    url.set_query(None);
-                    url
-                });
+                let on_host = host_path_url(native, env.d);
                 let request = ResourceRequest {
                     method: Method::POST,
                     path: match &on_host {
@@ -1644,14 +1678,13 @@ impl VideoProvider for CompatAdapter {
                 }
             };
             let segments: Vec<&str> = segments.iter().map(String::as_str).collect();
+            let on_host = host_path_url(native, env.d);
+            let path = match &on_host {
+                Some(url) => ResourcePath::Vendor(url),
+                None => ResourcePath::Under(&segments),
+            };
             let started = self
-                .video_json(
-                    &env,
-                    Method::POST,
-                    ResourcePath::Under(&segments),
-                    body,
-                    None,
-                )
+                .video_json(&env, Method::POST, path, body, None)
                 .await?;
             Ok(ProviderJobRef::new(started.id))
         })
@@ -1664,11 +1697,21 @@ impl VideoProvider for CompatAdapter {
         job: &'a ProviderJobRef,
     ) -> ProviderFuture<'a, JobPoll<video::Video>> {
         Box::pin(async move {
+            let located = self
+                .native(SpecService::VideoCreate)?
+                .and_then(|native| native.job_location(job.expose()))
+                .map(|location| job_url(d.base_url, &location))
+                .transpose()?;
+            let under = [job.expose()];
+            let path = match &located {
+                Some(url) => ResourcePath::Vendor(url),
+                None => ResourcePath::Under(&under),
+            };
             let polled = self
                 .video_json(
                     &Env::bare(d, c),
                     Method::GET,
-                    ResourcePath::Under(&[job.expose()]),
+                    path,
                     ServiceBody::Empty,
                     Some(job.expose()),
                 )

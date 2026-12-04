@@ -1,5 +1,5 @@
 # MiniMax (plan P5 Task 33a, batch D4). Evidence: https://platform.minimax.io/docs/api-reference/text-openai-api (checked 2026-11-15, doc, not recorded) for the base https://api.minimax.io/v1, POST /chat/completions, Bearer auth, max_completion_tokens as the recommended cap with max_tokens legacy (thinking tokens count toward it), thinking.type adaptive or disabled, reasoning_split, service_tier standard or priority, n of 1 only and stream_options.include_usage.
-# The mainland host api.minimaxi.com is not on the page (it answered 404), so no default names it and a deployment that needs it writes the base itself. Messages, tts and video are not declared here. The reference keeps cache_control on messages, the page does not mention it, so it is removed (the plan and the design say so). The page does not say the cap is enforced, so a hard budget refuses.
+# The mainland host api.minimaxi.com is not on the page (it answered 404), so no default names it and a deployment that needs it writes the base itself. Messages and tts are not declared here, video is below. The reference keeps cache_control on messages, the page does not mention it, so it is removed (the plan and the design say so). The page does not say the cap is enforced, so a hard budget refuses.
 schema_version = 1
 id = "minimax"
 display_name = "MiniMax"
@@ -12,6 +12,7 @@ base_url_override = "deployment"
 
 [endpoint.paths]
 chat = "/chat/completions"
+videos = "/v2/video_generation"
 
 [auth]
 kind = "header"
@@ -65,3 +66,15 @@ file_input = "unbounded"
 
 [capabilities]
 tools = true
+
+# Video (write-back 2026-12-04 from litellm/llms/minimax/videos/transformation.py): a task is created at
+# /v2/video_generation and polled at /v2/query/video_generation/{task_id}, both on the root of the deployment's
+# host (not below the /v1 chat base). The create body always names resolution 768P (the reference's default, the
+# only tier a request without extra fields reaches) and a duration of 5 seconds when the request names none. The
+# status literals queued, running, succeeded, failed and cancelled are the job statuses. Only a succeeded task
+# carries the billed seconds and tier. Input images (billed beyond a free allowance) and videos are refused, so
+# only a text prompt is sent.
+[services.video_create]
+units = "seconds"
+native = "minimax_video"
+status_map = { succeeded = "completed", failed = "failed", cancelled = "cancelled" }

@@ -1927,7 +1927,7 @@ fn own_origin(vendor: &Url, base: &Url) -> Result<Url, UpstreamError> {
 const CONTENT_SEGMENT: &str = "content";
 const ID_PLACEHOLDER: &str = "{id}";
 
-fn is_plain_segment(segment: &str) -> bool {
+pub(crate) fn is_plain_segment(segment: &str) -> bool {
     !matches!(segment, "" | "." | "..")
 }
 
