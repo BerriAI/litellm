@@ -2315,7 +2315,7 @@ async def test_usage_that_only_reports_a_total_charges_that_total_to_the_ptu_cou
 
 
 @pytest.mark.asyncio
-async def test_a_socket_turns_usage_charges_the_key_but_leaves_the_team_ptu_counter_alone(
+async def test_a_socket_turns_usage_charges_the_key_and_the_team_ptu_counter_in_normalized_tokens(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     resolve, _ = _ptu_ceiling_for("t", "test-model", tpm_limit=500, ratio=4.0)
@@ -2332,7 +2332,7 @@ async def test_a_socket_turns_usage_charges_the_key_but_leaves_the_team_ptu_coun
     )
 
     assert _tokens(handler, "api_key", hash_token("sk-ptu")) == 150
-    assert settled == 0
+    assert settled == 140 + 4 * 10
 
 
 @pytest.mark.asyncio
