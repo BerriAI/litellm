@@ -23,7 +23,7 @@ import inspect
 import itertools
 import json
 import os
-from collections.abc import Awaitable, Callable, Coroutine, Generator, Iterable, Mapping, Sequence
+from collections.abc import AsyncGenerator, Awaitable, Callable, Coroutine, Generator, Iterable, Mapping, Sequence
 from contextvars import ContextVar
 from datetime import date, datetime, time
 from functools import partial
@@ -259,6 +259,7 @@ from litellm.router_rust.surface.settings import (
     request_timeout,
     settings_view,
 )
+from litellm.router_rust.tokens_used import BilledResponse, reply_tokens
 from litellm.router_strategy.least_busy import (
     CALL_IDENTITY,
     call_id_of,
@@ -642,12 +643,6 @@ def attempt_failure(error: BaseException) -> Mapping[str, object]:
         "llm_provider": bool(getattr(error, "llm_provider", "")),
         "agentic_followup": is_agentic_followup_failure(error),
     }
-
-
-def total_tokens(response: object) -> int:
-    usage: Final = getattr(response, "usage", None)
-    tokens: Final = getattr(usage, "total_tokens", None)
-    return tokens if isinstance(tokens, int) else 0
 
 
 # --- settings -----------------------------------------------------------------------------------
@@ -3166,8 +3161,11 @@ class RustCore(
         try:
             return await self._run_steps(driver, call)
         except BaseException:
-            driver.clear_errors()
-            driver.close_route_phase()
+            try:
+                await driver.release_attempt()
+            finally:
+                driver.clear_errors()
+                driver.close_route_phase()
             raise
 
     async def _run_steps(
@@ -3183,8 +3181,13 @@ class RustCore(
             if step["kind"] != "done":
                 await await_all(driver.outcomes.take_pending())
             match step["kind"]:
+                case "prepare_attempt":
+                    outcome = await driver.prepare_attempt(step)
                 case "attempt":
                     outcome = await driver.attempt(step)
+                case "release_attempt":
+                    await driver.release_attempt()
+                    outcome = None
                 case "sleep":
                     if (outlasted := _error_outlasting_total_timeout(driver, _sleep_seconds(step))) is not None:
                         driver.close_route_phase()
@@ -3259,6 +3262,9 @@ class RustCore(
             if step["kind"] != "done":  # see _run
                 driver.log_outcomes_sync()
             match step["kind"]:
+                # A sync attempt waits on no queue or slot: it readies and gives back nothing.
+                case "prepare_attempt" | "release_attempt":
+                    outcome = None
                 case "attempt":
                     outcome = driver.attempt_sync(step)
                 case "sleep":
@@ -4723,6 +4729,23 @@ def _deployment_id(deployment: Mapping[str, object]) -> object:
     return (as_str_mapping(deployment.get("model_info")) or {}).get("id")
 
 
+_ENDED: Final = object()
+
+
+async def _next_outcome(
+    attempt: AsyncGenerator[Mapping[str, object] | None, None],
+) -> Mapping[str, object] | None:
+    """The attempt's pause before its send (None), or its outcome, after which it runs to its end."""
+    outcome: Final = await anext(attempt)
+    # None is the pause before the send. Anything else is the attempt's outcome, served or failed, and its last yield
+    if outcome is None:
+        return None
+    # Resuming an ended attempt runs its cleanup. Whatever it yielded then would be an outcome router-core never reads
+    if await anext(attempt, _ENDED) is not _ENDED:
+        raise RuntimeError("an attempt yielded again after its outcome")
+    return outcome
+
+
 class _Driver:
     """Answers the attempt and fallback steps of one call, and shapes its result.
 
@@ -4805,6 +4828,7 @@ class _Driver:
         # only place the outcome message is appended: not its early raises, nor its order path.
         self._explains_failure: bool = False
         self._fallback_ran: bool = False
+        self._prepared: AsyncGenerator[Mapping[str, object] | None, None] | None = None
 
     def clear_errors(self) -> None:
         self._last_error = None
@@ -5460,14 +5484,18 @@ class _Driver:
             "uncounted_request": self._plan.sync
             or is_batch_retrieve_call_type(logged.get("call_type"))
             or _raised_before_provider(error),
-            "billed_response_tokens": self._billed_response_tokens(call, error),
+            "billed_response": self._billed_response(call, error),
         }
 
-    def _billed_response_tokens(self, call: "AttemptCall | None", error: BaseException) -> int:
+    def _billed_response(self, call: "AttemptCall | None", error: BaseException) -> BilledResponse | None:
+        """An answer the provider billed although the attempt failed on it (``billed_answer``)."""
         billed_answer: Final[object] = getattr(error, "billed_answer", None)
-        if call is None or billed_answer is None or not self._tracks_usage(call, billed_answer, False):
-            return 0
-        return total_tokens(billed_answer)
+        if call is None or billed_answer is None:
+            return None
+        used: Final = reply_tokens(billed_answer)
+        if used is None:
+            return None
+        return BilledResponse(used=used, tracks_usage=self._tracks_usage(call, billed_answer, False))
 
     def _records_blocked(
         self, failed: Mapping[str, object], call: "AttemptCall | None", error: BaseException, in_call: bool
@@ -5515,16 +5543,16 @@ class _Driver:
             # One line per `run_async_fallback` the served hop returns through.
             for _ in range(self._fallback_depth):
                 verbose_router_logger.info("Successful fallback b/w models.")
-        tokens: Final = total_tokens(response)
+        used: Final = reply_tokens(response)
         # A wrapped stream reports its success or failure when it ends; the attempt counts the
         # request and the tokens read so far, which the end's report leaves out.
         # A realtime attempt counts its session's success itself (`attempt`), when it ended cleanly.
         deferred: Final = (stream is not None and stream.reports_outcome) or reports_own_success(call)
         if stream is not None and deferred:
-            stream.counted_tokens = tokens  # rebind-ok: what the end's report leaves out
+            stream.counted_tokens = 0 if used is None else used["total"]  # rebind-ok: counted with its request
         return {
             "ok": True,
-            "total_tokens": tokens,
+            "used": used,
             "blocked": self._blocked(response, host_op),
             "deferred": deferred,
             "tracks_usage": self._tracks_usage(call, response, deferred),
@@ -5637,13 +5665,35 @@ class _Driver:
             return {**self._failed(step, {}, None, error), "recorded": True}
         self._last_response = answered
         self._served = (name, self._request)
-        return {"ok": True, "total_tokens": total_tokens(answered)}
+        return {"ok": True, "used": reply_tokens(answered)}
+
+    async def prepare_attempt(self, step: Mapping[str, object]) -> Mapping[str, object] | None:
+        """Ready the attempt up to its send, or the failure that ended it unsent."""
+        if self._passthrough is not None and not step.get("deployment_id"):
+            return None
+        prepared: Final = self._routed_attempt(step)
+        outcome: Final = await _next_outcome(prepared)
+        if outcome is None:
+            self._prepared = prepared
+        return outcome
 
     async def attempt(self, step: Mapping[str, object]) -> Mapping[str, object]:
         if self._passthrough is not None and not step.get("deployment_id"):
             return await self._passthrough_attempt(step)
-        with routed_attempt() as attempt:
-            return await self._routed_attempt(step, attempt)
+        prepared: Final = self._prepared
+        if prepared is None:
+            raise RuntimeError("router-core asked to send an attempt it did not prepare")
+        self._prepared = None
+        outcome: Final = await _next_outcome(prepared)
+        if outcome is None:
+            raise RuntimeError("a prepared attempt paused twice before its send")
+        return outcome
+
+    async def release_attempt(self) -> None:
+        prepared: Final = self._prepared
+        self._prepared = None
+        if prepared is not None:
+            await prepared.aclose()
 
     def _release(
         self, call: AttemptCall, attempt: RoutedAttempt, *, refund_io_tokens: bool
@@ -5793,107 +5843,117 @@ class _Driver:
         reading_stream.report_first_chunk_failure(error)
         return {**failed, "recorded": True}
 
-    async def _routed_attempt(self, step: Mapping[str, object], attempt: RoutedAttempt) -> Mapping[str, object]:
-        step = await self._resolve_pods(step)  # rebind-ok: the picked deployment, resolved to a pod
-        deployment: Mapping[str, object] = as_str_mapping(step.get("deployment")) or {}  # rebind-ok: the picked one
-        # A guardrail configuration error is terminal and never a provider attempt failure.
-        _validate_deployment_guardrails(deployment)
-        call: AttemptCall | None = None  # rebind-ok: built inside the try
-        # Whether a failure raised now runs the failure callbacks: none raised before the litellm
-        # call or after it answered does, nor any but the first on a shared logging object.
-        logs_failure: bool = False  # rebind-ok: set around the litellm call
-        in_call: bool = False  # rebind-ok: set around the litellm call, whichever attempt logs its failure
-        reading_stream: StreamAttempt | None = None  # rebind-ok: set while the first chunk is read
-        admission: Admission | None = None  # rebind-ok: the dynamic queue's turn, held until the outcome is known
-        refused_call: Final = self._default_call_error(step)
-        if refused_call is not None:
-            return {**self._failed(step, self._default_copy(step), None, refused_call), "recorded": True}
-        try:
-            deployment, call, request = self._call(step)  # rebind-ok: rebound as the Python router rebinds it
-            enforce_total_timeout_scope(call.kwargs)
-            if call.refused is not None:
-                await log_refused_call(call, call.refused)
-                raise call.refused
-            host: Final = self._core._host  # pyright: ignore[reportPrivateUsage]  # the driver serves its own core
+    async def _routed_attempt(self, step: Mapping[str, object]) -> AsyncGenerator[Mapping[str, object] | None, None]:
+        """One routed attempt, paused once (yielding None) where it is ready to send, until router-core admits it.
+        It then yields its outcome; an outcome it yields first ended it unsent."""
+        with routed_attempt() as attempt:
+            step = await self._resolve_pods(step)  # rebind-ok: the picked deployment, resolved to a pod
+            deployment: Mapping[str, object] = as_str_mapping(step.get("deployment")) or {}  # rebind-ok: the picked one
+            # A guardrail configuration error is terminal and never a provider attempt failure.
+            _validate_deployment_guardrails(deployment)
+            call: AttemptCall | None = None  # rebind-ok: built inside the try
+            # Whether a failure raised now runs the failure callbacks: none raised before the litellm
+            # call or after it answered does, nor any but the first on a shared logging object.
+            logs_failure: bool = False  # rebind-ok: set around the litellm call
+            in_call: bool = False  # rebind-ok: set around the litellm call, whichever attempt logs its failure
+            reading_stream: StreamAttempt | None = None  # rebind-ok: set while the first chunk is read
+            admission: Admission | None = None  # rebind-ok: the dynamic queue's turn, held until the outcome is known
+            refused_call: Final = self._default_call_error(step)
+            if refused_call is not None:
+                yield {**self._failed(step, self._default_copy(step), None, refused_call), "recorded": True}
+                return
             try:
-                compacted: Final = await compacted_attempt(self._core._port, self._plan, deployment, call)  # pyright: ignore[reportPrivateUsage]  # see above
-            except Exception as refused:  # noqa: BLE001  # raised before the provider call, so no cooldown reads it
-                return {**self._failed(step, deployment, call, refused), "recorded": True}
-            admission = await self._admit(request, deployment, call)  # rebind-ok: see above
-            # The deployment's max_parallel_requests slot; an open chat or speech stream takes it along.
-            port = self._core._port  # pyright: ignore[reportPrivateUsage]  # the driver serves its own core  # rebind-ok: the same port on every attempt
-            with await self._slot_or_turn_back(port, deployment, call, admission) as slot:
-                # A search tool is no deployment: nothing to check; Python's `_arerank` and
-                # `amoderation` run no routing pre-call checks either.
-                if self._plan.kind not in _NO_ROUTING_PRE_CALL_CHECKS:
-                    try:
-                        await routing_pre_call_checks(
-                            self._core._checks.routing_callbacks(),  # pyright: ignore[reportPrivateUsage]  # see above
-                            as_str_mapping(step.get("deployment")) or {},
-                        )
-                    except Exception as refused:  # noqa: BLE001  # handed to the Rust call loop as the attempt's failure
-                        # Only `_acompletion` hands the check its logging object.
-                        if self._plan.kind == "chat":
-                            _log_refused_pick(self._request, refused)
-                        await self._give_turn_back(admission)
-                        return await self._refused(step, deployment, call, refused)
-                first_to_log: Final = not failure_already_logged(call.kwargs, "async_failure")
-                logs_failure = first_to_log  # rebind-ok: whether a failure here is this attempt's to log
-                in_call = True  # rebind-ok: see above
-                pending: Final[object] = (
-                    self._core._endpoints.create_file_everywhere(  # pyright: ignore[reportPrivateUsage]  # see above
-                        _with_target_order(call.kwargs, step.get("target_order")),
-                        call.model_name,
-                        self._request.get("specific_deployment"),
-                    )
-                    if self._plan.kind == "create_file"
-                    else host.invoke(call.host_op)(**compacted)
-                )
-                # The generic helper awaits whatever the handler returns, as the Python router does.
-                awaited: Final = self._plan.kind == "generic" or inspect.isawaitable(pending)
-                answered: Final[object] = await pending if awaited else pending  # pyright: ignore[reportGeneralTypeIssues, reportUnknownVariableType]  # see above
-                logs_failure = False  # rebind-ok: see above
-                in_call = False  # rebind-ok: see above
-                self._core._endpoints.check_response(self._plan, answered, call)  # pyright: ignore[reportPrivateUsage, reportUnknownArgumentType]  # see above
-                stream: Final = self._stream_attempt(step, call.kwargs, slot)
-                logs_failure = first_to_log  # rebind-ok: the stream's own failure logging, for its first chunk
-                in_call = True  # rebind-ok: see above
-                reading_stream = stream  # rebind-ok: None until the attempt opens a stream
-                response: Final = await open_attempt_stream(stream, answered)  # pyright: ignore[reportUnknownArgumentType]  # see above
-                logs_failure = False  # rebind-ok: see above
-                in_call = False  # rebind-ok: see above
-                # `self.success_calls[model_name] += 1`, inside the try: a counter replaced with a
-                # plain dict fails the attempt.
-                self._core._endpoints.counters.succeeded(self._plan, call)  # pyright: ignore[reportPrivateUsage]  # see above
-        except asyncio.CancelledError:
-            try:
-                await self._give_turn_back(admission)
-            finally:
-                if call is not None:
-                    await released(
-                        self._release(call, attempt, refund_io_tokens=not attempt.answered),
-                        ATTEMPT_SETTLEMENT_GRACE_SECONDS,
-                    )
-            raise
-        except TotalTimeoutNotApplicable:
-            raise
-        except Exception as error:  # noqa: BLE001  # every attempt failure is classified and handed to the Rust call loop
-            if call is not None:
+                deployment, call, request = self._call(step)  # rebind-ok: rebound as the Python router rebinds it
+                enforce_total_timeout_scope(call.kwargs)
+                if call.refused is not None:
+                    await log_refused_call(call, call.refused)
+                    raise call.refused
+                host: Final = self._core._host  # pyright: ignore[reportPrivateUsage]  # the driver serves its own core
                 try:
-                    await released(self._release(call, attempt, refund_io_tokens=True))
-                except asyncio.CancelledError:
-                    _ = await self._queue_terminal(admission, error)
-                    raise
-            return await self._attempt_failure(
-                step, deployment, call, error, admission, reading_stream, logs_failure=logs_failure, in_call=in_call
-            )
-        await self._report_served(admission)
-        served: Final = self._succeeded(call, response, call.host_op, stream)
-        # The session re-pin the Python core's success callback runs; a wrapped stream runs it when it ends.
-        if not served.get("deferred") and self._core.outcome_callbacks(call.kwargs, sync=False).get("success", True):
-            await self._core.repin_after_success(stream.logged(), response)
-        await self._count_realtime_session(call, stream)
-        return served
+                    compacted: Final = await compacted_attempt(self._core._port, self._plan, deployment, call)  # pyright: ignore[reportPrivateUsage]  # see above
+                except Exception as refused:  # noqa: BLE001  # raised before the provider call, so no cooldown reads it
+                    yield {**self._failed(step, deployment, call, refused), "recorded": True}
+                    return
+                admission = await self._admit(request, deployment, call)  # rebind-ok: see above
+                # The deployment's max_parallel_requests slot; an open chat or speech stream takes it along.
+                port = self._core._port  # pyright: ignore[reportPrivateUsage]  # the driver serves its own core  # rebind-ok: the same port on every attempt
+                with await self._slot_or_turn_back(port, deployment, call, admission) as slot:
+                    yield None
+                    # A search tool is no deployment: nothing to check; Python's `_arerank` and
+                    # `amoderation` run no routing pre-call checks either.
+                    if self._plan.kind not in _NO_ROUTING_PRE_CALL_CHECKS:
+                        try:
+                            await routing_pre_call_checks(
+                                self._core._checks.routing_callbacks(),  # pyright: ignore[reportPrivateUsage]  # see above
+                                as_str_mapping(step.get("deployment")) or {},
+                            )
+                        except Exception as refused:  # noqa: BLE001  # handed to the Rust call loop as the attempt's failure
+                            # Only `_acompletion` hands the check its logging object.
+                            if self._plan.kind == "chat":
+                                _log_refused_pick(self._request, refused)
+                            await self._give_turn_back(admission)
+                            yield await self._refused(step, deployment, call, refused)
+                            return
+                    first_to_log: Final = not failure_already_logged(call.kwargs, "async_failure")
+                    logs_failure = first_to_log  # rebind-ok: whether a failure here is this attempt's to log
+                    in_call = True  # rebind-ok: see above
+                    pending: Final[object] = (
+                        self._core._endpoints.create_file_everywhere(  # pyright: ignore[reportPrivateUsage]  # see above
+                            _with_target_order(call.kwargs, step.get("target_order")),
+                            call.model_name,
+                            self._request.get("specific_deployment"),
+                        )
+                        if self._plan.kind == "create_file"
+                        else host.invoke(call.host_op)(**compacted)
+                    )
+                    # The generic helper awaits whatever the handler returns, as the Python router does.
+                    awaited: Final = self._plan.kind == "generic" or inspect.isawaitable(pending)
+                    answered: Final[object] = await pending if awaited else pending  # pyright: ignore[reportGeneralTypeIssues, reportUnknownVariableType]  # see above
+                    logs_failure = False  # rebind-ok: see above
+                    in_call = False  # rebind-ok: see above
+                    self._core._endpoints.check_response(self._plan, answered, call)  # pyright: ignore[reportPrivateUsage, reportUnknownArgumentType]  # see above
+                    stream: Final = self._stream_attempt(step, call.kwargs, slot)
+                    logs_failure = first_to_log  # rebind-ok: the stream's own failure logging, for its first chunk
+                    in_call = True  # rebind-ok: see above
+                    reading_stream = stream  # rebind-ok: None until the attempt opens a stream
+                    response: Final = await open_attempt_stream(stream, answered)  # pyright: ignore[reportUnknownArgumentType]  # see above
+                    logs_failure = False  # rebind-ok: see above
+                    in_call = False  # rebind-ok: see above
+                    # `self.success_calls[model_name] += 1`, inside the try: a counter replaced with a
+                    # plain dict fails the attempt.
+                    self._core._endpoints.counters.succeeded(self._plan, call)  # pyright: ignore[reportPrivateUsage]  # see above
+            # router-core refusing to send the attempt closes it here (`GeneratorExit`), as a cancellation would.
+            except (asyncio.CancelledError, GeneratorExit):
+                try:
+                    await self._give_turn_back(admission)
+                finally:
+                    if call is not None:
+                        await released(
+                            self._release(call, attempt, refund_io_tokens=not attempt.answered),
+                            ATTEMPT_SETTLEMENT_GRACE_SECONDS,
+                        )
+                raise
+            except TotalTimeoutNotApplicable:
+                raise
+            except Exception as error:  # noqa: BLE001  # every attempt failure is classified and handed to the Rust call loop
+                if call is not None:
+                    try:
+                        await released(self._release(call, attempt, refund_io_tokens=True))
+                    except asyncio.CancelledError:
+                        _ = await self._queue_terminal(admission, error)
+                        raise
+                yield await self._attempt_failure(
+                    step, deployment, call, error, admission, reading_stream, logs_failure=logs_failure, in_call=in_call
+                )
+                return
+            await self._report_served(admission)
+            served: Final = self._succeeded(call, response, call.host_op, stream)
+            # The session re-pin the Python core's success callback runs; a wrapped stream runs it when it ends.
+            callbacks: Final = self._core.outcome_callbacks(call.kwargs, sync=False)
+            if not served.get("deferred") and callbacks.get("success", True):
+                await self._core.repin_after_success(stream.logged(), response)
+            await self._count_realtime_session(call, stream)
+            yield served
 
     async def _count_realtime_session(self, call: AttemptCall, stream: StreamAttempt) -> None:
         session_deployment: Final = clean_realtime_session_deployment(call)
@@ -6279,6 +6339,5 @@ __all__ = [
     "RustSettings",
     "attempt_failure",
     "failure_kind",
-    "total_tokens",
     "unsupported_arguments",
 ]

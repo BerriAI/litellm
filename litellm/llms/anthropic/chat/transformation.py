@@ -3341,7 +3341,7 @@ class AnthropicConfig(AnthropicModelInfo, BaseConfig):
         self,
         usage_object: Mapping[str, Any],
         reasoning_content: str | None,
-        completion_response: dict | None = None,
+        completion_response: dict[str, Any] | None = None,
         speed: str | None = None,
     ) -> Usage:
         # NOTE: Sometimes the usage object has None set explicitly for token counts, meaning .get() & key access returns None, and we need to account for this

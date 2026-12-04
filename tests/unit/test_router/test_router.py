@@ -898,7 +898,7 @@ async def test_async_router_afile_content_uses_deployment_custom_llm_provider():
 
     This prevents "None is not a valid LlmProviders" errors when calling file content operations.
     """
-    from unittest.mock import AsyncMock, MagicMock, patch
+    from unittest.mock import patch
     from litellm.types.llms.openai import HttpxBinaryResponseContent
 
     router = litellm.Router(
@@ -916,12 +916,11 @@ async def test_async_router_afile_content_uses_deployment_custom_llm_provider():
     )
 
     # Mock the Azure file handler's afile_content method
-    mock_response = MagicMock(spec=HttpxBinaryResponseContent)
-    mock_response.response = MagicMock()
+    provider_response: Final = HttpxBinaryResponseContent(httpx.Response(200, content=b"file content"))
 
     with patch(
         "litellm.llms.azure.files.handler.AzureOpenAIFilesAPI.afile_content",
-        return_value=mock_response,
+        return_value=provider_response,
     ) as mock_afile_content:
         result = await router.afile_content(
             model="team-azure-batch",
@@ -930,7 +929,7 @@ async def test_async_router_afile_content_uses_deployment_custom_llm_provider():
 
         # Verify the call was made (proves custom_llm_provider was correctly passed)
         assert mock_afile_content.call_count == 1
-        assert result == mock_response
+        assert result is provider_response
 
 
 @pytest.mark.asyncio

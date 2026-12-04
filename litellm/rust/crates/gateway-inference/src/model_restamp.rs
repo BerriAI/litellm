@@ -168,7 +168,7 @@ mod tests {
 
     fn reported(attempted_fallbacks: u32) -> RouterResponse<()> {
         RouterResponse {
-            output: Served::new((), 0),
+            output: Served::new((), None),
             deployment_id: "d1".to_owned(),
             name: "public".to_owned(),
             model_group: "public".to_owned(),

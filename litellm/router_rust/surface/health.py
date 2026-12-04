@@ -11,6 +11,7 @@ from datetime import datetime
 from typing import TYPE_CHECKING, Final, Literal
 
 from litellm.litellm_core_utils.core_helpers import as_str_mapping
+from litellm.router_rust.tokens_used import TokensUsed, logged_usage, tokens_used
 
 if TYPE_CHECKING:
     from litellm.router_rust.core import Resolved
@@ -536,9 +537,12 @@ class RustHealthCallbacks:
         return self.report_stream_success_sync(kwargs)
 
     def report_stream_success_sync(
-        self, kwargs: Mapping[str, object], callbacks: Mapping[str, bool] | None = None
+        self,
+        kwargs: Mapping[str, object],
+        callbacks: Mapping[str, bool] | None = None,
+        used: TokensUsed | None = None,
     ) -> str | None:
-        """``sync_deployment_callback_on_success``, for a sync stream that ended."""
+        """``sync_deployment_callback_on_success``, for a sync stream that ended having ``used`` tokens."""
         from litellm.litellm_core_utils.batch_utils import is_batch_retrieve_call_type
         from litellm.router_utils.router_callbacks.track_deployment_metrics import deployment_successes_key
 
@@ -547,7 +551,7 @@ class RustHealthCallbacks:
         target: Final = _success_target(kwargs)
         if target is None:
             return None
-        counted: Final = self._drive_sync_steps(self._handle.count_success(target[0], callbacks)).get("counted")
+        counted: Final = self._drive_sync_steps(self._handle.count_success(target[0], used, callbacks)).get("counted")
         return deployment_successes_key(target[0]) if counted is True else None
 
     async def repin_after_success(self, kwargs: Mapping[str, object], completion_response: object) -> None:
@@ -579,39 +583,38 @@ class RustHealthCallbacks:
     ) -> str | None:
         """Count a success and the call's tokens and request against a tracked deployment; returns
         the counter's key, as the sync callback does."""
-        return await self.report_stream_success(kwargs, completion_response)
+        logged: Final = kwargs.get("standard_logging_object")
+        if as_str_mapping(logged) is None:
+            return None
+        return await self.report_stream_success(kwargs, completion_response, tokens_used(logged_usage(logged)))
 
     async def report_stream_success(
         self,
         kwargs: Mapping[str, object],
         completion_response: object,
+        used: TokensUsed | None,
         callbacks: Mapping[str, bool] | None = None,
     ) -> str | None:
-        """``deployment_callback_on_success``, for a stream that ended. The re-pin is the host's half
-        of that callback, so it reads ``callbacks`` here."""
+        """``deployment_callback_on_success``, for a stream that ended having ``used`` tokens. The re-pin
+        is the host's half of that callback, so it reads ``callbacks`` here."""
         from litellm.litellm_core_utils.batch_utils import is_batch_retrieve_call_type
         from litellm.router_utils.router_callbacks.track_deployment_metrics import get_counted_usage_tokens
 
         call_type: Final = kwargs.get("call_type")
         if call_type == "_arealtime" or is_batch_retrieve_call_type(call_type):
             return
-        logged: Final = as_str_mapping(kwargs.get("standard_logging_object"))
-        if logged is None:
-            return
         target: Final = _success_target(kwargs)
         if target is None:
             return
         if (callbacks or {}).get("success", True):
             await self.repin_after_success(kwargs, completion_response)
-        tokens: Final[object] = logged.get("total_tokens", 0)
-        total: Final = float(tokens) if isinstance(tokens, int | float) else 0.0
         counted: Final = get_counted_usage_tokens(as_str_mapping(kwargs.get("litellm_params")) or {})
         usage_model: Final = target[1].get("deployment")
         finished: Final = await self._drive_cache_steps(
             self._handle.report_success(
                 target[0],
-                total if counted is None else max(0.0, total - counted),
-                1.0 if counted is None else 0.0,
+                used,
+                None if counted is None else max(0, counted),
                 usage_model if isinstance(usage_model, str) else None,
                 self.deployment_tracks_usage(target[0], target[1].get("model_group")),
                 callbacks,
@@ -627,7 +630,7 @@ class RustHealthCallbacks:
         from litellm._logging import verbose_router_logger
 
         try:
-            await self._drive_cache_steps(self._handle.count_success(deployment_id))
+            await self._drive_cache_steps(self._handle.count_success(deployment_id, None))
         except Exception as e:  # noqa: BLE001  # as the Rust call loop treats a success it could not record
             verbose_router_logger.debug("count_realtime_session_success: not recorded. Got - %s", e)
 

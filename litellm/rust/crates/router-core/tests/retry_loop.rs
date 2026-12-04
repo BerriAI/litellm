@@ -13,7 +13,7 @@ use std::{
 use litellm_router_core::{
     Attempt, AttemptError, AttemptFailure, Deployment, Error, FailureKind, InMemoryRouterCache, Op,
     PreRoute, PreRouted, Randomness, Router, RouterConfig, RouterDynamicConfig, RouterEvent,
-    RouterHost, RouterRequest, RoutingContext, SelectStage, Served, call::StreamOrigin,
+    RouterHost, RouterRequest, RoutingContext, SelectStage, Served, TokensUsed, call::StreamOrigin,
 };
 use parking_lot::Mutex;
 use rstest::rstest;
@@ -52,7 +52,13 @@ impl RouterHost for SleepingHost {
             .and_then(|(_, failures)| failures.pop_front());
         match next {
             Some(facts) => Err(AttemptFailure::Failed { facts, raised: () }),
-            None => Ok(Served::new(attempt.deployment.id.clone(), 10)),
+            None => Ok(Served::new(
+                attempt.deployment.id.clone(),
+                Some(TokensUsed {
+                    total: 10,
+                    split: None,
+                }),
+            )),
         }
     }
 

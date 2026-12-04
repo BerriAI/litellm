@@ -16,6 +16,7 @@ use tracing::debug;
 use crate::{
     cache::{Outcomes, RouterCache, UsageWindow},
     error::{AttemptError, Error, FailureKind},
+    host::TokensUsed,
     outcome::{OutcomeCallbacks, OutcomeWrite},
     registry::{Deployment, Registry},
     settings::Settings,
@@ -379,7 +380,7 @@ fn configured_cooldown(deployment: &Deployment) -> Option<Duration> {
 /// An outcome the router did not see itself (`Health.report`).
 #[derive(Clone, Debug)]
 pub enum Outcome {
-    Success { total_tokens: u64 },
+    Success { used: Option<TokensUsed> },
     Failure(AttemptError),
 }
 

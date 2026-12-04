@@ -139,14 +139,18 @@ def chain(make_core: MakeCore, **arguments: object) -> RouterCore:  # kwargs-ok:
     ],
 )
 async def test_usage_is_counted_for_a_limit_anywhere_the_python_core_reads_one(
-    make_core: MakeCore, entry: dict[str, object], expected: tuple[int | None, int | None]
+    make_core: MakeCore,
+    entry: dict[str, object],
+    expected: tuple[int | None, int | None],
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     core: Final = make_core(model_list=[entry])
 
     # The scripted host logs a sync call's success apart from the usage `make_call` writes.
+    started: Final = datetime.now(timezone.utc)
     _ = attempt_sync(core, "g")
 
-    assert await core.health().usage("g") == expected
+    assert await usage_since(core, monkeypatch, "g", started) == expected
 
 
 async def test_a_stream_counts_usage_for_a_limit_in_model_info(

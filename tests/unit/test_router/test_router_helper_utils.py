@@ -28,6 +28,7 @@ from litellm.litellm_core_utils.streaming_handler import CustomStreamWrapper
 from litellm.redis.stores.connection import RedisStores
 from litellm.redis.stores.router_usage import CounterIncrement, RouterUsageStore, UsageCounter
 from litellm.responses.streaming_iterator import ResponsesWsTurnAdmission, ResponsesWsTurnUsageRecorder
+from litellm.responses.utils import ResponseAPILoggingUtils
 from litellm.router import router_arguments
 from litellm.router_config import build_router_config
 from litellm.router_python_host import PythonHost
@@ -46,6 +47,20 @@ from litellm.types.utils import (
 if TYPE_CHECKING:
 
     pass
+
+
+def _payload_logging(prompt_tokens: int, completion_tokens: int) -> StandardLoggingPayload:
+    usage: Final = litellm.Usage(
+        prompt_tokens=prompt_tokens,
+        completion_tokens=completion_tokens,
+        total_tokens=prompt_tokens + completion_tokens,
+    )
+    payload: Final = create_standard_logging_payload()
+    payload["prompt_tokens"] = usage.prompt_tokens
+    payload["completion_tokens"] = usage.completion_tokens
+    payload["total_tokens"] = usage.total_tokens
+    payload["metadata"]["usage_object"] = usage.model_dump()
+    return payload
 
 
 def create_standard_logging_payload() -> StandardLoggingPayload:
@@ -309,8 +324,7 @@ async def test_deployment_callback_on_success_counts_a_responses_websocket_turn(
         }
     ]
     router = Router(model_list=model_list)
-    standard_logging_payload = create_standard_logging_payload()
-    standard_logging_payload["total_tokens"] = 17
+    standard_logging_payload = _payload_logging(prompt_tokens=12, completion_tokens=5)
 
     def turn_kwargs(call_type: str) -> dict:
         return {
@@ -809,8 +823,7 @@ async def test_deployment_callback_on_success_tracks_tpm_for_io_deployment():
     ]
     router = Router(model_list=model_list)
 
-    standard_logging_payload = create_standard_logging_payload()
-    standard_logging_payload["total_tokens"] = 100
+    standard_logging_payload = _payload_logging(prompt_tokens=60, completion_tokens=40)
     standard_logging_payload["model_id"] = "io-100"
     kwargs = {
         "litellm_params": {
@@ -1346,8 +1359,7 @@ async def test_deployment_callback_on_success_adds_only_uncounted_tokens():
     import time
 
     router = _rpm_tpm_router("lit-3058-callback")
-    standard_logging_payload = create_standard_logging_payload()
-    standard_logging_payload["total_tokens"] = 100
+    standard_logging_payload = _payload_logging(prompt_tokens=60, completion_tokens=40)
     kwargs = {
         "litellm_params": {
             "metadata": {
@@ -1412,6 +1424,110 @@ async def test_headers_reflect_usage_counted_by_earlier_requests():
     assert stream_headers["x-ratelimit-remaining-requests"] == 93
     assert stream_headers["x-ratelimit-remaining-tokens"] == 1000 - counted_tokens
     assert [chunk async for chunk in stream]
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("router_minute_pinned")
+async def test_a_messages_reply_counts_its_tokens_toward_its_model_group_usage():
+    router = _rpm_tpm_router("messages-usage")
+
+    reply = await router.aanthropic_messages(
+        model="gpt-5-mini", messages=[{"role": "user", "content": "hi"}], max_tokens=10, mock_response="pong"
+    )
+
+    assert await router.get_model_group_usage("gpt-5-mini") == (
+        reply["usage"]["input_tokens"] + reply["usage"]["output_tokens"],
+        1,
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("router_minute_pinned")
+@pytest.mark.parametrize(
+    "usage",
+    [
+        pytest.param(
+            litellm.Usage(
+                prompt_tokens=1200,
+                completion_tokens=300,
+                total_tokens=1500,
+                prompt_tokens_details={"cached_tokens": 1024},
+                completion_tokens_details={"reasoning_tokens": 256},
+            ),
+            id="cache-reads-and-reasoning",
+        ),
+        pytest.param(
+            litellm.AnthropicConfig().calculate_usage(
+                usage_object={
+                    "input_tokens": 12,
+                    "output_tokens": 40,
+                    "cache_read_input_tokens": 2048,
+                    "cache_creation_input_tokens": 512,
+                },
+                reasoning_content=None,
+            ),
+            id="anthropic-cache-reads-and-writes",
+        ),
+        pytest.param(
+            ResponseAPILoggingUtils.transform_response_api_usage_to_chat_usage(
+                {
+                    "input_tokens": 900,
+                    "output_tokens": 200,
+                    "total_tokens": 1100,
+                    "input_tokens_details": {"cached_tokens": 512},
+                    "output_tokens_details": {"reasoning_tokens": 128},
+                }
+            ),
+            id="responses-cache-reads-and-reasoning",
+        ),
+        pytest.param(
+            litellm.Usage(prompt_tokens=100, completion_tokens=20, total_tokens=150),
+            id="a-total-above-its-prompt-and-completion",
+        ),
+        pytest.param(
+            litellm.Usage(
+                prompt_tokens=100,
+                completion_tokens=50,
+                total_tokens=150,
+                completion_tokens_details={"text_tokens": 20, "reasoning_tokens": 10},
+            ),
+            id="completion-details-that-leave-completion-tokens-out",
+        ),
+        pytest.param(
+            litellm.Usage(
+                prompt_tokens=0,
+                completion_tokens=0,
+                total_tokens=40,
+                prompt_tokens_details={"character_count": 500},
+            ),
+            id="a-bare-total-beside-a-character-count",
+        ),
+    ],
+)
+async def test_a_reply_counts_its_usages_total_tokens_toward_its_model_group_usage(usage: litellm.Usage):
+    router = _rpm_tpm_router("usage-shapes")
+
+    await router.acompletion(
+        model="gpt-5-mini",
+        messages=[{"role": "user", "content": "hi"}],
+        mock_response=ModelResponse(usage=usage),
+    )
+
+    assert await router.get_model_group_usage("gpt-5-mini") == (usage.total_tokens, 1)
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("router_minute_pinned")
+async def test_a_reply_that_reports_no_total_counts_its_prompt_and_completion_tokens():
+    router = _rpm_tpm_router("usage-without-a-total")
+
+    await router.acompletion(
+        model="gpt-5-mini",
+        messages=[{"role": "user", "content": "hi"}],
+        mock_response=ModelResponse(usage=litellm.Usage(prompt_tokens=5, completion_tokens=3)),
+    )
+
+    assert await router.get_model_group_usage("gpt-5-mini") == (8, 1)
 
 
 @pytest.mark.asyncio

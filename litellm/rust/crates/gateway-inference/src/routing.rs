@@ -158,8 +158,8 @@ pub async fn attempt<H: Host, A: RouteAttempt>(
     let (output, recorded) = record::attempt(&attempt.deployment, route.run(attempt)).await;
     let mut output = output.map_err(|error| attempt_failure(attempt, error))?;
     let Some(chunks) = A::stream_chunks(&mut output) else {
-        let total_tokens = A::counts(&output).map_or(0, Counts::total);
-        return Ok(Served::new((output, recorded), total_tokens));
+        let used = A::counts(&output).and_then(Counts::used);
+        return Ok(Served::new((output, recorded), used));
     };
     chunks.push_stage(BlockWatcher::new(|block| {
         if let Some(event) = &block.event {
@@ -173,7 +173,7 @@ pub async fn attempt<H: Host, A: RouteAttempt>(
     ));
     Ok(Served {
         deferred: true,
-        ..Served::new((output, recorded), 0)
+        ..Served::new((output, recorded), None)
     })
 }
 
@@ -799,7 +799,7 @@ mod tests {
             );
             Ok(Served {
                 deferred: true,
-                ..Served::new(sent, 0)
+                ..Served::new(sent, None)
             })
         }
 

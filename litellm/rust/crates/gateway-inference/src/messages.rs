@@ -594,7 +594,9 @@ mod tests {
         let body: MessagesBody =
             serde_json::from_str(&body.replace("USAGE", CACHED_USAGE)).unwrap();
         assert_eq!(
-            counts(&RouteOutput::Complete(body)).map(Counts::total),
+            counts(&RouteOutput::Complete(body))
+                .and_then(Counts::used)
+                .map(|used| used.total),
             Some(132)
         );
     }
@@ -807,7 +809,10 @@ mod tests {
         let reading = read_event(data);
 
         assert_eq!(
-            (reading.kind, reading.usage.map(Counts::total)),
+            (
+                reading.kind,
+                reading.usage.and_then(Counts::used).map(|used| used.total)
+            ),
             (kind, total_tokens)
         );
     }

@@ -6,7 +6,7 @@ regardless of the routing strategy being used.
 """
 
 import asyncio
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable
 from concurrent.futures import Future
 from datetime import datetime, timedelta, timezone
 from typing import Final
@@ -1129,3 +1129,62 @@ def test_a_sync_fallback_serving_a_refused_image_counts_only_its_own_tokens_towa
         router.discard()
 
     assert serving.call_count == 2
+
+
+
+def _lone_router(answer: str, **limits: int) -> Router:
+    return Router(
+        model_list=[
+            {
+                "model_name": "limited",
+                "litellm_params": {"model": "openai/gpt-4.1-mini", "api_key": "k", "mock_response": answer, **limits},
+                "model_info": {"id": "lone"},
+            }
+        ],
+        optional_pre_call_checks=["enforce_model_rate_limits"],
+        num_retries=0,
+    )
+
+
+async def _first_refusal(call: Callable[[], Awaitable[object]]) -> litellm.RateLimitError:
+    """The refusal ``call`` meets once the tokens of the calls before it are counted."""
+    for _ in range(100):
+        try:
+            await call()
+        except litellm.RateLimitError as refusal:
+            return refusal
+        await asyncio.sleep(0.02)
+    pytest.fail("the deployment was never refused")
+
+
+@pytest.mark.asyncio
+async def test_a_messages_reply_counts_its_tokens_against_the_deployments_tpd() -> None:
+    router: Final = _lone_router("served", tpd=1)
+    messages: Final = [{"role": "user", "content": "hi"}]
+    try:
+        await router.aanthropic_messages(model="limited", messages=messages, max_tokens=10)
+        refusal: Final = await _first_refusal(
+            lambda: router.aanthropic_messages(model="limited", messages=messages, max_tokens=10)
+        )
+    finally:
+        router.discard()
+
+    assert "TPD limit=1" in str(refusal)
+
+
+@pytest.mark.asyncio
+async def test_a_fully_read_sync_stream_counts_its_tokens_against_the_deployments_tpm() -> None:
+    router: Final = _lone_router("streamed answer", tpm=1)
+    messages: Final = [{"role": "user", "content": "hi"}]
+
+    async def read_a_sync_stream() -> None:
+        for _ in router.completion(model="limited", messages=messages, stream=True):  # pyright: ignore[reportGeneralTypeIssues]  # a stream
+            pass
+
+    try:
+        await read_a_sync_stream()
+        refusal: Final = await _first_refusal(read_a_sync_stream)
+    finally:
+        router.discard()
+
+    assert "TPM limit=1" in str(refusal)
