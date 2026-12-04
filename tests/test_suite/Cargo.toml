@@ -89,6 +89,7 @@ litellm-infra-providers-native.workspace = true
 litellm-infra-providers-media.workspace = true
 tonic = { workspace = true, features = ["server"] }
 litellm-infra-providers-agents.workspace = true
+litellm-infra-providers-vector.workspace = true
 litellm-infra-providers-aws.workspace = true
 litellm-infra-providers-openai.workspace = true
 litellm-infra-providers-azure-ai.workspace = true

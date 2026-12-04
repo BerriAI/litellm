@@ -43,6 +43,7 @@ use litellm_infra_providers_native::cohere::CohereDeps;
 use litellm_infra_providers_native::ollama::OllamaDeps;
 use litellm_infra_providers_native::rest::RestDeps;
 use litellm_infra_providers_openai::{AZURE_ID, BuildError, OpenAiDeps, azure};
+use litellm_infra_providers_vector::{OPENSEARCH_ID, VectorDeps};
 use litellm_infra_secrets::{KeyRing, Resolver};
 use litellm_ports::config::{CredentialRow, DeploymentRow};
 use litellm_ports::passthrough::{CredentialRefusal, PassthroughCredentials};
@@ -164,6 +165,14 @@ fn bedrock_deps(deps: &CompatDeps, ollama: &OllamaDeps) -> BedrockDeps {
     }
 }
 
+fn vector_deps(deps: &CompatDeps) -> VectorDeps {
+    VectorDeps {
+        http: deps.http.clone(),
+        global_policy: deps.global_policy.clone(),
+        clock: Arc::clone(&deps.clock),
+    }
+}
+
 fn google_deps(deps: &CompatDeps, ollama: &OllamaDeps) -> GoogleDeps {
     GoogleDeps {
         http: deps.http.clone(),
@@ -213,6 +222,7 @@ pub(crate) fn build(
         litellm_infra_providers_native::all(ollama, cohere_deps(deps), rest_deps),
         litellm_infra_providers_media::all(media),
         litellm_infra_providers_agents::all(agents),
+        litellm_infra_providers_vector::all(vector_deps(deps)),
         litellm_infra_providers_anthropic::all(anthropic_deps(deps, anthropic_betas), skills),
         litellm_infra_providers_openai::all(deps, openai)?,
         litellm_infra_providers_google::all(
@@ -413,6 +423,7 @@ impl TokenSource for AwsSource {
                 SAGEMAKER_NOVA_ID,
                 POLLY_ID,
                 TEXTRACT_ID,
+                OPENSEARCH_ID,
             ];
             if !aws_providers.contains(&d.provider.as_str()) {
                 return Err(refused(row));
