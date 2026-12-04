@@ -241,6 +241,12 @@ def test_a_byte_count_above_the_cap_extrapolates_to_every_byte_of_a_mixed_width_
     assert count_bytes(mixed_width) == len(mixed_width.encode())
 
 
+def test_a_count_above_the_cap_extrapolates_a_text_holding_a_lone_surrogate():
+    text: Final = "a" * 1_000 + "\ud800" + "b" * 10
+
+    assert _get_extrapolating_count_function(len, max_exact_chars=64)(text) == pytest.approx(len(text), rel=0.01)
+
+
 class _SlowEncoder:
     def __init__(self) -> None:
         self._lock: Final = threading.Lock()

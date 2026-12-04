@@ -7,6 +7,7 @@ import base64
 import io
 import json
 import wave
+from collections.abc import Callable
 from types import MappingProxyType
 from typing import Final
 
@@ -289,22 +290,43 @@ async def test_history_before_a_compaction_item_beside_a_prompt_template_is_not_
     )
 
 
-def _responses_image_body(image_bytes: int) -> dict[str, object]:
-    image: Final = f"data:image/png;base64,{base64.b64encode(b'x' * image_bytes).decode()}"
+def _image_in_a_message(image: str) -> list[object]:
     parts: Final = [{"type": "input_text", "text": "Describe it."}, {"type": "input_image", "image_url": image}]
-    return {"input": [{"role": "user", "content": parts}]}
+    return [{"role": "user", "content": parts}]
 
 
+def _image_in_a_function_call_output(image: str) -> list[object]:
+    return [
+        {"type": "function_call", "call_id": "call_1", "name": "screenshot", "arguments": "{}"},
+        {"type": "function_call_output", "call_id": "call_1", "output": [{"type": "input_image", "image_url": image}]},
+    ]
+
+
+def _image_in_a_computer_call_output(image: str) -> list[object]:
+    screenshot: Final = {"type": "computer_screenshot", "image_url": image}
+    return [{"type": "computer_call_output", "call_id": "call_1", "output": screenshot}]
+
+
+def _responses_image_body(image_bytes: int, image_input: Callable[[str], list[object]]) -> dict[str, object]:
+    image: Final = f"data:image/png;base64,{base64.b64encode(b'x' * image_bytes).decode()}"
+    return {"input": image_input(image)}
+
+
+@pytest.mark.parametrize(
+    "image_input", [_image_in_a_message, _image_in_a_function_call_output, _image_in_a_computer_call_output]
+)
 @pytest.mark.asyncio
-async def test_a_responses_image_is_counted_and_bounded_at_the_same_count_whatever_its_size() -> None:
+async def test_a_responses_image_is_counted_and_bounded_at_the_same_count_whatever_its_size(
+    image_input: Callable[[str], list[object]],
+) -> None:
     model: Final = "claude-sonnet-5-5"
+    small: Final = _responses_image_body(3, image_input)
+    large: Final = _responses_image_body(300_000, image_input)
 
-    small_count: Final = await count_input_tokens(request_body=_responses_image_body(3), raw_body=None, models=(model,))
-    large_count: Final = await count_input_tokens(
-        request_body=_responses_image_body(300_000), raw_body=None, models=(model,)
-    )
-    small_bound: Final = await count_input_token_bounds(_responses_image_body(3), (model,))
-    large_bound: Final = await count_input_token_bounds(_responses_image_body(300_000), (model,))
+    small_count: Final = await count_input_tokens(request_body=small, raw_body=None, models=(model,))
+    large_count: Final = await count_input_tokens(request_body=large, raw_body=None, models=(model,))
+    small_bound: Final = await count_input_token_bounds(small, (model,))
+    large_bound: Final = await count_input_token_bounds(large, (model,))
 
     assert small_count == large_count
     assert small_bound == large_bound

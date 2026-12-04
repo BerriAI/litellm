@@ -2504,6 +2504,14 @@ async def test_a_strict_key_refuses_a_long_llama_prompt_counted_offline_with_tik
         ("priced-model", "azure/litellm-qa-custom-deployment"),
         ("priced-model", "openai/ft:o4-mini-2025-04-16:acme::AbC123"),
         ("priced-model", "bedrock/openai.gpt-oss-120b-1:0"),
+        ("priced-model", "bedrock/global.openai.gpt-6-sol"),
+        ("priced-model", "bedrock_mantle/openai.gpt-6-sol"),
+        ("priced-model", "databricks/databricks-gpt-oss-120b"),
+        ("priced-model", "databricks/databricks-gpt-5-4"),
+        ("priced-model", "databricks/system.ai.gpt-6-2-sol"),
+        ("priced-model", "gradient_ai/openai-o3"),
+        ("priced-model", "snowflake/openai-gpt-5"),
+        ("priced-model", "ollama/gpt-oss:120b-cloud"),
     ],
 )
 async def test_a_long_prompt_counted_with_the_serving_models_own_tokenizer_holds_at_the_count(

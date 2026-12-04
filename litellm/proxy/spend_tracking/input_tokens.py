@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import re
 from collections.abc import Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from functools import partial
@@ -334,13 +335,17 @@ def _unrouted_held_name(model: str) -> str | None:
 
 
 def _encoded_by_tiktoken(model: str) -> bool:
-    return is_openai_model(model) or _tiktoken_model_encoding(_tiktoken_model_name(model)) is not None
+    name: Final = _tiktoken_model_name(model)
+    return is_openai_model(model) or is_openai_model(name) or _tiktoken_model_encoding(name) is not None
+
+
+_OPENAI_VENDOR_PREFIX: Final = re.compile(r"^(?:(?:[\w-]+\.)+(?=gpt-|o\d)|databricks-|openai-)")
 
 
 def _tiktoken_model_name(model: str) -> str:
     name: Final = model.rsplit("/", 1)[-1]
-    fine_tuned_base: Final = name.split(":")[1] if name.startswith("ft:") else name
-    return fine_tuned_base.rpartition("openai.")[2]
+    fine_tuned_base: Final = name.split(":")[1] if name.startswith("ft:") else name.replace(":", "-")
+    return _OPENAI_VENDOR_PREFIX.sub("", fine_tuned_base, count=1)
 
 
 def _tiktoken_model_encoding(model: str) -> str | None:
@@ -485,7 +490,7 @@ def _count_responses_input_tokens(model: str, value: object, counting: _Counting
     text_tokens: Final = _count_text_tokens(
         model=model, text=_without_media(value), custom_tokenizer=counting.custom_tokenizer
     )
-    parts: Final = tuple(_content_parts(value))
+    parts: Final = tuple(_responses_parts(value))
     image_tokens: Final = sum(_input_image_tokens(part, counting) for part in parts if _is_input_image(part))
     pdf_tokens: Final = sum(
         count_file_tokens(
@@ -511,6 +516,25 @@ def _input_image_tokens(part: Mapping[str, object], counting: _Counting) -> int:
     return tokens or DEFAULT_IMAGE_TOKEN_COUNT
 
 
+_RESPONSES_PART_FIELDS: Final = ("content", "output")
+
+_RESPONSES_IMAGE_TYPES: Final = frozenset({"input_image", "computer_screenshot"})
+
+
+def _responses_parts(items: object) -> Iterator[Mapping[str, object]]:
+    values: Final = chain.from_iterable(map(_part_fields, _as_list(items)))
+    return (str_keyed(part) for part in chain.from_iterable(map(_parts, values)))
+
+
+def _part_fields(item: object) -> tuple[object, ...]:
+    fields: Final = str_keyed(item)
+    return tuple(fields.get(field) for field in _RESPONSES_PART_FIELDS)
+
+
+def _parts(value: object) -> Sequence[object]:
+    return (value,) if str_keyed(value) else _as_list(value)
+
+
 def _without_media(value: object) -> object:
     items: Final = _as_list(value)
     return tuple(map(_item_without_media, items)) if isinstance(value, list) else value
@@ -518,11 +542,17 @@ def _without_media(value: object) -> object:
 
 def _item_without_media(item: object) -> object:
     fields: Final = str_keyed(item)
-    content: Final = fields.get("content")
-    parts: Final = _as_list(content)
-    if not isinstance(content, list):
-        return item
-    return {**fields, "content": tuple(part for part in parts if not _is_media(str_keyed(part)))}
+    stripped: Final = {
+        field: _without_media_parts(fields[field]) for field in _RESPONSES_PART_FIELDS if field in fields
+    }
+    return {**fields, **stripped} if stripped else item
+
+
+def _without_media_parts(value: object) -> object:
+    parts: Final = _as_list(value)
+    if not isinstance(value, list):
+        return None if _is_media(str_keyed(value)) else value
+    return tuple(part for part in parts if not _is_media(str_keyed(part)))
 
 
 def _is_media(part: Mapping[str, object]) -> bool:
@@ -530,7 +560,7 @@ def _is_media(part: Mapping[str, object]) -> bool:
 
 
 def _is_input_image(part: Mapping[str, object]) -> bool:
-    return part.get("type") == "input_image"
+    return part.get("type") in _RESPONSES_IMAGE_TYPES
 
 
 def _is_inline_pdf_input_file(part: Mapping[str, object]) -> bool:
