@@ -42,6 +42,7 @@ mod p5_services_text;
 mod p5_spec_loader;
 mod reducto;
 mod rerank_services;
+mod scaledown;
 mod soniox;
 mod spec;
 mod vendor_media_services;
