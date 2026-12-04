@@ -519,15 +519,6 @@ class CheckBatchCost:
             self._record_error(prom_logger, "unmanaged_no_matching_deployment")
             return None
 
-        if not self._can_read_batch_output(job, unmanaged_model, deployment_id):
-            verbose_proxy_logger.info(
-                f"Skipping unmanaged {unmanaged_model.llm_provider} batch {unified_object_id}: deployment "
-                f"{deployment_id} cannot read where the batch of input file {unmanaged_model.input_file_id} "
-                "writes its output"
-            )
-            self._record_error(prom_logger, "cost_tracking_error")
-            return None
-
         return deployment_id, unified_object_id
 
     def owns_unmanaged_batch_cost(self, job: "ManagedObjectRow") -> bool:

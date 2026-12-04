@@ -1768,25 +1768,6 @@ class TestUnmanagedVertexRouting:
         router.resolve_model_name_from_model_id.assert_called_once_with("gemini-2.5-flash")
         router.get_model_ids.assert_called_once_with(model_name="gemini-2.5-flash")
 
-    def test_flag_on_skips_a_batch_whose_output_bucket_the_config_does_not_read(self):
-        router = MagicMock()
-        router.resolve_model_name_from_model_id.return_value = "gemini-2.5-flash"
-        router.get_model_ids.return_value = ["deploy-1"]
-        router.get_deployment = MagicMock(return_value=self._vertex_deployment())
-        instance = self._instance(track_unmanaged=True, router=router)
-        prom = MagicMock()
-        job = self._job(
-            file_object=_unmanaged_vertex_file_object(
-                input_file_id="gs://other-bucket/litellm-vertex-files/publishers/google/models/gemini-2.5-flash/abc.jsonl"
-            )
-        )
-
-        with patch(_IS_B64, return_value=False):
-            result = instance._resolve_job_routing(job, prom)
-
-        assert result is None
-        prom.record_check_batch_cost_error.assert_called_once_with("cost_tracking_error")
-
     def test_flag_on_routes_fine_tuned_endpoint_to_vertex_deployment(self):
         """A fine-tuned Gemini batch stores `endpoints/<id>` in the gs:// path; the bare model
         (the endpoint id) must round-trip to the deployment configured as
@@ -4757,23 +4738,6 @@ async def test_the_poll_loads_an_unmanaged_batch_only_while_unmanaged_tracking_i
 
 
 @pytest.mark.asyncio
-async def test_a_tracked_unmanaged_vertex_batch_in_a_bucket_the_config_does_not_read_is_skipped_without_a_write() -> None:
-    row: Final = _unmanaged_vertex_row(
-        "gs://other-bucket/litellm-vertex-files/publishers/google/models/gemini-2.5-flash/abc.jsonl", "in_progress"
-    )
-    journal: Final = []
-    router: Final = _vertex_batch_router("bucket")
-
-    await _unmanaged_tracking_poller(
-        TestMultiPodBatchCostClaim._prisma(row, journal), router, track_unmanaged_batch_cost=True
-    ).check_batch_cost()
-
-    router.aretrieve_batch.assert_not_awaited()
-    assert journal == []
-    assert (row.status, row.batch_processed) == ("in_progress", False)
-
-
-@pytest.mark.asyncio
 async def test_a_tracked_vertex_batch_outside_the_upload_prefix_is_billed_once_its_deployment_can_read_it() -> None:
     row: Final = _unmanaged_vertex_row(
         "gs://bucket/batches/publishers/google/models/gemini-2.5-flash/batch.jsonl", "in_progress"
@@ -4849,28 +4813,54 @@ def _unmanaged_bedrock_row(created_by_deployment: str | None) -> _FakeManagedObj
     return row
 
 
+def _unreadable_unmanaged_batch(batch_provider: str) -> tuple[_FakeManagedObjectRow, MagicMock]:
+    if batch_provider == "vertex_ai":
+        return (
+            _unmanaged_vertex_row(
+                "gs://other-bucket/litellm-vertex-files/publishers/google/models/gemini-2.5-flash/abc.jsonl",
+                "in_progress",
+            ),
+            _vertex_batch_router("bucket"),
+        )
+    return _unmanaged_bedrock_row(created_by_deployment=None), _bedrock_batch_router({"s3_bucket_name": "bucket-y"})
+
+
 @pytest.mark.asyncio
-async def test_a_tracked_unmanaged_bedrock_batch_whose_output_the_deployment_cannot_read_is_skipped_without_a_write(
+@pytest.mark.parametrize(
+    ("provider_status", "after_the_poll"),
+    (("failed", ("failed", True)), ("cancelled", ("cancelled", True)), ("in_progress", ("in_progress", False))),
+)
+@pytest.mark.parametrize("batch_provider", ("vertex_ai", "bedrock"))
+async def test_a_tracked_unmanaged_batch_whose_output_the_deployment_cannot_read_keeps_the_provider_status(
+    batch_provider: str,
+    provider_status: str,
+    after_the_poll: tuple[str, bool],
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     monkeypatch.setenv("AWS_S3_BUCKET_NAME", "bucket-x")
     monkeypatch.delenv("AWS_S3_OUTPUT_BUCKET_NAME", raising=False)
-    row: Final = _unmanaged_bedrock_row(created_by_deployment=None)
+    row, router = _unreadable_unmanaged_batch(batch_provider)
+    router.aretrieve_batch = AsyncMock(
+        return_value=LiteLLMBatch(
+            id="batch-456",
+            status=provider_status,
+            created_at=1,
+            completion_window="24h",
+            endpoint="/v1/chat/completions",
+            input_file_id="file-input-1",
+            object="batch",
+        )
+    )
     journal: Final = []
-    router: Final = _bedrock_batch_router({"s3_bucket_name": "bucket-y"})
     poller: Final = _unmanaged_tracking_poller(
         TestMultiPodBatchCostClaim._prisma(row, journal), router, track_unmanaged_batch_cost=True
     )
-    prom: Final = MagicMock()
-
-    await poller.check_batch_cost()
 
     assert poller.owns_unmanaged_batch_cost(row) is False
-    assert poller._resolve_job_routing(row, prom) is None
-    prom.record_check_batch_cost_error.assert_called_once_with("cost_tracking_error")
-    router.aretrieve_batch.assert_not_awaited()
-    assert journal == []
-    assert (row.status, row.batch_processed) == ("in_progress", False)
+    await poller.check_batch_cost()
+
+    assert (row.status, row.batch_processed) == after_the_poll
+    assert "bill" not in journal
 
 
 @pytest.mark.parametrize(
