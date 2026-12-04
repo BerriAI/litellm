@@ -387,7 +387,7 @@ class _MetadataScope(Protocol):
     def metadata(self) -> object: ...
 
 
-def _scope_metadata(scope: _MetadataScope | None) -> object:
+def scope_metadata(scope: _MetadataScope | None) -> object:
     return scope.metadata if scope is not None else None
 
 
@@ -437,8 +437,8 @@ async def missing_required_customer_header(
         _required_customer_headers(
             (
                 getattr(proxy_server, "general_settings", None),
-                _scope_metadata(team),
-                _scope_metadata(authenticated),
+                scope_metadata(team),
+                scope_metadata(authenticated),
             )
         ),
     )
@@ -1595,8 +1595,8 @@ async def common_checks(
         _required_customer_headers(
             (
                 general_settings,  # pyright: ignore[reportUnknownArgumentType]  # validated to Mapping[str, object] inside
-                _scope_metadata(team_object),
-                _scope_metadata(valid_token),
+                scope_metadata(team_object),
+                scope_metadata(valid_token),
             )
         )
         if _route_requires_customer_headers(route, request)
@@ -2715,6 +2715,8 @@ async def _fetch_uncached_model_access_group_budgets(
     uncached_groups: Sequence[str],
     prisma_client: PrismaClient,
     user_api_key_cache: UserApiKeyCache,
+    *,
+    require_complete: bool = False,
 ) -> tuple[tuple[str, ModelAccessGroupBudget], ...]:
     """Budget rows for the groups a cache probe missed.
 
@@ -2738,6 +2740,8 @@ async def _fetch_uncached_model_access_group_budgets(
     except HTTPException:
         raise
     except Exception as e:  # noqa: BLE001  # fail-safe: a budget fetch error must yield "no budget rows", never break auth
+        if require_complete:
+            raise
         verbose_proxy_logger.debug("Error batch fetching model access group budgets from database: %s", e)
         return ()
     else:
@@ -2763,6 +2767,8 @@ async def get_model_access_group_budgets_batch(
     access_group_names: Sequence[str],
     prisma_client: PrismaClient | None,
     user_api_key_cache: UserApiKeyCache,
+    *,
+    require_complete: bool = False,
 ) -> dict[str, ModelAccessGroupBudget]:
     """Budget rows for the given model access groups, served from cache where possible.
 
@@ -2783,6 +2789,7 @@ async def get_model_access_group_budgets_batch(
         for group in access_group_names
     ]
     fetched: Final = await _fetch_uncached_model_access_group_budgets(
+        require_complete=require_complete,
         uncached_groups=tuple(group for group, budget in probed if budget is None),
         prisma_client=prisma_client,
         user_api_key_cache=user_api_key_cache,
@@ -5182,7 +5189,7 @@ def deployment_public_name(deployment: object) -> str | None:
             return None
 
 
-def _is_selected_by(deployment: object, model: str) -> bool:
+def is_selected_by(deployment: object, model: str) -> bool:
     match deployment:
         case {"litellm_params": {"model": str(litellm_model)}}:
             return litellm_model == model
@@ -5207,7 +5214,7 @@ def _grants_a_deployment_selected_by(
     registry: Final = llm_router.registry()
     if not names_deployment_selector(model, registry):
         return False
-    selected: Final = (deployment for deployment in registry.deployments() or () if _is_selected_by(deployment, model))
+    selected: Final = (deployment for deployment in registry.deployments() or () if is_selected_by(deployment, model))
     return any(_grants_deployment(deployment, llm_router, models, team_id) for deployment in selected)
 
 
@@ -5601,6 +5608,8 @@ async def _org_granted_models(
     prisma_client: PrismaClient,
     user_api_key_cache: UserApiKeyCache,
     proxy_logging_obj: ProxyLogging,
+    *,
+    require_complete: bool = False,
 ) -> Sequence[str]:
     """The org allowlist reached through the key, or through its team when the key names no org."""
     org_id: Final = valid_token.org_id or (team_object.organization_id if team_object is not None else None)
@@ -5615,6 +5624,8 @@ async def _org_granted_models(
             proxy_logging_obj=proxy_logging_obj,
         )
     except Exception as e:  # noqa: BLE001  # fail-safe: attribution degrades to "no org grant", it must never break auth
+        if require_complete:
+            raise
         verbose_proxy_logger.debug("access group attribution: org lookup failed: %s", e)
         return ()
     return org_object.models if org_object is not None else ()
@@ -5629,6 +5640,8 @@ async def _granted_model_lists(
     proxy_logging_obj: ProxyLogging,
     team_membership: LiteLLM_TeamMembership | None = None,
     team_membership_loaded: bool = False,
+    *,
+    require_complete: bool = False,
 ) -> tuple[Sequence[str], ...]:
     """One model allowlist per level that participates in authorizing the request."""
     return (
@@ -5645,6 +5658,7 @@ async def _granted_model_lists(
         ),
         project_object.models if project_object is not None else (),
         await _org_granted_models(
+            require_complete=require_complete,
             valid_token=valid_token,
             team_object=team_object,
             prisma_client=prisma_client,
@@ -5665,6 +5679,8 @@ async def collect_matched_model_access_groups(
     proxy_logging_obj: ProxyLogging,
     team_membership: LiteLLM_TeamMembership | None = None,
     team_membership_loaded: bool = False,
+    *,
+    require_complete: bool = False,
 ) -> tuple[str, ...]:
     """
     The budgeted model access groups that authorized this request, sorted and deduplicated.
@@ -5704,6 +5720,7 @@ async def collect_matched_model_access_groups(
     granted: Final = frozenset(
         granted_model
         for granted_models in await _granted_model_lists(
+            require_complete=require_complete,
             valid_token=valid_token,
             team_object=team_object,
             project_object=project_object,

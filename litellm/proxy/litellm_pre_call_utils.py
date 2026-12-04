@@ -5011,6 +5011,9 @@ async def add_guardrails_from_policy_engine(
             "tags": all_tags,
         }
     )
+    from litellm.proxy.auth.deployment_selector_policy import refuse_ambiguous_model_policy
+
+    refuse_ambiguous_model_policy(user_api_key_dict.deployment_selector, context)
 
     verbose_proxy_logger.debug(
         "Policy engine: matching policies for context team_alias=%s, key_alias=%s, model=%s, tags=%s",

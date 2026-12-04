@@ -80,6 +80,7 @@ from litellm.litellm_core_utils.total_deadline import (
     current_total_deadline,
     enforce_total_timeout_scope,
 )
+from litellm.proxy.request_auth_context import request_auth_covering
 from litellm.redis.stores.connection import connect
 from litellm.redis.stores.deployment_health import DeploymentHealthStore
 from litellm.redis.stores.router_cooldowns import RouterCooldownStore
@@ -3042,8 +3043,12 @@ class RustCore(
         return (
             self._resolved.candidate_access_check is not None
             and isinstance(model, str)
-            and request_user_api_key_auth(request) is not None
-            and names_deployment_selector(model, self.registry())
+            and (
+                request_auth_covering(model) is not None
+                if (caller := request_user_api_key_auth(request)) is None
+                else names_deployment_selector(model, self.registry())
+                or getattr(caller, "deployment_selector", None) is not None
+            )
         )
 
     async def _accessible_candidates(

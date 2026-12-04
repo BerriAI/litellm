@@ -44,7 +44,7 @@ from litellm.integrations.otel.runtime import (
 )
 from litellm.litellm_core_utils.core_helpers import as_str_mapping, attribute_or_none
 from litellm.litellm_core_utils.dd_tracing import tracer
-from litellm.litellm_core_utils.routing_common_utils import resolve_model_group_alias
+from litellm.litellm_core_utils.routing_common_utils import names_deployment_selector, resolve_model_group_alias
 from litellm.models.end_user import LiteLLM_EndUserTable
 from litellm.models.team import LiteLLM_TeamRebuiltFromToken
 from litellm.proxy._types import *
@@ -720,9 +720,7 @@ class _EndUserModelBudgetLimiter(Protocol):
     ) -> bool: ...
 
 
-class _EveryModelBudgetLimiter(Protocol):
-    async def is_key_within_model_budget(self, user_api_key_dict: UserAPIKeyAuth, model: str) -> bool: ...
-
+class _EveryModelBudgetLimiter(_KeyModelBudgetLimiter, Protocol):
     async def is_user_within_model_budget(
         self, user_id: str, user_model_max_budget: Mapping[str, object], model: str, team_id: str | None = None
     ) -> bool: ...
@@ -3156,6 +3154,33 @@ async def run_centralized_common_checks(
             project_object=project_object,
             admit_deployment_selector=admit_deployment_selector,
         )
+        if llm_router is not None:
+            from litellm.proxy.auth.deployment_selector_policy import (
+                budgeted_access_groups_of,
+                refuse_ambiguous_protected_selector,
+                request_deployment_selector,
+            )
+            from litellm.proxy.litellm_pre_call_utils import (
+                _policy_match_tags,  # pyright: ignore[reportPrivateUsage]  # the tags the policy engine matches on
+                metadata_variable_name_for_request,
+            )
+
+            await refuse_ambiguous_protected_selector(
+                request_deployment_selector(request),
+                user_api_key_auth_obj,
+                llm_router,
+                _policy_match_tags(request_data, metadata_variable_name_for_request(route, request_data)),
+                partial(
+                    budgeted_access_groups_of,
+                    valid_token=user_api_key_auth_obj,
+                    team_object=team_object,
+                    project_object=project_object,
+                    llm_router=llm_router,
+                    prisma_client=prisma_client,
+                    user_api_key_cache=user_api_key_cache,
+                    proxy_logging_obj=proxy_logging_obj,
+                ),
+            )
         if not skip_budget_checks:
             models: Final = get_model_names_for_budget_checks(
                 model=get_model_from_request_context(
@@ -3439,6 +3464,104 @@ async def _authorize_authenticated_request(
     return (recovered or billing_auth) if billing_auth is not user_api_key_auth_obj else recovered
 
 
+async def resolve_deployment_selector(
+    valid_token: UserAPIKeyAuth,
+    request: Request,
+    request_data: dict[str, object],  # mutable-ok: the request body is rewritten in place for every downstream reader
+    route: str,
+    llm_router: litellm.Router | None,
+    llm_model_list: Sequence[object] | None,
+    model_max_budget_limiter: _EveryModelBudgetLimiter,
+) -> None:
+    from litellm.proxy.auth.candidate_model_access import (
+        authorized_public_names,
+        deployment_selector_denied,
+        holds_strict_selector_admission,
+        public_model_name_required,
+    )
+    from litellm.proxy.auth.deployment_selector_policy import record_deployment_selector
+    from litellm.proxy.proxy_server import prisma_client, proxy_logging_obj, user_api_key_cache
+    from litellm.types.proxy.auth.user_api_key_auth import DeploymentSelector
+
+    if llm_router is None or not RouteChecks.is_llm_api_route(route=route):
+        return
+    requested: Final = get_model_from_request_context(
+        request_data, route, request, llm_router, team_id=valid_token.team_id
+    )
+    if isinstance(requested, list):
+        for listed in requested:
+            if (
+                names_deployment_selector(listed, llm_router.registry())
+                and await authorized_public_names(listed, valid_token, llm_router) is not None
+            ):
+                raise public_model_name_required(listed)
+        return
+    if requested is None or not names_deployment_selector(requested, llm_router.registry()):
+        return
+    public_names: Final = await authorized_public_names(requested, valid_token, llm_router)
+    if public_names is None:
+        return
+    if not public_names or holds_strict_selector_admission(valid_token):
+        raise deployment_selector_denied(requested)
+    if len(public_names) != 1:
+        record_deployment_selector(request, DeploymentSelector(litellm_model=requested, public_names=public_names))
+        return
+    path_param: Final = (
+        None if request_data.get("model") == requested else _path_param_naming(request, route, requested)
+    )
+    if request_data.get("model") != requested and path_param is None:
+        raise public_model_name_required(requested)
+    if request_dispatched_to_provider_pass_through(request) or not await can_rewrite_request_model(request):
+        raise public_model_name_required(requested)
+    public_name: Final = public_names[0]
+    record_deployment_selector(request, DeploymentSelector(litellm_model=requested, public_names=public_names))
+    _rewrite_model_keeping_client_name(request_data, request, requested, public_name)
+    if path_param is not None:
+        request.path_params.update({path_param: public_name})
+    if request_skips_budget_checks(
+        route=route,
+        model=public_name,
+        llm_router=llm_router,
+        request_body=request_data,
+        http_method=RouteChecks.get_request_method(request),
+    ):
+        return
+    if model_max_budget_of(valid_token) and valid_token.token is not None:
+        await check_key_model_budget_with_fallback(
+            valid_token=valid_token,
+            model_max_budget_limiter=model_max_budget_limiter,
+            model_name=public_name,
+            request_data=request_data,
+            request=request,
+            llm_model_list=llm_model_list,
+            llm_router=llm_router,
+        )
+    if valid_token.user_id is None:
+        return
+    await enforce_user_model_budget(
+        user_id=valid_token.user_id,
+        user_model_max_budget=valid_token.user_model_max_budget
+        or await _read_user_model_max_budget(
+            user_id=valid_token.user_id,
+            prisma_client=prisma_client,
+            user_api_key_cache=user_api_key_cache,
+            parent_otel_span=valid_token.parent_otel_span,
+            proxy_logging_obj=proxy_logging_obj,
+        ),
+        team_id=valid_token.team_id,
+        model_max_budget_limiter=model_max_budget_limiter,
+        models=get_model_names_for_budget_checks(
+            get_model_from_request_context(request_data, route, request, llm_router, team_id=valid_token.team_id)
+        ),
+    )
+
+
+def _path_param_naming(request: Request, route: str, model: str) -> str | None:
+    if google_native_path_model(request, route) == model:
+        return GOOGLE_NATIVE_MODEL_PATH_PARAM
+    return "model" if request.path_params.get("model") == model else None
+
+
 async def _authorize_authenticated_request_checks(
     user_api_key_auth_obj: UserAPIKeyAuth,
     request: Request,
@@ -3467,6 +3590,7 @@ async def _authorize_authenticated_request_checks(
             litellm_jwtauth,
             llm_model_list,  # pyright: ignore[reportUnknownVariableType]  # proxy global has untyped deployment entries
             llm_router,
+            model_max_budget_limiter,
             prisma_client,
             user_api_key_cache,
             user_model,
@@ -3538,6 +3662,15 @@ async def _authorize_authenticated_request_checks(
 
         grants: Final = await access_group_ids_for_identity(user_api_key_auth_obj)
         user_api_key_auth_obj.apply_access_group_rule_grants(grants)
+        await resolve_deployment_selector(
+            user_api_key_auth_obj,
+            request,
+            request_data,
+            route,
+            llm_router,
+            llm_model_list,  # pyright: ignore[reportUnknownArgumentType]  # proxy global has untyped deployment entries
+            model_max_budget_limiter,
+        )
         key_check_required: Final = (
             getattr(request.state, "requires_key_model_check", False) or force_virtual_key_checks
         )
@@ -3845,7 +3978,9 @@ async def user_api_key_auth(
             else None
         )
 
-    user_api_key_auth_obj: Final = authorized_auth or request_auth
+    from litellm.proxy.auth.deployment_selector_policy import with_request_deployment_selector
+
+    user_api_key_auth_obj: Final = with_request_deployment_selector(authorized_auth or request_auth, request)
 
     # Identity is now resolved. Seed it AFTER the auth span closes so the Baggage
     # persists on the request task (detaching the span's context token inside the

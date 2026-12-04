@@ -52,3 +52,15 @@ async def test_scalar_readers_reject_windows_instead_of_returning_no_budget(
             else LiteLLM_BudgetTable(budget_id="budget", max_budget=0)
         )
         assert result == expected
+
+
+@pytest.mark.asyncio
+async def test_ambiguous_selector_cannot_treat_an_unavailable_budget_store_as_an_empty_account(
+    rust_auth_stores: RustAuthStores,
+) -> None:
+    rust_auth_stores.model_access_group.error = RuntimeError("budget store unavailable")
+    client: Final = require_attributes(SimpleNamespace(db=SimpleNamespace()), PrismaClient, "db")
+    cache: Final = UserApiKeyCache()
+    with pytest.raises(RuntimeError, match="budget store unavailable"):
+        await get_model_access_group_budgets_batch(("group",), client, cache, require_complete=True)
+    assert await get_model_access_group_budgets_batch(("group",), client, cache) == {}
