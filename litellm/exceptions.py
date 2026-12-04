@@ -1423,6 +1423,13 @@ class MidStreamFallbackError(ServiceUnavailableError):
         return self.__str__()
 
 
+def is_stream_ttft_expiry(exception: BaseException | None) -> bool:
+    return getattr(exception, "stream_ttft_expired", None) is True or (
+        isinstance(exception, MidStreamFallbackError)
+        and getattr(exception.original_exception, "stream_ttft_expired", None) is True
+    )
+
+
 class ModifyResponseException(Exception):
     """
     Exception raised when a guardrail wants to modify the response.

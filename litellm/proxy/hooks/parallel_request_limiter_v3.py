@@ -44,7 +44,7 @@ from litellm.constants import (
     NO_MAX_TOKENS_TPM_RESERVATION_FRACTION,
     RESPONSES_WEBSOCKET_CALL_ID_METADATA_KEY,
 )
-from litellm.exceptions import ServiceUnavailableError
+from litellm.exceptions import ServiceUnavailableError, is_stream_ttft_expiry
 from litellm.google_genai.adapters.transformation import (
     generate_content_body_to_completion,
     google_genai_config_field,
@@ -1453,18 +1453,22 @@ class ParallelRequestLimiterHook(CustomLogger):
         """
         On failure: release max_parallel_requests and refund the upfront TPM reservation, in the native
         limiter, only against the scopes the reservation actually charged. A failed stream whose partial
-        usage was recovered settles the reservation at that usage instead of refunding it.
+        usage was recovered settles the reservation at that usage instead of refunding it. An attempt cut by
+        stream_ttft_timeout keeps both, since the request goes on to its fallback and its own end settles them.
         """
         from litellm.proxy.hooks.parallel_request_limiter_v3_native import post_call_request
 
         try:
             failed_call: Final = _callback_kwargs_mapping(kwargs)
             stash: Final = get_request_stash_for_call(_call_id_from_callback_kwargs(failed_call))
+            exception: Final = failed_call.get("exception")
+            if stash is not None and isinstance(exception, BaseException) and is_stream_ttft_expiry(exception):
+                return
             turn: Final = stash is None and _is_socket_turn(failed_call)
             native_state: Final = _native_state(self, get_request_stash() if turn else stash)
             if native_state is None and not turn:
                 return
-            provider_billed: Final = is_answer_without_an_image(failed_call.get("exception"))
+            provider_billed: Final = is_answer_without_an_image(exception)
             await self.native_companion.log_failure(
                 native_state,
                 failed_call,
