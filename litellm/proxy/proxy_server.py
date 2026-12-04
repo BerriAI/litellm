@@ -12889,7 +12889,7 @@ async def _key_model_listing(
             raise ConnectedAdmissionError("gateway_policy_unavailable", 503)
         router: Final = llm_router
         authorized: Final[dict[str, bool]] = {}  # mutable-ok: caches one policy check per deployment target
-        accepted: Final[list[tuple[str, str]]] = []
+        accepted: Final[list[tuple[str, str]]] = []  # mutable-ok: accumulates authorized entries in listing order
         for name, _ in alias_entries:
             target = dispatched_model(name, caller_aliases)
             if target not in authorized:
@@ -12902,9 +12902,9 @@ async def _key_model_listing(
                     authorized[target] = True
             if authorized[target]:
                 accepted.append((name, target))
-        entries = tuple(accepted)
+        entries = tuple(accepted)  # rebind-ok: branch initialization
     else:
-        entries = alias_entries
+        entries = alias_entries  # rebind-ok: branch initialization
     return _KeyModelListing(
         rows=tuple(
             _listed_model_info(

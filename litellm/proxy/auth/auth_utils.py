@@ -1315,9 +1315,6 @@ async def pre_db_read_auth_checks(
     3. Check if IP address is allowed (if set)
     4. Check if request route is an allowed route on the proxy (if set)
 
-    Returns:
-    - True
-
     Raises:
     - HTTPException if request fails initial auth checks
     """
@@ -1335,9 +1332,9 @@ async def pre_db_read_auth_checks(
         request_body=request_fields_for_body_check(request, request_data),
         general_settings=general_settings,
         llm_router=llm_router,
-        model=cast(
+        model=cast(  # cast-ok: preserve raw model input for body checks
             str, request_data.get("model") or _model_from_route_path(route) or ""
-        ),  # cast-ok: preserve raw model input for body checks
+        ),
         route=route,
         defer_model_checks=defer_model_checks,
         defer_s3_buckets=checks_team_s3_buckets_in_handler(request),
