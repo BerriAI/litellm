@@ -3,6 +3,7 @@ from dotenv import load_dotenv
 
 load_dotenv()
 import io
+import itertools
 
 # this file is to test litellm/proxy
 
@@ -13,18 +14,53 @@ from typing import Final
 import pytest
 from fastapi import Request
 from starlette.datastructures import URL, Headers, QueryParams
+from starlette.routing import Match
 
 import litellm
 from litellm.proxy._types import PROVIDER_PREFIXED_BATCH_AND_FILE_ROUTES, LiteLLMRoutes
 from litellm.proxy.auth.auth_utils import get_request_route
 from litellm.proxy.auth.route_checks import RouteChecks
 from litellm.proxy.proxy_server import app
+from litellm.types.utils import LlmProviders
 
 # Configure logging
 logging.basicConfig(
     level=logging.DEBUG,  # Set the desired logging level
     format="%(asctime)s - %(levelname)s - %(message)s",
 )
+
+
+_PROVIDER_BATCH_AND_FILE_CALL_SUFFIXES: Final = (
+    ("POST", "/v1/files"),
+    ("GET", "/v1/files"),
+    ("GET", "/v1/files/file-x"),
+    ("DELETE", "/v1/files/file-x"),
+    ("GET", "/v1/files/file-x/content"),
+    ("POST", "/v1/batches"),
+    ("GET", "/v1/batches"),
+    ("GET", "/v1/batches/batch-x"),
+    ("POST", "/v1/batches/batch-x/cancel"),
+)
+
+
+def _template_of_first_route_serving(method: str, path: str) -> str | None:
+    scope: Final = {"type": "http", "method": method, "path": path, "root_path": "", "headers": [], "query_string": b""}
+    return next((str(route.path) for route in app.router.routes if route.matches(scope)[0] == Match.FULL), None)
+
+
+def test_every_known_providers_batch_and_file_paths_are_llm_routes_served_by_batch_and_file_handlers():
+    calls: Final = tuple(
+        (method, f"/{provider.value}{suffix}")
+        for provider, (method, suffix) in itertools.product(LlmProviders, _PROVIDER_BATCH_AND_FILE_CALL_SUFFIXES)
+    )
+    served_elsewhere: Final = tuple(
+        (method, path, template)
+        for method, path in calls
+        if (template := _template_of_first_route_serving(method, path)) not in PROVIDER_PREFIXED_BATCH_AND_FILE_ROUTES
+    )
+
+    assert all(RouteChecks.is_llm_api_route(route=path) for _, path in calls)
+    assert served_elsewhere == ()
 
 
 def test_routes_on_litellm_proxy():

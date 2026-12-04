@@ -26,11 +26,14 @@ from litellm.rust_bridge._rust import (
     auth_route_matches_prefix,
     auth_route_matches_wildcard,
 )
+from litellm.types.utils import LlmProviders
 
 from .auth_checks_organization import (  # noqa: F401  # legacy module exports
     _user_is_org_admin,  # pyright: ignore[reportPrivateUsage,reportUnusedImport]  # backwards-compatible package export
     user_is_org_admin,
 )
+
+_KNOWN_PROVIDERS: Final = frozenset(provider.value for provider in LlmProviders)
 
 # Management write routes denied to PROXY_ADMIN_VIEW_ONLY. Adding a new write
 # endpoint to a management router REQUIRES adding it here too — the surrounding
@@ -509,6 +512,14 @@ class RouteChecks:
         return route in _QUEUED_INFERENCE_ROUTES or RouteChecks.is_llm_api_route(route=route)
 
     @staticmethod
+    def _is_known_provider_batch_or_file_route(route: str) -> bool:
+        provider: Final = route.removeprefix("/").partition("/")[0]
+        return provider in _KNOWN_PROVIDERS and any(
+            RouteChecks._route_matches_pattern(route=route, pattern=template)
+            for template in PROVIDER_PREFIXED_BATCH_AND_FILE_ROUTES
+        )
+
+    @staticmethod
     def is_llm_api_route(route: str) -> bool:
         """
         Helper to checks if provided route is an OpenAI route
@@ -553,10 +564,7 @@ class RouteChecks:
                 if RouteChecks.route_matches_wildcard_pattern(route=route, pattern=openai_route):
                     return True
 
-        if any(
-            RouteChecks._route_matches_pattern(route=route, pattern=provider_route)
-            for provider_route in PROVIDER_PREFIXED_BATCH_AND_FILE_ROUTES
-        ):
+        if RouteChecks._is_known_provider_batch_or_file_route(route=route):
             return True
 
         # Check for Google routes with placeholders like "/v1beta/models/{model_name}:generateContent"

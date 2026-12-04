@@ -236,8 +236,7 @@ from litellm.types.proxy.auth.user_roles import (  # noqa: E402  # re-export aft
 
 CLAUDE_CODE_GATEWAY_PREFIX: Final = "/claude_code_gateway"
 MODEL_LIST_ROUTES: Final = ("/models", "/v1/models", "/claude_code_gateway/v1/models")
-# Kept out of openai_routes: "/openai_passthrough" is mounted ahead of these handlers, so the
-# "{provider}" segment would otherwise let that group grant the raw pass-through.
+# Not part of any route group. RouteChecks.is_llm_api_route accepts these only for known provider names.
 PROVIDER_PREFIXED_BATCH_AND_FILE_ROUTES: Final = (
     "/{provider}/v1/batches",
     "/{provider}/v1/batches/{batch_id:path}",
@@ -614,7 +613,6 @@ class LiteLLMRoutes(enum.Enum):
 
     llm_api_routes = (
         openai_routes
-        + list(PROVIDER_PREFIXED_BATCH_AND_FILE_ROUTES)
         + anthropic_routes
         + google_routes
         + mapped_pass_through_routes

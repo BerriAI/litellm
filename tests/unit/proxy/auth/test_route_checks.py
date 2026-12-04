@@ -5401,16 +5401,27 @@ def test_a_plain_virtual_key_can_call_provider_prefixed_batch_and_file_routes(me
     )
 
 
-@pytest.mark.parametrize("allowed_route", ["llm_api_routes", "llm_api_routes_without_mcp"])
-@pytest.mark.parametrize(("method", "route"), _PROVIDER_PREFIXED_BATCH_AND_FILE_CALLS)
-def test_an_llm_api_key_can_call_provider_prefixed_batch_and_file_routes(
+_ADMIN_CALLS_SHAPED_LIKE_PROVIDER_BATCH_AND_FILE_PATHS: Final = (
+    ("DELETE", "/credentials/v1/batches"),
+    ("PATCH", "/credentials/v1/files/shared-azure"),
+    ("DELETE", "/credentials/v1/files/shared-azure/content"),
+    ("PATCH", "/credentials/v1/batches/shared-azure/cancel"),
+)
+
+
+@pytest.mark.parametrize("allowed_route", ["openai_routes", "llm_api_routes", "llm_api_routes_without_mcp"])
+@pytest.mark.parametrize(("method", "route"), _ADMIN_CALLS_SHAPED_LIKE_PROVIDER_BATCH_AND_FILE_PATHS)
+def test_a_route_group_key_cannot_reach_admin_routes_shaped_like_provider_batch_and_file_paths(
     method: str, route: str, allowed_route: str
 ) -> None:
-    valid_token: Final = UserAPIKeyAuth(token="llm-api-key", allowed_routes=[allowed_route])
+    valid_token: Final = UserAPIKeyAuth(token="route-group-key", allowed_routes=[allowed_route])
 
-    assert RouteChecks.is_virtual_key_allowed_to_call_route(
-        route=route, valid_token=valid_token, request=_mock_request(method)
-    )
+    with pytest.raises(HTTPException) as exc_info:
+        RouteChecks.is_virtual_key_allowed_to_call_route(
+            route=route, valid_token=valid_token, request=_mock_request(method)
+        )
+
+    assert exc_info.value.status_code == 403
 
 
 @pytest.mark.parametrize(
@@ -5437,10 +5448,17 @@ def test_an_openai_routes_key_cannot_reach_the_openai_pass_through_on_batch_and_
 
 
 @pytest.mark.parametrize(
-    "route", ["/hosted_vllm/nested/v1/batches", "/hosted_vllm/v1/batches_extra", "/hosted_vllm/v2/files"]
+    ("method", "route"),
+    (
+        ("POST", "/hosted_vllm/nested/v1/batches"),
+        ("POST", "/hosted_vllm/v1/batches_extra"),
+        ("POST", "/hosted_vllm/v2/files"),
+        ("POST", "/not_a_provider/v1/files"),
+        *_ADMIN_CALLS_SHAPED_LIKE_PROVIDER_BATCH_AND_FILE_PATHS,
+    ),
 )
-def test_paths_beside_the_provider_prefixed_batch_and_file_routes_stay_admin_only(route: str) -> None:
-    request: Final = Request({"type": "http", "method": "POST", "query_string": b""})
+def test_paths_that_are_not_a_known_providers_batch_or_file_route_stay_admin_only(method: str, route: str) -> None:
+    request: Final = Request({"type": "http", "method": method, "query_string": b""})
 
     with pytest.raises(Exception, match="Only proxy admin can be used"):
         _is_api_route_allowed(
