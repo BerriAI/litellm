@@ -2,6 +2,7 @@
 //! registry of compiled-in implementations and the ports a spec's declared services fill. The
 //! images and audio services of a spec without `native` speak the OpenAI wire.
 
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use bytes::Bytes;
@@ -13,11 +14,12 @@ use litellm_domain::decisions::ir::{IrRequest, IrResponse};
 use litellm_domain::money::Quantity;
 use litellm_domain::router::{Timeouts, UpstreamErrorClass};
 use litellm_domain::usage::{ServiceUnit, Usage, UsageSource};
+use litellm_infra_http::HttpDocumentFetcher;
 use litellm_ports::decisions::{
     DecisionsCall, DecisionsCaps, DecisionsProvider, ExtractionCall, ExtractionProvider,
     ImageLimits,
 };
-use litellm_ports::media::{image_unit, pixels_of};
+use litellm_ports::media::{DocumentFetcher, FetchScope, image_unit, pixels_of};
 use litellm_ports::provider::{
     AudioProvider, BatchesProvider, Call, CallResult, CancelAck, Created, DeleteOutcome,
     DeploymentView, FilesProvider, ImageStreamEvent, ImagesProvider, JobPoll, ModerationsProvider,
@@ -209,7 +211,23 @@ pub trait ServiceImpl: Send + Sync {
     ) -> Result<Value, UpstreamError> {
         Err(refusal(UpstreamErrorClass::BadRequest))
     }
+
+    /// Whether the answer of a speech call is the address of the audio, not the audio: the
+    /// engine then fetches it without the vendor credential, through the outbound URL policy,
+    /// when `result_url_allowed` allows the address.
+    fn fetches_result(&self) -> bool {
+        false
+    }
+
+    /// Whether the audio may be fetched at `url`. Every other address is refused, the call has
+    /// already run, so the failure is a sent one.
+    fn result_url_allowed(&self, _url: &Url) -> bool {
+        false
+    }
 }
+
+/// The largest result the engine fetches on a vendor's link.
+pub const MAX_FETCHED_RESULT_BYTES: usize = 64 * 1024 * 1024;
 
 /// The largest total of file bytes an edit that is read whole may carry; one byte more and the
 /// call is refused, no file is cut short.
@@ -833,6 +851,42 @@ impl CompatAdapter {
         }
     }
 
+    /// The result a speech answer names by address: fetched by the outbound URL policy of the
+    /// deployment's scope (an organization's is public-only), with no credential and no redirect,
+    /// from an address the native allows, within the attempt's window and
+    /// `MAX_FETCHED_RESULT_BYTES`. The synthesis already ran, so every failure here is a sent one.
+    async fn fetch_result(
+        &self,
+        env: &Env<'_>,
+        native: &dyn ServiceImpl,
+        answer: &Bytes,
+    ) -> Result<Bytes, UpstreamError> {
+        let url = std::str::from_utf8(answer)
+            .ok()
+            .and_then(|text| Url::parse(text).ok())
+            .ok_or_else(malformed)?;
+        if !native.result_url_allowed(&url) {
+            tracing::error!(spec = %self.spec().spec().id, "compat_result_address_refused");
+            return Err(sent_failure(UpstreamErrorClass::Server));
+        }
+        let scope = env.d.row.owner_org.map_or(FetchScope::Platform, FetchScope::Org);
+        let fetcher =
+            HttpDocumentFetcher::new(Arc::new(self.http.clone()), self.global_policy.clone());
+        let deadline = attempt_deadline(Instant::now(), env.timeouts.total_non_stream, env.budget);
+        let fetch = async {
+            let max = u64::try_from(MAX_FETCHED_RESULT_BYTES).unwrap_or(u64::MAX);
+            fetcher
+                .fetch(scope, &url, max)
+                .await
+                .map(|fetched| fetched.data)
+                .map_err(|error| {
+                    tracing::warn!(%error, "compat_result_fetch_failed");
+                    sent_failure(UpstreamErrorClass::Server)
+                })
+        };
+        complete_by(fetch, deadline).await
+    }
+
     /// Polls the job a submit answer started until it is done, within the attempt's window and at
     /// most `MAX_POLLS` times. Every failure after the submit may have reached the upstream.
     async fn poll_job(
@@ -1231,7 +1285,14 @@ impl AudioProvider for CompatAdapter {
                     self.events(&env, service, body, wire::speech_event).await?,
                 ));
             }
-            let audio = self.unary(&env, service, body, &target).await?;
+            let answer = self.unary(&env, service, body, &target).await?;
+            let audio = match self
+                .native(service)?
+                .filter(|native| native.fetches_result())
+            {
+                Some(native) => self.fetch_result(&env, native, &answer).await?,
+                None => answer,
+            };
             Ok(Outcome::Complete(audio, wire::requested()))
         })
     }
