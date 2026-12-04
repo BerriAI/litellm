@@ -261,7 +261,7 @@ async def test_subscription_hold_uses_consumed_credential_and_prepared_model(
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     "team, apply, delegated, expected",
-    [(False, False, False, 3), (True, False, False, 0), (True, True, False, 3), (True, False, True, 3)],
+    [(False, False, False, 3), (True, False, False, 0), (True, True, False, 3), (True, False, True, 0), (True, True, True, 3)],
 )
 async def test_user_reservation_includes_each_window_only_when_user_budget_applies(
     team: bool, apply: bool, delegated: bool, expected: int
