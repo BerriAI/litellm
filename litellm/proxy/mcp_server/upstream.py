@@ -10,7 +10,7 @@ from litellm.constants import MCP_CLIENT_TIMEOUT, MCP_NPM_CACHE_DIR, MCP_STDIO_A
 from litellm.mcp_client.client import MCPClient, MCPSigV4Auth
 from litellm.proxy._types import MCPTransport, UserAPIKeyAuth
 from litellm.proxy.mcp_server.legacy_callbacks import ElicitationCallback, SamplingCallback
-from litellm.proxy.mcp_server.lens import LENS_MCP_ID, lens_upstream_auth
+from litellm.proxy.mcp_server.lens import BuiltinLensServer, lens_upstream_auth
 from litellm.proxy.mcp_server.mcp_debug import record_auth_resolution
 from litellm.proxy.mcp_server.oauth2_token_cache import resolve_mcp_auth, resolved_token_header
 from litellm.proxy.mcp_server.outbound_credentials import Error, Ok, UpstreamCredentialProvider
@@ -211,7 +211,7 @@ async def prepare_upstream_client(
     upstream_transport: httpx2.AsyncBaseTransport | None = None,
     for_tool_listing: bool = False,
 ) -> MCPClient:
-    if server.server_id == LENS_MCP_ID:
+    if isinstance(server, BuiltinLensServer):
         auth: Final = await lens_upstream_auth(server, user_api_key_auth)
         record_auth_resolution(server.server_id, AuthResolution.per_request_header)
         return MCPClient(

@@ -126,7 +126,7 @@ from litellm.proxy.mcp_server.faults.list_outcomes import (
 )
 from litellm.proxy.mcp_server.interactions import bind_target
 from litellm.proxy.mcp_server.legacy_callbacks import get_scope_response, has_active_mcp_request_context
-from litellm.proxy.mcp_server.lens import LENS_MCP_ID, configured_lens_server
+from litellm.proxy.mcp_server.lens import BuiltinLensServer, configured_lens_server
 from litellm.proxy.mcp_server.mcp_debug import describe_upstream_http_failure, record_auth_resolution
 from litellm.proxy.mcp_server.oauth2_token_cache import (
     MCPPerUserTokenCache,
@@ -2255,6 +2255,7 @@ class MCPServerManager:
         self._live_gateway_sessions: frozenset[str] = frozenset()
         self._openapi_health_probes: Callable[[str], _OpenAPIHealthProbe] = lru_cache(maxsize=128)(_OpenAPIHealthProbe)
         self.config_mcp_servers: dict[str, MCPServer] = {}
+        self._lens_fallback: BuiltinLensServer | None = None
         """
         eg.
         [
@@ -2743,21 +2744,32 @@ class MCPServerManager:
 
     @contextmanager
     def lens_server(self) -> Generator[None, None, None]:
-        server: Final = configured_lens_server()
-        if server is None:
-            yield
-            return
-        if self.get_mcp_server_by_identifier(server.name) or self.get_mcp_server_by_id(server.server_id):
-            verbose_logger.warning("Skipping built-in Lens MCP server because its name or ID is already in use")
-            yield
-            return
-        self.assign_unique_short_prefix(server)
-        self.config_mcp_servers[server.server_id] = server
+        previous: Final = self._lens_fallback
+        self._lens_fallback = configured_lens_server()
+        self.catalog.invalidate_snapshot()
         try:
             yield
         finally:
-            self.config_mcp_servers.pop(server.server_id, None)
-            self.invalidate_server_definition_caches(server.server_id)
+            self._lens_fallback = previous
+            self.catalog.invalidate_snapshot()
+
+    def live_registry(self) -> dict[str, MCPServer]:
+        return self.with_lens_fallback(self.config_mcp_servers | self.registry)
+
+    def with_lens_fallback(self, servers: dict[str, MCPServer]) -> dict[str, MCPServer]:
+        lens: Final = self._lens_fallback
+        if lens is None or lens.server_id in servers or lens.name in servers:
+            return servers
+        if any(
+            server.name in (lens.name, lens.server_id)
+            or server_answers_to(server, lens.name)
+            or server_answers_to(server, lens.server_id)
+            for server in servers.values()
+        ):
+            return servers
+        candidate: Final = lens.model_copy()
+        self.assign_unique_short_prefix(candidate, registry=servers)
+        return {**servers, candidate.server_id: candidate}
 
     @property
     def tool_name_to_mcp_server_name_mapping(
@@ -4945,7 +4957,7 @@ class MCPServerManager:
         fetch: Callable[[], Awaitable[_UpstreamToolListing]],
         use_cache: bool,
     ) -> _UpstreamToolListing:
-        if server.server_id == LENS_MCP_ID:
+        if isinstance(server, BuiltinLensServer):
             return await fetch()
         if not use_cache or (params is not None and params.cursor is not None):
             return await fetch()
@@ -6114,7 +6126,7 @@ class MCPServerManager:
             return
 
         used: Final[dict[str, str]] = {}
-        registry_for_collision_check: Final = registry or self.get_registry()
+        registry_for_collision_check: Final = registry if registry is not None else self.get_registry()
         for other in registry_for_collision_check.values():
             if other.server_id == server.server_id:
                 continue
@@ -6824,7 +6836,7 @@ class MCPServerManager:
             ),
             None,
         )
-        if mcp_server.server_id == LENS_MCP_ID:
+        if isinstance(mcp_server, BuiltinLensServer):
             return None
         if (
             not has_active_mcp_request_context()
@@ -7669,7 +7681,7 @@ class MCPServerManager:
         Note: This now handles prefixed tool names
         """
         for server in self.get_registry().values():
-            if server.server_id == LENS_MCP_ID or self.oauth_discovery_slot(server.server_id) is not None:
+            if isinstance(server, BuiltinLensServer) or self.oauth_discovery_slot(server.server_id) is not None:
                 continue
             if server.needs_user_oauth_token:
                 # Skip OAuth2 servers that rely on user-provided tokens
@@ -8040,7 +8052,8 @@ class MCPServerManager:
         health_check_error = None
 
         if (
-            server.requires_per_user_auth
+            isinstance(server, BuiltinLensServer)
+            or server.requires_per_user_auth
             or (
                 server.auth_type
                 and server.auth_type != MCPAuth.none

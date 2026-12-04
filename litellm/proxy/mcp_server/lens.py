@@ -16,11 +16,15 @@ LENS_MCP_ID: Final = "5ff0a778-1048-57e6-94bc-2ae2e0f2979d"
 _MCP_PATH: Final = "/lens/mcp"
 
 
-def configured_lens_server() -> MCPServer | None:
+class BuiltinLensServer(MCPServer):
+    pass
+
+
+def configured_lens_server() -> BuiltinLensServer | None:
     connection: Final = Connection.from_env()
     if connection is None:
         return None
-    return MCPServer(
+    return BuiltinLensServer(
         server_id=LENS_MCP_ID,
         server_name=LENS_MCP_NAME,
         name=LENS_MCP_NAME,

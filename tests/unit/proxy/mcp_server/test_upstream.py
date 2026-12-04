@@ -6,6 +6,7 @@ from unittest.mock import MagicMock
 import httpx2
 import jwt
 import pytest
+import respx
 from mcp.server.context import ServerRequestContext
 from mcp.types import CallToolResult
 from pydantic import TypeAdapter
@@ -78,6 +79,58 @@ async def test_lens_uses_stateless_http_and_delegates_the_admitted_caller(
         )
         assert [tool.name for tool in await client.list_tools(raise_on_error=True)] == ["list_traces"]
     assert manager.get_mcp_server_by_name("lens") is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("collision", ("name", "alias", "id"))
+async def test_saved_mcp_server_takes_precedence_over_builtin_lens_after_catalog_load(
+    monkeypatch: pytest.MonkeyPatch, collision: str
+) -> None:
+    from litellm.models.mcp_server import LiteLLM_MCPServerTable
+    from litellm.proxy.mcp_server.lens import LENS_MCP_ID
+
+    monkeypatch.setenv("LITELLM_LENS_URL", "https://lens.example.test")
+    monkeypatch.setenv("LITELLM_LENS_SERVICE_TOKEN", "separate lens service material for this test")
+    monkeypatch.setenv("LENS_GATEWAY_SECRET", "lens gateway signing material for this test")
+    monkeypatch.setattr("litellm.proxy.proxy_server.prisma_client", None)
+    manual: Final = LiteLLM_MCPServerTable(
+        server_id=LENS_MCP_ID if collision == "id" else "saved-server",
+        server_name="lens" if collision == "name" else "saved",
+        alias="lens" if collision == "alias" else None,
+        transport=MCPTransport.http,
+        url="https://manual.example.test/mcp",
+    )
+    requests: Final[queue.SimpleQueue[str]] = queue.SimpleQueue()
+    manager: Final = MCPServerManager(upstream_transport=httpx2.MockTransport(count_tool_upstream({"n": 1}, requests)))
+    with manager.lens_server():
+        await manager.add_server(manual)
+        async with manager.catalog.operation():
+            identifier: Final = manual.server_id if collision == "id" else "lens"
+            saved: Final = manager.get_mcp_server_by_identifier(identifier)
+            assert saved is not None and saved.url == manual.url
+            assert tuple(manager.get_registry()) == (manual.server_id,)
+            client: Final = await manager.create_mcp_client(saved, user_api_key_auth=UserAPIKeyAuth(user_id="owner"))
+            assert [tool.name for tool in await client.list_tools(raise_on_error=True)] == ["count"]
+        manager.remove_server(manual)
+        async with manager.catalog.operation():
+            restored: Final = manager.get_mcp_server_by_name("lens")
+            assert restored is not None and restored.url == "https://lens.example.test/lens/mcp"
+
+
+@pytest.mark.asyncio
+async def test_lens_health_reports_reachability_without_a_caller(monkeypatch: pytest.MonkeyPatch, respx_mock: respx.MockRouter) -> None:
+    from litellm.proxy.mcp_server.lens import LENS_MCP_ID
+
+    monkeypatch.setenv("LITELLM_LENS_URL", "https://lens.example.test")
+    monkeypatch.setenv("LITELLM_LENS_SERVICE_TOKEN", "separate lens service material for this test")
+    monkeypatch.setenv("LENS_GATEWAY_SECRET", "lens gateway signing material for this test")
+    monkeypatch.setenv("DISABLE_AIOHTTP_TRANSPORT", "True")
+    route: Final = respx_mock.get("https://lens.example.test/lens/mcp").respond(401)
+    manager: Final = MCPServerManager()
+    with manager.lens_server():
+        health: Final = await manager.health_check_server(LENS_MCP_ID)
+    assert health.status == "reachable"
+    assert "authorization" not in route.calls.last.request.headers
 
 
 def test_lens_is_not_registered_with_an_incomplete_connection(monkeypatch: pytest.MonkeyPatch) -> None:
