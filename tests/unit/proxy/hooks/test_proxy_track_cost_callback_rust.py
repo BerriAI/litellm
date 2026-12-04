@@ -596,3 +596,43 @@ def test_each_attempt_carries_the_current_metadata_retention(
 
     assert call is not None
     assert _SETTINGS.validate_python(call.document["settings"])["spend_logs_metadata_fields"] == sent
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "completed, named",
+    [
+        pytest.param(
+            datetime(2026, 10, 31, 23, 59, tzinfo=timezone.utc),
+            [("api_key_budget_period_end", "2026-11-01T00:00:00.000000"), ("api_key_budget_duration", "30d")],
+            id="completed before the key's boundary",
+        ),
+        pytest.param(datetime(2026, 11, 1, 0, 1, tzinfo=timezone.utc), [], id="completed after the key's boundary"),
+    ],
+)
+async def test_the_rust_ledger_row_names_the_budget_period_a_charge_completed_in(
+    monkeypatch: pytest.MonkeyPatch, completed: datetime, named: list[tuple[str, str]]
+) -> None:
+    async def no_customer_counters(*args: object, **kwargs: object) -> Sequence[BudgetCounter]:
+        return ()
+
+    monkeypatch.setattr(ps, "customer_accounting_counters", no_customer_counters)
+    monkeypatch.setattr(litellm, "budget_rollover", False)
+    row: Final = {
+        "end_time": completed,
+        "litellm_params": {
+            "metadata": {
+                "user_api_key_budget_reset_at": "2026-11-01T00:00:00+00:00",
+                "user_api_key_budget_duration": "30d",
+            }
+        },
+    }
+    token: Final = _SPEND_LOG_CALL.set(SpendLogCall(document={}, rows=(row,), response=None))
+    try:
+        accounting: Final = await SpendLogHost().accounting_context(
+            {"position": 0, "built": None, "token": "hashed-key", "charges": True}
+        )
+    finally:
+        _SPEND_LOG_CALL.reset(token)
+
+    assert json.loads(json.dumps(accounting["budget_period_entities"])) == [list(pair) for pair in named]

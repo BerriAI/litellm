@@ -10,6 +10,7 @@ from typing import Final
 
 from pydantic import TypeAdapter
 
+import litellm
 from litellm._internal_context import in_post_response_phase, service_target
 from litellm._logging import verbose_proxy_logger
 from litellm.integrations.custom_logger_v2.call import CallContext
@@ -25,6 +26,7 @@ from litellm.litellm_core_utils.secret_redaction import (
     _token_redactor,  # pyright: ignore[reportPrivateUsage]  # the callback shares the process's compiled token redactor
 )
 from litellm.proxy._types import SpendLogsPayload, UserAPIKeyAuth
+from litellm.proxy.db.budget_period_charges import auth_period_fields, completed_periods, ledger_period_entities
 from litellm.proxy.db.db_spend_update_writer import (
     _turn_chains_through_the_db,  # pyright: ignore[reportPrivateUsage]  # the writer's own Responses chaining check
     debitable_model_access_groups,
@@ -96,6 +98,14 @@ def _started_at(kwargs: Mapping[str, object]) -> datetime | None:
     if isinstance(started, datetime):
         return started
     logged: Final = getattr(kwargs.get("litellm_logging_obj"), "start_time", None)
+    return logged if isinstance(logged, datetime) else None
+
+
+def _ended_at(kwargs: Mapping[str, object]) -> datetime | None:
+    ended: Final = kwargs.get("end_time")
+    if isinstance(ended, datetime):
+        return ended
+    logged: Final = getattr(kwargs.get("litellm_logging_obj"), "end_time", None)
     return logged if isinstance(logged, datetime) else None
 
 
@@ -224,6 +234,17 @@ class SpendLogHost:
         return {
             "windows": json.loads(json.dumps(safe_json_structure(list(windows)))),
             "customer_entities": [] if customer is None else list(customer.entities().items()),
+            "budget_period_entities": list(
+                ledger_period_entities(
+                    completed_periods(
+                        auth_period_fields(kwargs),
+                        _ended_at(kwargs),
+                        rollover_enabled=litellm.budget_rollover is True,
+                    )
+                )
+            )
+            if charges
+            else [],
             "customer_windows": [
                 {
                     "counter_key": counter.counter_key,

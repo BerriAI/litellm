@@ -28,7 +28,7 @@ class _BudgetSnapshot(LiteLLMBaseModel):
     model_config = ConfigDict(frozen=True, populate_by_name=True, extra="ignore")
 
     def metadata_entries(self) -> Mapping[str, object]:
-        return MappingProxyType(self.model_dump(by_alias=True, mode="json"))
+        return MappingProxyType(self.model_dump(by_alias=True, mode="json", exclude_defaults=True))
 
     @classmethod
     def from_metadata(cls, metadata: Mapping[str, object]) -> Self | None:
@@ -53,6 +53,11 @@ class TeamBudgetSnapshot(_BudgetSnapshot):
     max_budget: float | None = Field(
         validation_alias="user_api_key_team_table_max_budget", serialization_alias="user_api_key_team_table_max_budget"
     )
+    budget_duration: str | None = Field(
+        default=None,
+        validation_alias="user_api_key_team_budget_duration",
+        serialization_alias="user_api_key_team_budget_duration",
+    )
 
 
 class UserBudgetSnapshot(_BudgetSnapshot):
@@ -64,6 +69,11 @@ class UserBudgetSnapshot(_BudgetSnapshot):
     )
     user_alias: str | None = Field(
         validation_alias="user_api_key_user_alias", serialization_alias="user_api_key_user_alias"
+    )
+    budget_duration: str | None = Field(
+        default=None,
+        validation_alias="user_api_key_user_budget_duration",
+        serialization_alias="user_api_key_user_budget_duration",
     )
 
 

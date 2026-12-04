@@ -16,6 +16,7 @@ import prisma
 import pytest
 from pydantic import TypeAdapter
 
+import litellm
 from litellm.constants import (
     PROXY_BUDGET_RESCHEDULER_MIN_TIME,
     RESET_BUDGET_JOB_BATCH_SIZE,
@@ -31,6 +32,7 @@ from litellm.proxy.common_utils.reset_budget_job import (
     _WindowSource,
 )
 from litellm.proxy.common_utils.timezone_utils import BudgetResetSettings
+from litellm.proxy.db.budget_period_charges import budget_reset_record
 from litellm.proxy.management_endpoints.budget_management_endpoints import update_budget
 from litellm.proxy.spend_tracking.budget_reservation import get_budget_window_start
 from litellm.proxy.utils import PrismaClient
@@ -246,14 +248,17 @@ class MockTable:
 
 
 def _raw_reset_write(query: str, args: Sequence[object]) -> dict[str, object] | None:
-    if "CASE WHEN ABS(spend -" not in query:
+    zero_spend: Final = query.startswith("UPDATE") and " SET budget_reset_at = $2::timestamp" in query
+    if "CASE WHEN ABS(spend -" not in query and not zero_spend:
         return None
     table, column = {
         "LiteLLM_VerificationToken": ("key", "token"),
         "LiteLLM_UserTable": ("user", "user_id"),
         "LiteLLM_TeamTable": ("team", "team_id"),
     }[query.split('"')[1]]
-    identity, reset_at, decrement, expected_reset_at, *_ = args
+    identity, reset_at, decrement, expected_reset_at = (
+        (args[0], args[1], "0.0", args[2]) if zero_spend else (args[0], args[1], args[2], args[3])
+    )
     assert isinstance(identity, str) and isinstance(reset_at, str) and isinstance(decrement, str)
     assert expected_reset_at is None or isinstance(expected_reset_at, str)
     return {
@@ -264,6 +269,7 @@ def _raw_reset_write(query: str, args: Sequence[object]) -> dict[str, object] | 
             "budget_reset_at": datetime.fromisoformat(expected_reset_at).replace(tzinfo=timezone.utc)
             if expected_reset_at is not None
             else None,
+            **({"budget_duration": args[3]} if zero_spend else {}),
         },
         "data": {
             "spend": {"decrement": float(decrement)},
@@ -459,7 +465,11 @@ def mock_proxy_logging():
 
 @pytest.fixture
 def reset_budget_job(mock_prisma_client, mock_proxy_logging):
-    return ResetBudgetJob(proxy_logging_obj=mock_proxy_logging, prisma_client=mock_prisma_client)
+    return ResetBudgetJob(
+        proxy_logging_obj=mock_proxy_logging,
+        prisma_client=mock_prisma_client,
+        reset_record_secret=lambda: "reset-record-test-secret",
+    )
 
 
 # Helper function to run async tests
@@ -6551,3 +6561,64 @@ async def test_existing_daily_budgets_stay_on_local_midnight_after_fall_back(dur
         assert scalar.budget_reset_at.astimezone(timezone.utc) == expected
         assert datetime.fromisoformat(str(changed["reset_at"])) == expected
         assert get_budget_window_start(changed, settings) == boundary
+
+
+class _RecordingResetBatch:
+    def __init__(self) -> None:
+        self.raw: list[tuple[str, tuple[object, ...]]] = []
+        self.litellm_verificationtoken = MagicMock()
+        self.litellm_usertable = MagicMock()
+        self.litellm_teamtable = MagicMock()
+
+    def execute_raw(self, query: str, *args: object) -> None:
+        self.raw.append((query, args))
+
+    async def commit(self) -> None:
+        return None
+
+
+_CLOSED_BOUNDARY: Final = datetime(2030, 1, 1, tzinfo=timezone.utc)
+
+
+@pytest.mark.parametrize(
+    "rollover, secret, spend_decrement, closed, recorded",
+    [
+        pytest.param(False, "salt", 5.0, _CLOSED_BOUNDARY, True, id="plain reset with spend"),
+        pytest.param(
+            False, "salt", 0.0, _CLOSED_BOUNDARY, True, id="plain reset of a period whose spend is still buffered"
+        ),
+        pytest.param(True, "salt", 5.0, _CLOSED_BOUNDARY, False, id="rollover reset clears the record"),
+        pytest.param(False, None, 5.0, _CLOSED_BOUNDARY, False, id="no salt key to sign with"),
+        pytest.param(False, "salt", 5.0, None, False, id="no closed boundary to sign"),
+    ],
+)
+def test_a_key_reset_records_the_boundary_it_closed_only_when_it_carries_nothing_over(
+    monkeypatch: pytest.MonkeyPatch,
+    rollover: bool,
+    secret: str | None,
+    spend_decrement: float,
+    closed: datetime | None,
+    recorded: bool,
+) -> None:
+    monkeypatch.setattr(litellm, "budget_rollover", rollover)
+    batch: Final = _RecordingResetBatch()
+    prisma: Final = MagicMock()
+    prisma.db.batch_ = MagicMock(return_value=batch)
+    job: Final = ResetBudgetJob(proxy_logging_obj=MagicMock(), prisma_client=prisma, reset_record_secret=lambda: secret)
+
+    asyncio.run(
+        job._write_key_reset_updates(
+            [
+                _RowReset(
+                    row=LiteLLM_VerificationToken(token="tok", budget_reset_at=_CLOSED_BOUNDARY + timedelta(days=30)),
+                    spend_decrement=spend_decrement,
+                    expected_reset_at=closed,
+                )
+            ]
+        )
+    )
+
+    ((query, args),) = batch.raw
+    assert query.startswith('UPDATE "LiteLLM_VerificationToken"')
+    assert args[-1] == (budget_reset_record("key_list_transactions", "tok", closed, secret) if recorded else None)
+    assert batch.litellm_verificationtoken.update_many.call_count == 0

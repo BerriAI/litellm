@@ -5690,6 +5690,24 @@ class DailyCustomerMemberSpendTransaction(BaseDailySpendTransaction):
     customer_org_id: ReadOnly[str]
 
 
+BudgetPeriodField: TypeAlias = Literal["key_list_transactions", "user_list_transactions", "team_list_transactions"]
+
+
+class BudgetPeriodCharge(TypedDict):
+    """Part of a key, user, or team total that completed before the `budget_duration` period ending at
+    `budget_period_end`.
+
+    The same amount stays in the matching `*_list_transactions` total, so a reader that ignores this field still
+    charges it.
+    """
+
+    field: ReadOnly[BudgetPeriodField]
+    entity_id: ReadOnly[str]
+    budget_period_end: ReadOnly[str]
+    budget_duration: ReadOnly[str]
+    spend: ReadOnly[float]
+
+
 class DBSpendUpdateTransactions(TypedDict):
     """
     Internal Data Structure for buffering spend updates in Redis or in memory before committing them to the database
@@ -5714,12 +5732,15 @@ class DBSpendUpdateTransactions(TypedDict):
     app_list_transactions: ReadOnly[NotRequired[dict[str, float] | None]]  # mutable-ok: rollups
     app_customer_org_list_transactions: ReadOnly[NotRequired[dict[str, float] | None]]  # mutable-ok: rollups
     app_customer_member_list_transactions: ReadOnly[NotRequired[dict[str, float] | None]]  # mutable-ok: rollups
+    budget_period_charges: ReadOnly[NotRequired[Sequence[BudgetPeriodCharge]]]
 
 
 class SpendUpdateQueueItem(TypedDict, total=False):
     entity_type: Litellm_EntityType
     entity_id: str
     response_cost: float | None
+    budget_period_end: ReadOnly[str]
+    budget_duration: ReadOnly[str]
 
 
 class ToolDiscoveryQueueItem(TypedDict, total=False):
