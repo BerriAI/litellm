@@ -10487,6 +10487,135 @@ async def test_websocket_passthrough_vertex_live_setup_ack_names_the_model_but_i
     assert success_call["logging_obj"].model_call_details["custom_llm_provider"] == "vertex_ai_language_models"
 
 
+def _vertex_live_audio_frame(mime_type: str, byte_count: int) -> str:
+    return json.dumps(
+        {"realtimeInput": {"audio": {"mimeType": mime_type, "data": base64.b64encode(bytes(byte_count)).decode()}}}
+    )
+
+
+async def _vertex_live_transcription_session(
+    monkeypatch: pytest.MonkeyPatch, binary_audio_mime_type: str
+) -> Mapping[str, object]:
+    model: Final = f"transcribe-live-test-{uuid.uuid4().hex}"
+    monkeypatch.setitem(
+        litellm.model_cost,
+        f"vertex_ai/{model}",
+        {
+            "litellm_provider": "vertex_ai",
+            "mode": "audio_transcription",
+            "input_cost_per_second": 0.25,
+            "output_cost_per_token": 1e-05,
+        },
+    )
+    client_frames: Final = (
+        json.dumps({"setup": {"model": f"projects/p/locations/us-central1/publishers/google/models/{model}"}}),
+        _vertex_live_audio_frame("audio/pcm;rate=16000", 32000),
+        _vertex_live_audio_frame(binary_audio_mime_type, 6000).encode(),
+    )
+    websocket: Final = _client_websocket(
+        AsyncMock(
+            side_effect=[
+                {"type": "websocket.receive", "text": client_frames[0]},
+                {"type": "websocket.receive", "text": client_frames[1]},
+                {"type": "websocket.receive", "bytes": client_frames[2]},
+                {"type": "websocket.disconnect"},
+            ]
+        )
+    )
+    upstream_ws: Final = RecordingUpstreamWebSocket()
+    queued: Final[list[Coroutine[object, object, None]]] = []  # mutable-ok: collects the enqueued logging work
+    dispatched: Final[list[Mapping[str, object]]] = []  # mutable-ok: collects what the dispatch receives
+
+    async def capture(**kwargs: object) -> None:
+        dispatched.append(kwargs)
+
+    with (
+        _patched_websocket_passthrough_environment(upstream_ws),
+        patch("litellm.proxy.pass_through_endpoints.pass_through_endpoints.GLOBAL_LOGGING_WORKER") as logging_worker,
+        patch(  # test-quality-ok: a module global read inside websocket_passthrough_request with no injection seam
+            "litellm.proxy.pass_through_endpoints.pass_through_endpoints.pass_through_endpoint_logging",
+            PassThroughEndpointLogging(log_dispatch=capture),
+        ),
+    ):
+        logging_worker.ensure_initialized_and_enqueue = MagicMock(
+            side_effect=lambda async_coroutine: queued.append(async_coroutine)
+        )
+        await websocket_passthrough_request(
+            websocket=websocket,
+            target="wss://aiplatform.googleapis.com/ws/google.cloud.aiplatform.v1.LlmBidiService/BidiGenerateContent",
+            custom_headers={"Authorization": "Bearer token"},
+            user_api_key_dict=UserAPIKeyAuth(),
+            forward_headers=False,
+            endpoint="/vertex_ai/live",
+            accept_websocket=False,
+        )
+        for work in queued:
+            await work
+
+    assert [call.args[0] for call in upstream_ws.send.await_args_list] == list(client_frames)
+    assert len(dispatched) == 1
+    return dispatched[0]
+
+
+def _persisted_spend_logs_metadata(dispatched: Mapping[str, object]) -> Mapping[str, object]:
+    from litellm.litellm_core_utils.litellm_logging import get_standard_logging_object_payload
+    from litellm.proxy.spend_tracking.spend_tracking_utils import get_logging_payload
+
+    logging_obj: Final = cast(LiteLLMLoggingObj, dispatched["logging_obj"])
+    record: Final = dispatched["standard_logging_response_object"]
+    start_time: Final = cast(datetime, dispatched["start_time"])
+    end_time: Final = cast(datetime, dispatched["end_time"])
+    standard: Final = get_standard_logging_object_payload(
+        kwargs=logging_obj.model_call_details,
+        init_response_obj=record,
+        start_time=start_time,
+        end_time=end_time,
+        logging_obj=logging_obj,
+        status="success",
+    )
+    assert standard is not None
+    row: Final = get_logging_payload(
+        kwargs={**logging_obj.model_call_details, "standard_logging_object": standard},
+        response_obj=record,
+        start_time=start_time,
+        end_time=end_time,
+    )
+    assert standard["metadata"]["spend_logs_metadata"] == json.loads(row["metadata"])["spend_logs_metadata"]
+    return json.loads(row["metadata"])["spend_logs_metadata"]
+
+
+@pytest.mark.asyncio
+async def test_websocket_passthrough_vertex_live_transcription_without_usage_bills_forwarded_pcm(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    from litellm.types.utils import TranscriptionResponse, TranscriptionUsageDurationObject
+
+    dispatched: Final = await _vertex_live_transcription_session(monkeypatch, "audio/pcm;rate=24000")
+
+    record: Final = dispatched["standard_logging_response_object"]
+    assert isinstance(record, TranscriptionResponse)
+    assert isinstance(record.usage, TranscriptionUsageDurationObject)
+    assert record.usage.seconds == 1.125
+    assert record.hidden_params["response_cost"] == 1.125 * 0.25
+    assert _persisted_spend_logs_metadata(dispatched) == {
+        "vertex_ai_live_transcription_usage_status": "forwarded_audio_duration",
+        "vertex_ai_live_transcription_forwarded_audio_seconds": 1.125,
+    }
+
+
+@pytest.mark.asyncio
+async def test_websocket_passthrough_vertex_live_transcription_with_unmeasurable_audio_is_marked_unavailable(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    dispatched: Final = await _vertex_live_transcription_session(monkeypatch, "audio/pcm")
+
+    assert dispatched["standard_logging_response_object"] == {"response": "WebSocket connection successful"}
+    assert _persisted_spend_logs_metadata(dispatched) == {
+        "vertex_ai_live_transcription_usage_status": "unavailable",
+        "vertex_ai_live_transcription_usage_unavailable_reason": "unmeasurable_audio",
+    }
+
+
 def _passthrough_kwargs_for_reservation(
     user_api_key_dict: UserAPIKeyAuth,
     parsed_body: dict | None = None,
