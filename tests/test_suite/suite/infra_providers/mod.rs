@@ -42,6 +42,7 @@ mod p5_spec_loader;
 mod reducto;
 mod rerank_services;
 mod soniox;
+mod nvidia_riva;
 mod spec;
 mod vendor_media_services;
 mod video_tasks;
