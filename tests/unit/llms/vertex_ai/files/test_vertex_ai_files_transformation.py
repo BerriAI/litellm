@@ -3510,25 +3510,24 @@ def test_a_responses_row_json_schema_union_gives_each_branch_the_keys_its_siblin
     ] == {"type": "object", "properties": {"tags": _OPTIONAL_TAGS_ALIGNED}}
 
 
+_UNMERGEABLE_PET: Final = MappingProxyType(
+    {
+        "anyOf": [
+            {"type": "object", "properties": {"bark": {"type": "boolean"}}},
+            {"type": "object", "properties": {"meow": {"type": "boolean"}}},
+        ]
+    }
+)
+
+
 @pytest.mark.parametrize(
-    ("field", "reason"),
+    "field",
     [
-        (
-            {
-                "anyOf": [
-                    {"type": "object", "properties": {"bark": {"type": "boolean"}}},
-                    {"type": "object", "properties": {"meow": {"type": "boolean"}}},
-                ]
-            },
-            r"only some of them set properties\.bark",
-        ),
-        ({"anyOf": [{}, {"type": "null"}]}, r"only some of them set type"),
-        ({"anyOf": [{"type": ["string", "null"]}, {"type": "integer"}]}, r"set type to different kinds"),
-        (
-            {"anyOf": [{"type": "array", "items": True}, {"type": "array", "items": {"type": "string"}}]},
-            r"set items to different kinds",
-        ),
-        ({"anyOf": [True, {"type": "string"}]}, r"some of them are objects and others are not"),
+        dict(_UNMERGEABLE_PET),
+        {"anyOf": [{}, {"type": "null"}]},
+        {"anyOf": [{"type": ["string", "null"]}, {"type": "integer"}]},
+        {"anyOf": [{"type": "array", "items": True}, {"type": "array", "items": {"type": "string"}}]},
+        {"anyOf": [True, {"type": "string"}]},
     ],
     ids=[
         "objects_with_different_properties",
@@ -3538,53 +3537,64 @@ def test_a_responses_row_json_schema_union_gives_each_branch_the_keys_its_siblin
         "boolean_branch_beside_schema_branch",
     ],
 )
-def test_a_json_schema_union_bigquery_cannot_merge_answers_400_even_with_drop_params(
-    config: VertexAIFilesConfig, field: Mapping[str, object], reason: str
+def test_a_json_schema_union_bigquery_cannot_merge_goes_as_is_even_with_drop_params(
+    config: VertexAIFilesConfig, field: Mapping[str, object]
 ) -> None:
-    from litellm.llms.vertex_ai.common_utils import VertexAIError
-
     schema: Final = {"type": "object", "properties": {"pet": field}}
-    with pytest.raises(VertexAIError, match=rf"line 1 .*properties\.pet\.anyOf.*{reason}") as exc_info:
-        _uploaded_rows(config, {**_GEMINI_DEPLOYMENT, "drop_params": True}, [_schema_entry(schema)])
-    assert exc_info.value.status_code == 400
+
+    assert _uploaded_json_schema(config, {**_GEMINI_DEPLOYMENT, "drop_params": True}, schema) == schema
 
 
-def test_a_json_schema_union_that_grows_past_the_inlining_budget_once_aligned_answers_400(
+def test_a_file_with_a_json_schema_union_bigquery_cannot_merge_still_uploads_every_row(
     config: VertexAIFilesConfig,
 ) -> None:
-    from litellm.llms.vertex_ai.common_utils import VertexAIError
+    unmergeable: Final = {"type": "object", "properties": {"pet": dict(_UNMERGEABLE_PET)}}
+    optional_tags: Final = {"type": "object", "properties": {"tags": dict(_OPTIONAL_TAGS)}}
+    entries: Final = (
+        dict(_chat_entry("gemini-2.5-flash", {})),
+        _schema_entry(unmergeable),
+        _schema_entry(optional_tags),
+    )
 
+    rows: Final = TypeAdapter(tuple[dict[str, object], ...]).validate_python(
+        _uploaded_rows(config, _GEMINI_DEPLOYMENT, entries)
+    )
+
+    assert [
+        TypeAdapter(dict[str, object]).validate_python(_request_of(row).get("generation_config", {})).get(
+            "response_json_schema"
+        )
+        for row in rows
+    ] == [None, unmergeable, {"type": "object", "properties": {"tags": _OPTIONAL_TAGS_ALIGNED}}]
+
+
+def test_a_json_schema_union_that_grows_past_the_inlining_budget_once_aligned_goes_as_is(
+    config: VertexAIFilesConfig,
+) -> None:
     lines: Final = {f"line_{index}": {"type": "string", "description": "x" * 100} for index in range(1000)}
     address: Final = {"type": "object", "properties": lines}
     schema: Final = {"type": "object", "properties": {"address": {"anyOf": [address, *[{"type": "null"}] * 300]}}}
 
-    with pytest.raises(VertexAIError, match=r"line 1 .*json_schema grows by more than") as exc_info:
-        _uploaded_rows(config, _GEMINI_DEPLOYMENT, [_schema_entry(schema)])
-    assert exc_info.value.status_code == 400
+    assert _uploaded_json_schema(config, _GEMINI_DEPLOYMENT, schema) == schema
 
 
 def test_a_json_schema_union_counts_escaped_json_bytes_against_the_growth_budget(
     config: VertexAIFilesConfig,
 ) -> None:
     from litellm.litellm_core_utils.prompt_templates.common_utils import DEFS_MAX_INLINED_BYTES
-    from litellm.llms.vertex_ai.common_utils import VertexAIError
 
     fields: Final = {f"{'я' * 100}{index}": {"type": "string"} for index in range(1000)}
     null_branches: Final = DEFS_MAX_INLINED_BYTES // len(json.dumps({"properties": fields})) + 1
     branches: Final = [{"type": "object", "properties": fields}, *[{"type": "null"}] * null_branches]
     schema: Final = {"type": "object", "properties": {"value": {"anyOf": branches}}}
 
-    with pytest.raises(VertexAIError, match=r"line 1 .*json_schema grows by more than") as exc_info:
-        _uploaded_rows(config, _GEMINI_DEPLOYMENT, [_schema_entry(schema)])
-    assert exc_info.value.status_code == 400
+    assert _uploaded_json_schema(config, _GEMINI_DEPLOYMENT, schema) == schema
 
 
-def test_a_small_json_schema_union_that_would_grow_past_the_budget_answers_400_without_building_it(
+def test_a_small_json_schema_union_that_would_grow_past_the_budget_goes_as_is_without_building_it(
     config: VertexAIFilesConfig,
 ) -> None:
     import tracemalloc
-
-    from litellm.llms.vertex_ai.common_utils import VertexAIError
 
     fields: Final = {f"field_{index}": {"type": "string"} for index in range(1500)}
     branches: Final = [{"type": "object", "properties": fields}, *[{"type": "null", "properties": {}}] * 1500]
@@ -3592,28 +3602,60 @@ def test_a_small_json_schema_union_that_would_grow_past_the_budget_answers_400_w
 
     tracemalloc.start()
     try:
-        with pytest.raises(VertexAIError, match=r"line 1 .*json_schema grows by more than") as exc_info:
-            _uploaded_rows(config, _GEMINI_DEPLOYMENT, [_schema_entry(schema)])
+        uploaded: Final = _uploaded_json_schema(config, _GEMINI_DEPLOYMENT, schema)
         _, peak_bytes = tracemalloc.get_traced_memory()
     finally:
         tracemalloc.stop()
 
-    assert exc_info.value.status_code == 400
+    assert uploaded == schema
     assert peak_bytes < 32 * 1024 * 1024
 
 
-def test_a_json_schema_nested_past_the_recursion_cap_answers_400(config: VertexAIFilesConfig) -> None:
+def test_a_json_schema_nested_past_the_recursion_cap_goes_as_is(config: VertexAIFilesConfig) -> None:
     from functools import reduce
 
     from litellm.constants import DEFAULT_MAX_RECURSE_DEPTH
-    from litellm.llms.vertex_ai.common_utils import VertexAIError
 
     nested: Final = reduce(
-        lambda inner, _: {"type": "array", "items": inner}, range(DEFAULT_MAX_RECURSE_DEPTH), {"type": "string"}
+        lambda inner, _: {"type": "array", "items": inner}, range(DEFAULT_MAX_RECURSE_DEPTH), dict(_OPTIONAL_TAGS)
     )
+    schema: Final = {"type": "object", "properties": {"grid": nested}}
 
-    with pytest.raises(VertexAIError, match=rf"line 1 .*json_schema nests deeper than {DEFAULT_MAX_RECURSE_DEPTH}"):
-        _uploaded_rows(config, _GEMINI_DEPLOYMENT, [_schema_entry({"type": "object", "properties": {"grid": nested}})])
+    assert _uploaded_json_schema(config, _GEMINI_DEPLOYMENT, schema) == schema
+
+
+def _many_fields_union(seed: int, field_count: int, null_branches: int) -> dict[str, object]:
+    fields: Final = {f"field_{seed}_{index}": {"type": "string"} for index in range(field_count)}
+    return {
+        "type": "object",
+        "properties": {"value": {"anyOf": [{"type": "object", "properties": fields}, *[{"type": "null"}] * null_branches]}},
+    }
+
+
+@pytest.mark.parametrize(
+    ("field_count", "null_branches"),
+    [(8000, 1), (200, 100)],
+    ids=["large_schema", "small_schema_that_grows_large_once_aligned"],
+)
+def test_aligned_json_schemas_a_worker_keeps_between_uploads_stay_small(
+    config: VertexAIFilesConfig, field_count: int, null_branches: int
+) -> None:
+    import gc
+    import tracemalloc
+
+    _uploaded_json_schema(config, _GEMINI_DEPLOYMENT, _many_fields_union(-1, field_count, null_branches))
+    gc.collect()
+    tracemalloc.start(16)
+    try:
+        for seed in range(8):
+            _uploaded_json_schema(config, _GEMINI_DEPLOYMENT, _many_fields_union(seed, field_count, null_branches))
+        gc.collect()
+        snapshot: Final = tracemalloc.take_snapshot()
+    finally:
+        tracemalloc.stop()
+
+    vertex_files_code: Final = tracemalloc.Filter(True, "*/litellm/llms/vertex_ai/files/*", all_frames=True)
+    assert sum(trace.size for trace in snapshot.filter_traces((vertex_files_code,)).traces) < 1024 * 1024
 
 
 @pytest.mark.parametrize("allowed", [("logprobs",), ("top_logprobs",), ("logprobs", "top_logprobs")])
