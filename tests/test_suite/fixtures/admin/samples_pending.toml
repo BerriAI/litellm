@@ -4,46 +4,6 @@
 # write operation needs a sample, not a row here (the ceiling in the test is the size of this
 # list at the time it was written). Each entry is `METHOD path` as the document spells it.
 #
-# What is left needs state or a collaborator the sample rig does not have; the reason is
-# written above each group.
-pending = [
-  # Agent registry: the service needs a snapshot handle, a team sealer and an embedder that Base does not build (production wiring: agents_admin_routes in crates/server/src/p9_wiring.rs); discover and kill-switch also call out.
-  "DELETE /admin/v1/agents/{id}",
-  "DELETE /admin/v1/agents/{id}/grants/{grant_id}",
-  "DELETE /admin/v1/agents/{id}/identity",
-  "POST /admin/v1/agents",
-  "POST /admin/v1/agents/{id}/grants",
-  "POST /admin/v1/agents/{id}/keys",
-  "POST /admin/v1/agents/{id}/kill-switch",
-  "POST /admin/v1/agents/{id}/make-public",
-  "POST /admin/v1/agents/discover",
-  "PUT /admin/v1/agents/{id}",
-  "PUT /admin/v1/agents/{id}/identity",
-  # Per-user MCP credentials and variables: they need a PG-backed user credential service with a KEK sealer, and server variables that no write route sets.
-  "DELETE /admin/v1/mcp-servers/{id}/user-credentials/{user_id}",
-  "DELETE /admin/v1/me/mcp-servers/{id}/credential",
-  "DELETE /admin/v1/me/mcp-servers/{id}/oauth-credential",
-  "DELETE /admin/v1/me/mcp-servers/{id}/variables",
-  "PUT /admin/v1/me/mcp-servers/{id}/credential",
-  "PUT /admin/v1/me/mcp-servers/{id}/variables",
-  # MCP OAuth relay: a public base URL, signing keys and a fake authorization server.
-  "POST /admin/v1/mcp-server-drafts/{id}/oauth/authorize",
-  "POST /admin/v1/mcp-server-drafts/{id}/oauth/register",
-  "POST /admin/v1/mcp-servers/{id}/oauth-client/register",
-  # Memories, skills and vector stores: the services need a vendor store, an embedder and a team sealer that the rig does not build (production wiring: `p9_wiring.rs`), and no management route creates their rows.
-  "DELETE /admin/v1/memories/{id}",
-  "DELETE /admin/v1/skills/{id}",
-  "DELETE /admin/v1/vector-stores/{id}",
-  "PUT /admin/v1/memories/{id}",
-  "PUT /admin/v1/skills/{id}/visibility",
-  # Per-user provider connections: a credential with per_user_oauth set by SQL, a team data key and the ops rig fake flows.
-  "DELETE /admin/v1/me/provider-connections/{credential_name}",
-  "POST /admin/v1/me/provider-connections/{credential_name}/poll",
-  "POST /admin/v1/me/provider-connections/{credential_name}/start",
-  # Needs a collaborator the sample rig lacks: an uncertain billing operation with its ledger accounts and a quiesced worker, a remote catalog or beta-header source, a deployment probe that succeeds (the rig probe always fails), or a verified single sign-on session (a local session is answered invalid_token).
-  "POST /admin/v1/billing-operations/{id}/resolve",
-  "POST /admin/v1/catalog-versions:refresh",
-  "POST /admin/v1/catalogs/anthropic-beta-headers/reload",
-  "POST /admin/v1/deployments/{id}/health-checks",
-  "POST /admin/v1/me/invitations/accept",
-]
+# Every write operation of the document has a sample; a new one that cannot get one yet is listed
+# here with the reason written above it.
+pending = []
