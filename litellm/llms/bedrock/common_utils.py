@@ -1358,6 +1358,10 @@ def bedrock_rejects_stop_sequences(model: str) -> bool:
     return _bedrock_runtime_chat_completions_default_family(model)
 
 
+def bedrock_converse_takes_reasoning_effort_block(model: str) -> bool:
+    return _bedrock_price_map_flag(model, "supports_bedrock_converse_reasoning_effort_block")
+
+
 def bedrock_runtime_chat_completions_serves_tools_with_reasoning(model: str) -> bool:
     """Whether AWS's native Chat Completions serves this model's function tools with any ``reasoning_effort``.
 

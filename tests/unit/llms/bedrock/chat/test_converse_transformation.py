@@ -1499,6 +1499,51 @@ def test_openai_gpt5_converse_never_forwards_thinking(model, local_model_cost_ma
 
 @pytest.mark.parametrize(
     "model",
+    ["global.amazon.ergo-1.0", "us.amazon.ergo-1.0", "bedrock/converse/global.amazon.ergo-1.0"],
+)
+@pytest.mark.parametrize("effort", ["low", "medium", "high", "xhigh", "max"])
+def test_amazon_ergo_converse_sends_reasoning_effort_block(model: str, effort: str, local_model_cost_map: None) -> None:
+    config: Final = AmazonConverseConfig()
+
+    assert "reasoning_effort" in config.get_supported_openai_params(model=model)
+
+    optional_params: Final = config.map_openai_params(
+        non_default_params={"reasoning_effort": effort},
+        optional_params={},
+        model=model,
+        drop_params=False,
+    )
+    _, additional_request_params, _, _ = config._prepare_request_params(optional_params, model)
+    assert additional_request_params == {"reasoning": {"effort": effort}}
+
+
+@pytest.mark.parametrize("effort", ["none", "minimal"])
+def test_amazon_ergo_converse_refuses_or_drops_effort_levels_its_row_disables(
+    effort: str, local_model_cost_map: None
+) -> None:
+    config: Final = AmazonConverseConfig()
+    model: Final = "global.amazon.ergo-1.0"
+
+    with pytest.raises(litellm.utils.UnsupportedParamsError, match=effort):
+        config.map_openai_params(
+            non_default_params={"reasoning_effort": effort},
+            optional_params={},
+            model=model,
+            drop_params=False,
+        )
+
+    optional_params: Final = config.map_openai_params(
+        non_default_params={"reasoning_effort": effort},
+        optional_params={},
+        model=model,
+        drop_params=True,
+    )
+    _, additional_request_params, _, _ = config._prepare_request_params(optional_params, model)
+    assert additional_request_params == {}
+
+
+@pytest.mark.parametrize(
+    "model",
     [
         "bedrock/converse/us.anthropic.claude-opus-4-5-20251101-v1:0",
         "bedrock/converse/us.anthropic.claude-opus-4-6-v1",
