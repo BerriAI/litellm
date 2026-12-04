@@ -22922,6 +22922,7 @@
         },
         "mode": "embedding",
         "output_cost_per_token": 0.0,
+        "output_cost_per_token_priority": 0.0,
         "output_dbu_cost_per_token": 0.0,
         "output_vector_size": 1024,
         "source": "https://www.databricks.com/product/pricing/foundation-model-serving"
@@ -24519,6 +24520,7 @@
         },
         "mode": "embedding",
         "output_cost_per_token": 0.0,
+        "output_cost_per_token_priority": 0.0,
         "output_dbu_cost_per_token": 0.0,
         "output_vector_size": 1024,
         "source": "https://www.databricks.com/product/pricing/foundation-model-serving"
@@ -24756,6 +24758,7 @@
         },
         "mode": "embedding",
         "output_cost_per_token": 0.0,
+        "output_cost_per_token_priority": 0.0,
         "output_dbu_cost_per_token": 0.0,
         "output_vector_size": 1024,
         "source": "https://www.databricks.com/product/pricing/foundation-model-serving"
@@ -24774,6 +24777,7 @@
         },
         "mode": "evaluation",
         "output_cost_per_token": 0.0,
+        "output_cost_per_token_priority": 0.0,
         "output_dbu_cost_per_token": 0.0,
         "source": "https://docs.databricks.com/aws/en/machine-learning/foundation-model-apis/supported-models"
     },
