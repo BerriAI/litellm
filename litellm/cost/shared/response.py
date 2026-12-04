@@ -381,8 +381,7 @@ def completion_cost(
                         _usage = ResponseAPILoggingUtils.transform_response_api_usage_to_chat_usage(_usage).model_dump()
                     elif isinstance(_usage, (TranscriptionUsageDurationObject, TranscriptionUsageTokensObject)):
                         tr_usage = TranscriptionUsageObjectTransformation.transform_transcription_usage_object(_usage)
-                        if tr_usage is not None:
-                            _usage = tr_usage.model_dump()
+                        _usage = tr_usage.model_dump() if tr_usage is not None else _usage.model_dump()
                     elif InteractionsUsageObjectTransformation.is_interactions_usage_object(_usage):
                         _usage = InteractionsUsageObjectTransformation.transform_interactions_usage_object(
                             _usage
