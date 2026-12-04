@@ -67,7 +67,12 @@ from litellm.constants import (
     MICROSOFT_USER_ID_ATTRIBUTE,
     MICROSOFT_USER_LAST_NAME_ATTRIBUTE,
 )
-from litellm.litellm_core_utils.core_helpers import as_str_mapping, decoded_json_object, require_attributes
+from litellm.litellm_core_utils.core_helpers import (
+    as_str_mapping,
+    attribute_or_none,
+    decoded_json_object,
+    require_attributes,
+)
 from litellm.litellm_core_utils.dot_notation_indexing import get_nested_value
 from litellm.llms.custom_httpx.http_handler import (
     AsyncHTTPHandler,
@@ -4235,7 +4240,10 @@ class SSOAuthenticationHandler:
         if custom_sso_handler is None:
             _require_sso_user_id(user_id)
 
-        connected_provider_id: Final = result.get("id") if isinstance(result, Mapping) else getattr(result, "id", None)
+        connected_result: Final = as_str_mapping(result)
+        connected_provider_id: Final = (
+            connected_result.get("id") if connected_result is not None else attribute_or_none(result, "id")
+        )
         user_info = await get_user_info_from_db(
             result=result,
             prisma_client=prisma_client,

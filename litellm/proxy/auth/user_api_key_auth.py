@@ -9,7 +9,6 @@ Returns a UserAPIKeyAuth object if the API key is valid
 
 import asyncio
 import base64
-import math
 import re
 import secrets
 from collections.abc import Awaitable, Callable, Container, Mapping, Sequence
@@ -49,7 +48,7 @@ from litellm.litellm_core_utils.routing_common_utils import resolve_model_group_
 from litellm.models.access_group import LiteLLM_AccessGroupTable
 from litellm.models.end_user import LiteLLM_EndUserTable
 from litellm.models.organization import LiteLLM_OrganizationTable
-from litellm.models.team import LiteLLM_TeamRebuiltFromToken
+from litellm.models.team import LiteLLM_TeamRebuiltFromToken, LiteLLM_TeamTableCachedObj
 from litellm.proxy._types import *
 from litellm.proxy.agent_endpoints.auth.agent_caller import agent_caller_from_headers
 from litellm.proxy.auth import core
@@ -722,8 +721,6 @@ class _UserModelBudgetLimiter(Protocol):
         user_model_max_budget: Mapping[str, object],
         model: str,
         team_id: str | None = None,
-        *,
-        strict: bool = False,
     ) -> bool: ...
 
 
@@ -734,8 +731,6 @@ class _TeamModelBudgetLimiter(Protocol):
         team_model_max_budget: Mapping[str, object],
         key_model_max_budget: Mapping[str, object] | None,
         model: str,
-        *,
-        strict: bool = False,
     ) -> bool: ...
 
 
@@ -746,8 +741,6 @@ class _EndUserModelBudgetLimiter(Protocol):
         end_user_model_max_budget: Mapping[str, object],
         model: str,
         team_id: str | None = None,
-        *,
-        strict: bool = False,
     ) -> bool: ...
 
 
@@ -755,13 +748,7 @@ class _EveryModelBudgetLimiter(Protocol):
     async def is_key_within_model_budget(self, user_api_key_dict: UserAPIKeyAuth, model: str) -> bool: ...
 
     async def is_user_within_model_budget(
-        self,
-        user_id: str,
-        user_model_max_budget: Mapping[str, object],
-        model: str,
-        team_id: str | None = None,
-        *,
-        strict: bool = False,
+        self, user_id: str, user_model_max_budget: Mapping[str, object], model: str, team_id: str | None = None
     ) -> bool: ...
 
     async def is_end_user_within_model_budget(
@@ -770,8 +757,6 @@ class _EveryModelBudgetLimiter(Protocol):
         end_user_model_max_budget: Mapping[str, object],
         model: str,
         team_id: str | None = None,
-        *,
-        strict: bool = False,
     ) -> bool: ...
 
     async def is_team_within_model_budget(
@@ -780,8 +765,6 @@ class _EveryModelBudgetLimiter(Protocol):
         team_model_max_budget: Mapping[str, object],
         key_model_max_budget: Mapping[str, object] | None,
         model: str,
-        *,
-        strict: bool = False,
     ) -> bool: ...
 
     async def is_team_member_within_model_budget(
@@ -790,8 +773,6 @@ class _EveryModelBudgetLimiter(Protocol):
         team_id: str,
         team_member_model_max_budget: Mapping[str, object],
         model: str,
-        *,
-        strict: bool = False,
     ) -> bool: ...
 
 
@@ -857,8 +838,6 @@ async def check_user_model_budget(
     valid_token: UserAPIKeyAuth,
     model_max_budget_limiter: _UserModelBudgetLimiter,
     models: Sequence[str],
-    *,
-    strict: bool = False,
 ) -> None:
     """Enforce the internal user's own `model_max_budget` across the request's models.
 
@@ -873,7 +852,6 @@ async def check_user_model_budget(
         team_id=valid_token.team_id,
         model_max_budget_limiter=model_max_budget_limiter,
         models=models,
-        strict=strict,
     )
 
 
@@ -884,7 +862,6 @@ async def enforce_user_model_budget(
     team_id: str | None,
     model_max_budget_limiter: _UserModelBudgetLimiter,
     models: Sequence[str],
-    strict: bool = False,
 ) -> None:
     if not isinstance(user_model_max_budget, Mapping) or not user_model_max_budget:
         return
@@ -894,7 +871,6 @@ async def enforce_user_model_budget(
             user_model_max_budget=user_model_max_budget,
             model=model_name,
             team_id=team_id,
-            strict=strict,
         )
 
 
@@ -902,8 +878,6 @@ async def _check_team_model_budget(
     valid_token: UserAPIKeyAuth,
     model_max_budget_limiter: _TeamModelBudgetLimiter,
     models: list[str],
-    *,
-    strict: bool = False,
 ) -> None:
     """Enforce the team's `model_max_budget` for every requested model the key does not override."""
     team_model_max_budget: Final = valid_token.team_model_max_budget
@@ -916,7 +890,6 @@ async def _check_team_model_budget(
             team_model_max_budget=team_model_max_budget,
             key_model_max_budget=key_model_max_budget,
             model=model_name,
-            strict=strict,
         )
 
 
@@ -951,8 +924,6 @@ async def _check_end_user_model_budget(
     model_max_budget_limiter: _EndUserModelBudgetLimiter,
     models: Sequence[str],
     team_id: str | None,
-    *,
-    strict: bool = False,
 ) -> None:
     if not end_user_id or not end_user_model_max_budget:
         return
@@ -962,7 +933,6 @@ async def _check_end_user_model_budget(
             end_user_model_max_budget=end_user_model_max_budget,
             model=model_name,
             team_id=team_id,
-            strict=strict,
         )
 
 
@@ -971,7 +941,6 @@ async def _is_within_every_model_budget(
     model_max_budget_limiter: _EveryModelBudgetLimiter,
     model: str,
 ) -> bool:
-    strict: Final = valid_token.requires_fresh_policy
     budget_fields: Final = _token_model_budget_fields(valid_token)
     key_model_max_budget: Final = budget_fields.model_max_budget
     user_model_max_budget: Final = valid_token.user_model_max_budget
@@ -990,7 +959,6 @@ async def _is_within_every_model_budget(
                 user_model_max_budget=user_model_max_budget,
                 model=model,
                 team_id=valid_token.team_id,
-                strict=strict,
             )
         if (
             valid_token.end_user_id is not None
@@ -1002,7 +970,6 @@ async def _is_within_every_model_budget(
                 end_user_model_max_budget=end_user_model_max_budget,
                 model=model,
                 team_id=valid_token.team_id,
-                strict=strict,
             )
         if valid_token.team_id is not None and isinstance(team_model_max_budget, Mapping) and team_model_max_budget:
             await model_max_budget_limiter.is_team_within_model_budget(
@@ -1010,7 +977,6 @@ async def _is_within_every_model_budget(
                 team_model_max_budget=team_model_max_budget,
                 key_model_max_budget=key_model_max_budget,
                 model=model,
-                strict=strict,
             )
         if (
             valid_token.user_id is not None
@@ -1023,7 +989,6 @@ async def _is_within_every_model_budget(
                 team_id=valid_token.team_id,
                 team_member_model_max_budget=team_member_model_max_budget,
                 model=model,
-                strict=strict,
             )
     except litellm.BudgetExceededError:
         return False
@@ -1140,8 +1105,6 @@ async def _check_team_member_model_budget_with_fallback(
     prisma_client: PrismaClient | None = None,
     user_api_key_cache: UserApiKeyCache | None = None,
     proxy_logging_obj: ProxyLogging | None = None,
-    *,
-    strict: bool = False,
 ) -> None:
     team_member_model_max_budget: Final = valid_token.team_member_model_max_budget
     if (
@@ -1173,7 +1136,6 @@ async def _check_team_member_model_budget_with_fallback(
             prisma_client=prisma_client,
             user_api_key_cache=user_api_key_cache,
             proxy_logging_obj=proxy_logging_obj,
-            strict=strict,
         )
 
 
@@ -1195,8 +1157,6 @@ async def _check_team_member_model_budget_for_model(
     prisma_client: PrismaClient | None = None,
     user_api_key_cache: UserApiKeyCache | None = None,
     proxy_logging_obj: ProxyLogging | None = None,
-    *,
-    strict: bool = False,
 ) -> None:
     try:
         await model_max_budget_limiter.is_team_member_within_model_budget(
@@ -1204,12 +1164,14 @@ async def _check_team_member_model_budget_for_model(
             team_id=team_id,
             team_member_model_max_budget=team_member_model_max_budget,
             model=model_name,
-            strict=strict,
         )
     except litellm.BudgetExceededError:
-        if valid_token.is_delegated or llm_router is None:
-            raise
-        if request_data.get("model") != model_name or fallbacks_disabled(request_data):
+        if (
+            valid_token.is_delegated
+            or request_data.get("model") != model_name
+            or llm_router is None
+            or fallbacks_disabled(request_data)
+        ):
             raise
         fallback_succeeded: Final = await _try_team_member_model_budget_fallback(
             user_id=user_id,
@@ -1325,7 +1287,6 @@ async def _try_team_member_model_budget_fallback(
             prisma_client=resolved_prisma_client,
             user_api_key_cache=resolved_user_api_key_cache,
             proxy_logging_obj=resolved_proxy_logging_obj,
-            check_db_only=valid_token.requires_fresh_policy,
         )
     except Exception:  # noqa: BLE001  # membership lookup failures must not authorize a fallback
         return False
@@ -1388,7 +1349,6 @@ async def _try_team_member_model_budget_fallback(
                 proxy_logging_obj=resolved_proxy_logging_obj,
                 team_membership=team_membership,
                 team_membership_loaded=True,
-                check_db_only=valid_token.requires_fresh_policy,
             )
             valid_token.matched_model_access_groups = list(matched_groups)  # rebind-ok: spend uses the candidate groups
             if matched_groups:
@@ -1396,7 +1356,6 @@ async def _try_team_member_model_budget_fallback(
                     matched_model_access_groups=list(matched_groups),
                     prisma_client=resolved_prisma_client,
                     user_api_key_cache=resolved_user_api_key_cache,
-                    check_db_only=valid_token.requires_fresh_policy,
                 )
         except Exception:  # noqa: BLE001  # A candidate check failure must not escape the fail-closed walk.
             verbose_proxy_logger.warning(
@@ -1756,16 +1715,6 @@ def update_valid_token_with_end_user_params(valid_token: UserAPIKeyAuth, end_use
 _global_spend_coordinator: Final = EventDrivenCacheCoordinator(log_prefix="[GLOBAL SPEND]")
 
 
-async def _read_global_proxy_spend(prisma_client: PrismaClient, *, use_writer: bool = False) -> float | None:
-    proxy_budget_row: Final = await bounded_db_lookup(
-        UserRepository(prisma_client, use_writer=use_writer).table.find_unique(
-            where={"user_id": LITELLM_PROXY_BUDGET_NAME}
-        ),
-        name="proxy_budget",
-    )
-    return float(proxy_budget_row.spend) if proxy_budget_row is not None else None
-
-
 async def fetch_global_spend_with_event_coordination(
     cache_key: AuthObject,
     user_api_key_cache: UserApiKeyCache,
@@ -1778,10 +1727,18 @@ async def fetch_global_spend_with_event_coordination(
     Reads the proxy budget aggregate user row, which accrues proxy-wide spend
     per request and is zeroed by ResetBudgetJob every ``litellm.budget_duration``.
     """
+
+    async def _load_global_spend() -> float | None:
+        proxy_budget_row: Final = await bounded_db_lookup(
+            UserRepository(prisma_client).table.find_unique(where={"user_id": LITELLM_PROXY_BUDGET_NAME}),
+            name="proxy_budget",
+        )
+        return float(proxy_budget_row.spend) if proxy_budget_row is not None else None
+
     return await _global_spend_coordinator.get_or_load(
         cache_key=cache_key,
         cache=user_api_key_cache,
-        load_fn=partial(_read_global_proxy_spend, prisma_client),
+        load_fn=_load_global_spend,
     )
 
 
@@ -1794,18 +1751,7 @@ async def get_global_proxy_spend(
     prisma_client: PrismaClient | None,
     token: str,
     proxy_logging_obj: ProxyLogging,
-    *,
-    strict: bool = False,
 ) -> float | None:
-    if strict:
-        if litellm.max_budget <= 0:
-            return None
-        primary_spend: Final = (
-            await _read_global_proxy_spend(prisma_client, use_writer=True) if prisma_client is not None else None
-        )
-        if primary_spend is None or not math.isfinite(primary_spend):
-            raise HTTPException(status_code=503, detail="Global proxy spend is unavailable")
-        return primary_spend
     global_proxy_spend = None
     if litellm.max_budget > 0 and prisma_client is not None:  # user set proxy max budget
         # Use event-driven coordination to prevent cache stampede
@@ -2003,7 +1949,7 @@ def _ensure_parent_otel_span_on_request_state(request: Request) -> None:
 
 async def read_request_body_deferring_parse_failure(
     request: Request,
-) -> tuple[dict, ProxyException | None]:
+) -> tuple[dict[str, object], ProxyException | None]:
     """Parse the body, returning a parse failure instead of raising it.
 
     A body that fails to parse is still a request from a known caller, so auth
@@ -2627,7 +2573,7 @@ async def _impersonate_or_raise(
             )
 
 
-async def _safe_fetch(label: str, awaitable: Awaitable[_FetchedT], *, strict: bool = False) -> _FetchedT | None:
+async def _safe_fetch(label: str, awaitable: Awaitable[_FetchedT]) -> _FetchedT | None:
     """Run an awaitable and return its result. Re-raises authentication /
     authorization failures (HTTPException, ProxyException,
     BudgetExceededError) so they propagate to the caller.
@@ -2647,8 +2593,6 @@ async def _safe_fetch(label: str, awaitable: Awaitable[_FetchedT], *, strict: bo
         )
         raise
     except Exception as e:
-        if strict:
-            raise
         verbose_proxy_logger.debug(
             "centralized auth: %s fetch swallowed (%s: %s)",
             label,
@@ -2721,8 +2665,6 @@ async def _inherit_org_identity(
     user_api_key_cache: UserApiKeyCache,
     parent_otel_span: Span | None,
     proxy_logging_obj: ProxyLogging | None,
-    *,
-    strict: bool = False,
 ) -> LiteLLM_OrganizationTable | None:
     if user_api_key_auth_obj.org_id is None and team_object is not None and team_object.organization_id is not None:
         user_api_key_auth_obj.org_id = team_object.organization_id
@@ -2738,20 +2680,24 @@ async def _inherit_org_identity(
     )
     if user_api_key_auth_obj.org_id is None:
         return None
-    if strict and prisma_client is None:
-        raise HTTPException(status_code=503, detail="Organization policy is unavailable")
-    if (already_populated and not strict) or prisma_client is None:
+    if already_populated or prisma_client is None:
         return None
-    org_object: Final = await get_org_object_for_request(
+    org_object = await get_org_object_for_request(  # rebind-ok: delegated organization policy is hydrated below
         org_id=user_api_key_auth_obj.org_id,
         prisma_client=prisma_client,
         user_api_key_cache=user_api_key_cache,
         parent_otel_span=parent_otel_span,
         proxy_logging_obj=proxy_logging_obj,
-        check_db_only=strict,
     )
     if org_object is None:
+        if user_api_key_auth_obj.is_delegated:
+            raise HTTPException(status_code=503, detail="Organization policy is unavailable")
         return None
+    if user_api_key_auth_obj.is_delegated and org_object.object_permission_id is not None:
+        permission: Final = await _load_principal_object_permission(
+            org_object.object_permission_id, prisma_client, user_api_key_cache
+        )
+        org_object = org_object.model_copy(update={"object_permission": permission})
     user_api_key_auth_obj.organization_alias = org_object.organization_alias
     user_api_key_auth_obj.organization_metadata = org_object.metadata
     budget: Final = org_object.litellm_budget_table
@@ -2777,7 +2723,6 @@ async def _load_team_member_default_model_budget(
     skip_budget_checks: bool,
     proxy_logging_obj: ProxyLogging | None,
     *,
-    strict: bool = False,
     team_membership: LiteLLM_TeamMembership | None = None,
     team_membership_loaded: bool = False,
 ) -> None:
@@ -2809,7 +2754,6 @@ async def _load_team_member_default_model_budget(
                 prisma_client=prisma_client,
                 user_api_key_cache=user_api_key_cache,
                 proxy_logging_obj=proxy_logging_obj,
-                check_db_only=strict,
             )
         )
         member_budget_row: Final = membership.litellm_budget_table if membership is not None else None
@@ -2834,10 +2778,9 @@ async def _load_team_member_default_model_budget(
             prisma_client=prisma_client,
             user_api_key_cache=user_api_key_cache,
             raise_on_lookup_error=True,
-            check_db_only=strict,
         )
     except Exception:
-        if strict or not skip_budget_checks:
+        if not skip_budget_checks:
             raise
         verbose_proxy_logger.warning("Skipping team-member model budget lookup after a lookup error", exc_info=True)
         return
@@ -2897,11 +2840,8 @@ async def run_centralized_common_checks(
         user_custom_auth,
     )
 
-    strict: Final = user_api_key_auth_obj.requires_fresh_policy
     delegated: Final = user_api_key_auth_obj.is_delegated
-    enforce_checks: Final = force_virtual_key_checks or strict or delegated
-    if strict and user_api_key_auth_obj.team_id == UI_TEAM_ID:
-        raise HTTPException(status_code=403, detail="Strict policy requires a persisted team")
+    enforce_checks: Final = force_virtual_key_checks or delegated
 
     if not sub_call and getattr(request.state, "deferred_model_body_check", False) is True:
         body_model: Final = request_data.get("model")
@@ -2961,18 +2901,14 @@ async def run_centralized_common_checks(
     end_user_id = user_api_key_auth_obj.end_user_id
     if end_user_id is None:
         raw_end_user_id: Final = get_end_user_id_from_request_body(request_data, safe_get_request_headers(request))
-        end_user_id = (
-            raw_end_user_id
-            if strict
-            else await resolve_and_validate_end_user_id(
-                raw_end_user_id=raw_end_user_id,
-                prisma_client=prisma_client,
-                user_api_key_cache=user_api_key_cache,
-                parent_otel_span=parent_otel_span,
-                proxy_logging_obj=proxy_logging_obj,
-                route=route,
-                key_end_user_budget_id=key_end_user_budget_id,
-            )
+        end_user_id = await resolve_and_validate_end_user_id(
+            raw_end_user_id=raw_end_user_id,
+            prisma_client=prisma_client,
+            user_api_key_cache=user_api_key_cache,
+            parent_otel_span=parent_otel_span,
+            proxy_logging_obj=proxy_logging_obj,
+            route=route,
+            key_end_user_budget_id=key_end_user_budget_id,
         )
         if end_user_id is not None and key_end_user_budget_id is not None:
             user_api_key_auth_obj.end_user_id = end_user_id
@@ -2990,9 +2926,7 @@ async def run_centralized_common_checks(
                     proxy_logging_obj=proxy_logging_obj,
                     for_auth=True,
                     auth_user_id=user_api_key_auth_obj.user_id,
-                    check_db_only=strict,
                 ),
-                strict=strict,
             )
         )
     else:
@@ -3009,9 +2943,7 @@ async def run_centralized_common_checks(
                     user_id_upsert=False,
                     parent_otel_span=parent_otel_span,
                     proxy_logging_obj=proxy_logging_obj,
-                    check_db_only=True if strict else None,
                 ),
-                strict=strict,
             )
         )
     else:
@@ -3026,9 +2958,7 @@ async def run_centralized_common_checks(
                     prisma_client=prisma_client,
                     user_api_key_cache=user_api_key_cache,
                     proxy_logging_obj=proxy_logging_obj,
-                    check_db_only=strict,
                 ),
-                strict=strict,
             )
         )
     else:
@@ -3047,9 +2977,7 @@ async def run_centralized_common_checks(
                     route=route,
                     token_end_user_max_budget=user_api_key_auth_obj.end_user_max_budget,
                     key_end_user_budget_id=key_end_user_budget_id,
-                    check_db_only=strict,
                 ),
-                strict=strict,
             )
         )
     else:
@@ -3061,9 +2989,8 @@ async def run_centralized_common_checks(
         prisma_client=prisma_client,
         token=user_api_key_auth_obj.token or "",
         proxy_logging_obj=proxy_logging_obj,
-        strict=strict,
     )
-    fetch_coros.append(global_spend_read if strict else _safe_fetch("global_spend", global_spend_read))
+    fetch_coros.append(_safe_fetch("global_spend", global_spend_read))
 
     # Per-fetch error isolation. ``_safe_fetch`` lets HTTPException,
     # ProxyException, and BudgetExceededError escape (everything else is
@@ -3080,14 +3007,6 @@ async def run_centralized_common_checks(
         end_user_result,
         global_spend_result,
     ) = await asyncio.gather(*fetch_coros, return_exceptions=True)
-
-    if strict:
-        _require_policy_row(user_api_key_auth_obj.team_id, team_result)
-        _require_policy_row(user_api_key_auth_obj.user_id, user_result)
-        _require_policy_row(user_api_key_auth_obj.project_id, project_result)
-        _require_policy_row(end_user_id, end_user_result)
-        if isinstance(global_spend_result, BaseException):
-            raise global_spend_result
 
     # ProxyException / BudgetExceededError are authorization failures —
     # propagate so the wrapper renders them. HTTPException is fallback
@@ -3109,29 +3028,29 @@ async def run_centralized_common_checks(
     # propagated; non-listed exceptions were already swallowed to None).
     team_object: LiteLLM_TeamTableCachedObj | None
     if isinstance(team_result, BaseException):
-        if strict:
-            raise team_result
         # Token-derived fallback only valid when a team_id is set;
         # _team_obj_from_token asserts that precondition.
         if user_api_key_auth_obj.team_id is None:
             team_object = None
-        elif _token_can_vouch_for_team(user_api_key_auth_obj, team_result):
+        elif not delegated and _token_can_vouch_for_team(user_api_key_auth_obj, team_result):
             team_object = _team_obj_from_token(user_api_key_auth_obj)
         else:
             raise team_result
     else:
         team_object = (
-            _team_obj_from_token(user_api_key_auth_obj) if user_api_key_auth_obj.team_id == UI_TEAM_ID else team_result
+            _team_obj_from_token(user_api_key_auth_obj)
+            if user_api_key_auth_obj.team_id == UI_TEAM_ID
+            else cast(
+                LiteLLM_TeamTableCachedObj | None, team_result
+            )  # cast-ok: gather results preserve positional types
         )
 
     user_object: LiteLLM_UserTable | None = user_result if isinstance(user_result, LiteLLM_UserTable) else None
     delegated_model_path: Final = (
-        delegated
-        and (route if route.startswith("/v1/") else f"/v1{route}") in _DELEGATED_MODEL_PATHS
+        delegated and (route if route.startswith("/v1/") else f"/v1{route}") in _DELEGATED_MODEL_PATHS
     )
     delegated_membership_loaded: Final = (
-        delegated and team_object is not None
-        and user_api_key_auth_obj.user_id is not None
+        delegated and team_object is not None and user_api_key_auth_obj.user_id is not None
     )
     delegated_membership: Final = (
         await get_team_membership(
@@ -3140,39 +3059,39 @@ async def run_centralized_common_checks(
             prisma_client=prisma_client,
             user_api_key_cache=user_api_key_cache,
             proxy_logging_obj=proxy_logging_obj,
-            check_db_only=strict,
         )
         if delegated_membership_loaded and team_object is not None and user_api_key_auth_obj.user_id is not None
         else None
     )
     access_groups: tuple[LiteLLM_AccessGroupTable, ...] = ()
-    if strict or delegated:
+    if delegated:
+        if (user_api_key_auth_obj.user_id is not None and user_object is None) or (
+            user_api_key_auth_obj.team_id is not None and team_object is None
+        ):
+            raise HTTPException(status_code=503, detail="Principal policy is unavailable")
         user_object, access_groups = await _load_principal_permissions(
-            user_api_key_auth_obj, team_object, user_object, prisma_client, user_api_key_cache, strict=strict
+            user_api_key_auth_obj, team_object, user_object, prisma_client, user_api_key_cache
         )
     if delegated and team_object is not None:
-        try:
-            grants: Final = team_grants(
-                team_object, delegated_membership, user_api_key_auth_obj.user_id, strict=strict
-            )
-        except ValueError as exc:
-            raise HTTPException(status_code=503, detail="Invalid delegated team policy") from exc
+        grants: Final = team_grants(team_object, delegated_membership, user_api_key_auth_obj.user_id)
         metadata: Final = grants.get("team_metadata")
         if delegated_model_path and metadata and metadata.get("model_config"):
             raise HTTPException(
                 status_code=503, detail="Team credential overrides are not supported for delegated models"
             )
         if team_object.object_permission_id is not None:
-            team_permission: Final = await get_object_permission(
-                team_object.object_permission_id, prisma_client, user_api_key_cache, check_db_only=strict
+            team_permission: Final = await _load_principal_object_permission(
+                team_object.object_permission_id, prisma_client, user_api_key_cache
             )
             team_object = team_object.model_copy(update={"object_permission": team_permission})
         user_api_key_auth_obj.apply_delegated_team_grants(grants, object_permission=team_object.object_permission)
     if user_object is not None:
         if user_api_key_auth_obj.is_delegated:
             user_api_key_auth_obj.apply_delegated_user_rate_limits(user_object.rpm_limit, user_object.tpm_limit)
-        if strict or delegated:
-            user_api_key_auth_obj.apply_user_model_max_budget(user_object.model_max_budget)
+        if delegated:
+            user_api_key_auth_obj.apply_user_model_max_budget(
+                as_str_mapping(attribute_or_none(user_object, "model_max_budget"))
+            )
         user_api_key_auth_obj.apply_user_semantic_cache_params(
             semantic_cache_params(attribute_or_none(user_object, "metadata"))
         )
@@ -3194,7 +3113,6 @@ async def run_centralized_common_checks(
         user_api_key_cache=user_api_key_cache,
         parent_otel_span=parent_otel_span,
         proxy_logging_obj=proxy_logging_obj,
-        strict=strict,
     )
     delegated_permissions: Final = (
         DelegatedModelPermissions(user_object, team_object, org_object, delegated_membership, access_groups)
@@ -3208,7 +3126,11 @@ async def run_centralized_common_checks(
         bind_connected_deployment_ceiling(request, request_data, user_api_key_auth_obj)
     if delegated_model_path and org_object is not None and RouteChecks.runs_inference_checks(route):
         org_budget: Final = org_object.litellm_budget_table
-        if org_budget is not None and org_budget.model_max_budget and not RouteChecks.is_unbilled_route(route):
+        if (
+            org_budget is not None
+            and as_str_mapping(attribute_or_none(org_budget, "model_max_budget"))
+            and not RouteChecks.is_unbilled_route(route)
+        ):
             raise HTTPException(
                 status_code=503, detail="Organization per-model budgets are not supported for delegated models"
             )
@@ -3249,7 +3171,7 @@ async def run_centralized_common_checks(
         user_api_key_auth_obj.project_alias = project_object.project_alias
 
     has_end_user_budget_context: Final = (
-        strict or key_end_user_budget_id is not None or user_api_key_auth_obj.jwt_claims is not None
+        key_end_user_budget_id is not None or user_api_key_auth_obj.jwt_claims is not None
     )
     if end_user_id and has_end_user_budget_context and prisma_client is not None:
         await _apply_key_end_user_default_budget_to_token(
@@ -3295,7 +3217,6 @@ async def run_centralized_common_checks(
         user_api_key_cache=user_api_key_cache,
         skip_budget_checks=skip_budget_checks or route_skips_budget_checks(route=route),
         proxy_logging_obj=proxy_logging_obj,
-        strict=strict,
         team_membership=delegated_membership,
         team_membership_loaded=delegated_membership_loaded,
     )
@@ -3336,7 +3257,6 @@ async def run_centralized_common_checks(
             skip_budget_checks=skip_budget_checks,
             project_object=project_object,
             org_object=org_object,
-            strict_policy=strict,
             team_membership=delegated_membership,
             team_membership_loaded=delegated_membership_loaded,
             delegated_model_permissions=delegated_permissions,
@@ -3351,13 +3271,12 @@ async def run_centralized_common_checks(
                     team_id=user_api_key_auth_obj.team_id,
                 )
             )
-            if strict or delegated:
-                await check_user_model_budget(user_api_key_auth_obj, model_max_budget_limiter, models, strict=strict)
+            if delegated:
+                await check_user_model_budget(user_api_key_auth_obj, model_max_budget_limiter, models)
             await _check_team_model_budget(
                 valid_token=user_api_key_auth_obj,
                 model_max_budget_limiter=model_max_budget_limiter,
                 models=models,
-                strict=strict,
             )
             typed_project_object: Final[LiteLLM_ProjectTableCachedObj | None] = (
                 project_object if isinstance(project_object, LiteLLM_ProjectTableCachedObj) else None
@@ -3380,14 +3299,12 @@ async def run_centralized_common_checks(
                     prisma_client=prisma_client,
                     user_api_key_cache=user_api_key_cache,
                     proxy_logging_obj=proxy_logging_obj,
-                    strict=strict,
                 )
                 await _check_end_user_model_budget(
                     end_user_id=end_user_id,
                     end_user_model_max_budget=user_api_key_auth_obj.end_user_model_max_budget,
                     model_max_budget_limiter=model_max_budget_limiter,
                     team_id=user_api_key_auth_obj.team_id,
-                    strict=strict,
                     models=get_model_names_for_budget_checks(
                         model=get_model_from_request_context(
                             request_data=request_data,
@@ -3434,7 +3351,7 @@ async def run_centralized_common_checks(
             user_api_key_cache=user_api_key_cache,
             proxy_logging_obj=proxy_logging_obj,
             skip_budget_checks=skip_budget_checks or sub_call,
-            general_settings=general_settings,
+            general_settings=as_str_mapping(general_settings) or {},
             team_membership=delegated_membership,
             team_membership_loaded=delegated_membership_loaded,
         )
@@ -3446,13 +3363,13 @@ async def run_centralized_common_checks(
 _run_centralized_common_checks: Final = run_centralized_common_checks
 
 
-def _require_policy_row(policy_id: str | None, result: object) -> None:
-    if isinstance(result, UserNotFoundError):
-        raise HTTPException(status_code=403, detail="Referenced user does not exist") from result
-    if isinstance(result, BaseException):
-        raise result
-    if policy_id is not None and result is None:
-        raise HTTPException(status_code=403, detail="Referenced principal policy does not exist")
+async def _load_principal_object_permission(
+    permission_id: str, prisma_client: PrismaClient | None, cache: UserApiKeyCache
+) -> LiteLLM_ObjectPermissionTable:
+    permission: Final = await get_object_permission(permission_id, prisma_client, cache)
+    if permission is None:
+        raise HTTPException(status_code=503, detail="Principal object permission is unavailable")
+    return permission
 
 
 async def _load_principal_permissions(
@@ -3461,22 +3378,20 @@ async def _load_principal_permissions(
     user: LiteLLM_UserTable | None,
     prisma_client: PrismaClient | None,
     cache: UserApiKeyCache,
-    *,
-    strict: bool,
 ) -> tuple[LiteLLM_UserTable | None, tuple[LiteLLM_AccessGroupTable, ...]]:
     if prisma_client is None:
         raise HTTPException(status_code=503, detail="Principal policy is unavailable")
     if auth.object_permission_id is not None:
         auth.apply_object_permission(
-            await get_object_permission(auth.object_permission_id, prisma_client, cache, check_db_only=strict)
+            await _load_principal_object_permission(auth.object_permission_id, prisma_client, cache)
         )
     try:
         access_groups: Final = await get_access_group_tables(
             tuple(dict.fromkeys([*(auth.access_group_ids or ()), *((team.access_group_ids or ()) if team else ())])),
             prisma_client=prisma_client,
             user_api_key_cache=cache,
-            check_db_only=strict,
             missing="raise",
+            unreadable="raise",
         )
     except AccessGroupNotFoundError as exc:
         if auth.is_delegated:
@@ -3484,7 +3399,7 @@ async def _load_principal_permissions(
         raise
     if user is None or user.object_permission_id is None:
         return user, access_groups
-    permission: Final = await get_object_permission(user.object_permission_id, prisma_client, cache, check_db_only=strict)
+    permission: Final = await _load_principal_object_permission(user.object_permission_id, prisma_client, cache)
     return user.model_copy(update={"object_permission": permission}), access_groups
 
 
@@ -3589,7 +3504,6 @@ async def reserve_budget_after_common_checks(
                 general_settings.get("fail_closed_budget_enforcement") is True
                 or user_api_key_auth_obj.billing_agent_policy is not None
                 or delegated
-                or user_api_key_auth_obj.requires_fresh_policy
             ),
             raw_body=await read_raw_json_body(request=request),
             path_params=reservation_path_params,
@@ -4078,11 +3992,7 @@ async def user_api_key_auth(
         request_auth.budget_reservation = None
         request_auth.agent_caller = agent_caller_from_headers(safe_get_request_headers(request), request_auth)
         _seed_request_destinations(request_auth, request)
-        _seed_request_user_id(
-            request_auth,
-            cast(Mapping[str, object], request_data),  # cast-ok: request bodies are dynamically typed
-            request,
-        )
+        _seed_request_user_id(request_auth, request_data, request)
 
         # A body that never parsed is authenticated (so the trace carries identity
         # and this ``auth`` span) but not authorized: there is no model to check it

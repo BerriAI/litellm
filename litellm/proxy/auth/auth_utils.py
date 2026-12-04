@@ -9,7 +9,7 @@ from functools import cache, lru_cache, partial
 from itertools import accumulate, chain, repeat
 from logging import Logger
 from types import MappingProxyType
-from typing import Any, Final, Literal, Protocol, TypeAlias
+from typing import Any, Final, Literal, Protocol, TypeAlias, cast
 
 from fastapi import HTTPException, Request, status
 from pydantic import BaseModel, ConfigDict, PositiveInt, TypeAdapter, ValidationError
@@ -1304,11 +1304,11 @@ def request_fields_for_body_check(request: Request, request_data: Mapping[str, o
 
 async def pre_db_read_auth_checks(
     request: Request,
-    request_data: dict,
+    request_data: Mapping[str, object],
     route: str,
     *,
     defer_team_checks: bool = False,
-):
+) -> None:
     """
     1. Checks if request size is under max_request_size_mb (if set)
     2. Check if request body is safe (example user has not set api_base in request body)
@@ -1335,7 +1335,9 @@ async def pre_db_read_auth_checks(
         request_body=request_fields_for_body_check(request, request_data),
         general_settings=general_settings,
         llm_router=llm_router,
-        model=request_data.get("model") or _model_from_route_path(route) or "",
+        model=cast(
+            str, request_data.get("model") or _model_from_route_path(route) or ""
+        ),  # cast-ok: preserve raw model input for body checks
         route=route,
         defer_model_checks=defer_model_checks,
         defer_s3_buckets=checks_team_s3_buckets_in_handler(request),

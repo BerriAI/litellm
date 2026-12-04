@@ -30,24 +30,17 @@ impl RustTagRepository {
         )
     }
 
-    #[pyo3(signature = (names, *, use_writer=false))]
     fn find_many_with_budgets<'py>(
         &self,
         py: Python<'py>,
         names: Vec<String>,
-        use_writer: bool,
     ) -> PyResult<Bound<'py, PyAny>> {
         let repository = Arc::clone(&self.0);
-        let side = if use_writer {
-            litellm_repositories::Side::Writer
-        } else {
-            litellm_repositories::Side::Read
-        };
         crate::execution::run_async_value(
             py,
             crate::db::for_caller(py, async move {
                 let tags = repository
-                    .find_many_with_budgets(&names, side)
+                    .find_many_with_budgets(&names)
                     .await
                     .map_err(map_error)?;
                 tags.iter()

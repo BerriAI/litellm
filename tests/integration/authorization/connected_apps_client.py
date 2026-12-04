@@ -37,9 +37,7 @@ def check(response, expected):
     return response
 
 
-def run(
-    base, certificate, screenshots, model, *, peer=None, team_context=False
-):
+def run(base, certificate, screenshots, model, *, team_context=False):
     installation = str(uuid4())
     user = f"connected-qualification-{installation}"
     email = f"{user}@example.test"
@@ -207,31 +205,6 @@ def run(
                 )
                 assert result.json()[response_key]
 
-        if peer is not None:
-            path = "/v1/models"
-            peer_url = peer + path
-            check(http.get(peer_url, headers=headers("GET", path, access)), 200)
-            with psycopg.connect(os.environ["DATABASE_URL"]) as db:
-                db.execute(
-                    """INSERT INTO "LiteLLM_Config" (param_name, param_value) VALUES ('router_settings', '{}')
-                       ON CONFLICT (param_name) DO UPDATE
-                       SET param_value = jsonb_set(COALESCE("LiteLLM_Config".param_value, '{}'), '{num_retries}',
-                           CASE WHEN "LiteLLM_Config".param_value->>'num_retries' = '0' THEN '1' ELSE '0' END::jsonb)"""
-                )
-            denied = check(http.get(path, headers=headers("GET", path, access)), 503)
-            assert denied.headers["x-litellm-connected-app-admission"] == "denied"
-            deadline = time.monotonic() + 20
-            while time.monotonic() < deadline:
-                response = http.get(path, headers=headers("GET", path, access))
-                if response.status_code == 200:
-                    break
-                assert response.status_code == 503 and response.headers["x-litellm-connected-app-admission"] == "denied"
-            else:
-                raise AssertionError("Primary proxy did not reload the changed registry")
-            denied = check(http.get(peer_url, headers=headers("GET", path, access)), 503)
-            assert denied.headers["x-litellm-connected-app-admission"] == "denied"
-            logger.info("Stale peer denied after primary proxy reloaded")
-
         refresh = check(
             protocol("/token", grant_type="refresh_token", refresh_token=token["refresh_token"], resource=base),
             200,
@@ -261,7 +234,6 @@ def main():
     parser.add_argument("--certificate", required=True, type=Path)
     parser.add_argument("--screenshots", type=Path, help="Existing directory for optional browser evidence")
     parser.add_argument("--model", help="Also require all four connected model routes to work with this real model")
-    parser.add_argument("--peer", help="Second HTTPS loopback listener configured with the first proxy's issuer")
     parser.add_argument("--team", action="store_true", help="Check team membership removal after warming model access")
     args = parser.parse_args()
     base = urlsplit(args.base)
@@ -275,22 +247,13 @@ def main():
         or base.password
     ):
         parser.error("Use an HTTPS loopback origin with no path, credentials, query, or fragment")
-    if args.peer:
-        peer = urlsplit(args.peer)
-        if (
-            (peer.scheme, peer.hostname) != (base.scheme, base.hostname)
-            or peer.port == base.port
-            or (peer.path not in ("", "/") or peer.query or peer.fragment or peer.username or peer.password)
-        ):
-            parser.error("Use a second HTTPS listener on the same loopback hostname")
-    if (args.peer or args.team) and not args.model:
-        parser.error("--peer and --team require --model")
+    if args.team and not args.model:
+        parser.error("--team requires --model")
     run(
         args.base.rstrip("/"),
         args.certificate,
         args.screenshots,
         args.model,
-        peer=args.peer.rstrip("/") if args.peer else None,
         team_context=args.team,
     )
 

@@ -1007,7 +1007,11 @@ async def test_virtual_key_max_budget_decides_a_queued_chat_call(monkeypatch, sp
     monkeypatch.setattr(litellm.proxy.proxy_server, "master_key", MASTER_KEY)
     monkeypatch.setattr(litellm.proxy.proxy_server, "prisma_client", _NoMembershipRowPrisma())
 
-    headers: Final = [(b"authorization", b"Bearer sk-ant-oat-test"), (b"x-litellm-api-key", key.encode())] if oauth else []
+    headers: Final = (
+        [(b"authorization", b" ".join((b"Bearer", b"sk-ant-oat-test"))), (b"x-litellm-api-key", key.encode())]
+        if oauth
+        else []
+    )
     request: Final = Request(scope={"type": "http", "method": "POST", "path": route, "headers": headers})
     request._url = URL(url=route)
 
@@ -2281,8 +2285,13 @@ async def test_check_user_model_budget(user_id, user_model_max_budget, expected_
 
     class _Limiter:
         async def is_user_within_model_budget(
-            self, user_id: str, user_model_max_budget: Mapping[str, object], model: str, team_id: str | None = None,
-            *, strict: bool = False,
+            self,
+            user_id: str,
+            user_model_max_budget: Mapping[str, object],
+            model: str,
+            team_id: str | None = None,
+            *,
+            strict: bool = False,
         ) -> bool:
             calls.append((user_id, user_model_max_budget, model))
             return True

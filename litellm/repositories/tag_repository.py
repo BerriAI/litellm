@@ -17,11 +17,7 @@ class TagRepository(PrismaTableRepository["prisma_models.LiteLLM_TagTable"]):
         """Up to ``limit`` tag names."""
         return tuple(await rust_database.required_repository(RustTagRepository).find_names(limit))
 
-    async def find_many_with_budgets(
-        self, tag_names: Sequence[str], *, use_writer: bool = False
-    ) -> tuple[LiteLLM_TagTable, ...]:
+    async def find_many_with_budgets(self, tag_names: Sequence[str]) -> tuple[LiteLLM_TagTable, ...]:
         """The tags among ``tag_names`` that have a row, with their budgets."""
-        rows: Final = await rust_database.required_repository(RustTagRepository).find_many_with_budgets(
-            list(tag_names), use_writer=use_writer
-        )
+        rows: Final = await rust_database.required_repository(RustTagRepository).find_many_with_budgets(list(tag_names))
         return tuple(LiteLLM_TagTable.model_validate_json(row) for row in rows)

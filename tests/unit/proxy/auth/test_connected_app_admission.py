@@ -33,7 +33,9 @@ def test_connected_budget_denial_is_not_a_rate_limit(monkeypatch, budget_status)
     response = resource_error(_request("POST", "/v1/chat/completions"), budget.error, budget.status)
     assert response.status_code == budget_status
     assert json.loads(response.body)["error"] == {
-        "code": "budget_exceeded", "message": "budget exceeded", "retryable": False,
+        "code": "budget_exceeded",
+        "message": "budget exceeded",
+        "retryable": False,
     }
     assert (rate.status, rate.error) == (429, "rate_limit_exceeded")
 

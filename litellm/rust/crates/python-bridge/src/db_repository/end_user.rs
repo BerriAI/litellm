@@ -18,25 +18,18 @@ impl RustEndUserRepository {
         ))))
     }
 
-    #[pyo3(signature = (end_user_id, *, use_writer=false))]
     fn find_with_budget_and_object_permission<'py>(
         &self,
         py: Python<'py>,
         end_user_id: String,
-        use_writer: bool,
     ) -> PyResult<Bound<'py, PyAny>> {
         let repository = Arc::clone(&self.0);
-        let side = if use_writer {
-            litellm_repositories::Side::Writer
-        } else {
-            litellm_repositories::Side::Read
-        };
         crate::execution::run_async_value(
             py,
             crate::db::for_caller(py, async move {
                 super::json(
                     repository
-                        .find_with_budget_and_object_permission_on_side(&end_user_id, side)
+                        .find_with_budget_and_object_permission(&end_user_id)
                         .await
                         .map_err(map_error)?
                         .as_ref(),

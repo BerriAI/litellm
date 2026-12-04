@@ -6809,9 +6809,12 @@ class ProxyConfig:
 
         config: Final[dict] = await self.get_config(config_file_path=config_file_path)
         self.connected_startup_digest = None
-        if _as_settings_mapping(config.get("general_settings")).get("enable_connected_apps") is True:
+        connected_config: Final = as_str_mapping(config)
+        if connected_config is not None and (
+            _as_settings_mapping(connected_config.get("general_settings")).get("enable_connected_apps") is True
+        ):
             try:
-                self.connected_startup_digest = registry_input_digest(config)
+                self.connected_startup_digest = registry_input_digest(connected_config)
             except (TypeError, ValueError):
                 verbose_proxy_logger.warning("Cannot fingerprint connected app startup configuration")
 
@@ -12770,7 +12773,7 @@ async def request_caller_aliases(user_api_key_dict: UserAPIKeyAuth, listed_team_
     if user_api_key_dict.is_delegated:
         return replace(
             caller_alias_maps(
-                user_api_key_dict.aliases,
+                as_str_mapping(attribute_or_none(user_api_key_dict, "aliases")),
                 user_api_key_dict.team_model_aliases,
                 user_api_key_dict.team_id,
                 listed_team_id,

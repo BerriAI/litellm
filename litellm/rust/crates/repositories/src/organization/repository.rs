@@ -35,19 +35,9 @@ impl OrganizationRepository {
         organization_id: &str,
         include_budget_table: bool,
     ) -> Result<Option<Organization>, litellm_db::Error> {
-        self.find_on_side(organization_id, include_budget_table, Side::Read)
-            .await
-    }
-
-    pub async fn find_on_side(
-        &self,
-        organization_id: &str,
-        include_budget_table: bool,
-        side: Side,
-    ) -> Result<Option<Organization>, litellm_db::Error> {
         self.database
             .run(FIND_ORGANIZATION, || async {
-                let mut session = self.database.open_session(side).await?;
+                let mut session = self.database.open_session(Side::Read).await?;
                 queries::find_organization(
                     session.executor(),
                     organization_id,

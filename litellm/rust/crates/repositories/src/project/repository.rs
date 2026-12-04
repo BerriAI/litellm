@@ -27,17 +27,9 @@ impl ProjectRepository {
         &self,
         project_id: &str,
     ) -> Result<Option<Project>, litellm_db::Error> {
-        self.find_with_budget_on_side(project_id, Side::Read).await
-    }
-
-    pub async fn find_with_budget_on_side(
-        &self,
-        project_id: &str,
-        side: Side,
-    ) -> Result<Option<Project>, litellm_db::Error> {
         self.database
             .run(FIND_PROJECT, || async {
-                let mut session = self.database.open_session(side).await?;
+                let mut session = self.database.open_session(Side::Read).await?;
                 queries::find_project(session.executor(), project_id).await
             })
             .await

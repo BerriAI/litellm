@@ -237,9 +237,7 @@ class UserAPIKeyAuthExceptionHandler:
             denial: Final = connected_admission_error(e)
             if denial is not None:
                 raise denial from e
-        requires_verified_identity: Final = resolved_identity is not None and (
-            resolved_identity.requires_fresh_policy or resolved_identity.is_delegated
-        )
+        requires_verified_identity: Final = resolved_identity is not None and resolved_identity.is_delegated
         may_use_fallback: Final = not connected_attempt and not requires_verified_identity
         if (
             may_use_fallback

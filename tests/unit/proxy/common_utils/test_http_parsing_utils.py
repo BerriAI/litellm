@@ -72,12 +72,17 @@ def _starlette_request(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("path, path_params", [
-    ("/claude-code/plugins/skill/archive/digest.zip", {"plugin_name": "skill"}),
-    ("/vector_stores/vs-safe/files", {}),
-])
+@pytest.mark.parametrize(
+    "path, path_params",
+    [
+        ("/claude-code/plugins/skill/archive/digest.zip", {"plugin_name": "skill"}),
+        ("/vector_stores/vs-safe/files", {}),
+    ],
+)
 async def test_request_vector_store_values_cannot_forge_debug_log_lines(
-    path: str, path_params: Mapping[str, str], caplog: pytest.LogCaptureFixture,
+    path: str,
+    path_params: Mapping[str, str],
+    caplog: pytest.LogCaptureFixture,
 ) -> None:
     untrusted: Final = "private-value\r\nFORGED LOG LINE"
     request: Final = _starlette_request(b"{}", "application/json", path)
@@ -804,7 +809,7 @@ _LONG_DIGIT_BODIES: Final = (
     ),
     pytest.param(
         b'{"spaced": 12345678901234567890123, "list":[18446744073709551616 ,\n18446744073709551617,\t'
-        b'-9223372036854775809,\r\n -12345678901234567890 ]}',
+        b"-9223372036854775809,\r\n -12345678901234567890 ]}",
         id="integers-beyond-64-bits-after-each-separator",
     ),
     pytest.param(

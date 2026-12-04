@@ -169,9 +169,7 @@ def delegated_model_auth(decision: ConnectedDecision, route: ConnectedRoute) -> 
     return auth
 
 
-async def connected_models_list(
-    request: Request, auth: UserAPIKeyAuth
-) -> Mapping[str, object]:
+async def connected_models_list(request: Request, auth: UserAPIKeyAuth) -> Mapping[str, object]:
     from litellm.proxy import proxy_server as proxy
 
     active_router: Final[litellm.Router] = request.state.connected_router
