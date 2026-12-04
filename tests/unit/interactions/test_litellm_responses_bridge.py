@@ -270,7 +270,7 @@ class TestBridgeResponseTransformation:
             LiteLLMResponsesInteractionsConfig.transform_responses_response_to_interactions_response(reply, None)
 
     @pytest.mark.parametrize("field", ["added_tools", "removed_tools"])
-    def test_malformed_tool_change_is_rejected(self, field):
+    def test_malformed_tool_change_is_rejected(self, field: str):
         with pytest.raises(BadRequestError, match=field):
             _bridge_request(
                 [_function_tool("issue_refund")],
