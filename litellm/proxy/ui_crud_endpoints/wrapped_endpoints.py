@@ -391,6 +391,10 @@ def _log_failed_refresh(task: Task[None]) -> None:
         verbose_proxy_logger.error("Could not prepare LiteLLM Wrapped", exc_info=error)
 
 
+def _refresh_failed(task: Task[None]) -> bool:
+    return task.done() and (task.cancelled() or task.exception() is not None)
+
+
 class _WrappedRefresh:
     task: Task[None] | None = None
 
@@ -405,7 +409,7 @@ class _WrappedRefresh:
         if cached is not None:
             return cached
         previous: Final = self.task
-        if previous is not None and previous.done() and (previous.cancelled() or previous.exception() is not None):
+        if previous is not None and _refresh_failed(previous):
             self.task = None
             return _PARTIAL
         if previous is None or previous.done():
