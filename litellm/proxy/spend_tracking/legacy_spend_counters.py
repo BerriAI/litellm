@@ -158,6 +158,8 @@ async def increment_spend_counters_batched(
         async def scope_increment(counter: BudgetCounter) -> PendingSpendIncrement | None:
             if counter.window_start is None or counter.window_duration is None or counter.reset_at is None:
                 return None
+            if counter.counter_key in reserved_counter_keys:
+                return None
             await read_scope_counter(
                 ScopeCounter(
                     counter_key=counter.counter_key,

@@ -121,13 +121,21 @@ const saveBudget = async (
 ) => {
   const { team, memberDefault, override } = toolScopes(scopes, change.tool_id, userId);
   const match = { team_id: [teamId], ai_tool: [change.tool_id] };
-  const duration = change.budget_duration ?? (override ?? team ?? memberDefault)?.budget_duration ?? defaultDuration;
+  const shown = (override ?? team ?? memberDefault)?.budget_duration;
+  const fallback = shown ?? defaultDuration;
+  // An untouched reset period keeps each scope's own duration; only an explicit change applies to all of them.
+  const durationFor = (existing: Scope | undefined) =>
+    change.budget_duration == null || change.budget_duration === shown
+      ? existing?.budget_duration ?? fallback
+      : change.budget_duration;
   if (userId !== undefined) {
-    await saveScope(override, change.max_budget, duration, { match: { ...match, user_id: [userId] }, group_by: [] });
+    const scope = { match: { ...match, user_id: [userId] }, group_by: [] };
+    await saveScope(override, change.max_budget, durationFor(override), scope);
     return;
   }
-  await saveScope(team, change.max_budget, duration, { match, group_by: [] });
-  await saveScope(memberDefault, change.default_member_max_budget, duration, { match, group_by: ["user_id"] });
+  await saveScope(team, change.max_budget, durationFor(team), { match, group_by: [] });
+  const memberScope = { match, group_by: ["user_id"] };
+  await saveScope(memberDefault, change.default_member_max_budget, durationFor(memberDefault), memberScope);
 };
 
 const belowCent = "<$0.01";

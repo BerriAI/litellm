@@ -246,12 +246,8 @@ async def load_budget_scopes(client: ScopeClient, budget_id: str) -> tuple[Scope
     return _SCOPES.validate_python(rows)
 
 
-async def delete_team_scopes(client: ScopeClient, team_ids: Sequence[str]) -> None:
-    """A deleted team's scopes can never match again; a scope names exactly one team."""
-    await client.writer_db.query_raw(
-        """DELETE FROM "LiteLLM_BudgetScope" WHERE match->'team_id'->>0 = ANY($1::text[]) RETURNING scope_id""",
-        list(team_ids),
-    )
+# A deleted team's scopes can never match again; a scope names exactly one team.
+DELETE_TEAM_SCOPES_SQL: Final = """DELETE FROM "LiteLLM_BudgetScope" WHERE match->'team_id'->>0 = ANY($1::text[])"""
 
 
 async def tool_spend(

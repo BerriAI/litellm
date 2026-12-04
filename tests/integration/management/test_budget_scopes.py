@@ -1,6 +1,9 @@
+import os
 from typing import Final
 
+import pytest
 from pydantic import JsonValue
+from redis import Redis
 
 from tests.integration._support.client import Gateway, Scenario, eventually, string_value
 from tests.integration._support.database import read_rows
@@ -42,6 +45,13 @@ def test_claude_code_and_codex_share_one_team_budget(gateway: Gateway, scenario:
             seconds=70,
         )
         assert info["spend"] == cost
+        with Redis(host=os.environ["REDIS_HOST"], port=int(os.environ["REDIS_PORT"]), decode_responses=True) as cache:
+            live: Final = eventually(
+                lambda: [cache.get(name) for name in cache.scan_iter(f"*spend:scope:{scope}:*")],
+                lambda values: values == [str(cost)] or any(float(value) > cost for value in values if value),
+                seconds=30,
+            )
+        assert [float(value) for value in live if value] == [pytest.approx(cost)]
         gateway.post("/budget/scope/update", {"scope_id": scope, "max_budget": cost / 2})
         blocked: Final = gateway.request("POST", path, body, key=key, headers={"User-Agent": "codex_cli_rs/1.0"})
         assert blocked.status_code == 422, blocked.text
@@ -68,4 +78,27 @@ def test_deleting_a_team_deletes_its_budget_scopes(gateway: Gateway, scenario: S
         assert gateway.get("/budget/scope/info", {"scope_id": kept_id})["scope_id"] == kept_id
     finally:
         deleted: Final = gateway.request("POST", "/budget/scope/delete", {"scope_ids": [scope_id, kept_id]})
+        assert deleted.status_code == 200, deleted.text
+
+
+def test_changing_what_a_scope_matches_starts_new_counters(gateway: Gateway, scenario: Scenario) -> None:
+    team: Final = scenario.team()
+    created: Final = gateway.post(
+        "/budget/scope/new",
+        {"match": {"team_id": [team], "ai_tool": ["codex"]}, "max_budget": 1.0, "budget_duration": "1mo"},
+    )
+    scope_id: Final = string_value(created["scope_id"])
+    relimited: Final = gateway.post("/budget/scope/update", {"scope_id": scope_id, "max_budget": 2.0})
+    assert relimited["scope_id"] == scope_id
+    rematched: Final = gateway.post(
+        "/budget/scope/update", {"scope_id": scope_id, "match": {"team_id": [team], "ai_tool": ["cursor"]}}
+    )
+    new_id: Final = string_value(rematched["scope_id"])
+    try:
+        assert new_id != scope_id
+        assert rematched["max_budget"] == 2.0
+        old: Final = gateway.request("GET", "/budget/scope/info", params={"scope_id": scope_id})
+        assert old.status_code == 404, old.text
+    finally:
+        deleted: Final = gateway.request("POST", "/budget/scope/delete", {"scope_ids": [scope_id, new_id]})
         assert deleted.status_code == 200, deleted.text

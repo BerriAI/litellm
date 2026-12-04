@@ -6692,7 +6692,12 @@ export const tagDistinctCall = async (accessToken: string) => {
   }
 };
 
-export const userAgentSummaryCall = async (accessToken: string, startTime: Date, endTime: Date) => {
+export const userAgentSummaryCall = async (
+  accessToken: string,
+  startTime: Date,
+  endTime: Date,
+  filter?: readonly string[] | "ai-tools",
+) => {
   /**
    * Get user agent summary statistics
    */
@@ -6709,7 +6714,8 @@ export const userAgentSummaryCall = async (accessToken: string, startTime: Date,
       query: {
         start_date: formatDate(startTime),
         end_date: formatDate(endTime),
-        ai_tools: true,
+        tag_filters: Array.isArray(filter) && filter.length > 0 ? [...filter] : undefined,
+        ai_tools: filter === "ai-tools" || undefined,
       },
     });
   } catch (error) {

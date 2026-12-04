@@ -191,7 +191,8 @@ async def create_scope(data: ScopeChange, actor: _Admin) -> ScopeView:
 @router.post("/update")
 async def update_scope(data: ScopeUpdate, actor: _Admin) -> ScopeView:
     """Update a scope's request match, grouping, or limit. Limit fields change the linked budget,
-    so every scope sharing that budget gets the new limit."""
+    so every scope sharing that budget gets the new limit. Changing the match or grouping returns
+    the scope under a new scope_id."""
     current: Final = await _get(data.scope_id)
     match: Final = current.match if data.match is None else _validate_match(data.match)
     group: Final = _group_by(current.group_by if data.group_by is None else data.group_by, match)
@@ -199,6 +200,10 @@ async def update_scope(data: ScopeUpdate, actor: _Admin) -> ScopeView:
     if data.match is not None:
         await _require_owner(match)
     anchor_type, anchor_id = match.anchor()
+    # Counters are keyed by scope_id, so a scope that now matches different requests gets a new id
+    # and its counters are rebuilt from daily spend instead of carrying the old match's spend.
+    rematched: Final = match != current.match or tuple(group) != tuple(current.group_by)
+    scope_id: Final = str(uuid4()) if rematched else data.scope_id
     db: Final = _db()
     changes_limit: Final = data.max_budget is not None or data.budget_duration is not None
     if changes_limit and data.budget_id is not None:
@@ -221,7 +226,7 @@ async def update_scope(data: ScopeUpdate, actor: _Admin) -> ScopeView:
             )
         await tx.execute_raw(
             'UPDATE "LiteLLM_BudgetScope" SET budget_id = $2, anchor_type = $3, anchor_id = $4, match = $5::jsonb, '
-            "group_by = ARRAY(SELECT jsonb_array_elements_text($6::jsonb)), updated_by = $7, "
+            "group_by = ARRAY(SELECT jsonb_array_elements_text($6::jsonb)), updated_by = $7, scope_id = $8, "
             "updated_at = CURRENT_TIMESTAMP WHERE scope_id = $1",
             data.scope_id,
             budget_id,
@@ -230,10 +235,11 @@ async def update_scope(data: ScopeUpdate, actor: _Admin) -> ScopeView:
             match.model_dump_json(exclude_none=True),
             safe_dumps(group),
             actor,
+            scope_id,
         )
     sharing: Final = await db.query_raw(SCOPE_SELECT + " WHERE s.budget_id = $1", budget_id) if changes_limit else ()
     await evict_scope_teams((current.match, match, *(ScopePolicy.model_validate(row).match for row in sharing)))
-    return await _view(await _get(data.scope_id))
+    return await _view(await _get(scope_id))
 
 
 @router.post("/delete")

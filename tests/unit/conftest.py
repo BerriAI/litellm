@@ -650,5 +650,4 @@ def _teams_have_no_budget_scopes() -> Iterator[None]:
     with pytest.MonkeyPatch.context() as patch:
         patch.setattr(budget_scopes, "load_team_scopes", no_scopes)
         patch.setattr(budget_scopes, "load_budget_scopes", no_scopes)
-        patch.setattr(budget_scopes, "delete_team_scopes", no_scopes)
         yield

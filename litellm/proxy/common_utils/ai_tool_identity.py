@@ -8,6 +8,7 @@ SYSTEM_TAG_PREFIX: Final = "litellm:"
 AI_TOOL_TAG_PREFIX: Final = f"{SYSTEM_TAG_PREFIX}ai-tool:"
 
 _TOOL_PATTERNS: Final = (
+    ("claude-desktop", r"^claude[-_ ]desktop\b|^claude-cli/\S+\s+\((?:[^)]*,\s*)?claude-desktop(?:-3p)?\s*[,)]"),
     ("claude-code", r"^(claude[-_ ]code|claude-user)\b|^claude-cli/\S+\s+\((?:[^)]*,\s*)?cli\s*[,)]"),
     ("codex", r"^codex(?:[ _/-]|$)"),
     ("cursor", r"^cursor\b"),
