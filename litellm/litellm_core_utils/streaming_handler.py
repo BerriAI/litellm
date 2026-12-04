@@ -272,7 +272,7 @@ def _chat_tool(tool: Mapping[str, object]) -> ChatCompletionToolParam | None:
         return None
 
 
-def _request_tools(logging_obj: object) -> tuple[ChatCompletionToolParam, ...]:
+def request_tools_for_prompt_count(logging_obj: object) -> tuple[ChatCompletionToolParam, ...]:
     optional_params: Final = object_mapping(getattr(logging_obj, "optional_params", None))
     request_tools: Final = None if optional_params is None else optional_params.get("tools")
     tools: Final = filter(None, map(object_mapping, object_items(request_tools)))
@@ -3255,7 +3255,7 @@ class CustomStreamWrapper:
                 messages=self.messages if isinstance(self.messages, list) else None,
                 logging_obj=self.logging_obj,
                 count_prompt_tokens=self.count_prompt_tokens,
-                tools=_request_tools(self.logging_obj),
+                tools=request_tools_for_prompt_count(self.logging_obj),
             )
             if self.chunks
             else None
