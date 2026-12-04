@@ -20,6 +20,7 @@ from typing_extensions import TypedDict, Unpack
 
 import litellm
 from litellm._logging import verbose_logger, verbose_proxy_logger
+from litellm.a2a_protocol.cost_calculator import numeric_prices
 from litellm.a2a_protocol.streaming_iterator import A2AStreamingIterator
 from litellm.a2a_protocol.utils import A2ARequestUtils
 from litellm.constants import DEFAULT_A2A_AGENT_TIMEOUT
@@ -500,7 +501,7 @@ async def asend_message(
         )
         ```
     """
-    litellm_params = litellm_params or {}
+    litellm_params = dict(numeric_prices(litellm_params or {}))
     logging_obj: Final = kwargs.get("litellm_logging_obj")
     trace_id = getattr(logging_obj, "litellm_trace_id", None) if logging_obj else None
     custom_llm_provider: Final = litellm_params.get("custom_llm_provider")
@@ -706,7 +707,7 @@ async def asend_message_streaming(
         ```
     """
     called_at: Final = datetime.datetime.now()
-    litellm_params = litellm_params or {}
+    litellm_params = dict(numeric_prices(litellm_params or {}))
     custom_llm_provider: Final = litellm_params.get("custom_llm_provider")
 
     # Route through completion bridge if custom_llm_provider is set
