@@ -62,6 +62,7 @@ from litellm.types.integrations.custom_logger import (
 from litellm.types.utils import ChatCompletionMessageToolCall, Choices, Function, Message, ModelResponse
 
 from .conftest import (
+    ANTHROPIC_MESSAGES_URL,
     FINAL_ANSWER,
     OPENAI_CHAT_URL,
     SEARCH_LIMIT_ERROR_CODE,
@@ -1399,6 +1400,7 @@ class TestACappedTurnEndsWithTheModelAnswer:
 OPENAI_COMPATIBLE_API_BASE: Final = "https://openai-compatible.example/v1"
 SEARCHES_THE_MODEL_ASKS_FOR: Final = DEFAULT_MAX_AGENTIC_LOOPS + 2
 WORLD_CUP_ANSWER: Final = "Argentina won the 2022 World Cup."
+ANTHROPIC_FALLBACK: Final = {"model": "anthropic/claude-sonnet-5-5", "api_key": "sk-ant-test"}
 
 
 def _model_calls_in_a_turn_that_reaches_the_cap(loops_allowed: int) -> int:
@@ -1886,9 +1888,13 @@ _ASKS_FOR_A_WEB_SEARCH: Final = pytest.mark.parametrize(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("loops_allowed", [1, 2])
+@pytest.mark.parametrize(
+    "sdk_fallbacks", [{}, {"fallbacks": [ANTHROPIC_FALLBACK]}], ids=["no fallbacks", "sdk fallbacks"]
+)
 @_ASKS_FOR_A_WEB_SEARCH
 async def test_responses_pinned_openai_chat_completion_bills_every_search_round_it_served(
     loops_allowed: int,
+    sdk_fallbacks: dict[str, object],
     search_ask: dict[str, object],
     monkeypatch: pytest.MonkeyPatch,
     respx_mock: respx.MockRouter,
@@ -1910,6 +1916,7 @@ async def test_responses_pinned_openai_chat_completion_bills_every_search_round_
         api_base=OPENAI_COMPATIBLE_API_BASE,
         max_agentic_loops=loops_allowed,
         **search_ask,
+        **sdk_fallbacks,
     )
     with suppress(asyncio.TimeoutError):
         await asyncio.wait_for(recorder.all_rows_logged.wait(), timeout=5)
@@ -2418,6 +2425,45 @@ async def test_responses_pinned_openai_chat_completion_runs_the_search_its_web_s
 
     assert perplexity_search.call_count == 1
     assert await _answer_text(response) == "Argentina won the 2022 World Cup."
+
+
+@pytest.mark.asyncio
+async def test_sdk_fallback_to_a_provider_without_interception_is_never_offered_the_internal_search_tool(
+    monkeypatch: pytest.MonkeyPatch,
+    respx_mock: respx.MockRouter,
+    fresh_http_clients: None,
+):
+    monkeypatch.setattr(litellm, "callbacks", [WebSearchInterceptionLogger(enabled_providers=["openai"])])
+    respx_mock.post(f"{OPENAI_COMPATIBLE_API_BASE}/responses").mock(
+        return_value=httpx.Response(401, json={"error": {"message": "Incorrect API key", "code": "invalid_api_key"}})
+    )
+    fallback_route: Final = respx_mock.post(ANTHROPIC_MESSAGES_URL).mock(
+        return_value=httpx.Response(
+            200,
+            json={
+                "id": "msg_fallback",
+                "type": "message",
+                "role": "assistant",
+                "model": "claude-sonnet-5-5",
+                "content": [{"type": "text", "text": WORLD_CUP_ANSWER}],
+                "stop_reason": "end_turn",
+                "stop_sequence": None,
+                "usage": {"input_tokens": 10, "output_tokens": 5},
+            },
+        )
+    )
+
+    await litellm.acompletion(
+        model="openai/responses/gpt-5.6",
+        messages=[{"role": "user", "content": "Who won the last World Cup?"}],
+        web_search_options={},
+        allowed_openai_params=["web_search_options"],
+        api_key="sk-test",
+        api_base=OPENAI_COMPATIBLE_API_BASE,
+        fallbacks=[ANTHROPIC_FALLBACK],
+    )
+
+    assert INTERNAL_TOOL_NAME not in offered_tool_names(json.loads(fallback_route.calls[0].request.content))
 
 
 @pytest.mark.asyncio
