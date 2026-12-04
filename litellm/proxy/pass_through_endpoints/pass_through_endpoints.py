@@ -3595,7 +3595,9 @@ async def websocket_passthrough_request(
     def observe_delivered_frame(frame: str | bytes) -> None:
         nonlocal forwarded_live_audio
         if is_vertex_live:
-            forwarded_live_audio = combined_live_audio(forwarded_live_audio, live_audio_of_client_frame(frame))
+            forwarded_live_audio = combined_live_audio(  # rebind-ok: accumulate each delivered frame once
+                forwarded_live_audio, live_audio_of_client_frame(frame)
+            )
 
     litellm_call_id: Final = str(uuid.uuid4())
 
