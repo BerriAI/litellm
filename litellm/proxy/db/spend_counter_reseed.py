@@ -217,15 +217,31 @@ class SpendCounterReseed:
 
     @staticmethod
     async def _team_member_row(prisma_client: "PrismaClient", counter_key: str) -> object | None:
-        ids: Final = (
-            (counter_key.user_id, counter_key.team_id)
-            if isinstance(counter_key, TeamMemberCounterKey)
-            else counter_key[len("spend:team_member:") :].rsplit(":", 1)
-        )
-        if len(ids) != 2:
+        """Ids that join to the same key share one counter, so every member who has a row must seed it with the same
+        value whoever asks first."""
+        table: Final = TeamMembershipRepository(prisma_client).table
+        suffix: Final = counter_key[len("spend:team_member:") :]
+        last_colon_ids: Final = suffix.rsplit(":", 1)
+        if len(last_colon_ids) != 2:
             return None
-        return await TeamMembershipRepository(prisma_client).table.find_unique(
-            where={"user_id_team_id": {"user_id": ids[0], "team_id": ids[1]}}
+        if not isinstance(counter_key, TeamMemberCounterKey) or suffix.count(":") == 1:
+            return await table.find_unique(
+                where={"user_id_team_id": {"user_id": last_colon_ids[0], "team_id": last_colon_ids[1]}}
+            )
+        rows: Final = await table.find_many(
+            where={
+                "OR": [
+                    {"user_id": suffix[:index], "team_id": suffix[index + 1 :]}
+                    for index, char in enumerate(suffix)
+                    if char == ":"
+                ]
+            }
+        )
+        if not any((row.user_id, row.team_id) == (counter_key.user_id, counter_key.team_id) for row in rows):
+            return None
+        return next(
+            (row for row in rows if [row.user_id, row.team_id] == last_colon_ids),
+            max(rows, key=lambda row: row.spend),
         )
 
     @staticmethod
