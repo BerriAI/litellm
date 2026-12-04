@@ -31,7 +31,7 @@ impl AccessGroupRepository {
     ) -> Result<Option<AccessGroup>, litellm_db::Error> {
         self.database
             .run(FIND_ACCESS_GROUP, || async {
-                let mut session = self.database.session(side).await?;
+                let mut session = self.database.open_session(side).await?;
                 queries::find_access_group(session.executor(), access_group_id).await
             })
             .await

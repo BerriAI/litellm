@@ -2376,8 +2376,10 @@ class BaseLLMHTTPHandler:
         api_key: str | None,
     ) -> TranscriptionResponse:
         """Shared logic for transforming audio transcription responses."""
-        transformed: Final = provider_config.transform_audio_transcription_response(
+        transformed: Final = provider_config.transform_audio_transcription_response_for_request(
+            model=model,
             raw_response=response,
+            optional_params=optional_params,
         )
         set_provider_response_headers_in_hidden_params(transformed, response.headers)
         if not provider_config.supports_subtitle_synthesis:
@@ -3135,6 +3137,9 @@ class BaseLLMHTTPHandler:
                 hidden_params=stream_hidden_params,
             )
         else:
+            logging_obj.record_native_messages_logging_override(
+                response, anthropic_messages_provider_config.get_anthropic_messages_logging_config()
+            )
             initial_response = anthropic_messages_provider_config.transform_anthropic_messages_response(
                 model=model,
                 raw_response=response,

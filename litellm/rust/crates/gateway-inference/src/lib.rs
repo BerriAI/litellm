@@ -4,9 +4,9 @@
 //! `litellm-router-core` (pick, retries, fallbacks, cooldowns), runs the core route on each
 //! attempt, and tells the host's callback hooks what happened to the call (`hooks.rs`).
 
-mod asked;
 mod caching;
 mod checked;
+pub mod client_headers;
 mod error;
 mod group_usage;
 mod headers;
@@ -19,6 +19,7 @@ mod pricing;
 mod rate_limited;
 pub mod record;
 mod request;
+mod route_call_type;
 pub mod routing;
 mod routing_cache;
 mod serve;
@@ -42,21 +43,23 @@ use litellm_llms::base_llm::ocr::{handler::OcrClient, settings::OcrSettings};
 use litellm_model_catalog::CostMap;
 use litellm_secrets::source::SecretSource;
 
-pub use asked::call_type;
+pub use caching::ResponseCaching;
 pub use checked::{BodyCheck, Checked};
 pub use error::{BodyError, Ended, Error};
 pub use group_usage::{GroupLimits, group_limits};
 pub use headers::ExposedHeader;
-pub use hooks::{CallHooks, CallType, Charge, Ending, HookError, Refusal, ServedCall};
+pub use hooks::{CallHooks, Charge, Ending, HookError, Refusal, ServedCall};
 pub use litellm_redis_store::RouterTiers;
+pub use litellm_standard_logging::CallType;
 pub use rate_limited::{RateLimited, refused_before_body};
 pub use request::{JsonObject, MAX_BODY_BYTES, RequestId};
+pub use route_call_type::call_type;
 pub use routing::Host;
 pub use routing_cache::RoutingCache;
 
 pub struct Gateway<H> {
     host: H,
-    cache: Option<Arc<dyn litellm_cache_response::ResponseCacheService>>,
+    cache: Option<ResponseCaching>,
     routing: Arc<RoutingCache>,
     /// The cost map every request reads. It starts as the bundled one.
     cost_map: Arc<ArcSwap<CostMap>>,
@@ -77,6 +80,9 @@ pub struct Gateway<H> {
     /// `MAX_BASE64_LENGTH_FOR_LOGGING`, the longest base64 payload a call logs whole, 0 for no
     /// limit.
     max_base64_length_for_logging: usize,
+    /// `general_settings.forward_client_headers_to_llm_api is True`, which sends the client
+    /// headers [`client_headers::forwarded`] keeps on to the provider.
+    forward_client_headers_to_llm_api: bool,
 }
 
 impl<H: Host> Gateway<H> {
@@ -89,6 +95,30 @@ impl<H: Host> Gateway<H> {
             use_x_forwarded_for,
             ..self
         }
+    }
+
+    pub fn with_forward_client_headers_to_llm_api(self, forward: bool) -> Self {
+        Self {
+            forward_client_headers_to_llm_api: forward,
+            ..self
+        }
+    }
+
+    /// The client headers a call sends on to every provider it tries, read of the headers as the
+    /// client sent them.
+    fn forwarded_client_headers(
+        &self,
+        parts: &axum::http::request::Parts,
+    ) -> Option<serde_json::Map<String, serde_json::Value>> {
+        self.forward_client_headers_to_llm_api
+            .then(|| {
+                client_headers::forwarded(
+                    &record::as_sent(&parts.headers, &parts.extensions)
+                        .map(|(name, value)| (name.clone(), value.clone()))
+                        .collect(),
+                )
+            })
+            .flatten()
     }
 
     /// `configured` being the `MAX_BASE64_LENGTH_FOR_LOGGING` the environment sets, its default
@@ -113,7 +143,7 @@ impl<H: Host> Gateway<H> {
         }
     }
 
-    pub fn with_cache(self, cache: Arc<dyn litellm_cache_response::ResponseCacheService>) -> Self {
+    pub fn with_cache(self, cache: ResponseCaching) -> Self {
         Self {
             cache: Some(cache),
             ..self
@@ -172,7 +202,7 @@ impl<H: Host> Gateway<H> {
     ) -> Result<Self, litellm_http::Error> {
         let provider = resources.pool.client(&http, ClientVariant::Provider)?;
         let auth = resources.auth.clone();
-        let cost_map = Arc::new(ArcSwap::from_pointee(CostMap::bundled()));
+        let cost_map = Arc::new(ArcSwap::from_pointee(CostMap::from_bundled()));
         let pricing = Arc::new(pricing::CostMapPricing::new(
             cost_map.clone(),
             CostConfig::default(),
@@ -201,6 +231,7 @@ impl<H: Host> Gateway<H> {
             body_check: BodyCheck::new(&litellm_config::GeneralSettings::default()),
             use_x_forwarded_for: false,
             max_base64_length_for_logging: litellm_standard_logging::MAX_BASE64_LENGTH_FOR_LOGGING,
+            forward_client_headers_to_llm_api: false,
         })
     }
 }
@@ -215,12 +246,12 @@ pub fn router<H: Host>(gateway: Arc<Gateway<H>>) -> Router {
         ))
         .layer(axum::middleware::from_fn_with_state(
             gateway.clone(),
-            group_usage::told::<H>,
+            group_usage::apply_remaining_usage_headers::<H>,
         ))
         .layer(axum::middleware::from_fn(headers::render_response_headers))
         .layer(axum::middleware::from_fn_with_state(
             gateway.use_x_forwarded_for,
-            record::scoped,
+            record::scope_call_record,
         ))
         .with_state(gateway)
 }

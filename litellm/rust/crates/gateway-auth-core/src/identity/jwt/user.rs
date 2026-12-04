@@ -45,7 +45,7 @@ pub(crate) async fn resolve_user<H: AuthHost>(
         email_verified,
     };
     let read = host.resolve_user_identity(&lookup, team_id).await?;
-    let Some(user) = read.user.found() else {
+    let Some(user) = read.user.into_user() else {
         return Err(JwtDenial::UserNotFound {
             user_id: user_id.to_owned(),
         }
@@ -90,6 +90,7 @@ pub(crate) async fn claim_identity<H: AuthHost>(
     {
         Ok(resolved) => Ok((
             ClaimIdentity {
+                is_proxy_admin: is_admin,
                 user_id: if is_admin { user_id } else { resolved.user_id },
                 agent_id,
                 user: resolved.user.as_ref().map(|user| user.row.clone()),
@@ -98,6 +99,7 @@ pub(crate) async fn claim_identity<H: AuthHost>(
         )),
         Err(Error::Jwt(JwtDenial::UserNotFound { .. })) if is_admin => Ok((
             ClaimIdentity {
+                is_proxy_admin: is_admin,
                 user_id,
                 agent_id,
                 user: None,
@@ -208,7 +210,7 @@ pub(crate) async fn admin_user<H: AuthHost>(
                 upsert: false,
                 email_verified: claims::email_verified(claims),
             };
-            Ok(host.user(&lookup).await?.found())
+            Ok(host.find_user(&lookup).await?.into_user())
         }
     }
 }

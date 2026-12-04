@@ -1,4 +1,4 @@
-//! The budget checks the proxy runs while it authenticates a call, for a native call. Each budget
+//! The budget checks the proxy runs while it authenticates a call, for a Rust call. Each budget
 //! the caller holds is read as `get_current_spend` reads it, decided by
 //! `litellm_callbacks_budgets::decide` as Python decides it, and the first budget the caller is
 //! over refuses the call with Python's 422 `budget_exceeded` error, in Python's order: the key
@@ -34,7 +34,7 @@ use litellm_redis_store::spend_counters::SpendCounter;
 use serde_json::{Map, Value};
 
 use super::{Registered, budgets};
-use crate::host::{FreeModels, NativeRows};
+use crate::host::{FreeModels, RustRows};
 
 pub(crate) const NAME: &str = "budget_check";
 /// `ProxyErrorTypes.budget_exceeded`.
@@ -42,7 +42,7 @@ const BUDGET_EXCEEDED: &str = "budget_exceeded";
 /// `litellm.budget_exceeded_status_code`. A config that sets it goes to Python.
 const BUDGET_EXCEEDED_STATUS: u16 = 422;
 
-/// Refuses a native call whose caller is over one of its budgets.
+/// Refuses a Rust call whose caller is over one of its budgets.
 pub struct BudgetCheck {
     manifest: Manifest,
     spend: SpendReader,
@@ -140,7 +140,7 @@ pub struct Budgeted {
     held: Vec<Held>,
 }
 
-fn entities(identity: &Authenticated<NativeRows>, counter: &SpendCounter) -> Vec<Entity> {
+fn entities(identity: &Authenticated<RustRows>, counter: &SpendCounter) -> Vec<Entity> {
     match counter.clone() {
         SpendCounter::Key {
             token,
@@ -185,7 +185,7 @@ fn entities(identity: &Authenticated<NativeRows>, counter: &SpendCounter) -> Vec
     }
 }
 
-fn budgeted(identity: &Authenticated<NativeRows>) -> Budgeted {
+fn held_budgets(identity: &Authenticated<RustRows>) -> Budgeted {
     let held = budgets::counters(identity, budgets::Settings::default())
         .into_iter()
         .filter_map(|planned| {
@@ -255,7 +255,7 @@ fn verdict(decision: Decision) -> Option<HookOutput> {
 
 fn manifest() -> Manifest {
     Manifest {
-        selection: Selection::named(NAME),
+        selection: Selection::with_name(NAME),
         subscriptions: vec![Subscription {
             reads: FieldSet::of(&[Field::Model]),
             may_abort: true,
@@ -274,8 +274,8 @@ impl BudgetCheck {
         })
     }
 
-    pub(crate) fn registered(self: &Arc<Self>) -> Registered {
-        Registered::for_caller(self.clone(), budgeted)
+    pub(crate) fn to_registered(self: &Arc<Self>) -> Registered {
+        Registered::for_caller(self.clone(), held_budgets)
     }
 
     async fn pre_call(&self, model: Option<&str>, budgeted: &Budgeted) -> HookOutput {
@@ -357,7 +357,7 @@ mod tests {
     struct NoRow;
 
     impl RowSpend for NoRow {
-        fn stored<'a>(&'a self, _: &'a SpendCounter) -> BoxFuture<'a, Option<f64>> {
+        fn find_spend<'a>(&'a self, _: &'a SpendCounter) -> BoxFuture<'a, Option<f64>> {
             Box::pin(async { None })
         }
     }
@@ -441,11 +441,11 @@ mod tests {
         }
     }
 
-    fn caller(holds: Holds) -> Authenticated<NativeRows> {
-        caller_with(Key::stored("hash", None), holds)
+    fn caller(holds: Holds) -> Authenticated<RustRows> {
+        caller_with(Key::from_hash("hash", None), holds)
     }
 
-    fn caller_with(key: Key, holds: Holds) -> Authenticated<NativeRows> {
+    fn caller_with(key: Key, holds: Holds) -> Authenticated<RustRows> {
         let stored_user = Named::Stored(UserRow::from(UserRecord {
             user_id: "u1".to_owned(),
             budget: holds.user.unwrap_or_default(),
@@ -525,10 +525,10 @@ mod tests {
 
     /// What one pre-call check of `identity` refuses a call to a paid model with, `None` when it
     /// lets it on.
-    async fn checked(identity: &Authenticated<NativeRows>) -> Option<(StatusCode, String, String)> {
+    async fn checked(identity: &Authenticated<RustRows>) -> Option<(StatusCode, String, String)> {
         let check = check(&Arc::new(SpendCounters::new(None)), FreeModels::default());
         let verdict = check
-            .pre_call(Some("held-model"), &budgeted(identity))
+            .pre_call(Some("held-model"), &held_budgets(identity))
             .await
             .unwrap();
         match verdict {
@@ -647,7 +647,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread")]
     async fn a_key_is_named_by_its_alias_and_masked_name() {
         let identity = caller_with(
-            Key::stored("hash", Some("my-alias")).with_name("sk-...abcd"),
+            Key::from_hash("hash", Some("my-alias")).with_name("sk-...abcd"),
             key(budget(MAX, MAX)),
         );
 
@@ -691,7 +691,8 @@ mod tests {
     async fn refused_by_the_stage(key_budget: Budget, model: &str) -> Option<Refusal> {
         let store = Arc::new(SpendCounters::new(None));
         let free = FreeModels::of(PRICED).await;
-        let callbacks = Arc::new(Callbacks::new(vec![check(&store, free).registered()]).unwrap());
+        let callbacks =
+            Arc::new(Callbacks::new(vec![check(&store, free).to_registered()]).unwrap());
         let Value::Object(body) = json!({"model": model, "max_tokens": 16, "messages": []}) else {
             unreachable!("the body is an object")
         };
