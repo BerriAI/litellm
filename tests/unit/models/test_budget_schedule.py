@@ -345,13 +345,20 @@ def test_sunday_night_wraps_into_monday_with_exact_edges(monday: tuple[str, str]
 
 
 @pytest.mark.parametrize(
-    "at",
-    ["2026-10-25T00:15:00", "2026-10-25T01:15:00"],
-    ids=["first_0215_of_the_fall_back_night", "repeated_0215_of_the_fall_back_night"],
+    "at, active",
+    [("2026-10-25T00:15:00", "before"), ("2026-10-25T00:45:00", "after"), ("2026-10-25T01:15:00", "after")],
+    ids=["first_0215", "first_0245", "repeated_0215"],
 )
-def test_a_repeated_local_time_stays_in_one_budgeted_period(at: str) -> None:
-    small_hours: Final = BudgetSchedule(timezone=BERLIN, start="02:00", end="02:30")
-    assert small_hours.period_at(_utc(at)) == (_utc("2026-10-25T00:00:00"), _utc("2026-10-25T01:30:00"))
+def test_periods_meeting_at_a_repeated_local_time_never_overlap(at: str, active: str) -> None:
+    periods: Final = {
+        "before": BudgetSchedule(timezone=BERLIN, start="01:00", end="02:30").period_at(_utc(at)),
+        "after": BudgetSchedule(timezone=BERLIN, start="02:30", end="04:00").period_at(_utc(at)),
+    }
+    expected: Final = {
+        "before": (_utc("2026-10-24T23:00:00"), _utc("2026-10-25T00:30:00")),
+        "after": (_utc("2026-10-25T00:30:00"), _utc("2026-10-25T03:00:00")),
+    }
+    assert periods == {active: expected[active], ("after" if active == "before" else "before"): None}
 
 
 def test_periods_meeting_at_a_skipped_local_time_leave_no_gap() -> None:
@@ -378,3 +385,4 @@ def test_a_scheduled_window_documents_the_same_shape_for_requests_and_responses(
     assert limit.dump_python(limit.validate_python({"max_budget": 1, "schedule": WORKDAY_MORNING}), mode="json")[
         "schedule"
     ] == {"timezone": BERLIN, "days": list(WEEKDAYS), "start": "08:00", "end": "13:00"}
+

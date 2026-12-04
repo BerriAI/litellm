@@ -1,4 +1,4 @@
-from collections.abc import Callable, Generator, Iterable, Mapping, Sequence
+from collections.abc import Generator, Mapping, Sequence
 from contextlib import contextmanager
 from contextvars import ContextVar
 from datetime import date, datetime, time, timedelta, timezone
@@ -115,9 +115,7 @@ class BudgetSchedule(LiteLLMPydanticObjectBase):
     def _period_from(self, day: date) -> tuple[datetime, datetime]:
         zone: Final = ZoneInfo(self.timezone)
         end_day: Final = day if self.end > self.start else day + timedelta(days=1)
-        return _instant(datetime.combine(day, self.start), zone, min), _instant(
-            datetime.combine(end_day, self.end), zone, max
-        )
+        return _instant(datetime.combine(day, self.start), zone), _instant(datetime.combine(end_day, self.end), zone)
 
     def _starts_on(self, day: date) -> bool:
         return WEEKDAYS[day.weekday()] in self.days
@@ -140,14 +138,13 @@ class BudgetSchedule(LiteLLMPydanticObjectBase):
         return next(start for start in starts if start > at)
 
 
-def _instant(local: datetime, zone: ZoneInfo, pick: Callable[[Iterable[datetime]], datetime]) -> datetime:
-    """A wall time repeated when clocks fall back is both occurrences, so periods start at the first and end at the
-    second. A wall time skipped when clocks spring forward maps to the moment the clocks jump."""
-    folds: Final = tuple(local.replace(tzinfo=zone, fold=fold).astimezone(timezone.utc) for fold in (0, 1))
-    real: Final = tuple(instant for instant in folds if _wall_time(instant, zone) == local)
-    if real:
-        return pick(real)
-    before_jump: Final = min(folds)
+def _instant(local: datetime, zone: ZoneInfo) -> datetime:
+    """A wall time repeated when clocks fall back is its first occurrence, so periods that meet there never overlap.
+    A wall time skipped when clocks spring forward maps to the moment the clocks jump."""
+    first: Final = local.replace(tzinfo=zone, fold=0).astimezone(timezone.utc)
+    if _wall_time(first, zone) == local:
+        return first
+    before_jump: Final = min(first, local.replace(tzinfo=zone, fold=1).astimezone(timezone.utc))
     return next(
         instant
         for instant in (before_jump + timedelta(minutes=minute) for minute in range(1, _DAY_MINUTES))

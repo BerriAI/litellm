@@ -27,6 +27,7 @@ from typing_extensions import LiteralString, ReadOnly, TypedDict
 
 from litellm._logging import verbose_proxy_logger
 from litellm.litellm_core_utils.core_helpers import float_of
+from litellm.models.budget_schedule import is_scheduled_duration
 from litellm.proxy._types import Litellm_EntityType
 from litellm.proxy.db.db_span import db_span
 from litellm.proxy.db.db_transaction_queue.window_spend_update_queue import (
@@ -377,7 +378,7 @@ async def _seed_base_for_missing_row(
     the request path, and it discounts the queued increments so they are
     counted once.
     """
-    if _primary_key(transaction) in existing_primary_keys:
+    if _primary_key(transaction) in existing_primary_keys or is_scheduled_duration(transaction["window_duration"]):
         return 0.0
     window_start: Final = datetime.fromisoformat(transaction["window_start"]).replace(tzinfo=timezone.utc)
     totals: Final = (
