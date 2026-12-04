@@ -8,13 +8,14 @@ import sys
 import threading
 import time
 from collections import OrderedDict, defaultdict
-from collections.abc import Mapping, Sequence
+from collections.abc import Awaitable, Mapping, Sequence
 from dataclasses import dataclass
 from itertools import chain
 from types import CodeType, FrameType, MappingProxyType, TracebackType
 from typing import AsyncIterator, Callable, Final, Iterator, Literal, NoReturn, Optional, cast
 from unittest.mock import AsyncMock, MagicMock, Mock, patch
 
+import anyio
 import httpx
 import pytest
 import respx
@@ -6884,6 +6885,7 @@ def _wrapper_with_partial_chunks(
     usage: Optional[Usage] = None,
     model: str = "gpt-4o-mini",
     custom_llm_provider: str = "openai",
+    failure_callbacks: Optional[list[str | Callable[..., object] | CustomLogger]] = None,
 ) -> tuple[CustomStreamWrapper, Logging]:
     logging_obj = Logging(
         model=model,
@@ -6893,6 +6895,7 @@ def _wrapper_with_partial_chunks(
         start_time=time.time(),
         litellm_call_id="partial-usage-alias",
         function_id="1245",
+        dynamic_async_failure_callbacks=failure_callbacks,
     )
     logging_obj.model_call_details["custom_llm_provider"] = custom_llm_provider
     logging_obj.optional_params = {}
@@ -7180,34 +7183,53 @@ async def test_async_chat_stream_failure_keeps_cold_model_info_http_off_the_even
     assert fetch_threads.get_nowait() != event_loop_thread
 
 
-async def test_client_cancel_during_threaded_partial_usage_still_dispatches_the_failure_log(
+async def _cancel_with_task_cancel(dispatch: Callable[[], Awaitable[None]], building: threading.Event) -> None:
+    request: Final = asyncio.create_task(dispatch())
+    assert await asyncio.to_thread(building.wait, 10)
+    request.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await request
+
+
+async def _cancel_with_cancel_scope(dispatch: Callable[[], Awaitable[None]], building: threading.Event) -> None:
+    async with anyio.create_task_group() as request:
+        request.start_soon(dispatch)
+        assert await asyncio.to_thread(building.wait, 10)
+        request.cancel_scope.cancel()
+
+
+@pytest.mark.parametrize(
+    "cancel_request",
+    (_cancel_with_task_cancel, _cancel_with_cancel_scope),
+    ids=("task-cancel", "anyio-cancel-scope"),
+)
+async def test_client_cancel_during_threaded_partial_usage_logs_the_failure_with_its_usage(
     monkeypatch: pytest.MonkeyPatch,
+    cancel_request: Callable[[Callable[[], Awaitable[None]], threading.Event], Awaitable[None]],
 ) -> None:
     monkeypatch.setattr(litellm, "disable_token_counter", True)
+    recorder: Final = _FailureRecorder()
     wrapper, _logging_obj = _wrapper_with_partial_chunks(
-        chunk_model="gpt-4o-mini", usage=Usage(prompt_tokens=11, completion_tokens=1, total_tokens=12)
+        chunk_model="gpt-4o-mini",
+        usage=Usage(prompt_tokens=11, completion_tokens=1, total_tokens=12),
+        failure_callbacks=[recorder],
     )
     building: Final = threading.Event()
-    release_builder: Final = threading.Event()
     build_chunks: Final = litellm.stream_chunk_builder
 
-    def blocking_builder(*args: object, **kwargs: object) -> object:  # kwargs-ok: spies on untyped builder signature
+    def slow_builder(*args: object, **kwargs: object) -> object:  # kwargs-ok: spies on untyped builder signature
         building.set()
-        release_builder.wait(timeout=10)
+        time.sleep(0.3)
         return build_chunks(*args, **kwargs)
 
-    monkeypatch.setattr(litellm, "stream_chunk_builder", blocking_builder)
-    dispatch: Final = asyncio.create_task(
-        wrapper._dispatch_stream_failure(httpx.ReadError("upstream stream closed"), "traceback")
-    )
-    assert await asyncio.to_thread(building.wait, 10)
-    dispatch.cancel()
-    release_builder.set()
+    monkeypatch.setattr(litellm, "stream_chunk_builder", slow_builder)
 
-    with pytest.raises(asyncio.CancelledError):
-        await dispatch
-    assert wrapper.has_dispatched_failure_logging
-    await wrapper.wait_for_failure_logging(timeout=10)
+    await cancel_request(
+        lambda: wrapper._dispatch_stream_failure(httpx.ReadError("upstream stream closed"), "traceback"), building
+    )
+    await asyncio.wait_for(recorder.logged.wait(), timeout=10)
+
+    assert recorder.failures == ((11, 1),)
 
 
 def test_record_partial_usage_for_failure_prices_alias_restamped_chunks_at_real_model():

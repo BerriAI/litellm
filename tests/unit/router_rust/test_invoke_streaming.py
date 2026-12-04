@@ -362,6 +362,46 @@ async def test_a_fallback_that_fails_after_a_cut_leaves_no_breakdown_from_the_fi
     assert shared_logging.cost_breakdown is None
 
 
+class _CountsPartialBuilds(_PricedOnTheSharedLogging):
+    def __init__(self, error: MidStreamFallbackError, logging_obj: LiteLLMLoggingObj) -> None:
+        super().__init__((Event(_CREATED), Event(_TEXT_DELTA, delta="hel")), error, logging_obj, "resp_primary", 25)
+        self.partial_builds = 0
+
+    def partial_response_on_disconnect(self) -> ResponseIncompleteEvent | None:
+        self.partial_builds += 1
+        return super().partial_response_on_disconnect()
+
+
+@pytest.mark.parametrize(("fallbacks", "partial_builds"), (([{"a": ["b"]}], 1), ([], 0)))
+async def test_a_cut_responses_stream_builds_its_partial_only_when_a_fallback_can_answer(
+    fallbacks: list[dict[str, list[str]]], partial_builds: int
+) -> None:
+    primary: Final = _CountsPartialBuilds(
+        MidStreamFallbackError(
+            message="stream cut",
+            model="d1",
+            llm_provider="anthropic",
+            original_exception=rate_limit(message="stream cut"),
+            generated_content="hel",
+            is_pre_first_chunk=False,
+        ),
+        _shared_logging(),
+    )
+    host: Final = ScriptedHost()
+    host.answer("openai/a", lambda **_request: primary)  # kwargs-ok: the host passes the request kwargs
+    host.answer("openai/b", rate_limit(message="fallback down"))
+    core: Final = rust_core(
+        host, model_list=[deployment("a", "a"), deployment("b", "b")], fallbacks=fallbacks, num_retries=0
+    )
+    stream: Final = await core.aresponses(model="a", input="hi", stream=True)  # pyright: ignore[reportAttributeAccessIssue, reportUnknownMemberType, reportUnknownVariableType]  # endpoint method
+
+    with pytest.raises(RateLimitError, match="stream cut"):
+        async for _ in stream:  # pyright: ignore[reportUnknownVariableType]  # an async stream
+            pass
+
+    assert primary.partial_builds == partial_builds
+
+
 class _StreamThatOutlivesItsConsumer:
     def __init__(self) -> None:
         self.kept_open = False

@@ -26,6 +26,7 @@ from typing import (
 )
 
 import anyio
+import anyio.to_thread
 import httpx
 from openai._streaming import ServerSentEvent, SSEDecoder
 from pydantic import BaseModel, TypeAdapter, ValidationError

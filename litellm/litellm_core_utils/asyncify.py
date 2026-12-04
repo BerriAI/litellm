@@ -74,7 +74,8 @@ async def finish_even_if_cancelled(work: Awaitable[None]) -> None:
     try:
         await asyncio.shield(task)
     except asyncio.CancelledError:
-        _ = await asyncio.wait((task,))
+        with anyio.CancelScope(shield=True):
+            _ = await asyncio.wait((task,))
         raise
 
 
