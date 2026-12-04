@@ -9,8 +9,6 @@ crashed with exit 139 whenever any CustomLogger was registered).
 import asyncio
 import gc
 import json
-import queue
-import threading
 import time
 import weakref
 from collections.abc import AsyncIterator, Mapping
@@ -19,7 +17,6 @@ from typing import Final, cast
 
 import httpx
 import pytest
-import respx
 
 import litellm
 from litellm.exceptions import MidStreamFallbackError
@@ -35,7 +32,7 @@ from litellm.types.llms.openai import (
     ResponsesAPIResponse,
     ResponsesAPIStreamingResponse,
 )
-from litellm.types.utils import StandardLoggingPayload
+from litellm.types.utils import StandardLoggingPayload, Usage
 
 
 class RecordingCustomLogger(CustomLogger):
@@ -107,6 +104,16 @@ def _make_logging_obj() -> LitellmLogging:
         function_id="lit-4210-test",
     )
     logging_obj.model_call_details["litellm_params"] = {"aresponses": True}
+    return logging_obj
+
+
+def _openai_responses_logging_obj() -> LitellmLogging:
+    logging_obj: Final = _make_logging_obj()
+    logging_obj.update_environment_variables(
+        model="gpt-5.4-nano",
+        optional_params={"stream": True},
+        litellm_params={"custom_llm_provider": "openai", "aresponses": True},
+    )
     return logging_obj
 
 
@@ -622,52 +629,18 @@ def test_partial_response_on_disconnect_bills_the_relayed_text_at_the_served_ser
     assert partial.usage.total_tokens == partial.usage.input_tokens + partial.usage.output_tokens
 
 
-async def test_async_responses_failure_keeps_cold_model_info_http_off_the_event_loop(
-    monkeypatch: pytest.MonkeyPatch, respx_mock: respx.MockRouter
-) -> None:
-    model: Final = "stream-model-info-test/cold-responses"
-    monkeypatch.setattr(litellm, "disable_token_counter", True)
-    monkeypatch.setattr(litellm, "cost_margin_config", {})
-    logging_obj: Final = _make_logging_obj()
-    logging_obj.model = model
-    logging_obj.model_call_details["custom_llm_provider"] = "huggingface"
-    event_loop_thread: Final = threading.get_ident()
-    fetch_threads: Final = queue.SimpleQueue[int]()
-
-    def fetch_model_config(_request: httpx.Request) -> httpx.Response:
-        fetch_threads.put(threading.get_ident())
-        return httpx.Response(200, json={"max_position_embeddings": 512})
-
-    route: Final = respx_mock.get(f"https://huggingface.co/{model}/raw/main/config.json").mock(
-        side_effect=fetch_model_config
-    )
-    iterator: Final = _live_iterator(logging_obj, upstream=_UpstreamThatTimesOutAfterCreated())
-    with pytest.raises(litellm.Timeout):
-        await _ChunkRecorder().drain(iterator)
-
-    assert route.called
-    assert fetch_threads.get_nowait() != event_loop_thread
-
-
 async def test_async_responses_failure_still_logs_when_offloaded_partial_usage_raises(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    def fail_cost_check(_logging_obj: object) -> bool:
+    def fail_estimate(*_args: object, **_kwargs: object) -> object:  # kwargs-ok: matches the estimator's call form
         raise RuntimeError("pricing lookup failed")
 
     monkeypatch.setattr(litellm, "disable_token_counter", True)
-    monkeypatch.setattr(
-        responses_streaming_iterator_module, "has_stream_cost_without_token_usage", fail_cost_check
-    )
+    monkeypatch.setattr(responses_streaming_iterator_module, "_estimate_usage_safely", fail_estimate)
     recorder: Final = FailureRecorder()
     monkeypatch.setattr(litellm, "failure_callback", [recorder])
     monkeypatch.setattr(litellm, "_async_failure_callback", [recorder])
-    logging_obj: Final = _make_logging_obj()
-    logging_obj.update_environment_variables(
-        model="gpt-5.4-nano",
-        optional_params={"stream": True},
-        litellm_params={"custom_llm_provider": "openai", "aresponses": True},
-    )
+    logging_obj: Final = _openai_responses_logging_obj()
     iterator: Final = _live_iterator(logging_obj, upstream=_UpstreamThatTimesOutAfterCreated())
 
     with pytest.raises(litellm.Timeout):
@@ -676,25 +649,30 @@ async def test_async_responses_failure_still_logs_when_offloaded_partial_usage_r
     assert len(recorder.failure_payloads) == 1
 
 
-def test_native_responses_failure_without_local_counting_skips_partial_usage_record(
+def test_native_responses_failure_without_local_counting_bills_zero_tokens_and_the_fixed_margin(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     monkeypatch.setattr(litellm, "disable_token_counter", True)
-    logging_obj: Final = _make_logging_obj()
+    monkeypatch.setattr(litellm, "cost_margin_config", {"global": {"fixed_amount": 0.001}})
+    logging_obj: Final = _openai_responses_logging_obj()
     iterator: Final = _live_iterator(logging_obj)
     iterator._process_chunk(json.dumps(_CREATED_WITH_PRIORITY_TIER))
     iterator._process_chunk(json.dumps(_text_delta("Once upon a time", 1)))
 
     iterator._record_partial_usage_for_failure()
 
-    assert logging_obj.model_call_details.get("combined_usage_object") is None
+    recorded: Final[object] = logging_obj.model_call_details.get("combined_usage_object")
+    assert isinstance(recorded, Usage)
+    assert (recorded.prompt_tokens, recorded.completion_tokens) == (0, 0)
+    assert logging_obj.model_call_details.get("response_cost") == pytest.approx(0.001)
 
 
-def test_native_responses_disconnect_without_local_counting_has_no_estimated_usage(
+def test_native_responses_disconnect_without_local_counting_bills_zero_tokens_and_the_fixed_margin(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     monkeypatch.setattr(litellm, "disable_token_counter", True)
-    iterator: Final = _live_iterator(_make_logging_obj())
+    monkeypatch.setattr(litellm, "cost_margin_config", {"global": {"fixed_amount": 0.001}})
+    iterator: Final = _live_iterator(_openai_responses_logging_obj())
     created: Final[object] = iterator._process_chunk(json.dumps(_CREATED_WITH_PRIORITY_TIER))
     assert isinstance(created, ResponseCreatedEvent)
     iterator._process_chunk(json.dumps(_text_delta("Once upon a time", 1)))
@@ -702,11 +680,12 @@ def test_native_responses_disconnect_without_local_counting_has_no_estimated_usa
     incomplete: Final = iterator.partial_response_on_disconnect()
 
     assert incomplete is not None
-    assert (incomplete.response.id, incomplete.response.status, incomplete.response.usage) == (
-        created.response.id,
-        "incomplete",
-        None,
-    )
+    assert (incomplete.response.id, incomplete.response.status) == (created.response.id, "incomplete")
+    usage: Final = incomplete.response.usage
+    assert usage is not None
+    assert (usage.input_tokens, usage.output_tokens) == (0, 0)
+    assert usage.cost == pytest.approx(0.001)
+    assert incomplete.response.output[0].content[0].text == "Once upon a time"
 
 
 @pytest.mark.parametrize(("reported", "expected"), ((None, (0, 0, 0)), ((5, 7, 12), (5, 7, 12))))

@@ -6,6 +6,7 @@ import datetime
 import gc
 import gzip
 import json
+import queue
 import threading
 import time
 import traceback
@@ -11229,7 +11230,7 @@ class TestStreamingClientDisconnectBilling:
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize(("reported_tokens", "fixed_margin"), ((None, None), (7, None), (None, 0.001)))
-    async def test_disconnect_without_local_counting_logs_499_and_preserves_reported_chat_usage(
+    async def test_disconnect_without_local_counting_logs_499_with_the_partial_text_and_reported_usage(
         self, monkeypatch: pytest.MonkeyPatch, reported_tokens: int | None, fixed_margin: float | None
     ) -> None:
         from pydantic import TypeAdapter
@@ -11241,6 +11242,14 @@ class TestStreamingClientDisconnectBilling:
             monkeypatch.setattr(litellm, "cost_margin_config", {"global": {"fixed_amount": fixed_margin}})
         recorder: Final = _RecordingSuccessLogger()
         monkeypatch.setattr(litellm, "callbacks", [recorder])
+        builder_threads: Final = queue.SimpleQueue[int]()
+        build_chunks: Final = litellm.stream_chunk_builder
+
+        def threaded_builder(*args: object, **kwargs: object) -> object:  # kwargs-ok: spies on untyped builder signature
+            builder_threads.put(threading.get_ident())
+            return build_chunks(*args, **kwargs)
+
+        monkeypatch.setattr(litellm, "stream_chunk_builder", threaded_builder)
         stream_obj: Final[object] = await self._start_partial_stream()
         assert isinstance(stream_obj, litellm.CustomStreamWrapper)
         stream: Final = stream_obj
@@ -11265,11 +11274,10 @@ class TestStreamingClientDisconnectBilling:
         assert isinstance(partial, ModelResponse)
         error: Final = payload.get("error_information")
         assert error is not None
-        assert (error.get("error_code"), payload["completion_tokens"], bool(partial.choices)) == (
-            "499",
-            reported_tokens or 0,
-            reported_tokens is not None,
-        )
+        streamed_text: Final = partial.choices[0].message.content
+        assert (error.get("error_code"), payload["completion_tokens"]) == ("499", reported_tokens or 0)
+        assert streamed_text and "The codename is AZURE-FALCON-42 and the story is long.".startswith(streamed_text)
+        assert builder_threads.get_nowait() != threading.get_ident()
         if fixed_margin is not None:
             assert payload["response_cost"] == pytest.approx(fixed_margin)
 
@@ -12422,10 +12430,7 @@ class TestStreamingClientDisconnectBilling:
         proxy_logging_obj.arelease_max_parallel_requests_on_disconnect.assert_not_called()
 
     @pytest.mark.asyncio
-    @pytest.mark.parametrize("unreadable_chunk", (False, True))
-    async def test_disconnect_without_billable_chunks_releases_slot(
-        self, monkeypatch: pytest.MonkeyPatch, unreadable_chunk: bool
-    ) -> None:
+    async def test_disconnect_without_billable_chunks_releases_slot(self):
         """
         When there is nothing to bill (no chunks streamed), no success event
         fires, so the slot would leak unless the cleanup releases it
@@ -12433,14 +12438,9 @@ class TestStreamingClientDisconnectBilling:
         """
         import types
 
-        class UnreadableChunk:
-            @property
-            def usage(self) -> object:
-                raise ValueError("cannot read the partial chunk")
-
-        monkeypatch.setattr(litellm, "disable_token_counter", True)
         response = await self._start_partial_stream()
-        partial_response: Final = types.SimpleNamespace(chunks=[UnreadableChunk()] if unreadable_chunk else [])
+        # No chunks to assemble -> billing dispatches no success event.
+        empty_response = types.SimpleNamespace(chunks=[], messages=None)
         proxy_logging_obj = types.SimpleNamespace(
             arelease_max_parallel_requests_on_disconnect=AsyncMock(),
         )
@@ -12448,7 +12448,7 @@ class TestStreamingClientDisconnectBilling:
         await ProxyBaseLLMRequestProcessing._finalize_streaming_generator_cleanup(
             request=None,
             request_data={"litellm_logging_obj": response.logging_obj},
-            response=partial_response,
+            response=empty_response,
             stream_completed=False,
             client_disconnected=True,
             user_api_key_dict=MagicMock(),

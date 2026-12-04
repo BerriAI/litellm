@@ -69,7 +69,6 @@ from litellm.litellm_core_utils.llm_response_utils.response_metadata import (
     update_response_metadata,
 )
 from litellm.litellm_core_utils.socket_logging import track_socket_logging
-from litellm.litellm_core_utils.streaming_chunk_builder_utils import has_stream_cost_without_token_usage
 from litellm.litellm_core_utils.thread_pool_executor import executor
 from litellm.llms.azure_ai.common_utils import AZURE_MODEL_ROUTER_SELECTED_MODEL_KEY
 from litellm.llms.base_llm.responses.transformation import BaseResponsesAPIConfig
@@ -1083,11 +1082,6 @@ class BaseResponsesAPIStreamingIterator:
             or is_background_response(self._created_response)
             or self._completed_response_logged
             or self.logging_obj.model_call_details.get("combined_usage_object") is not None
-            or (
-                litellm.disable_token_counter is True
-                and self._earlier_rounds_spend is None
-                and not has_stream_cost_without_token_usage(self.logging_obj)
-            )
         ):
             return
         estimate: Final = _estimate_usage_safely(
@@ -1218,15 +1212,6 @@ class BaseResponsesAPIStreamingIterator:
         reported: Final = self._usage_of_the_response_failed_while_read_on()
         if reported is None and not (self._generated_content or self._generated_tool_arguments):
             return None
-        if (
-            reported is None
-            and litellm.disable_token_counter is True
-            and not has_stream_cost_without_token_usage(self.logging_obj)
-        ):
-            return ResponseIncompleteEvent(
-                type=ResponsesAPIStreamEvents.RESPONSE_INCOMPLETE,
-                response=created.model_copy(update={"status": "incomplete", "usage": None, "output": []}),
-            )
         usage: Final = reported or _estimate_usage_safely(
             self.model or "",
             self.request_data.get("input"),

@@ -8606,6 +8606,7 @@ async def test_bridge_partial_response_on_disconnect_bills_the_relayed_chat_chun
     from litellm.types.utils import ModelResponseStream, Usage
 
     monkeypatch.setattr(litellm, "disable_token_counter", disable_counting)
+    monkeypatch.setattr(litellm, "cost_margin_config", {"global": {"fixed_amount": 0.001}})
     chat_stream: Final = await litellm.acompletion(
         model="gpt-4o-mini",
         messages=[{"role": "user", "content": "tell me a story"}],
@@ -8643,10 +8644,9 @@ async def test_bridge_partial_response_on_disconnect_bills_the_relayed_chat_chun
         buffered_usage if disable_counting else litellm.token_counter(model="gpt-4o-mini", text=relayed_text)
     )
     usage: Final = incomplete_event.response.usage
-    assert (None if usage is None else usage.output_tokens, bool(incomplete_event.response.output)) == (
-        expected,
-        expected is not None,
-    )
+    assert usage is not None
+    assert (usage.output_tokens, bool(incomplete_event.response.output)) == (expected or 0, True)
+    assert usage.cost is not None and usage.cost >= 0.001
 
 
 async def _input_tokens_billed_on_disconnect(request_input: ResponseInputParam) -> int:

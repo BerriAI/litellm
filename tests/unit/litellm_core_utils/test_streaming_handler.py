@@ -6952,10 +6952,8 @@ def test_interrupted_chat_stream_only_recovers_available_usage_when_counting_is_
     wrapper._record_partial_usage_for_failure()
 
     recovered: Final[object] = logging_obj.model_call_details.get("combined_usage_object")
-    assert (getattr(recovered, "completion_tokens", None), recovered is None) == (
-        expected_tokens,
-        expected_tokens is None,
-    )
+    assert isinstance(recovered, Usage)
+    assert recovered.completion_tokens == (expected_tokens or 0)
 
 
 @pytest.mark.parametrize("has_placeholder", (False, True))
@@ -7006,20 +7004,33 @@ def test_interrupted_chat_skips_rebuild_for_reasoning_and_tool_streams_when_coun
     monkeypatch.setattr(litellm, "stream_chunk_builder", fail_builder)
     wrapper._record_partial_usage_for_failure()
 
-    assert logging_obj.model_call_details.get("combined_usage_object") is None
+    assert logging_obj.model_call_details.get("combined_usage_object") == Usage(
+        prompt_tokens=0, completion_tokens=0, total_tokens=0
+    )
 
 
-@pytest.mark.parametrize("margin_scope", ("openai", "anthropic", "global"))
-def test_interrupted_chat_skips_partial_usage_with_only_a_fixed_margin(
-    monkeypatch: pytest.MonkeyPatch, margin_scope: str
+@pytest.mark.parametrize(
+    ("margin_scope", "expected_cost", "call_type"),
+    (("openai", 0.001, "acompletion"), ("anthropic", 0.0, "aresponses"), ("global", 0.001, "anthropic_messages")),
+)
+def test_interrupted_stream_bills_the_fixed_margin_without_rebuilding_when_counting_disabled(
+    monkeypatch: pytest.MonkeyPatch, margin_scope: str, expected_cost: float, call_type: str
 ) -> None:
     monkeypatch.setattr(litellm, "disable_token_counter", True)
     monkeypatch.setattr(litellm, "cost_margin_config", {margin_scope: {"fixed_amount": 0.001}})
     wrapper, logging_obj = _wrapper_with_partial_chunks(chunk_model="gpt-4o-mini", custom_llm_provider="openai")
+    logging_obj.call_type = call_type
 
+    def fail_builder(*_args: object, **_kwargs: object) -> object:  # kwargs-ok: spies on untyped builder signature
+        raise AssertionError("stream_chunk_builder should not run without provider usage")
+
+    monkeypatch.setattr(litellm, "stream_chunk_builder", fail_builder)
     wrapper._record_partial_usage_for_failure()
 
-    assert logging_obj.model_call_details.get("combined_usage_object") is None
+    assert logging_obj.model_call_details.get("combined_usage_object") == Usage(
+        prompt_tokens=0, completion_tokens=0, total_tokens=0
+    )
+    assert logging_obj.model_call_details.get("response_cost") == pytest.approx(expected_cost)
 
 
 @pytest.mark.parametrize(
@@ -7064,7 +7075,7 @@ def test_interrupted_chat_preserves_per_second_model_pricing_when_counting_disab
     if expects_cost:
         assert isinstance(cost, float) and cost > 0
     else:
-        assert cost is None
+        assert cost == 0
 
 
 @pytest.mark.parametrize("as_dict_chunk", (False, True))
@@ -7130,17 +7141,16 @@ def test_interrupted_chat_uses_local_pricing_for_a_catalog_model(
 
     wrapper._record_partial_usage_for_failure()
 
-    assert logging_obj.model_call_details.get("combined_usage_object") is None
+    assert logging_obj.model_call_details.get("combined_usage_object") == Usage(
+        prompt_tokens=0, completion_tokens=0, total_tokens=0
+    )
     assert not remote_config.called
 
 
-@pytest.mark.parametrize("client_disconnect", (False, True))
-async def test_async_chat_stream_cleanup_keeps_cold_model_info_http_off_the_event_loop(
-    monkeypatch: pytest.MonkeyPatch, respx_mock: respx.MockRouter, client_disconnect: bool
+async def test_async_chat_stream_failure_keeps_cold_model_info_http_off_the_event_loop(
+    monkeypatch: pytest.MonkeyPatch, respx_mock: respx.MockRouter
 ) -> None:
-    from litellm.proxy.common_request_processing import ProxyBaseLLMRequestProcessing
-
-    model: Final = f"stream-model-info-test/cold-chat-{client_disconnect}"
+    model: Final = "stream-model-info-test/cold-chat"
     monkeypatch.setattr(litellm, "disable_token_counter", True)
     monkeypatch.setattr(litellm, "cost_margin_config", {})
     wrapper, logging_obj = _wrapper_with_partial_chunks(
@@ -7156,26 +7166,48 @@ async def test_async_chat_stream_cleanup_keeps_cold_model_info_http_off_the_even
     route: Final = respx_mock.get(f"https://huggingface.co/{model}/raw/main/config.json").mock(
         side_effect=fetch_model_config
     )
-    if client_disconnect:
-        await ProxyBaseLLMRequestProcessing.finalize_streaming_generator_cleanup(
-            request=None,
-            request_data={"litellm_logging_obj": logging_obj},
-            response=wrapper,
-            client_disconnected=True,
-        )
-    else:
 
-        async def interrupted_stream() -> AsyncIterator[None]:
-            yield None
-            raise httpx.ReadError("upstream stream closed")
+    async def interrupted_stream() -> AsyncIterator[None]:
+        yield None
+        raise httpx.ReadError("upstream stream closed")
 
-        wrapper.completion_stream = interrupted_stream()
-        with pytest.raises(MidStreamFallbackError):
-            await anext(wrapper)
-        await wrapper.wait_for_failure_logging(timeout=10)
+    wrapper.completion_stream = interrupted_stream()
+    with pytest.raises(MidStreamFallbackError):
+        await anext(wrapper)
+    await wrapper.wait_for_failure_logging(timeout=10)
 
     assert route.called
     assert fetch_threads.get_nowait() != event_loop_thread
+
+
+async def test_client_cancel_during_threaded_partial_usage_still_dispatches_the_failure_log(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(litellm, "disable_token_counter", True)
+    wrapper, _logging_obj = _wrapper_with_partial_chunks(
+        chunk_model="gpt-4o-mini", usage=Usage(prompt_tokens=11, completion_tokens=1, total_tokens=12)
+    )
+    building: Final = threading.Event()
+    release_builder: Final = threading.Event()
+    build_chunks: Final = litellm.stream_chunk_builder
+
+    def blocking_builder(*args: object, **kwargs: object) -> object:  # kwargs-ok: spies on untyped builder signature
+        building.set()
+        release_builder.wait(timeout=10)
+        return build_chunks(*args, **kwargs)
+
+    monkeypatch.setattr(litellm, "stream_chunk_builder", blocking_builder)
+    dispatch: Final = asyncio.create_task(
+        wrapper._dispatch_stream_failure(httpx.ReadError("upstream stream closed"), "traceback")
+    )
+    assert await asyncio.to_thread(building.wait, 10)
+    dispatch.cancel()
+    release_builder.set()
+
+    with pytest.raises(asyncio.CancelledError):
+        await dispatch
+    assert wrapper.has_dispatched_failure_logging
+    await wrapper.wait_for_failure_logging(timeout=10)
 
 
 def test_record_partial_usage_for_failure_prices_alias_restamped_chunks_at_real_model():
