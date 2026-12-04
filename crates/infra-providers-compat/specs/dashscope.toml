@@ -13,6 +13,8 @@ base_url_override = "deployment"
 [endpoint.paths]
 chat = "/chat/completions"
 videos = "/api/v1/services/aigc/video-generation/video-synthesis"
+image_generations = "/api/v1/services/aigc/multimodal-generation/generation"
+rerank = "/compatible-api/v1/reranks"
 
 [auth]
 kind = "header"
@@ -77,3 +79,19 @@ tools = true
 units = "seconds"
 native = "dashscope_video"
 status_map = { SUCCEEDED = "completed", FAILED = "failed", CANCELED = "cancelled" }
+
+# Image generation and rerank (write-back 2026-12-04 from litellm/llms/dashscope/image_generation and
+# litellm/llms/dashscope/rerank): both live on the root of the deployment's host, not below the compatible-mode
+# base. An image is called as multimodal-generation with `size` written WIDTH*HEIGHT and answers image URLs the
+# client fetches itself; rerank answers results and usage.total_tokens, billed as input tokens. Image edit and
+# text-to-speech are NOT declared: edit sends the uploaded images as data URLs (the engine streams uploads and
+# never buffers one whole) and speech answers a link the gateway would have to fetch from another host.
+# The catalog prices images per image (qwen-image-3.0-pro has no price, so admission refuses it) and has no
+# DashScope rerank price, so rerank is refused at admission until one is recorded.
+[services.images_generate]
+units = "count"
+native = "dashscope_images"
+
+[services.rerank]
+units = "tokens"
+native = "dashscope_rerank"

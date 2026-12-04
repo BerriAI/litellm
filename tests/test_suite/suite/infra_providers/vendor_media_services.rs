@@ -1,0 +1,407 @@
+//! The image, rerank and speech services of DashScope, MiniMax, Tencent TokenHub and OpenRouter
+//! (references `litellm/llms/dashscope`, `litellm/llms/minimax/text_to_speech`,
+//! `litellm/llms/tencent/image_generation` and `litellm/llms/openrouter/image_generation`, read
+//! 2026-12-04). The vendor answers are shaped from the references' parsing code, not recorded.
+
+use litellm_domain::router::UpstreamErrorClass;
+use litellm_domain::usage::{ServiceUnit, Usage};
+use litellm_ports::provider::{
+    AudioProvider, ImagesProvider, Outcome, RerankProvider, UpstreamError,
+};
+use litellm_protocol::{audio, images, rerank};
+use litellm_test_suite::recording_server::Reply;
+use rust_decimal::Decimal;
+use serde_json::{Value, json};
+
+use super::wire::{SECRET, ServiceRig, call};
+
+impl ServiceRig {
+    async fn generate(&self, extra: Value) -> Result<(images::Response, Usage), UpstreamError> {
+        let span = tracing::Span::none();
+        let view = self.target.view();
+        let mut body = json!({"model": "client", "prompt": "a cat"});
+        body.as_object_mut()
+            .unwrap()
+            .extend(extra.as_object().unwrap().clone());
+        let request: images::GenerateRequest = serde_json::from_value(body).unwrap();
+        match self
+            .adapter
+            .generate(call(request, &view, &self.creds, &span))
+            .await?
+        {
+            Outcome::Complete(response, usage) => Ok((response, usage)),
+            Outcome::Stream(_) => panic!("a response, not a stream"),
+        }
+    }
+
+    async fn speak(&self, extra: Value) -> Result<(Vec<u8>, Usage), UpstreamError> {
+        let span = tracing::Span::none();
+        let view = self.target.view();
+        let mut body = json!({"model": "client", "input": "hello", "voice": "alloy"});
+        body.as_object_mut()
+            .unwrap()
+            .extend(extra.as_object().unwrap().clone());
+        let request: audio::SpeechRequest = serde_json::from_value(body).unwrap();
+        match self
+            .adapter
+            .speech(call(request, &view, &self.creds, &span))
+            .await?
+        {
+            Outcome::Complete(bytes, usage) => Ok((bytes.to_vec(), usage)),
+            Outcome::Stream(_) => panic!("a response, not a stream"),
+        }
+    }
+
+    async fn rerank(&self, extra: Value) -> Result<(rerank::Response, Usage), UpstreamError> {
+        let span = tracing::Span::none();
+        let view = self.target.view();
+        let mut body = json!({"model": "client", "query": "q", "documents": ["a", {"text": "b"}]});
+        body.as_object_mut()
+            .unwrap()
+            .extend(extra.as_object().unwrap().clone());
+        let request: rerank::Request = serde_json::from_value(body).unwrap();
+        self.adapter
+            .rerank(call(request, &view, &self.creds, &span))
+            .await
+    }
+}
+
+fn counted(usage: &Usage) -> Decimal {
+    usage
+        .service
+        .iter()
+        .filter(|(unit, _)| matches!(unit, ServiceUnit::ImageCount { .. }))
+        .map(|(_, quantity)| quantity.value())
+        .sum()
+}
+
+fn refused(error: &UpstreamError) -> (UpstreamErrorClass, bool) {
+    (error.class, error.sent)
+}
+
+#[tokio::test]
+async fn dashscope_image_is_generated_at_the_host_root_and_returns_the_urls_and_the_size() {
+    let rig = ServiceRig::new("dashscope", "/compatible-mode/v1", "qwen-image-2.0").await;
+    rig.server.queue(Reply::json(
+        200,
+        &json!({
+            "output": {"choices": [{"message": {"content": [{"image": "https://oss.example/a.png"}]}}]},
+            "usage": {"output_width": 1024, "output_height": 768, "output_image_count": 1}
+        }),
+    ));
+    let (response, usage) = rig
+        .generate(json!({"n": 1, "size": "1024x768"}))
+        .await
+        .unwrap();
+    assert_eq!(
+        response.data[0].url.as_deref(),
+        Some("https://oss.example/a.png")
+    );
+    assert_eq!(response.extra["size"], "1024x768");
+    assert_eq!(counted(&usage), Decimal::from(1));
+    let sent = &rig.server.requests()[0];
+    assert_eq!(
+        (sent.method.as_str(), sent.path.as_str()),
+        (
+            "POST",
+            "/api/v1/services/aigc/multimodal-generation/generation"
+        )
+    );
+    assert_eq!(
+        sent.header("authorization"),
+        Some(format!("Bearer {SECRET}").as_str())
+    );
+    assert_eq!(
+        sent.json(),
+        json!({
+            "model": "qwen-image-2.0",
+            "input": {"messages": [{"role": "user", "content": [{"text": "a cat"}]}]},
+            "parameters": {"size": "1024*768", "n": 1}
+        })
+    );
+}
+
+#[tokio::test]
+async fn dashscope_image_refuses_a_field_its_wire_cannot_carry_and_an_error_body() {
+    let rig = ServiceRig::new("dashscope", "/compatible-mode/v1", "qwen-image-2.0").await;
+    for extra in [
+        json!({"quality": "hd"}),
+        json!({"response_format": "b64_json"}),
+        json!({"size": "big"}),
+        json!({"size": "0x10"}),
+        json!({"style": "vivid"}),
+        json!({"negative_prompt": "x"}),
+    ] {
+        let error = rig.generate(extra.clone()).await.unwrap_err();
+        assert_eq!(
+            refused(&error),
+            (UpstreamErrorClass::BadRequest, false),
+            "{extra}"
+        );
+    }
+    assert!(rig.server.requests().is_empty());
+    rig.server.queue(Reply::json(
+        200,
+        &json!({"code": "InvalidParameter", "message": "Size not supported"}),
+    ));
+    let error = rig.generate(json!({})).await.unwrap_err();
+    assert_eq!(refused(&error), (UpstreamErrorClass::BadRequest, true));
+}
+
+#[tokio::test]
+async fn dashscope_rerank_posts_at_the_compatible_api_route_and_bills_the_total_tokens() {
+    let rig = ServiceRig::new("dashscope", "/compatible-mode/v1", "qwen3-rerank").await;
+    rig.server.queue(Reply::json(
+        200,
+        &json!({
+            "id": "r-1",
+            "results": [{"index": 1, "relevance_score": 0.9, "document": {"text": "b"}},
+                {"index": 0, "relevance_score": 0.1}],
+            "usage": {"total_tokens": 23}
+        }),
+    ));
+    let (response, usage) = rig
+        .rerank(json!({"top_n": 2, "return_documents": true}))
+        .await
+        .unwrap();
+    assert_eq!(response.id.as_deref(), Some("r-1"));
+    assert_eq!(response.results[0].document, Some(json!({"text": "b"})));
+    assert_eq!(usage.input_uncached, 23);
+    let sent = &rig.server.requests()[0];
+    assert_eq!(
+        (sent.method.as_str(), sent.path.as_str()),
+        ("POST", "/compatible-api/v1/reranks")
+    );
+    assert_eq!(
+        sent.json(),
+        json!({
+            "model": "qwen3-rerank", "query": "q", "documents": ["a", "b"], "top_n": 2,
+            "return_documents": true
+        })
+    );
+}
+
+#[tokio::test]
+async fn dashscope_rerank_refuses_an_unsupported_field_and_an_error_body() {
+    let rig = ServiceRig::new("dashscope", "/compatible-mode/v1", "qwen3-rerank").await;
+    for extra in [
+        json!({"rank_fields": ["t"]}),
+        json!({"instruction": "x"}),
+        json!({"documents": [7]}),
+    ] {
+        let error = rig.rerank(extra.clone()).await.unwrap_err();
+        assert_eq!(
+            refused(&error),
+            (UpstreamErrorClass::BadRequest, false),
+            "{extra}"
+        );
+    }
+    assert!(rig.server.requests().is_empty());
+    rig.server.queue(Reply::json(
+        200,
+        &json!({"code": "InvalidApiKey", "message": "bad"}),
+    ));
+    let error = rig.rerank(json!({})).await.unwrap_err();
+    assert_eq!(refused(&error), (UpstreamErrorClass::BadRequest, true));
+}
+
+#[tokio::test]
+async fn minimax_speech_posts_voice_and_audio_settings_and_decodes_the_hex_audio() {
+    let rig = ServiceRig::new("minimax", "/v1", "speech-02-hd").await;
+    rig.server.queue(Reply::json(
+        200,
+        &json!({"data": {"audio": "49443341"}, "base_resp": {"status_code": 0, "status_msg": "success"}}),
+    ));
+    let (audio, _) = rig
+        .speak(json!({"response_format": "wav", "speed": 3.0, "vol": 2, "sample_rate": 24000}))
+        .await
+        .unwrap();
+    assert_eq!(audio, b"ID3A");
+    let sent = &rig.server.requests()[0];
+    assert_eq!(
+        (sent.method.as_str(), sent.path.as_str()),
+        ("POST", "/v1/t2a_v2")
+    );
+    assert_eq!(
+        sent.json(),
+        json!({
+            "model": "speech-02-hd", "text": "hello", "stream": false, "output_format": "hex",
+            "voice_setting": {"voice_id": "male-qn-qingse", "speed": 2.0, "vol": 2, "pitch": 0},
+            "audio_setting": {"sample_rate": 24000, "bitrate": 128_000, "format": "wav", "channel": 1}
+        })
+    );
+}
+
+#[tokio::test]
+async fn minimax_speech_refuses_what_its_wire_cannot_carry_and_a_failed_or_unreadable_answer() {
+    let rig = ServiceRig::new("minimax", "/v1", "speech-02-hd").await;
+    for extra in [
+        json!({"response_format": "opus"}),
+        json!({"instructions": "calm"}),
+        json!({"stream_format": "sse"}),
+        json!({"output_format": "url"}),
+        json!({"vol": "loud"}),
+        json!({"voice": 3}),
+    ] {
+        let error = rig.speak(extra.clone()).await.unwrap_err();
+        assert_eq!(
+            refused(&error),
+            (UpstreamErrorClass::BadRequest, false),
+            "{extra}"
+        );
+    }
+    assert!(rig.server.requests().is_empty());
+    for (answer, class) in [
+        (
+            json!({"base_resp": {"status_code": 1004, "status_msg": "auth"}}),
+            UpstreamErrorClass::BadRequest,
+        ),
+        (json!({"status": 2}), UpstreamErrorClass::BadRequest),
+        (json!({"data": {"audio": "zz"}}), UpstreamErrorClass::Server),
+        (
+            json!({"data": {"audio": "abc"}}),
+            UpstreamErrorClass::Server,
+        ),
+        (json!({"data": {}}), UpstreamErrorClass::Server),
+    ] {
+        rig.server.queue(Reply::json(200, &answer));
+        let error = rig.speak(json!({})).await.unwrap_err();
+        assert_eq!(refused(&error), (class, true), "{answer}");
+    }
+}
+
+#[tokio::test]
+async fn tencent_image_posts_one_image_request_and_bills_the_image_output_tokens() {
+    let rig = ServiceRig::new("tencent", "/v1", "seedream-image-v5.0-lite").await;
+    rig.server.queue(Reply::json(
+        200,
+        &json!({
+            "created": 1_700_000_000,
+            "data": [{"url": "https://cdn.example/i.png", "size": "2048x2048", "output_format": "png"}],
+            "tokenhub_usage": {"total_tokens": 16384}
+        }),
+    ));
+    let (response, usage) = rig
+        .generate(json!({"n": 1, "size": "2048x2048", "background": "auto", "user": "u"}))
+        .await
+        .unwrap();
+    assert_eq!(
+        response.data[0].url.as_deref(),
+        Some("https://cdn.example/i.png")
+    );
+    assert_eq!(usage.image_out, 16384);
+    let sent = &rig.server.requests()[0];
+    assert_eq!(
+        (sent.method.as_str(), sent.path.as_str()),
+        ("POST", "/v1/wand/si-image/generation")
+    );
+    assert_eq!(
+        sent.json(),
+        json!({
+            "model": "seedream-image-v5.0-lite", "prompt": "a cat", "size": "2048x2048", "user": "u"
+        })
+    );
+}
+
+#[tokio::test]
+async fn tencent_image_without_a_token_count_is_billed_per_image_and_refuses_more_than_one() {
+    let rig = ServiceRig::new("tencent", "/v1", "seedream-image-v5.0-lite").await;
+    for extra in [
+        json!({"n": 2}),
+        json!({"quality": "hd"}),
+        json!({"stream": true}),
+        json!({"seed": 1}),
+    ] {
+        let error = rig.generate(extra.clone()).await.unwrap_err();
+        assert_eq!(
+            refused(&error),
+            (UpstreamErrorClass::BadRequest, false),
+            "{extra}"
+        );
+    }
+    assert!(rig.server.requests().is_empty());
+    rig.server.queue(Reply::json(
+        200,
+        &json!({"created": 1, "data": [{"b64_json": "aGk="}]}),
+    ));
+    let (_, usage) = rig.generate(json!({})).await.unwrap();
+    assert_eq!(usage.image_out, 0);
+    assert_eq!(counted(&usage), Decimal::from(1));
+}
+
+#[tokio::test]
+async fn openrouter_image_is_a_chat_call_that_maps_size_and_quality_and_reads_the_images() {
+    let rig = ServiceRig::new("openrouter", "/api/v1", "google/gemini-2.5-flash-image").await;
+    rig.server.queue(Reply::json(
+        200,
+        &json!({
+            "choices": [{"message": {"content": "here", "images": [
+                {"type": "image_url", "image_url": {"url": "data:image/png;base64,aGk="}, "index": 0},
+                {"type": "image_url", "image_url": {"url": "https://cdn.example/b.png"}, "index": 1}
+            ]}}],
+            "usage": {"prompt_tokens": 6, "total_tokens": 1305,
+                "completion_tokens_details": {"image_tokens": 1290}, "cost": 0.0387}
+        }),
+    ));
+    let (response, usage) = rig
+        .generate(json!({"size": "1792x1024", "quality": "hd", "n": 2}))
+        .await
+        .unwrap();
+    assert_eq!(response.data[0].b64_json.as_deref(), Some("aGk="));
+    assert_eq!(response.data[0].url, None);
+    assert_eq!(
+        response.data[1].url.as_deref(),
+        Some("https://cdn.example/b.png")
+    );
+    assert_eq!((usage.input_uncached, usage.image_out), (6, 1290));
+    let sent = &rig.server.requests()[0];
+    assert_eq!(
+        (sent.method.as_str(), sent.path.as_str()),
+        ("POST", "/api/v1/chat/completions")
+    );
+    assert_eq!(
+        sent.json(),
+        json!({
+            "model": "google/gemini-2.5-flash-image",
+            "messages": [{"role": "user", "content": "a cat"}],
+            "image_config": {"aspect_ratio": "16:9", "image_size": "4K"},
+            "n": 2
+        })
+    );
+}
+
+#[tokio::test]
+async fn openrouter_image_without_image_tokens_is_billed_per_image_and_refuses_what_it_cannot_carry()
+ {
+    let rig = ServiceRig::new("openrouter", "/api/v1", "google/gemini-2.5-flash-image").await;
+    for extra in [
+        json!({"response_format": "b64_json"}),
+        json!({"user": "u"}),
+        json!({"stream": true}),
+        json!({"seed": 1}),
+    ] {
+        let error = rig.generate(extra.clone()).await.unwrap_err();
+        assert_eq!(
+            refused(&error),
+            (UpstreamErrorClass::BadRequest, false),
+            "{extra}"
+        );
+    }
+    assert!(rig.server.requests().is_empty());
+    rig.server.queue(Reply::json(
+        200,
+        &json!({
+            "choices": [{"message": {"images": [{"image_url": {"url": "https://cdn.example/b.png"}}]}}],
+            "usage": {"prompt_tokens": 6, "total_tokens": 6}
+        }),
+    ));
+    let (_, usage) = rig.generate(json!({})).await.unwrap();
+    assert_eq!((usage.input_uncached, usage.image_out), (0, 0));
+    assert_eq!(counted(&usage), Decimal::from(1));
+    rig.server.queue(Reply::json(
+        200,
+        &json!({"choices": [{"message": {"content": "no image"}}]}),
+    ));
+    let error = rig.generate(json!({})).await.unwrap_err();
+    assert_eq!(refused(&error), (UpstreamErrorClass::Server, true));
+}

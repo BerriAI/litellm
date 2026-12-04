@@ -13,6 +13,7 @@ base_url_override = "deployment"
 [endpoint.paths]
 chat = "/chat/completions"
 videos = "/v2/video_generation"
+audio_speech = "/t2a_v2"
 
 [auth]
 kind = "header"
@@ -78,3 +79,11 @@ tools = true
 units = "seconds"
 native = "minimax_video"
 status_map = { succeeded = "completed", failed = "failed", cancelled = "cancelled" }
+
+# Speech (write-back 2026-12-04 from litellm/llms/minimax/text_to_speech/transformation.py): POST {base}/t2a_v2
+# (the reference joins the host with /v1/t2a_v2, here the path is below the /v1 base), answered as JSON with the
+# hex of the audio. The body always asks for output_format hex, the `url` output would need the gateway to fetch
+# a vendor link. The catalog prices speech per input character.
+[services.audio_speech]
+units = "characters"
+native = "minimax_tts"
