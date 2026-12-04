@@ -3293,7 +3293,7 @@ class TestProxyLoggingBudgetAlerts:
         await proxy_logging.budget_alerts(type="token_budget", user_info=user_info)
 
         proxy_logging.slack_alerting_instance.budget_alerts.assert_called_once_with(
-            type="token_budget", user_info=user_info
+            type="token_budget", user_info=user_info, owner_email_is_dedicated=False
         )
 
     async def test_budget_alerts_with_email_only(self):
@@ -3342,7 +3342,7 @@ class TestProxyLoggingBudgetAlerts:
         await proxy_logging.budget_alerts(type="proxy_budget", user_info=user_info)
 
         proxy_logging.slack_alerting_instance.budget_alerts.assert_called_once_with(
-            type="proxy_budget", user_info=user_info
+            type="proxy_budget", user_info=user_info, owner_email_is_dedicated=False
         )
         proxy_logging.email_logging_instance.budget_alerts.assert_called_once_with(
             type="proxy_budget", user_info=user_info
@@ -3375,7 +3375,7 @@ class TestProxyLoggingBudgetAlerts:
         await proxy_logging.budget_alerts(type=alert_type, user_info=user_info)
 
         proxy_logging.slack_alerting_instance.budget_alerts.assert_called_once_with(
-            type=alert_type, user_info=user_info
+            type=alert_type, user_info=user_info, owner_email_is_dedicated=False
         )
         proxy_logging.email_logging_instance.budget_alerts.assert_called_once_with(type=alert_type, user_info=user_info)
 

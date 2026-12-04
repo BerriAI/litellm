@@ -570,6 +570,7 @@ class SlackAlerting(CustomBatchLogger):
             "project_budget",
         ],
         user_info: CallInfo,
+        owner_email_is_dedicated: bool = False,
     ):
         """
         Send a budget alert on slack or webhook
@@ -577,6 +578,7 @@ class SlackAlerting(CustomBatchLogger):
         Args:
             type: The type of budget alert to send
             user_info: The user info to send the alert for
+            owner_email_is_dedicated: Skip the generic email because the percentage email already goes to the owner
         """
         ## PREVENTITIVE ALERTING ## - https://github.com/BerriAI/litellm/issues/2727
         # - Alert once within 24hr period
@@ -619,7 +621,7 @@ class SlackAlerting(CustomBatchLogger):
 
         # send alert
         if event is not None and user_info.event_group is not None:
-            include_budget_email: Final = uses_generic_budget_email(type, event)
+            include_budget_email: Final = not owner_email_is_dedicated and uses_generic_budget_email(type, event)
             if not any(channel in self.alerting for channel in ("slack", "ms_teams", "webhook")) and not (
                 include_budget_email and "email" in self.alerting
             ):

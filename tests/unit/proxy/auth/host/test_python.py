@@ -111,7 +111,8 @@ def _host(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("cached,spent,inference,threshold,soft,owners", [
-    (0, 100, True, "100", None, 2),
+    (0, 100, True, "100", None, 1),
+    (0, 100, True, "50", None, 2),
     (0, 85, True, None, None, 1),
     (0, 79, True, None, None, 0),
     (85, 100, False, None, None, 1),
@@ -150,7 +151,7 @@ async def test_key_budget_dispatch_preserves_spend_and_one_sender_per_email_even
         ["configured@example.test"] * bool(threshold) + ["owner@example.test"] * owners
     )
     bodies: Final = tuple(call.kwargs["msg"].get_payload()[0].get_payload(decode=True).decode() for call in messages)
-    assert sum("API requests will be rejected until" in body for body in bodies) == int(refused)
+    assert sum("API requests will be rejected until" in body for body in bodies) == int(refused and threshold != "100")
     expected_spend: Final = f"<b>Current Spend:</b> ${spent if inference else cached}"
     assert all(expected_spend in body for body in bodies if "<b>Current Spend:" in body)
     assert key.spend == cached

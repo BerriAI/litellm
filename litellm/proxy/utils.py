@@ -4621,6 +4621,9 @@ class ProxyLogging:
                 await self.slack_alerting_instance.budget_alerts(
                     type=type,
                     user_info=user_info,
+                    owner_email_is_dedicated=type == "max_budget_alert"
+                    and self.email_logging_instance is not None
+                    and "100" in (user_info.max_budget_alert_emails or {}),
                 )
 
         # Call email_logging_instance if:
