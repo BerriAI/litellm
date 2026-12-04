@@ -44,7 +44,7 @@ struct PriceBlocks {
 #[derive(JsonSchema)]
 #[allow(dead_code)]
 struct ScheduledPriceChange {
-    /// A calendar date (YYYY-MM-DD, read as 00:00 UTC) or a timestamp to the second with Z or a UTC offset (YYYY-MM-DDTHH:MM:SSZ).
+    /// A timestamp to the second with Z or a UTC offset (YYYY-MM-DDTHH:MM:SSZ), or a calendar date (YYYY-MM-DD). A date is read as 00:00 Pacific time for OpenAI, Gemini, Vertex AI, Anthropic, xAI, and Databricks rows, and as 00:00 UTC for every other provider.
     effective_at: String,
     /// Where the provider announced the change.
     source: Option<String>,

@@ -8,10 +8,11 @@ import weakref
 from collections import OrderedDict
 from collections.abc import Callable, Hashable, Mapping
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import date, datetime, timezone
 from functools import lru_cache
 from itertools import chain
 from typing import Final, Generic, ParamSpec, TypeVar
+from zoneinfo import ZoneInfo
 
 from pydantic import TypeAdapter
 
@@ -67,6 +68,8 @@ SCHEDULED_PRICING: Final = "scheduled_pricing"
 _SCHEDULE_CHECK_SECONDS: Final = 3600
 _NOT_A_PRICE: Final = frozenset({"effective_at", "source"})
 _SCHEDULE: Final = TypeAdapter(tuple[Mapping[str, object], ...])
+_PACIFIC: Final = ZoneInfo("America/Los_Angeles")
+_PACIFIC_PROVIDERS: Final = frozenset({"openai", "text-completion-openai", "gemini", "anthropic", "xai", "databricks"})
 
 
 class _ScheduleCheck:
@@ -89,10 +92,21 @@ def when_scheduled_prices_move(drop_cached_prices: Callable[[], None]) -> None:
         _SCHEDULE_CHECK.listeners = (*_SCHEDULE_CHECK.listeners, weakref.WeakMethod(drop_cached_prices))
 
 
-def _effective_at(written: object) -> datetime | None:
+def _announced_in(provider: object) -> ZoneInfo | timezone:
+    """The time zone a provider's announced date is read in, Pacific for the providers that publish from there."""
+    if isinstance(provider, str) and (provider in _PACIFIC_PROVIDERS or provider.startswith("vertex_ai")):
+        return _PACIFIC
+    return timezone.utc
+
+
+def _effective_at(written: object, provider: object) -> datetime | None:
+    """The UTC moment ``written`` names. A date with no time is midnight where ``provider`` announces its prices."""
     if not isinstance(written, str):
         return None
     try:
+        if "T" not in written:
+            day: Final = date.fromisoformat(written)
+            return datetime(day.year, day.month, day.day, tzinfo=_announced_in(provider))
         moment: Final = datetime.fromisoformat(written.replace("Z", "+00:00"))
     except ValueError:
         return None
@@ -109,7 +123,8 @@ def _due_prices(row: Mapping[str, object], now: datetime) -> Mapping[str, object
     registered: Final = row.registered_fields if isinstance(row, AliasedCostEntry) else frozenset[str]()
     kept: Final = _NOT_A_PRICE if SCHEDULED_PRICING in registered else _NOT_A_PRICE | registered
     entries: Final = _SCHEDULE.validate_python([entry for entry in schedule if isinstance(entry, Mapping)])  # pyright: ignore[reportUnknownVariableType]  # a row is untyped JSON
-    dated: Final = tuple((_effective_at(entry.get("effective_at")), entry) for entry in entries)
+    provider: Final = row.get("litellm_provider")
+    dated: Final = tuple((_effective_at(entry.get("effective_at"), provider), entry) for entry in entries)
     due: Final = sorted(
         ((moment, entry) for moment, entry in dated if moment is not None and moment <= now),
         key=lambda pair: pair[0],
