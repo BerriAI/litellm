@@ -7,6 +7,7 @@ import {
   canCreateKeyInTeam,
   effectiveKeyOwner,
   isTeamMemberOwner,
+  requiresTeamForKeyModels,
   teamMemberOwnerOptions,
   teamMemberOwnerPlaceholder,
   type TeamMembers,
@@ -221,5 +222,19 @@ describe("isTeamMemberOwner", () => {
     ["is not set", null, administered],
   ])("rejects an owner who %s", (_label, ownerId, team) => {
     expect(isTeamMemberOwner(ownerId, team, VIEWER)).toBe(false);
+  });
+});
+
+describe("requiresTeamForKeyModels", () => {
+  it.each(["Admin", "proxy_admin"])("lets %s create a key without a team even with no default models", (role) => {
+    expect(requiresTeamForKeyModels(role, ["no-default-models"])).toBe(false);
+  });
+
+  it("requires a team for an internal user with no default models", () => {
+    expect(requiresTeamForKeyModels("Internal User", ["no-default-models"])).toBe(true);
+  });
+
+  it("lets an internal user with default models create a key without a team", () => {
+    expect(requiresTeamForKeyModels("Internal User", ["qa-model"])).toBe(false);
   });
 });
