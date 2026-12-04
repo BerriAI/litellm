@@ -11,7 +11,7 @@ use futures_util::future::BoxFuture;
 use litellm_app::router::smart::complexity::ComplexityStrategy;
 use litellm_app::router::smart::complexity::classifier::{
     BreakerSetting, ClassifierCaller, ClassifierFailure, ClassifierReply, ClassifierRequest,
-    Classifiers,
+    Classifiers, DecisionReply, DecisionRequest,
 };
 use litellm_app::router::smart::hook::{SmartRuntime, SmartStrategy};
 use litellm_app::subcall::{SubCallError, SubCallParent};
@@ -697,6 +697,200 @@ async fn parent_cancel_cancels_the_classifier_call() {
             breaker.acquire(&key, 40_001).await.unwrap().is_some(),
             "a cancelled probe is handed back, not counted as a failure of the classifier"
         );
+        rig.close().await;
+    })
+    .await;
+}
+
+type DecisionScript =
+    Box<dyn Fn(&DecisionRequest) -> Result<DecisionReply, SubCallError> + Send + Sync>;
+
+/// An `oss_classifier` provider that answers a SystemOne question by script and keeps what it
+/// was asked. It answers no chat completion.
+struct ScriptedDecisions {
+    script: DecisionScript,
+    asked: Mutex<Vec<DecisionRequest>>,
+}
+
+impl ScriptedDecisions {
+    fn new(script: DecisionScript) -> Arc<ScriptedDecisions> {
+        Arc::new(ScriptedDecisions {
+            script,
+            asked: Mutex::new(Vec::new()),
+        })
+    }
+
+    fn choosing(label: &'static str) -> Arc<ScriptedDecisions> {
+        ScriptedDecisions::new(Box::new(move |_| {
+            Ok(DecisionReply {
+                response: json!({"answers": {"tier": {
+                    "type": "choice", "choice": label, "confidence": 0.9,
+                    "probabilities": { label: 0.9 }
+                }}}),
+                cost: Some(Money::new(Decimal::new(7, 6))),
+            })
+        }))
+    }
+
+    fn asked(&self) -> Vec<DecisionRequest> {
+        self.asked
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+}
+
+impl ClassifierCaller for ScriptedDecisions {
+    fn call<'a>(
+        &'a self,
+        _: &'a SubCallParent,
+        _: &'a ClassifierRequest,
+    ) -> BoxFuture<'a, Result<ClassifierReply, SubCallError>> {
+        Box::pin(std::future::ready(Err(SubCallError::Internal(
+            "chat_unsupported",
+        ))))
+    }
+
+    fn decide<'a>(
+        &'a self,
+        _: &'a SubCallParent,
+        request: &'a DecisionRequest,
+    ) -> BoxFuture<'a, Result<DecisionReply, SubCallError>> {
+        self.asked
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push(request.clone());
+        Box::pin(std::future::ready((self.script)(request)))
+    }
+}
+
+async fn oss_classifiers(case: &str, caller: &Arc<ScriptedDecisions>) -> (Classifiers, TestRedis) {
+    let redis = TestRedis::new(case).unwrap();
+    let breaker = RedisSmartBreaker::new(connect(&redis).await, KeySpace::new(redis.prefix()));
+    (
+        Classifiers::new(
+            Arc::clone(caller) as Arc<dyn ClassifierCaller>,
+            Arc::new(breaker),
+        ),
+        redis,
+    )
+}
+
+fn oss_profile(extra: Value) -> Value {
+    let mut profile = profile(json!({
+        "classifier_type": "oss_classifier",
+        "opensource_classifier_config": { "deployment_name": "cls" }
+    }));
+    if let (Some(base), Some(extra)) = (profile.as_object_mut(), extra.as_object()) {
+        base.extend(extra.clone());
+    }
+    profile
+}
+
+#[tokio::test]
+async fn an_oss_classifier_asks_one_tier_question_of_its_group_and_routes_by_the_answer() {
+    bounded(async {
+        let caller = ScriptedDecisions::choosing("COMPLEX");
+        let (classifiers, _redis) = oss_classifiers("cx_oss_answer", &caller).await;
+        let rig = open(
+            "inf_cx_oss_answer",
+            oss_profile(json!({})),
+            Some(classifiers),
+        )
+        .await;
+
+        let routed = rig.call(ask(SIMPLE_WITH_SIGNAL), &[]).await.unwrap();
+
+        assert_eq!(routed.headers.model_group, "strong");
+        let asked = caller.asked();
+        assert_eq!(asked.len(), 1);
+        assert_eq!(asked[0].group, "cls");
+        assert_eq!(asked[0].body["questions"]["tier"]["type"], "choice");
+        assert!(
+            asked[0].body["state"]
+                .as_str()
+                .is_some_and(|state| state.contains(SIMPLE_WITH_SIGNAL)),
+            "{:?}",
+            asked[0].body
+        );
+        let decided = decision(&rig).await;
+        assert_eq!(decided["cause"], "jev_classifier");
+        assert_eq!(decided["tier"], "COMPLEX");
+        assert_eq!(decided["classifier_model"], "cls");
+        assert!(!decided["classifier_cost"].is_null(), "{decided}");
+        rig.close().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn an_oss_answer_naming_no_tier_follows_the_fallback_never_a_guess() {
+    bounded(async {
+        for (fallback, expected_cause, expected_group) in [
+            ("heuristic", "classifier_fallback", "cheap"),
+            ("default_model", "default_model_fallback", "mid"),
+        ] {
+            let caller = ScriptedDecisions::choosing("ENORMOUS");
+            let (classifiers, _redis) =
+                oss_classifiers(&format!("cx_oss_unknown_{fallback}"), &caller).await;
+            let mut rig = open(
+                &format!("inf_cx_oss_unknown_{fallback}"),
+                oss_profile(json!({ "classifier_fallback": fallback })),
+                Some(classifiers),
+            )
+            .await;
+            rig.set_default_target("auto", "mid").await;
+            rig.publish().await;
+
+            let routed = rig.call(ask(SIMPLE_WITH_SIGNAL), &[]).await.unwrap();
+
+            assert_eq!(caller.asked().len(), 1, "{fallback}");
+            assert_eq!(routed.headers.model_group, expected_group, "{fallback}");
+            assert_eq!(decision(&rig).await["cause"], expected_cause, "{fallback}");
+            rig.close().await;
+        }
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn an_open_breaker_skips_the_oss_provider_and_routes_by_the_fallback() {
+    bounded(async {
+        let caller = ScriptedDecisions::new(Box::new(|_| Err(SubCallError::Timeout)));
+        let (classifiers, _redis) = oss_classifiers("cx_oss_breaker", &caller).await;
+        let rig = open(
+            "inf_cx_oss_breaker",
+            oss_profile(json!({ "classifier_fallback": "heuristic" })),
+            Some(classifiers),
+        )
+        .await;
+
+        rig.call(ask(SIMPLE_WITH_SIGNAL), &[]).await.unwrap();
+        let second = rig.call(ask(SIMPLE_WITH_SIGNAL), &[]).await.unwrap();
+
+        assert_eq!(caller.asked().len(), 1, "the timeout opened the breaker");
+        assert_eq!(second.headers.model_group, "cheap");
+        rig.close().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn an_oss_classifier_without_a_deployment_name_is_unavailable_and_asks_nobody() {
+    bounded(async {
+        let caller = ScriptedDecisions::choosing("SIMPLE");
+        let (classifiers, _redis) = oss_classifiers("cx_oss_no_deployment", &caller).await;
+        let rig = open(
+            "inf_cx_oss_no_deployment",
+            oss_profile(json!({ "opensource_classifier_config": { "model": "m" } })),
+            Some(classifiers),
+        )
+        .await;
+
+        let outcome = rig.call(ask(SIMPLE_WITH_SIGNAL), &[]).await;
+
+        assert!(outcome.is_err(), "{outcome:?}");
+        assert!(caller.asked().is_empty());
         rig.close().await;
     })
     .await;

@@ -80,6 +80,7 @@ mod smart_baseline;
 mod smart_classifier_prompt;
 mod smart_classifiers;
 mod smart_complexity;
+mod smart_oss_classifier;
 mod smart_post_rules;
 mod smart_quality;
 mod smart_routing_profile;

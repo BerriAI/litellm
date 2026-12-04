@@ -22,6 +22,7 @@ use litellm_ports::provider::{
     UnaryResult, UpstreamError, upstream_model_of,
 };
 use litellm_ports::telemetry::SubCallOutcome;
+use litellm_protocol::decisions::{SystemOneRequest, SystemOneResponse};
 use litellm_protocol::{chat, embeddings, ocr, rerank};
 use serde_json::{Value, json};
 use tokio::sync::oneshot;
@@ -38,6 +39,7 @@ use crate::inference::{
     CallPipeline, CallResponse, ChatEndpoint, EmbeddingsEndpoint, Inbound, InternalCall,
     OcrEndpoint, PipelineServices, ResponseBody, deployment_url,
 };
+use crate::platform::decisions::SystemOneEndpoint;
 use crate::resources::ResourceRefSet;
 use crate::router::{DeploymentNeeds, RouteDecision, RouteRequest, RoutingControls, group_row};
 
@@ -333,6 +335,23 @@ impl<A: ApiAuthentication + 'static> SubCallRunner<A> {
         let mut reply = reply_of(&value).ok_or(SubCallError::Internal("unreadable_reply"))?;
         reply.cost = cost;
         Ok(reply)
+    }
+
+    /// A non-streamed SystemOne question as a child of `parent`: the provider's answer in the
+    /// SystemOne form, and what the call cost as the ledger priced it.
+    pub async fn system_one(
+        &self,
+        parent: &SubCallParent,
+        request: SystemOneRequest,
+        opts: SubCallOpts,
+    ) -> Result<(SystemOneResponse, Option<Money>), SubCallError> {
+        let CallResponse { headers, body, .. } = self
+            .run::<SystemOneEndpoint>(parent, request, opts, None)
+            .await?;
+        let ResponseBody::Complete(response) = body else {
+            return Err(SubCallError::Internal("not_complete"));
+        };
+        Ok((response, headers.response_cost))
     }
 
     /// The embeddings of `request.input` as floats, as a child of `parent`.

@@ -12,7 +12,9 @@ use litellm_domain::money::Money;
 use litellm_domain::smart_routing::decision::ClassifierFailureReason;
 use litellm_domain::smart_routing::profile::ComplexityCfg;
 use litellm_ports::smart_state::{BreakerKey, ClassifierBreakers};
+use litellm_protocol::Extra;
 use litellm_protocol::chat;
+use litellm_protocol::decisions::SystemOneRequest;
 use serde_json::{Value, json};
 
 use crate::identity::api_auth::ApiAuthentication;
@@ -37,6 +39,23 @@ pub struct ClassifierRequest {
     pub max_tokens: Option<u32>,
     pub reasoning_effort: Option<Value>,
     pub timeout: Duration,
+}
+
+/// What an `oss_classifier` is asked: one SystemOne question to the group that serves it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct DecisionRequest {
+    /// The model group of the profile's `deployment_name`.
+    pub group: String,
+    /// The SystemOne body without `model`.
+    pub body: Extra,
+    pub timeout: Duration,
+}
+
+/// The provider's answer in the SystemOne form, and what the call cost.
+#[derive(Debug, Clone, PartialEq)]
+pub struct DecisionReply {
+    pub response: Value,
+    pub cost: Option<Money>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -92,9 +111,46 @@ pub trait ClassifierCaller: Send + Sync {
         parent: &'a SubCallParent,
         request: &'a ClassifierRequest,
     ) -> BoxFuture<'a, Result<ClassifierReply, SubCallError>>;
+
+    /// A SystemOne question as a child of `parent`. A caller that cannot ask one fails the call.
+    fn decide<'a>(
+        &'a self,
+        _parent: &'a SubCallParent,
+        _request: &'a DecisionRequest,
+    ) -> BoxFuture<'a, Result<DecisionReply, SubCallError>> {
+        Box::pin(std::future::ready(Err(SubCallError::Internal(
+            "decisions_unsupported",
+        ))))
+    }
 }
 
 impl<A: ApiAuthentication + 'static> ClassifierCaller for SubCallRunner<A> {
+    fn decide<'a>(
+        &'a self,
+        parent: &'a SubCallParent,
+        request: &'a DecisionRequest,
+    ) -> BoxFuture<'a, Result<DecisionReply, SubCallError>> {
+        Box::pin(async move {
+            let (response, cost) = self
+                .system_one(
+                    parent,
+                    SystemOneRequest {
+                        model: request.group.clone(),
+                        body: request.body.clone(),
+                    },
+                    SubCallOpts {
+                        timeout: request.timeout,
+                        shape: SubCallShape::Independent,
+                    },
+                )
+                .await?;
+            Ok(DecisionReply {
+                response: response.0,
+                cost,
+            })
+        })
+    }
+
     fn call<'a>(
         &'a self,
         parent: &'a SubCallParent,
@@ -191,8 +247,28 @@ impl Classifiers {
         parent: &SubCallParent,
         request: &ClassifierRequest,
     ) -> Result<ClassifierReply, ClassifierFailure> {
+        self.guarded(breaker, self.caller.call(parent, request))
+            .await
+    }
+
+    /// [`Classifiers::call`] for a SystemOne question, under the same breaker rules.
+    pub async fn decide(
+        &self,
+        breaker: Option<&BreakerSetting>,
+        parent: &SubCallParent,
+        request: &DecisionRequest,
+    ) -> Result<DecisionReply, ClassifierFailure> {
+        self.guarded(breaker, self.caller.decide(parent, request))
+            .await
+    }
+
+    async fn guarded<T>(
+        &self,
+        breaker: Option<&BreakerSetting>,
+        call: BoxFuture<'_, Result<T, SubCallError>>,
+    ) -> Result<T, ClassifierFailure> {
         let Some(setting) = breaker else {
-            return self.caller.call(parent, request).await.map_err(Into::into);
+            return call.await.map_err(Into::into);
         };
         let permit = match self.breakers.acquire(&setting.key, (self.now_ms)()).await {
             Ok(Some(permit)) => Some(permit),
@@ -213,7 +289,7 @@ impl Classifiers {
                 None
             }
         };
-        let result = self.caller.call(parent, request).await;
+        let result = call.await;
         if let Some(permit) = permit {
             let recorded = match &result {
                 Ok(_) => self.breakers.record_success(&setting.key, permit).await,
@@ -333,6 +409,17 @@ pub fn classifier_parent(cx: &SmartCtx<'_>) -> SubCallParent {
 }
 
 impl ClassifierCaller for Late<dyn ClassifierCaller> {
+    fn decide<'a>(
+        &'a self,
+        parent: &'a SubCallParent,
+        request: &'a DecisionRequest,
+    ) -> BoxFuture<'a, Result<DecisionReply, SubCallError>> {
+        match self.get() {
+            Some(inner) => inner.decide(parent, request),
+            None => Box::pin(std::future::ready(Err(SubCallError::Internal("not_ready")))),
+        }
+    }
+
     fn call<'a>(
         &'a self,
         parent: &'a SubCallParent,
