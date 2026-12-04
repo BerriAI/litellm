@@ -198,14 +198,7 @@ def _is_redundant_scan(scan_key: "StreamingScanKey | None", last_scan_key: "Stre
     return scan_key == last_scan_key or scan_key.has_nothing_to_scan
 
 
-def _scan_changed_the_text(
-    endpoint_translation: _EndpointTranslation,
-    responses_so_far: Sequence[object],
-    scan_key: "StreamingScanKey | None",
-) -> bool:
-    if scan_key is None:
-        return False
-    return endpoint_translation.get_streaming_scan_key(responses_so_far) != scan_key
+_UNSET_STREAMING_SETTING: Final = object()
 
 
 def _owes_ended_scan(
@@ -245,7 +238,7 @@ def _get_a2a_request_id(responses_so_far: Sequence[object], request_data: Mappin
     return request_id if isinstance(request_id, (str, int)) else None
 
 
-def _a2a_jsonrpc_error_chunk(exc: HTTPException, request_id: str | int | None) -> Mapping[str, object]:
+def a2a_jsonrpc_error_chunk(exc: HTTPException, request_id: str | int | None) -> Mapping[str, object]:
     """Build the in-stream JSON-RPC error object for a mid-stream A2A failure.
 
     Returned as an object, not a serialized string: the A2A endpoint owns wire
@@ -573,7 +566,7 @@ class UnifiedLLMGuardrails(CustomLogger):
         if call_type is not None and CallTypes(call_type) in A2A_CALL_TYPES:
             if guardrail_to_apply is not None:
                 enrich_http_exception_with_guardrail_context(exc, guardrail_to_apply)
-            yield _a2a_jsonrpc_error_chunk(exc, _get_a2a_request_id(responses_so_far, request_data))
+            yield a2a_jsonrpc_error_chunk(exc, _get_a2a_request_id(responses_so_far, request_data))
             return
         if stream_started and endpoint_translation is not None:
             error_items: Final = endpoint_translation.build_stream_error_items(
@@ -1229,6 +1222,7 @@ class UnifiedLLMGuardrails(CustomLogger):
         # Local import avoids a module-level cyclic import with
         # litellm.integrations.custom_guardrail.
         from litellm.integrations.custom_guardrail import ModifyResponseException
+        from litellm.llms.base_llm.guardrail_translation.base_translation import StreamTransformSink
 
         if guardrail_to_apply is None:
             guardrail_to_apply = request_data.pop("guardrail_to_apply", None)
@@ -1251,11 +1245,12 @@ class UnifiedLLMGuardrails(CustomLogger):
         # release the original chunks are replayed as-is, so a
         # content-rewriting guardrail (e.g. PII masking) would leak
         # unredacted content. Guarded below via mask_response_content.
-        buffer_until_moderated: object = _streaming_setting(
-            "streaming_buffer_until_moderated", buffer_until_moderated_default
-        )
+        configured_hold: Final = _streaming_setting("streaming_buffer_until_moderated", _UNSET_STREAMING_SETTING)
+        holds_by_default: Final = configured_hold is _UNSET_STREAMING_SETTING
+        buffer_until_moderated: object = buffer_until_moderated_default if holds_by_default else configured_hold
         release_on_scan: Final = _streaming_setting(
-            "streaming_buffer_release_on_scan", moderate_each_chunk_default and buffer_until_moderated_default
+            "streaming_buffer_release_on_scan",
+            moderate_each_chunk_default and buffer_until_moderated_default and holds_by_default,
         )
         # On a stream released before its end-of-stream verdict, hold everything from the first tool call
         # the client would run, so a blocked tool call never reaches the client. Text before it stays live.
@@ -1481,12 +1476,19 @@ class UnifiedLLMGuardrails(CustomLogger):
 
                     if scan_in_background:
                         scanned_responses.extend(copy.deepcopy(responses_so_far[len(scanned_responses) :]))
-                    scan = endpoint_translation.process_output_streaming_response(
+                    dropped_rewrites = StreamTransformSink() if moderate_each_chunk_default else None
+                    scan_responses_so_far = functools.partial(
+                        endpoint_translation.process_output_streaming_response,
                         responses_so_far=list(scanned_responses) if scan_in_background else responses_so_far,
                         guardrail_to_apply=guardrail_to_apply,
                         litellm_logging_obj=request_data.get("litellm_logging_obj"),
                         user_api_key_dict=user_api_key_dict,
                         request_data=request_data,
+                    )
+                    scan = (
+                        scan_responses_so_far()
+                        if dropped_rewrites is None
+                        else scan_responses_so_far(stream_transform_sink=dropped_rewrites)
                     )
                     if scan_in_background:
                         pending_scan = asyncio.create_task(scan)
@@ -1544,9 +1546,7 @@ class UnifiedLLMGuardrails(CustomLogger):
                         return
                     if scan_key is not None:
                         last_scan_key = scan_key
-                    rewrite_dropped = moderate_each_chunk_default and _scan_changed_the_text(
-                        endpoint_translation, responses_so_far, scan_key
-                    )
+                    rewrite_dropped = dropped_rewrites is not None and bool(dropped_rewrites.mutated_text_per_choice)
                     if rewrite_dropped:
                         clear_masked_entity_counts(
                             guardrail_log_entries_since(

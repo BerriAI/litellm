@@ -39,9 +39,11 @@ from litellm.llms.a2a.common_utils import is_a2a_text_part, unwrap_a2a_v1_envelo
 from litellm.llms.base_llm.guardrail_translation.base_translation import (
     BaseTranslation,
     StreamingScanKey,
+    StreamTransformSink,
 )
-from litellm.proxy.guardrails.exception_utils import enrich_http_exception_with_guardrail_context, pre_call_rejection
-from litellm.types.llms.openai import AllMessageValues, ChatCompletionUserMessage
+from litellm.llms.base_llm.guardrail_translation.utils import unappliable_request_rewrite
+from litellm.types.llms.openai import ChatCompletionUserMessage
+from litellm.types.proxy.guardrails.guardrail_hooks.generic_guardrail_api import structured_messages_from_response
 from litellm.types.utils import GenericGuardrailAPIInputs, StandardLoggingGuardrailInformation
 
 if TYPE_CHECKING:
@@ -200,22 +202,15 @@ def _leaves_no_parts(message: object, text_parts: Sequence[_TextPart], texts: Se
     return not any(texts) and len(text_parts) == len(parts or ())
 
 
-def _input_rejection(guardrail: "CustomGuardrail", reason: str) -> Exception:
-    rejection: Final = pre_call_rejection(f"Guardrail {guardrail.guardrail_name} {reason}", guardrail.guardrail_name)
-    enrich_http_exception_with_guardrail_context(rejection, guardrail)
-    return rejection
-
-
-def _returned_message_text(
-    rows: Sequence[AllMessageValues] | None, sent_text: str, guardrail: "CustomGuardrail"
-) -> str | None:
-    if rows is None:
+def _returned_message_text(answer: object, sent_text: str, guardrail: "CustomGuardrail") -> str | None:
+    rows: Final = structured_messages_from_response(answer)
+    if not rows:
         return None
     row_texts: Final = tuple(convert_content_list_to_str(row) for row in rows)
     if row_texts == (sent_text,):
         return None
     if len(row_texts) != 1:
-        raise _input_rejection(guardrail, f"returned {len(row_texts)} messages for one A2A message")
+        raise unappliable_request_rewrite(guardrail.guardrail_name)
     return row_texts[0]
 
 
@@ -380,9 +375,7 @@ class A2AGuardrailHandler(BaseTranslation):
         if len(guardrailed_texts) == 1 and guardrailed_texts[0] != message_text:
             texts: Final = _split_back(text_parts, guardrailed_texts[0])
             if _leaves_no_parts(message, text_parts, texts):
-                raise _input_rejection(
-                    guardrail_to_apply, "removed all text from the message, and an A2A message needs a part"
-                )
+                raise unappliable_request_rewrite(guardrail_to_apply.guardrail_name)
             _rewrite_parts(tuple((data, text_part) for text_part in text_parts), texts)
 
         verbose_proxy_logger.debug("A2A: Processed input message: %s", message)
@@ -477,6 +470,7 @@ class A2AGuardrailHandler(BaseTranslation):
         litellm_logging_obj: Optional["LiteLLMLoggingObj"] = None,
         user_api_key_dict: Optional["UserAPIKeyAuth"] = None,
         request_data: dict[str, object] | None = None,
+        stream_transform_sink: StreamTransformSink | None = None,
     ) -> list[object]:
         groups: Final = self._streamed_groups(responses_so_far)
         if not groups:
@@ -507,15 +501,20 @@ class A2AGuardrailHandler(BaseTranslation):
         guardrailed_texts: Final = guardrailed_inputs.get("texts", [])
         rewrites: Final = (
             tuple(
-                (group, guardrailed_text)
-                for group, group_text, guardrailed_text in zip(groups, group_texts, guardrailed_texts)
+                (index, guardrailed_text)
+                for index, (group_text, guardrailed_text) in enumerate(zip(group_texts, guardrailed_texts))
                 if guardrailed_text != group_text
             )
             if len(guardrailed_texts) == len(groups)
             else ()
         )
+        if stream_transform_sink is not None:
+            stream_transform_sink.mutated_text_per_choice.update(rewrites)
+            return responses_so_far
         applied: Final = tuple(
-            (group, text) for group, text in rewrites if all(streamed_part.rewritable for streamed_part in group.parts)
+            (groups[index], text)
+            for index, text in rewrites
+            if all(streamed_part.rewritable for streamed_part in groups[index].parts)
         )
         for group, text in applied:
             _rewrite_parts(

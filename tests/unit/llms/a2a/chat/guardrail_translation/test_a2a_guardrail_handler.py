@@ -14,6 +14,7 @@ from litellm.litellm_core_utils.litellm_logging import Logging
 from litellm.litellm_core_utils.prompt_templates.common_utils import convert_content_list_to_str
 from litellm.llms.a2a.chat.guardrail_translation.handler import A2AGuardrailHandler
 from litellm.llms.base_llm.guardrail_translation.base_translation import StreamingScanKey
+from litellm.llms.base_llm.guardrail_translation.utils import UnappliableRequestRewrite
 from litellm.types.agents import LiteLLMSendMessageResponse
 from litellm.types.guardrails import ContentFilterAction, ContentFilterPattern, GuardrailEventHooks
 from litellm.types.llms.openai import ChatCompletionUserMessage
@@ -120,6 +121,24 @@ class _RowMaskingGuardrail(CustomGuardrail):
             for row in inputs.get("structured_messages") or []
         ]
         return {"texts": inputs.get("texts", []), "structured_messages": masked_rows * self.row_copies}
+
+
+class _TextMaskingGuardrailWithRowsAnswer(CustomGuardrail):
+    def __init__(self, rows_answer: object, **kwargs: object) -> None:
+        super().__init__(**kwargs)
+        self.rows_answer: Final = rows_answer
+
+    async def apply_guardrail(
+        self,
+        inputs: GenericGuardrailAPIInputs,
+        request_data: dict,
+        input_type: Literal["request", "response"],
+        logging_obj: Logging | None = None,
+    ) -> GenericGuardrailAPIInputs:
+        return {
+            "texts": [text.replace("123-45-6789", "[SSN]") for text in inputs.get("texts", [])],
+            "structured_messages": self.rows_answer,
+        }
 
 
 class _GenericApiRequestRecorder(CustomGuardrail):
@@ -434,24 +453,41 @@ class TestA2AGuardrailHandlerInputMessages:
     async def test_a_chat_message_rewrite_that_cannot_map_back_is_refused(self, kind: Mapping[str, str]):
         request: Final = _send_request({**kind, "text": "SSN 123-45-6789"})
 
-        with pytest.raises(HTTPException) as refused:
+        with pytest.raises(UnappliableRequestRewrite) as refused:
             await A2AGuardrailHandler().process_input_messages(
                 request, _RowMaskingGuardrail(row_copies=2, guardrail_name="generic-api")
             )
 
-        assert (refused.value.status_code, refused.value.detail["guardrail_name"]) == (400, "generic-api")
+        assert refused.value.guardrail_name == "generic-api"
         assert request["params"]["message"]["parts"] == [{**kind, "text": "SSN 123-45-6789"}]
 
     @pytest.mark.parametrize("kind", [{"kind": "text"}, {}], ids=["v0.3", "v1.0"])
-    async def test_a_message_the_guardrail_empties_is_refused_as_a_guardrail_block(self, kind: Mapping[str, str]):
+    @pytest.mark.parametrize(
+        "rows_answer",
+        [{"role": "user", "content": "SSN is\n123-45-6789"}, []],
+        ids=["one-message-not-in-a-list", "no-messages"],
+    )
+    async def test_a_chat_message_answer_that_is_not_a_list_of_messages_leaves_the_texts_answer_in_charge(
+        self, kind: Mapping[str, str], rows_answer: object
+    ):
+        request: Final = _send_request({**kind, "text": "SSN is"}, {**kind, "text": "123-45-6789"})
+
+        processed: Final = await A2AGuardrailHandler().process_input_messages(
+            request, _TextMaskingGuardrailWithRowsAnswer(rows_answer, guardrail_name="generic-api")
+        )
+
+        assert processed["params"]["message"]["parts"] == [{**kind, "text": "SSN is"}, {**kind, "text": "[SSN]"}]
+
+    @pytest.mark.parametrize("kind", [{"kind": "text"}, {}], ids=["v0.3", "v1.0"])
+    async def test_a_message_the_guardrail_empties_is_refused_rather_than_sent_unmasked(self, kind: Mapping[str, str]):
         request: Final = _send_request({**kind, "text": "123-45-6789"}, {**kind, "text": "123-45-6789"})
 
         guardrail: Final = _SsnRemovingGuardrail(guardrail_name="drop-ssn")
 
-        with pytest.raises(HTTPException) as refused:
+        with pytest.raises(UnappliableRequestRewrite) as refused:
             await A2AGuardrailHandler().process_input_messages(request, guardrail)
 
-        assert (refused.value.status_code, refused.value.detail["guardrail_name"]) == (400, "drop-ssn")
+        assert refused.value.guardrail_name == "drop-ssn"
 
     @pytest.mark.parametrize("kind", [{"kind": "text"}, {}], ids=["v0.3", "v1.0"])
     async def test_a_message_whose_text_the_guardrail_empties_keeps_its_other_parts(self, kind: Mapping[str, str]):

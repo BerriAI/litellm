@@ -483,14 +483,25 @@ class _PhoneMaskingGuardrail(CustomGuardrail):
         return {"texts": [text.replace("555-0100", "[PHONE]") for text in inputs.get("texts", [])]}
 
 
+class _PhoneMaskingGuardrailWithItsOwnStreamHook(_PhoneMaskingGuardrail):
+    async def async_post_call_streaming_iterator_hook(self, user_api_key_dict, response, request_data):
+        async for item in response:
+            yield item
+
+
 @pytest.mark.asyncio
-async def test_a2a_stream_held_for_a_masking_guardrail_reaches_the_client_masked(monkeypatch):
+@pytest.mark.parametrize(
+    "guardrail_cls",
+    [_PhoneMaskingGuardrail, _PhoneMaskingGuardrailWithItsOwnStreamHook],
+    ids=["apply-guardrail-only", "own-stream-hook"],
+)
+async def test_a2a_stream_held_for_a_masking_guardrail_reaches_the_client_masked(monkeypatch, guardrail_cls):
     events = [_a2a_v1_stream_event(text) for text in ("Call", " me at", " 555-", "0100", " today")]
 
     served = await _served_a2a_stream(
         monkeypatch,
         events,
-        guardrail=_PhoneMaskingGuardrail(guardrail_name="mask-phone", event_hook="post_call", default_on=True),
+        guardrail=guardrail_cls(guardrail_name="mask-phone", event_hook="post_call", default_on=True),
     )
 
     assert [[part["text"] for part in chunk["result"]["artifactUpdate"]["artifact"]["parts"]] for chunk in served] == [
@@ -508,21 +519,36 @@ class _LivePhoneMaskingGuardrail(CustomGuardrail):
 
 
 @pytest.mark.asyncio
-async def test_a2a_message_stream_warns_once_when_a_guardrail_change_cannot_reach_the_client(monkeypatch, caplog):
+@pytest.mark.parametrize(
+    ("guardrail_cls", "warning"),
+    [
+        (
+            _LivePhoneMaskingGuardrail,
+            "UnifiedLLMGuardrails: mask-phone changed the text of an A2A stream, but each event is sent as soon as it "
+            "is scanned, so the client gets the original text. Use a blocking guardrail action on A2A streams.",
+        ),
+        (
+            _PhoneMaskingGuardrail,
+            "A2A: guardrail mask-phone changed the text of a streamed reply whose events cannot be rewritten, so the "
+            "client gets the original text. Use a blocking guardrail action on A2A streams.",
+        ),
+    ],
+    ids=["sent-as-scanned", "held-until-moderated"],
+)
+async def test_a2a_message_stream_warns_once_when_a_guardrail_change_cannot_reach_the_client(
+    monkeypatch, caplog, guardrail_cls, warning
+):
     events = [_a2a_v03_sdk_stream_event(text) for text in ("Call 555-0100", " now", " please")]
 
     with caplog.at_level(logging.WARNING, logger="LiteLLM Proxy"):
         served = await _served_a2a_stream(
             monkeypatch,
             events,
-            guardrail=_LivePhoneMaskingGuardrail(guardrail_name="mask-phone", event_hook="post_call", default_on=True),
+            guardrail=guardrail_cls(guardrail_name="mask-phone", event_hook="post_call", default_on=True),
         )
 
     assert served == events
-    assert [record.getMessage() for record in caplog.records if "mask-phone" in record.getMessage()] == [
-        "A2A: guardrail mask-phone changed the text of a streamed reply whose events cannot be rewritten, "
-        "so the client gets the original text. Use a blocking guardrail action on A2A streams."
-    ]
+    assert [record.getMessage() for record in caplog.records if "mask-phone" in record.getMessage()] == [warning]
 
 
 @pytest.mark.asyncio
@@ -552,6 +578,51 @@ async def test_a2a_resubscribe_warns_once_when_a_mask_cannot_reach_the_client(mo
         "as soon as it is scanned, so the client gets the original text. Use a blocking guardrail action on A2A "
         "streams."
     ]
+
+
+class _MasksZebraBlocksZebraCrossing(CustomGuardrail):
+    async def apply_guardrail(self, inputs, request_data, input_type, logging_obj=None):
+        texts = inputs.get("texts", [])
+        if any("zebra crossing" in text for text in texts):
+            raise HTTPException(status_code=400, detail={"error": "zebra crossing detected"})
+        return {"texts": [text.replace("zebra", "[ANIMAL]") for text in texts]}
+
+
+def _zebra_crossing_blocking_zebra_masking_filter():
+    from litellm.proxy.guardrails.guardrail_hooks.litellm_content_filter.content_filter import (
+        ContentFilterGuardrail,
+    )
+    from litellm.types.guardrails import BlockedWord, ContentFilterAction
+
+    return ContentFilterGuardrail(
+        guardrail_name="output-filter",
+        blocked_words=[
+            BlockedWord(keyword="zebra crossing", action=ContentFilterAction.BLOCK),
+            BlockedWord(keyword="zebra", action=ContentFilterAction.MASK),
+        ],
+        event_hook="post_call",
+        default_on=True,
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("event", [_a2a_v03_stream_event, _a2a_v1_stream_event], ids=["v0.3", "v1.0"])
+@pytest.mark.parametrize(
+    "guardrail",
+    [
+        _MasksZebraBlocksZebraCrossing(guardrail_name="zebra-code", event_hook="post_call", default_on=True),
+        _zebra_crossing_blocking_zebra_masking_filter(),
+    ],
+    ids=["custom-code", "content-filter"],
+)
+async def test_an_a2a_stream_mask_the_client_never_gets_does_not_hide_a_later_block(monkeypatch, event, guardrail):
+    events = [event(text) for text in ("the zebra", " crossing", " ahead")]
+    sent = copy.deepcopy(events)
+
+    served = await _served_a2a_stream(monkeypatch, events, guardrail=guardrail)
+
+    assert served[:-1] == sent[:1]
+    assert served[-1]["error"]["data"]["guardrail_name"] == guardrail.guardrail_name
 
 
 class _TimedCleanGuardrail(CustomGuardrail):
