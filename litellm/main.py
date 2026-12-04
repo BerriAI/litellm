@@ -1667,9 +1667,16 @@ def _complete_azure(ctx: CompletionDispatchContext) -> _CompletionDispatchResult
     custom_llm_provider: Final = ctx.custom_llm_provider
     extra_headers: Final = ctx.extra_headers
     headers = ctx.headers
+    caller_azure_ad_token: Final = str_param(
+        as_str_mapping((as_str_mapping(ctx.litellm_params.get("proxy_server_request")) or {}).get("body")) or {},
+        "azure_ad_token",
+    )
+    caller_sent_azure_ad_token: Final = (
+        caller_azure_ad_token is not None and caller_azure_ad_token == ctx.litellm_params.get("azure_ad_token")
+    )
     litellm_params: Final = (
         {**ctx.litellm_params, "azure_ad_token": None, "azure_ad_token_provider": None}
-        if api_key and has_explicit_azure_entra_credentials(ctx.litellm_params)
+        if api_key and not caller_sent_azure_ad_token and has_explicit_azure_entra_credentials(ctx.litellm_params)
         else ctx.litellm_params
     )
     logger_fn: Final = ctx.logger_fn

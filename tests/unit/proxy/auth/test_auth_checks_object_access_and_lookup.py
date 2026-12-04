@@ -12194,7 +12194,9 @@ async def test_team_member_budget_check_temp_budget_increase_extends_cap(rust_au
     [
         (0.4, timedelta(hours=1), 1.0, None),
         (0.4, timedelta(hours=-1), 1.0, 0.4),
-        (0.0, timedelta(hours=1), 1.0, None),
+        (0.0, timedelta(hours=1), 0.5, None),
+        (0.0, timedelta(hours=1), 1.0, 1.0),
+        (0.0, timedelta(hours=-1), 0.0, 0.0),
     ],
 )
 async def test_team_member_budget_check_adds_temp_increase_to_live_team_default(
@@ -12202,7 +12204,7 @@ async def test_team_member_budget_check_adds_temp_increase_to_live_team_default(
 ):
     """A member row that carries only the temporary pair inherits the team default
     cap live: the increase is added to it while active, the default alone applies
-    once it expires, and a zero default stays uncapped."""
+    once it expires, and under a zero default the increase alone is the cap."""
     from litellm.proxy._types import LiteLLM_TeamMembership
     from litellm.proxy.utils import ProxyLogging
 

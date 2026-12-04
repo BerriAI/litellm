@@ -183,6 +183,7 @@ from litellm.litellm_core_utils.llm_cost_calc.zero_cost_diagnostic import (
     diagnose_unpriced_bedrock_arn,
     diagnose_zero_cost,
     is_explicitly_free_usage,
+    is_priced_zero_token_usage,
     zero_cost_warning,
 )
 from litellm.litellm_core_utils.llm_response_utils.convert_dict_to_response import LiteLLMResponseObjectHandler
@@ -1685,13 +1686,12 @@ class Logging(LiteLLMLoggingBaseClass):
                 "start_time": self.start_time,
                 "stream": self.stream,
                 "user": user,
-                "call_type": str(self.call_type),
                 "litellm_call_id": self.litellm_call_id,
                 "completion_start_time": self.completion_start_time,
                 "standard_callback_dynamic_params": self.standard_callback_dynamic_params,
-                **_without_logging_owned_billing_fields(
-                    {**_LITELLM_PARAMS.validate_python(optional_params), **additional_params}
-                ),
+                **_without_logging_owned_billing_fields(_LITELLM_PARAMS.validate_python(optional_params)),
+                "call_type": str(self.call_type),
+                **_without_logging_owned_billing_fields(additional_params),
             }
         )
         self._copy_logged_provider_to_litellm_params(logged_provider)
@@ -3111,16 +3111,25 @@ class Logging(LiteLLMLoggingBaseClass):
         return None if arn_source is None else strip_to_bedrock_arn(arn_source)
 
     def is_usage_explicitly_free(self, result: object) -> bool:
+        return self._usage_matches_pricing(result, is_explicitly_free_usage, self.model)
+
+    def prices_zero_token_usage(self, result: object) -> bool:
+        model: Final = self.routed_deployment_model() or self.model
+        return self._usage_matches_pricing(result, is_priced_zero_token_usage, model)
+
+    def _usage_matches_pricing(
+        self, result: object, matches: Callable[[Usage, Mapping[str, object]], bool], model: str | None
+    ) -> bool:
         usage: Final = get_usage_object(completion_response=result)
         if usage is None or self.model_call_details.get("response_cost_failure_debug_information") is not None:
             return False
         custom_pricing: Final = self.custom_pricing_for(result)
         per_call_pricing: Final = self._per_call_pricing(custom_pricing)
         if per_call_pricing is not None:
-            return is_explicitly_free_usage(usage, per_call_pricing)
+            return matches(usage, per_call_pricing)
         custom_llm_provider: Final = self.model_call_details.get("custom_llm_provider")
         pricing: Final = pricing_entry_for_cost_calc(
-            model=self.model,
+            model=model,
             completion_response=result,
             custom_llm_provider=self.get_router_pricing_provider() or custom_llm_provider,
             custom_pricing=custom_pricing,
@@ -3129,13 +3138,13 @@ class Logging(LiteLLMLoggingBaseClass):
             region_name=_resolve_mantle_region_for_cost(
                 custom_llm_provider=custom_llm_provider,
                 litellm_params=self.model_call_details.get("litellm_params"),
-                model=self.model,
+                model=model,
             ),
             litellm_logging_obj=self,
         )
         if pricing is None:
             return False
-        return is_explicitly_free_usage(usage, pricing[1])
+        return matches(usage, pricing[1])
 
     def spilled_over_ptu_for(self, result: object) -> bool:
         result_hidden_params: Final = getattr(result, HIDDEN_PARAMS_ATTR, None) or MappingProxyType({})

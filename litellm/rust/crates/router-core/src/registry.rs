@@ -340,17 +340,28 @@ impl Deployment {
     /// the model catalog knows, which the host decides by): `tpm` or `rpm`, `itpm` or `otpm`, on
     /// the entry itself, in `litellm_params` or in `model_info`.
     pub fn tracks_usage(&self) -> bool {
-        let declared = |section: &Map<String, Value>| {
-            ["tpm", "rpm", "itpm", "otpm"]
-                .iter()
-                .any(|key| section.get(*key).is_some_and(|limit| !limit.is_null()))
-        };
         self.params.tpm.is_some()
             || self.params.rpm.is_some()
-            || self.params.itpm.is_some()
+            || self.declares_any_key(&["tpm", "rpm"])
+            || self.has_io_token_limits()
+    }
+
+    /// `deployment_has_io_token_limits`: `itpm` or `otpm` on the entry itself, in `litellm_params`
+    /// or in `model_info`.
+    pub fn has_io_token_limits(&self) -> bool {
+        self.params.itpm.is_some()
             || self.params.otpm.is_some()
-            || declared(&self.extra)
-            || declared(&self.model_info.raw)
+            || self.declares_any_key(&["itpm", "otpm"])
+    }
+
+    /// Whether the entry itself or its `model_info` sets one of `keys` to a value.
+    fn declares_any_key(&self, keys: &[&str]) -> bool {
+        [&self.extra, &self.model_info.raw]
+            .into_iter()
+            .any(|section| {
+                keys.iter()
+                    .any(|key| section.get(*key).is_some_and(|limit| !limit.is_null()))
+            })
     }
 }
 
