@@ -24479,17 +24479,17 @@
         "source": "https://www.databricks.com/product/pricing/foundation-model-serving"
     },
     "databricks/databricks-grok-4-6": {
-        "cache_creation_input_token_cost": 2.49998e-06,
-        "cache_read_input_token_cost": 6.2503e-07,
-        "input_cost_per_token": 2.49998e-06,
+        "cache_creation_input_token_cost": 1.99998e-06,
+        "cache_read_input_token_cost": 5.0002e-07,
+        "input_cost_per_token": 1.99998e-06,
         "input_dbu_cost_per_token": 3.5714e-05,
         "litellm_provider": "databricks",
         "max_input_tokens": 500000,
         "metadata": {
-            "notes": "Costs per token are the published Global DBU rates times $0.070 per DBU. The '*_dbu_cost_per_token' fields are provided for reference; cost calculation reads the dollar '*_cost_per_token' fields."
+            "notes": "Costs per token are the published Global DBU rates times $0.070 per DBU, less the 20% promotional discount Databricks applies to this model until January 31, 2027. From February 1, 2027 the regular rates apply: input 35.714, output 107.143, and cache read 8.929 DBU per 1M tokens. The '*_dbu_cost_per_token' fields are the published DBU rates before the discount and are provided for reference; cost calculation reads the dollar '*_cost_per_token' fields."
         },
         "mode": "chat",
-        "output_cost_per_token": 7.50001e-06,
+        "output_cost_per_token": 6.00001e-06,
         "output_dbu_cost_per_token": 0.000107143,
         "source": "https://www.databricks.com/product/pricing/proprietary-foundation-model-serving",
         "supported_modalities": [
@@ -91321,18 +91321,21 @@
         "supports_vision": true
     },
     "databricks/databricks-grok-4-7": {
-        "cache_creation_input_token_cost": 2.49998e-06,
-        "cache_read_input_token_cost": 6.2503e-07,
-        "input_cost_per_token": 2.49998e-06,
+        "cache_creation_input_token_cost": 1.99998e-06,
+        "cache_read_input_token_cost": 5.0002e-07,
+        "cache_read_input_token_cost_above_200k_tokens": 9.9999e-07,
+        "input_cost_per_token": 1.99998e-06,
+        "input_cost_per_token_above_200k_tokens": 4.00002e-06,
         "input_dbu_cost_per_token": 3.5714e-05,
         "litellm_provider": "databricks",
         "max_input_tokens": 500000,
         "max_output_tokens": 500000,
         "metadata": {
-            "notes": "Costs per token are the published Global DBU rates times $0.070 per DBU. The '*_dbu_cost_per_token' fields are provided for reference; cost calculation reads the dollar '*_cost_per_token' fields."
+            "notes": "Costs per token are the published Global DBU rates times $0.070 per DBU, less the 20% promotional discount Databricks applies to this model until January 31, 2027. From February 1, 2027 the regular rates apply: input 35.714, output 107.143, and cache read 8.929 DBU per 1M tokens, and above 200K input tokens input 71.429, output 214.286, and cache read 17.857 DBU per 1M tokens. The '*_dbu_cost_per_token' fields are the published DBU rates before the discount and are provided for reference; cost calculation reads the dollar '*_cost_per_token' fields."
         },
         "mode": "chat",
-        "output_cost_per_token": 7.50001e-06,
+        "output_cost_per_token": 6.00001e-06,
+        "output_cost_per_token_above_200k_tokens": 1.200002e-05,
         "output_dbu_cost_per_token": 0.00010714,
         "source": "https://www.databricks.com/product/pricing/proprietary-foundation-model-serving",
         "supported_modalities": [
