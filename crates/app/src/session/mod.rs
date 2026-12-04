@@ -79,7 +79,9 @@ pub struct SessionOverrides {
     pub max_response_output_tokens: Option<u64>,
     /// The upstream can be told not to start responses by itself, so the gateway starts them.
     pub can_disable_auto_reply: bool,
-    /// Every transcription completion ends a window (`intent=transcription`).
+    /// Every transcription completion ends a window and the window is billed by the second:
+    /// `intent=transcription`, or a provider whose realtime sessions only transcribe, whatever the
+    /// client asks.
     pub transcription_only: bool,
 }
 
@@ -150,6 +152,11 @@ pub struct MeterResult {
 /// The wire shapes of one session family.
 pub trait SessionEndpoint: Send + Sync + 'static {
     const FAMILY: EndpointFamily;
+
+    /// The wire reads the transcription events that end and bill a transcription-only window. A
+    /// session the provider declares transcription-only is refused on any other wire, where its
+    /// windows would settle without them.
+    const SERVES_TRANSCRIPTION: bool = false;
 
     /// The model the client asked for.
     fn model(query: &[(String, String)]) -> Option<&str>;
