@@ -34,13 +34,14 @@ from litellm.litellm_core_utils.core_helpers import (
     require_attributes,
     subscript,
 )
+from litellm.litellm_core_utils.prompt_templates.common_utils import convert_content_list_to_str
 from litellm.llms.a2a.common_utils import is_a2a_text_part, unwrap_a2a_v1_envelope
 from litellm.llms.base_llm.guardrail_translation.base_translation import (
     BaseTranslation,
     StreamingScanKey,
 )
 from litellm.proxy.guardrails.exception_utils import enrich_http_exception_with_guardrail_context, pre_call_rejection
-from litellm.types.llms.openai import ChatCompletionUserMessage
+from litellm.types.llms.openai import AllMessageValues, ChatCompletionUserMessage
 from litellm.types.utils import GenericGuardrailAPIInputs, StandardLoggingGuardrailInformation
 
 if TYPE_CHECKING:
@@ -199,13 +200,23 @@ def _leaves_no_parts(message: object, text_parts: Sequence[_TextPart], texts: Se
     return not any(texts) and len(text_parts) == len(parts or ())
 
 
-def _emptied_message_rejection(guardrail: "CustomGuardrail") -> Exception:
-    rejection: Final = pre_call_rejection(
-        f"Guardrail {guardrail.guardrail_name} removed all text from the message, and an A2A message needs a part",
-        guardrail.guardrail_name,
-    )
+def _input_rejection(guardrail: "CustomGuardrail", reason: str) -> Exception:
+    rejection: Final = pre_call_rejection(f"Guardrail {guardrail.guardrail_name} {reason}", guardrail.guardrail_name)
     enrich_http_exception_with_guardrail_context(rejection, guardrail)
     return rejection
+
+
+def _returned_message_text(
+    rows: Sequence[AllMessageValues] | None, sent_text: str, guardrail: "CustomGuardrail"
+) -> str | None:
+    if rows is None:
+        return None
+    row_texts: Final = tuple(convert_content_list_to_str(row) for row in rows)
+    if row_texts == (sent_text,):
+        return None
+    if len(row_texts) != 1:
+        raise _input_rejection(guardrail, f"returned {len(row_texts)} messages for one A2A message")
+    return row_texts[0]
 
 
 def _streamed_result(item: object) -> Mapping[str, object] | None:
@@ -362,11 +373,16 @@ class A2AGuardrailHandler(BaseTranslation):
             logging_obj=litellm_logging_obj,
         )
 
-        guardrailed_texts: Final = guardrailed_inputs.get("texts", [])
+        row_text: Final = _returned_message_text(
+            guardrailed_inputs.get("structured_messages"), message_text, guardrail_to_apply
+        )
+        guardrailed_texts: Final = guardrailed_inputs.get("texts", []) if row_text is None else [row_text]
         if len(guardrailed_texts) == 1 and guardrailed_texts[0] != message_text:
             texts: Final = _split_back(text_parts, guardrailed_texts[0])
             if _leaves_no_parts(message, text_parts, texts):
-                raise _emptied_message_rejection(guardrail_to_apply)
+                raise _input_rejection(
+                    guardrail_to_apply, "removed all text from the message, and an A2A message needs a part"
+                )
             _rewrite_parts(tuple((data, text_part) for text_part in text_parts), texts)
 
         verbose_proxy_logger.debug("A2A: Processed input message: %s", message)

@@ -11,10 +11,12 @@ from fastapi import HTTPException
 from litellm.integrations.custom_guardrail import CustomGuardrail
 from litellm.proxy.guardrails.guardrail_hooks.litellm_content_filter.content_filter import ContentFilterGuardrail
 from litellm.litellm_core_utils.litellm_logging import Logging
+from litellm.litellm_core_utils.prompt_templates.common_utils import convert_content_list_to_str
 from litellm.llms.a2a.chat.guardrail_translation.handler import A2AGuardrailHandler
 from litellm.llms.base_llm.guardrail_translation.base_translation import StreamingScanKey
 from litellm.types.agents import LiteLLMSendMessageResponse
 from litellm.types.guardrails import ContentFilterAction, ContentFilterPattern, GuardrailEventHooks
+from litellm.types.llms.openai import ChatCompletionUserMessage
 from litellm.types.proxy.guardrails.guardrail_hooks.generic_guardrail_api import GenericGuardrailAPIRequest
 from litellm.types.utils import GenericGuardrailAPIInputs
 
@@ -97,6 +99,27 @@ class _OneLineGuardrail(CustomGuardrail):
         logging_obj: Logging | None = None,
     ) -> GenericGuardrailAPIInputs:
         return {"texts": [text.replace("\n", " ") for text in inputs.get("texts", [])]}
+
+
+class _RowMaskingGuardrail(CustomGuardrail):
+    def __init__(self, row_copies: int = 1, **kwargs: object) -> None:
+        super().__init__(**kwargs)
+        self.row_copies: Final = row_copies
+
+    async def apply_guardrail(
+        self,
+        inputs: GenericGuardrailAPIInputs,
+        request_data: dict,
+        input_type: Literal["request", "response"],
+        logging_obj: Logging | None = None,
+    ) -> GenericGuardrailAPIInputs:
+        masked_rows: Final = [
+            ChatCompletionUserMessage(
+                role="user", content=convert_content_list_to_str(row).replace("123-45-6789", "[SSN]")
+            )
+            for row in inputs.get("structured_messages") or []
+        ]
+        return {"texts": inputs.get("texts", []), "structured_messages": masked_rows * self.row_copies}
 
 
 class _GenericApiRequestRecorder(CustomGuardrail):
@@ -396,6 +419,28 @@ class TestA2AGuardrailHandlerInputMessages:
         assert [request.structured_messages for request in guardrail.requests] == [
             [{"role": "user", "content": "SSN is\n123-45-6789"}]
         ]
+
+    @pytest.mark.parametrize("kind", [{"kind": "text"}, {}], ids=["v0.3", "v1.0"])
+    async def test_a_mask_returned_only_in_the_chat_message_reaches_the_agent(self, kind: Mapping[str, str]):
+        request: Final = _send_request({**kind, "text": "SSN is"}, {**kind, "text": "123-45-6789"})
+
+        processed: Final = await A2AGuardrailHandler().process_input_messages(
+            request, _RowMaskingGuardrail(guardrail_name="generic-api")
+        )
+
+        assert processed["params"]["message"]["parts"] == [{**kind, "text": "SSN is"}, {**kind, "text": "[SSN]"}]
+
+    @pytest.mark.parametrize("kind", [{"kind": "text"}, {}], ids=["v0.3", "v1.0"])
+    async def test_a_chat_message_rewrite_that_cannot_map_back_is_refused(self, kind: Mapping[str, str]):
+        request: Final = _send_request({**kind, "text": "SSN 123-45-6789"})
+
+        with pytest.raises(HTTPException) as refused:
+            await A2AGuardrailHandler().process_input_messages(
+                request, _RowMaskingGuardrail(row_copies=2, guardrail_name="generic-api")
+            )
+
+        assert (refused.value.status_code, refused.value.detail["guardrail_name"]) == (400, "generic-api")
+        assert request["params"]["message"]["parts"] == [{**kind, "text": "SSN 123-45-6789"}]
 
     @pytest.mark.parametrize("kind", [{"kind": "text"}, {}], ids=["v0.3", "v1.0"])
     async def test_a_message_the_guardrail_empties_is_refused_as_a_guardrail_block(self, kind: Mapping[str, str]):
