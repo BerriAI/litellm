@@ -7274,13 +7274,21 @@ _STORED_CONTENT_URL: Final = "litellm_db://content-row-1"
 
 
 def _slots_held_by_the_one_slot_key(proxy_logging_obj: ProxyLogging) -> int:
-    from litellm.proxy.hooks.parallel_request_limiter_v3 import PROXY_MaxParallelRequestsHandler_v3
+    """Unexpired slots in the key's gauge: a slot registry dict, or a mirrored integer count."""
+    from litellm.proxy.hooks.parallel_request_limiter_v3 import (
+        PARALLEL_REQUEST_SLOT_TTL_SECONDS,
+        ParallelRequestLimiterHook,
+        current_time,
+    )
     from litellm.redis.stores.rate_limits import RateLimitScope
 
     limiter: Final = proxy_logging_obj.get_proxy_hook("parallel_request_limiter")
-    assert isinstance(limiter, PROXY_MaxParallelRequestsHandler_v3)
-    gauge: Final = RateLimitScope("api_key", _ONE_SLOT_KEY).gauge
-    return limiter._gauge_in_flight_from_cache_value(limiter.rate_limits.local((gauge,))[0])
+    assert isinstance(limiter, ParallelRequestLimiterHook)
+    gauge: Final = limiter.rate_limits.local((RateLimitScope("api_key", _ONE_SLOT_KEY).gauge,))[0]
+    if isinstance(gauge, dict):
+        cutoff: Final = current_time(limiter).timestamp() - PARALLEL_REQUEST_SLOT_TTL_SECONDS
+        return sum(1 for held_since in gauge.values() if held_since >= cutoff)
+    return 0 if gauge is None else max(0, int(gauge))
 
 
 class _SlotsHeldAtAdmission(CustomLogger):
