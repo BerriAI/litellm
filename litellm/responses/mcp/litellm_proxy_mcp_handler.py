@@ -1,3 +1,4 @@
+import json
 import traceback
 from collections.abc import Awaitable, Callable, Collection, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
@@ -763,19 +764,37 @@ class LiteLLM_Proxy_MCP_Handler:
     _extract_tool_calls_from_response = extract_tool_calls_from_response
 
     @staticmethod
+    def _arguments_stop_partway(tool_call: ChatCompletionMessageToolCall | ChatCompletionMessageCustomToolCall) -> bool:
+        if not isinstance(tool_call, ChatCompletionMessageToolCall):
+            return False
+        try:
+            json.loads(tool_call.function.arguments)
+        except json.JSONDecodeError:
+            return True
+        return False
+
+    @staticmethod
     def extract_tool_calls_from_chat_response(response: ModelResponse) -> list[object]:
         """Extract tool calls from a chat completion response, none from a choice max_tokens or a content filter
-        cut off, since its last call's arguments stop partway."""
+        cut off inside a call's arguments."""
         tool_calls: Final[list[object]] = []
 
         try:
             for choice in response.choices:
                 message: Message | None = getattr(choice, "message", None)
-                if message is None or getattr(choice, "finish_reason", None) in ("length", "content_filter"):
+                if message is None:
                     continue
                 tool_call_entries: (
                     Sequence[ChatCompletionMessageToolCall | ChatCompletionMessageCustomToolCall] | None
                 ) = getattr(message, "tool_calls", None)
+                if (
+                    tool_call_entries
+                    and getattr(choice, "finish_reason", None) in ("length", "content_filter")
+                    and any(
+                        LiteLLM_Proxy_MCP_Handler._arguments_stop_partway(tool_call) for tool_call in tool_call_entries
+                    )
+                ):
+                    continue
                 if tool_call_entries:
                     for tool_call in tool_call_entries:
                         if hasattr(tool_call, "model_dump"):
