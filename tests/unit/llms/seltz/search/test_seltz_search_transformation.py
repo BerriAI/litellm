@@ -182,7 +182,7 @@ def test_max_tokens_per_page_that_is_not_a_number_is_rejected(
     respx_mock: respx.MockRouter, max_tokens_per_page: object
 ) -> None:
     route: Final = respx_mock.post(SELTZ_SEARCH_URL).respond(json={"documents": []})
-    with pytest.raises(openai.BadRequestError, match="max_tokens_per_page"):
+    with pytest.raises(openai.BadRequestError, match=f"max_tokens_per_page must be an integer, got {max_tokens_per_page!r}"):
         litellm.search(query="q", search_provider="seltz", api_key="key", max_tokens_per_page=max_tokens_per_page)
     assert not route.called
 

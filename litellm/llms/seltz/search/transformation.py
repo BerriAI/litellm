@@ -73,7 +73,9 @@ def _tokens_per_page(params: Mapping[str, object]) -> int:
     try:
         return _TOKENS_PER_PAGE.validate_python(requested)
     except ValidationError as exc:
-        raise BaseLLMException(status_code=400, message=f"max_tokens_per_page must be an integer: {exc}") from exc
+        raise BaseLLMException(
+            status_code=400, message=f"max_tokens_per_page must be an integer, got {requested!r}"
+        ) from exc
 
 
 def _content_characters(params: Mapping[str, object]) -> int:
