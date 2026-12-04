@@ -10,7 +10,7 @@ import pytest
 from litellm.exceptions import AuthenticationError, UnsupportedParamsError
 from litellm.litellm_core_utils.prompt_templates.factory import EMPTY_TEXT_PLACEHOLDER
 from litellm.llms.anthropic.pass_through.messages.transformation import AnthropicMessagesConfig
-from litellm.llms.github_copilot.common_utils import GetAPIKeyError
+from litellm.llms.github_copilot.common_utils import GetAccessTokenError
 from litellm.llms.github_copilot.messages.transformation import (
     GithubCopilotAnthropicMessagesConfig,
 )
@@ -572,7 +572,9 @@ def test_github_copilot_anthropic_messages_validate_environment_auth_error():
 
     # Mock the authenticator to raise an error
     config.authenticator = MagicMock()
-    config.authenticator.get_api_key.side_effect = GetAPIKeyError(status_code=401, message="No valid API key found")
+    config.authenticator.get_api_key.side_effect = GetAccessTokenError(
+        status_code=401, message="No valid API key found"
+    )
 
     with pytest.raises(AuthenticationError):
         config.validate_anthropic_messages_environment(

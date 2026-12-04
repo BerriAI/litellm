@@ -155,6 +155,8 @@ ignored_function_names = [
     "_effort_none_pin_breaks_clear_thinking_edits",  # Tested through the tier effort none clear_thinking tests in test_complexity_router.py
     "_deployment_upstream",  # Tested through the tier effort none clear_thinking tests in test_complexity_router.py
     "_drop_clear_thinking_edits_for_superseded_thinking",  # Tested through the tier effort none clear_thinking tests in test_complexity_router.py
+    "adopt_final_response_cost",  # Tested through the router stream final cost tests in test_cost_calculator.py
+    "_adopt_final_response_cost",  # Tested through the router stream final cost tests in test_cost_calculator.py
 ]
 
 
