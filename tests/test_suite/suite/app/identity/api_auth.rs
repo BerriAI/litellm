@@ -518,6 +518,106 @@ async fn webhook_selects_existing_entities_only() {
 }
 
 #[tokio::test]
+async fn an_owner_seat_is_a_keyless_inference_principal_of_an_owner_who_can_still_act() {
+    use litellm_app::auth::{OwnerSeats, SeatOwner};
+    bounded(async {
+        let fx = fixture("api_auth_owner_seat").await;
+        let sa =
+            fx.h.tenancy
+                .create_service_account(
+                    &fx.admin,
+                    NewServiceAccount {
+                        team: fx.team,
+                        name: "bot".to_owned(),
+                        role: Role::Member,
+                    },
+                )
+                .await
+                .unwrap();
+        let elsewhere = fx.h.team(fx.org, "elsewhere").await;
+        let (owner, team, org) = (fx.owner, fx.team, fx.org);
+        let run = start(&fx, "api_auth_owner_seat", AuthConfig::default()).await;
+        let auth = run.authenticator();
+
+        let by_user = auth
+            .owner_seat(SeatOwner::User { user: owner, team })
+            .await
+            .unwrap();
+        assert_eq!(by_user.key, None);
+        assert_eq!(by_user.user, Some(owner));
+        assert_eq!((by_user.org, by_user.team), (org, team));
+        assert_eq!(by_user.scopes, BTreeSet::from([KeyScope::Inference]));
+        assert!(by_user.facts.key.is_none() && by_user.membership.is_some());
+
+        let by_account = auth.owner_seat(SeatOwner::ServiceAccount(sa)).await.unwrap();
+        assert_eq!(
+            (by_account.key, by_account.user, by_account.team),
+            (None, None, team)
+        );
+        assert_eq!(by_account.service_account, Some(sa));
+        assert_eq!(by_account.scopes, BTreeSet::from([KeyScope::Inference]));
+
+        for (who, seat) in [
+            (
+                "a user with no membership covering the team",
+                SeatOwner::User {
+                    user: owner,
+                    team: elsewhere,
+                },
+            ),
+            (
+                "a user that does not exist",
+                SeatOwner::User {
+                    user: UserId::new(Ulid::new()),
+                    team,
+                },
+            ),
+            (
+                "a service account that does not exist",
+                SeatOwner::ServiceAccount(ServiceAccountId::new(Ulid::new())),
+            ),
+        ] {
+            assert!(
+                matches!(
+                    auth.owner_seat(seat).await,
+                    Err(AuthError::Unauthenticated | AuthError::Forbidden)
+                ),
+                "{who} has no seat"
+            );
+        }
+
+        sqlx::query!(
+            "UPDATE users SET status = 'disabled' WHERE id = $1",
+            to_uuid(owner.ulid())
+        )
+        .execute(&fx.h.pool)
+        .await
+        .unwrap();
+        sqlx::query!(
+            "UPDATE service_accounts SET status = 'disabled' WHERE id = $1",
+            to_uuid(sa.ulid())
+        )
+        .execute(&fx.h.pool)
+        .await
+        .unwrap();
+        for (who, seat) in [
+            ("a disabled user", SeatOwner::User { user: owner, team }),
+            ("a disabled service account", SeatOwner::ServiceAccount(sa)),
+        ] {
+            assert!(
+                matches!(
+                    auth.owner_seat(seat).await,
+                    Err(AuthError::Unauthenticated | AuthError::Forbidden)
+                ),
+                "{who} has no seat"
+            );
+        }
+        run.stop().await;
+    })
+    .await;
+}
+
+#[tokio::test]
 async fn webhook_cannot_escalate() {
     bounded(async {
         let fx = fixture("api_auth_wh_escalate").await;

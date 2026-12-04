@@ -1147,6 +1147,7 @@ async fn start(
                 credential_service: &credential_service,
                 cache_backends,
                 adaptive: Arc::clone(&adaptive),
+                seats: Arc::clone(&auth) as Arc<dyn litellm_app::auth::OwnerSeats>,
             })?;
             life.inference = Some(inference.shutdown_handles());
             inference.surface.load_routes().await.map_err(fail(
@@ -1501,6 +1502,8 @@ struct InferenceParts<'a> {
     cache_backends: p9_wiring::CacheBackends,
     /// The adaptive router updates of this instance: the feedback of the calls it routed is added to them.
     adaptive: Arc<AdaptiveAccumulator>,
+    /// Where the management calls that run as a store's owner take the owner's seat.
+    seats: Arc<dyn litellm_app::auth::OwnerSeats>,
 }
 
 /// The embedder of the router profile utterances: bound to the pipeline once it exists.
@@ -1765,6 +1768,7 @@ fn inference(parts: InferenceParts<'_>) -> Result<Inference, StartupError> {
         credential_service,
         cache_backends,
         adaptive,
+        seats,
     } = parts;
     let cfg = &boot.loaded.config;
     let clock: Arc<dyn Clock> = Arc::new(SystemClock);
@@ -2184,6 +2188,15 @@ fn inference(parts: InferenceParts<'_>) -> Result<Inference, StartupError> {
         },
     )
     .map_err(fail(SCHEDULER, Exit::Other, "p4_wiring_invalid"))?;
+    // Ingest and search of a store run the data plane's use cases as the owner, so they are
+    // served only by an instance that has both planes, like the agent routes.
+    let agents_admin = agents_admin.merge(surface.vector_store_owner_routes(
+        p4_wiring::OwnerRouteParts {
+            identity,
+            pools,
+            seats,
+        },
+    ));
     Ok(Inference {
         services,
         mcp_admission,

@@ -328,6 +328,14 @@ pub(crate) struct SurfaceParts<'a> {
     pub(crate) listen_url: SecretValue,
 }
 
+/// What the management routes that run as a store's owner are built from.
+pub(crate) struct OwnerRouteParts<'a> {
+    pub(crate) identity: &'a crate::identity_wiring::Identity,
+    pub(crate) pools: &'a PgPools,
+    /// Where the owner's seat is taken from.
+    pub(crate) seats: Arc<dyn litellm_app::auth::OwnerSeats>,
+}
+
 /// The services of the families' routes, the passthrough and the loops that run beside them.
 pub(crate) struct Surface {
     files: Arc<FilesService>,
@@ -336,6 +344,8 @@ pub(crate) struct Surface {
     documents: Arc<OcrDocuments>,
     /// Mounts the RAG ingest service on the routes of a router.
     rag_ingest: Arc<dyn Fn(Router) -> Router + Send + Sync>,
+    /// Builds the management routes that ingest into and search a store as its owner.
+    vector_store_owner: Arc<dyn for<'a> Fn(OwnerRouteParts<'a>) -> Router + Send + Sync>,
     batches: Arc<BatchesService>,
     fine_tuning: Arc<FineTuningService>,
     video: Arc<VideoService>,
@@ -412,11 +422,17 @@ where
         Arc::new(http.clone()),
         cfg.http.client_url_policy(),
     ))));
-    let rag_ingest = rag_ingest_mount(
+    let (rag_ingest, ingest) = rag_ingest_mount(
         svc,
         (Arc::clone(&files_service), Arc::clone(&file_copier)),
         (parser.clone(), limits.clone()),
         (cfg, http),
+    );
+    let vector_store_owner = vector_store_owner_routes(
+        svc,
+        ingest,
+        Arc::clone(&file_copier),
+        (Arc::clone(&clock), Arc::clone(&ids)),
     );
 
     let batches_endpoint = Arc::new(BatchesEndpoint::new(
@@ -630,6 +646,7 @@ where
         uploads,
         documents,
         rag_ingest,
+        vector_store_owner,
         batches,
         fine_tuning,
         video,
@@ -656,13 +673,16 @@ where
 
 /// The RAG ingest service over the files service of the surface and the PDF extractor the `[rag]`
 /// section configures (in a worker process when `pdf_worker_path` names one), as the function that
-/// mounts it.
+/// mounts it and the service itself.
 fn rag_ingest_mount<A>(
     svc: &Arc<PipelineServices<A>>,
     (files, copier): (Arc<FilesService>, Arc<dyn FileCopier>),
     (parser, limits): (Arc<MultipartUploadParser>, BodyLimits),
     (cfg, http): (&BootstrapConfig, &HttpClients),
-) -> Arc<dyn Fn(Router) -> Router + Send + Sync>
+) -> (
+    Arc<dyn Fn(Router) -> Router + Send + Sync>,
+    Arc<litellm_app::inference::rag::RagIngest<A>>,
+)
 where
     A: litellm_app::identity::api_auth::ApiAuthentication + 'static,
 {
@@ -696,7 +716,52 @@ where
         (parser, limits),
         cfg.rag.ingest_limits(),
     ));
-    Arc::new(move |router| litellm_api_http::rag::attach(router, Arc::clone(&ingest)))
+    let mounted = Arc::clone(&ingest);
+    (
+        Arc::new(move |router| litellm_api_http::rag::attach(router, Arc::clone(&mounted))),
+        ingest,
+    )
+}
+
+/// The management routes that ingest into and search a managed vector store as its owner: the
+/// vector store use cases and the RAG ingest of the data plane, run on the owner's seat.
+fn vector_store_owner_routes<A>(
+    svc: &Arc<PipelineServices<A>>,
+    ingest: Arc<litellm_app::inference::rag::RagIngest<A>>,
+    copier: Arc<dyn FileCopier>,
+    (clock, ids): (Arc<dyn Clock>, Arc<dyn IdGen>),
+) -> Arc<dyn for<'a> Fn(OwnerRouteParts<'a>) -> Router + Send + Sync>
+where
+    A: litellm_app::identity::api_auth::ApiAuthentication + 'static,
+{
+    let svc = Arc::clone(svc);
+    Arc::new(move |parts: OwnerRouteParts<'_>| {
+        let OwnerRouteParts {
+            identity,
+            pools,
+            seats,
+        } = parts;
+        let audit: Arc<dyn litellm_ports::audit::AuditSink> = Arc::new(PgAuditSink::new(pools));
+        litellm_api_http::admin::vector_stores::owner_router(
+            identity.admin_auth(),
+            Arc::new(
+                litellm_app::resources::vector_store_admin::VectorStoreOwnerCalls::new(
+                    Arc::clone(&svc.resources),
+                    (
+                        Arc::new(vector_store_api::VectorStoreResources::over(
+                            Arc::clone(&svc),
+                            Some(Arc::clone(&copier)),
+                        )),
+                        Arc::clone(&ingest),
+                    ),
+                    seats,
+                    (audit, Arc::clone(&clock), Arc::clone(&ids)),
+                    svc.tasks.clone(),
+                ),
+            ),
+            identity.edge(),
+        )
+    })
 }
 
 impl Surface {
@@ -730,6 +795,11 @@ impl Surface {
         );
         let router = passthrough::attach(router, Arc::clone(&self.passthrough));
         passthrough::attach_sockets(router, Arc::clone(&self.sockets))
+    }
+
+    /// The management routes that ingest into and search a managed vector store as its owner.
+    pub(crate) fn vector_store_owner_routes(&self, parts: OwnerRouteParts<'_>) -> Router {
+        (self.vector_store_owner)(parts)
     }
 
     /// The requests whose body the inbound limit leaves to their handler: multipart uploads and

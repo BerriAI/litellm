@@ -183,6 +183,47 @@ impl<T: DryRunSeats> DryRunSeats for Arc<T> {
     }
 }
 
+/// Whose seat a management call takes when it spends for the owner of a stored resource.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SeatOwner {
+    /// A user acting in `team`.
+    User { user: UserId, team: TeamId },
+    ServiceAccount(ServiceAccountId),
+}
+
+/// Where a management call takes the seat of a resource's owner (vector store ingest and search
+/// run as the owner, so the owner's budgets and limits pay and bound them).
+pub trait OwnerSeats: Send + Sync + 'static {
+    fn owner_seat<'a>(
+        &'a self,
+        owner: SeatOwner,
+    ) -> futures_util::future::BoxFuture<'a, Result<Arc<Principal>, AuthError>>;
+}
+
+impl<P, L, C, G> OwnerSeats for Authenticator<P, L, C, G>
+where
+    P: PrincipalRepo + 'static,
+    L: RateLimiter + 'static,
+    C: Clock + 'static,
+    G: IdGen + 'static,
+{
+    fn owner_seat<'a>(
+        &'a self,
+        owner: SeatOwner,
+    ) -> futures_util::future::BoxFuture<'a, Result<Arc<Principal>, AuthError>> {
+        Box::pin(self.owner_seat_of(owner))
+    }
+}
+
+impl<T: OwnerSeats> OwnerSeats for Arc<T> {
+    fn owner_seat<'a>(
+        &'a self,
+        owner: SeatOwner,
+    ) -> futures_util::future::BoxFuture<'a, Result<Arc<Principal>, AuthError>> {
+        (**self).owner_seat(owner)
+    }
+}
+
 /// An entity an external authentication method (auth webhook, trusted proxy headers) chose
 /// to act as. The method names an entity only; every role, scope, limit and model comes from
 /// the entity's own rows.
@@ -658,6 +699,37 @@ impl<P: PrincipalRepo, L: RateLimiter, C: Clock, G: IdGen> Authenticator<P, L, C
         })
     }
 
+    /// The seat of the owner of a stored resource: the user in `team`, or the ServiceAccount,
+    /// without a key, holding only the `inference` scope, with the limits and grants the owner's
+    /// rows give now. The owner must still be able to act as itself (an inactive owner, a user
+    /// without a membership covering the team and a blocked team are `Unauthenticated`), so a call
+    /// run on this seat never reaches more than the owner's own request would. The caller has
+    /// already authorized the administrator against the resource's owner.
+    async fn owner_seat_of(&self, owner: SeatOwner) -> Result<Arc<Principal>, AuthError> {
+        let now = self.clock.now();
+        if !self.snapshot.is_admissible(now, self.cfg.config_deadline) {
+            return Err(AuthError::NotReady);
+        }
+        let snap = self.snapshot.load();
+        let entity = match owner {
+            SeatOwner::User { user, team } => Selected::User {
+                user,
+                team: Some(team),
+                email: None,
+            },
+            SeatOwner::ServiceAccount(id) => Selected::ServiceAccount(id),
+        };
+        let selection = Selection::inference(AuthMethod::System, entity);
+        let Resolved::Keyless { org, team, owner } =
+            self.resolve_entity(&selection, &snap, now).await?
+        else {
+            return Err(AuthError::Unauthenticated);
+        };
+        Ok(Arc::new(assemble_keyless(
+            &selection, org, team, &owner, &snap,
+        )?))
+    }
+
     async fn resolve(
         &self,
         selection: &Selection,
@@ -671,6 +743,16 @@ impl<P: PrincipalRepo, L: RateLimiter, C: Clock, G: IdGen> Authenticator<P, L, C
             );
             return Err(AuthError::Unauthenticated);
         }
+        self.resolve_entity(selection, snap, now).await
+    }
+
+    /// What the entity a selection names is now, whoever chose the method.
+    async fn resolve_entity(
+        &self,
+        selection: &Selection,
+        snap: &Snapshot,
+        now: Timestamp,
+    ) -> Result<Resolved, AuthError> {
         match &selection.entity {
             Selected::Key(id) => {
                 let record = self
