@@ -44,6 +44,7 @@ mod reducto;
 mod rerank_services;
 mod soniox;
 mod spec;
+mod vector_store_search;
 mod vendor_media_services;
 mod video_tasks;
 pub(crate) mod wire;

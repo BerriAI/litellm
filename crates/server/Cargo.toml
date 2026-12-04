@@ -29,6 +29,7 @@ litellm-infra-cloud-auth.workspace = true
 litellm-infra-providers-native.workspace = true
 litellm-infra-providers-media.workspace = true
 litellm-infra-providers-agents.workspace = true
+litellm-infra-providers-vector.workspace = true
 litellm-infra-providers-azure-ai.workspace = true
 litellm-infra-providers-openai.workspace = true
 rust_decimal.workspace = true
