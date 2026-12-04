@@ -1607,7 +1607,7 @@ def _priced_deployment_id(model: str, prices: Mapping[str, float], declared_prov
                 "litellm_params": {
                     "model": model,
                     "api_base": "https://example.invalid",
-                    "api_key": "sk-test",
+                    "api_key": "<API_KEY>",
                     **prices,
                 },
                 "model_info": {} if declared_provider is None else {"litellm_provider": declared_provider},
@@ -1820,6 +1820,45 @@ def test_realtime_session_bills_the_deployment_prices_whatever_provider_it_decla
     assert cost == pytest.approx(1000 * 3e-6 + 200 * 9e-6)
 
 
+@pytest.mark.parametrize("declared_provider", (None, "azure"))
+def test_realtime_transcription_bills_the_deployment_prices_whatever_provider_it_declares(
+    declared_provider: str | None,
+) -> None:
+    deployment_id: Final = _priced_deployment_id(
+        "openai/gpt-realtime-2.1",
+        {"input_cost_per_token": 3e-6, "output_cost_per_token": 9e-6, "input_cost_per_second": 1e-3},
+        declared_provider,
+    )
+    session: Final = LiteLLMRealtimeStreamLoggingObject(
+        usage=Usage(prompt_tokens=1000, completion_tokens=200, total_tokens=1200),
+        results=[
+            {
+                "type": "session.created",
+                "session": {"model": "gpt-realtime-2.1", "input_audio_transcription": {"model": "gpt-4o-transcribe"}},
+            },
+            {
+                "type": "conversation.item.input_audio_transcription.completed",
+                "usage": {"type": "duration", "seconds": 10},
+            },
+            {
+                "type": "response.done",
+                "response": {"usage": {"input_tokens": 1000, "output_tokens": 200, "total_tokens": 1200}},
+            },
+        ],
+    )
+
+    cost: Final = completion_cost(
+        completion_response=session,
+        model="gpt-realtime-2.1",
+        call_type=CallTypes.arealtime.value,
+        custom_llm_provider="openai",
+        custom_pricing=True,
+        router_model_id=deployment_id,
+    )
+
+    assert cost == pytest.approx(1000 * 3e-6 + 200 * 9e-6 + 10 * 1e-3)
+
+
 def _gpt_deployment_ids(*declared_providers: str | None) -> tuple[str, ...]:
     router: Final = litellm.Router(
         model_list=[
@@ -1827,7 +1866,7 @@ def _gpt_deployment_ids(*declared_providers: str | None) -> tuple[str, ...]:
                 "model_name": "priced-deployment",
                 "litellm_params": {
                     "model": "openai/gpt-6.1-sol",
-                    "api_key": "sk-test",
+                    "api_key": "<API_KEY>",
                     "input_cost_per_token": 1e-6,
                     "output_cost_per_token": 2e-6,
                 },
@@ -1887,7 +1926,7 @@ def test_a_deployment_declaring_a_provider_it_signs_in_to_leaves_the_catalog_row
         model_list=[
             {
                 "model_name": "signed-in-deployment",
-                "litellm_params": {"model": "openai/gpt-6.1-sol", "api_key": "sk-test"},
+                "litellm_params": {"model": "openai/gpt-6.1-sol", "api_key": "<API_KEY>"},
                 "model_info": {"litellm_provider": "chatgpt", "max_input_tokens": 7},
             }
         ]
@@ -9780,7 +9819,7 @@ def test_speech_cost_bills_the_deployment_per_character_rate(
                 "model_name": "speech-alias",
                 "litellm_params": {
                     "model": "openai/speech-fixture",
-                    "api_key": "sk-test",
+                    "api_key": "<API_KEY>",
                     **(override if override_location == "litellm_params" else no_override),
                 },
                 "model_info": {

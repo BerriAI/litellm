@@ -10942,7 +10942,7 @@ def test_get_model_cost_information_reports_deployment_prices_declared_under_ano
                 "litellm_params": {
                     "model": "anthropic/deepseek-v4-flash",
                     "api_base": "https://example.invalid",
-                    "api_key": "sk-test",
+                    "api_key": "<API_KEY>",
                     "input_cost_per_token": 2.1e-6,
                     "output_cost_per_token": 8.4e-6,
                 },

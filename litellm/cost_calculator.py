@@ -3810,6 +3810,7 @@ def handle_realtime_stream_cost_calculation(
             litellm_model_name=litellm_model_name,
             custom_pricing_model=custom_pricing_model,
             addon_pricing_models=_transcription_addon_pricing_models(litellm_logging_obj),
+            deployment_model_info=token_model_info,
         )
         if any(r.get("type") == _TRANSCRIPTION_COMPLETED_EVENT_TYPE for r in results)
         else 0.0
@@ -3902,6 +3903,7 @@ def handle_realtime_transcription_cost_calculation(
     litellm_model_name: str,
     custom_pricing_model: str | None = None,
     addon_pricing_models: Sequence[str] = (),
+    deployment_model_info: ModelInfo | None = None,
 ) -> float:
     """
     Cost for realtime transcription sessions (e.g. gpt-realtime-whisper).
@@ -3921,7 +3923,11 @@ def handle_realtime_transcription_cost_calculation(
     model_name: Final = _get_transcription_model_name_from_results(results) or litellm_model_name
     model_info: Final = _get_model_info_or_none(model_name, custom_llm_provider)
     override_info: Final = (
-        _get_model_info_or_none(custom_pricing_model, custom_llm_provider) if custom_pricing_model is not None else None
+        deployment_model_info
+        if deployment_model_info is not None
+        else _get_model_info_or_none(custom_pricing_model, custom_llm_provider)
+        if custom_pricing_model is not None
+        else None
     )
 
     addon_infos: Final = tuple(_cost_map_model_info(addon, custom_llm_provider) for addon in addon_pricing_models)
