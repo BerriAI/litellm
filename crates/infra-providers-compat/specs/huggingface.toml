@@ -12,6 +12,7 @@ base_url_override = "deployment"
 
 [endpoint.paths]
 chat = "/chat/completions"
+rerank = "/rerank"
 
 [auth]
 kind = "header"
@@ -46,3 +47,11 @@ tool_schema_overhead = "context_window"
 reasoning_in_cap = false
 server_tools = "unbounded"
 file_input = "unbounded"
+
+# Rerank (write-back 2026-12-04 from litellm/llms/huggingface/rerank/transformation.py): the text-embeddings-inference
+# POST {base}/rerank of a dedicated Inference Endpoint (the deployment's own base, the router base has no such route).
+# One search unit is billed per call, as the reference does. The catalog has no Hugging Face rerank price yet, so a
+# call is refused at admission until one is recorded.
+[services.rerank]
+units = "search_units"
+native = "huggingface_rerank"

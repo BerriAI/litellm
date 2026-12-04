@@ -1276,6 +1276,12 @@ impl RerankProvider for CompatAdapter {
             let mut request = call.request;
             request.model = model_of(env.d).into_owned();
             let service = SpecService::Rerank;
+            if self
+                .native(service)?
+                .is_some_and(|native| !native.serves_model(&request.model))
+            {
+                return Err(refusal(UpstreamErrorClass::BadRequest));
+            }
             let response: rerank::Response = self.json_service(&env, service, &request).await?;
             let units = self.units(service).unwrap_or(ServiceUnits::SearchUnits);
             let usage = rerank_usage(units, &response);

@@ -8,17 +8,20 @@ mod dashscope_video;
 mod databricks_decisions;
 mod dataforseo_search;
 mod deepgram_transcription;
+mod deepinfra_rerank;
 mod deepseek_search;
 mod elevenlabs_speech;
 mod elevenlabs_transcription;
 mod fal_ai_images;
 mod fireworks_rerank;
+mod huggingface_rerank;
 mod json_search;
 mod list_rerank;
 mod minimax_video;
 mod mistral_batches;
 mod mistral_moderations;
 mod mistral_tts;
+mod rerank_wire;
 mod runwayml_images;
 mod stability_images;
 mod topaz_variations;
@@ -51,6 +54,9 @@ static DEEPSEEK_SEARCH: deepseek_search::DeepseekSearch = deepseek_search::Deeps
 static FAL_AI_IMAGES: fal_ai_images::FalAiImages = fal_ai_images::FalAiImages;
 static FIREWORKS_RERANK: fireworks_rerank::FireworksRerank = fireworks_rerank::FireworksRerank;
 static MISTRAL_BATCHES: mistral_batches::MistralBatches = mistral_batches::MistralBatches;
+static DEEPINFRA_RERANK: deepinfra_rerank::DeepinfraRerank = deepinfra_rerank::DeepinfraRerank;
+static HUGGINGFACE_RERANK: huggingface_rerank::HuggingfaceRerank =
+    huggingface_rerank::HuggingfaceRerank;
 static MISTRAL_MODERATIONS: mistral_moderations::MistralModerations =
     mistral_moderations::MistralModerations;
 static MISTRAL_TTS: mistral_tts::MistralTts = mistral_tts::MistralTts;
@@ -285,6 +291,8 @@ pub static SERVICE_IMPLS: ServiceRegistry = phf::phf_map! {
     "elevenlabs_transcription" => &ELEVENLABS_TRANSCRIPTION,
     "fal_ai_images" => &FAL_AI_IMAGES,
     "fireworks_ai_rerank" => &FIREWORKS_RERANK,
+    "deepinfra_rerank" => &DEEPINFRA_RERANK,
+    "huggingface_rerank" => &HUGGINGFACE_RERANK,
     "mistral_batches" => &MISTRAL_BATCHES,
     "mistral_moderations" => &MISTRAL_MODERATIONS,
     "mistral_tts" => &MISTRAL_TTS,

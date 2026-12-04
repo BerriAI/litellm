@@ -13,6 +13,7 @@ base_url_override = "deployment"
 
 [endpoint.paths]
 chat = "/chat/completions"
+rerank = "/inference"
 
 [auth]
 kind = "header"
@@ -56,3 +57,11 @@ file_input = "unbounded"
 
 [capabilities]
 tools = true
+
+# Rerank (write-back 2026-12-04 from litellm/llms/deepinfra/rerank/transformation.py): POST {host}/v1/inference/{model},
+# beside the /v1/openai chat base, with one query per document and one score per document in the answer; the input
+# tokens are billed. The catalog has no DeepInfra rerank price yet, so a call is refused at admission until one is
+# recorded.
+[services.rerank]
+units = "tokens"
+native = "deepinfra_rerank"

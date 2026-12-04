@@ -6,54 +6,23 @@
 use litellm_domain::jobs::JobTerminal;
 use litellm_domain::router::UpstreamErrorClass;
 use litellm_domain::usage::ServiceUnit;
-use litellm_infra_providers_compat::BUILTIN_SPECS;
-use litellm_infra_providers_compat::adapter::CompatAdapter;
 use litellm_ports::provider::{
-    JobPoll, ProviderJobRef, ResolvedCredentials, UpstreamError, VideoProvider, VideoRequest,
+    JobPoll, ProviderJobRef, UpstreamError, VideoProvider, VideoRequest,
 };
 use litellm_protocol::video;
-use litellm_test_suite::recording_server::{RecordingServer, Reply};
-use litellm_util::secret::SecretValue;
+use litellm_test_suite::recording_server::Reply;
 use rust_decimal::Decimal;
 use serde_json::{Value, json};
 
-use super::p5_services::adapter;
-use super::wire::{SECRET, Target, call};
+use super::wire::{SECRET, ServiceRig, call};
 
-struct Rig {
-    server: RecordingServer,
-    target: Target,
-    adapter: CompatAdapter,
-    creds: ResolvedCredentials,
-}
-
-impl Rig {
-    async fn new(provider: &str, chat_base: &str, model: &str) -> Rig {
-        let server = RecordingServer::start().await.unwrap();
-        let base = format!("{}{chat_base}", server.base_url());
-        let text = BUILTIN_SPECS
-            .iter()
-            .find(|(spec, _)| *spec == provider)
-            .map(|(_, text)| *text)
-            .unwrap();
-        let adapter = adapter(text);
-        let creds = adapter
-            .credentials_for(None, &SecretValue::new(SECRET))
-            .unwrap();
-        Rig {
-            target: Target::new(provider, &base, model),
-            server,
-            adapter,
-            creds,
-        }
+impl ServiceRig {
+    async fn dashscope() -> ServiceRig {
+        ServiceRig::new("dashscope", "/compatible-mode/v1", "wan3.0-video").await
     }
 
-    async fn dashscope() -> Rig {
-        Rig::new("dashscope", "/compatible-mode/v1", "wan3.0-video").await
-    }
-
-    async fn minimax() -> Rig {
-        Rig::new("minimax", "/v1", "MiniMax-H3").await
+    async fn minimax() -> ServiceRig {
+        ServiceRig::new("minimax", "/v1", "MiniMax-H3").await
     }
 
     async fn submit(&self, extra: Value) -> Result<ProviderJobRef, UpstreamError> {
@@ -119,7 +88,7 @@ fn ended(polled: JobPoll<video::Video>) -> (video::Video, Option<JobTerminal>) {
 #[tokio::test]
 async fn dashscope_task_is_created_at_the_host_root_with_the_async_header_and_the_tier_of_the_size()
 {
-    let rig = Rig::dashscope().await;
+    let rig = ServiceRig::dashscope().await;
     rig.server.queue(Reply::json(
         200,
         &json!({"output": {"task_id": "t-1", "task_status": "PENDING"}, "request_id": "r"}),
@@ -153,7 +122,7 @@ async fn dashscope_task_is_created_at_the_host_root_with_the_async_header_and_th
 
 #[tokio::test]
 async fn dashscope_refuses_what_its_wire_cannot_carry_before_sending() {
-    let rig = Rig::dashscope().await;
+    let rig = ServiceRig::dashscope().await;
     for extra in [
         json!({"seconds": "0"}),
         json!({"seconds": "five"}),
@@ -173,7 +142,7 @@ async fn dashscope_refuses_what_its_wire_cannot_carry_before_sending() {
 
 #[tokio::test]
 async fn dashscope_poll_reads_the_task_path_at_the_host_root_and_maps_each_status() {
-    let rig = Rig::dashscope().await;
+    let rig = ServiceRig::dashscope().await;
     let succeeded = json!({
         "output": {"task_id": "t-1", "task_status": "SUCCEEDED", "video_url": "https://oss.example/a.mp4"},
         "usage": {"duration": 5, "SR": 720, "ratio": "16:9"}
@@ -223,7 +192,7 @@ async fn dashscope_poll_reads_the_task_path_at_the_host_root_and_maps_each_statu
 
 #[tokio::test]
 async fn dashscope_unknown_task_is_not_found_and_a_succeeded_task_without_seconds_is_refused() {
-    let rig = Rig::dashscope().await;
+    let rig = ServiceRig::dashscope().await;
     let unknown = json!({"output": {"task_id": "t-9", "task_status": "UNKNOWN"}});
     rig.server.queue(Reply::json(200, &unknown));
     let view = rig.target.view();
@@ -247,7 +216,7 @@ async fn dashscope_unknown_task_is_not_found_and_a_succeeded_task_without_second
 
 #[tokio::test]
 async fn dashscope_poll_refuses_a_task_id_that_would_change_the_path_before_sending() {
-    let rig = Rig::dashscope().await;
+    let rig = ServiceRig::dashscope().await;
     let view = rig.target.view();
     for id in ["", ".", ".."] {
         let Err(error) = rig
@@ -264,7 +233,7 @@ async fn dashscope_poll_refuses_a_task_id_that_would_change_the_path_before_send
 
 #[tokio::test]
 async fn dashscope_bills_a_finished_task_at_the_tier_it_rendered_and_a_failed_one_at_nothing() {
-    let rig = Rig::dashscope().await;
+    let rig = ServiceRig::dashscope().await;
     let finished: video::Video = serde_json::from_value(
         json!({"id": "t-1", "status": "SUCCEEDED", "seconds": "5", "size": "1280x720"}),
     )
@@ -280,7 +249,7 @@ async fn dashscope_bills_a_finished_task_at_the_tier_it_rendered_and_a_failed_on
 
 #[tokio::test]
 async fn minimax_task_is_created_at_the_host_root_with_the_default_tier_and_the_size_ratio() {
-    let rig = Rig::minimax().await;
+    let rig = ServiceRig::minimax().await;
     rig.server
         .queue(Reply::json(200, &json!({"task_id": "m-1"})));
     let started = rig
@@ -308,7 +277,7 @@ async fn minimax_task_is_created_at_the_host_root_with_the_default_tier_and_the_
 
 #[tokio::test]
 async fn minimax_task_without_seconds_or_size_takes_five_seconds_at_sixteen_to_nine() {
-    let rig = Rig::minimax().await;
+    let rig = ServiceRig::minimax().await;
     rig.server
         .queue(Reply::json(200, &json!({"task_id": "m-1"})));
     rig.submit(json!({})).await.unwrap();
@@ -319,7 +288,7 @@ async fn minimax_task_without_seconds_or_size_takes_five_seconds_at_sixteen_to_n
 
 #[tokio::test]
 async fn minimax_refuses_what_its_wire_cannot_carry_before_sending() {
-    let rig = Rig::minimax().await;
+    let rig = ServiceRig::minimax().await;
     for extra in [
         json!({"seconds": "0"}),
         json!({"seconds": "-3"}),
@@ -347,7 +316,7 @@ fn task(status: &str, extra: Value) -> Value {
 
 #[tokio::test]
 async fn minimax_poll_reads_the_query_path_at_the_host_root_and_maps_each_status() {
-    let rig = Rig::minimax().await;
+    let rig = ServiceRig::minimax().await;
     let done = task(
         "succeeded",
         json!({
@@ -394,7 +363,7 @@ async fn minimax_poll_reads_the_query_path_at_the_host_root_and_maps_each_status
 
 #[tokio::test]
 async fn minimax_refuses_a_task_answer_it_cannot_bill_or_does_not_know() {
-    let rig = Rig::minimax().await;
+    let rig = ServiceRig::minimax().await;
     let view = rig.target.view();
     let job = ProviderJobRef::new("m-1".to_owned());
     for body in [
@@ -414,7 +383,7 @@ async fn minimax_refuses_a_task_answer_it_cannot_bill_or_does_not_know() {
 
 #[tokio::test]
 async fn minimax_bills_a_finished_task_at_the_tier_it_rendered_and_a_failed_one_at_nothing() {
-    let rig = Rig::minimax().await;
+    let rig = ServiceRig::minimax().await;
     let finished: video::Video = serde_json::from_value(
         json!({"id": "m-1", "status": "succeeded", "seconds": "6", "size": "1365x768"}),
     )
@@ -430,7 +399,7 @@ async fn minimax_bills_a_finished_task_at_the_tier_it_rendered_and_a_failed_one_
 
 #[tokio::test]
 async fn dashscope_poll_keeps_a_task_id_with_a_slash_inside_one_encoded_path_segment() {
-    let rig = Rig::dashscope().await;
+    let rig = ServiceRig::dashscope().await;
     let body = json!({"output": {"task_id": "a/b", "task_status": "RUNNING"}});
     let (status, reached) = ended(rig.poll("a/b", &body).await);
     assert_eq!((status.status.as_str(), reached), ("RUNNING", None));
