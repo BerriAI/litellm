@@ -240,20 +240,20 @@ def test_reload_model_cost_map_db_write_timeout_names_the_error_and_the_pricing_
     table = _attach_litellm_config(mock_prisma)
     table.upsert = AsyncMock(side_effect=httpx.ReadTimeout(""))
     monkeypatch.setattr(ps, "prisma_client", mock_prisma)
-    monkeypatch.delenv("LITELLM_LOCAL_MODEL_COST_MAP", raising=False)
+    monkeypatch.setenv("LITELLM_LOCAL_MODEL_COST_MAP", "true")
     monkeypatch.setattr("litellm.add_known_models", lambda model_cost_map=None: None)
     monkeypatch.setattr("litellm.model_cost", {}, raising=False)
     revision_before: Final = getattr(ps.proxy_config, "model_cost_map_applied_revision", None)
 
-    with _serving(_ROOT_COST_MAP.read_bytes(), _SERVED_ETAG) as url, auth_as(LitellmUserRoles.PROXY_ADMIN):
-        monkeypatch.setattr(litellm, "model_cost_map_url", url)
+    with auth_as(LitellmUserRoles.PROXY_ADMIN):
         response = client.post("/reload/model_cost_map")
 
     assert response.status_code == 500
     assert response.json()["detail"] == (
-        "Failed to record the model cost map reload in the database (ReadTimeout). "
-        "The proxy worker that handled this request now serves the new pricing data, but other workers "
-        "and pods may keep their current pricing data until the next successful reload."
+        "Could not confirm that the model cost map reload was saved to the database (ReadTimeout). "
+        "The proxy worker that handled this request now serves the new pricing data. Other workers and pods "
+        "switch to it only if the database write still completes, otherwise they keep their current pricing "
+        "data until the next successful reload."
     )
     assert "gpt-4o" in litellm.model_cost
     assert getattr(ps.proxy_config, "model_cost_map_applied_revision", None) == revision_before
@@ -343,6 +343,35 @@ def test_schedule_model_cost_map_reload_not_admin_forbidden(client, auth_as):
         response = client.post("/schedule/model_cost_map_reload?hours=6")
     assert response.status_code == 403
     assert "Admin role required" in response.json().get("detail", "")
+
+
+def test_schedule_model_cost_map_reload_no_db_500(client, auth_as, monkeypatch):
+    from litellm.proxy import proxy_server as ps
+    from litellm.proxy._types import LitellmUserRoles
+
+    monkeypatch.setattr(ps, "prisma_client", None)
+    with auth_as(LitellmUserRoles.PROXY_ADMIN):
+        response = client.post("/schedule/model_cost_map_reload?hours=6")
+
+    assert response.status_code == 500
+    assert response.json()["detail"] == "Database connection not available"
+
+
+def test_schedule_model_cost_map_reload_db_timeout_names_the_error(client, auth_as, monkeypatch, mock_prisma):
+    import httpx
+
+    from litellm.proxy import proxy_server as ps
+    from litellm.proxy._types import LitellmUserRoles
+
+    table = _attach_litellm_config(mock_prisma)
+    table.upsert = AsyncMock(side_effect=httpx.ReadTimeout(""))
+    monkeypatch.setattr(ps, "prisma_client", mock_prisma)
+
+    with auth_as(LitellmUserRoles.PROXY_ADMIN):
+        response = client.post("/schedule/model_cost_map_reload?hours=6")
+
+    assert response.status_code == 500
+    assert response.json()["detail"] == "Failed to schedule model cost map reload: ReadTimeout"
 
 
 # ---------------------------------------------------------------------------

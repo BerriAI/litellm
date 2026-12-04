@@ -5527,6 +5527,15 @@ def _exception_reason(error: Exception) -> str:
     return f"{type(error).__name__}: {message}" if message else type(error).__name__
 
 
+def _unconfirmed_reload_detail(reloaded: str, served: str, error: Exception) -> str:
+    return (
+        f"Could not confirm that the {reloaded} reload was saved to the database ({_exception_reason(error)}). "
+        f"The proxy worker that handled this request now serves the new {served}. Other workers and pods switch "
+        f"to it only if the database write still completes, otherwise they keep their current {served} until "
+        "the next successful reload."
+    )
+
+
 def _websearch_handler_params(stored: Mapping[str, object]) -> dict[str, object]:
     """
     Translate stored web search interception settings into handler kwargs.
@@ -22878,15 +22887,11 @@ async def reload_model_cost_map(
             )
         except Exception as e:
             verbose_proxy_logger.exception(
-                "Model cost map reloaded in this worker but the reload was not recorded: %s", _exception_reason(e)
+                "Model cost map reloaded in this worker but its database record was not confirmed: %s",
+                _exception_reason(e),
             )
             raise HTTPException(
-                status_code=500,
-                detail=(
-                    f"Failed to record the model cost map reload in the database ({_exception_reason(e)}). "
-                    "The proxy worker that handled this request now serves the new pricing data, but other workers "
-                    "and pods may keep their current pricing data until the next successful reload."
-                ),
+                status_code=500, detail=_unconfirmed_reload_detail("model cost map", "pricing data", e)
             ) from e
 
         verbose_proxy_logger.info("Model cost map reloaded successfully in current pod. Models count: %s", models_count)
@@ -22946,11 +22951,13 @@ async def schedule_model_cost_map_reload(
             "interval_hours": hours,
             "timestamp": utc_now().isoformat(),
         }
+    except HTTPException:
+        raise
     except Exception as e:
-        verbose_proxy_logger.exception("Failed to schedule model cost map reload: %s", e)
+        verbose_proxy_logger.exception("Failed to schedule model cost map reload: %s", _exception_reason(e))
         raise HTTPException(
             status_code=500,
-            detail=f"Failed to schedule model cost map reload: {e}",
+            detail=f"Failed to schedule model cost map reload: {_exception_reason(e)}",
         )
 
 
@@ -23128,23 +23135,36 @@ async def reload_anthropic_beta_headers(
         last_anthropic_beta_headers_reload = current_time.isoformat()
 
         # Set force reload flag in database for other pods, preserving existing interval_hours
-        existing_beta_config: Final[_ConfigParamRow | None] = await _config_param_table(prisma_client).find_unique(
-            where={"param_name": "anthropic_beta_headers_reload_config"}
-        )
-        existing_beta_interval = None
-        if existing_beta_config and existing_beta_config.param_value:
-            existing_beta_interval = existing_beta_config.param_value.get("interval_hours")
-
-        await ConfigRepository(prisma_client).table.upsert(
-            where={"param_name": "anthropic_beta_headers_reload_config"},
-            data={
-                "create": {
-                    "param_name": "anthropic_beta_headers_reload_config",
-                    "param_value": safe_dumps({"interval_hours": None, "force_reload": True}),
+        try:
+            existing_beta_config: Final[_ConfigParamRow | None] = await _config_param_table(prisma_client).find_unique(
+                where={"param_name": "anthropic_beta_headers_reload_config"}
+            )
+            existing_beta_interval: Final = (
+                existing_beta_config.param_value.get("interval_hours")
+                if existing_beta_config and existing_beta_config.param_value
+                else None
+            )
+            await ConfigRepository(prisma_client).table.upsert(
+                where={"param_name": "anthropic_beta_headers_reload_config"},
+                data={
+                    "create": {
+                        "param_name": "anthropic_beta_headers_reload_config",
+                        "param_value": safe_dumps({"interval_hours": None, "force_reload": True}),
+                    },
+                    "update": {
+                        "param_value": safe_dumps({"interval_hours": existing_beta_interval, "force_reload": True})
+                    },
                 },
-                "update": {"param_value": safe_dumps({"interval_hours": existing_beta_interval, "force_reload": True})},
-            },
-        )
+            )
+        except Exception as e:
+            verbose_proxy_logger.exception(
+                "Anthropic beta headers reloaded in this worker but its database record was not confirmed: %s",
+                _exception_reason(e),
+            )
+            raise HTTPException(
+                status_code=500,
+                detail=_unconfirmed_reload_detail("anthropic beta headers", "beta headers configuration", e),
+            ) from e
         await invalidate_config_param("anthropic_beta_headers_reload_config")
 
         provider_count: Final = sum(1 for k in new_config if k not in ["provider_aliases", "description"])
@@ -23158,9 +23178,11 @@ async def reload_anthropic_beta_headers(
             "providers_count": provider_count,
             "timestamp": current_time.isoformat(),
         }
+    except HTTPException:
+        raise
     except Exception as e:
-        verbose_proxy_logger.exception("Failed to reload anthropic beta headers: %s", e)
-        raise HTTPException(status_code=500, detail=f"Failed to reload anthropic beta headers: {e}")
+        verbose_proxy_logger.exception("Failed to reload anthropic beta headers: %s", _exception_reason(e))
+        raise HTTPException(status_code=500, detail=f"Failed to reload anthropic beta headers: {_exception_reason(e)}")
 
 
 @router.post(

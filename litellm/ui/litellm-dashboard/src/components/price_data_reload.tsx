@@ -31,6 +31,7 @@ import { Separator } from "@/components/ui/separator";
 import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from "@/components/ui/tooltip";
 import i18n from "@/i18n/i18n";
 import { cn } from "@/lib/cva.config";
+import { deriveErrorMessage } from "@/lib/http/client";
 
 import { toast } from "@/lib/toast";
 import {
@@ -223,7 +224,7 @@ const PriceDataReload: React.FC<PriceDataReloadProps> = ({
         await fetchReloadStatus();
         await fetchSourceInfo();
       } else {
-        toast.fromError(t("priceDataReload.toasts.reloadFailed"));
+        toast.error(t("priceDataReload.toasts.reloadFailed"), { description: deriveErrorMessage(response) });
       }
     } catch (error) {
       console.error("Error reloading price data:", error);

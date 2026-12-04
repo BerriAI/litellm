@@ -124,6 +124,20 @@ describe("PriceDataReload", () => {
     expect(toast.success).toHaveBeenCalledWith("Price data reloaded successfully! 42 models updated.");
   });
 
+  it("shows the proxy's reason when a hard refresh fails", async () => {
+    const user = userEvent.setup();
+    const detail = "Failed to reload model cost map: ReadTimeout";
+    vi.mocked(reloadModelCostMap).mockResolvedValue({ detail } as never);
+    render(<PriceDataReload accessToken="sk-test" />);
+
+    await user.click(screen.getByRole("button", { name: /Reload Price Data/ }));
+    await user.click(screen.getByRole("button", { name: "Yes" }));
+
+    await waitFor(() =>
+      expect(toast.error).toHaveBeenCalledWith("Failed to reload price data", { description: detail }),
+    );
+  });
+
   it("schedules periodic reloads using the selected interval", async () => {
     const user = userEvent.setup();
     vi.mocked(scheduleModelCostMapReload).mockResolvedValue({ status: "success" } as never);

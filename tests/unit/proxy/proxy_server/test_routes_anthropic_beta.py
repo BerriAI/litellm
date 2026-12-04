@@ -159,6 +159,44 @@ def test_reload_anthropic_beta_headers_no_db_returns_500(client, auth_as, monkey
     assert "Database connection not available" in response.json().get("detail", "")
 
 
+def test_reload_anthropic_beta_headers_fetch_error_names_its_class(client, auth_as, monkeypatch):
+    import litellm.anthropic_beta_headers_manager as mgr
+    from litellm.proxy._types import LitellmUserRoles
+
+    monkeypatch.setattr(mgr, "reload_beta_headers_config", MagicMock(side_effect=RuntimeError()))
+    prisma = _make_prisma_with_config(config_record=None)
+    _install_prisma(monkeypatch, prisma)
+
+    with auth_as(LitellmUserRoles.PROXY_ADMIN):
+        response = client.post("/reload/anthropic_beta_headers")
+
+    assert response.status_code == 500
+    assert response.json()["detail"] == "Failed to reload anthropic beta headers: RuntimeError"
+    prisma.db.litellm_config.upsert.assert_not_awaited()
+
+
+def test_reload_anthropic_beta_headers_db_timeout_names_the_error_and_the_config_this_worker_serves(client, auth_as, monkeypatch):
+    import httpx
+
+    from litellm.proxy._types import LitellmUserRoles
+
+    _stub_reload_beta_headers(monkeypatch)
+    prisma = _make_prisma_with_config(config_record=None)
+    prisma.db.litellm_config.upsert = AsyncMock(side_effect=httpx.ReadTimeout(""))
+    _install_prisma(monkeypatch, prisma)
+
+    with auth_as(LitellmUserRoles.PROXY_ADMIN):
+        response = client.post("/reload/anthropic_beta_headers")
+
+    assert response.status_code == 500
+    assert response.json()["detail"] == (
+        "Could not confirm that the anthropic beta headers reload was saved to the database (ReadTimeout). "
+        "The proxy worker that handled this request now serves the new beta headers configuration. Other workers "
+        "and pods switch to it only if the database write still completes, otherwise they keep their current beta "
+        "headers configuration until the next successful reload."
+    )
+
+
 # ---------------------------------------------------------------------------
 # POST /schedule/anthropic_beta_headers_reload
 # ---------------------------------------------------------------------------
