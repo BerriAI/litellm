@@ -764,19 +764,24 @@ class LiteLLM_Proxy_MCP_Handler:
     _extract_tool_calls_from_response = extract_tool_calls_from_response
 
     @staticmethod
-    def _arguments_stop_partway(tool_call: ChatCompletionMessageToolCall | ChatCompletionMessageCustomToolCall) -> bool:
+    def _arguments_stop_partway(
+        tool_call: ChatCompletionMessageToolCall | ChatCompletionMessageCustomToolCall, finish_reason: object
+    ) -> bool:
         if not isinstance(tool_call, ChatCompletionMessageToolCall):
             return False
+        arguments: Final = tool_call.function.arguments
+        if arguments == "" and finish_reason not in ("length", "content_filter"):
+            return False
         try:
-            json.loads(tool_call.function.arguments)
+            json.loads(arguments)
         except json.JSONDecodeError:
             return True
         return False
 
     @staticmethod
     def extract_tool_calls_from_chat_response(response: ModelResponse) -> list[object]:
-        """Extract tool calls from a chat completion response, none from a choice max_tokens or a content filter
-        cut off inside a call's arguments."""
+        """Extract tool calls from a chat completion response, none from a choice where a call's arguments stop
+        partway, whatever finish reason it reports."""
         tool_calls: Final[list[object]] = []
 
         try:
@@ -787,12 +792,9 @@ class LiteLLM_Proxy_MCP_Handler:
                 tool_call_entries: (
                     Sequence[ChatCompletionMessageToolCall | ChatCompletionMessageCustomToolCall] | None
                 ) = getattr(message, "tool_calls", None)
-                if (
-                    tool_call_entries
-                    and getattr(choice, "finish_reason", None) in ("length", "content_filter")
-                    and any(
-                        LiteLLM_Proxy_MCP_Handler._arguments_stop_partway(tool_call) for tool_call in tool_call_entries
-                    )
+                if tool_call_entries and any(
+                    LiteLLM_Proxy_MCP_Handler._arguments_stop_partway(tool_call, getattr(choice, "finish_reason", None))
+                    for tool_call in tool_call_entries
                 ):
                     continue
                 if tool_call_entries:

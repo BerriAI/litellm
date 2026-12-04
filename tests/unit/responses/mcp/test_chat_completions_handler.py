@@ -2021,7 +2021,7 @@ def _chat_round_one_ending(finish_reason: str, *arguments: str) -> Mapping[str, 
     ((_ECHO_ARGUMENTS[:-4],), (_ECHO_ARGUMENTS, _ECHO_ARGUMENTS[:-4])),
     ids=("cut call", "finished call then cut call"),
 )
-@pytest.mark.parametrize("finish_reason", ("length", "content_filter"))
+@pytest.mark.parametrize("finish_reason", ("length", "content_filter", "tool_calls"))
 @pytest.mark.parametrize("stream", (True, False), ids=("stream", "unary"))
 async def test_auto_execute_returns_a_tool_call_cut_off_mid_arguments_without_running_it(
     respx_mock: respx.MockRouter,
@@ -2066,14 +2066,18 @@ async def test_auto_execute_returns_a_tool_call_cut_off_mid_arguments_without_ru
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("finish_reason", ("length", "content_filter"))
+@pytest.mark.parametrize(
+    ("finish_reason", "arguments"),
+    (("length", _ECHO_ARGUMENTS), ("content_filter", _ECHO_ARGUMENTS), ("tool_calls", "")),
+    ids=("length", "content_filter", "tool_calls without arguments"),
+)
 @pytest.mark.parametrize("stream", (True, False), ids=("stream", "unary"))
 async def test_auto_execute_runs_a_tool_call_finished_before_the_cut(
-    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch, stream: bool, finish_reason: str
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch, stream: bool, finish_reason: str, arguments: str
 ):
     call_tool: Final = AsyncMock(return_value=CallToolResult(content=[TextContent(type="text", text="PING")]))
     _served_by_a_recording_mcp_server(monkeypatch, call_tool)
-    rounds: Final = (_chat_round_one_ending(finish_reason, _ECHO_ARGUMENTS), _CHAT_ROUND_TWO)
+    rounds: Final = (_chat_round_one_ending(finish_reason, arguments), _CHAT_ROUND_TWO)
     _serve_chat_rounds(respx_mock, monkeypatch, tuple(_streamed(body) if stream else _ok(body) for body in rounds))
 
     response: Final = await litellm.acompletion(
