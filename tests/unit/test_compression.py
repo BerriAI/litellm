@@ -487,7 +487,7 @@ def test_compress_anthropic_drops_irrelevant_tool_exchange_span(monkeypatch):
         if "assistant_tail" in text:
             return 20
         if "other_blob" in text:
-            return 220
+            return len(text) // 15
         if "tool_payload_relevant" in text:
             return 200
         if text == "":
@@ -540,7 +540,7 @@ def test_compress_anthropic_drops_irrelevant_tool_exchange_span(monkeypatch):
     assert "other_blob" in result["messages"][0]["content"]
     assert result["messages"][1]["content"] == "assistant_tail"
     assert result["messages"][2]["content"] == "final query"
-    assert result["cache"] == {}
+    assert result["cache"] == {"message_0": "other_blob " * 300}
 
 
 def test_compress_anthropic_keeps_relevant_tool_exchange_span(monkeypatch):
