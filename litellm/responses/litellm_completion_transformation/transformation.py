@@ -1026,6 +1026,35 @@ def _call_ids_with_a_tool_output(messages: Sequence[object]) -> frozenset[str]:
     return frozenset(filter(None, map(_tool_output_call_id, messages)))
 
 
+def _end_of_tool_run(messages: Sequence[object], start: int) -> int:
+    return next(
+        (index for index in range(start, len(messages)) if _message_field(messages[index], "role") != "tool"),
+        len(messages),
+    )
+
+
+def _with_call_ids_of(seen: frozenset[str], message: object) -> frozenset[str]:
+    return seen | frozenset(filter(None, (_str_field(call, "id") for call in _assistant_tool_calls(message))))
+
+
+def _only_repeats_calls_made_before(message: object, made_before: frozenset[str]) -> bool:
+    calls: Final = _assistant_tool_calls(message)
+    return (
+        bool(calls)
+        and not _message_field(message, "content")
+        and all(_str_field(call, "id") in made_before for call in calls)
+    )
+
+
+def without_repeated_tool_call_turns(messages: Sequence[_MessageT]) -> tuple[_MessageT, ...]:
+    made_before: Final = tuple(accumulate(messages, _with_call_ids_of, initial=frozenset[str]()))
+    return tuple(
+        message
+        for message, earlier_calls in zip(messages, made_before[:-1], strict=True)
+        if not _only_repeats_calls_made_before(message, earlier_calls)
+    )
+
+
 def _as_user_content_part(part: object) -> object:
     match part:
         case {"type": "tool_reference", "tool_name": str(tool_name)}:
@@ -2768,13 +2797,14 @@ class LiteLLMCompletionResponsesConfig:
         # Create a deep copy to avoid modifying the original (use list() so we can mutate and return List)
         import copy
 
+        sent: Final = without_repeated_tool_call_turns(messages)
         fixed_messages: list[
             AllMessageValues
             | GenericChatCompletionMessage
             | ChatCompletionResponseMessage
             | ChatCompletionMessageToolCall
             | Message
-        ] = list(copy.deepcopy(messages))
+        ] = list(copy.deepcopy(sent))
 
         for i, message in enumerate(fixed_messages):
             # Only process tool messages - check role first to narrow the type
@@ -2793,7 +2823,10 @@ class LiteLLMCompletionResponsesConfig:
             if not tool_call_id and prev_assistant_idx is not None:
                 prev_assistant = fixed_messages[prev_assistant_idx]
                 tool_call_id = LiteLLMCompletionResponsesConfig._recover_tool_call_id_from_assistant(
-                    prev_assistant, _call_ids_with_a_tool_output(fixed_messages[prev_assistant_idx + 1 : i])
+                    prev_assistant,
+                    _call_ids_with_a_tool_output(
+                        fixed_messages[prev_assistant_idx + 1 : _end_of_tool_run(fixed_messages, i)]
+                    ),
                 )
                 if tool_call_id:
                     # Type-safe way to set tool_call_id on tool message
@@ -2808,7 +2841,9 @@ class LiteLLMCompletionResponsesConfig:
                 prev_assistant = fixed_messages[prev_assistant_idx]
                 tool_calls = LiteLLMCompletionResponsesConfig._get_tool_calls_list(prev_assistant)
 
-                if not LiteLLMCompletionResponsesConfig._check_tool_call_exists(tool_calls, tool_call_id):
+                if not LiteLLMCompletionResponsesConfig._get_tool_calls_list(
+                    sent[prev_assistant_idx]
+                ) and not LiteLLMCompletionResponsesConfig._check_tool_call_exists(tool_calls, tool_call_id):
                     _tool_use_definition: object = TOOL_CALLS_CACHE.get_cache(key=tool_call_id)
 
                     if not _tool_use_definition and tools:
