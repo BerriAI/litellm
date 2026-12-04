@@ -1,4 +1,4 @@
-from asyncio import Event
+from asyncio import Event, wait
 from contextlib import asynccontextmanager
 from types import SimpleNamespace
 from typing import Final
@@ -224,3 +224,29 @@ async def test_wrapped_rejects_an_invalid_calendar_year() -> None:
     response: Final = await _request(LitellmUserRoles.PROXY_ADMIN, query="0")
 
     assert response.status_code == 422, response.text
+
+
+class _BrokenOnceUsage(_UsageDatabase):
+    broken = True
+
+    async def query_raw(self, sql: str, start: str, end: str, limit: int) -> tuple[dict[str, object], ...]:
+        if self.broken:
+            raise RuntimeError("database driver crashed")
+        return await super().query_raw(sql, start, end, limit)
+
+
+@pytest.mark.asyncio
+async def test_wrapped_reports_a_crashed_refresh_as_unavailable_and_retries_on_the_next_open(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    database: Final = _BrokenOnceUsage((_row("day", "2026-01-05", 8),))
+    monkeypatch.setattr(proxy_server, "prisma_client", _Gateway(read_db=database))
+
+    assert (await _request(LitellmUserRoles.PROXY_ADMIN)).json() == {"status": "preparing"}
+    crashed: Final = _REFRESH.task
+    assert crashed is not None
+    await wait((crashed,))
+    assert (await _request(LitellmUserRoles.PROXY_ADMIN)).json() == {"status": "partial"}
+
+    database.broken = False
+    assert (await _prepared()).json()["total_requests"] == 8

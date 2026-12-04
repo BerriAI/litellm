@@ -265,8 +265,8 @@ class _UsageAccumulator:
 
     def add(self, rows: Sequence[_UsageRow]) -> None:
         for row in rows:
-            key: Final = (row.kind, row.label)
-            previous: Final = self.rows.get(key)
+            key = (row.kind, row.label)
+            previous = self.rows.get(key)
             if previous is not None:
                 self.rows[key] = row.model_copy(update={"requests": previous.requests + row.requests})
             elif len(self.rows) < _YEAR_GROUPS or row.kind == "day":
@@ -313,8 +313,8 @@ async def _load_summary(database: PrismaClient, year: int) -> tuple[str, int]:
     try:
         async with timeout(_REFRESH_SECONDS):
             for month in range(1, 13):
-                start: Final = date(year, month, 1)
-                end: Final = date(year, month, monthrange(year, month)[1])
+                start = date(year, month, 1)
+                end = date(year, month, monthrange(year, month)[1])
                 if not await _merge_chunk(database, start, end, merged):
                     merged.partial = True
     except _AsyncTimeoutError:
@@ -401,10 +401,14 @@ class _WrappedRefresh:
             cached: Final = await _cached_summary(database, key, redis)
         except (RedisCircuitBreakerOpenError, RedisError, OSError, _AsyncTimeoutError):
             verbose_proxy_logger.warning("LiteLLM Wrapped shared cache is unavailable")
-            return _PREPARING
+            return _PARTIAL
         if cached is not None:
             return cached
-        if self.task is None or self.task.done():
+        previous: Final = self.task
+        if previous is not None and previous.done() and (previous.cancelled() or previous.exception() is not None):
+            self.task = None
+            return _PARTIAL
+        if previous is None or previous.done():
             task: Final = create_task(_refresh_summary(database, year, key, scope, redis))
             task.add_done_callback(_log_failed_refresh)
             self.task = task

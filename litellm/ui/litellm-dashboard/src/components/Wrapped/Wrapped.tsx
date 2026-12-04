@@ -14,7 +14,6 @@ import { Dialog, DialogContent, DialogDescription, DialogTitle } from "@/compone
 import { useWorker } from "@/hooks/useWorker";
 import { backgroundFetchClient } from "@/lib/http/api";
 import type { components } from "@/lib/http/schema";
-import { isProxyAdminRole } from "@/utils/roles";
 import monogram from "../../../public/assets/logos/litellm_monogram.svg";
 import { WrappedDialog, type WrappedSummary } from "./WrappedDialog";
 
@@ -94,7 +93,7 @@ function useWrappedSummary(scope: string | null, year: number, enabled: boolean)
 
 function useWrappedAdmin(accessToken: string | null) {
   const { data: user, isError: userError } = useCurrentUser(accessToken);
-  const admin = !userError && user && isProxyAdminRole(user.user_role ?? "") ? user : null;
+  const admin = !userError && user && user.user_role === "proxy_admin" ? user : null;
   const adminToken = admin ? accessToken : null;
   const { data: health } = useHealthReadinessDetails(adminToken);
   const { data: release } = useLatestReleaseInfo(adminToken);
@@ -111,7 +110,8 @@ function useWrappedAdmin(accessToken: string | null) {
 }
 
 function wrappedStatusLabel(data: WrappedSummary | WrappedStatus | null | undefined, failed: boolean) {
-  if (failed || (data && "status" in data && data.status === "partial")) return "usage.wrapped.unavailable";
+  const partial = data && "status" in data && data.status === "partial";
+  if (failed || partial) return "usage.wrapped.unavailable";
   return data === null ? "usage.wrapped.empty" : "usage.wrapped.preparing";
 }
 
