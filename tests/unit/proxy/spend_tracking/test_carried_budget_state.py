@@ -1,6 +1,7 @@
 """Auth-resolved budget state rides on ``UserAPIKeyAuth`` and round-trips through request metadata."""
 
 from datetime import datetime, timedelta, timezone
+from typing import Final
 
 import pytest
 
@@ -235,15 +236,17 @@ async def test_committed_spend_reads_the_team_org_when_the_key_has_none():
 
 
 def test_budget_schedules_auth_stamps_name_the_period_a_completed_charge_belongs_to():
-    token = UserAPIKeyAuth(token="hashed", team_id="t1", user_id="u1", budget_duration="1d", budget_reset_at=RESET_AT)
+    token: Final = UserAPIKeyAuth(
+        token="hashed", team_id="t1", user_id="u1", budget_duration="1d", budget_reset_at=RESET_AT
+    )
     carry_team_and_user_budget_state(
         valid_token=token,
         team_object=LiteLLM_TeamTable(team_id="t1", budget_reset_at=RESET_AT, budget_duration="30d"),
         user_object=LiteLLM_UserTable(user_id="u1", budget_reset_at=RESET_AT, budget_duration="7d"),
     )
-    metadata = {"user_api_key_budget_reset_at": RESET_AT.isoformat(), **carried_budget_metadata(token)}
+    metadata: Final = {"user_api_key_budget_reset_at": RESET_AT.isoformat(), **carried_budget_metadata(token)}
 
-    periods = completed_periods(metadata, RESET_AT - timedelta(seconds=1), rollover_enabled=False)
+    periods: Final = completed_periods(metadata, RESET_AT - timedelta(seconds=1), rollover_enabled=False)
 
     assert {entity: (period.end, period.duration) for entity, period in periods.items()} == {
         "api_key": ("2026-10-01T12:30:00.000000", "1d"),
@@ -253,7 +256,7 @@ def test_budget_schedules_auth_stamps_name_the_period_a_completed_charge_belongs
 
 
 def test_entities_without_a_budget_duration_add_no_schedule_metadata():
-    token = UserAPIKeyAuth(token="hashed", team_id="t1", user_id="u1")
+    token: Final = UserAPIKeyAuth(token="hashed", team_id="t1", user_id="u1")
     carry_team_and_user_budget_state(
         valid_token=token,
         team_object=LiteLLM_TeamTable(team_id="t1", budget_reset_at=RESET_AT),
