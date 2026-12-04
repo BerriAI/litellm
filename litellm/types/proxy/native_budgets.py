@@ -3,6 +3,14 @@ from typing import Annotated, Literal, TypeAlias
 from pydantic import BaseModel, ConfigDict, Field, StrictFloat, StrictInt, StrictStr
 
 
+class BudgetRefusal(BaseModel):
+    model_config = ConfigDict(frozen=True)
+
+    counter_key: str
+    observed_spend: float
+    estimate_only: bool
+
+
 class NativeReseed(BaseModel):
     model_config = ConfigDict(frozen=True)
 
