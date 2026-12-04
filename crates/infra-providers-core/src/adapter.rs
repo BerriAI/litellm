@@ -114,8 +114,8 @@ pub struct UnregisteredQuirk {
 }
 
 pub struct CompatAdapter {
-    http: HttpClients,
-    global_policy: UrlPolicy,
+    pub(crate) http: HttpClients,
+    pub(crate) global_policy: UrlPolicy,
     clock: Arc<dyn Clock>,
     pub(crate) ids: Arc<dyn IdGen>,
     bound: SpecCostBound,

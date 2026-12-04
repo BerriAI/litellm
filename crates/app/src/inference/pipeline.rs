@@ -714,7 +714,6 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
                     group: &row,
                     controls: &controls,
                     protocol: E::PROTOCOL,
-                    caller_max_tokens: state.max_tokens,
                     stream: E::stream(&req),
                 })
                 .await?
@@ -1757,6 +1756,7 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
                 principal: &f.principal,
                 router,
                 protocol: E::PROTOCOL,
+                caller_max_tokens: state.max_tokens,
                 body: &f.body,
                 tags: &f.controls.tags,
                 session_id: session.as_deref(),

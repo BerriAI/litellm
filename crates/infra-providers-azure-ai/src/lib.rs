@@ -26,11 +26,11 @@ use litellm_infra_providers_core::azure_hosts::{COGNITIVE_SERVICES_SCOPE, ad_hos
 use litellm_infra_providers_core::quirks::QuirkRegistry;
 use litellm_ports::decisions::{DecisionsCall, DecisionsCaps, DecisionsProvider};
 use litellm_ports::provider::{
-    Call, CallResult, Capabilities, ChatProvider, CostBoundProvider, CountTokensProvider,
-    DeploymentView, EmbeddingsProvider, FamilyPorts, FrozenRequest, ImageStreamEvent,
-    ImagesProvider, MessagesProvider, OcrProvider, Protocol, ProtocolSet, Provider, ProviderId,
-    ProviderPorts, RerankProvider, ResolvedCredentials, ResponsesProvider, UnaryResult, Upload,
-    UpstreamError, upstream_model_of,
+    BetaPlacements, Call, CallResult, Capabilities, ChatProvider, CostBoundProvider,
+    CountTokensProvider, DeploymentView, EmbeddingsProvider, FamilyPorts, FrozenRequest,
+    ImageStreamEvent, ImagesProvider, MessagesProvider, OcrProvider, Protocol, ProtocolSet,
+    Provider, ProviderId, ProviderPorts, RerankProvider, ResolvedCredentials, ResponsesProvider,
+    UnaryResult, Upload, UpstreamError, upstream_model_of,
 };
 use litellm_protocol::{chat, embeddings, images, messages, ocr, rerank, responses};
 use litellm_util::secret::SecretValue;

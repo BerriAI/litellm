@@ -32,8 +32,9 @@ use litellm_ports::config::DeploymentRow;
 use litellm_ports::platform::{AgentScope, SearchToolRepo, StoredSearchTool};
 use litellm_ports::provider::{
     Call, ClientHeaders, DeploymentView, PriceLookup, ProviderId, ProviderRegistry,
-    ResolvedCredentials, SearchProvider, UpstreamError, within_request,
+    ResolvedCredentials, UpstreamError, within_request,
 };
+use litellm_ports::search::SearchProvider;
 use litellm_protocol::search::{Request, Response};
 use tokio_util::sync::CancellationToken;
 use tokio_util::task::TaskTracker;

@@ -192,7 +192,8 @@ async fn a_responses_business_error_envelope_in_a_200_is_the_failure_its_code_na
     ] {
         let error = send_responses_as(json!({"success": false, "code": code, "msg": "no"}), false)
             .await
-            .unwrap_err();
+            .err()
+            .expect("the call fails");
         assert_eq!(
             (
                 error.class,
@@ -213,7 +214,8 @@ async fn a_streamed_responses_request_answered_with_a_business_error_json_is_tha
         true,
     )
     .await
-    .unwrap_err();
+    .err()
+    .expect("the call fails");
     assert_eq!(error.class, UpstreamErrorClass::RateLimited);
 }
 
@@ -224,7 +226,8 @@ async fn a_streamed_responses_request_answered_with_any_other_json_is_refused_no
         true,
     )
     .await
-    .unwrap_err();
+    .err()
+    .expect("the call fails");
     assert_eq!(error.class, UpstreamErrorClass::Server);
     assert!(error.sent);
 }

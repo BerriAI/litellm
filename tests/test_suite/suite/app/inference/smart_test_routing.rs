@@ -497,12 +497,15 @@ impl DryRunSeats for SeatOfTeam {
 #[tokio::test]
 async fn a_router_of_another_organization_than_the_teams_answers_not_found_before_it_routes() {
     bounded(async {
-        let world = open("inf_routing_test_org_bind").await;
-        let fx = &world.rig.stack.fx;
-        let pool = &fx.h.pool;
+        let mut world = open("inf_routing_test_org_bind").await;
+        let (org, owner, team) = {
+            let fx = &world.rig.stack.fx;
+            (fx.org, fx.owner, fx.team)
+        };
+        let pool = &world.rig.stack.fx.h.pool.clone();
         let profile = ModelFixture::router_profile(
             pool,
-            Some(fx.org),
+            Some(org),
             "private-auto",
             "complexity",
             json!({"tiers": {
@@ -511,13 +514,13 @@ async fn a_router_of_another_organization_than_the_teams_answers_not_found_befor
         )
         .await
         .unwrap();
-        ModelFixture::smart_router_group(pool, Some(fx.org), "private-auto", profile)
+        ModelFixture::smart_router_group(pool, Some(org), "private-auto", profile)
             .await
             .unwrap();
-        world.rig.bump_org(fx.org).await;
+        world.rig.bump_org(org).await;
         world.rig.publish().await;
         let foreign = TenantFixture::insert_org_team_key(pool).await.unwrap();
-        let actor = platform_admin(fx.owner);
+        let actor = platform_admin(owner);
         let query = |router: &str| RoutingTestQuery {
             router: router.to_owned(),
             team: TeamId::new(foreign.team),
@@ -526,7 +529,7 @@ async fn a_router_of_another_organization_than_the_teams_answers_not_found_befor
         let flow = RouterRoutingTest::new(
             SeatOfTeam {
                 inner: world.rig.stack.running.authenticator(),
-                team: fx.team,
+                team: team,
             },
             PgTenancyRepo::new(world.rig.pools()),
             Arc::clone(&world.rig.smart) as Arc<dyn SmartRouting>,
