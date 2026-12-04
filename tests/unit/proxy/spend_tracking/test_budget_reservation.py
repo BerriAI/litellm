@@ -2228,7 +2228,7 @@ def _single_deployment_router(group: str, backend_model: str, base_model: str | 
         model_list=[
             Deployment(
                 model_name=group,
-                litellm_params=LiteLLM_Params(model=backend_model, api_key="sk-fake"),
+                litellm_params=LiteLLM_Params(model=backend_model, api_key="<API_KEY>"),
                 model_info=ModelInfo(
                     id=f"{group}-deployment",
                     base_model=base_model,

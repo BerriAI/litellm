@@ -44,6 +44,7 @@ from litellm.litellm_core_utils.token_counter import (
     calculate_img_tokens,
     count_file_tokens,
     deployment_openai_model,
+    estimate_image_tokens,
     is_openai_model,
     pdf_page_pricing,
     reads_pdf_pages,
@@ -491,7 +492,7 @@ def _count_responses_input_tokens(model: str, value: object, counting: _Counting
         model=model, text=_without_media(value), custom_tokenizer=counting.custom_tokenizer
     )
     parts: Final = tuple(_responses_parts(value))
-    image_tokens: Final = sum(_input_image_tokens(part, counting) for part in parts if _is_input_image(part))
+    image_tokens: Final = sum(_input_image_tokens(part, model, counting) for part in parts if _is_input_image(part))
     pdf_tokens: Final = sum(
         count_file_tokens(
             model=model,
@@ -505,15 +506,15 @@ def _count_responses_input_tokens(model: str, value: object, counting: _Counting
     return text_tokens + image_tokens + pdf_tokens
 
 
-def _input_image_tokens(part: Mapping[str, object], counting: _Counting) -> int:
+def _input_image_tokens(part: Mapping[str, object], model: str, counting: _Counting) -> int:
+    if counting.use_default_image_token_count:
+        return DEFAULT_IMAGE_TOKEN_COUNT
     url: Final = part.get("image_url")
+    data: Final = url if isinstance(url, str) else ""
     detail: Final = part.get("detail")
-    tokens: Final = calculate_img_tokens(
-        data=url if isinstance(url, str) else "",
-        mode="low" if detail == "low" else "auto",
-        use_default_image_token_count=counting.use_default_image_token_count,
-    )
-    return tokens or DEFAULT_IMAGE_TOKEN_COUNT
+    generic_tokens: Final = calculate_img_tokens(data=data, mode="low" if detail == "low" else "auto")
+    model_tokens: Final = estimate_image_tokens(model, data, detail if isinstance(detail, str) else "auto")
+    return max(generic_tokens or DEFAULT_IMAGE_TOKEN_COUNT, model_tokens)
 
 
 _RESPONSES_PART_FIELDS: Final = ("content", "output")

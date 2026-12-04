@@ -6,6 +6,7 @@ import asyncio
 import base64
 import io
 import json
+import struct
 import wave
 from collections.abc import Callable
 from types import MappingProxyType
@@ -14,6 +15,7 @@ from typing import Final
 import pytest
 
 import litellm
+from litellm.litellm_core_utils.token_counter import calculate_img_tokens, estimate_image_tokens
 from litellm.proxy.spend_tracking.input_tokens import (
     TOKENIZE_OFF_EVENT_LOOP_MIN_CHARS,
     count_input_token_bounds,
@@ -330,6 +332,38 @@ async def test_a_responses_image_is_counted_and_bounded_at_the_same_count_whatev
 
     assert small_count == large_count
     assert small_bound == large_bound
+
+
+def _png_header_data_url(width: int, height: int) -> str:
+    ihdr: Final = struct.pack(">II", width, height) + bytes((8, 6, 0, 0, 0))
+    png: Final = b"\x89PNG\r\n\x1a\n" + struct.pack(">I", len(ihdr)) + b"IHDR" + ihdr + bytes(4)
+    return f"data:image/png;base64,{base64.b64encode(png).decode()}"
+
+
+@pytest.mark.parametrize(
+    ("model", "image_url", "detail"),
+    [
+        ("gpt-4o-mini", "https://example.com/cat.png", "low"),
+        ("gpt-4o", "https://example.com/cat.png", "low"),
+        ("gemini/gemini-3.8-flash", _png_header_data_url(2048, 2048), "auto"),
+        ("claude-sonnet-5-5", _png_header_data_url(2048, 2048), "auto"),
+    ],
+)
+@pytest.mark.asyncio
+async def test_a_responses_image_is_held_at_least_at_the_serving_models_image_estimate(
+    model: str, image_url: str, detail: str
+) -> None:
+    text: Final = {"type": "input_text", "text": "Describe it."}
+    image: Final = {"type": "input_image", "image_url": image_url, "detail": detail}
+    with_image: Final = {"input": [{"role": "user", "content": [text, image]}]}
+    without_image: Final = {"input": [{"role": "user", "content": [text]}]}
+
+    counted: Final = await count_input_tokens(request_body=with_image, raw_body=None, models=(model,))
+    text_only: Final = await count_input_tokens(request_body=without_image, raw_body=None, models=(model,))
+    image_tokens: Final = counted[model] - text_only[model]
+
+    assert image_tokens >= estimate_image_tokens(model, image_url, detail)
+    assert image_tokens >= calculate_img_tokens(data=image_url, mode="low" if detail == "low" else "auto")
 
 
 @pytest.mark.parametrize("part_type", [["input_image"], {"name": "input_image"}])
