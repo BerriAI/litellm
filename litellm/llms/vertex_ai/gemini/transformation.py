@@ -1370,7 +1370,7 @@ _LITELLM_INTERNAL_EXTRA_BODY_KEYS: Final[frozenset[str]] = frozenset({"cache", "
 _CALLER_PICKS_FUNCTIONS: Final = frozenset(("mode", "allowedFunctionNames", "allowed_function_names"))
 
 
-def _tool_config_keeping_tool_choice(built: object, caller: object) -> Mapping[str, object] | None:
+def tool_config_keeping_tool_choice(built: object, caller: object) -> Mapping[str, object] | None:
     built_fields: Final = as_str_mapping(built)
     caller_fields: Final = as_str_mapping(caller)
     if built_fields is None or caller_fields is None:
@@ -1404,14 +1404,18 @@ def _nested_without_path(value: object, path: tuple[frozenset[str], ...]) -> obj
     return value if fields is None else _without_path(fields, path)
 
 
+def without_streamed_args_flag(fields: Mapping[str, object]) -> Mapping[str, object]:
+    return _without_path(fields, _STREAMED_ARGS_FLAG_PATH)
+
+
 def _pop_and_merge_extra_body(data: RequestBody, optional_params: dict, drops_streamed_args_flag: bool) -> None:
     """Pop extra_body from optional_params and shallow-merge into data, deep-merging dict values."""
     popped: Final = cast(Mapping[str, object] | None, optional_params.pop("extra_body", None))  # cast-ok: untyped dict
     extra_body: Final = (
-        _without_path(popped, _STREAMED_ARGS_FLAG_PATH) if popped is not None and drops_streamed_args_flag else popped
+        without_streamed_args_flag(popped) if popped is not None and drops_streamed_args_flag else popped
     )
     if extra_body is not None:
-        tool_config: Final = _tool_config_keeping_tool_choice(data.get("toolConfig"), extra_body.get("toolConfig"))
+        tool_config: Final = tool_config_keeping_tool_choice(data.get("toolConfig"), extra_body.get("toolConfig"))
         data_dict: Final[dict] = data
         for k, v in extra_body.items():
             if k in _LITELLM_INTERNAL_EXTRA_BODY_KEYS:
