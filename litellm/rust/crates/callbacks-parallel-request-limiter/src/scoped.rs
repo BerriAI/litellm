@@ -298,21 +298,32 @@ mod tests {
     }
 
     #[rstest]
-    fn a_socket_turn_that_charges_project_io_keeps_its_project_windows_but_not_ptu() {
+    #[case::responses_turn_checks_the_ptu_share(false, vec![
+        json!({"key": "model_per_team_ptu", "value": "t:m",
+            "rate_limit": {"tokens_per_unit": 6, "window_size": 60}}),
+    ])]
+    #[case::realtime_turn_checks_input_and_output_windows(true, vec![
+        json!({"key": "model_per_project_itpm", "value": "p:m",
+            "rate_limit": {"tokens_per_unit": 9, "window_size": 60}}),
+        json!({"key": "model_per_project_otpm", "value": "p:m",
+            "rate_limit": {"tokens_per_unit": 4, "window_size": 60}}),
+        json!({"key": "model_per_key_itpm", "value": "k:m",
+            "rate_limit": {"tokens_per_unit": 8, "window_size": 60}}),
+        json!({"key": "model_per_team_otpm", "value": "t:m",
+            "rate_limit": {"tokens_per_unit": 3, "window_size": 60}}),
+    ])]
+    fn a_socket_turn_checks_the_ptu_share_or_input_and_output_windows_by_which_its_turns_charge(
+        #[case] project_io: bool,
+        #[case] checked: Vec<Value>,
+    ) {
         let built = vec![
             descriptor("model_per_project_itpm", "p:m", json!(null), json!(9)),
             descriptor("model_per_project_otpm", "p:m", json!(null), json!(4)),
+            descriptor("model_per_key_itpm", "k:m", json!(null), json!(8)),
+            descriptor("model_per_team_otpm", "t:m", json!(null), json!(3)),
             descriptor("model_per_team_ptu", "t:m", json!(null), json!(6)),
         ];
-        assert_eq!(
-            socket_turn_tpm_windows(built, &[], true),
-            vec![
-                json!({"key": "model_per_project_itpm", "value": "p:m",
-                    "rate_limit": {"tokens_per_unit": 9, "window_size": 60}}),
-                json!({"key": "model_per_project_otpm", "value": "p:m",
-                    "rate_limit": {"tokens_per_unit": 4, "window_size": 60}}),
-            ]
-        );
+        assert_eq!(socket_turn_tpm_windows(built, &[], project_io), checked);
     }
 
     #[rstest]

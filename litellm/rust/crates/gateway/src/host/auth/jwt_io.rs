@@ -1,4 +1,4 @@
-//! The JWKS and OIDC discovery documents JWT verification fetches, and the cache that keeps each
+//! The JWKS, OIDC discovery and UserInfo documents JWT verification fetches, and the cache that keeps each
 //! one for its own TTL. It is kept apart from `AuthStore`'s key cache, so a JWT document
 //! never shares keyspace or eviction with a virtual key, and concurrent fetches of one URL share a
 //! single request.
@@ -96,7 +96,7 @@ impl JwtIo {
             )
         };
 
-        let result = cell.get_or_init(|| self.get(url)).await.clone();
+        let result = cell.get_or_init(|| self.get(url, None)).await.clone();
 
         let mut in_flight = self.in_flight.lock().await;
         if in_flight
@@ -109,8 +109,23 @@ impl JwtIo {
         result
     }
 
-    async fn get(&self, url: &str) -> Fetched {
+    /// The claims the provider's UserInfo endpoint reports for the token it is shown. An endpoint
+    /// that was not reached is unusable too, so the core does not cache the outage as an answer.
+    pub async fn fetch_userinfo(&self, endpoint: &str, token: &str) -> Fetched {
+        self.get(endpoint, Some(token))
+            .await?
+            .map(Some)
+            .ok_or(Unusable)
+    }
+
+    async fn get(&self, url: &str, bearer: Option<&str>) -> Fetched {
         let request = self.client.get(url).timeout(REQUEST_TIMEOUT);
+        let request = match bearer {
+            Some(token) => request
+                .bearer_auth(token)
+                .header("accept", "application/json"),
+            None => request,
+        };
         let response = match request.send().await {
             Ok(response) => response,
             Err(error) => {
@@ -158,7 +173,12 @@ impl JwtIo {
 mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
-    use axum::{Json, Router, extract::State, http::StatusCode, routing::get};
+    use axum::{
+        Json, Router,
+        extract::State,
+        http::{HeaderMap, StatusCode, header::AUTHORIZATION},
+        routing::get,
+    };
     use rstest::rstest;
     use serde_json::json;
     use tokio::net::TcpListener;
@@ -226,6 +246,50 @@ mod tests {
             (fetched, hits.load(Ordering::SeqCst)),
             ((Err(Unusable), Ok(Some(json!({"keys": []})))), 2)
         );
+    }
+
+    #[rstest]
+    #[tokio::test]
+    async fn userinfo_is_asked_with_the_token_as_its_bearer() {
+        let app = Router::new().route(
+            "/userinfo",
+            get(|headers: HeaderMap| async move {
+                let authorization = headers
+                    .get(AUTHORIZATION)
+                    .and_then(|value| value.to_str().ok())
+                    .map(str::to_owned);
+                Json(json!({"asked_with": authorization}))
+            }),
+        );
+        let url = format!("{}/userinfo", serve(app).await);
+        let io = JwtIo::new(litellm_http::Client::for_test());
+
+        assert_eq!(
+            io.fetch_userinfo(&url, "presented").await,
+            Ok(Some(json!({"asked_with": "Bearer presented"})))
+        );
+    }
+
+    #[rstest]
+    #[tokio::test]
+    async fn userinfo_that_is_not_reached_is_unusable() {
+        let io = JwtIo::new(litellm_http::Client::for_test());
+
+        assert_eq!(
+            io.fetch_userinfo("http://127.0.0.1:1/userinfo", "presented")
+                .await,
+            Err(Unusable)
+        );
+    }
+
+    #[rstest]
+    #[tokio::test]
+    async fn userinfo_the_provider_refuses_is_unusable() {
+        let app = Router::new().route("/userinfo", get(|| async { StatusCode::UNAUTHORIZED }));
+        let url = format!("{}/userinfo", serve(app).await);
+        let io = JwtIo::new(litellm_http::Client::for_test());
+
+        assert_eq!(io.fetch_userinfo(&url, "presented").await, Err(Unusable));
     }
 
     #[rstest]

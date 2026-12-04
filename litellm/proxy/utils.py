@@ -4612,27 +4612,46 @@ class ProxyLogging:
         is_team_percentage_email: Final = (
             type == "max_budget_alert" and user_info.event_group == Litellm_EntityType.TEAM
         )
-        if (
+        should_send_generic: Final = (
             not is_team_percentage_email
             and self.alerting is not None
-            and ("slack" in self.alerting or "ms_teams" in self.alerting or "webhook" in self.alerting)
-        ):
-            if self.slack_alerting_instance is not None:
-                await self.slack_alerting_instance.budget_alerts(
-                    type=type,
-                    user_info=user_info,
+            and any(channel in self.alerting for channel in ("slack", "ms_teams", "webhook", "email"))
+        )
+        should_send_email: Final = (
+            self.alerting is not None and "email" in self.alerting
+        ) or is_soft_budget_with_alert_emails
+        deliveries: Final = (
+            *(
+                (
+                    self.slack_alerting_instance.budget_alerts(
+                        type=type,
+                        user_info=user_info,
+                        owner_email_is_dedicated=type == "max_budget_alert"
+                        and self.email_logging_instance is not None
+                        and "100" in (user_info.max_budget_alert_emails or {}),
+                    ),
                 )
-
-        # Call email_logging_instance if:
-        # 1. "email" is in alerting config, OR
-        # 2. It's a soft_budget alert with team-specific alert_emails (bypasses global alerting config)
-        should_send_email = (self.alerting is not None and "email" in self.alerting) or is_soft_budget_with_alert_emails
-
-        if should_send_email and self.email_logging_instance is not None:
-            await self.email_logging_instance.budget_alerts(
-                type=type,
-                user_info=user_info,
-            )
+                if should_send_generic and self.slack_alerting_instance is not None
+                else ()
+            ),
+            *(
+                (self.email_logging_instance.budget_alerts(type=type, user_info=user_info),)
+                if should_send_email and self.email_logging_instance is not None
+                else ()
+            ),
+            *(
+                (self.email_logging_instance.budget_alerts(type="soft_budget", user_info=user_info),)
+                if should_send_email
+                and self.email_logging_instance is not None
+                and type != "soft_budget"
+                and user_info.soft_budget is not None
+                else ()
+            ),
+        )
+        results: Final = await asyncio.gather(*deliveries, return_exceptions=True)
+        for result in results:
+            if isinstance(result, BaseException):
+                verbose_proxy_logger.warning("Budget alert dispatch failed (%s)", result.__class__.__name__)
 
     async def alerting_handler(
         self,
@@ -4688,6 +4707,7 @@ class ProxyLogging:
                 alert_type=alert_type,
                 user_info=None,
                 alerting_metadata=alerting_metadata,
+                include_budget_email=True,
                 **extra_kwargs,
             )
         if "sentry" in self.alerting:
@@ -4754,6 +4774,7 @@ class ProxyLogging:
         traceback_str: str | None = None,
         dispatched_call_type: str | None = None,
         reply_logs_success: bool = False,
+        logging_safe_proxy_server_request: Mapping[str, object] | None = None,
     ) -> HTTPException | None:
         """
         Allows users to raise custom exceptions/log when a call fails, without having to deal with parsing Request body.
@@ -4771,6 +4792,7 @@ class ProxyLogging:
             - error_type: Optional[ProxyErrorTypes] - The error type.
             - route: Optional[str] - The route.
             - traceback_str: Optional[str] - The traceback string, sometimes upstream endpoints might need to send the upstream traceback. In which case we use this
+            - logging_safe_proxy_server_request: Optional[Mapping] - The request's url, method and logging-safe headers, built by the proxy for a request refused before request setup, so failure logs keep the caller's custom headers.
             - reply_logs_success: bool - True when the caller answers a guardrail's reply-style block through a stream that logs the reply as a success event, so the block is not also logged as a failure.
 
         Returns:
@@ -4826,6 +4848,7 @@ class ProxyLogging:
                 original_exception=original_exception,
                 error_type=error_type,
                 dispatched_call_type=dispatched_call_type,
+                logging_safe_proxy_server_request=logging_safe_proxy_server_request,
             )
 
         request_data.update(
@@ -4949,6 +4972,7 @@ class ProxyLogging:
         original_exception: Exception | None = None,
         error_type: ProxyErrorTypes | None = None,
         dispatched_call_type: str | None = None,
+        logging_safe_proxy_server_request: Mapping[str, object] | None = None,
     ):
         """
         Handle logging for proxy only errors by calling `litellm_logging_obj.async_failure_handler`
@@ -5014,6 +5038,11 @@ class ProxyLogging:
             )
             litellm_params: Final = {
                 **_litellm_params,
+                **(
+                    {"proxy_server_request": dict(logging_safe_proxy_server_request)}
+                    if logging_safe_proxy_server_request is not None
+                    else {}
+                ),
                 "metadata": {
                     **_as_str_mapping(existing.get("metadata")),
                     **_as_str_mapping(_litellm_params.get("metadata")),

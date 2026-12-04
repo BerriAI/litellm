@@ -38,6 +38,8 @@ from litellm.llms.vertex_ai.common_utils import (
     redact_vertex_ai_metadata_from_logged_object,
 )
 from litellm.secret_managers.main import str_to_bool
+from litellm.types.decisions import DecisionsResponse, OpenAIDecisionResponse
+from litellm.types.extraction import ExtractionResponse
 from litellm.types.router import BaselineRouteStamp
 from litellm.types.utils import PROMPT_CARRYING_GUARDRAIL_FIELDS, StandardCallbackDynamicParams
 from litellm.types.vector_stores import RETRIEVAL_QUERY_PARAMS
@@ -148,6 +150,9 @@ def redacted_response_obj_for_custom_logger(response_obj: object, custom_logger:
     return perform_redaction({}, response_obj)
 
 
+_ANSWER_RESPONSE_TYPES: Final = (DecisionsResponse, OpenAIDecisionResponse, ExtractionResponse)
+
+
 def _is_redactable_response(response_obj: object) -> bool:
     return isinstance(
         response_obj,
@@ -156,8 +161,32 @@ def _is_redactable_response(response_obj: object) -> bool:
             litellm.TextCompletionResponse,
             litellm.ResponsesAPIResponse,
             litellm.EmbeddingResponse,
+            *_ANSWER_RESPONSE_TYPES,
         ),
     ) or (isinstance(response_obj, dict) and ("choices" in response_obj or "output" in response_obj))
+
+
+def _redacted_answer_response(
+    response: DecisionsResponse | OpenAIDecisionResponse | ExtractionResponse,
+) -> DecisionsResponse | OpenAIDecisionResponse | ExtractionResponse:
+    """Rebuild from the non-content fields only, so provider extras such as citations never reach a callback."""
+    redacted: Final = _without_answer_content(response)
+    redacted.set_hidden_params(response.hidden_params)
+    return redacted
+
+
+def _without_answer_content(
+    response: DecisionsResponse | OpenAIDecisionResponse | ExtractionResponse,
+) -> DecisionsResponse | OpenAIDecisionResponse | ExtractionResponse:
+    match response:
+        case ExtractionResponse():
+            return ExtractionResponse(
+                model=response.model, answers={}, truncated=response.truncated, usage=response.usage
+            )
+        case OpenAIDecisionResponse():
+            return OpenAIDecisionResponse(model=response.model, answers=(), usage=response.usage)
+        case DecisionsResponse():
+            return DecisionsResponse(model=response.model, answers={}, usage=response.usage)
 
 
 def _redacted_streaming_response_copy(streaming_response: object) -> object:
@@ -1110,6 +1139,8 @@ def perform_redaction(
         elif isinstance(_result, litellm.EmbeddingResponse):
             if hasattr(_result, "data") and _result.data is not None:
                 _result.data = []
+        elif isinstance(_result, _ANSWER_RESPONSE_TYPES):
+            return _redacted_answer_response(_result)
         else:
             return {"text": REDACTED_BY_LITELLM}
         return _result

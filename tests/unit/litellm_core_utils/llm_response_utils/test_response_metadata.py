@@ -742,13 +742,13 @@ def test_update_response_metadata_keeps_the_provider_model_after_the_proxy_rewri
     )
 
 
-def test_update_response_metadata_writes_the_bill_to_non_streaming_responses_usage_cost():
+def _stamped_responses_result(call_type: str) -> tuple[ResponsesAPIResponse, Logging]:
     start_time: Final = datetime.datetime(2026, 9, 21, 12, 0, 0)
     logging_obj: Final = Logging(
         model="gpt-6-luna",
         messages=[{"role": "user", "content": "Hello!"}],
         stream=False,
-        call_type="aresponses",
+        call_type=call_type,
         start_time=start_time,
         litellm_call_id="non-streaming-responses-usage-cost",
         function_id="f",
@@ -764,7 +764,6 @@ def test_update_response_metadata_writes_the_bill_to_non_streaming_responses_usa
         output=[],
         usage={"input_tokens": 9, "output_tokens": 30, "total_tokens": 39},
     )
-
     update_response_metadata(
         result=result,
         logging_obj=logging_obj,
@@ -773,10 +772,24 @@ def test_update_response_metadata_writes_the_bill_to_non_streaming_responses_usa
         start_time=start_time,
         end_time=start_time + datetime.timedelta(seconds=2),
     )
+    return result, logging_obj
+
+
+@pytest.mark.parametrize("call_type", ["responses", "aresponses", "compact_responses", "acompact_responses"])
+def test_update_response_metadata_writes_the_bill_to_non_streaming_responses_usage_cost(call_type: str):
+    result, logging_obj = _stamped_responses_result(call_type)
 
     assert result.hidden_params["response_cost"] > 0
     assert result.usage.cost == result.hidden_params["response_cost"]
     assert logging_obj.response_cost_calculator(result=result) == pytest.approx(result.usage.cost)
+
+
+@pytest.mark.parametrize("call_type", ["completion", "acompletion"])
+def test_update_response_metadata_keeps_usage_cost_off_a_chat_completion_served_through_responses(call_type: str):
+    result, _ = _stamped_responses_result(call_type)
+
+    assert result.hidden_params["response_cost"] > 0
+    assert result.usage.cost is None, result.usage
 
 
 class _CannedChatClient(AsyncHTTPHandler):
