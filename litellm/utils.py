@@ -8087,6 +8087,11 @@ def _text_choice(chat_choice: StreamingChoices) -> TextChoices:
     return text_choices
 
 
+@runtime_checkable
+class RecordsPartialStreamUsage(Protocol):
+    def record_partial_usage_for_failure(self) -> None: ...
+
+
 class TextCompletionStreamWrapper:
     def __init__(
         self,
@@ -8094,7 +8099,7 @@ class TextCompletionStreamWrapper:
         model,
         stream_options: dict | None = None,
         custom_llm_provider: str | None = None,
-        source_stream: CustomStreamWrapper | TextCompletionStreamWrapper | None = None,
+        source_stream: RecordsPartialStreamUsage | None = None,
     ):
         self.completion_stream = completion_stream
         self.source_stream: Final = source_stream

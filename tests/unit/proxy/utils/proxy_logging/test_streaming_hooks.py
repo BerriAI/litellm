@@ -10,13 +10,17 @@ Covers ``_wrap_streaming_iterator_with_enrichment``,
 from __future__ import annotations
 
 import asyncio
-from collections.abc import AsyncGenerator, AsyncIterator
+import json
+import threading
+from collections.abc import AsyncGenerator, AsyncIterator, Mapping
 from datetime import datetime
 from typing import Any, Dict, Final, List
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
+import respx
 from fastapi import HTTPException
+from httpx import Response
 
 import litellm
 from litellm.exceptions import BlockedPiiEntityError, GuardrailRaisedException
@@ -27,8 +31,8 @@ from litellm.litellm_core_utils.streaming_handler import CustomStreamWrapper
 from litellm.llms.anthropic.pass_through.messages.streaming_iterator import (
     BaseAnthropicMessagesStreamingIterator,
 )
-from litellm.proxy._types import UserAPIKeyAuth
-from litellm.proxy.utils import ProxyLogging
+from litellm.proxy._types import StreamingCallbackError, UserAPIKeyAuth
+from litellm.proxy.utils import ProxyLogging, _failure_fields_to_lift
 from litellm.router_utils.add_retry_fallback_headers import prepare_response_for_header_attachment
 from litellm.types.guardrails import GuardrailEventHooks
 from litellm.types.utils import ModelResponseStream, Usage
@@ -816,6 +820,7 @@ async def _drain(
     [
         pytest.param(HTTPException(status_code=400, detail="blocked"), id="content_filter_block"),
         pytest.param(BlockedPiiEntityError(entity_type="EMAIL", guardrail_name="pii"), id="pii_block"),
+        pytest.param(StreamingCallbackError("blocked by policy"), id="streaming_callback_block"),
     ],
 )
 async def test_stream_blocked_mid_stream_bills_what_the_provider_already_streamed(
@@ -881,6 +886,157 @@ async def test_stream_error_leaves_failure_usage_unset_unless_the_proxy_cut_a_re
     await asyncio.sleep(0)
 
     assert (events, "combined_usage_object" in logging_obj.model_call_details) == (expected_events, False)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("cached", [True, False])
+async def test_stream_blocked_mid_stream_bills_a_cache_hit_nothing_and_marks_it_cached(
+    proxy_logging: ProxyLogging, make_user_api_key_auth, monkeypatch: pytest.MonkeyPatch, cached: bool
+) -> None:
+    events: Final[list[str]] = []
+    provider_stream, logging_obj = await _mock_provider_stream("chat")
+    stream: Final = (
+        CustomStreamWrapper(
+            completion_stream=_raw_provider_stream(),
+            model=_CUT_MODEL,
+            custom_llm_provider="cached_response",
+            logging_obj=logging_obj,
+        )
+        if cached
+        else provider_stream
+    )
+    _arm_success_dispatch(logging_obj, events)
+    monkeypatch.setattr(litellm, "callbacks", [_BlocksOnSecondChunk(HTTPException(status_code=400, detail="blocked"))])
+
+    with pytest.raises(HTTPException):
+        await _drain(proxy_logging, stream, make_user_api_key_auth(), logging_obj)
+
+    details: Final = logging_obj.model_call_details
+    assert details["combined_usage_object"].completion_tokens > 0
+    assert (details["response_cost"] > 0, details.get("cache_hit") is True) == (not cached, cached)
+
+
+class _RecordsWhileTheLoopRuns:
+    def __init__(self, loop_ran: threading.Event) -> None:
+        self.loop_ran: Final = loop_ran
+        self.saw_the_loop_run: bool | None = None
+
+    def record_partial_usage_for_failure(self) -> None:
+        self.saw_the_loop_run = self.loop_ran.wait(timeout=5)
+
+
+@pytest.mark.asyncio
+async def test_billing_a_blocked_stream_leaves_the_event_loop_serving_other_requests() -> None:
+    _, logging_obj = await _mock_provider_stream("chat")
+    _arm_success_dispatch(logging_obj, [])
+    loop_ran: Final = threading.Event()
+    stream: Final = _RecordsWhileTheLoopRuns(loop_ran)
+    asyncio.get_running_loop().call_soon(loop_ran.set)
+
+    flushed: Final = await ProxyLogging.bill_stream_ended_by_proxy_error(
+        {"litellm_logging_obj": logging_obj}, stream, HTTPException(status_code=400)
+    )
+
+    assert (stream.saw_the_loop_run, flushed) == (True, False)
+
+
+_FALLBACK_MODEL: Final = "gpt-6-sol"
+
+
+def _chat_sse(model: str, *deltas: Mapping[str, str], error: Mapping[str, str] | None = None) -> str:
+    chunks: Final = tuple(
+        json.dumps(
+            {
+                "id": f"chatcmpl-{model}",
+                "object": "chat.completion.chunk",
+                "created": 1677652288,
+                "model": model,
+                "choices": [{"index": 0, "delta": dict(delta), "finish_reason": None}],
+            }
+        )
+        for delta in deltas
+    )
+    ending: Final = "data: [DONE]\n\n" if error is None else f"data: {json.dumps({'error': dict(error)})}\n\n"
+    return "".join(f"data: {chunk}\n\n" for chunk in chunks) + ending
+
+
+def _provider_streams(api_base: str, body: str) -> respx.Route:
+    return respx.post(f"{api_base}/chat/completions").mock(
+        return_value=Response(200, text=body, headers={"content-type": "text/event-stream"})
+    )
+
+
+def _request_logging_obj() -> LiteLLMLoggingObj:
+    return LiteLLMLoggingObj(
+        model="a",
+        messages=[{"role": "user", "content": _CUT_PROMPT}],
+        stream=True,
+        call_type="acompletion",
+        start_time=datetime(2026, 1, 1),
+        litellm_call_id="fallback-cut",
+        function_id="fallback-cut",
+    )
+
+
+@pytest.mark.asyncio
+@respx.mock
+async def test_stream_blocked_after_a_mid_stream_fallback_bills_the_fallbacks_tokens_at_its_price(
+    proxy_logging: ProxyLogging, make_user_api_key_auth, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    events: Final[list[str]] = []
+    primary: Final = _provider_streams(
+        "https://primary.test/v1",
+        _chat_sse(_CUT_MODEL, {"role": "assistant", "content": ""}, error={"message": "overloaded", "type": "server_error"}),
+    )
+    fallback: Final = _provider_streams(
+        "https://fallback.test/v1",
+        _chat_sse(_FALLBACK_MODEL, {"role": "assistant", "content": _CUT_REPLY}, {"content": "!"}),
+    )
+    router: Final = litellm.Router(
+        model_list=[
+            {
+                "model_name": "a",
+                "litellm_params": {
+                    "model": f"openai/{_CUT_MODEL}",
+                    "api_key": "sk-test",
+                    "api_base": "https://primary.test/v1",
+                },
+            },
+            {
+                "model_name": "b",
+                "litellm_params": {
+                    "model": f"openai/{_FALLBACK_MODEL}",
+                    "api_key": "sk-test",
+                    "api_base": "https://fallback.test/v1",
+                },
+            },
+        ],
+        fallbacks=[{"a": ["b"]}],
+        num_retries=0,
+    )
+    request_logging_obj: Final = _request_logging_obj()
+    stream: Final = await router.acompletion(
+        model="a",
+        messages=[{"role": "user", "content": _CUT_PROMPT}],
+        stream=True,
+        litellm_logging_obj=request_logging_obj,
+    )
+    _arm_success_dispatch(request_logging_obj, events)
+    monkeypatch.setattr(litellm, "callbacks", [_BlocksOnSecondChunk(HTTPException(status_code=400, detail="blocked"))])
+
+    with pytest.raises(HTTPException):
+        await _drain(proxy_logging, stream, make_user_api_key_auth(), request_logging_obj)
+
+    failure_row: Final = _failure_fields_to_lift({"litellm_logging_obj": request_logging_obj})
+    usage: Final = failure_row["combined_usage_object"]
+    rates: Final = litellm.model_cost[_FALLBACK_MODEL]
+    assert ((primary.called, fallback.called), events) == ((True, True), [])
+    assert usage.completion_tokens == litellm.token_counter(model=_FALLBACK_MODEL, text=_CUT_REPLY)
+    assert failure_row["response_cost"] == pytest.approx(
+        usage.prompt_tokens * rates["input_cost_per_token"] + usage.completion_tokens * rates["output_cost_per_token"]
+    )
+    await stream.aclose()
 
 
 # ---------------------------------------------------------------------------

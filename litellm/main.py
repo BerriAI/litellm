@@ -180,6 +180,7 @@ from litellm.utils import (
     Message,
     ModelResponse,
     ProviderConfigManager,
+    RecordsPartialStreamUsage,
     TextChoices,
     TextCompletionResponse,
     TextCompletionStreamWrapper,
@@ -7947,9 +7948,7 @@ async def atext_completion(*args, **kwargs) -> TextCompletionResponse | TextComp
                 model=model,
                 custom_llm_provider=custom_llm_provider,
                 stream_options=kwargs.get("stream_options"),
-                source_stream=(
-                    response if isinstance(response, (CustomStreamWrapper, TextCompletionStreamWrapper)) else None
-                ),
+                source_stream=response if isinstance(response, RecordsPartialStreamUsage) else None,
             )
         else:
             ## OpenAI / Azure Text Completion Returns here

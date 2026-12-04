@@ -7,6 +7,7 @@ Regression tests for https://github.com/BerriAI/litellm/issues/27410
 
 
 import json
+from datetime import datetime, timezone
 from typing import Final
 
 import pytest
@@ -16,6 +17,7 @@ from httpx import Response
 
 import litellm
 from litellm import atext_completion, text_completion
+from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
 
 
 @pytest.fixture(autouse=True)
@@ -173,6 +175,84 @@ async def test_async_streaming_completion_reports_an_error_event_sent_mid_stream
 
     assert failed.value.status_code == 500
     assert "upstream overloaded" in str(failed.value)
+
+
+def _text_completion_sse(*texts: str) -> str:
+    events: Final = tuple(
+        json.dumps(
+            {
+                "id": "cmpl-cut",
+                "object": "text_completion",
+                "created": 1677652288,
+                "model": "gpt-3.5-turbo-instruct",
+                "choices": [{"text": text, "index": 0, "logprobs": None, "finish_reason": None}],
+            }
+        )
+        for text in texts
+    )
+    return "".join(f"data: {event}\n\n" for event in events) + "data: [DONE]\n\n"
+
+
+def _text_completion_logging_obj() -> LiteLLMLoggingObj:
+    return LiteLLMLoggingObj(
+        model="gpt-3.5-turbo-instruct",
+        messages=[{"role": "user", "content": "Tell me about the lighthouse keeper"}],
+        stream=True,
+        call_type="atext_completion",
+        start_time=datetime(2026, 1, 1, tzinfo=timezone.utc),
+        litellm_call_id="text-cut",
+        function_id="text-cut",
+    )
+
+
+def _mock_text_completion_stream() -> respx.Route:
+    return respx.post("https://api.openai.com/v1/completions").mock(
+        return_value=Response(
+            200,
+            text=_text_completion_sse("The lighthouse keeper", " lights the lamp", " at dusk."),
+            headers={"content-type": "text/event-stream"},
+        )
+    )
+
+
+@respx.mock
+async def test_async_streaming_completion_cut_mid_stream_records_the_streamed_usage_for_its_failure_log(monkeypatch):
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    _mock_text_completion_stream()
+    logging_obj: Final = _text_completion_logging_obj()
+    stream: Final = await atext_completion(
+        model="gpt-3.5-turbo-instruct",
+        prompt="Tell me about the lighthouse keeper",
+        stream=True,
+        litellm_logging_obj=logging_obj,
+    )
+    first: Final = await anext(stream)
+
+    stream.record_partial_usage_for_failure()
+
+    usage: Final = logging_obj.model_call_details["combined_usage_object"]
+    assert first.choices[0].text == "The lighthouse keeper"
+    assert (usage.prompt_tokens > 0, usage.completion_tokens > 0) == (True, True)
+    assert logging_obj.model_call_details["response_cost"] > 0
+
+
+@respx.mock
+async def test_async_streaming_completion_refused_before_its_first_read_bills_nothing_and_sends_no_request(
+    monkeypatch,
+):
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    route: Final = _mock_text_completion_stream()
+    logging_obj: Final = _text_completion_logging_obj()
+    stream: Final = await atext_completion(
+        model="gpt-3.5-turbo-instruct",
+        prompt="Tell me about the lighthouse keeper",
+        stream=True,
+        litellm_logging_obj=logging_obj,
+    )
+
+    stream.record_partial_usage_for_failure()
+
+    assert (route.called, "combined_usage_object" in logging_obj.model_call_details) == (False, False)
 
 
 @respx.mock

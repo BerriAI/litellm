@@ -401,6 +401,7 @@ from litellm.utils import (
     ModelInfoLookupMiss,
     ModelResponse,
     ProviderConfigManager,
+    RecordsPartialStreamUsage,
     Rules,
     cost_map_key_declared_prices,
     function_setup,
@@ -1171,6 +1172,14 @@ class FallbackAwareStreamWrapper(CustomStreamWrapper):
     attempt the Router picked first and have to repoint themselves when a fallback takes over."""
 
     fallback_headers_adopted: bool = False
+    _serving_stream: object = None
+
+    def record_partial_usage_for_failure(self) -> None:
+        serving: Final = self._serving_stream
+        if serving is None:
+            super().record_partial_usage_for_failure()
+        elif isinstance(serving, RecordsPartialStreamUsage):
+            serving.record_partial_usage_for_failure()
 
     def adopt_fallback_response_headers(
         self,
@@ -1196,6 +1205,7 @@ class FallbackAwareStreamWrapper(CustomStreamWrapper):
                 "response_cost": None,
             }
         self.fallback_headers_adopted = True
+        self._serving_stream = fallback_response
 
 
 def as_output_cap(value: object) -> int | None:
@@ -3421,6 +3431,7 @@ class Router:
             {
                 **item_hidden_params,
                 **fallback_hidden_params,
+                "response_cost": item_hidden_params.get("response_cost"),
                 "additional_headers": {**item_headers, **fallback_headers},
             },
         )

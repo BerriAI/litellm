@@ -147,6 +147,9 @@ from litellm.proxy._types import (
     TransformRequestBody,
     UserAPIKeyAuth,
 )
+from litellm.proxy._types import (
+    StreamingCallbackError as StreamingCallbackError,  # noqa: PLC0414  # public re-export
+)
 from litellm.proxy.common_utils.callback_utils import (
     is_sensitive_callback_key,
     normalize_callback_names,
@@ -4810,10 +4813,6 @@ async def _run_background_health_check():
         _write_health_state_to_router_cache(healthy_endpoints, unhealthy_endpoints, _exceptions_by_model_id)
 
         await asyncio.sleep(health_check_interval)
-
-
-class StreamingCallbackError(Exception):
-    pass
 
 
 # Fields in ``litellm_settings`` / ``general_settings`` whose values flow
@@ -9851,7 +9850,7 @@ async def _apply_streaming_chunk_hooks(
         )
     except Exception as e:
         request_view: Final = cast(Mapping[str, object], request_data)  # cast-ok: request_data is an untyped dict
-        ProxyLogging.bill_stream_ended_by_proxy_error(request_view, stream, e)
+        await ProxyLogging.bill_stream_ended_by_proxy_error(request_view, stream, e)
         raise
 
     if isinstance(chunk, (ModelResponse, ModelResponseStream)):
