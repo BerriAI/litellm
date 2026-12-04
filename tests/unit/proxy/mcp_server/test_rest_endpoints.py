@@ -3526,9 +3526,15 @@ class TestCallToolRestAPI:
         assert exc_info.value.headers.get("www-authenticate") == challenge
 
     @pytest.mark.parametrize(
-        "content_type", ["application/x-www-form-urlencoded", "application/x-www-form-urlencoded; charset=utf-8"]
+        "content_type",
+        [
+            "application/x-www-form-urlencoded",
+            "application/x-www-form-urlencoded; charset=utf-8",
+            "Application/X-WWW-Form-Urlencoded; charset=utf-8",
+            "Multipart/Form-Data; boundary=abc",
+        ],
     )
-    async def test_docs_curl_with_default_form_content_type_gets_415_naming_json_header(self, content_type):
+    async def test_form_labelled_json_body_gets_415_naming_json_header(self, content_type):
         from litellm.proxy._types import LiteLLM_ObjectPermissionTable
         from litellm.proxy.common_utils.http_parsing_utils import read_request_body
 
