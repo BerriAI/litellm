@@ -1797,6 +1797,7 @@ async def health_endpoint(
 async def health_check_history_endpoint(
     user_api_key_dict: UserAPIKeyAuth = Depends(user_api_key_auth),
     model: str | None = fastapi.Query(None, description="Filter by specific model name"),
+    model_id: str | None = fastapi.Query(None, description="Filter by specific deployment model id"),
     status_filter: str | None = fastapi.Query(None, description="Filter by status (healthy/unhealthy)"),
     limit: int = fastapi.Query(100, description="Number of records to return", ge=1, le=1000),
     offset: int = fastapi.Query(0, description="Number of records to skip", ge=0),
@@ -1811,6 +1812,7 @@ async def health_check_history_endpoint(
     try:
         history: Final = await prisma_client.get_health_check_history(
             model_name=model,
+            model_id=model_id,
             limit=limit,
             offset=offset,
             status_filter=status_filter,
