@@ -14,6 +14,7 @@
 //! Usage comes from the Converse `metadata` event and from Anthropic's `message_start` and
 //! `message_delta` events; a stream that ends without it is an error, never an estimate.
 
+mod agentcore;
 mod batches;
 mod bound;
 mod converse;
@@ -56,6 +57,7 @@ use litellm_util::secret::SecretValue;
 
 use crate::sigv4::SigV4Signer;
 
+pub use crate::agentcore::{AgentCoreAdapter, PROVIDER_ID as AGENTCORE_ID};
 pub use crate::batches::PARAM_ROLE_ARN;
 pub use crate::batches::control_url as control_url_of;
 pub use crate::decider::{
@@ -414,6 +416,7 @@ pub fn all(
         BedrockAdapter::new(deps.clone())?.with_betas(betas).ports(),
         PollyAdapter::new(deps.clone())?.ports(),
         DeciderAdapter::new(deps.clone())?.ports(),
+        AgentCoreAdapter::new(deps.clone())?.ports(),
         TextractAdapter::new(deps.clone())?.ports(),
         SagemakerChatAdapter::chat(deps.clone())?.ports(),
         SagemakerChatAdapter::nova(deps)?.ports(),

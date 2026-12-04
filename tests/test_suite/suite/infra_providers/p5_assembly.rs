@@ -6,7 +6,7 @@ use std::sync::Arc;
 
 use litellm_domain::cost::bound::{Unboundable, UpperBound};
 use litellm_domain::cost::version::PriceVersion;
-use litellm_infra_providers_agents::a2a::A2aDeps;
+use litellm_infra_providers_agents::AgentDeps;
 use litellm_infra_providers_anthropic::{AnthropicDeps, BetaPolicy, SkillsDeps};
 use litellm_infra_providers_aws::BedrockDeps;
 use litellm_infra_providers_compat::adapter::CompatDeps;
@@ -77,12 +77,13 @@ fn rest_deps() -> RestDeps {
     }
 }
 
-fn agents_deps() -> A2aDeps {
-    A2aDeps {
+fn agents_deps() -> AgentDeps {
+    AgentDeps {
         http: http(),
         global_policy: loopback(),
         clock: Arc::new(FixedClock),
         ids: Arc::new(Ulids),
+        prices: Arc::new(RealCatalog),
     }
 }
 
@@ -169,6 +170,9 @@ fn the_family_crates_register_every_native_provider_and_every_compat_spec() {
     let registry = ProviderRegistry::new(every_family(&specs)).unwrap();
     let native = [
         litellm_infra_providers_agents::a2a::PROVIDER_ID,
+        litellm_infra_providers_agents::platforms::LANGGRAPH_ID,
+        litellm_infra_providers_agents::platforms::LANGFLOW_ID,
+        litellm_infra_providers_agents::platforms::DATABRICKS_AGENT_ID,
         litellm_infra_providers_native::ollama::PROVIDER_ID,
         litellm_infra_providers_native::cohere::PROVIDER_ID,
         litellm_infra_providers_native::petals::PROVIDER_ID,
@@ -193,6 +197,7 @@ fn the_family_crates_register_every_native_provider_and_every_compat_spec() {
         litellm_infra_providers_aws::PROVIDER_ID,
         litellm_infra_providers_aws::POLLY_ID,
         litellm_infra_providers_aws::DECIDER_ID,
+        litellm_infra_providers_aws::AGENTCORE_ID,
         litellm_infra_providers_aws::TEXTRACT_ID,
         litellm_infra_providers_aws::SAGEMAKER_CHAT_ID,
         litellm_infra_providers_aws::SAGEMAKER_NOVA_ID,
