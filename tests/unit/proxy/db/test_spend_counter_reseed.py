@@ -22,7 +22,12 @@ from litellm.constants import PROXY_DB_LOOKUP_MAX_CONCURRENCY
 from litellm.proxy.db.db_lookup_gate import LoopBoundSemaphore, db_lookup_stall_tracker
 from litellm.proxy.db.spend_counter_reseed import SpendCounterReseed
 from litellm.redis.stores.connection import connect
-from litellm.redis.stores.spend_counters import SpendCounterStore, user_counter, user_window_counter
+from litellm.redis.stores.spend_counters import (
+    SpendCounterStore,
+    team_member_counter,
+    user_counter,
+    user_window_counter,
+)
 
 WINDOW_START = datetime(2026, 8, 1, tzinfo=timezone.utc)
 
@@ -514,6 +519,58 @@ async def test_from_db_returns_none_for_a_missing_project_row():
     prisma: Final = _FakePrismaClient(project_row=None)
 
     assert await SpendCounterReseed.from_db(prisma_client=prisma, counter_key="spend:project:proj-1") is None
+
+
+class _FakeMembershipTable:
+    def __init__(self, rows: tuple[SimpleNamespace, ...]) -> None:
+        self._rows = rows
+
+    async def find_many(self, where: dict[str, list[dict[str, str]]]) -> list[SimpleNamespace]:
+        return [row for row in self._rows if {"user_id": row.user_id, "team_id": row.team_id} in where["OR"]]
+
+
+def _membership(user_id: str, team_id: str, spend: float) -> SimpleNamespace:
+    return SimpleNamespace(user_id=user_id, team_id=team_id, spend=spend)
+
+
+@pytest.mark.parametrize(
+    ("user_id", "team_id"),
+    [
+        ("alice", "engineering"),
+        ("alice", "org:engineering"),
+        ("idp:alice", "engineering"),
+        ("idp:alice", "org:eu:engineering"),
+    ],
+)
+@pytest.mark.asyncio
+async def test_from_db_reseeds_a_team_member_counter_whichever_id_holds_a_colon(user_id: str, team_id: str) -> None:
+    prisma: Final = SimpleNamespace(
+        db=SimpleNamespace(
+            litellm_teammembership=_FakeMembershipTable(
+                (_membership("bob", team_id, 9.0), _membership(user_id, team_id, 3.5))
+            )
+        )
+    )
+
+    assert await SpendCounterReseed.from_db(prisma, team_member_counter(user_id, team_id)) == 3.5
+
+
+@pytest.mark.parametrize(
+    ("rows", "expected"),
+    [
+        ((), None),
+        ((_membership("alice", "org:eu:engineering", 1.0), _membership("alice:org", "eu:engineering", 2.0)), None),
+        ((_membership("alice", "org:eu:engineering", 1.0), _membership("alice:org:eu", "engineering", 2.0)), 2.0),
+    ],
+    ids=["no_membership", "two_memberships_neither_split_at_the_last_colon", "last_colon_split_keeps_the_counter"],
+)
+@pytest.mark.asyncio
+async def test_from_db_seeds_a_shared_team_member_counter_only_from_its_last_colon_split(
+    rows: tuple[SimpleNamespace, ...], expected: float | None
+) -> None:
+    prisma: Final = SimpleNamespace(db=SimpleNamespace(litellm_teammembership=_FakeMembershipTable(rows)))
+
+    assert await SpendCounterReseed.from_db(prisma, team_member_counter("alice", "org:eu:engineering")) == expected
 
 
 @pytest.mark.asyncio

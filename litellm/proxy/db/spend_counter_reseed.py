@@ -15,7 +15,7 @@ memory in long-lived deployments.
 import asyncio
 import re
 from collections import OrderedDict
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from datetime import datetime, timezone
 from types import MappingProxyType
 from typing import TYPE_CHECKING, ClassVar, Final, Optional
@@ -51,8 +51,8 @@ from litellm.repositories.verification_token_repository import (
 )
 
 if TYPE_CHECKING:
-    from prisma.models import LiteLLM_BudgetWindowSpend
-    from prisma.types import LiteLLM_EndUserTableWhereUniqueInput
+    from prisma.models import LiteLLM_BudgetWindowSpend, LiteLLM_TeamMembership
+    from prisma.types import LiteLLM_EndUserTableWhereUniqueInput, LiteLLM_TeamMembershipWhereInput
 
     from litellm.proxy.utils import PrismaClient
 
@@ -103,6 +103,25 @@ _CUSTOMER_COUNTER: Final = re.compile(
     r"spend:(customer_org|customer_team|customer_member|app|app_customer_org|app_customer_member|app_group|app_group_customer_org):(.+):"
     r"(lifetime|\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,6})?(?:Z|[+-]\d{2}:\d{2})?)"
 )
+
+
+def _team_member_id_pairs(suffix: str) -> tuple["LiteLLM_TeamMembershipWhereInput", ...]:
+    """Every (user_id, team_id) that `{user_id}:{team_id}` can stand for, since either id may hold a colon."""
+    return tuple(
+        {"user_id": suffix[:index], "team_id": suffix[index + 1 :]} for index, char in enumerate(suffix) if char == ":"
+    )
+
+
+def _counter_membership(
+    suffix: str, memberships: Sequence["LiteLLM_TeamMembership"]
+) -> Optional["LiteLLM_TeamMembership"]:
+    """The membership a `{user_id}:{team_id}` counter belongs to. When several memberships share the key, the one
+    split at the last colon keeps the counter, as it did before the other splits were read."""
+    last_colon_split: Final = tuple(
+        row for row in memberships if f"{row.user_id}:{row.team_id}" == suffix and ":" not in row.team_id
+    )
+    owners: Final = last_colon_split or memberships
+    return owners[0] if len(owners) == 1 else None
 
 
 def _customer_counter_period_matches(row: object, period: str) -> bool:
@@ -268,12 +287,14 @@ class SpendCounterReseed:
                 return await VerificationTokenRepository(prisma_client).table.find_unique(where={"token": token})
             if counter_key.startswith("spend:team_member:"):
                 suffix: Final = counter_key[len("spend:team_member:") :]
-                if ":" not in suffix:
-                    return None
-                user_id, team_id = suffix.rsplit(":", 1)
-                return await TeamMembershipRepository(prisma_client).table.find_unique(
-                    where={"user_id_team_id": {"user_id": user_id, "team_id": team_id}}
+                memberships: Final = (
+                    await TeamMembershipRepository(prisma_client).table.find_many(
+                        where={"OR": list(_team_member_id_pairs(suffix))}
+                    )
+                    if ":" in suffix
+                    else ()
                 )
+                return _counter_membership(suffix, memberships)
             if counter_key.startswith("spend:team:"):
                 return await TeamRepository(prisma_client).table.find_unique(
                     where={"team_id": counter_key[len("spend:team:") :]}
