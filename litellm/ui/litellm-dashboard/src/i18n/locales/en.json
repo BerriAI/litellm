@@ -15903,6 +15903,47 @@
       "release": "Installed v{{version}}",
       "version": "v{{version}}",
       "cardTitle": "My {{year}}",
+      "story": {
+        "navigation": "Wrapped story progress",
+        "previous": "Previous slide",
+        "next": "Next slide",
+        "share": "Your year in one card",
+        "shareDescription": "Download the card to attach it to your LinkedIn or X post.",
+        "multiple": "{{value}}×",
+        "scale": {
+          "title": "Your year in AI",
+          "tokens": "tokens routed. That’s a lot of thinking.",
+          "spend": "in AI spend this year.",
+          "requests": "{{value}} requests went through your gateway."
+        },
+        "momentum": {
+          "title": "You picked up speed",
+          "growth": "as many requests in {{last}} as in {{first}}.",
+          "breakout": "{{date}} was your breakout day: {{value}}× a typical active day.",
+          "streak_one": "Your longest streak was {{count}} day.",
+          "streak_other": "Your longest streak was {{count}} days."
+        },
+        "portfolio": {
+          "title": "Meet your AI lineup",
+          "mix": "{{models}} models across {{providers}} providers.",
+          "loyalty": "{{name}} was your favorite, with {{value}} of requests.",
+          "tool": "{{name}} led your AI coding tools with {{value}} requests.",
+          "agent": "{{name}} led your agents with {{value}} requests."
+        },
+        "efficiency": {
+          "title": "Your cache pulled its weight",
+          "spend": "saved by prompt caching.",
+          "tokens": "of estimated pre-cache spend saved by prompt caching."
+        },
+        "card": {
+          "kicker": "The year in AI",
+          "models": "Top Models",
+          "providers": "Top Providers",
+          "tokens": "Tokens Routed",
+          "tool": "Top AI Tool",
+          "momentum": "Request growth"
+        }
+      },
       "title": "Your gateway’s {{year}}, wrapped.",
       "description": "See what your team routed through this LiteLLM gateway this year. Share your stats or download the recap.",
       "share": {

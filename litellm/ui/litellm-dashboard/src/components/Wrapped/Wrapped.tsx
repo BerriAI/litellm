@@ -12,7 +12,6 @@ import { getProxyBaseUrl } from "@/components/networking";
 import { Button } from "@/components/ui/button";
 import { Card } from "@/components/ui/card";
 import { Dialog, DialogContent, DialogDescription, DialogTitle } from "@/components/ui/dialog";
-import { useWorker } from "@/hooks/useWorker";
 import { backgroundFetchClient } from "@/lib/http/api";
 import type { components } from "@/lib/http/schema";
 import monogram from "../../../public/assets/logos/litellm_monogram.svg";
@@ -120,7 +119,6 @@ function useWrappedAdmin(accessToken: string | null) {
     scope,
     storageKey: `litellm:wrapped:${scope}`,
     version,
-    handle: admin.user_email?.split("@")[0] || admin.user_id,
     releaseUrl: release?.version === version ? release.release_url : undefined,
   };
 }
@@ -162,7 +160,6 @@ export function WrappedProvider({ accessToken, children }: { accessToken: string
   if (dialog.key !== dialogKey) setDialog({ key: dialogKey, open: false });
   const open = admin !== null && dialog.key === dialogKey && dialog.open;
   const { data, isError } = useWrappedSummary(admin?.scope ?? null, year, open);
-  const { selectedWorker } = useWorker();
   const onOpenChange = (next: boolean) => setDialog({ key: dialogKey, open: next });
   const announcement: WrappedAnnouncement | null = admin
     ? {
@@ -185,8 +182,6 @@ export function WrappedProvider({ accessToken, children }: { accessToken: string
           onOpenChange={onOpenChange}
           summary={data}
           version={admin.version}
-          handle={admin.handle}
-          gateway={selectedWorker?.name}
           releaseUrl={admin.releaseUrl}
         />
       ) : (

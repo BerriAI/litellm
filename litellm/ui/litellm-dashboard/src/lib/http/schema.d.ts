@@ -56535,6 +56535,26 @@ export interface components {
             /** Requests */
             requests: number;
         };
+        /** WrappedGrowth */
+        WrappedGrowth: {
+            /** First Month */
+            first_month: number;
+            /** Last Month */
+            last_month: number;
+            /** Multiple */
+            multiple: number;
+        };
+        /** WrappedInsights */
+        WrappedInsights: {
+            /** Breakout Multiple */
+            breakout_multiple: number | null;
+            growth: components["schemas"]["WrappedGrowth"] | null;
+            /** Longest Streak Days */
+            longest_streak_days: number;
+            top_ai_tool: components["schemas"]["WrappedRank"] | null;
+            /** Top Model Share */
+            top_model_share: number | null;
+        };
         /** WrappedProvider */
         WrappedProvider: {
             /** Name */
@@ -56570,6 +56590,7 @@ export interface components {
              * @enum {string}
              */
             gateway_level: "active" | "single_model" | "multi_model" | "multi_provider";
+            insights?: components["schemas"]["WrappedInsights"] | null;
             /** Models Used */
             models_used: number;
             /** Monthly Requests */
@@ -56585,6 +56606,11 @@ export interface components {
             top_clients: components["schemas"]["WrappedRank"][];
             /** Top Model */
             top_model: string | null;
+            /**
+             * Top Models
+             * @default []
+             */
+            top_models: components["schemas"]["WrappedRank"][];
             /** Total Requests */
             total_requests: number;
             /** Total Spend */

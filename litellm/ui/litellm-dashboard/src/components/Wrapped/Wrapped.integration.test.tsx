@@ -13,6 +13,7 @@ const summary: WrappedSummary = {
   total_spend: 120,
   cache_savings: 32,
   top_model: "custom-model",
+  top_models: [{ name: "custom-model", requests: 825 }],
   models_used: 1,
   providers: [{ name: "custom-provider", percent: 100 }],
   top_agents: [{ name: "Support agent", requests: 425 }],
@@ -84,12 +85,11 @@ describe("LiteLLM Wrapped", () => {
     await user.click(announcement.getByRole("button", { name: announcementName }));
     const dialog = await screen.findByRole("dialog", { name: dialogName });
     expect(within(dialog).getByRole("img", { name: "LiteLLM", exact: true })).toBeVisible();
+    await user.click(within(dialog).getByRole("button", { name: "Meet your AI lineup" }));
+    expect(within(dialog).getByText("Support agent led your agents with 425 requests.")).toBeVisible();
+    await user.click(within(dialog).getByRole("button", { name: "Your year in one card" }));
     expect(within(dialog).getByText("My 2026")).toBeInTheDocument();
-    expect(within(dialog).getByText("@ada")).toBeInTheDocument();
     expect(within(dialog).getByText("custom-model")).toBeInTheDocument();
-    expect(within(dialog).getByText("Top agents by requests")).toBeInTheDocument();
-    expect(within(dialog).getByText("Support agent")).toHaveTextContent("Support agent");
-    expect(within(dialog).getByText("425")).toBeInTheDocument();
     expect(within(dialog).queryByText("Top clients by requests")).not.toBeInTheDocument();
     expect(within(dialog).queryByText("Total spend")).not.toBeInTheDocument();
 
@@ -186,7 +186,7 @@ describe("LiteLLM Wrapped", () => {
     expect(wrapped).not.toHaveBeenCalled();
 
     await user.click(within(banner).getByRole("button", { name: "Open Wrapped" }));
-    expect(await screen.findByText("custom-model")).toBeInTheDocument();
+    expect(await screen.findByRole("heading", { name: "Your year in AI" })).toBeVisible();
     expect(wrapped).toHaveBeenCalledOnce();
   });
 
@@ -201,13 +201,23 @@ describe("LiteLLM Wrapped", () => {
     expect(within(dialog).queryByRole("button", { name: "Download PNG" })).not.toBeInTheDocument();
   });
 
-  it("shares tokens by default and includes spend only when selected", async () => {
+  it("navigates the story and shares tokens by default or spend when selected", async () => {
     proxy();
     const user = userEvent.setup();
     renderWithProviders(dashboard());
 
     await user.click(await homeCardButton());
     const dialog = within(await screen.findByRole("dialog", { name: dialogName }));
+    expect(await dialog.findByRole("heading", { name: "Your year in AI" })).toBeVisible();
+    expect(dialog.getByRole("button", { name: "Previous slide" })).toBeDisabled();
+    expect(dialog.queryByRole("button", { name: "You picked up speed" })).not.toBeInTheDocument();
+    await user.click(dialog.getByRole("button", { name: "Next slide" }));
+    expect(dialog.getByRole("heading", { name: "Meet your AI lineup" })).toBeVisible();
+    expect(dialog.getByRole("button", { name: "Meet your AI lineup" })).toHaveAttribute("aria-current", "step");
+    await user.click(dialog.getByRole("button", { name: "Previous slide" }));
+    expect(dialog.getByRole("heading", { name: "Your year in AI" })).toBeVisible();
+    await user.click(await dialog.findByRole("button", { name: "Your year in one card" }));
+    expect(dialog.getByRole("button", { name: "Download PNG" })).toBeVisible();
     const linkedIn = dialog.getByRole("link", { name: "Share on LinkedIn" });
     const x = dialog.getByRole("link", { name: "Share on X" });
     const caption = "My 2026 LiteLLM Wrapped: 825 requests and 8.2K tokens. https://www.litellm.ai/";
@@ -237,7 +247,7 @@ describe("LiteLLM Wrapped", () => {
     expect(new URL(x.getAttribute("href") ?? "").searchParams.get("text")).toBe(caption);
   });
 
-  it("shows mapped provider logos and keeps unknown providers in the legend", async () => {
+  it("shows mapped provider logos and keeps unknown providers in the card", async () => {
     proxy({
       usage: {
         ...summary,
@@ -254,10 +264,11 @@ describe("LiteLLM Wrapped", () => {
 
     await user.click(await homeCardButton());
     const dialog = within(await screen.findByRole("dialog", { name: dialogName }));
+    await user.click(await dialog.findByRole("button", { name: "Your year in one card" }));
     expect(dialog.getByRole("img", { name: "openai logo" })).toBeVisible();
     expect(dialog.getByRole("img", { name: "anthropic logo" })).toBeVisible();
     expect(dialog.getByRole("img", { name: "bedrock logo" })).toBeVisible();
-    expect(dialog.getByText("custom-provider 10%")).toBeVisible();
+    expect(dialog.getByText("custom-provider")).toBeVisible();
     expect(dialog.queryByRole("img", { name: "custom-provider logo" })).not.toBeInTheDocument();
   });
 
@@ -290,6 +301,6 @@ describe("LiteLLM Wrapped", () => {
 
     wrapped.mockImplementation(() => Response.json(summary));
     await user.click(await homeCardButton());
-    expect(await screen.findByText("custom-model")).toBeInTheDocument();
+    expect(await screen.findByRole("heading", { name: "Your year in AI" })).toBeVisible();
   });
 });
