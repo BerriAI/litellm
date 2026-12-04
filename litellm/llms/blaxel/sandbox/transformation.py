@@ -133,12 +133,14 @@ class BlaxelSandboxConfig(BaseSandboxConfig):
                 "Cannot run code from a sandbox name alone. Blaxel commands go to the sandbox's own URL, "
                 "so pass the ContainerHandle returned by acreate_sandbox."
             )
-        response: Final = await self._http(client).post(
-            url=f"{str(url).rstrip('/')}/process",
-            headers=self._headers(container, api_key),
-            json={"command": shell_command(code, language), "waitForCompletion": True},
+        process: Final = _Process.model_validate(
+            await self._post_for_capped_json(
+                self._http(client),
+                f"{str(url).rstrip('/')}/process",
+                self._headers(container, api_key),
+                {"command": shell_command(code, language), "waitForCompletion": True},
+            )
         )
-        process: Final = _Process.model_validate(response.json())
         return self._shell_result(process.stdout, process.stderr, process.exitCode)
 
     async def adelete_sandbox(

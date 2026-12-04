@@ -124,12 +124,14 @@ class BoatSandboxConfig(BaseSandboxConfig):
     ) -> CodeExecutionResult:
         key, base = self._auth(container, api_key, api_base)
         sandbox_id: Final = container.id if isinstance(container, ContainerHandle) else container
-        response: Final = await self._http(client).post(
-            url=join_api_base(base, f"sandboxes/{sandbox_id}/commands"),
-            headers={"Authorization": f"Bearer {key}"},
-            json={"command": shell_command(code, language), "timeoutSeconds": BOAT_COMMAND_TIMEOUT_SECONDS},
+        command: Final = _Command.model_validate(
+            await self._post_for_capped_json(
+                self._http(client),
+                join_api_base(base, f"sandboxes/{sandbox_id}/commands"),
+                {"Authorization": f"Bearer {key}"},
+                {"command": shell_command(code, language), "timeoutSeconds": BOAT_COMMAND_TIMEOUT_SECONDS},
+            )
         )
-        command: Final = _Command.model_validate(response.json())
         return self._shell_result(command.stdout, command.stderr, command.exitCode)
 
     async def adelete_sandbox(
@@ -169,5 +171,6 @@ class BoatSandboxConfig(BaseSandboxConfig):
             url=join_api_base(base, f"sandboxes/{sandbox_id}/usage"),
             headers={"Authorization": f"Bearer {key}"},
         )
+        response.raise_for_status()
         usage: Final = _Usage.model_validate(response.json())
         return SandboxCost(cost_usd=usage.dollars, source="provider", seconds=usage.seconds)

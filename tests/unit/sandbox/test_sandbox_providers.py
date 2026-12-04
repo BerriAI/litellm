@@ -7,6 +7,7 @@ Real-network tests live in tests/integration/sandbox/test_sandbox_providers.py.
 
 import asyncio
 import inspect
+import json
 import sys
 import time
 import types
@@ -20,20 +21,42 @@ import litellm
 import litellm.sandbox.main as sandbox_main
 from litellm.llms.base_llm.sandbox.transformation import (
     SANDBOX_MAX_OUTPUT_BYTES,
+    SANDBOX_MAX_RESPONSE_BYTES,
     ContainerHandle,
     estimate_sandbox_cost,
     get_sandbox_prices,
 )
 from litellm.llms.blaxel.sandbox.transformation import MIN_TTL_SECONDS
 
+STREAM_CHUNK_BYTES: Final = 1024 * 1024
+
 
 class FakeResponse:
     def __init__(self, json_data: object = None, status_code: int = 200) -> None:
         self._json = json_data
         self.status_code = status_code
+        self.chunks_read = 0
+        self.closed = False
 
     def json(self) -> object:
         return self._json
+
+    def raise_for_status(self) -> None:
+        if self.status_code >= 400:
+            raise httpx.HTTPStatusError(
+                f"status {self.status_code}",
+                request=httpx.Request("GET", "https://sandbox.test"),
+                response=httpx.Response(self.status_code),
+            )
+
+    async def aiter_bytes(self):
+        body = json.dumps(self._json).encode()
+        for start in range(0, len(body), STREAM_CHUNK_BYTES):
+            self.chunks_read += 1
+            yield body[start : start + STREAM_CHUNK_BYTES]
+
+    async def aclose(self) -> None:
+        self.closed = True
 
 
 class FakeHTTPClient:
@@ -42,16 +65,21 @@ class FakeHTTPClient:
     def __init__(self, route: Callable[[str, str, object], object]) -> None:
         self.route = route
         self.calls: list[tuple[str, str, dict, object]] = []
+        self.responses: list[FakeResponse] = []
 
     async def _send(self, method: str, url: str, headers: dict | None, json: object) -> FakeResponse:
         self.calls.append((method, url, headers or {}, json))
         routed = self.route(method, url, json)
         answer = await routed if inspect.isawaitable(routed) else routed
+        if isinstance(answer, int) and method == "GET":
+            return FakeResponse(None, status_code=answer)
         if isinstance(answer, int):
             raise httpx.HTTPStatusError(
                 f"status {answer}", request=httpx.Request(method, url), response=httpx.Response(answer)
             )
-        return FakeResponse(answer)
+        response = FakeResponse(answer)
+        self.responses.append(response)
+        return response
 
     async def post(self, url, headers=None, json=None, **kwargs):
         return await self._send("POST", url, headers, json)
@@ -540,3 +568,44 @@ async def test_a_sandbox_deleted_after_its_timeout_is_only_charged_up_to_the_tim
     await litellm.adelete_sandbox(provider="blaxel", container=handle, client=client)
 
     assert handle.final_cost.seconds == pytest.approx(600)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stream", ["stdout", "stderr"])
+async def test_tensorlake_fails_the_run_when_reading_the_output_fails(stream):
+    route = _tensorlake_route()
+
+    def failing(method: str, url: str, json: object) -> object:
+        return 500 if url.endswith(f"/{stream}") else route(method, url, json)
+
+    client = FakeHTTPClient(failing)
+    handle = await litellm.acreate_sandbox(provider="tensorlake", api_key="k", client=client)
+    with pytest.raises(httpx.HTTPStatusError):
+        await litellm.arun_code(provider="tensorlake", container=handle, code="print(1)", client=client)
+
+
+@pytest.mark.asyncio
+async def test_boat_cost_read_that_fails_is_an_error_not_a_zero_cost():
+    client = FakeHTTPClient(lambda method, url, json: 500 if url.endswith("/usage") else _boat(method, url, json))
+    with pytest.raises(httpx.HTTPStatusError):
+        await litellm.asandbox_cost(provider="boat", container="bx_1", api_key="k", client=client)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("provider", ["boat", "blaxel"])
+async def test_a_command_reply_past_the_response_cap_stops_being_read(provider):
+    oversized = "x" * (SANDBOX_MAX_RESPONSE_BYTES + 8 * STREAM_CHUNK_BYTES)
+    routes = {"boat": _boat, "blaxel": _blaxel}
+
+    def route(method: str, url: str, json: object) -> object:
+        if url.endswith(("/commands", "/process")):
+            return {"stdout": oversized, "stderr": "", "exitCode": 0}
+        return routes[provider](method, url, json)
+
+    client = FakeHTTPClient(route)
+    handle = await litellm.acreate_sandbox(provider=provider, api_key="k", client=client)
+    with pytest.raises(ValueError, match="exceeded"):
+        await litellm.arun_code(provider=provider, container=handle, code="1", client=client)
+
+    reply = client.responses[-1]
+    assert (reply.chunks_read, reply.closed) == (SANDBOX_MAX_RESPONSE_BYTES // STREAM_CHUNK_BYTES + 1, True)

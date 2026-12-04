@@ -14,6 +14,7 @@ from typing_extensions import ReadOnly, TypedDict
 
 from litellm._logging import verbose_logger
 
+_ENTRY: Final[TypeAdapter[Mapping[str, object]]] = TypeAdapter(Mapping[str, object])
 _FALLBACKS: Final[TypeAdapter[tuple[str, ...]]] = TypeAdapter(tuple[str, ...])
 
 
@@ -59,14 +60,16 @@ def _fallback_names(value: object) -> tuple[str, ...]:
 
 def _iter_valid_tools(tools: Iterable[object]) -> Iterator[tuple[str, ResolvedSandboxTool]]:
     for tool in tools:
-        if not isinstance(tool, dict):
+        try:
+            entry = _ENTRY.validate_python(tool)
+            params = _ENTRY.validate_python(entry.get("litellm_params") or {})
+        except ValidationError:
             verbose_logger.warning("sandbox_tools: skipping non-dict entry %r", tool)
             continue
-        name = tool.get("sandbox_tool_name")
-        if not name:
+        name = entry.get("sandbox_tool_name")
+        if not isinstance(name, str) or not name:
             verbose_logger.warning("sandbox_tools: skipping entry missing 'sandbox_tool_name': %r", tool)
             continue
-        params: Mapping[str, object] = tool.get("litellm_params") or {}
         provider = params.get("sandbox_provider")
         if not isinstance(provider, str) or not provider:
             verbose_logger.warning("sandbox_tools: skipping entry missing 'sandbox_provider': %r", tool)

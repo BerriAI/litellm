@@ -150,10 +150,10 @@ class TensorlakeSandboxConfig(BaseSandboxConfig):
             container.expires_at = time.time() + ttl  # rebind-ok: each command extends the idle deadline
 
         stdout: Final = _Output.model_validate(
-            (await http.get(url=f"{processes}/{process.pid}/stdout", headers=headers)).json()
+            await self._get_capped_json(http, f"{processes}/{process.pid}/stdout", headers)
         )
         stderr: Final = _Output.model_validate(
-            (await http.get(url=f"{processes}/{process.pid}/stderr", headers=headers)).json()
+            await self._get_capped_json(http, f"{processes}/{process.pid}/stderr", headers)
         )
         return self._shell_result(_joined(stdout), _joined(stderr), process.exit_code, process.status)
 

@@ -7,6 +7,7 @@ run code -> delete container; `code_interpreter_tool` combines all three.
 """
 
 import builtins
+import json
 import shlex
 import time
 from collections.abc import Mapping
@@ -23,6 +24,7 @@ from litellm.types.llms.base import LiteLLMPydanticObjectBase
 from litellm.types.llms.custom_http import httpxSpecialProvider
 
 SANDBOX_MAX_OUTPUT_BYTES: Final = 10 * 1024 * 1024
+SANDBOX_MAX_RESPONSE_BYTES: Final = 4 * SANDBOX_MAX_OUTPUT_BYTES
 
 
 class SandboxCost(LiteLLMPydanticObjectBase):
@@ -142,6 +144,31 @@ class BaseSandboxConfig:
     def _http(self, client: AsyncHTTPHandler | None) -> AsyncHTTPHandler:
         return client or get_async_httpx_client(llm_provider=httpxSpecialProvider.Sandbox)
 
+    async def _post_for_capped_json(
+        self, http: AsyncHTTPHandler, url: str, headers: Mapping[str, str], body: Mapping[str, builtins.object]
+    ) -> builtins.object:
+        """
+        Reads a command's JSON reply as it arrives and stops at the cap, so a sandbox
+        that answers with an endless body cannot grow the proxy's memory without limit.
+        """
+        response: Final = await http.post(url=url, headers=dict(headers), json=body, stream=True)
+        received: Final = bytearray()
+        try:
+            async for chunk in response.aiter_bytes():
+                received.extend(chunk)  # mutable-ok: accumulates the streamed body up to the cap
+                if len(received) > SANDBOX_MAX_RESPONSE_BYTES:
+                    raise ValueError(
+                        f"Sandbox response exceeded {SANDBOX_MAX_RESPONSE_BYTES} bytes; aborting to avoid unbounded memory use."
+                    )
+        finally:
+            await response.aclose()
+        return json.loads(received)
+
+    async def _get_capped_json(self, http: AsyncHTTPHandler, url: str, headers: Mapping[str, str]) -> builtins.object:
+        response: Final = await http.get(url=url, headers=dict(headers), max_response_bytes=SANDBOX_MAX_RESPONSE_BYTES)
+        response.raise_for_status()
+        return response.json()
+
     def validate_environment(self, api_key: str | None = None, **kwargs: builtins.object) -> str:
         raise NotImplementedError("validate_environment must be implemented by provider")
 
@@ -152,7 +179,7 @@ class BaseSandboxConfig:
         timeout: int | None = None,
         allow_internet_access: bool | None = None,
         api_key: str | None = None,
-        **kwargs,
+        **kwargs: builtins.object,  # kwargs-ok: provider options pass through the shared sandbox entrypoints
     ) -> ContainerHandle:
         raise NotImplementedError("acreate_sandbox must be implemented by provider")
 
@@ -162,7 +189,7 @@ class BaseSandboxConfig:
         container: ContainerHandle | str,
         code: str,
         api_key: str | None = None,
-        **kwargs,
+        **kwargs: builtins.object,  # kwargs-ok: provider options pass through the shared sandbox entrypoints
     ) -> CodeExecutionResult:
         raise NotImplementedError("arun_code must be implemented by provider")
 
@@ -171,7 +198,7 @@ class BaseSandboxConfig:
         *,
         container: ContainerHandle | str,
         api_key: str | None = None,
-        **kwargs,
+        **kwargs: builtins.object,  # kwargs-ok: provider options pass through the shared sandbox entrypoints
     ) -> bool:
         raise NotImplementedError("adelete_sandbox must be implemented by provider")
 
