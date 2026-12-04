@@ -172,7 +172,7 @@ pub enum TokenCountTokenizer {
 
 /// Grok chat template whose tool rendering counts this entry's tools.
 #[macro_rules_attribute::apply(crate::wire_type)]
-#[derive(Copy, Eq, Hash)]
+#[derive(Copy, Eq, Hash, strum::VariantArray)]
 pub enum TokenCountToolTemplate {
     #[serde(rename = "grok-4.1")]
     Grok41,
