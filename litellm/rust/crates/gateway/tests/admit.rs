@@ -360,6 +360,7 @@ impl Sent {
 )]
 #[case::pre_call_checks("pre_call_checks")]
 #[case::claude_only_providers("claude_only_providers")]
+#[case::cache_control_injection_points("cache_control_injection_points")]
 #[case::claude_code_model_ids("claude_code_model_ids")]
 #[case::claude_code_model_ids_beside_wildcard("claude_code_model_ids_beside_wildcard")]
 #[case::cloud_providers("cloud_providers")]

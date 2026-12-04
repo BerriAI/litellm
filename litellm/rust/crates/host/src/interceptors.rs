@@ -39,6 +39,16 @@ pub struct RequestContext {
     pub api_key: Option<litellm_secret_value::SecretValue>,
     /// Whether the host's own HTTP client sends the request, timing the exchange itself.
     pub host_transport: bool,
+    /// What the route did to the request's prompt cache.
+    pub prompt_cache: PromptCache,
+}
+
+/// What a route did to a request's prompt cache, for a host that logs or reports on it.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct PromptCache {
+    /// The breakpoints the route put on the request from the deployment's injection points,
+    /// none of them the caller's.
+    pub breakpoints_added: usize,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -275,6 +285,7 @@ mod tests {
             secret_fields: Vec::new(),
             api_key: None,
             host_transport: false,
+            prompt_cache: Default::default(),
         }
     }
 

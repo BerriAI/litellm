@@ -13,5 +13,5 @@ mod rules;
 
 pub use format::{CacheLimits, Counted, MarkFormat, Sections};
 pub use lifetime::{Lifetime, Lifetimes};
-pub use messages::{NoTtl, place_messages};
+pub use messages::{NoTtl, Placed, place_messages};
 pub use policy::Policy;

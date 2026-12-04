@@ -958,6 +958,7 @@ mod tests {
                 secret_fields: Vec::new(),
                 api_key: None,
                 host_transport: false,
+                prompt_cache: Default::default(),
             };
             litellm_host::interceptors::Interceptors::<InferenceError>::before_provider_request(
                 &crate::record::Recorder,
