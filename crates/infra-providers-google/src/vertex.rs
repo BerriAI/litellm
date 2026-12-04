@@ -23,7 +23,7 @@ use litellm_infra_cloud_auth::CloudAuthError;
 use litellm_infra_cloud_auth::gcp::GcpAuth;
 use litellm_infra_providers_core::betas::{self, PARAM_ANTHROPIC_BETA};
 use litellm_ports::provider::{
-    BatchesProvider, BetaPlacements, Call, CallResult, Capabilities, ChatProvider,
+    AudioProvider, BatchesProvider, BetaPlacements, Call, CallResult, Capabilities, ChatProvider,
     CostBoundProvider, CountTokensProvider, DeploymentView, EmbeddingsProvider, FamilyPorts,
     FilesProvider, FineTuningProvider, FrozenBody, FrozenRequest, ImagesProvider, MessagesProvider,
     NoBetaPlacements, Outcome, ParamMatrix, Protocol, ProtocolSet, Provider, ProviderId,
@@ -112,7 +112,7 @@ pub fn publisher_of(d: &DeploymentView<'_>) -> Publisher {
     }
 }
 
-fn is_region_token(token: &str) -> bool {
+pub(crate) fn is_region_token(token: &str) -> bool {
     !token.is_empty()
         && token
             .bytes()
@@ -196,21 +196,30 @@ pub(crate) fn model_url(
     Ok(endpoint(d.base_url, &path, query))
 }
 
+/// The project the deployment is configured with.
+pub(crate) fn project_of<'a>(d: &'a DeploymentView<'_>) -> Result<&'a str, UpstreamError> {
+    let project = d
+        .provider_params
+        .get(PARAM_PROJECT)
+        .map(String::as_str)
+        .ok_or_else(|| misconfigured("vertex_project_missing"))?;
+    if is_path_token(project) {
+        Ok(project)
+    } else {
+        Err(misconfigured("vertex_project"))
+    }
+}
+
 /// The project and location the deployment is configured with.
 pub(crate) fn project_location<'a>(
     d: &'a DeploymentView<'_>,
 ) -> Result<(&'a str, &'a str), UpstreamError> {
-    let param = |name: &str, what: &'static str| {
-        d.provider_params
-            .get(name)
-            .map(String::as_str)
-            .ok_or_else(|| misconfigured(what))
-    };
-    let project = param(PARAM_PROJECT, "vertex_project_missing")?;
-    let location = param(PARAM_LOCATION, "vertex_location_missing")?;
-    if !is_path_token(project) {
-        return Err(misconfigured("vertex_project"));
-    }
+    let project = project_of(d)?;
+    let location = d
+        .provider_params
+        .get(PARAM_LOCATION)
+        .map(String::as_str)
+        .ok_or_else(|| misconfigured("vertex_location_missing"))?;
     if !is_location(location) {
         return Err(misconfigured("vertex_location"));
     }
@@ -267,6 +276,10 @@ fn media_protocol(model: &str) -> Option<Protocol> {
         Some(Protocol::Rerank)
     } else if crate::images::serves(model) {
         Some(Protocol::ImageGeneration)
+    } else if crate::audio::serves_transcription(model) {
+        Some(Protocol::Transcription)
+    } else if crate::audio::serves_speech(model) {
+        Some(Protocol::Speech)
     } else {
         None
     }
@@ -494,7 +507,8 @@ impl VertexAdapter {
         self
     }
 
-    /// The token goes only to a Google endpoint (or a host the deployment of the gateway names in
+    /// The token goes only to a Google endpoint: Vertex AI, or Cloud Text-to-Speech and
+    /// Speech-to-Text (or a host the deployment of the gateway names in
     /// `GoogleDeps::extra_token_hosts`).
     pub(crate) fn pinned(&self, base: &Url) -> Result<(), UpstreamError> {
         let named = base.host_str().is_some_and(|host| {
@@ -504,14 +518,15 @@ impl VertexAdapter {
                 .iter()
                 .any(|allowed| allowed == host)
         });
-        if named || is_google_endpoint(base) {
+        if named || is_google_endpoint(base) || crate::audio::is_speech_endpoint(base) {
             Ok(())
         } else {
             Err(misconfigured("vertex_base_url_is_not_a_google_endpoint"))
         }
     }
 
-    /// Chat (Gemini), Messages (Claude), embeddings and Claude's token count.
+    /// Chat (Gemini), Messages (Claude), embeddings, Claude's token count and the endpoint
+    /// families (images, audio, rerank, video, files, batches, fine-tuning).
     pub fn ports(self) -> ProviderPorts {
         let adapter = Arc::new(self);
         ProviderPorts {
@@ -524,6 +539,7 @@ impl VertexAdapter {
             models: None,
             families: FamilyPorts {
                 images: Some(Arc::clone(&adapter) as Arc<dyn ImagesProvider>),
+                audio: Some(Arc::clone(&adapter) as Arc<dyn AudioProvider>),
                 rerank: Some(Arc::clone(&adapter) as Arc<dyn RerankProvider>),
                 video: Some(Arc::clone(&adapter) as Arc<dyn VideoProvider>),
                 files: Some(Arc::clone(&adapter) as Arc<dyn FilesProvider>),

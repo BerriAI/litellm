@@ -6,6 +6,7 @@
 //! location addressing, the Google access token, and Claude through its `rawPredict` publisher
 //! path (`vertex`).
 
+pub mod audio;
 mod batches;
 pub mod embeddings;
 mod files;
@@ -39,7 +40,7 @@ use litellm_domain::cost::bound::{
 use litellm_domain::cost::catalog::Capabilities as CatalogCapabilities;
 use litellm_domain::cost::version::PriceVersion;
 use litellm_domain::router::{Timeouts, UpstreamErrorClass};
-use litellm_domain::usage::Usage;
+use litellm_domain::usage::{ServiceUnit, Usage};
 use litellm_infra_http::{HttpClients, UrlPolicy};
 use litellm_infra_providers_core::deadline::stream_by;
 use litellm_infra_providers_core::error::classify;
@@ -589,7 +590,8 @@ pub(crate) fn bound(
     price_upper_bound(prices, adjustments, &usage, &ctx)
 }
 
-/// The bound of a rerank or image generation call: its units priced at the model's rates.
+/// The bound of a rerank, image generation, speech or transcription call: its units priced at the
+/// model's rates.
 pub(crate) fn media_bound(
     deps: &GoogleDeps,
     provider: &ProviderId,
@@ -620,6 +622,12 @@ pub(crate) fn media_bound(
                 .insert(unit, unit_upper_bound(BoundUnit::ImageCount, &inputs)?);
             usage
         }
+        MediaBody::Speech(_) if audio::serves_speech(&model) => {
+            audio_bound(ServiceUnit::TtsCharacters, BoundUnit::TtsCharacters, body)?
+        }
+        MediaBody::Transcription(_) if audio::serves_transcription(&model) => {
+            audio_bound(ServiceUnit::AudioInSeconds, BoundUnit::AudioInSeconds, body)?
+        }
         _ => return Err(fail("media", "protocol_not_served")),
     };
     let ctx = PricingContext {
@@ -628,6 +636,22 @@ pub(crate) fn media_bound(
         price_version: *price,
     };
     price_upper_bound(prices, &entry.lowered.adjustments, &usage, &ctx)
+}
+
+/// The usage bound of a speech or transcription call: one request and its metered unit.
+fn audio_bound(
+    service: ServiceUnit,
+    unit: BoundUnit,
+    body: &MediaBody,
+) -> Result<Usage, Unboundable> {
+    let mut usage = Usage {
+        requests: 1,
+        ..Usage::estimated()
+    };
+    usage
+        .service
+        .insert(service, unit_upper_bound(unit, &bound_inputs(body))?);
+    Ok(usage)
 }
 
 /// Refuses an unsupported parameter under the `reject` policy and returns, under `drop`, the

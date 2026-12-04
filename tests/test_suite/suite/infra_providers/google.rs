@@ -67,6 +67,7 @@ use url::Url;
 mod p5_s5a;
 mod p5_s5b;
 mod p5_s5c;
+mod vertex_audio;
 
 const GEMINI_MODEL: &str = "gemini-2.5-flash";
 const CLAUDE_MODEL: &str = "claude-haiku-4-5";
