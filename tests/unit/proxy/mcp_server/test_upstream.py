@@ -131,13 +131,13 @@ def test_listed_lens_tool_prefix_stays_valid_after_a_short_prefix_collision_disa
     manual: Final = MCPServer(
         server_id="manual", name="manual", short_prefix=compute_short_server_prefix(LENS_MCP_ID), transport="http"
     )
-    manager.config_mcp_servers[manual.server_id] = manual
+    manager.config_mcp_servers = {manual.server_id: manual}
     with manager.lens_server():
         lens: Final = manager.get_mcp_server_by_name("lens")
         assert lens is not None
         prefix: Final = get_server_prefix(lens)
         assert prefix != manual.short_prefix
-        del manager.config_mcp_servers[manual.server_id]
+        manager.config_mcp_servers = {}
         owner: Final = manager.server_owning_tool_name_prefix(f"{prefix}-list_traces")
         assert owner is not None and owner.server_id == LENS_MCP_ID
 
