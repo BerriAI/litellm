@@ -355,11 +355,64 @@ pub trait VectorStoreOwnerFlows: Send + Sync + 'static {
     ) -> impl Future<Output = Result<StoreSearch, OwnerCallFailure>> + Send;
 }
 
-/// Ingest and search of a managed vector store on behalf of its owner.
-pub struct VectorStoreOwnerCalls<A: ApiAuthentication> {
-    resources: Arc<ManagedResourceService>,
+/// The data plane's own use cases run on a seat: the one implementation of an ingest and of a
+/// search that the management API forwards to.
+pub trait OwnerDataPlane: Send + Sync + 'static {
+    fn ingest(
+        &self,
+        seat: Arc<Principal>,
+        call: IngestCall,
+        raw: Vec<u8>,
+    ) -> impl Future<Output = Result<IngestReply, AppError>> + Send;
+
+    /// The body of the search answer.
+    fn search(
+        &self,
+        seat: Arc<Principal>,
+        store: String,
+        request: SearchRequest,
+    ) -> impl Future<Output = Result<Value, AppError>> + Send;
+}
+
+/// The data plane of the call pipeline: [`RagIngest`] and [`VectorStoreResources::search`].
+pub struct PipelineOwnerCalls<A: ApiAuthentication> {
     stores: Arc<VectorStoreResources<A>>,
     ingest: Arc<RagIngest<A>>,
+}
+
+impl<A: ApiAuthentication> PipelineOwnerCalls<A> {
+    pub fn new(
+        stores: Arc<VectorStoreResources<A>>,
+        ingest: Arc<RagIngest<A>>,
+    ) -> PipelineOwnerCalls<A> {
+        PipelineOwnerCalls { stores, ingest }
+    }
+}
+
+impl<A: ApiAuthentication + 'static> OwnerDataPlane for PipelineOwnerCalls<A> {
+    async fn ingest(
+        &self,
+        seat: Arc<Principal>,
+        call: IngestCall,
+        raw: Vec<u8>,
+    ) -> Result<IngestReply, AppError> {
+        self.ingest.ingest_json(&seat, call, &raw).await
+    }
+
+    async fn search(
+        &self,
+        seat: Arc<Principal>,
+        store: String,
+        request: SearchRequest,
+    ) -> Result<Value, AppError> {
+        Ok(self.stores.search(&seat, &store, request).await?.body)
+    }
+}
+
+/// Ingest and search of a managed vector store on behalf of its owner.
+pub struct VectorStoreOwnerCalls<D: OwnerDataPlane> {
+    resources: Arc<ManagedResourceService>,
+    plane: Arc<D>,
     seats: Arc<dyn OwnerSeats>,
     audit: Arc<dyn AuditSink>,
     clock: Arc<dyn Clock>,
@@ -367,19 +420,17 @@ pub struct VectorStoreOwnerCalls<A: ApiAuthentication> {
     tasks: TaskTracker,
 }
 
-impl<A: ApiAuthentication + 'static> VectorStoreOwnerCalls<A> {
+impl<D: OwnerDataPlane> VectorStoreOwnerCalls<D> {
     pub fn new(
         resources: Arc<ManagedResourceService>,
-        calls: (Arc<VectorStoreResources<A>>, Arc<RagIngest<A>>),
+        plane: Arc<D>,
         seats: Arc<dyn OwnerSeats>,
         (audit, clock, ids): (Arc<dyn AuditSink>, Arc<dyn Clock>, Arc<dyn IdGen>),
         tasks: TaskTracker,
-    ) -> VectorStoreOwnerCalls<A> {
-        let (stores, ingest) = calls;
+    ) -> VectorStoreOwnerCalls<D> {
         VectorStoreOwnerCalls {
             resources,
-            stores,
-            ingest,
+            plane,
             seats,
             audit,
             clock,
@@ -446,10 +497,10 @@ impl<A: ApiAuthentication + 'static> VectorStoreOwnerCalls<A> {
             request_id: RequestId::from_ulid(self.ids.ulid()),
             cancel: CancellationToken::new(),
         };
-        let ingest = Arc::clone(&self.ingest);
+        let plane = Arc::clone(&self.plane);
         let reply = self
             .tasks
-            .spawn(async move { ingest.ingest_json(&seat, call, &raw).await })
+            .spawn(async move { plane.ingest(seat, call, raw).await })
             .await
             .map_err(|_| AppError::Internal("the ingest task failed"))??;
         let mut extra = Map::from_iter([("file_id".to_owned(), json!(reply.file_id))]);
@@ -480,11 +531,11 @@ impl<A: ApiAuthentication + 'static> VectorStoreOwnerCalls<A> {
             Value::Array(items) => items.len(),
             _ => 1,
         };
-        let stores = Arc::clone(&self.stores);
+        let plane = Arc::clone(&self.plane);
         let store = row.id.to_string();
-        let read = self
+        let answer = self
             .tasks
-            .spawn(async move { stores.search(&seat, &store, request).await })
+            .spawn(async move { plane.search(seat, store, request).await })
             .await
             .map_err(|_| AppError::Internal("the search task failed"))??;
         record_audit(
@@ -495,11 +546,11 @@ impl<A: ApiAuthentication + 'static> VectorStoreOwnerCalls<A> {
             Map::from_iter([("queries".to_owned(), json!(queries))]),
         )
         .await?;
-        Ok(search_of(&read.body))
+        Ok(search_of(&answer))
     }
 }
 
-impl<A: ApiAuthentication + 'static> VectorStoreOwnerFlows for VectorStoreOwnerCalls<A> {
+impl<D: OwnerDataPlane> VectorStoreOwnerFlows for VectorStoreOwnerCalls<D> {
     async fn ingest(
         &self,
         actor: &Actor,
