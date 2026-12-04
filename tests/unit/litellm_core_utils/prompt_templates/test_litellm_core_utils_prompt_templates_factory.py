@@ -4860,6 +4860,15 @@ def test_bedrock_tool_call_invoke_unconvertible_raises_non_retryable_bad_request
     assert "function" not in str(exc_info.value).split("Received error=")[0]
 
 
+def test_bedrock_tool_call_invoke_list_tool_name_raises_bad_request_instead_of_inventing_a_name():
+    tool_calls = [{"id": "call_list", "type": "function", "function": {"name": ["get.weather"], "arguments": "{}"}}]
+
+    with pytest.raises(litellm.BadRequestError) as exc_info:
+        _convert_to_bedrock_tool_call_invoke(tool_calls)
+
+    assert exc_info.value.status_code == 400
+
+
 def test_make_valid_bedrock_tool_name_preserves_hyphens():
     assert make_valid_bedrock_tool_name("my-tool") == "my-tool"
     assert (
@@ -4966,6 +4975,24 @@ def _assistant_calling(name: str) -> ChatCompletionAssistantMessage:
             [_assistant_calling("str.replace.editor")],
             {},
             id="computer-use-tool-beats-history",
+        ),
+        pytest.param(
+            [{"type": "bash_20250124", "name": "run.bash", "input_schema": {"type": "object"}}],
+            [],
+            {},
+            id="computer-use-tool-with-input-schema-sent-unchanged",
+        ),
+        pytest.param(
+            [{"type": "computer_20250124", "function": {"name": "my.computer", "parameters": {}}}],
+            [],
+            {},
+            id="computer-use-tool-in-function-format-sent-unchanged",
+        ),
+        pytest.param(
+            [{"type": "text_editor_20250124", "function": {"name": "edit.file"}}],
+            [],
+            {},
+            id="computer-use-tool-without-its-own-name-not-renamed",
         ),
         pytest.param([_weather_function("")], [], {}, id="unnamed-function-tool"),
         pytest.param(

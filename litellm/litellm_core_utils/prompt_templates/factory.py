@@ -5781,7 +5781,7 @@ def make_valid_bedrock_tool_name(input_tool_name: str) -> str:
     """Normalize tool names to Bedrock pattern [a-zA-Z][a-zA-Z0-9_-]*."""
     if not input_tool_name:
         return input_tool_name
-    lettered: Final = input_tool_name if input_tool_name[0].isalpha() else f"a{input_tool_name}"
+    lettered: Final = input_tool_name if input_tool_name[0].isalpha() else "a" + input_tool_name
     return "".join(char if char.isalnum() or char in ("_", "-") else "_" for char in lettered)
 
 
@@ -5789,10 +5789,14 @@ def _sent_and_declared_tool_name(tool: object) -> tuple[str, str] | None:
     match tool:
         case {"toolSpec": {"name": str(name)}} | {"systemTool": {"name": str(name)}}:
             return name, name
-        case {"function": {"name": str(name)}} | {"input_schema": object(), "name": str(name)}:
-            return make_valid_bedrock_tool_name(name), name
+        case {"type": str(tool_type), "function": {"name": str(name)}} if tool_type.startswith("computer_"):
+            return name, name
         case {"type": str(tool_type), "name": str(name)} if tool_type.startswith(BEDROCK_COMPUTER_USE_TOOLS):
             return name, name
+        case {"type": str(tool_type)} if tool_type.startswith(BEDROCK_COMPUTER_USE_TOOLS):
+            return None
+        case {"function": {"name": str(name)}} | {"input_schema": object(), "name": str(name)}:
+            return make_valid_bedrock_tool_name(name), name
         case _:
             return None
 
