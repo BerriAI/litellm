@@ -527,8 +527,6 @@ mod handbook_names {
 
     const HANDBOOK: &str = "docs/release/oncall-handbook.md";
     const BASELINE: &str = "docs/parity/alert_baseline.toml";
-    /// The one metric prefix the handbook names without a registered metric behind it.
-    const RESERVED_PREFIX: &str = "litellm_mcp_";
 
     fn read(relative: &str) -> String {
         std::fs::read_to_string(workspace_root().join(relative))
@@ -613,12 +611,7 @@ mod handbook_names {
         let baseline = read(BASELINE);
         let mut missing = Vec::new();
         for name in metric_names(&handbook).union(&metric_names(&baseline)) {
-            let present = if name == RESERVED_PREFIX {
-                code.contains(&format!("\"{name}"))
-            } else {
-                code.contains(&format!("\"{name}\""))
-            };
-            if !present {
+            if !code.contains(&format!("\"{name}\"")) {
                 missing.push(format!("metric {name}"));
             }
         }
