@@ -664,7 +664,9 @@ async def test_an_interaction_read_whose_google_token_expired_reads_again_with_a
         (f"{GEMINI_INTERACTIONS_URL}/{INTERACTION_ID}?alt=json", True),
     ],
 )
-async def test_an_interaction_read_follows_a_redirect_sending_the_google_key_only_to_its_origin(location, key_follows):
+async def test_an_interaction_read_follows_a_redirect_sending_the_google_key_only_to_its_origin(
+    location: str, key_follows: bool
+) -> None:
     provider: Final = _Provider(
         (httpx.Response(302, headers={"location": location}), httpx.Response(200, json=COMPLETED_INTERACTION))
     )
