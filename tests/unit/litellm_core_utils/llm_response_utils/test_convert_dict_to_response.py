@@ -3497,3 +3497,21 @@ def test_url_citation_annotations_keep_provider_keys() -> None:
 )
 def test_json_mode_tool_call_detection_reads_models_and_dicts_alike(tool_calls: list[object], expected: bool) -> None:
     assert should_convert_tool_call_to_json_mode(tool_calls, convert_tool_call_to_json_mode=True) is expected
+
+
+@pytest.mark.parametrize("cost", [0.0, 0.0003])
+def test_embedding_conversion_preserves_provider_cost_fields(cost: float) -> None:
+    details: Final = {"prompt_cost": cost, "routing_fee_cost": 0.00001}
+    response: Final = convert_to_model_response_object(
+        response_object={
+            "model": "test-embedding",
+            "object": "list",
+            "data": [{"index": 0, "object": "embedding", "embedding": [0.1, 0.2]}],
+            "usage": {"prompt_tokens": 5, "total_tokens": 5, "cost": cost, "cost_details": details},
+        },
+        response_type="embedding",
+    )
+
+    assert response.usage.model_dump()["cost_details"] == details
+    assert response.usage.cost == cost
+    assert (response.usage.prompt_tokens, response.usage.completion_tokens, response.usage.total_tokens) == (5, 0, 5)

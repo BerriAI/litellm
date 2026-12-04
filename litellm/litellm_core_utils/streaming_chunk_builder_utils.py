@@ -1321,6 +1321,7 @@ class ChunkProcessor:
                 ("inference_geo", calculated_usage_per_chunk["inference_geo"]),
                 ("speed", calculated_usage_per_chunk["speed"]),
                 ("iterations", calculated_usage_per_chunk["iterations"]),
+                ("cost_details", provider_cost_details(chunks)),
             )
             if value is not None
         }
@@ -1568,6 +1569,17 @@ def _stamp_streaming_usage_cost(usage: Usage, response: ModelResponse, logging_o
         or logging_obj.is_usage_explicitly_free(response)
     ):
         stamp_litellm_bill_on_usage(response, usage, float(computed_cost))
+
+
+def provider_cost_details(chunks: Sequence[object]) -> Mapping[str, object] | None:
+    return next(
+        (
+            details
+            for chunk in reversed(chunks)
+            if (details := object_mapping(_field_of(chunk_usage(chunk), "cost_details"))) is not None
+        ),
+        None,
+    )
 
 
 def _field_of(value: object, name: str) -> object:

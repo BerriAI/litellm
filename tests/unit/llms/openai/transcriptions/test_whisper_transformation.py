@@ -6,6 +6,7 @@ and transform_audio_transcription_response.
 import io
 import json
 import traceback
+from typing import Final
 from unittest.mock import MagicMock
 
 import httpx
@@ -113,3 +114,19 @@ class TestWhisperTransformResponse:
         with pytest.raises(ValueError, match="Invalid response format") as exc_info:
             config.transform_audio_transcription_response(raw_response)
         assert "sensitive" not in "".join(traceback.format_exception(exc_info.value))
+
+
+@pytest.mark.parametrize(
+    "usage",
+    [
+        {"type": "duration", "seconds": 3.0},
+        {"type": "tokens", "input_tokens": 12, "output_tokens": 3, "total_tokens": 15},
+    ],
+)
+def test_transcription_preserves_provider_cost_fields(usage: dict[str, object]) -> None:
+    billed_usage: Final = {**usage, "cost": 0.0003, "cost_details": {"prompt_audio_cost": 0.0003}}
+    raw_response: Final = httpx.Response(200, json={"text": "Hello", "usage": billed_usage})
+    response: Final = OpenAIWhisperAudioTranscriptionConfig().transform_audio_transcription_response(raw_response)
+
+    assert response.usage is not None
+    assert response.usage.model_dump(exclude_none=True) == billed_usage

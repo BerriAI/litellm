@@ -165,3 +165,28 @@ async def test_cortecs_anthropic_messages_request(monkeypatch: pytest.MonkeyPatc
     assert body["model"] == "gpt-6-sol"
     assert body["messages"] == [{"role": "user", "content": "Say hello"}]
     assert response["content"][0]["text"] == "Hello from Cortecs"
+
+
+@pytest.mark.parametrize("provider", ("cortecs", "openai"))
+def test_cortecs_transcription_request(provider: str):
+    audio_file: Final = Path(__file__).parents[3] / "gettysburg.wav"
+    with audio_file.open("rb") as audio:
+        with respx.mock() as upstream:
+            route: Final = upstream.post("https://api.cortecs.ai/v1/audio/transcriptions").respond(
+                200,
+                json={"text": "Four score and seven years ago"},
+            )
+            response: Final = litellm.transcription(
+                model=f"{provider}/whisper-1",
+                api_base="https://api.cortecs.ai/v1",
+                extra_headers={"X-Cortecs-Cost-Unit": "USD"},
+                file=audio,
+                api_key="cortecs-test-key",
+            )
+
+    request: Final = route.calls.last.request
+    assert route.call_count == 1
+    assert str(request.url) == "https://api.cortecs.ai/v1/audio/transcriptions"
+    assert request.headers["authorization"] == "Bearer cortecs-test-key"
+    assert request.headers["X-Cortecs-Cost-Unit"] == "USD"
+    assert response.text == "Four score and seven years ago"
